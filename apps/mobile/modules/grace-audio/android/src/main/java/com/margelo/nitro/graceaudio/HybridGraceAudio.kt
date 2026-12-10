@@ -1,6 +1,7 @@
 package com.margelo.nitro.graceaudio
 
 import android.net.Uri
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -22,6 +23,12 @@ import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.CommandButton
+import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
 import com.facebook.proguard.annotations.DoNotStrip
 import com.margelo.nitro.NitroModules
 import com.margelo.nitro.core.Promise
@@ -67,6 +74,85 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
   private var simpleCache: SimpleCache? = null
   private var cacheDataSourceFactory: CacheDataSource.Factory? = null
   private var exoPlayer: ExoPlayer? = null
+  private var mediaSession: MediaSession? = null
+  @Volatile private var notificationFavorite: Boolean = false
+
+  companion object {
+    private const val ACTION_TOGGLE_FAVORITE = "me.c137.grace.ACTION_TOGGLE_FAVORITE"
+    private const val ACTION_CYCLE_REPEAT = "me.c137.grace.ACTION_CYCLE_REPEAT"
+  }
+
+  private fun buildNotificationButtons(player: ExoPlayer): List<CommandButton> {
+    val favoriteButton = CommandButton.Builder(
+      if (notificationFavorite) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED,
+    )
+      .setDisplayName(if (notificationFavorite) "Remove favorite" else "Favorite")
+      .setSessionCommand(SessionCommand(ACTION_TOGGLE_FAVORITE, Bundle.EMPTY))
+      .build()
+
+    val repeatIcon = when (player.repeatMode) {
+      Player.REPEAT_MODE_ONE -> CommandButton.ICON_REPEAT_ONE
+      Player.REPEAT_MODE_ALL -> CommandButton.ICON_REPEAT_ALL
+      else -> CommandButton.ICON_REPEAT_OFF
+    }
+    val repeatButton = CommandButton.Builder(repeatIcon)
+      .setDisplayName("Repeat")
+      .setSessionCommand(SessionCommand(ACTION_CYCLE_REPEAT, Bundle.EMPTY))
+      .build()
+
+    // Matches Symfonium's Android 13+ media notification slots: Prev, Scrubber, Next, Favorite, Repeat.
+    return listOf(favoriteButton, repeatButton)
+  }
+
+  private fun ensureMediaSessionOnMain(player: ExoPlayer): MediaSession {
+    mediaSession?.let { return it }
+    val ctx = requireContext()
+    val callback = object : MediaSession.Callback {
+      override fun onConnect(
+        session: MediaSession,
+        controller: MediaSession.ControllerInfo,
+      ): MediaSession.ConnectionResult {
+        val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+          .add(SessionCommand(ACTION_TOGGLE_FAVORITE, Bundle.EMPTY))
+          .add(SessionCommand(ACTION_CYCLE_REPEAT, Bundle.EMPTY))
+          .build()
+        return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+          .setAvailableSessionCommands(sessionCommands)
+          .setCustomLayout(buildNotificationButtons(player))
+          .build()
+      }
+
+      override fun onCustomCommand(
+        session: MediaSession,
+        controller: MediaSession.ControllerInfo,
+        customCommand: SessionCommand,
+        args: Bundle,
+      ): ListenableFuture<SessionResult> {
+        when (customCommand.customAction) {
+          ACTION_TOGGLE_FAVORITE -> {
+            notificationFavorite = !notificationFavorite
+            session.setCustomLayout(buildNotificationButtons(player))
+          }
+          ACTION_CYCLE_REPEAT -> {
+            player.repeatMode = when (player.repeatMode) {
+              Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+              Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+              else -> Player.REPEAT_MODE_OFF
+            }
+            session.setCustomLayout(buildNotificationButtons(player))
+          }
+        }
+        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+      }
+    }
+    val session = MediaSession.Builder(ctx, player)
+      .setId("grace-media-session")
+      .setCallback(callback)
+      .build()
+    session.setCustomLayout(buildNotificationButtons(player))
+    mediaSession = session
+    return session
+  }
 
   private fun requireContext() =
     NitroModules.applicationContext
@@ -142,6 +228,7 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     })
 
     exoPlayer = player
+    ensureMediaSessionOnMain(player)
     return player
   }
 

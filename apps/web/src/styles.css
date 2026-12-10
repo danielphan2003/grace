@@ -99,7 +99,7 @@
     to bottom,
     transparent 0,
     black 22px,
-    black calc(100% - 28px),
+    black calc(100% - 48px),
     transparent 100%
   );
   scrollbar-width: thin;
@@ -112,23 +112,6 @@
 
 .grace-no-scrollbar::-webkit-scrollbar {
   display: none;
-}
-
-.grace-word-sweep {
-  background-image: linear-gradient(
-    90deg,
-    #ffffff 0%,
-    #ffffff var(--word-pct, 0%),
-    rgba(255, 255, 255, 0.44) var(--word-pct, 0%),
-    rgba(255, 255, 255, 0.44) 100%
-  );
-  background-clip: text;
-  -webkit-background-clip: text;
-  color: transparent;
-}
-
-.grace-sung-glow {
-  color: #ffffff;
 }
 
 @keyframes grace-eq {

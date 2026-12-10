@@ -222,6 +222,42 @@ describe("@grace/server", () => {
             expect(savedQueue.revision).toBe(1);
             expect(savedQueue.trackIds).toEqual([graceTrack.id]);
 
+            // Favorites PUT + GET + DELETE persistence.
+            const addFavRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/tracks/${graceTrack.id}/favorite`, {
+                  method: "PUT",
+                }),
+              ),
+            );
+            expect(addFavRes.status).toBe(200);
+            const addFavJson = (yield* Effect.promise(() => addFavRes.json())) as {
+              readonly trackIds: ReadonlyArray<string>;
+            };
+            expect(addFavJson.trackIds).toEqual([graceTrack.id]);
+
+            const listFavRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/favorites")),
+            );
+            expect(listFavRes.status).toBe(200);
+            const listFavJson = (yield* Effect.promise(() => listFavRes.json())) as {
+              readonly trackIds: ReadonlyArray<string>;
+            };
+            expect(listFavJson.trackIds).toEqual([graceTrack.id]);
+
+            const delFavRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/tracks/${graceTrack.id}/favorite`, {
+                  method: "DELETE",
+                }),
+              ),
+            );
+            expect(delFavRes.status).toBe(200);
+            const delFavJson = (yield* Effect.promise(() => delFavRes.json())) as {
+              readonly trackIds: ReadonlyArray<string>;
+            };
+            expect(delFavJson.trackIds).toEqual([]);
+
             // OpenSubsonic /rest endpoints.
             const pingRes = yield* Effect.promise(() =>
               webHandler.handler(new Request("http://grace.local/rest/ping.view?f=json")),

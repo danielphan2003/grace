@@ -4,10 +4,12 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import Migration0001 from "./Migrations/001_InitialLibrary.ts";
 import Migration0002 from "./Migrations/002_Phase2LibraryAndSync.ts";
+import Migration0003 from "./Migrations/003_Favorites.ts";
 
 const migrationEntries = [
   [1, "InitialLibrary", Migration0001],
   [2, "Phase2LibraryAndSync", Migration0002],
+  [3, "Favorites", Migration0003],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

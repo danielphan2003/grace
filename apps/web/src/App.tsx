@@ -1,19 +1,39 @@
-import { ArrowLeft, Disc3, Play, Search, Shuffle, X } from "lucide-react";
+import type { Track, TrackId } from "@grace/contracts";
+import {
+  ArrowLeft,
+  CheckSquare,
+  ChevronRight,
+  Disc3,
+  HardDrive,
+  Heart,
+  Home,
+  ListEnd,
+  ListMusic,
+  Play,
+  Search,
+  Settings,
+  Shuffle,
+  SlidersHorizontal,
+  Users,
+  X,
+} from "lucide-react";
 import { type CSSProperties, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { gracePlayerStore } from "./audio/GracePlayerStore.ts";
-import type { ReplayGainMode } from "./audio/WebAudioEngine.ts";
 import { AlbumCard, type AlbumSummary } from "./components/AlbumCard.tsx";
 import { CoverArt } from "./components/CoverArt.tsx";
-import {
-  type MobilePlayerTab,
-  type NowPlayingTab,
-  NowPlayingView,
-} from "./components/NowPlayingView.tsx";
+import { FullScreenLyrics } from "./components/FullScreenLyrics.tsx";
+import { NowPlayingView } from "./components/NowPlayingView.tsx";
 import { PlayerBar } from "./components/PlayerBar.tsx";
+import {
+  AudioDspSheet,
+  LibrarySettingsSheet,
+  QueueSheet,
+  SleepTimerSheet,
+  TrackActionSheet,
+} from "./components/Sheets.tsx";
 import { TrackRow } from "./components/TrackRow.tsx";
 import { Button } from "./components/ui/Button.tsx";
-import { StatusPopover } from "./components/ui/StatusPopover.tsx";
 import { cn } from "./lib/cn.ts";
 import {
   DEFAULT_COVER_PALETTE,
@@ -21,23 +41,33 @@ import {
   extractCoverPalette,
 } from "./lib/coverTint.ts";
 
-const REPLAY_GAIN_CYCLE: ReadonlyArray<ReplayGainMode> = ["track", "album", "off"];
-
-type BrowseFilter = "all" | "songs" | "albums" | "artists" | "offline";
+type ViewSection = "home" | "favorites" | "albums" | "artists" | "songs" | "offline";
 
 export function App() {
   const state = useSyncExternalStore(gracePlayerStore.subscribe, gracePlayerStore.getSnapshot);
-  const [filter, setFilter] = useState<BrowseFilter>("all");
+  const [section, setSection] = useState<ViewSection>("home");
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string | null>(null);
   const [selectedArtist, setSelectedArtist] = useState<string | null>(null);
+  const [offlineOnly, setOfflineOnly] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+
   const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
-  const [desktopTab, setDesktopTab] = useState<NowPlayingTab>("lyrics");
-  const [mobileTab, setMobileTab] = useState<MobilePlayerTab>("player");
+  const [inlineLyricsOpen, setInlineLyricsOpen] = useState(false);
+  const [fullLyricsOpen, setFullLyricsOpen] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [audioDspOpen, setAudioDspOpen] = useState(false);
+  const [sleepTimerOpen, setSleepTimerOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [actionTrack, setActionTrack] = useState<Track | null>(null);
+
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<TrackId>>(new Set());
+
   const [paletteByCover, setPaletteByCover] = useState<{
     readonly hash: string;
     readonly palette: DynamicCoverPalette;
   } | null>(null);
-  const desktopSearchRef = useRef<HTMLInputElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const currentTrack = state.currentTrack;
   const activePalette =
@@ -52,12 +82,6 @@ export function App() {
     setPaletteByCover({ hash, palette: extractCoverPalette(image) });
   };
 
-  const cycleReplayGain = () => {
-    const idx = REPLAY_GAIN_CYCLE.indexOf(state.audio.replayGainMode);
-    const next = REPLAY_GAIN_CYCLE[(idx + 1) % REPLAY_GAIN_CYCLE.length] ?? "track";
-    gracePlayerStore.setReplayGainMode(next);
-  };
-
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- attaches and cleans up global window keyboard shortcuts while mounted
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -66,22 +90,24 @@ export function App() {
         target !== null &&
         (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
 
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      if (
+        ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") ||
+        (event.key === "/" && !isEditable)
+      ) {
         event.preventDefault();
         setNowPlayingOpen(false);
-        desktopSearchRef.current?.focus();
-        return;
-      }
-
-      if (event.key === "/" && !isEditable) {
-        event.preventDefault();
-        setNowPlayingOpen(false);
-        desktopSearchRef.current?.focus();
+        setSearchOpen(true);
+        requestAnimationFrame(() => searchInputRef.current?.focus());
         return;
       }
 
       if (event.key === "Escape") {
-        setNowPlayingOpen(false);
+        if (fullLyricsOpen) setFullLyricsOpen(false);
+        else if (nowPlayingOpen) setNowPlayingOpen(false);
+        else if (searchOpen) {
+          setSearchOpen(false);
+          void gracePlayerStore.refreshLibrary("");
+        }
         return;
       }
 
@@ -93,16 +119,21 @@ export function App() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
+  }, [fullLyricsOpen, nowPlayingOpen, searchOpen]);
 
-  // Derive albums and artists cleanly from the indexed library.
+  const baseTracks = offlineOnly
+    ? state.tracks.filter((track) => state.cachedTrackIds.has(track.id))
+    : state.tracks;
+
+  const favoriteTracks = baseTracks.filter((track) => state.favoriteIds.has(track.id));
+
   const albumMap = new Map<string, AlbumSummary>();
   const artistMap = new Map<
     string,
     { readonly artist: string; readonly coverHash?: string | undefined; readonly count: number }
   >();
 
-  state.tracks.forEach((track, idx) => {
+  baseTracks.forEach((track, idx) => {
     const albumKey = `${track.album}::${track.artist}`;
     const existingAlbum = albumMap.get(albumKey);
     if (existingAlbum === undefined) {
@@ -135,33 +166,55 @@ export function App() {
   const activeAlbumSummary =
     selectedAlbumKey !== null ? (albumMap.get(selectedAlbumKey) ?? null) : null;
 
-  const visibleTracks = state.tracks.filter((track) => {
+  const isDrilledIn = section !== "home" || selectedAlbumKey !== null || selectedArtist !== null;
+
+  const sectionTracks = (() => {
     if (activeAlbumSummary !== null) {
-      return `${track.album}::${track.artist}` === activeAlbumSummary.key;
+      return baseTracks.filter((t) => `${t.album}::${t.artist}` === activeAlbumSummary.key);
     }
     if (selectedArtist !== null) {
-      return track.artist === selectedArtist;
+      return baseTracks.filter((t) => t.artist === selectedArtist);
     }
-    if (filter === "offline") {
-      return state.cachedTrackIds.has(track.id);
+    if (section === "favorites") return favoriteTracks;
+    if (section === "offline") {
+      return state.tracks.filter((t) => state.cachedTrackIds.has(t.id));
     }
-    return true;
-  });
+    return baseTracks;
+  })();
 
-  const clearSubFilter = () => {
+  const navigateHome = () => {
+    setSection("home");
     setSelectedAlbumKey(null);
     setSelectedArtist(null);
+    setSelectionMode(false);
+    setSelectedIds(new Set());
   };
 
-  const openNowPlayingTo = (tab?: NowPlayingTab) => {
-    if (tab !== undefined) {
-      setDesktopTab(tab);
-      if (tab === "lyrics" || tab === "queue") {
-        setMobileTab(tab);
-      }
-    }
-    setNowPlayingOpen(true);
+  const toggleTrackSelection = (id: TrackId) => {
+    const next = new Set(selectedIds);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setSelectedIds(next);
   };
+
+  const selectedTracks = sectionTracks.filter((t) => selectedIds.has(t.id));
+
+  const headerTitle =
+    activeAlbumSummary !== null
+      ? activeAlbumSummary.album
+      : selectedArtist !== null
+        ? selectedArtist
+        : section === "favorites"
+          ? "Favorite tracks"
+          : section === "albums"
+            ? "All albums"
+            : section === "artists"
+              ? "All artists"
+              : section === "songs"
+                ? "Tracks"
+                : section === "offline"
+                  ? "Offline cached"
+                  : "Grace";
 
   const rootStyle = {
     "--grace-accent-rgb": activePalette.accentRgb,
@@ -173,197 +226,226 @@ export function App() {
       style={rootStyle}
       className="flex h-dvh w-full flex-col overflow-hidden bg-canvas text-ink"
     >
-      {/* Clean Symfonium / YT Music Top Bar */}
-      <header className="shrink-0 border-b border-white/[0.07] bg-canvas/95 px-4 backdrop-blur-md md:px-6">
-        <div className="mx-auto flex h-16 max-w-[1360px] items-center justify-between gap-4">
-          <button
-            type="button"
-            onClick={() => {
-              setFilter("all");
-              clearSubFilter();
-              setNowPlayingOpen(false);
-            }}
-            className="flex min-h-[44px] shrink-0 cursor-pointer items-center gap-2.5 border-0 bg-transparent p-0 text-left"
-          >
-            <span
-              aria-hidden="true"
-              className="flex h-8 w-8 items-center justify-center rounded-full bg-white text-black"
-            >
-              <Disc3 className="h-4.5 w-4.5" />
-            </span>
-            <span className="text-[1.15rem] font-bold tracking-[-0.03em] text-ink">Grace</span>
-          </button>
-
-          {/* Desktop Search Pill */}
-          <label
-            className="relative hidden w-full max-w-lg items-center md:flex"
-            aria-label="Search library"
-          >
-            <Search
-              aria-hidden="true"
-              className="pointer-events-none absolute left-4 h-4 w-4 text-ink-muted"
-            />
-            <input
-              ref={desktopSearchRef}
-              type="search"
-              value={state.query}
-              onChange={(event) => void gracePlayerStore.refreshLibrary(event.target.value)}
-              placeholder="Search songs, albums, artists"
-              className="h-10 w-full rounded-full border border-white/[0.08] bg-surface pl-11 pr-12 text-sm text-ink placeholder:text-ink-muted transition-colors focus:border-white/25 focus:bg-elevated focus:outline-none"
-            />
-            {state.query.length > 0 ? (
-              <button
-                type="button"
-                aria-label="Clear search"
-                onClick={() => void gracePlayerStore.refreshLibrary("")}
-                className="absolute right-2 flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-ink-muted hover:bg-white/[0.08] hover:text-ink"
+      {/* Symfonium-style Ultra-Clean Top Header (NO permanent mobile search bar, NO noisy engineering badge!) */}
+      <header className="shrink-0 border-b border-white/[0.06] bg-canvas/95 px-4 backdrop-blur-md md:px-6">
+        <div className="mx-auto flex h-14 max-w-[1360px] items-center justify-between gap-3">
+          {searchOpen ? (
+            <div className="flex flex-1 items-center gap-2">
+              <label className="relative flex flex-1 items-center" aria-label="Search library">
+                <Search className="pointer-events-none absolute left-3.5 h-4 w-4 text-ink-muted" />
+                <input
+                  ref={searchInputRef}
+                  type="search"
+                  value={state.query}
+                  onChange={(e) => void gracePlayerStore.refreshLibrary(e.target.value)}
+                  placeholder="Search songs, albums, artists"
+                  className="h-10 w-full rounded-full border border-white/[0.12] bg-surface pl-10 pr-4 text-sm text-ink placeholder:text-ink-muted focus:border-white/30 focus:outline-none"
+                />
+              </label>
+              <Button
+                variant="icon"
+                size="icon-lg"
+                aria-label="Close search"
+                onClick={() => {
+                  setSearchOpen(false);
+                  void gracePlayerStore.refreshLibrary("");
+                }}
               >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            ) : (
-              <kbd className="pointer-events-none absolute right-3.5 rounded-md border border-white/[0.1] bg-white/[0.04] px-1.5 py-0.5 font-sans text-3xs font-medium text-ink-muted">
-                /
-              </kbd>
-            )}
-          </label>
+                <X className="h-5 w-5" />
+              </Button>
+            </div>
+          ) : (
+            <>
+              <div className="flex min-w-0 items-center gap-2">
+                {isDrilledIn ? (
+                  <Button
+                    variant="icon"
+                    size="icon-lg"
+                    aria-label="Back to home"
+                    onClick={navigateHome}
+                    className="-ml-2 text-ink"
+                  >
+                    <ArrowLeft className="h-5 w-5" />
+                  </Button>
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    style={{ backgroundColor: "rgb(var(--grace-accent-rgb))" }}
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-black"
+                  >
+                    <Disc3 className="h-4 w-4" />
+                  </span>
+                )}
+                <h1 className="m-0 truncate text-[1.15rem] font-bold tracking-[-0.025em] text-ink">
+                  {headerTitle}
+                </h1>
+              </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            <StatusPopover
-              state={state}
-              onTriggerScan={() => void gracePlayerStore.triggerScan()}
-            />
-          </div>
-        </div>
+              {/* Symfonium signature compact floating 4-icon utility pill */}
+              <div className="flex shrink-0 items-center rounded-full border border-white/[0.08] bg-surface p-0.5">
+                <button
+                  type="button"
+                  aria-label={
+                    offlineOnly ? "Show all library tracks" : "Filter offline cached only"
+                  }
+                  aria-pressed={offlineOnly}
+                  title={offlineOnly ? "Showing offline only" : "Offline filter"}
+                  onClick={() => setOfflineOnly((prev) => !prev)}
+                  className={cn(
+                    "flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent transition-colors",
+                    offlineOnly
+                      ? "bg-[rgb(var(--grace-accent-rgb))]/20 text-[rgb(var(--grace-accent-rgb))]"
+                      : "text-ink-secondary hover:bg-white/[0.06] hover:text-ink",
+                  )}
+                >
+                  <HardDrive className="h-4 w-4" />
+                </button>
 
-        {/* Mobile dedicated full-width search bar */}
-        <div className="pb-3 md:hidden">
-          <label className="relative flex w-full items-center" aria-label="Search library">
-            <Search
-              aria-hidden="true"
-              className="pointer-events-none absolute left-3.5 h-4 w-4 text-ink-muted"
-            />
-            <input
-              type="search"
-              value={state.query}
-              onChange={(event) => void gracePlayerStore.refreshLibrary(event.target.value)}
-              placeholder="Search songs, albums, artists"
-              className="h-10 w-full rounded-full border border-white/[0.09] bg-surface pl-10 pr-10 text-sm text-ink placeholder:text-ink-muted transition-colors focus:border-white/25 focus:bg-elevated focus:outline-none"
-            />
-            {state.query.length > 0 ? (
-              <button
-                type="button"
-                aria-label="Clear search"
-                onClick={() => void gracePlayerStore.refreshLibrary("")}
-                className="absolute right-1.5 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-ink-muted hover:bg-white/[0.08] hover:text-ink"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            ) : null}
-          </label>
+                <button
+                  type="button"
+                  aria-label="Search library"
+                  title="Search (/)"
+                  onClick={() => {
+                    setSearchOpen(true);
+                    requestAnimationFrame(() => searchInputRef.current?.focus());
+                  }}
+                  className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-ink-secondary transition-colors hover:bg-white/[0.06] hover:text-ink"
+                >
+                  <Search className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  aria-label="Audio and DSP settings"
+                  title="Audio & DSP"
+                  onClick={() => setAudioDspOpen(true)}
+                  className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-ink-secondary transition-colors hover:bg-white/[0.06] hover:text-ink"
+                >
+                  <SlidersHorizontal className="h-4 w-4" />
+                </button>
+
+                <button
+                  type="button"
+                  aria-label={`Library and sync settings (${state.wsStatus === "live" ? "Live sync" : "Offline"})`}
+                  title="Library & Sync"
+                  onClick={() => setSettingsOpen(true)}
+                  className="relative flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-ink-secondary transition-colors hover:bg-white/[0.06] hover:text-ink"
+                >
+                  <Settings className="h-4 w-4" />
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "absolute top-2.5 right-2.5 h-1.5 w-1.5 rounded-full",
+                      state.wsStatus === "live" ? "bg-live" : "bg-ink-muted",
+                    )}
+                  />
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </header>
 
-      {/* Symfonium Single-Page Browse Canvas (100% full width, calm & airy) */}
-      <main aria-label="Library" className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-[1360px] px-4 pt-3 pb-10 sm:px-6 md:pt-5 lg:px-8">
-          {/* Filter Chips + Quick Play/Shuffle Actions */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div
-              role="tablist"
-              aria-label="Library sections"
-              className="grace-no-scrollbar flex items-center gap-2 overflow-x-auto py-0.5"
-            >
-              {(
-                [
-                  { id: "all", label: "All" },
-                  { id: "songs", label: "Songs" },
-                  { id: "albums", label: "Albums" },
-                  { id: "artists", label: "Artists" },
-                  { id: "offline", label: `Offline (${state.cachedTrackCount})` },
-                ] as const
-              ).map((chip) => {
-                const selected =
-                  filter === chip.id && selectedAlbumKey === null && selectedArtist === null;
-                return (
-                  <button
-                    key={chip.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    onClick={() => {
-                      setFilter(chip.id);
-                      clearSubFilter();
-                    }}
+      {/* Main Content Area: Desktop compact left Shortcuts rail + Symfonium Single-Page Canvas */}
+      <div className="mx-auto flex min-h-0 w-full max-w-[1360px] flex-1 overflow-hidden">
+        {/* Desktop Symfonium Shortcuts Sidebar */}
+        <aside
+          aria-label="Library shortcuts"
+          className="hidden w-56 shrink-0 flex-col gap-1 border-r border-white/[0.06] px-3 py-4 lg:flex"
+        >
+          {(
+            [
+              { id: "home", label: "Home", icon: Home, count: undefined },
+              {
+                id: "favorites",
+                label: "Favorite tracks",
+                icon: Heart,
+                count: favoriteTracks.length,
+              },
+              { id: "albums", label: "All albums", icon: Disc3, count: albums.length },
+              { id: "artists", label: "All artists", icon: Users, count: artists.length },
+              { id: "songs", label: "Tracks", icon: ListMusic, count: baseTracks.length },
+              {
+                id: "offline",
+                label: "Offline cached",
+                icon: HardDrive,
+                count: state.cachedTrackCount,
+              },
+            ] as const
+          ).map((nav) => {
+            const Icon = nav.icon;
+            const active =
+              section === nav.id && selectedAlbumKey === null && selectedArtist === null;
+            return (
+              <button
+                key={nav.id}
+                type="button"
+                onClick={() => {
+                  setSection(nav.id);
+                  setSelectedAlbumKey(null);
+                  setSelectedArtist(null);
+                }}
+                className={cn(
+                  "flex h-10 w-full cursor-pointer items-center justify-between rounded-xl border-0 px-3 text-left text-sm font-medium transition-colors",
+                  active
+                    ? "bg-[rgb(var(--grace-accent-rgb))]/16 text-white font-semibold"
+                    : "bg-transparent text-ink-secondary hover:bg-white/[0.05] hover:text-ink",
+                )}
+              >
+                <span className="flex items-center gap-3">
+                  <Icon
                     className={cn(
-                      "h-9 shrink-0 cursor-pointer rounded-full px-3 sm:px-4 text-xs font-semibold transition-colors",
-                      selected
-                        ? "bg-white text-black"
-                        : "bg-surface text-zinc-300 hover:bg-elevated hover:text-white",
+                      "h-4 w-4",
+                      active ? "text-[rgb(var(--grace-accent-rgb))]" : "text-ink-muted",
                     )}
-                  >
-                    {chip.label}
-                  </button>
-                );
-              })}
-            </div>
+                  />
+                  <span>{nav.label}</span>
+                </span>
+                {nav.count !== undefined ? (
+                  <span className="text-xs tabular-nums text-ink-muted">{nav.count}</span>
+                ) : null}
+              </button>
+            );
+          })}
+        </aside>
 
-            {state.tracks.length > 0 ? (
-              <div className="hidden items-center gap-2 sm:flex">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  className="h-9 px-4"
-                  onClick={() => gracePlayerStore.playShuffled()}
-                >
-                  <Shuffle className="h-3.5 w-3.5" />
-                  Shuffle
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  className="h-9 px-4"
-                  onClick={() => {
-                    const first = visibleTracks[0];
-                    if (first !== undefined) {
-                      gracePlayerStore.playTrackById(first.id);
-                    }
-                  }}
-                >
-                  <Play className="h-3.5 w-3.5 fill-current" />
-                  Play all
-                </Button>
-              </div>
-            ) : null}
-          </div>
-
+        {/* Scrollable Single-Page Library Canvas */}
+        <main
+          aria-label="Library"
+          className="min-h-0 flex-1 overflow-y-auto px-4 pt-3 pb-8 md:px-6 md:pt-5"
+        >
           {state.statusMessage !== null ? (
-            <p
-              role="status"
-              className="mt-4 rounded-xl border border-white/[0.1] bg-surface px-4 py-2.5 text-xs text-ink-secondary"
-            >
-              {state.statusMessage}
-            </p>
+            <div className="mb-3 flex items-center justify-between rounded-xl border border-white/[0.08] bg-surface px-3.5 py-2 text-xs text-ink-secondary">
+              <span role="status">{state.statusMessage}</span>
+              <button
+                type="button"
+                aria-label="Dismiss message"
+                onClick={() => gracePlayerStore.dismissStatusMessage()}
+                className="cursor-pointer border-0 bg-transparent p-1 text-ink-muted hover:text-ink"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           ) : null}
 
-          {/* Empty Library State */}
           {state.tracks.length === 0 ? (
-            <div className="mt-10 flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.1] bg-surface/50 px-6 py-16 text-center">
-              <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-elevated text-white">
-                <Disc3 className="h-7 w-7" />
+            <div className="mt-10 flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.1] bg-surface/50 px-6 py-14 text-center">
+              <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-elevated text-white">
+                <Disc3 className="h-6 w-6" />
               </div>
-              <h1 className="m-0 text-lg font-semibold text-ink">
+              <p className="m-0 text-base font-semibold text-ink">
                 {state.query.length > 0 ? "No matching songs" : "Your library is empty"}
-              </h1>
-              <p className="mt-1.5 max-w-sm text-sm text-ink-secondary">
+              </p>
+              <p className="mt-1 max-w-sm text-xs leading-relaxed text-ink-secondary">
                 {state.query.length > 0
-                  ? "Try searching another song, artist, or album."
-                  : "Scan your music folder to index lossless audio, album covers, and synced lyrics."}
+                  ? "Try another title, artist, or album."
+                  : "Scan your music folder to index lossless FLAC files, covers, and synced lyrics."}
               </p>
               {state.query.length === 0 ? (
                 <Button
                   variant="primary"
                   size="md"
-                  className="mt-6 h-11 px-6"
+                  className="mt-5 h-11 px-6"
                   disabled={state.isScanning}
                   onClick={() => void gracePlayerStore.triggerScan()}
                 >
@@ -372,11 +454,143 @@ export function App() {
               ) : null}
             </div>
           ) : (
-            <div className="mt-4 space-y-6 md:mt-6 md:space-y-8">
-              {/* Selected Album / Artist Header (seamless single-page drill-in) */}
+            <div className="space-y-5">
+              {/* Symfonium Single-Page Home View */}
+              {section === "home" && selectedAlbumKey === null && selectedArtist === null ? (
+                <>
+                  {/* Symfonium's 3 Instant-Launch Tonal Pills (upgraded with crisp friendly labels!) */}
+                  <div className="grid grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => gracePlayerStore.playShuffleAll()}
+                      className="flex h-11 cursor-pointer items-center justify-center gap-2 rounded-xl border-0 bg-[rgb(var(--grace-accent-rgb))]/18 px-3 text-xs font-semibold text-white transition-colors hover:bg-[rgb(var(--grace-accent-rgb))]/26"
+                    >
+                      <Shuffle className="h-4 w-4 text-[rgb(var(--grace-accent-rgb))]" />
+                      <span className="truncate">Shuffle</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => gracePlayerStore.playRandomAlbum()}
+                      className="flex h-11 cursor-pointer items-center justify-center gap-2 rounded-xl border-0 bg-[rgb(var(--grace-accent-rgb))]/18 px-3 text-xs font-semibold text-white transition-colors hover:bg-[rgb(var(--grace-accent-rgb))]/26"
+                    >
+                      <Disc3 className="h-4 w-4 text-[rgb(var(--grace-accent-rgb))]" />
+                      <span className="truncate sm:hidden">Random</span>
+                      <span className="hidden truncate sm:inline">Random album</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => gracePlayerStore.playFavorites()}
+                      className="flex h-11 cursor-pointer items-center justify-center gap-2 rounded-xl border-0 bg-[rgb(var(--grace-accent-rgb))]/18 px-3 text-xs font-semibold text-white transition-colors hover:bg-[rgb(var(--grace-accent-rgb))]/26"
+                    >
+                      <Heart className="h-4 w-4 text-[rgb(var(--grace-accent-rgb))]" />
+                      <span className="truncate">Favorites</span>
+                    </button>
+                  </div>
+
+                  {/* Albums Artwork Shelf on BOTH mobile & desktop (replaces redundant mobile text cards!) */}
+                  {albums.length > 0 ? (
+                    <section aria-label="Albums">
+                      <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSection("albums")}
+                          className="flex min-h-[40px] cursor-pointer items-center gap-1 border-0 bg-transparent py-1 text-base font-bold tracking-[-0.015em] text-ink hover:text-white"
+                        >
+                          <span>Albums</span>
+                          <ChevronRight className="h-4 w-4 text-ink-muted" />
+                        </button>
+
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setSection("artists")}
+                            className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-full border-0 bg-white/[0.05] px-3 text-xs font-medium text-ink-secondary transition-colors hover:bg-white/[0.1] hover:text-ink lg:hidden"
+                          >
+                            <Users className="h-3.5 w-3.5 text-[rgb(var(--grace-accent-rgb))]" />
+                            <span>Artists</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSection("albums")}
+                            className="hidden min-h-[36px] cursor-pointer border-0 bg-transparent py-1.5 text-xs font-medium text-ink-secondary hover:text-white md:inline-flex md:items-center"
+                          >
+                            See all ({albums.length})
+                          </button>
+                        </div>
+                      </div>
+                      <div className="grace-no-scrollbar -mx-2 flex gap-2 overflow-x-auto px-2 pb-1">
+                        {albums.map((item) => (
+                          <AlbumCard
+                            key={item.key}
+                            item={item}
+                            isActive={
+                              currentTrack !== null &&
+                              `${currentTrack.album}::${currentTrack.artist}` === item.key
+                            }
+                            isSelectedFilter={false}
+                            className="w-[126px] md:w-[152px]"
+                            onOpenAlbum={() => setSelectedAlbumKey(item.key)}
+                            onPlayAlbum={() =>
+                              void gracePlayerStore.playFromList(
+                                baseTracks.filter((t) => `${t.album}::${t.artist}` === item.key),
+                                0,
+                                item.album,
+                              )
+                            }
+                          />
+                        ))}
+                      </div>
+                    </section>
+                  ) : null}
+
+                  {/* Favorite Tracks quick section (shown automatically once you favorite tracks!) */}
+                  {favoriteTracks.length > 0 ? (
+                    <section aria-label="Favorite tracks">
+                      <div className="mb-0.5 flex items-center justify-between">
+                        <button
+                          type="button"
+                          onClick={() => setSection("favorites")}
+                          className="flex min-h-[44px] cursor-pointer items-center gap-1.5 border-0 bg-transparent py-2 text-base font-bold tracking-[-0.015em] text-ink hover:text-white"
+                        >
+                          <span>Favorite tracks</span>
+                          <ChevronRight className="h-4 w-4 text-ink-muted" />
+                        </button>
+                        <span className="text-xs tabular-nums text-ink-muted">
+                          {favoriteTracks.length}
+                        </span>
+                      </div>
+                      <div className="flex flex-col gap-0.5">
+                        {favoriteTracks.slice(0, 5).map((track, idx) => (
+                          <TrackRow
+                            key={track.id}
+                            index={idx}
+                            track={track}
+                            isActive={currentTrack?.id === track.id}
+                            isPlaying={state.audio.isPlaying}
+                            isCached={state.cachedTrackIds.has(track.id)}
+                            isFavorite
+                            onSelect={() =>
+                              void gracePlayerStore.playFromList(
+                                favoriteTracks,
+                                idx,
+                                "Favorite tracks",
+                              )
+                            }
+                            onOpenActions={() => setActionTrack(track)}
+                          />
+                        ))}
+                      </div>
+                    </section>
+                  ) : null}
+                </>
+              ) : null}
+
+              {/* Selected Album Banner */}
               {activeAlbumSummary !== null ? (
-                <section className="flex flex-col gap-5 rounded-2xl border border-white/[0.08] bg-surface/70 p-5 sm:flex-row sm:items-center">
-                  <div className="h-28 w-28 shrink-0 overflow-hidden rounded-xl bg-elevated shadow-xl ring-1 ring-white/[0.1]">
+                <section className="flex flex-col gap-4 rounded-2xl border border-white/[0.08] bg-surface/65 p-4 sm:flex-row sm:items-center">
+                  <div className="h-24 w-24 shrink-0 overflow-hidden rounded-xl bg-elevated shadow-lg ring-1 ring-white/[0.1]">
                     <CoverArt
                       coverHash={activeAlbumSummary.coverHash}
                       seedText={activeAlbumSummary.album}
@@ -384,214 +598,317 @@ export function App() {
                     />
                   </div>
                   <div className="min-w-0 flex-1">
-                    <button
-                      type="button"
-                      onClick={clearSubFilter}
-                      className="mb-2 inline-flex cursor-pointer items-center gap-1.5 rounded-full border-0 bg-transparent p-0 text-xs font-medium text-ink-secondary hover:text-white"
-                    >
-                      <ArrowLeft className="h-3.5 w-3.5" />
-                      All library
-                    </button>
-                    <h1 className="m-0 truncate text-2xl font-bold tracking-[-0.025em] text-ink">
+                    <h2 className="m-0 truncate text-xl font-bold text-ink">
                       {activeAlbumSummary.album}
-                    </h1>
+                    </h2>
                     <p className="m-0 mt-1 text-sm text-ink-secondary">
                       {activeAlbumSummary.artist} · {activeAlbumSummary.trackCount}{" "}
-                      {activeAlbumSummary.trackCount === 1 ? "song" : "songs"}
+                      {activeAlbumSummary.trackCount === 1 ? "track" : "tracks"}
                     </p>
                   </div>
-                  <Button
-                    variant="primary"
-                    size="md"
-                    className="h-11 shrink-0 px-5"
-                    onClick={() =>
-                      void gracePlayerStore.playTrackAt(activeAlbumSummary.firstTrackIndex)
-                    }
-                  >
-                    <Play className="h-4 w-4 fill-current" />
-                    Play album
-                  </Button>
-                </section>
-              ) : selectedArtist !== null ? (
-                <div className="flex items-center justify-between">
-                  <div>
-                    <button
-                      type="button"
-                      onClick={clearSubFilter}
-                      className="mb-1 inline-flex cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-xs font-medium text-ink-secondary hover:text-white"
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="primary"
+                      size="md"
+                      className="h-10 px-5"
+                      onClick={() =>
+                        void gracePlayerStore.playFromList(
+                          sectionTracks,
+                          0,
+                          activeAlbumSummary.album,
+                        )
+                      }
                     >
-                      <ArrowLeft className="h-3.5 w-3.5" />
-                      All artists
-                    </button>
-                    <h1 className="m-0 text-2xl font-bold tracking-[-0.025em] text-ink">
-                      {selectedArtist}
-                    </h1>
+                      <Play className="h-4 w-4 fill-current" />
+                      Play
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      className="h-10 px-4"
+                      onClick={() =>
+                        void gracePlayerStore.playFromList(
+                          sectionTracks,
+                          0,
+                          activeAlbumSummary.album,
+                          true,
+                        )
+                      }
+                    >
+                      <Shuffle className="h-4 w-4" />
+                    </Button>
                   </div>
+                </section>
+              ) : null}
+
+              {/* All Albums Grid */}
+              {section === "albums" && selectedAlbumKey === null ? (
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5">
+                  {albums.map((item) => (
+                    <AlbumCard
+                      key={item.key}
+                      item={item}
+                      isActive={
+                        currentTrack !== null &&
+                        `${currentTrack.album}::${currentTrack.artist}` === item.key
+                      }
+                      isSelectedFilter={false}
+                      className="w-full"
+                      onOpenAlbum={() => setSelectedAlbumKey(item.key)}
+                      onPlayAlbum={() =>
+                        void gracePlayerStore.playFromList(
+                          baseTracks.filter((t) => `${t.album}::${t.artist}` === item.key),
+                          0,
+                          item.album,
+                        )
+                      }
+                    />
+                  ))}
                 </div>
               ) : null}
 
-              {/* Albums Shelf (Horizontal carousel in All view, responsive grid in Albums view) */}
-              {activeAlbumSummary === null &&
-              selectedArtist === null &&
-              (filter === "all" || filter === "albums") &&
-              albums.length > 0 ? (
-                <section aria-label="Albums">
-                  <div className="mb-3 flex items-baseline justify-between">
-                    <h2 className="m-0 text-lg font-bold tracking-[-0.02em] text-ink">Albums</h2>
-                    <span className="text-xs tabular-nums text-ink-muted">
-                      {albums.length} {albums.length === 1 ? "album" : "albums"}
-                    </span>
-                  </div>
-
-                  <div
-                    className={cn(
-                      filter === "albums"
-                        ? "grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
-                        : "grace-no-scrollbar -mx-2 flex gap-2 overflow-x-auto px-2 pb-1",
-                    )}
-                  >
-                    {albums.map((item) => (
-                      <AlbumCard
-                        key={item.key}
-                        item={item}
-                        isActive={
-                          currentTrack !== null &&
-                          `${currentTrack.album}::${currentTrack.artist}` === item.key
-                        }
-                        isSelectedFilter={selectedAlbumKey === item.key}
-                        className={filter === "all" ? "w-[152px] sm:w-[172px]" : "w-full"}
-                        onOpenAlbum={() => setSelectedAlbumKey(item.key)}
-                        onPlayAlbum={() => void gracePlayerStore.playTrackAt(item.firstTrackIndex)}
-                      />
-                    ))}
-                  </div>
-                </section>
+              {/* All Artists Grid */}
+              {section === "artists" && selectedArtist === null ? (
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
+                  {artists.map((entry) => (
+                    <button
+                      key={entry.artist}
+                      type="button"
+                      onClick={() => setSelectedArtist(entry.artist)}
+                      className="flex cursor-pointer flex-col items-center rounded-2xl border border-white/[0.06] bg-surface/50 p-4 text-center transition-colors hover:bg-surface"
+                    >
+                      <div className="h-24 w-24 overflow-hidden rounded-full bg-elevated ring-1 ring-white/[0.1]">
+                        <CoverArt
+                          coverHash={entry.coverHash}
+                          seedText={entry.artist}
+                          className="text-2xl"
+                        />
+                      </div>
+                      <span className="mt-3 block w-full truncate text-sm font-semibold text-ink">
+                        {entry.artist}
+                      </span>
+                      <span className="mt-0.5 text-xs text-ink-muted">
+                        {entry.count} {entry.count === 1 ? "track" : "tracks"}
+                      </span>
+                    </button>
+                  ))}
+                </div>
               ) : null}
 
-              {/* Artists Grid (when Artists chip is selected) */}
-              {filter === "artists" && selectedArtist === null ? (
-                <section aria-label="Artists">
-                  <div className="mb-3 flex items-baseline justify-between">
-                    <h2 className="m-0 text-lg font-bold tracking-[-0.02em] text-ink">Artists</h2>
-                    <span className="text-xs tabular-nums text-ink-muted">
-                      {artists.length} {artists.length === 1 ? "artist" : "artists"}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                    {artists.map((entry) => (
-                      <button
-                        key={entry.artist}
-                        type="button"
-                        onClick={() => setSelectedArtist(entry.artist)}
-                        className="group flex cursor-pointer flex-col items-center rounded-2xl bg-surface/40 p-4 text-center transition-colors hover:bg-surface"
-                      >
-                        <div className="h-28 w-28 overflow-hidden rounded-full bg-elevated ring-1 ring-white/[0.1] shadow-lg">
-                          <CoverArt
-                            coverHash={entry.coverHash}
-                            seedText={entry.artist}
-                            className="text-3xl"
-                          />
-                        </div>
-                        <span className="mt-3 block w-full truncate text-sm font-semibold text-ink">
-                          {entry.artist}
-                        </span>
-                        <span className="mt-0.5 text-xs text-ink-muted">
-                          {entry.count} {entry.count === 1 ? "song" : "songs"}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              ) : null}
-
-              {/* Songs / Quick Picks List */}
-              {filter !== "albums" && (filter !== "artists" || selectedArtist !== null) ? (
-                <section aria-label="Songs">
-                  <div className="mb-2 flex items-baseline justify-between">
-                    <h2 className="m-0 text-lg font-bold tracking-[-0.02em] text-ink">
-                      {activeAlbumSummary !== null
-                        ? "Tracks"
-                        : filter === "offline"
-                          ? "Cached offline"
-                          : "Songs"}
+              {/* Tracks List (with Symfonium multi-select toggle & per-track ⋮ menu) */}
+              {section !== "albums" && (section !== "artists" || selectedArtist !== null) ? (
+                <section aria-label="Tracks">
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <h2 className="m-0 text-base font-bold tracking-[-0.015em] text-ink">
+                      {section === "home" && selectedAlbumKey === null && selectedArtist === null
+                        ? "Library tracks"
+                        : `${sectionTracks.length} ${sectionTracks.length === 1 ? "track" : "tracks"}`}
                     </h2>
-                    <span className="text-xs tabular-nums text-ink-muted">
-                      {visibleTracks.length} {visibleTracks.length === 1 ? "song" : "songs"}
-                    </span>
+
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectionMode((prev) => !prev);
+                          setSelectedIds(new Set());
+                        }}
+                        className={cn(
+                          "inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border-0 px-3 text-xs font-medium transition-colors",
+                          selectionMode
+                            ? "bg-[rgb(var(--grace-accent-rgb))]/20 text-[rgb(var(--grace-accent-rgb))]"
+                            : "bg-transparent text-ink-secondary hover:bg-white/[0.06] hover:text-ink",
+                        )}
+                      >
+                        <CheckSquare className="h-3.5 w-3.5" />
+                        <span>{selectionMode ? "Done" : "Select"}</span>
+                      </button>
+                    </div>
                   </div>
 
-                  {visibleTracks.length === 0 ? (
+                  {sectionTracks.length === 0 ? (
                     <div className="rounded-2xl border border-white/[0.07] bg-surface/40 px-6 py-10 text-center text-sm text-ink-secondary">
-                      No cached tracks yet. Play any track to cache it locally for instant offline
-                      playback.
+                      {section === "favorites"
+                        ? "Tap the heart on any song to build your Favorite tracks list."
+                        : "No tracks match this filter."}
                     </div>
                   ) : (
-                    <>
-                      {/* Subtle Spotify-style desktop column headers */}
-                      <div className="mb-1 hidden grid-cols-[28px_44px_minmax(0,1.4fr)_minmax(0,1fr)_20px_44px] items-center gap-3 border-b border-white/[0.07] px-2.5 pb-2 text-2xs font-medium uppercase tracking-[0.08em] text-ink-muted md:grid">
-                        <span className="text-center">#</span>
-                        <span />
-                        <span>Title</span>
-                        <span>Album</span>
-                        <span />
-                        <span className="text-right">Time</span>
-                      </div>
-
-                      <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
-                        {visibleTracks.map((track, idx) => {
-                          const isActive = currentTrack?.id === track.id;
-                          return (
-                            <li key={track.id}>
-                              <TrackRow
-                                index={idx}
-                                track={track}
-                                isActive={isActive}
-                                isPlaying={state.audio.isPlaying}
-                                isCached={state.cachedTrackIds.has(track.id)}
-                                onSelect={() => gracePlayerStore.playTrackById(track.id)}
-                              />
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </>
+                    <div className="flex flex-col gap-0.5">
+                      {sectionTracks.map((track, idx) => (
+                        <TrackRow
+                          key={track.id}
+                          index={idx}
+                          track={track}
+                          isActive={currentTrack?.id === track.id}
+                          isPlaying={state.audio.isPlaying}
+                          isCached={state.cachedTrackIds.has(track.id)}
+                          isFavorite={state.favoriteIds.has(track.id)}
+                          selectionMode={selectionMode}
+                          isSelected={selectedIds.has(track.id)}
+                          onSelect={() => {
+                            if (selectionMode) {
+                              toggleTrackSelection(track.id);
+                            } else {
+                              void gracePlayerStore.playFromList(sectionTracks, idx, headerTitle);
+                            }
+                          }}
+                          onOpenActions={() => setActionTrack(track)}
+                        />
+                      ))}
+                    </div>
                   )}
                 </section>
               ) : null}
             </div>
           )}
-        </div>
-      </main>
 
-      {/* Dedicated Full-Immersion Now Playing View (YT Music / Metrolist / Symfonium) */}
+          {/* Symfonium Multi-Select Floating Batch Bar */}
+          {selectionMode && selectedTracks.length > 0 ? (
+            <div className="sticky bottom-3 z-20 mx-auto mt-4 flex max-w-md items-center justify-between gap-2 rounded-2xl border border-white/15 bg-[rgb(var(--grace-accent-rgb))] px-4 py-2 text-black shadow-2xl">
+              <span className="text-xs font-bold tabular-nums">
+                {selectedTracks.length} / {sectionTracks.length}
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  aria-label="Play selected tracks"
+                  onClick={() => {
+                    gracePlayerStore.addTracksToQueue(selectedTracks, true);
+                    setSelectionMode(false);
+                    setSelectedIds(new Set());
+                  }}
+                  className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-black/15 px-3 text-xs font-semibold text-black hover:bg-black/25"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  Play
+                </button>
+                <button
+                  type="button"
+                  aria-label="Add selected tracks to queue"
+                  onClick={() => {
+                    gracePlayerStore.addTracksToQueue(selectedTracks, false);
+                    setSelectionMode(false);
+                    setSelectedIds(new Set());
+                  }}
+                  className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-black/15 px-3 text-xs font-semibold text-black hover:bg-black/25"
+                >
+                  <ListEnd className="h-3.5 w-3.5" />
+                  Queue
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </main>
+      </div>
+
+      {/* Unified Symfonium Now Playing View */}
       <NowPlayingView
         state={state}
         open={nowPlayingOpen}
-        desktopTab={desktopTab}
-        mobileTab={mobileTab}
-        onDesktopTabChange={setDesktopTab}
-        onMobileTabChange={setMobileTab}
+        inlineLyricsOpen={inlineLyricsOpen}
+        onToggleInlineLyrics={() => setInlineLyricsOpen((prev) => !prev)}
+        onOpenFullLyrics={() => setFullLyricsOpen(true)}
+        onOpenQueue={() => setQueueOpen(true)}
+        onOpenAudioDsp={() => setAudioDspOpen(true)}
+        onOpenSleepTimer={() => setSleepTimerOpen(true)}
+        onOpenMoreActions={() => {
+          if (currentTrack !== null) setActionTrack(currentTrack);
+        }}
         onClose={() => setNowPlayingOpen(false)}
-        onPlayTrackAt={(idx) => void gracePlayerStore.playTrackAt(idx)}
         onPlayPrevious={() => gracePlayerStore.playPrevious()}
         onTogglePlay={() => gracePlayerStore.togglePlay()}
         onAdvanceNext={() => gracePlayerStore.advanceNext()}
         onSeekTo={(ms) => gracePlayerStore.seekTo(ms)}
         onToggleShuffle={() => gracePlayerStore.toggleShuffle()}
         onCycleRepeat={() => gracePlayerStore.cycleRepeatMode()}
-        onSetReplayGainMode={(mode) => gracePlayerStore.setReplayGainMode(mode)}
-        onCycleReplayGain={cycleReplayGain}
+        onToggleFavorite={() => {
+          if (currentTrack !== null) void gracePlayerStore.toggleFavorite(currentTrack.id);
+        }}
+        onAdjustLyricsOffset={(delta) => gracePlayerStore.adjustLyricsOffset(delta)}
         onCoverImageLoad={handleCoverImageLoad}
       />
 
-      {/* Persistent Spotify / YT Music Desktop Bar & Metrolist Mobile Mini-Player */}
+      {/* Distraction-Free Full-Screen Lyrics (Symfonium frame-035) */}
+      <FullScreenLyrics
+        state={state}
+        open={fullLyricsOpen}
+        onClose={() => setFullLyricsOpen(false)}
+        onSeekToMs={(ms) => gracePlayerStore.seekTo(ms)}
+        onAdjustOffset={(delta) => gracePlayerStore.adjustLyricsOffset(delta)}
+        onUpdatePrefs={(patch) => gracePlayerStore.updateLyricsPrefs(patch)}
+      />
+
+      {/* Symfonium Sheets: Up Next Queue, Audio & DSP, Sleep Timer, Track Actions, Library Settings */}
+      <QueueSheet
+        state={state}
+        open={queueOpen}
+        onClose={() => setQueueOpen(false)}
+        onPlayQueueAt={(idx) => void gracePlayerStore.playQueueAt(idx)}
+        onMoveItem={(from, to) => gracePlayerStore.moveQueueItem(from, to)}
+        onRemoveItem={(idx) => gracePlayerStore.removeFromQueue(idx)}
+        onClearQueue={() => gracePlayerStore.clearQueue()}
+        onToggleShuffle={() => gracePlayerStore.toggleShuffle()}
+        onCycleRepeat={() => gracePlayerStore.cycleRepeatMode()}
+      />
+
+      <AudioDspSheet
+        state={state}
+        open={audioDspOpen}
+        onClose={() => setAudioDspOpen(false)}
+        onSetReplayGainMode={(mode) => gracePlayerStore.setReplayGainMode(mode)}
+        onSetPlaybackRate={(rate) => gracePlayerStore.setPlaybackRate(rate)}
+      />
+
+      <SleepTimerSheet
+        state={state}
+        open={sleepTimerOpen}
+        onClose={() => setSleepTimerOpen(false)}
+        onSetSleepTimer={(setting) => gracePlayerStore.setSleepTimer(setting)}
+      />
+
+      <TrackActionSheet
+        track={actionTrack}
+        isFavorite={actionTrack !== null && state.favoriteIds.has(actionTrack.id)}
+        onClose={() => setActionTrack(null)}
+        onPlayNext={(track) => gracePlayerStore.playNext(track)}
+        onAddToQueue={(track) => gracePlayerStore.addToQueue(track)}
+        onToggleFavorite={(track) => void gracePlayerStore.toggleFavorite(track.id)}
+        onGoToAlbum={(album, artist) => {
+          setNowPlayingOpen(false);
+          setSelectedArtist(null);
+          setSelectedAlbumKey(`${album}::${artist}`);
+        }}
+        onGoToArtist={(artist) => {
+          setNowPlayingOpen(false);
+          setSelectedAlbumKey(null);
+          setSelectedArtist(artist);
+        }}
+        onOpenAudioDsp={() => setAudioDspOpen(true)}
+        onOpenSleepTimer={() => setSleepTimerOpen(true)}
+        onOpenFullLyrics={
+          actionTrack !== null && actionTrack.id === currentTrack?.id
+            ? () => setFullLyricsOpen(true)
+            : undefined
+        }
+      />
+
+      <LibrarySettingsSheet
+        state={state}
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        onTriggerScan={() => void gracePlayerStore.triggerScan()}
+      />
+
+      {/* Full-Bleed Tonal-Progress Mobile Mini-Player & Desktop Player Bar */}
       <PlayerBar
         state={state}
         nowPlayingOpen={nowPlayingOpen}
-        activeDesktopTab={desktopTab}
-        onOpenNowPlaying={openNowPlayingTo}
+        onOpenNowPlaying={(withLyrics) => {
+          if (withLyrics !== undefined) setInlineLyricsOpen(withLyrics);
+          setNowPlayingOpen(true);
+        }}
         onToggleNowPlaying={() => setNowPlayingOpen((prev) => !prev)}
+        onOpenQueue={() => setQueueOpen(true)}
+        onOpenAudioDsp={() => setAudioDspOpen(true)}
         onPlayPrevious={() => gracePlayerStore.playPrevious()}
         onTogglePlay={() => gracePlayerStore.togglePlay()}
         onAdvanceNext={() => gracePlayerStore.advanceNext()}
@@ -599,7 +916,9 @@ export function App() {
         onSetVolume={(vol) => gracePlayerStore.setVolume(vol)}
         onToggleShuffle={() => gracePlayerStore.toggleShuffle()}
         onCycleRepeat={() => gracePlayerStore.cycleRepeatMode()}
-        onCycleReplayGain={cycleReplayGain}
+        onToggleFavorite={() => {
+          if (currentTrack !== null) void gracePlayerStore.toggleFavorite(currentTrack.id);
+        }}
         onCoverImageLoad={handleCoverImageLoad}
       />
     </div>

@@ -42,26 +42,30 @@ const coverUriFor = (serverUrl: string, coverHash?: string): string | null => {
   return `${base}/api/covers/${encodeURIComponent(coverHash)}`;
 };
 
-type MobileFilter = "all" | "songs" | "albums";
-type MobileStageTab = "player" | "lyrics" | "queue";
+type MobileSection = "home" | "favorites" | "albums";
 
 export function App() {
   const controller = getMobileGraceController();
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
-  const [filter, setFilter] = useState<MobileFilter>("all");
+  const [section, setSection] = useState<MobileSection>("home");
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [serverSheetOpen, setServerSheetOpen] = useState(false);
   const [stageOpen, setStageOpen] = useState(false);
-  const [stageTab, setStageTab] = useState<MobileStageTab>("player");
+  const [inlineLyricsOpen, setInlineLyricsOpen] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [audioSheetOpen, setAudioSheetOpen] = useState(false);
 
   const currentTrack = state.currentTrack;
   const isPlaying = state.playback.state === "playing";
+  const isFavorite = currentTrack !== null && state.favoriteIds.has(currentTrack.id);
   const progressRatio =
     state.playback.durationMs > 0
       ? Math.min(1, Math.max(0, state.playback.positionMs / state.playback.durationMs))
       : 0;
   const currentCoverUri = coverUriFor(state.serverUrl, currentTrack?.coverHash);
 
+  const favoriteTracks = state.tracks.filter((track) => state.favoriteIds.has(track.id));
   const albumMap = new Map<
     string,
     {
@@ -69,10 +73,9 @@ export function App() {
       readonly album: string;
       readonly artist: string;
       readonly coverHash?: string | undefined;
-      readonly firstIndex: number;
     }
   >();
-  state.tracks.forEach((track, idx) => {
+  for (const track of state.tracks) {
     const key = `${track.album}::${track.artist}`;
     if (!albumMap.has(key)) {
       albumMap.set(key, {
@@ -80,102 +83,97 @@ export function App() {
         album: track.album,
         artist: track.artist,
         coverHash: track.coverHash,
-        firstIndex: idx,
       });
     }
-  });
+  }
   const albums = Array.from(albumMap.values());
 
   const visibleTracks = state.tracks.filter((track) => {
     if (selectedAlbumKey !== null) {
       return `${track.album}::${track.artist}` === selectedAlbumKey;
     }
+    if (section === "favorites") {
+      return state.favoriteIds.has(track.id);
+    }
     return true;
   });
 
   return (
     <SafeAreaView style={styles.root}>
-      {/* Clean Symfonium Top Header */}
+      {/* Symfonium-style Clean Header (search expands only on tap) */}
       <View style={styles.header}>
-        <View style={styles.brandRow}>
-          <View style={styles.brandDisc} />
-          <Text style={styles.brand}>Grace</Text>
-        </View>
-
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Open server and sync settings"
-          style={styles.statusPill}
-          onPress={() => setServerSheetOpen(true)}
-        >
-          <View
-            style={[
-              styles.statusDot,
-              state.isSyncing ? styles.statusDotSyncing : styles.statusDotReady,
-            ]}
-          />
-          <Text style={styles.statusPillText}>{state.isSyncing ? "Syncing" : "Library"}</Text>
-        </Pressable>
-      </View>
-
-      {/* Instant FTS5 Search Pill */}
-      <View style={styles.searchWrap}>
-        <TextInput
-          style={styles.searchInput}
-          value={state.query}
-          onChangeText={(text) => controller.searchLocal(text)}
-          placeholder="Search songs, albums, artists"
-          placeholderTextColor={GRACE_TOKENS.color.inkMuted}
-          returnKeyType="search"
-        />
-        {state.query.length > 0 ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Clear search"
-            style={styles.clearButton}
-            onPress={() => controller.searchLocal("")}
-          >
-            <Text style={styles.clearButtonText}>Clear</Text>
-          </Pressable>
-        ) : null}
-      </View>
-
-      {/* Symfonium Single-Page Filter Chips */}
-      <View style={styles.chipRow}>
-        {(
-          [
-            { id: "all", label: "All" },
-            { id: "songs", label: "Songs" },
-            { id: "albums", label: "Albums" },
-          ] as const
-        ).map((chip) => {
-          const active = filter === chip.id && selectedAlbumKey === null;
-          return (
+        {searchOpen ? (
+          <View style={styles.searchBarRow}>
+            <TextInput
+              style={styles.searchInput}
+              value={state.query}
+              onChangeText={(text) => controller.searchLocal(text)}
+              placeholder="Search songs, albums, artists"
+              placeholderTextColor={GRACE_TOKENS.color.inkMuted}
+              autoFocus
+              returnKeyType="search"
+            />
             <Pressable
-              key={chip.id}
               accessibilityRole="button"
-              style={[styles.chip, active ? styles.chipActive : undefined]}
+              style={styles.headerAction}
               onPress={() => {
-                setFilter(chip.id);
+                setSearchOpen(false);
+                controller.searchLocal("");
+              }}
+            >
+              <Text style={styles.headerActionText}>Close</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <>
+            <Pressable
+              accessibilityRole="button"
+              style={styles.brandRow}
+              onPress={() => {
+                setSection("home");
                 setSelectedAlbumKey(null);
               }}
             >
-              <Text style={[styles.chipText, active ? styles.chipTextActive : undefined]}>
-                {chip.label}
+              <View style={styles.brandDisc} />
+              <Text style={styles.brand}>
+                {selectedAlbumKey !== null
+                  ? (albumMap.get(selectedAlbumKey)?.album ?? "Album")
+                  : section === "favorites"
+                    ? "Favorites"
+                    : section === "albums"
+                      ? "Albums"
+                      : "Grace"}
               </Text>
             </Pressable>
-          );
-        })}
 
-        {selectedAlbumKey !== null ? (
-          <Pressable
-            accessibilityRole="button"
-            style={styles.chip}
-            onPress={() => setSelectedAlbumKey(null)}
-          >
-            <Text style={styles.chipText}>All library</Text>
-          </Pressable>
-        ) : null}
+            <View style={styles.topPill}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Search library"
+                style={styles.topPillBtn}
+                onPress={() => setSearchOpen(true)}
+              >
+                <Text style={styles.topPillText}>Search</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Audio and DSP settings"
+                style={styles.topPillBtn}
+                onPress={() => setAudioSheetOpen(true)}
+              >
+                <Text style={styles.topPillText}>DSP</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Library and sync settings"
+                style={styles.topPillBtn}
+                onPress={() => setServerSheetOpen(true)}
+              >
+                <Text style={styles.topPillText}>{state.isSyncing ? "..." : "Sync"}</Text>
+              </Pressable>
+            </View>
+          </>
+        )}
       </View>
 
       {state.statusMessage !== null ? (
@@ -184,68 +182,85 @@ export function App() {
         </View>
       ) : null}
 
-      {/* Symfonium Single-Page Library List + Horizontal Albums Shelf */}
+      {/* Symfonium Single-Page Content */}
       <FlatList
-        data={filter === "albums" ? [] : visibleTracks}
+        data={section === "albums" && selectedAlbumKey === null ? [] : visibleTracks}
         keyExtractor={(item) => item.id}
         style={styles.list}
         contentContainerStyle={styles.listContent}
         ListHeaderComponent={
-          selectedAlbumKey === null &&
-          (filter === "all" || filter === "albums") &&
-          albums.length > 0 ? (
-            <View style={styles.albumsSection}>
-              <Text style={styles.sectionHeading}>Albums</Text>
-              <ScrollView
-                horizontal={filter === "all"}
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={filter === "all" ? styles.albumsCarousel : styles.albumsGrid}
-              >
-                {albums.map((item) => {
-                  const uri = coverUriFor(state.serverUrl, item.coverHash);
-                  return (
-                    <Pressable
-                      key={item.key}
-                      accessibilityRole="button"
-                      style={filter === "all" ? styles.albumCard : styles.albumGridCard}
-                      onPress={() => {
-                        setSelectedAlbumKey(item.key);
-                        setFilter("all");
-                      }}
-                    >
-                      {uri !== null ? (
-                        <Image source={{ uri }} style={styles.albumArt} />
-                      ) : (
-                        <View style={[styles.albumArt, styles.thumbPlaceholder]}>
-                          <Text style={styles.monogram}>
-                            {item.album.slice(0, 1).toUpperCase()}
-                          </Text>
-                        </View>
-                      )}
-                      <Text numberOfLines={1} style={styles.albumTitle}>
-                        {item.album}
-                      </Text>
-                      <Text numberOfLines={1} style={styles.albumArtist}>
-                        {item.artist}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-              {filter === "all" ? <Text style={styles.sectionHeading}>Quick picks</Text> : null}
+          section === "home" && selectedAlbumKey === null ? (
+            <View style={styles.homeTop}>
+              {/* 3 Symfonium Quick-Action Pills */}
+              <View style={styles.quickRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  style={styles.quickPill}
+                  onPress={() => {
+                    controller.toggleShuffle();
+                    if (state.tracks.length > 0) void controller.playTrackAt(0);
+                  }}
+                >
+                  <Text style={styles.quickPillText}>Shuffle</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  style={styles.quickPill}
+                  onPress={() => setSection("albums")}
+                >
+                  <Text style={styles.quickPillText}>Albums ({albums.length})</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  style={styles.quickPill}
+                  onPress={() => setSection("favorites")}
+                >
+                  <Text style={styles.quickPillText}>Favorites ({favoriteTracks.length})</Text>
+                </Pressable>
+              </View>
+              <Text style={styles.sectionHeading}>Library tracks</Text>
+            </View>
+          ) : section === "albums" && selectedAlbumKey === null ? (
+            <View style={styles.albumsGrid}>
+              {albums.map((item) => {
+                const uri = coverUriFor(state.serverUrl, item.coverHash);
+                return (
+                  <Pressable
+                    key={item.key}
+                    accessibilityRole="button"
+                    style={styles.albumGridCard}
+                    onPress={() => {
+                      setSelectedAlbumKey(item.key);
+                      setSection("home");
+                    }}
+                  >
+                    {uri !== null ? (
+                      <Image source={{ uri }} style={styles.albumArt} />
+                    ) : (
+                      <View style={[styles.albumArt, styles.thumbPlaceholder]}>
+                        <Text style={styles.monogram}>{item.album.slice(0, 1).toUpperCase()}</Text>
+                      </View>
+                    )}
+                    <Text numberOfLines={1} style={styles.albumTitle}>
+                      {item.album}
+                    </Text>
+                    <Text numberOfLines={1} style={styles.albumArtist}>
+                      {item.artist}
+                    </Text>
+                  </Pressable>
+                );
+              })}
             </View>
           ) : undefined
         }
         ListEmptyComponent={
-          filter === "albums" ? undefined : (
+          section === "albums" ? undefined : (
             <View style={styles.emptyCard}>
               <Text style={styles.emptyTitle}>
                 {state.query.length > 0 ? "No matching songs" : "No local songs yet"}
               </Text>
               <Text style={styles.emptyBody}>
-                {state.query.length > 0
-                  ? "Try another title, artist, or album."
-                  : "Connect to your Grace server to pull your lossless library and synced lyrics."}
+                Connect to your Grace server to pull your lossless library and synced lyrics.
               </Text>
               {state.query.length === 0 ? (
                 <Pressable
@@ -261,6 +276,7 @@ export function App() {
         }
         renderItem={({ item }) => {
           const isActive = currentTrack?.id === item.id;
+          const isFav = state.favoriteIds.has(item.id);
           const thumbUri = coverUriFor(state.serverUrl, item.coverHash);
           const originalIdx = state.tracks.findIndex((t) => t.id === item.id);
           return (
@@ -291,14 +307,16 @@ export function App() {
                 </Text>
               </View>
 
+              {isFav ? <Text style={styles.favStar}>♥</Text> : null}
               <Text style={styles.trackDuration}>{formatDuration(item.durationMs)}</Text>
             </Pressable>
           );
         }}
       />
 
-      {/* Metrolist / Symfonium Floating Mini-Player */}
+      {/* Symfonium Full-Bleed Tonal-Progress Mini-Player */}
       <View style={styles.miniPlayerShell}>
+        <View style={[styles.miniTonalFill, { width: `${progressRatio * 100}%` }]} />
         <View style={styles.miniPlayerBody}>
           <Pressable
             accessibilityRole="button"
@@ -319,7 +337,7 @@ export function App() {
                 {currentTrack !== null ? currentTrack.title : "Nothing playing"}
               </Text>
               <Text numberOfLines={1} style={styles.miniArtist}>
-                {currentTrack !== null ? currentTrack.artist : "Tap any song to listen"}
+                {currentTrack !== null ? currentTrack.artist : "Tap any song to play"}
               </Text>
             </View>
           </Pressable>
@@ -333,22 +351,6 @@ export function App() {
           >
             <Text style={styles.miniIconText}>{isPlaying ? "Pause" : "Play"}</Text>
           </Pressable>
-
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Next track"
-            style={styles.miniIconButton}
-            onPress={() => controller.playNext()}
-            disabled={currentTrack === null}
-          >
-            <Text style={styles.miniIconSecondary}>Next</Text>
-          </Pressable>
-        </View>
-
-        <View style={styles.miniProgressWrap}>
-          <View style={styles.miniProgressTrack}>
-            <View style={[styles.miniProgressFill, { width: `${progressRatio * 100}%` }]} />
-          </View>
         </View>
       </View>
 
@@ -362,7 +364,7 @@ export function App() {
         <View style={styles.sheetBackdrop}>
           <View style={styles.sheetCard}>
             <View style={styles.sheetHeader}>
-              <Text style={styles.sheetTitle}>Library and Sync</Text>
+              <Text style={styles.sheetTitle}>Library & Sync</Text>
               <Pressable
                 accessibilityRole="button"
                 style={styles.sheetCloseButton}
@@ -451,7 +453,38 @@ export function App() {
         </View>
       </Modal>
 
-      {/* Full-Screen Metrolist / YT Music Now Playing Sheet */}
+      {/* Audio & DSP Sheet (ReplayGain 2.0) */}
+      <Modal
+        visible={audioSheetOpen}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setAudioSheetOpen(false)}
+      >
+        <View style={styles.sheetBackdrop}>
+          <View style={styles.sheetCard}>
+            <View style={styles.sheetHeader}>
+              <Text style={styles.sheetTitle}>Audio & DSP</Text>
+              <Pressable
+                accessibilityRole="button"
+                style={styles.sheetCloseButton}
+                onPress={() => setAudioSheetOpen(false)}
+              >
+                <Text style={styles.sheetCloseText}>Done</Text>
+              </Pressable>
+            </View>
+            <Text style={styles.fieldLabel}>ReplayGain 2.0 (-18 LUFS)</Text>
+            <Pressable
+              accessibilityRole="button"
+              style={[styles.primaryButton, styles.sheetSyncButton]}
+              onPress={() => controller.cycleReplayGain()}
+            >
+              <Text style={styles.primaryButtonText}>ReplayGain mode: {state.replayGainMode}</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Unified Symfonium Now Playing (in-place Artwork <-> Synced Lyrics toggle) */}
       <Modal visible={stageOpen} animationType="slide" onRequestClose={() => setStageOpen(false)}>
         <SafeAreaView style={styles.stageRoot}>
           <View style={styles.stageTopBar}>
@@ -462,28 +495,93 @@ export function App() {
             >
               <Text style={styles.stageTopButtonText}>Close</Text>
             </Pressable>
-
-            <View style={styles.stageTopCenter}>
-              <Text style={styles.stageEyebrow}>PLAYING FROM LIBRARY</Text>
-              {currentTrack !== null ? (
-                <Text numberOfLines={1} style={styles.stageTopAlbum}>
-                  {currentTrack.album}
-                </Text>
-              ) : null}
-            </View>
-
+            <Text style={styles.stageEyebrow}>NOW PLAYING</Text>
             <Pressable
               accessibilityRole="button"
-              style={styles.rgPill}
-              onPress={() => controller.cycleReplayGain()}
+              style={styles.stageTopButton}
+              onPress={() => setAudioSheetOpen(true)}
             >
-              <Text style={styles.rgPillText}>RG {state.replayGainMode}</Text>
+              <Text style={styles.stageTopButtonText}>DSP</Text>
             </Pressable>
           </View>
 
-          {stageTab === "player" ? (
-            <View style={styles.playerTabBody}>
-              <View style={styles.heroArtWrap}>
+          {/* Hero Slot: Artwork OR In-Place Synced Lyrics */}
+          <View style={styles.heroSlot}>
+            {inlineLyricsOpen ? (
+              <ScrollView style={styles.lyricsScroll} contentContainerStyle={styles.lyricsContent}>
+                {state.lyrics === null || state.lyrics.lines.length === 0 ? (
+                  <Text style={styles.lyricsEmpty}>No synced lyrics cached for this track.</Text>
+                ) : (
+                  state.lyrics.lines.map((line, lineIdx) => {
+                    const isActive = lineIdx === state.activeLyric.lineIndex;
+                    const isPast =
+                      state.activeLyric.lineIndex >= 0 && lineIdx < state.activeLyric.lineIndex;
+                    const isDuet = line.voice === "duet";
+                    const isBg = line.voice === "background";
+                    return (
+                      <Pressable
+                        key={`${line.startMs}-${lineIdx}`}
+                        accessibilityRole="button"
+                        onPress={() => controller.seekTo(line.startMs)}
+                        style={[
+                          styles.lyricLineCard,
+                          isDuet ? styles.lyricDuetBar : undefined,
+                          isBg ? styles.lyricIndent : undefined,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.lyricText,
+                            isBg ? styles.lyricTextBg : undefined,
+                            isActive
+                              ? styles.lyricTextActive
+                              : isPast
+                                ? styles.lyricTextPast
+                                : undefined,
+                          ]}
+                        >
+                          {line.words.length > 0
+                            ? line.words.map((word, wordIdx) => {
+                                const nextWord = line.words[wordIdx + 1]?.text;
+                                const addSpace = needsWordSpace(word.text, nextWord);
+                                const sung =
+                                  isPast || (isActive && wordIdx <= state.activeLyric.wordIndex);
+                                return (
+                                  <Text
+                                    key={`${word.startMs}-${wordIdx}`}
+                                    style={
+                                      isActive && sung
+                                        ? styles.lyricSungActive
+                                        : isActive
+                                          ? styles.lyricUpcomingActive
+                                          : undefined
+                                    }
+                                  >
+                                    {word.text}
+                                    {addSpace ? " " : ""}
+                                  </Text>
+                                );
+                              })
+                            : line.text}
+                        </Text>
+                        {line.romanization !== undefined ? (
+                          <Text style={styles.lyricRomanization}>{line.romanization}</Text>
+                        ) : null}
+                        {line.translation !== undefined ? (
+                          <Text style={styles.lyricTranslation}>{line.translation}</Text>
+                        ) : null}
+                      </Pressable>
+                    );
+                  })
+                )}
+              </ScrollView>
+            ) : (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Show inline lyrics"
+                style={styles.heroArtWrap}
+                onPress={() => setInlineLyricsOpen(true)}
+              >
                 {currentCoverUri !== null ? (
                   <Image source={{ uri: currentCoverUri }} style={styles.heroArt} />
                 ) : (
@@ -493,219 +591,190 @@ export function App() {
                     </Text>
                   </View>
                 )}
-              </View>
+              </Pressable>
+            )}
+          </View>
 
-              <View style={styles.heroMeta}>
+          {/* Unified Bottom Control Stack */}
+          <View style={styles.stageControls}>
+            <View style={styles.heroMetaRow}>
+              <View style={styles.heroMetaText}>
                 <Text numberOfLines={1} style={styles.stageTitle}>
                   {currentTrack?.title ?? "Nothing playing"}
                 </Text>
                 <Text numberOfLines={1} style={styles.stageArtist}>
                   {currentTrack?.artist ?? ""}
                 </Text>
+                {currentTrack !== null ? (
+                  <Text numberOfLines={1} style={styles.stageAlbum}>
+                    {currentTrack.album}
+                  </Text>
+                ) : null}
               </View>
-
-              <View style={styles.stageProgressWrap}>
-                <View style={styles.stageProgressTrack}>
-                  <View style={[styles.stageProgressFill, { width: `${progressRatio * 100}%` }]} />
-                </View>
-                <View style={styles.stageTimeRow}>
-                  <Text style={styles.stageTime}>{formatDuration(state.playback.positionMs)}</Text>
-                  <Text style={styles.stageTime}>{formatDuration(state.playback.durationMs)}</Text>
-                </View>
-              </View>
-
-              <View style={styles.stageButtonsRow}>
+              {currentTrack !== null ? (
                 <Pressable
                   accessibilityRole="button"
-                  style={styles.transportSmall}
-                  onPress={() => controller.toggleShuffle()}
+                  accessibilityLabel={isFavorite ? "Remove favorite" : "Add favorite"}
+                  style={styles.heartBtn}
+                  onPress={() => controller.toggleFavorite(currentTrack.id)}
                 >
-                  <Text
-                    style={[
-                      styles.transportSmallText,
-                      state.shuffle ? styles.transportActiveText : undefined,
-                    ]}
-                  >
-                    Shuf
+                  <Text style={[styles.heartText, isFavorite ? styles.heartActive : undefined]}>
+                    {isFavorite ? "♥" : "♡"}
                   </Text>
                 </Pressable>
+              ) : null}
+            </View>
 
-                <Pressable
-                  accessibilityRole="button"
-                  style={styles.transportSecondary}
-                  onPress={() => controller.playPrevious()}
-                >
-                  <Text style={styles.transportSecondaryText}>Prev</Text>
-                </Pressable>
-
-                <Pressable
-                  accessibilityRole="button"
-                  style={styles.transportPrimary}
-                  onPress={() => controller.togglePlay()}
-                >
-                  <Text style={styles.transportPrimaryText}>{isPlaying ? "Pause" : "Play"}</Text>
-                </Pressable>
-
-                <Pressable
-                  accessibilityRole="button"
-                  style={styles.transportSecondary}
-                  onPress={() => controller.playNext()}
-                >
-                  <Text style={styles.transportSecondaryText}>Next</Text>
-                </Pressable>
-
-                <Pressable
-                  accessibilityRole="button"
-                  style={styles.transportSmall}
-                  onPress={() => controller.cycleRepeatMode()}
-                >
-                  <Text
-                    style={[
-                      styles.transportSmallText,
-                      state.repeatMode !== "off" ? styles.transportActiveText : undefined,
-                    ]}
-                  >
-                    {state.repeatMode === "one" ? "Rep 1" : "Rep"}
-                  </Text>
-                </Pressable>
+            <View style={styles.stageProgressWrap}>
+              <View style={styles.stageProgressTrack}>
+                <View style={[styles.stageProgressFill, { width: `${progressRatio * 100}%` }]} />
+              </View>
+              <View style={styles.stageTimeRow}>
+                <Text style={styles.stageTime}>{formatDuration(state.playback.positionMs)}</Text>
+                <Text style={styles.losslessPill}>Lossless</Text>
+                <Text style={styles.stageTime}>{formatDuration(state.playback.durationMs)}</Text>
               </View>
             </View>
-          ) : stageTab === "lyrics" ? (
-            <ScrollView style={styles.lyricsScroll} contentContainerStyle={styles.lyricsContent}>
-              {state.lyrics === null || state.lyrics.lines.length === 0 ? (
-                <Text style={styles.lyricsEmpty}>No synced lyrics cached for this track.</Text>
-              ) : (
-                state.lyrics.lines.map((line, lineIdx) => {
-                  const isActive = lineIdx === state.activeLyric.lineIndex;
-                  const isPast =
-                    state.activeLyric.lineIndex >= 0 && lineIdx < state.activeLyric.lineIndex;
-                  const isDuet = line.voice === "duet";
-                  const isBg = line.voice === "background";
-                  return (
-                    <Pressable
-                      key={`${line.startMs}-${lineIdx}`}
-                      accessibilityRole="button"
-                      onPress={() => controller.seekTo(line.startMs)}
-                      style={[
-                        styles.lyricLineCard,
-                        isDuet ? styles.lyricAlignRight : undefined,
-                        isBg ? styles.lyricIndent : undefined,
-                      ]}
-                    >
-                      {isDuet ? <Text style={styles.duetLabel}>DUET</Text> : null}
-                      <Text
-                        style={[
-                          styles.lyricText,
-                          isBg ? styles.lyricTextBg : undefined,
-                          isActive
-                            ? styles.lyricTextActive
-                            : isPast
-                              ? styles.lyricTextPast
-                              : undefined,
-                          isDuet ? styles.textRight : undefined,
-                        ]}
-                      >
-                        {line.words.length > 0
-                          ? line.words.map((word, wordIdx) => {
-                              const nextWord = line.words[wordIdx + 1]?.text;
-                              const addSpace = needsWordSpace(word.text, nextWord);
-                              const sung =
-                                isPast || (isActive && wordIdx <= state.activeLyric.wordIndex);
-                              return (
-                                <Text
-                                  key={`${word.startMs}-${wordIdx}`}
-                                  style={
-                                    isActive && sung
-                                      ? styles.lyricSungActive
-                                      : isActive
-                                        ? styles.lyricUpcomingActive
-                                        : undefined
-                                  }
-                                >
-                                  {word.text}
-                                  {addSpace ? " " : ""}
-                                </Text>
-                              );
-                            })
-                          : line.text}
-                      </Text>
-                      {line.romanization !== undefined ? (
-                        <Text
-                          style={[styles.lyricRomanization, isDuet ? styles.textRight : undefined]}
-                        >
-                          {line.romanization}
-                        </Text>
-                      ) : null}
-                      {line.translation !== undefined ? (
-                        <Text
-                          style={[styles.lyricTranslation, isDuet ? styles.textRight : undefined]}
-                        >
-                          {line.translation}
-                        </Text>
-                      ) : null}
-                    </Pressable>
-                  );
-                })
-              )}
-            </ScrollView>
-          ) : (
-            <FlatList
-              data={state.tracks}
-              keyExtractor={(item) => item.id}
-              style={styles.list}
-              contentContainerStyle={styles.queueContent}
-              renderItem={({ item, index }) => {
-                const isActive = currentTrack?.id === item.id;
-                return (
-                  <Pressable
-                    accessibilityRole="button"
-                    style={[styles.trackRow, isActive ? styles.trackRowActive : undefined]}
-                    onPress={() => void controller.playTrackAt(index)}
-                  >
-                    <View style={styles.trackMeta}>
-                      <Text
-                        numberOfLines={1}
-                        style={[styles.trackTitle, isActive ? styles.activeTrackTitle : undefined]}
-                      >
-                        {item.title}
-                      </Text>
-                      <Text numberOfLines={1} style={styles.trackSub}>
-                        {item.artist}
-                      </Text>
-                    </View>
-                    <Text style={styles.trackDuration}>{formatDuration(item.durationMs)}</Text>
-                  </Pressable>
-                );
-              }}
-            />
-          )}
 
-          {/* Metrolist Bottom Tab Switcher */}
-          <View style={styles.stageBottomTabs}>
-            {(
-              [
-                { id: "player", label: "Player" },
-                { id: "lyrics", label: "Lyrics" },
-                { id: "queue", label: "Up Next" },
-              ] as const
-            ).map((tab) => {
-              const active = stageTab === tab.id;
+            <View style={styles.stageButtonsRow}>
+              <Pressable
+                accessibilityRole="button"
+                style={styles.transportSmall}
+                onPress={() => controller.cycleRepeatMode()}
+              >
+                <Text
+                  style={[
+                    styles.transportSmallText,
+                    state.repeatMode !== "off" ? styles.transportActiveText : undefined,
+                  ]}
+                >
+                  {state.repeatMode === "one" ? "Rep 1" : "Rep"}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                style={styles.transportSecondary}
+                onPress={() => controller.playPrevious()}
+              >
+                <Text style={styles.transportSecondaryText}>Prev</Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                style={styles.transportPrimary}
+                onPress={() => controller.togglePlay()}
+              >
+                <Text style={styles.transportPrimaryText}>{isPlaying ? "Pause" : "Play"}</Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                style={styles.transportSecondary}
+                onPress={() => controller.playNext()}
+              >
+                <Text style={styles.transportSecondaryText}>Next</Text>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                style={styles.transportSmall}
+                onPress={() => controller.toggleShuffle()}
+              >
+                <Text
+                  style={[
+                    styles.transportSmallText,
+                    state.shuffle ? styles.transportActiveText : undefined,
+                  ]}
+                >
+                  Shuf
+                </Text>
+              </Pressable>
+            </View>
+
+            {/* Symfonium Bottom Utility Row */}
+            <View style={styles.utilityRow}>
+              <Pressable
+                accessibilityRole="button"
+                style={styles.utilityBtn}
+                onPress={() => controller.adjustLyricsOffset(-100)}
+              >
+                <Text style={styles.utilityText}>-100ms</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                style={styles.utilityBtn}
+                onPress={() => setQueueOpen(true)}
+              >
+                <Text style={styles.utilityText}>Up next ({state.queue.length})</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                style={styles.utilityBtn}
+                onPress={() => setInlineLyricsOpen((prev) => !prev)}
+              >
+                <Text
+                  style={[
+                    styles.utilityText,
+                    inlineLyricsOpen ? styles.transportActiveText : undefined,
+                  ]}
+                >
+                  {inlineLyricsOpen ? "Artwork" : "Lyrics"}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                style={styles.utilityBtn}
+                onPress={() => controller.adjustLyricsOffset(100)}
+              >
+                <Text style={styles.utilityText}>+100ms</Text>
+              </Pressable>
+            </View>
+          </View>
+        </SafeAreaView>
+      </Modal>
+
+      {/* Up Next Queue Modal */}
+      <Modal visible={queueOpen} animationType="slide" onRequestClose={() => setQueueOpen(false)}>
+        <SafeAreaView style={styles.stageRoot}>
+          <View style={styles.stageTopBar}>
+            <Text style={styles.sheetTitle}>Up next ({state.queue.length})</Text>
+            <Pressable
+              accessibilityRole="button"
+              style={styles.sheetCloseButton}
+              onPress={() => setQueueOpen(false)}
+            >
+              <Text style={styles.sheetCloseText}>Done</Text>
+            </Pressable>
+          </View>
+          <FlatList
+            data={state.queue}
+            keyExtractor={(item, idx) => `${item.id}-${idx}`}
+            contentContainerStyle={styles.queueContent}
+            renderItem={({ item, index }) => {
+              const isActive = index === state.currentIndex;
               return (
                 <Pressable
-                  key={tab.id}
                   accessibilityRole="button"
-                  style={[styles.stageTabPill, active ? styles.stageTabPillActive : undefined]}
-                  onPress={() => setStageTab(tab.id)}
+                  style={[styles.trackRow, isActive ? styles.trackRowActive : undefined]}
+                  onPress={() => void controller.playTrackAt(index)}
                 >
-                  <Text
-                    style={[styles.stageTabText, active ? styles.stageTabTextActive : undefined]}
-                  >
-                    {tab.label}
-                  </Text>
+                  <View style={styles.trackMeta}>
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.trackTitle, isActive ? styles.activeTrackTitle : undefined]}
+                    >
+                      {item.title}
+                    </Text>
+                    <Text numberOfLines={1} style={styles.trackSub}>
+                      {item.artist}
+                    </Text>
+                  </View>
+                  <Text style={styles.trackDuration}>{formatDuration(item.durationMs)}</Text>
                 </Pressable>
               );
-            })}
-          </View>
+            }}
+          />
         </SafeAreaView>
       </Modal>
     </SafeAreaView>
@@ -716,117 +785,88 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: GRACE_TOKENS.color.canvas,
-    paddingHorizontal: 16,
-    paddingTop: 10,
   },
   header: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
-    marginBottom: 12,
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    paddingBottom: 10,
+  },
+  searchBarRow: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  searchInput: {
+    flex: 1,
+    minHeight: 42,
+    backgroundColor: GRACE_TOKENS.color.surface,
+    borderColor: GRACE_TOKENS.color.borderStrong,
+    borderWidth: 1,
+    borderRadius: GRACE_TOKENS.radius.pill,
+    paddingHorizontal: 14,
+    color: GRACE_TOKENS.color.inkPrimary,
+    fontSize: 14,
+  },
+  headerAction: {
+    minHeight: 42,
+    paddingHorizontal: 10,
+    justifyContent: "center",
+  },
+  headerActionText: {
+    color: GRACE_TOKENS.color.inkSecondary,
+    fontSize: 13,
+    fontWeight: "600",
   },
   brandRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
+    minHeight: 42,
   },
   brandDisc: {
-    width: 26,
-    height: 26,
-    borderRadius: 13,
-    backgroundColor: GRACE_TOKENS.color.accent,
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: "#7dd3fc",
   },
   brand: {
     color: GRACE_TOKENS.color.inkPrimary,
-    fontSize: 21,
+    fontSize: 20,
     fontWeight: "700",
-    letterSpacing: -0.5,
+    letterSpacing: -0.4,
   },
-  statusPill: {
-    minHeight: 40,
-    paddingHorizontal: 14,
-    borderRadius: GRACE_TOKENS.radius.pill,
+  topPill: {
+    flexDirection: "row",
     backgroundColor: GRACE_TOKENS.color.surface,
+    borderRadius: GRACE_TOKENS.radius.pill,
     borderWidth: 1,
     borderColor: GRACE_TOKENS.color.border,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
+    padding: 2,
   },
-  statusDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-  },
-  statusDotReady: {
-    backgroundColor: GRACE_TOKENS.color.live,
-  },
-  statusDotSyncing: {
-    backgroundColor: GRACE_TOKENS.color.accent,
-  },
-  statusPillText: {
-    color: GRACE_TOKENS.color.inkPrimary,
-    fontSize: 13,
-    fontWeight: "500",
-  },
-  searchWrap: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    marginBottom: 10,
-  },
-  searchInput: {
-    flex: 1,
-    minHeight: 44,
-    backgroundColor: GRACE_TOKENS.color.surface,
-    borderColor: GRACE_TOKENS.color.border,
-    borderWidth: 1,
-    borderRadius: GRACE_TOKENS.radius.pill,
-    paddingHorizontal: 16,
-    color: GRACE_TOKENS.color.inkPrimary,
-    fontSize: 14,
-  },
-  clearButton: {
-    minHeight: 44,
+  topPillBtn: {
+    minHeight: 38,
     paddingHorizontal: 12,
-    justifyContent: "center",
-  },
-  clearButtonText: {
-    color: GRACE_TOKENS.color.inkSecondary,
-    fontSize: 13,
-  },
-  chipRow: {
-    flexDirection: "row",
-    gap: 8,
-    marginBottom: 12,
-  },
-  chip: {
-    minHeight: 36,
-    paddingHorizontal: 16,
-    borderRadius: GRACE_TOKENS.radius.pill,
-    backgroundColor: GRACE_TOKENS.color.surface,
     alignItems: "center",
     justifyContent: "center",
   },
-  chipActive: {
-    backgroundColor: GRACE_TOKENS.color.accent,
-  },
-  chipText: {
+  topPillText: {
     color: GRACE_TOKENS.color.inkSecondary,
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: "600",
   },
-  chipTextActive: {
-    color: GRACE_TOKENS.color.accentInk,
-  },
   noticeBanner: {
+    marginHorizontal: 16,
     backgroundColor: GRACE_TOKENS.color.surface,
     borderColor: GRACE_TOKENS.color.borderStrong,
     borderWidth: 1,
     borderRadius: GRACE_TOKENS.radius.card,
     paddingHorizontal: 12,
     paddingVertical: 8,
-    marginBottom: 10,
+    marginBottom: 8,
   },
   noticeText: {
     color: GRACE_TOKENS.color.inkSecondary,
@@ -836,30 +876,42 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   listContent: {
+    paddingHorizontal: 16,
     paddingBottom: 16,
   },
-  albumsSection: {
+  homeTop: {
     marginBottom: 8,
+  },
+  quickRow: {
+    flexDirection: "row",
+    gap: 8,
+    marginBottom: 14,
+  },
+  quickPill: {
+    flex: 1,
+    minHeight: 42,
+    borderRadius: 12,
+    backgroundColor: "rgba(125, 211, 252, 0.16)",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 8,
+  },
+  quickPillText: {
+    color: GRACE_TOKENS.color.inkPrimary,
+    fontSize: 12.5,
+    fontWeight: "600",
   },
   sectionHeading: {
     color: GRACE_TOKENS.color.inkPrimary,
-    fontSize: 18,
+    fontSize: 16,
     fontWeight: "700",
-    letterSpacing: -0.3,
-    marginBottom: 10,
-    marginTop: 4,
-  },
-  albumsCarousel: {
-    gap: 12,
-    paddingBottom: 14,
+    marginBottom: 8,
   },
   albumsGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
     gap: 12,
-  },
-  albumCard: {
-    width: 136,
+    paddingTop: 6,
   },
   albumGridCard: {
     width: "47%",
@@ -909,11 +961,11 @@ const styles = StyleSheet.create({
     marginBottom: 16,
   },
   trackRow: {
-    minHeight: 60,
+    minHeight: 56,
     flexDirection: "row",
     alignItems: "center",
     gap: 12,
-    paddingVertical: 8,
+    paddingVertical: 7,
     paddingHorizontal: 8,
     borderRadius: GRACE_TOKENS.radius.card,
     marginBottom: 2,
@@ -922,8 +974,8 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(255, 255, 255, 0.08)",
   },
   thumb: {
-    width: 44,
-    height: 44,
+    width: 42,
+    height: 42,
     borderRadius: 8,
     backgroundColor: GRACE_TOKENS.color.elevated,
   },
@@ -943,7 +995,7 @@ const styles = StyleSheet.create({
   },
   trackTitle: {
     color: GRACE_TOKENS.color.inkPrimary,
-    fontSize: 15,
+    fontSize: 14.5,
     fontWeight: "500",
   },
   activeTrackTitle: {
@@ -952,8 +1004,12 @@ const styles = StyleSheet.create({
   },
   trackSub: {
     color: GRACE_TOKENS.color.inkSecondary,
-    fontSize: 12.5,
+    fontSize: 12,
     marginTop: 2,
+  },
+  favStar: {
+    color: "#7dd3fc",
+    fontSize: 13,
   },
   trackDuration: {
     color: GRACE_TOKENS.color.inkMuted,
@@ -961,19 +1017,25 @@ const styles = StyleSheet.create({
     fontVariant: ["tabular-nums"],
   },
   miniPlayerShell: {
-    marginBottom: 8,
-    backgroundColor: "#18181d",
-    borderColor: GRACE_TOKENS.color.borderStrong,
-    borderWidth: 1,
-    borderRadius: GRACE_TOKENS.radius.sleeve,
+    position: "relative",
+    backgroundColor: "#141519",
+    borderTopColor: GRACE_TOKENS.color.border,
+    borderTopWidth: 1,
     overflow: "hidden",
+  },
+  miniTonalFill: {
+    position: "absolute",
+    top: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: "rgba(125, 211, 252, 0.16)",
   },
   miniPlayerBody: {
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    gap: 4,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: 8,
   },
   miniTrackTouch: {
     flex: 1,
@@ -1002,47 +1064,26 @@ const styles = StyleSheet.create({
     marginTop: 1,
   },
   miniIconButton: {
-    minWidth: 48,
+    minWidth: 54,
     minHeight: 44,
     alignItems: "center",
     justifyContent: "center",
-    paddingHorizontal: 6,
   },
   miniIconText: {
     color: GRACE_TOKENS.color.inkPrimary,
-    fontSize: 13,
+    fontSize: 13.5,
     fontWeight: "700",
-  },
-  miniIconSecondary: {
-    color: GRACE_TOKENS.color.inkSecondary,
-    fontSize: 13,
-    fontWeight: "600",
-  },
-  miniProgressWrap: {
-    paddingHorizontal: 12,
-    paddingBottom: 6,
-  },
-  miniProgressTrack: {
-    height: 2.5,
-    borderRadius: 2,
-    backgroundColor: "rgba(255, 255, 255, 0.12)",
-    overflow: "hidden",
-  },
-  miniProgressFill: {
-    height: 2.5,
-    borderRadius: 2,
-    backgroundColor: "#7dd3fc",
   },
   primaryButton: {
     minHeight: 44,
-    backgroundColor: GRACE_TOKENS.color.accent,
+    backgroundColor: "#7dd3fc",
     borderRadius: GRACE_TOKENS.radius.pill,
     paddingHorizontal: 20,
     alignItems: "center",
     justifyContent: "center",
   },
   primaryButtonText: {
-    color: GRACE_TOKENS.color.accentInk,
+    color: "#09090b",
     fontSize: 14,
     fontWeight: "700",
   },
@@ -1077,7 +1118,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   sheetCloseText: {
-    color: GRACE_TOKENS.color.inkPrimary,
+    color: "#7dd3fc",
     fontSize: 14,
     fontWeight: "600",
   },
@@ -1136,8 +1177,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
   },
   segmentButtonActive: {
-    borderColor: GRACE_TOKENS.color.accent,
-    backgroundColor: GRACE_TOKENS.color.accentSoft,
+    borderColor: "#7dd3fc",
+    backgroundColor: "rgba(125, 211, 252, 0.16)",
   },
   segmentText: {
     color: GRACE_TOKENS.color.inkSecondary,
@@ -1164,7 +1205,7 @@ const styles = StyleSheet.create({
   },
   stageTopButton: {
     minHeight: 44,
-    minWidth: 56,
+    minWidth: 52,
     justifyContent: "center",
   },
   stageTopButtonText: {
@@ -1172,46 +1213,24 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: "500",
   },
-  stageTopCenter: {
-    flex: 1,
-    alignItems: "center",
-  },
   stageEyebrow: {
     color: GRACE_TOKENS.color.inkMuted,
-    fontSize: 10,
+    fontSize: 10.5,
     fontWeight: "700",
-    letterSpacing: 1.2,
+    letterSpacing: 1.3,
   },
-  stageTopAlbum: {
-    color: GRACE_TOKENS.color.inkPrimary,
-    fontSize: 12,
-    fontWeight: "600",
-    marginTop: 2,
-  },
-  rgPill: {
-    minHeight: 40,
-    paddingHorizontal: 10,
-    justifyContent: "center",
-  },
-  rgPillText: {
-    color: GRACE_TOKENS.color.inkSecondary,
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  playerTabBody: {
+  heroSlot: {
     flex: 1,
     paddingHorizontal: 24,
-    justifyContent: "space-between",
-    paddingBottom: 16,
+    justifyContent: "center",
   },
   heroArtWrap: {
-    flex: 1,
     alignItems: "center",
     justifyContent: "center",
   },
   heroArt: {
-    width: 280,
-    height: 280,
+    width: 300,
+    height: 300,
     borderRadius: 18,
     backgroundColor: GRACE_TOKENS.color.elevated,
   },
@@ -1220,22 +1239,51 @@ const styles = StyleSheet.create({
     fontSize: 64,
     fontWeight: "700",
   },
-  heroMeta: {
-    marginBottom: 14,
+  stageControls: {
+    paddingHorizontal: 24,
+    paddingBottom: 16,
+    gap: 12,
+  },
+  heroMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  heroMetaText: {
+    flex: 1,
   },
   stageTitle: {
     color: GRACE_TOKENS.color.inkPrimary,
-    fontSize: 22,
+    fontSize: 21,
     fontWeight: "700",
-    letterSpacing: -0.4,
+    letterSpacing: -0.3,
   },
   stageArtist: {
     color: GRACE_TOKENS.color.inkSecondary,
-    fontSize: 15,
-    marginTop: 4,
+    fontSize: 14.5,
+    marginTop: 2,
+  },
+  stageAlbum: {
+    color: GRACE_TOKENS.color.inkMuted,
+    fontSize: 12,
+    marginTop: 1,
+  },
+  heartBtn: {
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  heartText: {
+    color: GRACE_TOKENS.color.inkSecondary,
+    fontSize: 22,
+  },
+  heartActive: {
+    color: "#7dd3fc",
   },
   stageProgressWrap: {
-    marginBottom: 16,
+    marginTop: 2,
   },
   stageProgressTrack: {
     height: 4,
@@ -1246,11 +1294,12 @@ const styles = StyleSheet.create({
   stageProgressFill: {
     height: 4,
     borderRadius: 2,
-    backgroundColor: GRACE_TOKENS.color.accent,
+    backgroundColor: "#7dd3fc",
   },
   stageTimeRow: {
     flexDirection: "row",
     justifyContent: "space-between",
+    alignItems: "center",
     marginTop: 6,
   },
   stageTime: {
@@ -1258,11 +1307,20 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontVariant: ["tabular-nums"],
   },
+  losslessPill: {
+    color: GRACE_TOKENS.color.inkSecondary,
+    fontSize: 10.5,
+    fontWeight: "600",
+    backgroundColor: "rgba(255, 255, 255, 0.08)",
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 6,
+    overflow: "hidden",
+  },
   stageButtonsRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    marginBottom: 8,
   },
   transportSmall: {
     minHeight: 44,
@@ -1280,7 +1338,7 @@ const styles = StyleSheet.create({
   },
   transportSecondary: {
     minHeight: 48,
-    minWidth: 56,
+    minWidth: 54,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -1290,25 +1348,42 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   transportPrimary: {
-    minHeight: 58,
-    minWidth: 96,
+    minHeight: 60,
+    minWidth: 92,
     borderRadius: GRACE_TOKENS.radius.pill,
-    backgroundColor: GRACE_TOKENS.color.accent,
+    backgroundColor: "#7dd3fc",
     alignItems: "center",
     justifyContent: "center",
     paddingHorizontal: 22,
   },
   transportPrimaryText: {
-    color: GRACE_TOKENS.color.accentInk,
+    color: "#09090b",
     fontSize: 15,
     fontWeight: "700",
+  },
+  utilityRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    borderTopWidth: 1,
+    borderTopColor: GRACE_TOKENS.color.border,
+    paddingTop: 8,
+  },
+  utilityBtn: {
+    minHeight: 40,
+    paddingHorizontal: 8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  utilityText: {
+    color: GRACE_TOKENS.color.inkSecondary,
+    fontSize: 12,
+    fontWeight: "600",
   },
   lyricsScroll: {
     flex: 1,
   },
   lyricsContent: {
-    paddingHorizontal: 20,
-    paddingVertical: 16,
+    paddingVertical: 12,
     gap: 14,
   },
   lyricsEmpty: {
@@ -1318,22 +1393,16 @@ const styles = StyleSheet.create({
     fontSize: 14,
   },
   lyricLineCard: {
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderRadius: 12,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
   },
-  duetLabel: {
-    color: "#7dd3fc",
-    fontSize: 10,
-    fontWeight: "700",
-    letterSpacing: 1.4,
-    marginBottom: 4,
-  },
-  lyricAlignRight: {
-    alignItems: "flex-end",
+  lyricDuetBar: {
+    borderLeftWidth: 3,
+    borderLeftColor: "#7dd3fc",
+    paddingLeft: 12,
   },
   lyricIndent: {
-    paddingLeft: 24,
+    paddingLeft: 18,
   },
   lyricText: {
     color: "rgba(255, 255, 255, 0.55)",
@@ -1342,7 +1411,7 @@ const styles = StyleSheet.create({
     lineHeight: 26,
   },
   lyricTextBg: {
-    fontSize: 15,
+    fontSize: 14,
     fontStyle: "italic",
   },
   lyricTextActive: {
@@ -1352,7 +1421,7 @@ const styles = StyleSheet.create({
     lineHeight: 30,
   },
   lyricTextPast: {
-    color: "rgba(255, 255, 255, 0.42)",
+    color: "rgba(255, 255, 255, 0.44)",
   },
   lyricSungActive: {
     color: "#ffffff",
@@ -1361,47 +1430,17 @@ const styles = StyleSheet.create({
     color: "rgba(255, 255, 255, 0.55)",
   },
   lyricRomanization: {
-    color: "rgba(255, 255, 255, 0.78)",
+    color: "rgba(255, 255, 255, 0.8)",
     fontSize: 13.5,
-    marginTop: 5,
+    marginTop: 4,
   },
   lyricTranslation: {
-    color: "rgba(255, 255, 255, 0.58)",
+    color: "rgba(255, 255, 255, 0.6)",
     fontSize: 12.5,
     marginTop: 2,
-  },
-  textRight: {
-    textAlign: "right",
   },
   queueContent: {
     paddingHorizontal: 16,
     paddingVertical: 12,
-  },
-  stageBottomTabs: {
-    flexDirection: "row",
-    gap: 8,
-    paddingHorizontal: 16,
-    paddingTop: 10,
-    paddingBottom: 14,
-    borderTopWidth: 1,
-    borderTopColor: GRACE_TOKENS.color.border,
-  },
-  stageTabPill: {
-    flex: 1,
-    minHeight: 44,
-    borderRadius: GRACE_TOKENS.radius.pill,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  stageTabPillActive: {
-    backgroundColor: "rgba(255, 255, 255, 0.14)",
-  },
-  stageTabText: {
-    color: GRACE_TOKENS.color.inkSecondary,
-    fontSize: 13,
-    fontWeight: "600",
-  },
-  stageTabTextActive: {
-    color: GRACE_TOKENS.color.inkPrimary,
   },
 });

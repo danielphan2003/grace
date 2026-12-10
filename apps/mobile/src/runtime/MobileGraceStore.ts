@@ -5,7 +5,7 @@ import {
   type NetworkProfile,
   planLookaheadPrefetch,
 } from "@grace/client-runtime";
-import type { LyricsDocument, SyncDeltaResponse, Track } from "@grace/contracts";
+import type { LyricsDocument, SyncDeltaResponse, Track, TrackId } from "@grace/contracts";
 import type {
   AudioPlaybackSnapshot,
   AudioQueueItem,
@@ -21,6 +21,8 @@ export interface MobileGraceState {
   readonly network: NetworkProfile;
   readonly query: string;
   readonly tracks: ReadonlyArray<Track>;
+  readonly queue: ReadonlyArray<Track>;
+  readonly favoriteIds: ReadonlySet<TrackId>;
   readonly trackCount: number;
   readonly syncCursor: number;
   readonly isSyncing: boolean;
@@ -28,6 +30,7 @@ export interface MobileGraceState {
   readonly currentTrack: Track | null;
   readonly lyrics: LyricsDocument | null;
   readonly activeLyric: ActiveLyricPosition;
+  readonly lyricsOffsetMs: number;
   readonly playback: AudioPlaybackSnapshot;
   readonly shuffle: boolean;
   readonly repeatMode: MobileRepeatMode;
@@ -90,6 +93,8 @@ export class MobileGraceController {
       network: "lan-wifi",
       query: "",
       tracks: [],
+      queue: [],
+      favoriteIds: new Set<TrackId>(),
       trackCount: 0,
       syncCursor: 0,
       isSyncing: false,
@@ -97,6 +102,7 @@ export class MobileGraceController {
       currentTrack: null,
       lyrics: null,
       activeLyric: EMPTY_LYRIC,
+      lyricsOffsetMs: 0,
       playback: INITIAL_PLAYBACK,
       shuffle: false,
       repeatMode: "off",
@@ -223,12 +229,40 @@ export class MobileGraceController {
   sampleKaraokeClock(): ActiveLyricPosition {
     const posMs = this.deps.audio.getPlaybackClockMs();
     const activeLyric =
-      this.state.lyrics !== null ? findActiveLyricPosition(this.state.lyrics, posMs) : EMPTY_LYRIC;
+      this.state.lyrics !== null
+        ? findActiveLyricPosition(this.state.lyrics, Math.max(0, posMs + this.state.lyricsOffsetMs))
+        : EMPTY_LYRIC;
     this.setState({
       playback: { ...this.state.playback, positionMs: posMs },
       activeLyric,
     });
     return activeLyric;
+  }
+
+  toggleFavorite(trackId: TrackId): void {
+    const next = new Set(this.state.favoriteIds);
+    const shouldFav = !next.has(trackId);
+    if (shouldFav) {
+      next.add(trackId);
+    } else {
+      next.delete(trackId);
+    }
+    this.setState({ favoriteIds: next });
+    const baseUrl = normalizeServerUrl(this.state.serverUrl);
+    void this.deps
+      .fetcher(`${baseUrl}/api/tracks/${encodeURIComponent(trackId)}/favorite`, {
+        method: shouldFav ? "PUT" : "DELETE",
+      })
+      .catch(() => {
+        // Optimistic favorite state survives offline.
+      });
+  }
+
+  adjustLyricsOffset(deltaMs: number): void {
+    const nextOffset =
+      deltaMs === 0 ? 0 : Math.max(-5_000, Math.min(5_000, this.state.lyricsOffsetMs + deltaMs));
+    this.state = { ...this.state, lyricsOffsetMs: nextOffset };
+    this.sampleKaraokeClock();
   }
 
   setServerUrl(url: string): void {
@@ -339,10 +373,12 @@ export class MobileGraceController {
     const items = this.state.tracks.map((item) => toAudioQueueItem(baseUrl, item));
 
     this.setState({
+      queue: [...this.state.tracks],
       currentIndex: index,
       currentTrack: track,
       lyrics: null,
       activeLyric: EMPTY_LYRIC,
+      lyricsOffsetMs: 0,
     });
 
     await this.deps.audio.loadQueue(items, index);

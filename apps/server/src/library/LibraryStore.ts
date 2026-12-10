@@ -134,6 +134,14 @@ export class LibraryStore extends Context.Service<
       userId: UserId,
       input: UpdatePlaybackQueueInput,
     ) => Effect.Effect<PlaybackQueueState, LibraryStoreError>;
+    readonly listFavorites: (
+      userId: UserId,
+    ) => Effect.Effect<ReadonlyArray<TrackId>, LibraryStoreError>;
+    readonly setFavorite: (
+      userId: UserId,
+      trackId: TrackId,
+      favorite: boolean,
+    ) => Effect.Effect<ReadonlyArray<TrackId>, LibraryStoreError>;
     readonly recordMemory: (memory: MusicMemory) => Effect.Effect<SyncCursor, LibraryStoreError>;
     readonly listMemories: (
       userId: string,
@@ -827,6 +835,37 @@ const make = Effect.gen(function* () {
     );
   }, storeError("LibraryStore.listMemories"));
 
+  const listFavorites = Effect.fn("LibraryStore.listFavorites")(function* (userId: UserId) {
+    const rows = yield* reader<{ readonly track_id: string }>`
+      SELECT track_id
+      FROM favorite_tracks
+      WHERE user_id = ${userId}
+      ORDER BY created_at_ms DESC
+    `;
+    return rows.map((row) => TrackId.make(row.track_id));
+  }, storeError("LibraryStore.listFavorites"));
+
+  const setFavorite = Effect.fn("LibraryStore.setFavorite")(function* (
+    userId: UserId,
+    trackId: TrackId,
+    favorite: boolean,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    if (favorite) {
+      yield* writer`
+        INSERT INTO favorite_tracks (user_id, track_id, created_at_ms)
+        VALUES (${userId}, ${trackId}, ${now})
+        ON CONFLICT(user_id, track_id) DO UPDATE SET created_at_ms = excluded.created_at_ms
+      `;
+    } else {
+      yield* writer`
+        DELETE FROM favorite_tracks
+        WHERE user_id = ${userId} AND track_id = ${trackId}
+      `;
+    }
+    return yield* listFavorites(userId);
+  }, storeError("LibraryStore.setFavorite"));
+
   const stats = Effect.fn("LibraryStore.stats")(function* () {
     const rows = yield* reader`
         SELECT
@@ -865,6 +904,8 @@ const make = Effect.gen(function* () {
     getUserByUsername,
     getQueue,
     saveQueue,
+    listFavorites,
+    setFavorite,
     recordMemory,
     listMemories,
     stats,

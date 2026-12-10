@@ -311,6 +311,36 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const getFavorites = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const trackIds = yield* store.listFavorites(user.id);
+    return json({ trackIds });
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "favorites unavailable" }, 503)),
+    }),
+  );
+
+  const toggleTrackFavorite = Effect.fn("Routes.toggleTrackFavorite")(
+    function* (favorite: boolean) {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const user = yield* auth.authenticateRequest(request);
+      const params = yield* HttpRouter.params;
+      const rawId = params.id;
+      if (rawId === undefined || rawId.length === 0) {
+        return json({ error: "missing track id" }, 400);
+      }
+      const trackIds = yield* store.setFavorite(user.id, TrackId.make(rawId), favorite);
+      return json({ trackIds });
+    },
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "favorites unavailable" }, 503)),
+    }),
+  );
+
   const routes = [
     HttpRouter.route("GET", "/api/health", health),
     HttpRouter.route("GET", "/api/me", me),
@@ -318,6 +348,9 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("GET", "/api/tracks", searchTracks),
     HttpRouter.route("GET", "/api/tracks/:id/stream", streamTrack),
     HttpRouter.route("GET", "/api/tracks/:id/lyrics", trackLyrics),
+    HttpRouter.route("GET", "/api/favorites", getFavorites),
+    HttpRouter.route("PUT", "/api/tracks/:id/favorite", toggleTrackFavorite(true)),
+    HttpRouter.route("DELETE", "/api/tracks/:id/favorite", toggleTrackFavorite(false)),
     HttpRouter.route("GET", "/api/covers/:hash", coverAsset),
     HttpRouter.route("GET", "/api/sync", syncDelta),
     HttpRouter.route("POST", "/api/scan", triggerScan),

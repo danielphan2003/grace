@@ -11,6 +11,7 @@ export interface AudioEngineSnapshot {
   readonly positionMs: number;
   readonly durationMs: number;
   readonly volume: number;
+  readonly playbackRate: number;
   readonly replayGainMode: ReplayGainMode;
   readonly appliedGainDb: number;
   readonly gaplessArmedTrackId: TrackId | null;
@@ -51,6 +52,7 @@ export class WebAudioEngine {
   private startedAtCtxSec = 0;
   private offsetSec = 0;
   private volume = 0.85;
+  private playbackRate = 1;
   private replayGainMode: ReplayGainMode = "track";
   private errorMessage: string | null = null;
   private playGeneration = 0;
@@ -149,7 +151,7 @@ export class WebAudioEngine {
         Math.max(0, Math.round(this.offsetSec * 1_000)),
       );
     }
-    const elapsed = this.ctx.currentTime - this.startedAtCtxSec;
+    const elapsed = (this.ctx.currentTime - this.startedAtCtxSec) * this.playbackRate;
     return Math.min(
       Math.round(this.currentBuffer.duration * 1_000),
       Math.max(0, Math.round((this.offsetSec + elapsed) * 1_000)),
@@ -167,6 +169,7 @@ export class WebAudioEngine {
       positionMs: this.getPositionMs(),
       durationMs,
       volume: this.volume,
+      playbackRate: this.playbackRate,
       replayGainMode: this.replayGainMode,
       appliedGainDb: computeReplayGainDb(this.currentTrack, this.replayGainMode),
       gaplessArmedTrackId: this.nextBuffer?.trackId ?? null,
@@ -192,6 +195,7 @@ export class WebAudioEngine {
     );
     const source = ctx.createBufferSource();
     source.buffer = this.currentBuffer;
+    source.playbackRate.value = this.playbackRate;
     if (this.gainNode !== null) {
       source.connect(this.gainNode);
     } else {
@@ -315,6 +319,19 @@ export class WebAudioEngine {
   setReplayGainMode(mode: ReplayGainMode): void {
     this.replayGainMode = mode;
     this.applyGain();
+    this.emit();
+  }
+
+  setPlaybackRate(rate: number): void {
+    const clamped = Math.max(0.5, Math.min(2, rate));
+    if (this.isPlaying && this.ctx !== null) {
+      this.offsetSec = this.getPositionMs() / 1_000;
+      this.startedAtCtxSec = this.ctx.currentTime;
+      if (this.currentSource !== null) {
+        this.currentSource.playbackRate.setValueAtTime(clamped, this.ctx.currentTime);
+      }
+    }
+    this.playbackRate = clamped;
     this.emit();
   }
 }

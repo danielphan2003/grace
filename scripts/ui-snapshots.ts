@@ -431,23 +431,33 @@ try {
     throw new Error(`Initial scan failed: ${scanRes.status}`);
   }
 
-  // 1. Desktop (1440x900) Symfonium Single-Page Browse + Docked Player Bar
+  // 1. Desktop (1440x900) Symfonium Single-Page Home + Docked Player Bar
   const desktopContext = await browser.newContext({
     viewport: { width: 1440, height: 900 },
     deviceScaleFactor: 1,
   });
   const desktopPage = await desktopContext.newPage();
   await desktopPage.goto(origin, { waitUntil: "networkidle" });
-  await desktopPage.getByRole("button", { name: /Yoru no Akari/u }).waitFor({ state: "visible" });
-  await desktopPage.getByRole("button", { name: /Yoru no Akari/u }).click();
+  await desktopPage
+    .getByRole("button", { name: /Yoru no Akari/u })
+    .first()
+    .waitFor({ state: "visible" });
+  await desktopPage
+    .getByRole("button", { name: /Yoru no Akari/u })
+    .first()
+    .click();
   await new Promise((resolve) => setTimeout(resolve, 650));
+  // Mark active track as favorite so Favorite tracks shows on Home.
+  await desktopPage.getByRole("button", { name: "Add to favorites" }).first().click();
+  await desktopPage.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
   await desktopPage.mouse.move(10, 10);
+  await new Promise((resolve) => setTimeout(resolve, 250));
 
-  await assertLayoutInvariants(desktopPage, "desktop-browse", false);
-  const desktopBrowsePath = NodePath.join(outputDir, "desktop-browse.png");
-  await desktopPage.screenshot({ path: desktopBrowsePath });
+  await assertLayoutInvariants(desktopPage, "desktop-home", false);
+  const desktopHomePath = NodePath.join(outputDir, "desktop-home.png");
+  await desktopPage.screenshot({ path: desktopHomePath });
 
-  // 2. Desktop Full-Immersion YT Music / Metrolist Now Playing + Lyrics
+  // 2. Desktop Unified Now Playing + Synced Lyrics
   await desktopPage.getByRole("button", { name: "Lyrics" }).click();
   await desktopPage.getByText("shizuka na hari ga oto o tsumugu").waitFor({ state: "visible" });
   await desktopPage.getByRole("button", { name: /静かな/u }).click();
@@ -459,7 +469,7 @@ try {
   await desktopPage.screenshot({ path: desktopNowPlayingPath });
   await desktopContext.close();
 
-  // 3. Mobile (390x844) Symfonium Single-Page Browse + Floating Metrolist Mini-Player
+  // 3. Mobile (390x844) Symfonium Single-Page Home + Tonal-Progress Mini-Player + Unified Now Playing
   const mobileContext = await browser.newContext({
     viewport: { width: 390, height: 844 },
     deviceScaleFactor: 2,
@@ -468,42 +478,48 @@ try {
   });
   const mobilePage = await mobileContext.newPage();
   await mobilePage.goto(origin, { waitUntil: "networkidle" });
-  await mobilePage.getByRole("button", { name: /Yoru no Akari/u }).waitFor({ state: "visible" });
-  await mobilePage.getByRole("button", { name: /Yoru no Akari/u }).click();
+  const mobileLibraryTrack = mobilePage
+    .locator('section[aria-label="Tracks"]')
+    .getByRole("button", { name: /Yoru no Akari/u })
+    .first();
+  await mobileLibraryTrack.waitFor({ state: "visible" });
+  await mobileLibraryTrack.click();
 
-  // Open Now Playing -> Lyrics to seek mid-song, capture Lyrics & Player tabs, then close for Browse.
+  // Open Now Playing -> Toggle inline Lyrics -> seek mid-word -> capture Inline Lyrics & Artwork views
   await mobilePage.getByRole("button", { name: /Open now playing/u }).click();
-  await mobilePage.getByRole("button", { name: "Lyrics" }).click();
+  await mobilePage.getByRole("button", { name: "Show synced lyrics" }).first().click();
   await mobilePage.getByRole("button", { name: /静かな/u }).click();
   await new Promise((resolve) => setTimeout(resolve, 650));
 
-  await assertLayoutInvariants(mobilePage, "mobile-lyrics", true);
-  const mobileLyricsPath = NodePath.join(outputDir, "mobile-lyrics.png");
+  await assertLayoutInvariants(mobilePage, "mobile-now-playing-lyrics", true);
+  const mobileLyricsPath = NodePath.join(outputDir, "mobile-now-playing-lyrics.png");
   await mobilePage.screenshot({ path: mobileLyricsPath });
 
-  await mobilePage.getByRole("button", { name: "Player" }).click();
+  // Toggle back to Artwork on the exact same unified screen
+  await mobilePage.getByRole("button", { name: "Show album artwork" }).click();
   await new Promise((resolve) => setTimeout(resolve, 200));
 
-  await assertLayoutInvariants(mobilePage, "mobile-now-playing", true);
-  const mobilePlayerPath = NodePath.join(outputDir, "mobile-now-playing.png");
-  await mobilePage.screenshot({ path: mobilePlayerPath });
+  await assertLayoutInvariants(mobilePage, "mobile-now-playing-art", true);
+  const mobileArtPath = NodePath.join(outputDir, "mobile-now-playing-art.png");
+  await mobilePage.screenshot({ path: mobileArtPath });
 
+  // Close Now Playing to capture Mobile Symfonium Single-Page Home + Full-Bleed Tonal-Progress Mini-Player
   await mobilePage.getByRole("button", { name: "Close now playing" }).click();
   await new Promise((resolve) => setTimeout(resolve, 250));
 
-  await assertLayoutInvariants(mobilePage, "mobile-browse", true);
-  const mobileBrowsePath = NodePath.join(outputDir, "mobile-browse.png");
-  await mobilePage.screenshot({ path: mobileBrowsePath });
+  await assertLayoutInvariants(mobilePage, "mobile-home", true);
+  const mobileHomePath = NodePath.join(outputDir, "mobile-home.png");
+  await mobilePage.screenshot({ path: mobileHomePath });
   await mobileContext.close();
 
   console.log(
     JSON.stringify(
       {
-        desktopBrowse: desktopBrowsePath,
+        desktopHome: desktopHomePath,
         desktopNowPlaying: desktopNowPlayingPath,
-        mobileBrowse: mobileBrowsePath,
-        mobileNowPlaying: mobilePlayerPath,
-        mobileLyrics: mobileLyricsPath,
+        mobileHome: mobileHomePath,
+        mobileNowPlayingArt: mobileArtPath,
+        mobileNowPlayingLyrics: mobileLyricsPath,
       },
       null,
       2,

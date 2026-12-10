@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as ServerConfig from "../config/ServerConfig.ts";
+import * as HttpConditional from "../http/HttpConditional.ts";
 
 class MediaFileNotFoundError extends Schema.TaggedError<MediaFileNotFoundError>()(
   "MediaFileNotFoundError",
@@ -127,6 +128,9 @@ export class MediaFiles extends Context.Service<
       readonly codec: AudioCodec;
       readonly rangeHeader: string | undefined;
       readonly etag: string;
+      readonly ifNoneMatchHeader?: string | undefined;
+      readonly ifRangeHeader?: string | undefined;
+      readonly method?: string | undefined;
     }) => Effect.Effect<HttpServerResponse.HttpServerResponse, MediaFileError>;
   }
 >()("@grace/server/library/MediaFiles") {}
@@ -142,6 +146,9 @@ const make = Effect.gen(function* () {
     readonly codec: AudioCodec;
     readonly rangeHeader: string | undefined;
     readonly etag: string;
+    readonly ifNoneMatchHeader?: string | undefined;
+    readonly ifRangeHeader?: string | undefined;
+    readonly method?: string | undefined;
   }) {
     const resolved = path.resolve(musicRoot, input.relPath);
     const relative = path.relative(musicRoot, resolved);
@@ -156,11 +163,19 @@ const make = Effect.gen(function* () {
       return yield* new MediaFileNotFoundError({ path: input.relPath });
     }
 
+    const cacheControl = "private, max-age=31536000, immutable";
+    if (HttpConditional.matchesIfNoneMatch(input.ifNoneMatchHeader, input.etag)) {
+      return HttpConditional.notModifiedResponse(input.etag, cacheControl);
+    }
+
     const info = yield* fs
       .stat(resolved)
       .pipe(Effect.mapError((cause) => new MediaFileReadError({ cause })));
     const sizeBytes = Number(info.size);
-    const parsedRange = parseByteRange(input.rangeHeader, sizeBytes);
+    const effectiveRangeHeader = HttpConditional.matchesIfRange(input.ifRangeHeader, input.etag)
+      ? input.rangeHeader
+      : undefined;
+    const parsedRange = parseByteRange(effectiveRangeHeader, sizeBytes);
     if (parsedRange === "invalid") {
       return yield* new MediaFileRangeError({ sizeBytes });
     }
@@ -169,9 +184,30 @@ const make = Effect.gen(function* () {
     const baseHeaders: Record<string, string> = {
       "content-type": contentType,
       "accept-ranges": "bytes",
-      etag: `"${input.etag}"`,
-      "cache-control": "private, max-age=31536000, immutable",
+      etag: HttpConditional.formatEtag(input.etag),
+      "cache-control": cacheControl,
     };
+
+    if (input.method === "HEAD") {
+      if (parsedRange !== undefined) {
+        const length = parsedRange.end - parsedRange.start + 1;
+        return HttpServerResponse.empty({
+          status: 206,
+          headers: {
+            ...baseHeaders,
+            "content-range": `bytes ${parsedRange.start}-${parsedRange.end}/${sizeBytes}`,
+            "content-length": String(length),
+          },
+        });
+      }
+      return HttpServerResponse.empty({
+        status: 200,
+        headers: {
+          ...baseHeaders,
+          "content-length": String(sizeBytes),
+        },
+      });
+    }
 
     const bun = getBunGlobal();
     if (bun !== undefined) {

@@ -175,6 +175,11 @@ export function App() {
   const artists = Array.from(artistMap.values());
   const activeAlbumSummary =
     selectedAlbumKey !== null ? (albumMap.get(selectedAlbumKey) ?? null) : null;
+  const activeArtistSummary =
+    selectedArtist !== null ? (artistMap.get(selectedArtist) ?? null) : null;
+  const isApplePlatform =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/iu.test(navigator.platform || navigator.userAgent);
 
   const isDrilledIn = section !== "home" || selectedAlbumKey !== null || selectedArtist !== null;
 
@@ -276,7 +281,7 @@ export function App() {
               </button>
             </div>
 
-            {/* Quiet Search row inside sidebar (opens Ctrl+K Command Palette) */}
+            {/* Quiet Search row inside sidebar (opens Command Palette) */}
             <div className="relative z-10 px-2.5 pt-1 pb-2">
               <button
                 type="button"
@@ -289,67 +294,86 @@ export function App() {
                   <span>Search</span>
                 </span>
                 <kbd className="rounded border border-edge bg-surface px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
-                  Ctrl K
+                  {isApplePlatform ? "⌘ K" : "Ctrl K"}
                 </kbd>
               </button>
             </div>
 
             <nav
               aria-label="Library sections"
-              className="relative z-10 flex flex-1 flex-col gap-0.5 px-2.5"
+              className="relative z-10 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-2.5 pb-2"
             >
               {(
                 [
-                  { id: "home", label: "Home", icon: Home, count: undefined },
-                  { id: "albums", label: "Albums", icon: Disc3, count: albums.length },
-                  { id: "artists", label: "Artists", icon: Users, count: artists.length },
-                  { id: "songs", label: "Songs", icon: ListMusic, count: baseTracks.length },
                   {
-                    id: "favorites",
-                    label: "Favorites",
-                    icon: Heart,
-                    count: favoriteTracks.length,
+                    heading: "Discover",
+                    items: [
+                      { id: "home", label: "Home", icon: Home, count: undefined },
+                      { id: "albums", label: "Albums", icon: Disc3, count: albums.length },
+                      { id: "artists", label: "Artists", icon: Users, count: artists.length },
+                      { id: "songs", label: "Songs", icon: ListMusic, count: baseTracks.length },
+                    ],
                   },
                   {
-                    id: "offline",
-                    label: "Offline",
-                    icon: HardDrive,
-                    count: state.cachedTrackCount,
+                    heading: "Collection",
+                    items: [
+                      {
+                        id: "favorites",
+                        label: "Favorites",
+                        icon: Heart,
+                        count: favoriteTracks.length,
+                      },
+                      {
+                        id: "offline",
+                        label: "Offline",
+                        icon: HardDrive,
+                        count: state.cachedTrackCount,
+                      },
+                    ],
                   },
                 ] as const
-              ).map((nav) => {
-                const Icon = nav.icon;
-                const active =
-                  section === nav.id && selectedAlbumKey === null && selectedArtist === null;
-                return (
-                  <button
-                    key={nav.id}
-                    type="button"
-                    onClick={() => {
-                      setSection(nav.id);
-                      setSelectedAlbumKey(null);
-                      setSelectedArtist(null);
-                    }}
-                    className={cn(
-                      "flex h-9 w-full cursor-pointer items-center justify-between rounded-lg border-0 px-2.5 text-left text-[13px] transition-colors",
-                      active
-                        ? "bg-active font-medium text-ink"
-                        : "bg-transparent font-normal text-ink-secondary hover:bg-hover hover:text-ink",
-                    )}
-                  >
-                    <span className="flex items-center gap-2.5">
-                      <Icon className={cn("h-4 w-4", active ? "text-accent" : "text-ink-muted")} />
-                      <span>{nav.label}</span>
-                    </span>
-                    {nav.count !== undefined ? (
-                      <span className="text-xs tabular-nums text-ink-muted">{nav.count}</span>
-                    ) : null}
-                  </button>
-                );
-              })}
+              ).map((group) => (
+                <div key={group.heading} className="flex flex-col gap-0.5">
+                  <div className="px-2.5 pb-1 text-[11px] font-medium text-ink-muted">
+                    {group.heading}
+                  </div>
+                  {group.items.map((nav) => {
+                    const Icon = nav.icon;
+                    const active =
+                      section === nav.id && selectedAlbumKey === null && selectedArtist === null;
+                    return (
+                      <button
+                        key={nav.id}
+                        type="button"
+                        onClick={() => {
+                          setSection(nav.id);
+                          setSelectedAlbumKey(null);
+                          setSelectedArtist(null);
+                        }}
+                        className={cn(
+                          "flex h-9 w-full cursor-pointer items-center justify-between rounded-lg border-0 px-2.5 text-left text-[13px] transition-colors",
+                          active
+                            ? "bg-active font-medium text-ink"
+                            : "bg-transparent font-normal text-ink-secondary hover:bg-hover hover:text-ink",
+                        )}
+                      >
+                        <span className="flex items-center gap-2.5">
+                          <Icon
+                            className={cn("h-4 w-4", active ? "text-accent" : "text-ink-muted")}
+                          />
+                          <span>{nav.label}</span>
+                        </span>
+                        {nav.count !== undefined ? (
+                          <span className="text-xs tabular-nums text-ink-muted">{nav.count}</span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
             </nav>
 
-            <div className="relative z-10 p-2.5">
+            <div className="relative z-10 border-t border-edge/60 p-2.5">
               <button
                 type="button"
                 aria-label={`Library and sync settings (${state.wsStatus === "live" ? "Live sync" : "Offline"})`}
@@ -360,6 +384,14 @@ export function App() {
                   <Settings className="h-4 w-4 text-ink-muted" />
                   <span>Settings</span>
                 </span>
+                <span
+                  title={state.wsStatus === "live" ? "Live sync connected" : "Offline"}
+                  aria-hidden="true"
+                  className={cn(
+                    "h-2 w-2 rounded-full transition-colors",
+                    state.wsStatus === "live" ? "bg-live" : "bg-ink-muted/40",
+                  )}
+                />
               </button>
             </div>
           </aside>
@@ -469,7 +501,7 @@ export function App() {
           >
             <div className="mx-auto max-w-[1160px]">
               {state.statusMessage !== null ? (
-                <div className="mb-4 flex items-center justify-between rounded-xl border border-white/[0.08] bg-surface px-3.5 py-2 text-xs text-ink-secondary">
+                <div className="mb-4 flex items-center justify-between rounded-xl border border-edge bg-surface px-3.5 py-2 text-xs text-ink-secondary">
                   <span role="status">{state.statusMessage}</span>
                   <button
                     type="button"
@@ -483,8 +515,8 @@ export function App() {
               ) : null}
 
               {state.tracks.length === 0 ? (
-                <div className="mt-10 flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.1] bg-surface/50 px-6 py-14 text-center">
-                  <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-elevated text-white">
+                <div className="mt-10 flex flex-col items-center justify-center rounded-2xl border border-dashed border-edge-strong bg-surface/50 px-6 py-14 text-center">
+                  <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-edge bg-elevated text-ink">
                     <Disc3 className="h-6 w-6" />
                   </div>
                   <p className="m-0 text-base font-semibold text-ink">
@@ -592,8 +624,8 @@ export function App() {
 
                   {/* Selected Album Banner */}
                   {activeAlbumSummary !== null ? (
-                    <section className="flex flex-col gap-4 rounded-2xl border border-white/[0.08] bg-surface/65 p-4 sm:flex-row sm:items-center">
-                      <div className="h-24 w-24 shrink-0 overflow-hidden rounded-xl bg-elevated shadow-lg ring-1 ring-white/[0.1]">
+                    <section className="flex flex-col gap-4 rounded-2xl border border-edge bg-surface/65 p-4 sm:flex-row sm:items-center">
+                      <div className="h-24 w-24 shrink-0 overflow-hidden rounded-xl bg-elevated shadow-lg ring-1 ring-edge-strong">
                         <CoverArt
                           coverHash={activeAlbumSummary.coverHash}
                           seedText={activeAlbumSummary.album}
@@ -605,7 +637,17 @@ export function App() {
                           {activeAlbumSummary.album}
                         </h2>
                         <p className="m-0 mt-1 text-sm text-ink-secondary">
-                          {activeAlbumSummary.artist} · {activeAlbumSummary.trackCount}{" "}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedAlbumKey(null);
+                              setSelectedArtist(activeAlbumSummary.artist);
+                            }}
+                            className="cursor-pointer border-0 bg-transparent p-0 font-medium text-ink transition-colors hover:text-accent hover:underline"
+                          >
+                            {activeAlbumSummary.artist}
+                          </button>{" "}
+                          · {activeAlbumSummary.trackCount}{" "}
                           {activeAlbumSummary.trackCount === 1 ? "track" : "tracks"}
                         </p>
                       </div>
@@ -629,11 +671,67 @@ export function App() {
                           variant="secondary"
                           size="md"
                           className="h-10 px-4"
+                          aria-label={`Shuffle ${activeAlbumSummary.album}`}
                           onClick={() =>
                             void gracePlayerStore.playFromList(
                               sectionTracks,
                               0,
                               activeAlbumSummary.album,
+                              true,
+                            )
+                          }
+                        >
+                          <Shuffle className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    </section>
+                  ) : null}
+
+                  {/* Selected Artist Banner */}
+                  {activeArtistSummary !== null && activeAlbumSummary === null ? (
+                    <section className="flex flex-col gap-4 rounded-2xl border border-edge bg-surface/65 p-4 sm:flex-row sm:items-center">
+                      <div className="h-24 w-24 shrink-0 overflow-hidden rounded-full bg-elevated shadow-lg ring-1 ring-edge-strong">
+                        <CoverArt
+                          coverHash={activeArtistSummary.coverHash}
+                          seedText={activeArtistSummary.artist}
+                          className="text-3xl"
+                        />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <h2 className="m-0 truncate text-xl font-bold text-ink">
+                          {activeArtistSummary.artist}
+                        </h2>
+                        <p className="m-0 mt-1 text-sm text-ink-secondary">
+                          {activeArtistSummary.count}{" "}
+                          {activeArtistSummary.count === 1 ? "track" : "tracks"}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          variant="primary"
+                          size="md"
+                          className="h-10 px-5"
+                          onClick={() =>
+                            void gracePlayerStore.playFromList(
+                              sectionTracks,
+                              0,
+                              activeArtistSummary.artist,
+                            )
+                          }
+                        >
+                          <Play className="h-4 w-4 fill-current" />
+                          Play
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="md"
+                          className="h-10 px-4"
+                          aria-label={`Shuffle ${activeArtistSummary.artist}`}
+                          onClick={() =>
+                            void gracePlayerStore.playFromList(
+                              sectionTracks,
+                              0,
+                              activeArtistSummary.artist,
                               true,
                             )
                           }
@@ -678,9 +776,9 @@ export function App() {
                           key={entry.artist}
                           type="button"
                           onClick={() => setSelectedArtist(entry.artist)}
-                          className="flex cursor-pointer flex-col items-center rounded-2xl border border-white/[0.06] bg-surface/50 p-4 text-center transition-colors hover:bg-surface"
+                          className="flex cursor-pointer flex-col items-center rounded-2xl border border-edge bg-surface/50 p-4 text-center transition-colors hover:bg-hover"
                         >
-                          <div className="h-24 w-24 overflow-hidden rounded-full bg-elevated ring-1 ring-white/[0.1]">
+                          <div className="h-24 w-24 overflow-hidden rounded-full bg-elevated ring-1 ring-edge-strong">
                             <CoverArt
                               coverHash={entry.coverHash}
                               seedText={entry.artist}
@@ -719,7 +817,7 @@ export function App() {
                               setSelectionMode(false);
                               setSelectedIds(new Set());
                             }}
-                            className="inline-flex h-8 cursor-pointer items-center rounded-lg border-0 bg-[rgb(var(--grace-accent-rgb))]/20 px-3 text-xs font-medium text-[rgb(var(--grace-accent-rgb))]"
+                            className="inline-flex h-8 cursor-pointer items-center rounded-lg border-0 bg-accent-soft px-3 text-xs font-medium text-accent"
                           >
                             Done
                           </button>
@@ -727,7 +825,7 @@ export function App() {
                           <button
                             type="button"
                             onClick={() => gracePlayerStore.playFavorites()}
-                            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.08] bg-surface px-3 text-xs font-medium text-ink hover:bg-elevated"
+                            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-edge bg-surface px-3 text-xs font-medium text-ink transition-colors hover:bg-hover"
                           >
                             <Play className="h-3 w-3 fill-current" />
                             <span>Play all</span>
@@ -736,39 +834,62 @@ export function App() {
                       </div>
 
                       {sectionTracks.length === 0 ? (
-                        <div className="rounded-2xl border border-white/[0.07] bg-surface/40 px-6 py-10 text-center text-sm text-ink-secondary">
+                        <div className="rounded-2xl border border-edge bg-surface/40 px-6 py-10 text-center text-sm text-ink-secondary">
                           {section === "favorites"
                             ? "Tap the heart on any song to build your Favorite tracks list."
                             : "No tracks match this filter."}
                         </div>
                       ) : (
-                        <div className="flex flex-col gap-0.5">
-                          {sectionTracks.map((track, idx) => (
-                            <TrackRow
-                              key={track.id}
-                              index={idx}
-                              track={track}
-                              isActive={currentTrack?.id === track.id}
-                              isPlaying={state.audio.isPlaying}
-                              isCached={state.cachedTrackIds.has(track.id)}
-                              isFavorite={state.favoriteIds.has(track.id)}
-                              selectionMode={selectionMode}
-                              isSelected={selectedIds.has(track.id)}
-                              onSelect={() => {
-                                if (selectionMode) {
-                                  toggleTrackSelection(track.id);
-                                } else {
-                                  void gracePlayerStore.playFromList(
-                                    sectionTracks,
-                                    idx,
-                                    headerTitle,
-                                  );
-                                }
-                              }}
-                              onOpenActions={() => setActionTrack(track)}
-                            />
-                          ))}
-                        </div>
+                        <>
+                          <div
+                            aria-hidden="true"
+                            className="mb-1 hidden items-center gap-1 border-b border-edge pr-1 pb-2 text-[11px] font-medium uppercase tracking-[0.06em] text-ink-muted md:flex"
+                          >
+                            <div
+                              className={cn(
+                                "grid flex-1 items-center gap-3 px-2.5",
+                                activeAlbumSummary === null
+                                  ? "grid-cols-[24px_42px_minmax(0,1.4fr)_minmax(0,1fr)_auto]"
+                                  : "grid-cols-[24px_42px_minmax(0,1fr)_auto]",
+                              )}
+                            >
+                              <span className="text-center">#</span>
+                              <span className="col-span-2">Title</span>
+                              {activeAlbumSummary === null ? <span>Album</span> : null}
+                              <span className="w-10 text-right">Time</span>
+                            </div>
+                            <span className="w-11 shrink-0" />
+                          </div>
+
+                          <div className="flex flex-col gap-0.5">
+                            {sectionTracks.map((track, idx) => (
+                              <TrackRow
+                                key={track.id}
+                                index={idx}
+                                track={track}
+                                isActive={currentTrack?.id === track.id}
+                                isPlaying={state.audio.isPlaying}
+                                isCached={state.cachedTrackIds.has(track.id)}
+                                isFavorite={state.favoriteIds.has(track.id)}
+                                selectionMode={selectionMode}
+                                isSelected={selectedIds.has(track.id)}
+                                showAlbumColumn={activeAlbumSummary === null}
+                                onSelect={() => {
+                                  if (selectionMode) {
+                                    toggleTrackSelection(track.id);
+                                  } else {
+                                    void gracePlayerStore.playFromList(
+                                      sectionTracks,
+                                      idx,
+                                      headerTitle,
+                                    );
+                                  }
+                                }}
+                                onOpenActions={() => setActionTrack(track)}
+                              />
+                            ))}
+                          </div>
+                        </>
                       )}
                     </section>
                   ) : null}
@@ -777,11 +898,11 @@ export function App() {
 
               {/* Symfonium Multi-Select Floating Batch Bar */}
               {selectionMode && selectedTracks.length > 0 ? (
-                <div className="sticky bottom-3 z-20 mx-auto mt-4 flex max-w-md items-center justify-between gap-2 rounded-2xl border border-white/15 bg-[rgb(var(--grace-accent-rgb))] px-4 py-2 text-black shadow-2xl">
+                <div className="sticky bottom-3 z-20 mx-auto mt-4 flex max-w-md items-center justify-between gap-2 rounded-2xl border border-edge-strong bg-elevated/95 px-4 py-2 text-ink shadow-xl backdrop-blur-md">
                   <span className="text-xs font-bold tabular-nums">
                     {selectedTracks.length} / {sectionTracks.length}
                   </span>
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       aria-label="Play selected tracks"
@@ -790,7 +911,7 @@ export function App() {
                         setSelectionMode(false);
                         setSelectedIds(new Set());
                       }}
-                      className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-black/15 px-3 text-xs font-semibold text-black hover:bg-black/25"
+                      className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-accent px-3.5 text-xs font-semibold text-white transition-opacity hover:opacity-90"
                     >
                       <Play className="h-3.5 w-3.5 fill-current" />
                       Play
@@ -803,7 +924,7 @@ export function App() {
                         setSelectionMode(false);
                         setSelectedIds(new Set());
                       }}
-                      className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-black/15 px-3 text-xs font-semibold text-black hover:bg-black/25"
+                      className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-edge bg-surface px-3 text-xs font-semibold text-ink transition-colors hover:bg-hover"
                     >
                       <ListEnd className="h-3.5 w-3.5" />
                       Queue
@@ -825,6 +946,7 @@ export function App() {
         onOpenFullLyrics={() => setFullLyricsOpen(true)}
         onOpenQueue={() => setQueueOpen(true)}
         onOpenAudioDsp={() => setAudioDspOpen(true)}
+        onSetPlaybackRate={(rate) => gracePlayerStore.setPlaybackRate(rate)}
         onOpenSleepTimer={() => setSleepTimerOpen(true)}
         onOpenMoreActions={() => {
           if (currentTrack !== null) setActionTrack(currentTrack);
@@ -940,6 +1062,7 @@ export function App() {
         onSelectTab={setSettingsTab}
         onClose={() => setSettingsOpen(false)}
         onTriggerScan={() => void gracePlayerStore.triggerScan()}
+        onClearCache={() => void gracePlayerStore.clearOfflineCache()}
         onSetReplayGainMode={(mode) => gracePlayerStore.setReplayGainMode(mode)}
         onSetPlaybackRate={(rate) => gracePlayerStore.setPlaybackRate(rate)}
         onUpdateLyricsPrefs={(patch) => gracePlayerStore.updateLyricsPrefs(patch)}

@@ -1,10 +1,13 @@
 import {
+  decodeMobileExchangeRequest,
   decodeUpdatePlaybackQueueInput,
   HealthResponse,
+  MobilePairResponse,
   TrackId,
   TrackSearchResponse,
   WsClientMessage,
   WsServerMessage,
+  WsTicketResponse,
 } from "@grace/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -24,6 +27,7 @@ import * as MediaFiles from "../library/MediaFiles.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import * as SyncHub from "../sync/SyncHub.ts";
+import * as HttpConditional from "./HttpConditional.ts";
 
 const runtimeKind = (): "bun" | "node" => ("Bun" in globalThis ? "bun" : "node");
 
@@ -37,12 +41,29 @@ const CreateTokenBody = Schema.Struct({
   label: Schema.optional(Schema.String),
 });
 const decodeCreateTokenBody = Schema.decodeUnknownEffect(CreateTokenBody);
-const MobileExchangeBody = Schema.Struct({
-  code: Schema.String,
-  label: Schema.optional(Schema.String),
-});
-const decodeMobileExchangeBody = Schema.decodeUnknownEffect(MobileExchangeBody);
 const textDecoder = new TextDecoder("utf-8");
+
+const resolveRequestOrigin = (request: HttpServerRequest.HttpServerRequest): string => {
+  const forwardedProto = HttpConditional.readHeaderValue(request.headers, "x-forwarded-proto")
+    ?.split(",")[0]
+    ?.trim();
+  const forwardedHost = HttpConditional.readHeaderValue(request.headers, "x-forwarded-host")
+    ?.split(",")[0]
+    ?.trim();
+  const hostHeader = HttpConditional.readHeaderValue(request.headers, "host");
+  const url = new URL(request.url, "http://grace.local");
+  const proto =
+    forwardedProto !== undefined && forwardedProto.length > 0
+      ? forwardedProto
+      : url.protocol.replace(/:$/u, "");
+  const host =
+    forwardedHost !== undefined && forwardedHost.length > 0
+      ? forwardedHost
+      : hostHeader !== undefined && hostHeader.length > 0
+        ? hostHeader
+        : url.host;
+  return `${proto}://${host}`;
+};
 
 const STATIC_MIME: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
@@ -177,13 +198,17 @@ const apiRoutes = Effect.gen(function* () {
     if (Option.isNone(found)) {
       return json({ error: "track not found" }, 404);
     }
-    const rangeHeader =
-      typeof request.headers.range === "string" ? request.headers.range : undefined;
+    const rangeHeader = HttpConditional.readHeaderValue(request.headers, "range");
+    const ifNoneMatchHeader = HttpConditional.readHeaderValue(request.headers, "if-none-match");
+    const ifRangeHeader = HttpConditional.readHeaderValue(request.headers, "if-range");
     return yield* media.streamTrack({
       relPath: found.value.filePath,
       codec: found.value.track.codec,
       rangeHeader,
       etag: `${found.value.track.id}-${found.value.mtimeMs}`,
+      ifNoneMatchHeader,
+      ifRangeHeader,
+      method: request.method,
     });
   }).pipe(
     Effect.catchTags({
@@ -234,13 +259,11 @@ const apiRoutes = Effect.gen(function* () {
     if (Option.isNone(cover)) {
       return json({ error: "cover not found" }, 404);
     }
-    return HttpServerResponse.uint8Array(cover.value.data, {
-      status: 200,
-      headers: {
-        "content-type": cover.value.mimeType,
-        etag: `"${cover.value.hash}"`,
-        "cache-control": "private, max-age=31536000, immutable",
-      },
+    return HttpConditional.respondWithConditionalBytes(request, {
+      data: cover.value.data,
+      contentType: cover.value.mimeType,
+      etag: cover.value.hash,
+      cacheControl: "private, max-age=31536000, immutable",
     });
   }).pipe(
     Effect.catchTags({
@@ -280,7 +303,10 @@ const apiRoutes = Effect.gen(function* () {
 
   const liveWs = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    const user = yield* auth.authenticateRequest(request);
+    const url = new URL(request.url, "http://grace.local");
+    const user = url.searchParams.has("ticket")
+      ? yield* auth.consumeWsTicket(url.searchParams.get("ticket") ?? "")
+      : yield* auth.authenticateRequest(request);
     const [libStats, queue] = yield* Effect.all([store.stats(), store.getQueue(user.id)]);
     const socket = yield* request.upgrade;
 
@@ -359,6 +385,7 @@ const apiRoutes = Effect.gen(function* () {
         return json({ error: "missing track id" }, 400);
       }
       const trackIds = yield* store.setFavorite(user.id, TrackId.make(rawId), favorite);
+      yield* hub.publishFavorites(user.id, trackIds);
       return json({ trackIds });
     },
     Effect.catchTags({
@@ -425,8 +452,34 @@ const apiRoutes = Effect.gen(function* () {
   const mobileLogin = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
-    const code = yield* auth.issueMobileLoginCode(user);
-    const callbackUrl = `grace://auth/callback?code=${encodeURIComponent(code)}`;
+    const url = new URL(request.url, "http://grace.local");
+    const codeChallenge = url.searchParams.get("code_challenge")?.trim();
+    const codeChallengeMethod = url.searchParams.get("code_challenge_method")?.trim();
+    const state = url.searchParams.get("state")?.trim();
+    if (
+      codeChallengeMethod !== undefined &&
+      codeChallengeMethod.length > 0 &&
+      codeChallengeMethod !== "S256"
+    ) {
+      return json({ error: "unsupported code_challenge_method" }, 400);
+    }
+    if (
+      codeChallengeMethod !== undefined &&
+      codeChallengeMethod.length > 0 &&
+      (codeChallenge === undefined || codeChallenge.length === 0)
+    ) {
+      return json({ error: "missing code_challenge" }, 400);
+    }
+    const issued = yield* auth.issueMobileLoginCode(user, {
+      codeChallenge,
+      codeChallengeMethod,
+      state,
+    });
+    const callbackParams = new URLSearchParams({ code: issued.code });
+    if (state !== undefined && state.length > 0) {
+      callbackParams.set("state", state);
+    }
+    const callbackUrl = `grace://auth/callback?${callbackParams.toString()}`;
     const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -468,10 +521,14 @@ const apiRoutes = Effect.gen(function* () {
   const mobileExchange = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const rawBody = yield* request.json;
-    const parsed = yield* decodeMobileExchangeBody(rawBody);
+    const parsed = yield* decodeMobileExchangeRequest(rawBody);
     const result = yield* auth.exchangeMobileLoginCode(
       parsed.code,
       parsed.label ?? "Android phone",
+      {
+        codeVerifier: parsed.codeVerifier,
+        state: parsed.state,
+      },
     );
     return json({
       token: result.token,
@@ -488,11 +545,64 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const logout = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
+    const authHeader = HttpConditional.readHeaderValue(request.headers, "authorization");
+    if (authHeader !== undefined && /^bearer\s+/iu.test(authHeader)) {
+      const rawToken = authHeader.replace(/^bearer\s+/iu, "").trim();
+      if (rawToken.length > 0) {
+        yield* auth.revokePresentingToken(rawToken);
+      }
+    }
+    return json({ ok: true });
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "auth unavailable" }, 503)),
+    }),
+  );
+
+  const wsTicket = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const issued = yield* auth.issueWsTicket(user);
+    return json(WsTicketResponse.make(issued));
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "auth unavailable" }, 503)),
+    }),
+  );
+
+  const mobilePair = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const issued = yield* auth.issueMobileLoginCode(user);
+    const origin = resolveRequestOrigin(request);
+    const pairUri = `grace://pair?server=${encodeURIComponent(origin)}&code=${encodeURIComponent(issued.code)}`;
+    return json(
+      MobilePairResponse.make({
+        code: issued.code,
+        expiresAtMs: issued.expiresAtMs,
+        pairUri,
+      }),
+    );
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "auth unavailable" }, 503)),
+    }),
+  );
+
   const routes = [
     HttpRouter.route("GET", "/api/health", health),
     HttpRouter.route("GET", "/api/me", me),
     HttpRouter.route("GET", "/api/auth/mobile-login", mobileLogin),
     HttpRouter.route("POST", "/api/auth/mobile-exchange", mobileExchange),
+    HttpRouter.route("POST", "/api/auth/logout", logout),
+    HttpRouter.route("POST", "/api/auth/ws-ticket", wsTicket),
+    HttpRouter.route("POST", "/api/auth/pair", mobilePair),
     HttpRouter.route("GET", "/api/tokens", listTokens),
     HttpRouter.route("POST", "/api/tokens", createToken),
     HttpRouter.route("DELETE", "/api/tokens/:id", deleteToken),

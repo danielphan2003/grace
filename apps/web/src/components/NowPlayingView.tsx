@@ -35,6 +35,7 @@ export interface NowPlayingViewProps {
   readonly onOpenFullLyrics: () => void;
   readonly onOpenQueue: () => void;
   readonly onOpenAudioDsp: () => void;
+  readonly onSetPlaybackRate: (rate: number) => void;
   readonly onOpenSleepTimer: () => void;
   readonly onOpenMoreActions: () => void;
   readonly onClose: () => void;
@@ -47,6 +48,8 @@ export interface NowPlayingViewProps {
   readonly onToggleFavorite: () => void;
   readonly onCoverImageLoad: (image: HTMLImageElement) => void;
 }
+
+const SPEED_CYCLE = [1, 1.25, 1.5, 2, 0.75] as const;
 
 const MOBILE_QUERY = "(max-width: 767px)";
 
@@ -68,6 +71,7 @@ export function NowPlayingView({
   onOpenFullLyrics,
   onOpenQueue,
   onOpenAudioDsp,
+  onSetPlaybackRate,
   onOpenSleepTimer,
   onOpenMoreActions,
   onClose,
@@ -86,8 +90,6 @@ export function NowPlayingView({
     () => false,
   );
 
-  if (!open) return null;
-
   const track = state.currentTrack;
   const isFavorite = track !== null && state.favoriteIds.has(track.id);
   const sampleRateLabel = formatSampleRate(track?.sampleRateHz);
@@ -104,6 +106,11 @@ export function NowPlayingView({
     track !== null && (state.repeatMode !== "off" || state.queueIndex < state.queue.length - 1);
 
   const speedLabel = `${state.audio.playbackRate.toFixed(2).replace(/\.00$/u, "").replace(/0$/u, "")}x`;
+  const cycleSpeed = () => {
+    const idx = SPEED_CYCLE.findIndex((rate) => Math.abs(rate - state.audio.playbackRate) < 0.01);
+    const nextRate = SPEED_CYCLE[(idx + 1) % SPEED_CYCLE.length] ?? 1;
+    onSetPlaybackRate(nextRate);
+  };
 
   if (!isMobileViewport) {
     return (
@@ -111,7 +118,14 @@ export function NowPlayingView({
       <div
         role="region"
         aria-label="Now playing"
-        className="grace-now-playing-backdrop fixed inset-x-0 top-0 bottom-[80px] z-30 flex flex-col overflow-hidden"
+        aria-hidden={!open}
+        inert={!open}
+        className={cn(
+          "grace-now-playing-backdrop fixed inset-x-0 top-0 bottom-[80px] z-30 flex flex-col overflow-hidden transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)]",
+          open
+            ? "pointer-events-auto translate-y-0 opacity-100"
+            : "pointer-events-none translate-y-8 opacity-0",
+        )}
       >
         {track?.coverHash !== undefined ? (
           <div
@@ -227,8 +241,8 @@ export function NowPlayingView({
   return (
     <Dialog.Root open={open} onOpenChange={(next) => (!next ? onClose() : undefined)}>
       <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-40 bg-black/85 md:hidden" />
-        <Dialog.Popup className="grace-now-playing-backdrop fixed inset-0 z-50 flex h-dvh w-full flex-col overflow-hidden text-white outline-none md:hidden">
+        <Dialog.Backdrop className="fixed inset-0 z-40 bg-black/85 transition-opacity duration-200 data-ending-style:opacity-0 data-starting-style:opacity-0 md:hidden" />
+        <Dialog.Popup className="grace-now-playing-backdrop fixed inset-0 z-50 flex h-dvh w-full flex-col overflow-hidden text-white outline-none transition-[transform,opacity] duration-250 ease-[cubic-bezier(0.32,0.72,0,1)] data-ending-style:translate-y-8 data-ending-style:opacity-0 data-starting-style:translate-y-8 data-starting-style:opacity-0 md:hidden">
           {track?.coverHash !== undefined ? (
             <div
               aria-hidden="true"
@@ -488,8 +502,8 @@ export function NowPlayingView({
 
               <button
                 type="button"
-                aria-label={`Playback speed ${speedLabel}`}
-                onClick={onOpenAudioDsp}
+                aria-label={`Cycle playback speed (currently ${speedLabel})`}
+                onClick={cycleSpeed}
                 className={cn(
                   "flex min-h-[44px] cursor-pointer flex-col items-center justify-center gap-0.5 rounded-xl border-0 bg-transparent text-[10px] font-medium tabular-nums transition-colors",
                   Math.abs(state.audio.playbackRate - 1) > 0.01

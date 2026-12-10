@@ -8,6 +8,7 @@
       --color-surface: #f4f4f5;
       --color-elevated: #ffffff;
       --color-card: #ffffff;
+      --color-grouped-card: #f4f4f5;
       --color-hover: rgba(24, 24, 27, 0.05);
       --color-active: rgba(27, 78, 216, 0.12);
       --color-edge: #e4e4e7;
@@ -29,6 +30,7 @@
       --color-surface: rgba(255, 255, 255, 0.04);
       --color-elevated: #141414;
       --color-card: #111111;
+      --color-grouped-card: #17171a;
       --color-hover: rgba(255, 255, 255, 0.05);
       --color-active: rgba(255, 255, 255, 0.09);
       --color-edge: rgba(255, 255, 255, 0.08);
@@ -50,6 +52,7 @@
       --color-surface: #f6ecf7;
       --color-elevated: #fdfafd;
       --color-card: #fdfafd;
+      --color-grouped-card: #f6ecf7;
       --color-hover: rgba(80, 24, 84, 0.06);
       --color-active: rgba(219, 39, 119, 0.14);
       --color-edge: #ebdeea;
@@ -71,6 +74,7 @@
       --color-surface: #251f29;
       --color-elevated: #211b26;
       --color-card: #221d26;
+      --color-grouped-card: #221d26;
       --color-hover: #2c212b;
       --color-active: #362734;
       --color-edge: #302b35;
@@ -92,6 +96,7 @@
       --color-surface: #ebe8f0;
       --color-elevated: #fafafc;
       --color-card: #fafafc;
+      --color-grouped-card: #ebe8f0;
       --color-hover: rgba(222, 216, 237, 0.45);
       --color-active: rgba(212, 204, 233, 0.55);
       --color-edge: #d7d2de;
@@ -113,6 +118,7 @@
       --color-surface: #292438;
       --color-elevated: #231f2f;
       --color-card: #242031;
+      --color-grouped-card: #242031;
       --color-hover: #302a45;
       --color-active: #3b3256;
       --color-edge: #3c364e;
@@ -134,6 +140,7 @@
       --color-surface: #e1e9ef;
       --color-elevated: #f9fafb;
       --color-card: #f9fafb;
+      --color-grouped-card: #e1e9ef;
       --color-hover: rgba(205, 222, 235, 0.45);
       --color-active: rgba(190, 212, 229, 0.55);
       --color-edge: #ced4dc;
@@ -155,6 +162,7 @@
       --color-surface: #222c38;
       --color-elevated: #1a2530;
       --color-card: #1c2631;
+      --color-grouped-card: #1c2631;
       --color-hover: #223545;
       --color-active: #294155;
       --color-edge: #334454;
@@ -176,6 +184,7 @@
       --color-surface: #e0ebe5;
       --color-elevated: #f8fbf9;
       --color-card: #f8fbf9;
+      --color-grouped-card: #e0ebe5;
       --color-hover: rgba(202, 224, 213, 0.45);
       --color-active: rgba(186, 215, 201, 0.55);
       --color-edge: #cbd5d1;
@@ -197,6 +206,7 @@
       --color-surface: #23332b;
       --color-elevated: #1c2c24;
       --color-card: #1e2d25;
+      --color-grouped-card: #1e2d25;
       --color-hover: #253e31;
       --color-active: #2b4c3a;
       --color-edge: #344b3f;
@@ -218,6 +228,7 @@
       --color-surface: #f0e7e2;
       --color-elevated: #fbfaf9;
       --color-card: #fbfaf9;
+      --color-grouped-card: #f0e7e2;
       --color-hover: rgba(234, 216, 207, 0.45);
       --color-active: rgba(229, 204, 192, 0.55);
       --color-edge: #ddd2ce;
@@ -239,6 +250,7 @@
       --color-surface: #382a24;
       --color-elevated: #31231d;
       --color-card: #31241f;
+      --color-grouped-card: #31241f;
       --color-hover: #463024;
       --color-active: #553a2b;
       --color-edge: #523d32;

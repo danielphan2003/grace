@@ -94,6 +94,7 @@ class GracePlayerStore {
   private sleepInterval: ReturnType<typeof setInterval> | null = null;
   private sleepDeadlineMs: number | null = null;
   private unshuffledQueue: ReadonlyArray<Track> | null = null;
+  private pendingRemoteQueue: PlaybackQueueState | null = null;
   private shuffleSalt = 17;
   private initialized = false;
   private state: GracePlayerState;
@@ -163,9 +164,101 @@ class GracePlayerStore {
       onNext: () => this.advanceNext(),
       onSeek: (ms) => this.seekTo(ms),
     });
+    void this.hydrateCache();
     void this.refreshLibrary("");
     void this.refreshFavorites();
     this.connectWebSocket();
+  }
+
+  private async hydrateCache(): Promise<void> {
+    await this.cache.hydrate();
+    this.setState({
+      cachedTrackCount: this.cache.getCachedCount(),
+      cachedBytes: this.cache.getCachedBytes(),
+      cachedTrackIds: this.cache.getCachedTrackIds(),
+      cacheStorageMode: this.cache.getStorageMode(),
+    });
+  }
+
+  async clearOfflineCache(): Promise<void> {
+    await this.cache.clear();
+    this.setState({
+      cachedTrackCount: this.cache.getCachedCount(),
+      cachedBytes: this.cache.getCachedBytes(),
+      cachedTrackIds: this.cache.getCachedTrackIds(),
+      cacheStorageMode: this.cache.getStorageMode(),
+      statusMessage: "Offline audio cache cleared.",
+    });
+  }
+
+  private applyRemoteQueue(
+    remoteQueue: PlaybackQueueState,
+    tracksOverride?: ReadonlyArray<Track>,
+    forceApply = false,
+  ): void {
+    if (!forceApply && remoteQueue.revision <= this.state.queueRevision) return;
+
+    const libraryTracks = tracksOverride ?? this.state.tracks;
+    if (libraryTracks.length === 0) {
+      if (remoteQueue.trackIds.length > 0) {
+        this.pendingRemoteQueue = remoteQueue;
+      }
+      this.setState({ queueRevision: remoteQueue.revision });
+      return;
+    }
+
+    const trackById = new Map(libraryTracks.map((track) => [track.id, track]));
+    const resolvedTracks = remoteQueue.trackIds
+      .map((id) => trackById.get(id))
+      .filter((track): track is Track => track !== undefined);
+
+    if (this.state.audio.isPlaying && this.state.currentTrack !== null) {
+      const activeIdx = resolvedTracks.findIndex((t) => t.id === this.state.currentTrack?.id);
+      if (resolvedTracks.length > 0 && activeIdx >= 0) {
+        this.setState({
+          queue: resolvedTracks,
+          queueIndex: activeIdx,
+          queueRevision: remoteQueue.revision,
+        });
+      } else {
+        this.setState({ queueRevision: remoteQueue.revision });
+      }
+      return;
+    }
+
+    if (resolvedTracks.length === 0) {
+      this.setState({
+        ...(remoteQueue.trackIds.length === 0 && this.state.currentTrack === null
+          ? { queue: [], queueIndex: -1 }
+          : {}),
+        queueRevision: remoteQueue.revision,
+      });
+      return;
+    }
+
+    const nextIdx = Math.max(0, Math.min(resolvedTracks.length - 1, remoteQueue.currentIndex));
+    const nextTrack = resolvedTracks[nextIdx] ?? null;
+    const trackChanged = nextTrack?.id !== this.state.currentTrack?.id;
+    this.unshuffledQueue = null;
+
+    this.setState({
+      queue: resolvedTracks,
+      queueIndex: nextIdx,
+      currentTrack: nextTrack,
+      queueSourceLabel: "Synced queue",
+      queueRevision: remoteQueue.revision,
+      ...(trackChanged
+        ? {
+            lyrics: null,
+            activeLyric: EMPTY_LYRIC_POS,
+            lyricsOffsetMs: 0,
+          }
+        : {}),
+    });
+
+    if (trackChanged && nextTrack !== null) {
+      void this.loadLyricsFor(nextTrack);
+    }
   }
 
   private connectWebSocket(): void {
@@ -187,14 +280,22 @@ class GracePlayerStore {
         try {
           const parsed = JSON.parse(event.data) as {
             readonly _tag?: string;
+            readonly type?: string;
             readonly queue?: PlaybackQueueState;
+            readonly trackIds?: ReadonlyArray<TrackId>;
           };
           if (parsed._tag === "Hello" && parsed.queue !== undefined) {
-            this.setState({ queueRevision: parsed.queue.revision });
+            this.applyRemoteQueue(parsed.queue);
           } else if (parsed._tag === "QueueUpdated" && parsed.queue !== undefined) {
-            this.setState({ queueRevision: parsed.queue.revision });
+            this.applyRemoteQueue(parsed.queue);
           } else if (parsed._tag === "LibraryUpdated") {
             void this.refreshLibrary(this.state.query);
+          } else if (parsed.type === "FavoritesUpdated" || parsed._tag === "FavoritesUpdated") {
+            if (Array.isArray(parsed.trackIds)) {
+              this.setState({ favoriteIds: new Set(parsed.trackIds) });
+            } else {
+              void this.refreshFavorites();
+            }
           }
         } catch {
           // Ignore malformed server frames.
@@ -345,6 +446,11 @@ class GracePlayerStore {
         stats: statsJson,
         statusMessage: null,
       });
+      if (this.pendingRemoteQueue !== null) {
+        const pending = this.pendingRemoteQueue;
+        this.pendingRemoteQueue = null;
+        this.applyRemoteQueue(pending, tracksJson.tracks, true);
+      }
     } catch {
       this.setState({ statusMessage: "Server unreachable. Cached playback remains available." });
     }
@@ -680,9 +786,11 @@ class GracePlayerStore {
     if (this.state.audio.isPlaying) {
       this.engine.pause();
       this.syncQueueToServer(this.state.queueIndex, false);
-    } else {
+    } else if (this.engine.getLoadedTrackId() === this.state.currentTrack.id) {
       this.engine.resume();
       this.syncQueueToServer(this.state.queueIndex, true);
+    } else {
+      void this.playQueueAt(Math.max(0, this.state.queueIndex));
     }
   }
 

@@ -1,6 +1,7 @@
 import { coverGradientPalette, coverMonogram } from "@grace/client-runtime";
+import { Image } from "expo-image";
 import { useState } from "react";
-import { Image, Text, View } from "react-native";
+import { Text, View } from "react-native";
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 
 import { cn } from "../lib/cn.ts";
@@ -36,10 +37,11 @@ export function CoverArt({
   monogramClassName,
   className,
 }: CoverArtProps) {
-  const [failedHash, setFailedHash] = useState<string | null>(null);
+  const errorKey = `${coverHash ?? ""}:${authToken}`;
+  const [failedKey, setFailedKey] = useState<string | null>(null);
   const uri = buildCoverUri(serverUrl, coverHash);
   const headers = buildAuthHeaders(authToken);
-  const showImage = uri !== null && failedHash !== coverHash;
+  const showImage = uri !== null && failedKey !== errorKey;
 
   const sizeStyle = size !== undefined ? { width: size, height: size } : undefined;
 
@@ -47,10 +49,12 @@ export function CoverArt({
     return (
       <Image
         source={headers !== undefined ? { uri, headers } : { uri }}
-        resizeMode="cover"
-        onError={() => setFailedHash(coverHash ?? null)}
-        style={sizeStyle}
-        className={cn("h-full w-full", className)}
+        contentFit="cover"
+        cachePolicy="memory-disk"
+        transition={180}
+        onError={() => setFailedKey(errorKey)}
+        style={[{ width: "100%", height: "100%" }, sizeStyle]}
+        {...(className !== undefined ? { className } : {})}
       />
     );
   }
@@ -83,7 +87,10 @@ export function CoverArt({
       </Svg>
       <Text
         numberOfLines={1}
-        className={cn("font-semibold tracking-tight text-white/85", monogramClassName ?? "text-xl")}
+        className={cn(
+          "font-grace-bold tracking-tight text-white/85",
+          monogramClassName ?? "text-xl",
+        )}
       >
         {coverMonogram(seedText)}
       </Text>

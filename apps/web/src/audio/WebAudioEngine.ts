@@ -143,6 +143,10 @@ export class WebAudioEngine {
     }
   }
 
+  getLoadedTrackId(): TrackId | null {
+    return this.currentBuffer !== null ? (this.currentTrack?.id ?? null) : null;
+  }
+
   getPositionMs(): number {
     if (this.currentBuffer === null) return Math.round(this.offsetSec * 1_000);
     if (!this.isPlaying || this.ctx === null) {

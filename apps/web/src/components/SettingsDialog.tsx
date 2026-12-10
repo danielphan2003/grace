@@ -1,4 +1,4 @@
-// @effect-diagnostics globalFetch:off -- Settings dialog calls same-origin /api/tokens endpoints from browser UI.
+// @effect-diagnostics globalFetch:off globalDate:off -- Settings dialog calls same-origin /api/tokens and /api/auth/pair endpoints and ticks pairing countdown in browser UI.
 import { Dialog } from "@base-ui/react/dialog";
 import {
   Check,
@@ -22,6 +22,7 @@ import {
   Settings,
   Shuffle,
   SlidersHorizontal,
+  Smartphone,
   Sun,
   Trash2,
   X,
@@ -55,6 +56,7 @@ export interface SettingsDialogProps {
   readonly onSelectTab: (tab: SettingsTab) => void;
   readonly onClose: () => void;
   readonly onTriggerScan: () => void;
+  readonly onClearCache: () => void;
   readonly onSetReplayGainMode: (mode: ReplayGainMode) => void;
   readonly onSetPlaybackRate: (rate: number) => void;
   readonly onUpdateLyricsPrefs: (patch: Partial<LyricsDisplayPrefs>) => void;
@@ -206,13 +208,39 @@ interface ApiTokenRecord {
   readonly lastUsedAtMs: number | null;
 }
 
+interface PairCodeState {
+  readonly code: string;
+  readonly expiresAtMs: number;
+  readonly pairUri: string;
+}
+
+const formatTokenDate = (ms: number): string =>
+  new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(ms);
+
+const formatCountdown = (remainingMs: number): string => {
+  if (remainingMs <= 0) return "Expired";
+  const totalSec = Math.ceil(remainingMs / 1_000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+};
+
 function MobileTokensSection() {
   const [tokens, setTokens] = useState<ReadonlyArray<ApiTokenRecord>>([]);
   const [label, setLabel] = useState("Android phone");
   const [freshToken, setFreshToken] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<"server" | "pair" | "token" | null>(null);
+  const [pairState, setPairState] = useState<PairCodeState | null>(null);
+  const [pairNowMs, setPairNowMs] = useState(() => Date.now());
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const serverUrl = typeof window !== "undefined" ? window.location.origin : "";
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- loads revocable mobile API tokens from the Grace server when the Sync & cache panel mounts
   useEffect(() => {
@@ -232,10 +260,59 @@ function MobileTokensSection() {
     };
   }, []);
 
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- ticks a 1-second interval while a short-lived mobile pairing code is active to update its expiry countdown
+  useEffect(() => {
+    if (pairState === null) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setPairNowMs(now);
+      if (now >= pairState.expiresAtMs) {
+        window.clearInterval(timer);
+      }
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [pairState]);
+
+  const copyValue = (key: "server" | "pair" | "token", value: string) => {
+    void navigator.clipboard.writeText(value).then(() => setCopiedKey(key));
+  };
+
+  const handleCreatePairCode = async () => {
+    setPairingBusy(true);
+    setError(null);
+    setCopiedKey(null);
+    try {
+      const res = await fetch("/api/auth/pair", { method: "POST" });
+      if (!res.ok) {
+        setError(`Could not generate pairing link (${res.status})`);
+        return;
+      }
+      const created = (await res.json()) as {
+        readonly code: string;
+        readonly expiresAtMs: number;
+        readonly pairUri?: string;
+      };
+      const pairUri =
+        typeof created.pairUri === "string" && created.pairUri.length > 0
+          ? created.pairUri
+          : `grace://pair?server=${encodeURIComponent(serverUrl)}&code=${encodeURIComponent(created.code)}`;
+      setPairNowMs(Date.now());
+      setPairState({
+        code: created.code,
+        expiresAtMs: created.expiresAtMs,
+        pairUri,
+      });
+    } catch {
+      setError("Server unreachable.");
+    } finally {
+      setPairingBusy(false);
+    }
+  };
+
   const handleGenerate = async () => {
     setBusy(true);
     setError(null);
-    setCopied(false);
+    setCopiedKey(null);
     try {
       const res = await fetch("/api/tokens", {
         method: "POST",
@@ -274,24 +351,102 @@ function MobileTokensSection() {
       const res = await fetch(`/api/tokens/${encodeURIComponent(id)}`, { method: "DELETE" });
       if (res.ok) {
         setTokens((prev) => prev.filter((item) => item.id !== id));
+        setConfirmRevokeId(null);
+      } else {
+        setError(`Could not revoke token (${res.status})`);
       }
     } catch {
       setError("Could not revoke token.");
     }
   };
 
-  const handleCopy = () => {
-    if (freshToken === null) return;
-    void navigator.clipboard.writeText(freshToken).then(() => setCopied(true));
-  };
+  const pairRemainingMs = pairState !== null ? Math.max(0, pairState.expiresAtMs - pairNowMs) : 0;
+  const pairExpired = pairState !== null && pairRemainingMs <= 0;
 
   return (
     <section>
       <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-ink">Mobile app access</h3>
       <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
         <SettingRow
+          title="Server URL"
+          description="Copy this origin URL when setting up Grace on your phone."
+        >
+          <div className="flex items-center gap-2">
+            <code className="max-w-[200px] truncate rounded-lg border border-edge bg-surface px-2.5 py-1.5 font-mono text-xs text-ink">
+              {serverUrl}
+            </code>
+            <button
+              type="button"
+              onClick={() => copyValue("server", serverUrl)}
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-2.5 text-xs font-medium text-ink transition-colors hover:bg-hover"
+            >
+              {copiedKey === "server" ? (
+                <Check className="h-3.5 w-3.5 text-live" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+              <span>{copiedKey === "server" ? "Copied" : "Copy"}</span>
+            </button>
+          </div>
+        </SettingRow>
+
+        <SettingRow
+          title="One-tap mobile pairing"
+          description="Generate a short-lived pairing link for the Grace Android app."
+        >
+          <button
+            type="button"
+            disabled={pairingBusy}
+            onClick={() => void handleCreatePairCode()}
+            className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-3 text-xs font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
+          >
+            <Smartphone className="h-3.5 w-3.5" />
+            <span>
+              {pairingBusy ? "Generating..." : pairState !== null ? "New pair link" : "Pair device"}
+            </span>
+          </button>
+        </SettingRow>
+
+        {pairState !== null ? (
+          <div className="space-y-2.5 px-4 py-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-ink-secondary">
+                Pair code:{" "}
+                <strong className="font-mono tracking-wider text-ink">{pairState.code}</strong>
+              </span>
+              <span
+                className={cn(
+                  "font-medium tabular-nums",
+                  pairExpired ? "text-red-500" : "text-ink-muted",
+                )}
+              >
+                {pairExpired ? "Expired" : `Expires in ${formatCountdown(pairRemainingMs)}`}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <code className="flex-1 truncate rounded-lg border border-edge bg-surface px-2.5 py-2 font-mono text-xs text-ink">
+                {pairState.pairUri}
+              </code>
+              <button
+                type="button"
+                disabled={pairExpired}
+                onClick={() => copyValue("pair", pairState.pairUri)}
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-2.5 text-xs font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
+              >
+                {copiedKey === "pair" ? (
+                  <Check className="h-3.5 w-3.5 text-live" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                <span>{copiedKey === "pair" ? "Copied" : "Copy link"}</span>
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        <SettingRow
           title="Generate mobile token"
-          description="Create a revocable Bearer token for the Grace Android app."
+          description="Create a revocable Bearer token for manual setup."
         >
           <div className="flex items-center gap-2">
             <input
@@ -305,7 +460,7 @@ function MobileTokensSection() {
               type="button"
               disabled={busy}
               onClick={() => void handleGenerate()}
-              className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-3 text-xs font-medium text-ink hover:bg-hover disabled:opacity-50"
+              className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-3 text-xs font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
             >
               <KeyRound className="h-3.5 w-3.5" />
               <span>{busy ? "Creating..." : "Create token"}</span>
@@ -324,35 +479,67 @@ function MobileTokensSection() {
               </code>
               <button
                 type="button"
-                onClick={handleCopy}
-                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-2.5 text-xs font-medium text-ink hover:bg-hover"
+                onClick={() => copyValue("token", freshToken)}
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-2.5 text-xs font-medium text-ink transition-colors hover:bg-hover"
               >
-                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                <span>{copied ? "Copied" : "Copy"}</span>
+                {copiedKey === "token" ? (
+                  <Check className="h-3.5 w-3.5 text-live" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                <span>{copiedKey === "token" ? "Copied" : "Copy"}</span>
               </button>
             </div>
           </div>
         ) : null}
 
-        {error !== null ? <div className="px-4 py-2.5 text-xs text-red-400">{error}</div> : null}
+        {error !== null ? <div className="px-4 py-2.5 text-xs text-red-500">{error}</div> : null}
 
-        {tokens.map((item) => (
-          <SettingRow
-            key={item.id}
-            title={item.label}
-            description={item.lastUsedAtMs !== null ? "Active device token" : "Not used yet"}
-          >
-            <button
-              type="button"
-              aria-label={`Revoke ${item.label}`}
-              onClick={() => void handleRevoke(item.id)}
-              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-edge bg-surface px-2.5 text-xs font-medium text-ink-secondary hover:bg-hover hover:text-ink"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>Revoke</span>
-            </button>
-          </SettingRow>
-        ))}
+        {tokens.length === 0 ? (
+          <div className="px-4 py-4 text-xs text-ink-muted">
+            No mobile tokens created yet. Pair your phone or create a token above.
+          </div>
+        ) : (
+          tokens.map((item) => {
+            const isConfirming = confirmRevokeId === item.id;
+            const dateMeta =
+              item.lastUsedAtMs !== null
+                ? `Created ${formatTokenDate(item.createdAtMs)} · Last used ${formatTokenDate(item.lastUsedAtMs)}`
+                : `Created ${formatTokenDate(item.createdAtMs)} · Never used`;
+            return (
+              <SettingRow key={item.id} title={item.label} description={dateMeta}>
+                {isConfirming ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleRevoke(item.id)}
+                      className="inline-flex h-8 cursor-pointer items-center rounded-lg border border-red-500/40 bg-red-500/15 px-2.5 text-xs font-semibold text-red-500 transition-colors hover:bg-red-500/25"
+                    >
+                      Confirm revoke
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRevokeId(null)}
+                      className="inline-flex h-8 cursor-pointer items-center rounded-lg border border-edge bg-surface px-2.5 text-xs font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    aria-label={`Revoke ${item.label}`}
+                    onClick={() => setConfirmRevokeId(item.id)}
+                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-edge bg-surface px-2.5 text-xs font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Revoke</span>
+                  </button>
+                )}
+              </SettingRow>
+            );
+          })
+        )}
       </div>
     </section>
   );
@@ -365,6 +552,7 @@ export function SettingsDialog({
   onSelectTab,
   onClose,
   onTriggerScan,
+  onClearCache,
   onSetReplayGainMode,
   onSetPlaybackRate,
   onUpdateLyricsPrefs,
@@ -376,6 +564,9 @@ export function SettingsDialog({
   const appearance = useSyncExternalStore(appearanceStore.subscribe, appearanceStore.getSnapshot);
   const resolvedAppearance = resolveAppearance(appearance.mode);
   const [filter, setFilter] = useState("");
+  const isApplePlatform =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/iu.test(navigator.platform || navigator.userAgent);
 
   const normalizedFilter = filter.trim().toLowerCase();
   const isLive = state.wsStatus === "live";
@@ -395,10 +586,10 @@ export function SettingsDialog({
       }}
     >
       <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px]" />
-        <Dialog.Popup className="fixed inset-0 z-50 flex h-dvh w-full flex-col overflow-hidden bg-elevated text-ink outline-none md:inset-auto md:top-1/2 md:left-1/2 md:h-[min(640px,86dvh)] md:w-[min(920px,94vw)] md:-translate-x-1/2 md:-translate-y-1/2 md:flex-row md:rounded-xl md:border md:border-edge-strong md:shadow-[0_28px_90px_rgba(0,0,0,0.45)]">
+        <Dialog.Backdrop className="dialog-backdrop fixed inset-0 z-50 transition-opacity duration-200 data-ending-style:opacity-0 data-starting-style:opacity-0" />
+        <Dialog.Popup className="dialog-glass fixed inset-0 z-50 flex h-dvh w-full flex-col overflow-hidden text-ink outline-none transition-[opacity,scale,translate] duration-200 ease-out data-ending-style:opacity-0 data-starting-style:opacity-0 max-md:data-ending-style:translate-y-4 max-md:data-starting-style:translate-y-4 md:inset-auto md:top-1/2 md:left-1/2 md:h-[min(640px,86dvh)] md:w-[min(920px,94vw)] md:-translate-x-1/2 md:-translate-y-1/2 md:flex-row md:rounded-xl md:border md:border-edge-strong md:data-ending-style:scale-[0.98] md:data-starting-style:scale-[0.98]">
           {/* Left Settings Rail (modeled on T3 Code's Settings sidebar) */}
-          <aside className="flex shrink-0 flex-col border-b border-edge bg-sidebar md:w-[224px] md:border-r md:border-b-0">
+          <aside className="flex shrink-0 flex-col border-b border-edge bg-sidebar/85 md:w-[224px] md:border-r md:border-b-0">
             <div className="hidden p-3 md:block">
               <label className="relative flex items-center" aria-label="Search settings">
                 <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-ink-muted" />
@@ -466,7 +657,7 @@ export function SettingsDialog({
           </aside>
 
           {/* Right Settings Content Pane */}
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas/85">
             <div className="flex h-12 shrink-0 items-center justify-between border-b border-edge px-5 md:px-6">
               <Dialog.Title className="m-0 flex items-center gap-2 text-[13px] font-medium text-ink-muted">
                 <span>Settings</span>
@@ -557,7 +748,7 @@ export function SettingsDialog({
                       <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
                         <SettingRow title="Command palette & search">
                           <kbd className="rounded-md border border-edge bg-surface px-2 py-1 text-[11px] font-medium text-ink-secondary">
-                            Ctrl K
+                            {isApplePlatform ? "⌘ K" : "Ctrl K"}
                           </kbd>
                         </SettingRow>
                         <SettingRow title="Play or pause">
@@ -567,7 +758,7 @@ export function SettingsDialog({
                         </SettingRow>
                         <SettingRow title="Open settings">
                           <kbd className="rounded-md border border-edge bg-surface px-2 py-1 text-[11px] font-medium text-ink-secondary">
-                            Ctrl ,
+                            {isApplePlatform ? "⌘ ," : "Ctrl ,"}
                           </kbd>
                         </SettingRow>
                       </div>
@@ -1053,9 +1244,20 @@ export function SettingsDialog({
                           </span>
                         </SettingRow>
                         <SettingRow title="Cached songs">
-                          <span className="text-xs font-medium tabular-nums text-ink">
-                            {state.cachedTrackCount} cached ({formatBytes(state.cachedBytes)})
-                          </span>
+                          <div className="flex items-center gap-3">
+                            <span className="text-xs font-medium tabular-nums text-ink">
+                              {state.cachedTrackCount} cached ({formatBytes(state.cachedBytes)})
+                            </span>
+                            <button
+                              type="button"
+                              disabled={state.cachedTrackCount === 0 && state.cachedBytes === 0}
+                              onClick={onClearCache}
+                              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-2.5 text-xs font-medium text-ink transition-colors hover:bg-hover disabled:cursor-default disabled:opacity-45"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              <span>Clear cache</span>
+                            </button>
+                          </div>
                         </SettingRow>
                         <SettingRow title="Storage backend">
                           <span className="text-xs text-ink-secondary">{storageLabel}</span>

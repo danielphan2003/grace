@@ -9,6 +9,7 @@ import {
   GRACE_BUILT_IN_THEMES,
   GRACE_EXTRA_UNIWIND_THEMES,
   type GraceResolvedAppearance,
+  type GraceThemeId,
   type GraceThemeTokens,
 } from "../../../packages/client-runtime/src/theme.ts";
 
@@ -19,13 +20,29 @@ const GENERATED_NAMES_PATH = NodePath.resolve(
   "../generated-uniwind-theme-names.json",
 );
 
-const toCssVars = (tokens: GraceThemeTokens): ReadonlyArray<readonly [string, string]> => [
+const getGroupedCardColor = (
+  themeId: GraceThemeId,
+  appearance: GraceResolvedAppearance,
+  tokens: GraceThemeTokens,
+): string => {
+  if (themeId === "t3-code") {
+    return appearance === "dark" ? "#17171a" : "#f4f4f5";
+  }
+  return appearance === "dark" ? tokens.card : tokens.surface;
+};
+
+const toCssVars = (
+  themeId: GraceThemeId,
+  appearance: GraceResolvedAppearance,
+  tokens: GraceThemeTokens,
+): ReadonlyArray<readonly [string, string]> => [
   ["--color-canvas", tokens.canvas],
   ["--color-sidebar", tokens.sidebar],
   ["--color-deck", tokens.deck],
   ["--color-surface", tokens.surface],
   ["--color-elevated", tokens.elevated],
   ["--color-card", tokens.card],
+  ["--color-grouped-card", getGroupedCardColor(themeId, appearance, tokens)],
   ["--color-hover", tokens.hover],
   ["--color-active", tokens.active],
   ["--color-edge", tokens.border],
@@ -46,7 +63,9 @@ for (const preset of GRACE_BUILT_IN_THEMES) {
   for (const appearance of APPEARANCES) {
     const variantName = getUniwindThemeName(preset.id, appearance);
     const tokens = getNativeThemeTokens(preset.id, appearance);
-    const lines = toCssVars(tokens).map(([name, value]) => `      ${name}: ${value};`);
+    const lines = toCssVars(preset.id, appearance, tokens).map(
+      ([name, value]) => `      ${name}: ${value};`,
+    );
     blocks.push(`    @variant ${variantName} {\n${lines.join("\n")}\n    }`);
   }
 }

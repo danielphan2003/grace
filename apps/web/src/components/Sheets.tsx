@@ -79,13 +79,17 @@ export function QueueSheet({
         track.artist.toLowerCase().includes(q),
     );
 
+  const backdropClass =
+    "dialog-backdrop fixed inset-0 z-50 transition-opacity duration-200 data-ending-style:opacity-0 data-starting-style:opacity-0";
+  const popupClass =
+    "dialog-glass fixed inset-x-0 bottom-0 z-50 mx-auto flex h-[86dvh] w-full max-w-2xl flex-col rounded-t-3xl border border-edge-strong text-ink outline-none transition-[opacity,scale,translate] duration-200 ease-out data-ending-style:opacity-0 data-starting-style:opacity-0 max-md:data-ending-style:translate-y-6 max-md:data-starting-style:translate-y-6 md:inset-y-8 md:h-auto md:rounded-3xl md:data-ending-style:scale-[0.98] md:data-starting-style:scale-[0.98]";
+
   return (
     <Dialog.Root open={open} onOpenChange={(next) => (!next ? onClose() : undefined)}>
       <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs" />
-        <Dialog.Popup className="fixed inset-x-0 bottom-0 z-50 mx-auto flex h-[86dvh] w-full max-w-2xl flex-col rounded-t-3xl border border-white/[0.1] bg-[#121316] text-ink shadow-2xl outline-none md:inset-y-8 md:h-auto md:rounded-3xl">
-          {/* Header matching Symfonium Up Next */}
-          <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] px-5 py-4">
+        <Dialog.Backdrop className={backdropClass} />
+        <Dialog.Popup className={popupClass}>
+          <div className="flex shrink-0 items-center justify-between border-b border-edge px-5 py-4">
             <div className="min-w-0">
               <Dialog.Title className="m-0 text-base font-bold text-ink">Up next</Dialog.Title>
               <p className="m-0 mt-0.5 text-xs tabular-nums text-ink-secondary">
@@ -101,9 +105,7 @@ export function QueueSheet({
                 size="icon"
                 aria-label={state.shuffle ? "Disable shuffle" : "Enable shuffle"}
                 onClick={onToggleShuffle}
-                className={
-                  state.shuffle ? "text-[rgb(var(--grace-accent-rgb))]" : "text-ink-secondary"
-                }
+                className={state.shuffle ? "text-accent" : "text-ink-secondary"}
               >
                 <Shuffle className="h-4 w-4" />
               </Button>
@@ -112,11 +114,7 @@ export function QueueSheet({
                 size="icon"
                 aria-label={`Repeat: ${state.repeatMode}`}
                 onClick={onCycleRepeat}
-                className={
-                  state.repeatMode !== "off"
-                    ? "text-[rgb(var(--grace-accent-rgb))]"
-                    : "text-ink-secondary"
-                }
+                className={state.repeatMode !== "off" ? "text-accent" : "text-ink-secondary"}
               >
                 {state.repeatMode === "one" ? (
                   <Repeat1 className="h-4 w-4" />
@@ -131,7 +129,7 @@ export function QueueSheet({
                 title="Clear queue"
                 disabled={state.queue.length === 0}
                 onClick={onClearQueue}
-                className="text-ink-secondary hover:text-red-400"
+                className="text-ink-secondary hover:text-red-500"
               >
                 <Trash2 className="h-4 w-4" />
               </Button>
@@ -141,9 +139,8 @@ export function QueueSheet({
             </div>
           </div>
 
-          {/* Source pill + Queue search */}
           <div className="flex shrink-0 items-center gap-2 px-5 py-3">
-            <span className="shrink-0 rounded-full border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-ink-secondary">
+            <span className="shrink-0 rounded-full border border-edge bg-surface px-3 py-1.5 text-xs font-medium text-ink-secondary">
               {state.queueSourceLabel}
             </span>
             <label className="relative flex flex-1 items-center" aria-label="Filter queue">
@@ -153,12 +150,11 @@ export function QueueSheet({
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
                 placeholder="Filter queue"
-                className="h-9 w-full rounded-full border border-white/[0.08] bg-surface pl-8 pr-3 text-xs text-ink placeholder:text-ink-muted focus:border-white/25 focus:outline-none"
+                className="h-9 w-full rounded-full border border-edge bg-surface pl-8 pr-3 text-xs text-ink placeholder:text-ink-muted focus:border-edge-strong focus:outline-none"
               />
             </label>
           </div>
 
-          {/* Queue items with reorder & remove */}
           <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-6">
             {indexedQueue.length === 0 ? (
               <p className="py-12 text-center text-sm text-ink-muted">No songs in queue.</p>
@@ -170,8 +166,8 @@ export function QueueSheet({
                     <li
                       key={`${track.id}-${index}`}
                       className={cn(
-                        "flex min-h-[56px] items-center gap-2 rounded-xl px-2 py-1.5",
-                        isActive ? "bg-white/[0.09]" : "hover:bg-white/[0.04]",
+                        "flex min-h-[56px] items-center gap-2 rounded-xl px-2 py-1.5 transition-colors",
+                        isActive ? "bg-active" : "hover:bg-hover",
                       )}
                     >
                       <button
@@ -179,7 +175,7 @@ export function QueueSheet({
                         onClick={() => onPlayQueueAt(index)}
                         className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer items-center gap-3 border-0 bg-transparent p-0 text-left"
                       >
-                        <span className="h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-elevated">
+                        <span className="h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-surface ring-1 ring-edge">
                           <CoverArt
                             coverHash={track.coverHash}
                             seedText={track.album || track.title}
@@ -190,7 +186,7 @@ export function QueueSheet({
                           <span
                             className={cn(
                               "block truncate text-sm",
-                              isActive ? "font-semibold text-white" : "font-medium text-ink",
+                              isActive ? "font-semibold text-accent" : "font-medium text-ink",
                             )}
                           >
                             {track.title}
@@ -264,11 +260,11 @@ export function AudioDspSheet({
   return (
     <Dialog.Root open={open} onOpenChange={(next) => (!next ? onClose() : undefined)}>
       <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs" />
-        <Dialog.Popup className="fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-md rounded-t-3xl border border-edge-strong bg-elevated p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-ink shadow-2xl outline-none md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-3xl">
+        <Dialog.Backdrop className="dialog-backdrop fixed inset-0 z-50 transition-opacity duration-200 data-ending-style:opacity-0 data-starting-style:opacity-0" />
+        <Dialog.Popup className="dialog-glass fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-md rounded-t-3xl border border-edge-strong p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-ink outline-none transition-[opacity,scale,translate] duration-200 ease-out data-ending-style:opacity-0 data-starting-style:opacity-0 max-md:data-ending-style:translate-y-6 max-md:data-starting-style:translate-y-6 md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-3xl md:data-ending-style:scale-[0.98] md:data-starting-style:scale-[0.98]">
           <div className="mb-4 flex items-center justify-between">
             <Dialog.Title className="m-0 flex items-center gap-2 text-base font-bold text-ink">
-              <SlidersHorizontal className="h-4.5 w-4.5 text-[rgb(var(--grace-accent-rgb))]" />
+              <SlidersHorizontal className="h-4.5 w-4.5 text-accent" />
               Audio &amp; DSP
             </Dialog.Title>
             <Button variant="icon" size="icon" aria-label="Close audio settings" onClick={onClose}>
@@ -277,7 +273,6 @@ export function AudioDspSheet({
           </div>
 
           <div className="space-y-5">
-            {/* ReplayGain 2.0 */}
             <div>
               <div className="mb-2 flex items-baseline justify-between">
                 <span className="text-xs font-semibold uppercase tracking-[0.08em] text-ink-secondary">
@@ -301,8 +296,8 @@ export function AudioDspSheet({
                       className={cn(
                         "h-11 cursor-pointer rounded-xl border text-sm font-medium capitalize transition-colors",
                         active
-                          ? "border-transparent bg-[rgb(var(--grace-accent-rgb))] font-semibold text-black"
-                          : "border-white/[0.08] bg-surface text-ink-secondary hover:bg-elevated hover:text-ink",
+                          ? "border-accent bg-accent-soft font-semibold text-ink"
+                          : "border-edge bg-surface text-ink-secondary hover:bg-hover hover:text-ink",
                       )}
                     >
                       {mode}
@@ -312,7 +307,6 @@ export function AudioDspSheet({
               </div>
             </div>
 
-            {/* Playback Speed */}
             <div>
               <div className="mb-2 flex items-baseline justify-between">
                 <span className="text-xs font-semibold uppercase tracking-[0.08em] text-ink-secondary">
@@ -333,8 +327,8 @@ export function AudioDspSheet({
                       className={cn(
                         "h-11 cursor-pointer rounded-xl border text-xs font-semibold tabular-nums transition-colors",
                         active
-                          ? "border-transparent bg-[rgb(var(--grace-accent-rgb))] text-black"
-                          : "border-white/[0.08] bg-surface text-ink-secondary hover:bg-elevated hover:text-ink",
+                          ? "border-accent bg-accent-soft text-ink"
+                          : "border-edge bg-surface text-ink-secondary hover:bg-hover hover:text-ink",
                       )}
                     >
                       {rate}x
@@ -344,9 +338,8 @@ export function AudioDspSheet({
               </div>
             </div>
 
-            {/* Output Stream Info */}
             {track !== null ? (
-              <dl className="m-0 divide-y divide-white/[0.07] rounded-2xl bg-surface px-4 text-xs">
+              <dl className="m-0 divide-y divide-edge rounded-2xl border border-edge bg-surface px-4 text-xs">
                 <div className="flex justify-between py-2.5">
                   <dt className="text-ink-secondary">Source format</dt>
                   <dd className="m-0 font-medium tabular-nums text-ink">
@@ -380,11 +373,11 @@ export function SleepTimerSheet({ state, open, onClose, onSetSleepTimer }: Sleep
   return (
     <Dialog.Root open={open} onOpenChange={(next) => (!next ? onClose() : undefined)}>
       <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs" />
-        <Dialog.Popup className="fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-sm rounded-t-3xl border border-edge-strong bg-elevated p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-ink shadow-2xl outline-none md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-3xl">
+        <Dialog.Backdrop className="dialog-backdrop fixed inset-0 z-50 transition-opacity duration-200 data-ending-style:opacity-0 data-starting-style:opacity-0" />
+        <Dialog.Popup className="dialog-glass fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-sm rounded-t-3xl border border-edge-strong p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-ink outline-none transition-[opacity,scale,translate] duration-200 ease-out data-ending-style:opacity-0 data-starting-style:opacity-0 max-md:data-ending-style:translate-y-6 max-md:data-starting-style:translate-y-6 md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-3xl md:data-ending-style:scale-[0.98] md:data-starting-style:scale-[0.98]">
           <div className="mb-4 flex items-center justify-between">
             <Dialog.Title className="m-0 flex items-center gap-2 text-base font-bold text-ink">
-              <Moon className="h-4.5 w-4.5 text-[rgb(var(--grace-accent-rgb))]" />
+              <Moon className="h-4.5 w-4.5 text-accent" />
               Sleep timer
             </Dialog.Title>
             <Button variant="icon" size="icon" aria-label="Close sleep timer" onClick={onClose}>
@@ -393,8 +386,8 @@ export function SleepTimerSheet({ state, open, onClose, onSetSleepTimer }: Sleep
           </div>
 
           {state.sleepTimerMode !== "off" ? (
-            <div className="mb-4 flex items-center justify-between rounded-xl bg-white/[0.06] px-3.5 py-2.5 text-xs">
-              <span className="font-medium text-white">
+            <div className="mb-4 flex items-center justify-between rounded-xl border border-edge bg-surface px-3.5 py-2.5 text-xs">
+              <span className="font-medium text-ink">
                 {state.sleepTimerMode === "end-of-track"
                   ? "Pausing after current track"
                   : `Pausing in ${formatTotalTime(state.sleepTimerRemainingMs ?? 0)}`}
@@ -402,7 +395,7 @@ export function SleepTimerSheet({ state, open, onClose, onSetSleepTimer }: Sleep
               <button
                 type="button"
                 onClick={() => onSetSleepTimer(null)}
-                className="cursor-pointer border-0 bg-transparent text-xs font-semibold text-[rgb(var(--grace-accent-rgb))]"
+                className="cursor-pointer border-0 bg-transparent text-xs font-semibold text-accent"
               >
                 Cancel
               </button>
@@ -418,7 +411,7 @@ export function SleepTimerSheet({ state, open, onClose, onSetSleepTimer }: Sleep
                   onSetSleepTimer(mins);
                   onClose();
                 }}
-                className="h-11 cursor-pointer rounded-xl border border-white/[0.08] bg-surface text-sm font-medium text-ink transition-colors hover:bg-elevated"
+                className="h-11 cursor-pointer rounded-xl border border-edge bg-surface text-sm font-medium text-ink transition-colors hover:bg-hover"
               >
                 {mins} min
               </button>
@@ -432,8 +425,8 @@ export function SleepTimerSheet({ state, open, onClose, onSetSleepTimer }: Sleep
               className={cn(
                 "h-11 cursor-pointer rounded-xl border text-xs font-semibold transition-colors",
                 state.sleepTimerMode === "end-of-track"
-                  ? "border-transparent bg-[rgb(var(--grace-accent-rgb))] text-black"
-                  : "border-white/[0.08] bg-surface text-ink-secondary hover:bg-elevated hover:text-ink",
+                  ? "border-accent bg-accent-soft text-ink"
+                  : "border-edge bg-surface text-ink-secondary hover:bg-hover hover:text-ink",
               )}
             >
               End of song
@@ -474,14 +467,19 @@ export function TrackActionSheet({
   onOpenFullLyrics,
   onSelectMultiple,
 }: TrackActionSheetProps) {
-  if (track === null) return null;
+  const [retainedTrack, setRetainedTrack] = useState<Track | null>(null);
+  if (track !== null && track !== retainedTrack) {
+    setRetainedTrack(track);
+  }
+  const activeTrack = track ?? retainedTrack;
+  if (activeTrack === null) return null;
 
   const actions = [
     {
       icon: ListStart,
       label: "Play next",
       onClick: () => {
-        onPlayNext(track);
+        onPlayNext(activeTrack);
         onClose();
       },
     },
@@ -489,7 +487,7 @@ export function TrackActionSheet({
       icon: ListEnd,
       label: "Add to queue",
       onClick: () => {
-        onAddToQueue(track);
+        onAddToQueue(activeTrack);
         onClose();
       },
     },
@@ -497,23 +495,23 @@ export function TrackActionSheet({
       icon: Heart,
       label: isFavorite ? "Remove from favorites" : "Add to favorites",
       onClick: () => {
-        onToggleFavorite(track);
+        onToggleFavorite(activeTrack);
         onClose();
       },
     },
     {
       icon: Disc3,
-      label: `Go to album: ${track.album}`,
+      label: `Go to album: ${activeTrack.album}`,
       onClick: () => {
-        onGoToAlbum(track.album, track.artist);
+        onGoToAlbum(activeTrack.album, activeTrack.artist);
         onClose();
       },
     },
     {
       icon: User,
-      label: `Go to artist: ${track.artist}`,
+      label: `Go to artist: ${activeTrack.artist}`,
       onClick: () => {
-        onGoToArtist(track.artist);
+        onGoToArtist(activeTrack.artist);
         onClose();
       },
     },
@@ -551,7 +549,7 @@ export function TrackActionSheet({
             icon: CheckSquare,
             label: "Select multiple tracks",
             onClick: () => {
-              onSelectMultiple(track);
+              onSelectMultiple(activeTrack);
               onClose();
             },
           },
@@ -560,24 +558,24 @@ export function TrackActionSheet({
   ];
 
   return (
-    <Dialog.Root open onOpenChange={(next) => (!next ? onClose() : undefined)}>
+    <Dialog.Root open={track !== null} onOpenChange={(next) => (!next ? onClose() : undefined)}>
       <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs" />
-        <Dialog.Popup className="fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-md rounded-t-3xl border border-edge-strong bg-elevated p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] text-ink shadow-2xl outline-none md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-3xl">
-          <div className="mb-3 flex items-center gap-3 border-b border-white/[0.08] pb-3">
-            <div className="h-11 w-11 shrink-0 overflow-hidden rounded-lg bg-elevated">
+        <Dialog.Backdrop className="dialog-backdrop fixed inset-0 z-50 transition-opacity duration-200 data-ending-style:opacity-0 data-starting-style:opacity-0" />
+        <Dialog.Popup className="dialog-glass fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-md rounded-t-3xl border border-edge-strong p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] text-ink outline-none transition-[opacity,scale,translate] duration-200 ease-out data-ending-style:opacity-0 data-starting-style:opacity-0 max-md:data-ending-style:translate-y-6 max-md:data-starting-style:translate-y-6 md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-3xl md:data-ending-style:scale-[0.98] md:data-starting-style:scale-[0.98]">
+          <div className="mb-3 flex items-center gap-3 border-b border-edge pb-3">
+            <div className="h-11 w-11 shrink-0 overflow-hidden rounded-lg bg-surface ring-1 ring-edge">
               <CoverArt
-                coverHash={track.coverHash}
-                seedText={track.album || track.title}
+                coverHash={activeTrack.coverHash}
+                seedText={activeTrack.album || activeTrack.title}
                 sizes={44}
               />
             </div>
             <div className="min-w-0 flex-1">
               <Dialog.Title className="m-0 truncate text-sm font-semibold text-ink">
-                {track.title}
+                {activeTrack.title}
               </Dialog.Title>
               <p className="m-0 truncate text-xs text-ink-secondary">
-                {track.artist} · {track.album}
+                {activeTrack.artist} · {activeTrack.album}
               </p>
             </div>
             <Button variant="icon" size="icon" aria-label="Close actions" onClick={onClose}>
@@ -593,7 +591,7 @@ export function TrackActionSheet({
                   key={action.label}
                   type="button"
                   onClick={action.onClick}
-                  className="flex h-12 w-full cursor-pointer items-center gap-3.5 rounded-xl bg-surface/65 px-3.5 text-left text-sm font-medium text-ink transition-colors hover:bg-elevated"
+                  className="flex h-12 w-full cursor-pointer items-center gap-3.5 rounded-xl bg-surface/75 px-3.5 text-left text-sm font-medium text-ink transition-colors hover:bg-hover"
                 >
                   <Icon className="h-4.5 w-4.5 shrink-0 text-ink-secondary" />
                   <span className="truncate">{action.label}</span>

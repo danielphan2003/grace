@@ -2,6 +2,13 @@
 
 @custom-variant dark (&:is(.dark, .dark *));
 @custom-variant light (&:not(.dark, .dark *));
+@custom-variant any-hover {
+  @media (any-hover: hover) {
+    &:hover {
+      @slot;
+    }
+  }
+}
 
 @theme {
   --font-sans:
@@ -54,6 +61,9 @@
   --grace-scrubber-fill: #18181b;
   --grace-theme-accent: oklch(0.488 0.217 264);
   --grace-theme-accent-soft: color-mix(in oklch, oklch(0.488 0.217 264) 14%, transparent);
+  --glass-blur: 12px;
+  --glass-opacity: 84%;
+  --glass-saturation: 1.14;
   /* Dynamic artwork-derived Now Playing tokens (always dark & atmospheric). */
   --grace-accent-rgb: 125, 211, 252;
   --grace-backdrop-rgb: 30, 58, 138;
@@ -79,6 +89,38 @@
     --grace-scrubber-fill: #ffffff;
     --grace-theme-accent: oklch(0.571 0.21 264);
     --grace-theme-accent-soft: color-mix(in oklch, oklch(0.571 0.21 264) 22%, transparent);
+    --glass-blur: 16px;
+    --glass-opacity: 80%;
+    --glass-saturation: 1.08;
+  }
+}
+
+@utility dialog-glass {
+  background: color-mix(in srgb, var(--grace-elevated) var(--glass-opacity), transparent);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  border-color: var(--grace-border-strong);
+  box-shadow: 0 24px 64px -24px rgb(0 0 0 / 35%);
+
+  @variant dark {
+    border-color: var(--grace-border-strong);
+    box-shadow:
+      inset 0 1px rgb(255 255 255 / 4%),
+      0 24px 72px -20px rgb(0 0 0 / 90%);
+  }
+
+  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+    background: var(--grace-elevated) !important;
+  }
+}
+
+@utility dialog-backdrop {
+  background: color-mix(in srgb, var(--grace-canvas) 60%, transparent);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+
+  @variant dark {
+    background: color-mix(in srgb, var(--grace-canvas) 64%, transparent);
   }
 }
 

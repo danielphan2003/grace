@@ -47,4 +47,16 @@ export interface GraceAudio extends HybridObject<{ ios: "swift"; android: "kotli
   getPlaybackClockMs(): number;
   getSnapshot(): AudioPlaybackSnapshot;
   onStateChange(listener: (snapshot: AudioPlaybackSnapshot) => void): () => void;
+  setPlaybackRate(rate: number): void;
+  setRepeatMode(mode: string): void;
+  insertNext(items: AudioQueueItem[]): Promise<void>;
+  appendQueue(items: AudioQueueItem[]): Promise<void>;
+  removeQueueItem(index: number): Promise<void>;
+  moveQueueItem(fromIndex: number, toIndex: number): Promise<void>;
+  getCachedTrackIds(): string[];
+  pinTracks(items: AudioQueueItem[]): Promise<void>;
+  evictTrack(trackId: string): void;
+  clearCache(): void;
+  setSystemBarsStyle(isDark: boolean): void;
+  onRemoteAction(listener: (action: string) => void): () => void;
 }

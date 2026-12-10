@@ -53,7 +53,7 @@ export function AlbumCard({
             coverHash={item.coverHash}
             seedText={item.album}
             alt={`${item.album} cover`}
-            imgClassName="transition-transform duration-300 group-hover:scale-[1.03]"
+            imgClassName="transition-transform duration-300 group-any-hover:scale-[1.03]"
             className="text-3xl"
           />
         </button>
@@ -62,7 +62,7 @@ export function AlbumCard({
         {isActive ? (
           <span
             aria-hidden="true"
-            className="pointer-events-none absolute right-2.5 bottom-2.5 flex h-7 w-7 items-center justify-center rounded-full bg-black/70 backdrop-blur-md ring-1 ring-white/15 group-hover:opacity-0 transition-opacity"
+            className="pointer-events-none absolute right-2.5 bottom-2.5 flex h-7 w-7 items-center justify-center rounded-full bg-black/70 backdrop-blur-md ring-1 ring-white/15 transition-opacity group-any-hover:opacity-0"
           >
             <span className="flex h-3 items-end gap-[2px]">
               <span className="h-1.5 w-[2px] animate-[grace-eq_0.85s_ease-in-out_infinite] rounded-full bg-[rgb(var(--grace-accent-rgb))]" />
@@ -72,7 +72,7 @@ export function AlbumCard({
           </span>
         ) : null}
 
-        {/* Spotify / YT Music floating white Play button on hover/focus */}
+        {/* Floating white Play button on hover-capable pointers or keyboard focus */}
         <button
           type="button"
           onClick={(event) => {
@@ -80,7 +80,7 @@ export function AlbumCard({
             onPlayAlbum();
           }}
           aria-label={`Play ${item.album}`}
-          className="absolute right-2.5 bottom-2.5 flex h-10 w-10 translate-y-1.5 cursor-pointer items-center justify-center rounded-full bg-white text-black opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.6)] transition-[opacity,transform] duration-200 hover:scale-105 active:scale-95 group-hover:translate-y-0 group-hover:opacity-100 focus-visible:translate-y-0 focus-visible:opacity-100"
+          className="pointer-events-none absolute right-2.5 bottom-2.5 flex h-10 w-10 translate-y-1.5 cursor-pointer items-center justify-center rounded-full bg-white text-black opacity-0 shadow-[0_8px_24px_rgba(0,0,0,0.6)] transition-[opacity,transform] duration-200 active:scale-95 any-hover:hover:scale-105 group-any-hover:pointer-events-auto group-any-hover:translate-y-0 group-any-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:translate-y-0 focus-visible:opacity-100"
         >
           <Play className="h-4.5 w-4.5 translate-x-[1px] fill-current" />
         </button>

@@ -1,6 +1,6 @@
 // @effect-diagnostics globalFetch:off globalDate:off -- browser OPFS prefetch cache outside Effect runtime.
 import { type CachedTrackEntry, planLookaheadPrefetch } from "@grace/client-runtime";
-import type { Track, TrackId } from "@grace/contracts";
+import { type Track, TrackId } from "@grace/contracts";
 
 const CACHE_DIR_NAME = "grace-audio-cache";
 const DEFAULT_MAX_CACHE_BYTES = 256 * 1024 * 1024;
@@ -51,6 +51,57 @@ export class OpfsAudioCache {
 
   private fileNameFor(trackId: TrackId): string {
     return `${trackId.replace(/[^a-zA-Z0-9_-]/gu, "_")}.bin`;
+  }
+
+  async hydrate(): Promise<void> {
+    const dir = await this.getDirectory();
+    if (dir === null) return;
+    try {
+      for await (const [name, handle] of dir.entries()) {
+        if (handle.kind !== "file" || !name.endsWith(".bin")) continue;
+        const rawId = name.slice(0, -4);
+        if (rawId.length === 0) continue;
+        const trackId = TrackId.make(rawId);
+        if (this.records.has(trackId)) continue;
+        try {
+          const file = await (handle as FileSystemFileHandle).getFile();
+          this.records.set(trackId, {
+            trackId,
+            sizeBytes: file.size,
+            lastUsedAtMs: file.lastModified > 0 ? file.lastModified : Date.now(),
+            pinned: false,
+          });
+        } catch {
+          // Skip unreadable OPFS cache entry.
+        }
+      }
+    } catch {
+      // Directory iteration unsupported or restricted.
+    }
+  }
+
+  async clear(): Promise<void> {
+    this.records.clear();
+    this.memoryFallback.clear();
+    const dir = await this.getDirectory();
+    if (dir === null) return;
+    try {
+      const names: Array<string> = [];
+      for await (const [name, handle] of dir.entries()) {
+        if (handle.kind === "file" && name.endsWith(".bin")) {
+          names.push(name);
+        }
+      }
+      for (const name of names) {
+        try {
+          await dir.removeEntry(name);
+        } catch {
+          // Entry may already be absent.
+        }
+      }
+    } catch {
+      // Directory iteration unsupported or restricted.
+    }
   }
 
   getCachedCount(): number {

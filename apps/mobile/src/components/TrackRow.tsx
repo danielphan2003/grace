@@ -1,10 +1,13 @@
 import { formatDuration, type GraceThemeTokens } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
-import { Heart, MoreVertical, Pause } from "lucide-react-native";
-import { Pressable, Text, View } from "react-native";
+import { CheckCircle2, Heart, MoreVertical, Pause, Pin } from "lucide-react-native";
+import { Text, View } from "react-native";
 
 import { cn } from "../lib/cn.ts";
+import { TABULAR_NUMS_STYLE } from "../lib/typography.ts";
 import { CoverArt } from "./CoverArt.tsx";
+import { EqualizerBars } from "./EqualizerBars.tsx";
+import { RowPressable } from "./RowPressable.tsx";
 
 export interface TrackRowProps {
   readonly track: Track;
@@ -14,6 +17,8 @@ export interface TrackRowProps {
   readonly isActive: boolean;
   readonly isPlaying: boolean;
   readonly isFavorite: boolean;
+  readonly isCached?: boolean;
+  readonly isPinned?: boolean;
   readonly onPress: () => void;
   readonly onOpenActions: () => void;
 }
@@ -26,88 +31,84 @@ export function TrackRow({
   isActive,
   isPlaying,
   isFavorite,
+  isCached = false,
+  isPinned = false,
   onPress,
   onOpenActions,
 }: TrackRowProps) {
   return (
     <View
       className={cn(
-        "min-h-[58px] w-full flex-row items-center rounded-xl pl-2 pr-0.5",
-        isActive ? "bg-hover" : "bg-transparent",
+        "min-h-[60px] w-full flex-row items-center rounded-2xl",
+        isActive ? "bg-grouped-card" : "bg-transparent",
       )}
     >
-      <Pressable
+      <RowPressable
         accessibilityRole="button"
         accessibilityLabel={`Play ${track.title} by ${track.artist}`}
+        haptic="light"
         onPress={onPress}
-        className="min-h-[58px] flex-1 flex-row items-center py-1.5 active:opacity-80"
-        style={{ gap: 12 }}
+        className="min-h-[60px] flex-1 flex-row items-center rounded-2xl pl-4 pr-1 py-2"
       >
-        <View
-          style={{ borderColor: tokens.border, borderWidth: 1 }}
-          className="relative h-[42px] w-[42px] shrink-0 overflow-hidden rounded-lg bg-surface"
-        >
-          <CoverArt
-            serverUrl={serverUrl}
-            authToken={authToken}
-            coverHash={track.coverHash}
-            seedText={track.album || track.title}
-            size={42}
-            monogramClassName="text-sm"
-          />
+        <View className="flex-1 flex-row items-center" style={{ gap: 12 }}>
+          <View className="relative h-11 w-11 shrink-0 overflow-hidden rounded-xl bg-grouped-card">
+            <CoverArt
+              serverUrl={serverUrl}
+              authToken={authToken}
+              coverHash={track.coverHash}
+              seedText={track.album || track.title}
+              size={44}
+              monogramClassName="text-sm"
+            />
 
-          {isActive ? (
-            <View className="absolute inset-0 items-center justify-center bg-black/50">
-              {isPlaying ? (
-                <View className="flex-row items-end" style={{ gap: 2, height: 12 }}>
-                  <View
-                    style={{ width: 2, height: 6, borderRadius: 2, backgroundColor: "#ffffff" }}
-                  />
-                  <View
-                    style={{ width: 2, height: 12, borderRadius: 2, backgroundColor: "#ffffff" }}
-                  />
-                  <View
-                    style={{ width: 2, height: 8, borderRadius: 2, backgroundColor: "#ffffff" }}
-                  />
-                </View>
-              ) : (
-                <Pause size={14} color="#ffffff" fill="#ffffff" />
+            {isActive ? (
+              <View className="absolute inset-0 items-center justify-center bg-black/55">
+                {isPlaying ? (
+                  <EqualizerBars isPlaying={true} color="#ffffff" height={13} barWidth={2.2} />
+                ) : (
+                  <Pause size={15} color="#ffffff" fill="#ffffff" />
+                )}
+              </View>
+            ) : null}
+          </View>
+
+          <View className="min-w-0 flex-1">
+            <Text
+              numberOfLines={1}
+              className={cn(
+                "text-sm tracking-tight",
+                isActive ? "font-grace-bold text-accent" : "font-grace-medium text-ink",
               )}
+            >
+              {track.title}
+            </Text>
+            <View className="mt-0.5 flex-row items-center" style={{ gap: 6 }}>
+              <Text numberOfLines={1} className="shrink text-xs text-ink-secondary">
+                {track.artist}
+              </Text>
+              <Text style={TABULAR_NUMS_STYLE} className="shrink-0 text-xs text-ink-muted">
+                · {formatDuration(track.durationMs)}
+              </Text>
+              {isPinned ? (
+                <Pin size={11} color={tokens.accent} strokeWidth={2.2} />
+              ) : isCached ? (
+                <CheckCircle2 size={11} color={tokens.live} strokeWidth={2.2} />
+              ) : null}
+              {isFavorite ? <Heart size={11} color={tokens.accent} fill={tokens.accent} /> : null}
             </View>
-          ) : null}
-        </View>
-
-        <View className="min-w-0 flex-1">
-          <Text
-            numberOfLines={1}
-            className={cn(
-              "text-[14px] tracking-tight",
-              isActive ? "font-semibold text-accent" : "font-medium text-ink",
-            )}
-          >
-            {track.title}
-          </Text>
-          <View className="mt-0.5 flex-row items-center" style={{ gap: 6 }}>
-            <Text numberOfLines={1} className="shrink text-xs text-ink-secondary">
-              {track.artist}
-            </Text>
-            <Text className="shrink-0 text-xs text-ink-muted">
-              · {formatDuration(track.durationMs)}
-            </Text>
-            {isFavorite ? <Heart size={11} color={tokens.accent} fill={tokens.accent} /> : null}
           </View>
         </View>
-      </Pressable>
+      </RowPressable>
 
-      <Pressable
+      <RowPressable
         accessibilityRole="button"
         accessibilityLabel={`More actions for ${track.title}`}
+        haptic="light"
         onPress={onOpenActions}
-        hitSlop={6}
-        className="h-11 w-10 shrink-0 items-center justify-center rounded-full active:bg-hover"
+        className="mr-1 h-12 w-12 shrink-0 items-center justify-center rounded-full"
       >
-        <MoreVertical size={17} color={tokens.inkMuted} strokeWidth={1.85} />
-      </Pressable>
+        <MoreVertical size={18} color={tokens.inkMuted} strokeWidth={1.9} />
+      </RowPressable>
     </View>
   );
 }

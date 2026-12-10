@@ -12,7 +12,8 @@ const config: ExpoConfig = {
   },
   android: {
     package: "me.c137.grace",
-    versionCode: 26121003,
+    versionCode: 26121004,
+    predictiveBackGestureEnabled: true,
     permissions: [
       "android.permission.INTERNET",
       "android.permission.FOREGROUND_SERVICE",
@@ -30,6 +31,18 @@ const config: ExpoConfig = {
       UIBackgroundModes: ["audio"],
     },
   },
+  plugins: [
+    "./plugins/withGraceAndroidNative.cjs",
+    [
+      "expo-splash-screen",
+      {
+        backgroundColor: "#ffffff",
+        dark: {
+          backgroundColor: "#0a0a0a",
+        },
+      },
+    ],
+  ],
 };
 
 export default config;

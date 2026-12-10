@@ -16,6 +16,8 @@ export {
   type PrefetchTarget,
   type StreamQuality,
 } from "./prefetch.ts";
+export { nextReconnectDelayMs } from "./reconnect.ts";
+export { buildFtsPrefixQuery, foldSearchText } from "./search.ts";
 export {
   DEFAULT_GRACE_THEME_ID,
   GRACE_BUILT_IN_THEMES,

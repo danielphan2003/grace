@@ -50,7 +50,7 @@ export const computeMobileNativeFingerprint = (mobileDir: string): string => {
     hash.update("\0");
   }
 
-  for (const dirRel of ["modules/grace-audio/android", "modules/grace-store/android"]) {
+  for (const dirRel of ["plugins", "modules/grace-audio/android", "modules/grace-store/android"]) {
     const absDir = NodePath.join(mobileDir, dirRel);
     for (const file of walkFiles(absDir)) {
       const rel = NodePath.relative(mobileDir, file).replaceAll("\\", "/");

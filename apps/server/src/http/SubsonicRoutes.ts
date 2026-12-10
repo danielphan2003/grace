@@ -8,6 +8,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as AuthService from "../auth/AuthService.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as MediaFiles from "../library/MediaFiles.ts";
+import * as HttpConditional from "./HttpConditional.ts";
 
 const SUBSONIC_VERSION = "1.16.1";
 const SERVER_NAME = "grace-server";
@@ -323,18 +324,22 @@ const subsonicRoutes = Effect.gen(function* () {
       if (Option.isNone(found)) {
         return subsonicError(70, "Song not found", format);
       }
-      const rangeHeader =
-        typeof request.headers.range === "string" ? request.headers.range : undefined;
+      const rangeHeader = HttpConditional.readHeaderValue(request.headers, "range");
+      const ifNoneMatchHeader = HttpConditional.readHeaderValue(request.headers, "if-none-match");
+      const ifRangeHeader = HttpConditional.readHeaderValue(request.headers, "if-range");
       return yield* media.streamTrack({
         relPath: found.value.filePath,
         codec: found.value.track.codec,
         rangeHeader,
         etag: `${found.value.track.id}-${found.value.mtimeMs}`,
+        ifNoneMatchHeader,
+        ifRangeHeader,
+        method: request.method,
       });
     }),
   );
 
-  const coverArt = handle("getCoverArt", (params, _req, format) =>
+  const coverArt = handle("getCoverArt", (params, request, format) =>
     Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
       const id = params.get("id")?.trim();
@@ -345,13 +350,11 @@ const subsonicRoutes = Effect.gen(function* () {
       if (Option.isNone(cover)) {
         return subsonicError(70, "Cover art not found", format);
       }
-      return HttpServerResponse.uint8Array(cover.value.data, {
-        status: 200,
-        headers: {
-          "content-type": cover.value.mimeType,
-          etag: `"${cover.value.hash}"`,
-          "cache-control": "private, max-age=31536000, immutable",
-        },
+      return HttpConditional.respondWithConditionalBytes(request, {
+        data: cover.value.data,
+        contentType: cover.value.mimeType,
+        etag: cover.value.hash,
+        cacheControl: "private, max-age=31536000, immutable",
       });
     }),
   );

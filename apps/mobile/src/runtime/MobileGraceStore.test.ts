@@ -1,5 +1,5 @@
-import { describe, expect, it } from "@effect/vitest";
-import { LyricsDocument, Track, TrackId } from "@grace/contracts";
+import { describe, expect, it, vi } from "@effect/vitest";
+import { LyricsDocument, Track, TrackId, UserId } from "@grace/contracts";
 import type {
   AudioPlaybackSnapshot,
   AudioQueueItem,
@@ -8,7 +8,7 @@ import type {
 } from "@grace/mobile-audio-native";
 import type { GraceStore } from "@grace/mobile-store-native";
 
-import { createMobileGraceController } from "./MobileGraceStore.ts";
+import { createMobileGraceController, type MobileWebSocketLike } from "./MobileGraceStore.ts";
 
 class FakeGraceAudio implements GraceAudio {
   readonly name = "GraceAudio";
@@ -17,10 +17,15 @@ class FakeGraceAudio implements GraceAudio {
 
   queue: Array<AudioQueueItem> = [];
   prefetched: Array<AudioQueueItem> = [];
+  pinned: Set<string> = new Set();
+  cached: Set<string> = new Set();
+  systemBarsDark: boolean | null = null;
+  playbackRate = 1;
   replayGainMode: ReplayGainMode = "track";
   authHeader = "";
   clockMs = 0;
   private listeners = new Set<(snapshot: AudioPlaybackSnapshot) => void>();
+  private remoteListeners = new Set<(action: string) => void>();
   private snapshot: AudioPlaybackSnapshot = {
     state: "idle",
     currentIndex: -1,
@@ -31,7 +36,7 @@ class FakeGraceAudio implements GraceAudio {
   };
 
   async loadQueue(items: AudioQueueItem[], startIndex: number): Promise<void> {
-    this.queue = items;
+    this.queue = [...items];
     const active = items[startIndex];
     this.snapshot = {
       ...this.snapshot,
@@ -71,6 +76,100 @@ class FakeGraceAudio implements GraceAudio {
     this.emit();
   }
 
+  setPlaybackRate(rate: number): void {
+    this.playbackRate = rate;
+  }
+
+  setRepeatMode(_mode: string): void {}
+
+  async insertNext(items: AudioQueueItem[]): Promise<void> {
+    const idx =
+      this.snapshot.currentIndex >= 0 && this.snapshot.currentIndex < this.queue.length
+        ? this.snapshot.currentIndex + 1
+        : this.queue.length;
+    this.queue.splice(idx, 0, ...items);
+  }
+
+  async appendQueue(items: AudioQueueItem[]): Promise<void> {
+    this.queue.push(...items);
+  }
+
+  async removeQueueItem(index: number): Promise<void> {
+    if (index < 0 || index >= this.queue.length) return;
+    this.queue.splice(index, 1);
+    let nextIndex = this.snapshot.currentIndex;
+    if (this.queue.length === 0) {
+      nextIndex = -1;
+    } else if (index < nextIndex) {
+      nextIndex -= 1;
+    } else if (index === nextIndex) {
+      nextIndex = Math.min(index, this.queue.length - 1);
+    }
+    this.snapshot = { ...this.snapshot, currentIndex: nextIndex };
+    this.emit();
+  }
+
+  async moveQueueItem(fromIndex: number, toIndex: number): Promise<void> {
+    if (
+      fromIndex < 0 ||
+      fromIndex >= this.queue.length ||
+      toIndex < 0 ||
+      toIndex >= this.queue.length
+    ) {
+      return;
+    }
+    const [moved] = this.queue.splice(fromIndex, 1);
+    if (moved !== undefined) {
+      this.queue.splice(toIndex, 0, moved);
+    }
+    let nextIndex = this.snapshot.currentIndex;
+    if (nextIndex === fromIndex) {
+      nextIndex = toIndex;
+    } else if (fromIndex < nextIndex && toIndex >= nextIndex) {
+      nextIndex -= 1;
+    } else if (fromIndex > nextIndex && toIndex <= nextIndex) {
+      nextIndex += 1;
+    }
+    this.snapshot = { ...this.snapshot, currentIndex: nextIndex };
+    this.emit();
+  }
+
+  getCachedTrackIds(): string[] {
+    return [...new Set([...this.cached, ...this.pinned])];
+  }
+
+  async pinTracks(items: AudioQueueItem[]): Promise<void> {
+    for (const item of items) {
+      this.pinned.add(item.trackId);
+      this.cached.add(item.trackId);
+    }
+  }
+
+  evictTrack(trackId: string): void {
+    this.pinned.delete(trackId);
+    this.cached.delete(trackId);
+  }
+
+  clearCache(): void {
+    this.pinned.clear();
+    this.cached.clear();
+  }
+
+  setSystemBarsStyle(isDark: boolean): void {
+    this.systemBarsDark = isDark;
+  }
+
+  onRemoteAction(listener: (action: string) => void): () => void {
+    this.remoteListeners.add(listener);
+    return () => this.remoteListeners.delete(listener);
+  }
+
+  triggerRemoteAction(action: string): void {
+    for (const listener of this.remoteListeners) {
+      listener(action);
+    }
+  }
+
   setReplayGain(mode: ReplayGainMode): void {
     this.replayGainMode = mode;
   }
@@ -83,6 +182,9 @@ class FakeGraceAudio implements GraceAudio {
 
   async prefetchTracks(items: AudioQueueItem[]): Promise<void> {
     this.prefetched = items;
+    for (const item of items) {
+      this.cached.add(item.trackId);
+    }
   }
 
   getPlaybackClockMs(): number {
@@ -113,6 +215,15 @@ class FakeGraceStore implements GraceStore {
   private tracks = new Map<string, Track>();
   private lyrics = new Map<string, string>();
   private meta = new Map<string, string>();
+  private favoriteIds: Array<string> = [];
+  private pendingFavoriteOps: Array<{
+    readonly trackId: string;
+    readonly isFavorite: boolean;
+    readonly updatedAtMs: number;
+  }> = [];
+  private pinnedTrackIds = new Set<string>();
+  private recentSearches: Array<string> = [];
+  private queueStateJson: string | undefined = undefined;
   private cursor = 0;
 
   open(): void {}
@@ -176,34 +287,135 @@ class FakeGraceStore implements GraceStore {
     return this.tracks.size;
   }
 
+  getFavoriteIds(): string[] {
+    return [...this.favoriteIds];
+  }
+
+  setFavoriteIds(ids: string[]): void {
+    this.favoriteIds = [...ids];
+  }
+
+  enqueueFavoriteOp(trackId: string, isFavorite: boolean): void {
+    this.pendingFavoriteOps = this.pendingFavoriteOps.filter((op) => op.trackId !== trackId);
+    this.pendingFavoriteOps.push({
+      trackId,
+      isFavorite,
+      updatedAtMs: this.pendingFavoriteOps.length + 1,
+    });
+  }
+
+  getPendingFavoriteOpsJson(): string {
+    return JSON.stringify(this.pendingFavoriteOps);
+  }
+
+  clearPendingFavoriteOps(): void {
+    this.pendingFavoriteOps = [];
+  }
+
+  getPinnedTrackIds(): string[] {
+    return [...this.pinnedTrackIds];
+  }
+
+  setTrackPinned(trackId: string, pinned: boolean): void {
+    if (pinned) {
+      this.pinnedTrackIds.add(trackId);
+    } else {
+      this.pinnedTrackIds.delete(trackId);
+    }
+  }
+
+  saveQueueStateJson(json: string): void {
+    this.queueStateJson = json;
+  }
+
+  getQueueStateJson(): string | undefined {
+    return this.queueStateJson;
+  }
+
+  recordRecentSearch(query: string): void {
+    const trimmed = query.trim();
+    if (trimmed.length === 0) return;
+    this.recentSearches = [trimmed, ...this.recentSearches.filter((q) => q !== trimmed)];
+  }
+
+  getRecentSearches(limit: number): string[] {
+    return this.recentSearches.slice(0, limit);
+  }
+
+  clearRecentSearches(): void {
+    this.recentSearches = [];
+  }
+
   close(): void {}
 }
 
+class FakeWebSocket implements MobileWebSocketLike {
+  readyState = 1;
+  private openListeners = new Set<() => void>();
+  private messageListeners = new Set<(event: { readonly data: unknown }) => void>();
+  private closeListeners = new Set<() => void>();
+  sent: Array<string> = [];
+  closed = false;
+
+  addEventListener(type: "open" | "error" | "close", listener: () => void): void;
+  addEventListener(type: "message", listener: (event: { readonly data: unknown }) => void): void;
+  addEventListener(
+    type: "open" | "error" | "close" | "message",
+    listener: (() => void) | ((event: { readonly data: unknown }) => void),
+  ): void {
+    if (type === "open") {
+      this.openListeners.add(listener as () => void);
+    } else if (type === "close") {
+      this.closeListeners.add(listener as () => void);
+    } else if (type === "message") {
+      this.messageListeners.add(listener as (event: { readonly data: unknown }) => void);
+    }
+  }
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = 3;
+    for (const listener of this.closeListeners) {
+      listener();
+    }
+  }
+
+  triggerOpen(): void {
+    for (const listener of this.openListeners) {
+      listener();
+    }
+  }
+
+  triggerMessage(payload: unknown): void {
+    const event = { data: JSON.stringify(payload) };
+    for (const listener of this.messageListeners) {
+      listener(event);
+    }
+  }
+}
+
+const makeTrack = (id: string, title: string, sizeBytes = 30_000_000): Track =>
+  Track.make({
+    id: TrackId.make(id),
+    title,
+    artist: "Erid Ensemble",
+    album: "Tau Ceti Sessions",
+    durationMs: 2_000,
+    sizeBytes,
+    codec: "flac",
+    replayGainTrackDb: -6.1,
+    hasLyrics: id === "trk_01",
+    updatedAtMs: 1_796_880_000_000,
+  });
+
 describe("@grace/mobile runtime", () => {
   it("syncs delta library into native store, plans lookahead prefetch, and samples 120fps karaoke clock", async () => {
-    const track1 = Track.make({
-      id: TrackId.make("trk_01"),
-      title: "Grace Note",
-      artist: "Erid Ensemble",
-      album: "Tau Ceti Sessions",
-      durationMs: 2_000,
-      sizeBytes: 30_000_000,
-      codec: "flac",
-      replayGainTrackDb: -6.1,
-      hasLyrics: true,
-      updatedAtMs: 1_796_880_000_000,
-    });
-    const track2 = Track.make({
-      id: TrackId.make("trk_02"),
-      title: "Tau Ceti Dawn",
-      artist: "Erid Ensemble",
-      album: "Tau Ceti Sessions",
-      durationMs: 2_000,
-      sizeBytes: 30_000_000,
-      codec: "flac",
-      hasLyrics: false,
-      updatedAtMs: 1_796_880_000_000,
-    });
+    const track1 = makeTrack("trk_01", "Grace Note");
+    const track2 = makeTrack("trk_02", "Tau Ceti Dawn");
     const lyrics1 = LyricsDocument.make({
       trackId: track1.id,
       format: "ttml",
@@ -277,6 +489,486 @@ describe("@grace/mobile runtime", () => {
 
     controller.cycleReplayGain();
     expect(audio.replayGainMode).toBe("album");
+
+    controller.dispose();
+  });
+
+  it("hydrates favorites, pinned tracks, recent searches, saved queue on cold start and handles remote actions", () => {
+    const track1 = makeTrack("trk_01", "Grace Note");
+    const track2 = makeTrack("trk_02", "Tau Ceti Dawn");
+    const audio = new FakeGraceAudio();
+    audio.cached.add(track1.id);
+
+    const store = new FakeGraceStore();
+    store.setMeta("auth_token", "grc_saved");
+    store.setFavoriteIds([track1.id]);
+    store.setTrackPinned(track2.id, true);
+    store.recordRecentSearch("Erid");
+    store.recordRecentSearch("Dawn");
+    store.saveQueueStateJson(
+      JSON.stringify({
+        queue: [track1, track2],
+        currentIndex: 1,
+        queueSourceLabel: "Offline Mix",
+      }),
+    );
+
+    const controller = createMobileGraceController({
+      audio,
+      store,
+      fetcher: (async () => new Response("offline", { status: 503 })) as typeof fetch,
+      enableAnimationClock: false,
+    });
+    controller.initialize();
+
+    const snap = controller.getSnapshot();
+    expect(snap.connectionState).toBe("connecting");
+    expect([...snap.favoriteIds]).toEqual(["trk_01"]);
+    expect([...snap.pinnedTrackIds]).toEqual(["trk_02"]);
+    expect([...snap.cachedTrackIds]).toEqual(["trk_01"]);
+    expect(snap.recentSearches).toEqual(["Dawn", "Erid"]);
+    expect(snap.queue.map((t) => t.id)).toEqual(["trk_01", "trk_02"]);
+    expect(snap.currentIndex).toBe(1);
+    expect(snap.currentTrack?.id).toBe("trk_02");
+    expect(snap.queueSourceLabel).toBe("Offline Mix");
+
+    audio.triggerRemoteAction("favorite");
+    expect(controller.getSnapshot().favoriteIds.has(track2.id)).toBe(true);
+    audio.triggerRemoteAction("shuffle");
+    expect(controller.getSnapshot().shuffle).toBe(true);
+    audio.triggerRemoteAction("repeat");
+    expect(controller.getSnapshot().repeatMode).toBe("all");
+
+    controller.recordRecentSearch("Ceti");
+    expect(controller.getSnapshot().recentSearches).toEqual(["Ceti", "Dawn", "Erid"]);
+    controller.clearRecentSearches();
+    expect(controller.getSnapshot().recentSearches).toEqual([]);
+
+    controller.dispose();
+  });
+
+  it("handles PKCE login URL, state verification, pair URI, server probe, and signOut", async () => {
+    const audio = new FakeGraceAudio();
+    const store = new FakeGraceStore();
+    const sockets: Array<FakeWebSocket> = [];
+    const seenUrls: Array<string> = [];
+    const exchangeBodies: Array<Record<string, unknown>> = [];
+
+    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(url);
+      if (url.endsWith("/api/health")) {
+        return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+      }
+      if (url.endsWith("/api/me")) {
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      }
+      if (url.endsWith("/api/auth/mobile-exchange")) {
+        exchangeBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            token: "grc_pkce_token",
+            user: { displayName: "Daniel" },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/api/sync")) {
+        return new Response(
+          JSON.stringify({
+            fromCursor: 0,
+            cursor: 0,
+            hasMore: false,
+            upsertedTracks: [],
+            removedTrackIds: [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/auth/ws-ticket")) {
+        return new Response(JSON.stringify({ ticket: "wst_1", expiresAtMs: 9_999 }), {
+          status: 200,
+        });
+      }
+      if (url.endsWith("/api/auth/logout")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const controller = createMobileGraceController({
+      audio,
+      store,
+      fetcher: fakeFetch,
+      enableAnimationClock: false,
+      createWebSocket: () => {
+        const ws = new FakeWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    controller.initialize();
+
+    const reachable = await controller.probeServer();
+    expect(reachable).toBe(true);
+    expect(controller.getSnapshot().connectionState).toBe("unauthenticated");
+
+    const pkce = await controller.createPkceLoginRequest();
+    expect(pkce.url).toContain("/api/auth/mobile-login?code_challenge=");
+    expect(pkce.url).toContain("code_challenge_method=S256");
+    expect(pkce.url).toContain(`state=${encodeURIComponent(pkce.state)}`);
+    expect(pkce.codeVerifier.length).toBeGreaterThan(20);
+
+    const mismatched = await controller.completeAuthCallbackUrl(
+      "grace://auth/callback?code=code_bad&state=wrong_state",
+    );
+    expect(mismatched).toBe(false);
+    expect(exchangeBodies).toHaveLength(0);
+
+    const pkce2 = await controller.createPkceLoginRequest();
+    const ok = await controller.completeAuthCallbackUrl(
+      `grace://auth/callback?code=code_good&state=${encodeURIComponent(pkce2.state)}`,
+    );
+    expect(ok).toBe(true);
+    expect(exchangeBodies[0]).toMatchObject({
+      code: "code_good",
+      codeVerifier: pkce2.codeVerifier,
+      state: pkce2.state,
+    });
+    expect(controller.getSnapshot().authToken).toBe("grc_pkce_token");
+    expect(controller.getSnapshot().connectionState).toBe("online");
+    expect(sockets).toHaveLength(1);
+    sockets[0]?.triggerOpen();
+    expect(controller.getSnapshot().wsStatus).toBe("live");
+
+    const paired = await controller.completeAuthCallbackUrl(
+      "grace://pair?server=https%3A%2F%2Fhome.c-137.me%2F&code=pair_code_1",
+    );
+    expect(paired).toBe(true);
+    expect(controller.getSnapshot().serverUrl).toBe("https://home.c-137.me");
+    expect(exchangeBodies[1]).toMatchObject({ code: "pair_code_1" });
+
+    await controller.signOut();
+    expect(seenUrls.some((url) => url.endsWith("/api/auth/logout"))).toBe(true);
+    expect(controller.getSnapshot().authToken).toBe("");
+    expect(controller.getSnapshot().connectionState).toBe("unauthenticated");
+    expect(controller.getSnapshot().wsStatus).toBe("disconnected");
+    expect(controller.getSnapshot().statusMessage).toBe("Signed out.");
+
+    controller.dispose();
+  });
+
+  it("flushes offline favorite ops on sync and handles 401 auth-expired", async () => {
+    const track1 = makeTrack("trk_01", "Grace Note");
+    const track2 = makeTrack("trk_02", "Tau Ceti Dawn");
+    const audio = new FakeGraceAudio();
+    const store = new FakeGraceStore();
+    store.setMeta("auth_token", "grc_token");
+
+    let online = false;
+    let expireNext = false;
+    const serverFavorites = new Set<string>();
+
+    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (expireNext) {
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      }
+      if (!online) {
+        throw new TypeError("network down");
+      }
+      if (url.includes("/favorite")) {
+        const encodedId = url.split("/api/tracks/")[1]?.split("/favorite")[0] ?? "";
+        const id = decodeURIComponent(encodedId);
+        if (init?.method === "PUT") {
+          serverFavorites.add(id);
+        } else {
+          serverFavorites.delete(id);
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.includes("/api/favorites")) {
+        return new Response(JSON.stringify({ trackIds: [...serverFavorites] }), { status: 200 });
+      }
+      if (url.includes("/api/sync")) {
+        return new Response(
+          JSON.stringify({
+            fromCursor: 0,
+            cursor: 1,
+            hasMore: false,
+            upsertedTracks: [track1, track2],
+            removedTrackIds: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const controller = createMobileGraceController({
+      audio,
+      store,
+      fetcher: fakeFetch,
+      enableAnimationClock: false,
+    });
+    controller.initialize();
+
+    controller.toggleFavorite(track1.id);
+    expect(controller.getSnapshot().favoriteIds.has(track1.id)).toBe(true);
+    expect(store.getFavoriteIds()).toEqual(["trk_01"]);
+
+    online = true;
+    await controller.syncLibrary();
+    expect([...serverFavorites]).toEqual(["trk_01"]);
+    expect(JSON.parse(store.getPendingFavoriteOpsJson())).toEqual([]);
+    expect([...controller.getSnapshot().favoriteIds]).toEqual(["trk_01"]);
+
+    expireNext = true;
+    await controller.syncLibrary();
+    expect(controller.getSnapshot().connectionState).toBe("auth-expired");
+
+    controller.dispose();
+  });
+
+  it("recovers from sync cursor regression when serverMaxCursor < localCursor", async () => {
+    const track1 = makeTrack("trk_01", "Grace Note");
+    const audio = new FakeGraceAudio();
+    const store = new FakeGraceStore();
+    store.setSyncCursor(50);
+
+    const requestedCursors: Array<string> = [];
+    const fakeFetch = (async (input: string | URL | Request) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/sync")) {
+        const cursorParam = url.split("cursor=")[1]?.split("&")[0] ?? "";
+        requestedCursors.push(cursorParam);
+        if (cursorParam === "50") {
+          return new Response(
+            JSON.stringify({
+              fromCursor: 50,
+              cursor: 50,
+              hasMore: false,
+              upsertedTracks: [],
+              removedTrackIds: [],
+              serverMaxCursor: 10,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            fromCursor: 0,
+            cursor: 10,
+            hasMore: false,
+            upsertedTracks: [track1],
+            removedTrackIds: [],
+            serverMaxCursor: 10,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const controller = createMobileGraceController({
+      audio,
+      store,
+      fetcher: fakeFetch,
+      enableAnimationClock: false,
+    });
+    controller.initialize();
+    await controller.syncLibrary();
+
+    expect(requestedCursors).toEqual(["50", "0"]);
+    expect(controller.getSnapshot().syncCursor).toBe(10);
+    expect(controller.getSnapshot().trackCount).toBe(1);
+
+    controller.dispose();
+  });
+
+  it("handles live WebSocket events, AppState suspend/resume, and backoff reconnect", async () => {
+    vi.useFakeTimers();
+    try {
+      const track1 = makeTrack("trk_01", "Grace Note");
+      const audio = new FakeGraceAudio();
+      const store = new FakeGraceStore();
+      store.setMeta("auth_token", "grc_token");
+
+      const sockets: Array<FakeWebSocket> = [];
+      let resolveSync!: () => void;
+      const syncDone = new Promise<void>((resolve) => {
+        resolveSync = resolve;
+      });
+      let syncCalls = 0;
+      const fakeFetch = (async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith("/api/auth/ws-ticket")) {
+          return new Response(JSON.stringify({ ticket: "wst_live", expiresAtMs: 9_999 }), {
+            status: 200,
+          });
+        }
+        if (url.includes("/api/sync")) {
+          syncCalls += 1;
+          resolveSync();
+          return new Response(
+            JSON.stringify({
+              fromCursor: 0,
+              cursor: 3,
+              hasMore: false,
+              upsertedTracks: [track1],
+              removedTrackIds: [],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+
+      const controller = createMobileGraceController({
+        audio,
+        store,
+        fetcher: fakeFetch,
+        enableAnimationClock: false,
+        createWebSocket: () => {
+          const ws = new FakeWebSocket();
+          sockets.push(ws);
+          return ws;
+        },
+      });
+      controller.initialize();
+      await controller.connectWebSocket();
+      expect(sockets).toHaveLength(1);
+      sockets[0]?.triggerOpen();
+      expect(controller.getSnapshot().wsStatus).toBe("live");
+
+      sockets[0]?.triggerMessage({
+        _tag: "FavoritesUpdated",
+        trackIds: ["trk_01"],
+      });
+      expect([...controller.getSnapshot().favoriteIds]).toEqual(["trk_01"]);
+      expect(store.getFavoriteIds()).toEqual(["trk_01"]);
+
+      sockets[0]?.triggerMessage({
+        _tag: "LibraryUpdated",
+        syncCursor: 3,
+      });
+      await syncDone;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(syncCalls).toBeGreaterThanOrEqual(1);
+      expect(controller.getSnapshot().trackCount).toBe(1);
+
+      sockets[0]?.triggerMessage({
+        _tag: "QueueUpdated",
+        queue: {
+          userId: UserId.make("usr_1"),
+          trackIds: [track1.id],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          updatedAtMs: 1_796_880_000_000,
+        },
+      });
+      expect(controller.getSnapshot().queue.map((t) => t.id)).toEqual(["trk_01"]);
+
+      sockets[0]?.close();
+      expect(controller.getSnapshot().wsStatus).toBe("disconnected");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sockets).toHaveLength(2);
+      sockets[1]?.triggerOpen();
+
+      controller.handleAppStateChange("background");
+      expect(controller.getSnapshot().wsStatus).toBe("disconnected");
+      const beforeResumeSync = syncCalls;
+      controller.handleAppStateChange("active");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sockets).toHaveLength(3);
+      expect(syncCalls).toBeGreaterThan(beforeResumeSync);
+
+      controller.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("supports gapless queue ops, playback rate, pinning, cache eviction, and system bars", async () => {
+    const track1 = makeTrack("trk_01", "Grace Note", 10_000_000);
+    const track2 = makeTrack("trk_02", "Tau Ceti Dawn", 10_000_000);
+    const track3 = makeTrack("trk_03", "Orbit Waltz", 10_000_000);
+    const audio = new FakeGraceAudio();
+    const store = new FakeGraceStore();
+
+    const fakeFetch = (async (input: string | URL | Request) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/sync")) {
+        return new Response(
+          JSON.stringify({
+            fromCursor: 0,
+            cursor: 3,
+            hasMore: false,
+            upsertedTracks: [track1, track2, track3],
+            removedTrackIds: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const controller = createMobileGraceController({
+      audio,
+      store,
+      fetcher: fakeFetch,
+      maxCacheBytes: 25_000_000,
+      enableAnimationClock: false,
+    });
+    controller.initialize();
+    await controller.syncLibrary();
+
+    await controller.playFromList([track1, track2], 0, "Album");
+    expect(audio.cached.has("trk_02")).toBe(true);
+
+    await controller.playNextInQueue(track3);
+    expect(controller.getSnapshot().queue.map((t) => t.id)).toEqual(["trk_01", "trk_03", "trk_02"]);
+    expect(audio.queue.map((i) => i.trackId)).toEqual(["trk_01", "trk_03", "trk_02"]);
+
+    await controller.moveQueueItem(2, 1);
+    expect(controller.getSnapshot().queue.map((t) => t.id)).toEqual(["trk_01", "trk_02", "trk_03"]);
+    expect(audio.queue.map((i) => i.trackId)).toEqual(["trk_01", "trk_02", "trk_03"]);
+
+    await controller.addToQueue(track1);
+    expect(controller.getSnapshot().queue.map((t) => t.id)).toEqual([
+      "trk_01",
+      "trk_02",
+      "trk_03",
+      "trk_01",
+    ]);
+
+    await controller.removeQueueItem(3);
+    expect(controller.getSnapshot().queue.map((t) => t.id)).toEqual(["trk_01", "trk_02", "trk_03"]);
+
+    controller.setPlaybackRate(1.5);
+    expect(audio.playbackRate).toBe(1.5);
+    expect(controller.getSnapshot().playbackRate).toBe(1.5);
+
+    await controller.pinTrack(track1);
+    expect(controller.getSnapshot().pinnedTrackIds.has(track1.id)).toBe(true);
+    expect(controller.getSnapshot().cachedTrackIds.has(track1.id)).toBe(true);
+
+    controller.unpinTrack(track1.id);
+    expect(controller.getSnapshot().pinnedTrackIds.has(track1.id)).toBe(false);
+    expect(controller.getSnapshot().cachedTrackIds.has(track1.id)).toBe(false);
+
+    controller.clearOfflineCache();
+    expect(controller.getSnapshot().cachedTrackIds.size).toBe(0);
+
+    controller.setSystemBarsStyle(true);
+    expect(audio.systemBarsDark).toBe(true);
 
     controller.dispose();
   });

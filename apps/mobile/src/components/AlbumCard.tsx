@@ -1,16 +1,13 @@
 import type { GraceThemeTokens } from "@grace/client-runtime";
-import { Pressable, Text, View } from "react-native";
+import { Text, View } from "react-native";
 
 import { cn } from "../lib/cn.ts";
+import type { AlbumSummary } from "../lib/library.ts";
 import { CoverArt } from "./CoverArt.tsx";
+import { EqualizerBars } from "./EqualizerBars.tsx";
+import { RowPressable } from "./RowPressable.tsx";
 
-export interface AlbumSummary {
-  readonly key: string;
-  readonly album: string;
-  readonly artist: string;
-  readonly coverHash?: string | undefined;
-  readonly trackCount: number;
-}
+export type { AlbumSummary };
 
 export interface AlbumCardProps {
   readonly item: AlbumSummary;
@@ -18,6 +15,7 @@ export interface AlbumCardProps {
   readonly authToken: string;
   readonly tokens: GraceThemeTokens;
   readonly isActive: boolean;
+  readonly isPlaying?: boolean;
   readonly onPress: () => void;
   readonly className?: string;
   readonly artSize?: number;
@@ -29,16 +27,18 @@ export function AlbumCard({
   authToken,
   tokens,
   isActive,
+  isPlaying = true,
   onPress,
   className,
   artSize,
 }: AlbumCardProps) {
   return (
-    <Pressable
+    <RowPressable
       accessibilityRole="button"
       accessibilityLabel={`View album ${item.album} by ${item.artist}`}
+      haptic="light"
       onPress={onPress}
-      className={cn("shrink-0 rounded-2xl p-1.5 active:opacity-80", className)}
+      className={cn("shrink-0 rounded-xl px-0.5 pb-1", className)}
     >
       <View
         style={
@@ -46,16 +46,14 @@ export function AlbumCard({
             ? {
                 width: artSize,
                 height: artSize,
-                borderColor: isActive ? tokens.accent : tokens.border,
-                borderWidth: isActive ? 2 : 1,
+                ...(isActive ? { borderColor: tokens.accent, borderWidth: 2 } : {}),
               }
-            : {
-                borderColor: isActive ? tokens.accent : tokens.border,
-                borderWidth: isActive ? 2 : 1,
-              }
+            : isActive
+              ? { borderColor: tokens.accent, borderWidth: 2 }
+              : undefined
         }
         className={cn(
-          "relative overflow-hidden rounded-xl bg-surface",
+          "relative overflow-hidden rounded-2xl bg-grouped-card",
           artSize === undefined ? "aspect-square w-full" : undefined,
         )}
       >
@@ -70,43 +68,25 @@ export function AlbumCard({
         {isActive ? (
           <View
             pointerEvents="none"
-            className="absolute right-2 bottom-2 h-7 w-7 flex-row items-end justify-center rounded-full bg-black/70 pb-2"
-            style={{ gap: 2 }}
+            className="absolute right-2 bottom-2 h-7 w-7 items-center justify-center rounded-full bg-black/70"
           >
-            <View
-              style={{
-                width: 2,
-                height: 6,
-                borderRadius: 2,
-                backgroundColor: tokens.accent,
-              }}
-            />
-            <View
-              style={{
-                width: 2,
-                height: 11,
-                borderRadius: 2,
-                backgroundColor: tokens.accent,
-              }}
-            />
-            <View
-              style={{
-                width: 2,
-                height: 8,
-                borderRadius: 2,
-                backgroundColor: tokens.accent,
-              }}
-            />
+            <EqualizerBars isPlaying={isPlaying} color={tokens.accent} height={12} barWidth={2} />
           </View>
         ) : null}
       </View>
 
-      <Text numberOfLines={1} className="mt-2 text-[13.5px] font-semibold tracking-tight text-ink">
+      <Text
+        numberOfLines={1}
+        className={cn(
+          "mt-2 font-grace-medium text-sm tracking-tight",
+          isActive ? "text-accent" : "text-ink",
+        )}
+      >
         {item.album}
       </Text>
       <Text numberOfLines={1} className="mt-0.5 text-xs text-ink-secondary">
         {item.artist}
       </Text>
-    </Pressable>
+    </RowPressable>
   );
 }

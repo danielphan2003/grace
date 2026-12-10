@@ -170,8 +170,30 @@ export const SyncDeltaResponse = Schema.Struct({
   hasMore: Schema.Boolean,
   upsertedTracks: Schema.Array(Track),
   removedTrackIds: Schema.Array(TrackId),
+  serverMaxCursor: Schema.optional(Schema.Number),
 });
 export interface SyncDeltaResponse extends Schema.Schema.Type<typeof SyncDeltaResponse> {}
+
+export const MobileExchangeRequest = Schema.Struct({
+  code: Schema.String,
+  label: Schema.optional(Schema.String),
+  codeVerifier: Schema.optional(Schema.String),
+  state: Schema.optional(Schema.String),
+});
+export interface MobileExchangeRequest extends Schema.Schema.Type<typeof MobileExchangeRequest> {}
+
+export const WsTicketResponse = Schema.Struct({
+  ticket: Schema.NonEmptyString,
+  expiresAtMs: Schema.Int,
+});
+export interface WsTicketResponse extends Schema.Schema.Type<typeof WsTicketResponse> {}
+
+export const MobilePairResponse = Schema.Struct({
+  code: Schema.NonEmptyString,
+  expiresAtMs: Schema.Int,
+  pairUri: Schema.NonEmptyString,
+});
+export interface MobilePairResponse extends Schema.Schema.Type<typeof MobilePairResponse> {}
 
 export const SyncEvent = Schema.TaggedUnion({
   TrackUpserted: {
@@ -201,6 +223,9 @@ export const WsServerMessage = Schema.TaggedUnion({
   LibraryUpdated: {
     syncCursor: SyncCursor,
   },
+  FavoritesUpdated: {
+    trackIds: Schema.Array(TrackId),
+  },
   Pong: {
     serverTimeMs: Schema.Int,
   },
@@ -227,5 +252,8 @@ export const decodeSyncDeltaResponse = Schema.decodeUnknownEffect(SyncDeltaRespo
 export const decodeSyncEvent = Schema.decodeUnknownEffect(SyncEvent);
 export const decodeTrackSearchResponse = Schema.decodeUnknownEffect(TrackSearchResponse);
 export const decodeUserIdentity = Schema.decodeUnknownEffect(UserIdentity);
+export const decodeMobileExchangeRequest = Schema.decodeUnknownEffect(MobileExchangeRequest);
+export const decodeMobilePairResponse = Schema.decodeUnknownEffect(MobilePairResponse);
+export const decodeWsTicketResponse = Schema.decodeUnknownEffect(WsTicketResponse);
 export const decodeWsClientMessage = Schema.decodeUnknownEffect(WsClientMessage);
 export const decodeWsServerMessage = Schema.decodeUnknownEffect(WsServerMessage);

@@ -1,13 +1,18 @@
+// @effect-diagnostics nodeBuiltinImport:off -- computes PKCE S256 code_challenge in test.
+import * as NodeCrypto from "node:crypto";
+
 import { describe, expect, it } from "@effect/vitest";
 import {
   decodeHealthResponse,
   decodeLibraryStats,
   decodeLyricsDocument,
+  decodeMobilePairResponse,
   decodePlaybackQueueState,
   decodeScanSummary,
   decodeSyncDeltaResponse,
   decodeTrackSearchResponse,
   decodeUserIdentity,
+  decodeWsTicketResponse,
   MemoryId,
   MusicMemory,
   Track,
@@ -15,10 +20,14 @@ import {
   UserId,
 } from "@grace/contracts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import * as HttpRouter from "effect/http/HttpRouter";
 
+import * as AuthService from "./auth/AuthService.ts";
 import * as LibraryStore from "./library/LibraryStore.ts";
+import * as SyncHub from "./sync/SyncHub.ts";
 import { makeTestHttpLayer, testHttpLayer, testServicesLayer } from "./testing/app.testkit.ts";
 
 const sampleTrack = Track.make({
@@ -177,7 +186,7 @@ describe("@grace/server", () => {
             expect(lyrics.format).toBe("ttml");
             expect(lyrics.lines[0]?.romanization).toBe("hoshi o kiku");
 
-            // Cover art endpoint.
+            // Cover art endpoint: GET, HEAD, and If-None-Match 304.
             expect(graceTrack.coverHash).toBeDefined();
             if (graceTrack.coverHash !== undefined) {
               const coverRes = yield* Effect.promise(() =>
@@ -187,7 +196,76 @@ describe("@grace/server", () => {
               );
               expect(coverRes.status).toBe(200);
               expect(coverRes.headers.get("content-type")).toBe("image/png");
+              const coverEtag = coverRes.headers.get("etag");
+              expect(coverEtag).toBe(`"${graceTrack.coverHash}"`);
+
+              const coverNotModRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request(`http://grace.local/api/covers/${graceTrack.coverHash}`, {
+                    headers: { "if-none-match": coverEtag ?? "" },
+                  }),
+                ),
+              );
+              expect(coverNotModRes.status).toBe(304);
+
+              const coverHeadRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request(`http://grace.local/api/covers/${graceTrack.coverHash}`, {
+                    method: "HEAD",
+                  }),
+                ),
+              );
+              expect(coverHeadRes.status).toBe(200);
+              expect(Number(coverHeadRes.headers.get("content-length"))).toBeGreaterThan(0);
+              expect((yield* Effect.promise(() => coverHeadRes.arrayBuffer())).byteLength).toBe(0);
             }
+
+            // Conditional stream: HEAD, If-None-Match 304, and If-Range matching vs mismatched.
+            const streamHeadRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/tracks/${graceTrack.id}/stream`, {
+                  method: "HEAD",
+                }),
+              ),
+            );
+            expect(streamHeadRes.status).toBe(200);
+            const streamEtag = streamHeadRes.headers.get("etag") ?? "";
+            expect(streamEtag.length).toBeGreaterThan(0);
+            expect(Number(streamHeadRes.headers.get("content-length"))).toBeGreaterThan(0);
+            expect((yield* Effect.promise(() => streamHeadRes.arrayBuffer())).byteLength).toBe(0);
+
+            const streamNotModRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/tracks/${graceTrack.id}/stream`, {
+                  headers: { "if-none-match": streamEtag },
+                }),
+              ),
+            );
+            expect(streamNotModRes.status).toBe(304);
+
+            const matchingIfRangeRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/tracks/${graceTrack.id}/stream`, {
+                  headers: { range: "bytes=0-63", "if-range": streamEtag },
+                }),
+              ),
+            );
+            expect(matchingIfRangeRes.status).toBe(206);
+            expect((yield* Effect.promise(() => matchingIfRangeRes.arrayBuffer())).byteLength).toBe(
+              64,
+            );
+
+            const staleIfRangeRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/tracks/${graceTrack.id}/stream`, {
+                  headers: { range: "bytes=0-63", "if-range": '"stale-etag"' },
+                }),
+              ),
+            );
+            expect(staleIfRangeRes.status).toBe(200);
+            expect((yield* Effect.promise(() => staleIfRangeRes.arrayBuffer())).byteLength).toBe(
+              graceTrack.sizeBytes,
+            );
 
             // Delta sync from cursor 0.
             const syncRes = yield* Effect.promise(() =>
@@ -199,6 +277,7 @@ describe("@grace/server", () => {
             );
             expect(delta.upsertedTracks).toHaveLength(2);
             expect(delta.cursor).toBe(scan.syncCursor);
+            expect(delta.serverMaxCursor).toBe(scan.syncCursor);
 
             // Queue PUT + GET persistence.
             const putQueueRes = yield* Effect.promise(() =>
@@ -459,8 +538,220 @@ describe("@grace/server", () => {
             ),
           );
           expect(mobileMe.status).toBe(200);
+
+          // PKCE S256 mobile login + state verification + wrong-verifier rejection.
+          const verifier = "verifier_secret_value_0123456789_abcdef";
+          const challenge = NodeCrypto.createHash("sha256")
+            .update(verifier, "utf8")
+            .digest("base64url");
+          const pkceState = "csrf_state_42";
+
+          const pkceBadLoginRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request(
+                `http://grace.local/api/auth/mobile-login?code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=${encodeURIComponent(pkceState)}`,
+                {
+                  headers: {
+                    "remote-user": "katt",
+                    "remote-name": "Katt",
+                    "remote-groups": "music",
+                  },
+                },
+              ),
+            ),
+          );
+          expect(pkceBadLoginRes.status).toBe(200);
+          const pkceBadHtml = yield* Effect.promise(() => pkceBadLoginRes.text());
+          const pkceBadUrl = /grace:\/\/auth\/callback\?[^"']+/u.exec(pkceBadHtml)?.[0] ?? "";
+          const pkceBadParams = new URL(pkceBadUrl).searchParams;
+          expect(pkceBadParams.get("state")).toBe(pkceState);
+          const badPkceCode = pkceBadParams.get("code") ?? "";
+
+          const wrongVerifierRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/auth/mobile-exchange", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  code: badPkceCode,
+                  codeVerifier: "wrong_verifier",
+                  state: pkceState,
+                }),
+              }),
+            ),
+          );
+          expect(wrongVerifierRes.status).toBe(401);
+
+          // PKCE S256 success path.
+          const pkceLoginRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request(
+                `http://grace.local/api/auth/mobile-login?code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=${encodeURIComponent(pkceState)}`,
+                {
+                  headers: {
+                    "remote-user": "katt",
+                    "remote-name": "Katt",
+                    "remote-groups": "music",
+                  },
+                },
+              ),
+            ),
+          );
+          expect(pkceLoginRes.status).toBe(200);
+          const pkceHtml = yield* Effect.promise(() => pkceLoginRes.text());
+          const pkceUrl = /grace:\/\/auth\/callback\?[^"']+/u.exec(pkceHtml)?.[0] ?? "";
+          const pkceCode = new URL(pkceUrl).searchParams.get("code") ?? "";
+
+          const pkceExchangeRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/auth/mobile-exchange", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  code: pkceCode,
+                  label: "PKCE Phone",
+                  codeVerifier: verifier,
+                  state: pkceState,
+                }),
+              }),
+            ),
+          );
+          expect(pkceExchangeRes.status).toBe(200);
+          const pkceExchanged = (yield* Effect.promise(() => pkceExchangeRes.json())) as {
+            readonly token: string;
+          };
+          expect(pkceExchanged.token.startsWith("grc_")).toBe(true);
+
+          // POST /api/auth/logout revokes the presenting Bearer token.
+          const logoutRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/auth/logout", {
+                method: "POST",
+                headers: { authorization: `Bearer ${pkceExchanged.token}` },
+              }),
+            ),
+          );
+          expect(logoutRes.status).toBe(200);
+          expect(yield* Effect.promise(() => logoutRes.json())).toEqual({ ok: true });
+
+          const afterLogout = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/me", {
+                headers: { authorization: `Bearer ${pkceExchanged.token}` },
+              }),
+            ),
+          );
+          expect(afterLogout.status).toBe(401);
+
+          // POST /api/auth/pair issues a single-use pairing code and pairUri.
+          const pairRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/auth/pair", {
+                method: "POST",
+                headers: { authorization: `Bearer ${exchanged.token}` },
+              }),
+            ),
+          );
+          expect(pairRes.status).toBe(200);
+          const pair = yield* decodeMobilePairResponse(yield* Effect.promise(() => pairRes.json()));
+          expect(pair.pairUri).toContain("grace://pair?server=");
+          expect(pair.pairUri).toContain(`code=${encodeURIComponent(pair.code)}`);
+
+          const pairExchangeRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/auth/mobile-exchange", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ code: pair.code, label: "Paired Device" }),
+              }),
+            ),
+          );
+          expect(pairExchangeRes.status).toBe(200);
+
+          // POST /api/auth/ws-ticket + single-use /api/ws?ticket=...
+          const ticketRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/auth/ws-ticket", {
+                method: "POST",
+                headers: { authorization: `Bearer ${exchanged.token}` },
+              }),
+            ),
+          );
+          expect(ticketRes.status).toBe(200);
+          const wsTicket = yield* decodeWsTicketResponse(
+            yield* Effect.promise(() => ticketRes.json()),
+          );
+
+          // Without a real WebSocket upgrade header, an authenticated /api/ws reaches 426 Upgrade Required.
+          const wsWithTicket = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request(
+                `http://grace.local/api/ws?ticket=${encodeURIComponent(wsTicket.ticket)}`,
+              ),
+            ),
+          );
+          expect(wsWithTicket.status).toBe(426);
+
+          // Replaying the same ticket must fail with 401.
+          const wsReplay = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request(
+                `http://grace.local/api/ws?ticket=${encodeURIComponent(wsTicket.ticket)}`,
+              ),
+            ),
+          );
+          expect(wsReplay.status).toBe(401);
         }),
       (webHandler) => Effect.promise(() => webHandler.dispose()),
     ),
+  );
+
+  it.effect(
+    "supports folded accent/stroke/apostrophe FTS5 search, WS ticket service, and FavoritesUpdated broadcasts",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const auth = yield* AuthService.AuthService;
+        const hub = yield* SyncHub.SyncHub;
+
+        const track = Track.make({
+          id: TrackId.make("trk_folded_01"),
+          title: "Đêm Café",
+          artist: "O’Connor & Søren",
+          album: "Łódź Große",
+          durationMs: 180_000,
+          sizeBytes: 12_000_000,
+          codec: "flac",
+          hasLyrics: false,
+          updatedAtMs: 1_796_880_000_000,
+        });
+        yield* store.upsertTrack({ track, filePath: "folded/dem-cafe.flac" });
+
+        expect(yield* store.searchTracks("dem")).toHaveLength(1);
+        expect(yield* store.searchTracks("cafe")).toHaveLength(1);
+        expect(yield* store.searchTracks("o'connor")).toHaveLength(1);
+        expect(yield* store.searchTracks("O’Connor")).toHaveLength(1);
+        expect(yield* store.searchTracks("soren")).toHaveLength(1);
+        expect(yield* store.searchTracks("lodz")).toHaveLength(1);
+        expect(yield* store.searchTracks("grosse")).toHaveLength(1);
+
+        const user = yield* store.upsertUser({
+          username: "danie",
+          displayName: "Daniel",
+          role: "admin",
+        });
+        const userIdentity = yield* decodeUserIdentity(user);
+        const ticket = yield* auth.issueWsTicket(userIdentity);
+        const consumedUser = yield* auth.consumeWsTicket(ticket.ticket);
+        expect(consumedUser.id).toBe(userIdentity.id);
+
+        const collected = yield* hub
+          .streamForUser(userIdentity.id)
+          .pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
+        yield* Effect.yieldNow;
+        yield* hub.publishFavorites(userIdentity.id, [track.id]);
+        const messages = yield* Fiber.join(collected);
+        expect(messages).toEqual([{ _tag: "FavoritesUpdated", trackIds: [track.id] }]);
+      }).pipe(Effect.provide(testServicesLayer)),
   );
 });

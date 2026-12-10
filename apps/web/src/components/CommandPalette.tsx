@@ -13,7 +13,7 @@ import {
   Shuffle,
   SlidersHorizontal,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import type { GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { cn } from "../lib/cn.ts";
@@ -62,6 +62,15 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const popupRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef(new Map<string, HTMLButtonElement>());
+
+  const isTouchDevice =
+    typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
+  const isApplePlatform =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/iu.test(navigator.platform || navigator.userAgent);
 
   const normalized = query.trim().toLowerCase();
 
@@ -115,7 +124,7 @@ export function CommandPalette({
       id: "action-settings",
       group: "Actions",
       title: "Open settings",
-      trailing: "Ctrl+,",
+      trailing: isApplePlatform ? "⌘ ," : "Ctrl+,",
       icon: Settings,
       onSelect: () => {
         onClose();
@@ -209,16 +218,21 @@ export function CommandPalette({
   return (
     <Dialog.Root open={open} onOpenChange={handleOpenChange}>
       <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px]" />
-        <Dialog.Popup className="fixed top-[14vh] left-1/2 z-50 flex max-h-[70dvh] w-[min(560px,92vw)] -translate-x-1/2 flex-col overflow-hidden rounded-xl border border-edge-strong bg-elevated/96 text-ink shadow-[0_24px_70px_rgba(0,0,0,0.45)] backdrop-blur-xl outline-none">
+        <Dialog.Backdrop className="dialog-backdrop fixed inset-0 z-50 transition-opacity duration-200 data-ending-style:opacity-0 data-starting-style:opacity-0" />
+        <Dialog.Popup
+          ref={popupRef}
+          initialFocus={isTouchDevice ? popupRef : inputRef}
+          className="dialog-glass fixed top-[14vh] left-1/2 z-50 flex max-h-[70dvh] w-[min(560px,92vw)] -translate-x-1/2 flex-col overflow-hidden rounded-xl border border-edge-strong text-ink outline-none transition-[opacity,scale,translate] duration-150 ease-out data-ending-style:translate-y-1 data-ending-style:scale-[0.98] data-ending-style:opacity-0 data-starting-style:translate-y-1 data-starting-style:scale-[0.98] data-starting-style:opacity-0"
+        >
           <Dialog.Title className="sr-only">Search library and commands</Dialog.Title>
 
-          {/* T3 Code borderless search input (no Esc box inside input) */}
-          <div className="flex items-center gap-2.5 px-4 pt-3.5 pb-2">
+          {/* Borderless search input separated from results by hairline border */}
+          <div className="flex items-center gap-2.5 border-b border-edge px-4 py-3">
             <Search className="h-4 w-4 shrink-0 text-ink-muted" />
             <input
+              ref={inputRef}
               type="text"
-              autoFocus
+              autoFocus={!isTouchDevice}
               value={query}
               onChange={(event) => {
                 setQuery(event.target.value);
@@ -227,12 +241,21 @@ export function CommandPalette({
               onKeyDown={(event) => {
                 if (event.key === "ArrowDown") {
                   event.preventDefault();
-                  setActiveIndex((prev) => (entries.length > 0 ? (prev + 1) % entries.length : 0));
+                  const nextIndex = entries.length > 0 ? (clampedIndex + 1) % entries.length : 0;
+                  setActiveIndex(nextIndex);
+                  const targetEntry = entries[nextIndex];
+                  if (targetEntry !== undefined) {
+                    itemRefs.current.get(targetEntry.id)?.scrollIntoView({ block: "nearest" });
+                  }
                 } else if (event.key === "ArrowUp") {
                   event.preventDefault();
-                  setActiveIndex((prev) =>
-                    entries.length > 0 ? (prev - 1 + entries.length) % entries.length : 0,
-                  );
+                  const nextIndex =
+                    entries.length > 0 ? (clampedIndex - 1 + entries.length) % entries.length : 0;
+                  setActiveIndex(nextIndex);
+                  const targetEntry = entries[nextIndex];
+                  if (targetEntry !== undefined) {
+                    itemRefs.current.get(targetEntry.id)?.scrollIntoView({ block: "nearest" });
+                  }
                 } else if (event.key === "Enter") {
                   const chosen = entries[clampedIndex];
                   if (chosen !== undefined) {
@@ -247,7 +270,7 @@ export function CommandPalette({
           </div>
 
           {/* Compact T3 Code command rows */}
-          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+          <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1.5">
             {entries.length === 0 ? (
               <div className="px-4 py-10 text-center text-sm text-ink-muted">
                 No matching commands, songs, or albums.
@@ -271,6 +294,13 @@ export function CommandPalette({
                         return (
                           <button
                             key={entry.id}
+                            ref={(node) => {
+                              if (node !== null) {
+                                itemRefs.current.set(entry.id, node);
+                              } else {
+                                itemRefs.current.delete(entry.id);
+                              }
+                            }}
                             type="button"
                             onMouseEnter={() => setActiveIndex(flatIndex)}
                             onClick={entry.onSelect}

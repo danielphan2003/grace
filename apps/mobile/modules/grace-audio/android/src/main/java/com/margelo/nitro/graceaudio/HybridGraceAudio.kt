@@ -1,5 +1,7 @@
 package com.margelo.nitro.graceaudio
 
+import android.app.PendingIntent
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -7,6 +9,7 @@ import android.os.Looper
 import android.os.SystemClock
 import androidx.annotation.Keep
 import androidx.annotation.OptIn
+import androidx.core.view.WindowCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -15,24 +18,32 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.FileDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
+import com.facebook.proguard.annotations.DoNotStrip
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
-import com.facebook.proguard.annotations.DoNotStrip
+import com.google.common.util.concurrent.MoreExecutors
 import com.margelo.nitro.NitroModules
 import com.margelo.nitro.core.Promise
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -47,11 +58,16 @@ import kotlin.math.pow
 class HybridGraceAudio : HybridGraceAudioSpec() {
   private val mainHandler = Handler(Looper.getMainLooper())
   private val prefetchExecutor = Executors.newSingleThreadExecutor()
+  private val bitmapExecutor = MoreExecutors.listeningDecorator(Executors.newFixedThreadPool(2))
+  private val cacheLock = Any()
   private val listeners = CopyOnWriteArrayList<(AudioPlaybackSnapshot) -> Unit>()
+  private val remoteActionListeners = CopyOnWriteArrayList<(String) -> Unit>()
 
   @Volatile private var queueItems: List<AudioQueueItem> = emptyList()
   @Volatile private var replayGainMode: ReplayGainMode = ReplayGainMode.TRACK
   @Volatile private var replayGainPreampDb: Double = 0.0
+  @Volatile private var playbackRate: Double = 1.0
+  @Volatile private var repeatModeValue: Int = Player.REPEAT_MODE_OFF
   @Volatile private var maxCacheBytes: Long = 512L * 1024L * 1024L
   @Volatile private var lookaheadCount: Int = 2
   @Volatile private var streamQuality: AudioStreamQuality = AudioStreamQuality.LOSSLESS
@@ -74,14 +90,18 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
   private var simpleCache: SimpleCache? = null
   private var httpDataSourceFactory: DefaultHttpDataSource.Factory? = null
   private var cacheDataSourceFactory: CacheDataSource.Factory? = null
+  private var mediaDataSourceFactory: DataSource.Factory? = null
   private var exoPlayer: ExoPlayer? = null
   private var mediaSession: MediaSession? = null
   @Volatile private var authHeader: String = ""
   @Volatile private var notificationFavorite: Boolean = false
+  @Volatile private var notificationShuffle: Boolean = false
 
   companion object {
     private const val ACTION_TOGGLE_FAVORITE = "me.c137.grace.ACTION_TOGGLE_FAVORITE"
+    private const val ACTION_TOGGLE_SHUFFLE = "me.c137.grace.ACTION_TOGGLE_SHUFFLE"
     private const val ACTION_CYCLE_REPEAT = "me.c137.grace.ACTION_CYCLE_REPEAT"
+    private const val PINNED_MEDIA_DIR = "pinned-media"
   }
 
   private fun buildNotificationButtons(player: ExoPlayer): List<CommandButton> {
@@ -90,6 +110,13 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     )
       .setDisplayName(if (notificationFavorite) "Remove favorite" else "Favorite")
       .setSessionCommand(SessionCommand(ACTION_TOGGLE_FAVORITE, Bundle.EMPTY))
+      .build()
+
+    val shuffleButton = CommandButton.Builder(
+      if (notificationShuffle) CommandButton.ICON_SHUFFLE_ON else CommandButton.ICON_SHUFFLE_OFF,
+    )
+      .setDisplayName("Shuffle")
+      .setSessionCommand(SessionCommand(ACTION_TOGGLE_SHUFFLE, Bundle.EMPTY))
       .build()
 
     val repeatIcon = when (player.repeatMode) {
@@ -102,13 +129,47 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
       .setSessionCommand(SessionCommand(ACTION_CYCLE_REPEAT, Bundle.EMPTY))
       .build()
 
-    // Matches Symfonium's Android 13+ media notification slots: Prev, Scrubber, Next, Favorite, Repeat.
-    return listOf(favoriteButton, repeatButton)
+    return listOf(favoriteButton, shuffleButton, repeatButton)
+  }
+
+  private fun emitRemoteAction(action: String) {
+    for (listener in remoteActionListeners) {
+      listener(action)
+    }
+  }
+
+  private fun startSessionServiceIfNeeded() {
+    val ctx = runCatching { requireContext() }.getOrNull() ?: return
+    runCatching {
+      ctx.startService(Intent(ctx, GraceMediaSessionService::class.java))
+    }
   }
 
   private fun ensureMediaSessionOnMain(player: ExoPlayer): MediaSession {
     mediaSession?.let { return it }
     val ctx = requireContext()
+    ensureCacheFactory()
+    val httpFactory = httpDataSourceFactory
+      ?: throw IllegalStateException("HTTP data source factory is not initialized.")
+
+    val bitmapLoader = CacheBitmapLoader(
+      DataSourceBitmapLoader(
+        bitmapExecutor,
+        DefaultDataSource.Factory(ctx, httpFactory),
+      ),
+    )
+
+    val launchIntent = Intent().apply {
+      setClassName(ctx.packageName, "me.c137.grace.MainActivity")
+      flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    }
+    val sessionActivity = PendingIntent.getActivity(
+      ctx,
+      0,
+      launchIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
     val callback = object : MediaSession.Callback {
       override fun onConnect(
         session: MediaSession,
@@ -116,6 +177,7 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
       ): MediaSession.ConnectionResult {
         val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
           .add(SessionCommand(ACTION_TOGGLE_FAVORITE, Bundle.EMPTY))
+          .add(SessionCommand(ACTION_TOGGLE_SHUFFLE, Bundle.EMPTY))
           .add(SessionCommand(ACTION_CYCLE_REPEAT, Bundle.EMPTY))
           .build()
         return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
@@ -134,6 +196,12 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
           ACTION_TOGGLE_FAVORITE -> {
             notificationFavorite = !notificationFavorite
             session.setCustomLayout(buildNotificationButtons(player))
+            emitRemoteAction("favorite")
+          }
+          ACTION_TOGGLE_SHUFFLE -> {
+            notificationShuffle = !notificationShuffle
+            session.setCustomLayout(buildNotificationButtons(player))
+            emitRemoteAction("shuffle")
           }
           ACTION_CYCLE_REPEAT -> {
             player.repeatMode = when (player.repeatMode) {
@@ -142,17 +210,23 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
               else -> Player.REPEAT_MODE_OFF
             }
             session.setCustomLayout(buildNotificationButtons(player))
+            emitRemoteAction("repeat")
           }
         }
         return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
       }
     }
+
     val session = MediaSession.Builder(ctx, player)
       .setId("grace-media-session")
+      .setSessionActivity(sessionActivity)
+      .setBitmapLoader(bitmapLoader)
       .setCallback(callback)
       .build()
     session.setCustomLayout(buildNotificationButtons(player))
     mediaSession = session
+    GraceMediaSessionRegistry.setSession(session)
+    startSessionServiceIfNeeded()
     return session
   }
 
@@ -161,8 +235,35 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
       ?: GraceAudioAppContext.applicationContext
       ?: throw IllegalStateException("Android application context is not initialized.")
 
-  private fun ensureCacheFactory(): CacheDataSource.Factory {
-    cacheDataSourceFactory?.let { return it }
+  private fun getPinnedDir(): File {
+    val ctx = requireContext()
+    val dir = File(ctx.filesDir, PINNED_MEDIA_DIR)
+    if (!dir.exists()) dir.mkdirs()
+    return dir
+  }
+
+  private fun getPinnedFile(trackId: String): File? {
+    val encoded = Uri.encode(trackId)
+    if (encoded.isEmpty() || encoded == "." || encoded == "..") return null
+    val dir = runCatching { getPinnedDir() }.getOrNull() ?: return null
+    return File(dir, encoded)
+  }
+
+  private fun getPinnedDirSizeBytes(): Long {
+    val ctx = runCatching { requireContext() }.getOrNull() ?: return 0L
+    val dir = File(ctx.filesDir, PINNED_MEDIA_DIR)
+    if (!dir.isDirectory) return 0L
+    var total = 0L
+    dir.listFiles()?.forEach { file ->
+      if (file.isFile && !file.name.endsWith(".part")) {
+        total += file.length()
+      }
+    }
+    return total
+  }
+
+  private fun ensureCacheFactory(): DataSource.Factory {
+    mediaDataSourceFactory?.let { return it }
     val ctx = requireContext()
     val cacheDir = File(ctx.cacheDir, "grace-media-cache")
     if (!cacheDir.exists()) cacheDir.mkdirs()
@@ -181,19 +282,28 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     }
     httpDataSourceFactory = httpFactory
 
-    val factory = CacheDataSource.Factory()
+    val cacheFactory = CacheDataSource.Factory()
       .setCache(cache)
       .setUpstreamDataSourceFactory(httpFactory)
       .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-    cacheDataSourceFactory = factory
-    return factory
+    cacheDataSourceFactory = cacheFactory
+
+    val resolvedFactory = DataSource.Factory {
+      PinnedAwareDataSource(
+        fileDataSource = FileDataSource(),
+        cacheDataSource = cacheFactory.createDataSource(),
+        resolvePinnedFile = ::getPinnedFile,
+      )
+    }
+    mediaDataSourceFactory = resolvedFactory
+    return resolvedFactory
   }
 
   private fun ensurePlayerOnMain(): ExoPlayer {
     exoPlayer?.let { return it }
     val ctx = requireContext()
-    val cacheFactory = ensureCacheFactory()
-    val mediaSourceFactory = DefaultMediaSourceFactory(ctx).setDataSourceFactory(cacheFactory)
+    val dataSourceFactory = ensureCacheFactory()
+    val mediaSourceFactory = DefaultMediaSourceFactory(ctx).setDataSourceFactory(dataSourceFactory)
     val audioAttributes = AudioAttributes.Builder()
       .setUsage(C.USAGE_MEDIA)
       .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -203,7 +313,11 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
       .setMediaSourceFactory(mediaSourceFactory)
       .setAudioAttributes(audioAttributes, true)
       .setHandleAudioBecomingNoisy(true)
+      .setWakeMode(C.WAKE_MODE_NETWORK)
       .build()
+
+    player.setPlaybackSpeed(playbackRate.toFloat())
+    player.repeatMode = repeatModeValue
 
     player.addListener(object : Player.Listener {
       override fun onPlaybackStateChanged(playbackState: Int) {
@@ -238,6 +352,28 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     return player
   }
 
+  private fun buildMediaItem(item: AudioQueueItem): MediaItem {
+    val metaBuilder = MediaMetadata.Builder()
+      .setTitle(item.title)
+      .setArtist(item.artist)
+      .setAlbumTitle(item.album)
+    if (!item.artworkUrl.isNullOrEmpty()) {
+      metaBuilder.setArtworkUri(Uri.parse(item.artworkUrl))
+    }
+    val pinnedFile = getPinnedFile(item.trackId)
+    val mediaUri = if (pinnedFile != null && pinnedFile.isFile && pinnedFile.length() > 0L) {
+      Uri.fromFile(pinnedFile)
+    } else {
+      Uri.parse(item.streamUrl)
+    }
+    return MediaItem.Builder()
+      .setMediaId(item.trackId)
+      .setUri(mediaUri)
+      .setCustomCacheKey(item.trackId)
+      .setMediaMetadata(metaBuilder.build())
+      .build()
+  }
+
   private fun applyReplayGainOnMain(player: ExoPlayer) {
     val idx = player.currentMediaItemIndex
     val item = queueItems.getOrNull(idx)
@@ -267,7 +403,7 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
       queueItems.getOrNull(player.currentMediaItemIndex)?.durationMs?.toLong() ?: 0L
     }
     val bufferedMs = max(0L, player.bufferedPosition)
-    val cacheBytes = simpleCache?.cacheSpace ?: 0L
+    val cacheBytes = (simpleCache?.cacheSpace ?: 0L) + getPinnedDirSizeBytes()
 
     clockAnchorPositionMs.set(posMs)
     clockAnchorElapsedMs.set(SystemClock.elapsedRealtime())
@@ -295,9 +431,12 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     if (currentIndex + 1 >= endIdx) return
     val upcoming = items.subList(currentIndex + 1, endIdx)
     prefetchExecutor.execute {
-      val factory = runCatching { ensureCacheFactory() }.getOrNull() ?: return@execute
-      val dataSource = factory.createDataSource()
+      runCatching { ensureCacheFactory() }.getOrNull() ?: return@execute
+      val cacheFactory = cacheDataSourceFactory ?: return@execute
+      val dataSource = cacheFactory.createDataSource()
       for (item in upcoming) {
+        val pinned = getPinnedFile(item.trackId)
+        if (pinned != null && pinned.isFile && pinned.length() > 0L) continue
         runCatching {
           val dataSpec = DataSpec.Builder()
             .setUri(Uri.parse(item.streamUrl))
@@ -320,21 +459,7 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
       try {
         queueItems = itemList
         val player = ensurePlayerOnMain()
-        val mediaItems = itemList.map { item ->
-          val metaBuilder = MediaMetadata.Builder()
-            .setTitle(item.title)
-            .setArtist(item.artist)
-            .setAlbumTitle(item.album)
-          if (!item.artworkUrl.isNullOrEmpty()) {
-            metaBuilder.setArtworkUri(Uri.parse(item.artworkUrl))
-          }
-          MediaItem.Builder()
-            .setMediaId(item.trackId)
-            .setUri(item.streamUrl)
-            .setCustomCacheKey(item.trackId)
-            .setMediaMetadata(metaBuilder.build())
-            .build()
-        }
+        val mediaItems = itemList.map(::buildMediaItem)
         player.setMediaItems(mediaItems, targetIndex, 0L)
         player.prepare()
         applyReplayGainOnMain(player)
@@ -348,9 +473,126 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     return promise
   }
 
+  override fun insertNext(items: Array<AudioQueueItem>): Promise<Unit> {
+    val promise = Promise<Unit>()
+    val itemList = items.toList()
+    if (itemList.isEmpty()) {
+      promise.resolve(Unit)
+      return promise
+    }
+    mainHandler.post {
+      try {
+        val player = ensurePlayerOnMain()
+        val currentIdx = player.currentMediaItemIndex
+        val insertIndex = if (currentIdx >= 0 && currentIdx < queueItems.size) {
+          currentIdx + 1
+        } else {
+          queueItems.size
+        }
+        val mutable = queueItems.toMutableList()
+        val safeIndex = insertIndex.coerceIn(0, mutable.size)
+        mutable.addAll(safeIndex, itemList)
+        queueItems = mutable
+        val mediaItems = itemList.map(::buildMediaItem)
+        player.addMediaItems(safeIndex, mediaItems)
+        if (player.playbackState == Player.STATE_IDLE && mutable.isNotEmpty()) {
+          player.prepare()
+        }
+        syncFromPlayer(player, null)
+        scheduleLookaheadPrefetch(player.currentMediaItemIndex)
+        promise.resolve(Unit)
+      } catch (t: Throwable) {
+        promise.reject(t)
+      }
+    }
+    return promise
+  }
+
+  override fun appendQueue(items: Array<AudioQueueItem>): Promise<Unit> {
+    val promise = Promise<Unit>()
+    val itemList = items.toList()
+    if (itemList.isEmpty()) {
+      promise.resolve(Unit)
+      return promise
+    }
+    mainHandler.post {
+      try {
+        val player = ensurePlayerOnMain()
+        val mutable = queueItems.toMutableList()
+        mutable.addAll(itemList)
+        queueItems = mutable
+        val mediaItems = itemList.map(::buildMediaItem)
+        player.addMediaItems(mediaItems)
+        if (player.playbackState == Player.STATE_IDLE && mutable.isNotEmpty()) {
+          player.prepare()
+        }
+        syncFromPlayer(player, null)
+        scheduleLookaheadPrefetch(player.currentMediaItemIndex)
+        promise.resolve(Unit)
+      } catch (t: Throwable) {
+        promise.reject(t)
+      }
+    }
+    return promise
+  }
+
+  override fun removeQueueItem(index: Double): Promise<Unit> {
+    val promise = Promise<Unit>()
+    val idx = index.toInt()
+    mainHandler.post {
+      try {
+        val player = ensurePlayerOnMain()
+        if (idx in 0 until player.mediaItemCount && idx in queueItems.indices) {
+          val mutable = queueItems.toMutableList()
+          mutable.removeAt(idx)
+          queueItems = mutable
+          player.removeMediaItem(idx)
+          applyReplayGainOnMain(player)
+          syncFromPlayer(player, null)
+          scheduleLookaheadPrefetch(player.currentMediaItemIndex)
+        }
+        promise.resolve(Unit)
+      } catch (t: Throwable) {
+        promise.reject(t)
+      }
+    }
+    return promise
+  }
+
+  override fun moveQueueItem(fromIndex: Double, toIndex: Double): Promise<Unit> {
+    val promise = Promise<Unit>()
+    val from = fromIndex.toInt()
+    val to = toIndex.toInt()
+    mainHandler.post {
+      try {
+        val player = ensurePlayerOnMain()
+        if (
+          from in 0 until player.mediaItemCount &&
+          to in 0 until player.mediaItemCount &&
+          from in queueItems.indices &&
+          to in queueItems.indices &&
+          from != to
+        ) {
+          val mutable = queueItems.toMutableList()
+          val moved = mutable.removeAt(from)
+          mutable.add(to, moved)
+          queueItems = mutable
+          player.moveMediaItem(from, to)
+          syncFromPlayer(player, null)
+          scheduleLookaheadPrefetch(player.currentMediaItemIndex)
+        }
+        promise.resolve(Unit)
+      } catch (t: Throwable) {
+        promise.reject(t)
+      }
+    }
+    return promise
+  }
+
   override fun play() {
     mainHandler.post {
       val player = ensurePlayerOnMain()
+      startSessionServiceIfNeeded()
       player.playWhenReady = true
       player.play()
       syncFromPlayer(player, null)
@@ -390,6 +632,36 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     }
   }
 
+  override fun setPlaybackRate(rate: Double) {
+    val clamped = if (rate.isNaN()) 1.0 else rate.coerceIn(0.5, 2.0)
+    playbackRate = clamped
+    mainHandler.post {
+      exoPlayer?.let { player ->
+        val posMs = max(0L, player.currentPosition)
+        clockAnchorPositionMs.set(posMs)
+        clockAnchorElapsedMs.set(SystemClock.elapsedRealtime())
+        clockRunning.set(player.isPlaying)
+        player.setPlaybackSpeed(clamped.toFloat())
+        syncFromPlayer(player, null)
+      }
+    }
+  }
+
+  override fun setRepeatMode(mode: String) {
+    val target = when (mode) {
+      "one" -> Player.REPEAT_MODE_ONE
+      "all" -> Player.REPEAT_MODE_ALL
+      else -> Player.REPEAT_MODE_OFF
+    }
+    repeatModeValue = target
+    mainHandler.post {
+      exoPlayer?.let { player ->
+        player.repeatMode = target
+        mediaSession?.setCustomLayout(buildNotificationButtons(player))
+      }
+    }
+  }
+
   override fun setReplayGain(mode: ReplayGainMode, preampDb: Double) {
     replayGainMode = mode
     replayGainPreampDb = preampDb
@@ -421,9 +693,13 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     val list = items.toList()
     prefetchExecutor.execute {
       try {
-        val factory = ensureCacheFactory()
-        val dataSource = factory.createDataSource()
+        ensureCacheFactory()
+        val cacheFactory = cacheDataSourceFactory
+          ?: throw IllegalStateException("Cache data source factory is not initialized.")
+        val dataSource = cacheFactory.createDataSource()
         for (item in list) {
+          val pinned = getPinnedFile(item.trackId)
+          if (pinned != null && pinned.isFile && pinned.length() > 0L) continue
           val dataSpec = DataSpec.Builder()
             .setUri(Uri.parse(item.streamUrl))
             .setKey(item.trackId)
@@ -441,12 +717,146 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     return promise
   }
 
+  override fun getCachedTrackIds(): Array<String> {
+    synchronized(cacheLock) {
+      val ids = LinkedHashSet<String>()
+      val cache = runCatching {
+        ensureCacheFactory()
+        simpleCache
+      }.getOrNull()
+      if (cache != null) {
+        for (key in cache.keys) {
+          if (cache.getCachedSpans(key).isNotEmpty()) {
+            ids.add(key)
+          }
+        }
+      }
+      val pinnedDir = runCatching { getPinnedDir() }.getOrNull()
+      if (pinnedDir != null && pinnedDir.isDirectory) {
+        pinnedDir.listFiles()?.forEach { file ->
+          if (file.isFile && !file.name.endsWith(".part") && file.length() > 0L) {
+            val decoded = Uri.decode(file.name)
+            if (decoded.isNotEmpty()) ids.add(decoded)
+          }
+        }
+      }
+      return ids.toTypedArray()
+    }
+  }
+
+  override fun pinTracks(items: Array<AudioQueueItem>): Promise<Unit> {
+    val promise = Promise<Unit>()
+    val list = items.toList()
+    if (list.isEmpty()) {
+      promise.resolve(Unit)
+      return promise
+    }
+    prefetchExecutor.execute {
+      try {
+        ensureCacheFactory()
+        val dir = getPinnedDir()
+        val httpFactory = httpDataSourceFactory
+          ?: throw IllegalStateException("HTTP data source factory is not initialized.")
+
+        for (item in list) {
+          val encoded = Uri.encode(item.trackId)
+          if (encoded.isEmpty() || encoded == "." || encoded == "..") continue
+          val targetFile = File(dir, encoded)
+          if (targetFile.isFile && targetFile.length() > 0L) {
+            continue
+          }
+          val partFile = File(dir, "$encoded.part")
+          val dataSource = httpFactory.createDataSource()
+          val dataSpec = DataSpec.Builder()
+            .setUri(Uri.parse(item.streamUrl))
+            .build()
+          try {
+            dataSource.open(dataSpec)
+            FileOutputStream(partFile).use { out ->
+              val buffer = ByteArray(64 * 1024)
+              while (true) {
+                val read = dataSource.read(buffer, 0, buffer.size)
+                if (read == C.RESULT_END_OF_INPUT || read < 0) break
+                if (read > 0) out.write(buffer, 0, read)
+              }
+              out.flush()
+            }
+            if (partFile.length() > 0L) {
+              if (targetFile.exists()) targetFile.delete()
+              if (!partFile.renameTo(targetFile)) {
+                partFile.copyTo(targetFile, overwrite = true)
+                partFile.delete()
+              }
+            } else {
+              partFile.delete()
+            }
+          } catch (t: Throwable) {
+            partFile.delete()
+            throw t
+          } finally {
+            runCatching { dataSource.close() }
+          }
+        }
+
+        mainHandler.post {
+          exoPlayer?.let { syncFromPlayer(it, null) }
+        }
+        promise.resolve(Unit)
+      } catch (t: Throwable) {
+        promise.reject(t)
+      }
+    }
+    return promise
+  }
+
+  override fun evictTrack(trackId: String) {
+    synchronized(cacheLock) {
+      getPinnedFile(trackId)?.let { file ->
+        if (file.exists()) file.delete()
+      }
+      simpleCache?.removeResource(trackId)
+    }
+    mainHandler.post {
+      exoPlayer?.let { syncFromPlayer(it, null) }
+    }
+  }
+
+  override fun clearCache() {
+    synchronized(cacheLock) {
+      simpleCache?.let { cache ->
+        for (key in cache.keys.toList()) {
+          cache.removeResource(key)
+        }
+      }
+      val pinnedDir = runCatching { getPinnedDir() }.getOrNull()
+      if (pinnedDir != null && pinnedDir.isDirectory) {
+        pinnedDir.listFiles()?.forEach { file ->
+          if (file.isFile) file.delete()
+        }
+      }
+    }
+    mainHandler.post {
+      exoPlayer?.let { syncFromPlayer(it, null) }
+    }
+  }
+
+  override fun setSystemBarsStyle(isDark: Boolean) {
+    mainHandler.post {
+      val activity = NitroModules.applicationContext?.currentActivity ?: return@post
+      val window = activity.window ?: return@post
+      val controller = WindowCompat.getInsetsController(window, window.decorView)
+      controller.isAppearanceLightStatusBars = !isDark
+      controller.isAppearanceLightNavigationBars = !isDark
+    }
+  }
+
   override fun getPlaybackClockMs(): Double {
     val base = clockAnchorPositionMs.get()
     if (!clockRunning.get()) return base.toDouble()
-    val delta = max(0L, SystemClock.elapsedRealtime() - clockAnchorElapsedMs.get())
+    val elapsed = max(0L, SystemClock.elapsedRealtime() - clockAnchorElapsedMs.get())
+    val scaledDelta = (elapsed.toDouble() * playbackRate).toLong()
     val duration = currentSnapshot.durationMs.toLong()
-    val computed = if (duration > 0L) min(duration, base + delta) else base + delta
+    val computed = if (duration > 0L) min(duration, base + scaledDelta) else base + scaledDelta
     return computed.toDouble()
   }
 
@@ -455,5 +865,63 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
   override fun onStateChange(listener: (snapshot: AudioPlaybackSnapshot) -> Unit): () -> Unit {
     listeners.add(listener)
     return { listeners.remove(listener) }
+  }
+
+  override fun onRemoteAction(listener: (action: String) -> Unit): () -> Unit {
+    remoteActionListeners.add(listener)
+    return { remoteActionListeners.remove(listener) }
+  }
+}
+
+@OptIn(UnstableApi::class)
+private class PinnedAwareDataSource(
+  private val fileDataSource: FileDataSource,
+  private val cacheDataSource: CacheDataSource,
+  private val resolvePinnedFile: (String) -> File?,
+) : DataSource {
+  private var activeSource: DataSource? = null
+
+  override fun addTransferListener(transferListener: TransferListener) {
+    fileDataSource.addTransferListener(transferListener)
+    cacheDataSource.addTransferListener(transferListener)
+  }
+
+  override fun open(dataSpec: DataSpec): Long {
+    val targetSpec: DataSpec
+    val selected: DataSource
+    if (dataSpec.uri.scheme == "file") {
+      targetSpec = dataSpec
+      selected = fileDataSource
+    } else {
+      val pinned = dataSpec.key?.let(resolvePinnedFile)
+      if (pinned != null && pinned.isFile && pinned.length() > 0L) {
+        targetSpec = dataSpec.buildUpon().setUri(Uri.fromFile(pinned)).build()
+        selected = fileDataSource
+      } else {
+        targetSpec = dataSpec
+        selected = cacheDataSource
+      }
+    }
+    activeSource = selected
+    return selected.open(targetSpec)
+  }
+
+  override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+    return activeSource?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+  }
+
+  override fun getUri(): Uri? = activeSource?.uri
+
+  override fun getResponseHeaders(): Map<String, List<String>> {
+    return activeSource?.responseHeaders ?: emptyMap()
+  }
+
+  override fun close() {
+    val source = activeSource ?: return
+    try {
+      source.close()
+    } finally {
+      activeSource = null
+    }
   }
 }

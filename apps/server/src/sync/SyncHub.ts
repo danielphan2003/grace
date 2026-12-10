@@ -1,6 +1,7 @@
 import {
   type PlaybackQueueState,
   type SyncCursor,
+  type TrackId,
   type UserId,
   WsServerMessage,
 } from "@grace/contracts";
@@ -12,13 +13,22 @@ import * as Stream from "effect/Stream";
 
 export type HubEvent =
   | { readonly _tag: "QueueUpdated"; readonly userId: UserId; readonly queue: PlaybackQueueState }
-  | { readonly _tag: "LibraryUpdated"; readonly syncCursor: SyncCursor };
+  | { readonly _tag: "LibraryUpdated"; readonly syncCursor: SyncCursor }
+  | {
+      readonly _tag: "FavoritesUpdated";
+      readonly userId: UserId;
+      readonly trackIds: ReadonlyArray<TrackId>;
+    };
 
 export class SyncHub extends Context.Service<
   SyncHub,
   {
     readonly publishQueue: (queue: PlaybackQueueState) => Effect.Effect<void>;
     readonly publishLibrary: (syncCursor: SyncCursor) => Effect.Effect<void>;
+    readonly publishFavorites: (
+      userId: UserId,
+      trackIds: ReadonlyArray<TrackId>,
+    ) => Effect.Effect<void>;
     readonly streamForUser: (userId: UserId) => Stream.Stream<WsServerMessage>;
   }
 >()("@grace/server/sync/SyncHub") {}
@@ -41,19 +51,35 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const publishFavorites = Effect.fn("SyncHub.publishFavorites")(function* (
+    userId: UserId,
+    trackIds: ReadonlyArray<TrackId>,
+  ) {
+    yield* PubSub.publish(pubsub, {
+      _tag: "FavoritesUpdated",
+      userId,
+      trackIds,
+    });
+  });
+
   const streamForUser = (userId: UserId): Stream.Stream<WsServerMessage> =>
     Stream.fromPubSub(pubsub).pipe(
       Stream.filter((event) => event._tag === "LibraryUpdated" || event.userId === userId),
-      Stream.map((event) =>
-        event._tag === "LibraryUpdated"
-          ? WsServerMessage.cases.LibraryUpdated.make({ syncCursor: event.syncCursor })
-          : WsServerMessage.cases.QueueUpdated.make({ queue: event.queue }),
-      ),
+      Stream.map((event) => {
+        if (event._tag === "LibraryUpdated") {
+          return WsServerMessage.cases.LibraryUpdated.make({ syncCursor: event.syncCursor });
+        }
+        if (event._tag === "FavoritesUpdated") {
+          return WsServerMessage.cases.FavoritesUpdated.make({ trackIds: event.trackIds });
+        }
+        return WsServerMessage.cases.QueueUpdated.make({ queue: event.queue });
+      }),
     );
 
   return SyncHub.of({
     publishQueue,
     publishLibrary,
+    publishFavorites,
     streamForUser,
   });
 });

@@ -1,11 +1,31 @@
 import { formatDuration, type GraceThemeTokens } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import type { ReplayGainMode } from "@grace/mobile-audio-native";
-import { Disc3, Heart, ListEnd, ListPlus, Moon, Users, X } from "lucide-react-native";
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  Disc3,
+  Gauge,
+  Heart,
+  ListEnd,
+  ListPlus,
+  Moon,
+  Pin,
+  PinOff,
+  Trash2,
+  Users,
+  X,
+} from "lucide-react-native";
 import { FlatList, Modal, Pressable, Text, View } from "react-native";
 
+import { cn } from "../lib/cn.ts";
+import { formatPlaybackRate } from "../lib/library.ts";
+import { GRACE_SHAPE, TABULAR_NUMS_STYLE } from "../lib/typography.ts";
 import type { MobileSleepTimerMode } from "../runtime/MobileGraceStore.ts";
 import { CoverArt } from "./CoverArt.tsx";
+import { EqualizerBars } from "./EqualizerBars.tsx";
+import { RowPressable } from "./RowPressable.tsx";
 
 interface BaseSheetProps {
   readonly visible: boolean;
@@ -32,21 +52,18 @@ function BottomSheet({
         <Pressable className="flex-1" onPress={onClose} />
         <View
           style={{
-            borderTopColor: tokens.borderStrong,
-            borderTopWidth: 1,
+            borderTopLeftRadius: GRACE_SHAPE.sheet,
+            borderTopRightRadius: GRACE_SHAPE.sheet,
             paddingBottom: Math.max(bottomInset, 16),
           }}
-          className="max-h-[76%] rounded-t-3xl bg-elevated"
+          className="max-h-[78%] overflow-hidden bg-elevated"
         >
-          <View className="items-center pt-2.5 pb-1">
-            <View className="h-1 w-9 rounded-full bg-edge-strong" />
+          <View className="items-center pt-3 pb-1">
+            <View className="h-1 w-10 rounded-full bg-edge-strong" />
           </View>
-          <View
-            style={{ borderBottomColor: tokens.border, borderBottomWidth: 1 }}
-            className="flex-row items-center justify-between px-4 py-2.5"
-          >
-            <View className="min-w-0 flex-1 pr-2">
-              <Text numberOfLines={1} className="text-[15px] font-semibold text-ink">
+          <View className="flex-row items-center justify-between px-5 py-3">
+            <View className="min-w-0 flex-1 pr-3">
+              <Text numberOfLines={1} className="font-grace-bold text-headline text-ink">
                 {title}
               </Text>
               {subtitle !== undefined ? (
@@ -55,15 +72,17 @@ function BottomSheet({
                 </Text>
               ) : null}
             </View>
-            <Pressable
+            <RowPressable
               accessibilityRole="button"
               accessibilityLabel={`Close ${title}`}
+              haptic="light"
               onPress={onClose}
-              className="h-9 w-9 items-center justify-center rounded-full active:bg-hover"
+              className="h-12 w-12 items-center justify-center rounded-full bg-grouped-card"
             >
-              <X size={18} color={tokens.inkMuted} strokeWidth={1.9} />
-            </Pressable>
+              <X size={18} color={tokens.inkMuted} strokeWidth={2} />
+            </RowPressable>
           </View>
+          <View className="h-[0.5px] bg-edge" />
           {children}
         </View>
       </View>
@@ -75,11 +94,14 @@ export interface QueueSheetProps {
   readonly visible: boolean;
   readonly queue: ReadonlyArray<Track>;
   readonly currentIndex: number;
+  readonly isPlaying: boolean;
   readonly serverUrl: string;
   readonly authToken: string;
   readonly tokens: GraceThemeTokens;
   readonly bottomInset: number;
   readonly onSelectIndex: (index: number) => void;
+  readonly onRemoveIndex: (index: number) => void;
+  readonly onMoveItem: (fromIndex: number, toIndex: number) => void;
   readonly onClose: () => void;
 }
 
@@ -87,11 +109,14 @@ export function QueueSheet({
   visible,
   queue,
   currentIndex,
+  isPlaying,
   serverUrl,
   authToken,
   tokens,
   bottomInset,
   onSelectIndex,
+  onRemoveIndex,
+  onMoveItem,
   onClose,
 }: QueueSheetProps) {
   return (
@@ -106,58 +131,110 @@ export function QueueSheet({
       <FlatList
         data={queue}
         keyExtractor={(item, idx) => `${item.id}-${idx}`}
-        contentContainerStyle={{ padding: 10 }}
+        contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 10, gap: 2 }}
         ListEmptyComponent={
-          <View className="items-center py-8">
+          <View className="items-center py-10">
             <Text className="text-sm text-ink-secondary">Queue is empty.</Text>
           </View>
         }
         renderItem={({ item, index }) => {
           const active = index === currentIndex;
+          const canMoveUp = index > 0;
+          const canMoveDown = index < queue.length - 1;
           return (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => {
-                onSelectIndex(index);
-                onClose();
-              }}
-              className={
-                active
-                  ? "min-h-[54px] flex-row items-center rounded-xl bg-hover px-2.5 py-1.5"
-                  : "min-h-[54px] flex-row items-center rounded-xl px-2.5 py-1.5 active:bg-hover"
-              }
-              style={{ gap: 10 }}
+            <View
+              className={cn(
+                "min-h-[60px] flex-row items-center rounded-2xl",
+                active ? "bg-grouped-card" : "bg-transparent",
+              )}
             >
-              <View
-                style={{ borderColor: tokens.border, borderWidth: 1 }}
-                className="h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-surface"
+              <RowPressable
+                accessibilityRole="button"
+                accessibilityLabel={`Play ${item.title} from queue`}
+                haptic="light"
+                onPress={() => {
+                  onSelectIndex(index);
+                  onClose();
+                }}
+                className="min-h-[60px] flex-1 flex-row items-center rounded-2xl px-3 py-1.5"
               >
-                <CoverArt
-                  serverUrl={serverUrl}
-                  authToken={authToken}
-                  coverHash={item.coverHash}
-                  seedText={item.album || item.title}
-                  size={40}
-                  monogramClassName="text-xs"
-                />
-              </View>
-              <View className="min-w-0 flex-1">
-                <Text
-                  numberOfLines={1}
-                  className={
-                    active
-                      ? "text-[13.5px] font-semibold text-accent"
-                      : "text-[13.5px] font-medium text-ink"
-                  }
+                <View className="flex-1 flex-row items-center" style={{ gap: 12 }}>
+                  <View className="relative h-11 w-11 shrink-0 overflow-hidden rounded-xl bg-grouped-card">
+                    <CoverArt
+                      serverUrl={serverUrl}
+                      authToken={authToken}
+                      coverHash={item.coverHash}
+                      seedText={item.album || item.title}
+                      size={44}
+                      monogramClassName="text-xs"
+                    />
+                    {active ? (
+                      <View className="absolute inset-0 items-center justify-center bg-black/55">
+                        <EqualizerBars
+                          isPlaying={isPlaying}
+                          color="#ffffff"
+                          height={12}
+                          barWidth={2}
+                        />
+                      </View>
+                    ) : null}
+                  </View>
+                  <View className="min-w-0 flex-1">
+                    <Text
+                      numberOfLines={1}
+                      className={cn(
+                        "text-sm tracking-tight",
+                        active ? "font-grace-bold text-accent" : "font-grace-medium text-ink",
+                      )}
+                    >
+                      {item.title}
+                    </Text>
+                    <View className="mt-0.5 flex-row items-center" style={{ gap: 6 }}>
+                      <Text numberOfLines={1} className="shrink text-xs text-ink-secondary">
+                        {item.artist}
+                      </Text>
+                      <Text style={TABULAR_NUMS_STYLE} className="text-xs text-ink-muted">
+                        · {formatDuration(item.durationMs)}
+                      </Text>
+                    </View>
+                  </View>
+                </View>
+              </RowPressable>
+
+              <View className="flex-row items-center pr-1">
+                {canMoveUp ? (
+                  <RowPressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Move ${item.title} up`}
+                    haptic="selection"
+                    onPress={() => onMoveItem(index, index - 1)}
+                    className="h-10 w-9 items-center justify-center rounded-full"
+                  >
+                    <ArrowUp size={15} color={tokens.inkMuted} strokeWidth={1.9} />
+                  </RowPressable>
+                ) : null}
+                {canMoveDown ? (
+                  <RowPressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Move ${item.title} down`}
+                    haptic="selection"
+                    onPress={() => onMoveItem(index, index + 1)}
+                    className="h-10 w-9 items-center justify-center rounded-full"
+                  >
+                    <ArrowDown size={15} color={tokens.inkMuted} strokeWidth={1.9} />
+                  </RowPressable>
+                ) : null}
+                <RowPressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Remove ${item.title} from queue`}
+                  haptic="light"
+                  onPress={() => onRemoveIndex(index)}
+                  className="h-12 w-10 items-center justify-center rounded-full"
                 >
-                  {item.title}
-                </Text>
-                <Text numberOfLines={1} className="text-xs text-ink-secondary">
-                  {item.artist}
-                </Text>
+                  <Trash2 size={16} color={tokens.inkMuted} strokeWidth={1.9} />
+                </RowPressable>
               </View>
-              <Text className="text-xs text-ink-muted">{formatDuration(item.durationMs)}</Text>
-            </Pressable>
+            </View>
           );
         }}
       />
@@ -195,10 +272,12 @@ export function AudioDspSheet({
       bottomInset={bottomInset}
       onClose={onClose}
     >
-      <View className="p-4" style={{ gap: 18 }}>
+      <View className="p-4" style={{ gap: 20 }}>
         <View>
-          <Text className="text-[13px] font-medium text-ink">ReplayGain loudness</Text>
-          <View className="mt-2.5 flex-row rounded-xl bg-surface p-1" style={{ gap: 4 }}>
+          <Text className="px-1 font-grace-medium text-label text-ink-secondary">
+            ReplayGain loudness
+          </Text>
+          <View className="mt-2.5 flex-row rounded-2xl bg-grouped-card p-1.5" style={{ gap: 6 }}>
             {(
               [
                 { id: "album", label: "Album" },
@@ -208,39 +287,35 @@ export function AudioDspSheet({
             ).map((opt) => {
               const active = replayGainMode === opt.id;
               return (
-                <Pressable
+                <RowPressable
                   key={opt.id}
                   accessibilityRole="button"
+                  haptic="selection"
                   onPress={() => onSetReplayGainMode(opt.id)}
-                  style={
-                    active
-                      ? { borderColor: tokens.borderStrong, borderWidth: 1 }
-                      : { borderColor: "transparent", borderWidth: 1 }
-                  }
-                  className={
-                    active
-                      ? "h-10 flex-1 items-center justify-center rounded-lg bg-card"
-                      : "h-10 flex-1 items-center justify-center rounded-lg"
-                  }
+                  className={cn(
+                    "h-12 flex-1 items-center justify-center rounded-xl",
+                    active ? "bg-elevated" : "bg-transparent",
+                  )}
                 >
                   <Text
-                    className={
-                      active
-                        ? "text-xs font-semibold text-ink"
-                        : "text-xs font-medium text-ink-secondary"
-                    }
+                    className={cn(
+                      "text-xs",
+                      active ? "font-grace-bold text-ink" : "font-grace-medium text-ink-secondary",
+                    )}
                   >
                     {opt.label}
                   </Text>
-                </Pressable>
+                </RowPressable>
               );
             })}
           </View>
         </View>
 
         <View>
-          <Text className="text-[13px] font-medium text-ink">Network profile</Text>
-          <View className="mt-2.5 flex-row rounded-xl bg-surface p-1" style={{ gap: 4 }}>
+          <Text className="px-1 font-grace-medium text-label text-ink-secondary">
+            Streaming quality
+          </Text>
+          <View className="mt-2.5 flex-row rounded-2xl bg-grouped-card p-1.5" style={{ gap: 6 }}>
             {(
               [
                 { id: "lan-wifi", label: "Wi-Fi (Lossless)" },
@@ -249,35 +324,99 @@ export function AudioDspSheet({
             ).map((opt) => {
               const active = network === opt.id;
               return (
-                <Pressable
+                <RowPressable
                   key={opt.id}
                   accessibilityRole="button"
+                  haptic="selection"
                   onPress={() => onSetNetworkProfile(opt.id)}
-                  style={
-                    active
-                      ? { borderColor: tokens.borderStrong, borderWidth: 1 }
-                      : { borderColor: "transparent", borderWidth: 1 }
-                  }
-                  className={
-                    active
-                      ? "h-10 flex-1 items-center justify-center rounded-lg bg-card"
-                      : "h-10 flex-1 items-center justify-center rounded-lg"
-                  }
+                  className={cn(
+                    "h-12 flex-1 items-center justify-center rounded-xl",
+                    active ? "bg-elevated" : "bg-transparent",
+                  )}
                 >
                   <Text
-                    className={
-                      active
-                        ? "text-xs font-semibold text-ink"
-                        : "text-xs font-medium text-ink-secondary"
-                    }
+                    className={cn(
+                      "text-xs",
+                      active ? "font-grace-bold text-ink" : "font-grace-medium text-ink-secondary",
+                    )}
                   >
                     {opt.label}
                   </Text>
-                </Pressable>
+                </RowPressable>
               );
             })}
           </View>
         </View>
+      </View>
+    </BottomSheet>
+  );
+}
+
+const SPEED_OPTIONS: ReadonlyArray<number> = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0];
+
+export interface PlaybackSpeedSheetProps {
+  readonly visible: boolean;
+  readonly playbackRate: number;
+  readonly tokens: GraceThemeTokens;
+  readonly bottomInset: number;
+  readonly onSelectRate: (rate: number) => void;
+  readonly onClose: () => void;
+}
+
+export function PlaybackSpeedSheet({
+  visible,
+  playbackRate,
+  tokens,
+  bottomInset,
+  onSelectRate,
+  onClose,
+}: PlaybackSpeedSheetProps) {
+  return (
+    <BottomSheet
+      visible={visible}
+      title="Playback speed"
+      subtitle={`Current: ${formatPlaybackRate(playbackRate)}`}
+      tokens={tokens}
+      bottomInset={bottomInset}
+      onClose={onClose}
+    >
+      <View className="p-4" style={{ gap: 6 }}>
+        {SPEED_OPTIONS.map((rate) => {
+          const active = Math.abs(playbackRate - rate) < 0.01;
+          return (
+            <RowPressable
+              key={rate}
+              accessibilityRole="button"
+              haptic="selection"
+              onPress={() => {
+                onSelectRate(rate);
+                onClose();
+              }}
+              className={cn(
+                "min-h-[52px] flex-row items-center justify-between rounded-2xl px-4",
+                active ? "bg-grouped-card" : "bg-transparent",
+              )}
+            >
+              <View className="flex-row items-center" style={{ gap: 12 }}>
+                <Gauge
+                  size={18}
+                  color={active ? tokens.accent : tokens.inkSecondary}
+                  strokeWidth={1.9}
+                />
+                <Text
+                  style={TABULAR_NUMS_STYLE}
+                  className={cn(
+                    "text-sm",
+                    active ? "font-grace-bold text-accent" : "font-grace-medium text-ink",
+                  )}
+                >
+                  {formatPlaybackRate(rate)}
+                </Text>
+              </View>
+              {active ? <Check size={18} color={tokens.accent} strokeWidth={2.4} /> : null}
+            </RowPressable>
+          );
+        })}
       </View>
     </BottomSheet>
   );
@@ -321,21 +460,23 @@ export function SleepTimerSheet({
       bottomInset={bottomInset}
       onClose={onClose}
     >
-      <View className="p-3" style={{ gap: 4 }}>
+      <View className="p-4" style={{ gap: 4 }}>
         {options.map((opt) => (
-          <Pressable
+          <RowPressable
             key={opt.label}
             accessibilityRole="button"
+            haptic="light"
             onPress={() => {
               onSelect(opt.value);
               onClose();
             }}
-            className="h-12 flex-row items-center rounded-xl px-3.5 active:bg-hover"
-            style={{ gap: 10 }}
+            className="min-h-[52px] flex-row items-center rounded-2xl px-4"
           >
-            <Moon size={16} color={tokens.inkSecondary} strokeWidth={1.9} />
-            <Text className="text-[14px] font-medium text-ink">{opt.label}</Text>
-          </Pressable>
+            <View className="flex-row items-center" style={{ gap: 12 }}>
+              <Moon size={18} color={tokens.inkSecondary} strokeWidth={1.9} />
+              <Text className="font-grace-medium text-sm text-ink">{opt.label}</Text>
+            </View>
+          </RowPressable>
         ))}
       </View>
     </BottomSheet>
@@ -345,12 +486,14 @@ export function SleepTimerSheet({
 export interface TrackActionSheetProps {
   readonly track: Track | null;
   readonly isFavorite: boolean;
+  readonly isPinned: boolean;
   readonly tokens: GraceThemeTokens;
   readonly bottomInset: number;
   readonly onClose: () => void;
   readonly onPlayNext: (track: Track) => void;
   readonly onAddToQueue: (track: Track) => void;
   readonly onToggleFavorite: (track: Track) => void;
+  readonly onTogglePinOffline: (track: Track, currentlyPinned: boolean) => void;
   readonly onViewAlbum: (track: Track) => void;
   readonly onViewArtist: (track: Track) => void;
 }
@@ -358,12 +501,14 @@ export interface TrackActionSheetProps {
 export function TrackActionSheet({
   track,
   isFavorite,
+  isPinned,
   tokens,
   bottomInset,
   onClose,
   onPlayNext,
   onAddToQueue,
   onToggleFavorite,
+  onTogglePinOffline,
   onViewAlbum,
   onViewArtist,
 }: TrackActionSheetProps) {
@@ -377,78 +522,109 @@ export function TrackActionSheet({
       onClose={onClose}
     >
       {track !== null ? (
-        <View className="p-3" style={{ gap: 4 }}>
-          <Pressable
+        <View className="p-4" style={{ gap: 4 }}>
+          <RowPressable
             accessibilityRole="button"
+            haptic="light"
             onPress={() => {
               onPlayNext(track);
               onClose();
             }}
-            className="h-12 flex-row items-center rounded-xl px-3.5 active:bg-hover"
-            style={{ gap: 12 }}
+            className="min-h-[52px] flex-row items-center rounded-2xl px-4"
           >
-            <ListEnd size={17} color={tokens.inkSecondary} strokeWidth={1.9} />
-            <Text className="text-[14px] font-medium text-ink">Play next</Text>
-          </Pressable>
+            <View className="flex-row items-center" style={{ gap: 14 }}>
+              <ListEnd size={18} color={tokens.inkSecondary} strokeWidth={1.9} />
+              <Text className="font-grace-medium text-sm text-ink">Play next</Text>
+            </View>
+          </RowPressable>
 
-          <Pressable
+          <RowPressable
             accessibilityRole="button"
+            haptic="light"
             onPress={() => {
               onAddToQueue(track);
               onClose();
             }}
-            className="h-12 flex-row items-center rounded-xl px-3.5 active:bg-hover"
-            style={{ gap: 12 }}
+            className="min-h-[52px] flex-row items-center rounded-2xl px-4"
           >
-            <ListPlus size={17} color={tokens.inkSecondary} strokeWidth={1.9} />
-            <Text className="text-[14px] font-medium text-ink">Add to queue</Text>
-          </Pressable>
+            <View className="flex-row items-center" style={{ gap: 14 }}>
+              <ListPlus size={18} color={tokens.inkSecondary} strokeWidth={1.9} />
+              <Text className="font-grace-medium text-sm text-ink">Add to queue</Text>
+            </View>
+          </RowPressable>
 
-          <Pressable
+          <RowPressable
             accessibilityRole="button"
+            haptic="light"
             onPress={() => {
               onToggleFavorite(track);
               onClose();
             }}
-            className="h-12 flex-row items-center rounded-xl px-3.5 active:bg-hover"
-            style={{ gap: 12 }}
+            className="min-h-[52px] flex-row items-center rounded-2xl px-4"
           >
-            <Heart
-              size={17}
-              color={isFavorite ? tokens.accent : tokens.inkSecondary}
-              fill={isFavorite ? tokens.accent : "none"}
-              strokeWidth={1.9}
-            />
-            <Text className="text-[14px] font-medium text-ink">
-              {isFavorite ? "Remove from favorites" : "Add to favorites"}
-            </Text>
-          </Pressable>
+            <View className="flex-row items-center" style={{ gap: 14 }}>
+              <Heart
+                size={18}
+                color={isFavorite ? tokens.accent : tokens.inkSecondary}
+                fill={isFavorite ? tokens.accent : "none"}
+                strokeWidth={1.9}
+              />
+              <Text className="font-grace-medium text-sm text-ink">
+                {isFavorite ? "Remove from favorites" : "Add to favorites"}
+              </Text>
+            </View>
+          </RowPressable>
 
-          <Pressable
+          <RowPressable
             accessibilityRole="button"
+            haptic="light"
+            onPress={() => {
+              onTogglePinOffline(track, isPinned);
+              onClose();
+            }}
+            className="min-h-[52px] flex-row items-center rounded-2xl px-4"
+          >
+            <View className="flex-row items-center" style={{ gap: 14 }}>
+              {isPinned ? (
+                <PinOff size={18} color={tokens.accent} strokeWidth={1.9} />
+              ) : (
+                <Pin size={18} color={tokens.inkSecondary} strokeWidth={1.9} />
+              )}
+              <Text className="font-grace-medium text-sm text-ink">
+                {isPinned ? "Unpin offline download" : "Pin for offline playback"}
+              </Text>
+            </View>
+          </RowPressable>
+
+          <RowPressable
+            accessibilityRole="button"
+            haptic="light"
             onPress={() => {
               onViewAlbum(track);
               onClose();
             }}
-            className="h-12 flex-row items-center rounded-xl px-3.5 active:bg-hover"
-            style={{ gap: 12 }}
+            className="min-h-[52px] flex-row items-center rounded-2xl px-4"
           >
-            <Disc3 size={17} color={tokens.inkSecondary} strokeWidth={1.9} />
-            <Text className="text-[14px] font-medium text-ink">Go to album</Text>
-          </Pressable>
+            <View className="flex-row items-center" style={{ gap: 14 }}>
+              <Disc3 size={18} color={tokens.inkSecondary} strokeWidth={1.9} />
+              <Text className="font-grace-medium text-sm text-ink">Go to album</Text>
+            </View>
+          </RowPressable>
 
-          <Pressable
+          <RowPressable
             accessibilityRole="button"
+            haptic="light"
             onPress={() => {
               onViewArtist(track);
               onClose();
             }}
-            className="h-12 flex-row items-center rounded-xl px-3.5 active:bg-hover"
-            style={{ gap: 12 }}
+            className="min-h-[52px] flex-row items-center rounded-2xl px-4"
           >
-            <Users size={17} color={tokens.inkSecondary} strokeWidth={1.9} />
-            <Text className="text-[14px] font-medium text-ink">Go to artist</Text>
-          </Pressable>
+            <View className="flex-row items-center" style={{ gap: 14 }}>
+              <Users size={18} color={tokens.inkSecondary} strokeWidth={1.9} />
+              <Text className="font-grace-medium text-sm text-ink">Go to artist</Text>
+            </View>
+          </RowPressable>
         </View>
       ) : null}
     </BottomSheet>

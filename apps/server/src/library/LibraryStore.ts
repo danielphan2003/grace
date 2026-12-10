@@ -24,6 +24,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as SearchText from "./SearchText.ts";
 
 export class LibraryStoreError extends Schema.TaggedError<LibraryStoreError>()(
   "LibraryStoreError",
@@ -87,6 +88,13 @@ export interface ArtistSummary {
   readonly albumCount: number;
   readonly trackCount: number;
   readonly coverHash: string | undefined;
+}
+
+export interface MobileAuthCodeRecord {
+  readonly user: UserIdentity;
+  readonly codeChallenge: string | undefined;
+  readonly state: string | undefined;
+  readonly expiresAtMs: number;
 }
 
 export class LibraryStore extends Context.Service<
@@ -164,6 +172,29 @@ export class LibraryStore extends Context.Service<
     ) => Effect.Effect<boolean, LibraryStoreError>;
     readonly findUserByTokenHash: (
       tokenHash: string,
+    ) => Effect.Effect<Option.Option<UserIdentity>, LibraryStoreError>;
+    readonly revokeApiTokenByHash: (tokenHash: string) => Effect.Effect<boolean, LibraryStoreError>;
+    readonly createMobileAuthCode: (input: {
+      readonly codeHash: string;
+      readonly user: UserIdentity;
+      readonly codeChallenge?: string | undefined;
+      readonly state?: string | undefined;
+      readonly expiresAtMs: number;
+      readonly createdAtMs: number;
+    }) => Effect.Effect<void, LibraryStoreError>;
+    readonly consumeMobileAuthCode: (
+      codeHash: string,
+      nowMs: number,
+    ) => Effect.Effect<Option.Option<MobileAuthCodeRecord>, LibraryStoreError>;
+    readonly createWsTicket: (input: {
+      readonly ticketHash: string;
+      readonly user: UserIdentity;
+      readonly expiresAtMs: number;
+      readonly nowMs: number;
+    }) => Effect.Effect<void, LibraryStoreError>;
+    readonly consumeWsTicket: (
+      ticketHash: string,
+      nowMs: number,
     ) => Effect.Effect<Option.Option<UserIdentity>, LibraryStoreError>;
     readonly recordMemory: (memory: MusicMemory) => Effect.Effect<SyncCursor, LibraryStoreError>;
     readonly listMemories: (
@@ -321,6 +352,26 @@ const CursorRow = Schema.Struct({
 });
 const decodeCursorRows = Schema.decodeUnknownEffect(Schema.Array(CursorRow));
 
+const MobileAuthCodeRow = Schema.Struct({
+  user_id: Schema.String,
+  username: Schema.NullOr(Schema.String),
+  display_name: Schema.String,
+  role: UserRole,
+  code_challenge: Schema.NullOr(Schema.String),
+  state: Schema.NullOr(Schema.String),
+  expires_at_ms: Schema.Int,
+});
+const decodeMobileAuthCodeRows = Schema.decodeUnknownEffect(Schema.Array(MobileAuthCodeRow));
+
+const WsTicketRow = Schema.Struct({
+  user_id: Schema.String,
+  username: Schema.NullOr(Schema.String),
+  display_name: Schema.String,
+  role: UserRole,
+  expires_at_ms: Schema.Int,
+});
+const decodeWsTicketRows = Schema.decodeUnknownEffect(Schema.Array(WsTicketRow));
+
 const decodeTrack = Schema.decodeUnknownEffect(Track);
 const decodeMusicMemory = Schema.decodeUnknownEffect(MusicMemory);
 
@@ -354,16 +405,6 @@ const rowToTrack = Effect.fnUntraced(function* (row: TrackRow) {
   });
 });
 
-const toFtsQuery = (raw: string): string => {
-  const tokens = raw
-    .trim()
-    .split(/\s+/)
-    .map((token) => token.replaceAll('"', "").trim())
-    .filter((token) => token.length > 0);
-  if (tokens.length === 0) return "";
-  return tokens.map((token) => `"${token}"*`).join(" AND ");
-};
-
 const storeError =
   (operation: string) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -386,6 +427,7 @@ const make = Effect.gen(function* () {
     mtimeMs = 0,
   }: UpsertTrackInput) {
     const now = yield* Clock.currentTimeMillis;
+    const searchText = SearchText.foldSearchText(`${track.title} ${track.artist} ${track.album}`);
     return yield* writer.withTransaction(
       Effect.gen(function* () {
         yield* writer`
@@ -393,7 +435,7 @@ const make = Effect.gen(function* () {
               id, title, artist, album, track_number, disc_number, duration_ms, size_bytes,
               sample_rate_hz, bit_depth, bitrate_kbps, codec, replay_gain_track_db,
               replay_gain_album_db, replay_gain_track_peak, replay_gain_album_peak,
-              has_lyrics, lyrics_format, cover_hash, file_path, mtime_ms, updated_at_ms
+              has_lyrics, lyrics_format, cover_hash, file_path, mtime_ms, updated_at_ms, search_text
             ) VALUES (
               ${track.id}, ${track.title}, ${track.artist}, ${track.album},
               ${track.trackNumber ?? null}, ${track.discNumber ?? null},
@@ -403,7 +445,7 @@ const make = Effect.gen(function* () {
               ${track.replayGainTrackDb ?? null}, ${track.replayGainAlbumDb ?? null},
               ${track.replayGainTrackPeak ?? null}, ${track.replayGainAlbumPeak ?? null},
               ${track.hasLyrics ? 1 : 0}, ${track.lyricsFormat ?? null},
-              ${track.coverHash ?? null}, ${filePath}, ${mtimeMs}, ${track.updatedAtMs}
+              ${track.coverHash ?? null}, ${filePath}, ${mtimeMs}, ${track.updatedAtMs}, ${searchText}
             )
             ON CONFLICT(id) DO UPDATE SET
               title = excluded.title,
@@ -426,12 +468,13 @@ const make = Effect.gen(function* () {
               cover_hash = excluded.cover_hash,
               file_path = excluded.file_path,
               mtime_ms = excluded.mtime_ms,
-              updated_at_ms = excluded.updated_at_ms
+              updated_at_ms = excluded.updated_at_ms,
+              search_text = excluded.search_text
           `;
         yield* writer`DELETE FROM tracks_fts WHERE track_id = ${track.id}`;
         yield* writer`
-            INSERT INTO tracks_fts (track_id, title, artist, album)
-            VALUES (${track.id}, ${track.title}, ${track.artist}, ${track.album})
+            INSERT INTO tracks_fts (track_id, title, artist, album, search_text)
+            VALUES (${track.id}, ${track.title}, ${track.artist}, ${track.album}, ${searchText})
           `;
         const cursorRows = yield* writer`
             INSERT INTO sync_events (event_tag, entity_id, created_at_ms)
@@ -448,7 +491,7 @@ const make = Effect.gen(function* () {
     limit = 50,
   ) {
     const clampedLimit = Math.max(1, Math.min(limit, 200));
-    const ftsQuery = toFtsQuery(query);
+    const ftsQuery = SearchText.buildFtsPrefixQuery(query);
     const rows =
       ftsQuery.length === 0
         ? yield* reader
@@ -606,13 +649,29 @@ const make = Effect.gen(function* () {
       }
     }
 
-    const upsertedTracks: Array<Track> = [];
-    for (const id of upsertedIds) {
-      const trackOption = yield* getTrack(TrackId.make(id));
-      if (Option.isSome(trackOption)) {
-        upsertedTracks.push(trackOption.value);
-      }
-    }
+    const upsertedTracks: Array<Track> =
+      upsertedIds.length === 0
+        ? []
+        : yield* Effect.gen(function* () {
+            const placeholders = upsertedIds.map(() => "?").join(", ");
+            const rows = yield* reader
+              .unsafe(
+                `SELECT ${TRACK_COLUMNS} FROM tracks WHERE id IN (${placeholders})`,
+                upsertedIds,
+              )
+              .pipe(Effect.flatMap(decodeTrackRows));
+            const tracks = yield* Effect.forEach(rows, rowToTrack);
+            const byId = new Map(tracks.map((track) => [track.id as string, track]));
+            return upsertedIds.flatMap((id) => {
+              const track = byId.get(id);
+              return track !== undefined ? [track] : [];
+            });
+          });
+
+    const maxRows = yield* reader`
+        SELECT COALESCE(MAX(cursor), 0) AS cursor FROM sync_events
+      `.pipe(Effect.flatMap(decodeCursorRows));
+    const serverMaxCursor = SyncCursor.make(maxRows[0]?.cursor ?? 0);
 
     return SyncDeltaResponse.make({
       fromCursor: SyncCursor.make(safeFrom),
@@ -620,6 +679,7 @@ const make = Effect.gen(function* () {
       hasMore,
       upsertedTracks,
       removedTrackIds,
+      serverMaxCursor,
     });
   }, storeError("LibraryStore.syncDelta"));
 
@@ -980,6 +1040,139 @@ const make = Effect.gen(function* () {
     );
   }, storeError("LibraryStore.findUserByTokenHash"));
 
+  const revokeApiTokenByHash = Effect.fn("LibraryStore.revokeApiTokenByHash")(function* (
+    tokenHash: string,
+  ) {
+    const existing = yield* reader<{ readonly id: string }>`
+      SELECT id FROM api_tokens WHERE token_hash = ${tokenHash} LIMIT 1
+    `;
+    if (existing.length === 0) return false;
+    yield* writer`DELETE FROM api_tokens WHERE token_hash = ${tokenHash}`;
+    return true;
+  }, storeError("LibraryStore.revokeApiTokenByHash"));
+
+  const createMobileAuthCode = Effect.fn("LibraryStore.createMobileAuthCode")(function* (input: {
+    readonly codeHash: string;
+    readonly user: UserIdentity;
+    readonly codeChallenge?: string | undefined;
+    readonly state?: string | undefined;
+    readonly expiresAtMs: number;
+    readonly createdAtMs: number;
+  }) {
+    yield* writer.withTransaction(
+      Effect.gen(function* () {
+        yield* writer`DELETE FROM mobile_auth_codes WHERE expires_at_ms <= ${input.createdAtMs}`;
+        yield* writer`
+          INSERT INTO mobile_auth_codes (
+            code_hash, user_id, display_name, role, code_challenge, state, expires_at_ms, created_at_ms
+          ) VALUES (
+            ${input.codeHash},
+            ${input.user.id},
+            ${input.user.displayName},
+            ${input.user.role},
+            ${input.codeChallenge ?? null},
+            ${input.state ?? null},
+            ${input.expiresAtMs},
+            ${input.createdAtMs}
+          )
+        `;
+      }),
+    );
+  }, storeError("LibraryStore.createMobileAuthCode"));
+
+  const consumeMobileAuthCode = Effect.fn("LibraryStore.consumeMobileAuthCode")(function* (
+    codeHash: string,
+    nowMs: number,
+  ) {
+    return yield* writer.withTransaction(
+      Effect.gen(function* () {
+        const rows = yield* writer`
+          SELECT
+            c.user_id,
+            u.username,
+            c.display_name,
+            c.role,
+            c.code_challenge,
+            c.state,
+            c.expires_at_ms
+          FROM mobile_auth_codes c
+          LEFT JOIN users u ON u.id = c.user_id
+          WHERE c.code_hash = ${codeHash}
+          LIMIT 1
+        `.pipe(Effect.flatMap(decodeMobileAuthCodeRows));
+        yield* writer`
+          DELETE FROM mobile_auth_codes WHERE code_hash = ${codeHash} OR expires_at_ms <= ${nowMs}
+        `;
+        const row = rows[0];
+        if (row === undefined || row.expires_at_ms <= nowMs) {
+          return Option.none<MobileAuthCodeRecord>();
+        }
+        const fallbackUsername = row.user_id.replace(/^usr_/u, "") || row.user_id;
+        return Option.some({
+          user: UserIdentity.make({
+            id: UserId.make(row.user_id),
+            username: row.username ?? fallbackUsername,
+            displayName: row.display_name,
+            role: row.role,
+          }),
+          codeChallenge: row.code_challenge ?? undefined,
+          state: row.state ?? undefined,
+          expiresAtMs: row.expires_at_ms,
+        });
+      }),
+    );
+  }, storeError("LibraryStore.consumeMobileAuthCode"));
+
+  const createWsTicket = Effect.fn("LibraryStore.createWsTicket")(function* (input: {
+    readonly ticketHash: string;
+    readonly user: UserIdentity;
+    readonly expiresAtMs: number;
+    readonly nowMs: number;
+  }) {
+    yield* writer.withTransaction(
+      Effect.gen(function* () {
+        yield* writer`DELETE FROM ws_tickets WHERE expires_at_ms <= ${input.nowMs}`;
+        yield* writer`
+          INSERT INTO ws_tickets (ticket_hash, user_id, display_name, role, expires_at_ms)
+          VALUES (${input.ticketHash}, ${input.user.id}, ${input.user.displayName}, ${input.user.role}, ${input.expiresAtMs})
+        `;
+      }),
+    );
+  }, storeError("LibraryStore.createWsTicket"));
+
+  const consumeWsTicket = Effect.fn("LibraryStore.consumeWsTicket")(function* (
+    ticketHash: string,
+    nowMs: number,
+  ) {
+    return yield* writer.withTransaction(
+      Effect.gen(function* () {
+        const rows = yield* writer`
+          SELECT t.user_id, u.username, t.display_name, t.role, t.expires_at_ms
+          FROM ws_tickets t
+          LEFT JOIN users u ON u.id = t.user_id
+          WHERE t.ticket_hash = ${ticketHash}
+          LIMIT 1
+        `.pipe(Effect.flatMap(decodeWsTicketRows));
+        yield* writer`
+          DELETE FROM ws_tickets WHERE ticket_hash = ${ticketHash} OR expires_at_ms <= ${nowMs}
+        `;
+        const row = rows[0];
+        if (row === undefined || row.expires_at_ms <= nowMs) {
+          return Option.none<UserIdentity>();
+        }
+        const fallbackUsername = row.user_id.replace(/^usr_/u, "") || row.user_id;
+        return Option.some(
+          UserIdentity.make({
+            id: UserId.make(row.user_id),
+            username: row.username ?? fallbackUsername,
+            displayName: row.display_name,
+            role: row.role,
+          }),
+        );
+      }),
+    );
+  }, storeError("LibraryStore.consumeWsTicket"));
+
   const stats = Effect.fn("LibraryStore.stats")(function* () {
     const rows = yield* reader`
         SELECT
@@ -1024,6 +1217,11 @@ const make = Effect.gen(function* () {
     listApiTokens,
     revokeApiToken,
     findUserByTokenHash,
+    revokeApiTokenByHash,
+    createMobileAuthCode,
+    consumeMobileAuthCode,
+    createWsTicket,
+    consumeWsTicket,
     recordMemory,
     listMemories,
     stats,

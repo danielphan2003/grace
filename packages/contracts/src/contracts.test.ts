@@ -1,7 +1,17 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
-import { decodeHealthResponse, decodeLyricsDocument, decodeTrack, TrackId } from "./index.ts";
+import {
+  decodeHealthResponse,
+  decodeLyricsDocument,
+  decodeMobileExchangeRequest,
+  decodeMobilePairResponse,
+  decodeSyncDeltaResponse,
+  decodeTrack,
+  decodeWsServerMessage,
+  decodeWsTicketResponse,
+  TrackId,
+} from "./index.ts";
 
 describe("@grace/contracts", () => {
   it.effect("decodes valid track, health, and karaoke lyrics payloads", () =>
@@ -61,6 +71,43 @@ describe("@grace/contracts", () => {
 
       expect(lyrics.lines).toHaveLength(1);
       expect(lyrics.lines[0]?.words).toHaveLength(2);
+
+      const favMsg = yield* decodeWsServerMessage({
+        _tag: "FavoritesUpdated",
+        trackIds: ["trk_01"],
+      });
+      expect(favMsg._tag).toBe("FavoritesUpdated");
+
+      const delta = yield* decodeSyncDeltaResponse({
+        fromCursor: 0,
+        cursor: 2,
+        hasMore: false,
+        upsertedTracks: [],
+        removedTrackIds: [],
+        serverMaxCursor: 5,
+      });
+      expect(delta.serverMaxCursor).toBe(5);
+
+      const exchange = yield* decodeMobileExchangeRequest({
+        code: "abc",
+        codeVerifier: "verifier_123",
+        state: "state_xyz",
+      });
+      expect(exchange.codeVerifier).toBe("verifier_123");
+      expect(exchange.state).toBe("state_xyz");
+
+      const wsTicket = yield* decodeWsTicketResponse({
+        ticket: "tkt_123",
+        expiresAtMs: 1_796_880_060_000,
+      });
+      expect(wsTicket.ticket).toBe("tkt_123");
+
+      const pair = yield* decodeMobilePairResponse({
+        code: "pair_123",
+        expiresAtMs: 1_796_880_120_000,
+        pairUri: "grace://pair?server=https%3A%2F%2Fgrace.c-137.me&code=pair_123",
+      });
+      expect(pair.code).toBe("pair_123");
     }),
   );
 });

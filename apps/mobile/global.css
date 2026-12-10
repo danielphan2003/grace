@@ -3,8 +3,40 @@
 @import "./generated-uniwind-themes.css";
 
 @theme {
-  --text-2xs: 11px;
-  --text-2xs--line-height: 15px;
-  --text-3xs: 10px;
+  --font-sans: "DMSans_400Regular";
+  --font-medium: "DMSans_500Medium";
+  --font-bold: "DMSans_700Bold";
+
+  --text-3xs: 11px;
   --text-3xs--line-height: 14px;
+  --text-2xs: 12px;
+  --text-2xs--line-height: 16px;
+  --text-xs: 13px;
+  --text-xs--line-height: 17px;
+  --text-sm: 14px;
+  --text-sm--line-height: 19px;
+  --text-base: 16px;
+  --text-base--line-height: 23px;
+  --text-lg: 18px;
+  --text-lg--line-height: 23px;
+  --text-xl: 21px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 26px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+}
+
+@utility font-grace-medium {
+  font-family: var(--font-medium);
+  font-weight: 500;
+}
+
+@utility font-grace-bold {
+  font-family: var(--font-bold);
+  font-weight: 700;
+}
+
+@utility tabular-nums {
+  font-variant: tabular-nums;
 }

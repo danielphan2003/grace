@@ -39,6 +39,13 @@ const timingSafeEqualHex = (left: string, right: string): boolean => {
   return NodeCrypto.timingSafeEqual(a, b);
 };
 
+const timingSafeEqualUtf8 = (left: string, right: string): boolean => {
+  const a = Buffer.from(left, "utf8");
+  const b = Buffer.from(right, "utf8");
+  if (a.length !== b.length) return false;
+  return NodeCrypto.timingSafeEqual(a, b);
+};
+
 const decodeSubsonicPassword = (raw: string): string => {
   if (!raw.startsWith("enc:")) return raw;
   const hex = raw.slice(4);
@@ -53,6 +60,17 @@ const readHeader = (
   const value = headers[name.toLowerCase()];
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 };
+
+export interface IssueMobileLoginCodeOptions {
+  readonly codeChallenge?: string | undefined;
+  readonly codeChallengeMethod?: string | undefined;
+  readonly state?: string | undefined;
+}
+
+export interface ExchangeMobileLoginCodeOptions {
+  readonly codeVerifier?: string | undefined;
+  readonly state?: string | undefined;
+}
 
 export class AuthService extends Context.Service<
   AuthService,
@@ -70,10 +88,20 @@ export class AuthService extends Context.Service<
       { readonly token: string; readonly record: LibraryStore.ApiTokenSummary },
       LibraryStore.LibraryStoreError
     >;
-    readonly issueMobileLoginCode: (user: UserIdentity) => Effect.Effect<string>;
+    readonly revokePresentingToken: (
+      rawToken: string,
+    ) => Effect.Effect<boolean, LibraryStore.LibraryStoreError>;
+    readonly issueMobileLoginCode: (
+      user: UserIdentity,
+      options?: IssueMobileLoginCodeOptions,
+    ) => Effect.Effect<
+      { readonly code: string; readonly expiresAtMs: number },
+      UnauthorizedError | LibraryStore.LibraryStoreError
+    >;
     readonly exchangeMobileLoginCode: (
       code: string,
       label: string,
+      options?: ExchangeMobileLoginCodeOptions,
     ) => Effect.Effect<
       {
         readonly token: string;
@@ -82,6 +110,15 @@ export class AuthService extends Context.Service<
       },
       UnauthorizedError | LibraryStore.LibraryStoreError
     >;
+    readonly issueWsTicket: (
+      user: UserIdentity,
+    ) => Effect.Effect<
+      { readonly ticket: string; readonly expiresAtMs: number },
+      LibraryStore.LibraryStoreError
+    >;
+    readonly consumeWsTicket: (
+      rawTicket: string,
+    ) => Effect.Effect<UserIdentity, UnauthorizedError | LibraryStore.LibraryStoreError>;
     readonly requireAdmin: (user: UserIdentity) => Effect.Effect<UserIdentity, ForbiddenError>;
   }
 >()("@grace/server/auth/AuthService") {}
@@ -90,25 +127,8 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const store = yield* LibraryStore.LibraryStore;
   const adminGroups = new Set(config.adminGroups.map((group) => group.toLowerCase()));
-  const pendingMobileCodes = new Map<
-    string,
-    { readonly user: UserIdentity; readonly expiresAtMs: number }
-  >();
   const MOBILE_CODE_TTL_MS = 120_000;
-  const MAX_PENDING_MOBILE_CODES = 128;
-
-  const pruneExpiredMobileCodes = (nowMs: number) => {
-    for (const [code, entry] of pendingMobileCodes) {
-      if (entry.expiresAtMs <= nowMs) {
-        pendingMobileCodes.delete(code);
-      }
-    }
-    while (pendingMobileCodes.size >= MAX_PENDING_MOBILE_CODES) {
-      const oldestKey = pendingMobileCodes.keys().next().value;
-      if (oldestKey === undefined) break;
-      pendingMobileCodes.delete(oldestKey);
-    }
-  };
+  const WS_TICKET_TTL_MS = 60_000;
 
   const resolveProxyRole = (groupsHeader: string | undefined): UserRole => {
     if (groupsHeader === undefined) return "member";
@@ -251,34 +271,116 @@ const make = Effect.gen(function* () {
     return { token, record };
   });
 
+  const revokePresentingToken = Effect.fn("AuthService.revokePresentingToken")(function* (
+    rawToken: string,
+  ) {
+    const trimmed = rawToken.trim();
+    if (trimmed.length === 0) return false;
+    return yield* store.revokeApiTokenByHash(hashApiToken(trimmed));
+  });
+
   const issueMobileLoginCode = Effect.fn("AuthService.issueMobileLoginCode")(function* (
     user: UserIdentity,
+    options?: IssueMobileLoginCodeOptions,
   ) {
+    const rawChallenge = options?.codeChallenge?.trim();
+    const codeChallenge =
+      rawChallenge !== undefined && rawChallenge.length > 0 ? rawChallenge : undefined;
+    const rawMethod = options?.codeChallengeMethod?.trim();
+    const codeChallengeMethod =
+      rawMethod !== undefined && rawMethod.length > 0 ? rawMethod : undefined;
+    const rawState = options?.state?.trim();
+    const state = rawState !== undefined && rawState.length > 0 ? rawState : undefined;
+
+    if (codeChallengeMethod !== undefined && codeChallengeMethod !== "S256") {
+      return yield* new UnauthorizedError({ reason: "unsupported_code_challenge_method" });
+    }
+    if (codeChallengeMethod !== undefined && codeChallenge === undefined) {
+      return yield* new UnauthorizedError({ reason: "missing_code_challenge" });
+    }
+
     const now = yield* Clock.currentTimeMillis;
-    pruneExpiredMobileCodes(now);
     const code = NodeCrypto.randomBytes(24).toString("base64url");
-    pendingMobileCodes.set(code, { user, expiresAtMs: now + MOBILE_CODE_TTL_MS });
-    return code;
+    const expiresAtMs = now + MOBILE_CODE_TTL_MS;
+    yield* store.createMobileAuthCode({
+      codeHash: hashApiToken(code),
+      user,
+      codeChallenge,
+      state,
+      expiresAtMs,
+      createdAtMs: now,
+    });
+    return { code, expiresAtMs };
   });
 
   const exchangeMobileLoginCode = Effect.fn("AuthService.exchangeMobileLoginCode")(function* (
     code: string,
     label: string,
+    options?: ExchangeMobileLoginCodeOptions,
   ) {
-    const now = yield* Clock.currentTimeMillis;
-    pruneExpiredMobileCodes(now);
     const trimmed = code.trim();
-    const entry = pendingMobileCodes.get(trimmed);
-    pendingMobileCodes.delete(trimmed);
-    if (entry === undefined || entry.expiresAtMs <= now) {
+    if (trimmed.length === 0) {
       return yield* new UnauthorizedError({ reason: "invalid_or_expired_mobile_code" });
     }
+    const now = yield* Clock.currentTimeMillis;
+    const consumed = yield* store.consumeMobileAuthCode(hashApiToken(trimmed), now);
+    if (Option.isNone(consumed)) {
+      return yield* new UnauthorizedError({ reason: "invalid_or_expired_mobile_code" });
+    }
+    const entry = consumed.value;
+
+    if (entry.codeChallenge !== undefined) {
+      const verifier = options?.codeVerifier?.trim();
+      if (verifier === undefined || verifier.length === 0) {
+        return yield* new UnauthorizedError({ reason: "missing_code_verifier" });
+      }
+      const computedChallenge = NodeCrypto.createHash("sha256")
+        .update(verifier, "utf8")
+        .digest("base64url");
+      if (!timingSafeEqualUtf8(computedChallenge, entry.codeChallenge)) {
+        return yield* new UnauthorizedError({ reason: "invalid_code_verifier" });
+      }
+    }
+
+    if (entry.state !== undefined) {
+      const suppliedState = options?.state?.trim();
+      if (suppliedState === undefined || !timingSafeEqualUtf8(suppliedState, entry.state)) {
+        return yield* new UnauthorizedError({ reason: "invalid_auth_state" });
+      }
+    }
+
     const created = yield* createApiToken(entry.user, label);
     return {
       token: created.token,
       user: entry.user,
       record: created.record,
     };
+  });
+
+  const issueWsTicket = Effect.fn("AuthService.issueWsTicket")(function* (user: UserIdentity) {
+    const now = yield* Clock.currentTimeMillis;
+    const ticket = NodeCrypto.randomBytes(24).toString("base64url");
+    const expiresAtMs = now + WS_TICKET_TTL_MS;
+    yield* store.createWsTicket({
+      ticketHash: hashApiToken(ticket),
+      user,
+      expiresAtMs,
+      nowMs: now,
+    });
+    return { ticket, expiresAtMs };
+  });
+
+  const consumeWsTicket = Effect.fn("AuthService.consumeWsTicket")(function* (rawTicket: string) {
+    const trimmed = rawTicket.trim();
+    if (trimmed.length === 0) {
+      return yield* new UnauthorizedError({ reason: "empty_ws_ticket" });
+    }
+    const now = yield* Clock.currentTimeMillis;
+    const matched = yield* store.consumeWsTicket(hashApiToken(trimmed), now);
+    if (Option.isNone(matched)) {
+      return yield* new UnauthorizedError({ reason: "invalid_or_expired_ws_ticket" });
+    }
+    return matched.value;
   });
 
   const requireAdmin = Effect.fn("AuthService.requireAdmin")(function* (user: UserIdentity) {
@@ -292,8 +394,11 @@ const make = Effect.gen(function* () {
     authenticateRequest,
     authenticateSubsonicParams,
     createApiToken,
+    revokePresentingToken,
     issueMobileLoginCode,
     exchangeMobileLoginCode,
+    issueWsTicket,
+    consumeWsTicket,
     requireAdmin,
   });
 });

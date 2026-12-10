@@ -1,8 +1,9 @@
 import { GRACE_TOKENS } from "@grace/client-runtime";
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import {
   FlatList,
   Image,
+  Linking,
   Modal,
   Pressable,
   SafeAreaView,
@@ -55,6 +56,28 @@ export function App() {
   const [inlineLyricsOpen, setInlineLyricsOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
   const [audioSheetOpen, setAudioSheetOpen] = useState(false);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- subscribes to React Native Linking deep-link events for grace://auth/callback
+  useEffect(() => {
+    const handleCallbackUrl = (url: string | null | undefined) => {
+      if (typeof url !== "string" || !url.startsWith("grace://auth/callback")) return;
+      const match = /[?&]code=([^&]+)/u.exec(url);
+      if (match?.[1] === undefined) return;
+      const code = decodeURIComponent(match[1]);
+      setServerSheetOpen(false);
+      void controller.exchangeMobileLoginCode(code);
+    };
+
+    void Linking.getInitialURL().then(handleCallbackUrl);
+    const sub = Linking.addEventListener("url", (event) => handleCallbackUrl(event.url));
+    return () => {
+      sub.remove();
+    };
+  }, [controller]);
+
+  const openAutheliaLogin = () => {
+    void Linking.openURL(controller.getMobileLoginUrl());
+  };
 
   const currentTrack = state.currentTrack;
   const isPlaying = state.playback.state === "playing";
@@ -267,9 +290,19 @@ export function App() {
                 <Pressable
                   accessibilityRole="button"
                   style={styles.primaryButton}
-                  onPress={() => setServerSheetOpen(true)}
+                  onPress={() => {
+                    if (state.authToken.trim().length > 0) {
+                      void controller.syncLibrary();
+                    } else {
+                      openAutheliaLogin();
+                    }
+                  }}
                 >
-                  <Text style={styles.primaryButtonText}>Connect and sync</Text>
+                  <Text style={styles.primaryButtonText}>
+                    {state.authToken.trim().length > 0
+                      ? "Sync library now"
+                      : "Sign in with Authelia"}
+                  </Text>
                 </Pressable>
               ) : null}
             </View>
@@ -400,17 +433,17 @@ export function App() {
               autoCorrect={false}
             />
 
-            <Text style={styles.fieldLabel}>Access token</Text>
-            <TextInput
-              style={styles.sheetInput}
-              value={state.authToken}
-              onChangeText={(text) => controller.setAuthToken(text)}
-              placeholder="Paste token from web Settings > Sync & cache"
-              placeholderTextColor={GRACE_TOKENS.color.inkMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              secureTextEntry
-            />
+            <Pressable
+              accessibilityRole="button"
+              style={[styles.primaryButton, styles.sheetSyncButton]}
+              onPress={openAutheliaLogin}
+            >
+              <Text style={styles.primaryButtonText}>
+                {state.authToken.trim().length > 0
+                  ? "Re-authenticate with Authelia"
+                  : "Sign in with Authelia"}
+              </Text>
+            </Pressable>
 
             <View style={styles.statsCard}>
               <View style={styles.statsRow}>

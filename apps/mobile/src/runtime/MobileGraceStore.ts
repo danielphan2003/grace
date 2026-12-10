@@ -306,6 +306,47 @@ export class MobileGraceController {
     }
   }
 
+  getMobileLoginUrl(): string {
+    return `${normalizeServerUrl(this.state.serverUrl)}/api/auth/mobile-login`;
+  }
+
+  async exchangeMobileLoginCode(code: string): Promise<boolean> {
+    const trimmed = code.trim();
+    if (trimmed.length === 0) return false;
+    const baseUrl = normalizeServerUrl(this.state.serverUrl);
+    this.setState({ statusMessage: "Signing in with Authelia..." });
+    try {
+      const res = await this.deps.fetcher(`${baseUrl}/api/auth/mobile-exchange`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: trimmed, label: "Grace Android" }),
+      });
+      if (!res.ok) {
+        this.setState({ statusMessage: `Sign-in failed (${res.status}). Try again.` });
+        return false;
+      }
+      const data = (await res.json()) as {
+        readonly token?: string;
+        readonly user?: { readonly displayName?: string };
+      };
+      if (typeof data.token !== "string" || data.token.length === 0) {
+        this.setState({ statusMessage: "Sign-in response missing token." });
+        return false;
+      }
+      this.setAuthToken(data.token);
+      this.setState({
+        statusMessage: `Signed in${data.user?.displayName ? ` as ${data.user.displayName}` : ""}. Syncing library...`,
+      });
+      await this.syncLibrary();
+      return true;
+    } catch (error) {
+      this.setState({
+        statusMessage: error instanceof Error ? error.message : "Could not complete sign-in.",
+      });
+      return false;
+    }
+  }
+
   setNetworkProfile(network: NetworkProfile): void {
     this.deps.audio.configurePrefetch(
       this.deps.maxCacheBytes,

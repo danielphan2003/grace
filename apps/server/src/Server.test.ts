@@ -405,6 +405,60 @@ describe("@grace/server", () => {
             ),
           );
           expect(afterRevoke.status).toBe(401);
+
+          // 1-tap mobile Authelia login -> single-use code exchange
+          const mobileLoginRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/auth/mobile-login", {
+                headers: {
+                  "remote-user": "katt",
+                  "remote-name": "Katt",
+                  "remote-groups": "music",
+                },
+              }),
+            ),
+          );
+          expect(mobileLoginRes.status).toBe(200);
+          const loginHtml = yield* Effect.promise(() => mobileLoginRes.text());
+          const codeMatch = /grace:\/\/auth\/callback\?code=([^"&']+)/u.exec(loginHtml);
+          expect(codeMatch).not.toBeNull();
+          const code = decodeURIComponent(codeMatch?.[1] ?? "");
+
+          const exchangeRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/auth/mobile-exchange", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ code, label: "Pixel 9" }),
+              }),
+            ),
+          );
+          expect(exchangeRes.status).toBe(200);
+          const exchanged = (yield* Effect.promise(() => exchangeRes.json())) as {
+            readonly token: string;
+          };
+          expect(exchanged.token.startsWith("grc_")).toBe(true);
+
+          // Code must be single-use.
+          const replayRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/auth/mobile-exchange", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ code }),
+              }),
+            ),
+          );
+          expect(replayRes.status).toBe(401);
+
+          const mobileMe = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/me", {
+                headers: { authorization: `Bearer ${exchanged.token}` },
+              }),
+            ),
+          );
+          expect(mobileMe.status).toBe(200);
         }),
       (webHandler) => Effect.promise(() => webHandler.dispose()),
     ),

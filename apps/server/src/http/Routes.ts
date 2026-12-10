@@ -37,6 +37,11 @@ const CreateTokenBody = Schema.Struct({
   label: Schema.optional(Schema.String),
 });
 const decodeCreateTokenBody = Schema.decodeUnknownEffect(CreateTokenBody);
+const MobileExchangeBody = Schema.Struct({
+  code: Schema.String,
+  label: Schema.optional(Schema.String),
+});
+const decodeMobileExchangeBody = Schema.decodeUnknownEffect(MobileExchangeBody);
 const textDecoder = new TextDecoder("utf-8");
 
 const STATIC_MIME: Readonly<Record<string, string>> = {
@@ -417,9 +422,77 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const mobileLogin = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const code = yield* auth.issueMobileLoginCode(user);
+    const callbackUrl = `grace://auth/callback?code=${encodeURIComponent(code)}`;
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="refresh" content="0;url=${callbackUrl}" />
+  <title>Sign in to Grace</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #000; color: #f4f4f6; font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif; padding: 24px; }
+    .card { max-width: 360px; width: 100%; background: #141418; border: 1px solid rgba(255,255,255,0.1); border-radius: 16px; padding: 24px; text-align: center; }
+    h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
+    p { margin: 0 0 20px; font-size: 14px; color: #a1a1aa; }
+    a { display: inline-block; background: #3b82f6; color: #fff; text-decoration: none; font-weight: 600; font-size: 14px; padding: 12px 20px; border-radius: 10px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Signed in as ${user.displayName.replace(/[<>&"']/gu, "")}</h1>
+    <p>Returning to the Grace app...</p>
+    <a href="${callbackUrl}">Open Grace</a>
+  </div>
+  <script>window.location.replace("${callbackUrl}");</script>
+</body>
+</html>`;
+    return HttpServerResponse.text(html, {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "auth unavailable" }, 503)),
+    }),
+  );
+
+  const mobileExchange = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const rawBody = yield* request.json;
+    const parsed = yield* decodeMobileExchangeBody(rawBody);
+    const result = yield* auth.exchangeMobileLoginCode(
+      parsed.code,
+      parsed.label ?? "Android phone",
+    );
+    return json({
+      token: result.token,
+      id: result.record.id,
+      label: result.record.label,
+      user: result.user,
+    });
+  }).pipe(
+    Effect.catchTags({
+      HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
+      SchemaError: () => Effect.succeed(json({ error: "invalid exchange payload" }, 400)),
+      UnauthorizedError: () => Effect.succeed(json({ error: "invalid or expired code" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "auth unavailable" }, 503)),
+    }),
+  );
+
   const routes = [
     HttpRouter.route("GET", "/api/health", health),
     HttpRouter.route("GET", "/api/me", me),
+    HttpRouter.route("GET", "/api/auth/mobile-login", mobileLogin),
+    HttpRouter.route("POST", "/api/auth/mobile-exchange", mobileExchange),
     HttpRouter.route("GET", "/api/tokens", listTokens),
     HttpRouter.route("POST", "/api/tokens", createToken),
     HttpRouter.route("DELETE", "/api/tokens/:id", deleteToken),

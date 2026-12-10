@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import { UserIdentity, type UserRole } from "@grace/contracts";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -69,6 +70,18 @@ export class AuthService extends Context.Service<
       { readonly token: string; readonly record: LibraryStore.ApiTokenSummary },
       LibraryStore.LibraryStoreError
     >;
+    readonly issueMobileLoginCode: (user: UserIdentity) => Effect.Effect<string>;
+    readonly exchangeMobileLoginCode: (
+      code: string,
+      label: string,
+    ) => Effect.Effect<
+      {
+        readonly token: string;
+        readonly user: UserIdentity;
+        readonly record: LibraryStore.ApiTokenSummary;
+      },
+      UnauthorizedError | LibraryStore.LibraryStoreError
+    >;
     readonly requireAdmin: (user: UserIdentity) => Effect.Effect<UserIdentity, ForbiddenError>;
   }
 >()("@grace/server/auth/AuthService") {}
@@ -77,6 +90,25 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const store = yield* LibraryStore.LibraryStore;
   const adminGroups = new Set(config.adminGroups.map((group) => group.toLowerCase()));
+  const pendingMobileCodes = new Map<
+    string,
+    { readonly user: UserIdentity; readonly expiresAtMs: number }
+  >();
+  const MOBILE_CODE_TTL_MS = 120_000;
+  const MAX_PENDING_MOBILE_CODES = 128;
+
+  const pruneExpiredMobileCodes = (nowMs: number) => {
+    for (const [code, entry] of pendingMobileCodes) {
+      if (entry.expiresAtMs <= nowMs) {
+        pendingMobileCodes.delete(code);
+      }
+    }
+    while (pendingMobileCodes.size >= MAX_PENDING_MOBILE_CODES) {
+      const oldestKey = pendingMobileCodes.keys().next().value;
+      if (oldestKey === undefined) break;
+      pendingMobileCodes.delete(oldestKey);
+    }
+  };
 
   const resolveProxyRole = (groupsHeader: string | undefined): UserRole => {
     if (groupsHeader === undefined) return "member";
@@ -219,6 +251,36 @@ const make = Effect.gen(function* () {
     return { token, record };
   });
 
+  const issueMobileLoginCode = Effect.fn("AuthService.issueMobileLoginCode")(function* (
+    user: UserIdentity,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    pruneExpiredMobileCodes(now);
+    const code = NodeCrypto.randomBytes(24).toString("base64url");
+    pendingMobileCodes.set(code, { user, expiresAtMs: now + MOBILE_CODE_TTL_MS });
+    return code;
+  });
+
+  const exchangeMobileLoginCode = Effect.fn("AuthService.exchangeMobileLoginCode")(function* (
+    code: string,
+    label: string,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    pruneExpiredMobileCodes(now);
+    const trimmed = code.trim();
+    const entry = pendingMobileCodes.get(trimmed);
+    pendingMobileCodes.delete(trimmed);
+    if (entry === undefined || entry.expiresAtMs <= now) {
+      return yield* new UnauthorizedError({ reason: "invalid_or_expired_mobile_code" });
+    }
+    const created = yield* createApiToken(entry.user, label);
+    return {
+      token: created.token,
+      user: entry.user,
+      record: created.record,
+    };
+  });
+
   const requireAdmin = Effect.fn("AuthService.requireAdmin")(function* (user: UserIdentity) {
     if (user.role !== "admin") {
       return yield* new ForbiddenError({ requiredRole: "admin" });
@@ -230,6 +292,8 @@ const make = Effect.gen(function* () {
     authenticateRequest,
     authenticateSubsonicParams,
     createApiToken,
+    issueMobileLoginCode,
+    exchangeMobileLoginCode,
     requireAdmin,
   });
 });

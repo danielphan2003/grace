@@ -36,6 +36,7 @@ export interface GraceAudio extends HybridObject<{ ios: "swift"; android: "kotli
   seekTo(positionMs: number): void;
   skipToIndex(index: number): void;
   setReplayGain(mode: ReplayGainMode, preampDb: number): void;
+  setAuthHeader(headerValue: string): void;
   configurePrefetch(
     maxCacheBytes: number,
     lookaheadCount: number,

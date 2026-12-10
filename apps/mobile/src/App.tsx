@@ -64,6 +64,10 @@ export function App() {
       ? Math.min(1, Math.max(0, state.playback.positionMs / state.playback.durationMs))
       : 0;
   const currentCoverUri = coverUriFor(state.serverUrl, currentTrack?.coverHash);
+  const coverHeaders =
+    state.authToken.trim().length > 0
+      ? { Authorization: `Bearer ${state.authToken.trim()}` }
+      : undefined;
 
   const favoriteTracks = state.tracks.filter((track) => state.favoriteIds.has(track.id));
   const albumMap = new Map<
@@ -227,7 +231,12 @@ export function App() {
                     }}
                   >
                     {uri !== null ? (
-                      <Image source={{ uri }} style={styles.albumArt} />
+                      <Image
+                        source={
+                          coverHeaders !== undefined ? { uri, headers: coverHeaders } : { uri }
+                        }
+                        style={styles.albumArt}
+                      />
                     ) : (
                       <View style={[styles.albumArt, styles.thumbPlaceholder]}>
                         <Text style={styles.monogram}>{item.album.slice(0, 1).toUpperCase()}</Text>
@@ -278,7 +287,14 @@ export function App() {
               onPress={() => void controller.playTrackAt(originalIdx >= 0 ? originalIdx : 0)}
             >
               {thumbUri !== null ? (
-                <Image source={{ uri: thumbUri }} style={styles.thumb} />
+                <Image
+                  source={
+                    coverHeaders !== undefined
+                      ? { uri: thumbUri, headers: coverHeaders }
+                      : { uri: thumbUri }
+                  }
+                  style={styles.thumb}
+                />
               ) : (
                 <View style={[styles.thumb, styles.thumbPlaceholder]}>
                   <Text style={styles.thumbMonogram}>
@@ -318,7 +334,14 @@ export function App() {
             onPress={() => setStageOpen(true)}
           >
             {currentCoverUri !== null ? (
-              <Image source={{ uri: currentCoverUri }} style={styles.miniThumb} />
+              <Image
+                source={
+                  coverHeaders !== undefined
+                    ? { uri: currentCoverUri, headers: coverHeaders }
+                    : { uri: currentCoverUri }
+                }
+                style={styles.miniThumb}
+              />
             ) : (
               <View style={[styles.miniThumb, styles.thumbPlaceholder]}>
                 <Text style={styles.thumbMonogram}>G</Text>
@@ -371,10 +394,22 @@ export function App() {
               style={styles.sheetInput}
               value={state.serverUrl}
               onChangeText={(text) => controller.setServerUrl(text)}
-              placeholder="https://music.c-137.me"
+              placeholder="https://grace.c-137.me"
               placeholderTextColor={GRACE_TOKENS.color.inkMuted}
               autoCapitalize="none"
               autoCorrect={false}
+            />
+
+            <Text style={styles.fieldLabel}>Access token</Text>
+            <TextInput
+              style={styles.sheetInput}
+              value={state.authToken}
+              onChangeText={(text) => controller.setAuthToken(text)}
+              placeholder="Paste token from web Settings > Sync & cache"
+              placeholderTextColor={GRACE_TOKENS.color.inkMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              secureTextEntry
             />
 
             <View style={styles.statsCard}>
@@ -575,7 +610,14 @@ export function App() {
                 onPress={() => setInlineLyricsOpen(true)}
               >
                 {currentCoverUri !== null ? (
-                  <Image source={{ uri: currentCoverUri }} style={styles.heroArt} />
+                  <Image
+                    source={
+                      coverHeaders !== undefined
+                        ? { uri: currentCoverUri, headers: coverHeaders }
+                        : { uri: currentCoverUri }
+                    }
+                    style={styles.heroArt}
+                  />
                 ) : (
                   <View style={[styles.heroArt, styles.thumbPlaceholder]}>
                     <Text style={styles.heroMonogram}>

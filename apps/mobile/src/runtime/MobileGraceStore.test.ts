@@ -18,6 +18,7 @@ class FakeGraceAudio implements GraceAudio {
   queue: Array<AudioQueueItem> = [];
   prefetched: Array<AudioQueueItem> = [];
   replayGainMode: ReplayGainMode = "track";
+  authHeader = "";
   clockMs = 0;
   private listeners = new Set<(snapshot: AudioPlaybackSnapshot) => void>();
   private snapshot: AudioPlaybackSnapshot = {
@@ -74,6 +75,10 @@ class FakeGraceAudio implements GraceAudio {
     this.replayGainMode = mode;
   }
 
+  setAuthHeader(headerValue: string): void {
+    this.authHeader = headerValue;
+  }
+
   configurePrefetch(): void {}
 
   async prefetchTracks(items: AudioQueueItem[]): Promise<void> {
@@ -107,6 +112,7 @@ class FakeGraceStore implements GraceStore {
 
   private tracks = new Map<string, Track>();
   private lyrics = new Map<string, string>();
+  private meta = new Map<string, string>();
   private cursor = 0;
 
   open(): void {}
@@ -156,6 +162,14 @@ class FakeGraceStore implements GraceStore {
 
   setSyncCursor(cursor: number): void {
     this.cursor = cursor;
+  }
+
+  getMeta(key: string): string | undefined {
+    return this.meta.get(key);
+  }
+
+  setMeta(key: string, value: string): void {
+    this.meta.set(key, value);
   }
 
   getTrackCount(): number {

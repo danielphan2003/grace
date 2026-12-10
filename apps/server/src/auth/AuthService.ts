@@ -62,6 +62,13 @@ export class AuthService extends Context.Service<
     readonly authenticateSubsonicParams: (
       params: URLSearchParams,
     ) => Effect.Effect<UserIdentity, UnauthorizedError | LibraryStore.LibraryStoreError>;
+    readonly createApiToken: (
+      user: UserIdentity,
+      label: string,
+    ) => Effect.Effect<
+      { readonly token: string; readonly record: LibraryStore.ApiTokenSummary },
+      LibraryStore.LibraryStoreError
+    >;
     readonly requireAdmin: (user: UserIdentity) => Effect.Effect<UserIdentity, ForbiddenError>;
   }
 >()("@grace/server/auth/AuthService") {}
@@ -80,9 +87,26 @@ const make = Effect.gen(function* () {
     return groups.some((group) => adminGroups.has(group)) ? "admin" : "member";
   };
 
+  const hashApiToken = (token: string): string =>
+    NodeCrypto.createHash("sha256").update(token, "utf8").digest("hex");
+
   const authenticateRequest = Effect.fn("AuthService.authenticateRequest")(function* (
     request: HttpServerRequest.HttpServerRequest,
   ) {
+    const authHeader = readHeader(request.headers, "authorization");
+    if (authHeader !== undefined && /^bearer\s+/iu.test(authHeader)) {
+      const token = authHeader.replace(/^bearer\s+/iu, "").trim();
+      if (token.length === 0) {
+        return yield* new UnauthorizedError({ reason: "empty_bearer_token" });
+      }
+      const matched = yield* store.findUserByTokenHash(hashApiToken(token));
+      if (Option.isSome(matched)) {
+        return matched.value;
+      }
+      // Never fall through to proxy or dev headers when an invalid Bearer token is presented.
+      return yield* new UnauthorizedError({ reason: "invalid_bearer_token" });
+    }
+
     if (config.trustProxyAuth) {
       const remoteUser = readHeader(request.headers, "remote-user");
       if (remoteUser !== undefined) {
@@ -179,6 +203,22 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const createApiToken = Effect.fn("AuthService.createApiToken")(function* (
+    user: UserIdentity,
+    label: string,
+  ) {
+    const normalizedLabel = label.trim().slice(0, 64) || "Mobile device";
+    const id = `tok_${NodeCrypto.randomBytes(8).toString("hex")}`;
+    const token = `grc_${NodeCrypto.randomBytes(24).toString("base64url")}`;
+    const record = yield* store.createApiToken({
+      id,
+      userId: user.id,
+      label: normalizedLabel,
+      tokenHash: hashApiToken(token),
+    });
+    return { token, record };
+  });
+
   const requireAdmin = Effect.fn("AuthService.requireAdmin")(function* (user: UserIdentity) {
     if (user.role !== "admin") {
       return yield* new ForbiddenError({ requiredRole: "admin" });
@@ -189,6 +229,7 @@ const make = Effect.gen(function* () {
   return AuthService.of({
     authenticateRequest,
     authenticateSubsonicParams,
+    createApiToken,
     requireAdmin,
   });
 });

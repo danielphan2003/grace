@@ -258,6 +258,30 @@ class HybridGraceStore : HybridGraceStoreSpec() {
     }
   }
 
+  override fun getMeta(key: String): String? {
+    synchronized(lock) {
+      val database = requireDb()
+      val cursor = database.rawQuery(
+        "SELECT value FROM sync_meta WHERE key = ? LIMIT 1",
+        arrayOf(key),
+      )
+      cursor.use { c ->
+        return if (c.moveToFirst()) c.getString(0) else null
+      }
+    }
+  }
+
+  override fun setMeta(key: String, value: String) {
+    synchronized(lock) {
+      val database = requireDb()
+      val values = ContentValues().apply {
+        put("key", key)
+        put("value", value)
+      }
+      database.insertWithOnConflict("sync_meta", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+  }
+
   override fun getTrackCount(): Double {
     synchronized(lock) {
       val database = requireDb()

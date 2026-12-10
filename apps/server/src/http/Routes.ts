@@ -33,6 +33,10 @@ const encodeWsServerMessage = Schema.encodeEffect(Schema.fromJsonString(WsServer
 const decodeWsClientMessageJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(WsClientMessage),
 );
+const CreateTokenBody = Schema.Struct({
+  label: Schema.optional(Schema.String),
+});
+const decodeCreateTokenBody = Schema.decodeUnknownEffect(CreateTokenBody);
 const textDecoder = new TextDecoder("utf-8");
 
 const STATIC_MIME: Readonly<Record<string, string>> = {
@@ -93,15 +97,21 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
-  const stats = store.stats().pipe(
-    Effect.map((payload) => json(payload)),
+  const stats = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
+    const payload = yield* store.stats();
+    return json(payload);
+  }).pipe(
     Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
       LibraryStoreError: () => Effect.succeed(json({ error: "library unavailable" }, 503)),
     }),
   );
 
   const searchTracks = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
     const url = new URL(request.url, "http://grace.local");
     const query = url.searchParams.get("q") ?? "";
     const limitParam = Number.parseInt(url.searchParams.get("limit") ?? "50", 10);
@@ -109,12 +119,14 @@ const apiRoutes = Effect.gen(function* () {
     return json(TrackSearchResponse.make({ query, tracks }));
   }).pipe(
     Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
       LibraryStoreError: () => Effect.succeed(json({ error: "search unavailable" }, 503)),
     }),
   );
 
   const syncDelta = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
     const url = new URL(request.url, "http://grace.local");
     const cursor = Number.parseInt(url.searchParams.get("cursor") ?? "0", 10);
     const limit = Number.parseInt(url.searchParams.get("limit") ?? "100", 10);
@@ -125,6 +137,7 @@ const apiRoutes = Effect.gen(function* () {
     return json(delta);
   }).pipe(
     Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
       LibraryStoreError: () => Effect.succeed(json({ error: "sync unavailable" }, 503)),
     }),
   );
@@ -149,6 +162,7 @@ const apiRoutes = Effect.gen(function* () {
 
   const streamTrack = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
     const params = yield* HttpRouter.params;
     const rawId = params.id;
     if (rawId === undefined || rawId.length === 0) {
@@ -168,6 +182,7 @@ const apiRoutes = Effect.gen(function* () {
     });
   }).pipe(
     Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
       LibraryStoreError: () => Effect.succeed(json({ error: "library unavailable" }, 503)),
       MediaFileNotFoundError: () => Effect.succeed(json({ error: "media file not found" }, 404)),
       MediaFilePathViolationError: () => Effect.succeed(json({ error: "forbidden path" }, 403)),
@@ -183,6 +198,8 @@ const apiRoutes = Effect.gen(function* () {
   );
 
   const trackLyrics = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
     const params = yield* HttpRouter.params;
     const rawId = params.id;
     if (rawId === undefined || rawId.length === 0) {
@@ -195,11 +212,14 @@ const apiRoutes = Effect.gen(function* () {
     return json(doc.value);
   }).pipe(
     Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
       LibraryStoreError: () => Effect.succeed(json({ error: "lyrics unavailable" }, 503)),
     }),
   );
 
   const coverAsset = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
     const params = yield* HttpRouter.params;
     const hash = params.hash;
     if (hash === undefined || hash.length === 0) {
@@ -219,6 +239,7 @@ const apiRoutes = Effect.gen(function* () {
     });
   }).pipe(
     Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
       LibraryStoreError: () => Effect.succeed(json({ error: "cover unavailable" }, 503)),
     }),
   );
@@ -341,9 +362,67 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const listTokens = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const tokens = yield* store.listApiTokens(user.id);
+    return json({ tokens });
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "tokens unavailable" }, 503)),
+    }),
+  );
+
+  const createToken = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const rawBody = yield* request.json.pipe(Effect.orElseSucceed(() => ({})));
+    const parsed = yield* decodeCreateTokenBody(rawBody);
+    const created = yield* auth.createApiToken(user, parsed.label ?? "Mobile device");
+    return json(
+      {
+        token: created.token,
+        id: created.record.id,
+        label: created.record.label,
+        createdAtMs: created.record.createdAtMs,
+      },
+      201,
+    );
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      SchemaError: () => Effect.succeed(json({ error: "invalid token request" }, 400)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "tokens unavailable" }, 503)),
+    }),
+  );
+
+  const deleteToken = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const params = yield* HttpRouter.params;
+    const rawId = params.id;
+    if (rawId === undefined || rawId.length === 0) {
+      return json({ error: "missing token id" }, 400);
+    }
+    const deleted = yield* store.revokeApiToken(user.id, rawId);
+    if (!deleted) {
+      return json({ error: "token not found" }, 404);
+    }
+    return json({ revoked: true, id: rawId });
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "tokens unavailable" }, 503)),
+    }),
+  );
+
   const routes = [
     HttpRouter.route("GET", "/api/health", health),
     HttpRouter.route("GET", "/api/me", me),
+    HttpRouter.route("GET", "/api/tokens", listTokens),
+    HttpRouter.route("POST", "/api/tokens", createToken),
+    HttpRouter.route("DELETE", "/api/tokens/:id", deleteToken),
     HttpRouter.route("GET", "/api/stats", stats),
     HttpRouter.route("GET", "/api/tracks", searchTracks),
     HttpRouter.route("GET", "/api/tracks/:id/stream", streamTrack),

@@ -39,6 +39,8 @@ const makeTestConfigLayer = (options: TestAppOptions = {}) =>
     trustProxyAuth: options.trustProxyAuth ?? true,
     adminGroups: ["admins"],
     devUser: options.devUser ?? Option.some("danie"),
+    scanOnStart: false,
+    scanIntervalSec: 0,
   });
 
 const makeMemorySqliteLayer = () =>

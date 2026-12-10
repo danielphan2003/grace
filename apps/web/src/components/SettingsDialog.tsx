@@ -1,8 +1,12 @@
+// @effect-diagnostics globalFetch:off -- Settings dialog calls same-origin /api/tokens endpoints from browser UI.
 import { Dialog } from "@base-ui/react/dialog";
 import {
+  Check,
+  Copy,
   Disc3,
   HardDrive,
   Info,
+  KeyRound,
   MicVocal,
   Minus,
   Monitor,
@@ -19,9 +23,10 @@ import {
   Shuffle,
   SlidersHorizontal,
   Sun,
+  Trash2,
   X,
 } from "lucide-react";
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 import type { GracePlayerState, LyricsDisplayPrefs } from "../audio/GracePlayerStore.ts";
 import type { ReplayGainMode } from "../audio/WebAudioEngine.ts";
@@ -193,6 +198,165 @@ const MODE_OPTIONS: ReadonlyArray<{
   { id: "light", label: "Light", icon: Sun },
   { id: "dark", label: "Dark", icon: Moon },
 ];
+
+interface ApiTokenRecord {
+  readonly id: string;
+  readonly label: string;
+  readonly createdAtMs: number;
+  readonly lastUsedAtMs: number | null;
+}
+
+function MobileTokensSection() {
+  const [tokens, setTokens] = useState<ReadonlyArray<ApiTokenRecord>>([]);
+  const [label, setLabel] = useState("Android phone");
+  const [freshToken, setFreshToken] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- loads revocable mobile API tokens from the Grace server when the Sync & cache panel mounts
+  useEffect(() => {
+    let active = true;
+    void fetch("/api/tokens")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { readonly tokens?: ReadonlyArray<ApiTokenRecord> } | null) => {
+        if (active && data !== null && Array.isArray(data.tokens)) {
+          setTokens(data.tokens);
+        }
+      })
+      .catch(() => {
+        // Non-fatal offline.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleGenerate = async () => {
+    setBusy(true);
+    setError(null);
+    setCopied(false);
+    try {
+      const res = await fetch("/api/tokens", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ label: label.trim() || "Mobile device" }),
+      });
+      if (!res.ok) {
+        setError(`Could not create token (${res.status})`);
+        return;
+      }
+      const created = (await res.json()) as {
+        readonly token: string;
+        readonly id: string;
+        readonly label: string;
+        readonly createdAtMs: number;
+      };
+      setFreshToken(created.token);
+      setTokens((prev) => [
+        {
+          id: created.id,
+          label: created.label,
+          createdAtMs: created.createdAtMs,
+          lastUsedAtMs: null,
+        },
+        ...prev,
+      ]);
+    } catch {
+      setError("Server unreachable.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRevoke = async (id: string) => {
+    try {
+      const res = await fetch(`/api/tokens/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (res.ok) {
+        setTokens((prev) => prev.filter((item) => item.id !== id));
+      }
+    } catch {
+      setError("Could not revoke token.");
+    }
+  };
+
+  const handleCopy = () => {
+    if (freshToken === null) return;
+    void navigator.clipboard.writeText(freshToken).then(() => setCopied(true));
+  };
+
+  return (
+    <section>
+      <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-ink">Mobile app access</h3>
+      <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
+        <SettingRow
+          title="Generate mobile token"
+          description="Create a revocable Bearer token for the Grace Android app."
+        >
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              value={label}
+              onChange={(event) => setLabel(event.target.value)}
+              placeholder="Device label"
+              className="h-9 w-36 rounded-lg border border-edge bg-surface px-2.5 text-xs text-ink outline-none focus:border-accent"
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleGenerate()}
+              className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-3 text-xs font-medium text-ink hover:bg-hover disabled:opacity-50"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              <span>{busy ? "Creating..." : "Create token"}</span>
+            </button>
+          </div>
+        </SettingRow>
+
+        {freshToken !== null ? (
+          <div className="space-y-2 px-4 py-3.5">
+            <p className="m-0 text-xs text-ink-secondary">
+              Copy this token into the Grace Android app now. It is shown only once.
+            </p>
+            <div className="flex items-center gap-2">
+              <code className="flex-1 truncate rounded-lg border border-edge bg-surface px-2.5 py-2 font-mono text-xs text-ink">
+                {freshToken}
+              </code>
+              <button
+                type="button"
+                onClick={handleCopy}
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-2.5 text-xs font-medium text-ink hover:bg-hover"
+              >
+                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copied ? "Copied" : "Copy"}</span>
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {error !== null ? <div className="px-4 py-2.5 text-xs text-red-400">{error}</div> : null}
+
+        {tokens.map((item) => (
+          <SettingRow
+            key={item.id}
+            title={item.label}
+            description={item.lastUsedAtMs !== null ? "Active device token" : "Not used yet"}
+          >
+            <button
+              type="button"
+              aria-label={`Revoke ${item.label}`}
+              onClick={() => void handleRevoke(item.id)}
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-edge bg-surface px-2.5 text-xs font-medium text-ink-secondary hover:bg-hover hover:text-ink"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Revoke</span>
+            </button>
+          </SettingRow>
+        ))}
+      </div>
+    </section>
+  );
+}
 
 export function SettingsDialog({
   open,
@@ -872,47 +1036,50 @@ export function SettingsDialog({
                 ) : null}
 
                 {activeTab === "sync" ? (
-                  <section>
-                    <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-ink">
-                      Server & offline storage
-                    </h3>
-                    <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
-                      <SettingRow title="Connection">
-                        <span
-                          className={cn(
-                            "text-xs font-medium",
-                            isLive ? "text-live" : "text-ink-muted",
-                          )}
+                  <>
+                    <section>
+                      <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-ink">
+                        Server & offline storage
+                      </h3>
+                      <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
+                        <SettingRow title="Connection">
+                          <span
+                            className={cn(
+                              "text-xs font-medium",
+                              isLive ? "text-live" : "text-ink-muted",
+                            )}
+                          >
+                            {isLive ? "Connected (Live sync)" : "Offline cache mode"}
+                          </span>
+                        </SettingRow>
+                        <SettingRow title="Cached songs">
+                          <span className="text-xs font-medium tabular-nums text-ink">
+                            {state.cachedTrackCount} cached ({formatBytes(state.cachedBytes)})
+                          </span>
+                        </SettingRow>
+                        <SettingRow title="Storage backend">
+                          <span className="text-xs text-ink-secondary">{storageLabel}</span>
+                        </SettingRow>
+                        <SettingRow
+                          title="Rescan library"
+                          description="Walk your server music directory for new or modified FLAC tracks."
                         >
-                          {isLive ? "Connected (Live sync)" : "Offline cache mode"}
-                        </span>
-                      </SettingRow>
-                      <SettingRow title="Cached songs">
-                        <span className="text-xs font-medium tabular-nums text-ink">
-                          {state.cachedTrackCount} cached ({formatBytes(state.cachedBytes)})
-                        </span>
-                      </SettingRow>
-                      <SettingRow title="Storage backend">
-                        <span className="text-xs text-ink-secondary">{storageLabel}</span>
-                      </SettingRow>
-                      <SettingRow
-                        title="Rescan library"
-                        description="Walk your server music directory for new or modified FLAC tracks."
-                      >
-                        <button
-                          type="button"
-                          disabled={state.isScanning}
-                          onClick={onTriggerScan}
-                          className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-edge-strong bg-surface px-3.5 text-xs font-medium text-ink hover:bg-hover disabled:opacity-50"
-                        >
-                          <RefreshCw
-                            className={cn("h-3.5 w-3.5", state.isScanning && "animate-spin")}
-                          />
-                          <span>{state.isScanning ? "Scanning..." : "Scan now"}</span>
-                        </button>
-                      </SettingRow>
-                    </div>
-                  </section>
+                          <button
+                            type="button"
+                            disabled={state.isScanning}
+                            onClick={onTriggerScan}
+                            className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-edge-strong bg-surface px-3.5 text-xs font-medium text-ink hover:bg-hover disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={cn("h-3.5 w-3.5", state.isScanning && "animate-spin")}
+                            />
+                            <span>{state.isScanning ? "Scanning..." : "Scan now"}</span>
+                          </button>
+                        </SettingRow>
+                      </div>
+                    </section>
+                    <MobileTokensSection />
+                  </>
                 ) : null}
 
                 {activeTab === "about" ? (

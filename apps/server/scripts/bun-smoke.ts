@@ -36,6 +36,7 @@ const child = Bun.spawn([binaryPath], {
     GRACE_HOST: "127.0.0.1",
     GRACE_PORT: String(port),
     GRACE_DB_PATH: dbPath,
+    GRACE_DEV_USER: "smoke",
   },
   stdout: "pipe",
   stderr: "pipe",

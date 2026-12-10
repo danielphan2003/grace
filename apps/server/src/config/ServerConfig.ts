@@ -17,6 +17,8 @@ export class ServerConfig extends Context.Service<
     readonly trustProxyAuth: boolean;
     readonly adminGroups: ReadonlyArray<string>;
     readonly devUser: Option.Option<string>;
+    readonly scanOnStart: boolean;
+    readonly scanIntervalSec: number;
   }
 >()("@grace/server/config/ServerConfig") {}
 
@@ -39,6 +41,8 @@ const make = Effect.gen(function* () {
     .map((group) => group.trim())
     .filter((group) => group.length > 0);
   const devUser = yield* Config.String("GRACE_DEV_USER").pipe(Config.option);
+  const scanOnStart = yield* Config.Boolean("GRACE_SCAN_ON_START").pipe(Config.withDefault(false));
+  const scanIntervalSec = yield* Config.Int("GRACE_SCAN_INTERVAL_SEC").pipe(Config.withDefault(0));
 
   return ServerConfig.of({
     host,
@@ -51,6 +55,8 @@ const make = Effect.gen(function* () {
     trustProxyAuth,
     adminGroups,
     devUser,
+    scanOnStart,
+    scanIntervalSec,
   });
 });
 

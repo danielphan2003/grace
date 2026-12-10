@@ -331,6 +331,80 @@ describe("@grace/server", () => {
             ),
           );
           expect(memberScan.status).toBe(403);
+
+          const anonStats = yield* Effect.promise(() =>
+            webHandler.handler(new Request("http://grace.local/api/stats")),
+          );
+          expect(anonStats.status).toBe(401);
+
+          const mintRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/tokens", {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  "remote-user": "katt",
+                  "remote-name": "Katt",
+                  "remote-groups": "music",
+                },
+                body: JSON.stringify({ label: "Pixel 9" }),
+              }),
+            ),
+          );
+          expect(mintRes.status).toBe(201);
+          const minted = (yield* Effect.promise(() => mintRes.json())) as {
+            readonly token: string;
+            readonly id: string;
+            readonly label: string;
+          };
+          expect(minted.token.startsWith("grc_")).toBe(true);
+          expect(minted.label).toBe("Pixel 9");
+
+          const bearerMe = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/me", {
+                headers: { authorization: `Bearer ${minted.token}` },
+              }),
+            ),
+          );
+          expect(bearerMe.status).toBe(200);
+          const bearerUser = yield* decodeUserIdentity(
+            yield* Effect.promise(() => bearerMe.json()),
+          );
+          expect(bearerUser.username).toBe("katt");
+
+          // Invalid Bearer token must fail even if Remote-User is also present.
+          const badBearer = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/me", {
+                headers: {
+                  authorization: "Bearer grc_invalid",
+                  "remote-user": "katt",
+                  "remote-groups": "admins",
+                },
+              }),
+            ),
+          );
+          expect(badBearer.status).toBe(401);
+
+          const revokeRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request(`http://grace.local/api/tokens/${minted.id}`, {
+                method: "DELETE",
+                headers: { authorization: `Bearer ${minted.token}` },
+              }),
+            ),
+          );
+          expect(revokeRes.status).toBe(200);
+
+          const afterRevoke = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/me", {
+                headers: { authorization: `Bearer ${minted.token}` },
+              }),
+            ),
+          );
+          expect(afterRevoke.status).toBe(401);
         }),
       (webHandler) => Effect.promise(() => webHandler.dispose()),
     ),

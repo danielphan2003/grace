@@ -72,9 +72,11 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
   )
 
   private var simpleCache: SimpleCache? = null
+  private var httpDataSourceFactory: DefaultHttpDataSource.Factory? = null
   private var cacheDataSourceFactory: CacheDataSource.Factory? = null
   private var exoPlayer: ExoPlayer? = null
   private var mediaSession: MediaSession? = null
+  @Volatile private var authHeader: String = ""
   @Volatile private var notificationFavorite: Boolean = false
 
   companion object {
@@ -174,6 +176,10 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
       .setAllowCrossProtocolRedirects(true)
       .setConnectTimeoutMs(10_000)
       .setReadTimeoutMs(15_000)
+    if (authHeader.isNotBlank()) {
+      httpFactory.setDefaultRequestProperties(mapOf("Authorization" to authHeader))
+    }
+    httpDataSourceFactory = httpFactory
 
     val factory = CacheDataSource.Factory()
       .setCache(cache)
@@ -390,6 +396,14 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     mainHandler.post {
       exoPlayer?.let { applyReplayGainOnMain(it) }
     }
+  }
+
+  override fun setAuthHeader(headerValue: String) {
+    val trimmed = headerValue.trim()
+    authHeader = trimmed
+    httpDataSourceFactory?.setDefaultRequestProperties(
+      if (trimmed.isNotEmpty()) mapOf("Authorization" to trimmed) else emptyMap(),
+    )
   }
 
   override fun configurePrefetch(

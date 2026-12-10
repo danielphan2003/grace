@@ -18,6 +18,7 @@ export type MobileRepeatMode = "off" | "all" | "one";
 
 export interface MobileGraceState {
   readonly serverUrl: string;
+  readonly authToken: string;
   readonly network: NetworkProfile;
   readonly query: string;
   readonly tracks: ReadonlyArray<Track>;
@@ -47,7 +48,9 @@ export interface MobileGraceDeps {
   readonly enableAnimationClock: boolean;
 }
 
-const DEFAULT_SERVER_URL = "https://music.c-137.me";
+const DEFAULT_SERVER_URL = "https://grace.c-137.me";
+const META_SERVER_URL = "server_url";
+const META_AUTH_TOKEN = "auth_token";
 const DEFAULT_MAX_CACHE_BYTES = 512 * 1024 * 1024;
 const EMPTY_LYRIC: ActiveLyricPosition = { lineIndex: -1, wordIndex: -1, wordProgress: 0 };
 
@@ -90,6 +93,7 @@ export class MobileGraceController {
     this.deps = deps;
     this.state = {
       serverUrl: DEFAULT_SERVER_URL,
+      authToken: "",
       network: "lan-wifi",
       query: "",
       tracks: [],
@@ -135,9 +139,18 @@ export class MobileGraceController {
     this.initialized = true;
     try {
       this.deps.store.open(this.deps.dbPath);
+      const savedServerUrl = this.deps.store.getMeta(META_SERVER_URL);
+      const savedAuthToken = this.deps.store.getMeta(META_AUTH_TOKEN) ?? "";
+      const serverUrl =
+        savedServerUrl !== undefined && savedServerUrl.trim().length > 0
+          ? savedServerUrl.trim()
+          : DEFAULT_SERVER_URL;
       const cursor = this.deps.store.getSyncCursor();
       const tracks = this.readLocalTracks("");
       const trackCount = this.deps.store.getTrackCount();
+      this.deps.audio.setAuthHeader(
+        savedAuthToken.trim().length > 0 ? `Bearer ${savedAuthToken.trim()}` : "",
+      );
       this.deps.audio.configurePrefetch(
         this.deps.maxCacheBytes,
         this.state.network === "lan-wifi" ? 2 : 1,
@@ -148,6 +161,8 @@ export class MobileGraceController {
         this.handlePlaybackSnapshot(snapshot),
       );
       this.setState({
+        serverUrl,
+        authToken: savedAuthToken,
         tracks,
         trackCount,
         syncCursor: cursor,
@@ -239,6 +254,11 @@ export class MobileGraceController {
     return activeLyric;
   }
 
+  private authHeaders(): Record<string, string> {
+    const token = this.state.authToken.trim();
+    return token.length > 0 ? { Authorization: `Bearer ${token}` } : {};
+  }
+
   toggleFavorite(trackId: TrackId): void {
     const next = new Set(this.state.favoriteIds);
     const shouldFav = !next.has(trackId);
@@ -252,6 +272,7 @@ export class MobileGraceController {
     void this.deps
       .fetcher(`${baseUrl}/api/tracks/${encodeURIComponent(trackId)}/favorite`, {
         method: shouldFav ? "PUT" : "DELETE",
+        headers: this.authHeaders(),
       })
       .catch(() => {
         // Optimistic favorite state survives offline.
@@ -267,6 +288,22 @@ export class MobileGraceController {
 
   setServerUrl(url: string): void {
     this.setState({ serverUrl: url });
+    try {
+      this.deps.store.setMeta(META_SERVER_URL, url.trim());
+    } catch {
+      // Ignore if store has not opened yet.
+    }
+  }
+
+  setAuthToken(token: string): void {
+    const trimmed = token.trim();
+    this.setState({ authToken: token });
+    this.deps.audio.setAuthHeader(trimmed.length > 0 ? `Bearer ${trimmed}` : "");
+    try {
+      this.deps.store.setMeta(META_AUTH_TOKEN, trimmed);
+    } catch {
+      // Ignore if store has not opened yet.
+    }
   }
 
   setNetworkProfile(network: NetworkProfile): void {
@@ -295,7 +332,9 @@ export class MobileGraceController {
       let totalRemoved = 0;
 
       while (hasMore) {
-        const res = await this.deps.fetcher(`${baseUrl}/api/sync?cursor=${cursor}&limit=200`);
+        const res = await this.deps.fetcher(`${baseUrl}/api/sync?cursor=${cursor}&limit=200`, {
+          headers: this.authHeaders(),
+        });
         if (!res.ok) {
           throw new Error(`Sync failed (${res.status})`);
         }
@@ -311,11 +350,27 @@ export class MobileGraceController {
         hasMore = delta.hasMore;
       }
 
+      let favoriteIds = this.state.favoriteIds;
+      try {
+        const favRes = await this.deps.fetcher(`${baseUrl}/api/favorites`, {
+          headers: this.authHeaders(),
+        });
+        if (favRes.ok) {
+          const favJson = (await favRes.json()) as { readonly trackIds?: ReadonlyArray<TrackId> };
+          if (Array.isArray(favJson.trackIds)) {
+            favoriteIds = new Set(favJson.trackIds);
+          }
+        }
+      } catch {
+        // Non-fatal if favorites endpoint is temporarily unreachable.
+      }
+
       const tracks = this.readLocalTracks(this.state.query);
       const trackCount = this.deps.store.getTrackCount();
       this.setState({
         isSyncing: false,
         tracks,
+        favoriteIds,
         trackCount,
         syncCursor: cursor,
         statusMessage: `Synced ${totalUpserted} updated, ${totalRemoved} removed (${trackCount} local).`,
@@ -349,6 +404,7 @@ export class MobileGraceController {
     try {
       const res = await this.deps.fetcher(
         `${baseUrl}/api/tracks/${encodeURIComponent(track.id)}/lyrics`,
+        { headers: this.authHeaders() },
       );
       if (!res.ok) return;
       const raw = await res.text();

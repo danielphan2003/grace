@@ -67,6 +67,13 @@ export interface UserRecord extends UserIdentity {
   readonly subsonicPassword: string | undefined;
 }
 
+export interface ApiTokenSummary {
+  readonly id: string;
+  readonly label: string;
+  readonly createdAtMs: number;
+  readonly lastUsedAtMs: number | null;
+}
+
 export interface AlbumSummary {
   readonly name: string;
   readonly artist: string;
@@ -142,6 +149,22 @@ export class LibraryStore extends Context.Service<
       trackId: TrackId,
       favorite: boolean,
     ) => Effect.Effect<ReadonlyArray<TrackId>, LibraryStoreError>;
+    readonly createApiToken: (input: {
+      readonly id: string;
+      readonly userId: UserId;
+      readonly label: string;
+      readonly tokenHash: string;
+    }) => Effect.Effect<ApiTokenSummary, LibraryStoreError>;
+    readonly listApiTokens: (
+      userId: UserId,
+    ) => Effect.Effect<ReadonlyArray<ApiTokenSummary>, LibraryStoreError>;
+    readonly revokeApiToken: (
+      userId: UserId,
+      tokenId: string,
+    ) => Effect.Effect<boolean, LibraryStoreError>;
+    readonly findUserByTokenHash: (
+      tokenHash: string,
+    ) => Effect.Effect<Option.Option<UserIdentity>, LibraryStoreError>;
     readonly recordMemory: (memory: MusicMemory) => Effect.Effect<SyncCursor, LibraryStoreError>;
     readonly listMemories: (
       userId: string,
@@ -225,6 +248,23 @@ const UserRow = Schema.Struct({
   subsonic_password: Schema.NullOr(Schema.String),
 });
 const decodeUserRows = Schema.decodeUnknownEffect(Schema.Array(UserRow));
+
+const ApiTokenRow = Schema.Struct({
+  id: Schema.String,
+  label: Schema.String,
+  created_at_ms: Schema.Int,
+  last_used_at_ms: Schema.NullOr(Schema.Int),
+});
+const decodeApiTokenRows = Schema.decodeUnknownEffect(Schema.Array(ApiTokenRow));
+
+const TokenUserRow = Schema.Struct({
+  token_id: Schema.String,
+  id: Schema.String,
+  username: Schema.String,
+  display_name: Schema.String,
+  role: UserRole,
+});
+const decodeTokenUserRows = Schema.decodeUnknownEffect(Schema.Array(TokenUserRow));
 
 const QueueRow = Schema.Struct({
   user_id: Schema.String,
@@ -866,6 +906,80 @@ const make = Effect.gen(function* () {
     return yield* listFavorites(userId);
   }, storeError("LibraryStore.setFavorite"));
 
+  const createApiToken = Effect.fn("LibraryStore.createApiToken")(function* (input: {
+    readonly id: string;
+    readonly userId: UserId;
+    readonly label: string;
+    readonly tokenHash: string;
+  }) {
+    const now = yield* Clock.currentTimeMillis;
+    yield* writer`
+      INSERT INTO api_tokens (id, user_id, label, token_hash, created_at_ms, last_used_at_ms)
+      VALUES (${input.id}, ${input.userId}, ${input.label}, ${input.tokenHash}, ${now}, NULL)
+    `;
+    return {
+      id: input.id,
+      label: input.label,
+      createdAtMs: now,
+      lastUsedAtMs: null,
+    } satisfies ApiTokenSummary;
+  }, storeError("LibraryStore.createApiToken"));
+
+  const listApiTokens = Effect.fn("LibraryStore.listApiTokens")(function* (userId: UserId) {
+    const rows = yield* reader`
+      SELECT id, label, created_at_ms, last_used_at_ms
+      FROM api_tokens
+      WHERE user_id = ${userId}
+      ORDER BY created_at_ms DESC
+    `.pipe(Effect.flatMap(decodeApiTokenRows));
+    return rows.map((row) => ({
+      id: row.id,
+      label: row.label,
+      createdAtMs: row.created_at_ms,
+      lastUsedAtMs: row.last_used_at_ms,
+    }));
+  }, storeError("LibraryStore.listApiTokens"));
+
+  const revokeApiToken = Effect.fn("LibraryStore.revokeApiToken")(function* (
+    userId: UserId,
+    tokenId: string,
+  ) {
+    const existing = yield* reader<{ readonly id: string }>`
+      SELECT id FROM api_tokens WHERE id = ${tokenId} AND user_id = ${userId} LIMIT 1
+    `;
+    if (existing.length === 0) return false;
+    yield* writer`
+      DELETE FROM api_tokens WHERE id = ${tokenId} AND user_id = ${userId}
+    `;
+    return true;
+  }, storeError("LibraryStore.revokeApiToken"));
+
+  const findUserByTokenHash = Effect.fn("LibraryStore.findUserByTokenHash")(function* (
+    tokenHash: string,
+  ) {
+    const rows = yield* reader`
+      SELECT t.id AS token_id, u.id, u.username, u.display_name, u.role
+      FROM api_tokens t
+      JOIN users u ON u.id = t.user_id
+      WHERE t.token_hash = ${tokenHash}
+      LIMIT 1
+    `.pipe(Effect.flatMap(decodeTokenUserRows));
+    const row = rows[0];
+    if (row === undefined) return Option.none<UserIdentity>();
+    const now = yield* Clock.currentTimeMillis;
+    yield* writer`
+      UPDATE api_tokens SET last_used_at_ms = ${now} WHERE id = ${row.token_id}
+    `;
+    return Option.some(
+      UserIdentity.make({
+        id: UserId.make(row.id),
+        username: row.username,
+        displayName: row.display_name,
+        role: row.role,
+      }),
+    );
+  }, storeError("LibraryStore.findUserByTokenHash"));
+
   const stats = Effect.fn("LibraryStore.stats")(function* () {
     const rows = yield* reader`
         SELECT
@@ -906,6 +1020,10 @@ const make = Effect.gen(function* () {
     saveQueue,
     listFavorites,
     setFavorite,
+    createApiToken,
+    listApiTokens,
+    revokeApiToken,
+    findUserByTokenHash,
     recordMemory,
     listMemories,
     stats,

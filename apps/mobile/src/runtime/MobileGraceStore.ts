@@ -617,6 +617,17 @@ export class MobileGraceController {
     }
   }
 
+  private readCachedLyricsSync(track: Track): LyricsDocument | null {
+    if (!track.hasLyrics) return null;
+    try {
+      const cached = this.deps.store.getLyricsJson(track.id);
+      if (cached === undefined) return null;
+      return JSON.parse(cached) as LyricsDocument;
+    } catch {
+      return null;
+    }
+  }
+
   private handlePlaybackSnapshot(snapshot: AudioPlaybackSnapshot): void {
     const posMs = this.deps.audio.getPlaybackClockMs();
     const activeIndex = Math.floor(snapshot.currentIndex);
@@ -628,34 +639,56 @@ export class MobileGraceController {
 
     const indexChanged = activeIndex !== this.state.currentIndex;
     const trackChanged = nextTrack !== null && nextTrack.id !== this.state.currentTrack?.id;
+    const prevPlayback = this.state.playback;
+    const rootPlaybackChanged =
+      snapshot.state !== prevPlayback.state ||
+      snapshot.durationMs !== prevPlayback.durationMs ||
+      snapshot.errorMessage !== prevPlayback.errorMessage ||
+      Math.abs(snapshot.bufferedMs - prevPlayback.bufferedMs) >= 2_000;
+
+    let sleepTriggered = false;
     if (trackChanged && this.state.sleepTimerMode === "end-of-track") {
       this.deps.audio.pause();
-      this.setState({
-        sleepTimerMode: "off",
-        sleepTimerMinutes: null,
-        statusMessage: "Sleep timer paused playback.",
-      });
+      sleepTriggered = true;
     }
 
+    const nextLyricsOffsetMs =
+      trackChanged && nextTrack !== null
+        ? this.loadSavedTrackLyricsOffset(nextTrack.id)
+        : this.state.lyricsOffsetMs;
+    const nextLyrics =
+      trackChanged && nextTrack !== null ? this.readCachedLyricsSync(nextTrack) : this.state.lyrics;
+
     const activeLyric =
-      !trackChanged && this.state.lyrics !== null
-        ? findActiveLyricPosition(this.state.lyrics, Math.max(0, posMs + this.state.lyricsOffsetMs))
+      nextLyrics !== null
+        ? findActiveLyricPosition(nextLyrics, Math.max(0, posMs + nextLyricsOffsetMs))
         : EMPTY_LYRIC;
 
-    this.setState({
-      playback: { ...snapshot, positionMs: posMs },
-      currentIndex: activeIndex,
-      currentTrack: nextTrack,
-      activeLyric,
-    });
+    if (rootPlaybackChanged || indexChanged || trackChanged || sleepTriggered) {
+      this.setState({
+        playback: { ...snapshot, positionMs: posMs },
+        currentIndex: activeIndex,
+        currentTrack: nextTrack,
+        activeLyric,
+        ...(trackChanged ? { lyrics: nextLyrics, lyricsOffsetMs: nextLyricsOffsetMs } : {}),
+        ...(sleepTriggered
+          ? {
+              sleepTimerMode: "off" as const,
+              sleepTimerMinutes: null,
+              statusMessage: "Sleep timer paused playback.",
+            }
+          : {}),
+      });
+    }
     this.emitClock(posMs, activeLyric, true);
 
     if (indexChanged && this.state.queue.length > 0) {
       this.persistQueueState(this.state.queue, activeIndex, this.state.queueSourceLabel);
     }
     if (trackChanged && nextTrack !== null) {
-      this.setState({ lyricsOffsetMs: this.loadSavedTrackLyricsOffset(nextTrack.id) });
-      void this.loadLyrics(nextTrack);
+      if (nextLyrics === null && nextTrack.hasLyrics) {
+        void this.loadLyrics(nextTrack);
+      }
       void this.loadSongArtworkPalette(nextTrack);
     }
     this.ensureKaraokeClock(snapshot.state === "playing");
@@ -1638,21 +1671,28 @@ export class MobileGraceController {
     const items = list.map((item) => toAudioQueueItem(baseUrl, item));
     const nextQueue = [...list];
 
+    const cachedLyrics = this.readCachedLyricsSync(track);
+    const savedOffsetMs = this.loadSavedTrackLyricsOffset(track.id);
     this.setState({
       queue: nextQueue,
       queueSourceLabel: sourceLabel,
       currentIndex: startIndex,
       currentTrack: track,
-      lyrics: null,
-      activeLyric: EMPTY_LYRIC,
-      lyricsOffsetMs: this.loadSavedTrackLyricsOffset(track.id),
+      lyrics: cachedLyrics,
+      activeLyric:
+        cachedLyrics !== null
+          ? findActiveLyricPosition(cachedLyrics, Math.max(0, savedOffsetMs))
+          : EMPTY_LYRIC,
+      lyricsOffsetMs: savedOffsetMs,
     });
     this.persistQueueState(nextQueue, startIndex, sourceLabel);
+    if (cachedLyrics === null && track.hasLyrics) {
+      void this.loadLyrics(track);
+    }
+    void this.loadSongArtworkPalette(track);
 
     await this.deps.audio.loadQueue(items, startIndex);
     this.deps.audio.play();
-    void this.loadLyrics(track);
-    void this.loadSongArtworkPalette(track);
 
     const plan = planLookaheadPrefetch({
       queue: list,
@@ -1910,6 +1950,11 @@ export class MobileGraceController {
       activeLyric,
     });
     this.emitClock(clamped, activeLyric, true);
+  }
+
+  previewPlaybackRate(rate: number): void {
+    const clamped = Number.isFinite(rate) ? Math.max(0.5, Math.min(2.0, rate)) : 1;
+    this.deps.audio.setPlaybackRate(clamped);
   }
 
   setPlaybackRate(rate: number): void {

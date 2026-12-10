@@ -232,6 +232,10 @@ export function HomeScreen() {
         <FlatList
           data={state.tracks}
           keyExtractor={(item) => item.id}
+          initialNumToRender={12}
+          maxToRenderPerBatch={8}
+          windowSize={5}
+          removeClippedSubviews
           contentContainerStyle={{ paddingTop: 4, paddingBottom: miniPlayerInset }}
           refreshControl={
             <RefreshControl

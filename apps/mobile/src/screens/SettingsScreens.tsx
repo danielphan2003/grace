@@ -789,7 +789,7 @@ export function SettingsStorageScreen() {
       </ListSection>
 
       <ListSection title="About">
-        <ListRow title="Version" value="0.1.0 (26121007)" tokens={tokens} />
+        <ListRow title="Version" value="0.1.0 (26121008)" tokens={tokens} />
         <ListRow
           showDivider
           title="Indexed tracks"

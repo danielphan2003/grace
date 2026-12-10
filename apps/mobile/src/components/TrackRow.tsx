@@ -1,13 +1,14 @@
 import { formatDuration, type GraceThemeTokens } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import { CheckCircle2, Heart, MoreVertical, Pin } from "lucide-react-native";
-import { Text, View } from "react-native";
+import { memo } from "react";
+import { Pressable, Text, View } from "react-native";
 
 import { cn } from "../lib/cn.ts";
+import { tickLight } from "../lib/haptics.ts";
 import { TABULAR_NUMS_STYLE } from "../lib/typography.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { EqualizerBars } from "./EqualizerBars.tsx";
-import { IconPressable } from "./IconPressable.tsx";
 import { RowPressable } from "./RowPressable.tsx";
 
 export interface TrackRowProps {
@@ -24,7 +25,7 @@ export interface TrackRowProps {
   readonly onOpenActions: () => void;
 }
 
-export function TrackRow({
+export const TrackRow = memo(function TrackRow({
   track,
   serverUrl,
   authToken,
@@ -115,15 +116,18 @@ export function TrackRow({
         </View>
       </RowPressable>
 
-      <IconPressable
+      <Pressable
         accessibilityRole="button"
         accessibilityLabel={`More actions for ${track.title}`}
-        haptic="light"
-        onPress={onOpenActions}
-        className="mr-1 h-12 w-12 shrink-0 items-center justify-center"
+        android_ripple={undefined}
+        onPress={() => {
+          tickLight();
+          onOpenActions();
+        }}
+        className="mr-1 h-12 w-12 shrink-0 items-center justify-center active:opacity-50"
       >
         <MoreVertical size={18} color={tokens.inkMuted} strokeWidth={1.9} />
-      </IconPressable>
+      </Pressable>
     </View>
   );
-}
+});

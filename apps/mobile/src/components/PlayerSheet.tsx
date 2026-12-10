@@ -21,7 +21,7 @@ import {
   SkipForward,
   SlidersHorizontal,
 } from "lucide-react-native";
-import { memo, useEffect, useState, useSyncExternalStore } from "react";
+import { memo, startTransition, useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
@@ -171,13 +171,15 @@ const NowPlayingTimeline = memo(function NowPlayingTimeline({
   );
   const liveRatio = useSharedValue(Math.min(1, Math.max(0, initialPosMs / safeDuration)));
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- updates playhead SharedValue at 60fps on UI thread and only reconciles React text/bars at 1Hz while expanded
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- updates playhead SharedValue at 60fps on UI thread and only reconciles React text/bars at 1Hz as a non-urgent transition
   useEffect(() => {
     const syncNow = () => {
       const posMs = controller.getClockSnapshot().positionMs;
       liveRatio.value = Math.min(1, Math.max(0, posMs / safeDuration));
       const nextSecondMs = Math.floor(posMs / 1000) * 1000;
-      setDisplaySecondMs((prev) => (prev === nextSecondMs ? prev : nextSecondMs));
+      startTransition(() => {
+        setDisplaySecondMs((prev) => (prev === nextSecondMs ? prev : nextSecondMs));
+      });
     };
     syncNow();
     if (!active) return;
@@ -230,15 +232,40 @@ const NowPlayingLyricsSlot = memo(function NowPlayingLyricsSlot({
   readonly onOpenOffsetDialog: () => void;
 }) {
   const { state } = useGraceApp();
-  const clock = useSyncExternalStore(controller.subscribeClock, controller.getClockSnapshot);
+  const [activeLyric, setActiveLyric] = useState(() => controller.getClockSnapshot().activeLyric);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- reconciles lyrics as a throttled concurrent transition so dense TTML karaoke never trips React nested update limits
+  useEffect(() => {
+    let lastPosMs = -1;
+    let lastLine = -2;
+    let lastWord = -2;
+    const syncLyric = (force: boolean) => {
+      const snap = controller.getClockSnapshot();
+      const next = snap.activeLyric;
+      if (next.lineIndex === lastLine && next.wordIndex === lastWord) return;
+      const lineChanged = next.lineIndex !== lastLine;
+      if (!force && !lineChanged && lastPosMs >= 0 && Math.abs(snap.positionMs - lastPosMs) < 60) {
+        return;
+      }
+      lastPosMs = snap.positionMs;
+      lastLine = next.lineIndex;
+      lastWord = next.wordIndex;
+      startTransition(() => {
+        setActiveLyric(next);
+      });
+    };
+    syncLyric(true);
+    return controller.subscribeClock(() => syncLyric(false));
+  }, [controller, state.lyrics]);
 
   return (
     <KaraokeLyrics
       lyrics={state.lyrics}
-      activeLyric={clock.activeLyric}
+      activeLyric={activeLyric}
       accentColor={accentHex}
       prefs={state.lyricsPrefs}
       lyricsOffsetMs={state.lyricsOffsetMs}
+      isLoading={state.currentTrack?.hasLyrics === true && state.lyrics === null}
       onSeekToMs={(ms) => controller.seekTo(ms)}
       onOpenOffsetDialog={onOpenOffsetDialog}
     />
@@ -554,7 +581,7 @@ export function PlayerSheet({
             </View>
           </GestureDetector>
 
-          {/* Locked Hero Region: Big Album Cover OR In-Place Lyrics (zero vertical shift) */}
+          {/* Locked Hero Region: Persistent Artwork + Instant In-Place Lyrics Overlay */}
           <View
             onLayout={(event) => {
               const { width, height } = event.nativeEvent.layout;
@@ -565,15 +592,48 @@ export function PlayerSheet({
                 setHeroBounds({ width, height });
               }
             }}
-            className="z-10 flex-1 justify-center px-4"
+            className="relative z-10 flex-1 justify-center px-4"
           >
+            <GestureDetector gesture={artworkCollapsePan}>
+              <View
+                pointerEvents={lyricsVisible ? "none" : "auto"}
+                style={{ opacity: lyricsVisible ? 0 : 1 }}
+                className="flex-1 items-center justify-center"
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Show synced lyrics"
+                  android_ripple={undefined}
+                  onPress={() => {
+                    tickLight();
+                    setLyricsVisible(true);
+                  }}
+                  style={{
+                    width: artworkSize,
+                    height: artworkSize,
+                  }}
+                  className="overflow-hidden rounded-[20px] active:opacity-95"
+                >
+                  <CoverArt
+                    serverUrl={state.serverUrl}
+                    authToken={state.authToken}
+                    coverHash={track.coverHash}
+                    seedText={track.album || track.title || "Grace"}
+                    size={artworkSize}
+                    monogramClassName="text-6xl"
+                  />
+                </Pressable>
+              </View>
+            </GestureDetector>
+
             {lyricsVisible && isExpanded ? (
               state.lyrics !== null && state.lyrics.lines.length > 0 ? (
                 <Animated.View
                   key="lyrics-hero"
-                  entering={FadeIn.duration(160)}
-                  exiting={FadeOut.duration(120)}
-                  className="flex-1 px-1"
+                  entering={FadeIn.duration(100)}
+                  exiting={FadeOut.duration(90)}
+                  style={StyleSheet.absoluteFill}
+                  className="px-5"
                 >
                   <NowPlayingLyricsSlot
                     controller={controller}
@@ -585,9 +645,10 @@ export function PlayerSheet({
                 <GestureDetector gesture={emptyLyricsCollapsePan}>
                   <Animated.View
                     key="lyrics-empty-hero"
-                    entering={FadeIn.duration(160)}
-                    exiting={FadeOut.duration(120)}
-                    className="flex-1 px-1"
+                    entering={FadeIn.duration(100)}
+                    exiting={FadeOut.duration(90)}
+                    style={StyleSheet.absoluteFill}
+                    className="px-5"
                   >
                     <NowPlayingLyricsSlot
                       controller={controller}
@@ -597,39 +658,7 @@ export function PlayerSheet({
                   </Animated.View>
                 </GestureDetector>
               )
-            ) : (
-              <GestureDetector gesture={artworkCollapsePan}>
-                <Animated.View
-                  key="artwork-hero"
-                  entering={FadeIn.duration(160)}
-                  exiting={FadeOut.duration(120)}
-                  className="flex-1 items-center justify-center"
-                >
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Show synced lyrics"
-                    onPress={() => {
-                      tickLight();
-                      setLyricsVisible(true);
-                    }}
-                    style={{
-                      width: artworkSize,
-                      height: artworkSize,
-                    }}
-                    className="overflow-hidden rounded-[20px] active:opacity-95"
-                  >
-                    <CoverArt
-                      serverUrl={state.serverUrl}
-                      authToken={state.authToken}
-                      coverHash={track.coverHash}
-                      seedText={track.album || track.title || "Grace"}
-                      size={artworkSize}
-                      monogramClassName="text-6xl"
-                    />
-                  </Pressable>
-                </Animated.View>
-              </GestureDetector>
-            )}
+            ) : null}
           </View>
 
           {/* Bottom Control Stack */}

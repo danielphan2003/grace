@@ -80,6 +80,11 @@ class FakeGraceAudio implements GraceAudio {
     this.playbackRate = rate;
   }
 
+  emitSnapshot(patch: Partial<AudioPlaybackSnapshot>): void {
+    this.snapshot = { ...this.snapshot, ...patch };
+    this.emit();
+  }
+
   setRepeatMode(_mode: string): void {}
 
   async insertNext(items: AudioQueueItem[]): Promise<void> {
@@ -1082,6 +1087,63 @@ describe("@grace/mobile runtime", () => {
 
     unsubRoot();
     unsubClock();
+    controller.dispose();
+  });
+
+  it("deduplicates redundant playback snapshots and loads cached lyrics synchronously", async () => {
+    const track1 = makeTrack("trk_01", "Grace Note");
+    const audio = new FakeGraceAudio();
+    const store = new FakeGraceStore();
+    store.open();
+    const cachedDoc = LyricsDocument.make({
+      trackId: TrackId.make("trk_01"),
+      format: "ttml",
+      lines: [
+        {
+          startMs: 0,
+          endMs: 2_000,
+          text: "Cached line",
+          voice: "lead",
+          words: [],
+        },
+      ],
+    });
+    store.saveLyricsJson("trk_01", JSON.stringify(cachedDoc));
+
+    const controller = createMobileGraceController({
+      audio,
+      store,
+      fetcher: (async () => new Response("not found", { status: 404 })) as typeof fetch,
+      enableAnimationClock: false,
+    });
+    controller.initialize();
+
+    const playPromise = controller.playFromList([track1], 0, "Library");
+    // Cached lyrics must already be populated before loadQueue even resolves.
+    expect(controller.getSnapshot().lyrics?.lines[0]?.text).toBe("Cached line");
+    await playPromise;
+
+    let rootNotifications = 0;
+    const unsubRoot = controller.subscribe(() => {
+      rootNotifications += 1;
+    });
+
+    // Simulate 60 rapid native playback snapshots where only positionMs advances.
+    for (let i = 1; i <= 60; i += 1) {
+      audio.clockMs = i * 50;
+      audio.emitSnapshot({
+        state: "playing",
+        currentIndex: 0,
+        positionMs: i * 50,
+        durationMs: track1.durationMs,
+        bufferedMs: 0,
+      });
+    }
+
+    expect(rootNotifications).toBe(0);
+    expect(controller.getClockSnapshot().positionMs).toBe(3000);
+
+    unsubRoot();
     controller.dispose();
   });
 });

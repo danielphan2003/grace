@@ -666,7 +666,6 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
         clockAnchorElapsedMs.set(SystemClock.elapsedRealtime())
         clockRunning.set(player.isPlaying)
         player.setPlaybackSpeed(clamped.toFloat())
-        syncFromPlayer(player, null)
       }
     }
   }

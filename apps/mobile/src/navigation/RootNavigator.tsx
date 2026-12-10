@@ -303,6 +303,7 @@ export function RootNavigator({
         visible={speedOpen}
         playbackRate={state.playbackRate}
         tokens={dialogTokens}
+        onPreviewRate={(rate) => controller.previewPlaybackRate(rate)}
         onSelectRate={(rate) => controller.setPlaybackRate(rate)}
         onClose={onCloseSpeed}
       />

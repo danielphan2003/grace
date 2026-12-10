@@ -1,6 +1,6 @@
 import type { ActiveLyricPosition } from "@grace/client-runtime";
-import type { LyricsDocument } from "@grace/contracts";
-import { type ComponentRef, useEffect, useRef } from "react";
+import type { LyricLine, LyricsDocument } from "@grace/contracts";
+import { memo, type ComponentRef, useEffect, useRef } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 
 import { tickLight } from "../lib/haptics.ts";
@@ -13,6 +13,7 @@ export interface KaraokeLyricsProps {
   readonly accentColor: string;
   readonly prefs: MobileLyricsPrefs;
   readonly lyricsOffsetMs: number;
+  readonly isLoading?: boolean;
   readonly onSeekToMs: (positionMs: number) => void;
   readonly onOpenOffsetDialog: () => void;
 }
@@ -25,12 +26,148 @@ const needsWordSpace = (current: string, next: string | undefined): boolean => {
   return true;
 };
 
-export function KaraokeLyrics({
+interface LyricLineRowProps {
+  readonly line: LyricLine;
+  readonly lineIdx: number;
+  readonly isActive: boolean;
+  readonly isPast: boolean;
+  readonly activeWordIndex: number;
+  readonly showVoiceTag: boolean;
+  readonly accentColor: string;
+  readonly showRomanization: boolean;
+  readonly showTranslation: boolean;
+  readonly onRecordLayout: (lineIdx: number, y: number) => void;
+  readonly onSeekToMs: (positionMs: number) => void;
+}
+
+const LyricLineRow = memo(function LyricLineRow({
+  line,
+  lineIdx,
+  isActive,
+  isPast,
+  activeWordIndex,
+  showVoiceTag,
+  accentColor,
+  showRomanization,
+  showTranslation,
+  onRecordLayout,
+  onSeekToMs,
+}: LyricLineRowProps) {
+  const isDuet = line.voice === "duet";
+  const isBackground = line.voice === "background";
+  const voiceColor = isDuet ? "#fcd34d" : accentColor;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      android_ripple={undefined}
+      onLayout={(event) => {
+        onRecordLayout(lineIdx, event.nativeEvent.layout.y);
+      }}
+      onPress={() => {
+        tickLight();
+        onSeekToMs(line.startMs);
+      }}
+      className="min-h-[44px] w-full justify-center rounded-2xl px-1 py-1.5 active:bg-white/10"
+    >
+      {showVoiceTag ? (
+        <View className="mb-1 flex-row items-center" style={{ gap: 6 }}>
+          <View
+            style={{
+              width: 5,
+              height: 5,
+              borderRadius: 999,
+              backgroundColor: voiceColor,
+              opacity: isActive ? 1 : 0.7,
+            }}
+          />
+          <Text
+            style={{ color: voiceColor, opacity: isActive ? 1 : 0.7 }}
+            className="font-grace-medium text-3xs"
+          >
+            {isDuet ? "Vocal 2" : "Vocal 1"}
+          </Text>
+        </View>
+      ) : null}
+
+      <Text
+        style={
+          isBackground
+            ? {
+                fontFamily: "DMSans_400Regular",
+                fontSize: 14,
+                lineHeight: 20,
+                fontStyle: "italic",
+                color: isActive ? "rgba(255,255,255,0.9)" : "rgba(255,255,255,0.5)",
+              }
+            : {
+                fontFamily: isActive ? "DMSans_700Bold" : "DMSans_500Medium",
+                fontSize: isActive ? 23 : 19,
+                lineHeight: isActive ? 31 : 26,
+                color: isActive
+                  ? "#ffffff"
+                  : isDuet
+                    ? "rgba(254, 243, 199, 0.56)"
+                    : isPast
+                      ? "rgba(255, 255, 255, 0.36)"
+                      : "rgba(255, 255, 255, 0.56)",
+              }
+        }
+      >
+        {/* Only split into per-word <Text> spans for the single active line (cuts mounted text nodes ~15x). */}
+        {isActive && line.words.length > 0
+          ? line.words.map((word, wordIdx) => {
+              const nextWord = line.words[wordIdx + 1]?.text;
+              const suffix = needsWordSpace(word.text, nextWord) ? " " : "";
+              const color =
+                wordIdx < activeWordIndex
+                  ? "#ffffff"
+                  : wordIdx === activeWordIndex
+                    ? voiceColor
+                    : "rgba(255, 255, 255, 0.42)";
+              return (
+                <Text key={`${word.startMs}-${wordIdx}`} style={{ color }}>
+                  {word.text}
+                  {suffix}
+                </Text>
+              );
+            })
+          : line.text}
+      </Text>
+
+      {showRomanization && line.romanization !== undefined ? (
+        <Text
+          style={{
+            color: isActive ? "rgba(255, 255, 255, 0.8)" : "rgba(255, 255, 255, 0.44)",
+          }}
+          className="mt-1 font-grace-medium text-2xs"
+        >
+          {line.romanization}
+        </Text>
+      ) : null}
+
+      {showTranslation && line.translation !== undefined ? (
+        <Text
+          style={{
+            color: isActive ? "rgba(255, 255, 255, 0.72)" : "rgba(255, 255, 255, 0.38)",
+            fontStyle: "italic",
+          }}
+          className="font-grace mt-0.5 text-2xs"
+        >
+          {line.translation}
+        </Text>
+      ) : null}
+    </Pressable>
+  );
+});
+
+export const KaraokeLyrics = memo(function KaraokeLyrics({
   lyrics,
   activeLyric,
   accentColor,
   prefs,
   lyricsOffsetMs,
+  isLoading = false,
   onSeekToMs,
   onOpenOffsetDialog,
 }: KaraokeLyricsProps) {
@@ -52,15 +189,21 @@ export function KaraokeLyrics({
     scrollRef.current?.scrollTo({ y: Math.max(0, y - 92), animated: true });
   }, [activeLineIndex]);
 
+  const recordLayout = (lineIdx: number, y: number) => {
+    lineOffsetsRef.current[lineIdx] = y;
+  };
+
   if (lines.length === 0) {
     return (
       <View className="flex-1 items-center justify-center px-6">
         <Text className="text-center font-grace-medium text-sm text-white/60">
-          No synced lyrics found for this track.
+          {isLoading ? "Loading synced lyrics..." : "No synced lyrics found for this track."}
         </Text>
       </View>
     );
   }
+
+  let lastNonBgVoice: string | null = null;
 
   return (
     <View className="relative flex-1 overflow-hidden">
@@ -68,130 +211,34 @@ export function KaraokeLyrics({
         ref={scrollRef}
         showsVerticalScrollIndicator={false}
         fadingEdgeLength={36}
+        removeClippedSubviews
         contentContainerStyle={{ paddingTop: 18, paddingBottom: 42, gap: 16 }}
         className="flex-1"
       >
         {lines.map((line, lineIdx) => {
           const isActive = lineIdx === activeLineIndex;
           const isPast = activeLineIndex >= 0 && lineIdx < activeLineIndex;
-          const isDuet = line.voice === "duet";
           const isBackground = line.voice === "background";
-
-          let prevNonBgVoice: string | null = null;
-          for (let i = lineIdx - 1; i >= 0; i -= 1) {
-            const prev = lines[i];
-            if (prev !== undefined && prev.voice !== "background") {
-              prevNonBgVoice = prev.voice;
-              break;
-            }
+          const showVoiceTag = hasDuet && !isBackground && lastNonBgVoice !== line.voice;
+          if (!isBackground) {
+            lastNonBgVoice = line.voice;
           }
-          const showVoiceTag = hasDuet && !isBackground && prevNonBgVoice !== line.voice;
-          const voiceColor = isDuet ? "#fcd34d" : accentColor;
 
           return (
-            <Pressable
+            <LyricLineRow
               key={`${line.startMs}-${lineIdx}`}
-              accessibilityRole="button"
-              onLayout={(event) => {
-                lineOffsetsRef.current[lineIdx] = event.nativeEvent.layout.y;
-              }}
-              onPress={() => {
-                tickLight();
-                onSeekToMs(line.startMs);
-              }}
-              className="min-h-[44px] w-full justify-center rounded-2xl px-1 py-1.5 active:bg-white/10"
-            >
-              {showVoiceTag ? (
-                <View className="mb-1 flex-row items-center" style={{ gap: 6 }}>
-                  <View
-                    style={{
-                      width: 5,
-                      height: 5,
-                      borderRadius: 999,
-                      backgroundColor: voiceColor,
-                      opacity: isActive ? 1 : 0.7,
-                    }}
-                  />
-                  <Text
-                    style={{ color: voiceColor, opacity: isActive ? 1 : 0.7 }}
-                    className="font-grace-medium text-3xs"
-                  >
-                    {isDuet ? "Vocal 2" : "Vocal 1"}
-                  </Text>
-                </View>
-              ) : null}
-
-              <Text
-                style={
-                  isBackground
-                    ? {
-                        fontFamily: "DMSans_400Regular",
-                        fontSize: 14,
-                        lineHeight: 20,
-                        fontStyle: "italic",
-                        color: isActive ? "rgba(255,255,255,0.9)" : "rgba(255,255,255,0.5)",
-                      }
-                    : {
-                        fontFamily: isActive ? "DMSans_700Bold" : "DMSans_500Medium",
-                        fontSize: isActive ? 23 : 19,
-                        lineHeight: isActive ? 31 : 26,
-                        color: isActive
-                          ? "#ffffff"
-                          : isDuet
-                            ? "rgba(254, 243, 199, 0.56)"
-                            : isPast
-                              ? "rgba(255, 255, 255, 0.36)"
-                              : "rgba(255, 255, 255, 0.56)",
-                      }
-                }
-              >
-                {line.words.length > 0
-                  ? line.words.map((word, wordIdx) => {
-                      const nextWord = line.words[wordIdx + 1]?.text;
-                      const suffix = needsWordSpace(word.text, nextWord) ? " " : "";
-                      const color = !isActive
-                        ? undefined
-                        : wordIdx < activeWordIndex
-                          ? "#ffffff"
-                          : wordIdx === activeWordIndex
-                            ? voiceColor
-                            : "rgba(255, 255, 255, 0.42)";
-                      return (
-                        <Text
-                          key={`${word.startMs}-${wordIdx}`}
-                          style={color !== undefined ? { color } : undefined}
-                        >
-                          {word.text}
-                          {suffix}
-                        </Text>
-                      );
-                    })
-                  : line.text}
-              </Text>
-
-              {prefs.showRomanization && line.romanization !== undefined ? (
-                <Text
-                  style={{
-                    color: isActive ? "rgba(255, 255, 255, 0.8)" : "rgba(255, 255, 255, 0.44)",
-                  }}
-                  className="mt-1 font-grace-medium text-2xs"
-                >
-                  {line.romanization}
-                </Text>
-              ) : null}
-
-              {prefs.showTranslation && line.translation !== undefined ? (
-                <Text
-                  style={{
-                    color: isActive ? "rgba(255, 255, 255, 0.72)" : "rgba(255, 255, 255, 0.38)",
-                    fontStyle: "italic",
-                  }}
-                  className="font-grace mt-0.5 text-2xs"
-                >
-                  {line.translation}
-                </Text>
-              ) : null}
-            </Pressable>
+              line={line}
+              lineIdx={lineIdx}
+              isActive={isActive}
+              isPast={isPast}
+              activeWordIndex={isActive ? activeWordIndex : -1}
+              showVoiceTag={showVoiceTag}
+              accentColor={accentColor}
+              showRomanization={prefs.showRomanization}
+              showTranslation={prefs.showTranslation}
+              onRecordLayout={recordLayout}
+              onSeekToMs={onSeekToMs}
+            />
           );
         })}
       </ScrollView>
@@ -200,6 +247,7 @@ export function KaraokeLyrics({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Adjust lyrics sync offset"
+          android_ripple={undefined}
           onPress={() => {
             tickLight();
             onOpenOffsetDialog();
@@ -213,4 +261,4 @@ export function KaraokeLyrics({
       ) : null}
     </View>
   );
-}
+});

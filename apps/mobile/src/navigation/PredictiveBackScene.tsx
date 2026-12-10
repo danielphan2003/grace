@@ -90,7 +90,8 @@ export function PredictiveBackScene({
     const scale = interpolate(p, [0, 1, 1.2], [1, 0.9, 0.86], Extrapolation.CLAMP);
     const direction = edge.value === 1 ? -1 : 1;
     const translateX = direction * interpolate(p, [0, 1, 1.2], [0, 26, 56], Extrapolation.CLAMP);
-    const borderRadius = interpolate(p, [0, 0.06, 1], [0, 20, 28], Extrapolation.CLAMP);
+    // Ramp rounded clip once at gesture onset and hold constant 28dp to avoid per-frame Android HWUI clip re-rasterization on long lists.
+    const borderRadius = interpolate(p, [0, 0.06, 1.2], [0, 28, 28], Extrapolation.CLAMP);
     return {
       transform: [{ translateX }, { scale }],
       borderRadius,

@@ -224,6 +224,7 @@ export interface PlaybackSpeedDialogProps {
   readonly visible: boolean;
   readonly playbackRate: number;
   readonly tokens: GraceThemeTokens;
+  readonly onPreviewRate?: (rate: number) => void;
   readonly onSelectRate: (rate: number) => void;
   readonly onClose: () => void;
 }
@@ -232,11 +233,33 @@ export function PlaybackSpeedDialog({
   visible,
   playbackRate,
   tokens,
+  onPreviewRate,
   onSelectRate,
   onClose,
 }: PlaybackSpeedDialogProps) {
+  const [prevVisible, setPrevVisible] = useState(visible);
+  const [draftRate, setDraftRate] = useState(playbackRate);
+  if (visible !== prevVisible) {
+    setPrevVisible(visible);
+    if (visible) {
+      setDraftRate(playbackRate);
+    }
+  }
+
+  const handleDragRate = (nextRate: number) => {
+    setDraftRate(nextRate);
+    onPreviewRate?.(nextRate);
+  };
+
+  const handleCloseAndCommit = () => {
+    if (Math.abs(draftRate - playbackRate) >= 0.005) {
+      onSelectRate(draftRate);
+    }
+    onClose();
+  };
+
   return (
-    <CenteredDialogOverlay visible={visible} onClose={onClose}>
+    <CenteredDialogOverlay visible={visible} onClose={handleCloseAndCommit}>
       <View
         style={{
           borderRadius: 28,
@@ -262,7 +285,7 @@ export function PlaybackSpeedDialog({
           style={[TABULAR_NUMS_STYLE, { color: tokens.ink }]}
           className="mt-3 text-center font-grace-bold text-title"
         >
-          {formatPlaybackRate(playbackRate)}
+          {formatPlaybackRate(draftRate)}
         </Text>
 
         <View className="mt-3">
@@ -271,8 +294,8 @@ export function PlaybackSpeedDialog({
             max={2.0}
             step={0.05}
             majorEvery={2}
-            value={playbackRate}
-            onChange={onSelectRate}
+            value={draftRate}
+            onChange={handleDragRate}
             formatMajorLabel={(v) => v.toFixed(1)}
             accentColor={tokens.accent}
             tickColor={tokens.inkMuted}
@@ -283,13 +306,15 @@ export function PlaybackSpeedDialog({
 
         <View className="mt-3 flex-row items-center justify-center" style={{ gap: 10 }}>
           {SPEED_CHIPS.map((rate) => {
-            const active = Math.abs(playbackRate - rate) < 0.02;
+            const active = Math.abs(draftRate - rate) < 0.02;
             return (
               <Pressable
                 key={rate}
                 accessibilityRole="button"
+                android_ripple={undefined}
                 onPress={() => {
                   selection();
+                  setDraftRate(rate);
                   onSelectRate(rate);
                 }}
                 style={{
@@ -320,7 +345,7 @@ export function PlaybackSpeedDialog({
           <RowPressable
             accessibilityRole="button"
             haptic="light"
-            onPress={onClose}
+            onPress={handleCloseAndCommit}
             style={{ backgroundColor: tokens.accent }}
             className="h-10 items-center justify-center rounded-full px-5"
           >
@@ -349,10 +374,26 @@ export function LyricsOffsetDialog({
   onSetOffsetMs,
   onClose,
 }: LyricsOffsetDialogProps) {
-  const formatted = offsetMs > 0 ? `+${offsetMs} ms` : `${offsetMs} ms`;
+  const [prevVisible, setPrevVisible] = useState(visible);
+  const [draftOffsetMs, setDraftOffsetMs] = useState(offsetMs);
+  if (visible !== prevVisible) {
+    setPrevVisible(visible);
+    if (visible) {
+      setDraftOffsetMs(offsetMs);
+    }
+  }
+
+  const handleCloseAndCommit = () => {
+    if (draftOffsetMs !== offsetMs) {
+      onSetOffsetMs(draftOffsetMs);
+    }
+    onClose();
+  };
+
+  const formatted = draftOffsetMs > 0 ? `+${draftOffsetMs} ms` : `${draftOffsetMs} ms`;
 
   return (
-    <CenteredDialogOverlay visible={visible} onClose={onClose}>
+    <CenteredDialogOverlay visible={visible} onClose={handleCloseAndCommit}>
       <View
         style={{
           borderRadius: 28,
@@ -387,8 +428,8 @@ export function LyricsOffsetDialog({
             max={5000}
             step={50}
             majorEvery={10}
-            value={offsetMs}
-            onChange={onSetOffsetMs}
+            value={draftOffsetMs}
+            onChange={setDraftOffsetMs}
             formatMajorLabel={(v) => (v === 0 ? "0" : `${v > 0 ? "+" : ""}${Math.round(v)}`)}
             accentColor={tokens.accent}
             tickColor={tokens.inkMuted}
@@ -404,9 +445,13 @@ export function LyricsOffsetDialog({
               <Pressable
                 key={delta}
                 accessibilityRole="button"
+                android_ripple={undefined}
                 onPress={() => {
                   tickLight();
-                  onSetOffsetMs(delta === 0 ? 0 : offsetMs + delta);
+                  const nextOffset =
+                    delta === 0 ? 0 : Math.max(-5000, Math.min(5000, draftOffsetMs + delta));
+                  setDraftOffsetMs(nextOffset);
+                  onSetOffsetMs(nextOffset);
                 }}
                 style={{
                   borderColor: tokens.borderStrong,
@@ -429,7 +474,7 @@ export function LyricsOffsetDialog({
           <RowPressable
             accessibilityRole="button"
             haptic="light"
-            onPress={onClose}
+            onPress={handleCloseAndCommit}
             style={{ backgroundColor: tokens.accent }}
             className="h-10 items-center justify-center rounded-full px-5"
           >

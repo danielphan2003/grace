@@ -1,4 +1,5 @@
 import { foldSearchText, formatDuration, type GraceThemeTokens } from "@grace/client-runtime";
+import type { Track } from "@grace/contracts";
 import {
   ArrowDown,
   ArrowLeft,
@@ -10,15 +11,18 @@ import {
   Trash2,
   X,
 } from "lucide-react-native";
-import { useState } from "react";
-import { FlatList, Text, TextInput, View } from "react-native";
+import { memo, useState } from "react";
+import { FlatList, Pressable, Text, TextInput, View } from "react-native";
 
 import { CoverArt } from "../components/CoverArt.tsx";
 import { EqualizerBars } from "../components/EqualizerBars.tsx";
 import { IconPressable } from "../components/IconPressable.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
+import { selection, tickLight } from "../lib/haptics.ts";
 import { TABULAR_NUMS_STYLE } from "../lib/typography.ts";
 import { useGraceApp } from "../navigation/GraceAppContext.tsx";
+
+const UP_NEXT_ROW_HEIGHT = 62;
 
 const formatTotalQueueDuration = (totalMs: number): string => {
   const totalSec = Math.max(0, Math.floor(totalMs / 1000));
@@ -30,6 +34,166 @@ const formatTotalQueueDuration = (totalMs: number): string => {
   }
   return `${mins}:${String(secs).padStart(2, "0")}`;
 };
+
+interface UpNextRowProps {
+  readonly track: Track;
+  readonly originalIndex: number;
+  readonly active: boolean;
+  readonly isPlaying: boolean;
+  readonly canMoveUp: boolean;
+  readonly canMoveDown: boolean;
+  readonly serverUrl: string;
+  readonly authToken: string;
+  readonly tokens: GraceThemeTokens;
+  readonly onSelect: (index: number) => void;
+  readonly onMoveUp: (index: number) => void;
+  readonly onMoveDown: (index: number) => void;
+  readonly onRemove: (index: number) => void;
+}
+
+const UpNextRow = memo(function UpNextRow({
+  track,
+  originalIndex,
+  active,
+  isPlaying,
+  canMoveUp,
+  canMoveDown,
+  serverUrl,
+  authToken,
+  tokens,
+  onSelect,
+  onMoveUp,
+  onMoveDown,
+  onRemove,
+}: UpNextRowProps) {
+  return (
+    <View
+      style={{
+        height: UP_NEXT_ROW_HEIGHT,
+        paddingVertical: 1,
+      }}
+    >
+      <View
+        style={{ backgroundColor: active ? tokens.card : "transparent" }}
+        className="h-[60px] flex-row items-center rounded-2xl"
+      >
+        <RowPressable
+          accessibilityRole="button"
+          accessibilityLabel={`Play ${track.title} from queue`}
+          haptic="light"
+          onPress={() => onSelect(originalIndex)}
+          className="h-[60px] flex-1 flex-row items-center rounded-2xl px-3 py-1.5"
+        >
+          <View className="flex-1 flex-row items-center" style={{ gap: 12 }}>
+            <View className="h-11 w-11 shrink-0 overflow-hidden rounded-xl">
+              <CoverArt
+                serverUrl={serverUrl}
+                authToken={authToken}
+                coverHash={track.coverHash}
+                seedText={track.album || track.title}
+                size={44}
+                monogramClassName="text-xs"
+              />
+            </View>
+            <View className="min-w-0 flex-1">
+              <View className="flex-row items-center" style={{ gap: 6 }}>
+                {active ? (
+                  isPlaying ? (
+                    <EqualizerBars
+                      isPlaying={true}
+                      color={tokens.accent}
+                      height={10}
+                      barWidth={1.8}
+                    />
+                  ) : (
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 999,
+                        backgroundColor: tokens.accent,
+                      }}
+                    />
+                  )
+                ) : null}
+                <Text
+                  numberOfLines={1}
+                  style={{ color: active ? tokens.accent : tokens.ink }}
+                  className={
+                    active
+                      ? "min-w-0 flex-1 font-grace-bold text-sm tracking-tight"
+                      : "min-w-0 flex-1 font-grace-medium text-sm tracking-tight"
+                  }
+                >
+                  {track.title}
+                </Text>
+              </View>
+              <View className="mt-0.5 flex-row items-center" style={{ gap: 6 }}>
+                <Text
+                  numberOfLines={1}
+                  style={{ color: tokens.inkSecondary }}
+                  className="font-grace shrink text-xs"
+                >
+                  {track.artist}
+                </Text>
+                <Text
+                  style={[TABULAR_NUMS_STYLE, { color: tokens.inkMuted }]}
+                  className="font-grace text-xs"
+                >
+                  · {formatDuration(track.durationMs)}
+                </Text>
+              </View>
+            </View>
+          </View>
+        </RowPressable>
+
+        {/* Lightweight Pressable controls (zero per-row Reanimated shared values on 200+ song queues) */}
+        <View className="flex-row items-center pr-1">
+          {canMoveUp ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Move ${track.title} up`}
+              android_ripple={undefined}
+              onPress={() => {
+                selection();
+                onMoveUp(originalIndex);
+              }}
+              className="h-10 w-8 items-center justify-center active:opacity-50"
+            >
+              <ArrowUp size={15} color={tokens.inkMuted} strokeWidth={1.9} />
+            </Pressable>
+          ) : null}
+          {canMoveDown ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Move ${track.title} down`}
+              android_ripple={undefined}
+              onPress={() => {
+                selection();
+                onMoveDown(originalIndex);
+              }}
+              className="h-10 w-8 items-center justify-center active:opacity-50"
+            >
+              <ArrowDown size={15} color={tokens.inkMuted} strokeWidth={1.9} />
+            </Pressable>
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Remove ${track.title} from queue`}
+            android_ripple={undefined}
+            onPress={() => {
+              tickLight();
+              onRemove(originalIndex);
+            }}
+            className="h-11 w-9 items-center justify-center active:opacity-50"
+          >
+            <Trash2 size={15} color={tokens.inkMuted} strokeWidth={1.9} />
+          </Pressable>
+        </View>
+      </View>
+    </View>
+  );
+});
 
 export interface UpNextScreenProps {
   readonly onClose: () => void;
@@ -58,6 +222,23 @@ export function UpNextScreen({ onClose, panelTokens }: UpNextScreenProps) {
             foldSearchText(track.artist).includes(foldedQuery) ||
             foldSearchText(track.album).includes(foldedQuery),
         );
+
+  const handleSelect = (originalIndex: number) => {
+    controller.jumpToQueueIndex(originalIndex);
+    onClose();
+  };
+
+  const handleMoveUp = (originalIndex: number) => {
+    void controller.moveQueueItem(originalIndex, originalIndex - 1);
+  };
+
+  const handleMoveDown = (originalIndex: number) => {
+    void controller.moveQueueItem(originalIndex, originalIndex + 1);
+  };
+
+  const handleRemove = (originalIndex: number) => {
+    void controller.removeQueueItem(originalIndex);
+  };
 
   return (
     <View style={{ flex: 1, paddingTop: insets.top, backgroundColor: tokens.canvas }}>
@@ -180,12 +361,20 @@ export function UpNextScreen({ onClose, panelTokens }: UpNextScreenProps) {
       <FlatList
         data={filteredQueue}
         keyExtractor={({ track, originalIndex }) => `${track.id}-${originalIndex}`}
+        getItemLayout={(_data, index) => ({
+          length: UP_NEXT_ROW_HEIGHT,
+          offset: UP_NEXT_ROW_HEIGHT * index,
+          index,
+        })}
+        initialNumToRender={14}
+        maxToRenderPerBatch={8}
+        windowSize={5}
+        removeClippedSubviews
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{
           paddingHorizontal: 12,
           paddingTop: 4,
           paddingBottom: Math.max(insets.bottom, 20) + 16,
-          gap: 2,
         }}
         ListEmptyComponent={
           <View className="items-center py-16">
@@ -197,121 +386,22 @@ export function UpNextScreen({ onClose, panelTokens }: UpNextScreenProps) {
         renderItem={({ item: { track, originalIndex } }) => {
           const active = originalIndex === state.currentIndex;
           const canReorder = foldedQuery.length === 0;
-          const canMoveUp = canReorder && originalIndex > 0;
-          const canMoveDown = canReorder && originalIndex < queue.length - 1;
-
           return (
-            <View
-              style={{ backgroundColor: active ? tokens.card : "transparent" }}
-              className="min-h-[60px] flex-row items-center rounded-2xl"
-            >
-              <RowPressable
-                accessibilityRole="button"
-                accessibilityLabel={`Play ${track.title} from queue`}
-                haptic="light"
-                onPress={() => {
-                  controller.jumpToQueueIndex(originalIndex);
-                  onClose();
-                }}
-                className="min-h-[60px] flex-1 flex-row items-center rounded-2xl px-3 py-1.5"
-              >
-                <View className="flex-1 flex-row items-center" style={{ gap: 12 }}>
-                  <View className="h-11 w-11 shrink-0 overflow-hidden rounded-xl">
-                    <CoverArt
-                      serverUrl={state.serverUrl}
-                      authToken={state.authToken}
-                      coverHash={track.coverHash}
-                      seedText={track.album || track.title}
-                      size={44}
-                      monogramClassName="text-xs"
-                    />
-                  </View>
-                  <View className="min-w-0 flex-1">
-                    <View className="flex-row items-center" style={{ gap: 6 }}>
-                      {active ? (
-                        isPlaying ? (
-                          <EqualizerBars
-                            isPlaying={true}
-                            color={tokens.accent}
-                            height={10}
-                            barWidth={1.8}
-                          />
-                        ) : (
-                          <View
-                            style={{
-                              width: 6,
-                              height: 6,
-                              borderRadius: 999,
-                              backgroundColor: tokens.accent,
-                            }}
-                          />
-                        )
-                      ) : null}
-                      <Text
-                        numberOfLines={1}
-                        style={{ color: active ? tokens.accent : tokens.ink }}
-                        className={
-                          active
-                            ? "min-w-0 flex-1 font-grace-bold text-sm tracking-tight"
-                            : "min-w-0 flex-1 font-grace-medium text-sm tracking-tight"
-                        }
-                      >
-                        {track.title}
-                      </Text>
-                    </View>
-                    <View className="mt-0.5 flex-row items-center" style={{ gap: 6 }}>
-                      <Text
-                        numberOfLines={1}
-                        style={{ color: tokens.inkSecondary }}
-                        className="font-grace shrink text-xs"
-                      >
-                        {track.artist}
-                      </Text>
-                      <Text
-                        style={[TABULAR_NUMS_STYLE, { color: tokens.inkMuted }]}
-                        className="font-grace text-xs"
-                      >
-                        · {formatDuration(track.durationMs)}
-                      </Text>
-                    </View>
-                  </View>
-                </View>
-              </RowPressable>
-
-              <View className="flex-row items-center pr-1">
-                {canMoveUp ? (
-                  <IconPressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Move ${track.title} up`}
-                    haptic="selection"
-                    onPress={() => void controller.moveQueueItem(originalIndex, originalIndex - 1)}
-                    className="h-10 w-8 items-center justify-center"
-                  >
-                    <ArrowUp size={15} color={tokens.inkMuted} strokeWidth={1.9} />
-                  </IconPressable>
-                ) : null}
-                {canMoveDown ? (
-                  <IconPressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Move ${track.title} down`}
-                    haptic="selection"
-                    onPress={() => void controller.moveQueueItem(originalIndex, originalIndex + 1)}
-                    className="h-10 w-8 items-center justify-center"
-                  >
-                    <ArrowDown size={15} color={tokens.inkMuted} strokeWidth={1.9} />
-                  </IconPressable>
-                ) : null}
-                <IconPressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Remove ${track.title} from queue`}
-                  haptic="light"
-                  onPress={() => void controller.removeQueueItem(originalIndex)}
-                  className="h-11 w-9 items-center justify-center"
-                >
-                  <Trash2 size={15} color={tokens.inkMuted} strokeWidth={1.9} />
-                </IconPressable>
-              </View>
-            </View>
+            <UpNextRow
+              track={track}
+              originalIndex={originalIndex}
+              active={active}
+              isPlaying={isPlaying}
+              canMoveUp={canReorder && originalIndex > 0}
+              canMoveDown={canReorder && originalIndex < queue.length - 1}
+              serverUrl={state.serverUrl}
+              authToken={state.authToken}
+              tokens={tokens}
+              onSelect={handleSelect}
+              onMoveUp={handleMoveUp}
+              onMoveDown={handleMoveDown}
+              onRemove={handleRemove}
+            />
           );
         }}
       />

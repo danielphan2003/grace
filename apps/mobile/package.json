@@ -4,14 +4,17 @@
   "private": true,
   "main": "index.ts",
   "scripts": {
+    "android:apk": "node ../../scripts/build-android-apk.ts",
     "dev": "expo start",
-    "nitro:codegen": "pnpm --filter @grace/mobile-audio-native codegen",
+    "fingerprint": "node ../../scripts/mobile-fingerprint.ts",
+    "nitro:codegen": "pnpm --filter @grace/mobile-audio-native --filter @grace/mobile-store-native codegen",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@grace/client-runtime": "workspace:*",
     "@grace/contracts": "workspace:*",
     "@grace/mobile-audio-native": "workspace:*",
+    "@grace/mobile-store-native": "workspace:*",
     "expo": "catalog:",
     "react": "catalog:",
     "react-native": "catalog:",

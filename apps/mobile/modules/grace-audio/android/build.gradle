@@ -1,0 +1,67 @@
+apply plugin: 'com.android.library'
+apply plugin: 'org.jetbrains.kotlin.android'
+apply from: '../nitrogen/generated/android/graceaudio+autolinking.gradle'
+
+group = 'me.c137.grace.audio'
+version = '0.1.0'
+
+android {
+  namespace 'com.margelo.nitro.graceaudio'
+  ndkVersion rootProject.ext.ndkVersion
+  compileSdk rootProject.ext.compileSdkVersion
+
+  defaultConfig {
+    minSdkVersion rootProject.ext.minSdkVersion
+    targetSdkVersion rootProject.ext.targetSdkVersion
+
+    def requestedArchitectures = project.findProperty('reactNativeArchitectures')
+    if (requestedArchitectures) {
+      ndk {
+        abiFilters(*requestedArchitectures.split(','))
+      }
+    }
+
+    externalNativeBuild {
+      cmake {
+        cppFlags '-frtti -fexceptions -Wall -Wextra'
+        arguments '-DANDROID_STL=c++_shared', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'
+      }
+    }
+  }
+
+  externalNativeBuild {
+    cmake {
+      path 'CMakeLists.txt'
+      version '3.22.1'
+    }
+  }
+
+  buildFeatures {
+    prefab true
+  }
+
+  packagingOptions {
+    excludes = [
+      '**/libc++_shared.so',
+      '**/libfbjni.so',
+      '**/libjsi.so',
+      '**/libreactnative.so',
+      '**/libNitroModules.so',
+    ]
+  }
+}
+
+dependencies {
+  implementation 'com.facebook.react:react-android'
+  implementation project(':react-native-nitro-modules')
+  implementation 'androidx.media3:media3-exoplayer:1.5.1'
+  implementation 'androidx.media3:media3-datasource:1.5.1'
+  implementation 'androidx.media3:media3-database:1.5.1'
+  implementation 'androidx.media3:media3-common:1.5.1'
+}
+
+tasks.configureEach { task ->
+  if (task.name.contains('configureCMake') || task.name.contains('buildCMake')) {
+    task.dependsOn(':react-native-nitro-modules:prepareHeaders')
+  }
+}

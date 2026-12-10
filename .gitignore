@@ -8,3 +8,6 @@ build/
 coverage/
 apps/mobile/android/
 apps/mobile/ios/
+apps/mobile/modules/*/nitrogen/
+apps/mobile/modules/*/android/.cxx/
+apps/mobile/modules/*/android/build/

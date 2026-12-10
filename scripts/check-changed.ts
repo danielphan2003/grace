@@ -19,6 +19,7 @@ const PACKAGE_PREFIXES: ReadonlyArray<{ readonly prefix: string; readonly name: 
   { prefix: "apps/server/", name: "@grace/server" },
   { prefix: "apps/web/", name: "@grace/web" },
   { prefix: "apps/mobile/modules/grace-audio/", name: "@grace/mobile-audio-native" },
+  { prefix: "apps/mobile/modules/grace-store/", name: "@grace/mobile-store-native" },
   { prefix: "apps/mobile/", name: "@grace/mobile" },
   { prefix: "oxlint-plugin-grace/", name: "@grace/oxlint-plugin" },
 ];
@@ -27,12 +28,14 @@ const REVERSE_DEPENDENTS: Readonly<Record<string, ReadonlyArray<string>>> = {
   "@grace/contracts": ["@grace/client-runtime", "@grace/server", "@grace/web", "@grace/mobile"],
   "@grace/client-runtime": ["@grace/web", "@grace/mobile"],
   "@grace/mobile-audio-native": ["@grace/mobile"],
+  "@grace/mobile-store-native": ["@grace/mobile"],
 };
 
 const PACKAGE_TEST_ROOTS: Readonly<Record<string, string>> = {
   "@grace/contracts": "packages/contracts/src",
   "@grace/client-runtime": "packages/client-runtime/src",
   "@grace/server": "apps/server/src",
+  "@grace/mobile": "apps/mobile/src",
 };
 
 const FULL_RUN_FILES = new Set([

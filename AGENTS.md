@@ -19,6 +19,9 @@ Run builds, installs, and heavy checks on `bridge` (32 GiB RAM) rather than `sup
 - `pnpm check:changed` runs format, lint, affected typechecks, and related tests for files changed against `rad/main` (or a ref passed as an argument).
 - `pnpm build:server` compiles the standalone Bun AOT binary to `apps/server/dist/grace-server`.
 - `pnpm test:bun-smoke` verifies the compiled Bun AOT binary boots, enables WAL + incremental auto_vacuum + FTS5, and answers `/api/health` and `/api/stats`.
+- `pnpm test:e2e` runs the real-app Playwright vertical slice against the compiled `grace-server` binary and built `apps/web/dist` PWA.
+- `pnpm --filter @grace/mobile fingerprint` computes the deterministic native fingerprint for `me.c137.grace`.
+- `pnpm --filter @grace/mobile android:apk` runs `nitrogen`, `expo prebuild --clean --platform android`, and Gradle (`arm64-v8a`) on `bridge`, outputting the APK path, SHA-256, and native fingerprint for `patchbay` TPM re-signing (`apps.c-137.me` / Obtainium). Pass `-- --release` for release APKs.
 
 ## Engineering conventions (aligned with T3 Code)
 

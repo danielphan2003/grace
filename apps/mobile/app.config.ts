@@ -7,15 +7,27 @@ const config: ExpoConfig = {
   version: "0.1.0",
   orientation: "portrait",
   userInterfaceStyle: "dark",
+  experiments: {
+    reactCompiler: true,
+  },
   android: {
     package: "me.c137.grace",
+    permissions: [
+      "android.permission.INTERNET",
+      "android.permission.FOREGROUND_SERVICE",
+      "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+      "android.permission.POST_NOTIFICATIONS",
+    ],
     adaptiveIcon: {
-      backgroundColor: "#0d0f12",
+      backgroundColor: "#0c0e11",
     },
   },
   ios: {
     bundleIdentifier: "me.c137.grace",
     supportsTablet: true,
+    infoPlist: {
+      UIBackgroundModes: ["audio"],
+    },
   },
 };
 

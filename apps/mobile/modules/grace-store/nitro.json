@@ -1,0 +1,18 @@
+{
+  "$schema": "https://nitro.margelo.com/nitro.schema.json",
+  "cxxNamespace": ["gracestore"],
+  "ios": {
+    "iosModuleName": "GraceStoreNative"
+  },
+  "android": {
+    "androidNamespace": ["gracestore"],
+    "androidCxxLibName": "gracestore"
+  },
+  "autolinking": {
+    "GraceStore": {
+      "swift": "HybridGraceStore",
+      "kotlin": "HybridGraceStore"
+    }
+  },
+  "ignorePaths": ["node_modules"]
+}

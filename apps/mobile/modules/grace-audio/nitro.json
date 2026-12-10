@@ -1,11 +1,11 @@
 {
   "$schema": "https://nitro.margelo.com/nitro.schema.json",
-  "cxxNamespace": ["grace", "audio"],
+  "cxxNamespace": ["graceaudio"],
   "ios": {
     "iosModuleName": "GraceAudioNative"
   },
   "android": {
-    "androidNamespace": ["me", "c137", "grace", "audio"],
+    "androidNamespace": ["graceaudio"],
     "androidCxxLibName": "graceaudio"
   },
   "autolinking": {

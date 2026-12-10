@@ -13,9 +13,13 @@
       "entry": ["public/sw.js"],
     },
     "apps/mobile": {
-      "ignoreDependencies": ["expo-system-ui", "expo-updates", "nitrogen"],
+      "entry": ["fingerprint.config.js"],
+      "ignoreDependencies": ["babel-preset-expo", "expo-system-ui", "expo-updates", "nitrogen"],
     },
     "apps/mobile/modules/grace-audio": {
+      "entry": ["src/*.nitro.ts"],
+    },
+    "apps/mobile/modules/grace-store": {
       "entry": ["src/*.nitro.ts"],
     },
   },

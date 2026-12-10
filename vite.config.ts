@@ -7,6 +7,7 @@ export default defineConfig({
     include: [
       "packages/*/src/**/*.test.ts",
       "apps/server/src/**/*.test.ts",
+      "apps/mobile/src/**/*.test.ts",
       "scripts/**/*.test.ts",
     ],
     // Flaky tests are fixed, not retried.
@@ -38,6 +39,9 @@ export default defineConfig({
       "apps/mobile/android",
       "apps/mobile/ios",
       "apps/mobile/modules/*/nitrogen",
+      "apps/mobile/babel.config.js",
+      "apps/mobile/metro.config.js",
+      "apps/mobile/fingerprint.config.js",
       "apps/web/public/sw.js",
     ],
     plugins: ["eslint", "oxc", "unicorn", "typescript"],

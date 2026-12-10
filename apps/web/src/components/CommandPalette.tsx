@@ -1,8 +1,10 @@
 import { Dialog } from "@base-ui/react/dialog";
 import type { Track } from "@grace/contracts";
 import {
+  ChevronRight,
   Disc3,
   ListMusic,
+  Music,
   Pause,
   Play,
   RefreshCw,
@@ -10,7 +12,6 @@ import {
   Settings,
   Shuffle,
   SlidersHorizontal,
-  X,
 } from "lucide-react";
 import { useState } from "react";
 
@@ -18,7 +19,6 @@ import type { GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { cn } from "../lib/cn.ts";
 import { formatDuration } from "../lib/format.ts";
 import type { AlbumSummary } from "./AlbumCard.tsx";
-import { CoverArt } from "./CoverArt.tsx";
 
 export interface CommandPaletteProps {
   readonly open: boolean;
@@ -37,13 +37,12 @@ export interface CommandPaletteProps {
 
 interface PaletteEntry {
   readonly id: string;
-  readonly group: "Songs" | "Albums" | "Actions";
+  readonly group: "Actions" | "Songs" | "Albums";
   readonly title: string;
   readonly subtitle?: string | undefined;
   readonly trailing?: string | undefined;
-  readonly coverHash?: string | undefined;
-  readonly seedText?: string | undefined;
-  readonly icon?: typeof Shuffle | undefined;
+  readonly hasChevron?: boolean | undefined;
+  readonly icon: typeof Shuffle;
   readonly onSelect: () => void;
 }
 
@@ -66,9 +65,88 @@ export function CommandPalette({
 
   const normalized = query.trim().toLowerCase();
 
+  const allActions: ReadonlyArray<PaletteEntry> = [
+    {
+      id: "action-shuffle",
+      group: "Actions",
+      title: "Shuffle all songs",
+      subtitle: `${state.tracks.length} songs in library`,
+      icon: Shuffle,
+      onSelect: () => {
+        onShuffleAll();
+        onClose();
+      },
+    },
+    {
+      id: "action-play-pause",
+      group: "Actions",
+      title: state.audio.isPlaying ? "Pause playback" : "Resume playback",
+      trailing: "Space",
+      icon: state.audio.isPlaying ? Pause : Play,
+      onSelect: () => {
+        onTogglePlay();
+        onClose();
+      },
+    },
+    {
+      id: "action-queue",
+      group: "Actions",
+      title: "Open Up Next queue",
+      hasChevron: true,
+      icon: ListMusic,
+      onSelect: () => {
+        onClose();
+        onOpenQueue();
+      },
+    },
+    {
+      id: "action-dsp",
+      group: "Actions",
+      title: "Audio & DSP settings",
+      subtitle: `ReplayGain: ${state.audio.replayGainMode} · ${state.audio.playbackRate}x`,
+      hasChevron: true,
+      icon: SlidersHorizontal,
+      onSelect: () => {
+        onClose();
+        onOpenAudioDsp();
+      },
+    },
+    {
+      id: "action-settings",
+      group: "Actions",
+      title: "Open settings",
+      trailing: "Ctrl+,",
+      icon: Settings,
+      onSelect: () => {
+        onClose();
+        onOpenSettings();
+      },
+    },
+    {
+      id: "action-scan",
+      group: "Actions",
+      title: "Scan music folder",
+      subtitle: "Index new FLAC files, embedded covers, and synced lyrics",
+      icon: RefreshCw,
+      onSelect: () => {
+        onTriggerScan();
+        onClose();
+      },
+    },
+  ];
+
+  const matchingActions =
+    normalized.length === 0
+      ? allActions
+      : allActions.filter(
+          (item) =>
+            item.title.toLowerCase().includes(normalized) ||
+            (item.subtitle?.toLowerCase().includes(normalized) ?? false),
+        );
+
   const matchingTracks = (
     normalized.length === 0
-      ? state.tracks.slice(0, 5)
+      ? state.tracks.slice(0, 4)
       : state.tracks.filter(
           (t) =>
             t.title.toLowerCase().includes(normalized) ||
@@ -87,94 +165,15 @@ export function CommandPalette({
         )
   ).slice(0, 4);
 
-  const allActions: ReadonlyArray<PaletteEntry> = [
-    {
-      id: "action-shuffle",
-      group: "Actions",
-      title: "Shuffle all songs",
-      subtitle: `${state.tracks.length} songs in library`,
-      icon: Shuffle,
-      onSelect: () => {
-        onShuffleAll();
-        onClose();
-      },
-    },
-    {
-      id: "action-play-pause",
-      group: "Actions",
-      title: state.audio.isPlaying ? "Pause playback" : "Resume playback",
-      subtitle: state.currentTrack?.title ?? "Start playing",
-      trailing: "Space",
-      icon: state.audio.isPlaying ? Pause : Play,
-      onSelect: () => {
-        onTogglePlay();
-        onClose();
-      },
-    },
-    {
-      id: "action-queue",
-      group: "Actions",
-      title: "Open Up Next queue",
-      subtitle: `${state.queue.length} queued`,
-      icon: ListMusic,
-      onSelect: () => {
-        onClose();
-        onOpenQueue();
-      },
-    },
-    {
-      id: "action-dsp",
-      group: "Actions",
-      title: "Audio & DSP settings",
-      subtitle: `ReplayGain: ${state.audio.replayGainMode} · ${state.audio.playbackRate}x`,
-      icon: SlidersHorizontal,
-      onSelect: () => {
-        onClose();
-        onOpenAudioDsp();
-      },
-    },
-    {
-      id: "action-settings",
-      group: "Actions",
-      title: "Open Settings",
-      trailing: "Ctrl ,",
-      icon: Settings,
-      onSelect: () => {
-        onClose();
-        onOpenSettings();
-      },
-    },
-    {
-      id: "action-scan",
-      group: "Actions",
-      title: "Scan music folder",
-      subtitle: "Index new FLAC files, covers, and lyrics",
-      icon: RefreshCw,
-      onSelect: () => {
-        onTriggerScan();
-        onClose();
-      },
-    },
-  ];
-
-  const matchingActions =
-    normalized.length === 0
-      ? allActions.slice(0, 4)
-      : allActions.filter(
-          (item) =>
-            item.title.toLowerCase().includes(normalized) ||
-            (item.subtitle?.toLowerCase().includes(normalized) ?? false),
-        );
-
   const entries: ReadonlyArray<PaletteEntry> = [
+    ...(normalized.length === 0 ? matchingActions : []),
     ...matchingTracks.map<PaletteEntry>((track) => ({
       id: `track-${track.id}`,
       group: "Songs",
       title: track.title,
       subtitle: `${track.artist} · ${track.album}`,
       trailing: formatDuration(track.durationMs),
-      coverHash: track.coverHash,
-      seedText: track.album || track.title,
+      icon: Music,
       onSelect: () => {
         onPlayTrack(track);
         onClose();
@@ -184,21 +183,20 @@ export function CommandPalette({
       id: `album-${album.key}`,
       group: "Albums",
       title: album.album,
-      subtitle: `${album.artist} · ${album.trackCount} ${album.trackCount === 1 ? "song" : "songs"}`,
-      coverHash: album.coverHash,
-      seedText: album.album,
+      subtitle: album.artist,
+      hasChevron: true,
       icon: Disc3,
       onSelect: () => {
         onOpenAlbum(album.key);
         onClose();
       },
     })),
-    ...matchingActions,
+    ...(normalized.length > 0 ? matchingActions : []),
   ];
 
   const clampedIndex = entries.length > 0 ? Math.min(activeIndex, entries.length - 1) : 0;
-
-  const groups: ReadonlyArray<"Songs" | "Albums" | "Actions"> = ["Songs", "Albums", "Actions"];
+  const groups: ReadonlyArray<PaletteEntry["group"]> =
+    normalized.length === 0 ? ["Actions", "Songs", "Albums"] : ["Songs", "Albums", "Actions"];
 
   const handleOpenChange = (nextOpen: boolean) => {
     if (!nextOpen) {
@@ -211,15 +209,12 @@ export function CommandPalette({
   return (
     <Dialog.Root open={open} onOpenChange={handleOpenChange}>
       <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs" />
-        <Dialog.Popup
-          aria-label="Command palette"
-          className="fixed top-[14vh] left-1/2 z-50 flex max-h-[70dvh] w-[min(580px,92vw)] -translate-x-1/2 flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#131318] text-ink shadow-[0_28px_90px_rgba(0,0,0,0.8)] outline-none"
-        >
+        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px]" />
+        <Dialog.Popup className="fixed top-[14vh] left-1/2 z-50 flex max-h-[70dvh] w-[min(560px,92vw)] -translate-x-1/2 flex-col overflow-hidden rounded-xl border border-edge-strong bg-elevated/96 text-ink shadow-[0_24px_70px_rgba(0,0,0,0.45)] backdrop-blur-xl outline-none">
           <Dialog.Title className="sr-only">Search library and commands</Dialog.Title>
 
-          {/* Search Header */}
-          <div className="flex items-center gap-2.5 border-b border-white/[0.07] px-4 py-3">
+          {/* T3 Code borderless search input (no Esc box inside input) */}
+          <div className="flex items-center gap-2.5 px-4 pt-3.5 pb-2">
             <Search className="h-4 w-4 shrink-0 text-ink-muted" />
             <input
               type="text"
@@ -246,33 +241,16 @@ export function CommandPalette({
                   }
                 }
               }}
-              placeholder="Search songs, albums, artists, or actions..."
-              className="w-full border-0 bg-transparent text-sm text-ink placeholder:text-ink-muted focus:outline-none"
+              placeholder="Search commands, songs, and albums..."
+              className="w-full border-0 bg-transparent text-[14px] text-ink placeholder:text-ink-muted focus:outline-none"
             />
-            {query.length > 0 ? (
-              <button
-                type="button"
-                aria-label="Clear search query"
-                onClick={() => {
-                  setQuery("");
-                  setActiveIndex(0);
-                }}
-                className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-ink-muted hover:bg-white/[0.07] hover:text-ink"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            ) : (
-              <kbd className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
-                Esc
-              </kbd>
-            )}
           </div>
 
-          {/* Results List */}
-          <div className="min-h-0 flex-1 overflow-y-auto p-2">
+          {/* Compact T3 Code command rows */}
+          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
             {entries.length === 0 ? (
               <div className="px-4 py-10 text-center text-sm text-ink-muted">
-                No matching songs, albums, or commands.
+                No matching commands, songs, or albums.
               </div>
             ) : (
               groups.map((group) => {
@@ -282,8 +260,8 @@ export function CommandPalette({
                 if (groupItems.length === 0) return null;
 
                 return (
-                  <div key={group} className="mb-2 last:mb-0">
-                    <div className="px-2.5 py-1.5 text-[11px] font-medium text-ink-muted">
+                  <div key={group} className="mb-1.5 last:mb-0">
+                    <div className="px-2.5 pt-2 pb-1 text-xs font-medium text-ink-muted">
                       {group}
                     </div>
                     <div className="flex flex-col gap-0.5">
@@ -297,42 +275,29 @@ export function CommandPalette({
                             onMouseEnter={() => setActiveIndex(flatIndex)}
                             onClick={entry.onSelect}
                             className={cn(
-                              "flex min-h-[44px] w-full cursor-pointer items-center gap-3 rounded-xl border-0 px-2.5 py-2 text-left transition-colors",
-                              isSelected
-                                ? "bg-white/[0.09] text-white"
-                                : "bg-transparent text-ink hover:bg-white/[0.05]",
+                              "flex min-h-[38px] w-full cursor-pointer items-start gap-3 rounded-lg border-0 px-2.5 py-2 text-left transition-colors",
+                              isSelected ? "bg-active text-ink" : "bg-transparent text-ink",
                             )}
                           >
-                            {entry.seedText !== undefined ? (
-                              <span className="h-8 w-8 shrink-0 overflow-hidden rounded-md bg-elevated ring-1 ring-white/[0.08]">
-                                <CoverArt
-                                  coverHash={entry.coverHash}
-                                  seedText={entry.seedText}
-                                  sizes={32}
-                                  className="text-xs"
-                                />
-                              </span>
-                            ) : Icon !== undefined ? (
-                              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-white/[0.05] text-ink-secondary">
-                                <Icon className="h-4 w-4" />
-                              </span>
-                            ) : null}
+                            <Icon className="mt-0.5 h-4 w-4 shrink-0 text-ink-muted" />
 
                             <span className="min-w-0 flex-1">
-                              <span className="block truncate text-[13px] font-medium text-ink">
+                              <span className="block truncate text-[13.5px] font-medium leading-snug text-ink">
                                 {entry.title}
                               </span>
                               {entry.subtitle !== undefined ? (
-                                <span className="block truncate text-xs text-ink-muted">
+                                <span className="mt-0.5 block truncate text-xs leading-snug text-ink-muted">
                                   {entry.subtitle}
                                 </span>
                               ) : null}
                             </span>
 
                             {entry.trailing !== undefined ? (
-                              <span className="shrink-0 text-xs tabular-nums text-ink-muted">
+                              <span className="mt-0.5 shrink-0 text-xs tabular-nums text-ink-muted">
                                 {entry.trailing}
                               </span>
+                            ) : entry.hasChevron ? (
+                              <ChevronRight className="mt-0.5 h-4 w-4 shrink-0 text-ink-muted" />
                             ) : null}
                           </button>
                         );
@@ -344,10 +309,29 @@ export function CommandPalette({
             )}
           </div>
 
-          {/* Footer Hints */}
-          <div className="flex items-center justify-between border-t border-white/[0.06] bg-[#101015] px-4 py-2 text-[11px] text-ink-muted">
-            <span>↑↓ Navigate · ↵ Select</span>
-            <span>Ctrl K</span>
+          {/* Exact T3 Code keycap footer */}
+          <div className="flex items-center gap-4 border-t border-edge px-4 py-2.5 text-xs text-ink-muted">
+            <span className="inline-flex items-center gap-1.5">
+              <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded border border-edge bg-surface px-1 text-[11px] font-medium text-ink-secondary">
+                ↑
+              </kbd>
+              <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded border border-edge bg-surface px-1 text-[11px] font-medium text-ink-secondary">
+                ↓
+              </kbd>
+              <span>Navigate</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <kbd className="inline-flex h-5 items-center justify-center rounded border border-edge bg-surface px-1.5 text-[11px] font-medium text-ink-secondary">
+                Enter
+              </kbd>
+              <span>Select</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <kbd className="inline-flex h-5 items-center justify-center rounded border border-edge bg-surface px-1.5 text-[11px] font-medium text-ink-secondary">
+                Esc
+              </kbd>
+              <span>Close</span>
+            </span>
           </div>
         </Dialog.Popup>
       </Dialog.Portal>

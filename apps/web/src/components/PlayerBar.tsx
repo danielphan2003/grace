@@ -15,7 +15,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { useState } from "react";
+import { type CSSProperties, useState } from "react";
 
 import type { GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { cn } from "../lib/cn.ts";
@@ -84,23 +84,21 @@ export function PlayerBar({
   return (
     <>
       {/* Mobile Symfonium Full-Bleed Tonal-Progress Mini-Player */}
-      <div className="relative shrink-0 overflow-hidden border-t border-white/[0.08] bg-[#131418] pb-[env(safe-area-inset-bottom)] md:hidden">
-        {/* Background itself fills smoothly left-to-right as playback progresses (Symfonium signature) */}
+      <div className="relative shrink-0 overflow-hidden border-t border-edge bg-deck pb-[env(safe-area-inset-bottom)] md:hidden">
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-y-0 left-0 transition-[width] duration-150"
           style={{
             width: `${progressPct}%`,
-            backgroundColor: "rgba(var(--grace-accent-rgb), 0.22)",
+            backgroundColor: "color-mix(in srgb, var(--grace-theme-accent) 16%, transparent)",
           }}
         />
-        {/* Crisp top accent hairline so progress is unmistakable at a glance */}
         <div
           aria-hidden="true"
           className="pointer-events-none absolute top-0 left-0 h-[2px] transition-[width] duration-150"
           style={{
             width: `${progressPct}%`,
-            backgroundColor: "rgb(var(--grace-accent-rgb))",
+            backgroundColor: "var(--grace-theme-accent)",
           }}
         />
 
@@ -114,7 +112,7 @@ export function PlayerBar({
             }
             className="flex min-h-[48px] min-w-0 flex-1 cursor-pointer items-center gap-3 border-0 bg-transparent p-0 text-left disabled:cursor-default disabled:opacity-60"
           >
-            <span className="h-11 w-11 shrink-0 overflow-hidden rounded-lg bg-elevated ring-1 ring-white/[0.1]">
+            <span className="h-11 w-11 shrink-0 overflow-hidden rounded-lg bg-surface ring-1 ring-edge">
               <CoverArt
                 coverHash={currentTrack?.coverHash}
                 seedText={currentTrack?.album ?? currentTrack?.title ?? "Grace"}
@@ -124,10 +122,10 @@ export function PlayerBar({
             </span>
 
             <span className="min-w-0 flex-1">
-              <span className="block truncate text-sm font-semibold text-white">
+              <span className="block truncate text-sm font-semibold text-ink">
                 {currentTrack !== null ? currentTrack.title : "Nothing playing"}
               </span>
-              <span className="block truncate text-xs text-white/65">
+              <span className="block truncate text-xs text-ink-secondary">
                 {currentTrack !== null ? currentTrack.artist : "Tap any song to play"}
               </span>
             </span>
@@ -140,9 +138,7 @@ export function PlayerBar({
               aria-label={isFavorite ? "Remove from favorites" : "Add to favorites"}
               onClick={onToggleFavorite}
               className={
-                isFavorite
-                  ? "text-[rgb(var(--grace-accent-rgb))] hover:text-[rgb(var(--grace-accent-rgb))]"
-                  : "text-white/65"
+                isFavorite ? "text-accent hover:text-accent" : "text-ink-secondary hover:text-ink"
               }
             >
               <Heart className={cn("h-4.5 w-4.5", isFavorite && "fill-current")} />
@@ -155,7 +151,7 @@ export function PlayerBar({
             aria-label={state.audio.isPlaying ? "Pause" : "Play"}
             onClick={onTogglePlay}
             disabled={state.tracks.length === 0}
-            className="text-white"
+            className="text-ink"
           >
             {state.audio.isPlaying ? (
               <Pause className="h-5 w-5 fill-current" />
@@ -170,32 +166,37 @@ export function PlayerBar({
             aria-label="Next track"
             onClick={onAdvanceNext}
             disabled={!canNext}
-            className="text-white/85"
+            className="text-ink-secondary hover:text-ink"
           >
             <SkipForward className="h-4.5 w-4.5" />
           </Button>
         </div>
       </div>
 
-      {/* Desktop Spotify / Symfonium Docked Player Bar */}
+      {/* Desktop Docked Player Bar: exact symmetric 80px grid with uniform h-5 scrubbers */}
       <footer
         aria-label="Playback controls"
         style={
           nowPlayingOpen
-            ? {
-                backgroundColor: "rgba(9, 9, 11, 0.56)",
+            ? ({
+                backgroundColor: "rgba(9, 9, 11, 0.58)",
                 backgroundImage:
                   "linear-gradient(90deg, rgba(var(--grace-backdrop-rgb), 0.24), rgba(var(--grace-backdrop-rgb), 0.14))",
-              }
+                "--grace-scrubber-track": "rgb(255 255 255 / 18%)",
+                "--grace-scrubber-fill": "#ffffff",
+                "--grace-theme-accent": "rgb(var(--grace-accent-rgb))",
+              } as CSSProperties)
             : undefined
         }
         className={cn(
-          "relative z-40 hidden h-[84px] shrink-0 grid-cols-[minmax(220px,1fr)_minmax(380px,1.5fr)_minmax(240px,1fr)] items-center gap-6 border-t px-5 transition-colors duration-300 md:grid",
-          nowPlayingOpen ? "border-white/[0.06] backdrop-blur-2xl" : "border-white/[0.08] bg-deck",
+          "relative z-40 hidden h-[80px] shrink-0 grid-cols-[minmax(220px,1fr)_minmax(380px,1.5fr)_minmax(240px,1fr)] items-center gap-6 border-t px-5 md:grid",
+          nowPlayingOpen
+            ? "border-white/[0.06] text-white backdrop-blur-2xl"
+            : "border-edge bg-deck text-ink",
         )}
       >
-        {/* Left: Cover + Title/Artist + Favorite Heart */}
-        <div className="flex min-w-0 items-center gap-1">
+        {/* Left: Cover + Title/Artist + Favorite Heart (single desktop heart) */}
+        <div className="flex min-w-0 items-center gap-1.5">
           <button
             type="button"
             disabled={currentTrack === null}
@@ -207,13 +208,16 @@ export function PlayerBar({
                   ? `Open now playing for ${currentTrack.title}`
                   : "Now playing"
             }
-            className="group flex min-w-0 cursor-pointer items-center gap-3 rounded-xl border-0 bg-transparent p-1 pr-2 text-left transition-colors hover:bg-white/[0.06] disabled:cursor-default disabled:hover:bg-transparent"
+            className={cn(
+              "group flex min-w-0 cursor-pointer items-center gap-3 rounded-lg border-0 bg-transparent p-0 pr-2 text-left transition-colors disabled:cursor-default",
+              nowPlayingOpen ? "hover:bg-white/[0.06]" : "hover:bg-hover",
+            )}
           >
-            <span className="relative h-[52px] w-[52px] shrink-0 overflow-hidden rounded-lg bg-elevated ring-1 ring-white/[0.1]">
+            <span className="relative h-12 w-12 shrink-0 overflow-hidden rounded-lg bg-surface ring-1 ring-edge">
               <CoverArt
                 coverHash={currentTrack?.coverHash}
                 seedText={currentTrack?.album ?? currentTrack?.title ?? "Grace"}
-                sizes={52}
+                sizes={48}
                 className="text-base"
                 onImageLoad={onCoverImageLoad}
               />
@@ -233,17 +237,41 @@ export function PlayerBar({
 
             {currentTrack !== null ? (
               <span className="min-w-0">
-                <span className="block truncate text-sm font-semibold text-ink">
+                <span
+                  className={cn(
+                    "block truncate text-sm font-semibold",
+                    nowPlayingOpen ? "text-white" : "text-ink",
+                  )}
+                >
                   {currentTrack.title}
                 </span>
-                <span className="mt-0.5 block truncate text-xs text-ink-secondary">
+                <span
+                  className={cn(
+                    "mt-0.5 block truncate text-xs",
+                    nowPlayingOpen ? "text-white/65" : "text-ink-secondary",
+                  )}
+                >
                   {currentTrack.artist}
                 </span>
               </span>
             ) : (
               <span className="min-w-0">
-                <span className="block text-sm font-medium text-ink-muted">Nothing playing</span>
-                <span className="mt-0.5 block text-xs text-ink-muted/70">Pick a song to play</span>
+                <span
+                  className={cn(
+                    "block text-sm font-medium",
+                    nowPlayingOpen ? "text-white/60" : "text-ink-muted",
+                  )}
+                >
+                  Nothing playing
+                </span>
+                <span
+                  className={cn(
+                    "mt-0.5 block text-xs",
+                    nowPlayingOpen ? "text-white/40" : "text-ink-muted/70",
+                  )}
+                >
+                  Pick a song to play
+                </span>
               </span>
             )}
           </button>
@@ -257,8 +285,12 @@ export function PlayerBar({
               onClick={onToggleFavorite}
               className={
                 isFavorite
-                  ? "shrink-0 text-[rgb(var(--grace-accent-rgb))] hover:text-[rgb(var(--grace-accent-rgb))]"
-                  : "shrink-0 text-zinc-400 hover:text-white"
+                  ? nowPlayingOpen
+                    ? "shrink-0 text-[rgb(var(--grace-accent-rgb))] hover:text-[rgb(var(--grace-accent-rgb))]"
+                    : "shrink-0 text-accent hover:text-accent"
+                  : nowPlayingOpen
+                    ? "shrink-0 text-white/60 hover:bg-white/[0.08] hover:text-white"
+                    : "shrink-0 text-ink-muted hover:text-ink"
               }
             >
               <Heart className={cn("h-4 w-4", isFavorite && "fill-current")} />
@@ -266,7 +298,7 @@ export function PlayerBar({
           ) : null}
         </div>
 
-        {/* Center: Shuffle, Prev, Tonal Play/Pause, Next, Repeat + Scrubber */}
+        {/* Center: Transport + tight h-[18px] Scrubber */}
         <div className="flex flex-col items-center justify-center gap-1">
           <div className="flex items-center gap-2">
             <Button
@@ -277,8 +309,12 @@ export function PlayerBar({
               onClick={onToggleShuffle}
               className={
                 state.shuffle
-                  ? "text-[rgb(var(--grace-accent-rgb))]"
-                  : "text-zinc-400 hover:text-white"
+                  ? nowPlayingOpen
+                    ? "text-[rgb(var(--grace-accent-rgb))]"
+                    : "text-accent"
+                  : nowPlayingOpen
+                    ? "text-white/65 hover:bg-white/[0.08] hover:text-white"
+                    : "text-ink-muted hover:text-ink"
               }
             >
               <Shuffle className="h-4 w-4" />
@@ -287,7 +323,11 @@ export function PlayerBar({
             <Button
               variant="icon"
               size="icon-sm"
-              className="text-white/90 hover:text-white"
+              className={
+                nowPlayingOpen
+                  ? "text-white/90 hover:bg-white/[0.08] hover:text-white"
+                  : "text-ink hover:text-ink"
+              }
               aria-label="Previous track"
               onClick={onPlayPrevious}
               disabled={currentTrack === null}
@@ -300,8 +340,15 @@ export function PlayerBar({
               aria-label={state.audio.isPlaying ? "Pause" : "Play"}
               disabled={state.tracks.length === 0}
               onClick={onTogglePlay}
-              style={{ backgroundColor: "rgb(var(--grace-accent-rgb))" }}
-              className="mx-1 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border-0 text-[#09090b] shadow-md transition-transform hover:scale-105 active:scale-95 disabled:opacity-40"
+              style={
+                nowPlayingOpen
+                  ? { backgroundColor: "rgb(var(--grace-accent-rgb))", color: "#09090b" }
+                  : undefined
+              }
+              className={cn(
+                "mx-1 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border-0 shadow-sm transition-transform hover:scale-105 active:scale-95 disabled:opacity-40",
+                nowPlayingOpen ? "" : "bg-ink text-canvas",
+              )}
             >
               {state.audio.isPlaying ? (
                 <Pause className="h-4 w-4 fill-current" />
@@ -313,7 +360,11 @@ export function PlayerBar({
             <Button
               variant="icon"
               size="icon-sm"
-              className="text-white/90 hover:text-white"
+              className={
+                nowPlayingOpen
+                  ? "text-white/90 hover:bg-white/[0.08] hover:text-white"
+                  : "text-ink hover:text-ink"
+              }
               aria-label="Next track"
               onClick={onAdvanceNext}
               disabled={!canNext}
@@ -328,8 +379,12 @@ export function PlayerBar({
               onClick={onCycleRepeat}
               className={
                 state.repeatMode !== "off"
-                  ? "text-[rgb(var(--grace-accent-rgb))]"
-                  : "text-zinc-400 hover:text-white"
+                  ? nowPlayingOpen
+                    ? "text-[rgb(var(--grace-accent-rgb))]"
+                    : "text-accent"
+                  : nowPlayingOpen
+                    ? "text-white/65 hover:bg-white/[0.08] hover:text-white"
+                    : "text-ink-muted hover:text-ink"
               }
             >
               {state.repeatMode === "one" ? (
@@ -341,7 +396,12 @@ export function PlayerBar({
           </div>
 
           <div className="flex w-full max-w-[580px] items-center gap-3">
-            <span className="w-10 text-right text-xs tabular-nums text-zinc-300">
+            <span
+              className={cn(
+                "w-10 text-right text-xs tabular-nums",
+                nowPlayingOpen ? "text-white/75" : "text-ink-secondary",
+              )}
+            >
               {formatDuration(state.audio.positionMs)}
             </span>
             <Scrubber
@@ -356,27 +416,32 @@ export function PlayerBar({
               valueText={`${formatDuration(state.audio.positionMs)} of ${formatDuration(state.audio.durationMs)}`}
               formatTooltip={formatDuration}
               onChange={onSeekTo}
-              className="h-5"
+              className="h-[18px]"
             />
-            <span className="w-10 text-xs tabular-nums text-zinc-400">
+            <span
+              className={cn(
+                "w-10 text-xs tabular-nums",
+                nowPlayingOpen ? "text-white/55" : "text-ink-muted",
+              )}
+            >
               {formatDuration(state.audio.durationMs)}
             </span>
           </div>
         </div>
 
-        {/* Right: Lyrics, Queue, Audio/DSP (no cryptic RG jargon), Volume, Expand */}
-        <div className="flex items-center justify-end gap-1.5">
+        {/* Right: Lyrics, Queue, Audio/DSP, Volume (tight h-5 scrubber), Expand */}
+        <div className="flex items-center justify-end gap-1">
           <Button
             variant="icon"
-            size="icon"
+            size="icon-sm"
             disabled={currentTrack === null}
             aria-label="Lyrics"
             title="Lyrics"
             onClick={() => (nowPlayingOpen ? onToggleNowPlaying() : onOpenNowPlaying(true))}
             className={
               nowPlayingOpen
-                ? "bg-white/[0.12] text-[rgb(var(--grace-accent-rgb))]"
-                : "text-zinc-300 hover:text-white"
+                ? "bg-white/[0.12] text-[rgb(var(--grace-accent-rgb))] hover:bg-white/[0.16]"
+                : "text-ink-secondary hover:text-ink"
             }
           >
             <MicVocal className="h-4 w-4" />
@@ -384,37 +449,50 @@ export function PlayerBar({
 
           <Button
             variant="icon"
-            size="icon"
-            disabled={state.queue.length === 0}
-            aria-label="Up Next queue"
-            title="Up Next queue"
+            size="icon-sm"
+            aria-label="Up next queue"
+            title="Up next"
             onClick={onOpenQueue}
-            className="text-zinc-300 hover:text-white"
+            className={
+              nowPlayingOpen
+                ? "text-white/75 hover:bg-white/[0.08] hover:text-white"
+                : "text-ink-secondary hover:text-ink"
+            }
           >
             <ListMusic className="h-4 w-4" />
           </Button>
 
           <Button
             variant="icon"
-            size="icon"
+            size="icon-sm"
             aria-label="Audio and DSP settings"
-            title="Audio, ReplayGain & Speed"
+            title="Audio & DSP"
             onClick={onOpenAudioDsp}
-            className="text-zinc-300 hover:text-white"
+            className={
+              nowPlayingOpen
+                ? "text-white/75 hover:bg-white/[0.08] hover:text-white"
+                : "text-ink-secondary hover:text-ink"
+            }
           >
             <SlidersHorizontal className="h-4 w-4" />
           </Button>
 
-          <div className="flex w-24 items-center gap-1">
+          <div className="ml-1 flex items-center gap-1.5">
             <Button
               variant="icon"
               size="icon-sm"
-              className="text-zinc-300 hover:text-white"
-              aria-label={isMuted ? "Unmute volume" : "Mute volume"}
+              aria-label={isMuted ? "Unmute" : "Mute"}
+              title={isMuted ? "Unmute" : "Mute"}
               onClick={toggleMute}
+              className={
+                nowPlayingOpen
+                  ? "text-white/75 hover:bg-white/[0.08] hover:text-white"
+                  : "text-ink-secondary hover:text-ink"
+              }
             >
               {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
             </Button>
+
             <Scrubber
               label="Volume"
               min={0}
@@ -422,20 +500,24 @@ export function PlayerBar({
               step={0.01}
               value={state.audio.volume}
               alwaysShowThumb
-              valueText={`${Math.round(state.audio.volume * 100)}%`}
-              formatTooltip={(v) => `${Math.round(v * 100)}%`}
+              valueText={`${Math.round(state.audio.volume * 100)} percent`}
               onChange={onSetVolume}
+              className="h-5 w-24"
             />
           </div>
 
           <Button
             variant="icon"
-            size="icon"
+            size="icon-sm"
             disabled={currentTrack === null}
             aria-label={nowPlayingOpen ? "Collapse now playing" : "Expand now playing"}
-            title={nowPlayingOpen ? "Collapse now playing" : "Expand now playing"}
+            title={nowPlayingOpen ? "Collapse" : "Expand"}
             onClick={onToggleNowPlaying}
-            className="text-zinc-300 hover:text-white"
+            className={
+              nowPlayingOpen
+                ? "text-white/75 hover:bg-white/[0.08] hover:text-white"
+                : "text-ink-secondary hover:text-ink"
+            }
           >
             {nowPlayingOpen ? (
               <ChevronDown className="h-4 w-4" />

@@ -431,10 +431,11 @@ try {
     throw new Error(`Initial scan failed: ${scanRes.status}`);
   }
 
-  // 1. Desktop (1440x900) Symfonium Single-Page Home + Docked Player Bar
+  // 1. Desktop (1440x900) T3 Code Dark Theme (prefers-color-scheme: dark)
   const desktopContext = await browser.newContext({
     viewport: { width: 1440, height: 900 },
     deviceScaleFactor: 1,
+    colorScheme: "dark",
   });
   const desktopPage = await desktopContext.newPage();
   await desktopPage.goto(origin, { waitUntil: "networkidle" });
@@ -454,6 +455,29 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 250));
 
   await assertLayoutInvariants(desktopPage, "desktop-home", false);
+  // Assert exact vertical symmetry on left, center, and right PlayerBar columns.
+  const barSymmetry = await desktopPage.evaluate(() => {
+    const footer = document.querySelector('footer[aria-label="Playback controls"]');
+    if (footer === null) return null;
+    const f = footer.getBoundingClientRect();
+    const cols = Array.from(footer.children).map((el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        topGap: Math.round(r.top - f.top),
+        bottomGap: Math.round(f.bottom - r.bottom),
+      };
+    });
+    return cols;
+  });
+  if (barSymmetry !== null) {
+    for (const [idx, col] of barSymmetry.entries()) {
+      if (Math.abs(col.topGap - col.bottomGap) > 2) {
+        throw new Error(
+          `[desktop-home] PlayerBar column ${idx} vertically asymmetric: top=${col.topGap}px bottom=${col.bottomGap}px`,
+        );
+      }
+    }
+  }
   const desktopHomePath = NodePath.join(outputDir, "desktop-home.png");
   await desktopPage.screenshot({ path: desktopHomePath });
 
@@ -468,14 +492,24 @@ try {
   await desktopPage.keyboard.press("Escape");
   await new Promise((resolve) => setTimeout(resolve, 150));
 
-  // 1c. Desktop Two-Pane Settings Dialog (T3 Code style)
+  // 1c. Desktop Two-Pane Settings Dialog -> Appearance tab (T3 Code themes + typography)
   await desktopPage.getByRole("button", { name: /Library and sync settings/u }).click();
   await desktopPage.getByRole("dialog", { name: /Settings/u }).waitFor({ state: "visible" });
+  await desktopPage.getByRole("button", { name: "Appearance" }).click();
   await new Promise((resolve) => setTimeout(resolve, 150));
   const desktopSettingsPath = NodePath.join(outputDir, "desktop-settings.png");
   await desktopPage.screenshot({ path: desktopSettingsPath });
   await desktopPage.getByRole("button", { name: "Close library settings" }).click();
   await new Promise((resolve) => setTimeout(resolve, 150));
+
+  // 1d. Desktop Light Theme (verifies prefers-color-scheme: light automatically!)
+  await desktopPage.mouse.move(10, 10);
+  await desktopPage.emulateMedia({ colorScheme: "light" });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const desktopHomeLightPath = NodePath.join(outputDir, "desktop-home-light.png");
+  await desktopPage.screenshot({ path: desktopHomeLightPath });
+  await desktopPage.emulateMedia({ colorScheme: "dark" });
+  await new Promise((resolve) => setTimeout(resolve, 250));
 
   // 2. Desktop Unified Now Playing + Synced Lyrics
   await desktopPage.getByRole("button", { name: "Lyrics" }).click();
@@ -489,12 +523,13 @@ try {
   await desktopPage.screenshot({ path: desktopNowPlayingPath });
   await desktopContext.close();
 
-  // 3. Mobile (390x844) Symfonium Single-Page Home + Tonal-Progress Mini-Player + Unified Now Playing
+  // 3. Mobile (390x844) Dark Theme
   const mobileContext = await browser.newContext({
     viewport: { width: 390, height: 844 },
     deviceScaleFactor: 2,
     hasTouch: true,
     isMobile: true,
+    colorScheme: "dark",
   });
   const mobilePage = await mobileContext.newPage();
   await mobilePage.goto(origin, { waitUntil: "networkidle" });
@@ -536,6 +571,7 @@ try {
     JSON.stringify(
       {
         desktopHome: desktopHomePath,
+        desktopHomeLight: desktopHomeLightPath,
         desktopCommandPalette: desktopPalettePath,
         desktopSettings: desktopSettingsPath,
         desktopNowPlaying: desktopNowPlayingPath,

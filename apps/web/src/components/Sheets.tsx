@@ -265,7 +265,7 @@ export function AudioDspSheet({
     <Dialog.Root open={open} onOpenChange={(next) => (!next ? onClose() : undefined)}>
       <Dialog.Portal>
         <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs" />
-        <Dialog.Popup className="fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-md rounded-t-3xl border border-white/[0.1] bg-[#141518] p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-ink shadow-2xl outline-none md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-3xl">
+        <Dialog.Popup className="fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-md rounded-t-3xl border border-edge-strong bg-elevated p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-ink shadow-2xl outline-none md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-3xl">
           <div className="mb-4 flex items-center justify-between">
             <Dialog.Title className="m-0 flex items-center gap-2 text-base font-bold text-ink">
               <SlidersHorizontal className="h-4.5 w-4.5 text-[rgb(var(--grace-accent-rgb))]" />
@@ -381,7 +381,7 @@ export function SleepTimerSheet({ state, open, onClose, onSetSleepTimer }: Sleep
     <Dialog.Root open={open} onOpenChange={(next) => (!next ? onClose() : undefined)}>
       <Dialog.Portal>
         <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs" />
-        <Dialog.Popup className="fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-sm rounded-t-3xl border border-white/[0.1] bg-[#141518] p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-ink shadow-2xl outline-none md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-3xl">
+        <Dialog.Popup className="fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-sm rounded-t-3xl border border-edge-strong bg-elevated p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-ink shadow-2xl outline-none md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-3xl">
           <div className="mb-4 flex items-center justify-between">
             <Dialog.Title className="m-0 flex items-center gap-2 text-base font-bold text-ink">
               <Moon className="h-4.5 w-4.5 text-[rgb(var(--grace-accent-rgb))]" />
@@ -563,7 +563,7 @@ export function TrackActionSheet({
     <Dialog.Root open onOpenChange={(next) => (!next ? onClose() : undefined)}>
       <Dialog.Portal>
         <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs" />
-        <Dialog.Popup className="fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-md rounded-t-3xl border border-white/[0.1] bg-[#141518] p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] text-ink shadow-2xl outline-none md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-3xl">
+        <Dialog.Popup className="fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-md rounded-t-3xl border border-edge-strong bg-elevated p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] text-ink shadow-2xl outline-none md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-3xl">
           <div className="mb-3 flex items-center gap-3 border-b border-white/[0.08] pb-3">
             <div className="h-11 w-11 shrink-0 overflow-hidden rounded-lg bg-elevated">
               <CoverArt

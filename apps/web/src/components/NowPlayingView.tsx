@@ -111,7 +111,7 @@ export function NowPlayingView({
       <div
         role="region"
         aria-label="Now playing"
-        className="grace-now-playing-backdrop fixed inset-x-0 top-0 bottom-[84px] z-30 flex flex-col overflow-hidden"
+        className="grace-now-playing-backdrop fixed inset-x-0 top-0 bottom-[80px] z-30 flex flex-col overflow-hidden"
       >
         {track?.coverHash !== undefined ? (
           <div
@@ -182,31 +182,14 @@ export function NowPlayingView({
               </div>
 
               {track !== null ? (
-                <div className="mt-5 flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <h2 className="m-0 truncate text-2xl font-bold tracking-[-0.025em] text-white">
-                      {track.title}
-                    </h2>
-                    <p className="m-0 mt-1 truncate text-sm font-medium text-white/75">
-                      {track.artist}
-                    </p>
-                    <p className="m-0 mt-0.5 truncate text-xs text-white/55">{track.album}</p>
-                  </div>
-
-                  <Button
-                    variant="icon"
-                    size="icon-lg"
-                    aria-label={isFavorite ? "Remove from favorites" : "Add to favorites"}
-                    aria-pressed={isFavorite}
-                    onClick={onToggleFavorite}
-                    className={
-                      isFavorite
-                        ? "text-[rgb(var(--grace-accent-rgb))]"
-                        : "text-white/70 hover:text-white"
-                    }
-                  >
-                    <Heart className={cn("h-5 w-5", isFavorite && "fill-current")} />
-                  </Button>
+                <div className="mt-5 min-w-0">
+                  <h2 className="m-0 truncate text-2xl font-bold tracking-[-0.025em] text-white">
+                    {track.title}
+                  </h2>
+                  <p className="m-0 mt-1 truncate text-sm font-medium text-white/75">
+                    {track.artist}
+                  </p>
+                  <p className="m-0 mt-0.5 truncate text-xs text-white/55">{track.album}</p>
                 </div>
               ) : null}
             </div>

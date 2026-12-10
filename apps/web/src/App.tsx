@@ -34,6 +34,7 @@ import {
 } from "./components/Sheets.tsx";
 import { TrackRow } from "./components/TrackRow.tsx";
 import { Button } from "./components/ui/Button.tsx";
+import { appearanceStore } from "./lib/appearance.ts";
 import { cn } from "./lib/cn.ts";
 import {
   DEFAULT_COVER_PALETTE,
@@ -45,6 +46,7 @@ type ViewSection = "home" | "favorites" | "albums" | "artists" | "songs" | "offl
 
 export function App() {
   const state = useSyncExternalStore(gracePlayerStore.subscribe, gracePlayerStore.getSnapshot);
+  useSyncExternalStore(appearanceStore.subscribe, appearanceStore.getSnapshot);
   const [section, setSection] = useState<ViewSection>("home");
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string | null>(null);
   const [selectedArtist, setSelectedArtist] = useState<string | null>(null);
@@ -240,12 +242,12 @@ export function App() {
         {sidebarOpen ? (
           <aside
             aria-label="Library navigation"
-            className="relative hidden w-[236px] shrink-0 flex-col overflow-hidden border-r border-white/[0.07] bg-[#0c0c10] lg:flex"
+            className="relative hidden w-[236px] shrink-0 flex-col overflow-hidden border-r border-edge bg-sidebar lg:flex"
           >
-            {/* Subtle ambient cover-art tint bleeding softly at the top of the sidebar (T3 Code signature) */}
+            {/* Subtle ambient cover-art tint bleeding softly at the top of the sidebar in dark mode */}
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-x-0 top-0 h-28 opacity-45"
+              className="pointer-events-none absolute inset-x-0 top-0 hidden h-28 opacity-40 dark:block"
               style={{
                 background:
                   "radial-gradient(ellipse 110% 85% at 65% 0%, rgba(var(--grace-backdrop-rgb), 0.7), transparent 78%)",
@@ -258,7 +260,7 @@ export function App() {
                 type="button"
                 aria-label="Toggle sidebar"
                 onClick={() => setSidebarOpen(false)}
-                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-ink-secondary transition-colors hover:bg-white/[0.09] hover:text-ink"
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-edge bg-surface text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
               >
                 <PanelLeft className="h-3.5 w-3.5" />
               </button>
@@ -267,8 +269,8 @@ export function App() {
                 onClick={navigateHome}
                 className="flex cursor-pointer items-baseline gap-1 border-0 bg-transparent p-0 text-left"
               >
-                <span className="text-[15px] font-bold tracking-[-0.03em] text-white">Grace</span>
-                <span className="text-[14px] font-normal tracking-[-0.015em] text-white/55">
+                <span className="text-[15px] font-bold tracking-[-0.03em] text-ink">Grace</span>
+                <span className="text-[14px] font-normal tracking-[-0.015em] text-ink-muted">
                   Music
                 </span>
               </button>
@@ -280,13 +282,13 @@ export function App() {
                 type="button"
                 aria-label="Search library"
                 onClick={() => setPaletteOpen(true)}
-                className="flex h-9 w-full cursor-pointer items-center justify-between rounded-lg border-0 bg-transparent px-2.5 text-left text-[13px] text-ink-muted transition-colors hover:bg-white/[0.05] hover:text-ink"
+                className="flex h-9 w-full cursor-pointer items-center justify-between rounded-lg border-0 bg-transparent px-2.5 text-left text-[13px] text-ink-muted transition-colors hover:bg-hover hover:text-ink"
               >
                 <span className="flex items-center gap-2.5">
                   <Search className="h-4 w-4" />
                   <span>Search</span>
                 </span>
-                <kbd className="rounded border border-white/[0.08] bg-white/[0.03] px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
+                <kbd className="rounded border border-edge bg-surface px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
                   Ctrl K
                 </kbd>
               </button>
@@ -331,17 +333,12 @@ export function App() {
                     className={cn(
                       "flex h-9 w-full cursor-pointer items-center justify-between rounded-lg border-0 px-2.5 text-left text-[13px] transition-colors",
                       active
-                        ? "bg-white/[0.08] font-medium text-white"
-                        : "bg-transparent font-normal text-ink-secondary hover:bg-white/[0.045] hover:text-ink",
+                        ? "bg-active font-medium text-ink"
+                        : "bg-transparent font-normal text-ink-secondary hover:bg-hover hover:text-ink",
                     )}
                   >
                     <span className="flex items-center gap-2.5">
-                      <Icon
-                        className={cn(
-                          "h-4 w-4",
-                          active ? "text-[rgb(var(--grace-accent-rgb))]" : "text-ink-muted",
-                        )}
-                      />
+                      <Icon className={cn("h-4 w-4", active ? "text-accent" : "text-ink-muted")} />
                       <span>{nav.label}</span>
                     </span>
                     {nav.count !== undefined ? (
@@ -357,7 +354,7 @@ export function App() {
                 type="button"
                 aria-label={`Library and sync settings (${state.wsStatus === "live" ? "Live sync" : "Offline"})`}
                 onClick={() => openSettingsAt("general")}
-                className="flex h-9 w-full cursor-pointer items-center justify-between rounded-lg border-0 bg-transparent px-2.5 text-left text-[13px] text-ink-secondary transition-colors hover:bg-white/[0.045] hover:text-ink"
+                className="flex h-9 w-full cursor-pointer items-center justify-between rounded-lg border-0 bg-transparent px-2.5 text-left text-[13px] text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
               >
                 <span className="flex items-center gap-2.5">
                   <Settings className="h-4 w-4 text-ink-muted" />
@@ -390,8 +387,8 @@ export function App() {
                 </h1>
               ) : (
                 <h1 className="m-0 flex items-baseline gap-1 text-base tracking-[-0.03em]">
-                  <span className="font-bold text-white">Grace</span>
-                  <span className="text-[15px] font-normal text-white/55">Music</span>
+                  <span className="font-bold text-ink">Grace</span>
+                  <span className="text-[15px] font-normal text-ink-muted">Music</span>
                 </h1>
               )}
             </div>
@@ -426,7 +423,7 @@ export function App() {
                   type="button"
                   aria-label="Open sidebar"
                   onClick={() => setSidebarOpen(true)}
-                  className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-ink-secondary transition-colors hover:bg-white/[0.09] hover:text-ink"
+                  className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-edge bg-surface text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
                 >
                   <PanelLeft className="h-3.5 w-3.5" />
                 </button>
@@ -457,9 +454,9 @@ export function App() {
               <button
                 type="button"
                 onClick={() => gracePlayerStore.playShuffleAll()}
-                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 text-xs font-medium text-ink-secondary transition-colors hover:border-white/[0.14] hover:bg-white/[0.07] hover:text-ink"
+                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-edge bg-surface px-3 text-xs font-medium text-ink-secondary transition-colors hover:border-edge-strong hover:bg-hover hover:text-ink"
               >
-                <Shuffle className="h-3.5 w-3.5 text-[rgb(var(--grace-accent-rgb))]" />
+                <Shuffle className="h-3.5 w-3.5 text-accent" />
                 <span>Shuffle</span>
               </button>
             ) : null}
@@ -520,15 +517,15 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => gracePlayerStore.playShuffleAll()}
-                          className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border-0 bg-[rgb(var(--grace-accent-rgb))]/18 px-3 text-xs font-medium text-white transition-colors hover:bg-[rgb(var(--grace-accent-rgb))]/28"
+                          className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-accent/25 bg-active px-3 text-xs font-medium text-ink transition-colors hover:opacity-90"
                         >
-                          <Shuffle className="h-3.5 w-3.5 text-[rgb(var(--grace-accent-rgb))]" />
+                          <Shuffle className="h-3.5 w-3.5 text-accent" />
                           <span>Shuffle</span>
                         </button>
                         <button
                           type="button"
                           onClick={() => setSection("favorites")}
-                          className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-white/[0.08] bg-surface px-3 text-xs font-medium text-ink-secondary transition-colors hover:text-ink"
+                          className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-edge bg-surface px-3 text-xs font-medium text-ink-secondary transition-colors hover:text-ink"
                         >
                           <Heart className="h-3.5 w-3.5" />
                           <span>Favorites</span>
@@ -536,7 +533,7 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => setSection("artists")}
-                          className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-white/[0.08] bg-surface px-3 text-xs font-medium text-ink-secondary transition-colors hover:text-ink"
+                          className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-edge bg-surface px-3 text-xs font-medium text-ink-secondary transition-colors hover:text-ink"
                         >
                           <Users className="h-3.5 w-3.5" />
                           <span>Artists</span>
@@ -544,7 +541,7 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => setSection("offline")}
-                          className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-white/[0.08] bg-surface px-3 text-xs font-medium text-ink-secondary transition-colors hover:text-ink"
+                          className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-edge bg-surface px-3 text-xs font-medium text-ink-secondary transition-colors hover:text-ink"
                         >
                           <HardDrive className="h-3.5 w-3.5" />
                           <span>Offline</span>
@@ -558,7 +555,7 @@ export function App() {
                             <button
                               type="button"
                               onClick={() => setSection("albums")}
-                              className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-[15px] font-semibold tracking-[-0.015em] text-ink transition-colors hover:text-white"
+                              className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-[15px] font-semibold tracking-[-0.015em] text-ink transition-colors hover:opacity-80"
                             >
                               <span>Albums</span>
                               <ChevronRight className="h-4 w-4 text-ink-muted" />

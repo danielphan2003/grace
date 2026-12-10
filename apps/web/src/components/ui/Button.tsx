@@ -14,12 +14,11 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        primary: "bg-white text-black font-semibold hover:bg-zinc-200 shadow-sm",
-        secondary:
-          "bg-surface text-ink border border-white/[0.09] hover:bg-elevated hover:border-white/[0.15]",
-        ghost: "bg-transparent text-ink-secondary hover:bg-white/[0.07] hover:text-ink",
-        icon: "bg-transparent text-ink-secondary hover:bg-white/[0.08] hover:text-ink rounded-full",
-        play: "rounded-full bg-white text-black shadow-[0_6px_20px_rgba(0,0,0,0.45)] hover:scale-[1.04] hover:bg-zinc-100",
+        primary: "bg-ink text-canvas font-semibold hover:opacity-90 shadow-sm",
+        secondary: "bg-surface text-ink border border-edge hover:bg-hover hover:border-edge-strong",
+        ghost: "bg-transparent text-ink-secondary hover:bg-hover hover:text-ink",
+        icon: "bg-transparent text-ink-secondary hover:bg-hover hover:text-ink rounded-full",
+        play: "rounded-full bg-ink text-canvas shadow-[0_6px_20px_rgba(0,0,0,0.35)] hover:scale-[1.04]",
       },
       size: {
         xs: "h-7 px-3 text-xs",

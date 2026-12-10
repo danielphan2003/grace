@@ -33,14 +33,14 @@ export function AlbumCard({
     <div
       className={cn(
         "group relative flex shrink-0 flex-col rounded-2xl p-2.5 transition-colors duration-150",
-        isSelectedFilter ? "bg-white/[0.1] ring-1 ring-white/20" : "hover:bg-white/[0.05]",
+        isSelectedFilter ? "bg-active ring-1 ring-edge-strong" : "hover:bg-hover",
         className,
       )}
     >
       <div
         className={cn(
-          "relative aspect-square w-full overflow-hidden rounded-xl bg-elevated shadow-[0_10px_28px_rgba(0,0,0,0.45)]",
-          isActive ? "ring-2 ring-[rgb(var(--grace-accent-rgb))]/75" : "ring-1 ring-white/[0.08]",
+          "relative aspect-square w-full overflow-hidden rounded-xl bg-surface shadow-[0_8px_24px_rgba(0,0,0,0.22)]",
+          isActive ? "ring-2 ring-accent/75" : "ring-1 ring-edge",
         )}
       >
         <button

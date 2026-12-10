@@ -5,25 +5,43 @@ import {
   Info,
   MicVocal,
   Minus,
+  Monitor,
+  Moon,
+  Palette,
   Plus,
   Radio,
   RefreshCw,
   Repeat,
   Repeat1,
+  RotateCcw,
   Search,
   Settings,
   Shuffle,
   SlidersHorizontal,
+  Sun,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 
 import type { GracePlayerState, LyricsDisplayPrefs } from "../audio/GracePlayerStore.ts";
 import type { ReplayGainMode } from "../audio/WebAudioEngine.ts";
+import {
+  type AppearanceMode,
+  appearanceStore,
+  BUILT_IN_THEMES,
+  resolveAppearance,
+} from "../lib/appearance.ts";
 import { cn } from "../lib/cn.ts";
 import { formatBytes, formatSampleRate } from "../lib/format.ts";
 
-export type SettingsTab = "general" | "audio" | "lyrics" | "playback" | "sync" | "about";
+export type SettingsTab =
+  | "general"
+  | "appearance"
+  | "audio"
+  | "lyrics"
+  | "playback"
+  | "sync"
+  | "about";
 
 export interface SettingsDialogProps {
   readonly open: boolean;
@@ -57,10 +75,10 @@ function ToggleSwitch({ checked, label, onToggle }: ToggleSwitchProps) {
       aria-checked={checked}
       aria-label={label}
       onClick={onToggle}
-      style={checked ? { backgroundColor: "rgb(var(--grace-accent-rgb))" } : undefined}
+      style={checked ? { backgroundColor: "var(--grace-theme-accent)" } : undefined}
       className={cn(
         "relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-0 p-0.5 transition-colors duration-150",
-        checked ? "" : "bg-white/[0.14]",
+        checked ? "" : "bg-edge-strong",
       )}
     >
       <span
@@ -112,6 +130,12 @@ const NAV_GROUPS: ReadonlyArray<{
         keywords: "general scan library shortcuts",
       },
       {
+        id: "appearance",
+        label: "Appearance",
+        icon: Palette,
+        keywords: "appearance theme dark light system typography font size smoothing color",
+      },
+      {
         id: "audio",
         label: "Audio & DSP",
         icon: SlidersHorizontal,
@@ -152,12 +176,23 @@ const NAV_GROUPS: ReadonlyArray<{
 
 const TAB_LABELS: Record<SettingsTab, string> = {
   general: "General",
+  appearance: "Appearance",
   audio: "Audio & DSP",
   lyrics: "Lyrics",
   playback: "Playback",
   sync: "Sync & cache",
   about: "About",
 };
+
+const MODE_OPTIONS: ReadonlyArray<{
+  readonly id: AppearanceMode;
+  readonly label: string;
+  readonly icon: typeof Monitor;
+}> = [
+  { id: "system", label: "System", icon: Monitor },
+  { id: "light", label: "Light", icon: Sun },
+  { id: "dark", label: "Dark", icon: Moon },
+];
 
 export function SettingsDialog({
   open,
@@ -174,6 +209,8 @@ export function SettingsDialog({
   onCycleRepeat,
   onSetSleepTimer,
 }: SettingsDialogProps) {
+  const appearance = useSyncExternalStore(appearanceStore.subscribe, appearanceStore.getSnapshot);
+  const resolvedAppearance = resolveAppearance(appearance.mode);
   const [filter, setFilter] = useState("");
 
   const normalizedFilter = filter.trim().toLowerCase();
@@ -194,13 +231,10 @@ export function SettingsDialog({
       }}
     >
       <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs" />
-        <Dialog.Popup
-          aria-label="Settings"
-          className="fixed inset-0 z-50 flex h-dvh w-full flex-col overflow-hidden bg-[#111116] text-ink outline-none md:inset-auto md:top-1/2 md:left-1/2 md:h-[min(640px,86dvh)] md:w-[min(920px,94vw)] md:-translate-x-1/2 md:-translate-y-1/2 md:flex-row md:rounded-2xl md:border md:border-white/[0.1] md:shadow-[0_28px_90px_rgba(0,0,0,0.85)]"
-        >
+        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px]" />
+        <Dialog.Popup className="fixed inset-0 z-50 flex h-dvh w-full flex-col overflow-hidden bg-elevated text-ink outline-none md:inset-auto md:top-1/2 md:left-1/2 md:h-[min(640px,86dvh)] md:w-[min(920px,94vw)] md:-translate-x-1/2 md:-translate-y-1/2 md:flex-row md:rounded-xl md:border md:border-edge-strong md:shadow-[0_28px_90px_rgba(0,0,0,0.45)]">
           {/* Left Settings Rail (modeled on T3 Code's Settings sidebar) */}
-          <aside className="flex shrink-0 flex-col border-b border-white/[0.07] bg-[#0e0e13] md:w-[224px] md:border-r md:border-b-0">
+          <aside className="flex shrink-0 flex-col border-b border-edge bg-sidebar md:w-[224px] md:border-r md:border-b-0">
             <div className="hidden p-3 md:block">
               <label className="relative flex items-center" aria-label="Search settings">
                 <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-ink-muted" />
@@ -209,12 +243,11 @@ export function SettingsDialog({
                   value={filter}
                   onChange={(event) => setFilter(event.target.value)}
                   placeholder="Search"
-                  className="h-8 w-full rounded-lg border border-white/[0.08] bg-white/[0.03] pl-8 pr-3 text-xs text-ink placeholder:text-ink-muted focus:border-white/20 focus:outline-none"
+                  className="h-8 w-full rounded-lg border border-edge bg-surface pl-8 pr-3 text-xs text-ink placeholder:text-ink-muted focus:border-edge-strong focus:outline-none"
                 />
               </label>
             </div>
 
-            {/* Mobile horizontal tab strip / Desktop vertical grouped rail */}
             <nav
               aria-label="Settings sections"
               className="grace-no-scrollbar flex gap-1 overflow-x-auto px-3 py-2 md:flex-1 md:flex-col md:overflow-y-auto md:px-2.5 md:pt-0 md:pb-3"
@@ -248,14 +281,14 @@ export function SettingsDialog({
                           className={cn(
                             "flex h-9 shrink-0 cursor-pointer items-center gap-2.5 rounded-lg border-0 px-2.5 text-left text-[13px] transition-colors",
                             active
-                              ? "bg-white/[0.09] font-medium text-white"
-                              : "bg-transparent text-ink-secondary hover:bg-white/[0.05] hover:text-ink",
+                              ? "bg-active font-medium text-ink"
+                              : "bg-transparent text-ink-secondary hover:bg-hover hover:text-ink",
                           )}
                         >
                           <Icon
                             className={cn(
                               "h-4 w-4 shrink-0",
-                              active ? "text-[rgb(var(--grace-accent-rgb))]" : "text-ink-muted",
+                              active ? "text-accent" : "text-ink-muted",
                             )}
                           />
                           <span>{item.label}</span>
@@ -269,22 +302,34 @@ export function SettingsDialog({
           </aside>
 
           {/* Right Settings Content Pane */}
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <div className="flex h-12 shrink-0 items-center justify-between border-b border-white/[0.06] px-5 md:px-6">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
+            <div className="flex h-12 shrink-0 items-center justify-between border-b border-edge px-5 md:px-6">
               <Dialog.Title className="m-0 flex items-center gap-2 text-[13px] font-medium text-ink-muted">
                 <span>Settings</span>
                 <span aria-hidden="true">/</span>
                 <span className="text-ink">{TAB_LABELS[activeTab]}</span>
               </Dialog.Title>
 
-              <button
-                type="button"
-                aria-label="Close library settings"
-                onClick={onClose}
-                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent text-ink-secondary transition-colors hover:bg-white/[0.07] hover:text-ink"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex items-center gap-1.5">
+                {activeTab === "appearance" ? (
+                  <button
+                    type="button"
+                    onClick={() => appearanceStore.reset()}
+                    className="hidden h-7 cursor-pointer items-center gap-1.5 rounded-md border-0 bg-transparent px-2 text-xs text-ink-muted transition-colors hover:bg-hover hover:text-ink sm:inline-flex"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>Restore device defaults</span>
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  aria-label="Close library settings"
+                  onClick={onClose}
+                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto px-5 py-6 md:px-8">
@@ -293,7 +338,7 @@ export function SettingsDialog({
                   <>
                     <section>
                       <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-ink">Library</h3>
-                      <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-white/[0.02]">
+                      <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
                         <SettingRow
                           title="Music folder scan"
                           description={
@@ -306,7 +351,7 @@ export function SettingsDialog({
                             type="button"
                             disabled={state.isScanning}
                             onClick={onTriggerScan}
-                            className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-white/[0.1] bg-white/[0.06] px-3.5 text-xs font-medium text-ink transition-colors hover:bg-white/[0.11] disabled:opacity-50"
+                            className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-edge-strong bg-surface px-3.5 text-xs font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
                           >
                             <RefreshCw
                               className={cn("h-3.5 w-3.5", state.isScanning && "animate-spin")}
@@ -345,21 +390,198 @@ export function SettingsDialog({
                       <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-ink">
                         Keyboard shortcuts
                       </h3>
-                      <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-white/[0.02]">
+                      <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
                         <SettingRow title="Command palette & search">
-                          <kbd className="rounded-md border border-white/[0.1] bg-white/[0.04] px-2 py-1 text-[11px] font-medium text-ink-secondary">
+                          <kbd className="rounded-md border border-edge bg-surface px-2 py-1 text-[11px] font-medium text-ink-secondary">
                             Ctrl K
                           </kbd>
                         </SettingRow>
                         <SettingRow title="Play or pause">
-                          <kbd className="rounded-md border border-white/[0.1] bg-white/[0.04] px-2 py-1 text-[11px] font-medium text-ink-secondary">
+                          <kbd className="rounded-md border border-edge bg-surface px-2 py-1 text-[11px] font-medium text-ink-secondary">
                             Space
                           </kbd>
                         </SettingRow>
                         <SettingRow title="Open settings">
-                          <kbd className="rounded-md border border-white/[0.1] bg-white/[0.04] px-2 py-1 text-[11px] font-medium text-ink-secondary">
+                          <kbd className="rounded-md border border-edge bg-surface px-2 py-1 text-[11px] font-medium text-ink-secondary">
                             Ctrl ,
                           </kbd>
+                        </SettingRow>
+                      </div>
+                    </section>
+                  </>
+                ) : null}
+
+                {activeTab === "appearance" ? (
+                  <>
+                    <section>
+                      <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-ink">
+                        Colors & themes
+                      </h3>
+                      <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
+                        <SettingRow
+                          title="Appearance mode"
+                          description="Follow your system dark/light preference or force one mode. Now Playing always keeps its dark stage."
+                        >
+                          <div className="inline-flex rounded-lg border border-edge bg-surface p-0.5">
+                            {MODE_OPTIONS.map((opt) => {
+                              const Icon = opt.icon;
+                              const active = appearance.mode === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => appearanceStore.update({ mode: opt.id })}
+                                  className={cn(
+                                    "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border-0 px-2.5 text-xs font-medium transition-colors",
+                                    active
+                                      ? "bg-elevated text-ink shadow-xs"
+                                      : "bg-transparent text-ink-muted hover:text-ink",
+                                  )}
+                                >
+                                  <Icon className="h-3.5 w-3.5" />
+                                  <span>{opt.label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </SettingRow>
+
+                        <div className="px-4 py-3.5">
+                          <div className="mb-2.5 flex items-center justify-between">
+                            <span className="text-[13px] font-medium text-ink">Theme palette</span>
+                            <span className="text-xs text-ink-muted">
+                              Reused from T3 Code built-in themes
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                            {BUILT_IN_THEMES.map((preset) => {
+                              const active = appearance.themeId === preset.id;
+                              const swatch =
+                                resolvedAppearance === "dark" ? preset.dark : preset.light;
+                              return (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  onClick={() => appearanceStore.update({ themeId: preset.id })}
+                                  className={cn(
+                                    "flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors",
+                                    active
+                                      ? "border-accent bg-active text-ink"
+                                      : "border-edge bg-surface/50 text-ink-secondary hover:border-edge-strong hover:text-ink",
+                                  )}
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className="flex h-6 w-6 shrink-0 overflow-hidden rounded-md border border-edge-strong"
+                                  >
+                                    <span
+                                      className="h-full w-1/2"
+                                      style={{ backgroundColor: swatch.canvas }}
+                                    />
+                                    <span
+                                      className="h-full w-1/2"
+                                      style={{ backgroundColor: swatch.accent }}
+                                    />
+                                  </span>
+                                  <span className="truncate text-xs font-medium">
+                                    {preset.label}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <SettingRow
+                          title="Contrast boost"
+                          description="Strengthen muted text and hairline borders on low-contrast displays."
+                        >
+                          <div className="flex items-center gap-2.5">
+                            <input
+                              type="range"
+                              min={0}
+                              max={100}
+                              step={10}
+                              aria-label="Contrast boost"
+                              value={appearance.contrastBoost}
+                              onChange={(e) =>
+                                appearanceStore.update({ contrastBoost: Number(e.target.value) })
+                              }
+                              className="w-28 accent-[var(--grace-theme-accent)]"
+                            />
+                            <span className="w-9 text-right text-xs font-medium tabular-nums text-ink">
+                              {appearance.contrastBoost}%
+                            </span>
+                          </div>
+                        </SettingRow>
+                      </div>
+                    </section>
+
+                    <section>
+                      <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-ink">Typography</h3>
+                      <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
+                        <SettingRow
+                          title="Interface font size"
+                          description="Scales the root interface size (13px to 18px) just like T3 Code."
+                        >
+                          <div className="inline-flex items-center gap-1 rounded-lg border border-edge bg-surface p-0.5">
+                            <button
+                              type="button"
+                              aria-label="Decrease interface font size"
+                              onClick={() =>
+                                appearanceStore.update({
+                                  interfaceFontSize: appearance.interfaceFontSize - 1,
+                                })
+                              }
+                              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-ink-secondary hover:bg-hover hover:text-ink"
+                            >
+                              <Minus className="h-3.5 w-3.5" />
+                            </button>
+                            <span className="min-w-[44px] text-center text-xs font-medium tabular-nums text-ink">
+                              {appearance.interfaceFontSize}px
+                            </span>
+                            <button
+                              type="button"
+                              aria-label="Increase interface font size"
+                              onClick={() =>
+                                appearanceStore.update({
+                                  interfaceFontSize: appearance.interfaceFontSize + 1,
+                                })
+                              }
+                              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-ink-secondary hover:bg-hover hover:text-ink"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </SettingRow>
+
+                        <SettingRow
+                          title="Interface font"
+                          description="Optional custom sans-serif font stack prepended ahead of the T3 Code system stack."
+                        >
+                          <input
+                            type="text"
+                            value={appearance.sansFont}
+                            onChange={(e) => appearanceStore.update({ sansFont: e.target.value })}
+                            placeholder="System default"
+                            aria-label="Custom interface font"
+                            className="h-8 w-44 rounded-lg border border-edge bg-surface px-2.5 text-xs text-ink placeholder:text-ink-muted focus:border-edge-strong focus:outline-none"
+                          />
+                        </SettingRow>
+
+                        <SettingRow
+                          title="Font smoothing"
+                          description="Use antialiased font rendering for crisper text on high-DPI displays."
+                        >
+                          <ToggleSwitch
+                            checked={appearance.fontSmoothing}
+                            label="Font smoothing"
+                            onToggle={() =>
+                              appearanceStore.update({
+                                fontSmoothing: !appearance.fontSmoothing,
+                              })
+                            }
+                          />
                         </SettingRow>
                       </div>
                     </section>
@@ -370,12 +592,12 @@ export function SettingsDialog({
                   <>
                     <section>
                       <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-ink">Loudness</h3>
-                      <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-white/[0.02]">
+                      <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
                         <SettingRow
                           title="ReplayGain 2.0"
                           description="Normalize playback to -18 LUFS using embedded FLAC tags."
                         >
-                          <div className="inline-flex rounded-lg border border-white/[0.08] bg-[#0b0b0f] p-0.5">
+                          <div className="inline-flex rounded-lg border border-edge bg-surface p-0.5">
                             {(["track", "album", "off"] as const).map((mode) => {
                               const active = state.audio.replayGainMode === mode;
                               return (
@@ -385,9 +607,9 @@ export function SettingsDialog({
                                   aria-label={`ReplayGain: ${mode}`}
                                   onClick={() => onSetReplayGainMode(mode)}
                                   className={cn(
-                                    "h-8 cursor-pointer rounded-md border-0 px-3 text-xs font-medium capitalize transition-colors",
+                                    "h-7 cursor-pointer rounded-md border-0 px-3 text-xs font-medium capitalize transition-colors",
                                     active
-                                      ? "bg-white/[0.14] text-white"
+                                      ? "bg-elevated text-ink shadow-xs"
                                       : "bg-transparent text-ink-muted hover:text-ink",
                                   )}
                                 >
@@ -402,7 +624,7 @@ export function SettingsDialog({
                           title="Playback speed"
                           description="Adjust tempo without changing your queue."
                         >
-                          <div className="inline-flex rounded-lg border border-white/[0.08] bg-[#0b0b0f] p-0.5">
+                          <div className="inline-flex rounded-lg border border-edge bg-surface p-0.5">
                             {SPEED_OPTIONS.map((rate) => {
                               const active = Math.abs(state.audio.playbackRate - rate) < 0.01;
                               return (
@@ -411,9 +633,9 @@ export function SettingsDialog({
                                   type="button"
                                   onClick={() => onSetPlaybackRate(rate)}
                                   className={cn(
-                                    "h-8 cursor-pointer rounded-md border-0 px-2.5 text-xs font-medium tabular-nums transition-colors",
+                                    "h-7 cursor-pointer rounded-md border-0 px-2.5 text-xs font-medium tabular-nums transition-colors",
                                     active
-                                      ? "bg-white/[0.14] text-white"
+                                      ? "bg-elevated text-ink shadow-xs"
                                       : "bg-transparent text-ink-muted hover:text-ink",
                                   )}
                                 >
@@ -431,7 +653,7 @@ export function SettingsDialog({
                         <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-ink">
                           Active stream
                         </h3>
-                        <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-white/[0.02]">
+                        <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
                           <SettingRow title="Source format">
                             <span className="text-xs font-medium tabular-nums text-ink">
                               {currentTrack.codec.toUpperCase()}
@@ -456,7 +678,7 @@ export function SettingsDialog({
                     <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-ink">
                       Karaoke lyrics
                     </h3>
-                    <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-white/[0.02]">
+                    <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
                       <SettingRow
                         title="Show romanization"
                         description="Display romaji, romaja, or pinyin directly under CJK lines."
@@ -506,7 +728,7 @@ export function SettingsDialog({
                         title="Lyric text size"
                         description="Adjust active line scale for desktop and mobile."
                       >
-                        <div className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#0b0b0f] p-0.5">
+                        <div className="inline-flex items-center gap-1 rounded-lg border border-edge bg-surface p-0.5">
                           <button
                             type="button"
                             aria-label="Decrease lyric font size"
@@ -515,7 +737,7 @@ export function SettingsDialog({
                                 fontSizePx: Math.max(18, state.lyricsPrefs.fontSizePx - 2),
                               })
                             }
-                            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-ink-secondary hover:bg-white/[0.08] hover:text-ink"
+                            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-ink-secondary hover:bg-hover hover:text-ink"
                           >
                             <Minus className="h-3.5 w-3.5" />
                           </button>
@@ -530,7 +752,7 @@ export function SettingsDialog({
                                 fontSizePx: Math.min(36, state.lyricsPrefs.fontSizePx + 2),
                               })
                             }
-                            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-ink-secondary hover:bg-white/[0.08] hover:text-ink"
+                            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-ink-secondary hover:bg-hover hover:text-ink"
                           >
                             <Plus className="h-3.5 w-3.5" />
                           </button>
@@ -541,12 +763,12 @@ export function SettingsDialog({
                         title="Live sync offset"
                         description="Shift synced lyrics earlier or later in 100 ms steps."
                       >
-                        <div className="inline-flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#0b0b0f] p-0.5">
+                        <div className="inline-flex items-center gap-1 rounded-lg border border-edge bg-surface p-0.5">
                           <button
                             type="button"
                             aria-label="Delay lyrics by 100 ms"
                             onClick={() => onAdjustLyricsOffset(-100)}
-                            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-ink-secondary hover:bg-white/[0.08] hover:text-ink"
+                            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-ink-secondary hover:bg-hover hover:text-ink"
                           >
                             <Minus className="h-3.5 w-3.5" />
                           </button>
@@ -565,7 +787,7 @@ export function SettingsDialog({
                             type="button"
                             aria-label="Advance lyrics by 100 ms"
                             onClick={() => onAdjustLyricsOffset(100)}
-                            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-ink-secondary hover:bg-white/[0.08] hover:text-ink"
+                            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-ink-secondary hover:bg-hover hover:text-ink"
                           >
                             <Plus className="h-3.5 w-3.5" />
                           </button>
@@ -578,7 +800,7 @@ export function SettingsDialog({
                 {activeTab === "playback" ? (
                   <section>
                     <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-ink">Queue & timer</h3>
-                    <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-white/[0.02]">
+                    <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
                       <SettingRow
                         title="Shuffle queue"
                         description="Randomize upcoming tracks while keeping the original order reversible."
@@ -589,8 +811,8 @@ export function SettingsDialog({
                           className={cn(
                             "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors",
                             state.shuffle
-                              ? "border-transparent bg-[rgb(var(--grace-accent-rgb))]/20 text-[rgb(var(--grace-accent-rgb))]"
-                              : "border-white/[0.08] bg-[#0b0b0f] text-ink-secondary hover:text-ink",
+                              ? "border-accent/40 bg-active text-accent"
+                              : "border-edge bg-surface text-ink-secondary hover:text-ink",
                           )}
                         >
                           <Shuffle className="h-3.5 w-3.5" />
@@ -608,8 +830,8 @@ export function SettingsDialog({
                           className={cn(
                             "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs font-medium capitalize transition-colors",
                             state.repeatMode !== "off"
-                              ? "border-transparent bg-[rgb(var(--grace-accent-rgb))]/20 text-[rgb(var(--grace-accent-rgb))]"
-                              : "border-white/[0.08] bg-[#0b0b0f] text-ink-secondary hover:text-ink",
+                              ? "border-accent/40 bg-active text-accent"
+                              : "border-edge bg-surface text-ink-secondary hover:text-ink",
                           )}
                         >
                           {state.repeatMode === "one" ? (
@@ -638,7 +860,7 @@ export function SettingsDialog({
                               key={opt.label}
                               type="button"
                               onClick={() => onSetSleepTimer(opt.value)}
-                              className="h-8 cursor-pointer rounded-lg border border-white/[0.08] bg-[#0b0b0f] px-2.5 text-xs font-medium text-ink-secondary hover:bg-white/[0.07] hover:text-ink"
+                              className="h-8 cursor-pointer rounded-lg border border-edge bg-surface px-2.5 text-xs font-medium text-ink-secondary hover:bg-hover hover:text-ink"
                             >
                               {opt.label}
                             </button>
@@ -654,7 +876,7 @@ export function SettingsDialog({
                     <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-ink">
                       Server & offline storage
                     </h3>
-                    <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-white/[0.02]">
+                    <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
                       <SettingRow title="Connection">
                         <span
                           className={cn(
@@ -681,7 +903,7 @@ export function SettingsDialog({
                           type="button"
                           disabled={state.isScanning}
                           onClick={onTriggerScan}
-                          className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-white/[0.1] bg-white/[0.06] px-3.5 text-xs font-medium text-ink hover:bg-white/[0.11] disabled:opacity-50"
+                          className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-edge-strong bg-surface px-3.5 text-xs font-medium text-ink hover:bg-hover disabled:opacity-50"
                         >
                           <RefreshCw
                             className={cn("h-3.5 w-3.5", state.isScanning && "animate-spin")}
@@ -696,7 +918,7 @@ export function SettingsDialog({
                 {activeTab === "about" ? (
                   <section>
                     <h3 className="m-0 mb-2.5 text-[13px] font-semibold text-ink">Grace</h3>
-                    <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-white/[0.02]">
+                    <div className="divide-y divide-edge rounded-xl border border-edge bg-card">
                       <SettingRow
                         title="Self-hosted music platform"
                         description="Lossless FLAC streaming, word-synced CJK karaoke lyrics, OPFS offline caching, and OpenSubsonic /rest compatibility."

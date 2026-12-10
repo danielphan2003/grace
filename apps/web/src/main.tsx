@@ -3,7 +3,10 @@ import { createRoot } from "react-dom/client";
 import "@fontsource-variable/inter";
 
 import { App } from "./App.tsx";
+import { initAppearance } from "./lib/appearance.ts";
 import "./styles.css";
+
+initAppearance();
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {

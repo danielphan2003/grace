@@ -143,16 +143,19 @@ export function Scrubber({
 
       <div
         className={cn(
-          "relative w-full overflow-hidden rounded-full bg-white/[0.16] transition-[height] duration-150",
+          "relative w-full overflow-hidden rounded-full transition-[height] duration-150",
           dragging ? "h-1.5" : "h-1 group-hover:h-1.5",
         )}
+        style={{ backgroundColor: "var(--grace-scrubber-track)" }}
       >
-        {cached ? <div className="absolute inset-0 bg-white/[0.1]" aria-hidden="true" /> : null}
+        {cached ? (
+          <div className="absolute inset-0 bg-current opacity-10" aria-hidden="true" />
+        ) : null}
         <div
-          className="absolute inset-y-0 left-0 rounded-full bg-white transition-colors group-hover:bg-[rgb(var(--grace-accent-rgb))]"
+          className="absolute inset-y-0 left-0 rounded-full transition-colors"
           style={{
             width: `${ratio * 100}%`,
-            backgroundColor: dragging ? "rgb(var(--grace-accent-rgb))" : undefined,
+            backgroundColor: dragging ? "var(--grace-theme-accent)" : "var(--grace-scrubber-fill)",
           }}
         />
       </div>
@@ -160,15 +163,15 @@ export function Scrubber({
       {!disabled ? (
         <span
           aria-hidden="true"
+          style={{ left: `${ratio * 100}%`, backgroundColor: "var(--grace-scrubber-fill)" }}
           className={cn(
-            "pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-[0_2px_8px_rgba(0,0,0,0.65)] transition-[width,height,opacity,transform] duration-150",
+            "pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full shadow-[0_2px_8px_rgba(0,0,0,0.4)] transition-[width,height,opacity,transform] duration-150",
             dragging
               ? "h-3.5 w-3.5 opacity-100"
               : alwaysShowThumb
                 ? "h-3 w-3 opacity-100"
                 : "h-2.5 w-2.5 opacity-0 group-hover:h-3 group-hover:w-3 group-hover:opacity-100 group-focus-visible:h-3 group-focus-visible:w-3 group-focus-visible:opacity-100",
           )}
-          style={{ left: `${ratio * 100}%` }}
         />
       ) : null}
     </div>

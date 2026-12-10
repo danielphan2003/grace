@@ -38,10 +38,10 @@ export function TrackRow({
       className={cn(
         "group flex min-h-[56px] w-full items-center gap-1 rounded-xl pr-1 transition-colors duration-150",
         isSelected
-          ? "bg-[rgb(var(--grace-accent-rgb))]/16 ring-1 ring-inset ring-[rgb(var(--grace-accent-rgb))]/35"
+          ? "bg-active ring-1 ring-inset ring-accent/40"
           : isActive
-            ? "bg-white/[0.08]"
-            : "hover:bg-white/[0.045]",
+            ? "bg-hover"
+            : "hover:bg-hover",
       )}
     >
       <button
@@ -59,14 +59,14 @@ export function TrackRow({
           <span className="hidden w-6 items-center justify-center text-xs tabular-nums text-ink-muted md:flex">
             {isActive && isPlaying ? (
               <span className="flex h-3.5 items-end gap-[2px]">
-                <span className="h-2 w-[2.5px] animate-[grace-eq_0.85s_ease-in-out_infinite] rounded-full bg-[rgb(var(--grace-accent-rgb))]" />
-                <span className="h-3.5 w-[2.5px] animate-[grace-eq_0.68s_ease-in-out_0.16s_infinite] rounded-full bg-[rgb(var(--grace-accent-rgb))]" />
-                <span className="h-2.5 w-[2.5px] animate-[grace-eq_0.78s_ease-in-out_0.3s_infinite] rounded-full bg-[rgb(var(--grace-accent-rgb))]" />
+                <span className="h-2 w-[2.5px] animate-[grace-eq_0.85s_ease-in-out_infinite] rounded-full bg-accent" />
+                <span className="h-3.5 w-[2.5px] animate-[grace-eq_0.68s_ease-in-out_0.16s_infinite] rounded-full bg-accent" />
+                <span className="h-2.5 w-[2.5px] animate-[grace-eq_0.78s_ease-in-out_0.3s_infinite] rounded-full bg-accent" />
               </span>
             ) : (
               <>
                 <span className="group-hover:hidden">{index + 1}</span>
-                <span className="hidden text-white group-hover:inline-flex">
+                <span className="hidden text-ink group-hover:inline-flex">
                   {isActive ? (
                     <Pause className="h-3.5 w-3.5 fill-current" />
                   ) : (
@@ -79,7 +79,7 @@ export function TrackRow({
         ) : null}
 
         {/* 42px artwork thumbnail */}
-        <span className="relative h-[42px] w-[42px] shrink-0 overflow-hidden rounded-lg bg-elevated ring-1 ring-white/[0.08]">
+        <span className="relative h-[42px] w-[42px] shrink-0 overflow-hidden rounded-lg bg-surface ring-1 ring-edge">
           <CoverArt
             coverHash={track.coverHash}
             seedText={track.album || track.title}
@@ -115,9 +115,7 @@ export function TrackRow({
           <span
             className={cn(
               "block truncate text-[14px] leading-snug tracking-[-0.01em]",
-              isActive
-                ? "font-semibold text-[rgb(var(--grace-accent-rgb))]"
-                : "font-medium text-ink",
+              isActive ? "font-semibold text-accent" : "font-medium text-ink",
             )}
           >
             {track.title}
@@ -130,7 +128,7 @@ export function TrackRow({
             {isFavorite ? (
               <Heart
                 aria-hidden="true"
-                className="h-3 w-3 shrink-0 fill-[rgb(var(--grace-accent-rgb))] text-[rgb(var(--grace-accent-rgb))] sm:hidden"
+                className="h-3 w-3 shrink-0 fill-accent text-accent sm:hidden"
               />
             ) : null}
             {isCached ? (
@@ -152,10 +150,7 @@ export function TrackRow({
         {/* Desktop right indicators + Duration */}
         <span className="hidden shrink-0 items-center gap-2 sm:flex">
           {isFavorite ? (
-            <Heart
-              aria-label="Favorite"
-              className="h-3.5 w-3.5 fill-[rgb(var(--grace-accent-rgb))] text-[rgb(var(--grace-accent-rgb))]"
-            />
+            <Heart aria-label="Favorite" className="h-3.5 w-3.5 fill-accent text-accent" />
           ) : null}
           {isCached ? (
             <span title="Cached offline" aria-label="Cached offline" className="text-live/70">
@@ -179,9 +174,7 @@ export function TrackRow({
           <span
             className={cn(
               "flex h-5 w-5 items-center justify-center rounded-full border transition-colors",
-              isSelected
-                ? "border-transparent bg-[rgb(var(--grace-accent-rgb))] text-black"
-                : "border-white/30",
+              isSelected ? "border-transparent bg-accent text-white" : "border-edge-strong",
             )}
           >
             {isSelected ? <Check className="h-3.5 w-3.5 stroke-[2.5]" /> : null}
@@ -192,7 +185,7 @@ export function TrackRow({
           type="button"
           aria-label={`More actions for ${track.title}`}
           onClick={onOpenActions}
-          className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-ink-muted transition-colors hover:bg-white/[0.08] hover:text-ink"
+          className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-ink-muted transition-colors hover:bg-hover hover:text-ink"
         >
           <MoreVertical className="h-4 w-4" />
         </button>

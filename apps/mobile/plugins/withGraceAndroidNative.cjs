@@ -9,40 +9,14 @@ const {
   withMainActivity,
 } = require("expo/config-plugins");
 
-const CALLBACK_PROPERTY = `
-  // Routes predictive-back gestures to JS on Android 13-15, where react-native
-  // registers no OnBackPressedDispatcher callback of its own (it only does on
-  // Android 16+). Registered in onCreate; added by withGraceAndroidNative.
-  private val predictiveBackCompatCallback = object : OnBackPressedCallback(true) {
-    override fun handleOnBackPressed() {
-      isEnabled = false
-      onBackPressed()
-      isEnabled = true
-    }
-  }
-`;
-
 const EDGE_TO_EDGE_SETUP = `enableEdgeToEdge()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       window.isNavigationBarContrastEnforced = false
     }
     super.onCreate(null)`;
 
-const CALLBACK_REGISTRATION = `
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA) {
-      onBackPressedDispatcher.addCallback(this, predictiveBackCompatCallback)
-    }`;
-
-const INVOKE_DEFAULT_WRAPPER = `override fun invokeDefaultOnBackPressed() {
-    predictiveBackCompatCallback.isEnabled = false
-    try {
-      invokeDefaultOnBackPressedLegacy()
-    } finally {
-      predictiveBackCompatCallback.isEnabled = true
-    }
-  }
-
-  private fun invokeDefaultOnBackPressedLegacy() {`;
+const BRIDGE_REGISTRATION = `
+    GracePredictiveBackBridge.attach(this)`;
 
 function insertAfter(contents, anchor, insertion, description) {
   const index = contents.indexOf(anchor);
@@ -92,36 +66,20 @@ function withGraceMainActivity(config) {
       contents = contents.replace("super.onCreate(null)", EDGE_TO_EDGE_SETUP);
     }
 
-    if (predictiveBackEnabled && !contents.includes("predictiveBackCompatCallback")) {
-      if (!contents.includes("import androidx.activity.OnBackPressedCallback")) {
+    if (predictiveBackEnabled && !contents.includes("GracePredictiveBackBridge.attach(this)")) {
+      if (!contents.includes("import com.margelo.nitro.graceaudio.GracePredictiveBackBridge")) {
         contents = insertAfter(
           contents,
           "import android.os.Bundle",
-          "\nimport androidx.activity.OnBackPressedCallback",
+          "\nimport com.margelo.nitro.graceaudio.GracePredictiveBackBridge",
           "the android.os.Bundle import",
         );
       }
       contents = insertAfter(
         contents,
-        "class MainActivity : ReactActivity() {",
-        CALLBACK_PROPERTY,
-        "the MainActivity class declaration",
-      );
-      contents = insertAfter(
-        contents,
         "super.onCreate(null)",
-        CALLBACK_REGISTRATION,
+        BRIDGE_REGISTRATION,
         "the super.onCreate(null) call",
-      );
-
-      if (!contents.includes("override fun invokeDefaultOnBackPressed() {")) {
-        throw new Error(
-          "withGraceAndroidNative: could not find invokeDefaultOnBackPressed in MainActivity. Update the plugin anchors.",
-        );
-      }
-      contents = contents.replace(
-        "override fun invokeDefaultOnBackPressed() {",
-        INVOKE_DEFAULT_WRAPPER,
       );
     }
 

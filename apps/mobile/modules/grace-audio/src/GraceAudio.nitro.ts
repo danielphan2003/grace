@@ -59,4 +59,10 @@ export interface GraceAudio extends HybridObject<{ ios: "swift"; android: "kotli
   clearCache(): void;
   setSystemBarsStyle(isDark: boolean): void;
   onRemoteAction(listener: (action: string) => void): () => void;
+  getMaterialYouPaletteJson(): string;
+  extractArtworkPaletteJson(coverUrl: string, authHeader: string): Promise<string>;
+  setPredictiveBackMode(mode: string): void;
+  onPredictiveBackEvent(
+    listener: (phase: string, progress: number, edge: number) => void,
+  ): () => void;
 }

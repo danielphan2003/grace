@@ -5,12 +5,14 @@ import {
   DEFAULT_GRACE_THEME_ID,
   findActiveLyricPosition,
   type GraceAppearanceMode,
-  type GraceThemeId,
+  type GraceMobileThemeId,
+  type GraceThemeTokens,
   isGraceAppearanceMode,
-  isGraceThemeId,
+  isGraceMobileThemeId,
   type NetworkProfile,
   nextReconnectDelayMs,
   planLookaheadPrefetch,
+  type SongArtworkPalette,
 } from "@grace/client-runtime";
 import {
   type LyricsDocument,
@@ -52,13 +54,21 @@ export interface MobileWebSocketLike {
   close(): void;
 }
 
+export interface MaterialYouPalettes {
+  readonly light: GraceThemeTokens;
+  readonly dark: GraceThemeTokens;
+}
+
 export interface MobileGraceState {
   readonly serverUrl: string;
   readonly authToken: string;
   readonly connectionState: MobileConnectionState;
   readonly wsStatus: MobileWsStatus;
   readonly appearanceMode: GraceAppearanceMode;
-  readonly themeId: GraceThemeId;
+  readonly themeId: GraceMobileThemeId;
+  readonly matchSongColors: boolean;
+  readonly materialYouPalettes: MaterialYouPalettes | null;
+  readonly songPalette: SongArtworkPalette | null;
   readonly network: NetworkProfile;
   readonly query: string;
   readonly tracks: ReadonlyArray<Track>;
@@ -118,7 +128,9 @@ const META_SERVER_URL = "server_url";
 const META_AUTH_TOKEN = "auth_token";
 const META_APPEARANCE_MODE = "appearance_mode";
 const META_THEME_ID = "theme_id";
+const META_MATCH_SONG_COLORS = "match_song_colors";
 const META_LYRICS_PREFS = "lyrics_prefs";
+const META_LYRICS_OFFSET_PREFIX = "lyrics_offset:";
 const DEFAULT_MAX_CACHE_BYTES = 512 * 1024 * 1024;
 const EMPTY_LYRIC: ActiveLyricPosition = { lineIndex: -1, wordIndex: -1, wordProgress: 0 };
 const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -299,12 +311,14 @@ export class MobileGraceController {
   private unsubscribeRemoteAction: (() => void) | null = null;
   private rafId: number | null = null;
   private sleepTimeoutId: ReturnType<typeof setTimeout> | null = null;
+  private sleepFinishCurrentTrack = false;
   private wsReconnectTimeoutId: ReturnType<typeof setTimeout> | null = null;
   private ws: MobileWebSocketLike | null = null;
   private wsReconnectAttempt = 0;
   private wsSuspended = false;
   private pendingPkce: PendingPkceChallenge | null = null;
   private shuffleStep = 1;
+  private readonly songPaletteCache = new Map<string, SongArtworkPalette>();
   private state: MobileGraceState;
 
   constructor(deps: MobileGraceDeps) {
@@ -316,6 +330,9 @@ export class MobileGraceController {
       wsStatus: "disconnected",
       appearanceMode: "system",
       themeId: DEFAULT_GRACE_THEME_ID,
+      matchSongColors: false,
+      materialYouPalettes: null,
+      songPalette: null,
       network: "lan-wifi",
       query: "",
       tracks: [],
@@ -374,13 +391,34 @@ export class MobileGraceController {
       const savedAuthToken = this.deps.store.getMeta(META_AUTH_TOKEN) ?? "";
       const savedMode = this.deps.store.getMeta(META_APPEARANCE_MODE);
       const savedThemeId = this.deps.store.getMeta(META_THEME_ID);
+      const savedMatchSongColors = this.deps.store.getMeta(META_MATCH_SONG_COLORS) === "1";
       const savedLyricsPrefs = parseLyricsPrefs(this.deps.store.getMeta(META_LYRICS_PREFS));
       const appearanceMode: GraceAppearanceMode = isGraceAppearanceMode(savedMode)
         ? savedMode
         : "system";
-      const themeId: GraceThemeId = isGraceThemeId(savedThemeId)
+      const themeId: GraceMobileThemeId = isGraceMobileThemeId(savedThemeId)
         ? savedThemeId
         : DEFAULT_GRACE_THEME_ID;
+      let materialYouPalettes: MaterialYouPalettes | null = null;
+      try {
+        const rawMy = this.deps.audio.getMaterialYouPaletteJson();
+        if (rawMy.length > 0) {
+          const parsedMy = JSON.parse(rawMy) as {
+            readonly supported?: boolean;
+            readonly light?: GraceThemeTokens;
+            readonly dark?: GraceThemeTokens;
+          };
+          if (
+            parsedMy.supported === true &&
+            parsedMy.light !== undefined &&
+            parsedMy.dark !== undefined
+          ) {
+            materialYouPalettes = { light: parsedMy.light, dark: parsedMy.dark };
+          }
+        }
+      } catch {
+        // Material You is unavailable on non-Android or older API levels.
+      }
       const serverUrl =
         savedServerUrl !== undefined && savedServerUrl.trim().length > 0
           ? savedServerUrl.trim()
@@ -427,6 +465,8 @@ export class MobileGraceController {
         connectionState: savedAuthToken.trim().length > 0 ? "connecting" : "unauthenticated",
         appearanceMode,
         themeId,
+        matchSongColors: savedMatchSongColors,
+        materialYouPalettes,
         lyricsPrefs: savedLyricsPrefs,
         tracks,
         queue: restoredQueue,
@@ -439,8 +479,13 @@ export class MobileGraceController {
         syncCursor: cursor,
         currentIndex,
         currentTrack,
+        lyricsOffsetMs:
+          currentTrack !== null ? this.loadSavedTrackLyricsOffset(currentTrack.id) : 0,
         playback: snapshot,
       });
+      if (currentTrack !== null) {
+        void this.loadSongArtworkPalette(currentTrack);
+      }
     } catch (error) {
       this.setState({
         statusMessage: sanitizeErrorMessage(error, "Could not open local native store."),
@@ -565,7 +610,9 @@ export class MobileGraceController {
       this.persistQueueState(this.state.queue, activeIndex, this.state.queueSourceLabel);
     }
     if (trackChanged && nextTrack !== null) {
+      this.setState({ lyricsOffsetMs: this.loadSavedTrackLyricsOffset(nextTrack.id) });
       void this.loadLyrics(nextTrack);
+      void this.loadSongArtworkPalette(nextTrack);
     }
     this.ensureKaraokeClock(snapshot.state === "playing");
   }
@@ -817,7 +864,7 @@ export class MobileGraceController {
       this.wsReconnectAttempt = 0;
       this.setState({ wsStatus: "live", connectionState: "online" });
       if (message.syncCursor > this.state.syncCursor) {
-        void this.syncLibrary();
+        void this.syncLibrary({ silent: true });
       }
       if (this.state.queue.length === 0 && message.queue.trackIds.length > 0) {
         this.applyRemoteQueue(message.queue);
@@ -825,7 +872,7 @@ export class MobileGraceController {
       return;
     }
     if (message._tag === "LibraryUpdated") {
-      void this.syncLibrary();
+      void this.syncLibrary({ silent: true });
       return;
     }
     if (message._tag === "FavoritesUpdated") {
@@ -958,7 +1005,7 @@ export class MobileGraceController {
         if (wasSuspended || this.state.wsStatus === "disconnected") {
           void this.connectWebSocket();
         }
-        void this.syncLibrary();
+        void this.syncLibrary({ silent: true });
       }
     }
   }
@@ -1005,11 +1052,40 @@ export class MobileGraceController {
     this.pendingFavoriteRequests.add(req);
   }
 
+  private loadSavedTrackLyricsOffset(trackId: string): number {
+    try {
+      const raw = this.deps.store.getMeta(`${META_LYRICS_OFFSET_PREFIX}${trackId}`);
+      if (raw === undefined) return 0;
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) ? Math.max(-5_000, Math.min(5_000, Math.round(parsed))) : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  private persistTrackLyricsOffset(trackId: string, offsetMs: number): void {
+    try {
+      this.deps.store.setMeta(`${META_LYRICS_OFFSET_PREFIX}${trackId}`, String(offsetMs));
+    } catch {
+      // Ignore if store has not opened yet.
+    }
+  }
+
+  setLyricsOffsetMs(offsetMs: number): void {
+    const clamped = Number.isFinite(offsetMs)
+      ? Math.max(-5_000, Math.min(5_000, Math.round(offsetMs)))
+      : 0;
+    this.state = { ...this.state, lyricsOffsetMs: clamped };
+    if (this.state.currentTrack !== null) {
+      this.persistTrackLyricsOffset(this.state.currentTrack.id, clamped);
+    }
+    this.sampleKaraokeClock();
+  }
+
   adjustLyricsOffset(deltaMs: number): void {
     const nextOffset =
       deltaMs === 0 ? 0 : Math.max(-5_000, Math.min(5_000, this.state.lyricsOffsetMs + deltaMs));
-    this.state = { ...this.state, lyricsOffsetMs: nextOffset };
-    this.sampleKaraokeClock();
+    this.setLyricsOffsetMs(nextOffset);
   }
 
   updateLyricsPrefs(patch: Partial<MobileLyricsPrefs>): void {
@@ -1058,12 +1134,75 @@ export class MobileGraceController {
     }
   }
 
-  setThemeId(themeId: GraceThemeId): void {
+  setThemeId(themeId: GraceMobileThemeId): void {
     this.setState({ themeId });
     try {
       this.deps.store.setMeta(META_THEME_ID, themeId);
     } catch {
       // Ignore if store has not opened yet.
+    }
+  }
+
+  setMatchSongColors(enabled: boolean): void {
+    this.setState({ matchSongColors: enabled });
+    try {
+      this.deps.store.setMeta(META_MATCH_SONG_COLORS, enabled ? "1" : "0");
+    } catch {
+      // Ignore if store has not opened yet.
+    }
+    if (enabled && this.state.currentTrack !== null && this.state.songPalette === null) {
+      void this.loadSongArtworkPalette(this.state.currentTrack);
+    }
+  }
+
+  setPredictiveBackMode(mode: "system" | "card" | "none"): void {
+    try {
+      this.deps.audio.setPredictiveBackMode(mode);
+    } catch {
+      // Ignore on environments without native predictive back bridge.
+    }
+  }
+
+  onPredictiveBackEvent(
+    listener: (phase: string, progress: number, edge: number) => void,
+  ): () => void {
+    try {
+      return this.deps.audio.onPredictiveBackEvent(listener);
+    } catch {
+      return () => undefined;
+    }
+  }
+
+  private async loadSongArtworkPalette(track: Track): Promise<void> {
+    const hash = track.coverHash?.trim();
+    if (hash === undefined || hash.length === 0) {
+      if (this.state.currentTrack?.id === track.id) {
+        this.setState({ songPalette: null });
+      }
+      return;
+    }
+    const cached = this.songPaletteCache.get(hash);
+    if (cached !== undefined) {
+      if (this.state.currentTrack?.id === track.id) {
+        this.setState({ songPalette: cached });
+      }
+      return;
+    }
+    const baseUrl = normalizeServerUrl(this.state.serverUrl);
+    if (baseUrl.length === 0) return;
+    const coverUrl = `${baseUrl}/api/covers/${encodeURIComponent(hash)}`;
+    const authHeader =
+      this.state.authToken.trim().length > 0 ? `Bearer ${this.state.authToken.trim()}` : "";
+    try {
+      const raw = await this.deps.audio.extractArtworkPaletteJson(coverUrl, authHeader);
+      if (raw.length === 0) return;
+      const parsed = JSON.parse(raw) as SongArtworkPalette;
+      this.songPaletteCache.set(hash, parsed);
+      if (this.state.currentTrack?.id === track.id) {
+        this.setState({ songPalette: parsed });
+      }
+    } catch {
+      // Fall back cleanly to deterministic cover palette.
     }
   }
 
@@ -1075,11 +1214,15 @@ export class MobileGraceController {
     }
   }
 
-  setSleepTimer(setting: number | "end-of-track" | null): void {
+  setSleepTimer(
+    setting: number | "end-of-track" | null,
+    options?: { readonly finishCurrentTrack?: boolean },
+  ): void {
     if (this.sleepTimeoutId !== null) {
       clearTimeout(this.sleepTimeoutId);
       this.sleepTimeoutId = null;
     }
+    this.sleepFinishCurrentTrack = options?.finishCurrentTrack === true;
     if (setting === null) {
       this.setState({ sleepTimerMode: "off", sleepTimerMinutes: null });
       return;
@@ -1092,10 +1235,17 @@ export class MobileGraceController {
       });
       return;
     }
-    const minutes = Math.max(1, setting);
+    const minutes = Math.max(1, Math.round(setting));
     const ms = minutes * 60_000;
     this.sleepTimeoutId = setTimeout(() => {
       this.sleepTimeoutId = null;
+      if (this.sleepFinishCurrentTrack && this.state.playback.state === "playing") {
+        this.setState({
+          sleepTimerMode: "end-of-track",
+          sleepTimerMinutes: null,
+        });
+        return;
+      }
       this.deps.audio.pause();
       this.setState({
         sleepTimerMode: "off",
@@ -1106,7 +1256,9 @@ export class MobileGraceController {
     this.setState({
       sleepTimerMode: "timed",
       sleepTimerMinutes: minutes,
-      statusMessage: `Sleep timer set for ${minutes} min.`,
+      statusMessage: this.sleepFinishCurrentTrack
+        ? `Sleep timer set for ${minutes} min (finish current track).`
+        : `Sleep timer set for ${minutes} min.`,
     });
   }
 
@@ -1232,10 +1384,13 @@ export class MobileGraceController {
     }
   }
 
-  async syncLibrary(): Promise<void> {
+  async syncLibrary(options?: { readonly silent?: boolean }): Promise<void> {
     if (this.state.isSyncing) return;
+    const silent = options?.silent === true;
     const baseUrl = normalizeServerUrl(this.state.serverUrl);
-    this.setState({ isSyncing: true, statusMessage: "Syncing library deltas..." });
+    this.setState(
+      silent ? { isSyncing: true } : { isSyncing: true, statusMessage: "Syncing library..." },
+    );
 
     try {
       if (this.pendingFavoriteRequests.size > 0) {
@@ -1315,13 +1470,17 @@ export class MobileGraceController {
         favoriteIds,
         trackCount,
         syncCursor: cursor,
-        statusMessage: `Synced ${totalUpserted} updated, ${totalRemoved} removed (${trackCount} local).`,
+        ...(silent
+          ? {}
+          : {
+              statusMessage: `Synced ${totalUpserted} updated, ${totalRemoved} removed (${trackCount} local).`,
+            }),
       });
     } catch (error) {
       this.setState({
         isSyncing: false,
         connectionState: this.state.connectionState === "auth-expired" ? "auth-expired" : "offline",
-        statusMessage: sanitizeErrorMessage(error, "Library sync failed."),
+        ...(silent ? {} : { statusMessage: sanitizeErrorMessage(error, "Library sync failed.") }),
       });
     }
   }
@@ -1404,13 +1563,14 @@ export class MobileGraceController {
       currentTrack: track,
       lyrics: null,
       activeLyric: EMPTY_LYRIC,
-      lyricsOffsetMs: 0,
+      lyricsOffsetMs: this.loadSavedTrackLyricsOffset(track.id),
     });
     this.persistQueueState(nextQueue, startIndex, sourceLabel);
 
     await this.deps.audio.loadQueue(items, startIndex);
     this.deps.audio.play();
     void this.loadLyrics(track);
+    void this.loadSongArtworkPalette(track);
 
     const plan = planLookaheadPrefetch({
       queue: list,

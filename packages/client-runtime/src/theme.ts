@@ -1,10 +1,26 @@
 export type GraceAppearanceMode = "system" | "light" | "dark";
 export type GraceResolvedAppearance = "light" | "dark";
 export type GraceThemeId = "t3-code" | "t3-chat" | "iris" | "ocean" | "grove" | "ember";
+export type GraceMobileThemeId = GraceThemeId | "material-you";
 
 export type GraceUniwindThemeName =
   | GraceResolvedAppearance
-  | `${Exclude<GraceThemeId, "t3-code">}-${GraceResolvedAppearance}`;
+  | `${Exclude<GraceThemeId, "t3-code">}-${GraceResolvedAppearance}`
+  | `dynamic-${GraceResolvedAppearance}`;
+
+export interface SongArtworkPalette {
+  readonly backdropTopHex: string;
+  readonly backdropMidHex: string;
+  readonly backdropBottomHex: string;
+  readonly accentHex: string;
+  readonly accentOnHex: string;
+  readonly surfaceHex: string;
+  readonly elevatedHex: string;
+  readonly groupedCardHex: string;
+  readonly lightAccentHex: string;
+  readonly lightCanvasHex: string;
+  readonly lightSurfaceHex: string;
+}
 
 export interface GraceThemeTokens {
   readonly canvas: string;
@@ -309,12 +325,19 @@ export const GRACE_BUILT_IN_THEMES: ReadonlyArray<GraceThemePreset> = [
 
 export const GRACE_EXTRA_UNIWIND_THEMES: ReadonlyArray<
   Exclude<GraceUniwindThemeName, "light" | "dark">
-> = GRACE_BUILT_IN_THEMES.flatMap((theme) =>
-  theme.id === "t3-code" ? [] : ([`${theme.id}-light`, `${theme.id}-dark`] as const),
-);
+> = [
+  ...GRACE_BUILT_IN_THEMES.flatMap((theme) =>
+    theme.id === "t3-code" ? [] : ([`${theme.id}-light`, `${theme.id}-dark`] as const),
+  ),
+  "dynamic-light",
+  "dynamic-dark",
+];
 
 export const isGraceThemeId = (value: unknown): value is GraceThemeId =>
   typeof value === "string" && GRACE_BUILT_IN_THEMES.some((theme) => theme.id === value);
+
+export const isGraceMobileThemeId = (value: unknown): value is GraceMobileThemeId =>
+  value === "material-you" || isGraceThemeId(value);
 
 export const isGraceAppearanceMode = (value: unknown): value is GraceAppearanceMode =>
   value === "system" || value === "light" || value === "dark";
@@ -466,3 +489,96 @@ export const getNativeThemeTokens = (
     scrubberFill: themeColorToNativeColor(raw.scrubberFill),
   };
 };
+
+const mixHexColors = (aHex: string, bHex: string, weightA: number): string => {
+  const a = parseCssColorToRgba(aHex);
+  const b = parseCssColorToRgba(bHex);
+  if (a === null || b === null) return aHex;
+  const w = Math.min(1, Math.max(0, weightA));
+  return rgbaToCss([
+    clampByte(a[0] * w + b[0] * (1 - w)),
+    clampByte(a[1] * w + b[1] * (1 - w)),
+    clampByte(a[2] * w + b[2] * (1 - w)),
+    1,
+  ]);
+};
+
+const hexWithAlpha = (hex: string, alpha: number): string => {
+  const parsed = parseCssColorToRgba(hex);
+  if (parsed === null) return hex;
+  return rgbaToCss([parsed[0], parsed[1], parsed[2], Math.min(1, Math.max(0, alpha))]);
+};
+
+export const buildSongTintedThemeTokens = (
+  base: GraceThemeTokens,
+  song: SongArtworkPalette,
+  appearance: GraceResolvedAppearance,
+): GraceThemeTokens => {
+  if (appearance === "dark") {
+    const canvas = mixHexColors(song.backdropBottomHex, "#07080a", 0.55);
+    const surface = mixHexColors(song.surfaceHex, "#121316", 0.6);
+    const elevated = mixHexColors(song.elevatedHex, "#181a1e", 0.65);
+    const card = mixHexColors(song.groupedCardHex, "#15171b", 0.68);
+    return {
+      ...base,
+      canvas,
+      sidebar: surface,
+      deck: mixHexColors(song.backdropBottomHex, "#0b0c0e", 0.62),
+      surface,
+      elevated,
+      card,
+      hover: hexWithAlpha(song.accentHex, 0.1),
+      active: hexWithAlpha(song.accentHex, 0.18),
+      border: hexWithAlpha(song.accentHex, 0.14),
+      borderStrong: hexWithAlpha(song.accentHex, 0.24),
+      accent: song.accentHex,
+      accentSoft: hexWithAlpha(song.accentHex, 0.2),
+      scrubberFill: song.accentHex,
+    };
+  }
+
+  const canvas = mixHexColors(song.lightCanvasHex, "#fbfbfb", 0.58);
+  const surface = mixHexColors(song.lightSurfaceHex, "#f2f3f5", 0.58);
+  const elevated = mixHexColors(song.lightCanvasHex, "#ffffff", 0.35);
+  return {
+    ...base,
+    canvas,
+    sidebar: surface,
+    deck: mixHexColors(song.lightCanvasHex, "#f8f8fa", 0.55),
+    surface,
+    elevated,
+    card: elevated,
+    hover: hexWithAlpha(song.lightAccentHex, 0.08),
+    active: hexWithAlpha(song.lightAccentHex, 0.14),
+    border: hexWithAlpha(song.lightAccentHex, 0.16),
+    borderStrong: hexWithAlpha(song.lightAccentHex, 0.26),
+    accent: song.lightAccentHex,
+    accentSoft: hexWithAlpha(song.lightAccentHex, 0.14),
+    scrubberFill: song.lightAccentHex,
+  };
+};
+
+export const tokensToUniwindVariables = (
+  tokens: GraceThemeTokens,
+  groupedCardColor?: string,
+): Record<string, string> => ({
+  "--color-canvas": tokens.canvas,
+  "--color-sidebar": tokens.sidebar,
+  "--color-deck": tokens.deck,
+  "--color-surface": tokens.surface,
+  "--color-elevated": tokens.elevated,
+  "--color-card": tokens.card,
+  "--color-grouped-card": groupedCardColor ?? tokens.card,
+  "--color-hover": tokens.hover,
+  "--color-active": tokens.active,
+  "--color-edge": tokens.border,
+  "--color-edge-strong": tokens.borderStrong,
+  "--color-ink": tokens.ink,
+  "--color-ink-secondary": tokens.inkSecondary,
+  "--color-ink-muted": tokens.inkMuted,
+  "--color-live": tokens.live,
+  "--color-accent": tokens.accent,
+  "--color-accent-soft": tokens.accentSoft,
+  "--color-scrubber-track": tokens.scrubberTrack,
+  "--color-scrubber-fill": tokens.scrubberFill,
+});

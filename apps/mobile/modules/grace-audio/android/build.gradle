@@ -54,7 +54,9 @@ android {
 dependencies {
   implementation 'com.facebook.react:react-android'
   implementation project(':react-native-nitro-modules')
+  implementation 'androidx.activity:activity-ktx:1.13.0'
   implementation 'androidx.core:core-ktx:1.18.0'
+  implementation 'androidx.palette:palette-ktx:1.0.0'
   implementation 'androidx.media3:media3-exoplayer:1.5.1'
   implementation 'androidx.media3:media3-session:1.5.1'
   implementation 'androidx.media3:media3-datasource:1.5.1'

@@ -4,11 +4,10 @@ import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { Image } from "expo-image";
 import {
   ChevronDown,
+  Gauge,
   Heart,
   ListMusic,
-  Maximize2,
   MicVocal,
-  Minimize2,
   Moon,
   MoreVertical,
   Pause,
@@ -41,7 +40,7 @@ import { KaraokeLyrics } from "../components/KaraokeLyrics.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
 import { WaveformScrubber } from "../components/WaveformScrubber.tsx";
 import { impactMedium, tickLight } from "../lib/haptics.ts";
-import { buildAlbumKey, formatPlaybackRate } from "../lib/library.ts";
+import { buildAlbumKey } from "../lib/library.ts";
 import { TABULAR_NUMS_STYLE } from "../lib/typography.ts";
 import { useGraceApp } from "../navigation/GraceAppContext.tsx";
 import type { GraceRootStackParamList } from "../navigation/types.ts";
@@ -59,18 +58,18 @@ export function NowPlayingScreen() {
     openDsp,
     openSleepTimer,
     openSpeedSheet,
+    openLyricsOffset,
   } = useGraceApp();
 
-  const [inlineLyricsOpen, setInlineLyricsOpen] = useState(false);
-  const [fullLyricsOpen, setFullLyricsOpen] = useState(false);
+  const [lyricsVisible, setLyricsVisible] = useState(false);
+  const [heroBounds, setHeroBounds] = useState<{
+    readonly width: number;
+    readonly height: number;
+  }>({ width: 0, height: 0 });
 
   const translateY = useSharedValue(0);
 
   const dismissScreen = () => {
-    if (fullLyricsOpen) {
-      setFullLyricsOpen(false);
-      return;
-    }
     navigation.goBack();
   };
 
@@ -105,12 +104,19 @@ export function NowPlayingScreen() {
     track !== null
       ? track.codec === "flac"
         ? sampleRateLabel !== null
-          ? `Lossless · ${sampleRateLabel}`
+          ? `FLAC · ${sampleRateLabel}`
           : "Lossless"
         : track.codec.toUpperCase()
       : null;
 
-  const palette = coverGradientPalette(track?.album ?? track?.title ?? "Grace");
+  const fallbackPalette = coverGradientPalette(track?.album ?? track?.title ?? "Grace");
+  const songPalette = state.songPalette;
+  const backdropTop = songPalette?.backdropTopHex ?? fallbackPalette.backdropHex;
+  const backdropMid = songPalette?.backdropMidHex ?? "#14161a";
+  const backdropBottom = songPalette?.backdropBottomHex ?? "#0a0b0e";
+  const accentHex = songPalette?.accentHex ?? fallbackPalette.accentHex;
+  const accentOnHex = songPalette?.accentOnHex ?? "#09090b";
+
   const coverUri = buildCoverUri(state.serverUrl, track?.coverHash);
   const headers = buildAuthHeaders(state.authToken);
   const activeListLength = Math.max(state.queue.length, state.tracks.length);
@@ -118,7 +124,11 @@ export function NowPlayingScreen() {
     track !== null && (state.repeatMode !== "off" || state.currentIndex < activeListLength - 1);
 
   const screenWidth = Dimensions.get("window").width;
-  const artworkSize = Math.min(344, Math.max(236, screenWidth - 48));
+  const maxArtworkWidth = Math.max(260, screenWidth - 32);
+  const artworkSize =
+    heroBounds.width > 0 && heroBounds.height > 0
+      ? Math.max(240, Math.min(heroBounds.width, heroBounds.height - 8, maxArtworkWidth))
+      : maxArtworkWidth;
 
   const navigateToArtist = () => {
     if (track === null) return;
@@ -132,252 +142,225 @@ export function NowPlayingScreen() {
     navigation.replace("AlbumDetail", { albumKey: buildAlbumKey(track.album, track.artist) });
   };
 
-  const topChrome = (
-    <View>
-      <View className="items-center pt-2 pb-1">
-        <View className="h-1 w-10 rounded-full bg-white/30" />
-      </View>
-
-      <View className="h-12 flex-row items-center justify-between px-3">
-        <RowPressable
-          accessibilityRole="button"
-          accessibilityLabel="Close now playing"
-          haptic="light"
-          onPress={dismissScreen}
-          className="h-12 w-12 items-center justify-center rounded-full"
-        >
-          <ChevronDown size={24} color="rgba(255,255,255,0.9)" strokeWidth={2} />
-        </RowPressable>
-
-        <Text numberOfLines={1} className="max-w-[48%] font-grace-medium text-xs text-white/65">
-          {fullLyricsOpen ? "Synced lyrics" : state.queueSourceLabel}
-        </Text>
-
-        <View className="flex-row items-center" style={{ gap: 4 }}>
-          <RowPressable
-            accessibilityRole="button"
-            accessibilityLabel="Playback speed"
-            haptic="light"
-            onPress={openSpeedSheet}
-            className="h-10 min-w-[48px] items-center justify-center rounded-full bg-white/12 px-3"
-          >
-            <Text style={TABULAR_NUMS_STYLE} className="font-grace-bold text-2xs text-white">
-              {formatPlaybackRate(state.playbackRate)}
-            </Text>
-          </RowPressable>
-
-          {inlineLyricsOpen || fullLyricsOpen ? (
-            <RowPressable
-              accessibilityRole="button"
-              accessibilityLabel={fullLyricsOpen ? "Exit full-screen lyrics" : "Expand lyrics"}
-              haptic="light"
-              onPress={() => setFullLyricsOpen((prev) => !prev)}
-              className="h-12 w-12 items-center justify-center rounded-full"
-            >
-              {fullLyricsOpen ? (
-                <Minimize2 size={18} color="rgba(255,255,255,0.9)" strokeWidth={1.9} />
-              ) : (
-                <Maximize2 size={18} color="rgba(255,255,255,0.9)" strokeWidth={1.9} />
-              )}
-            </RowPressable>
-          ) : null}
-        </View>
-      </View>
-    </View>
-  );
+  const hasCustomSpeed = Math.abs(state.playbackRate - 1) >= 0.01;
 
   return (
     <Animated.View
       style={[
         {
           flex: 1,
-          backgroundColor: "#09090b",
-          paddingTop: insets.top + 2,
-          paddingBottom: Math.max(insets.bottom, 12),
+          backgroundColor: backdropBottom,
         },
         containerAnimatedStyle,
       ]}
       className="relative overflow-hidden"
     >
-      {/* Atmospheric ambient radial gradient glow */}
-      <Svg
-        width="100%"
-        height="100%"
-        viewBox="0 0 100 100"
-        preserveAspectRatio="none"
-        style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-      >
-        <Defs>
-          <RadialGradient id="npGlowTop" cx="25%" cy="18%" r="68%">
-            <Stop offset="0%" stopColor={palette.backdropHex} stopOpacity="0.92" />
-            <Stop offset="100%" stopColor="#09090b" stopOpacity="0" />
-          </RadialGradient>
-          <RadialGradient id="npGlowBot" cx="82%" cy="85%" r="65%">
-            <Stop offset="0%" stopColor={palette.backdropHex} stopOpacity="0.54" />
-            <Stop offset="100%" stopColor="#09090b" stopOpacity="0" />
-          </RadialGradient>
-          <LinearGradient id="npScrim" x1="0%" y1="0%" x2="0%" y2="100%">
-            <Stop offset="0%" stopColor="#09090b" stopOpacity="0.28" />
-            <Stop offset="48%" stopColor="#09090b" stopOpacity="0.22" />
-            <Stop offset="100%" stopColor="#09090b" stopOpacity="0.78" />
-          </LinearGradient>
-        </Defs>
-        <Rect x="0" y="0" width="100" height="100" fill="#09090b" />
-        <Rect x="0" y="0" width="100" height="100" fill="url(#npGlowTop)" />
-        <Rect x="0" y="0" width="100" height="100" fill="url(#npGlowBot)" />
-      </Svg>
-
-      {/* Richer blurred cover backdrop */}
-      {coverUri !== null ? (
-        <Image
-          source={headers !== undefined ? { uri: coverUri, headers } : { uri: coverUri }}
-          blurRadius={60}
-          contentFit="cover"
-          style={{
-            position: "absolute",
-            top: -48,
-            left: -48,
-            right: -48,
-            bottom: -48,
-            opacity: 0.54,
-          }}
-        />
-      ) : null}
-
-      {/* Softer readability scrim */}
-      <Svg
-        width="100%"
-        height="100%"
-        viewBox="0 0 100 100"
-        preserveAspectRatio="none"
-        style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+      {/* Full-bleed edge-to-edge per-song tonal backdrop (under status bar & gesture bar) */}
+      <View
         pointerEvents="none"
+        style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
       >
-        <Rect x="0" y="0" width="100" height="100" fill="url(#npScrim)" />
-      </Svg>
+        <Svg
+          width="100%"
+          height="100%"
+          viewBox="0 0 100 100"
+          preserveAspectRatio="none"
+          style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+        >
+          <Defs>
+            <LinearGradient id="npBaseWash" x1="0%" y1="0%" x2="0%" y2="100%">
+              <Stop offset="0%" stopColor={backdropTop} stopOpacity="1" />
+              <Stop offset="48%" stopColor={backdropMid} stopOpacity="1" />
+              <Stop offset="100%" stopColor={backdropBottom} stopOpacity="1" />
+            </LinearGradient>
+            <RadialGradient id="npAccentBloom" cx="30%" cy="22%" r="72%">
+              <Stop offset="0%" stopColor={accentHex} stopOpacity="0.26" />
+              <Stop offset="100%" stopColor={backdropTop} stopOpacity="0" />
+            </RadialGradient>
+          </Defs>
+          <Rect x="0" y="0" width="100" height="100" fill="url(#npBaseWash)" />
+          <Rect x="0" y="0" width="100" height="100" fill="url(#npAccentBloom)" />
+        </Svg>
 
-      {/* Top Bar (always pulls down to dismiss) */}
-      <GestureDetector gesture={pullDownGesture}>
-        <View className="z-10">{topChrome}</View>
-      </GestureDetector>
+        {coverUri !== null ? (
+          <Image
+            source={headers !== undefined ? { uri: coverUri, headers } : { uri: coverUri }}
+            blurRadius={72}
+            contentFit="cover"
+            style={{
+              position: "absolute",
+              top: -40,
+              left: -40,
+              right: -40,
+              bottom: -40,
+              opacity: 0.24,
+            }}
+          />
+        ) : null}
 
-      {/* Hero Slot: Artwork OR Karaoke Lyrics */}
-      <View className="z-10 flex-1 justify-center px-5">
-        {inlineLyricsOpen || fullLyricsOpen ? (
-          <Animated.View
-            key="lyrics-hero"
-            entering={FadeIn.duration(180)}
-            exiting={FadeOut.duration(140)}
-            className="flex-1"
-          >
-            <KaraokeLyrics
-              lyrics={state.lyrics}
-              activeLyric={state.activeLyric}
-              accentColor={palette.accentHex}
-              prefs={state.lyricsPrefs}
-              lyricsOffsetMs={state.lyricsOffsetMs}
-              fullScreen={fullLyricsOpen}
-              onSeekToMs={(ms) => controller.seekTo(ms)}
-              onAdjustLyricsOffset={(delta) => controller.adjustLyricsOffset(delta)}
-            />
-          </Animated.View>
-        ) : (
-          <GestureDetector gesture={pullDownGesture}>
-            <Animated.View
-              key="artwork-hero"
-              entering={FadeIn.duration(180)}
-              exiting={FadeOut.duration(140)}
-              className="items-center justify-center py-2"
-            >
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Show synced lyrics"
-                onPress={() => {
-                  tickLight();
-                  setInlineLyricsOpen(true);
-                }}
-                style={{
-                  width: artworkSize,
-                  height: artworkSize,
-                  shadowColor: "#000000",
-                  shadowOffset: { width: 0, height: 14 },
-                  shadowOpacity: 0.38,
-                  shadowRadius: 24,
-                  elevation: 12,
-                }}
-                className="overflow-hidden rounded-2xl bg-[#141418] active:opacity-95"
-              >
-                <CoverArt
-                  serverUrl={state.serverUrl}
-                  authToken={state.authToken}
-                  coverHash={track?.coverHash}
-                  seedText={track?.album ?? track?.title ?? "Grace"}
-                  size={artworkSize}
-                  monogramClassName="text-6xl"
-                />
-              </Pressable>
-            </Animated.View>
-          </GestureDetector>
-        )}
+        {/* Self-contained scrim SVG with its own Defs so gradient always resolves cleanly */}
+        <Svg
+          width="100%"
+          height="100%"
+          viewBox="0 0 100 100"
+          preserveAspectRatio="none"
+          style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+        >
+          <Defs>
+            <LinearGradient id="npReadabilityScrim" x1="0%" y1="0%" x2="0%" y2="100%">
+              <Stop offset="0%" stopColor={backdropTop} stopOpacity="0.22" />
+              <Stop offset="50%" stopColor={backdropMid} stopOpacity="0.34" />
+              <Stop offset="100%" stopColor={backdropBottom} stopOpacity="0.72" />
+            </LinearGradient>
+          </Defs>
+          <Rect x="0" y="0" width="100" height="100" fill="url(#npReadabilityScrim)" />
+        </Svg>
       </View>
 
-      {/* Bottom Unified Control Stack */}
-      {!fullLyricsOpen ? (
-        <View className="z-10 shrink-0 px-5 pt-2">
-          {/* Title + Tappable Artist/Album + Quality Pill + Favorite + More */}
-          <View className="flex-row items-start justify-between" style={{ gap: 8 }}>
+      {/* Foreground Content with Safe Area Insets */}
+      <View
+        style={{
+          flex: 1,
+          paddingTop: insets.top + 2,
+          paddingBottom: Math.max(insets.bottom, 10),
+        }}
+      >
+        {/* Whisper-quiet Top Bar (pulls down to dismiss; zero cluttered pills) */}
+        <GestureDetector gesture={pullDownGesture}>
+          <View className="z-10 shrink-0">
+            <View className="items-center pt-1.5 pb-0.5">
+              <View className="h-1 w-9 rounded-full bg-white/25" />
+            </View>
+            <View className="h-11 flex-row items-center justify-between px-3">
+              <RowPressable
+                accessibilityRole="button"
+                accessibilityLabel="Close now playing"
+                haptic="light"
+                onPress={dismissScreen}
+                className="h-11 w-11 items-center justify-center rounded-full"
+              >
+                <ChevronDown size={22} color="rgba(255,255,255,0.85)" strokeWidth={2} />
+              </RowPressable>
+
+              <Text
+                numberOfLines={1}
+                className="max-w-[60%] font-grace-medium text-xs text-white/60"
+              >
+                {state.queueSourceLabel}
+              </Text>
+
+              <View className="h-11 w-11" />
+            </View>
+          </View>
+        </GestureDetector>
+
+        {/* Locked Hero Region: Big Album Cover OR In-Place Lyrics (zero shift below!) */}
+        <View
+          onLayout={(event) => {
+            const { width, height } = event.nativeEvent.layout;
+            if (
+              Math.abs(width - heroBounds.width) > 2 ||
+              Math.abs(height - heroBounds.height) > 2
+            ) {
+              setHeroBounds({ width, height });
+            }
+          }}
+          className="z-10 flex-1 justify-center px-4"
+        >
+          {lyricsVisible ? (
+            <Animated.View
+              key="lyrics-hero"
+              entering={FadeIn.duration(180)}
+              exiting={FadeOut.duration(140)}
+              className="flex-1 px-1"
+            >
+              <KaraokeLyrics
+                lyrics={state.lyrics}
+                activeLyric={state.activeLyric}
+                accentColor={accentHex}
+                prefs={state.lyricsPrefs}
+                lyricsOffsetMs={state.lyricsOffsetMs}
+                onSeekToMs={(ms) => controller.seekTo(ms)}
+                onOpenOffsetDialog={openLyricsOffset}
+              />
+            </Animated.View>
+          ) : (
+            <GestureDetector gesture={pullDownGesture}>
+              <Animated.View
+                key="artwork-hero"
+                entering={FadeIn.duration(180)}
+                exiting={FadeOut.duration(140)}
+                className="flex-1 items-center justify-center"
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Show synced lyrics"
+                  onPress={() => {
+                    tickLight();
+                    setLyricsVisible(true);
+                  }}
+                  style={{
+                    width: artworkSize,
+                    height: artworkSize,
+                    shadowColor: "#000000",
+                    shadowOffset: { width: 0, height: 16 },
+                    shadowOpacity: 0.36,
+                    shadowRadius: 24,
+                    elevation: 12,
+                  }}
+                  className="overflow-hidden rounded-[20px] bg-black/25 active:opacity-95"
+                >
+                  <CoverArt
+                    serverUrl={state.serverUrl}
+                    authToken={state.authToken}
+                    coverHash={track?.coverHash}
+                    seedText={track?.album ?? track?.title ?? "Grace"}
+                    size={artworkSize}
+                    monogramClassName="text-6xl"
+                  />
+                </Pressable>
+              </Animated.View>
+            </GestureDetector>
+          )}
+        </View>
+
+        {/* Rock-Solid Bottom Control Stack (never moves when switching Artwork <-> Lyrics) */}
+        <View className="z-10 shrink-0 px-5 pt-3">
+          {/* Title + Tappable Artist/Album + Favorite + More */}
+          <View className="flex-row items-center justify-between" style={{ gap: 8 }}>
             <View className="min-w-0 flex-1">
               <Text
-                numberOfLines={inlineLyricsOpen ? 1 : 2}
-                className={
-                  inlineLyricsOpen
-                    ? "font-grace-bold text-base tracking-tight text-white"
-                    : "font-grace-bold text-title tracking-tight text-white"
-                }
+                numberOfLines={1}
+                className="font-grace-bold text-title tracking-tight text-white"
               >
                 {track?.title ?? "Nothing playing"}
               </Text>
 
-              <View className="mt-1 flex-row flex-wrap items-center" style={{ gap: 8 }}>
+              <View className="mt-1 flex-row items-center" style={{ gap: 6 }}>
                 <Pressable
                   accessibilityRole="button"
                   disabled={track === null}
                   onPress={navigateToArtist}
                   hitSlop={6}
-                  className="active:opacity-75"
+                  className="shrink active:opacity-75"
                 >
-                  <Text numberOfLines={1} className="font-grace-medium text-sm text-white/85">
+                  <Text numberOfLines={1} className="font-grace-medium text-sm text-white/80">
                     {track?.artist ?? "Choose a song"}
                   </Text>
                 </Pressable>
-
-                {qualityBadge !== null ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Audio quality: ${qualityBadge}`}
-                    onPress={() => {
-                      tickLight();
-                      openDsp();
-                    }}
-                    className="rounded-full bg-white/14 px-2.5 py-0.5 active:bg-white/25"
-                  >
-                    <Text className="font-grace-medium text-3xs text-white/85">{qualityBadge}</Text>
-                  </Pressable>
-                ) : null}
               </View>
 
-              {track !== null && !inlineLyricsOpen ? (
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={navigateToAlbum}
-                  hitSlop={6}
-                  className="mt-0.5 self-start active:opacity-75"
-                >
-                  <Text numberOfLines={1} className="text-xs text-white/55">
-                    {track.album}
-                  </Text>
-                </Pressable>
-              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                disabled={track === null}
+                onPress={navigateToAlbum}
+                hitSlop={6}
+                className="mt-0.5 self-start active:opacity-75"
+              >
+                <Text numberOfLines={1} className="text-xs text-white/55">
+                  {track?.album ?? " "}
+                </Text>
+              </Pressable>
             </View>
 
             <View className="flex-row items-center">
@@ -388,12 +371,12 @@ export function NowPlayingScreen() {
                 onPress={() => {
                   if (track !== null) controller.toggleFavorite(track.id);
                 }}
-                className="h-12 w-12 items-center justify-center rounded-full"
+                className="h-11 w-11 items-center justify-center rounded-full"
               >
                 <Heart
                   size={21}
-                  color={isFavorite ? palette.accentHex : "rgba(255,255,255,0.8)"}
-                  fill={isFavorite ? palette.accentHex : "none"}
+                  color={isFavorite ? accentHex : "rgba(255,255,255,0.8)"}
+                  fill={isFavorite ? accentHex : "none"}
                   strokeWidth={1.9}
                 />
               </RowPressable>
@@ -402,44 +385,56 @@ export function NowPlayingScreen() {
                 accessibilityLabel="More actions"
                 haptic="light"
                 onPress={() => {
-                  if (track !== null) openTrackActions(track);
+                  if (track !== null) openTrackActions(track, { fromNowPlaying: true });
                 }}
-                className="h-12 w-12 items-center justify-center rounded-full"
+                className="h-11 w-11 items-center justify-center rounded-full"
               >
-                <MoreVertical size={21} color="rgba(255,255,255,0.8)" strokeWidth={1.9} />
+                <MoreVertical size={20} color="rgba(255,255,255,0.8)" strokeWidth={1.9} />
               </RowPressable>
             </View>
           </View>
 
-          {/* Waveform Scrubber + Flanking Tabular Timestamps */}
-          <View className={inlineLyricsOpen ? "mt-2" : "mt-3"}>
+          {/* Waveform Scrubber + Timestamps + Subtle Codec Readout */}
+          <View className="mt-3">
             <WaveformScrubber
               seed={track?.id ?? "grace-idle"}
               value={state.playback.positionMs}
               max={Math.max(1, state.playback.durationMs || track?.durationMs || 1)}
-              accentColor={palette.accentHex}
+              accentColor={accentHex}
               disabled={track === null}
-              compact={inlineLyricsOpen}
               onChange={(ms) => controller.seekTo(ms)}
             />
             <View className="mt-0.5 flex-row items-center justify-between px-1">
-              <Text style={TABULAR_NUMS_STYLE} className="font-grace-medium text-3xs text-white/65">
+              <Text style={TABULAR_NUMS_STYLE} className="font-grace-medium text-3xs text-white/60">
                 {formatDuration(state.playback.positionMs)}
               </Text>
-              <Text style={TABULAR_NUMS_STYLE} className="font-grace-medium text-3xs text-white/65">
+              {qualityBadge !== null ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Audio quality: ${qualityBadge}`}
+                  onPress={() => {
+                    tickLight();
+                    openDsp();
+                  }}
+                  hitSlop={6}
+                  className="active:opacity-70"
+                >
+                  <Text
+                    style={TABULAR_NUMS_STYLE}
+                    className="font-grace-medium text-3xs text-white/50"
+                  >
+                    {qualityBadge}
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Text style={TABULAR_NUMS_STYLE} className="font-grace-medium text-3xs text-white/60">
                 {formatDuration(state.playback.durationMs || track?.durationMs || 0)}
               </Text>
             </View>
           </View>
 
           {/* Transport Row */}
-          <View
-            className={
-              inlineLyricsOpen
-                ? "mt-2 flex-row items-center justify-between"
-                : "mt-4 flex-row items-center justify-between"
-            }
-          >
+          <View className="mt-4 flex-row items-center justify-between">
             <RowPressable
               accessibilityRole="button"
               accessibilityLabel={state.shuffle ? "Disable shuffle" : "Enable shuffle"}
@@ -449,7 +444,7 @@ export function NowPlayingScreen() {
             >
               <Shuffle
                 size={20}
-                color={state.shuffle ? palette.accentHex : "rgba(255,255,255,0.7)"}
+                color={state.shuffle ? accentHex : "rgba(255,255,255,0.68)"}
                 strokeWidth={1.9}
               />
             </RowPressable>
@@ -473,22 +468,17 @@ export function NowPlayingScreen() {
                 controller.togglePlay();
               }}
               style={{
-                width: inlineLyricsOpen ? 56 : 68,
-                height: inlineLyricsOpen ? 56 : 68,
-                borderRadius: 999,
-                backgroundColor: palette.accentHex,
+                width: 64,
+                height: 64,
+                borderRadius: isPlaying ? 20 : 999,
+                backgroundColor: accentHex,
               }}
               className="items-center justify-center active:opacity-90"
             >
               {isPlaying ? (
-                <Pause size={inlineLyricsOpen ? 24 : 28} color="#09090b" fill="#09090b" />
+                <Pause size={26} color={accentOnHex} fill={accentOnHex} />
               ) : (
-                <Play
-                  size={inlineLyricsOpen ? 24 : 28}
-                  color="#09090b"
-                  fill="#09090b"
-                  style={{ marginLeft: 2 }}
-                />
+                <Play size={26} color={accentOnHex} fill={accentOnHex} style={{ marginLeft: 2 }} />
               )}
             </Pressable>
 
@@ -512,50 +502,45 @@ export function NowPlayingScreen() {
               className="h-12 w-12 items-center justify-center rounded-full"
             >
               {state.repeatMode === "one" ? (
-                <Repeat1 size={20} color={palette.accentHex} strokeWidth={1.9} />
+                <Repeat1 size={20} color={accentHex} strokeWidth={1.9} />
               ) : (
                 <Repeat
                   size={20}
-                  color={state.repeatMode !== "off" ? palette.accentHex : "rgba(255,255,255,0.7)"}
+                  color={state.repeatMode !== "off" ? accentHex : "rgba(255,255,255,0.68)"}
                   strokeWidth={1.9}
                 />
               )}
             </RowPressable>
           </View>
 
-          {/* Clean 4-Action Bottom Utility Bar */}
-          <View
-            className={
-              inlineLyricsOpen
-                ? "mt-3 flex-row items-center justify-around pt-1"
-                : "mt-4 flex-row items-center justify-around pt-2"
-            }
-          >
+          {/* Minimal 5-Icon Bottom Utility Dock (Symfonium-inspired) */}
+          <View className="mt-4 flex-row items-center justify-around pt-1">
             <RowPressable
               accessibilityRole="button"
               accessibilityLabel="Sleep timer"
               haptic="light"
               onPress={openSleepTimer}
-              className="min-h-[48px] flex-1 items-center justify-center rounded-2xl"
+              className="h-11 flex-1 items-center justify-center rounded-2xl"
             >
-              <View className="items-center" style={{ gap: 3 }}>
-                <Moon
-                  size={18}
-                  color={
-                    state.sleepTimerMode !== "off" ? palette.accentHex : "rgba(255,255,255,0.7)"
-                  }
-                  strokeWidth={1.85}
-                />
-                <Text
-                  style={{
-                    color:
-                      state.sleepTimerMode !== "off" ? palette.accentHex : "rgba(255,255,255,0.7)",
-                  }}
-                  className="font-grace-medium text-3xs"
-                >
-                  Sleep
-                </Text>
-              </View>
+              <Moon
+                size={19}
+                color={state.sleepTimerMode !== "off" ? accentHex : "rgba(255,255,255,0.68)"}
+                strokeWidth={1.85}
+              />
+            </RowPressable>
+
+            <RowPressable
+              accessibilityRole="button"
+              accessibilityLabel="Playback speed"
+              haptic="light"
+              onPress={openSpeedSheet}
+              className="h-11 flex-1 items-center justify-center rounded-2xl"
+            >
+              <Gauge
+                size={19}
+                color={hasCustomSpeed ? accentHex : "rgba(255,255,255,0.68)"}
+                strokeWidth={1.85}
+              />
             </RowPressable>
 
             <RowPressable
@@ -563,85 +548,38 @@ export function NowPlayingScreen() {
               accessibilityLabel="Up next queue"
               haptic="light"
               onPress={openQueue}
-              className="min-h-[48px] flex-1 items-center justify-center rounded-2xl"
+              className="h-11 flex-1 items-center justify-center rounded-2xl"
             >
-              <View className="items-center" style={{ gap: 3 }}>
-                <ListMusic size={18} color="rgba(255,255,255,0.8)" strokeWidth={1.85} />
-                <Text className="font-grace-medium text-3xs text-white/80">Queue</Text>
-              </View>
+              <ListMusic size={19} color="rgba(255,255,255,0.75)" strokeWidth={1.85} />
             </RowPressable>
 
             <RowPressable
               accessibilityRole="button"
-              accessibilityLabel={inlineLyricsOpen ? "Show album artwork" : "Show synced lyrics"}
+              accessibilityLabel={lyricsVisible ? "Show album artwork" : "Show synced lyrics"}
               haptic="light"
-              onPress={() => setInlineLyricsOpen((prev) => !prev)}
-              className="min-h-[48px] flex-1 items-center justify-center rounded-2xl"
+              onPress={() => setLyricsVisible((prev) => !prev)}
+              onLongPress={openLyricsOffset}
+              className="h-11 flex-1 items-center justify-center rounded-2xl"
             >
-              <View className="items-center" style={{ gap: 3 }}>
-                <MicVocal
-                  size={18}
-                  color={inlineLyricsOpen ? palette.accentHex : "rgba(255,255,255,0.7)"}
-                  strokeWidth={1.85}
-                />
-                <Text
-                  style={{
-                    color: inlineLyricsOpen ? palette.accentHex : "rgba(255,255,255,0.7)",
-                  }}
-                  className="font-grace-medium text-3xs"
-                >
-                  Lyrics
-                </Text>
-              </View>
+              <MicVocal
+                size={19}
+                color={lyricsVisible ? accentHex : "rgba(255,255,255,0.68)"}
+                strokeWidth={1.85}
+              />
             </RowPressable>
 
             <RowPressable
               accessibilityRole="button"
-              accessibilityLabel="Audio and DSP settings"
+              accessibilityLabel="Audio and DSP"
               haptic="light"
               onPress={openDsp}
-              className="min-h-[48px] flex-1 items-center justify-center rounded-2xl"
+              className="h-11 flex-1 items-center justify-center rounded-2xl"
             >
-              <View className="items-center" style={{ gap: 3 }}>
-                <SlidersHorizontal size={18} color="rgba(255,255,255,0.7)" strokeWidth={1.85} />
-                <Text className="font-grace-medium text-3xs text-white/70">DSP</Text>
-              </View>
+              <SlidersHorizontal size={19} color="rgba(255,255,255,0.68)" strokeWidth={1.85} />
             </RowPressable>
           </View>
         </View>
-      ) : (
-        <View className="z-10 flex-row items-center justify-between px-5 pt-2">
-          <View className="min-w-0 flex-1 pr-3">
-            <Text numberOfLines={1} className="font-grace-bold text-sm text-white">
-              {track?.title ?? "Nothing playing"}
-            </Text>
-            <Text numberOfLines={1} className="text-xs text-white/65">
-              {track?.artist ?? ""}
-            </Text>
-          </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={isPlaying ? "Pause" : "Play"}
-            onPress={() => {
-              impactMedium();
-              controller.togglePlay();
-            }}
-            style={{
-              width: 48,
-              height: 48,
-              borderRadius: 999,
-              backgroundColor: palette.accentHex,
-            }}
-            className="items-center justify-center active:opacity-90"
-          >
-            {isPlaying ? (
-              <Pause size={21} color="#09090b" fill="#09090b" />
-            ) : (
-              <Play size={21} color="#09090b" fill="#09090b" style={{ marginLeft: 2 }} />
-            )}
-          </Pressable>
-        </View>
-      )}
+      </View>
     </Animated.View>
   );
 }

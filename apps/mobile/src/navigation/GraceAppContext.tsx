@@ -19,11 +19,15 @@ export interface GraceAppContextValue {
   readonly favoriteTracks: ReadonlyArray<Track>;
   readonly offlineTracks: ReadonlyArray<Track>;
   readonly openAutheliaSignIn: () => Promise<void>;
-  readonly openTrackActions: (track: Track) => void;
+  readonly openTrackActions: (
+    track: Track,
+    options?: { readonly fromNowPlaying?: boolean },
+  ) => void;
   readonly openQueue: () => void;
   readonly openDsp: () => void;
   readonly openSleepTimer: () => void;
   readonly openSpeedSheet: () => void;
+  readonly openLyricsOffset: () => void;
 }
 
 const GraceAppContext = createContext<GraceAppContextValue | null>(null);

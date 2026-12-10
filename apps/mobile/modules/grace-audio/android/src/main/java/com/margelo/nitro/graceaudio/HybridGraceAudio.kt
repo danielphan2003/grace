@@ -2,14 +2,21 @@ package com.margelo.nitro.graceaudio
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import androidx.annotation.Keep
 import androidx.annotation.OptIn
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import androidx.core.view.WindowCompat
+import androidx.palette.graphics.Palette
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -44,7 +51,11 @@ import com.margelo.nitro.NitroModules
 import com.margelo.nitro.core.Promise
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
+import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -62,6 +73,12 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
   private val cacheLock = Any()
   private val listeners = CopyOnWriteArrayList<(AudioPlaybackSnapshot) -> Unit>()
   private val remoteActionListeners = CopyOnWriteArrayList<(String) -> Unit>()
+  private val artworkPaletteCache = Collections.synchronizedMap(
+    object : LinkedHashMap<String, String>(64, 0.75f, true) {
+      override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+        size > 64
+    },
+  )
 
   @Volatile private var queueItems: List<AudioQueueItem> = emptyList()
   @Volatile private var replayGainMode: ReplayGainMode = ReplayGainMode.TRACK
@@ -871,6 +888,214 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     remoteActionListeners.add(listener)
     return { remoteActionListeners.remove(listener) }
   }
+
+  override fun setPredictiveBackMode(mode: String) {
+    GracePredictiveBackBridge.setMode(mode)
+  }
+
+  override fun onPredictiveBackEvent(
+    listener: (phase: String, progress: Double, edge: Double) -> Unit,
+  ): () -> Unit = GracePredictiveBackBridge.addListener(listener)
+
+  override fun getMaterialYouPaletteJson(): String {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+      return """{"supported":false}"""
+    }
+    val context = NitroModules.applicationContext ?: return """{"supported":false}"""
+    return runCatching {
+      fun resHex(id: Int): String = colorIntToHex(ContextCompat.getColor(context, id))
+      fun resColor(id: Int): Int = ContextCompat.getColor(context, id)
+
+      val accentLight = resColor(android.R.color.system_accent1_600)
+      val accentDark = resColor(android.R.color.system_accent1_200)
+      val n1_10 = resColor(android.R.color.system_neutral1_10)
+      val n1_50 = resColor(android.R.color.system_neutral1_50)
+      val n1_100 = resColor(android.R.color.system_neutral1_100)
+      val n2_100 = resColor(android.R.color.system_neutral2_100)
+      val n2_200 = resColor(android.R.color.system_neutral2_200)
+      val n2_500 = resColor(android.R.color.system_neutral2_500)
+      val n2_700 = resColor(android.R.color.system_neutral2_700)
+      val n1_900 = resColor(android.R.color.system_neutral1_900)
+      val n1_800 = resColor(android.R.color.system_neutral1_800)
+      val n2_800 = resColor(android.R.color.system_neutral2_800)
+      val n2_900 = resColor(android.R.color.system_neutral2_900)
+      val n2_300 = resColor(android.R.color.system_neutral2_300)
+      val n2_400 = resColor(android.R.color.system_neutral2_400)
+
+      val darkCanvas = ColorUtils.blendARGB(n1_900, Color.BLACK, 0.45f)
+      val darkSurface = ColorUtils.blendARGB(n2_900, Color.BLACK, 0.25f)
+      val darkElevated = ColorUtils.blendARGB(n2_800, n1_900, 0.42f)
+      val darkCard = ColorUtils.blendARGB(n2_800, darkCanvas, 0.35f)
+
+      val lightObj = JSONObject().apply {
+        put("canvas", colorIntToHex(n1_10))
+        put("sidebar", colorIntToHex(n1_50))
+        put("deck", colorIntToHex(n1_50))
+        put("surface", colorIntToHex(n2_100))
+        put("elevated", "#ffffff")
+        put("card", colorIntToHex(n1_50))
+        put("hover", colorIntToRgba(accentLight, 0.08))
+        put("active", colorIntToRgba(accentLight, 0.14))
+        put("border", colorIntToHex(n2_200))
+        put("borderStrong", colorIntToHex(n2_300))
+        put("ink", colorIntToHex(n1_900))
+        put("inkSecondary", colorIntToHex(n2_700))
+        put("inkMuted", colorIntToHex(n2_500))
+        put("live", "#16a34a")
+        put("accent", colorIntToHex(accentLight))
+        put("accentSoft", colorIntToRgba(accentLight, 0.14))
+        put("scrubberTrack", colorIntToRgba(n1_900, 0.14))
+        put("scrubberFill", colorIntToHex(accentLight))
+      }
+
+      val darkObj = JSONObject().apply {
+        put("canvas", colorIntToHex(darkCanvas))
+        put("sidebar", colorIntToHex(darkSurface))
+        put("deck", colorIntToHex(darkSurface))
+        put("surface", colorIntToHex(darkSurface))
+        put("elevated", colorIntToHex(darkElevated))
+        put("card", colorIntToHex(darkCard))
+        put("hover", colorIntToRgba(accentDark, 0.1))
+        put("active", colorIntToRgba(accentDark, 0.18))
+        put("border", colorIntToRgba(n2_300, 0.14))
+        put("borderStrong", colorIntToRgba(n2_300, 0.24))
+        put("ink", resHex(android.R.color.system_neutral1_50))
+        put("inkSecondary", colorIntToHex(n2_300))
+        put("inkMuted", colorIntToHex(n2_400))
+        put("live", "#22c55e")
+        put("accent", colorIntToHex(accentDark))
+        put("accentSoft", colorIntToRgba(accentDark, 0.22))
+        put("scrubberTrack", colorIntToRgba(Color.WHITE, 0.18))
+        put("scrubberFill", colorIntToHex(accentDark))
+      }
+
+      JSONObject().apply {
+        put("supported", true)
+        put("light", lightObj)
+        put("dark", darkObj)
+      }.toString()
+    }.getOrElse { """{"supported":false}""" }
+  }
+
+  override fun extractArtworkPaletteJson(coverUrl: String, authHeader: String): Promise<String> {
+    val trimmedUrl = coverUrl.trim()
+    val promise = Promise<String>()
+    if (trimmedUrl.isEmpty()) {
+      promise.resolve("")
+      return promise
+    }
+    val cached = artworkPaletteCache[trimmedUrl]
+    if (cached != null) {
+      promise.resolve(cached)
+      return promise
+    }
+
+    bitmapExecutor.execute {
+      try {
+        val bitmap = fetchSmallBitmap(trimmedUrl, authHeader.trim())
+        if (bitmap == null) {
+          promise.resolve("")
+          return@execute
+        }
+        val palette = Palette.from(bitmap).maximumColorCount(16).generate()
+        bitmap.recycle()
+
+        val seedColor =
+          palette.mutedSwatch?.rgb
+            ?: palette.darkVibrantSwatch?.rgb
+            ?: palette.vibrantSwatch?.rgb
+            ?: palette.dominantSwatch?.rgb
+            ?: Color.rgb(58, 70, 52)
+
+        val accentSeed =
+          palette.lightVibrantSwatch?.rgb
+            ?: palette.vibrantSwatch?.rgb
+            ?: palette.lightMutedSwatch?.rgb
+            ?: palette.dominantSwatch?.rgb
+            ?: seedColor
+
+        val baseHsl = FloatArray(3)
+        ColorUtils.colorToHSL(seedColor, baseHsl)
+        val accentHsl = FloatArray(3)
+        ColorUtils.colorToHSL(accentSeed, accentHsl)
+
+        // Keep hue authentic while normalizing saturation/lightness into lush, Symfonium-grade tonal washes.
+        val washHue = baseHsl[0]
+        val washSat = baseHsl[1].coerceIn(0.12f, 0.42f)
+
+        val backdropTop = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat, 0.26f))
+        val backdropMid = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.92f, 0.14f))
+        val backdropBottom = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.85f, 0.08f))
+        val darkSurface = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.85f, 0.12f))
+        val darkElevated = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.78f, 0.17f))
+        val darkCard = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.8f, 0.15f))
+
+        val darkAccentHue = accentHsl[0]
+        val darkAccentSat = accentHsl[1].coerceIn(0.28f, 0.68f)
+        val darkAccent = ColorUtils.HSLToColor(floatArrayOf(darkAccentHue, darkAccentSat, 0.76f))
+        val accentOn = if (ColorUtils.calculateLuminance(darkAccent) > 0.35) "#111311" else "#ffffff"
+
+        val lightAccent = ColorUtils.HSLToColor(floatArrayOf(darkAccentHue, darkAccentSat.coerceAtLeast(0.35f), 0.38f))
+        val lightCanvas = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat.coerceAtMost(0.24f), 0.97f))
+        val lightSurface = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat.coerceAtMost(0.26f), 0.92f))
+
+        val json = JSONObject().apply {
+          put("backdropTopHex", colorIntToHex(backdropTop))
+          put("backdropMidHex", colorIntToHex(backdropMid))
+          put("backdropBottomHex", colorIntToHex(backdropBottom))
+          put("accentHex", colorIntToHex(darkAccent))
+          put("accentOnHex", accentOn)
+          put("surfaceHex", colorIntToHex(darkSurface))
+          put("elevatedHex", colorIntToHex(darkElevated))
+          put("groupedCardHex", colorIntToHex(darkCard))
+          put("lightAccentHex", colorIntToHex(lightAccent))
+          put("lightCanvasHex", colorIntToHex(lightCanvas))
+          put("lightSurfaceHex", colorIntToHex(lightSurface))
+        }.toString()
+
+        artworkPaletteCache[trimmedUrl] = json
+        promise.resolve(json)
+      } catch (_: Throwable) {
+        promise.resolve("")
+      }
+    }
+    return promise
+  }
+
+  private fun fetchSmallBitmap(urlStr: String, auth: String): Bitmap? {
+    val conn = (URL(urlStr).openConnection() as? HttpURLConnection) ?: return null
+    return try {
+      conn.connectTimeout = 5000
+      conn.readTimeout = 5000
+      conn.instanceFollowRedirects = true
+      if (auth.isNotEmpty()) {
+        conn.setRequestProperty("Authorization", auth)
+      }
+      if (conn.responseCode !in 200..299) return null
+      val bytes = conn.inputStream.use { it.readBytes() }
+      if (bytes.isEmpty()) return null
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+      val maxDim = max(bounds.outWidth, bounds.outHeight)
+      var sampleSize = 1
+      while (maxDim / sampleSize > 160) {
+        sampleSize *= 2
+      }
+      val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+      }
+      BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+    } finally {
+      conn.disconnect()
+    }
+  }
+
+  private fun colorIntToHex(color: Int): String =
+    String.format("#%02x%02x%02x", Color.red(color), Color.green(color), Color.blue(color))
+
+  private fun colorIntToRgba(color: Int, alpha: Double): String =
+    "rgba(${Color.red(color)}, ${Color.green(color)}, ${Color.blue(color)}, $alpha)"
 }
 
 @OptIn(UnstableApi::class)

@@ -41,17 +41,7 @@ export function AlbumCard({
       className={cn("shrink-0 rounded-xl px-0.5 pb-1", className)}
     >
       <View
-        style={
-          artSize !== undefined
-            ? {
-                width: artSize,
-                height: artSize,
-                ...(isActive ? { borderColor: tokens.accent, borderWidth: 2 } : {}),
-              }
-            : isActive
-              ? { borderColor: tokens.accent, borderWidth: 2 }
-              : undefined
-        }
+        style={artSize !== undefined ? { width: artSize, height: artSize } : undefined}
         className={cn(
           "relative overflow-hidden rounded-2xl bg-grouped-card",
           artSize === undefined ? "aspect-square w-full" : undefined,
@@ -64,26 +54,33 @@ export function AlbumCard({
           seedText={item.album}
           monogramClassName="text-3xl"
         />
-
-        {isActive ? (
-          <View
-            pointerEvents="none"
-            className="absolute right-2 bottom-2 h-7 w-7 items-center justify-center rounded-full bg-black/70"
-          >
-            <EqualizerBars isPlaying={isPlaying} color={tokens.accent} height={12} barWidth={2} />
-          </View>
-        ) : null}
       </View>
 
-      <Text
-        numberOfLines={1}
-        className={cn(
-          "mt-2 font-grace-medium text-sm tracking-tight",
-          isActive ? "text-accent" : "text-ink",
-        )}
-      >
-        {item.album}
-      </Text>
+      <View className="mt-2 flex-row items-center" style={{ gap: 6 }}>
+        {isActive ? (
+          isPlaying ? (
+            <EqualizerBars isPlaying={true} color={tokens.accent} height={10} barWidth={1.75} />
+          ) : (
+            <View
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 999,
+                backgroundColor: tokens.accent,
+              }}
+            />
+          )
+        ) : null}
+        <Text
+          numberOfLines={1}
+          className={cn(
+            "min-w-0 flex-1 font-grace-medium text-sm tracking-tight",
+            isActive ? "text-accent" : "text-ink",
+          )}
+        >
+          {item.album}
+        </Text>
+      </View>
       <Text numberOfLines={1} className="mt-0.5 text-xs text-ink-secondary">
         {item.artist}
       </Text>

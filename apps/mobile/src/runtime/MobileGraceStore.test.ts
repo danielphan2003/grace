@@ -164,6 +164,20 @@ class FakeGraceAudio implements GraceAudio {
     return () => this.remoteListeners.delete(listener);
   }
 
+  getMaterialYouPaletteJson(): string {
+    return JSON.stringify({ supported: false });
+  }
+
+  async extractArtworkPaletteJson(): Promise<string> {
+    return "";
+  }
+
+  setPredictiveBackMode(_mode: string): void {}
+
+  onPredictiveBackEvent(): () => void {
+    return () => {};
+  }
+
   triggerRemoteAction(action: string): void {
     for (const listener of this.remoteListeners) {
       listener(action);
@@ -969,6 +983,65 @@ describe("@grace/mobile runtime", () => {
 
     controller.setSystemBarsStyle(true);
     expect(audio.systemBarsDark).toBe(true);
+
+    controller.dispose();
+  });
+
+  it("keeps resume sync silent without showing a toast and persists per-track lyrics offset & dynamic theme prefs", async () => {
+    const audio = new FakeGraceAudio();
+    const store = new FakeGraceStore();
+    const track1 = makeTrack("trk_10", "Night Call");
+    const track2 = makeTrack("trk_11", "Daybreak");
+
+    const fakeFetch = (async (input: string | URL | Request) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/sync")) {
+        return new Response(
+          JSON.stringify({
+            fromCursor: 0,
+            cursor: 2,
+            hasMore: false,
+            upsertedTracks: [track1, track2],
+            removedTrackIds: [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/api/favorites")) {
+        return new Response(JSON.stringify({ trackIds: [] }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const controller = createMobileGraceController({
+      audio,
+      store,
+      fetcher: fakeFetch,
+      enableAnimationClock: false,
+    });
+    controller.initialize();
+    controller.setAuthToken("grc_test_token");
+    controller.dismissStatusMessage();
+
+    await controller.syncLibrary({ silent: true });
+    expect(controller.getSnapshot().trackCount).toBe(2);
+    expect(controller.getSnapshot().statusMessage).toBeNull();
+
+    await controller.playFromList([track1, track2], 0, "Library");
+    controller.setLyricsOffsetMs(250);
+    expect(controller.getSnapshot().lyricsOffsetMs).toBe(250);
+
+    await controller.playFromList([track1, track2], 1, "Library");
+    expect(controller.getSnapshot().lyricsOffsetMs).toBe(0);
+
+    await controller.playFromList([track1, track2], 0, "Library");
+    expect(controller.getSnapshot().lyricsOffsetMs).toBe(250);
+
+    controller.setThemeId("material-you");
+    controller.setMatchSongColors(true);
+    expect(controller.getSnapshot().themeId).toBe("material-you");
+    expect(controller.getSnapshot().matchSongColors).toBe(true);
 
     controller.dispose();
   });

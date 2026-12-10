@@ -24,6 +24,7 @@ import {
   Palette,
   RefreshCw,
   Server,
+  Sparkles,
   Sun,
   Trash2,
   Wifi,
@@ -85,7 +86,7 @@ function SettingsShell({
 }
 
 const CONNECTION_LABELS = {
-  online: "Online",
+  online: "Connected",
   connecting: "Connecting",
   "auth-expired": "Session expired",
   offline: "Offline",
@@ -98,10 +99,18 @@ const REPLAY_GAIN_LABELS: Record<ReplayGainMode, string> = {
   off: "Off",
 };
 
+const formatServerHost = (rawUrl: string): string =>
+  rawUrl
+    .trim()
+    .replace(/^https?:\/\//iu, "")
+    .replace(/\/.*$/u, "");
+
 export function SettingsScreen() {
   const navigation = useNavigation<SettingsNav>();
   const { state, tokens } = useGraceApp();
-  const themeLabel = getThemePreset(state.themeId).label;
+  const baseThemeLabel =
+    state.themeId === "material-you" ? "Material You" : getThemePreset(state.themeId).label;
+  const themeLabel = state.matchSongColors ? `${baseThemeLabel} · Song` : baseThemeLabel;
   const connectionLabel = CONNECTION_LABELS[state.connectionState];
   const audioValue = `${REPLAY_GAIN_LABELS[state.replayGainMode]} · ${formatPlaybackRate(state.playbackRate)}`;
 
@@ -174,6 +183,11 @@ const THEME_ROWS: ReadonlyArray<ReadonlyArray<GraceThemePreset>> = [
 
 export function SettingsAppearanceScreen() {
   const { controller, state, resolvedAppearance, tokens } = useGraceApp();
+  const materialYouSupported = state.materialYouPalettes !== null;
+  const materialYouPreview =
+    state.materialYouPalettes?.[resolvedAppearance] ??
+    getNativeThemeTokens("t3-code", resolvedAppearance);
+  const materialYouActive = state.themeId === "material-you";
 
   return (
     <SettingsShell title="Appearance">
@@ -215,6 +229,73 @@ export function SettingsAppearanceScreen() {
             })}
           </View>
         </View>
+      </ListSection>
+
+      <ListSection
+        title="Dynamic color"
+        footer="Material You adapts to your Android wallpaper. Match playing song tints the app using the active cover art."
+      >
+        <View className="p-3" style={{ gap: 8 }}>
+          <RowPressable
+            accessibilityRole="button"
+            accessibilityLabel="Select Material You wallpaper theme"
+            haptic="selection"
+            onPress={() => controller.setThemeId("material-you")}
+            style={{
+              borderWidth: 2,
+              borderColor: materialYouActive ? tokens.accent : "transparent",
+            }}
+            className="min-h-[56px] flex-row items-center justify-between rounded-2xl bg-elevated px-3.5 py-2.5"
+          >
+            <View className="min-w-0 flex-1 flex-row items-center" style={{ gap: 12 }}>
+              <View
+                style={{
+                  width: 24,
+                  height: 24,
+                  borderRadius: 999,
+                  backgroundColor: materialYouPreview.canvas,
+                  borderColor: materialYouPreview.borderStrong,
+                  borderWidth: 1,
+                }}
+                className="shrink-0 items-center justify-center"
+              >
+                <View
+                  style={{
+                    width: 11,
+                    height: 11,
+                    borderRadius: 999,
+                    backgroundColor: materialYouPreview.accent,
+                  }}
+                />
+              </View>
+              <View className="min-w-0 flex-1">
+                <Text className="font-grace-bold text-sm text-ink">Material You</Text>
+                <Text className="text-xs text-ink-secondary">
+                  {materialYouSupported
+                    ? "Uses your Android wallpaper palette"
+                    : "System dynamic color unavailable on this device"}
+                </Text>
+              </View>
+            </View>
+            {materialYouActive ? <Check size={16} color={tokens.accent} strokeWidth={2.5} /> : null}
+          </RowPressable>
+        </View>
+
+        <ListSwitchRow
+          showDivider
+          leading={
+            <Sparkles
+              size={18}
+              color={state.matchSongColors ? tokens.accent : tokens.inkSecondary}
+              strokeWidth={1.9}
+            />
+          }
+          title="Match playing song"
+          subtitle="Tint surfaces and accents from current artwork"
+          value={state.matchSongColors}
+          tokens={tokens}
+          onValueChange={(value) => controller.setMatchSongColors(value)}
+        />
       </ListSection>
 
       <ListSection title="Color palette" footer="Applies immediately across every screen.">
@@ -287,9 +368,36 @@ export function SettingsAccountScreen() {
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const isSignedIn = state.authToken.trim().length > 0;
+  const needsSignIn = !isSignedIn || state.connectionState === "auth-expired";
+  const serverHost = formatServerHost(state.serverUrl) || "Not configured";
+
+  const statusHeadline =
+    state.connectionState === "online"
+      ? state.wsStatus === "live"
+        ? "Connected"
+        : "Connected"
+      : CONNECTION_LABELS[state.connectionState];
+
+  const statusDetail =
+    state.connectionState === "online"
+      ? state.wsStatus === "live"
+        ? `${serverHost} · Live updates active`
+        : state.wsStatus === "connecting"
+          ? `${serverHost} · Connecting live updates...`
+          : `${serverHost} · Manual sync only (tap Sync or Reconnect)`
+      : state.connectionState === "auth-expired"
+        ? `${serverHost} · Sign in again to refresh your token`
+        : state.connectionState === "offline"
+          ? `${serverHost} · Playing local cached library`
+          : state.connectionState === "connecting"
+            ? `${serverHost} · Checking server...`
+            : "Sign in to sync your library";
+
   const badgeColor =
     state.connectionState === "online"
-      ? tokens.live
+      ? state.wsStatus === "live"
+        ? tokens.live
+        : tokens.accent
       : state.connectionState === "connecting"
         ? tokens.accent
         : state.connectionState === "auth-expired"
@@ -298,68 +406,81 @@ export function SettingsAccountScreen() {
 
   return (
     <SettingsShell title="Account & Server">
-      <ListSection title="Connection">
+      <ListSection title="Status">
         <View className="p-4" style={{ gap: 14 }}>
-          <View className="flex-row items-center justify-between">
-            <View className="flex-row items-center" style={{ gap: 10 }}>
-              <View
-                style={{
-                  width: 10,
-                  height: 10,
-                  borderRadius: 999,
-                  backgroundColor: badgeColor,
-                }}
-              />
-              <Text className="font-grace-bold text-base text-ink">
-                {CONNECTION_LABELS[state.connectionState]}
+          <View className="flex-row items-center" style={{ gap: 12 }}>
+            <View
+              style={{
+                width: 10,
+                height: 10,
+                borderRadius: 999,
+                backgroundColor: badgeColor,
+              }}
+            />
+            <View className="min-w-0 flex-1">
+              <Text className="font-grace-bold text-base text-ink">{statusHeadline}</Text>
+              <Text numberOfLines={2} className="mt-0.5 text-xs text-ink-secondary">
+                {statusDetail}
               </Text>
             </View>
-            <Text className="font-grace-medium text-xs text-ink-muted">
-              Live sync: {state.wsStatus}
-            </Text>
           </View>
 
-          <RowPressable
-            accessibilityRole="button"
-            haptic="light"
-            onPress={() => void openAutheliaSignIn()}
-            style={{ backgroundColor: tokens.ink }}
-            className="h-12 flex-row items-center justify-center rounded-full px-5"
-          >
-            <LogIn size={16} color={tokens.canvas} strokeWidth={2} />
-            <Text style={{ color: tokens.canvas }} className="ml-2 font-grace-bold text-sm">
-              {isSignedIn ? "Re-authenticate with Authelia" : "Sign in with Authelia"}
-            </Text>
-          </RowPressable>
-
-          <View className="flex-row" style={{ gap: 10 }}>
+          {needsSignIn ? (
             <RowPressable
               accessibilityRole="button"
-              disabled={state.isSyncing}
               haptic="light"
-              onPress={() => void controller.syncLibrary()}
-              className="h-12 flex-1 flex-row items-center justify-center rounded-full bg-elevated px-4"
+              onPress={() => void openAutheliaSignIn()}
+              style={{ backgroundColor: tokens.ink }}
+              className="h-12 flex-row items-center justify-center rounded-full px-5"
             >
-              <RefreshCw size={15} color={tokens.accent} strokeWidth={2} />
-              <Text className="ml-2 font-grace-medium text-xs text-ink">
-                {state.isSyncing ? "Syncing..." : "Sync library"}
+              <LogIn size={16} color={tokens.canvas} strokeWidth={2} />
+              <Text style={{ color: tokens.canvas }} className="ml-2 font-grace-bold text-sm">
+                Sign in with Authelia
               </Text>
             </RowPressable>
-
-            {isSignedIn ? (
+          ) : (
+            <>
               <RowPressable
                 accessibilityRole="button"
+                disabled={state.isSyncing}
                 haptic="light"
-                onPress={() => void controller.signOut()}
-                className="h-12 flex-row items-center justify-center rounded-full bg-elevated px-5"
+                onPress={() => void controller.syncLibrary({ silent: false })}
+                style={{ backgroundColor: tokens.accent }}
+                className="h-12 flex-row items-center justify-center rounded-full px-5"
               >
-                <LogOut size={15} color={tokens.inkSecondary} strokeWidth={2} />
-                <Text className="ml-1.5 font-grace-medium text-xs text-ink-secondary">
-                  Sign out
+                <RefreshCw size={15} color={tokens.canvas} strokeWidth={2.2} />
+                <Text style={{ color: tokens.canvas }} className="ml-2 font-grace-bold text-sm">
+                  {state.isSyncing ? "Syncing library..." : "Sync library"}
                 </Text>
               </RowPressable>
-            ) : null}
-          </View>
+
+              <View className="flex-row" style={{ gap: 10 }}>
+                <RowPressable
+                  accessibilityRole="button"
+                  haptic="light"
+                  onPress={() => void openAutheliaSignIn()}
+                  className="h-11 flex-1 flex-row items-center justify-center rounded-full bg-elevated px-4"
+                >
+                  <LogIn size={14} color={tokens.inkSecondary} strokeWidth={2} />
+                  <Text className="ml-1.5 font-grace-medium text-xs text-ink-secondary">
+                    Re-authenticate
+                  </Text>
+                </RowPressable>
+
+                <RowPressable
+                  accessibilityRole="button"
+                  haptic="light"
+                  onPress={() => void controller.signOut()}
+                  className="h-11 flex-1 flex-row items-center justify-center rounded-full bg-elevated px-4"
+                >
+                  <LogOut size={14} color={tokens.inkSecondary} strokeWidth={2} />
+                  <Text className="ml-1.5 font-grace-medium text-xs text-ink-secondary">
+                    Sign out
+                  </Text>
+                </RowPressable>
+              </View>
+            </>
+          )}
         </View>
       </ListSection>
 
@@ -380,7 +501,7 @@ export function SettingsAccountScreen() {
         />
 
         {advancedOpen ? (
-          <View className="px-4 pb-4 pt-1" style={{ gap: 14 }}>
+          <View className="px-4 pt-1 pb-4" style={{ gap: 14 }}>
             <View className="h-[0.5px] bg-edge" />
 
             <View>
@@ -422,7 +543,7 @@ export function SettingsAccountScreen() {
                 accessibilityRole="button"
                 haptic="light"
                 onPress={() => void controller.probeServer()}
-                className="h-12 flex-1 items-center justify-center rounded-full bg-elevated px-4"
+                className="h-11 flex-1 items-center justify-center rounded-full bg-elevated px-4"
               >
                 <Text className="font-grace-medium text-xs text-ink">Test connection</Text>
               </RowPressable>
@@ -430,9 +551,9 @@ export function SettingsAccountScreen() {
                 accessibilityRole="button"
                 haptic="light"
                 onPress={() => void controller.connectWebSocket()}
-                className="h-12 flex-1 items-center justify-center rounded-full bg-elevated px-4"
+                className="h-11 flex-1 items-center justify-center rounded-full bg-elevated px-4"
               >
-                <Text className="font-grace-medium text-xs text-ink">Reconnect sync</Text>
+                <Text className="font-grace-medium text-xs text-ink">Reconnect live sync</Text>
               </RowPressable>
             </View>
           </View>
@@ -565,7 +686,10 @@ export function SettingsLyricsScreen() {
 
   return (
     <SettingsShell title="Lyrics">
-      <ListSection title="Display">
+      <ListSection
+        title="Display"
+        footer="Per-track timing offset is adjusted directly inside Now Playing."
+      >
         <ListSwitchRow
           title="Show romanization"
           value={state.lyricsPrefs.showRomanization}
@@ -586,47 +710,6 @@ export function SettingsLyricsScreen() {
           tokens={tokens}
           onValueChange={(value) => controller.updateLyricsPrefs({ showBackgroundVoices: value })}
         />
-      </ListSection>
-
-      <ListSection title="Sync timing offset" footer="Applies to the currently playing track.">
-        <View className="min-h-[60px] flex-row items-center justify-between px-4 py-3">
-          <Text className="font-grace-medium text-[15px] text-ink">Timing offset</Text>
-          <View className="flex-row items-center" style={{ gap: 6 }}>
-            <RowPressable
-              accessibilityRole="button"
-              haptic="light"
-              onPress={() => controller.adjustLyricsOffset(-100)}
-              className="h-10 items-center justify-center rounded-full bg-elevated px-3"
-            >
-              <Text style={TABULAR_NUMS_STYLE} className="font-grace-medium text-xs text-ink">
-                -100
-              </Text>
-            </RowPressable>
-            <RowPressable
-              accessibilityRole="button"
-              haptic="light"
-              onPress={() => controller.adjustLyricsOffset(0)}
-              className="h-10 items-center justify-center rounded-full bg-elevated px-3.5"
-            >
-              <Text
-                style={TABULAR_NUMS_STYLE}
-                className="font-grace-bold text-xs text-ink-secondary"
-              >
-                {state.lyricsOffsetMs} ms
-              </Text>
-            </RowPressable>
-            <RowPressable
-              accessibilityRole="button"
-              haptic="light"
-              onPress={() => controller.adjustLyricsOffset(100)}
-              className="h-10 items-center justify-center rounded-full bg-elevated px-3"
-            >
-              <Text style={TABULAR_NUMS_STYLE} className="font-grace-medium text-xs text-ink">
-                +100
-              </Text>
-            </RowPressable>
-          </View>
-        </View>
       </ListSection>
     </SettingsShell>
   );
@@ -662,7 +745,7 @@ export function SettingsStorageScreen() {
       </ListSection>
 
       <ListSection title="About">
-        <ListRow title="Version" value="0.1.0 (26121004)" tokens={tokens} />
+        <ListRow title="Version" value="0.1.0 (26121005)" tokens={tokens} />
         <ListRow
           showDivider
           title="Indexed tracks"
@@ -670,7 +753,7 @@ export function SettingsStorageScreen() {
           tokens={tokens}
         />
         <ListRow showDivider title="Sync cursor" value={String(state.syncCursor)} tokens={tokens} />
-        <ListRow showDivider title="Engine" value="Nitro Media3 + SQLite FTS5" tokens={tokens} />
+        <ListRow showDivider title="Engine" value="Nitro Media3 + SQLite FTS4" tokens={tokens} />
       </ListSection>
     </SettingsShell>
   );

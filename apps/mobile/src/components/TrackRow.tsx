@@ -1,6 +1,6 @@
 import { formatDuration, type GraceThemeTokens } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
-import { CheckCircle2, Heart, MoreVertical, Pause, Pin } from "lucide-react-native";
+import { CheckCircle2, Heart, MoreVertical, Pin } from "lucide-react-native";
 import { Text, View } from "react-native";
 
 import { cn } from "../lib/cn.ts";
@@ -48,10 +48,10 @@ export function TrackRow({
         accessibilityLabel={`Play ${track.title} by ${track.artist}`}
         haptic="light"
         onPress={onPress}
-        className="min-h-[60px] flex-1 flex-row items-center rounded-2xl pl-4 pr-1 py-2"
+        className="min-h-[60px] flex-1 flex-row items-center rounded-2xl py-2 pl-4 pr-1"
       >
         <View className="flex-1 flex-row items-center" style={{ gap: 12 }}>
-          <View className="relative h-11 w-11 shrink-0 overflow-hidden rounded-xl bg-grouped-card">
+          <View className="h-11 w-11 shrink-0 overflow-hidden rounded-xl bg-grouped-card">
             <CoverArt
               serverUrl={serverUrl}
               authToken={authToken}
@@ -60,28 +60,39 @@ export function TrackRow({
               size={44}
               monogramClassName="text-sm"
             />
-
-            {isActive ? (
-              <View className="absolute inset-0 items-center justify-center bg-black/55">
-                {isPlaying ? (
-                  <EqualizerBars isPlaying={true} color="#ffffff" height={13} barWidth={2.2} />
-                ) : (
-                  <Pause size={15} color="#ffffff" fill="#ffffff" />
-                )}
-              </View>
-            ) : null}
           </View>
 
           <View className="min-w-0 flex-1">
-            <Text
-              numberOfLines={1}
-              className={cn(
-                "text-sm tracking-tight",
-                isActive ? "font-grace-bold text-accent" : "font-grace-medium text-ink",
-              )}
-            >
-              {track.title}
-            </Text>
+            <View className="flex-row items-center" style={{ gap: 7 }}>
+              {isActive ? (
+                isPlaying ? (
+                  <EqualizerBars
+                    isPlaying={true}
+                    color={tokens.accent}
+                    height={10}
+                    barWidth={1.8}
+                  />
+                ) : (
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 999,
+                      backgroundColor: tokens.accent,
+                    }}
+                  />
+                )
+              ) : null}
+              <Text
+                numberOfLines={1}
+                className={cn(
+                  "min-w-0 flex-1 text-sm tracking-tight",
+                  isActive ? "font-grace-bold text-accent" : "font-grace-medium text-ink",
+                )}
+              >
+                {track.title}
+              </Text>
+            </View>
             <View className="mt-0.5 flex-row items-center" style={{ gap: 6 }}>
               <Text numberOfLines={1} className="shrink text-xs text-ink-secondary">
                 {track.artist}

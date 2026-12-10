@@ -7,6 +7,8 @@ export type GraceRootStackParamList = {
   AlbumDetail: { readonly albumKey: string };
   ArtistDetail: { readonly artist: string };
   Search: undefined;
+  UpNext: undefined;
+  EqualizerDsp: undefined;
   Settings: undefined;
   SettingsAppearance: undefined;
   SettingsAccount: undefined;

@@ -8,5 +8,7 @@
   "grove-light",
   "grove-dark",
   "ember-light",
-  "ember-dark"
+  "ember-dark",
+  "dynamic-light",
+  "dynamic-dark"
 ]

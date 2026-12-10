@@ -19,6 +19,7 @@ export {
 export { nextReconnectDelayMs } from "./reconnect.ts";
 export { buildFtsPrefixQuery, foldSearchText } from "./search.ts";
 export {
+  buildSongTintedThemeTokens,
   DEFAULT_GRACE_THEME_ID,
   GRACE_BUILT_IN_THEMES,
   GRACE_EXTRA_UNIWIND_THEMES,
@@ -26,14 +27,18 @@ export {
   getThemePreset,
   getUniwindThemeName,
   isGraceAppearanceMode,
+  isGraceMobileThemeId,
   isGraceThemeId,
   themeColorToNativeColor,
+  tokensToUniwindVariables,
   type GraceAppearanceMode,
+  type GraceMobileThemeId,
   type GraceResolvedAppearance,
   type GraceThemeId,
   type GraceThemePreset,
   type GraceThemeTokens,
   type GraceUniwindThemeName,
+  type SongArtworkPalette,
 } from "./theme.ts";
 export { GRACE_TOKENS } from "./tokens.ts";
 export { generateWaveformHeights } from "./waveform.ts";

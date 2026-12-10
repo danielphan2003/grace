@@ -1,13 +1,13 @@
 import type { NavigationContainerRefWithCurrent } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
+import type { ComponentType } from "react";
 import { View } from "react-native";
 
 import { MiniPlayer } from "../components/MiniPlayer.tsx";
 import {
-  AudioDspSheet,
-  PlaybackSpeedSheet,
-  QueueSheet,
-  SleepTimerSheet,
+  LyricsOffsetDialog,
+  PlaybackSpeedDialog,
+  SleepTimerDialog,
   TrackActionSheet,
 } from "../components/Sheets.tsx";
 import { Toast } from "../components/Toast.tsx";
@@ -20,6 +20,7 @@ import {
   FavoritesScreen,
   OfflineScreen,
 } from "../screens/CollectionScreens.tsx";
+import { EqualizerDspScreen } from "../screens/EqualizerDspScreen.tsx";
 import { HomeScreen } from "../screens/HomeScreen.tsx";
 import { NowPlayingScreen } from "../screens/NowPlayingScreen.tsx";
 import { SearchScreen } from "../screens/SearchScreen.tsx";
@@ -31,14 +32,51 @@ import {
   SettingsScreen,
   SettingsStorageScreen,
 } from "../screens/SettingsScreens.tsx";
+import { UpNextScreen } from "../screens/UpNextScreen.tsx";
 import { useGraceApp } from "./GraceAppContext.tsx";
+import { PredictiveBackScene } from "./PredictiveBackScene.tsx";
 import type { GraceRootStackParamList } from "./types.ts";
 
 const Stack = createNativeStackNavigator<GraceRootStackParamList>();
 
+function withPredictiveBack<P extends object>(ScreenComponent: ComponentType<P>) {
+  return function PredictiveBackWrappedScreen(props: P) {
+    const { tokens } = useGraceApp();
+    return (
+      <PredictiveBackScene backgroundColor={tokens.canvas}>
+        <ScreenComponent {...props} />
+      </PredictiveBackScene>
+    );
+  };
+}
+
+const PredictiveFavoritesScreen = withPredictiveBack(FavoritesScreen);
+const PredictiveAlbumsScreen = withPredictiveBack(AlbumsScreen);
+const PredictiveArtistsScreen = withPredictiveBack(ArtistsScreen);
+const PredictiveOfflineScreen = withPredictiveBack(OfflineScreen);
+const PredictiveAlbumDetailScreen = withPredictiveBack(AlbumDetailScreen);
+const PredictiveArtistDetailScreen = withPredictiveBack(ArtistDetailScreen);
+const PredictiveSearchScreen = withPredictiveBack(SearchScreen);
+const PredictiveUpNextScreen = withPredictiveBack(UpNextScreen);
+const PredictiveEqualizerDspScreen = withPredictiveBack(EqualizerDspScreen);
+const PredictiveSettingsScreen = withPredictiveBack(SettingsScreen);
+const PredictiveSettingsAppearanceScreen = withPredictiveBack(SettingsAppearanceScreen);
+const PredictiveSettingsAccountScreen = withPredictiveBack(SettingsAccountScreen);
+const PredictiveSettingsAudioScreen = withPredictiveBack(SettingsAudioScreen);
+const PredictiveSettingsLyricsScreen = withPredictiveBack(SettingsLyricsScreen);
+const PredictiveSettingsStorageScreen = withPredictiveBack(SettingsStorageScreen);
+
+const PREDICTIVE_CARD_OPTIONS = {
+  presentation: "transparentModal" as const,
+  animation: "slide_from_right" as const,
+  contentStyle: { backgroundColor: "transparent" },
+};
+
 const MINI_PLAYER_HIDDEN_ROUTES = new Set<keyof GraceRootStackParamList>([
   "NowPlaying",
   "Search",
+  "UpNext",
+  "EqualizerDsp",
   "Settings",
   "SettingsAppearance",
   "SettingsAccount",
@@ -50,33 +88,31 @@ const MINI_PLAYER_HIDDEN_ROUTES = new Set<keyof GraceRootStackParamList>([
 export interface RootNavigatorProps {
   readonly navigationRef: NavigationContainerRefWithCurrent<GraceRootStackParamList>;
   readonly currentRouteName: keyof GraceRootStackParamList;
-  readonly queueOpen: boolean;
-  readonly dspOpen: boolean;
   readonly speedOpen: boolean;
   readonly sleepTimerOpen: boolean;
+  readonly lyricsOffsetOpen: boolean;
   readonly actionTrack: ReturnType<typeof useGraceApp>["state"]["currentTrack"];
-  readonly onCloseQueue: () => void;
-  readonly onCloseDsp: () => void;
+  readonly actionFromNowPlaying: boolean;
   readonly onCloseSpeed: () => void;
   readonly onCloseSleepTimer: () => void;
+  readonly onCloseLyricsOffset: () => void;
   readonly onCloseActionTrack: () => void;
 }
 
 export function RootNavigator({
   navigationRef,
   currentRouteName,
-  queueOpen,
-  dspOpen,
   speedOpen,
   sleepTimerOpen,
+  lyricsOffsetOpen,
   actionTrack,
-  onCloseQueue,
-  onCloseDsp,
+  actionFromNowPlaying,
   onCloseSpeed,
   onCloseSleepTimer,
+  onCloseLyricsOffset,
   onCloseActionTrack,
 }: RootNavigatorProps) {
-  const { controller, state, tokens, insets } = useGraceApp();
+  const { controller, state, tokens, insets, openLyricsOffset, openDsp } = useGraceApp();
 
   const isPlaying = state.playback.state === "playing";
   const activeQueue = state.queue.length > 0 ? state.queue : state.tracks;
@@ -118,42 +154,80 @@ export function RootNavigator({
           }}
         >
           <Stack.Screen name="Home" component={HomeScreen} />
-          <Stack.Screen name="Favorites" component={FavoritesScreen} />
-          <Stack.Screen name="Albums" component={AlbumsScreen} />
-          <Stack.Screen name="Artists" component={ArtistsScreen} />
-          <Stack.Screen name="Offline" component={OfflineScreen} />
-          <Stack.Screen name="AlbumDetail" component={AlbumDetailScreen} />
-          <Stack.Screen name="ArtistDetail" component={ArtistDetailScreen} />
-          <Stack.Screen name="Search" component={SearchScreen} options={{ presentation: "card" }} />
+          <Stack.Screen
+            name="Favorites"
+            component={PredictiveFavoritesScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
+          />
+          <Stack.Screen
+            name="Albums"
+            component={PredictiveAlbumsScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
+          />
+          <Stack.Screen
+            name="Artists"
+            component={PredictiveArtistsScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
+          />
+          <Stack.Screen
+            name="Offline"
+            component={PredictiveOfflineScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
+          />
+          <Stack.Screen
+            name="AlbumDetail"
+            component={PredictiveAlbumDetailScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
+          />
+          <Stack.Screen
+            name="ArtistDetail"
+            component={PredictiveArtistDetailScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
+          />
+          <Stack.Screen
+            name="Search"
+            component={PredictiveSearchScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
+          />
+          <Stack.Screen
+            name="UpNext"
+            component={PredictiveUpNextScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
+          />
+          <Stack.Screen
+            name="EqualizerDsp"
+            component={PredictiveEqualizerDspScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
+          />
           <Stack.Screen
             name="Settings"
-            component={SettingsScreen}
-            options={{ presentation: "card" }}
+            component={PredictiveSettingsScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
           />
           <Stack.Screen
             name="SettingsAppearance"
-            component={SettingsAppearanceScreen}
-            options={{ presentation: "card" }}
+            component={PredictiveSettingsAppearanceScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
           />
           <Stack.Screen
             name="SettingsAccount"
-            component={SettingsAccountScreen}
-            options={{ presentation: "card" }}
+            component={PredictiveSettingsAccountScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
           />
           <Stack.Screen
             name="SettingsAudio"
-            component={SettingsAudioScreen}
-            options={{ presentation: "card" }}
+            component={PredictiveSettingsAudioScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
           />
           <Stack.Screen
             name="SettingsLyrics"
-            component={SettingsLyricsScreen}
-            options={{ presentation: "card" }}
+            component={PredictiveSettingsLyricsScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
           />
           <Stack.Screen
             name="SettingsStorage"
-            component={SettingsStorageScreen}
-            options={{ presentation: "card" }}
+            component={PredictiveSettingsStorageScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
           />
           <Stack.Screen
             name="NowPlaying"
@@ -195,65 +269,48 @@ export function RootNavigator({
         onDismiss={() => controller.dismissStatusMessage()}
       />
 
-      <QueueSheet
-        visible={queueOpen}
-        queue={activeQueue}
-        currentIndex={state.currentIndex}
-        isPlaying={isPlaying}
-        serverUrl={state.serverUrl}
-        authToken={state.authToken}
+      <SleepTimerDialog
+        visible={sleepTimerOpen}
+        mode={state.sleepTimerMode}
+        currentMinutes={state.sleepTimerMinutes}
         tokens={tokens}
-        bottomInset={insets.bottom}
-        onSelectIndex={(idx) => controller.jumpToQueueIndex(idx)}
-        onRemoveIndex={(idx) => void controller.removeQueueItem(idx)}
-        onMoveItem={(from, to) => void controller.moveQueueItem(from, to)}
-        onClose={onCloseQueue}
+        onSelect={(setting, options) => controller.setSleepTimer(setting, options)}
+        onClose={onCloseSleepTimer}
       />
 
-      <AudioDspSheet
-        visible={dspOpen}
-        replayGainMode={state.replayGainMode}
-        network={state.network}
-        tokens={tokens}
-        bottomInset={insets.bottom}
-        onSetReplayGainMode={(mode) => controller.setReplayGainMode(mode)}
-        onSetNetworkProfile={(profile) => controller.setNetworkProfile(profile)}
-        onClose={onCloseDsp}
-      />
-
-      <PlaybackSpeedSheet
+      <PlaybackSpeedDialog
         visible={speedOpen}
         playbackRate={state.playbackRate}
         tokens={tokens}
-        bottomInset={insets.bottom}
         onSelectRate={(rate) => controller.setPlaybackRate(rate)}
         onClose={onCloseSpeed}
       />
 
-      <SleepTimerSheet
-        visible={sleepTimerOpen}
-        mode={state.sleepTimerMode}
+      <LyricsOffsetDialog
+        visible={lyricsOffsetOpen}
+        offsetMs={state.lyricsOffsetMs}
         tokens={tokens}
-        bottomInset={insets.bottom}
-        onSelect={(setting) => controller.setSleepTimer(setting)}
-        onClose={onCloseSleepTimer}
+        onSetOffsetMs={(offsetMs) => controller.setLyricsOffsetMs(offsetMs)}
+        onClose={onCloseLyricsOffset}
       />
 
       <TrackActionSheet
         track={actionTrack}
+        fromNowPlaying={actionFromNowPlaying}
+        lyricsOffsetMs={state.lyricsOffsetMs}
         isFavorite={actionTrack !== null && state.favoriteIds.has(actionTrack.id)}
         isPinned={actionTrack !== null && state.pinnedTrackIds.has(actionTrack.id)}
         tokens={tokens}
         bottomInset={insets.bottom}
         onClose={onCloseActionTrack}
-        onPlayNext={(track) => controller.playNextInQueue(track)}
-        onAddToQueue={(track) => controller.addToQueue(track)}
+        onPlayNext={(track) => void controller.playNextInQueue(track)}
+        onAddToQueue={(track) => void controller.addToQueue(track)}
         onToggleFavorite={(track) => controller.toggleFavorite(track.id)}
         onTogglePinOffline={(track, currentlyPinned) => {
           if (currentlyPinned) {
             controller.unpinTrack(track.id);
           } else {
-            controller.pinTrack(track);
+            void controller.pinTrack(track);
           }
         }}
         onViewAlbum={(track) => {
@@ -268,6 +325,8 @@ export function RootNavigator({
             params: { artist: track.artist },
           });
         }}
+        onOpenLyricsOffset={openLyricsOffset}
+        onOpenDsp={openDsp}
       />
     </View>
   );

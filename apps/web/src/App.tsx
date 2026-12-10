@@ -8,6 +8,7 @@ import {
   Home,
   ListEnd,
   ListMusic,
+  PanelLeft,
   Play,
   Search,
   Settings,
@@ -15,17 +16,18 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { type CSSProperties, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type CSSProperties, useEffect, useState, useSyncExternalStore } from "react";
 
 import { gracePlayerStore } from "./audio/GracePlayerStore.ts";
 import { AlbumCard, type AlbumSummary } from "./components/AlbumCard.tsx";
+import { CommandPalette } from "./components/CommandPalette.tsx";
 import { CoverArt } from "./components/CoverArt.tsx";
 import { FullScreenLyrics } from "./components/FullScreenLyrics.tsx";
 import { NowPlayingView } from "./components/NowPlayingView.tsx";
 import { PlayerBar } from "./components/PlayerBar.tsx";
+import { SettingsDialog, type SettingsTab } from "./components/SettingsDialog.tsx";
 import {
   AudioDspSheet,
-  LibrarySettingsSheet,
   QueueSheet,
   SleepTimerSheet,
   TrackActionSheet,
@@ -46,7 +48,8 @@ export function App() {
   const [section, setSection] = useState<ViewSection>("home");
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string | null>(null);
   const [selectedArtist, setSelectedArtist] = useState<string | null>(null);
-  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [paletteOpen, setPaletteOpen] = useState(false);
 
   const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
   const [inlineLyricsOpen, setInlineLyricsOpen] = useState(false);
@@ -55,6 +58,7 @@ export function App() {
   const [audioDspOpen, setAudioDspOpen] = useState(false);
   const [sleepTimerOpen, setSleepTimerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [actionTrack, setActionTrack] = useState<Track | null>(null);
 
   const [selectionMode, setSelectionMode] = useState(false);
@@ -64,8 +68,11 @@ export function App() {
     readonly hash: string;
     readonly palette: DynamicCoverPalette;
   } | null>(null);
-  const desktopSearchRef = useRef<HTMLInputElement | null>(null);
-  const mobileSearchRef = useRef<HTMLInputElement | null>(null);
+
+  const openSettingsAt = (tab: SettingsTab = "general") => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  };
 
   const currentTrack = state.currentTrack;
   const activePalette =
@@ -94,24 +101,23 @@ export function App() {
       ) {
         event.preventDefault();
         setNowPlayingOpen(false);
-        if (desktopSearchRef.current !== null && desktopSearchRef.current.offsetParent !== null) {
-          desktopSearchRef.current.focus();
-        } else {
-          setMobileSearchOpen(true);
-          requestAnimationFrame(() => mobileSearchRef.current?.focus());
-        }
+        setSettingsOpen(false);
+        setPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if ((event.metaKey || event.ctrlKey) && event.key === ",") {
+        event.preventDefault();
+        setPaletteOpen(false);
+        setSettingsOpen((prev) => !prev);
         return;
       }
 
       if (event.key === "Escape") {
-        if (fullLyricsOpen) setFullLyricsOpen(false);
+        if (paletteOpen) setPaletteOpen(false);
+        else if (settingsOpen) setSettingsOpen(false);
+        else if (fullLyricsOpen) setFullLyricsOpen(false);
         else if (nowPlayingOpen) setNowPlayingOpen(false);
-        else if (mobileSearchOpen) {
-          setMobileSearchOpen(false);
-          void gracePlayerStore.refreshLibrary("");
-        } else if (state.query.length > 0) {
-          void gracePlayerStore.refreshLibrary("");
-        }
         return;
       }
 
@@ -123,7 +129,7 @@ export function App() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [fullLyricsOpen, mobileSearchOpen, nowPlayingOpen, state.query]);
+  }, [fullLyricsOpen, nowPlayingOpen, paletteOpen, settingsOpen]);
 
   const baseTracks = state.tracks;
 
@@ -228,217 +234,230 @@ export function App() {
       style={rootStyle}
       className="flex h-dvh w-full flex-col overflow-hidden bg-canvas text-ink"
     >
-      {/* Unified App Shell: T3-style full-height desktop sidebar + clean right canvas */}
+      {/* Unified App Shell: T3 Code sidebar + continuous hairline divider */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Desktop Full-Height Navigation Sidebar (one clean home for every view & Settings) */}
-        <aside
-          aria-label="Library navigation"
-          className="hidden w-[228px] shrink-0 flex-col border-r border-white/[0.06] bg-[#0c0c0f] lg:flex"
-        >
-          <div className="flex h-14 shrink-0 items-center gap-2.5 px-4">
-            <span
+        {/* Desktop Full-Height T3 Code Sidebar (collapsible, clean stylized Grace wordmark, Search -> Ctrl+K) */}
+        {sidebarOpen ? (
+          <aside
+            aria-label="Library navigation"
+            className="relative hidden w-[236px] shrink-0 flex-col overflow-hidden border-r border-white/[0.07] bg-[#0c0c10] lg:flex"
+          >
+            {/* Subtle ambient cover-art tint bleeding softly at the top of the sidebar (T3 Code signature) */}
+            <div
               aria-hidden="true"
-              style={{ backgroundColor: "rgb(var(--grace-accent-rgb))" }}
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-black"
+              className="pointer-events-none absolute inset-x-0 top-0 h-28 opacity-45"
+              style={{
+                background:
+                  "radial-gradient(ellipse 110% 85% at 65% 0%, rgba(var(--grace-backdrop-rgb), 0.7), transparent 78%)",
+              }}
+            />
+
+            {/* Top brand bar: Panel toggle + stylized typographic wordmark (zero icon blob) */}
+            <div className="relative z-10 flex h-12 shrink-0 items-center gap-2.5 px-3">
+              <button
+                type="button"
+                aria-label="Toggle sidebar"
+                onClick={() => setSidebarOpen(false)}
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-ink-secondary transition-colors hover:bg-white/[0.09] hover:text-ink"
+              >
+                <PanelLeft className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={navigateHome}
+                className="flex cursor-pointer items-baseline gap-1 border-0 bg-transparent p-0 text-left"
+              >
+                <span className="text-[15px] font-bold tracking-[-0.03em] text-white">Grace</span>
+                <span className="text-[14px] font-normal tracking-[-0.015em] text-white/55">
+                  Music
+                </span>
+              </button>
+            </div>
+
+            {/* Quiet Search row inside sidebar (opens Ctrl+K Command Palette) */}
+            <div className="relative z-10 px-2.5 pt-1 pb-2">
+              <button
+                type="button"
+                aria-label="Search library"
+                onClick={() => setPaletteOpen(true)}
+                className="flex h-9 w-full cursor-pointer items-center justify-between rounded-lg border-0 bg-transparent px-2.5 text-left text-[13px] text-ink-muted transition-colors hover:bg-white/[0.05] hover:text-ink"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Search className="h-4 w-4" />
+                  <span>Search</span>
+                </span>
+                <kbd className="rounded border border-white/[0.08] bg-white/[0.03] px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
+                  Ctrl K
+                </kbd>
+              </button>
+            </div>
+
+            <nav
+              aria-label="Library sections"
+              className="relative z-10 flex flex-1 flex-col gap-0.5 px-2.5"
             >
-              <Disc3 className="h-3.5 w-3.5" />
-            </span>
-            <span className="text-[15px] font-semibold tracking-[-0.02em] text-ink">Grace</span>
-          </div>
+              {(
+                [
+                  { id: "home", label: "Home", icon: Home, count: undefined },
+                  { id: "albums", label: "Albums", icon: Disc3, count: albums.length },
+                  { id: "artists", label: "Artists", icon: Users, count: artists.length },
+                  { id: "songs", label: "Songs", icon: ListMusic, count: baseTracks.length },
+                  {
+                    id: "favorites",
+                    label: "Favorites",
+                    icon: Heart,
+                    count: favoriteTracks.length,
+                  },
+                  {
+                    id: "offline",
+                    label: "Offline",
+                    icon: HardDrive,
+                    count: state.cachedTrackCount,
+                  },
+                ] as const
+              ).map((nav) => {
+                const Icon = nav.icon;
+                const active =
+                  section === nav.id && selectedAlbumKey === null && selectedArtist === null;
+                return (
+                  <button
+                    key={nav.id}
+                    type="button"
+                    onClick={() => {
+                      setSection(nav.id);
+                      setSelectedAlbumKey(null);
+                      setSelectedArtist(null);
+                    }}
+                    className={cn(
+                      "flex h-9 w-full cursor-pointer items-center justify-between rounded-lg border-0 px-2.5 text-left text-[13px] transition-colors",
+                      active
+                        ? "bg-white/[0.08] font-medium text-white"
+                        : "bg-transparent font-normal text-ink-secondary hover:bg-white/[0.045] hover:text-ink",
+                    )}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Icon
+                        className={cn(
+                          "h-4 w-4",
+                          active ? "text-[rgb(var(--grace-accent-rgb))]" : "text-ink-muted",
+                        )}
+                      />
+                      <span>{nav.label}</span>
+                    </span>
+                    {nav.count !== undefined ? (
+                      <span className="text-xs tabular-nums text-ink-muted">{nav.count}</span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </nav>
 
-          <nav aria-label="Library sections" className="flex flex-1 flex-col gap-0.5 px-2.5 pt-1">
-            {(
-              [
-                { id: "home", label: "Home", icon: Home, count: undefined },
-                { id: "albums", label: "Albums", icon: Disc3, count: albums.length },
-                { id: "artists", label: "Artists", icon: Users, count: artists.length },
-                { id: "songs", label: "Songs", icon: ListMusic, count: baseTracks.length },
-                { id: "favorites", label: "Favorites", icon: Heart, count: favoriteTracks.length },
-                { id: "offline", label: "Offline", icon: HardDrive, count: state.cachedTrackCount },
-              ] as const
-            ).map((nav) => {
-              const Icon = nav.icon;
-              const active =
-                section === nav.id && selectedAlbumKey === null && selectedArtist === null;
-              return (
-                <button
-                  key={nav.id}
-                  type="button"
-                  onClick={() => {
-                    setSection(nav.id);
-                    setSelectedAlbumKey(null);
-                    setSelectedArtist(null);
-                  }}
-                  className={cn(
-                    "flex h-9 w-full cursor-pointer items-center justify-between rounded-lg border-0 px-2.5 text-left text-[13px] transition-colors",
-                    active
-                      ? "bg-white/[0.08] font-medium text-white"
-                      : "bg-transparent font-normal text-ink-secondary hover:bg-white/[0.045] hover:text-ink",
-                  )}
-                >
-                  <span className="flex items-center gap-2.5">
-                    <Icon
-                      className={cn(
-                        "h-4 w-4",
-                        active ? "text-[rgb(var(--grace-accent-rgb))]" : "text-ink-muted",
-                      )}
-                    />
-                    <span>{nav.label}</span>
-                  </span>
-                  {nav.count !== undefined ? (
-                    <span className="text-xs tabular-nums text-ink-muted">{nav.count}</span>
-                  ) : null}
-                </button>
-              );
-            })}
-          </nav>
+            <div className="relative z-10 p-2.5">
+              <button
+                type="button"
+                aria-label={`Library and sync settings (${state.wsStatus === "live" ? "Live sync" : "Offline"})`}
+                onClick={() => openSettingsAt("general")}
+                className="flex h-9 w-full cursor-pointer items-center justify-between rounded-lg border-0 bg-transparent px-2.5 text-left text-[13px] text-ink-secondary transition-colors hover:bg-white/[0.045] hover:text-ink"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Settings className="h-4 w-4 text-ink-muted" />
+                  <span>Settings</span>
+                </span>
+              </button>
+            </div>
+          </aside>
+        ) : null}
 
-          <div className="border-t border-white/[0.06] p-2.5">
-            <button
-              type="button"
-              aria-label={`Library and sync settings (${state.wsStatus === "live" ? "Live sync" : "Offline"})`}
-              onClick={() => setSettingsOpen(true)}
-              className="flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-lg border-0 bg-transparent px-2.5 text-left text-[13px] text-ink-secondary transition-colors hover:bg-white/[0.045] hover:text-ink"
-            >
-              <Settings className="h-4 w-4 text-ink-muted" />
-              <span>Settings</span>
-            </button>
-          </div>
-        </aside>
-
-        {/* Right Column: Minimal Top Header + Scrollable Library Canvas */}
+        {/* Right Column: Borderless T3 Top Breadcrumb + Scrollable Library Canvas */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          {/* Mobile Header (< lg): Brand/Back on left, just Search + Settings on right */}
-          <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] bg-canvas/95 px-4 backdrop-blur-md lg:hidden">
-            {mobileSearchOpen ? (
-              <div className="flex flex-1 items-center gap-2">
-                <label className="relative flex flex-1 items-center" aria-label="Search library">
-                  <Search className="pointer-events-none absolute left-3 h-4 w-4 text-ink-muted" />
-                  <input
-                    ref={mobileSearchRef}
-                    type="search"
-                    value={state.query}
-                    onChange={(e) => void gracePlayerStore.refreshLibrary(e.target.value)}
-                    placeholder="Search songs, albums, artists"
-                    className="h-10 w-full rounded-xl border border-white/[0.1] bg-surface pl-9 pr-3 text-sm text-ink placeholder:text-ink-muted focus:border-white/25 focus:outline-none"
-                  />
-                </label>
+          {/* Mobile Header (< lg): Clean stylized Grace wordmark + Search (Command Palette) + Settings */}
+          <header className="flex h-13 shrink-0 items-center justify-between gap-2 px-4 lg:hidden">
+            <div className="flex min-w-0 items-center gap-2">
+              {isDrilledIn ? (
                 <Button
                   variant="icon"
                   size="icon-lg"
-                  aria-label="Close search"
-                  onClick={() => {
-                    setMobileSearchOpen(false);
-                    void gracePlayerStore.refreshLibrary("");
-                  }}
+                  aria-label="Back to home"
+                  onClick={navigateHome}
+                  className="-ml-2 text-ink"
                 >
-                  <X className="h-5 w-5" />
+                  <ArrowLeft className="h-5 w-5" />
                 </Button>
-              </div>
-            ) : (
-              <>
-                <div className="flex min-w-0 items-center gap-2">
-                  {isDrilledIn ? (
-                    <Button
-                      variant="icon"
-                      size="icon-lg"
-                      aria-label="Back to home"
-                      onClick={navigateHome}
-                      className="-ml-2 text-ink"
-                    >
-                      <ArrowLeft className="h-5 w-5" />
-                    </Button>
-                  ) : (
-                    <span
-                      aria-hidden="true"
-                      style={{ backgroundColor: "rgb(var(--grace-accent-rgb))" }}
-                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-black"
-                    >
-                      <Disc3 className="h-3.5 w-3.5" />
-                    </span>
-                  )}
-                  <h1 className="m-0 truncate text-base font-semibold tracking-[-0.02em] text-ink">
-                    {headerTitle}
-                  </h1>
-                </div>
+              ) : null}
+              {isDrilledIn ? (
+                <h1 className="m-0 truncate text-base font-semibold tracking-[-0.02em] text-ink">
+                  {headerTitle}
+                </h1>
+              ) : (
+                <h1 className="m-0 flex items-baseline gap-1 text-base tracking-[-0.03em]">
+                  <span className="font-bold text-white">Grace</span>
+                  <span className="text-[15px] font-normal text-white/55">Music</span>
+                </h1>
+              )}
+            </div>
 
-                <div className="flex shrink-0 items-center">
-                  <Button
-                    variant="icon"
-                    size="icon-lg"
-                    aria-label="Search library"
-                    onClick={() => {
-                      setMobileSearchOpen(true);
-                      requestAnimationFrame(() => mobileSearchRef.current?.focus());
-                    }}
-                    className="text-ink-secondary hover:text-ink"
-                  >
-                    <Search className="h-4.5 w-4.5" />
-                  </Button>
-                  <Button
-                    variant="icon"
-                    size="icon-lg"
-                    aria-label={`Library and sync settings (${state.wsStatus === "live" ? "Live sync" : "Offline"})`}
-                    onClick={() => setSettingsOpen(true)}
-                    className="text-ink-secondary hover:text-ink"
-                  >
-                    <Settings className="h-4.5 w-4.5" />
-                  </Button>
-                </div>
-              </>
-            )}
+            <div className="flex shrink-0 items-center">
+              <Button
+                variant="icon"
+                size="icon-lg"
+                aria-label="Search library"
+                onClick={() => setPaletteOpen(true)}
+                className="text-ink-secondary hover:text-ink"
+              >
+                <Search className="h-4.5 w-4.5" />
+              </Button>
+              <Button
+                variant="icon"
+                size="icon-lg"
+                aria-label={`Library and sync settings (${state.wsStatus === "live" ? "Live sync" : "Offline"})`}
+                onClick={() => openSettingsAt("general")}
+                className="text-ink-secondary hover:text-ink"
+              >
+                <Settings className="h-4.5 w-4.5" />
+              </Button>
+            </div>
           </header>
 
-          {/* Desktop Top Bar (>= lg): Inline quiet Search input + single Shuffle button */}
-          <header className="hidden h-14 shrink-0 items-center justify-between gap-4 border-b border-white/[0.06] px-6 lg:flex">
-            <div className="flex min-w-0 flex-1 items-center gap-3">
-              {isDrilledIn ? (
+          {/* Desktop Minimal Breadcrumb Bar (>= lg): exact T3 Code style (no dividing line!) */}
+          <header className="hidden h-12 shrink-0 items-center justify-between gap-4 px-6 lg:flex">
+            <div className="flex min-w-0 items-center gap-2.5 text-[13px]">
+              {!sidebarOpen ? (
                 <button
                   type="button"
-                  onClick={navigateHome}
-                  aria-label="Back to home"
-                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border-0 bg-transparent px-2 text-sm font-medium text-ink-secondary transition-colors hover:bg-white/[0.06] hover:text-ink"
+                  aria-label="Open sidebar"
+                  onClick={() => setSidebarOpen(true)}
+                  className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-ink-secondary transition-colors hover:bg-white/[0.09] hover:text-ink"
                 >
-                  <ArrowLeft className="h-4 w-4" />
-                  <span>{headerTitle}</span>
+                  <PanelLeft className="h-3.5 w-3.5" />
                 </button>
               ) : null}
 
-              <label
-                className="relative flex w-full max-w-[360px] items-center"
-                aria-label="Search library"
-              >
-                <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-ink-muted" />
-                <input
-                  ref={desktopSearchRef}
-                  type="search"
-                  value={state.query}
-                  onChange={(e) => void gracePlayerStore.refreshLibrary(e.target.value)}
-                  placeholder="Search songs, albums, artists..."
-                  className="h-9 w-full rounded-lg border border-white/[0.08] bg-[#121216] pl-8.5 pr-9 text-[13px] text-ink placeholder:text-ink-muted transition-colors focus:border-white/25 focus:outline-none"
-                />
-                {state.query.length > 0 ? (
+              {isDrilledIn ? (
+                <div className="flex min-w-0 items-center gap-2">
                   <button
                     type="button"
-                    aria-label="Clear search"
-                    onClick={() => void gracePlayerStore.refreshLibrary("")}
-                    className="absolute right-2 flex h-5 w-5 cursor-pointer items-center justify-center rounded border-0 bg-transparent text-ink-muted hover:text-ink"
+                    onClick={navigateHome}
+                    className="cursor-pointer border-0 bg-transparent p-0 text-[13px] font-medium text-ink-muted transition-colors hover:text-ink"
                   >
-                    <X className="h-3.5 w-3.5" />
+                    Library
                   </button>
-                ) : (
-                  <kbd className="pointer-events-none absolute right-2.5 rounded border border-white/[0.08] bg-white/[0.03] px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
-                    /
-                  </kbd>
-                )}
-              </label>
+                  <span className="text-ink-muted/60">/</span>
+                  <span className="truncate font-medium text-ink">{headerTitle}</span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <span className="text-ink-muted">Library</span>
+                  <span className="text-ink-muted/60">/</span>
+                  <span className="font-medium text-ink">Home</span>
+                </div>
+              )}
             </div>
 
             {state.tracks.length > 0 ? (
               <button
                 type="button"
                 onClick={() => gracePlayerStore.playShuffleAll()}
-                className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-white/[0.08] bg-[#121216] px-3.5 text-xs font-medium text-ink transition-colors hover:border-white/[0.15] hover:bg-white/[0.07]"
+                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 text-xs font-medium text-ink-secondary transition-colors hover:border-white/[0.14] hover:bg-white/[0.07] hover:text-ink"
               >
                 <Shuffle className="h-3.5 w-3.5 text-[rgb(var(--grace-accent-rgb))]" />
                 <span>Shuffle</span>
@@ -895,11 +914,42 @@ export function App() {
         }}
       />
 
-      <LibrarySettingsSheet
+      <CommandPalette
+        open={paletteOpen}
         state={state}
+        albums={albums}
+        onClose={() => setPaletteOpen(false)}
+        onPlayTrack={(track) => {
+          const idx = baseTracks.findIndex((t) => t.id === track.id);
+          void gracePlayerStore.playFromList(baseTracks, idx >= 0 ? idx : 0, "Grace");
+        }}
+        onOpenAlbum={(albumKey) => {
+          setSection("home");
+          setSelectedArtist(null);
+          setSelectedAlbumKey(albumKey);
+        }}
+        onShuffleAll={() => gracePlayerStore.playShuffleAll()}
+        onTogglePlay={() => gracePlayerStore.togglePlay()}
+        onOpenQueue={() => setQueueOpen(true)}
+        onOpenAudioDsp={() => openSettingsAt("audio")}
+        onOpenSettings={() => openSettingsAt("general")}
+        onTriggerScan={() => void gracePlayerStore.triggerScan()}
+      />
+
+      <SettingsDialog
         open={settingsOpen}
+        activeTab={settingsTab}
+        state={state}
+        onSelectTab={setSettingsTab}
         onClose={() => setSettingsOpen(false)}
         onTriggerScan={() => void gracePlayerStore.triggerScan()}
+        onSetReplayGainMode={(mode) => gracePlayerStore.setReplayGainMode(mode)}
+        onSetPlaybackRate={(rate) => gracePlayerStore.setPlaybackRate(rate)}
+        onUpdateLyricsPrefs={(patch) => gracePlayerStore.updateLyricsPrefs(patch)}
+        onAdjustLyricsOffset={(delta) => gracePlayerStore.adjustLyricsOffset(delta)}
+        onToggleShuffle={() => gracePlayerStore.toggleShuffle()}
+        onCycleRepeat={() => gracePlayerStore.cycleRepeatMode()}
+        onSetSleepTimer={(setting) => gracePlayerStore.setSleepTimer(setting)}
       />
 
       {/* Full-Bleed Tonal-Progress Mobile Mini-Player & Desktop Player Bar */}

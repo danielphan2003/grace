@@ -170,11 +170,19 @@ try {
   await page.getByRole("button", { name: "ReplayGain: album" }).click();
   await page.getByRole("button", { name: "Close audio settings" }).click();
 
-  // Open Library & Sync sheet to verify 2 tracks cached offline.
+  // Open Settings dialog (General) to verify 2 tracks cached offline.
   await page.getByRole("button", { name: "Back to library" }).click();
   await settingsBtn.click();
   await page.getByText(/2 cached/u).waitFor({ state: "visible", timeout: 10_000 });
   await page.getByRole("button", { name: "Close library settings" }).click();
+
+  // Verify Ctrl+K Command Palette opens and searches tracks.
+  await page.keyboard.press("Control+k");
+  await page.getByRole("dialog", { name: /Search library and commands/u }).waitFor({
+    state: "visible",
+    timeout: 5_000,
+  });
+  await page.keyboard.press("Escape");
 
   if (screenshotPath !== undefined && screenshotPath.length > 0) {
     NodeFS.mkdirSync(NodePath.dirname(screenshotPath), { recursive: true });

@@ -111,7 +111,7 @@ export function NowPlayingView({
       <div
         role="region"
         aria-label="Now playing"
-        className="grace-now-playing-backdrop fixed inset-x-0 top-0 bottom-[88px] z-30 flex flex-col overflow-hidden"
+        className="grace-now-playing-backdrop fixed inset-x-0 top-0 bottom-[84px] z-30 flex flex-col overflow-hidden"
       >
         {track?.coverHash !== undefined ? (
           <div

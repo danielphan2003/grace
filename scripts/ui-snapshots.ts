@@ -457,6 +457,26 @@ try {
   const desktopHomePath = NodePath.join(outputDir, "desktop-home.png");
   await desktopPage.screenshot({ path: desktopHomePath });
 
+  // 1b. Desktop Command Palette (Ctrl+K)
+  await desktopPage.keyboard.press("Control+k");
+  await desktopPage
+    .getByRole("dialog", { name: /Search library and commands/u })
+    .waitFor({ state: "visible" });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const desktopPalettePath = NodePath.join(outputDir, "desktop-command-palette.png");
+  await desktopPage.screenshot({ path: desktopPalettePath });
+  await desktopPage.keyboard.press("Escape");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+
+  // 1c. Desktop Two-Pane Settings Dialog (T3 Code style)
+  await desktopPage.getByRole("button", { name: /Library and sync settings/u }).click();
+  await desktopPage.getByRole("dialog", { name: /Settings/u }).waitFor({ state: "visible" });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const desktopSettingsPath = NodePath.join(outputDir, "desktop-settings.png");
+  await desktopPage.screenshot({ path: desktopSettingsPath });
+  await desktopPage.getByRole("button", { name: "Close library settings" }).click();
+  await new Promise((resolve) => setTimeout(resolve, 150));
+
   // 2. Desktop Unified Now Playing + Synced Lyrics
   await desktopPage.getByRole("button", { name: "Lyrics" }).click();
   await desktopPage.getByText("shizuka na hari ga oto o tsumugu").waitFor({ state: "visible" });
@@ -516,6 +536,8 @@ try {
     JSON.stringify(
       {
         desktopHome: desktopHomePath,
+        desktopCommandPalette: desktopPalettePath,
+        desktopSettings: desktopSettingsPath,
         desktopNowPlaying: desktopNowPlayingPath,
         mobileHome: mobileHomePath,
         mobileNowPlayingArt: mobileArtPath,

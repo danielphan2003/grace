@@ -6,14 +6,11 @@ import {
   CheckSquare,
   Disc3,
   Gauge,
-  HardDrive,
   Heart,
   ListEnd,
   ListStart,
   MicVocal,
   Moon,
-  Radio,
-  RefreshCw,
   Repeat,
   Repeat1,
   Search,
@@ -28,7 +25,7 @@ import { useState } from "react";
 import type { GracePlayerState } from "../audio/GracePlayerStore.ts";
 import type { ReplayGainMode } from "../audio/WebAudioEngine.ts";
 import { cn } from "../lib/cn.ts";
-import { formatBytes, formatDuration, formatSampleRate } from "../lib/format.ts";
+import { formatDuration, formatSampleRate } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { Button } from "./ui/Button.tsx";
 
@@ -604,90 +601,6 @@ export function TrackActionSheet({
               );
             })}
           </div>
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>
-  );
-}
-
-export interface LibrarySettingsSheetProps {
-  readonly state: GracePlayerState;
-  readonly open: boolean;
-  readonly onClose: () => void;
-  readonly onTriggerScan: () => void;
-}
-
-export function LibrarySettingsSheet({
-  state,
-  open,
-  onClose,
-  onTriggerScan,
-}: LibrarySettingsSheetProps) {
-  const isLive = state.wsStatus === "live";
-  const storageLabel = state.cacheStorageMode === "opfs" ? "On this device" : "Session memory";
-
-  return (
-    <Dialog.Root open={open} onOpenChange={(next) => (!next ? onClose() : undefined)}>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs" />
-        <Dialog.Popup className="fixed inset-x-0 bottom-0 z-50 mx-auto w-full max-w-md rounded-t-3xl border border-white/[0.1] bg-[#141518] p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-ink shadow-2xl outline-none md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-3xl">
-          <div className="mb-4 flex items-center justify-between">
-            <Dialog.Title className="m-0 text-base font-bold text-ink">
-              Library &amp; Sync
-            </Dialog.Title>
-            <Button
-              variant="icon"
-              size="icon"
-              aria-label="Close library settings"
-              onClick={onClose}
-            >
-              <X className="h-5 w-5" />
-            </Button>
-          </div>
-
-          <dl className="m-0 divide-y divide-white/[0.07] rounded-2xl bg-surface px-4 text-xs">
-            <div className="flex items-center justify-between py-3">
-              <dt className="inline-flex items-center gap-1.5 text-ink-secondary">
-                <Radio className="h-3.5 w-3.5" />
-                Server sync
-              </dt>
-              <dd className={cn("m-0 font-semibold", isLive ? "text-live" : "text-ink-secondary")}>
-                {isLive ? "Live sync" : "Offline cache"}
-              </dd>
-            </div>
-            <div className="flex items-center justify-between py-3">
-              <dt className="inline-flex items-center gap-1.5 text-ink-secondary">
-                <HardDrive className="h-3.5 w-3.5" />
-                Offline cache
-              </dt>
-              <dd className="m-0 font-medium tabular-nums text-ink">
-                {state.cachedTrackCount} cached ({formatBytes(state.cachedBytes)})
-              </dd>
-            </div>
-            <div className="flex items-center justify-between py-3">
-              <dt className="text-ink-secondary">Storage</dt>
-              <dd className="m-0 text-ink-muted">{storageLabel}</dd>
-            </div>
-            {state.stats !== null ? (
-              <div className="flex items-center justify-between py-3">
-                <dt className="text-ink-secondary">Indexed library</dt>
-                <dd className="m-0 tabular-nums text-ink">
-                  {state.stats.trackCount} songs · {state.stats.albumCount} albums
-                </dd>
-              </div>
-            ) : null}
-          </dl>
-
-          <Button
-            variant="primary"
-            size="md"
-            className="mt-4 h-11 w-full rounded-xl"
-            disabled={state.isScanning}
-            onClick={onTriggerScan}
-          >
-            <RefreshCw className={cn("h-4 w-4", state.isScanning && "animate-spin")} />
-            {state.isScanning ? "Scanning library..." : "Scan library"}
-          </Button>
         </Dialog.Popup>
       </Dialog.Portal>
     </Dialog.Root>

@@ -190,7 +190,7 @@ export function PlayerBar({
             : undefined
         }
         className={cn(
-          "relative z-40 hidden h-[88px] shrink-0 grid-cols-[minmax(220px,1fr)_minmax(380px,1.5fr)_minmax(240px,1fr)] items-center gap-6 border-t px-5 py-2.5 transition-colors duration-300 md:grid",
+          "relative z-40 hidden h-[84px] shrink-0 grid-cols-[minmax(220px,1fr)_minmax(380px,1.5fr)_minmax(240px,1fr)] items-center gap-6 border-t px-5 transition-colors duration-300 md:grid",
           nowPlayingOpen ? "border-white/[0.06] backdrop-blur-2xl" : "border-white/[0.08] bg-deck",
         )}
       >
@@ -209,11 +209,11 @@ export function PlayerBar({
             }
             className="group flex min-w-0 cursor-pointer items-center gap-3 rounded-xl border-0 bg-transparent p-1 pr-2 text-left transition-colors hover:bg-white/[0.06] disabled:cursor-default disabled:hover:bg-transparent"
           >
-            <span className="relative h-12 w-12 shrink-0 overflow-hidden rounded-lg bg-elevated ring-1 ring-white/[0.1]">
+            <span className="relative h-[52px] w-[52px] shrink-0 overflow-hidden rounded-lg bg-elevated ring-1 ring-white/[0.1]">
               <CoverArt
                 coverHash={currentTrack?.coverHash}
                 seedText={currentTrack?.album ?? currentTrack?.title ?? "Grace"}
-                sizes={48}
+                sizes={52}
                 className="text-base"
                 onImageLoad={onCoverImageLoad}
               />
@@ -267,7 +267,7 @@ export function PlayerBar({
         </div>
 
         {/* Center: Shuffle, Prev, Tonal Play/Pause, Next, Repeat + Scrubber */}
-        <div className="flex flex-col items-center justify-center gap-1.5">
+        <div className="flex flex-col items-center justify-center gap-1">
           <div className="flex items-center gap-2">
             <Button
               variant="icon"
@@ -356,6 +356,7 @@ export function PlayerBar({
               valueText={`${formatDuration(state.audio.positionMs)} of ${formatDuration(state.audio.durationMs)}`}
               formatTooltip={formatDuration}
               onChange={onSeekTo}
+              className="h-5"
             />
             <span className="w-10 text-xs tabular-nums text-zinc-400">
               {formatDuration(state.audio.durationMs)}

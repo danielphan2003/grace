@@ -28,6 +28,12 @@ class HybridGraceStore : HybridGraceStoreSpec() {
     return File(base, dbPath)
   }
 
+  private fun runPragma(database: SQLiteDatabase, sql: String) {
+    database.rawQuery(sql, null).use { cursor ->
+      cursor.moveToFirst()
+    }
+  }
+
   override fun open(dbPath: String) {
     synchronized(lock) {
       db?.close()
@@ -35,10 +41,10 @@ class HybridGraceStore : HybridGraceStoreSpec() {
       target.parentFile?.mkdirs()
       val opened = SQLiteDatabase.openOrCreateDatabase(target, null)
       opened.enableWriteAheadLogging()
-      opened.execSQL("PRAGMA busy_timeout = 5000;")
-      opened.execSQL("PRAGMA synchronous = NORMAL;")
-      opened.execSQL("PRAGMA foreign_keys = ON;")
-      opened.execSQL("PRAGMA temp_store = MEMORY;")
+      opened.setForeignKeyConstraintsEnabled(true)
+      runPragma(opened, "PRAGMA busy_timeout = 5000")
+      runPragma(opened, "PRAGMA synchronous = NORMAL")
+      runPragma(opened, "PRAGMA temp_store = MEMORY")
 
       opened.execSQL(
         """

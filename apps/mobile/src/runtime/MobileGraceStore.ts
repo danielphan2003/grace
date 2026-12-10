@@ -14,11 +14,14 @@ import type {
 } from "@grace/mobile-audio-native";
 import type { GraceStore } from "@grace/mobile-store-native";
 
+import type { MobileAppearanceMode } from "../theme.ts";
+
 export type MobileRepeatMode = "off" | "all" | "one";
 
 export interface MobileGraceState {
   readonly serverUrl: string;
   readonly authToken: string;
+  readonly appearanceMode: MobileAppearanceMode;
   readonly network: NetworkProfile;
   readonly query: string;
   readonly tracks: ReadonlyArray<Track>;
@@ -51,8 +54,16 @@ export interface MobileGraceDeps {
 const DEFAULT_SERVER_URL = "https://grace.c-137.me";
 const META_SERVER_URL = "server_url";
 const META_AUTH_TOKEN = "auth_token";
+const META_APPEARANCE_MODE = "appearance_mode";
 const DEFAULT_MAX_CACHE_BYTES = 512 * 1024 * 1024;
 const EMPTY_LYRIC: ActiveLyricPosition = { lineIndex: -1, wordIndex: -1, wordProgress: 0 };
+
+const sanitizeErrorMessage = (error: unknown, fallback: string): string => {
+  if (!(error instanceof Error)) return fallback;
+  const firstLine = error.message.split("\n")[0]?.trim() ?? "";
+  if (firstLine.length === 0) return fallback;
+  return firstLine.length > 140 ? `${firstLine.slice(0, 137)}...` : firstLine;
+};
 
 const INITIAL_PLAYBACK: AudioPlaybackSnapshot = {
   state: "idle",
@@ -94,6 +105,7 @@ export class MobileGraceController {
     this.state = {
       serverUrl: DEFAULT_SERVER_URL,
       authToken: "",
+      appearanceMode: "system",
       network: "lan-wifi",
       query: "",
       tracks: [],
@@ -141,6 +153,11 @@ export class MobileGraceController {
       this.deps.store.open(this.deps.dbPath);
       const savedServerUrl = this.deps.store.getMeta(META_SERVER_URL);
       const savedAuthToken = this.deps.store.getMeta(META_AUTH_TOKEN) ?? "";
+      const savedMode = this.deps.store.getMeta(META_APPEARANCE_MODE);
+      const appearanceMode: MobileAppearanceMode =
+        savedMode === "light" || savedMode === "dark" || savedMode === "system"
+          ? savedMode
+          : "system";
       const serverUrl =
         savedServerUrl !== undefined && savedServerUrl.trim().length > 0
           ? savedServerUrl.trim()
@@ -163,6 +180,7 @@ export class MobileGraceController {
       this.setState({
         serverUrl,
         authToken: savedAuthToken,
+        appearanceMode,
         tracks,
         trackCount,
         syncCursor: cursor,
@@ -170,8 +188,7 @@ export class MobileGraceController {
       });
     } catch (error) {
       this.setState({
-        statusMessage:
-          error instanceof Error ? error.message : "Could not open local native store.",
+        statusMessage: sanitizeErrorMessage(error, "Could not open local native store."),
       });
     }
   }
@@ -306,6 +323,19 @@ export class MobileGraceController {
     }
   }
 
+  setAppearanceMode(mode: MobileAppearanceMode): void {
+    this.setState({ appearanceMode: mode });
+    try {
+      this.deps.store.setMeta(META_APPEARANCE_MODE, mode);
+    } catch {
+      // Ignore if store has not opened yet.
+    }
+  }
+
+  dismissStatusMessage(): void {
+    this.setState({ statusMessage: null });
+  }
+
   getMobileLoginUrl(): string {
     return `${normalizeServerUrl(this.state.serverUrl)}/api/auth/mobile-login`;
   }
@@ -341,7 +371,7 @@ export class MobileGraceController {
       return true;
     } catch (error) {
       this.setState({
-        statusMessage: error instanceof Error ? error.message : "Could not complete sign-in.",
+        statusMessage: sanitizeErrorMessage(error, "Could not complete sign-in."),
       });
       return false;
     }
@@ -419,7 +449,7 @@ export class MobileGraceController {
     } catch (error) {
       this.setState({
         isSyncing: false,
-        statusMessage: error instanceof Error ? error.message : "Library sync failed.",
+        statusMessage: sanitizeErrorMessage(error, "Library sync failed."),
       });
     }
   }

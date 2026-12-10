@@ -6,13 +6,13 @@ const config: ExpoConfig = {
   scheme: "grace",
   version: "0.1.0",
   orientation: "portrait",
-  userInterfaceStyle: "dark",
+  userInterfaceStyle: "automatic",
   experiments: {
     reactCompiler: true,
   },
   android: {
     package: "me.c137.grace",
-    versionCode: 26121001,
+    versionCode: 26121002,
     permissions: [
       "android.permission.INTERNET",
       "android.permission.FOREGROUND_SERVICE",

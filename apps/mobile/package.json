@@ -16,9 +16,12 @@
     "@grace/mobile-audio-native": "workspace:*",
     "@grace/mobile-store-native": "workspace:*",
     "expo": "catalog:",
+    "lucide-react-native": "^1.89.0",
     "react": "catalog:",
     "react-native": "catalog:",
-    "react-native-nitro-modules": "catalog:"
+    "react-native-nitro-modules": "catalog:",
+    "react-native-safe-area-context": "^5.11.1",
+    "react-native-svg": "^15.16.2"
   },
   "devDependencies": {
     "@types/react": "catalog:",

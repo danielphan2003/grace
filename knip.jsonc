@@ -1,0 +1,22 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  // Exported types are part of contracts even before consumers arrive.
+  "rules": {
+    "types": "off",
+    "nsTypes": "off",
+  },
+  // OS-supplied binaries invoked by fixture scripts.
+  "ignoreBinaries": ["ffmpeg"],
+  "workspaces": {
+    "apps/web": {
+      // Registered by URL string in navigator.serviceWorker.register("/sw.js").
+      "entry": ["public/sw.js"],
+    },
+    "apps/mobile": {
+      "ignoreDependencies": ["expo-system-ui", "expo-updates", "nitrogen"],
+    },
+    "apps/mobile/modules/grace-audio": {
+      "entry": ["src/*.nitro.ts"],
+    },
+  },
+}

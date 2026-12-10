@@ -9,13 +9,14 @@
   "scripts": {
     "build:server": "pnpm --filter @grace/server build:aot",
     "build:web": "pnpm --filter @grace/web build",
-    "check": "pnpm fmt:check && pnpm lint && pnpm typecheck && pnpm test",
+    "check": "pnpm fmt:check && pnpm lint && pnpm knip && pnpm typecheck && pnpm test",
     "check:changed": "node scripts/check-changed.ts",
     "dev:server": "pnpm --filter @grace/server dev",
     "dev:web": "pnpm --filter @grace/web dev",
     "fixtures:generate": "node scripts/generate-fixtures.ts",
     "fmt": "vp fmt",
     "fmt:check": "vp fmt --check",
+    "knip": "knip",
     "lint": "vp lint --report-unused-disable-directives",
     "test": "vp test run",
     "test:bun-smoke": "pnpm --filter @grace/server test:bun-smoke",
@@ -24,9 +25,9 @@
   "devDependencies": {
     "@effect/language-service": "catalog:",
     "@effect/vitest": "catalog:",
-    "@oxlint/plugins": "catalog:",
     "@types/node": "catalog:",
     "effect": "catalog:",
+    "knip": "catalog:",
     "typescript": "catalog:",
     "vite-plus": "catalog:"
   },

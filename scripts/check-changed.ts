@@ -36,6 +36,7 @@ const PACKAGE_TEST_ROOTS: Readonly<Record<string, string>> = {
 };
 
 const FULL_RUN_FILES = new Set([
+  "knip.jsonc",
   "package.json",
   "pnpm-workspace.yaml",
   "pnpm-lock.yaml",

@@ -6,14 +6,20 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as Reactivity from "effect/reactivity/Reactivity";
 
 import * as ServerConfig from "./config/ServerConfig.ts";
 import * as Main from "./Main.ts";
+import * as Sqlite from "./persistence/Sqlite.ts";
+
+const bunSqliteDriver: Sqlite.SqliteDriver = {
+  open: (options) => SqliteClient.make(options),
+};
 
 const sqliteLayer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
-    return SqliteClient.layer({ filename: config.dbPath });
+    return Sqlite.makeLayer(bunSqliteDriver, { filename: config.dbPath });
   }),
 );
 
@@ -32,6 +38,7 @@ const appLayer = HttpRouter.serve(Main.router, {
 }).pipe(
   Layer.provideMerge(httpServerLayer),
   Layer.provideMerge(sqliteLayer),
+  Layer.provideMerge(Reactivity.layer),
   Layer.provideMerge(ServerConfig.layer),
   Layer.provideMerge(BunServices.layer),
 );

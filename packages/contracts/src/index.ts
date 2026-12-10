@@ -104,6 +104,7 @@ export const HealthResponse = Schema.Struct({
   runtime: Schema.Literals(["bun", "node"]),
   sqliteWal: Schema.Boolean,
   fts5Enabled: Schema.Boolean,
+  incrementalVacuumEnabled: Schema.Boolean,
   syncCursor: SyncCursor,
 });
 export interface HealthResponse extends Schema.Schema.Type<typeof HealthResponse> {}

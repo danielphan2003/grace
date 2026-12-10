@@ -69,6 +69,11 @@ try {
   if (healthJson.fts5Enabled !== true) {
     throw new Error(`Expected fts5Enabled=true, got ${String(healthJson.fts5Enabled)}`);
   }
+  if (healthJson.incrementalVacuumEnabled !== true) {
+    throw new Error(
+      `Expected incrementalVacuumEnabled=true, got ${String(healthJson.incrementalVacuumEnabled)}`,
+    );
+  }
 
   const statsRes = await fetch(`http://127.0.0.1:${port}/api/stats`);
   if (!statsRes.ok) {

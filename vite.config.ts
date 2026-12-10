@@ -113,6 +113,13 @@ export default defineConfig({
         },
       },
       {
+        files: ["apps/web/src/**/*.{ts,tsx}", "apps/mobile/src/**/*.{ts,tsx}"],
+        rules: {
+          "grace/no-manual-memo": "error",
+          "grace/no-hookless-use-function": "error",
+        },
+      },
+      {
         files: ["**/*.{test,spec,testkit}.{ts,tsx}", "**/{test,tests,testkit,testing,fixtures}/**"],
         rules: { "grace/prefer-effect-fn": "off" },
       },

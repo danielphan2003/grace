@@ -5,8 +5,8 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as ServerConfig from "../config/ServerConfig.ts";
-import * as Database from "../db/Database.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
 
 const runtimeKind = (): "bun" | "node" => ("Bun" in globalThis ? "bun" : "node");
 
@@ -14,7 +14,7 @@ const json = (body: unknown, status = 200) => HttpServerResponse.jsonUnsafe(body
 
 const apiRoutes = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
-  const db = yield* Database.Database;
+  const db = yield* Sqlite.Database;
   const store = yield* LibraryStore.LibraryStore;
 
   const health = Effect.gen(function* () {
@@ -27,12 +27,13 @@ const apiRoutes = Effect.gen(function* () {
         runtime: runtimeKind(),
         sqliteWal: dbStatus.sqliteWal,
         fts5Enabled: dbStatus.fts5Enabled,
+        incrementalVacuumEnabled: dbStatus.incrementalVacuumEnabled,
         syncCursor: libStats.syncCursor,
       }),
     );
   }).pipe(
     Effect.catchTags({
-      DatabaseError: () => Effect.succeed(json({ error: "database unavailable" }, 503)),
+      DatabaseStatusError: () => Effect.succeed(json({ error: "database unavailable" }, 503)),
       LibraryStoreError: () => Effect.succeed(json({ error: "library unavailable" }, 503)),
     }),
   );

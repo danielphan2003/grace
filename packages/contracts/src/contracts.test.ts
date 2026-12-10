@@ -32,6 +32,7 @@ describe("@grace/contracts", () => {
         runtime: "bun",
         sqliteWal: true,
         fts5Enabled: true,
+        incrementalVacuumEnabled: true,
         syncCursor: 4,
       });
 

@@ -1,0 +1,13 @@
+{
+  "name": "@grace/oxlint-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@oxlint/plugins": "catalog:",
+    "effect": "catalog:"
+  }
+}

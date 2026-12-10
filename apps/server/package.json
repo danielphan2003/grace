@@ -1,0 +1,25 @@
+{
+  "name": "@grace/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:aot": "bun build --compile --bytecode --format=esm --minify --target=bun --compile-exec-argv=\"--smol\" src/bin.ts --outfile dist/grace-server",
+    "dev": "bun src/bin.ts",
+    "test:bun-smoke": "bun scripts/bun-smoke.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@effect/platform-bun": "catalog:",
+    "@effect/sql-sqlite-bun": "catalog:",
+    "@grace/contracts": "workspace:*",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@effect/platform-node": "catalog:",
+    "@effect/sql-sqlite-node": "catalog:",
+    "@effect/vitest": "catalog:",
+    "@types/bun": "catalog:",
+    "@types/node": "catalog:"
+  }
+}

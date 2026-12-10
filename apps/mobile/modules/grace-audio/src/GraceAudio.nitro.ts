@@ -1,0 +1,49 @@
+import type { HybridObject } from "react-native-nitro-modules";
+
+export type AudioPlaybackState = "idle" | "buffering" | "playing" | "paused" | "ended" | "error";
+
+export type ReplayGainMode = "off" | "track" | "album";
+
+export type AudioStreamQuality = "lossless" | "opus-320";
+
+export interface AudioQueueItem {
+  readonly trackId: string;
+  readonly streamUrl: string;
+  readonly title: string;
+  readonly artist: string;
+  readonly album: string;
+  readonly durationMs: number;
+  readonly sizeBytes: number;
+  readonly replayGainTrackDb?: number;
+  readonly replayGainAlbumDb?: number;
+  readonly artworkUrl?: string;
+}
+
+export interface AudioPlaybackSnapshot {
+  readonly state: AudioPlaybackState;
+  readonly currentIndex: number;
+  readonly positionMs: number;
+  readonly durationMs: number;
+  readonly bufferedMs: number;
+  readonly cacheUsedBytes: number;
+  readonly errorMessage?: string;
+}
+
+export interface GraceAudio extends HybridObject<{ ios: "swift"; android: "kotlin" }> {
+  loadQueue(items: AudioQueueItem[], startIndex: number): Promise<void>;
+  play(): void;
+  pause(): void;
+  seekTo(positionMs: number): void;
+  skipToIndex(index: number): void;
+  setReplayGain(mode: ReplayGainMode, preampDb: number): void;
+  configurePrefetch(
+    maxCacheBytes: number,
+    lookaheadCount: number,
+    quality: AudioStreamQuality,
+  ): void;
+  prefetchTracks(items: AudioQueueItem[]): Promise<void>;
+  // Synchronous JSI read so the 120 fps karaoke clock avoids async bridge hops.
+  getPlaybackClockMs(): number;
+  getSnapshot(): AudioPlaybackSnapshot;
+  onStateChange(listener: (snapshot: AudioPlaybackSnapshot) => void): () => void;
+}

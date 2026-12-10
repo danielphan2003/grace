@@ -1,0 +1,214 @@
+// @effect-diagnostics nodeBuiltinImport:off globalConsole:off -- standalone CLI runner for changed-only local checks.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeProcess from "node:process";
+import * as NodeURL from "node:url";
+
+export interface ChangePlan {
+  readonly fullRun: boolean;
+  readonly lintFiles: ReadonlyArray<string>;
+  readonly fmtFiles: ReadonlyArray<string>;
+  readonly typecheckPackages: ReadonlyArray<string>;
+  readonly testTargets: ReadonlyArray<string>;
+}
+
+const PACKAGE_PREFIXES: ReadonlyArray<{ readonly prefix: string; readonly name: string }> = [
+  { prefix: "packages/contracts/", name: "@grace/contracts" },
+  { prefix: "packages/client-runtime/", name: "@grace/client-runtime" },
+  { prefix: "apps/server/", name: "@grace/server" },
+  { prefix: "apps/web/", name: "@grace/web" },
+  { prefix: "apps/mobile/modules/grace-audio/", name: "@grace/mobile-audio-native" },
+  { prefix: "apps/mobile/", name: "@grace/mobile" },
+  { prefix: "oxlint-plugin-grace/", name: "@grace/oxlint-plugin" },
+];
+
+const REVERSE_DEPENDENTS: Readonly<Record<string, ReadonlyArray<string>>> = {
+  "@grace/contracts": ["@grace/client-runtime", "@grace/server", "@grace/web", "@grace/mobile"],
+  "@grace/client-runtime": ["@grace/web", "@grace/mobile"],
+  "@grace/mobile-audio-native": ["@grace/mobile"],
+};
+
+const PACKAGE_TEST_ROOTS: Readonly<Record<string, string>> = {
+  "@grace/contracts": "packages/contracts/src",
+  "@grace/client-runtime": "packages/client-runtime/src",
+  "@grace/server": "apps/server/src",
+};
+
+const FULL_RUN_FILES = new Set([
+  "package.json",
+  "pnpm-workspace.yaml",
+  "pnpm-lock.yaml",
+  "tsconfig.base.json",
+  "tsconfig.effect.json",
+  "vite.config.ts",
+]);
+
+const CODE_FILE = /\.(?:[cm]?[jt]sx?|json|css|html|md|yaml|yml)$/u;
+const LINTABLE_FILE = /\.(?:[cm]?[jt]sx?)$/u;
+
+export const resolveAffectedPackages = (
+  directPackages: ReadonlySet<string>,
+): ReadonlyArray<string> => {
+  const affected = new Set<string>(directPackages);
+  const queue = [...directPackages];
+  while (queue.length > 0) {
+    const pkg = queue.shift();
+    if (pkg === undefined) break;
+    const dependents = REVERSE_DEPENDENTS[pkg] ?? [];
+    for (const dependent of dependents) {
+      if (!affected.has(dependent)) {
+        affected.add(dependent);
+        queue.push(dependent);
+      }
+    }
+  }
+  return [...affected].sort();
+};
+
+export const buildChangePlan = (changedPaths: ReadonlyArray<string>): ChangePlan => {
+  const normalized = changedPaths
+    .map((filePath) => filePath.replaceAll("\\", "/").replace(/^\.\//u, ""))
+    .filter((filePath) => filePath.length > 0);
+
+  const fullRun = normalized.some(
+    (filePath) => FULL_RUN_FILES.has(filePath) || filePath.startsWith("oxlint-plugin-grace/"),
+  );
+
+  if (fullRun) {
+    return {
+      fullRun: true,
+      lintFiles: [],
+      fmtFiles: [],
+      typecheckPackages: [],
+      testTargets: [],
+    };
+  }
+
+  const fmtFiles: Array<string> = [];
+  const lintFiles: Array<string> = [];
+  const directPackages = new Set<string>();
+  const testTargets = new Set<string>();
+
+  for (const filePath of normalized) {
+    if (CODE_FILE.test(filePath) && !filePath.startsWith("fixtures/")) {
+      fmtFiles.push(filePath);
+    }
+    if (LINTABLE_FILE.test(filePath) && !filePath.startsWith("fixtures/")) {
+      lintFiles.push(filePath);
+    }
+    if (filePath.startsWith("scripts/")) {
+      testTargets.add("scripts");
+      continue;
+    }
+    for (const entry of PACKAGE_PREFIXES) {
+      if (filePath.startsWith(entry.prefix)) {
+        directPackages.add(entry.name);
+        break;
+      }
+    }
+  }
+
+  const typecheckPackages = resolveAffectedPackages(directPackages);
+  for (const pkg of typecheckPackages) {
+    const root = PACKAGE_TEST_ROOTS[pkg];
+    if (root !== undefined) testTargets.add(root);
+  }
+
+  return {
+    fullRun: false,
+    lintFiles: [...new Set(lintFiles)].sort(),
+    fmtFiles: [...new Set(fmtFiles)].sort(),
+    typecheckPackages,
+    testTargets: [...testTargets].sort(),
+  };
+};
+
+const runCmd = (command: string, args: ReadonlyArray<string>, cwd: string): void => {
+  const label = `${command} ${args.join(" ")}`;
+  console.log(`> ${label}`);
+  const result = NodeChildProcess.spawnSync(command, [...args], {
+    cwd,
+    stdio: "inherit",
+  });
+  if (result.status !== 0) {
+    NodeProcess.exit(result.status ?? 1);
+  }
+};
+
+const gitOutput = (args: ReadonlyArray<string>, cwd: string): string =>
+  NodeChildProcess.execFileSync("git", [...args], { cwd, encoding: "utf8" }).trim();
+
+const listChangedGraceFiles = (graceDir: string, baseRef?: string): ReadonlyArray<string> => {
+  const repoRoot = gitOutput(["rev-parse", "--show-toplevel"], graceDir);
+  const relPrefix = `${NodePath.relative(repoRoot, graceDir).replaceAll("\\", "/")}/`;
+
+  const resolvedBase =
+    baseRef ??
+    (() => {
+      for (const candidate of ["rad/main", "origin/main", "main"]) {
+        try {
+          return gitOutput(["merge-base", "HEAD", candidate], repoRoot);
+        } catch {
+          // Try next default branch ref.
+        }
+      }
+      return "HEAD";
+    })();
+
+  const diffFiles = gitOutput(["diff", "--name-only", resolvedBase, "--", relPrefix], repoRoot)
+    .split("\n")
+    .filter(Boolean);
+  const untrackedFiles = gitOutput(
+    ["ls-files", "--others", "--exclude-standard", "--", relPrefix],
+    repoRoot,
+  )
+    .split("\n")
+    .filter(Boolean);
+
+  return [...new Set([...diffFiles, ...untrackedFiles])]
+    .filter((filePath) => filePath.startsWith(relPrefix))
+    .map((filePath) => filePath.slice(relPrefix.length))
+    .filter((filePath) => NodeFS.existsSync(NodePath.join(graceDir, filePath)));
+};
+
+const main = () => {
+  const graceDir = NodePath.resolve(import.meta.dirname, "..");
+  const baseRef = NodeProcess.argv[2];
+  const changedFiles = listChangedGraceFiles(graceDir, baseRef);
+
+  if (changedFiles.length === 0) {
+    console.log("check:changed: no changed files under projects/grace.");
+    return;
+  }
+
+  const plan = buildChangePlan(changedFiles);
+  if (plan.fullRun) {
+    console.log("check:changed: shared config or lint plugin changed, running full pnpm check.");
+    runCmd("pnpm", ["check"], graceDir);
+    return;
+  }
+
+  if (plan.fmtFiles.length > 0) {
+    runCmd("pnpm", ["exec", "vp", "fmt", "--check", ...plan.fmtFiles], graceDir);
+  }
+  if (plan.lintFiles.length > 0) {
+    runCmd(
+      "pnpm",
+      ["exec", "vp", "lint", "--report-unused-disable-directives", ...plan.lintFiles],
+      graceDir,
+    );
+  }
+  if (plan.typecheckPackages.length > 0) {
+    const filterArgs = plan.typecheckPackages.flatMap((pkg) => ["--filter", pkg]);
+    runCmd("pnpm", [...filterArgs, "typecheck"], graceDir);
+  }
+  if (plan.testTargets.length > 0) {
+    runCmd("pnpm", ["exec", "vp", "test", "run", ...plan.testTargets], graceDir);
+  }
+  console.log("check:changed: all affected checks passed.");
+};
+
+if (NodeProcess.argv[1] === NodeURL.fileURLToPath(import.meta.url)) {
+  main();
+}

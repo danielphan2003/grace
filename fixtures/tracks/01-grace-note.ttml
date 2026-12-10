@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml"
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+    xmlns:grace="https://c-137.me/ns/grace-lyrics"
+    xml:lang="ja">
+  <head>
+    <metadata>
+      <ttm:title>Grace Note</ttm:title>
+    </metadata>
+  </head>
+  <body>
+    <div begin="00:00.000" end="00:01.000">
+      <p begin="00:00.100" end="00:00.900" ttm:agent="v1" grace:romanization="hoshi o kiku" grace:translation="listening to the stars">
+        <span begin="00:00.100" end="00:00.450" grace:romanization="hoshi o">星を</span>
+        <span begin="00:00.450" end="00:00.900" grace:romanization="kiku">聴く</span>
+      </p>
+    </div>
+  </body>
+</tt>

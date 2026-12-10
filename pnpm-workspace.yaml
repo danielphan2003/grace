@@ -1,0 +1,56 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+  - "apps/mobile/modules/*"
+  - "oxlint-plugin-grace"
+
+catalog:
+  "@effect/language-service": "^0.87.5"
+  "@effect/platform-bun": "^4.2.1"
+  "@effect/platform-node": "^4.2.1"
+  "@effect/sql-sqlite-bun": "^4.2.1"
+  "@effect/sql-sqlite-node": "^4.2.1"
+  "@effect/vitest": "^4.2.1"
+  "@oxlint/plugins": "^1.97.0"
+  "@types/bun": "^1.4.5"
+  "@types/node": "^26.6.5"
+  "@types/react": "^19.3.0"
+  "@types/react-dom": "^19.3.0"
+  "@vitejs/plugin-react": "^6.3.1"
+  effect: "^4.2.1"
+  expo: "^58.1.2"
+  nitrogen: "0.37.2"
+  react: "^19.3.1"
+  react-dom: "^19.3.1"
+  react-native: "0.89.0"
+  react-native-nitro-modules: "0.37.2"
+  typescript: "npm:@tsc-rs/typescript@0.8.0"
+  vite-plus: "^1.10.0"
+
+allowBuilds:
+  "@tsc-rs/typescript": true
+
+overrides:
+  "@effect/vitest>vitest": "-"
+
+minimumReleaseAgeExclude:
+  - "@react-native/asset-utils@0.89.0"
+  - "@react-native/codegen@0.89.0"
+  - "@react-native/community-cli-plugin@0.89.0"
+  - "@react-native/debugger-frontend@0.89.0"
+  - "@react-native/debugger-shell@0.89.0"
+  - "@react-native/dev-middleware@0.89.0"
+  - "@react-native/gradle-plugin@0.89.0"
+  - "@react-native/normalize-colors@0.89.0"
+  - "@react-native/virtualized-lists@0.89.0"
+  - "@voidzero-dev/vite-plus-core@8.4.2000"
+  - "@voidzero-dev/vite-plus-darwin-arm64@1.10.0"
+  - "@voidzero-dev/vite-plus-darwin-x64@1.10.0"
+  - "@voidzero-dev/vite-plus-linux-arm64-gnu@1.10.0"
+  - "@voidzero-dev/vite-plus-linux-arm64-musl@1.10.0"
+  - "@voidzero-dev/vite-plus-linux-x64-gnu@1.10.0"
+  - "@voidzero-dev/vite-plus-linux-x64-musl@1.10.0"
+  - "@voidzero-dev/vite-plus-win32-arm64-msvc@1.10.0"
+  - "@voidzero-dev/vite-plus-win32-x64-msvc@1.10.0"
+  - react-native@0.89.0
+  - vite-plus@1.10.0

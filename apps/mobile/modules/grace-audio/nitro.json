@@ -1,0 +1,18 @@
+{
+  "$schema": "https://nitro.margelo.com/nitro.schema.json",
+  "cxxNamespace": ["grace", "audio"],
+  "ios": {
+    "iosModuleName": "GraceAudioNative"
+  },
+  "android": {
+    "androidNamespace": ["me", "c137", "grace", "audio"],
+    "androidCxxLibName": "graceaudio"
+  },
+  "autolinking": {
+    "GraceAudio": {
+      "swift": "HybridGraceAudio",
+      "kotlin": "HybridGraceAudio"
+    }
+  },
+  "ignorePaths": ["node_modules"]
+}

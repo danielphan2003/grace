@@ -1,0 +1,24 @@
+{
+  "name": "@grace/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.ts",
+  "scripts": {
+    "dev": "expo start",
+    "nitro:codegen": "pnpm --filter @grace/mobile-audio-native codegen",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@grace/client-runtime": "workspace:*",
+    "@grace/contracts": "workspace:*",
+    "@grace/mobile-audio-native": "workspace:*",
+    "expo": "catalog:",
+    "react": "catalog:",
+    "react-native": "catalog:",
+    "react-native-nitro-modules": "catalog:"
+  },
+  "devDependencies": {
+    "@types/react": "catalog:",
+    "nitrogen": "catalog:"
+  }
+}

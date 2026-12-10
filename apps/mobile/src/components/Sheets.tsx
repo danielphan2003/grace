@@ -14,7 +14,7 @@ import {
   Users,
 } from "lucide-react-native";
 import { useEffect, useState, type ReactNode } from "react";
-import { Pressable, Switch, Text, View } from "react-native";
+import { Dimensions, Pressable, Switch, Text, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
   Easing,
@@ -549,6 +549,7 @@ export function TrackActionSheet({
           <Animated.View
             style={[
               {
+                maxHeight: Dimensions.get("window").height * 0.82,
                 borderTopLeftRadius: GRACE_SHAPE.sheet,
                 borderTopRightRadius: GRACE_SHAPE.sheet,
                 paddingBottom: Math.max(bottomInset, 16),
@@ -558,7 +559,7 @@ export function TrackActionSheet({
               },
               sheetDragStyle,
             ]}
-            className="max-h-[82%] overflow-hidden px-4 pt-3"
+            className="overflow-hidden px-4 pt-3"
           >
             <View className="items-center pb-2.5">
               <View

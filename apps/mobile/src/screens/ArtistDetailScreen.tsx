@@ -1,6 +1,6 @@
+import { coverGradientPalette } from "@grace/client-runtime";
 import { useNavigation, useRoute, type RouteProp } from "@react-navigation/native";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
-import { Image } from "expo-image";
 import { ArrowLeft, Play, Shuffle } from "lucide-react-native";
 import { ScrollView, Text, View } from "react-native";
 import Animated, {
@@ -13,7 +13,8 @@ import Animated, {
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 
 import { AlbumCard } from "../components/AlbumCard.tsx";
-import { buildAuthHeaders, buildCoverUri, CoverArt } from "../components/CoverArt.tsx";
+import { CoverArt } from "../components/CoverArt.tsx";
+import { IconPressable } from "../components/IconPressable.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
 import { TrackRow } from "../components/TrackRow.tsx";
 import { TABULAR_NUMS_STYLE } from "../lib/typography.ts";
@@ -26,7 +27,16 @@ type ArtistDetailNav = NativeStackNavigationProp<GraceRootStackParamList, "Artis
 export function ArtistDetailScreen() {
   const navigation = useNavigation<ArtistDetailNav>();
   const route = useRoute<ArtistDetailRoute>();
-  const { controller, state, tokens, insets, artistMap, albums, openTrackActions } = useGraceApp();
+  const {
+    controller,
+    state,
+    tokens,
+    insets,
+    miniPlayerInset,
+    artistMap,
+    albums,
+    openTrackActions,
+  } = useGraceApp();
 
   const artistEntry = artistMap.get(route.params.artist) ?? null;
   const artistAlbums = albums.filter((album) => album.artist === route.params.artist);
@@ -64,15 +74,15 @@ export function ArtistDetailScreen() {
     return (
       <View style={{ flex: 1, paddingTop: insets.top }} className="bg-canvas">
         <View className="h-14 flex-row items-center px-4">
-          <RowPressable
+          <IconPressable
             accessibilityRole="button"
             accessibilityLabel="Back"
             haptic="light"
             onPress={() => navigation.goBack()}
-            className="-ml-2 h-12 w-12 items-center justify-center rounded-full"
+            className="-ml-2 h-12 w-12 items-center justify-center"
           >
             <ArrowLeft size={21} color={tokens.ink} strokeWidth={2} />
-          </RowPressable>
+          </IconPressable>
         </View>
         <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: "center", padding: 24 }}>
           <Text className="text-center font-grace-medium text-base text-ink-secondary">
@@ -83,8 +93,6 @@ export function ArtistDetailScreen() {
     );
   }
 
-  const coverUri = buildCoverUri(state.serverUrl, artistEntry.coverHash);
-  const headers = buildAuthHeaders(state.authToken);
   const isPlaying = state.playback.state === "playing";
   const headerBarHeight = insets.top + 56;
 
@@ -118,15 +126,15 @@ export function ArtistDetailScreen() {
           ]}
         />
         <View className="h-14 flex-row items-center justify-between px-4">
-          <RowPressable
+          <IconPressable
             accessibilityRole="button"
             accessibilityLabel="Back"
             haptic="light"
             onPress={() => navigation.goBack()}
-            className="-ml-2 h-12 w-12 items-center justify-center rounded-full"
+            className="-ml-2 h-12 w-12 items-center justify-center"
           >
             <ArrowLeft size={21} color={tokens.ink} strokeWidth={2} />
-          </RowPressable>
+          </IconPressable>
 
           <Animated.View style={[{ flex: 1, paddingHorizontal: 8 }, stickyTitleStyle]}>
             <Text numberOfLines={1} className="font-grace-bold text-headline text-ink">
@@ -157,42 +165,31 @@ export function ArtistDetailScreen() {
         keyExtractor={(item) => item.id}
         onScroll={scrollHandler}
         scrollEventThrottle={16}
-        contentContainerStyle={{ paddingBottom: 28 }}
+        contentContainerStyle={{ paddingBottom: miniPlayerInset }}
         ListHeaderComponent={
           <View>
             <View
               className="relative overflow-hidden pb-5"
               style={{ paddingTop: headerBarHeight + 8 }}
             >
-              {coverUri !== null ? (
-                <Image
-                  source={headers !== undefined ? { uri: coverUri, headers } : { uri: coverUri }}
-                  blurRadius={50}
-                  contentFit="cover"
-                  style={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    height: 300,
-                    opacity: 0.24,
-                  }}
-                />
-              ) : null}
-
               <View
                 pointerEvents="none"
+                renderToHardwareTextureAndroid
                 style={{ position: "absolute", top: 0, left: 0, right: 0, height: 310 }}
               >
-                <Svg width="100%" height="100%" preserveAspectRatio="none">
+                <Svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none">
                   <Defs>
                     <LinearGradient id="artistHeroFade" x1="0%" y1="0%" x2="0%" y2="100%">
-                      <Stop offset="0%" stopColor={tokens.canvas} stopOpacity="0.15" />
-                      <Stop offset="70%" stopColor={tokens.canvas} stopOpacity="0.78" />
+                      <Stop
+                        offset="0%"
+                        stopColor={coverGradientPalette(artistEntry.artist).startHex}
+                        stopOpacity="0.34"
+                      />
+                      <Stop offset="68%" stopColor={tokens.canvas} stopOpacity="0.88" />
                       <Stop offset="100%" stopColor={tokens.canvas} stopOpacity="1" />
                     </LinearGradient>
                   </Defs>
-                  <Rect x="0" y="0" width="100%" height="100%" fill="url(#artistHeroFade)" />
+                  <Rect x="0" y="0" width="100" height="100" fill="url(#artistHeroFade)" />
                 </Svg>
               </View>
 

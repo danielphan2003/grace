@@ -13,7 +13,7 @@ const config: ExpoConfig = {
   },
   android: {
     package: "me.c137.grace",
-    versionCode: 26121006,
+    versionCode: 26121007,
     predictiveBackGestureEnabled: true,
     permissions: [
       "android.permission.INTERNET",

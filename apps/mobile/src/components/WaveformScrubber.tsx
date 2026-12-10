@@ -1,8 +1,13 @@
 import { formatDuration, generateWaveformHeights } from "@grace/client-runtime";
-import { useState } from "react";
+import { memo, useState } from "react";
 import { type LayoutChangeEvent, Text, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
-import { runOnJS } from "react-native-reanimated";
+import Animated, {
+  runOnJS,
+  type SharedValue,
+  useAnimatedStyle,
+  useSharedValue,
+} from "react-native-reanimated";
 
 import { tickLight } from "../lib/haptics.ts";
 import { TABULAR_NUMS_STYLE } from "../lib/typography.ts";
@@ -12,112 +17,144 @@ export interface WaveformScrubberProps {
   readonly value: number;
   readonly max: number;
   readonly accentColor: string;
+  readonly liveRatio?: SharedValue<number>;
   readonly disabled?: boolean;
   readonly compact?: boolean;
   readonly onChange: (nextValue: number) => void;
 }
 
-const clamp = (value: number, min: number, max: number): number =>
-  Math.min(max, Math.max(min, value));
+const clamp = (value: number, min: number, max: number): number => {
+  "worklet";
+  return Math.min(max, Math.max(min, value));
+};
 
 const TRACK_INSET_PX = 4;
 
-export function WaveformScrubber({
+export const WaveformScrubber = memo(function WaveformScrubber({
   seed,
   value,
   max,
   accentColor,
+  liveRatio,
   disabled = false,
   compact = false,
   onChange,
 }: WaveformScrubberProps) {
   const [width, setWidth] = useState(0);
   const [dragging, setDragging] = useState(false);
-  const [scrubMs, setScrubMs] = useState<number | null>(null);
+  const [scrubSecondMs, setScrubSecondMs] = useState<number | null>(null);
 
   const bars = generateWaveformHeights(seed, 54);
   const safeMax = Math.max(1, max);
-  const effectiveValue = dragging && scrubMs !== null ? scrubMs : value;
-  const ratio = clamp(effectiveValue / safeMax, 0, 1);
+  const baseRatio = clamp(value / safeMax, 0, 1);
 
   const usableWidth = Math.max(1, width - TRACK_INSET_PX * 2);
-  const playheadLeft = TRACK_INSET_PX + clamp(ratio * usableWidth, 0, usableWidth) - 1.5;
+  const isScrubbing = useSharedValue(0);
+  const scrubRatio = useSharedValue(baseRatio);
+  const lastSecondRef = useSharedValue(-1);
 
-  const valueForX = (x: number): number => {
-    const fraction = clamp((x - TRACK_INSET_PX) / usableWidth, 0, 1);
-    return Math.round(fraction * safeMax);
-  };
+  const effectiveRatio =
+    dragging && scrubSecondMs !== null ? clamp(scrubSecondMs / safeMax, 0, 1) : baseRatio;
 
-  const handleStart = (x: number) => {
-    if (disabled || width <= 0) return;
+  const startScrubJs = (targetMs: number) => {
     tickLight();
     setDragging(true);
-    setScrubMs(valueForX(x));
+    setScrubSecondMs(targetMs);
   };
 
-  const handleMove = (x: number) => {
-    if (disabled || width <= 0) return;
-    setScrubMs(valueForX(x));
+  const updateSecondJs = (targetMs: number) => {
+    setScrubSecondMs(targetMs);
   };
 
-  const handleEnd = (x: number) => {
-    if (disabled || width <= 0) {
-      setDragging(false);
-      setScrubMs(null);
-      return;
-    }
-    const targetMs = valueForX(x);
+  const finishScrubJs = (targetMs: number) => {
     tickLight();
     setDragging(false);
-    setScrubMs(null);
+    setScrubSecondMs(null);
     onChange(targetMs);
   };
 
-  const handleCancel = () => {
+  const cancelScrubJs = () => {
     setDragging(false);
-    setScrubMs(null);
+    setScrubSecondMs(null);
   };
 
-  const handleTap = (x: number) => {
-    if (disabled || width <= 0) return;
+  const tapSeekJs = (targetMs: number) => {
     tickLight();
-    onChange(valueForX(x));
+    onChange(targetMs);
   };
 
   const panGesture = Gesture.Pan()
-    .enabled(!disabled)
+    .enabled(!disabled && width > 0)
     .activeOffsetX([-4, 4])
     .onStart((event) => {
-      runOnJS(handleStart)(event.x);
+      const frac = clamp((event.x - TRACK_INSET_PX) / usableWidth, 0, 1);
+      const ms = Math.round(frac * safeMax);
+      isScrubbing.value = 1;
+      scrubRatio.value = frac;
+      lastSecondRef.value = Math.floor(ms / 1000);
+      runOnJS(startScrubJs)(ms);
     })
     .onUpdate((event) => {
-      runOnJS(handleMove)(event.x);
+      const frac = clamp((event.x - TRACK_INSET_PX) / usableWidth, 0, 1);
+      scrubRatio.value = frac;
+      const ms = Math.round(frac * safeMax);
+      const sec = Math.floor(ms / 1000);
+      if (sec !== lastSecondRef.value) {
+        lastSecondRef.value = sec;
+        runOnJS(updateSecondJs)(ms);
+      }
     })
     .onEnd((event) => {
-      runOnJS(handleEnd)(event.x);
+      const frac = clamp((event.x - TRACK_INSET_PX) / usableWidth, 0, 1);
+      const ms = Math.round(frac * safeMax);
+      isScrubbing.value = 0;
+      lastSecondRef.value = -1;
+      runOnJS(finishScrubJs)(ms);
     })
     .onFinalize((_event, success) => {
       if (!success) {
-        runOnJS(handleCancel)();
+        isScrubbing.value = 0;
+        lastSecondRef.value = -1;
+        runOnJS(cancelScrubJs)();
       }
     });
 
   const tapGesture = Gesture.Tap()
-    .enabled(!disabled)
+    .enabled(!disabled && width > 0)
     .onEnd((event, success) => {
       if (success) {
-        runOnJS(handleTap)(event.x);
+        const frac = clamp((event.x - TRACK_INSET_PX) / usableWidth, 0, 1);
+        runOnJS(tapSeekJs)(Math.round(frac * safeMax));
       }
     });
 
   const composed = Gesture.Exclusive(panGesture, tapGesture);
 
+  const playheadAnimatedStyle = useAnimatedStyle(() => {
+    const r = isScrubbing.value === 1 ? scrubRatio.value : (liveRatio?.value ?? baseRatio);
+    const x = TRACK_INSET_PX + clamp(r * usableWidth, 0, usableWidth) - 1.5;
+    return {
+      transform: [{ translateX: x }],
+    };
+  }, [baseRatio, liveRatio, usableWidth]);
+
+  const tooltipAnimatedStyle = useAnimatedStyle(() => {
+    const r = isScrubbing.value === 1 ? scrubRatio.value : (liveRatio?.value ?? baseRatio);
+    const x = TRACK_INSET_PX + clamp(r * usableWidth, 0, usableWidth) - 26;
+    const clampedX = clamp(x, 0, Math.max(0, width - 52));
+    return {
+      transform: [{ translateX: clampedX }],
+    };
+  }, [baseRatio, liveRatio, usableWidth, width]);
+
   const handleLayout = (event: LayoutChangeEvent) => {
-    setWidth(event.nativeEvent.layout.width);
+    const nextWidth = event.nativeEvent.layout.width;
+    if (Math.abs(nextWidth - width) > 1) {
+      setWidth(nextWidth);
+    }
   };
 
   const maxBarHeight = compact ? 26 : 34;
-  const tooltipLeft = clamp(playheadLeft - 24, 0, Math.max(0, width - 52));
 
   return (
     <GestureDetector gesture={composed}>
@@ -138,30 +175,33 @@ export function WaveformScrubber({
         }}
       >
         {/* Floating live time tooltip pill while scrubbing */}
-        {dragging && scrubMs !== null && width > 0 ? (
-          <View
+        {dragging && scrubSecondMs !== null && width > 0 ? (
+          <Animated.View
             pointerEvents="none"
-            style={{
-              position: "absolute",
-              top: -26,
-              left: tooltipLeft,
-              minWidth: 52,
-              backgroundColor: "rgba(24, 24, 27, 0.92)",
-              borderRadius: 999,
-              paddingHorizontal: 10,
-              paddingVertical: 4,
-              alignItems: "center",
-            }}
+            style={[
+              {
+                position: "absolute",
+                top: -26,
+                left: 0,
+                minWidth: 52,
+                backgroundColor: "rgba(24, 24, 27, 0.92)",
+                borderRadius: 999,
+                paddingHorizontal: 10,
+                paddingVertical: 4,
+                alignItems: "center",
+              },
+              tooltipAnimatedStyle,
+            ]}
           >
             <Text style={TABULAR_NUMS_STYLE} className="font-grace-bold text-3xs text-white">
-              {formatDuration(scrubMs)}
+              {formatDuration(scrubSecondMs)}
             </Text>
-          </View>
+          </Animated.View>
         ) : null}
 
         {bars.map((height, idx) => {
           const barPosition = (idx + 0.5) / bars.length;
-          const isPlayed = barPosition <= ratio;
+          const isPlayed = barPosition <= effectiveRatio;
           return (
             <View
               key={idx}
@@ -176,19 +216,22 @@ export function WaveformScrubber({
         })}
 
         {!disabled && width > 0 ? (
-          <View
+          <Animated.View
             pointerEvents="none"
-            style={{
-              position: "absolute",
-              left: playheadLeft,
-              width: 3,
-              height: dragging ? 38 : compact ? 28 : 34,
-              borderRadius: 999,
-              backgroundColor: "#ffffff",
-            }}
+            style={[
+              {
+                position: "absolute",
+                left: 0,
+                width: 3,
+                height: dragging ? 38 : compact ? 28 : 34,
+                borderRadius: 999,
+                backgroundColor: "#ffffff",
+              },
+              playheadAnimatedStyle,
+            ]}
           />
         ) : null}
       </View>
     </GestureDetector>
   );
-}
+});

@@ -8,6 +8,7 @@ import { FlatList, RefreshControl, Text, View } from "react-native";
 
 import { AlbumCard } from "../components/AlbumCard.tsx";
 import { CoverArt } from "../components/CoverArt.tsx";
+import { IconPressable } from "../components/IconPressable.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
 import { TrackRow } from "../components/TrackRow.tsx";
 import { GRACE_SHAPE, TABULAR_NUMS_STYLE } from "../lib/typography.ts";
@@ -32,15 +33,15 @@ function CollectionHeader({
     <View style={{ paddingTop: insets.top }} className="shrink-0 bg-canvas">
       <View className="h-14 flex-row items-center justify-between px-4">
         <View className="min-w-0 flex-1 flex-row items-center" style={{ gap: 6 }}>
-          <RowPressable
+          <IconPressable
             accessibilityRole="button"
             accessibilityLabel="Back"
             haptic="light"
             onPress={() => navigation.goBack()}
-            className="-ml-2 h-12 w-12 items-center justify-center rounded-full"
+            className="-ml-2 h-12 w-12 items-center justify-center"
           >
             <ArrowLeft size={21} color={tokens.ink} strokeWidth={2} />
-          </RowPressable>
+          </IconPressable>
           <Text
             numberOfLines={1}
             className="shrink font-grace-bold text-title tracking-tight text-ink"
@@ -55,15 +56,15 @@ function CollectionHeader({
         </View>
 
         {trailing ?? (
-          <RowPressable
+          <IconPressable
             accessibilityRole="button"
             accessibilityLabel="Search library"
             haptic="light"
             onPress={() => navigation.navigate("Search")}
-            className="-mr-2 h-12 w-12 items-center justify-center rounded-full"
+            className="-mr-2 h-12 w-12 items-center justify-center"
           >
             <Search size={20} color={tokens.inkSecondary} strokeWidth={1.9} />
-          </RowPressable>
+          </IconPressable>
         )}
       </View>
     </View>
@@ -107,7 +108,8 @@ function PlayShuffleBar({
 }
 
 export function FavoritesScreen() {
-  const { controller, state, tokens, favoriteTracks, openTrackActions } = useGraceApp();
+  const { controller, state, tokens, miniPlayerInset, favoriteTracks, openTrackActions } =
+    useGraceApp();
   const isPlaying = state.playback.state === "playing";
 
   return (
@@ -116,7 +118,7 @@ export function FavoritesScreen() {
       <FlatList
         data={favoriteTracks}
         keyExtractor={(item) => item.id}
-        contentContainerStyle={{ paddingTop: 6, paddingBottom: 24 }}
+        contentContainerStyle={{ paddingTop: 6, paddingBottom: miniPlayerInset }}
         refreshControl={
           <RefreshControl
             refreshing={state.isSyncing}
@@ -155,7 +157,7 @@ export function FavoritesScreen() {
 
 export function AlbumsScreen() {
   const navigation = useNavigation<StackNav>();
-  const { controller, state, tokens, albums } = useGraceApp();
+  const { controller, state, tokens, miniPlayerInset, albums } = useGraceApp();
   const isPlaying = state.playback.state === "playing";
 
   return (
@@ -167,7 +169,7 @@ export function AlbumsScreen() {
         keyExtractor={(item) => item.key}
         numColumns={2}
         columnWrapperStyle={{ gap: 12, paddingHorizontal: 16 }}
-        contentContainerStyle={{ paddingTop: 8, paddingBottom: 28, gap: 16 }}
+        contentContainerStyle={{ paddingTop: 8, paddingBottom: miniPlayerInset, gap: 16 }}
         refreshControl={
           <RefreshControl
             refreshing={state.isSyncing}
@@ -202,7 +204,7 @@ export function AlbumsScreen() {
 
 export function ArtistsScreen() {
   const navigation = useNavigation<StackNav>();
-  const { controller, state, tokens, artists } = useGraceApp();
+  const { controller, state, tokens, miniPlayerInset, artists } = useGraceApp();
 
   return (
     <View className="flex-1 bg-canvas">
@@ -210,7 +212,11 @@ export function ArtistsScreen() {
       <FlatList
         data={artists}
         keyExtractor={(item) => item.artist}
-        contentContainerStyle={{ paddingHorizontal: 12, paddingTop: 4, paddingBottom: 28 }}
+        contentContainerStyle={{
+          paddingHorizontal: 12,
+          paddingTop: 4,
+          paddingBottom: miniPlayerInset,
+        }}
         refreshControl={
           <RefreshControl
             refreshing={state.isSyncing}
@@ -264,7 +270,8 @@ export function ArtistsScreen() {
 }
 
 export function OfflineScreen() {
-  const { controller, state, tokens, offlineTracks, openTrackActions } = useGraceApp();
+  const { controller, state, tokens, miniPlayerInset, offlineTracks, openTrackActions } =
+    useGraceApp();
   const isPlaying = state.playback.state === "playing";
 
   return (
@@ -273,7 +280,7 @@ export function OfflineScreen() {
       <FlatList
         data={offlineTracks}
         keyExtractor={(item) => item.id}
-        contentContainerStyle={{ paddingTop: 6, paddingBottom: 24 }}
+        contentContainerStyle={{ paddingTop: 6, paddingBottom: miniPlayerInset }}
         refreshControl={
           <RefreshControl
             refreshing={state.isSyncing}

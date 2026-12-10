@@ -1,5 +1,5 @@
 import { coverGradientPalette, coverMonogram } from "@grace/client-runtime";
-import { Image } from "expo-image";
+import { Image, type ImageSource } from "expo-image";
 import { useState } from "react";
 import { Text, View } from "react-native";
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
@@ -16,16 +16,34 @@ export interface CoverArtProps {
   readonly className?: string;
 }
 
-export const buildCoverUri = (serverUrl: string, coverHash?: string): string | null => {
+const buildCoverUri = (serverUrl: string, coverHash?: string): string | null => {
   if (coverHash === undefined || coverHash.length === 0) return null;
   const base = serverUrl.trim().replace(/\/+$/u, "");
   if (base.length === 0) return null;
   return `${base}/api/covers/${encodeURIComponent(coverHash)}`;
 };
 
-export const buildAuthHeaders = (authToken: string): Record<string, string> | undefined => {
-  const trimmed = authToken.trim();
-  return trimmed.length > 0 ? { Authorization: `Bearer ${trimmed}` } : undefined;
+// Referentially stable expo-image source cache so rapid re-renders and list recycling
+// never allocate a fresh { uri, headers } object or trigger redundant bitmap decodes.
+const STABLE_SOURCE_CACHE = new Map<string, ImageSource>();
+
+const getStableCoverSource = (uri: string, authToken: string, coverHash?: string): ImageSource => {
+  const trimmedToken = authToken.trim();
+  const key = `${uri}|${trimmedToken}|${coverHash ?? ""}`;
+  const cached = STABLE_SOURCE_CACHE.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const source: ImageSource = {
+    uri,
+    ...(trimmedToken.length > 0 ? { headers: { Authorization: `Bearer ${trimmedToken}` } } : {}),
+    ...(coverHash !== undefined && coverHash.length > 0 ? { cacheKey: coverHash } : {}),
+  };
+  if (STABLE_SOURCE_CACHE.size > 400) {
+    STABLE_SOURCE_CACHE.clear();
+  }
+  STABLE_SOURCE_CACHE.set(key, source);
+  return source;
 };
 
 export function CoverArt({
@@ -40,26 +58,31 @@ export function CoverArt({
   const errorKey = `${coverHash ?? ""}:${authToken}`;
   const [failedKey, setFailedKey] = useState<string | null>(null);
   const uri = buildCoverUri(serverUrl, coverHash);
-  const headers = buildAuthHeaders(authToken);
   const showImage = uri !== null && failedKey !== errorKey;
-
+  const palette = coverGradientPalette(seedText);
   const sizeStyle = size !== undefined ? { width: size, height: size } : undefined;
 
   if (showImage) {
+    const source = getStableCoverSource(uri, authToken, coverHash);
     return (
-      <Image
-        source={headers !== undefined ? { uri, headers } : { uri }}
-        contentFit="cover"
-        cachePolicy="memory-disk"
-        transition={180}
-        onError={() => setFailedKey(errorKey)}
-        style={[{ width: "100%", height: "100%" }, sizeStyle]}
-        {...(className !== undefined ? { className } : {})}
-      />
+      <View
+        style={[{ width: "100%", height: "100%", backgroundColor: palette.startHex }, sizeStyle]}
+        className={cn("overflow-hidden", className)}
+      >
+        <Image
+          source={source}
+          recyclingKey={coverHash ?? uri}
+          contentFit="cover"
+          cachePolicy="memory-disk"
+          priority="high"
+          transition={0}
+          onError={() => setFailedKey(errorKey)}
+          style={{ width: "100%", height: "100%" }}
+        />
+      </View>
     );
   }
 
-  const palette = coverGradientPalette(seedText);
   const gradId = `grace-cover-${palette.hue}-${seedText.length}`;
 
   return (

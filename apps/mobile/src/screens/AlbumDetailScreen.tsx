@@ -1,6 +1,6 @@
+import { coverGradientPalette } from "@grace/client-runtime";
 import { useNavigation, useRoute, type RouteProp } from "@react-navigation/native";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
-import { Image } from "expo-image";
 import { ArrowLeft, ChevronRight, Play, Shuffle } from "lucide-react-native";
 import { ScrollView, Text, View } from "react-native";
 import Animated, {
@@ -12,7 +12,8 @@ import Animated, {
 } from "react-native-reanimated";
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 
-import { buildAuthHeaders, buildCoverUri, CoverArt } from "../components/CoverArt.tsx";
+import { CoverArt } from "../components/CoverArt.tsx";
+import { IconPressable } from "../components/IconPressable.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
 import { TrackRow } from "../components/TrackRow.tsx";
 import { TABULAR_NUMS_STYLE } from "../lib/typography.ts";
@@ -25,7 +26,8 @@ type AlbumDetailNav = NativeStackNavigationProp<GraceRootStackParamList, "AlbumD
 export function AlbumDetailScreen() {
   const navigation = useNavigation<AlbumDetailNav>();
   const route = useRoute<AlbumDetailRoute>();
-  const { controller, state, tokens, insets, albumMap, openTrackActions } = useGraceApp();
+  const { controller, state, tokens, insets, miniPlayerInset, albumMap, openTrackActions } =
+    useGraceApp();
 
   const album = albumMap.get(route.params.albumKey) ?? null;
   const scrollY = useSharedValue(0);
@@ -62,15 +64,15 @@ export function AlbumDetailScreen() {
     return (
       <View style={{ flex: 1, paddingTop: insets.top }} className="bg-canvas">
         <View className="h-14 flex-row items-center px-4">
-          <RowPressable
+          <IconPressable
             accessibilityRole="button"
             accessibilityLabel="Back"
             haptic="light"
             onPress={() => navigation.goBack()}
-            className="-ml-2 h-12 w-12 items-center justify-center rounded-full"
+            className="-ml-2 h-12 w-12 items-center justify-center"
           >
             <ArrowLeft size={21} color={tokens.ink} strokeWidth={2} />
-          </RowPressable>
+          </IconPressable>
         </View>
         <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: "center", padding: 24 }}>
           <Text className="text-center font-grace-medium text-base text-ink-secondary">
@@ -81,8 +83,6 @@ export function AlbumDetailScreen() {
     );
   }
 
-  const coverUri = buildCoverUri(state.serverUrl, album.coverHash);
-  const headers = buildAuthHeaders(state.authToken);
   const isPlaying = state.playback.state === "playing";
   const headerBarHeight = insets.top + 56;
 
@@ -116,15 +116,15 @@ export function AlbumDetailScreen() {
           ]}
         />
         <View className="h-14 flex-row items-center justify-between px-4">
-          <RowPressable
+          <IconPressable
             accessibilityRole="button"
             accessibilityLabel="Back"
             haptic="light"
             onPress={() => navigation.goBack()}
-            className="-ml-2 h-12 w-12 items-center justify-center rounded-full"
+            className="-ml-2 h-12 w-12 items-center justify-center"
           >
             <ArrowLeft size={21} color={tokens.ink} strokeWidth={2} />
-          </RowPressable>
+          </IconPressable>
 
           <Animated.View style={[{ flex: 1, paddingHorizontal: 8 }, stickyTitleStyle]}>
             <Text numberOfLines={1} className="font-grace-bold text-headline text-ink">
@@ -153,42 +153,31 @@ export function AlbumDetailScreen() {
         keyExtractor={(item) => item.id}
         onScroll={scrollHandler}
         scrollEventThrottle={16}
-        contentContainerStyle={{ paddingBottom: 28 }}
+        contentContainerStyle={{ paddingBottom: miniPlayerInset }}
         ListHeaderComponent={
           <View
             className="relative overflow-hidden pb-4"
             style={{ paddingTop: headerBarHeight + 8 }}
           >
-            {/* Soft blurred cover backdrop */}
-            {coverUri !== null ? (
-              <Image
-                source={headers !== undefined ? { uri: coverUri, headers } : { uri: coverUri }}
-                blurRadius={50}
-                contentFit="cover"
-                style={{
-                  position: "absolute",
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  height: 300,
-                  opacity: 0.24,
-                }}
-              />
-            ) : null}
-
+            {/* Lightweight seeded gradient wash (avoids slow software blurRadius passes) */}
             <View
               pointerEvents="none"
+              renderToHardwareTextureAndroid
               style={{ position: "absolute", top: 0, left: 0, right: 0, height: 310 }}
             >
-              <Svg width="100%" height="100%" preserveAspectRatio="none">
+              <Svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none">
                 <Defs>
                   <LinearGradient id="albumHeroFade" x1="0%" y1="0%" x2="0%" y2="100%">
-                    <Stop offset="0%" stopColor={tokens.canvas} stopOpacity="0.15" />
-                    <Stop offset="70%" stopColor={tokens.canvas} stopOpacity="0.78" />
+                    <Stop
+                      offset="0%"
+                      stopColor={coverGradientPalette(album.album).startHex}
+                      stopOpacity="0.34"
+                    />
+                    <Stop offset="68%" stopColor={tokens.canvas} stopOpacity="0.88" />
                     <Stop offset="100%" stopColor={tokens.canvas} stopOpacity="1" />
                   </LinearGradient>
                 </Defs>
-                <Rect x="0" y="0" width="100%" height="100%" fill="url(#albumHeroFade)" />
+                <Rect x="0" y="0" width="100" height="100" fill="url(#albumHeroFade)" />
               </Svg>
             </View>
 

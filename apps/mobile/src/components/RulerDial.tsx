@@ -1,7 +1,12 @@
-import { useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
-import { runOnJS } from "react-native-reanimated";
+import Animated, {
+  runOnJS,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+} from "react-native-reanimated";
 
 import { selection } from "../lib/haptics.ts";
 import { TABULAR_NUMS_STYLE } from "../lib/typography.ts";
@@ -20,13 +25,19 @@ export interface RulerDialProps {
   readonly tickSpacingPx?: number;
 }
 
-const roundToStep = (raw: number, min: number, max: number, step: number): number => {
+const roundToStepWorklet = (raw: number, min: number, max: number, step: number): number => {
+  "worklet";
   const clamped = Math.max(min, Math.min(max, raw));
   const steps = Math.round((clamped - min) / step);
-  const snapped = min + steps * step;
-  return Number(Math.max(min, Math.min(max, snapped)).toFixed(4));
+  const snapped = Math.max(min, Math.min(max, min + steps * step));
+  return Math.round(snapped * 10000) / 10000;
 };
 
+/**
+ * Symfonium-style tactile horizontal ruler dial.
+ * Sub-step drag sliding runs 100% on the Reanimated UI thread via translateX;
+ * JS state only updates on discrete detent crossings, keeping frame times flat.
+ */
 export function RulerDial({
   min,
   max,
@@ -41,42 +52,22 @@ export function RulerDial({
   tickSpacingPx = 12,
 }: RulerDialProps) {
   const [width, setWidth] = useState(280);
-  const [visualValue, setVisualValue] = useState<number | null>(null);
-  const startValueRef = useRef(value);
-  const lastEmittedRef = useRef(value);
-
   const totalSteps = Math.max(1, Math.round((max - min) / step));
-  const effectiveValue = visualValue ?? value;
-  const currentStepFloat = (effectiveValue - min) / step;
+  const currentStep = Math.round((Math.max(min, Math.min(max, value)) - min) / step);
 
-  const beginDrag = () => {
-    startValueRef.current = value;
-    lastEmittedRef.current = value;
-    setVisualValue(value);
-  };
+  const subStepPx = useSharedValue(0);
+  const dragStartStep = useSharedValue(currentStep);
+  const lastEmittedStep = useSharedValue(currentStep);
 
-  const updateDrag = (translationX: number) => {
-    const stepDelta = -translationX / tickSpacingPx;
-    const rawContinuous = Math.max(min, Math.min(max, startValueRef.current + stepDelta * step));
-    setVisualValue(rawContinuous);
-    const snapped = roundToStep(rawContinuous, min, max, step);
-    if (Math.abs(snapped - lastEmittedRef.current) > step * 0.01) {
-      lastEmittedRef.current = snapped;
-      selection();
-      onChange(snapped);
-    }
-  };
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- syncs shared detent anchor when external preset chips change value
+  useEffect(() => {
+    lastEmittedStep.value = currentStep;
+  }, [currentStep, lastEmittedStep]);
 
-  const endDrag = (translationX: number, velocityX: number) => {
-    const momentumPx = Math.max(-tickSpacingPx * 8, Math.min(tickSpacingPx * 8, velocityX * 0.09));
-    const stepDelta = -(translationX + momentumPx) / tickSpacingPx;
-    const snapped = roundToStep(startValueRef.current + stepDelta * step, min, max, step);
-    setVisualValue(null);
-    if (Math.abs(snapped - lastEmittedRef.current) > step * 0.01) {
-      lastEmittedRef.current = snapped;
-      selection();
-      onChange(snapped);
-    }
+  const emitStepValue = (stepIndex: number) => {
+    const next = roundToStepWorklet(min + stepIndex * step, min, max, step);
+    selection();
+    onChange(next);
   };
 
   const handleTap = (tapX: number) => {
@@ -84,10 +75,9 @@ export function RulerDial({
     if (Math.abs(deltaFromCenter) < 10) return;
     const stepShift = Math.round(deltaFromCenter / tickSpacingPx);
     if (stepShift === 0) return;
-    const next = roundToStep(value + stepShift * step, min, max, step);
-    if (Math.abs(next - value) > step * 0.01) {
-      selection();
-      onChange(next);
+    const targetStep = Math.max(0, Math.min(totalSteps, currentStep + stepShift));
+    if (targetStep !== currentStep) {
+      emitStepValue(targetStep);
     }
   };
 
@@ -95,17 +85,44 @@ export function RulerDial({
     .activeOffsetX([-2, 2])
     .minDistance(2)
     .onBegin(() => {
-      runOnJS(beginDrag)();
+      dragStartStep.value = currentStep;
+      lastEmittedStep.value = currentStep;
+      subStepPx.value = 0;
     })
     .onUpdate((event) => {
-      runOnJS(updateDrag)(event.translationX);
+      const continuousStep = Math.max(
+        0,
+        Math.min(totalSteps, dragStartStep.value - event.translationX / tickSpacingPx),
+      );
+      const nearestStep = Math.round(continuousStep);
+      // Offset strip smoothly between discrete detents entirely on the UI thread.
+      subStepPx.value = (nearestStep - continuousStep) * tickSpacingPx;
+      if (nearestStep !== lastEmittedStep.value) {
+        lastEmittedStep.value = nearestStep;
+        runOnJS(emitStepValue)(nearestStep);
+      }
     })
     .onEnd((event) => {
-      runOnJS(endDrag)(event.translationX, event.velocityX);
+      const momentumPx = Math.max(
+        -tickSpacingPx * 8,
+        Math.min(tickSpacingPx * 8, event.velocityX * 0.085),
+      );
+      const targetStep = Math.max(
+        0,
+        Math.min(
+          totalSteps,
+          Math.round(dragStartStep.value - (event.translationX + momentumPx) / tickSpacingPx),
+        ),
+      );
+      subStepPx.value = withSpring(0, { damping: 24, stiffness: 360 });
+      if (targetStep !== lastEmittedStep.value) {
+        lastEmittedStep.value = targetStep;
+        runOnJS(emitStepValue)(targetStep);
+      }
     })
     .onFinalize((_event, success) => {
       if (!success) {
-        runOnJS(setVisualValue)(null);
+        subStepPx.value = withSpring(0, { damping: 24, stiffness: 360 });
       }
     });
 
@@ -117,10 +134,13 @@ export function RulerDial({
 
   const composedGesture = Gesture.Exclusive(panGesture, tapGesture);
 
-  const halfCount = Math.ceil(width / (2 * tickSpacingPx)) + 2;
-  const centerStep = Math.round(currentStepFloat);
-  const startStep = Math.max(0, centerStep - halfCount);
-  const endStep = Math.min(totalSteps, centerStep + halfCount);
+  const stripAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ translateX: subStepPx.value }],
+  }));
+
+  const halfCount = Math.ceil(width / (2 * tickSpacingPx)) + 4;
+  const startStep = Math.max(0, currentStep - halfCount);
+  const endStep = Math.min(totalSteps, currentStep + halfCount);
 
   const visibleTicks: Array<{
     readonly index: number;
@@ -131,7 +151,7 @@ export function RulerDial({
   }> = [];
 
   for (let i = startStep; i <= endStep; i += 1) {
-    const offsetPx = (i - currentStepFloat) * tickSpacingPx;
+    const offsetPx = (i - currentStep) * tickSpacingPx;
     const distRatio = Math.min(1, Math.abs(offsetPx) / Math.max(1, width / 2));
     const tickValue = Number((min + i * step).toFixed(4));
     visibleTicks.push({
@@ -157,43 +177,50 @@ export function RulerDial({
         style={{ height: 68 }}
         className="relative w-full justify-center overflow-hidden"
       >
-        {visibleTicks.map((tick) => {
-          const opacity = Math.max(0.12, 1 - tick.distRatio * 0.88);
-          const x = width / 2 + tick.offsetPx;
-          return (
-            <View
-              key={tick.index}
-              pointerEvents="none"
-              style={{
-                position: "absolute",
-                left: x - 28,
-                width: 56,
-                top: 8,
-                alignItems: "center",
-                opacity,
-              }}
-            >
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            { position: "absolute", top: 0, left: 0, right: 0, bottom: 0 },
+            stripAnimatedStyle,
+          ]}
+        >
+          {visibleTicks.map((tick) => {
+            const opacity = Math.max(0.12, 1 - tick.distRatio * 0.88);
+            const x = width / 2 + tick.offsetPx;
+            return (
               <View
+                key={tick.index}
                 style={{
-                  width: tick.isMajor ? 2 : 1.25,
-                  height: tick.isMajor ? 28 : 18,
-                  marginTop: tick.isMajor ? 0 : 5,
-                  borderRadius: 999,
-                  backgroundColor: tickColor,
+                  position: "absolute",
+                  left: x - 28,
+                  width: 56,
+                  top: 8,
+                  alignItems: "center",
+                  opacity,
                 }}
-              />
-              {tick.isMajor ? (
-                <Text
-                  numberOfLines={1}
-                  style={[TABULAR_NUMS_STYLE, { color: labelColor, fontSize: 10, marginTop: 6 }]}
-                  className="font-grace-medium"
-                >
-                  {formatMajorLabel(tick.tickValue)}
-                </Text>
-              ) : null}
-            </View>
-          );
-        })}
+              >
+                <View
+                  style={{
+                    width: tick.isMajor ? 2 : 1.25,
+                    height: tick.isMajor ? 28 : 18,
+                    marginTop: tick.isMajor ? 0 : 5,
+                    borderRadius: 999,
+                    backgroundColor: tickColor,
+                  }}
+                />
+                {tick.isMajor ? (
+                  <Text
+                    numberOfLines={1}
+                    style={[TABULAR_NUMS_STYLE, { color: labelColor, fontSize: 10, marginTop: 6 }]}
+                    className="font-grace-medium"
+                  >
+                    {formatMajorLabel(tick.tickValue)}
+                  </Text>
+                ) : null}
+              </View>
+            );
+          })}
+        </Animated.View>
 
         {/* Center active indicator needle */}
         <View

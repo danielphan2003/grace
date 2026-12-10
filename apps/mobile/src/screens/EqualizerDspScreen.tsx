@@ -1,18 +1,13 @@
-import { formatSampleRate } from "@grace/client-runtime";
+import { formatSampleRate, type GraceThemeTokens } from "@grace/client-runtime";
 import type { ReplayGainMode } from "@grace/mobile-audio-native";
-import { useNavigation } from "@react-navigation/native";
-import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
-import { ArrowLeft, Gauge } from "lucide-react-native";
+import { ArrowLeft, ChevronRight, Gauge } from "lucide-react-native";
 import { ScrollView, Text, View } from "react-native";
 
-import { ListRow, ListSection } from "../components/ListSection.tsx";
+import { IconPressable } from "../components/IconPressable.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
-import { cn } from "../lib/cn.ts";
 import { formatPlaybackRate } from "../lib/library.ts";
+import { GRACE_SHAPE } from "../lib/typography.ts";
 import { useGraceApp } from "../navigation/GraceAppContext.tsx";
-import type { GraceRootStackParamList } from "../navigation/types.ts";
-
-type DspNav = NativeStackNavigationProp<GraceRootStackParamList, "EqualizerDsp">;
 
 const REPLAY_GAIN_OPTIONS: ReadonlyArray<{
   readonly id: ReplayGainMode;
@@ -23,9 +18,14 @@ const REPLAY_GAIN_OPTIONS: ReadonlyArray<{
   { id: "off", label: "Off" },
 ];
 
-export function EqualizerDspScreen() {
-  const navigation = useNavigation<DspNav>();
-  const { controller, state, tokens, insets, openSpeedSheet } = useGraceApp();
+export interface EqualizerDspScreenProps {
+  readonly onClose: () => void;
+  readonly panelTokens?: GraceThemeTokens;
+}
+
+export function EqualizerDspScreen({ onClose, panelTokens }: EqualizerDspScreenProps) {
+  const { controller, state, tokens: appTokens, insets, openSpeedSheet } = useGraceApp();
+  const tokens = panelTokens ?? appTokens;
 
   const track = state.currentTrack;
   const sampleRateLabel = formatSampleRate(track?.sampleRateHz) ?? "Native";
@@ -39,19 +39,30 @@ export function EqualizerDspScreen() {
   const rgLabel =
     rgValue !== undefined ? `${rgValue >= 0 ? "+" : ""}${rgValue.toFixed(2)} dB` : "None";
 
+  const signalRows = [
+    { label: "Source codec", value: codecLabel },
+    { label: "Sample rate", value: sampleRateLabel },
+    { label: "Applied ReplayGain", value: rgLabel },
+    { label: "Output pipeline", value: "Media3 Direct" },
+  ];
+
   return (
-    <View style={{ flex: 1, paddingTop: insets.top }} className="bg-canvas">
+    <View style={{ flex: 1, paddingTop: insets.top, backgroundColor: tokens.canvas }}>
       <View className="h-14 shrink-0 flex-row items-center px-4">
-        <RowPressable
+        <IconPressable
           accessibilityRole="button"
           accessibilityLabel="Back"
           haptic="light"
-          onPress={() => navigation.goBack()}
-          className="-ml-2 h-11 w-11 items-center justify-center rounded-full"
+          onPress={onClose}
+          className="-ml-2 h-11 w-11 items-center justify-center"
         >
           <ArrowLeft size={21} color={tokens.ink} strokeWidth={2} />
-        </RowPressable>
-        <Text numberOfLines={1} className="ml-1 flex-1 font-grace-bold text-title text-ink">
+        </IconPressable>
+        <Text
+          numberOfLines={1}
+          style={{ color: tokens.ink }}
+          className="ml-1 flex-1 font-grace-bold text-title"
+        >
           Audio & DSP
         </Text>
       </View>
@@ -65,12 +76,19 @@ export function EqualizerDspScreen() {
           gap: 20,
         }}
       >
-        <ListSection
-          title="ReplayGain loudness"
-          footer="Balances volume across albums or individual tracks without dynamic range compression."
-        >
-          <View className="p-2">
-            <View className="flex-row rounded-2xl bg-surface p-1" style={{ gap: 6 }}>
+        {/* ReplayGain */}
+        <View className="gap-2">
+          <Text style={{ color: tokens.inkMuted }} className="px-4 font-grace-medium text-sm">
+            ReplayGain loudness
+          </Text>
+          <View
+            style={{ borderRadius: GRACE_SHAPE.group, backgroundColor: tokens.card }}
+            className="overflow-hidden p-2"
+          >
+            <View
+              style={{ backgroundColor: tokens.surface, gap: 6 }}
+              className="flex-row rounded-2xl p-1"
+            >
               {REPLAY_GAIN_OPTIONS.map((opt) => {
                 const active = state.replayGainMode === opt.id;
                 return (
@@ -80,18 +98,12 @@ export function EqualizerDspScreen() {
                     accessibilityState={{ selected: active }}
                     haptic="selection"
                     onPress={() => controller.setReplayGainMode(opt.id)}
-                    className={cn(
-                      "h-12 flex-1 items-center justify-center rounded-xl",
-                      active ? "bg-elevated" : "bg-transparent",
-                    )}
+                    style={{ backgroundColor: active ? tokens.elevated : "transparent" }}
+                    className="h-12 flex-1 items-center justify-center rounded-xl"
                   >
                     <Text
-                      className={cn(
-                        "text-xs",
-                        active
-                          ? "font-grace-bold text-ink"
-                          : "font-grace-medium text-ink-secondary",
-                      )}
+                      style={{ color: active ? tokens.ink : tokens.inkSecondary }}
+                      className={active ? "font-grace-bold text-xs" : "font-grace-medium text-xs"}
                     >
                       {opt.label}
                     </Text>
@@ -100,14 +112,27 @@ export function EqualizerDspScreen() {
               })}
             </View>
           </View>
-        </ListSection>
+          <Text
+            style={{ color: tokens.inkMuted }}
+            className="px-4 font-grace text-xs leading-[17px]"
+          >
+            Balances volume across albums or individual tracks without dynamic range compression.
+          </Text>
+        </View>
 
-        <ListSection
-          title="Streaming quality"
-          footer="Stream full lossless FLAC or bandwidth-saving Opus 320 kbps."
-        >
-          <View className="p-2">
-            <View className="flex-row rounded-2xl bg-surface p-1" style={{ gap: 6 }}>
+        {/* Streaming quality */}
+        <View className="gap-2">
+          <Text style={{ color: tokens.inkMuted }} className="px-4 font-grace-medium text-sm">
+            Streaming quality
+          </Text>
+          <View
+            style={{ borderRadius: GRACE_SHAPE.group, backgroundColor: tokens.card }}
+            className="overflow-hidden p-2"
+          >
+            <View
+              style={{ backgroundColor: tokens.surface, gap: 6 }}
+              className="flex-row rounded-2xl p-1"
+            >
               {(
                 [
                   { id: "lan-wifi", label: "Lossless FLAC" },
@@ -122,18 +147,12 @@ export function EqualizerDspScreen() {
                     accessibilityState={{ selected: active }}
                     haptic="selection"
                     onPress={() => controller.setNetworkProfile(opt.id)}
-                    className={cn(
-                      "h-12 flex-1 items-center justify-center rounded-xl",
-                      active ? "bg-elevated" : "bg-transparent",
-                    )}
+                    style={{ backgroundColor: active ? tokens.elevated : "transparent" }}
+                    className="h-12 flex-1 items-center justify-center rounded-xl"
                   >
                     <Text
-                      className={cn(
-                        "text-xs",
-                        active
-                          ? "font-grace-bold text-ink"
-                          : "font-grace-medium text-ink-secondary",
-                      )}
+                      style={{ color: active ? tokens.ink : tokens.inkSecondary }}
+                      className={active ? "font-grace-bold text-xs" : "font-grace-medium text-xs"}
                     >
                       {opt.label}
                     </Text>
@@ -142,25 +161,79 @@ export function EqualizerDspScreen() {
               })}
             </View>
           </View>
-        </ListSection>
+          <Text
+            style={{ color: tokens.inkMuted }}
+            className="px-4 font-grace text-xs leading-[17px]"
+          >
+            Stream full lossless FLAC or bandwidth-saving Opus 320 kbps.
+          </Text>
+        </View>
 
-        <ListSection title="Playback speed">
-          <ListRow
-            leading={<Gauge size={18} color={tokens.accent} strokeWidth={1.9} />}
-            title="Speed dial"
-            value={formatPlaybackRate(state.playbackRate)}
-            showChevron
-            tokens={tokens}
-            onPress={openSpeedSheet}
-          />
-        </ListSection>
+        {/* Speed dial */}
+        <View className="gap-2">
+          <Text style={{ color: tokens.inkMuted }} className="px-4 font-grace-medium text-sm">
+            Playback speed
+          </Text>
+          <View
+            style={{ borderRadius: GRACE_SHAPE.group, backgroundColor: tokens.card }}
+            className="overflow-hidden"
+          >
+            <RowPressable
+              accessibilityRole="button"
+              accessibilityLabel="Speed dial"
+              haptic="light"
+              onPress={openSpeedSheet}
+            >
+              <View className="min-h-[56px] flex-row items-center px-4 py-3" style={{ gap: 14 }}>
+                <View className="w-6 shrink-0 items-center justify-center">
+                  <Gauge size={18} color={tokens.accent} strokeWidth={1.9} />
+                </View>
+                <Text
+                  numberOfLines={1}
+                  style={{ color: tokens.ink }}
+                  className="min-w-0 flex-1 font-grace-medium text-[15px]"
+                >
+                  Speed dial
+                </Text>
+                <Text
+                  numberOfLines={1}
+                  style={{ color: tokens.inkSecondary }}
+                  className="font-grace text-sm"
+                >
+                  {formatPlaybackRate(state.playbackRate)}
+                </Text>
+                <ChevronRight size={18} color={tokens.inkMuted} strokeWidth={1.9} />
+              </View>
+            </RowPressable>
+          </View>
+        </View>
 
-        <ListSection title="Active signal path">
-          <ListRow title="Source codec" value={codecLabel} tokens={tokens} />
-          <ListRow showDivider title="Sample rate" value={sampleRateLabel} tokens={tokens} />
-          <ListRow showDivider title="Applied ReplayGain" value={rgLabel} tokens={tokens} />
-          <ListRow showDivider title="Output pipeline" value="Media3 Direct" tokens={tokens} />
-        </ListSection>
+        {/* Active signal path */}
+        <View className="gap-2">
+          <Text style={{ color: tokens.inkMuted }} className="px-4 font-grace-medium text-sm">
+            Active signal path
+          </Text>
+          <View
+            style={{ borderRadius: GRACE_SHAPE.group, backgroundColor: tokens.card }}
+            className="overflow-hidden"
+          >
+            {signalRows.map((row, idx) => (
+              <View key={row.label}>
+                {idx > 0 ? (
+                  <View style={{ backgroundColor: tokens.border }} className="ml-4 h-[0.5px]" />
+                ) : null}
+                <View className="min-h-[54px] flex-row items-center justify-between px-4 py-3">
+                  <Text style={{ color: tokens.ink }} className="font-grace-medium text-[15px]">
+                    {row.label}
+                  </Text>
+                  <Text style={{ color: tokens.inkSecondary }} className="font-grace text-sm">
+                    {row.value}
+                  </Text>
+                </View>
+              </View>
+            ))}
+          </View>
+        </View>
       </ScrollView>
     </View>
   );

@@ -1,10 +1,11 @@
 import { buildSongTintedThemeTokens, getNativeThemeTokens } from "@grace/client-runtime";
-import type { NavigationContainerRefWithCurrent } from "@react-navigation/native";
+import { useRoute, type NavigationContainerRefWithCurrent } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import type { ComponentType } from "react";
-import { View } from "react-native";
+import { StyleSheet, View } from "react-native";
+import Animated, { Easing, SlideInRight, type SharedValue } from "react-native-reanimated";
 
-import { MiniPlayer } from "../components/MiniPlayer.tsx";
+import { PlayerSheet } from "../components/PlayerSheet.tsx";
 import {
   LyricsOffsetDialog,
   PlaybackSpeedDialog,
@@ -23,7 +24,6 @@ import {
 } from "../screens/CollectionScreens.tsx";
 import { EqualizerDspScreen } from "../screens/EqualizerDspScreen.tsx";
 import { HomeScreen } from "../screens/HomeScreen.tsx";
-import { NowPlayingScreen } from "../screens/NowPlayingScreen.tsx";
 import { SearchScreen } from "../screens/SearchScreen.tsx";
 import {
   SettingsAccountScreen,
@@ -38,13 +38,16 @@ import { useGraceApp } from "./GraceAppContext.tsx";
 import { PredictiveBackScene } from "./PredictiveBackScene.tsx";
 import type { GraceRootStackParamList } from "./types.ts";
 
+export type NowPlayingPanel = "up-next" | "dsp" | null;
+
 const Stack = createNativeStackNavigator<GraceRootStackParamList>();
 
 function withPredictiveBack<P extends object>(ScreenComponent: ComponentType<P>) {
   return function PredictiveBackWrappedScreen(props: P) {
     const { tokens } = useGraceApp();
+    const route = useRoute();
     return (
-      <PredictiveBackScene backgroundColor={tokens.canvas}>
+      <PredictiveBackScene backgroundColor={tokens.canvas} sceneId={route.key}>
         <ScreenComponent {...props} />
       </PredictiveBackScene>
     );
@@ -58,8 +61,6 @@ const PredictiveOfflineScreen = withPredictiveBack(OfflineScreen);
 const PredictiveAlbumDetailScreen = withPredictiveBack(AlbumDetailScreen);
 const PredictiveArtistDetailScreen = withPredictiveBack(ArtistDetailScreen);
 const PredictiveSearchScreen = withPredictiveBack(SearchScreen);
-const PredictiveUpNextScreen = withPredictiveBack(UpNextScreen);
-const PredictiveEqualizerDspScreen = withPredictiveBack(EqualizerDspScreen);
 const PredictiveSettingsScreen = withPredictiveBack(SettingsScreen);
 const PredictiveSettingsAppearanceScreen = withPredictiveBack(SettingsAppearanceScreen);
 const PredictiveSettingsAccountScreen = withPredictiveBack(SettingsAccountScreen);
@@ -80,10 +81,7 @@ const PREDICTIVE_FADE_OPTIONS = {
 };
 
 const MINI_PLAYER_HIDDEN_ROUTES = new Set<keyof GraceRootStackParamList>([
-  "NowPlaying",
   "Search",
-  "UpNext",
-  "EqualizerDsp",
   "Settings",
   "SettingsAppearance",
   "SettingsAccount",
@@ -95,11 +93,17 @@ const MINI_PLAYER_HIDDEN_ROUTES = new Set<keyof GraceRootStackParamList>([
 export interface RootNavigatorProps {
   readonly navigationRef: NavigationContainerRefWithCurrent<GraceRootStackParamList>;
   readonly currentRouteName: keyof GraceRootStackParamList;
+  readonly playerExpandProgress: SharedValue<number>;
+  readonly playerExpanded: boolean;
+  readonly nowPlayingPanel: NowPlayingPanel;
   readonly speedOpen: boolean;
   readonly sleepTimerOpen: boolean;
   readonly lyricsOffsetOpen: boolean;
   readonly actionTrack: ReturnType<typeof useGraceApp>["state"]["currentTrack"];
   readonly actionFromNowPlaying: boolean;
+  readonly onPlayerExpandedChange: (expanded: boolean) => void;
+  readonly onCloseNowPlayingPanel: () => void;
+  readonly onCollapsePlayer: () => void;
   readonly onCloseSpeed: () => void;
   readonly onCloseSleepTimer: () => void;
   readonly onCloseLyricsOffset: () => void;
@@ -109,11 +113,17 @@ export interface RootNavigatorProps {
 export function RootNavigator({
   navigationRef,
   currentRouteName,
+  playerExpandProgress,
+  playerExpanded,
+  nowPlayingPanel,
   speedOpen,
   sleepTimerOpen,
   lyricsOffsetOpen,
   actionTrack,
   actionFromNowPlaying,
+  onPlayerExpandedChange,
+  onCloseNowPlayingPanel,
+  onCollapsePlayer,
   onCloseSpeed,
   onCloseSleepTimer,
   onCloseLyricsOffset,
@@ -121,33 +131,29 @@ export function RootNavigator({
 }: RootNavigatorProps) {
   const { controller, state, tokens, insets, openLyricsOffset, openDsp } = useGraceApp();
 
-  const isPlaying = state.playback.state === "playing";
-  const activeQueue = state.queue.length > 0 ? state.queue : state.tracks;
-  const canNext =
-    state.currentTrack !== null &&
-    (state.repeatMode !== "off" || state.currentIndex < activeQueue.length - 1);
+  const dockHidden = MINI_PLAYER_HIDDEN_ROUTES.has(currentRouteName);
+  const showMiniPlayerOffset = state.currentTrack !== null && !dockHidden && !playerExpanded;
 
-  const showMiniPlayer =
-    state.currentTrack !== null && !MINI_PLAYER_HIDDEN_ROUTES.has(currentRouteName);
-
-  const toastBottomOffset = showMiniPlayer
+  const toastBottomOffset = showMiniPlayerOffset
     ? 68 + Math.max(insets.bottom, 8) + 12
     : Math.max(insets.bottom, 16) + 12;
 
-  const navigateFromSheet = (
-    target:
-      | { readonly name: "AlbumDetail"; readonly params: { readonly albumKey: string } }
-      | { readonly name: "ArtistDetail"; readonly params: { readonly artist: string } },
-  ) => {
+  const navigateToAlbum = (album: string, artist: string) => {
     if (!navigationRef.isReady()) return;
-    if (currentRouteName === "NowPlaying") {
-      navigationRef.goBack();
+    onCloseNowPlayingPanel();
+    if (playerExpanded) {
+      onCollapsePlayer();
     }
-    if (target.name === "AlbumDetail") {
-      navigationRef.navigate("AlbumDetail", target.params);
-    } else {
-      navigationRef.navigate("ArtistDetail", target.params);
+    navigationRef.navigate("AlbumDetail", { albumKey: buildAlbumKey(album, artist) });
+  };
+
+  const navigateToArtist = (artist: string) => {
+    if (!navigationRef.isReady()) return;
+    onCloseNowPlayingPanel();
+    if (playerExpanded) {
+      onCollapsePlayer();
     }
+    navigationRef.navigate("ArtistDetail", { artist });
   };
 
   const nowPlayingBaseDark =
@@ -158,7 +164,8 @@ export function RootNavigator({
     state.songPalette !== null
       ? buildSongTintedThemeTokens(nowPlayingBaseDark, state.songPalette, "dark")
       : nowPlayingBaseDark;
-  const dialogTokens = currentRouteName === "NowPlaying" ? nowPlayingOverlayTokens : tokens;
+  const dialogTokens =
+    playerExpanded || nowPlayingPanel !== null ? nowPlayingOverlayTokens : tokens;
   const actionSheetTokens = actionFromNowPlaying ? nowPlayingOverlayTokens : tokens;
 
   return (
@@ -208,16 +215,6 @@ export function RootNavigator({
             options={PREDICTIVE_FADE_OPTIONS}
           />
           <Stack.Screen
-            name="UpNext"
-            component={PredictiveUpNextScreen}
-            options={PREDICTIVE_CARD_OPTIONS}
-          />
-          <Stack.Screen
-            name="EqualizerDsp"
-            component={PredictiveEqualizerDspScreen}
-            options={PREDICTIVE_CARD_OPTIONS}
-          />
-          <Stack.Screen
             name="Settings"
             component={PredictiveSettingsScreen}
             options={PREDICTIVE_CARD_OPTIONS}
@@ -247,43 +244,49 @@ export function RootNavigator({
             component={PredictiveSettingsStorageScreen}
             options={PREDICTIVE_CARD_OPTIONS}
           />
-          <Stack.Screen
-            name="NowPlaying"
-            component={NowPlayingScreen}
-            options={{
-              presentation: "fullScreenModal",
-              animation: "slide_from_bottom",
-            }}
-          />
         </Stack.Navigator>
       </View>
 
-      {showMiniPlayer ? (
-        <MiniPlayer
-          controller={controller}
-          track={state.currentTrack}
-          serverUrl={state.serverUrl}
-          authToken={state.authToken}
-          tokens={tokens}
-          isPlaying={isPlaying}
-          durationMs={state.playback.durationMs || state.currentTrack?.durationMs || 0}
-          bottomInset={insets.bottom}
-          canNext={canNext}
-          onOpenNowPlaying={() => {
-            if (navigationRef.isReady()) {
-              navigationRef.navigate("NowPlaying");
-            }
-          }}
-          onTogglePlay={() => controller.togglePlay()}
-          onNext={() => controller.playNext()}
-          onPrevious={() => controller.playPrevious()}
-        />
+      {/* Persistent Unified Expandable Player Sheet (MiniPlayer <-> Now Playing) */}
+      <PlayerSheet
+        expandProgress={playerExpandProgress}
+        isExpanded={playerExpanded}
+        dockHidden={dockHidden}
+        onExpandedChange={onPlayerExpandedChange}
+        onNavigateArtist={navigateToArtist}
+        onNavigateAlbum={navigateToAlbum}
+      />
+
+      {/* Dark Song-Harmonized Now Playing Sub-Panels (Up Next / Audio & DSP) */}
+      {nowPlayingPanel !== null ? (
+        <Animated.View
+          entering={SlideInRight.duration(210).easing(Easing.out(Easing.cubic))}
+          style={[StyleSheet.absoluteFill, { zIndex: 60 }]}
+        >
+          <PredictiveBackScene
+            backgroundColor={nowPlayingOverlayTokens.canvas}
+            sceneId={`panel:${nowPlayingPanel}`}
+            forceFocused
+          >
+            {nowPlayingPanel === "up-next" ? (
+              <UpNextScreen
+                onClose={onCloseNowPlayingPanel}
+                panelTokens={nowPlayingOverlayTokens}
+              />
+            ) : (
+              <EqualizerDspScreen
+                onClose={onCloseNowPlayingPanel}
+                panelTokens={nowPlayingOverlayTokens}
+              />
+            )}
+          </PredictiveBackScene>
+        </Animated.View>
       ) : null}
 
       <Toast
         message={state.statusMessage}
         bottomOffset={toastBottomOffset}
-        tokens={tokens}
+        tokens={dialogTokens}
         onDismiss={() => controller.dismissStatusMessage()}
       />
 
@@ -331,18 +334,8 @@ export function RootNavigator({
             void controller.pinTrack(track);
           }
         }}
-        onViewAlbum={(track) => {
-          navigateFromSheet({
-            name: "AlbumDetail",
-            params: { albumKey: buildAlbumKey(track.album, track.artist) },
-          });
-        }}
-        onViewArtist={(track) => {
-          navigateFromSheet({
-            name: "ArtistDetail",
-            params: { artist: track.artist },
-          });
-        }}
+        onViewAlbum={(track) => navigateToAlbum(track.album, track.artist)}
+        onViewArtist={(track) => navigateToArtist(track.artist)}
         onOpenLyricsOffset={openLyricsOffset}
         onOpenDsp={openDsp}
       />

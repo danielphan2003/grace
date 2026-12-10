@@ -18,6 +18,7 @@ import { useState } from "react";
 import { FlatList, RefreshControl, ScrollView, Text, TextInput, View } from "react-native";
 
 import { AlbumCard } from "../components/AlbumCard.tsx";
+import { IconPressable } from "../components/IconPressable.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
 import { TrackRow } from "../components/TrackRow.tsx";
 import { GRACE_SHAPE, TABULAR_NUMS_STYLE } from "../lib/typography.ts";
@@ -28,8 +29,16 @@ type HomeNav = NativeStackNavigationProp<GraceRootStackParamList, "Home">;
 
 export function HomeScreen() {
   const navigation = useNavigation<HomeNav>();
-  const { controller, state, tokens, insets, albums, openAutheliaSignIn, openTrackActions } =
-    useGraceApp();
+  const {
+    controller,
+    state,
+    tokens,
+    insets,
+    miniPlayerInset,
+    albums,
+    openAutheliaSignIn,
+    openTrackActions,
+  } = useGraceApp();
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const isPlaying = state.playback.state === "playing";
@@ -57,24 +66,24 @@ export function HomeScreen() {
         </View>
 
         <View className="flex-row items-center">
-          <RowPressable
+          <IconPressable
             accessibilityRole="button"
             accessibilityLabel="Search library"
             haptic="light"
             onPress={() => navigation.navigate("Search")}
-            className="h-12 w-12 items-center justify-center rounded-full"
+            className="h-12 w-12 items-center justify-center"
           >
             <Search size={20} color={tokens.inkSecondary} strokeWidth={1.9} />
-          </RowPressable>
-          <RowPressable
+          </IconPressable>
+          <IconPressable
             accessibilityRole="button"
             accessibilityLabel="Open settings"
             haptic="light"
             onPress={() => navigation.navigate("Settings")}
-            className="-mr-2 h-12 w-12 items-center justify-center rounded-full"
+            className="-mr-2 h-12 w-12 items-center justify-center"
           >
             <Settings size={20} color={tokens.inkSecondary} strokeWidth={1.9} />
-          </RowPressable>
+          </IconPressable>
         </View>
       </View>
 
@@ -223,7 +232,7 @@ export function HomeScreen() {
         <FlatList
           data={state.tracks}
           keyExtractor={(item) => item.id}
-          contentContainerStyle={{ paddingTop: 4, paddingBottom: 24 }}
+          contentContainerStyle={{ paddingTop: 4, paddingBottom: miniPlayerInset }}
           refreshControl={
             <RefreshControl
               refreshing={state.isSyncing}

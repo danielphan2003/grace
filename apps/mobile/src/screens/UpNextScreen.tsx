@@ -1,6 +1,4 @@
-import { foldSearchText, formatDuration } from "@grace/client-runtime";
-import { useNavigation } from "@react-navigation/native";
-import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
+import { foldSearchText, formatDuration, type GraceThemeTokens } from "@grace/client-runtime";
 import {
   ArrowDown,
   ArrowLeft,
@@ -17,13 +15,10 @@ import { FlatList, Text, TextInput, View } from "react-native";
 
 import { CoverArt } from "../components/CoverArt.tsx";
 import { EqualizerBars } from "../components/EqualizerBars.tsx";
+import { IconPressable } from "../components/IconPressable.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
-import { cn } from "../lib/cn.ts";
 import { TABULAR_NUMS_STYLE } from "../lib/typography.ts";
 import { useGraceApp } from "../navigation/GraceAppContext.tsx";
-import type { GraceRootStackParamList } from "../navigation/types.ts";
-
-type UpNextNav = NativeStackNavigationProp<GraceRootStackParamList, "UpNext">;
 
 const formatTotalQueueDuration = (totalMs: number): string => {
   const totalSec = Math.max(0, Math.floor(totalMs / 1000));
@@ -36,9 +31,14 @@ const formatTotalQueueDuration = (totalMs: number): string => {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 };
 
-export function UpNextScreen() {
-  const navigation = useNavigation<UpNextNav>();
-  const { controller, state, tokens, insets } = useGraceApp();
+export interface UpNextScreenProps {
+  readonly onClose: () => void;
+  readonly panelTokens?: GraceThemeTokens;
+}
+
+export function UpNextScreen({ onClose, panelTokens }: UpNextScreenProps) {
+  const { controller, state, tokens: appTokens, insets } = useGraceApp();
+  const tokens = panelTokens ?? appTokens;
   const [filterText, setFilterText] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
 
@@ -60,28 +60,32 @@ export function UpNextScreen() {
         );
 
   return (
-    <View style={{ flex: 1, paddingTop: insets.top }} className="bg-canvas">
+    <View style={{ flex: 1, paddingTop: insets.top, backgroundColor: tokens.canvas }}>
       {/* Header */}
       <View className="shrink-0 px-4 pt-1 pb-2">
         <View className="h-12 flex-row items-center justify-between">
           <View className="min-w-0 flex-1 flex-row items-center">
-            <RowPressable
+            <IconPressable
               accessibilityRole="button"
               accessibilityLabel="Back"
               haptic="light"
-              onPress={() => navigation.goBack()}
-              className="-ml-2 h-11 w-11 items-center justify-center rounded-full"
+              onPress={onClose}
+              className="-ml-2 h-11 w-11 items-center justify-center"
             >
               <ArrowLeft size={21} color={tokens.ink} strokeWidth={2} />
-            </RowPressable>
+            </IconPressable>
             <View className="ml-1 min-w-0 flex-1">
-              <Text numberOfLines={1} className="font-grace-bold text-headline text-ink">
+              <Text
+                numberOfLines={1}
+                style={{ color: tokens.ink }}
+                className="font-grace-bold text-headline"
+              >
                 Up next
               </Text>
               <Text
                 numberOfLines={1}
-                style={TABULAR_NUMS_STYLE}
-                className="font-grace text-xs text-ink-secondary"
+                style={[TABULAR_NUMS_STYLE, { color: tokens.inkSecondary }]}
+                className="font-grace text-xs"
               >
                 {queue.length > 0
                   ? `${currentPos > 0 ? `${currentPos} of ` : ""}${queue.length} · ${formatTotalQueueDuration(totalMs)}`
@@ -91,7 +95,7 @@ export function UpNextScreen() {
           </View>
 
           <View className="flex-row items-center" style={{ gap: 2 }}>
-            <RowPressable
+            <IconPressable
               accessibilityRole="button"
               accessibilityLabel="Filter queue"
               haptic="light"
@@ -101,33 +105,33 @@ export function UpNextScreen() {
                   return !prev;
                 });
               }}
-              className="h-11 w-11 items-center justify-center rounded-full"
+              className="h-11 w-11 items-center justify-center"
             >
               <Search
                 size={19}
                 color={filterOpen ? tokens.accent : tokens.inkSecondary}
                 strokeWidth={1.9}
               />
-            </RowPressable>
-            <RowPressable
+            </IconPressable>
+            <IconPressable
               accessibilityRole="button"
               accessibilityLabel={state.shuffle ? "Disable shuffle" : "Enable shuffle"}
-              haptic="light"
+              haptic="selection"
               onPress={() => controller.toggleShuffle()}
-              className="h-11 w-11 items-center justify-center rounded-full"
+              className="h-11 w-11 items-center justify-center"
             >
               <Shuffle
                 size={19}
                 color={state.shuffle ? tokens.accent : tokens.inkSecondary}
                 strokeWidth={1.9}
               />
-            </RowPressable>
-            <RowPressable
+            </IconPressable>
+            <IconPressable
               accessibilityRole="button"
               accessibilityLabel={`Repeat: ${state.repeatMode}`}
-              haptic="light"
+              haptic="selection"
               onPress={() => controller.cycleRepeatMode()}
-              className="h-11 w-11 items-center justify-center rounded-full"
+              className="h-11 w-11 items-center justify-center"
             >
               {state.repeatMode === "one" ? (
                 <Repeat1 size={19} color={tokens.accent} strokeWidth={1.9} />
@@ -138,32 +142,36 @@ export function UpNextScreen() {
                   strokeWidth={1.9}
                 />
               )}
-            </RowPressable>
+            </IconPressable>
           </View>
         </View>
 
         {filterOpen ? (
-          <View className="mt-2 h-11 flex-row items-center rounded-full bg-grouped-card px-3.5">
+          <View
+            style={{ backgroundColor: tokens.card }}
+            className="mt-2 h-11 flex-row items-center rounded-full px-3.5"
+          >
             <Search size={16} color={tokens.inkMuted} strokeWidth={1.9} />
             <TextInput
               value={filterText}
               onChangeText={setFilterText}
               placeholder="Filter queue..."
               placeholderTextColor={tokens.inkMuted}
+              selectionColor={tokens.accent}
               autoFocus
-              style={{ color: tokens.ink }}
-              className="font-grace ml-2.5 flex-1 text-sm"
+              style={{ color: tokens.ink, fontFamily: "DMSans_400Regular" }}
+              className="ml-2.5 flex-1 text-sm"
             />
             {filterText.length > 0 ? (
-              <RowPressable
+              <IconPressable
                 accessibilityRole="button"
                 accessibilityLabel="Clear filter"
                 haptic="light"
                 onPress={() => setFilterText("")}
-                className="h-8 w-8 items-center justify-center rounded-full"
+                className="h-8 w-8 items-center justify-center"
               >
                 <X size={15} color={tokens.inkMuted} />
-              </RowPressable>
+              </IconPressable>
             ) : null}
           </View>
         ) : null}
@@ -181,7 +189,7 @@ export function UpNextScreen() {
         }}
         ListEmptyComponent={
           <View className="items-center py-16">
-            <Text className="font-grace text-sm text-ink-secondary">
+            <Text style={{ color: tokens.inkSecondary }} className="font-grace text-sm">
               {filterText.length > 0 ? "No matching songs in queue." : "Queue is empty."}
             </Text>
           </View>
@@ -194,10 +202,8 @@ export function UpNextScreen() {
 
           return (
             <View
-              className={cn(
-                "min-h-[60px] flex-row items-center rounded-2xl",
-                active ? "bg-grouped-card" : "bg-transparent",
-              )}
+              style={{ backgroundColor: active ? tokens.card : "transparent" }}
+              className="min-h-[60px] flex-row items-center rounded-2xl"
             >
               <RowPressable
                 accessibilityRole="button"
@@ -205,12 +211,12 @@ export function UpNextScreen() {
                 haptic="light"
                 onPress={() => {
                   controller.jumpToQueueIndex(originalIndex);
-                  navigation.goBack();
+                  onClose();
                 }}
                 className="min-h-[60px] flex-1 flex-row items-center rounded-2xl px-3 py-1.5"
               >
                 <View className="flex-1 flex-row items-center" style={{ gap: 12 }}>
-                  <View className="h-11 w-11 shrink-0 overflow-hidden rounded-xl bg-grouped-card">
+                  <View className="h-11 w-11 shrink-0 overflow-hidden rounded-xl">
                     <CoverArt
                       serverUrl={state.serverUrl}
                       authToken={state.authToken}
@@ -243,10 +249,12 @@ export function UpNextScreen() {
                       ) : null}
                       <Text
                         numberOfLines={1}
-                        className={cn(
-                          "min-w-0 flex-1 text-sm tracking-tight",
-                          active ? "font-grace-bold text-accent" : "font-grace-medium text-ink",
-                        )}
+                        style={{ color: active ? tokens.accent : tokens.ink }}
+                        className={
+                          active
+                            ? "min-w-0 flex-1 font-grace-bold text-sm tracking-tight"
+                            : "min-w-0 flex-1 font-grace-medium text-sm tracking-tight"
+                        }
                       >
                         {track.title}
                       </Text>
@@ -254,13 +262,14 @@ export function UpNextScreen() {
                     <View className="mt-0.5 flex-row items-center" style={{ gap: 6 }}>
                       <Text
                         numberOfLines={1}
-                        className="font-grace shrink text-xs text-ink-secondary"
+                        style={{ color: tokens.inkSecondary }}
+                        className="font-grace shrink text-xs"
                       >
                         {track.artist}
                       </Text>
                       <Text
-                        style={TABULAR_NUMS_STYLE}
-                        className="font-grace text-xs text-ink-muted"
+                        style={[TABULAR_NUMS_STYLE, { color: tokens.inkMuted }]}
+                        className="font-grace text-xs"
                       >
                         · {formatDuration(track.durationMs)}
                       </Text>
@@ -271,36 +280,36 @@ export function UpNextScreen() {
 
               <View className="flex-row items-center pr-1">
                 {canMoveUp ? (
-                  <RowPressable
+                  <IconPressable
                     accessibilityRole="button"
                     accessibilityLabel={`Move ${track.title} up`}
                     haptic="selection"
                     onPress={() => void controller.moveQueueItem(originalIndex, originalIndex - 1)}
-                    className="h-10 w-8 items-center justify-center rounded-full"
+                    className="h-10 w-8 items-center justify-center"
                   >
                     <ArrowUp size={15} color={tokens.inkMuted} strokeWidth={1.9} />
-                  </RowPressable>
+                  </IconPressable>
                 ) : null}
                 {canMoveDown ? (
-                  <RowPressable
+                  <IconPressable
                     accessibilityRole="button"
                     accessibilityLabel={`Move ${track.title} down`}
                     haptic="selection"
                     onPress={() => void controller.moveQueueItem(originalIndex, originalIndex + 1)}
-                    className="h-10 w-8 items-center justify-center rounded-full"
+                    className="h-10 w-8 items-center justify-center"
                   >
                     <ArrowDown size={15} color={tokens.inkMuted} strokeWidth={1.9} />
-                  </RowPressable>
+                  </IconPressable>
                 ) : null}
-                <RowPressable
+                <IconPressable
                   accessibilityRole="button"
                   accessibilityLabel={`Remove ${track.title} from queue`}
                   haptic="light"
                   onPress={() => void controller.removeQueueItem(originalIndex)}
-                  className="h-11 w-9 items-center justify-center rounded-full"
+                  className="h-11 w-9 items-center justify-center"
                 >
                   <Trash2 size={15} color={tokens.inkMuted} strokeWidth={1.9} />
-                </RowPressable>
+                </IconPressable>
               </View>
             </View>
           );

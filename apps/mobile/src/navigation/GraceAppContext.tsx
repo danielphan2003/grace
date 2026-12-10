@@ -12,6 +12,7 @@ export interface GraceAppContextValue {
   readonly tokens: GraceThemeTokens;
   readonly resolvedAppearance: GraceResolvedAppearance;
   readonly insets: EdgeInsets;
+  readonly miniPlayerInset: number;
   readonly albums: ReadonlyArray<AlbumSummary>;
   readonly artists: ReadonlyArray<ArtistSummary>;
   readonly albumMap: ReadonlyMap<string, AlbumSummary>;

@@ -6,6 +6,7 @@ import { FlatList, ScrollView, Text, TextInput, View } from "react-native";
 
 import { AlbumCard } from "../components/AlbumCard.tsx";
 import { CoverArt } from "../components/CoverArt.tsx";
+import { IconPressable } from "../components/IconPressable.tsx";
 import { ListRow, ListSection } from "../components/ListSection.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
 import { TrackRow } from "../components/TrackRow.tsx";
@@ -46,15 +47,15 @@ export function SearchScreen() {
     <View style={{ flex: 1, paddingTop: insets.top }} className="bg-canvas">
       {/* Search Bar Header */}
       <View className="h-14 flex-row items-center px-3" style={{ gap: 6 }}>
-        <RowPressable
+        <IconPressable
           accessibilityRole="button"
           accessibilityLabel="Back"
           haptic="light"
           onPress={handleClose}
-          className="h-12 w-12 items-center justify-center rounded-full"
+          className="h-12 w-12 items-center justify-center"
         >
           <ArrowLeft size={21} color={tokens.ink} strokeWidth={2} />
-        </RowPressable>
+        </IconPressable>
 
         <View className="h-12 flex-1 flex-row items-center rounded-full bg-grouped-card px-4">
           <Search size={17} color={tokens.inkMuted} strokeWidth={1.9} />
@@ -75,15 +76,15 @@ export function SearchScreen() {
             className="ml-2.5 flex-1 text-base"
           />
           {searchQuery.length > 0 ? (
-            <RowPressable
+            <IconPressable
               accessibilityRole="button"
               accessibilityLabel="Clear search"
               haptic="light"
               onPress={() => setSearchQuery("")}
-              className="-mr-2 h-10 w-10 items-center justify-center rounded-full"
+              className="-mr-2 h-10 w-10 items-center justify-center"
             >
               <X size={16} color={tokens.inkMuted} strokeWidth={2} />
-            </RowPressable>
+            </IconPressable>
           ) : null}
         </View>
       </View>

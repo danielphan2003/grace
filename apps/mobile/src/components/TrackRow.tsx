@@ -7,6 +7,7 @@ import { cn } from "../lib/cn.ts";
 import { TABULAR_NUMS_STYLE } from "../lib/typography.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { EqualizerBars } from "./EqualizerBars.tsx";
+import { IconPressable } from "./IconPressable.tsx";
 import { RowPressable } from "./RowPressable.tsx";
 
 export interface TrackRowProps {
@@ -114,15 +115,15 @@ export function TrackRow({
         </View>
       </RowPressable>
 
-      <RowPressable
+      <IconPressable
         accessibilityRole="button"
         accessibilityLabel={`More actions for ${track.title}`}
         haptic="light"
         onPress={onOpenActions}
-        className="mr-1 h-12 w-12 shrink-0 items-center justify-center rounded-full"
+        className="mr-1 h-12 w-12 shrink-0 items-center justify-center"
       >
         <MoreVertical size={18} color={tokens.inkMuted} strokeWidth={1.9} />
-      </RowPressable>
+      </IconPressable>
     </View>
   );
 }

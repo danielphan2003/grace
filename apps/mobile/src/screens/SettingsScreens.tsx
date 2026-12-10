@@ -33,6 +33,7 @@ import {
 import { useState, type ReactNode } from "react";
 import { ScrollView, Text, TextInput, View } from "react-native";
 
+import { IconPressable } from "../components/IconPressable.tsx";
 import { ListRow, ListSection, ListSwitchRow } from "../components/ListSection.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
 import { cn } from "../lib/cn.ts";
@@ -56,15 +57,15 @@ function SettingsShell({
   return (
     <View style={{ flex: 1, paddingTop: insets.top }} className="bg-canvas">
       <View className="h-14 shrink-0 flex-row items-center px-4">
-        <RowPressable
+        <IconPressable
           accessibilityRole="button"
           accessibilityLabel="Back"
           haptic="light"
           onPress={() => navigation.goBack()}
-          className="-ml-2 h-12 w-12 items-center justify-center rounded-full"
+          className="-ml-2 h-12 w-12 items-center justify-center"
         >
           <ArrowLeft size={21} color={tokens.ink} strokeWidth={2} />
-        </RowPressable>
+        </IconPressable>
         <Text numberOfLines={1} className="ml-1 flex-1 font-grace-bold text-title text-ink">
           {title}
         </Text>
@@ -788,7 +789,7 @@ export function SettingsStorageScreen() {
       </ListSection>
 
       <ListSection title="About">
-        <ListRow title="Version" value="0.1.0 (26121006)" tokens={tokens} />
+        <ListRow title="Version" value="0.1.0 (26121007)" tokens={tokens} />
         <ListRow
           showDivider
           title="Indexed tracks"

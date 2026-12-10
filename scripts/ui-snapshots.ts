@@ -132,8 +132,8 @@ const SHOWCASE_TRACKS: ReadonlyArray<ShowcaseTrack> = [
     durationSec: 18,
     freqHz: 220,
     sampleRate: 48_000,
-    palette: ["#26130b", "#c96e2c", "#f4be74"],
-    motif: "lantern",
+    palette: ["#0a1931", "#1d4ed8", "#7dd3fc"],
+    motif: "rings",
     ttml: RICH_TTML,
   },
   {
@@ -144,18 +144,18 @@ const SHOWCASE_TRACKS: ReadonlyArray<ShowcaseTrack> = [
     durationSec: 14,
     freqHz: 261,
     sampleRate: 96_000,
-    palette: ["#0c1d24", "#2c6473", "#d7a96f"],
-    motif: "rings",
+    palette: ["#1e1035", "#7c3aed", "#f0abfc"],
+    motif: "prism",
   },
   {
     file: "03-amber-tape.flac",
-    title: "Amber Tape Loop IV",
+    title: "Neon Rain Loop IV",
     artist: "Kojiro Watanabe",
     album: "Analog Room",
     durationSec: 16,
     freqHz: 293,
     sampleRate: 44_100,
-    palette: ["#24120c", "#8e4021", "#e59f5c"],
+    palette: ["#2c0a18", "#e11d48", "#fda4af"],
     motif: "sun",
   },
   {
@@ -166,8 +166,8 @@ const SHOWCASE_TRACKS: ReadonlyArray<ShowcaseTrack> = [
     durationSec: 12,
     freqHz: 329,
     sampleRate: 48_000,
-    palette: ["#1e1324", "#6d3b66", "#d68d7a"],
-    motif: "prism",
+    palette: ["#052e2b", "#059669", "#6ee7b7"],
+    motif: "waves",
   },
   {
     file: "05-rain-on-cedar.flac",
@@ -177,8 +177,8 @@ const SHOWCASE_TRACKS: ReadonlyArray<ShowcaseTrack> = [
     durationSec: 15,
     freqHz: 349,
     sampleRate: 96_000,
-    palette: ["#0f211b", "#2f6b53", "#b8cfa8"],
-    motif: "waves",
+    palette: ["#18181b", "#52525b", "#f4f4f5"],
+    motif: "horizon",
   },
   {
     file: "06-glass-meridian.flac",
@@ -188,8 +188,8 @@ const SHOWCASE_TRACKS: ReadonlyArray<ShowcaseTrack> = [
     durationSec: 11,
     freqHz: 392,
     sampleRate: 44_100,
-    palette: ["#141b30", "#3a5085", "#9fb8e0"],
-    motif: "horizon",
+    palette: ["#082f49", "#0284c7", "#bae6fd"],
+    motif: "tide",
   },
   {
     file: "07-paper-lanterns.flac",
@@ -199,8 +199,8 @@ const SHOWCASE_TRACKS: ReadonlyArray<ShowcaseTrack> = [
     durationSec: 13,
     freqHz: 440,
     sampleRate: 48_000,
-    palette: ["#26130b", "#c96e2c", "#f4be74"],
-    motif: "lantern",
+    palette: ["#0a1931", "#1d4ed8", "#7dd3fc"],
+    motif: "rings",
   },
   {
     file: "08-cobalt-ferry.flac",
@@ -210,8 +210,8 @@ const SHOWCASE_TRACKS: ReadonlyArray<ShowcaseTrack> = [
     durationSec: 10,
     freqHz: 493,
     sampleRate: 44_100,
-    palette: ["#0d1929", "#244c78", "#88b2d6"],
-    motif: "tide",
+    palette: ["#291507", "#d97706", "#fde68a"],
+    motif: "lantern",
   },
 ];
 
@@ -431,7 +431,7 @@ try {
     throw new Error(`Initial scan failed: ${scanRes.status}`);
   }
 
-  // 1. Desktop (1440x900)
+  // 1. Desktop (1440x900) Symfonium Single-Page Browse + Docked Player Bar
   const desktopContext = await browser.newContext({
     viewport: { width: 1440, height: 900 },
     deviceScaleFactor: 1,
@@ -440,25 +440,26 @@ try {
   await desktopPage.goto(origin, { waitUntil: "networkidle" });
   await desktopPage.getByRole("button", { name: /Yoru no Akari/u }).waitFor({ state: "visible" });
   await desktopPage.getByRole("button", { name: /Yoru no Akari/u }).click();
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  await desktopPage.mouse.move(10, 10);
 
-  // Wait for lyrics and seek directly into line 2 mid-word for a crisp karaoke screenshot.
+  await assertLayoutInvariants(desktopPage, "desktop-browse", false);
+  const desktopBrowsePath = NodePath.join(outputDir, "desktop-browse.png");
+  await desktopPage.screenshot({ path: desktopBrowsePath });
+
+  // 2. Desktop Full-Immersion YT Music / Metrolist Now Playing + Lyrics
+  await desktopPage.getByRole("button", { name: "Lyrics" }).click();
   await desktopPage.getByText("shizuka na hari ga oto o tsumugu").waitFor({ state: "visible" });
   await desktopPage.getByRole("button", { name: /静かな/u }).click();
   await desktopPage.mouse.move(10, 10);
   await new Promise((resolve) => setTimeout(resolve, 650));
 
-  await assertLayoutInvariants(desktopPage, "desktop-library-stage", false);
-  const desktopMainPath = NodePath.join(outputDir, "desktop-library-stage.png");
-  await desktopPage.screenshot({ path: desktopMainPath });
-
-  // 2. Desktop Status Popover
-  await desktopPage.getByRole("button", { name: /Library and sync status/u }).click();
-  await desktopPage.getByText("Library & Cache").waitFor({ state: "visible" });
-  const desktopPopoverPath = NodePath.join(outputDir, "desktop-popover.png");
-  await desktopPage.screenshot({ path: desktopPopoverPath });
+  await assertLayoutInvariants(desktopPage, "desktop-now-playing", false);
+  const desktopNowPlayingPath = NodePath.join(outputDir, "desktop-now-playing.png");
+  await desktopPage.screenshot({ path: desktopNowPlayingPath });
   await desktopContext.close();
 
-  // 3. Mobile (390x844) Expanded Karaoke Stage Sheet first so we can seek mid-song, then capture Library + Mini-Player with visible progress.
+  // 3. Mobile (390x844) Symfonium Single-Page Browse + Floating Metrolist Mini-Player
   const mobileContext = await browser.newContext({
     viewport: { width: 390, height: 844 },
     deviceScaleFactor: 2,
@@ -470,31 +471,39 @@ try {
   await mobilePage.getByRole("button", { name: /Yoru no Akari/u }).waitFor({ state: "visible" });
   await mobilePage.getByRole("button", { name: /Yoru no Akari/u }).click();
 
-  await mobilePage.getByRole("button", { name: /Open listening stage/u }).click();
-  await mobilePage.getByText("Now Playing").waitFor({ state: "visible" });
+  // Open Now Playing -> Lyrics to seek mid-song, capture Lyrics & Player tabs, then close for Browse.
+  await mobilePage.getByRole("button", { name: /Open now playing/u }).click();
+  await mobilePage.getByRole("button", { name: "Lyrics" }).click();
   await mobilePage.getByRole("button", { name: /静かな/u }).click();
   await new Promise((resolve) => setTimeout(resolve, 650));
 
-  await assertLayoutInvariants(mobilePage, "mobile-stage-sheet", true);
-  const mobileStagePath = NodePath.join(outputDir, "mobile-stage-sheet.png");
-  await mobilePage.screenshot({ path: mobileStagePath });
+  await assertLayoutInvariants(mobilePage, "mobile-lyrics", true);
+  const mobileLyricsPath = NodePath.join(outputDir, "mobile-lyrics.png");
+  await mobilePage.screenshot({ path: mobileLyricsPath });
 
-  // 4. Close stage sheet to capture Mobile Library + Mini-Player with active progress bar.
-  await mobilePage.getByRole("button", { name: "Close listening stage" }).click();
+  await mobilePage.getByRole("button", { name: "Player" }).click();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  await assertLayoutInvariants(mobilePage, "mobile-now-playing", true);
+  const mobilePlayerPath = NodePath.join(outputDir, "mobile-now-playing.png");
+  await mobilePage.screenshot({ path: mobilePlayerPath });
+
+  await mobilePage.getByRole("button", { name: "Close now playing" }).click();
   await new Promise((resolve) => setTimeout(resolve, 250));
 
-  await assertLayoutInvariants(mobilePage, "mobile-library", true);
-  const mobileLibPath = NodePath.join(outputDir, "mobile-library.png");
-  await mobilePage.screenshot({ path: mobileLibPath });
+  await assertLayoutInvariants(mobilePage, "mobile-browse", true);
+  const mobileBrowsePath = NodePath.join(outputDir, "mobile-browse.png");
+  await mobilePage.screenshot({ path: mobileBrowsePath });
   await mobileContext.close();
 
   console.log(
     JSON.stringify(
       {
-        desktopLibraryStage: desktopMainPath,
-        desktopPopover: desktopPopoverPath,
-        mobileLibrary: mobileLibPath,
-        mobileStageSheet: mobileStagePath,
+        desktopBrowse: desktopBrowsePath,
+        desktopNowPlaying: desktopNowPlayingPath,
+        mobileBrowse: mobileBrowsePath,
+        mobileNowPlaying: mobilePlayerPath,
+        mobileLyrics: mobileLyricsPath,
       },
       null,
       2,

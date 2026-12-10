@@ -12,7 +12,6 @@
   "dependencies": {
     "@base-ui/react": "catalog:",
     "@fontsource-variable/inter": "catalog:",
-    "@fontsource-variable/newsreader": "catalog:",
     "@grace/client-runtime": "workspace:*",
     "@grace/contracts": "workspace:*",
     "class-variance-authority": "catalog:",

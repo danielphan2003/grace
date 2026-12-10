@@ -14,6 +14,8 @@ import type {
 } from "@grace/mobile-audio-native";
 import type { GraceStore } from "@grace/mobile-store-native";
 
+export type MobileRepeatMode = "off" | "all" | "one";
+
 export interface MobileGraceState {
   readonly serverUrl: string;
   readonly network: NetworkProfile;
@@ -27,6 +29,8 @@ export interface MobileGraceState {
   readonly lyrics: LyricsDocument | null;
   readonly activeLyric: ActiveLyricPosition;
   readonly playback: AudioPlaybackSnapshot;
+  readonly shuffle: boolean;
+  readonly repeatMode: MobileRepeatMode;
   readonly replayGainMode: ReplayGainMode;
   readonly statusMessage: string | null;
 }
@@ -76,6 +80,7 @@ export class MobileGraceController {
   private initialized = false;
   private unsubscribeAudio: (() => void) | null = null;
   private rafId: number | null = null;
+  private shuffleStep = 1;
   private state: MobileGraceState;
 
   constructor(deps: MobileGraceDeps) {
@@ -93,6 +98,8 @@ export class MobileGraceController {
       lyrics: null,
       activeLyric: EMPTY_LYRIC,
       playback: INITIAL_PLAYBACK,
+      shuffle: false,
+      repeatMode: "off",
       replayGainMode: "track",
       statusMessage: null,
     };
@@ -376,10 +383,37 @@ export class MobileGraceController {
   }
 
   playNext(): void {
-    const next = this.state.currentIndex + 1;
-    if (next >= 0 && next < this.state.tracks.length) {
-      this.deps.audio.skipToIndex(next);
+    const count = this.state.tracks.length;
+    if (count === 0) return;
+    if (this.state.repeatMode === "one" && this.state.currentIndex >= 0) {
+      this.seekTo(0);
+      return;
     }
+    if (this.state.shuffle && count > 1) {
+      this.shuffleStep += 1;
+      let candidate = (this.state.currentIndex + this.shuffleStep * 7 + 3) % count;
+      if (candidate === this.state.currentIndex) {
+        candidate = (candidate + 1) % count;
+      }
+      this.deps.audio.skipToIndex(candidate);
+      return;
+    }
+    const next = this.state.currentIndex + 1;
+    if (next >= 0 && next < count) {
+      this.deps.audio.skipToIndex(next);
+    } else if (this.state.repeatMode === "all") {
+      this.deps.audio.skipToIndex(0);
+    }
+  }
+
+  toggleShuffle(): void {
+    this.setState({ shuffle: !this.state.shuffle });
+  }
+
+  cycleRepeatMode(): void {
+    const order: ReadonlyArray<MobileRepeatMode> = ["off", "all", "one"];
+    const next = order[(order.indexOf(this.state.repeatMode) + 1) % order.length] ?? "off";
+    this.setState({ repeatMode: next });
   }
 
   playPrevious(): void {

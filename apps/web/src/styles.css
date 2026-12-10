@@ -3,7 +3,6 @@
 @theme inline {
   --font-sans:
     "Inter Variable", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-serif: "Newsreader Variable", "Iowan Old Style", Georgia, "Noto Serif JP", serif;
   --text-2xs: 0.6875rem;
   --text-2xs--line-height: 1rem;
   --text-3xs: 0.625rem;
@@ -15,30 +14,26 @@
   --color-ink: var(--grace-ink);
   --color-ink-secondary: var(--grace-ink-secondary);
   --color-ink-muted: var(--grace-ink-muted);
-  --color-amber-accent: var(--grace-amber);
-  --color-amber-ink: var(--grace-amber-ink);
-  --color-duet: var(--grace-duet);
   --color-live: var(--grace-live);
 }
 
 :root {
   color-scheme: dark;
-  /* Warm obsidian listening-room neutrals (zero cool blue-gray washout). */
-  --grace-canvas: #0b0a09;
-  --grace-deck: color-mix(in oklab, #12100e 97%, #fff3e0);
-  --grace-surface: color-mix(in oklab, #181512 96%, #fff3e0);
-  --grace-elevated: color-mix(in oklab, #221d18 95%, #fff3e0);
-  --grace-border: rgb(255 234 210 / 9%);
-  --grace-border-strong: rgb(255 234 210 / 16%);
-  --grace-ink: #f3ede2;
-  --grace-ink-secondary: #b8aea0;
-  --grace-ink-muted: #867d72;
-  --grace-amber: #eca944;
-  --grace-amber-ink: #110e0b;
-  --grace-duet: #e39d86;
-  --grace-live: #44cf8e;
-  --grace-stage-tint: rgba(236, 169, 68, 0.24);
-  --surface-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.035'/%3E%3C/svg%3E");
+  /* Crisp Material You / YT Music / Symfonium neutral dark surfaces. */
+  --grace-canvas: #09090b;
+  --grace-deck: #111114;
+  --grace-surface: #17171b;
+  --grace-elevated: #222228;
+  --grace-border: rgb(255 255 255 / 8%);
+  --grace-border-strong: rgb(255 255 255 / 14%);
+  --grace-ink: #fafafa;
+  --grace-ink-secondary: #a1a1aa;
+  --grace-ink-muted: #71717a;
+  --grace-live: #22c55e;
+  /* Dynamic artwork-derived Material You tokens (updated from active album art). */
+  --grace-accent-rgb: 125, 211, 252;
+  --grace-backdrop-rgb: 30, 58, 138;
+  --grace-accent: rgb(var(--grace-accent-rgb));
 }
 
 @layer base {
@@ -59,38 +54,22 @@
     text-rendering: optimizeLegibility;
   }
 
-  /* Match T3 Code's refined lighter icon stroke globally while allowing explicit overrides. */
   svg.lucide[stroke-width="2"] {
     stroke-width: 1.75;
   }
 
   :focus-visible {
-    outline: 2px solid var(--grace-amber);
+    outline: 2px solid rgb(var(--grace-accent-rgb));
     outline-offset: -2px;
   }
 }
 
-.grace-chrome-surface {
-  background-color: var(--grace-deck);
-  background-image: var(--surface-grain);
-}
-
-.grace-library-backdrop {
-  background:
-    radial-gradient(
-      ellipse 95% 48% at 22% 0%,
-      color-mix(in srgb, var(--grace-stage-tint) 42%, transparent),
-      transparent 72%
-    ),
-    linear-gradient(180deg, #13100d 0%, #0b0a09 42%, #0a0908 100%);
-}
-
 .grace-glass-surface {
-  background-color: color-mix(in oklab, var(--grace-elevated) 92%, transparent);
-  backdrop-filter: blur(22px) saturate(145%);
+  background-color: rgb(22 22 27 / 90%);
+  backdrop-filter: blur(24px) saturate(150%);
   box-shadow:
-    inset 0 1px 0 rgb(255 240 220 / 9%),
-    0 24px 64px rgb(0 0 0 / 72%);
+    inset 0 1px 0 rgb(255 255 255 / 8%),
+    0 20px 56px rgb(0 0 0 / 68%);
 }
 
 @supports not (backdrop-filter: blur(1px)) {
@@ -99,69 +78,63 @@
   }
 }
 
+.grace-now-playing-backdrop {
+  background-color: #09090b;
+  background-image:
+    radial-gradient(
+      ellipse 85% 65% at 25% 18%,
+      rgba(var(--grace-backdrop-rgb), 0.88),
+      transparent 70%
+    ),
+    radial-gradient(
+      ellipse 80% 60% at 82% 85%,
+      rgba(var(--grace-backdrop-rgb), 0.48),
+      transparent 75%
+    ),
+    linear-gradient(180deg, #101016 0%, #09090b 100%);
+}
+
 .grace-scroll-fade {
   mask-image: linear-gradient(
     to bottom,
     transparent 0,
-    black 20px,
-    black calc(100% - 26px),
+    black 22px,
+    black calc(100% - 28px),
     transparent 100%
   );
   scrollbar-width: thin;
-  scrollbar-color: rgb(255 234 210 / 16%) transparent;
+  scrollbar-color: rgb(255 255 255 / 16%) transparent;
 }
 
-.grace-stage-backdrop {
-  background:
-    radial-gradient(ellipse 95% 65% at 72% 4%, var(--grace-stage-tint), transparent 70%),
-    radial-gradient(
-      ellipse 75% 55% at 22% 85%,
-      color-mix(in srgb, var(--grace-stage-tint) 55%, transparent),
-      transparent 75%
-    ),
-    linear-gradient(180deg, #16120e 0%, #0d0b0a 48%, #0a0908 100%);
+.grace-no-scrollbar {
+  scrollbar-width: none;
+}
+
+.grace-no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 .grace-word-sweep {
   background-image: linear-gradient(
     90deg,
-    var(--grace-amber) 0%,
-    var(--grace-amber) var(--word-pct, 0%),
-    #e8e0d2 var(--word-pct, 0%),
-    #e8e0d2 100%
+    #ffffff 0%,
+    #ffffff var(--word-pct, 0%),
+    rgba(255, 255, 255, 0.44) var(--word-pct, 0%),
+    rgba(255, 255, 255, 0.44) 100%
   );
   background-clip: text;
   -webkit-background-clip: text;
   color: transparent;
-  filter: drop-shadow(0 0 14px rgba(236, 169, 68, 0.28));
-}
-
-.grace-word-sweep-duet {
-  background-image: linear-gradient(
-    90deg,
-    var(--grace-duet) 0%,
-    var(--grace-duet) var(--word-pct, 0%),
-    #e8e0d2 var(--word-pct, 0%),
-    #e8e0d2 100%
-  );
-  background-clip: text;
-  -webkit-background-clip: text;
-  color: transparent;
-  filter: drop-shadow(0 0 14px rgba(227, 157, 134, 0.28));
 }
 
 .grace-sung-glow {
-  text-shadow: 0 0 18px rgba(236, 169, 68, 0.34);
-}
-
-.grace-duet-glow {
-  text-shadow: 0 0 18px rgba(227, 157, 134, 0.34);
+  color: #ffffff;
 }
 
 @keyframes grace-eq {
   0%,
   100% {
-    transform: scaleY(0.42);
+    transform: scaleY(0.4);
   }
   50% {
     transform: scaleY(1);

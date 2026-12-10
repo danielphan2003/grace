@@ -24,8 +24,8 @@ export function StatusPopover({ state, onTriggerScan }: StatusPopoverProps) {
       <Popover.Trigger
         aria-label={`Library and sync status: ${fullStatusText}`}
         className={cn(
-          "relative inline-flex h-10 md:h-9 items-center gap-2 rounded-full border border-white/[0.1] bg-surface/90 px-3 text-xs font-medium text-ink-secondary transition-colors",
-          "cursor-pointer hover:border-white/[0.18] hover:bg-elevated hover:text-ink data-[popup-open]:border-amber-accent/40 data-[popup-open]:text-ink",
+          "relative inline-flex h-10 md:h-9 items-center gap-2 rounded-full border border-white/[0.09] bg-surface px-3 text-xs font-medium text-ink-secondary transition-colors",
+          "cursor-pointer hover:border-white/[0.16] hover:bg-elevated hover:text-ink data-[popup-open]:border-white/25 data-[popup-open]:text-ink",
           "pointer-coarse:after:absolute pointer-coarse:after:inset-1/2 pointer-coarse:after:-translate-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:content-['']",
         )}
       >
@@ -33,11 +33,7 @@ export function StatusPopover({ state, onTriggerScan }: StatusPopoverProps) {
           aria-hidden="true"
           className={cn(
             "h-2 w-2 rounded-full",
-            isLive
-              ? "bg-live shadow-[0_0_8px_rgba(68,207,142,0.75)]"
-              : isConnecting
-                ? "bg-amber-accent animate-pulse"
-                : "bg-ink-muted",
+            isLive ? "bg-live" : isConnecting ? "bg-white animate-pulse" : "bg-ink-muted",
           )}
         />
         <span>{statusText}</span>
@@ -47,23 +43,18 @@ export function StatusPopover({ state, onTriggerScan }: StatusPopoverProps) {
       </Popover.Trigger>
 
       <Popover.Portal>
-        <Popover.Positioner align="end" sideOffset={10} className="z-50">
-          <Popover.Popup className="grace-glass-surface relative w-76 rounded-2xl border border-white/[0.14] p-4 text-sm text-ink outline-none">
-            <span
-              aria-hidden="true"
-              className="pointer-events-none absolute -top-[6px] right-6 h-3 w-3 rotate-45 border-l border-t border-white/[0.14] bg-elevated"
-            />
-
+        <Popover.Positioner align="end" sideOffset={8} className="z-50">
+          <Popover.Popup className="grace-glass-surface w-76 rounded-2xl border border-white/[0.12] p-4 text-sm text-ink outline-none">
             <div className="mb-3 flex items-center justify-between">
-              <span className="font-serif text-base font-medium text-ink">Library &amp; Cache</span>
+              <span className="text-sm font-semibold text-ink">Library &amp; Cache</span>
               <span
                 className={cn(
                   "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-2xs font-medium",
                   isLive
                     ? "bg-live/15 text-live"
                     : isConnecting
-                      ? "bg-amber-accent/15 text-amber-accent"
-                      : "bg-white/[0.08] text-ink-secondary",
+                      ? "bg-white/10 text-ink"
+                      : "bg-white/[0.07] text-ink-secondary",
                 )}
               >
                 <Radio className="h-3 w-3" />
@@ -91,7 +82,7 @@ export function StatusPopover({ state, onTriggerScan }: StatusPopoverProps) {
                 <div className="flex items-center justify-between py-2.5">
                   <dt className="text-ink-secondary">Library</dt>
                   <dd className="m-0 tabular-nums text-ink">
-                    {state.stats.trackCount} tracks · {state.stats.albumCount} albums
+                    {state.stats.trackCount} songs · {state.stats.albumCount} albums
                   </dd>
                 </div>
               ) : null}
@@ -107,7 +98,7 @@ export function StatusPopover({ state, onTriggerScan }: StatusPopoverProps) {
               <Button
                 variant="secondary"
                 size="md"
-                className="h-11 w-full"
+                className="h-11 w-full rounded-xl"
                 disabled={state.isScanning}
                 onClick={onTriggerScan}
               >

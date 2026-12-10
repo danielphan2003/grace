@@ -137,8 +137,9 @@ try {
     throw new Error("Expected embedded PNG cover art to load with naturalWidth > 0");
   }
 
-  // Click Grace Note to play via Web Audio API and trigger OPFS prefetch + karaoke stage.
+  // Click Grace Note to play via Web Audio API and trigger OPFS prefetch, then open Now Playing Lyrics.
   await graceRow.click();
+  await page.getByRole("button", { name: "Lyrics" }).click();
 
   await page.getByText("hoshi o kiku").waitFor({ state: "visible", timeout: 10_000 });
   await page.getByText("listening to the stars").waitFor({ state: "visible", timeout: 10_000 });

@@ -12,6 +12,8 @@ import type {
 import { OpfsAudioCache } from "./OpfsCache.ts";
 import { type AudioEngineSnapshot, type ReplayGainMode, WebAudioEngine } from "./WebAudioEngine.ts";
 
+export type RepeatMode = "off" | "all" | "one";
+
 export interface GracePlayerState {
   readonly tracks: ReadonlyArray<Track>;
   readonly query: string;
@@ -23,6 +25,8 @@ export interface GracePlayerState {
   readonly lyrics: LyricsDocument | null;
   readonly activeLyric: ActiveLyricPosition;
   readonly audio: AudioEngineSnapshot;
+  readonly shuffle: boolean;
+  readonly repeatMode: RepeatMode;
   readonly cachedTrackCount: number;
   readonly cachedBytes: number;
   readonly cachedTrackIds: ReadonlySet<TrackId>;
@@ -49,6 +53,7 @@ class GracePlayerStore {
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private initialized = false;
+  private shuffleStep = 1;
   private state: GracePlayerState;
 
   constructor() {
@@ -69,6 +74,8 @@ class GracePlayerStore {
       lyrics: null,
       activeLyric: EMPTY_LYRIC_POS,
       audio: this.engine.getSnapshot(),
+      shuffle: false,
+      repeatMode: "off",
       cachedTrackCount: 0,
       cachedBytes: 0,
       cachedTrackIds: new Set<TrackId>(),
@@ -356,10 +363,59 @@ class GracePlayerStore {
   }
 
   advanceNext(): void {
-    const nextIndex = this.state.currentIndex + 1;
-    if (nextIndex >= 0 && nextIndex < this.state.tracks.length) {
-      void this.playTrackAt(nextIndex);
+    const count = this.state.tracks.length;
+    if (count === 0) return;
+
+    if (this.state.repeatMode === "one" && this.state.currentIndex >= 0) {
+      this.seekTo(0);
+      return;
     }
+
+    if (this.state.shuffle && count > 1) {
+      this.shuffleStep += 1;
+      let candidate = (this.state.currentIndex + this.shuffleStep * 7 + 3) % count;
+      if (candidate === this.state.currentIndex) {
+        candidate = (candidate + 1) % count;
+      }
+      void this.playTrackAt(candidate);
+      return;
+    }
+
+    const nextIndex = this.state.currentIndex + 1;
+    if (nextIndex >= 0 && nextIndex < count) {
+      void this.playTrackAt(nextIndex);
+      return;
+    }
+
+    if (this.state.repeatMode === "all" && count > 0) {
+      void this.playTrackAt(0);
+    }
+  }
+
+  playTrackById(trackId: TrackId): void {
+    const idx = this.state.tracks.findIndex((t) => t.id === trackId);
+    if (idx >= 0) {
+      void this.playTrackAt(idx);
+    }
+  }
+
+  playShuffled(): void {
+    const count = this.state.tracks.length;
+    if (count === 0) return;
+    this.shuffleStep += 1;
+    this.setState({ shuffle: true });
+    const startIdx = (this.shuffleStep * 5 + 1) % count;
+    void this.playTrackAt(startIdx);
+  }
+
+  toggleShuffle(): void {
+    this.setState({ shuffle: !this.state.shuffle });
+  }
+
+  cycleRepeatMode(): void {
+    const order: ReadonlyArray<RepeatMode> = ["off", "all", "one"];
+    const next = order[(order.indexOf(this.state.repeatMode) + 1) % order.length] ?? "off";
+    this.setState({ repeatMode: next });
   }
 
   playPrevious(): void {

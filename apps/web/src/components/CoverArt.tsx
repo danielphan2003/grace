@@ -19,9 +19,8 @@ const hashHue = (seed: string): number => {
     hash ^= seed.charCodeAt(i);
     hash = Math.imul(hash, 16777619);
   }
-  // Keep fallback sleeves in warm studio palettes (amber, copper, sage, slate-indigo, plum).
-  const palette = [28, 38, 155, 205, 330, 18, 225, 46];
-  return palette[Math.abs(hash) % palette.length] ?? 32;
+  const palette = [212, 262, 160, 342, 195, 28, 286, 178];
+  return palette[Math.abs(hash) % palette.length] ?? 212;
 };
 
 const monogramFor = (seed: string): string => {
@@ -56,10 +55,7 @@ export function CoverArt({
 
   const hue = hashHue(seedText);
   const style: CSSProperties = {
-    backgroundImage: [
-      `radial-gradient(125% 115% at 18% 12%, hsl(${hue} 44% 42%), hsl(${hue} 38% 18%) 72%)`,
-      "repeating-linear-gradient(120deg, rgba(255,244,230,0.05) 0 1px, transparent 1px 6px)",
-    ].join(", "),
+    backgroundImage: `linear-gradient(135deg, hsl(${hue} 55% 42%), hsl(${(hue + 30) % 360} 42% 18%))`,
   };
 
   return (
@@ -67,7 +63,7 @@ export function CoverArt({
       aria-hidden="true"
       style={style}
       className={cn(
-        "flex h-full w-full items-center justify-center font-serif italic text-ink/85 select-none",
+        "flex h-full w-full items-center justify-center font-semibold tracking-tight text-white/85 select-none",
         className,
       )}
     >

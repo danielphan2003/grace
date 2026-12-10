@@ -72,7 +72,7 @@ export function Scrubber({
       aria-valuetext={valueText}
       className={cn(
         "group relative flex h-11 w-full touch-none select-none items-center",
-        disabled ? "cursor-default opacity-45" : "cursor-pointer",
+        disabled ? "cursor-default opacity-35" : "cursor-pointer",
         className,
       )}
       onPointerDown={(event) => {
@@ -134,7 +134,7 @@ export function Scrubber({
       tooltipValue !== null &&
       !disabled ? (
         <span
-          className="pointer-events-none absolute -top-2 z-10 -translate-x-1/2 rounded-md border border-white/14 bg-elevated px-1.5 py-0.5 text-2xs font-medium tabular-nums text-ink shadow-lg"
+          className="pointer-events-none absolute -top-2 z-10 -translate-x-1/2 rounded-md border border-white/12 bg-elevated px-1.5 py-0.5 text-2xs font-medium tabular-nums text-ink shadow-lg"
           style={{ left: `${hoverFraction * 100}%` }}
         >
           {formatTooltip(tooltipValue)}
@@ -143,16 +143,17 @@ export function Scrubber({
 
       <div
         className={cn(
-          "relative w-full overflow-hidden rounded-full bg-white/[0.13] transition-[height] duration-150",
+          "relative w-full overflow-hidden rounded-full bg-white/[0.16] transition-[height] duration-150",
           dragging ? "h-1.5" : "h-1 group-hover:h-1.5",
         )}
       >
-        {cached ? (
-          <div className="absolute inset-0 bg-amber-accent/[0.16]" aria-hidden="true" />
-        ) : null}
+        {cached ? <div className="absolute inset-0 bg-white/[0.1]" aria-hidden="true" /> : null}
         <div
-          className="absolute inset-y-0 left-0 rounded-full bg-amber-accent shadow-[0_0_12px_rgba(236,169,68,0.45)]"
-          style={{ width: `${ratio * 100}%` }}
+          className="absolute inset-y-0 left-0 rounded-full bg-white transition-colors group-hover:bg-[rgb(var(--grace-accent-rgb))]"
+          style={{
+            width: `${ratio * 100}%`,
+            backgroundColor: dragging ? "rgb(var(--grace-accent-rgb))" : undefined,
+          }}
         />
       </div>
 
@@ -160,12 +161,12 @@ export function Scrubber({
         <span
           aria-hidden="true"
           className={cn(
-            "pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-ink shadow-[0_0_0_2px_rgba(236,169,68,0.92),0_2px_10px_rgba(0,0,0,0.65)] transition-[width,height,transform] duration-150",
+            "pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-[0_2px_8px_rgba(0,0,0,0.65)] transition-[width,height,opacity,transform] duration-150",
             dragging
-              ? "h-4 w-4 scale-100"
+              ? "h-3.5 w-3.5 opacity-100"
               : alwaysShowThumb
-                ? "h-3 w-3 scale-100"
-                : "h-2.5 w-2.5 scale-100 group-hover:h-3.5 group-hover:w-3.5 group-focus-visible:h-3.5 group-focus-visible:w-3.5",
+                ? "h-3 w-3 opacity-100"
+                : "h-2.5 w-2.5 opacity-0 group-hover:h-3 group-hover:w-3 group-hover:opacity-100 group-focus-visible:h-3 group-focus-visible:w-3 group-focus-visible:opacity-100",
           )}
           style={{ left: `${ratio * 100}%` }}
         />

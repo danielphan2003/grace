@@ -3,6 +3,7 @@ import type { Track } from "@grace/contracts";
 import {
   ArrowDown,
   ArrowUp,
+  CheckSquare,
   Disc3,
   Gauge,
   HardDrive,
@@ -459,6 +460,7 @@ export interface TrackActionSheetProps {
   readonly onOpenAudioDsp: () => void;
   readonly onOpenSleepTimer: () => void;
   readonly onOpenFullLyrics?: (() => void) | undefined;
+  readonly onSelectMultiple?: ((track: Track) => void) | undefined;
 }
 
 export function TrackActionSheet({
@@ -473,6 +475,7 @@ export function TrackActionSheet({
   onOpenAudioDsp,
   onOpenSleepTimer,
   onOpenFullLyrics,
+  onSelectMultiple,
 }: TrackActionSheetProps) {
   if (track === null) return null;
 
@@ -545,6 +548,18 @@ export function TrackActionSheet({
         onOpenSleepTimer();
       },
     },
+    ...(onSelectMultiple !== undefined
+      ? [
+          {
+            icon: CheckSquare,
+            label: "Select multiple tracks",
+            onClick: () => {
+              onSelectMultiple(track);
+              onClose();
+            },
+          },
+        ]
+      : []),
   ];
 
   return (

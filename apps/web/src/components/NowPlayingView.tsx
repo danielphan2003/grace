@@ -6,12 +6,10 @@ import {
   ListMusic,
   Maximize2,
   MicVocal,
-  Minus,
   Moon,
   MoreVertical,
   Pause,
   Play,
-  Plus,
   Repeat,
   Repeat1,
   Shuffle,
@@ -47,7 +45,6 @@ export interface NowPlayingViewProps {
   readonly onToggleShuffle: () => void;
   readonly onCycleRepeat: () => void;
   readonly onToggleFavorite: () => void;
-  readonly onAdjustLyricsOffset: (deltaMs: number) => void;
   readonly onCoverImageLoad: (image: HTMLImageElement) => void;
 }
 
@@ -81,7 +78,6 @@ export function NowPlayingView({
   onToggleShuffle,
   onCycleRepeat,
   onToggleFavorite,
-  onAdjustLyricsOffset,
   onCoverImageLoad,
 }: NowPlayingViewProps) {
   const isMobileViewport = useSyncExternalStore(
@@ -115,7 +111,7 @@ export function NowPlayingView({
       <div
         role="region"
         aria-label="Now playing"
-        className="grace-now-playing-backdrop fixed inset-x-0 top-0 bottom-[80px] z-30 flex flex-col overflow-hidden"
+        className="grace-now-playing-backdrop fixed inset-x-0 top-0 bottom-[88px] z-30 flex flex-col overflow-hidden"
       >
         {track?.coverHash !== undefined ? (
           <div
@@ -156,16 +152,6 @@ export function NowPlayingView({
               className="text-white/80 hover:text-white"
             >
               <Maximize2 className="h-4 w-4" />
-            </Button>
-            <Button
-              variant="icon"
-              size="icon"
-              aria-label="Audio and DSP settings"
-              title="Audio & DSP"
-              onClick={onOpenAudioDsp}
-              className="text-white/80 hover:text-white"
-            >
-              <SlidersHorizontal className="h-4 w-4" />
             </Button>
             <Button
               variant="icon"
@@ -226,50 +212,19 @@ export function NowPlayingView({
             </div>
           </div>
 
-          {/* Right Live Karaoke Lyrics with Symfonium inline sync offset & Up Next button */}
+          {/* Right Live Karaoke Lyrics with quiet Up Next button (sync offset lives in Full-Screen Lyrics) */}
           <div className="flex min-h-0 flex-col">
-            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.1] pb-3">
-              <span className="text-xs font-semibold uppercase tracking-[0.12em] text-white/85">
-                Synced Lyrics
-              </span>
+            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] pb-3">
+              <span className="text-sm font-medium text-white/80">Lyrics</span>
 
-              <div className="flex items-center gap-2">
-                <div className="flex items-center rounded-full bg-white/[0.08] p-0.5 text-2xs tabular-nums text-white/80">
-                  <button
-                    type="button"
-                    aria-label="Delay lyrics by 100 ms"
-                    onClick={() => onAdjustLyricsOffset(-100)}
-                    className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-white/80 hover:bg-white/[0.1]"
-                  >
-                    <Minus className="h-3 w-3" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Reset lyrics offset"
-                    onClick={() => onAdjustLyricsOffset(0)}
-                    className="min-w-[48px] cursor-pointer border-0 bg-transparent px-1 text-center text-2xs font-medium text-white/85"
-                  >
-                    {state.lyricsOffsetMs > 0 ? `+${state.lyricsOffsetMs}` : state.lyricsOffsetMs}{" "}
-                    ms
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Advance lyrics by 100 ms"
-                    onClick={() => onAdjustLyricsOffset(100)}
-                    className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-white/80 hover:bg-white/[0.1]"
-                  >
-                    <Plus className="h-3 w-3" />
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={onOpenQueue}
-                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-white/[0.08] px-3 text-xs font-medium text-white/85 transition-colors hover:bg-white/[0.14]"
-                >
-                  <span>Up next ({state.queue.length})</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={onOpenQueue}
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg bg-white/[0.07] px-3 text-xs font-medium text-white/85 transition-colors hover:bg-white/[0.12]"
+              >
+                <ListMusic className="h-3.5 w-3.5 text-white/70" />
+                <span>Up next ({state.queue.length})</span>
+              </button>
             </div>
 
             <KaraokeLyrics
@@ -315,7 +270,7 @@ export function NowPlayingView({
               <ChevronDown className="h-6 w-6" />
             </Button>
 
-            <Dialog.Title className="m-0 text-3xs font-semibold uppercase tracking-[0.14em] text-white/55">
+            <Dialog.Title className="m-0 text-xs font-medium text-white/60">
               {state.queueSourceLabel}
             </Dialog.Title>
 

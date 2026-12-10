@@ -190,7 +190,7 @@ export function PlayerBar({
             : undefined
         }
         className={cn(
-          "relative z-40 hidden h-[80px] shrink-0 grid-cols-[minmax(220px,1fr)_minmax(380px,1.5fr)_minmax(240px,1fr)] items-center gap-6 border-t px-5 transition-colors duration-300 md:grid",
+          "relative z-40 hidden h-[88px] shrink-0 grid-cols-[minmax(220px,1fr)_minmax(380px,1.5fr)_minmax(240px,1fr)] items-center gap-6 border-t px-5 py-2.5 transition-colors duration-300 md:grid",
           nowPlayingOpen ? "border-white/[0.06] backdrop-blur-2xl" : "border-white/[0.08] bg-deck",
         )}
       >
@@ -267,18 +267,18 @@ export function PlayerBar({
         </div>
 
         {/* Center: Shuffle, Prev, Tonal Play/Pause, Next, Repeat + Scrubber */}
-        <div className="flex flex-col items-center justify-center">
+        <div className="flex flex-col items-center justify-center gap-1.5">
           <div className="flex items-center gap-2">
             <Button
               variant="icon"
-              size="icon"
+              size="icon-sm"
               aria-label={state.shuffle ? "Disable shuffle" : "Enable shuffle"}
               aria-pressed={state.shuffle}
               onClick={onToggleShuffle}
               className={
                 state.shuffle
                   ? "text-[rgb(var(--grace-accent-rgb))]"
-                  : "text-zinc-300 hover:text-white"
+                  : "text-zinc-400 hover:text-white"
               }
             >
               <Shuffle className="h-4 w-4" />
@@ -286,13 +286,13 @@ export function PlayerBar({
 
             <Button
               variant="icon"
-              size="icon"
+              size="icon-sm"
               className="text-white/90 hover:text-white"
               aria-label="Previous track"
               onClick={onPlayPrevious}
               disabled={currentTrack === null}
             >
-              <SkipBack className="h-4.5 w-4.5" />
+              <SkipBack className="h-4 w-4" />
             </Button>
 
             <button
@@ -301,35 +301,35 @@ export function PlayerBar({
               disabled={state.tracks.length === 0}
               onClick={onTogglePlay}
               style={{ backgroundColor: "rgb(var(--grace-accent-rgb))" }}
-              className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border-0 text-[#09090b] shadow-md transition-transform hover:scale-105 active:scale-95 disabled:opacity-40"
+              className="mx-1 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border-0 text-[#09090b] shadow-md transition-transform hover:scale-105 active:scale-95 disabled:opacity-40"
             >
               {state.audio.isPlaying ? (
-                <Pause className="h-4.5 w-4.5 fill-current" />
+                <Pause className="h-4 w-4 fill-current" />
               ) : (
-                <Play className="h-4.5 w-4.5 translate-x-[1px] fill-current" />
+                <Play className="h-4 w-4 translate-x-[1px] fill-current" />
               )}
             </button>
 
             <Button
               variant="icon"
-              size="icon"
+              size="icon-sm"
               className="text-white/90 hover:text-white"
               aria-label="Next track"
               onClick={onAdvanceNext}
               disabled={!canNext}
             >
-              <SkipForward className="h-4.5 w-4.5" />
+              <SkipForward className="h-4 w-4" />
             </Button>
 
             <Button
               variant="icon"
-              size="icon"
+              size="icon-sm"
               aria-label={`Repeat: ${state.repeatMode}`}
               onClick={onCycleRepeat}
               className={
                 state.repeatMode !== "off"
                   ? "text-[rgb(var(--grace-accent-rgb))]"
-                  : "text-zinc-300 hover:text-white"
+                  : "text-zinc-400 hover:text-white"
               }
             >
               {state.repeatMode === "one" ? (
@@ -340,7 +340,7 @@ export function PlayerBar({
             </Button>
           </div>
 
-          <div className="-mt-2 flex w-full max-w-[600px] items-center gap-3">
+          <div className="flex w-full max-w-[580px] items-center gap-3">
             <span className="w-10 text-right text-xs tabular-nums text-zinc-300">
               {formatDuration(state.audio.positionMs)}
             </span>

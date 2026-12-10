@@ -157,19 +157,11 @@ export function App() {
               </Pressable>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Audio and DSP settings"
-                style={styles.topPillBtn}
-                onPress={() => setAudioSheetOpen(true)}
-              >
-                <Text style={styles.topPillText}>DSP</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
                 accessibilityLabel="Library and sync settings"
                 style={styles.topPillBtn}
                 onPress={() => setServerSheetOpen(true)}
               >
-                <Text style={styles.topPillText}>{state.isSyncing ? "..." : "Sync"}</Text>
+                <Text style={styles.topPillText}>{state.isSyncing ? "..." : "Settings"}</Text>
               </Pressable>
             </View>
           </>
@@ -218,7 +210,7 @@ export function App() {
                   <Text style={styles.quickPillText}>Favorites ({favoriteTracks.length})</Text>
                 </Pressable>
               </View>
-              <Text style={styles.sectionHeading}>Library tracks</Text>
+              <Text style={styles.sectionHeading}>Songs</Text>
             </View>
           ) : section === "albums" && selectedAlbumKey === null ? (
             <View style={styles.albumsGrid}>

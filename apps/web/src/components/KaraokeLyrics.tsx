@@ -106,7 +106,7 @@ export function KaraokeLyrics({
               {showVoiceTag ? (
                 <span
                   className={cn(
-                    "mb-0.5 inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.14em]",
+                    "mb-0.5 inline-flex items-center gap-1.5 text-[11px] font-medium tracking-[0.01em]",
                     isDuet
                       ? isActive
                         ? "text-amber-300"

@@ -165,11 +165,8 @@ try {
     throw new Error(`Desktop horizontal overflow detected: ${desktopOverflow}px`);
   }
 
-  // Open Audio & DSP sheet from Now Playing and switch ReplayGain from track to album.
-  await page
-    .getByRole("region", { name: "Now playing" })
-    .getByRole("button", { name: "Audio and DSP settings" })
-    .click();
+  // Open Audio & DSP sheet from the Player Bar and switch ReplayGain from track to album.
+  await page.getByRole("button", { name: "Audio and DSP settings" }).click();
   await page.getByRole("button", { name: "ReplayGain: album" }).click();
   await page.getByRole("button", { name: "Close audio settings" }).click();
 

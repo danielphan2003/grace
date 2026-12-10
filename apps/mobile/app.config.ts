@@ -12,7 +12,7 @@ const config: ExpoConfig = {
   },
   android: {
     package: "me.c137.grace",
-    versionCode: 26121002,
+    versionCode: 26121003,
     permissions: [
       "android.permission.INTERNET",
       "android.permission.FOREGROUND_SERVICE",

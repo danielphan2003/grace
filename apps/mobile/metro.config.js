@@ -1,5 +1,7 @@
 const path = require("node:path");
 const { getDefaultConfig } = require("expo/metro-config");
+const { withUniwindConfig } = require("uniwind/metro");
+const extraThemes = require("./generated-uniwind-theme-names.json");
 
 /** @type {import("expo/metro-config").MetroConfig} */
 const config = getDefaultConfig(__dirname);
@@ -15,4 +17,8 @@ config.resolver = {
   unstable_enablePackageExports: true,
 };
 
-module.exports = config;
+module.exports = withUniwindConfig(config, {
+  cssEntryFile: "./global.css",
+  extraThemes,
+  polyfills: { rem: 16 },
+});

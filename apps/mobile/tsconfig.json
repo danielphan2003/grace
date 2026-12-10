@@ -6,5 +6,12 @@
     "moduleResolution": "Bundler",
     "types": ["node"]
   },
-  "include": ["index.ts", "app.config.ts", "src/**/*.ts", "src/**/*.tsx"]
+  "include": [
+    "index.ts",
+    "app.config.ts",
+    "css.d.ts",
+    "uniwind-types.d.ts",
+    "src/**/*.ts",
+    "src/**/*.tsx"
+  ]
 }

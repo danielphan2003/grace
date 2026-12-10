@@ -1,3 +1,4 @@
+import { generateWaveformHeights } from "@grace/client-runtime";
 import { useRef, useState } from "react";
 
 import { cn } from "../../lib/cn.ts";
@@ -14,30 +15,8 @@ export interface WaveformScrubberProps {
   readonly className?: string;
 }
 
-const BAR_COUNT = 54;
-
 const clamp = (value: number, min: number, max: number): number =>
   Math.min(max, Math.max(min, value));
-
-const generateWaveformHeights = (seed: string): ReadonlyArray<number> => {
-  let hash = 2166136261;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  const bars: Array<number> = [];
-  let state = (hash | 1) >>> 0;
-  for (let i = 0; i < BAR_COUNT; i += 1) {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    const raw = (state >>> 16) / 65_535;
-    // Gentle song-like intro/outro taper with organic phrase phrasing.
-    const edgeTaper = Math.sin((i / (BAR_COUNT - 1)) * Math.PI);
-    const phrase = 0.65 + 0.35 * Math.sin(i * 0.42 + (hash % 7));
-    const height = clamp(0.2 + raw * 0.72 * phrase * (0.35 + 0.65 * edgeTaper), 0.16, 1);
-    bars.push(height);
-  }
-  return bars;
-};
 
 export function WaveformScrubber({
   seed,

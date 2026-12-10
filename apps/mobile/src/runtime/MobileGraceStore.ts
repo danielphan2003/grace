@@ -1,7 +1,12 @@
-// @effect-diagnostics globalFetch:off globalTimers:off -- mobile external store coordinating Nitro audio, Nitro SQLite store, and karaoke clock.
+// @effect-diagnostics globalFetch:off globalTimers:off -- mobile external store coordinating Nitro audio, Nitro SQLite store, sleep timer, and karaoke clock.
 import {
   type ActiveLyricPosition,
+  DEFAULT_GRACE_THEME_ID,
   findActiveLyricPosition,
+  type GraceAppearanceMode,
+  type GraceThemeId,
+  isGraceAppearanceMode,
+  isGraceThemeId,
   type NetworkProfile,
   planLookaheadPrefetch,
 } from "@grace/client-runtime";
@@ -14,18 +19,25 @@ import type {
 } from "@grace/mobile-audio-native";
 import type { GraceStore } from "@grace/mobile-store-native";
 
-import type { MobileAppearanceMode } from "../theme.ts";
-
 export type MobileRepeatMode = "off" | "all" | "one";
+export type MobileSleepTimerMode = "off" | "timed" | "end-of-track";
+
+export interface MobileLyricsPrefs {
+  readonly showRomanization: boolean;
+  readonly showTranslation: boolean;
+  readonly showBackgroundVoices: boolean;
+}
 
 export interface MobileGraceState {
   readonly serverUrl: string;
   readonly authToken: string;
-  readonly appearanceMode: MobileAppearanceMode;
+  readonly appearanceMode: GraceAppearanceMode;
+  readonly themeId: GraceThemeId;
   readonly network: NetworkProfile;
   readonly query: string;
   readonly tracks: ReadonlyArray<Track>;
   readonly queue: ReadonlyArray<Track>;
+  readonly queueSourceLabel: string;
   readonly favoriteIds: ReadonlySet<TrackId>;
   readonly trackCount: number;
   readonly syncCursor: number;
@@ -35,10 +47,13 @@ export interface MobileGraceState {
   readonly lyrics: LyricsDocument | null;
   readonly activeLyric: ActiveLyricPosition;
   readonly lyricsOffsetMs: number;
+  readonly lyricsPrefs: MobileLyricsPrefs;
   readonly playback: AudioPlaybackSnapshot;
   readonly shuffle: boolean;
   readonly repeatMode: MobileRepeatMode;
   readonly replayGainMode: ReplayGainMode;
+  readonly sleepTimerMode: MobileSleepTimerMode;
+  readonly sleepTimerMinutes: number | null;
   readonly statusMessage: string | null;
 }
 
@@ -55,8 +70,16 @@ const DEFAULT_SERVER_URL = "https://grace.c-137.me";
 const META_SERVER_URL = "server_url";
 const META_AUTH_TOKEN = "auth_token";
 const META_APPEARANCE_MODE = "appearance_mode";
+const META_THEME_ID = "theme_id";
+const META_LYRICS_PREFS = "lyrics_prefs";
 const DEFAULT_MAX_CACHE_BYTES = 512 * 1024 * 1024;
 const EMPTY_LYRIC: ActiveLyricPosition = { lineIndex: -1, wordIndex: -1, wordProgress: 0 };
+
+const DEFAULT_LYRICS_PREFS: MobileLyricsPrefs = {
+  showRomanization: true,
+  showTranslation: true,
+  showBackgroundVoices: true,
+};
 
 const sanitizeErrorMessage = (error: unknown, fallback: string): string => {
   if (!(error instanceof Error)) return fallback;
@@ -91,12 +114,36 @@ const toAudioQueueItem = (serverUrl: string, track: Track): AudioQueueItem => ({
     : {}),
 });
 
+const parseLyricsPrefs = (raw: string | undefined): MobileLyricsPrefs => {
+  if (raw === undefined) return DEFAULT_LYRICS_PREFS;
+  try {
+    const parsed = JSON.parse(raw) as Partial<MobileLyricsPrefs>;
+    return {
+      showRomanization:
+        typeof parsed.showRomanization === "boolean"
+          ? parsed.showRomanization
+          : DEFAULT_LYRICS_PREFS.showRomanization,
+      showTranslation:
+        typeof parsed.showTranslation === "boolean"
+          ? parsed.showTranslation
+          : DEFAULT_LYRICS_PREFS.showTranslation,
+      showBackgroundVoices:
+        typeof parsed.showBackgroundVoices === "boolean"
+          ? parsed.showBackgroundVoices
+          : DEFAULT_LYRICS_PREFS.showBackgroundVoices,
+    };
+  } catch {
+    return DEFAULT_LYRICS_PREFS;
+  }
+};
+
 export class MobileGraceController {
   private readonly listeners = new Set<() => void>();
   private readonly deps: MobileGraceDeps;
   private initialized = false;
   private unsubscribeAudio: (() => void) | null = null;
   private rafId: number | null = null;
+  private sleepTimeoutId: ReturnType<typeof setTimeout> | null = null;
   private shuffleStep = 1;
   private state: MobileGraceState;
 
@@ -106,10 +153,12 @@ export class MobileGraceController {
       serverUrl: DEFAULT_SERVER_URL,
       authToken: "",
       appearanceMode: "system",
+      themeId: DEFAULT_GRACE_THEME_ID,
       network: "lan-wifi",
       query: "",
       tracks: [],
       queue: [],
+      queueSourceLabel: "Library",
       favoriteIds: new Set<TrackId>(),
       trackCount: 0,
       syncCursor: 0,
@@ -119,10 +168,13 @@ export class MobileGraceController {
       lyrics: null,
       activeLyric: EMPTY_LYRIC,
       lyricsOffsetMs: 0,
+      lyricsPrefs: DEFAULT_LYRICS_PREFS,
       playback: INITIAL_PLAYBACK,
       shuffle: false,
       repeatMode: "off",
       replayGainMode: "track",
+      sleepTimerMode: "off",
+      sleepTimerMinutes: null,
       statusMessage: null,
     };
   }
@@ -154,10 +206,14 @@ export class MobileGraceController {
       const savedServerUrl = this.deps.store.getMeta(META_SERVER_URL);
       const savedAuthToken = this.deps.store.getMeta(META_AUTH_TOKEN) ?? "";
       const savedMode = this.deps.store.getMeta(META_APPEARANCE_MODE);
-      const appearanceMode: MobileAppearanceMode =
-        savedMode === "light" || savedMode === "dark" || savedMode === "system"
-          ? savedMode
-          : "system";
+      const savedThemeId = this.deps.store.getMeta(META_THEME_ID);
+      const savedLyricsPrefs = parseLyricsPrefs(this.deps.store.getMeta(META_LYRICS_PREFS));
+      const appearanceMode: GraceAppearanceMode = isGraceAppearanceMode(savedMode)
+        ? savedMode
+        : "system";
+      const themeId: GraceThemeId = isGraceThemeId(savedThemeId)
+        ? savedThemeId
+        : DEFAULT_GRACE_THEME_ID;
       const serverUrl =
         savedServerUrl !== undefined && savedServerUrl.trim().length > 0
           ? savedServerUrl.trim()
@@ -181,6 +237,8 @@ export class MobileGraceController {
         serverUrl,
         authToken: savedAuthToken,
         appearanceMode,
+        themeId,
+        lyricsPrefs: savedLyricsPrefs,
         tracks,
         trackCount,
         syncCursor: cursor,
@@ -198,6 +256,10 @@ export class MobileGraceController {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    if (this.sleepTimeoutId !== null) {
+      clearTimeout(this.sleepTimeoutId);
+      this.sleepTimeoutId = null;
+    }
     this.unsubscribeAudio?.();
     this.unsubscribeAudio = null;
     this.deps.store.close();
@@ -208,18 +270,32 @@ export class MobileGraceController {
     return JSON.parse(raw) as ReadonlyArray<Track>;
   }
 
+  private activeQueueList(): ReadonlyArray<Track> {
+    return this.state.queue.length > 0 ? this.state.queue : this.state.tracks;
+  }
+
   private handlePlaybackSnapshot(snapshot: AudioPlaybackSnapshot): void {
     const posMs = this.deps.audio.getPlaybackClockMs();
     const activeIndex = Math.floor(snapshot.currentIndex);
+    const activeList = this.activeQueueList();
     const nextTrack =
-      activeIndex >= 0 && activeIndex < this.state.tracks.length
-        ? (this.state.tracks[activeIndex] ?? null)
+      activeIndex >= 0 && activeIndex < activeList.length
+        ? (activeList[activeIndex] ?? null)
         : this.state.currentTrack;
 
     const trackChanged = nextTrack !== null && nextTrack.id !== this.state.currentTrack?.id;
+    if (trackChanged && this.state.sleepTimerMode === "end-of-track") {
+      this.deps.audio.pause();
+      this.setState({
+        sleepTimerMode: "off",
+        sleepTimerMinutes: null,
+        statusMessage: "Sleep timer paused playback.",
+      });
+    }
+
     const activeLyric =
       !trackChanged && this.state.lyrics !== null
-        ? findActiveLyricPosition(this.state.lyrics, posMs)
+        ? findActiveLyricPosition(this.state.lyrics, Math.max(0, posMs + this.state.lyricsOffsetMs))
         : EMPTY_LYRIC;
 
     this.setState({
@@ -303,6 +379,16 @@ export class MobileGraceController {
     this.sampleKaraokeClock();
   }
 
+  updateLyricsPrefs(patch: Partial<MobileLyricsPrefs>): void {
+    const next: MobileLyricsPrefs = { ...this.state.lyricsPrefs, ...patch };
+    this.setState({ lyricsPrefs: next });
+    try {
+      this.deps.store.setMeta(META_LYRICS_PREFS, JSON.stringify(next));
+    } catch {
+      // Ignore if store has not opened yet.
+    }
+  }
+
   setServerUrl(url: string): void {
     this.setState({ serverUrl: url });
     try {
@@ -323,13 +409,57 @@ export class MobileGraceController {
     }
   }
 
-  setAppearanceMode(mode: MobileAppearanceMode): void {
+  setAppearanceMode(mode: GraceAppearanceMode): void {
     this.setState({ appearanceMode: mode });
     try {
       this.deps.store.setMeta(META_APPEARANCE_MODE, mode);
     } catch {
       // Ignore if store has not opened yet.
     }
+  }
+
+  setThemeId(themeId: GraceThemeId): void {
+    this.setState({ themeId });
+    try {
+      this.deps.store.setMeta(META_THEME_ID, themeId);
+    } catch {
+      // Ignore if store has not opened yet.
+    }
+  }
+
+  setSleepTimer(setting: number | "end-of-track" | null): void {
+    if (this.sleepTimeoutId !== null) {
+      clearTimeout(this.sleepTimeoutId);
+      this.sleepTimeoutId = null;
+    }
+    if (setting === null) {
+      this.setState({ sleepTimerMode: "off", sleepTimerMinutes: null });
+      return;
+    }
+    if (setting === "end-of-track") {
+      this.setState({
+        sleepTimerMode: "end-of-track",
+        sleepTimerMinutes: null,
+        statusMessage: "Sleep timer set for end of track.",
+      });
+      return;
+    }
+    const minutes = Math.max(1, setting);
+    const ms = minutes * 60_000;
+    this.sleepTimeoutId = setTimeout(() => {
+      this.sleepTimeoutId = null;
+      this.deps.audio.pause();
+      this.setState({
+        sleepTimerMode: "off",
+        sleepTimerMinutes: null,
+        statusMessage: "Sleep timer paused playback.",
+      });
+    }, ms);
+    this.setState({
+      sleepTimerMode: "timed",
+      sleepTimerMinutes: minutes,
+      statusMessage: `Sleep timer set for ${minutes} min.`,
+    });
   }
 
   dismissStatusMessage(): void {
@@ -466,7 +596,7 @@ export class MobileGraceController {
       const posMs = this.deps.audio.getPlaybackClockMs();
       this.setState({
         lyrics: doc,
-        activeLyric: findActiveLyricPosition(doc, posMs),
+        activeLyric: findActiveLyricPosition(doc, Math.max(0, posMs + this.state.lyricsOffsetMs)),
       });
       return;
     }
@@ -485,7 +615,7 @@ export class MobileGraceController {
         const posMs = this.deps.audio.getPlaybackClockMs();
         this.setState({
           lyrics: doc,
-          activeLyric: findActiveLyricPosition(doc, posMs),
+          activeLyric: findActiveLyricPosition(doc, Math.max(0, posMs + this.state.lyricsOffsetMs)),
         });
       }
     } catch {
@@ -493,35 +623,40 @@ export class MobileGraceController {
     }
   }
 
-  async playTrackAt(index: number): Promise<void> {
-    const track = this.state.tracks[index];
+  async playFromList(
+    list: ReadonlyArray<Track>,
+    startIndex: number,
+    sourceLabel = "Library",
+  ): Promise<void> {
+    const track = list[startIndex];
     if (track === undefined) return;
     const baseUrl = normalizeServerUrl(this.state.serverUrl);
-    const items = this.state.tracks.map((item) => toAudioQueueItem(baseUrl, item));
+    const items = list.map((item) => toAudioQueueItem(baseUrl, item));
 
     this.setState({
-      queue: [...this.state.tracks],
-      currentIndex: index,
+      queue: [...list],
+      queueSourceLabel: sourceLabel,
+      currentIndex: startIndex,
       currentTrack: track,
       lyrics: null,
       activeLyric: EMPTY_LYRIC,
       lyricsOffsetMs: 0,
     });
 
-    await this.deps.audio.loadQueue(items, index);
+    await this.deps.audio.loadQueue(items, startIndex);
     this.deps.audio.play();
     void this.loadLyrics(track);
 
     const plan = planLookaheadPrefetch({
-      queue: this.state.tracks,
-      currentIndex: index,
+      queue: list,
+      currentIndex: startIndex,
       network: this.state.network,
       cached: [],
       maxCacheBytes: this.deps.maxCacheBytes,
     });
     const prefetchItems = plan.targets
       .map((target) => {
-        const match = this.state.tracks.find((candidate) => candidate.id === target.trackId);
+        const match = list.find((candidate) => candidate.id === target.trackId);
         return match !== undefined ? toAudioQueueItem(baseUrl, match) : undefined;
       })
       .filter((item): item is AudioQueueItem => item !== undefined);
@@ -529,6 +664,66 @@ export class MobileGraceController {
     if (prefetchItems.length > 0) {
       void this.deps.audio.prefetchTracks(prefetchItems);
     }
+  }
+
+  async playTrackAt(index: number): Promise<void> {
+    await this.playFromList(this.state.tracks, index, "Library");
+  }
+
+  async playShuffledList(list: ReadonlyArray<Track>, sourceLabel = "Shuffled"): Promise<void> {
+    if (list.length === 0) return;
+    const copy = [...list];
+    this.shuffleStep += 1;
+    let seed = (this.shuffleStep * 2654435761 + list.length * 1013904223) >>> 0;
+    for (let i = copy.length - 1; i > 0; i -= 1) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const j = seed % (i + 1);
+      const tmp = copy[i];
+      const swap = copy[j];
+      if (tmp !== undefined && swap !== undefined) {
+        copy[i] = swap;
+        copy[j] = tmp;
+      }
+    }
+    this.setState({ shuffle: true });
+    await this.playFromList(copy, 0, sourceLabel);
+  }
+
+  async playShuffleAll(): Promise<void> {
+    await this.playShuffledList(this.state.tracks, "Shuffled library");
+  }
+
+  jumpToQueueIndex(index: number): void {
+    const list = this.activeQueueList();
+    const target = list[index];
+    if (target === undefined) return;
+    this.deps.audio.skipToIndex(index);
+  }
+
+  playNextInQueue(track: Track): void {
+    const list = this.activeQueueList();
+    if (list.length === 0) {
+      void this.playFromList([track], 0, "Queue");
+      return;
+    }
+    const insertAt = Math.min(list.length, Math.max(0, this.state.currentIndex + 1));
+    const nextQueue = [...list.slice(0, insertAt), track, ...list.slice(insertAt)];
+    this.setState({
+      queue: nextQueue,
+      statusMessage: `Playing "${track.title}" next.`,
+    });
+  }
+
+  addToQueue(track: Track): void {
+    const list = this.activeQueueList();
+    if (list.length === 0) {
+      void this.playFromList([track], 0, "Queue");
+      return;
+    }
+    this.setState({
+      queue: [...list, track],
+      statusMessage: `Added "${track.title}" to queue.`,
+    });
   }
 
   togglePlay(): void {
@@ -546,7 +741,7 @@ export class MobileGraceController {
   }
 
   playNext(): void {
-    const count = this.state.tracks.length;
+    const count = this.activeQueueList().length;
     if (count === 0) return;
     if (this.state.repeatMode === "one" && this.state.currentIndex >= 0) {
       this.seekTo(0);
@@ -591,7 +786,10 @@ export class MobileGraceController {
     this.deps.audio.seekTo(clamped);
     const activeLyric =
       this.state.lyrics !== null
-        ? findActiveLyricPosition(this.state.lyrics, clamped)
+        ? findActiveLyricPosition(
+            this.state.lyrics,
+            Math.max(0, clamped + this.state.lyricsOffsetMs),
+          )
         : EMPTY_LYRIC;
     this.setState({
       playback: { ...this.state.playback, positionMs: clamped },
@@ -599,11 +797,15 @@ export class MobileGraceController {
     });
   }
 
+  setReplayGainMode(mode: ReplayGainMode): void {
+    this.deps.audio.setReplayGain(mode, 0);
+    this.setState({ replayGainMode: mode });
+  }
+
   cycleReplayGain(): void {
     const order: ReadonlyArray<ReplayGainMode> = ["track", "album", "off"];
     const next = order[(order.indexOf(this.state.replayGainMode) + 1) % order.length] ?? "track";
-    this.deps.audio.setReplayGain(next, 0);
-    this.setState({ replayGainMode: next });
+    this.setReplayGainMode(next);
   }
 }
 

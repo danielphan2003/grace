@@ -1,3 +1,4 @@
+import { coverGradientPalette, coverMonogram } from "@grace/client-runtime";
 import type { CSSProperties } from "react";
 
 import { cn } from "../lib/cn.ts";
@@ -12,21 +13,6 @@ export interface CoverArtProps {
   readonly loading?: "lazy" | "eager";
   readonly onImageLoad?: (image: HTMLImageElement) => void;
 }
-
-const hashHue = (seed: string): number => {
-  let hash = 2166136261;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  const palette = [212, 262, 160, 342, 195, 28, 286, 178];
-  return palette[Math.abs(hash) % palette.length] ?? 212;
-};
-
-const monogramFor = (seed: string): string => {
-  const trimmed = seed.trim();
-  return trimmed.length > 0 ? trimmed.slice(0, 1).toUpperCase() : "G";
-};
 
 export function CoverArt({
   coverHash,
@@ -53,9 +39,9 @@ export function CoverArt({
     );
   }
 
-  const hue = hashHue(seedText);
+  const palette = coverGradientPalette(seedText);
   const style: CSSProperties = {
-    backgroundImage: `linear-gradient(135deg, hsl(${hue} 55% 42%), hsl(${(hue + 30) % 360} 42% 18%))`,
+    backgroundImage: `linear-gradient(135deg, ${palette.startHex}, ${palette.endHex})`,
   };
 
   return (
@@ -67,7 +53,7 @@ export function CoverArt({
         className,
       )}
     >
-      {monogramFor(seedText)}
+      {coverMonogram(seedText)}
     </span>
   );
 }

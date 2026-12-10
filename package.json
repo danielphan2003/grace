@@ -20,6 +20,7 @@
     "lint": "vp lint --report-unused-disable-directives",
     "test": "vp test run",
     "test:bun-smoke": "pnpm --filter @grace/server test:bun-smoke",
+    "test:e2e": "node scripts/e2e-vertical-slice.ts",
     "typecheck": "pnpm -r --workspace-concurrency=4 typecheck"
   },
   "devDependencies": {
@@ -28,6 +29,7 @@
     "@types/node": "catalog:",
     "effect": "catalog:",
     "knip": "catalog:",
+    "playwright-core": "catalog:",
     "typescript": "catalog:",
     "vite-plus": "catalog:"
   },

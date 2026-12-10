@@ -12,7 +12,11 @@ export class ServerConfig extends Context.Service<
     readonly unixSocket: Option.Option<string>;
     readonly dbPath: string;
     readonly musicDir: string;
+    readonly webDistDir: Option.Option<string>;
     readonly version: string;
+    readonly trustProxyAuth: boolean;
+    readonly adminGroups: ReadonlyArray<string>;
+    readonly devUser: Option.Option<string>;
   }
 >()("@grace/server/config/ServerConfig") {}
 
@@ -22,7 +26,19 @@ const make = Effect.gen(function* () {
   const unixSocket = yield* Config.String("GRACE_UNIX_SOCKET").pipe(Config.option);
   const dbPath = yield* Config.String("GRACE_DB_PATH").pipe(Config.withDefault("./grace.sqlite"));
   const musicDir = yield* Config.String("GRACE_MUSIC_DIR").pipe(Config.withDefault("./music"));
+  const webDistDir = yield* Config.String("GRACE_WEB_DIST_DIR").pipe(Config.option);
   const version = yield* Config.String("GRACE_VERSION").pipe(Config.withDefault("0.1.0"));
+  const trustProxyAuth = yield* Config.Boolean("GRACE_TRUST_PROXY_AUTH").pipe(
+    Config.withDefault(false),
+  );
+  const adminGroupsRaw = yield* Config.String("GRACE_ADMIN_GROUPS").pipe(
+    Config.withDefault("admins"),
+  );
+  const adminGroups = adminGroupsRaw
+    .split(",")
+    .map((group) => group.trim())
+    .filter((group) => group.length > 0);
+  const devUser = yield* Config.String("GRACE_DEV_USER").pipe(Config.option);
 
   return ServerConfig.of({
     host,
@@ -30,7 +46,11 @@ const make = Effect.gen(function* () {
     unixSocket,
     dbPath,
     musicDir,
+    webDistDir,
     version,
+    trustProxyAuth,
+    adminGroups,
+    devUser,
   });
 });
 

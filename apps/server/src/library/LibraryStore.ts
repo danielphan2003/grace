@@ -1,11 +1,19 @@
 import {
   AudioCodec,
   LibraryStats,
+  LyricsDocument,
+  LyricsFormat,
   MemoryId,
   MusicMemory,
+  PlaybackQueueState,
   SyncCursor,
+  SyncDeltaResponse,
   Track,
   TrackId,
+  type UpdatePlaybackQueueInput,
+  UserId,
+  UserIdentity,
+  UserRole,
 } from "@grace/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -32,6 +40,46 @@ export class LibraryStoreError extends Schema.TaggedError<LibraryStoreError>()(
 export interface UpsertTrackInput {
   readonly track: Track;
   readonly filePath: string;
+  readonly mtimeMs?: number | undefined;
+}
+
+export interface TrackFileRecord {
+  readonly track: Track;
+  readonly filePath: string;
+  readonly mtimeMs: number;
+}
+
+export interface TrackIndexEntry {
+  readonly id: TrackId;
+  readonly filePath: string;
+  readonly mtimeMs: number;
+  readonly sizeBytes: number;
+}
+
+export interface CoverAsset {
+  readonly hash: string;
+  readonly mimeType: string;
+  readonly data: Uint8Array;
+  readonly sizeBytes: number;
+}
+
+export interface UserRecord extends UserIdentity {
+  readonly subsonicPassword: string | undefined;
+}
+
+export interface AlbumSummary {
+  readonly name: string;
+  readonly artist: string;
+  readonly trackCount: number;
+  readonly durationMs: number;
+  readonly coverHash: string | undefined;
+}
+
+export interface ArtistSummary {
+  readonly name: string;
+  readonly albumCount: number;
+  readonly trackCount: number;
+  readonly coverHash: string | undefined;
 }
 
 export class LibraryStore extends Context.Service<
@@ -43,6 +91,49 @@ export class LibraryStore extends Context.Service<
       limit?: number,
     ) => Effect.Effect<ReadonlyArray<Track>, LibraryStoreError>;
     readonly getTrack: (id: TrackId) => Effect.Effect<Option.Option<Track>, LibraryStoreError>;
+    readonly getTrackFile: (
+      id: TrackId,
+    ) => Effect.Effect<Option.Option<TrackFileRecord>, LibraryStoreError>;
+    readonly listTrackIndex: () => Effect.Effect<ReadonlyArray<TrackIndexEntry>, LibraryStoreError>;
+    readonly removeTrackById: (id: TrackId) => Effect.Effect<SyncCursor, LibraryStoreError>;
+    readonly upsertLyrics: (
+      doc: LyricsDocument,
+      sourceMtimeMs: number,
+    ) => Effect.Effect<void, LibraryStoreError>;
+    readonly getLyrics: (
+      trackId: TrackId,
+    ) => Effect.Effect<Option.Option<LyricsDocument>, LibraryStoreError>;
+    readonly upsertCover: (cover: CoverAsset) => Effect.Effect<void, LibraryStoreError>;
+    readonly getCover: (
+      hash: string,
+    ) => Effect.Effect<Option.Option<CoverAsset>, LibraryStoreError>;
+    readonly syncDelta: (
+      fromCursor: number,
+      limit?: number,
+    ) => Effect.Effect<SyncDeltaResponse, LibraryStoreError>;
+    readonly listArtists: () => Effect.Effect<ReadonlyArray<ArtistSummary>, LibraryStoreError>;
+    readonly listAlbums: (
+      artist?: string,
+      limit?: number,
+    ) => Effect.Effect<ReadonlyArray<AlbumSummary>, LibraryStoreError>;
+    readonly listTracksByAlbum: (
+      album: string,
+      artist?: string,
+    ) => Effect.Effect<ReadonlyArray<Track>, LibraryStoreError>;
+    readonly upsertUser: (input: {
+      readonly username: string;
+      readonly displayName: string;
+      readonly role: UserRole;
+      readonly subsonicPassword?: string | undefined;
+    }) => Effect.Effect<UserRecord, LibraryStoreError>;
+    readonly getUserByUsername: (
+      username: string,
+    ) => Effect.Effect<Option.Option<UserRecord>, LibraryStoreError>;
+    readonly getQueue: (userId: UserId) => Effect.Effect<PlaybackQueueState, LibraryStoreError>;
+    readonly saveQueue: (
+      userId: UserId,
+      input: UpdatePlaybackQueueInput,
+    ) => Effect.Effect<PlaybackQueueState, LibraryStoreError>;
     readonly recordMemory: (memory: MusicMemory) => Effect.Effect<SyncCursor, LibraryStoreError>;
     readonly listMemories: (
       userId: string,
@@ -66,12 +157,94 @@ const TrackRow = Schema.Struct({
   codec: AudioCodec,
   replay_gain_track_db: Schema.NullOr(Schema.Finite),
   replay_gain_album_db: Schema.NullOr(Schema.Finite),
+  replay_gain_track_peak: Schema.NullOr(Schema.Finite),
+  replay_gain_album_peak: Schema.NullOr(Schema.Finite),
   has_lyrics: Schema.Int,
+  lyrics_format: Schema.NullOr(LyricsFormat),
   cover_hash: Schema.NullOr(Schema.String),
   updated_at_ms: Schema.Int,
 });
 type TrackRow = typeof TrackRow.Type;
 const decodeTrackRows = Schema.decodeUnknownEffect(Schema.Array(TrackRow));
+
+const TrackFileRow = TrackRow.pipe(
+  Schema.fieldsAssign({
+    file_path: Schema.String,
+    mtime_ms: Schema.Int,
+  }),
+);
+const decodeTrackFileRows = Schema.decodeUnknownEffect(Schema.Array(TrackFileRow));
+
+const TrackIndexRow = Schema.Struct({
+  id: Schema.String,
+  file_path: Schema.String,
+  mtime_ms: Schema.Int,
+  size_bytes: Schema.Int,
+});
+const decodeTrackIndexRows = Schema.decodeUnknownEffect(Schema.Array(TrackIndexRow));
+
+const LyricsCacheRow = Schema.Struct({
+  document_json: Schema.String,
+});
+const decodeLyricsCacheRows = Schema.decodeUnknownEffect(Schema.Array(LyricsCacheRow));
+const decodeLyricsJson = Schema.decodeUnknownEffect(Schema.fromJsonString(LyricsDocument));
+const encodeLyricsJson = Schema.encodeEffect(Schema.fromJsonString(LyricsDocument));
+
+const TrackIdArrayJson = Schema.fromJsonString(Schema.Array(TrackId));
+const decodeTrackIdsJson = Schema.decodeUnknownEffect(TrackIdArrayJson);
+const encodeTrackIdsJson = Schema.encodeEffect(TrackIdArrayJson);
+
+const CoverRow = Schema.Struct({
+  hash: Schema.String,
+  mime_type: Schema.String,
+  data: Schema.Uint8Array,
+  size_bytes: Schema.Int,
+});
+const decodeCoverRows = Schema.decodeUnknownEffect(Schema.Array(CoverRow));
+
+const SyncEventRow = Schema.Struct({
+  cursor: Schema.Int,
+  event_tag: Schema.String,
+  entity_id: Schema.String,
+});
+const decodeSyncEventRows = Schema.decodeUnknownEffect(Schema.Array(SyncEventRow));
+
+const UserRow = Schema.Struct({
+  id: Schema.String,
+  username: Schema.String,
+  display_name: Schema.String,
+  role: UserRole,
+  subsonic_password: Schema.NullOr(Schema.String),
+});
+const decodeUserRows = Schema.decodeUnknownEffect(Schema.Array(UserRow));
+
+const QueueRow = Schema.Struct({
+  user_id: Schema.String,
+  track_ids_json: Schema.String,
+  current_index: Schema.Int,
+  position_ms: Schema.Int,
+  is_playing: Schema.Int,
+  revision: Schema.Int,
+  updated_at_ms: Schema.Int,
+});
+const decodeQueueRows = Schema.decodeUnknownEffect(Schema.Array(QueueRow));
+
+const ArtistRow = Schema.Struct({
+  name: Schema.String,
+  album_count: Schema.Int,
+  track_count: Schema.Int,
+  cover_hash: Schema.NullOr(Schema.String),
+});
+const decodeArtistRows = Schema.decodeUnknownEffect(Schema.Array(ArtistRow));
+
+const AlbumRow = Schema.Struct({
+  name: Schema.String,
+  artist: Schema.String,
+  track_count: Schema.Int,
+  duration_ms: Schema.Int,
+  cover_hash: Schema.NullOr(Schema.String),
+});
+const decodeAlbumRows = Schema.decodeUnknownEffect(Schema.Array(AlbumRow));
 
 const MemoryRow = Schema.Struct({
   id: Schema.String,
@@ -103,7 +276,7 @@ const decodeCursorRows = Schema.decodeUnknownEffect(Schema.Array(CursorRow));
 const decodeTrack = Schema.decodeUnknownEffect(Track);
 const decodeMusicMemory = Schema.decodeUnknownEffect(MusicMemory);
 
-// Untraced row mapper: called inside LibraryStore.searchTracks and LibraryStore.getTrack spans.
+// Untraced row mapper: called inside LibraryStore spans.
 const rowToTrack = Effect.fnUntraced(function* (row: TrackRow) {
   return yield* decodeTrack({
     id: row.id,
@@ -120,7 +293,14 @@ const rowToTrack = Effect.fnUntraced(function* (row: TrackRow) {
     codec: row.codec,
     ...(row.replay_gain_track_db !== null ? { replayGainTrackDb: row.replay_gain_track_db } : {}),
     ...(row.replay_gain_album_db !== null ? { replayGainAlbumDb: row.replay_gain_album_db } : {}),
+    ...(row.replay_gain_track_peak !== null
+      ? { replayGainTrackPeak: row.replay_gain_track_peak }
+      : {}),
+    ...(row.replay_gain_album_peak !== null
+      ? { replayGainAlbumPeak: row.replay_gain_album_peak }
+      : {}),
     hasLyrics: row.has_lyrics === 1,
+    ...(row.lyrics_format !== null ? { lyricsFormat: row.lyrics_format } : {}),
     ...(row.cover_hash !== null ? { coverHash: row.cover_hash } : {}),
     updatedAtMs: row.updated_at_ms,
   });
@@ -141,6 +321,13 @@ const storeError =
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(Effect.mapError((cause) => new LibraryStoreError({ operation, cause })));
 
+const TRACK_COLUMNS = `
+  id, title, artist, album, track_number, disc_number, duration_ms, size_bytes,
+  sample_rate_hz, bit_depth, bitrate_kbps, codec, replay_gain_track_db,
+  replay_gain_album_db, replay_gain_track_peak, replay_gain_album_peak,
+  has_lyrics, lyrics_format, cover_hash, updated_at_ms
+`;
+
 const make = Effect.gen(function* () {
   const writer = yield* SqlClient.SqlClient;
   const reader = yield* Sqlite.ReadOnlySql;
@@ -148,6 +335,7 @@ const make = Effect.gen(function* () {
   const upsertTrack = Effect.fn("LibraryStore.upsertTrack")(function* ({
     track,
     filePath,
+    mtimeMs = 0,
   }: UpsertTrackInput) {
     const now = yield* Clock.currentTimeMillis;
     return yield* writer.withTransaction(
@@ -156,7 +344,8 @@ const make = Effect.gen(function* () {
             INSERT INTO tracks (
               id, title, artist, album, track_number, disc_number, duration_ms, size_bytes,
               sample_rate_hz, bit_depth, bitrate_kbps, codec, replay_gain_track_db,
-              replay_gain_album_db, has_lyrics, cover_hash, file_path, updated_at_ms
+              replay_gain_album_db, replay_gain_track_peak, replay_gain_album_peak,
+              has_lyrics, lyrics_format, cover_hash, file_path, mtime_ms, updated_at_ms
             ) VALUES (
               ${track.id}, ${track.title}, ${track.artist}, ${track.album},
               ${track.trackNumber ?? null}, ${track.discNumber ?? null},
@@ -164,8 +353,9 @@ const make = Effect.gen(function* () {
               ${track.sampleRateHz ?? null}, ${track.bitDepth ?? null},
               ${track.bitrateKbps ?? null}, ${track.codec},
               ${track.replayGainTrackDb ?? null}, ${track.replayGainAlbumDb ?? null},
-              ${track.hasLyrics ? 1 : 0}, ${track.coverHash ?? null},
-              ${filePath}, ${track.updatedAtMs}
+              ${track.replayGainTrackPeak ?? null}, ${track.replayGainAlbumPeak ?? null},
+              ${track.hasLyrics ? 1 : 0}, ${track.lyricsFormat ?? null},
+              ${track.coverHash ?? null}, ${filePath}, ${mtimeMs}, ${track.updatedAtMs}
             )
             ON CONFLICT(id) DO UPDATE SET
               title = excluded.title,
@@ -181,9 +371,13 @@ const make = Effect.gen(function* () {
               codec = excluded.codec,
               replay_gain_track_db = excluded.replay_gain_track_db,
               replay_gain_album_db = excluded.replay_gain_album_db,
+              replay_gain_track_peak = excluded.replay_gain_track_peak,
+              replay_gain_album_peak = excluded.replay_gain_album_peak,
               has_lyrics = excluded.has_lyrics,
+              lyrics_format = excluded.lyrics_format,
               cover_hash = excluded.cover_hash,
               file_path = excluded.file_path,
+              mtime_ms = excluded.mtime_ms,
               updated_at_ms = excluded.updated_at_ms
           `;
         yield* writer`DELETE FROM tracks_fts WHERE track_id = ${track.id}`;
@@ -209,20 +403,18 @@ const make = Effect.gen(function* () {
     const ftsQuery = toFtsQuery(query);
     const rows =
       ftsQuery.length === 0
-        ? yield* reader`
-              SELECT
-                id, title, artist, album, track_number, disc_number, duration_ms, size_bytes,
-                sample_rate_hz, bit_depth, bitrate_kbps, codec, replay_gain_track_db,
-                replay_gain_album_db, has_lyrics, cover_hash, updated_at_ms
-              FROM tracks
-              ORDER BY artist ASC, album ASC, disc_number ASC, track_number ASC, title ASC
-              LIMIT ${clampedLimit}
-            `.pipe(Effect.flatMap(decodeTrackRows))
+        ? yield* reader
+            .unsafe(
+              `SELECT ${TRACK_COLUMNS} FROM tracks ORDER BY artist ASC, album ASC, disc_number ASC, track_number ASC, title ASC LIMIT ?`,
+              [clampedLimit],
+            )
+            .pipe(Effect.flatMap(decodeTrackRows))
         : yield* reader`
               SELECT
                 t.id, t.title, t.artist, t.album, t.track_number, t.disc_number, t.duration_ms,
                 t.size_bytes, t.sample_rate_hz, t.bit_depth, t.bitrate_kbps, t.codec,
-                t.replay_gain_track_db, t.replay_gain_album_db, t.has_lyrics, t.cover_hash,
+                t.replay_gain_track_db, t.replay_gain_album_db, t.replay_gain_track_peak,
+                t.replay_gain_album_peak, t.has_lyrics, t.lyrics_format, t.cover_hash,
                 t.updated_at_ms
               FROM tracks_fts f
               JOIN tracks t ON t.id = f.track_id
@@ -235,19 +427,348 @@ const make = Effect.gen(function* () {
   }, storeError("LibraryStore.searchTracks"));
 
   const getTrack = Effect.fn("LibraryStore.getTrack")(function* (id: TrackId) {
-    const rows = yield* reader`
-        SELECT
-          id, title, artist, album, track_number, disc_number, duration_ms, size_bytes,
-          sample_rate_hz, bit_depth, bitrate_kbps, codec, replay_gain_track_db,
-          replay_gain_album_db, has_lyrics, cover_hash, updated_at_ms
-        FROM tracks
-        WHERE id = ${id}
-        LIMIT 1
-      `.pipe(Effect.flatMap(decodeTrackRows));
+    const rows = yield* reader
+      .unsafe(`SELECT ${TRACK_COLUMNS} FROM tracks WHERE id = ? LIMIT 1`, [id])
+      .pipe(Effect.flatMap(decodeTrackRows));
     const row = rows[0];
     if (row === undefined) return Option.none();
     return Option.some(yield* rowToTrack(row));
   }, storeError("LibraryStore.getTrack"));
+
+  const getTrackFile = Effect.fn("LibraryStore.getTrackFile")(function* (id: TrackId) {
+    const rows = yield* reader
+      .unsafe(`SELECT ${TRACK_COLUMNS}, file_path, mtime_ms FROM tracks WHERE id = ? LIMIT 1`, [id])
+      .pipe(Effect.flatMap(decodeTrackFileRows));
+    const row = rows[0];
+    if (row === undefined) return Option.none();
+    const track = yield* rowToTrack(row);
+    return Option.some({
+      track,
+      filePath: row.file_path,
+      mtimeMs: row.mtime_ms,
+    });
+  }, storeError("LibraryStore.getTrackFile"));
+
+  const listTrackIndex = Effect.fn("LibraryStore.listTrackIndex")(function* () {
+    const rows = yield* reader`
+        SELECT id, file_path, mtime_ms, size_bytes FROM tracks
+      `.pipe(Effect.flatMap(decodeTrackIndexRows));
+    return rows.map((row) => ({
+      id: TrackId.make(row.id),
+      filePath: row.file_path,
+      mtimeMs: row.mtime_ms,
+      sizeBytes: row.size_bytes,
+    }));
+  }, storeError("LibraryStore.listTrackIndex"));
+
+  const removeTrackById = Effect.fn("LibraryStore.removeTrackById")(function* (id: TrackId) {
+    const now = yield* Clock.currentTimeMillis;
+    return yield* writer.withTransaction(
+      Effect.gen(function* () {
+        yield* writer`DELETE FROM tracks_fts WHERE track_id = ${id}`;
+        yield* writer`DELETE FROM tracks WHERE id = ${id}`;
+        const cursorRows = yield* writer`
+            INSERT INTO sync_events (event_tag, entity_id, created_at_ms)
+            VALUES ('TrackRemoved', ${id}, ${now})
+            RETURNING cursor
+          `.pipe(Effect.flatMap(decodeCursorRows));
+        return SyncCursor.make(cursorRows[0]?.cursor ?? 0);
+      }),
+    );
+  }, storeError("LibraryStore.removeTrackById"));
+
+  const upsertLyrics = Effect.fn("LibraryStore.upsertLyrics")(function* (
+    doc: LyricsDocument,
+    sourceMtimeMs: number,
+  ) {
+    const encoded = yield* encodeLyricsJson(doc);
+    yield* writer`
+        INSERT INTO lyrics_cache (track_id, format, language, document_json, source_mtime_ms)
+        VALUES (${doc.trackId}, ${doc.format}, ${doc.language ?? null}, ${encoded}, ${sourceMtimeMs})
+        ON CONFLICT(track_id) DO UPDATE SET
+          format = excluded.format,
+          language = excluded.language,
+          document_json = excluded.document_json,
+          source_mtime_ms = excluded.source_mtime_ms
+      `;
+  }, storeError("LibraryStore.upsertLyrics"));
+
+  const getLyrics = Effect.fn("LibraryStore.getLyrics")(function* (trackId: TrackId) {
+    const rows = yield* reader`
+        SELECT document_json FROM lyrics_cache WHERE track_id = ${trackId} LIMIT 1
+      `.pipe(Effect.flatMap(decodeLyricsCacheRows));
+    const row = rows[0];
+    if (row === undefined) return Option.none();
+    return Option.some(yield* decodeLyricsJson(row.document_json));
+  }, storeError("LibraryStore.getLyrics"));
+
+  const upsertCover = Effect.fn("LibraryStore.upsertCover")(function* (cover: CoverAsset) {
+    yield* writer`
+        INSERT INTO covers (hash, mime_type, data, size_bytes)
+        VALUES (${cover.hash}, ${cover.mimeType}, ${cover.data}, ${cover.sizeBytes})
+        ON CONFLICT(hash) DO NOTHING
+      `;
+  }, storeError("LibraryStore.upsertCover"));
+
+  const getCover = Effect.fn("LibraryStore.getCover")(function* (hash: string) {
+    const rows = yield* reader`
+        SELECT hash, mime_type, data, size_bytes FROM covers WHERE hash = ${hash} LIMIT 1
+      `.pipe(Effect.flatMap(decodeCoverRows));
+    const row = rows[0];
+    if (row === undefined) return Option.none();
+    return Option.some({
+      hash: row.hash,
+      mimeType: row.mime_type,
+      data: row.data,
+      sizeBytes: row.size_bytes,
+    });
+  }, storeError("LibraryStore.getCover"));
+
+  const syncDelta = Effect.fn("LibraryStore.syncDelta")(function* (
+    fromCursor: number,
+    limit = 100,
+  ) {
+    const safeFrom = Math.max(0, Math.floor(fromCursor));
+    const clampedLimit = Math.max(1, Math.min(limit, 200));
+    const eventRows = yield* reader`
+        SELECT cursor, event_tag, entity_id
+        FROM sync_events
+        WHERE cursor > ${safeFrom} AND event_tag IN ('TrackUpserted', 'TrackRemoved')
+        ORDER BY cursor ASC
+        LIMIT ${clampedLimit + 1}
+      `.pipe(Effect.flatMap(decodeSyncEventRows));
+
+    const hasMore = eventRows.length > clampedLimit;
+    const page = hasMore ? eventRows.slice(0, clampedLimit) : eventRows;
+    const latestTagByTrack = new Map<string, string>();
+    let cursor = safeFrom;
+
+    for (const row of page) {
+      cursor = row.cursor;
+      latestTagByTrack.set(row.entity_id, row.event_tag);
+    }
+
+    const upsertedIds: Array<string> = [];
+    const removedTrackIds: Array<TrackId> = [];
+    for (const [entityId, tag] of latestTagByTrack.entries()) {
+      if (tag === "TrackRemoved") {
+        removedTrackIds.push(TrackId.make(entityId));
+      } else {
+        upsertedIds.push(entityId);
+      }
+    }
+
+    const upsertedTracks: Array<Track> = [];
+    for (const id of upsertedIds) {
+      const trackOption = yield* getTrack(TrackId.make(id));
+      if (Option.isSome(trackOption)) {
+        upsertedTracks.push(trackOption.value);
+      }
+    }
+
+    return SyncDeltaResponse.make({
+      fromCursor: SyncCursor.make(safeFrom),
+      cursor: SyncCursor.make(cursor),
+      hasMore,
+      upsertedTracks,
+      removedTrackIds,
+    });
+  }, storeError("LibraryStore.syncDelta"));
+
+  const listArtists = Effect.fn("LibraryStore.listArtists")(function* () {
+    const rows = yield* reader`
+        SELECT
+          artist AS name,
+          COUNT(DISTINCT album) AS album_count,
+          COUNT(*) AS track_count,
+          MIN(cover_hash) AS cover_hash
+        FROM tracks
+        GROUP BY artist
+        ORDER BY artist ASC
+      `.pipe(Effect.flatMap(decodeArtistRows));
+    return rows.map((row) => ({
+      name: row.name,
+      albumCount: row.album_count,
+      trackCount: row.track_count,
+      coverHash: row.cover_hash ?? undefined,
+    }));
+  }, storeError("LibraryStore.listArtists"));
+
+  const listAlbums = Effect.fn("LibraryStore.listAlbums")(function* (artist?: string, limit = 100) {
+    const clampedLimit = Math.max(1, Math.min(limit, 500));
+    const rows =
+      artist !== undefined && artist.length > 0
+        ? yield* reader`
+              SELECT
+                album AS name,
+                artist,
+                COUNT(*) AS track_count,
+                SUM(duration_ms) AS duration_ms,
+                MIN(cover_hash) AS cover_hash
+              FROM tracks
+              WHERE artist = ${artist}
+              GROUP BY artist, album
+              ORDER BY album ASC
+              LIMIT ${clampedLimit}
+            `.pipe(Effect.flatMap(decodeAlbumRows))
+        : yield* reader`
+              SELECT
+                album AS name,
+                artist,
+                COUNT(*) AS track_count,
+                SUM(duration_ms) AS duration_ms,
+                MIN(cover_hash) AS cover_hash
+              FROM tracks
+              GROUP BY artist, album
+              ORDER BY album ASC
+              LIMIT ${clampedLimit}
+            `.pipe(Effect.flatMap(decodeAlbumRows));
+    return rows.map((row) => ({
+      name: row.name,
+      artist: row.artist,
+      trackCount: row.track_count,
+      durationMs: row.duration_ms,
+      coverHash: row.cover_hash ?? undefined,
+    }));
+  }, storeError("LibraryStore.listAlbums"));
+
+  const listTracksByAlbum = Effect.fn("LibraryStore.listTracksByAlbum")(function* (
+    album: string,
+    artist?: string,
+  ) {
+    const rows =
+      artist !== undefined && artist.length > 0
+        ? yield* reader
+            .unsafe(
+              `SELECT ${TRACK_COLUMNS} FROM tracks WHERE album = ? AND artist = ? ORDER BY disc_number ASC, track_number ASC, title ASC`,
+              [album, artist],
+            )
+            .pipe(Effect.flatMap(decodeTrackRows))
+        : yield* reader
+            .unsafe(
+              `SELECT ${TRACK_COLUMNS} FROM tracks WHERE album = ? ORDER BY disc_number ASC, track_number ASC, title ASC`,
+              [album],
+            )
+            .pipe(Effect.flatMap(decodeTrackRows));
+    return yield* Effect.forEach(rows, rowToTrack);
+  }, storeError("LibraryStore.listTracksByAlbum"));
+
+  const upsertUser = Effect.fn("LibraryStore.upsertUser")(function* (input: {
+    readonly username: string;
+    readonly displayName: string;
+    readonly role: UserRole;
+    readonly subsonicPassword?: string | undefined;
+  }) {
+    const now = yield* Clock.currentTimeMillis;
+    const id = UserId.make(`usr_${input.username.toLowerCase()}`);
+    yield* writer`
+        INSERT INTO users (id, username, display_name, role, subsonic_password, created_at_ms)
+        VALUES (${id}, ${input.username}, ${input.displayName}, ${input.role}, ${input.subsonicPassword ?? null}, ${now})
+        ON CONFLICT(username) DO UPDATE SET
+          display_name = excluded.display_name,
+          role = excluded.role,
+          subsonic_password = COALESCE(excluded.subsonic_password, users.subsonic_password)
+      `;
+    const rows = yield* writer`
+        SELECT id, username, display_name, role, subsonic_password
+        FROM users
+        WHERE username = ${input.username}
+        LIMIT 1
+      `.pipe(Effect.flatMap(decodeUserRows));
+    const row = rows[0];
+    return {
+      id: UserId.make(row?.id ?? id),
+      username: row?.username ?? input.username,
+      displayName: row?.display_name ?? input.displayName,
+      role: row?.role ?? input.role,
+      subsonicPassword: row?.subsonic_password ?? undefined,
+    };
+  }, storeError("LibraryStore.upsertUser"));
+
+  const getUserByUsername = Effect.fn("LibraryStore.getUserByUsername")(function* (
+    username: string,
+  ) {
+    const rows = yield* reader`
+        SELECT id, username, display_name, role, subsonic_password
+        FROM users
+        WHERE username = ${username}
+        LIMIT 1
+      `.pipe(Effect.flatMap(decodeUserRows));
+    const row = rows[0];
+    if (row === undefined) return Option.none();
+    return Option.some({
+      id: UserId.make(row.id),
+      username: row.username,
+      displayName: row.display_name,
+      role: row.role,
+      subsonicPassword: row.subsonic_password ?? undefined,
+    });
+  }, storeError("LibraryStore.getUserByUsername"));
+
+  const getQueue = Effect.fn("LibraryStore.getQueue")(function* (userId: UserId) {
+    const rows = yield* reader`
+        SELECT user_id, track_ids_json, current_index, position_ms, is_playing, revision, updated_at_ms
+        FROM playback_queues
+        WHERE user_id = ${userId}
+        LIMIT 1
+      `.pipe(Effect.flatMap(decodeQueueRows));
+    const row = rows[0];
+    if (row === undefined) {
+      return PlaybackQueueState.make({
+        userId,
+        trackIds: [],
+        currentIndex: -1,
+        positionMs: 0,
+        isPlaying: false,
+        revision: 0,
+        updatedAtMs: 0,
+      });
+    }
+    const trackIds = yield* decodeTrackIdsJson(row.track_ids_json);
+    return PlaybackQueueState.make({
+      userId: UserId.make(row.user_id),
+      trackIds,
+      currentIndex: row.current_index,
+      positionMs: row.position_ms,
+      isPlaying: row.is_playing === 1,
+      revision: row.revision,
+      updatedAtMs: row.updated_at_ms,
+    });
+  }, storeError("LibraryStore.getQueue"));
+
+  const saveQueue = Effect.fn("LibraryStore.saveQueue")(function* (
+    userId: UserId,
+    input: UpdatePlaybackQueueInput,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const encodedIds = yield* encodeTrackIdsJson(input.trackIds);
+    const rows = yield* writer`
+        INSERT INTO playback_queues (
+          user_id, track_ids_json, current_index, position_ms, is_playing, revision, updated_at_ms
+        ) VALUES (
+          ${userId}, ${encodedIds}, ${input.currentIndex}, ${input.positionMs},
+          ${input.isPlaying ? 1 : 0}, 1, ${now}
+        )
+        ON CONFLICT(user_id) DO UPDATE SET
+          track_ids_json = excluded.track_ids_json,
+          current_index = excluded.current_index,
+          position_ms = excluded.position_ms,
+          is_playing = excluded.is_playing,
+          revision = playback_queues.revision + 1,
+          updated_at_ms = excluded.updated_at_ms
+        RETURNING user_id, track_ids_json, current_index, position_ms, is_playing, revision, updated_at_ms
+      `.pipe(Effect.flatMap(decodeQueueRows));
+    const row = rows[0];
+    return PlaybackQueueState.make({
+      userId,
+      trackIds: input.trackIds,
+      currentIndex: row?.current_index ?? input.currentIndex,
+      positionMs: row?.position_ms ?? input.positionMs,
+      isPlaying: (row?.is_playing ?? (input.isPlaying ? 1 : 0)) === 1,
+      revision: row?.revision ?? 1,
+      updatedAtMs: row?.updated_at_ms ?? now,
+    });
+  }, storeError("LibraryStore.saveQueue"));
 
   const recordMemory = Effect.fn("LibraryStore.recordMemory")(function* (memory: MusicMemory) {
     const now = yield* Clock.currentTimeMillis;
@@ -329,6 +850,21 @@ const make = Effect.gen(function* () {
     upsertTrack,
     searchTracks,
     getTrack,
+    getTrackFile,
+    listTrackIndex,
+    removeTrackById,
+    upsertLyrics,
+    getLyrics,
+    upsertCover,
+    getCover,
+    syncDelta,
+    listArtists,
+    listAlbums,
+    listTracksByAlbum,
+    upsertUser,
+    getUserByUsername,
+    getQueue,
+    saveQueue,
     recordMemory,
     listMemories,
     stats,

@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off -- resolves fixture directory relative to testkit module path.
+import * as NodePath from "node:path";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import * as Layer from "effect/Layer";
@@ -9,35 +12,56 @@ import * as ServerConfig from "../config/ServerConfig.ts";
 import * as Main from "../Main.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 
+export const FIXTURES_TRACKS_DIR = NodePath.resolve(
+  import.meta.dirname,
+  "../../../../fixtures/tracks",
+);
+
 const nodeSqliteDriver: Sqlite.SqliteDriver = {
   open: (options) => SqliteClient.make(options),
 };
 
-const testConfigLayer = Layer.succeed(ServerConfig.ServerConfig, {
-  host: "127.0.0.1",
-  port: 0,
-  unixSocket: Option.none(),
-  dbPath: ":memory:",
-  musicDir: "./fixtures/tracks",
-  version: "0.1.0-test",
-});
+export interface TestAppOptions {
+  readonly musicDir?: string | undefined;
+  readonly trustProxyAuth?: boolean | undefined;
+  readonly devUser?: Option.Option<string> | undefined;
+}
 
-const memorySqliteLayer = Sqlite.makeLayer(nodeSqliteDriver, {
-  filename: ":memory:",
-  backgroundMaintenance: false,
-});
+const makeTestConfigLayer = (options: TestAppOptions = {}) =>
+  Layer.succeed(ServerConfig.ServerConfig, {
+    host: "127.0.0.1",
+    port: 0,
+    unixSocket: Option.none(),
+    dbPath: ":memory:",
+    musicDir: options.musicDir ?? FIXTURES_TRACKS_DIR,
+    webDistDir: Option.none(),
+    version: "0.1.0-test",
+    trustProxyAuth: options.trustProxyAuth ?? true,
+    adminGroups: ["admins"],
+    devUser: options.devUser ?? Option.some("danie"),
+  });
 
-export const testServicesLayer = Main.services.pipe(
-  Layer.provideMerge(memorySqliteLayer),
-  Layer.provideMerge(Reactivity.layer),
-  Layer.provideMerge(testConfigLayer),
-  Layer.provideMerge(NodeServices.layer),
-);
+const makeMemorySqliteLayer = () =>
+  Sqlite.makeLayer(nodeSqliteDriver, {
+    filename: ":memory:",
+    backgroundMaintenance: false,
+  });
 
-export const testHttpLayer = Main.router.pipe(
-  Layer.provideMerge(memorySqliteLayer),
-  Layer.provideMerge(Reactivity.layer),
-  Layer.provideMerge(testConfigLayer),
-  Layer.provideMerge(HttpServer.layerServices),
-  Layer.provideMerge(NodeServices.layer),
-);
+export const makeTestServicesLayer = (options?: TestAppOptions) =>
+  Main.services.pipe(
+    Layer.provideMerge(makeMemorySqliteLayer()),
+    Layer.provideMerge(Reactivity.layer),
+    Layer.provideMerge(makeTestConfigLayer(options)),
+    Layer.provideMerge(NodeServices.layer),
+  );
+
+export const makeTestHttpLayer = (options?: TestAppOptions) =>
+  Main.router.pipe(
+    Layer.provideMerge(makeMemorySqliteLayer()),
+    Layer.provideMerge(Reactivity.layer),
+    Layer.provideMerge(makeTestConfigLayer(options)),
+    Layer.provideMerge(Layer.merge(HttpServer.layerServices, NodeServices.layer)),
+  );
+
+export const testServicesLayer = makeTestServicesLayer();
+export const testHttpLayer = makeTestHttpLayer();

@@ -21,6 +21,9 @@ export type SyncCursor = typeof SyncCursor.Type;
 export const AudioCodec = Schema.Literals(["flac", "opus", "aac", "mp3", "alac", "wav"]);
 export type AudioCodec = typeof AudioCodec.Type;
 
+export const LyricsFormat = Schema.Literals(["ttml", "elrc", "lrc", "plain"]);
+export type LyricsFormat = typeof LyricsFormat.Type;
+
 export const Track = Schema.Struct({
   id: TrackId,
   title: Schema.NonEmptyString,
@@ -36,7 +39,10 @@ export const Track = Schema.Struct({
   codec: AudioCodec,
   replayGainTrackDb: Schema.optionalKey(Schema.Finite),
   replayGainAlbumDb: Schema.optionalKey(Schema.Finite),
+  replayGainTrackPeak: Schema.optionalKey(Schema.Finite),
+  replayGainAlbumPeak: Schema.optionalKey(Schema.Finite),
   hasLyrics: Schema.Boolean,
+  lyricsFormat: Schema.optionalKey(LyricsFormat),
   coverHash: Schema.optionalKey(Schema.NonEmptyString),
   updatedAtMs: Schema.Int,
 });
@@ -66,7 +72,7 @@ export interface LyricLine extends Schema.Schema.Type<typeof LyricLine> {}
 
 export const LyricsDocument = Schema.Struct({
   trackId: TrackId,
-  format: Schema.Literals(["ttml", "elrc", "lrc", "plain"]),
+  format: LyricsFormat,
   language: Schema.optionalKey(Schema.NonEmptyString),
   lines: Schema.Array(LyricLine),
 });
@@ -88,6 +94,38 @@ export const MusicMemory = Schema.Struct({
 });
 export interface MusicMemory extends Schema.Schema.Type<typeof MusicMemory> {}
 
+export const UserRole = Schema.Literals(["admin", "member"]);
+export type UserRole = typeof UserRole.Type;
+
+export const UserIdentity = Schema.Struct({
+  id: UserId,
+  username: Schema.NonEmptyString,
+  displayName: Schema.NonEmptyString,
+  role: UserRole,
+});
+export interface UserIdentity extends Schema.Schema.Type<typeof UserIdentity> {}
+
+export const PlaybackQueueState = Schema.Struct({
+  userId: UserId,
+  trackIds: Schema.Array(TrackId),
+  currentIndex: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(-1))),
+  positionMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  isPlaying: Schema.Boolean,
+  revision: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  updatedAtMs: Schema.Int,
+});
+export interface PlaybackQueueState extends Schema.Schema.Type<typeof PlaybackQueueState> {}
+
+export const UpdatePlaybackQueueInput = Schema.Struct({
+  trackIds: Schema.Array(TrackId),
+  currentIndex: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(-1))),
+  positionMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  isPlaying: Schema.Boolean,
+});
+export interface UpdatePlaybackQueueInput extends Schema.Schema.Type<
+  typeof UpdatePlaybackQueueInput
+> {}
+
 export const LibraryStats = Schema.Struct({
   trackCount: Schema.Int,
   albumCount: Schema.Int,
@@ -96,6 +134,17 @@ export const LibraryStats = Schema.Struct({
   syncCursor: SyncCursor,
 });
 export interface LibraryStats extends Schema.Schema.Type<typeof LibraryStats> {}
+
+export const ScanSummary = Schema.Struct({
+  scannedFiles: Schema.Int,
+  indexedTracks: Schema.Int,
+  skippedUnchanged: Schema.Int,
+  removedTracks: Schema.Int,
+  lyricsIndexed: Schema.Int,
+  coversExtracted: Schema.Int,
+  syncCursor: SyncCursor,
+});
+export interface ScanSummary extends Schema.Schema.Type<typeof ScanSummary> {}
 
 export const HealthResponse = Schema.Struct({
   status: Schema.Literal("ok"),
@@ -115,6 +164,15 @@ export const TrackSearchResponse = Schema.Struct({
 });
 export interface TrackSearchResponse extends Schema.Schema.Type<typeof TrackSearchResponse> {}
 
+export const SyncDeltaResponse = Schema.Struct({
+  fromCursor: SyncCursor,
+  cursor: SyncCursor,
+  hasMore: Schema.Boolean,
+  upsertedTracks: Schema.Array(Track),
+  removedTrackIds: Schema.Array(TrackId),
+});
+export interface SyncDeltaResponse extends Schema.Schema.Type<typeof SyncDeltaResponse> {}
+
 export const SyncEvent = Schema.TaggedUnion({
   TrackUpserted: {
     cursor: SyncCursor,
@@ -131,9 +189,43 @@ export const SyncEvent = Schema.TaggedUnion({
 });
 export type SyncEvent = typeof SyncEvent.Type;
 
+export const WsServerMessage = Schema.TaggedUnion({
+  Hello: {
+    user: UserIdentity,
+    syncCursor: SyncCursor,
+    queue: PlaybackQueueState,
+  },
+  QueueUpdated: {
+    queue: PlaybackQueueState,
+  },
+  LibraryUpdated: {
+    syncCursor: SyncCursor,
+  },
+  Pong: {
+    serverTimeMs: Schema.Int,
+  },
+});
+export type WsServerMessage = typeof WsServerMessage.Type;
+
+export const WsClientMessage = Schema.TaggedUnion({
+  Ping: {},
+  UpdateQueue: {
+    input: UpdatePlaybackQueueInput,
+  },
+});
+export type WsClientMessage = typeof WsClientMessage.Type;
+
 export const decodeTrack = Schema.decodeUnknownEffect(Track);
 export const decodeHealthResponse = Schema.decodeUnknownEffect(HealthResponse);
 export const decodeLibraryStats = Schema.decodeUnknownEffect(LibraryStats);
 export const decodeLyricsDocument = Schema.decodeUnknownEffect(LyricsDocument);
 export const decodeMusicMemory = Schema.decodeUnknownEffect(MusicMemory);
+export const decodePlaybackQueueState = Schema.decodeUnknownEffect(PlaybackQueueState);
+export const decodeUpdatePlaybackQueueInput = Schema.decodeUnknownEffect(UpdatePlaybackQueueInput);
+export const decodeScanSummary = Schema.decodeUnknownEffect(ScanSummary);
+export const decodeSyncDeltaResponse = Schema.decodeUnknownEffect(SyncDeltaResponse);
 export const decodeSyncEvent = Schema.decodeUnknownEffect(SyncEvent);
+export const decodeTrackSearchResponse = Schema.decodeUnknownEffect(TrackSearchResponse);
+export const decodeUserIdentity = Schema.decodeUnknownEffect(UserIdentity);
+export const decodeWsClientMessage = Schema.decodeUnknownEffect(WsClientMessage);
+export const decodeWsServerMessage = Schema.decodeUnknownEffect(WsServerMessage);

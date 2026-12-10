@@ -6,7 +6,11 @@ export default defineConfig({
   server: {
     port: 5180,
     proxy: {
-      "/api": "http://127.0.0.1:3880",
+      "/api": {
+        target: "http://127.0.0.1:3880",
+        ws: true,
+      },
+      "/rest": "http://127.0.0.1:3880",
     },
   },
   build: {

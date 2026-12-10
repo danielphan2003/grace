@@ -9,10 +9,15 @@
     </metadata>
   </head>
   <body>
-    <div begin="00:00.000" end="00:01.000">
-      <p begin="00:00.100" end="00:00.900" ttm:agent="v1" grace:romanization="hoshi o kiku" grace:translation="listening to the stars">
-        <span begin="00:00.100" end="00:00.450" grace:romanization="hoshi o">星を</span>
-        <span begin="00:00.450" end="00:00.900" grace:romanization="kiku">聴く</span>
+    <div begin="00:00.000" end="00:02.000">
+      <p begin="00:00.050" end="00:01.000" ttm:agent="v1" grace:romanization="hoshi o kiku" grace:translation="listening to the stars">
+        <span begin="00:00.050" end="00:00.500" grace:romanization="hoshi o">星を</span>
+        <span begin="00:00.500" end="00:01.000" grace:romanization="kiku">聴く</span>
+      </p>
+      <p begin="00:01.050" end="00:01.950" ttm:agent="v2" grace:romanization="oto de tsunagu" grace:translation="connected by chords">
+        <span begin="00:01.050" end="00:01.450" grace:romanization="oto de">音で</span>
+        <span begin="00:01.450" end="00:01.950" grace:romanization="tsunagu">繋ぐ</span>
+        <span ttm:role="x-bg" begin="00:01.550" end="00:01.950">(echo)</span>
       </p>
     </div>
   </body>

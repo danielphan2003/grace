@@ -18,7 +18,7 @@ import { useFonts } from "expo-font";
 import * as SplashScreen from "expo-splash-screen";
 import * as WebBrowser from "expo-web-browser";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { AppState, Linking, StatusBar, useColorScheme } from "react-native";
+import { Appearance, AppState, Linking, StatusBar, useColorScheme } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { useSharedValue, withSpring } from "react-native-reanimated";
 import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
@@ -59,6 +59,8 @@ function GraceMobileShell() {
   const backProgress = useSharedValue(0);
   const backEdge = useSharedValue(0);
   const overlayCloseRef = useRef<(() => boolean) | null>(null);
+  const lastThemeSigRef = useRef<string>("");
+  const lastBarsDarkRef = useRef<boolean | null>(null);
 
   overlayCloseRef.current = () => {
     if (actionTrackState !== null) {
@@ -113,20 +115,38 @@ function GraceMobileShell() {
     }
   }, [fontError, fontsLoaded]);
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- applies static or dynamic Material You / per-song theme to Uniwind and system bars
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- restores OS color scheme tracking when switching back to System mode so Uniwind's internal Appearance.setColorScheme override does not pin Light/Dark
   useEffect(() => {
-    if (usesDynamicTheme) {
-      const groupedCard = resolvedAppearance === "dark" ? tokens.card : tokens.surface;
-      Uniwind.updateCSSVariables(uniwindThemeName, tokensToUniwindVariables(tokens, groupedCard));
+    if (state.appearanceMode === "system") {
+      Appearance.setColorScheme("unspecified");
     }
-    Uniwind.setTheme(uniwindThemeName);
-    controller.setSystemBarsStyle(
-      currentRouteName === "NowPlaying" || resolvedAppearance === "dark",
-    );
+  }, [state.appearanceMode]);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- applies theme changes to Uniwind only when the resolved theme signature changes
+  useEffect(() => {
+    const groupedCard = resolvedAppearance === "dark" ? tokens.card : tokens.surface;
+    const signature = `${uniwindThemeName}|${usesDynamicTheme ? "1" : "0"}|${tokens.canvas}|${tokens.accent}|${groupedCard}|${tokens.elevated}`;
+    if (lastThemeSigRef.current !== signature) {
+      lastThemeSigRef.current = signature;
+      if (usesDynamicTheme) {
+        Uniwind.updateCSSVariables(uniwindThemeName, tokensToUniwindVariables(tokens, groupedCard));
+      }
+      Uniwind.setTheme(uniwindThemeName);
+      if (state.appearanceMode === "system") {
+        Appearance.setColorScheme("unspecified");
+      }
+    }
+
+    const barsDark = currentRouteName === "NowPlaying" || resolvedAppearance === "dark";
+    if (lastBarsDarkRef.current !== barsDark) {
+      lastBarsDarkRef.current = barsDark;
+      controller.setSystemBarsStyle(barsDark);
+    }
   }, [
     controller,
     currentRouteName,
     resolvedAppearance,
+    state.appearanceMode,
     tokens,
     uniwindThemeName,
     usesDynamicTheme,
@@ -197,10 +217,6 @@ function GraceMobileShell() {
     return () => subscription.remove();
   }, [controller]);
 
-  if (!fontsLoaded && fontError === null) {
-    return null;
-  }
-
   const openAutheliaSignIn = async () => {
     try {
       const req = await controller.createPkceLoginRequest();
@@ -212,6 +228,26 @@ function GraceMobileShell() {
       // Auth session errors surface through controller status messages or cancellation.
     }
   };
+
+  const openTrackActions = (track: Track, options?: { readonly fromNowPlaying?: boolean }) => {
+    setActionTrackState({ track, fromNowPlaying: options?.fromNowPlaying === true });
+  };
+
+  const openQueue = () => {
+    if (navigationRef.isReady()) {
+      navigationRef.navigate("UpNext");
+    }
+  };
+
+  const openDsp = () => {
+    if (navigationRef.isReady()) {
+      navigationRef.navigate("EqualizerDsp");
+    }
+  };
+
+  const openSleepTimer = () => setSleepTimerOpen(true);
+  const openSpeedSheet = () => setSpeedOpen(true);
+  const openLyricsOffset = () => setLyricsOffsetOpen(true);
 
   const libraryIndex = buildLibraryIndex(
     state.tracks,
@@ -234,38 +270,33 @@ function GraceMobileShell() {
     },
   };
 
+  const appContextValue = {
+    controller,
+    state,
+    tokens,
+    resolvedAppearance,
+    insets,
+    albums: libraryIndex.albums,
+    artists: libraryIndex.artists,
+    albumMap: libraryIndex.albumMap,
+    artistMap: libraryIndex.artistMap,
+    favoriteTracks: libraryIndex.favoriteTracks,
+    offlineTracks: libraryIndex.offlineTracks,
+    openAutheliaSignIn,
+    openTrackActions,
+    openQueue,
+    openDsp,
+    openSleepTimer,
+    openSpeedSheet,
+    openLyricsOffset,
+  };
+
+  if (!fontsLoaded && fontError === null) {
+    return null;
+  }
+
   return (
-    <GraceAppProvider
-      value={{
-        controller,
-        state,
-        tokens,
-        resolvedAppearance,
-        insets,
-        albums: libraryIndex.albums,
-        artists: libraryIndex.artists,
-        albumMap: libraryIndex.albumMap,
-        artistMap: libraryIndex.artistMap,
-        favoriteTracks: libraryIndex.favoriteTracks,
-        offlineTracks: libraryIndex.offlineTracks,
-        openAutheliaSignIn,
-        openTrackActions: (track, options) =>
-          setActionTrackState({ track, fromNowPlaying: options?.fromNowPlaying === true }),
-        openQueue: () => {
-          if (navigationRef.isReady()) {
-            navigationRef.navigate("UpNext");
-          }
-        },
-        openDsp: () => {
-          if (navigationRef.isReady()) {
-            navigationRef.navigate("EqualizerDsp");
-          }
-        },
-        openSleepTimer: () => setSleepTimerOpen(true),
-        openSpeedSheet: () => setSpeedOpen(true),
-        openLyricsOffset: () => setLyricsOffsetOpen(true),
-      }}
-    >
+    <GraceAppProvider value={appContextValue}>
       <PredictiveBackProvider progress={backProgress} edge={backEdge}>
         <StatusBar
           barStyle={

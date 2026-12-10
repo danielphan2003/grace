@@ -104,12 +104,25 @@ export const parseTtmlLyrics = (trackId: TrackId, xml: string): LyricsDocument =
     const words: Array<LyricWord> = [];
     const bgLines: Array<LyricLine> = [];
     const leadFragments: Array<string> = [];
+    let inlineRomanization: string | undefined;
+    let inlineTranslation: string | undefined;
 
     for (const span of inner.matchAll(spanPattern)) {
       const spanAttrs = span[1] ?? "";
       const spanRole = readXmlAttr(spanAttrs, "ttm:role");
       const spanText = stripTags(span[2] ?? "").trim();
       if (spanText.length === 0) continue;
+
+      if (spanRole === "x-roman") {
+        inlineRomanization =
+          inlineRomanization !== undefined ? `${inlineRomanization} ${spanText}` : spanText;
+        continue;
+      }
+      if (spanRole === "x-translation") {
+        inlineTranslation =
+          inlineTranslation !== undefined ? `${inlineTranslation} ${spanText}` : spanText;
+        continue;
+      }
 
       const spanStart = parseTimestampMs(readXmlAttr(spanAttrs, "begin") ?? "") ?? startMs;
       const spanEnd = parseTimestampMs(readXmlAttr(spanAttrs, "end") ?? "") ?? endMs;
@@ -151,9 +164,11 @@ export const parseTtmlLyrics = (trackId: TrackId, xml: string): LyricsDocument =
     if (lineText.length === 0 && bgLines.length === 0) continue;
 
     const romanization =
+      inlineRomanization ??
       readXmlAttr(attrs, "grace:romanization") ??
       (itunesKey !== undefined ? transliterations.get(itunesKey) : undefined);
     const translation =
+      inlineTranslation ??
       readXmlAttr(attrs, "grace:translation") ??
       (itunesKey !== undefined ? translations.get(itunesKey) : undefined);
 

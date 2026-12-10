@@ -48,7 +48,7 @@ function CollectionHeader({
             {title}
           </Text>
           {count !== undefined ? (
-            <Text style={TABULAR_NUMS_STYLE} className="ml-1 text-xs text-ink-muted">
+            <Text style={TABULAR_NUMS_STYLE} className="font-grace ml-1 text-xs text-ink-muted">
               {count}
             </Text>
           ) : null}
@@ -128,7 +128,7 @@ export function FavoritesScreen() {
         ListEmptyComponent={
           <View className="items-center px-6 py-16">
             <Text className="font-grace-medium text-base text-ink">No favorite songs yet</Text>
-            <Text className="mt-1.5 text-center text-sm text-ink-secondary">
+            <Text className="font-grace mt-1.5 text-center text-sm text-ink-secondary">
               Tap the heart on any song to keep it close.
             </Text>
           </View>
@@ -162,6 +162,7 @@ export function AlbumsScreen() {
     <View className="flex-1 bg-canvas">
       <CollectionHeader title="Albums" count={albums.length} />
       <FlatList
+        key="albums-grid-2"
         data={albums}
         keyExtractor={(item) => item.key}
         numColumns={2}
@@ -245,7 +246,10 @@ export function ArtistsScreen() {
                 <Text numberOfLines={1} className="font-grace-medium text-base text-ink">
                   {item.artist}
                 </Text>
-                <Text style={TABULAR_NUMS_STYLE} className="mt-0.5 text-xs text-ink-secondary">
+                <Text
+                  style={TABULAR_NUMS_STYLE}
+                  className="font-grace mt-0.5 text-xs text-ink-secondary"
+                >
                   {item.albumCount} {item.albumCount === 1 ? "album" : "albums"} · {item.trackCount}{" "}
                   {item.trackCount === 1 ? "song" : "songs"}
                 </Text>
@@ -285,7 +289,10 @@ export function OfflineScreen() {
             >
               <View>
                 <Text className="font-grace-medium text-sm text-ink">Ready offline</Text>
-                <Text style={TABULAR_NUMS_STYLE} className="mt-0.5 text-xs text-ink-secondary">
+                <Text
+                  style={TABULAR_NUMS_STYLE}
+                  className="font-grace mt-0.5 text-xs text-ink-secondary"
+                >
                   {state.pinnedTrackIds.size} pinned · {state.cachedTrackIds.size} cached
                 </Text>
               </View>
@@ -293,7 +300,7 @@ export function OfflineScreen() {
                 <Text style={TABULAR_NUMS_STYLE} className="font-grace-bold text-sm text-ink">
                   {formatBytes(state.playback.cacheUsedBytes)}
                 </Text>
-                <Text className="mt-0.5 text-3xs text-ink-muted">Audio cache</Text>
+                <Text className="font-grace mt-0.5 text-3xs text-ink-muted">Audio cache</Text>
               </View>
             </View>
             <PlayShuffleBar tracks={offlineTracks} sourceLabel="Offline" />
@@ -302,7 +309,7 @@ export function OfflineScreen() {
         ListEmptyComponent={
           <View className="items-center px-6 py-16">
             <Text className="font-grace-medium text-base text-ink">Nothing saved offline yet</Text>
-            <Text className="mt-1.5 text-center text-sm text-ink-secondary">
+            <Text className="font-grace mt-1.5 text-center text-sm text-ink-secondary">
               Pin songs from track actions or play tracks to cache them locally.
             </Text>
           </View>

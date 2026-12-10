@@ -59,6 +59,11 @@ export interface MaterialYouPalettes {
   readonly dark: GraceThemeTokens;
 }
 
+export interface MobilePlaybackClock {
+  readonly positionMs: number;
+  readonly activeLyric: ActiveLyricPosition;
+}
+
 export interface MobileGraceState {
   readonly serverUrl: string;
   readonly authToken: string;
@@ -145,6 +150,18 @@ const sanitizeErrorMessage = (error: unknown, fallback: string): string => {
   if (!(error instanceof Error)) return fallback;
   const firstLine = error.message.split("\n")[0]?.trim() ?? "";
   if (firstLine.length === 0) return fallback;
+  if (/CLEARTEXT communication/iu.test(firstLine)) {
+    return "HTTPS is required for remote servers.";
+  }
+  if (/Unable to resolve host|UnknownHostException/iu.test(firstLine)) {
+    return "Server host could not be reached. Check the URL.";
+  }
+  if (/Failed to connect|ConnectException|ECONNREFUSED|Network request failed/iu.test(firstLine)) {
+    return "Could not connect to the Grace server.";
+  }
+  if (/SocketTimeoutException|timed out/iu.test(firstLine)) {
+    return "Connection to the Grace server timed out.";
+  }
   return firstLine.length > 140 ? `${firstLine.slice(0, 137)}...` : firstLine;
 };
 
@@ -303,6 +320,8 @@ const parseCallbackUri = (
 
 export class MobileGraceController {
   private readonly listeners = new Set<() => void>();
+  private readonly clockListeners = new Set<() => void>();
+  private clockState: MobilePlaybackClock = { positionMs: 0, activeLyric: EMPTY_LYRIC };
   private readonly deps: MobileGraceDeps;
   private readonly pendingFavoriteRequests = new Set<Promise<void>>();
   private initialized = false;
@@ -373,6 +392,30 @@ export class MobileGraceController {
   };
 
   getSnapshot = (): MobileGraceState => this.state;
+
+  subscribeClock = (listener: () => void): (() => void) => {
+    this.clockListeners.add(listener);
+    return () => {
+      this.clockListeners.delete(listener);
+    };
+  };
+
+  getClockSnapshot = (): MobilePlaybackClock => this.clockState;
+
+  private emitClock(positionMs: number, activeLyric: ActiveLyricPosition, force = false): void {
+    const prev = this.clockState;
+    const lyricChanged =
+      prev.activeLyric.lineIndex !== activeLyric.lineIndex ||
+      prev.activeLyric.wordIndex !== activeLyric.wordIndex;
+    const posChangedEnough = Math.abs(positionMs - prev.positionMs) >= 60;
+    if (!force && !lyricChanged && !posChangedEnough) {
+      return;
+    }
+    this.clockState = { positionMs, activeLyric };
+    for (const listener of this.clockListeners) {
+      listener();
+    }
+  }
 
   private setState(patch: Partial<MobileGraceState>): void {
     this.state = { ...this.state, ...patch };
@@ -605,6 +648,7 @@ export class MobileGraceController {
       currentTrack: nextTrack,
       activeLyric,
     });
+    this.emitClock(posMs, activeLyric, true);
 
     if (indexChanged && this.state.queue.length > 0) {
       this.persistQueueState(this.state.queue, activeIndex, this.state.queueSourceLabel);
@@ -639,17 +683,19 @@ export class MobileGraceController {
     this.rafId = requestAnimationFrame(tick);
   }
 
-  // Direct synchronous JSI clock read for 120 fps karaoke highlighting.
+  // Direct synchronous JSI clock read routed exclusively to clock subscribers so playback never re-renders the root app tree.
   sampleKaraokeClock(): ActiveLyricPosition {
     const posMs = this.deps.audio.getPlaybackClockMs();
     const activeLyric =
       this.state.lyrics !== null
         ? findActiveLyricPosition(this.state.lyrics, Math.max(0, posMs + this.state.lyricsOffsetMs))
         : EMPTY_LYRIC;
-    this.setState({
+    this.state = {
+      ...this.state,
       playback: { ...this.state.playback, positionMs: posMs },
       activeLyric,
-    });
+    };
+    this.emitClock(posMs, activeLyric);
     return activeLyric;
   }
 
@@ -658,10 +704,14 @@ export class MobileGraceController {
     return token.length > 0 ? { Authorization: `Bearer ${token}` } : {};
   }
 
-  async probeServer(): Promise<boolean> {
+  async probeServer(options?: { readonly notify?: boolean }): Promise<boolean> {
+    const notify = options?.notify === true;
     const baseUrl = normalizeServerUrl(this.state.serverUrl);
     if (baseUrl.length === 0) {
-      this.setState({ connectionState: "offline" });
+      this.setState({
+        connectionState: "offline",
+        ...(notify ? { statusMessage: "Enter a server URL first." } : {}),
+      });
       return false;
     }
     try {
@@ -670,11 +720,17 @@ export class MobileGraceController {
         cache: "no-store",
       });
       if (!healthRes.ok) {
-        this.setState({ connectionState: "offline" });
+        this.setState({
+          connectionState: "offline",
+          ...(notify ? { statusMessage: `Server returned HTTP ${healthRes.status}.` } : {}),
+        });
         return false;
       }
       if (this.state.authToken.trim().length > 0) {
-        this.setState({ connectionState: "online" });
+        this.setState({
+          connectionState: "online",
+          ...(notify ? { statusMessage: "Connected to Grace server." } : {}),
+        });
         return true;
       }
       try {
@@ -682,13 +738,30 @@ export class MobileGraceController {
           method: "GET",
           cache: "no-store",
         });
-        this.setState({ connectionState: meRes.ok ? "online" : "unauthenticated" });
+        this.setState({
+          connectionState: meRes.ok ? "online" : "unauthenticated",
+          ...(notify
+            ? {
+                statusMessage: meRes.ok
+                  ? "Connected to Grace server."
+                  : "Server reachable. Sign in to sync.",
+              }
+            : {}),
+        });
       } catch {
-        this.setState({ connectionState: "unauthenticated" });
+        this.setState({
+          connectionState: "unauthenticated",
+          ...(notify ? { statusMessage: "Server reachable. Sign in to sync." } : {}),
+        });
       }
       return true;
-    } catch {
-      this.setState({ connectionState: "offline" });
+    } catch (error) {
+      this.setState({
+        connectionState: "offline",
+        ...(notify
+          ? { statusMessage: sanitizeErrorMessage(error, "Could not connect to the Grace server.") }
+          : {}),
+      });
       return false;
     }
   }
@@ -1075,11 +1148,16 @@ export class MobileGraceController {
     const clamped = Number.isFinite(offsetMs)
       ? Math.max(-5_000, Math.min(5_000, Math.round(offsetMs)))
       : 0;
-    this.state = { ...this.state, lyricsOffsetMs: clamped };
     if (this.state.currentTrack !== null) {
       this.persistTrackLyricsOffset(this.state.currentTrack.id, clamped);
     }
-    this.sampleKaraokeClock();
+    const posMs = this.deps.audio.getPlaybackClockMs();
+    const activeLyric =
+      this.state.lyrics !== null
+        ? findActiveLyricPosition(this.state.lyrics, Math.max(0, posMs + clamped))
+        : EMPTY_LYRIC;
+    this.setState({ lyricsOffsetMs: clamped, activeLyric });
+    this.emitClock(posMs, activeLyric, true);
   }
 
   adjustLyricsOffset(deltaMs: number): void {
@@ -1332,6 +1410,10 @@ export class MobileGraceController {
       network === "lan-wifi" ? "lossless" : "opus-320",
     );
     this.setState({ network });
+  }
+
+  queryLocalTracks(query: string): ReadonlyArray<Track> {
+    return this.readLocalTracks(query);
   }
 
   searchLocal(query: string): void {
@@ -1764,6 +1846,9 @@ export class MobileGraceController {
     if (this.state.playback.state === "playing") {
       this.deps.audio.pause();
     } else {
+      if (this.state.playback.state === "ended") {
+        this.deps.audio.seekTo(0);
+      }
       this.deps.audio.play();
     }
   }
@@ -1824,6 +1909,7 @@ export class MobileGraceController {
       playback: { ...this.state.playback, positionMs: clamped },
       activeLyric,
     });
+    this.emitClock(clamped, activeLyric, true);
   }
 
   setPlaybackRate(rate: number): void {

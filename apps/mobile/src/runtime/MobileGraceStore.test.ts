@@ -1045,4 +1045,43 @@ describe("@grace/mobile runtime", () => {
 
     controller.dispose();
   });
+
+  it("decouples high-frequency playback clock sampling from root state subscribers", async () => {
+    const track1 = makeTrack("trk_01", "Grace Note");
+    const audio = new FakeGraceAudio();
+    const store = new FakeGraceStore();
+
+    const controller = createMobileGraceController({
+      audio,
+      store,
+      fetcher: (async () => new Response("not found", { status: 404 })) as typeof fetch,
+      enableAnimationClock: false,
+    });
+    controller.initialize();
+    await controller.playFromList([track1], 0, "Library");
+
+    let rootNotifications = 0;
+    let clockNotifications = 0;
+    const unsubRoot = controller.subscribe(() => {
+      rootNotifications += 1;
+    });
+    const unsubClock = controller.subscribeClock(() => {
+      clockNotifications += 1;
+    });
+
+    // Simulate 120Hz frame ticks across 500ms of playback.
+    for (let ms = 16; ms <= 500; ms += 16) {
+      audio.clockMs = ms;
+      controller.sampleKaraokeClock();
+    }
+
+    expect(rootNotifications).toBe(0);
+    expect(clockNotifications).toBeGreaterThan(0);
+    expect(clockNotifications).toBeLessThan(15);
+    expect(controller.getClockSnapshot().positionMs).toBeGreaterThanOrEqual(440);
+
+    unsubRoot();
+    unsubClock();
+    controller.dispose();
+  });
 });

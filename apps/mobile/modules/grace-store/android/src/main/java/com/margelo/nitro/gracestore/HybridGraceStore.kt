@@ -22,6 +22,7 @@ class HybridGraceStore : HybridGraceStoreSpec() {
     private const val META_QUEUE_STATE_JSON = "queue_state_json"
     private val DIACRITICS_REGEX = Regex("\\p{M}+")
     private val WHITESPACE_REGEX = Regex("\\s+")
+    private val NON_ALNUM_REGEX = Regex("[^\\p{L}\\p{N}]+")
   }
 
   private fun requireDb(): SQLiteDatabase {
@@ -322,55 +323,78 @@ class HybridGraceStore : HybridGraceStoreSpec() {
     }
   }
 
-  private fun toFtsQuery(raw: String): String {
+  private fun toFoldedTokens(raw: String): List<String> {
     val folded = foldSingleText(raw)
-    val tokens = folded.trim()
-      .split(WHITESPACE_REGEX)
-      .map { it.replace("\"", "").trim() }
+    return folded
+      .replace("'", "")
+      .split(NON_ALNUM_REGEX)
+      .map { it.trim() }
       .filter { it.isNotEmpty() }
+  }
+
+  private fun toFtsQuery(raw: String): String {
+    val tokens = toFoldedTokens(raw)
     if (tokens.isEmpty()) return ""
-    return tokens.joinToString(" AND ") { "\"$it\"*" }
+    // SQLite FTS4 requires unquoted prefix tokens (token*) rather than FTS5's "token"*.
+    return tokens.joinToString(" ") { "$it*" }
   }
 
   override fun searchTracksJson(query: String, limit: Double): String {
     synchronized(lock) {
       val database = requireDb()
       val clamped = limit.toInt().coerceIn(1, 200)
+      val tokens = toFoldedTokens(query)
       val ftsQuery = toFtsQuery(query)
       val results = JSONArray()
 
-      val cursor = if (ftsQuery.isEmpty()) {
+      if (tokens.isEmpty()) {
         database.rawQuery(
           "SELECT track_json FROM tracks ORDER BY artist ASC, album ASC, title ASC LIMIT ?",
           arrayOf(clamped.toString()),
-        )
-      } else if (ftsEnabled) {
-        database.rawQuery(
-          """
-          SELECT t.track_json
-          FROM tracks_fts f
-          JOIN tracks t ON t.id = f.track_id
-          WHERE tracks_fts MATCH ?
-          ORDER BY t.title ASC
-          LIMIT ?
-          """.trimIndent(),
-          arrayOf(ftsQuery, clamped.toString()),
-        )
-      } else {
-        val like = "%${query.trim()}%"
-        val foldedLike = "%${foldSingleText(query).trim()}%"
-        database.rawQuery(
-          """
-          SELECT track_json FROM tracks
-          WHERE search_text LIKE ? OR title LIKE ? OR artist LIKE ? OR album LIKE ?
-          ORDER BY artist ASC, album ASC, title ASC
-          LIMIT ?
-          """.trimIndent(),
-          arrayOf(foldedLike, like, like, like, clamped.toString()),
-        )
+        ).use { c ->
+          while (c.moveToNext()) {
+            results.put(JSONObject(c.getString(0)))
+          }
+        }
+        return results.toString()
       }
 
-      cursor.use { c ->
+      if (ftsEnabled && ftsQuery.isNotEmpty()) {
+        runCatching {
+          database.rawQuery(
+            """
+            SELECT t.track_json
+            FROM tracks_fts f
+            JOIN tracks t ON t.id = f.track_id
+            WHERE tracks_fts MATCH ?
+            ORDER BY t.title ASC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(ftsQuery, clamped.toString()),
+          ).use { c ->
+            while (c.moveToNext()) {
+              results.put(JSONObject(c.getString(0)))
+            }
+          }
+        }
+        if (results.length() > 0) {
+          return results.toString()
+        }
+      }
+
+      // Token-AND folded substring fallback guarantees accent-insensitive matches even when
+      // a token appears mid-word or FTS4 is unavailable on the device SQLite build.
+      val whereClause = tokens.joinToString(" AND ") { "search_text LIKE ?" }
+      val args = (tokens.map { "%$it%" } + clamped.toString()).toTypedArray()
+      database.rawQuery(
+        """
+        SELECT track_json FROM tracks
+        WHERE $whereClause
+        ORDER BY artist ASC, album ASC, title ASC
+        LIMIT ?
+        """.trimIndent(),
+        args,
+      ).use { c ->
         while (c.moveToNext()) {
           results.put(JSONObject(c.getString(0)))
         }

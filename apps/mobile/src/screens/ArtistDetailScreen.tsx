@@ -226,7 +226,7 @@ export function ArtistDetailScreen() {
                   {artistEntry.artist}
                 </Text>
 
-                <Text style={TABULAR_NUMS_STYLE} className="mt-1 text-xs text-ink-muted">
+                <Text style={TABULAR_NUMS_STYLE} className="font-grace mt-1 text-xs text-ink-muted">
                   {artistEntry.albumCount} {artistEntry.albumCount === 1 ? "album" : "albums"} ·{" "}
                   {artistEntry.trackCount} {artistEntry.trackCount === 1 ? "song" : "songs"}
                 </Text>

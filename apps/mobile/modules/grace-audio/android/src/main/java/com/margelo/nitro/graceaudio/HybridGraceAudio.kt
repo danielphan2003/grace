@@ -610,6 +610,13 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     mainHandler.post {
       val player = ensurePlayerOnMain()
       startSessionServiceIfNeeded()
+      if (player.playbackState == Player.STATE_ENDED && player.mediaItemCount > 0) {
+        val targetIndex = player.currentMediaItemIndex.coerceIn(0, player.mediaItemCount - 1)
+        player.seekTo(targetIndex, 0L)
+      }
+      if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
+        player.prepare()
+      }
       player.playWhenReady = true
       player.play()
       syncFromPlayer(player, null)

@@ -77,6 +77,7 @@ export function EqualizerDspScreen() {
                   <RowPressable
                     key={opt.id}
                     accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
                     haptic="selection"
                     onPress={() => controller.setReplayGainMode(opt.id)}
                     className={cn(
@@ -101,13 +102,16 @@ export function EqualizerDspScreen() {
           </View>
         </ListSection>
 
-        <ListSection title="Streaming quality">
+        <ListSection
+          title="Streaming quality"
+          footer="Stream full lossless FLAC or bandwidth-saving Opus 320 kbps."
+        >
           <View className="p-2">
             <View className="flex-row rounded-2xl bg-surface p-1" style={{ gap: 6 }}>
               {(
                 [
-                  { id: "lan-wifi", label: "Lossless (Wi-Fi)" },
-                  { id: "cellular", label: "Opus 320 (Cellular)" },
+                  { id: "lan-wifi", label: "Lossless FLAC" },
+                  { id: "cellular", label: "Opus 320 kbps" },
                 ] as const
               ).map((opt) => {
                 const active = state.network === opt.id;
@@ -115,6 +119,7 @@ export function EqualizerDspScreen() {
                   <RowPressable
                     key={opt.id}
                     accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
                     haptic="selection"
                     onPress={() => controller.setNetworkProfile(opt.id)}
                     className={cn(

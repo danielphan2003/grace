@@ -3,6 +3,7 @@ const path = require("node:path");
 const {
   AndroidConfig,
   withAndroidColors,
+  withAndroidManifest,
   withAndroidStyles,
   withAppBuildGradle,
   withDangerousMod,
@@ -190,11 +191,43 @@ function withGraceAppBuildGradle(config) {
   });
 }
 
+function withGraceNetworkSecurityConfig(config) {
+  config = withDangerousMod(config, [
+    "android",
+    async (nextConfig) => {
+      const xmlDir = path.join(nextConfig.modRequest.platformProjectRoot, "app/src/main/res/xml");
+      fs.mkdirSync(xmlDir, { recursive: true });
+      const xmlPath = path.join(xmlDir, "network_security_config.xml");
+      fs.writeFileSync(
+        xmlPath,
+        `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+  <base-config cleartextTrafficPermitted="false" />
+  <domain-config cleartextTrafficPermitted="true">
+    <domain includeSubdomains="false">127.0.0.1</domain>
+    <domain includeSubdomains="false">localhost</domain>
+  </domain-config>
+</network-security-config>
+`,
+        "utf8",
+      );
+      return nextConfig;
+    },
+  ]);
+
+  return withAndroidManifest(config, (nextConfig) => {
+    const application = AndroidConfig.Manifest.getMainApplicationOrThrow(nextConfig.modResults);
+    application.$["android:networkSecurityConfig"] = "@xml/network_security_config";
+    return nextConfig;
+  });
+}
+
 module.exports = function withGraceAndroidNative(config) {
   config = withGraceAppBuildGradle(config);
   config = withGraceMainActivity(config);
   config = withGraceAndroidStyles(config);
   config = withGraceAndroidColors(config);
   config = withGraceAndroidNightColors(config);
+  config = withGraceNetworkSecurityConfig(config);
   return config;
 };

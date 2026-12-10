@@ -1,9 +1,13 @@
 import type { GraceThemeTokens } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import { Pause, Play, SkipForward } from "lucide-react-native";
-import { Text, View } from "react-native";
+import { useSyncExternalStore } from "react";
+import { StyleSheet, Text, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
+  Easing,
+  FadeInDown,
+  FadeOutDown,
   runOnJS,
   useAnimatedStyle,
   useSharedValue,
@@ -12,16 +16,17 @@ import Animated, {
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 
 import { tickLight } from "../lib/haptics.ts";
+import type { MobileGraceController } from "../runtime/MobileGraceStore.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { RowPressable } from "./RowPressable.tsx";
 
 export interface MiniPlayerProps {
+  readonly controller: MobileGraceController;
   readonly track: Track | null;
   readonly serverUrl: string;
   readonly authToken: string;
   readonly tokens: GraceThemeTokens;
   readonly isPlaying: boolean;
-  readonly positionMs: number;
   readonly durationMs: number;
   readonly bottomInset: number;
   readonly canNext: boolean;
@@ -32,12 +37,12 @@ export interface MiniPlayerProps {
 }
 
 export function MiniPlayer({
+  controller,
   track,
   serverUrl,
   authToken,
   tokens,
   isPlaying,
-  positionMs,
   durationMs,
   bottomInset,
   canNext,
@@ -46,6 +51,7 @@ export function MiniPlayer({
   onNext,
   onPrevious,
 }: MiniPlayerProps) {
+  const clock = useSyncExternalStore(controller.subscribeClock, controller.getClockSnapshot);
   const translateX = useSharedValue(0);
 
   const animatedStyle = useAnimatedStyle(() => ({
@@ -57,7 +63,7 @@ export function MiniPlayer({
   }
 
   const progressPct =
-    durationMs > 0 ? Math.min(100, Math.max(0, (positionMs / durationMs) * 100)) : 0;
+    durationMs > 0 ? Math.min(100, Math.max(0, (clock.positionMs / durationMs) * 100)) : 0;
 
   const triggerSwipeNext = () => {
     tickLight();
@@ -100,13 +106,16 @@ export function MiniPlayer({
 
   return (
     <GestureDetector gesture={panGesture}>
-      <View
+      <Animated.View
+        entering={FadeInDown.duration(200).easing(Easing.out(Easing.cubic))}
+        exiting={FadeOutDown.duration(150)}
         style={{
           paddingBottom: Math.max(bottomInset, 8),
+          borderTopWidth: StyleSheet.hairlineWidth,
+          borderTopColor: tokens.border,
         }}
         className="relative shrink-0 overflow-hidden bg-deck"
       >
-        {/* Subtle 8% horizontal tonal gradient wash */}
         {progressPct > 0 ? (
           <View
             pointerEvents="none"
@@ -130,7 +139,6 @@ export function MiniPlayer({
           </View>
         ) : null}
 
-        {/* 2dp top accent rail */}
         <View
           pointerEvents="none"
           style={{
@@ -173,7 +181,7 @@ export function MiniPlayer({
                 >
                   {track.title}
                 </Text>
-                <Text numberOfLines={1} className="mt-0.5 text-xs text-ink-secondary">
+                <Text numberOfLines={1} className="mt-0.5 font-grace text-xs text-ink-secondary">
                   {track.artist}
                 </Text>
               </View>
@@ -208,7 +216,7 @@ export function MiniPlayer({
             </RowPressable>
           </View>
         </Animated.View>
-      </View>
+      </Animated.View>
     </GestureDetector>
   );
 }

@@ -4,7 +4,8 @@ import {
   getThemePreset,
   GRACE_BUILT_IN_THEMES,
   type GraceAppearanceMode,
-  type GraceThemePreset,
+  type GraceMobileThemeId,
+  type GraceThemeTokens,
 } from "@grace/client-runtime";
 import type { ReplayGainMode } from "@grace/mobile-audio-native";
 import { useNavigation } from "@react-navigation/native";
@@ -175,11 +176,12 @@ const APPEARANCE_MODES: ReadonlyArray<{
   { id: "dark", label: "Dark", icon: Moon },
 ];
 
-const THEME_ROWS: ReadonlyArray<ReadonlyArray<GraceThemePreset>> = [
-  GRACE_BUILT_IN_THEMES.slice(0, 2),
-  GRACE_BUILT_IN_THEMES.slice(2, 4),
-  GRACE_BUILT_IN_THEMES.slice(4, 6),
-];
+interface PaletteGridItem {
+  readonly id: GraceMobileThemeId;
+  readonly label: string;
+  readonly preview: GraceThemeTokens;
+  readonly disabled?: boolean;
+}
 
 export function SettingsAppearanceScreen() {
   const { controller, state, resolvedAppearance, tokens } = useGraceApp();
@@ -187,7 +189,17 @@ export function SettingsAppearanceScreen() {
   const materialYouPreview =
     state.materialYouPalettes?.[resolvedAppearance] ??
     getNativeThemeTokens("t3-code", resolvedAppearance);
-  const materialYouActive = state.themeId === "material-you";
+
+  const builtInItems: ReadonlyArray<PaletteGridItem> = GRACE_BUILT_IN_THEMES.map((preset) => ({
+    id: preset.id,
+    label: preset.label,
+    preview: getNativeThemeTokens(preset.id, resolvedAppearance),
+  }));
+
+  const paletteRows: Array<ReadonlyArray<PaletteGridItem>> = [];
+  for (let i = 0; i < builtInItems.length; i += 2) {
+    paletteRows.push(builtInItems.slice(i, i + 2));
+  }
 
   return (
     <SettingsShell title="Appearance">
@@ -204,6 +216,7 @@ export function SettingsAppearanceScreen() {
                 <RowPressable
                   key={opt.id}
                   accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
                   haptic="selection"
                   onPress={() => controller.setAppearanceMode(opt.id)}
                   className={cn(
@@ -232,86 +245,80 @@ export function SettingsAppearanceScreen() {
       </ListSection>
 
       <ListSection
-        title="Dynamic color"
-        footer="Material You adapts to your Android wallpaper. Match playing song tints the app using the active cover art."
+        title="Color palette"
+        footer={
+          materialYouSupported
+            ? "Material You adapts to your Android wallpaper. Applies immediately across every screen."
+            : "Applies immediately across every screen."
+        }
       >
-        <View className="p-3" style={{ gap: 8 }}>
-          <RowPressable
-            accessibilityRole="button"
-            accessibilityLabel="Select Material You wallpaper theme"
-            haptic="selection"
-            onPress={() => controller.setThemeId("material-you")}
-            style={{
-              borderWidth: 2,
-              borderColor: materialYouActive ? tokens.accent : "transparent",
-            }}
-            className="min-h-[56px] flex-row items-center justify-between rounded-2xl bg-elevated px-3.5 py-2.5"
-          >
-            <View className="min-w-0 flex-1 flex-row items-center" style={{ gap: 12 }}>
-              <View
-                style={{
-                  width: 24,
-                  height: 24,
-                  borderRadius: 999,
-                  backgroundColor: materialYouPreview.canvas,
-                  borderColor: materialYouPreview.borderStrong,
-                  borderWidth: 1,
-                }}
-                className="shrink-0 items-center justify-center"
-              >
+        <View className="p-3" style={{ gap: 10 }}>
+          {materialYouSupported ? (
+            <RowPressable
+              accessibilityRole="button"
+              accessibilityLabel="Select Material You theme"
+              accessibilityState={{ selected: state.themeId === "material-you" }}
+              haptic="selection"
+              onPress={() => controller.setThemeId("material-you")}
+              style={{
+                borderWidth: 2,
+                borderColor: state.themeId === "material-you" ? tokens.accent : "transparent",
+              }}
+              className="h-14 flex-row items-center justify-between rounded-2xl bg-elevated px-3.5"
+            >
+              <View className="min-w-0 flex-1 flex-row items-center" style={{ gap: 10 }}>
                 <View
                   style={{
-                    width: 11,
-                    height: 11,
+                    width: 22,
+                    height: 22,
                     borderRadius: 999,
-                    backgroundColor: materialYouPreview.accent,
+                    backgroundColor: materialYouPreview.canvas,
+                    borderColor: materialYouPreview.borderStrong,
+                    borderWidth: 1,
                   }}
-                />
+                  className="shrink-0 items-center justify-center"
+                >
+                  <View
+                    style={{
+                      width: 10,
+                      height: 10,
+                      borderRadius: 999,
+                      backgroundColor: materialYouPreview.accent,
+                    }}
+                  />
+                </View>
+                <View className="min-w-0 flex-1">
+                  <Text
+                    numberOfLines={1}
+                    className={cn(
+                      "text-xs",
+                      state.themeId === "material-you"
+                        ? "font-grace-bold text-ink"
+                        : "font-grace-medium text-ink-secondary",
+                    )}
+                  >
+                    Material You
+                  </Text>
+                </View>
+                <Text className="font-grace text-[11px] text-ink-muted">Wallpaper colors</Text>
               </View>
-              <View className="min-w-0 flex-1">
-                <Text className="font-grace-bold text-sm text-ink">Material You</Text>
-                <Text className="text-xs text-ink-secondary">
-                  {materialYouSupported
-                    ? "Uses your Android wallpaper palette"
-                    : "System dynamic color unavailable on this device"}
-                </Text>
-              </View>
-            </View>
-            {materialYouActive ? <Check size={16} color={tokens.accent} strokeWidth={2.5} /> : null}
-          </RowPressable>
-        </View>
-
-        <ListSwitchRow
-          showDivider
-          leading={
-            <Sparkles
-              size={18}
-              color={state.matchSongColors ? tokens.accent : tokens.inkSecondary}
-              strokeWidth={1.9}
-            />
-          }
-          title="Match playing song"
-          subtitle="Tint surfaces and accents from current artwork"
-          value={state.matchSongColors}
-          tokens={tokens}
-          onValueChange={(value) => controller.setMatchSongColors(value)}
-        />
-      </ListSection>
-
-      <ListSection title="Color palette" footer="Applies immediately across every screen.">
-        <View className="p-3" style={{ gap: 10 }}>
-          {THEME_ROWS.map((pair, rowIdx) => (
+              {state.themeId === "material-you" ? (
+                <Check size={15} color={tokens.accent} strokeWidth={2.5} className="ml-2" />
+              ) : null}
+            </RowPressable>
+          ) : null}
+          {paletteRows.map((pair, rowIdx) => (
             <View key={rowIdx} className="flex-row" style={{ gap: 10 }}>
-              {pair.map((preset) => {
-                const active = state.themeId === preset.id;
-                const preview = getNativeThemeTokens(preset.id, resolvedAppearance);
+              {pair.map((item) => {
+                const active = state.themeId === item.id;
                 return (
                   <RowPressable
-                    key={preset.id}
+                    key={item.id}
                     accessibilityRole="button"
-                    accessibilityLabel={`Select ${preset.label} theme`}
+                    accessibilityLabel={`Select ${item.label} theme`}
+                    accessibilityState={{ selected: active }}
                     haptic="selection"
-                    onPress={() => controller.setThemeId(preset.id)}
+                    onPress={() => controller.setThemeId(item.id)}
                     style={{
                       borderWidth: 2,
                       borderColor: active ? tokens.accent : "transparent",
@@ -324,8 +331,8 @@ export function SettingsAppearanceScreen() {
                           width: 22,
                           height: 22,
                           borderRadius: 999,
-                          backgroundColor: preview.canvas,
-                          borderColor: preview.borderStrong,
+                          backgroundColor: item.preview.canvas,
+                          borderColor: item.preview.borderStrong,
                           borderWidth: 1,
                         }}
                         className="shrink-0 items-center justify-center"
@@ -335,7 +342,7 @@ export function SettingsAppearanceScreen() {
                             width: 10,
                             height: 10,
                             borderRadius: 999,
-                            backgroundColor: preview.accent,
+                            backgroundColor: item.preview.accent,
                           }}
                         />
                       </View>
@@ -348,16 +355,37 @@ export function SettingsAppearanceScreen() {
                             : "font-grace-medium text-ink-secondary",
                         )}
                       >
-                        {preset.label}
+                        {item.label}
                       </Text>
                     </View>
                     {active ? <Check size={15} color={tokens.accent} strokeWidth={2.5} /> : null}
                   </RowPressable>
                 );
               })}
+              {pair.length === 1 ? <View className="flex-1" /> : null}
             </View>
           ))}
         </View>
+      </ListSection>
+
+      <ListSection
+        title="Now Playing tint"
+        footer="Dynamically tints app surfaces and accents to match the active song's cover art."
+      >
+        <ListSwitchRow
+          leading={
+            <Sparkles
+              size={18}
+              color={state.matchSongColors ? tokens.accent : tokens.inkSecondary}
+              strokeWidth={1.9}
+            />
+          }
+          title="Match playing song"
+          subtitle="Use current track artwork colors"
+          value={state.matchSongColors}
+          tokens={tokens}
+          onValueChange={(value) => controller.setMatchSongColors(value)}
+        />
       </ListSection>
     </SettingsShell>
   );
@@ -388,7 +416,9 @@ export function SettingsAccountScreen() {
       : state.connectionState === "auth-expired"
         ? `${serverHost} · Sign in again to refresh your token`
         : state.connectionState === "offline"
-          ? `${serverHost} · Playing local cached library`
+          ? state.trackCount > 0
+            ? `${serverHost} · Offline (${state.trackCount} local)`
+            : `${serverHost} · Server unreachable`
           : state.connectionState === "connecting"
             ? `${serverHost} · Checking server...`
             : "Sign in to sync your library";
@@ -419,7 +449,7 @@ export function SettingsAccountScreen() {
             />
             <View className="min-w-0 flex-1">
               <Text className="font-grace-bold text-base text-ink">{statusHeadline}</Text>
-              <Text numberOfLines={2} className="mt-0.5 text-xs text-ink-secondary">
+              <Text numberOfLines={2} className="font-grace mt-0.5 text-xs text-ink-secondary">
                 {statusDetail}
               </Text>
             </View>
@@ -516,14 +546,20 @@ export function SettingsAccountScreen() {
                 keyboardType="url"
                 placeholder="https://grace.c-137.me"
                 placeholderTextColor={tokens.inkMuted}
-                style={{ color: tokens.ink }}
+                selectionColor={tokens.accent}
+                style={{ color: tokens.ink, fontFamily: "DMSans_400Regular" }}
                 className="h-12 rounded-2xl bg-elevated px-3.5 text-sm"
               />
             </View>
 
             <View>
               <Text className="mb-1.5 font-grace-medium text-xs text-ink-secondary">
-                Bearer token {isSignedIn ? "(connected)" : "(manual override)"}
+                Bearer token{" "}
+                {isSignedIn
+                  ? state.connectionState === "online"
+                    ? "(active)"
+                    : "(saved)"
+                  : "(manual override)"}
               </Text>
               <TextInput
                 value={state.authToken}
@@ -533,7 +569,8 @@ export function SettingsAccountScreen() {
                 secureTextEntry
                 placeholder="grc_..."
                 placeholderTextColor={tokens.inkMuted}
-                style={{ color: tokens.ink }}
+                selectionColor={tokens.accent}
+                style={{ color: tokens.ink, fontFamily: "DMSans_400Regular" }}
                 className="h-12 rounded-2xl bg-elevated px-3.5 text-sm"
               />
             </View>
@@ -542,7 +579,7 @@ export function SettingsAccountScreen() {
               <RowPressable
                 accessibilityRole="button"
                 haptic="light"
-                onPress={() => void controller.probeServer()}
+                onPress={() => void controller.probeServer({ notify: true })}
                 className="h-11 flex-1 items-center justify-center rounded-full bg-elevated px-4"
               >
                 <Text className="font-grace-medium text-xs text-ink">Test connection</Text>
@@ -588,6 +625,7 @@ export function SettingsAudioScreen() {
                 <RowPressable
                   key={opt.id}
                   accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
                   haptic="selection"
                   onPress={() => controller.setReplayGainMode(opt.id)}
                   className={cn(
@@ -619,6 +657,7 @@ export function SettingsAudioScreen() {
                 <RowPressable
                   key={rate}
                   accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
                   haptic="selection"
                   onPress={() => controller.setPlaybackRate(rate)}
                   className={cn(
@@ -642,13 +681,16 @@ export function SettingsAudioScreen() {
         </View>
       </ListSection>
 
-      <ListSection title="Streaming quality">
+      <ListSection
+        title="Streaming quality"
+        footer="Stream full lossless FLAC or bandwidth-saving Opus 320 kbps."
+      >
         <View className="p-2">
           <View className="flex-row rounded-2xl bg-surface p-1" style={{ gap: 6 }}>
             {(
               [
-                { id: "lan-wifi", label: "Lossless (Wi-Fi)" },
-                { id: "cellular", label: "Opus 320 (Cellular)" },
+                { id: "lan-wifi", label: "Lossless FLAC" },
+                { id: "cellular", label: "Opus 320 kbps" },
               ] as const
             ).map((opt) => {
               const active = state.network === opt.id;
@@ -656,6 +698,7 @@ export function SettingsAudioScreen() {
                 <RowPressable
                   key={opt.id}
                   accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
                   haptic="selection"
                   onPress={() => controller.setNetworkProfile(opt.id)}
                   className={cn(
@@ -745,7 +788,7 @@ export function SettingsStorageScreen() {
       </ListSection>
 
       <ListSection title="About">
-        <ListRow title="Version" value="0.1.0 (26121005)" tokens={tokens} />
+        <ListRow title="Version" value="0.1.0 (26121006)" tokens={tokens} />
         <ListRow
           showDivider
           title="Indexed tracks"

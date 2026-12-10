@@ -1,6 +1,7 @@
 import { useNavigation } from "@react-navigation/native";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { ArrowLeft, Clock, RefreshCw, Search, Settings, Shuffle, X } from "lucide-react-native";
+import { useState } from "react";
 import { FlatList, ScrollView, Text, TextInput, View } from "react-native";
 
 import { AlbumCard } from "../components/AlbumCard.tsx";
@@ -18,22 +19,26 @@ type SearchNav = NativeStackNavigationProp<GraceRootStackParamList, "Search">;
 export function SearchScreen() {
   const navigation = useNavigation<SearchNav>();
   const { controller, state, tokens, insets, openTrackActions } = useGraceApp();
+  const [searchQuery, setSearchQuery] = useState("");
 
-  const trimmedQuery = state.query.trim();
+  const trimmedQuery = searchQuery.trim();
   const hasQuery = trimmedQuery.length > 0;
   const isPlaying = state.playback.state === "playing";
+  const matchedTracks = hasQuery ? controller.queryLocalTracks(trimmedQuery) : [];
 
   const matchedIndex = hasQuery
-    ? buildLibraryIndex(state.tracks, state.favoriteIds, state.cachedTrackIds, state.pinnedTrackIds)
+    ? buildLibraryIndex(
+        matchedTracks,
+        state.favoriteIds,
+        state.cachedTrackIds,
+        state.pinnedTrackIds,
+      )
     : null;
 
   const matchedArtists = matchedIndex?.artists.slice(0, 5) ?? [];
   const matchedAlbums = matchedIndex?.albums.slice(0, 8) ?? [];
 
   const handleClose = () => {
-    if (state.query.length > 0) {
-      controller.searchLocal("");
-    }
     navigation.goBack();
   };
 
@@ -54,8 +59,8 @@ export function SearchScreen() {
         <View className="h-12 flex-1 flex-row items-center rounded-full bg-grouped-card px-4">
           <Search size={17} color={tokens.inkMuted} strokeWidth={1.9} />
           <TextInput
-            value={state.query}
-            onChangeText={(q) => controller.searchLocal(q)}
+            value={searchQuery}
+            onChangeText={setSearchQuery}
             onSubmitEditing={() => {
               if (trimmedQuery.length > 0) {
                 controller.recordRecentSearch(trimmedQuery);
@@ -63,17 +68,18 @@ export function SearchScreen() {
             }}
             placeholder="Search songs, albums, artists..."
             placeholderTextColor={tokens.inkMuted}
+            selectionColor={tokens.accent}
             autoFocus
             returnKeyType="search"
-            style={{ color: tokens.ink }}
+            style={{ color: tokens.ink, fontFamily: "DMSans_400Regular" }}
             className="ml-2.5 flex-1 text-base"
           />
-          {state.query.length > 0 ? (
+          {searchQuery.length > 0 ? (
             <RowPressable
               accessibilityRole="button"
               accessibilityLabel="Clear search"
               haptic="light"
-              onPress={() => controller.searchLocal("")}
+              onPress={() => setSearchQuery("")}
               className="-mr-2 h-10 w-10 items-center justify-center rounded-full"
             >
               <X size={16} color={tokens.inkMuted} strokeWidth={2} />
@@ -113,7 +119,7 @@ export function SearchScreen() {
                   leading={<Clock size={17} color={tokens.inkMuted} strokeWidth={1.9} />}
                   title={term}
                   tokens={tokens}
-                  onPress={() => controller.searchLocal(term)}
+                  onPress={() => setSearchQuery(term)}
                 />
               ))}
             </ListSection>
@@ -124,6 +130,7 @@ export function SearchScreen() {
               leading={<Shuffle size={18} color={tokens.accent} strokeWidth={2} />}
               title="Shuffle library"
               subtitle={`${state.trackCount} songs indexed`}
+              disabled={state.trackCount === 0}
               tokens={tokens}
               onPress={() => {
                 void controller.playShuffleAll();
@@ -152,7 +159,7 @@ export function SearchScreen() {
         </ScrollView>
       ) : (
         <FlatList
-          data={state.tracks}
+          data={matchedTracks}
           keyExtractor={(item) => item.id}
           keyboardShouldPersistTaps="handled"
           contentContainerStyle={{
@@ -233,11 +240,11 @@ export function SearchScreen() {
                 </View>
               ) : null}
 
-              {state.tracks.length > 0 ? (
+              {matchedTracks.length > 0 ? (
                 <View className="flex-row items-center justify-between px-4">
                   <Text className="font-grace-bold text-label text-ink-muted">Songs</Text>
-                  <Text style={TABULAR_NUMS_STYLE} className="text-xs text-ink-muted">
-                    {state.tracks.length}
+                  <Text style={TABULAR_NUMS_STYLE} className="font-grace text-xs text-ink-muted">
+                    {matchedTracks.length}
                   </Text>
                 </View>
               ) : null}
@@ -246,7 +253,7 @@ export function SearchScreen() {
           ListEmptyComponent={
             <View className="items-center px-6 py-16">
               <Text className="font-grace-medium text-base text-ink">No matching results</Text>
-              <Text className="mt-1.5 text-center text-sm text-ink-secondary">
+              <Text className="font-grace mt-1.5 text-center text-sm text-ink-secondary">
                 Try another song title, artist, or album.
               </Text>
             </View>
@@ -264,7 +271,7 @@ export function SearchScreen() {
               isPinned={state.pinnedTrackIds.has(item.id)}
               onPress={() => {
                 controller.recordRecentSearch(trimmedQuery);
-                void controller.playFromList(state.tracks, index, "Search");
+                void controller.playFromList(matchedTracks, index, "Search");
               }}
               onOpenActions={() => openTrackActions(item)}
             />

@@ -1,6 +1,42 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="28" fill="#0d0f12" />
-  <circle cx="64" cy="64" r="38" fill="none" stroke="#e2b45a" stroke-width="6" />
-  <circle cx="64" cy="64" r="10" fill="#e2b45a" />
-  <path d="M74 64V34l22-6" fill="none" stroke="#f5efe0" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <radialGradient id="bgGlow" cx="30%" cy="22%" r="82%">
+      <stop offset="0%" stop-color="#1c243b"/>
+      <stop offset="55%" stop-color="#0e121b"/>
+      <stop offset="100%" stop-color="#07080d"/>
+    </radialGradient>
+    <linearGradient id="arcGrad" gradientUnits="userSpaceOnUse" x1="250" y1="220" x2="780" y2="780">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="62%" stop-color="#e1e9ff"/>
+      <stop offset="100%" stop-color="#7fa1ff"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" gradientUnits="userSpaceOnUse" x1="456" y1="456" x2="568" y2="568">
+      <stop offset="0%" stop-color="#a8c1ff"/>
+      <stop offset="100%" stop-color="#587dff"/>
+    </linearGradient>
+    <radialGradient id="centerGlow" cx="50%" cy="50%" r="48%">
+      <stop offset="0%" stop-color="#6b8cff" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#6b8cff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="1024" height="1024" fill="url(#bgGlow)"/>
+  <circle cx="512" cy="512" r="395" fill="url(#centerGlow)"/>
+
+  <!-- Subtle outer vinyl groove -->
+  <circle cx="512" cy="512" r="342" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="6"/>
+
+  <!-- Sculptural Grace 'G' acoustic vinyl arc + crossbar with deliberate spindle clearance -->
+  <path
+    d="M 678 346 A 234 234 0 1 0 746 512 L 626 512"
+    fill="none"
+    stroke="url(#arcGrad)"
+    stroke-width="68"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Center vinyl spindle -->
+  <circle cx="512" cy="512" r="52" fill="url(#accentGrad)"/>
+  <circle cx="512" cy="512" r="20" fill="#0a0c12"/>
 </svg>

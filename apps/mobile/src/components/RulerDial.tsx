@@ -41,35 +41,81 @@ export function RulerDial({
   tickSpacingPx = 12,
 }: RulerDialProps) {
   const [width, setWidth] = useState(280);
+  const [visualValue, setVisualValue] = useState<number | null>(null);
   const startValueRef = useRef(value);
   const lastEmittedRef = useRef(value);
 
   const totalSteps = Math.max(1, Math.round((max - min) / step));
-  const currentStepFloat = (value - min) / step;
+  const effectiveValue = visualValue ?? value;
+  const currentStepFloat = (effectiveValue - min) / step;
 
-  const commitDrag = (translationX: number) => {
+  const beginDrag = () => {
+    startValueRef.current = value;
+    lastEmittedRef.current = value;
+    setVisualValue(value);
+  };
+
+  const updateDrag = (translationX: number) => {
     const stepDelta = -translationX / tickSpacingPx;
-    const next = roundToStep(startValueRef.current + stepDelta * step, min, max, step);
-    if (Math.abs(next - lastEmittedRef.current) > step * 0.01) {
-      lastEmittedRef.current = next;
+    const rawContinuous = Math.max(min, Math.min(max, startValueRef.current + stepDelta * step));
+    setVisualValue(rawContinuous);
+    const snapped = roundToStep(rawContinuous, min, max, step);
+    if (Math.abs(snapped - lastEmittedRef.current) > step * 0.01) {
+      lastEmittedRef.current = snapped;
+      selection();
+      onChange(snapped);
+    }
+  };
+
+  const endDrag = (translationX: number, velocityX: number) => {
+    const momentumPx = Math.max(-tickSpacingPx * 8, Math.min(tickSpacingPx * 8, velocityX * 0.09));
+    const stepDelta = -(translationX + momentumPx) / tickSpacingPx;
+    const snapped = roundToStep(startValueRef.current + stepDelta * step, min, max, step);
+    setVisualValue(null);
+    if (Math.abs(snapped - lastEmittedRef.current) > step * 0.01) {
+      lastEmittedRef.current = snapped;
+      selection();
+      onChange(snapped);
+    }
+  };
+
+  const handleTap = (tapX: number) => {
+    const deltaFromCenter = tapX - width / 2;
+    if (Math.abs(deltaFromCenter) < 10) return;
+    const stepShift = Math.round(deltaFromCenter / tickSpacingPx);
+    if (stepShift === 0) return;
+    const next = roundToStep(value + stepShift * step, min, max, step);
+    if (Math.abs(next - value) > step * 0.01) {
       selection();
       onChange(next);
     }
   };
 
-  const beginDrag = () => {
-    startValueRef.current = value;
-    lastEmittedRef.current = value;
-  };
-
   const panGesture = Gesture.Pan()
-    .activeOffsetX([-4, 4])
+    .activeOffsetX([-2, 2])
+    .minDistance(2)
     .onBegin(() => {
       runOnJS(beginDrag)();
     })
     .onUpdate((event) => {
-      runOnJS(commitDrag)(event.translationX);
+      runOnJS(updateDrag)(event.translationX);
+    })
+    .onEnd((event) => {
+      runOnJS(endDrag)(event.translationX, event.velocityX);
+    })
+    .onFinalize((_event, success) => {
+      if (!success) {
+        runOnJS(setVisualValue)(null);
+      }
     });
+
+  const tapGesture = Gesture.Tap().onEnd((event, success) => {
+    if (success) {
+      runOnJS(handleTap)(event.x);
+    }
+  });
+
+  const composedGesture = Gesture.Exclusive(panGesture, tapGesture);
 
   const halfCount = Math.ceil(width / (2 * tickSpacingPx)) + 2;
   const centerStep = Math.round(currentStepFloat);
@@ -98,20 +144,21 @@ export function RulerDial({
   }
 
   return (
-    <GestureDetector gesture={panGesture}>
+    <GestureDetector gesture={composedGesture}>
       <View
+        accessible
+        accessibilityRole="adjustable"
         onLayout={(event) => {
           const measured = event.nativeEvent.layout.width;
           if (measured > 0 && Math.abs(measured - width) > 1) {
             setWidth(measured);
           }
         }}
-        style={{ height: 64 }}
+        style={{ height: 68 }}
         className="relative w-full justify-center overflow-hidden"
       >
-        {/* Tick marks + major labels */}
         {visibleTicks.map((tick) => {
-          const opacity = Math.max(0.14, 1 - tick.distRatio * 0.85);
+          const opacity = Math.max(0.12, 1 - tick.distRatio * 0.88);
           const x = width / 2 + tick.offsetPx;
           return (
             <View
@@ -121,7 +168,7 @@ export function RulerDial({
                 position: "absolute",
                 left: x - 28,
                 width: 56,
-                top: 6,
+                top: 8,
                 alignItems: "center",
                 opacity,
               }}
@@ -154,7 +201,7 @@ export function RulerDial({
           style={{
             position: "absolute",
             left: width / 2 - 1.5,
-            top: 2,
+            top: 4,
             width: 3,
             height: 36,
             borderRadius: 999,

@@ -5,6 +5,7 @@ const config: ExpoConfig = {
   slug: "grace",
   scheme: "grace",
   version: "0.1.0",
+  icon: "./assets/icon.png",
   orientation: "portrait",
   userInterfaceStyle: "automatic",
   experiments: {
@@ -12,7 +13,7 @@ const config: ExpoConfig = {
   },
   android: {
     package: "me.c137.grace",
-    versionCode: 26121005,
+    versionCode: 26121006,
     predictiveBackGestureEnabled: true,
     permissions: [
       "android.permission.INTERNET",
@@ -21,7 +22,9 @@ const config: ExpoConfig = {
       "android.permission.POST_NOTIFICATIONS",
     ],
     adaptiveIcon: {
-      backgroundColor: "#0c0e11",
+      foregroundImage: "./assets/adaptive-icon-foreground.png",
+      monochromeImage: "./assets/adaptive-icon-monochrome.png",
+      backgroundColor: "#0e121b",
     },
   },
   ios: {
@@ -36,8 +39,11 @@ const config: ExpoConfig = {
     [
       "expo-splash-screen",
       {
+        image: "./assets/splash-icon-light.png",
+        imageWidth: 168,
         backgroundColor: "#ffffff",
         dark: {
+          image: "./assets/splash-icon-dark.png",
           backgroundColor: "#0a0a0a",
         },
       },

@@ -3,6 +3,7 @@ import type { GraceThemeTokens } from "@grace/client-runtime";
 import { X } from "lucide-react-native";
 import { useEffect } from "react";
 import { Pressable, Text, View } from "react-native";
+import Animated, { Easing, FadeInDown, FadeOutDown } from "react-native-reanimated";
 
 import { GRACE_SHAPE } from "../lib/typography.ts";
 
@@ -26,14 +27,16 @@ export function Toast({ message, bottomOffset, tokens, onDismiss }: ToastProps) 
   if (message === null) return null;
 
   return (
-    <View
+    <Animated.View
+      entering={FadeInDown.duration(180).easing(Easing.out(Easing.cubic))}
+      exiting={FadeOutDown.duration(140)}
       pointerEvents="box-none"
       style={{
         position: "absolute",
         left: 16,
         right: 16,
         bottom: bottomOffset,
-        zIndex: 50,
+        zIndex: 90,
       }}
       className="items-center"
     >
@@ -58,6 +61,6 @@ export function Toast({ message, bottomOffset, tokens, onDismiss }: ToastProps) 
           <X size={13} color={tokens.inkMuted} strokeWidth={2.2} />
         </View>
       </Pressable>
-    </View>
+    </Animated.View>
   );
 }

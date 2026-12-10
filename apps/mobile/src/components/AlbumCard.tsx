@@ -81,7 +81,7 @@ export function AlbumCard({
           {item.album}
         </Text>
       </View>
-      <Text numberOfLines={1} className="mt-0.5 text-xs text-ink-secondary">
+      <Text numberOfLines={1} className="font-grace mt-0.5 text-xs text-ink-secondary">
         {item.artist}
       </Text>
     </RowPressable>

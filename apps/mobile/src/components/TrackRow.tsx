@@ -94,10 +94,13 @@ export function TrackRow({
               </Text>
             </View>
             <View className="mt-0.5 flex-row items-center" style={{ gap: 6 }}>
-              <Text numberOfLines={1} className="shrink text-xs text-ink-secondary">
+              <Text numberOfLines={1} className="font-grace shrink text-xs text-ink-secondary">
                 {track.artist}
               </Text>
-              <Text style={TABULAR_NUMS_STYLE} className="shrink-0 text-xs text-ink-muted">
+              <Text
+                style={TABULAR_NUMS_STYLE}
+                className="font-grace shrink-0 text-xs text-ink-muted"
+              >
                 · {formatDuration(track.durationMs)}
               </Text>
               {isPinned ? (

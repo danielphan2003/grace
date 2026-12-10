@@ -1,3 +1,4 @@
+import { buildSongTintedThemeTokens, getNativeThemeTokens } from "@grace/client-runtime";
 import type { NavigationContainerRefWithCurrent } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import type { ComponentType } from "react";
@@ -72,6 +73,12 @@ const PREDICTIVE_CARD_OPTIONS = {
   contentStyle: { backgroundColor: "transparent" },
 };
 
+const PREDICTIVE_FADE_OPTIONS = {
+  presentation: "transparentModal" as const,
+  animation: "fade" as const,
+  contentStyle: { backgroundColor: "transparent" },
+};
+
 const MINI_PLAYER_HIDDEN_ROUTES = new Set<keyof GraceRootStackParamList>([
   "NowPlaying",
   "Search",
@@ -143,6 +150,17 @@ export function RootNavigator({
     }
   };
 
+  const nowPlayingBaseDark =
+    state.themeId === "material-you"
+      ? (state.materialYouPalettes?.dark ?? getNativeThemeTokens("t3-code", "dark"))
+      : getNativeThemeTokens(state.themeId, "dark");
+  const nowPlayingOverlayTokens =
+    state.songPalette !== null
+      ? buildSongTintedThemeTokens(nowPlayingBaseDark, state.songPalette, "dark")
+      : nowPlayingBaseDark;
+  const dialogTokens = currentRouteName === "NowPlaying" ? nowPlayingOverlayTokens : tokens;
+  const actionSheetTokens = actionFromNowPlaying ? nowPlayingOverlayTokens : tokens;
+
   return (
     <View className="flex-1 bg-canvas">
       <View className="flex-1">
@@ -187,7 +205,7 @@ export function RootNavigator({
           <Stack.Screen
             name="Search"
             component={PredictiveSearchScreen}
-            options={PREDICTIVE_CARD_OPTIONS}
+            options={PREDICTIVE_FADE_OPTIONS}
           />
           <Stack.Screen
             name="UpNext"
@@ -242,12 +260,12 @@ export function RootNavigator({
 
       {showMiniPlayer ? (
         <MiniPlayer
+          controller={controller}
           track={state.currentTrack}
           serverUrl={state.serverUrl}
           authToken={state.authToken}
           tokens={tokens}
           isPlaying={isPlaying}
-          positionMs={state.playback.positionMs}
           durationMs={state.playback.durationMs || state.currentTrack?.durationMs || 0}
           bottomInset={insets.bottom}
           canNext={canNext}
@@ -273,7 +291,7 @@ export function RootNavigator({
         visible={sleepTimerOpen}
         mode={state.sleepTimerMode}
         currentMinutes={state.sleepTimerMinutes}
-        tokens={tokens}
+        tokens={dialogTokens}
         onSelect={(setting, options) => controller.setSleepTimer(setting, options)}
         onClose={onCloseSleepTimer}
       />
@@ -281,7 +299,7 @@ export function RootNavigator({
       <PlaybackSpeedDialog
         visible={speedOpen}
         playbackRate={state.playbackRate}
-        tokens={tokens}
+        tokens={dialogTokens}
         onSelectRate={(rate) => controller.setPlaybackRate(rate)}
         onClose={onCloseSpeed}
       />
@@ -289,7 +307,7 @@ export function RootNavigator({
       <LyricsOffsetDialog
         visible={lyricsOffsetOpen}
         offsetMs={state.lyricsOffsetMs}
-        tokens={tokens}
+        tokens={dialogTokens}
         onSetOffsetMs={(offsetMs) => controller.setLyricsOffsetMs(offsetMs)}
         onClose={onCloseLyricsOffset}
       />
@@ -300,7 +318,7 @@ export function RootNavigator({
         lyricsOffsetMs={state.lyricsOffsetMs}
         isFavorite={actionTrack !== null && state.favoriteIds.has(actionTrack.id)}
         isPinned={actionTrack !== null && state.pinnedTrackIds.has(actionTrack.id)}
-        tokens={tokens}
+        tokens={actionSheetTokens}
         bottomInset={insets.bottom}
         onClose={onCloseActionTrack}
         onPlayNext={(track) => void controller.playNextInQueue(track)}

@@ -41,7 +41,7 @@ export function ListSection({
       </View>
 
       {footer !== undefined ? (
-        <Text className="px-4 text-xs leading-[17px] text-ink-muted">{footer}</Text>
+        <Text className="font-grace px-4 text-xs leading-[17px] text-ink-muted">{footer}</Text>
       ) : null}
     </View>
   );
@@ -80,7 +80,9 @@ export function ListRow({
 }: ListRowProps) {
   const content = (
     <View>
-      {showDivider ? <View className="ml-14 h-[0.5px] bg-edge" /> : null}
+      {showDivider ? (
+        <View className={cn("h-[0.5px] bg-edge", leading !== undefined ? "ml-14" : "ml-4")} />
+      ) : null}
       <View className="min-h-[56px] flex-row items-center px-4 py-3" style={{ gap: 14 }}>
         {leading !== undefined ? (
           <View className="w-6 shrink-0 items-center justify-center">{leading}</View>
@@ -97,14 +99,14 @@ export function ListRow({
             {title}
           </Text>
           {subtitle !== undefined ? (
-            <Text numberOfLines={2} className="mt-0.5 text-xs text-ink-muted">
+            <Text numberOfLines={2} className="font-grace mt-0.5 text-xs text-ink-muted">
               {subtitle}
             </Text>
           ) : null}
         </View>
 
         {value !== undefined ? (
-          <Text numberOfLines={1} className="max-w-[42%] text-sm text-ink-secondary">
+          <Text numberOfLines={1} className="font-grace max-w-[58%] text-sm text-ink-secondary">
             {value}
           </Text>
         ) : null}
@@ -162,9 +164,10 @@ export function ListSwitchRow({
       tokens={tokens}
       trailing={
         <Switch
+          accessibilityLabel={title}
           value={value}
           onValueChange={onValueChange}
-          trackColor={{ false: tokens.borderStrong, true: tokens.accent }}
+          trackColor={{ false: tokens.inkMuted, true: tokens.accent }}
           thumbColor="#ffffff"
         />
       }

@@ -223,8 +223,13 @@ const make = Effect.gen(function* () {
           },
         });
       }
-      const whole = bun.file(resolved).slice(0, sizeBytes);
-      return HttpServerResponse.raw(whole, {
+      // When the request carried a Range header that If-Range rejected, return a
+      // ReadableStream so Bun.serve does not re-apply Range slicing automatically.
+      const wholeBody =
+        input.rangeHeader !== undefined
+          ? bun.file(resolved).stream()
+          : bun.file(resolved).slice(0, sizeBytes);
+      return HttpServerResponse.raw(wholeBody, {
         status: 200,
         headers: {
           ...baseHeaders,

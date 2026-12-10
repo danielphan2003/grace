@@ -1,5 +1,6 @@
 import { useIsFocused } from "@react-navigation/native";
 import { createContext, use, type ReactNode } from "react";
+import { View } from "react-native";
 import Animated, {
   Extrapolation,
   interpolate,
@@ -30,7 +31,7 @@ export function PredictiveBackProvider({
 /**
  * Wraps pushed navigation screens so Android 14-17 predictive back gestures
  * smoothly shrink, shift, and round the active screen while revealing the
- * live previous screen underneath.
+ * live previous screen behind a subtle depth scrim.
  */
 export function PredictiveBackScene({
   children,
@@ -46,6 +47,15 @@ export function PredictiveBackScene({
   const progress = ctx?.progress ?? fallbackProgress;
   const edge = ctx?.edge ?? fallbackEdge;
 
+  const scrimStyle = useAnimatedStyle(
+    () => ({
+      opacity: isFocused
+        ? interpolate(progress.value, [0, 0.05, 1], [0, 0.24, 0.08], Extrapolation.CLAMP)
+        : 0,
+    }),
+    [isFocused],
+  );
+
   const animatedStyle = useAnimatedStyle(() => {
     if (!isFocused) {
       return {
@@ -55,10 +65,9 @@ export function PredictiveBackScene({
     }
     const p = progress.value;
     const scale = interpolate(p, [0, 1], [1, 0.9], Extrapolation.CLAMP);
-    // Swipe from left edge (0) nudges card right; swipe from right edge (1) nudges card left.
     const direction = edge.value === 1 ? -1 : 1;
     const translateX = direction * interpolate(p, [0, 1], [0, 22], Extrapolation.CLAMP);
-    const borderRadius = interpolate(p, [0, 0.08, 1], [0, 18, 28], Extrapolation.CLAMP);
+    const borderRadius = interpolate(p, [0, 0.06, 1], [0, 18, 28], Extrapolation.CLAMP);
     return {
       transform: [{ translateX }, { scale }],
       borderRadius,
@@ -66,22 +75,38 @@ export function PredictiveBackScene({
   }, [isFocused]);
 
   return (
-    <Animated.View
-      style={[
-        {
-          flex: 1,
-          backgroundColor,
-          overflow: "hidden",
-          shadowColor: "#000000",
-          shadowOffset: { width: 0, height: 10 },
-          shadowOpacity: 0.3,
-          shadowRadius: 20,
-          elevation: 16,
-        },
-        animatedStyle,
-      ]}
-    >
-      {children}
-    </Animated.View>
+    <View style={{ flex: 1 }}>
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          {
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "#000000",
+          },
+          scrimStyle,
+        ]}
+      />
+      <Animated.View
+        style={[
+          {
+            flex: 1,
+            backgroundColor,
+            overflow: "hidden",
+            shadowColor: "#000000",
+            shadowOffset: { width: 0, height: 10 },
+            shadowOpacity: 0.34,
+            shadowRadius: 22,
+            elevation: 16,
+          },
+          animatedStyle,
+        ]}
+      >
+        {children}
+      </Animated.View>
+    </View>
   );
 }

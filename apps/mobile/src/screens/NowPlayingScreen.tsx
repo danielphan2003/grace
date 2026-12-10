@@ -19,7 +19,7 @@ import {
   SkipForward,
   SlidersHorizontal,
 } from "lucide-react-native";
-import { useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { Dimensions, Pressable, Text, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
@@ -61,6 +61,7 @@ export function NowPlayingScreen() {
     openLyricsOffset,
   } = useGraceApp();
 
+  const clock = useSyncExternalStore(controller.subscribeClock, controller.getClockSnapshot);
   const [lyricsVisible, setLyricsVisible] = useState(false);
   const [heroBounds, setHeroBounds] = useState<{
     readonly width: number;
@@ -68,28 +69,46 @@ export function NowPlayingScreen() {
   }>({ width: 0, height: 0 });
 
   const translateY = useSharedValue(0);
+  const playRadius = useSharedValue(state.playback.state === "playing" ? 20 : 32);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- springs play/pause button between circle (paused) and Material 3 squircle (playing)
+  useEffect(() => {
+    playRadius.value = withSpring(state.playback.state === "playing" ? 20 : 32, {
+      damping: 18,
+      stiffness: 260,
+    });
+  }, [playRadius, state.playback.state]);
+
+  const playButtonRadiusStyle = useAnimatedStyle(() => ({
+    borderRadius: playRadius.value,
+  }));
 
   const dismissScreen = () => {
     navigation.goBack();
   };
 
-  const pullDownGesture = Gesture.Pan()
-    .activeOffsetY([14, 999])
-    .failOffsetX([-20, 20])
-    .onUpdate((event) => {
-      translateY.value = Math.max(0, event.translationY);
-    })
-    .onEnd((event) => {
-      if (event.translationY > 110 || event.velocityY > 750) {
-        translateY.value = withTiming(420, { duration: 160 }, (finished) => {
-          if (finished) {
-            runOnJS(dismissScreen)();
-          }
-        });
-      } else {
-        translateY.value = withSpring(0, { damping: 22, stiffness: 280 });
-      }
-    });
+  const makePullDownGesture = () =>
+    Gesture.Pan()
+      .activeOffsetY(8)
+      .failOffsetY(-14)
+      .failOffsetX([-28, 28])
+      .onUpdate((event) => {
+        translateY.value = Math.max(0, event.translationY);
+      })
+      .onEnd((event) => {
+        if (event.translationY > 80 || event.velocityY > 550) {
+          translateY.value = withTiming(420, { duration: 160 }, (finished) => {
+            if (finished) {
+              runOnJS(dismissScreen)();
+            }
+          });
+        } else {
+          translateY.value = withSpring(0, { damping: 22, stiffness: 280 });
+        }
+      });
+
+  const headerPullDownGesture = makePullDownGesture();
+  const artworkPullDownGesture = makePullDownGesture();
 
   const containerAnimatedStyle = useAnimatedStyle(() => ({
     transform: [{ translateY: translateY.value }],
@@ -226,7 +245,7 @@ export function NowPlayingScreen() {
         }}
       >
         {/* Whisper-quiet Top Bar (pulls down to dismiss; zero cluttered pills) */}
-        <GestureDetector gesture={pullDownGesture}>
+        <GestureDetector gesture={headerPullDownGesture}>
           <View className="z-10 shrink-0">
             <View className="items-center pt-1.5 pb-0.5">
               <View className="h-1 w-9 rounded-full bg-white/25" />
@@ -276,7 +295,7 @@ export function NowPlayingScreen() {
             >
               <KaraokeLyrics
                 lyrics={state.lyrics}
-                activeLyric={state.activeLyric}
+                activeLyric={clock.activeLyric}
                 accentColor={accentHex}
                 prefs={state.lyricsPrefs}
                 lyricsOffsetMs={state.lyricsOffsetMs}
@@ -285,7 +304,7 @@ export function NowPlayingScreen() {
               />
             </Animated.View>
           ) : (
-            <GestureDetector gesture={pullDownGesture}>
+            <GestureDetector gesture={artworkPullDownGesture}>
               <Animated.View
                 key="artwork-hero"
                 entering={FadeIn.duration(180)}
@@ -357,7 +376,7 @@ export function NowPlayingScreen() {
                 hitSlop={6}
                 className="mt-0.5 self-start active:opacity-75"
               >
-                <Text numberOfLines={1} className="text-xs text-white/55">
+                <Text numberOfLines={1} className="font-grace text-xs text-white/55">
                   {track?.album ?? " "}
                 </Text>
               </Pressable>
@@ -398,7 +417,7 @@ export function NowPlayingScreen() {
           <View className="mt-3">
             <WaveformScrubber
               seed={track?.id ?? "grace-idle"}
-              value={state.playback.positionMs}
+              value={clock.positionMs}
               max={Math.max(1, state.playback.durationMs || track?.durationMs || 1)}
               accentColor={accentHex}
               disabled={track === null}
@@ -406,7 +425,7 @@ export function NowPlayingScreen() {
             />
             <View className="mt-0.5 flex-row items-center justify-between px-1">
               <Text style={TABULAR_NUMS_STYLE} className="font-grace-medium text-3xs text-white/60">
-                {formatDuration(state.playback.positionMs)}
+                {formatDuration(clock.positionMs)}
               </Text>
               {qualityBadge !== null ? (
                 <Pressable
@@ -467,19 +486,30 @@ export function NowPlayingScreen() {
                 impactMedium();
                 controller.togglePlay();
               }}
-              style={{
-                width: 64,
-                height: 64,
-                borderRadius: isPlaying ? 20 : 999,
-                backgroundColor: accentHex,
-              }}
-              className="items-center justify-center active:opacity-90"
+              className="active:opacity-90"
             >
-              {isPlaying ? (
-                <Pause size={26} color={accentOnHex} fill={accentOnHex} />
-              ) : (
-                <Play size={26} color={accentOnHex} fill={accentOnHex} style={{ marginLeft: 2 }} />
-              )}
+              <Animated.View
+                style={[
+                  {
+                    width: 64,
+                    height: 64,
+                    backgroundColor: accentHex,
+                  },
+                  playButtonRadiusStyle,
+                ]}
+                className="items-center justify-center"
+              >
+                {isPlaying ? (
+                  <Pause size={26} color={accentOnHex} fill={accentOnHex} />
+                ) : (
+                  <Play
+                    size={26}
+                    color={accentOnHex}
+                    fill={accentOnHex}
+                    style={{ marginLeft: 2 }}
+                  />
+                )}
+              </Animated.View>
             </Pressable>
 
             <RowPressable

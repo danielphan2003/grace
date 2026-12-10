@@ -97,7 +97,7 @@ export function HomeScreen() {
           {state.query.length > 0 ? (
             <View className="items-center px-4 py-12">
               <Text className="font-grace-bold text-headline text-ink">No matching songs</Text>
-              <Text className="mt-1.5 text-center text-sm text-ink-secondary">
+              <Text className="font-grace mt-1.5 text-center text-sm text-ink-secondary">
                 Clear the active search filter to view your library.
               </Text>
               <RowPressable
@@ -119,7 +119,7 @@ export function HomeScreen() {
               <Text className="text-center font-grace-bold text-2xl tracking-tight text-ink">
                 Your lossless music, anywhere
               </Text>
-              <Text className="mt-2.5 max-w-[300px] text-center text-sm leading-5 text-ink-secondary">
+              <Text className="font-grace mt-2.5 max-w-[300px] text-center text-sm leading-5 text-ink-secondary">
                 Stream FLAC, keep albums offline, and follow synced word-by-word lyrics from your
                 Grace server.
               </Text>
@@ -145,7 +145,7 @@ export function HomeScreen() {
                   className="h-12 flex-row items-center justify-center rounded-full px-4"
                 >
                   <Text className="font-grace-medium text-xs text-ink-muted">
-                    Advanced: Server URL
+                    Advanced: Server URL & token
                   </Text>
                   {advancedOpen ? (
                     <ChevronUp size={15} color={tokens.inkMuted} className="ml-1" />
@@ -171,7 +171,26 @@ export function HomeScreen() {
                         keyboardType="url"
                         placeholder="https://grace.c-137.me"
                         placeholderTextColor={tokens.inkMuted}
-                        style={{ color: tokens.ink }}
+                        selectionColor={tokens.accent}
+                        style={{ color: tokens.ink, fontFamily: "DMSans_400Regular" }}
+                        className="h-12 rounded-2xl bg-elevated px-3.5 text-sm"
+                      />
+                    </View>
+
+                    <View>
+                      <Text className="mb-1.5 font-grace-medium text-xs text-ink-secondary">
+                        Bearer token (optional)
+                      </Text>
+                      <TextInput
+                        value={state.authToken}
+                        onChangeText={(token) => controller.setAuthToken(token)}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        secureTextEntry
+                        placeholder="grc_..."
+                        placeholderTextColor={tokens.inkMuted}
+                        selectionColor={tokens.accent}
+                        style={{ color: tokens.ink, fontFamily: "DMSans_400Regular" }}
                         className="h-12 rounded-2xl bg-elevated px-3.5 text-sm"
                       />
                     </View>
@@ -180,7 +199,13 @@ export function HomeScreen() {
                       accessibilityRole="button"
                       disabled={state.isSyncing}
                       haptic="light"
-                      onPress={() => void controller.syncLibrary()}
+                      onPress={() => {
+                        void controller.syncLibrary({ silent: false }).then(() => {
+                          if (state.authToken.trim().length > 0) {
+                            void controller.connectWebSocket();
+                          }
+                        });
+                      }}
                       className="h-12 flex-row items-center justify-center rounded-full bg-elevated px-4"
                     >
                       <RefreshCw size={15} color={tokens.accent} strokeWidth={2} />
@@ -314,7 +339,7 @@ export function HomeScreen() {
               {/* Songs Heading */}
               <View className="flex-row items-baseline justify-between px-4">
                 <Text className="font-grace-bold text-headline tracking-tight text-ink">Songs</Text>
-                <Text style={TABULAR_NUMS_STYLE} className="text-xs text-ink-muted">
+                <Text style={TABULAR_NUMS_STYLE} className="font-grace text-xs text-ink-muted">
                   {state.tracks.length}
                 </Text>
               </View>

@@ -81,7 +81,7 @@ export function UpNextScreen() {
               <Text
                 numberOfLines={1}
                 style={TABULAR_NUMS_STYLE}
-                className="text-xs text-ink-secondary"
+                className="font-grace text-xs text-ink-secondary"
               >
                 {queue.length > 0
                   ? `${currentPos > 0 ? `${currentPos} of ` : ""}${queue.length} · ${formatTotalQueueDuration(totalMs)}`
@@ -152,7 +152,7 @@ export function UpNextScreen() {
               placeholderTextColor={tokens.inkMuted}
               autoFocus
               style={{ color: tokens.ink }}
-              className="ml-2.5 flex-1 text-sm"
+              className="font-grace ml-2.5 flex-1 text-sm"
             />
             {filterText.length > 0 ? (
               <RowPressable
@@ -181,7 +181,7 @@ export function UpNextScreen() {
         }}
         ListEmptyComponent={
           <View className="items-center py-16">
-            <Text className="text-sm text-ink-secondary">
+            <Text className="font-grace text-sm text-ink-secondary">
               {filterText.length > 0 ? "No matching songs in queue." : "Queue is empty."}
             </Text>
           </View>
@@ -252,10 +252,16 @@ export function UpNextScreen() {
                       </Text>
                     </View>
                     <View className="mt-0.5 flex-row items-center" style={{ gap: 6 }}>
-                      <Text numberOfLines={1} className="shrink text-xs text-ink-secondary">
+                      <Text
+                        numberOfLines={1}
+                        className="font-grace shrink text-xs text-ink-secondary"
+                      >
                         {track.artist}
                       </Text>
-                      <Text style={TABULAR_NUMS_STYLE} className="text-xs text-ink-muted">
+                      <Text
+                        style={TABULAR_NUMS_STYLE}
+                        className="font-grace text-xs text-ink-muted"
+                      >
                         · {formatDuration(track.durationMs)}
                       </Text>
                     </View>

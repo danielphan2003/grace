@@ -233,7 +233,7 @@ export function AlbumDetailScreen() {
                 <ChevronRight size={15} color={tokens.accent} strokeWidth={2.2} />
               </RowPressable>
 
-              <Text style={TABULAR_NUMS_STYLE} className="text-xs text-ink-muted">
+              <Text style={TABULAR_NUMS_STYLE} className="font-grace text-xs text-ink-muted">
                 {album.trackCount} {album.trackCount === 1 ? "song" : "songs"}
               </Text>
 

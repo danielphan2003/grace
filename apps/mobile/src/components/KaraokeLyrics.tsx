@@ -186,7 +186,7 @@ export function KaraokeLyrics({
                     color: isActive ? "rgba(255, 255, 255, 0.72)" : "rgba(255, 255, 255, 0.38)",
                     fontStyle: "italic",
                   }}
-                  className="mt-0.5 text-2xs"
+                  className="font-grace mt-0.5 text-2xs"
                 >
                   {line.translation}
                 </Text>

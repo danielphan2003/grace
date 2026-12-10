@@ -25,6 +25,7 @@ export interface GracePlayerState {
   readonly audio: AudioEngineSnapshot;
   readonly cachedTrackCount: number;
   readonly cachedBytes: number;
+  readonly cachedTrackIds: ReadonlySet<TrackId>;
   readonly cacheStorageMode: "opfs" | "memory";
   readonly wsStatus: "connecting" | "live" | "offline";
   readonly queueRevision: number;
@@ -70,6 +71,7 @@ class GracePlayerStore {
       audio: this.engine.getSnapshot(),
       cachedTrackCount: 0,
       cachedBytes: 0,
+      cachedTrackIds: new Set<TrackId>(),
       cacheStorageMode: this.cache.getStorageMode(),
       wsStatus: "connecting",
       queueRevision: 0,
@@ -226,6 +228,7 @@ class GracePlayerStore {
       activeLyric,
       cachedTrackCount: this.cache.getCachedCount(),
       cachedBytes: this.cache.getCachedBytes(),
+      cachedTrackIds: this.cache.getCachedTrackIds(),
       cacheStorageMode: this.cache.getStorageMode(),
     });
     this.ensureKaraokeLoop();
@@ -327,6 +330,7 @@ class GracePlayerStore {
       this.setState({
         cachedTrackCount: this.cache.getCachedCount(),
         cachedBytes: this.cache.getCachedBytes(),
+        cachedTrackIds: this.cache.getCachedTrackIds(),
         cacheStorageMode: this.cache.getStorageMode(),
       });
     });

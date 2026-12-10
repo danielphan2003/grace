@@ -115,8 +115,9 @@ try {
 
   await page.goto(origin, { waitUntil: "networkidle" });
 
-  // Verify live WebSocket connection and empty initial library state.
-  await page.getByText("Live sync").waitFor({ state: "visible", timeout: 10_000 });
+  // Verify live WebSocket connection via the quiet topbar status popover and empty initial library state.
+  const statusTrigger = page.getByRole("button", { name: /Library and sync status: Live sync/u });
+  await statusTrigger.waitFor({ state: "visible", timeout: 10_000 });
   await page.getByRole("button", { name: "Scan music folder" }).click();
 
   // Verify both real FLAC fixtures appear after scanning.
@@ -142,6 +143,14 @@ try {
   await page.getByText("hoshi o kiku").waitFor({ state: "visible", timeout: 10_000 });
   await page.getByText("listening to the stars").waitFor({ state: "visible", timeout: 10_000 });
   await page.getByText(/2 cached/u).waitFor({ state: "visible", timeout: 10_000 });
+
+  // Verify zero horizontal overflow on desktop.
+  const desktopOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  if (desktopOverflow > 1) {
+    throw new Error(`Desktop horizontal overflow detected: ${desktopOverflow}px`);
+  }
 
   // Cycle ReplayGain toggle.
   const rgButton = page.getByRole("button", { name: /ReplayGain: track/u });

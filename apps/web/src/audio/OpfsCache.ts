@@ -73,6 +73,10 @@ export class OpfsAudioCache {
     return this.records.has(trackId);
   }
 
+  getCachedTrackIds(): ReadonlySet<TrackId> {
+    return new Set(this.records.keys());
+  }
+
   private snapshotEntries(): ReadonlyArray<CachedTrackEntry> {
     const out: Array<CachedTrackEntry> = [];
     for (const record of this.records.values()) {

@@ -1,401 +1,179 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans:
+    "Inter Variable", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Newsreader Variable", "Iowan Old Style", Georgia, "Noto Serif JP", serif;
+  --text-2xs: 0.6875rem;
+  --text-2xs--line-height: 1rem;
+  --text-3xs: 0.625rem;
+  --text-3xs--line-height: 0.875rem;
+  --color-canvas: var(--grace-canvas);
+  --color-deck: var(--grace-deck);
+  --color-surface: var(--grace-surface);
+  --color-elevated: var(--grace-elevated);
+  --color-ink: var(--grace-ink);
+  --color-ink-secondary: var(--grace-ink-secondary);
+  --color-ink-muted: var(--grace-ink-muted);
+  --color-amber-accent: var(--grace-amber);
+  --color-amber-ink: var(--grace-amber-ink);
+  --color-duet: var(--grace-duet);
+  --color-live: var(--grace-live);
+}
+
 :root {
   color-scheme: dark;
-  --bg-room: #0c0e11;
-  --bg-deck: #13161b;
-  --bg-elevated: #1b2028;
-  --border-hairline: #242a34;
-  --ink-primary: #f2eee6;
-  --ink-muted: #939ba8;
-  --accent-amber: #e2a94b;
-  --font-display: "Newsreader", "Iowan Old Style", Georgia, "Noto Serif JP", serif;
-  --font-ui: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  background-color: var(--bg-room);
-  color: var(--ink-primary);
-  font-family: var(--font-ui);
+  /* Warm obsidian listening-room neutrals (zero cool blue-gray washout). */
+  --grace-canvas: #0b0a09;
+  --grace-deck: color-mix(in oklab, #12100e 97%, #fff3e0);
+  --grace-surface: color-mix(in oklab, #181512 96%, #fff3e0);
+  --grace-elevated: color-mix(in oklab, #221d18 95%, #fff3e0);
+  --grace-border: rgb(255 234 210 / 9%);
+  --grace-border-strong: rgb(255 234 210 / 16%);
+  --grace-ink: #f3ede2;
+  --grace-ink-secondary: #b8aea0;
+  --grace-ink-muted: #867d72;
+  --grace-amber: #eca944;
+  --grace-amber-ink: #110e0b;
+  --grace-duet: #e39d86;
+  --grace-live: #44cf8e;
+  --grace-stage-tint: rgba(236, 169, 68, 0.24);
+  --surface-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.035'/%3E%3C/svg%3E");
 }
 
-* {
-  box-sizing: border-box;
-}
-
-body {
-  margin: 0;
-  min-height: 100vh;
-  background: var(--bg-room);
-  color: var(--ink-primary);
-}
-
-.grace-app {
-  display: grid;
-  grid-template-rows: auto 1fr auto;
-  min-height: 100vh;
-}
-
-.grace-topbar {
-  display: flex;
-  align-items: center;
-  gap: 1rem;
-  padding: 0.9rem 1.5rem;
-  border-bottom: 1px solid var(--border-hairline);
-  background: var(--bg-deck);
-}
-
-.grace-brand {
-  display: flex;
-  align-items: center;
-  gap: 0.55rem;
-}
-
-.grace-brand-mark {
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  background: var(--accent-amber);
-}
-
-.grace-brand-name {
-  font-family: var(--font-display);
-  font-size: 1.35rem;
-  letter-spacing: 0.01em;
-}
-
-.grace-search {
-  flex: 1;
-  max-width: 440px;
-}
-
-.grace-search input {
-  width: 100%;
-  padding: 0.5rem 0.85rem;
-  border-radius: 8px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-room);
-  color: var(--ink-primary);
-  font: inherit;
-}
-
-.grace-topbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  margin-left: auto;
-}
-
-.grace-pill {
-  font-size: 0.82rem;
-  color: var(--ink-muted);
-  font-variant-numeric: tabular-nums;
-  padding: 0.3rem 0.6rem;
-  border-radius: 999px;
-  background: var(--bg-elevated);
-}
-
-.grace-pill[data-status="live"] {
-  color: var(--accent-amber);
-}
-
-.grace-button {
-  font: inherit;
-  font-size: 0.88rem;
-  padding: 0.45rem 0.85rem;
-  border-radius: 8px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-elevated);
-  color: var(--ink-primary);
-  cursor: pointer;
-}
-
-.grace-button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.grace-button-primary {
-  background: var(--accent-amber);
-  border-color: var(--accent-amber);
-  color: #101216;
-  font-weight: 600;
-}
-
-.grace-workspace {
-  display: grid;
-  grid-template-columns: minmax(320px, 1.15fr) minmax(320px, 1fr);
-  min-height: 0;
-}
-
-.grace-library {
-  padding: 1.5rem;
-  border-right: 1px solid var(--border-hairline);
-  overflow-y: auto;
-}
-
-.grace-library-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  margin-bottom: 1rem;
-}
-
-.grace-heading {
-  font-family: var(--font-display);
-  font-size: 1.7rem;
-  font-weight: 400;
-  margin: 0;
-}
-
-.grace-count {
-  color: var(--ink-muted);
-  font-size: 0.88rem;
-  font-variant-numeric: tabular-nums;
-}
-
-.grace-notice {
-  margin: 0 0 1rem;
-  padding: 0.6rem 0.85rem;
-  border-radius: 8px;
-  background: var(--bg-elevated);
-  color: var(--ink-muted);
-  font-size: 0.88rem;
-}
-
-.grace-empty {
-  padding: 3rem 1rem;
-  text-align: center;
-  color: var(--ink-muted);
-}
-
-.grace-track-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-}
-
-.grace-track-row {
-  width: 100%;
-  display: grid;
-  grid-template-columns: 40px 1fr auto auto;
-  align-items: center;
-  gap: 0.85rem;
-  padding: 0.55rem 0.7rem;
-  border: 1px solid transparent;
-  border-radius: 10px;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  font: inherit;
-  cursor: pointer;
-}
-
-.grace-track-row:hover {
-  background: var(--bg-deck);
-}
-
-.grace-track-row[data-active="true"] {
-  background: var(--bg-elevated);
-  border-color: var(--border-hairline);
-}
-
-.grace-thumb {
-  width: 40px;
-  height: 40px;
-  border-radius: 6px;
-  object-fit: cover;
-  background: var(--bg-deck);
-}
-
-.grace-track-main {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.grace-track-title {
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.grace-track-row[data-active="true"] .grace-track-title {
-  color: var(--accent-amber);
-}
-
-.grace-track-sub {
-  font-size: 0.84rem;
-  color: var(--ink-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.grace-track-tech,
-.grace-track-duration {
-  font-size: 0.82rem;
-  color: var(--ink-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.grace-stage {
-  padding: 2rem 2.25rem;
-  display: flex;
-  flex-direction: column;
-  gap: 2rem;
-  overflow-y: auto;
-  background: radial-gradient(circle at top right, #1b1f27 0%, var(--bg-room) 65%);
-}
-
-.grace-stage-idle {
-  margin: auto;
-  text-align: center;
-}
-
-.grace-stage-prompt {
-  font-family: var(--font-display);
-  font-size: 1.5rem;
-  color: var(--ink-muted);
-}
-
-.grace-sleeve-block {
-  display: flex;
-  align-items: center;
-  gap: 1.5rem;
-}
-
-.grace-sleeve {
-  width: 140px;
-  height: 140px;
-  border-radius: 12px;
-  object-fit: cover;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-hairline);
-  flex-shrink: 0;
-}
-
-.grace-now-title {
-  font-family: var(--font-display);
-  font-size: 2rem;
-  font-weight: 400;
-  line-height: 1.12;
-  margin: 0 0 0.35rem;
-}
-
-.grace-now-artist {
-  margin: 0;
-  font-size: 1rem;
-}
-
-.grace-now-album {
-  margin: 0.2rem 0 0;
-  font-size: 0.9rem;
-  color: var(--ink-muted);
-}
-
-.grace-karaoke {
-  display: flex;
-  flex-direction: column;
-  gap: 1.35rem;
-}
-
-.grace-karaoke-empty {
-  color: var(--ink-muted);
-}
-
-.grace-lyric-line {
-  opacity: 0.45;
-  transition: opacity 140ms ease-out;
-}
-
-.grace-lyric-line[data-active="true"] {
-  opacity: 1;
-}
-
-.grace-lyric-line[data-past="true"] {
-  opacity: 0.62;
-}
-
-.grace-lyric-line[data-voice="duet"] {
-  text-align: right;
-}
-
-.grace-lyric-line[data-voice="background"] {
-  font-size: 0.85em;
-  opacity: 0.55;
-}
-
-.grace-lyric-text {
-  font-family: var(--font-display);
-  font-size: 1.75rem;
-  line-height: 1.3;
-  margin: 0;
-}
-
-.grace-lyric-word[data-word-state="singing"],
-.grace-lyric-word[data-word-state="sung"] {
-  color: var(--accent-amber);
-}
-
-.grace-lyric-romanization {
-  margin: 0.25rem 0 0;
-  font-size: 0.92rem;
-  color: var(--ink-primary);
-  opacity: 0.8;
-}
-
-.grace-lyric-translation {
-  margin: 0.15rem 0 0;
-  font-size: 0.86rem;
-  color: var(--ink-muted);
-}
-
-.grace-deck {
-  display: grid;
-  grid-template-columns: auto 1fr auto;
-  align-items: center;
-  gap: 1.25rem;
-  padding: 0.9rem 1.5rem;
-  border-top: 1px solid var(--border-hairline);
-  background: var(--bg-deck);
-}
-
-.grace-deck-controls,
-.grace-deck-right {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-}
-
-.grace-scrubber {
-  display: grid;
-  grid-template-columns: auto 1fr auto;
-  align-items: center;
-  gap: 0.75rem;
-}
-
-.grace-scrubber input,
-.grace-volume input {
-  accent-color: var(--accent-amber);
-}
-
-.grace-time {
-  font-size: 0.82rem;
-  color: var(--ink-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-@media (max-width: 860px) {
-  .grace-workspace {
-    grid-template-columns: 1fr;
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: var(--grace-border);
   }
 
-  .grace-library {
-    border-right: none;
-    border-bottom: 1px solid var(--border-hairline);
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: var(--grace-canvas);
+    color: var(--grace-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
   }
 
-  .grace-deck {
-    grid-template-columns: 1fr;
+  /* Match T3 Code's refined lighter icon stroke globally while allowing explicit overrides. */
+  svg.lucide[stroke-width="2"] {
+    stroke-width: 1.75;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--grace-amber);
+    outline-offset: -2px;
+  }
+}
+
+.grace-chrome-surface {
+  background-color: var(--grace-deck);
+  background-image: var(--surface-grain);
+}
+
+.grace-library-backdrop {
+  background:
+    radial-gradient(
+      ellipse 95% 48% at 22% 0%,
+      color-mix(in srgb, var(--grace-stage-tint) 42%, transparent),
+      transparent 72%
+    ),
+    linear-gradient(180deg, #13100d 0%, #0b0a09 42%, #0a0908 100%);
+}
+
+.grace-glass-surface {
+  background-color: color-mix(in oklab, var(--grace-elevated) 92%, transparent);
+  backdrop-filter: blur(22px) saturate(145%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 240 220 / 9%),
+    0 24px 64px rgb(0 0 0 / 72%);
+}
+
+@supports not (backdrop-filter: blur(1px)) {
+  .grace-glass-surface {
+    background-color: var(--grace-elevated);
+  }
+}
+
+.grace-scroll-fade {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    black 20px,
+    black calc(100% - 26px),
+    transparent 100%
+  );
+  scrollbar-width: thin;
+  scrollbar-color: rgb(255 234 210 / 16%) transparent;
+}
+
+.grace-stage-backdrop {
+  background:
+    radial-gradient(ellipse 95% 65% at 72% 4%, var(--grace-stage-tint), transparent 70%),
+    radial-gradient(
+      ellipse 75% 55% at 22% 85%,
+      color-mix(in srgb, var(--grace-stage-tint) 55%, transparent),
+      transparent 75%
+    ),
+    linear-gradient(180deg, #16120e 0%, #0d0b0a 48%, #0a0908 100%);
+}
+
+.grace-word-sweep {
+  background-image: linear-gradient(
+    90deg,
+    var(--grace-amber) 0%,
+    var(--grace-amber) var(--word-pct, 0%),
+    #e8e0d2 var(--word-pct, 0%),
+    #e8e0d2 100%
+  );
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 14px rgba(236, 169, 68, 0.28));
+}
+
+.grace-word-sweep-duet {
+  background-image: linear-gradient(
+    90deg,
+    var(--grace-duet) 0%,
+    var(--grace-duet) var(--word-pct, 0%),
+    #e8e0d2 var(--word-pct, 0%),
+    #e8e0d2 100%
+  );
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 14px rgba(227, 157, 134, 0.28));
+}
+
+.grace-sung-glow {
+  text-shadow: 0 0 18px rgba(236, 169, 68, 0.34);
+}
+
+.grace-duet-glow {
+  text-shadow: 0 0 18px rgba(227, 157, 134, 0.34);
+}
+
+@keyframes grace-eq {
+  0%,
+  100% {
+    transform: scaleY(0.42);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

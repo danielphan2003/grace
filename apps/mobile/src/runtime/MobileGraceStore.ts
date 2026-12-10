@@ -389,6 +389,19 @@ export class MobileGraceController {
     }
   }
 
+  seekTo(positionMs: number): void {
+    const clamped = Math.max(0, positionMs);
+    this.deps.audio.seekTo(clamped);
+    const activeLyric =
+      this.state.lyrics !== null
+        ? findActiveLyricPosition(this.state.lyrics, clamped)
+        : EMPTY_LYRIC;
+    this.setState({
+      playback: { ...this.state.playback, positionMs: clamped },
+      activeLyric,
+    });
+  }
+
   cycleReplayGain(): void {
     const order: ReadonlyArray<ReplayGainMode> = ["track", "album", "off"];
     const next = order[(order.indexOf(this.state.replayGainMode) + 1) % order.length] ?? "track";

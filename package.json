@@ -21,7 +21,8 @@
     "test": "vp test run",
     "test:bun-smoke": "pnpm --filter @grace/server test:bun-smoke",
     "test:e2e": "node scripts/e2e-vertical-slice.ts",
-    "typecheck": "pnpm -r --workspace-concurrency=4 typecheck"
+    "typecheck": "pnpm -r --workspace-concurrency=4 typecheck",
+    "ui:snapshots": "node scripts/ui-snapshots.ts"
   },
   "devDependencies": {
     "@effect/language-service": "catalog:",

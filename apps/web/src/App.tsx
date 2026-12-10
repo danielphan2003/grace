@@ -1,288 +1,299 @@
-import { useSyncExternalStore } from "react";
+import { Disc3, Search, X } from "lucide-react";
+import { type CSSProperties, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { gracePlayerStore } from "./audio/GracePlayerStore.ts";
 import type { ReplayGainMode } from "./audio/WebAudioEngine.ts";
-
-const formatDuration = (ms: number): string => {
-  const totalSeconds = Math.max(0, Math.floor(ms / 1_000));
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${minutes}:${String(seconds).padStart(2, "0")}`;
-};
-
-const formatMegabytes = (bytes: number): string => {
-  if (bytes === 0) return "0 MB";
-  const mb = bytes / (1024 * 1024);
-  return mb < 0.1 ? `${Math.round(bytes / 1024)} KB` : `${mb.toFixed(1)} MB`;
-};
+import { KaraokeStage } from "./components/KaraokeStage.tsx";
+import { MobileStageSheet } from "./components/MobileStageSheet.tsx";
+import { TrackRow } from "./components/TrackRow.tsx";
+import { TransportDeck } from "./components/TransportDeck.tsx";
+import { Button } from "./components/ui/Button.tsx";
+import { StatusPopover } from "./components/ui/StatusPopover.tsx";
+import { cn } from "./lib/cn.ts";
+import { DEFAULT_STAGE_TINT } from "./lib/coverTint.ts";
 
 const REPLAY_GAIN_CYCLE: ReadonlyArray<ReplayGainMode> = ["track", "album", "off"];
 
 export function App() {
   const state = useSyncExternalStore(gracePlayerStore.subscribe, gracePlayerStore.getSnapshot);
-  const currentTrack = state.currentTrack;
-  const activeLineIndex = state.activeLyric.lineIndex;
-  const activeWordIndex = state.activeLyric.wordIndex;
+  const [stageFocused, setStageFocused] = useState(false);
+  const [mobileStageOpen, setMobileStageOpen] = useState(false);
+  const [tintByCover, setTintByCover] = useState<{
+    readonly hash: string;
+    readonly tint: string;
+  } | null>(null);
+  const desktopSearchRef = useRef<HTMLInputElement | null>(null);
 
-  const nextReplayGain = (): ReplayGainMode => {
+  const currentTrack = state.currentTrack;
+  const activeStageTint =
+    currentTrack?.coverHash !== undefined && tintByCover?.hash === currentTrack.coverHash
+      ? tintByCover.tint
+      : DEFAULT_STAGE_TINT;
+
+  const cycleReplayGain = () => {
     const idx = REPLAY_GAIN_CYCLE.indexOf(state.audio.replayGainMode);
-    return REPLAY_GAIN_CYCLE[(idx + 1) % REPLAY_GAIN_CYCLE.length] ?? "track";
+    const next = REPLAY_GAIN_CYCLE[(idx + 1) % REPLAY_GAIN_CYCLE.length] ?? "track";
+    gracePlayerStore.setReplayGainMode(next);
   };
 
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- attaches and cleans up global window keyboard shortcuts while mounted
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const isEditable =
+        target !== null &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        desktopSearchRef.current?.focus();
+        return;
+      }
+
+      if (event.key === "/" && !isEditable) {
+        event.preventDefault();
+        desktopSearchRef.current?.focus();
+        return;
+      }
+
+      if (event.key === " " && !isEditable && target?.tagName !== "BUTTON") {
+        event.preventDefault();
+        gracePlayerStore.togglePlay();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
+  const trackCountLabel =
+    state.stats !== null
+      ? `${state.stats.trackCount} ${state.stats.trackCount === 1 ? "track" : "tracks"}`
+      : `${state.tracks.length} ${state.tracks.length === 1 ? "track" : "tracks"}`;
+
+  const albumCountLabel =
+    state.stats !== null && state.stats.albumCount > 0
+      ? ` · ${state.stats.albumCount} ${state.stats.albumCount === 1 ? "album" : "albums"}`
+      : "";
+
   return (
-    <div className="grace-app">
-      <header className="grace-topbar">
-        <div className="grace-brand">
-          <span className="grace-brand-mark" aria-hidden="true" />
-          <span className="grace-brand-name">Grace</span>
+    <div
+      style={{ "--grace-stage-tint": activeStageTint } as CSSProperties}
+      className="flex h-dvh w-full flex-col overflow-hidden bg-canvas text-ink"
+    >
+      {/* Topbar */}
+      <header className="grace-chrome-surface shrink-0 border-b border-white/[0.08] px-4 md:px-5">
+        <div className="flex h-14 items-center justify-between gap-3">
+          <div className="flex shrink-0 items-center gap-2.5">
+            <span
+              aria-hidden="true"
+              className="flex h-7 w-7 items-center justify-center rounded-full bg-amber-accent text-amber-ink shadow-[0_0_16px_rgba(236,169,68,0.38)]"
+            >
+              <Disc3 className="h-4 w-4" />
+            </span>
+            <span className="font-serif text-[1.28rem] font-medium tracking-[-0.02em] text-ink">
+              Grace
+            </span>
+          </div>
+
+          {/* Desktop centered search */}
+          <label
+            className="relative hidden w-full max-w-md items-center md:flex"
+            aria-label="Search library"
+          >
+            <Search
+              aria-hidden="true"
+              className="pointer-events-none absolute left-3.5 h-4 w-4 text-ink-muted"
+            />
+            <input
+              ref={desktopSearchRef}
+              type="search"
+              value={state.query}
+              onChange={(event) => void gracePlayerStore.refreshLibrary(event.target.value)}
+              placeholder="Search tracks, artists, albums"
+              className="h-9 w-full rounded-full border border-white/[0.1] bg-surface/90 pl-10 pr-12 text-sm text-ink placeholder:text-ink-muted transition-colors focus:border-amber-accent/55 focus:bg-elevated focus:outline-none"
+            />
+            {state.query.length > 0 ? (
+              <button
+                type="button"
+                aria-label="Clear search"
+                onClick={() => void gracePlayerStore.refreshLibrary("")}
+                className="absolute right-2 flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-ink-muted hover:bg-white/[0.08] hover:text-ink"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            ) : (
+              <kbd className="pointer-events-none absolute right-3 rounded border border-white/[0.11] bg-white/[0.04] px-1.5 py-0.5 font-sans text-3xs font-medium text-ink-muted">
+                /
+              </kbd>
+            )}
+          </label>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <StatusPopover
+              state={state}
+              onTriggerScan={() => void gracePlayerStore.triggerScan()}
+            />
+          </div>
         </div>
 
-        <label className="grace-search" aria-label="Search library">
-          <input
-            type="search"
-            value={state.query}
-            onChange={(event) => void gracePlayerStore.refreshLibrary(event.target.value)}
-            placeholder="Search tracks, artists, albums"
-          />
-        </label>
-
-        <div className="grace-topbar-actions">
-          <span className="grace-pill" data-status={state.wsStatus}>
-            {state.wsStatus === "live" ? "Live sync" : "Offline cache"}
-          </span>
-          <span className="grace-pill">
-            {state.cachedTrackCount} cached ({formatMegabytes(state.cachedBytes)})
-          </span>
-          <button
-            type="button"
-            className="grace-button"
-            disabled={state.isScanning}
-            onClick={() => void gracePlayerStore.triggerScan()}
-          >
-            {state.isScanning ? "Scanning..." : "Scan library"}
-          </button>
+        {/* Mobile dedicated full-width search bar (never clips placeholder) */}
+        <div className="pb-3 md:hidden">
+          <label className="relative flex w-full items-center" aria-label="Search library">
+            <Search
+              aria-hidden="true"
+              className="pointer-events-none absolute left-3.5 h-4 w-4 text-ink-muted"
+            />
+            <input
+              type="search"
+              value={state.query}
+              onChange={(event) => void gracePlayerStore.refreshLibrary(event.target.value)}
+              placeholder="Search tracks, artists, albums"
+              className="h-10 w-full rounded-full border border-white/[0.1] bg-surface/95 pl-10 pr-10 text-sm text-ink placeholder:text-ink-muted transition-colors focus:border-amber-accent/55 focus:bg-elevated focus:outline-none"
+            />
+            {state.query.length > 0 ? (
+              <button
+                type="button"
+                aria-label="Clear search"
+                onClick={() => void gracePlayerStore.refreshLibrary("")}
+                className="absolute right-1.5 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-ink-muted hover:bg-white/[0.08] hover:text-ink"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            ) : null}
+          </label>
         </div>
       </header>
 
-      <main className="grace-workspace">
-        <section className="grace-library" aria-label="Library">
-          <div className="grace-library-head">
-            <h1 className="grace-heading">Library</h1>
-            <span className="grace-count">
-              {state.stats !== null
-                ? `${state.stats.trackCount} tracks`
-                : `${state.tracks.length} tracks`}
+      {/* Main split workspace */}
+      <main
+        className={cn(
+          "min-h-0 flex-1 overflow-hidden",
+          stageFocused
+            ? "grid grid-cols-1"
+            : "grid grid-cols-1 md:grid-cols-[minmax(360px,0.98fr)_minmax(440px,1.08fr)]",
+        )}
+      >
+        {/* Library pane */}
+        <section
+          aria-label="Library"
+          className={cn(
+            "grace-library-backdrop flex min-h-0 flex-col overflow-hidden",
+            stageFocused ? "hidden" : "flex",
+          )}
+        >
+          <div className="flex shrink-0 items-baseline justify-between px-5 pt-4 pb-2.5 md:px-6 md:pt-5">
+            <h1 className="m-0 font-serif text-[1.45rem] font-medium tracking-[-0.02em] text-ink">
+              Library
+            </h1>
+            <span className="text-xs tabular-nums text-ink-muted">
+              {trackCountLabel}
+              {albumCountLabel}
             </span>
           </div>
 
           {state.statusMessage !== null ? (
-            <p className="grace-notice" role="status">
-              {state.statusMessage}
-            </p>
+            <div className="px-5 pb-2 md:px-6">
+              <p
+                role="status"
+                className="m-0 rounded-xl border border-amber-accent/25 bg-amber-accent/[0.09] px-3.5 py-2 text-xs text-ink"
+              >
+                {state.statusMessage}
+              </p>
+            </div>
           ) : null}
 
-          {state.tracks.length === 0 ? (
-            <div className="grace-empty">
-              <p>No tracks indexed yet.</p>
-              <button
-                type="button"
-                className="grace-button grace-button-primary"
-                onClick={() => void gracePlayerStore.triggerScan()}
-              >
-                Scan music folder
-              </button>
-            </div>
-          ) : (
-            <ul className="grace-track-list">
-              {state.tracks.map((track, idx) => {
-                const isSelected = currentTrack?.id === track.id;
-                return (
-                  <li key={track.id}>
-                    <button
-                      type="button"
-                      className="grace-track-row"
-                      data-active={isSelected ? "true" : "false"}
-                      onClick={() => void gracePlayerStore.playTrackAt(idx)}
-                    >
-                      {track.coverHash !== undefined ? (
-                        <img
-                          className="grace-thumb"
-                          src={`/api/covers/${track.coverHash}`}
-                          alt=""
-                          width={40}
-                          height={40}
-                        />
-                      ) : (
-                        <span className="grace-thumb grace-thumb-empty" aria-hidden="true" />
-                      )}
-                      <span className="grace-track-main">
-                        <span className="grace-track-title">{track.title}</span>
-                        <span className="grace-track-sub">
-                          {track.artist}, {track.album}
-                        </span>
-                      </span>
-                      <span className="grace-track-tech">
-                        {track.codec.toUpperCase()}
-                        {track.sampleRateHz !== undefined
-                          ? ` ${Math.round(track.sampleRateHz / 100) / 10} kHz`
-                          : ""}
-                      </span>
-                      <span className="grace-track-duration">
-                        {formatDuration(track.durationMs)}
-                      </span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
+          <div className="grace-scroll-fade min-h-0 flex-1 overflow-y-auto px-3 pb-6 pt-1 md:px-4">
+            {state.tracks.length === 0 ? (
+              <div className="mx-2 mt-4 flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.11] bg-surface/45 px-6 py-12 text-center">
+                <div className="mb-3.5 flex h-12 w-12 items-center justify-center rounded-xl bg-elevated text-amber-accent">
+                  <Disc3 className="h-6 w-6" />
+                </div>
+                <p className="m-0 text-sm font-medium text-ink">
+                  {state.query.length > 0 ? "No matching tracks" : "Your library is empty"}
+                </p>
+                <p className="mt-1 max-w-xs text-xs leading-relaxed text-ink-secondary">
+                  {state.query.length > 0
+                    ? "Try searching another title, artist, or album."
+                    : "Scan your music folder to index lossless audio, embedded covers, and synced lyrics."}
+                </p>
+                {state.query.length === 0 ? (
+                  <Button
+                    variant="primary"
+                    size="md"
+                    className="mt-5"
+                    disabled={state.isScanning}
+                    onClick={() => void gracePlayerStore.triggerScan()}
+                  >
+                    {state.isScanning ? "Scanning..." : "Scan music folder"}
+                  </Button>
+                ) : null}
+              </div>
+            ) : (
+              <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                {state.tracks.map((track, idx) => {
+                  const isActive = currentTrack?.id === track.id;
+                  return (
+                    <li key={track.id}>
+                      <TrackRow
+                        track={track}
+                        isActive={isActive}
+                        isPlaying={state.audio.isPlaying}
+                        isCached={state.cachedTrackIds.has(track.id)}
+                        onSelect={() => void gracePlayerStore.playTrackAt(idx)}
+                      />
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
         </section>
 
-        <aside className="grace-stage" aria-label="Now playing and karaoke">
-          {currentTrack === null ? (
-            <div className="grace-stage-idle">
-              <p className="grace-stage-prompt">Choose a track to open the listening stage.</p>
-            </div>
-          ) : (
-            <>
-              <div className="grace-sleeve-block">
-                {currentTrack.coverHash !== undefined ? (
-                  <img
-                    className="grace-sleeve"
-                    src={`/api/covers/${currentTrack.coverHash}`}
-                    alt={`${currentTrack.album} cover`}
-                    width={160}
-                    height={160}
-                  />
-                ) : (
-                  <div className="grace-sleeve grace-sleeve-placeholder" aria-hidden="true" />
-                )}
-                <div className="grace-now-meta">
-                  <h2 className="grace-now-title">{currentTrack.title}</h2>
-                  <p className="grace-now-artist">{currentTrack.artist}</p>
-                  <p className="grace-now-album">{currentTrack.album}</p>
-                </div>
-              </div>
-
-              <div className="grace-karaoke" aria-label="Lyrics">
-                {state.lyrics === null || state.lyrics.lines.length === 0 ? (
-                  <p className="grace-karaoke-empty">No synced lyrics found for this track.</p>
-                ) : (
-                  state.lyrics.lines.map((line, lineIdx) => {
-                    const isActive = lineIdx === activeLineIndex;
-                    const isPast = activeLineIndex >= 0 && lineIdx < activeLineIndex;
-                    return (
-                      <div
-                        key={`${line.startMs}-${lineIdx}`}
-                        className="grace-lyric-line"
-                        data-active={isActive ? "true" : "false"}
-                        data-past={isPast ? "true" : "false"}
-                        data-voice={line.voice}
-                      >
-                        <p className="grace-lyric-text">
-                          {line.words.length > 0
-                            ? line.words.map((word, wordIdx) => {
-                                const wordState = isActive
-                                  ? wordIdx < activeWordIndex
-                                    ? "sung"
-                                    : wordIdx === activeWordIndex
-                                      ? "singing"
-                                      : "upcoming"
-                                  : isPast
-                                    ? "sung"
-                                    : "upcoming";
-                                return (
-                                  <span
-                                    key={`${word.startMs}-${wordIdx}`}
-                                    className="grace-lyric-word"
-                                    data-word-state={wordState}
-                                  >
-                                    {word.text}{" "}
-                                  </span>
-                                );
-                              })
-                            : line.text}
-                        </p>
-                        {line.romanization !== undefined ? (
-                          <p className="grace-lyric-romanization">{line.romanization}</p>
-                        ) : null}
-                        {line.translation !== undefined ? (
-                          <p className="grace-lyric-translation">{line.translation}</p>
-                        ) : null}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </>
+        {/* Desktop Listening Stage */}
+        <aside
+          aria-label="Now playing and karaoke"
+          className={cn(
+            "min-h-0 overflow-hidden border-l border-white/[0.08]",
+            stageFocused ? "block" : "hidden md:block",
           )}
+        >
+          <KaraokeStage
+            track={currentTrack}
+            lyrics={state.lyrics}
+            activeLyric={state.activeLyric}
+            isCached={currentTrack !== null && state.cachedTrackIds.has(currentTrack.id)}
+            stageTint={activeStageTint}
+            onCoverTintExtracted={(hash, tint) => setTintByCover({ hash, tint })}
+            isFocused={stageFocused}
+            onToggleFocus={() => setStageFocused((prev) => !prev)}
+            onSeekToMs={(ms) => gracePlayerStore.seekTo(ms)}
+          />
         </aside>
       </main>
 
-      <footer className="grace-deck" aria-label="Playback controls">
-        <div className="grace-deck-controls">
-          <button
-            type="button"
-            className="grace-button"
-            onClick={() => gracePlayerStore.playPrevious()}
-            disabled={currentTrack === null}
-          >
-            Previous
-          </button>
-          <button
-            type="button"
-            className="grace-button grace-button-primary"
-            onClick={() => gracePlayerStore.togglePlay()}
-            disabled={state.tracks.length === 0}
-          >
-            {state.audio.isPlaying ? "Pause" : "Play"}
-          </button>
-          <button
-            type="button"
-            className="grace-button"
-            onClick={() => gracePlayerStore.advanceNext()}
-            disabled={currentTrack === null || state.currentIndex >= state.tracks.length - 1}
-          >
-            Next
-          </button>
-        </div>
+      {/* Mobile floating Mini-Player + expandable Listening Stage sheet */}
+      <MobileStageSheet
+        state={state}
+        open={mobileStageOpen}
+        onOpenChange={setMobileStageOpen}
+        onPlayPrevious={() => gracePlayerStore.playPrevious()}
+        onTogglePlay={() => gracePlayerStore.togglePlay()}
+        onAdvanceNext={() => gracePlayerStore.advanceNext()}
+        onSeekTo={(ms) => gracePlayerStore.seekTo(ms)}
+        onCycleReplayGain={cycleReplayGain}
+      />
 
-        <div className="grace-scrubber">
-          <span className="grace-time">{formatDuration(state.audio.positionMs)}</span>
-          <input
-            type="range"
-            aria-label="Seek playback position"
-            min={0}
-            max={Math.max(1, state.audio.durationMs)}
-            value={state.audio.positionMs}
-            onChange={(event) => gracePlayerStore.seekTo(Number(event.target.value))}
-          />
-          <span className="grace-time">{formatDuration(state.audio.durationMs)}</span>
-        </div>
-
-        <div className="grace-deck-right">
-          <button
-            type="button"
-            className="grace-button"
-            onClick={() => gracePlayerStore.setReplayGainMode(nextReplayGain())}
-          >
-            ReplayGain: {state.audio.replayGainMode}
-            {state.audio.replayGainMode !== "off"
-              ? ` (${state.audio.appliedGainDb.toFixed(1)} dB)`
-              : ""}
-          </button>
-          <label className="grace-volume" aria-label="Volume">
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.01}
-              value={state.audio.volume}
-              onChange={(event) => gracePlayerStore.setVolume(Number(event.target.value))}
-            />
-          </label>
-        </div>
-      </footer>
+      {/* Desktop bottom Transport Deck */}
+      <TransportDeck
+        state={state}
+        onPlayPrevious={() => gracePlayerStore.playPrevious()}
+        onTogglePlay={() => gracePlayerStore.togglePlay()}
+        onAdvanceNext={() => gracePlayerStore.advanceNext()}
+        onSeekTo={(ms) => gracePlayerStore.seekTo(ms)}
+        onSetVolume={(vol) => gracePlayerStore.setVolume(vol)}
+        onCycleReplayGain={cycleReplayGain}
+      />
     </div>
   );
 }

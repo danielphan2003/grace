@@ -1,24 +1,45 @@
-const SHELL_CACHE = "grace-shell-v1";
+const shell = "grace-shell-v2";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches
-      .open(SHELL_CACHE)
-      .then((cache) => cache.addAll(["/", "/manifest.webmanifest", "/icon.svg"])),
+    (async () => {
+      const cache = await caches.open(shell);
+      await cache.addAll(["/", "/manifest.webmanifest", "/icon.svg"]);
+      const html = await (await cache.match("/")).text();
+      const assets = [...html.matchAll(/(?:href|src)="(\/assets\/[^"]+)"/gu)].map(
+        (match) => match[1],
+      );
+      await cache.addAll(assets);
+      await self.skipWaiting();
+    })(),
   );
-  self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(Promise.all([caches.delete("grace-shell-v1"), self.clients.claim()]));
 });
 
 self.addEventListener("fetch", (event) => {
-  const url = new URL(event.request.url);
-  if (url.pathname.startsWith("/api/")) return;
+  const { request } = event;
+  const url = new URL(request.url);
+  if (request.method !== "GET" || url.origin !== self.location.origin) return;
+  if (
+    url.pathname !== "/" &&
+    !url.pathname.startsWith("/assets/") &&
+    !["/manifest.webmanifest", "/icon.svg"].includes(url.pathname)
+  )
+    return;
   event.respondWith(
-    fetch(event.request).catch(() =>
-      caches.match(event.request).then((hit) => hit ?? Response.error()),
-    ),
+    (async () => {
+      const cache = await caches.open(shell);
+      try {
+        const response = await fetch(request);
+        if (response.ok && response.type === "basic" && !response.redirected)
+          await cache.put(request, response.clone()).catch(() => undefined);
+        return response;
+      } catch {
+        return (await cache.match(request)) ?? Response.error();
+      }
+    })(),
   );
 });

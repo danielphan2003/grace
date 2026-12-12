@@ -260,17 +260,24 @@ function MobileTokensSection() {
     };
   }, []);
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- ticks a 1-second interval while a short-lived mobile pairing code is active to update its expiry countdown
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronize the pairing deadline with browser visibility.
   useEffect(() => {
-    if (pairState === null) return;
-    const timer = window.setInterval(() => {
+    if (!pairState) return;
+    let timer: number | undefined;
+    const refresh = () => {
+      window.clearTimeout(timer);
+      if (document.hidden) return;
       const now = Date.now();
       setPairNowMs(now);
-      if (now >= pairState.expiresAtMs) {
-        window.clearInterval(timer);
-      }
-    }, 1_000);
-    return () => window.clearInterval(timer);
+      if (now < pairState.expiresAtMs)
+        timer = window.setTimeout(refresh, Math.min(1000, pairState.expiresAtMs - now));
+    };
+    refresh();
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      document.removeEventListener("visibilitychange", refresh);
+      window.clearTimeout(timer);
+    };
   }, [pairState]);
 
   const copyValue = (key: "server" | "pair" | "token", value: string) => {
@@ -504,8 +511,8 @@ function MobileTokensSection() {
             const isConfirming = confirmRevokeId === item.id;
             const dateMeta =
               item.lastUsedAtMs !== null
-                ? `Created ${formatTokenDate(item.createdAtMs)} · Last used ${formatTokenDate(item.lastUsedAtMs)}`
-                : `Created ${formatTokenDate(item.createdAtMs)} · Never used`;
+                ? `Created ${formatTokenDate(item.createdAtMs)}, Last used ${formatTokenDate(item.lastUsedAtMs)}`
+                : `Created ${formatTokenDate(item.createdAtMs)}, Never used`;
             return (
               <SettingRow key={item.id} title={item.label} description={dateMeta}>
                 {isConfirming ? (
@@ -588,7 +595,6 @@ export function SettingsDialog({
       <Dialog.Portal>
         <Dialog.Backdrop className="dialog-backdrop fixed inset-0 z-50 transition-opacity duration-200 data-ending-style:opacity-0 data-starting-style:opacity-0" />
         <Dialog.Popup className="dialog-glass fixed inset-0 z-50 flex h-dvh w-full flex-col overflow-hidden text-ink outline-none transition-[opacity,scale,translate] duration-200 ease-out data-ending-style:opacity-0 data-starting-style:opacity-0 max-md:data-ending-style:translate-y-4 max-md:data-starting-style:translate-y-4 md:inset-auto md:top-1/2 md:left-1/2 md:h-[min(640px,86dvh)] md:w-[min(920px,94vw)] md:-translate-x-1/2 md:-translate-y-1/2 md:flex-row md:rounded-xl md:border md:border-edge-strong md:data-ending-style:scale-[0.98] md:data-starting-style:scale-[0.98]">
-          {/* Left Settings Rail (modeled on T3 Code's Settings sidebar) */}
           <aside className="flex shrink-0 flex-col border-b border-edge bg-sidebar/85 md:w-[224px] md:border-r md:border-b-0">
             <div className="hidden p-3 md:block">
               <label className="relative flex items-center" aria-label="Search settings">
@@ -1012,7 +1018,7 @@ export function SettingsDialog({
                           <SettingRow title="Source format">
                             <span className="text-xs font-medium tabular-nums text-ink">
                               {currentTrack.codec.toUpperCase()}
-                              {sampleRate !== null ? ` · ${sampleRate}` : ""}
+                              {sampleRate !== null ? `, ${sampleRate}` : ""}
                             </span>
                           </SettingRow>
                           <SettingRow title="Cache state">

@@ -109,6 +109,7 @@ const applyAppearanceToDocument = (prefs: AppearancePreferences): void => {
     const textBoost = Math.round(prefs.contrastBoost * 0.25);
     const borderBoost = Math.round(prefs.contrastBoost * 0.2);
 
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", tokens.canvas);
     root.style.setProperty("--grace-canvas", tokens.canvas);
     root.style.setProperty("--grace-sidebar", tokens.sidebar);
     root.style.setProperty("--grace-deck", tokens.deck);

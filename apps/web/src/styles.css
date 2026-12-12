@@ -12,7 +12,7 @@
 
 @theme {
   --font-sans:
-    -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
+    "Inter Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-mono:
     ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
 }
@@ -40,57 +40,57 @@
   --color-accent-soft: var(--grace-theme-accent-soft);
 }
 
-/* T3 Code default Light theme tokens */
+/* Grace Studio default Light theme tokens */
 :root {
   color-scheme: light;
-  --grace-canvas: #fcfcfc;
-  --grace-sidebar: #fafafa;
-  --grace-deck: #fcfcfc;
-  --grace-surface: #f4f4f5;
+  --grace-canvas: #f8f7f4;
+  --grace-sidebar: #f2f0ea;
+  --grace-deck: #f8f7f4;
+  --grace-surface: #efece6;
   --grace-elevated: #ffffff;
-  --grace-card: #ffffff;
-  --grace-hover: rgb(24 24 27 / 5%);
-  --grace-active: color-mix(in oklch, oklch(0.488 0.217 264) 12%, transparent);
-  --grace-border: #e4e4e7;
-  --grace-border-strong: #d4d4d8;
-  --grace-ink: #18181b;
-  --grace-ink-secondary: #52525b;
-  --grace-ink-muted: #71717a;
-  --grace-live: #16a34a;
-  --grace-scrubber-track: rgb(24 24 27 / 14%);
-  --grace-scrubber-fill: #18181b;
-  --grace-theme-accent: oklch(0.488 0.217 264);
-  --grace-theme-accent-soft: color-mix(in oklch, oklch(0.488 0.217 264) 14%, transparent);
+  --grace-card: #efece6;
+  --grace-hover: rgb(20 20 19 / 5%);
+  --grace-active: rgb(31 94 91 / 12%);
+  --grace-border: #e3dfd6;
+  --grace-border-strong: #d2cdc2;
+  --grace-ink: #141413;
+  --grace-ink-secondary: #5a5853;
+  --grace-ink-muted: #8a867e;
+  --grace-live: #1f5e5b;
+  --grace-scrubber-track: rgb(20 20 19 / 14%);
+  --grace-scrubber-fill: #141413;
+  --grace-theme-accent: #1f5e5b;
+  --grace-theme-accent-soft: rgb(31 94 91 / 13%);
   --glass-blur: 12px;
-  --glass-opacity: 84%;
-  --glass-saturation: 1.14;
-  /* Dynamic artwork-derived Now Playing tokens (always dark & atmospheric). */
-  --grace-accent-rgb: 125, 211, 252;
-  --grace-backdrop-rgb: 30, 58, 138;
+  --glass-opacity: 86%;
+  --glass-saturation: 1.12;
+  /* Dynamic artwork-derived Now Playing tokens (always dark and cohesive). */
+  --grace-accent-rgb: 126, 200, 190;
+  --grace-backdrop-rgb: 28, 52, 49;
   --grace-accent: rgb(var(--grace-accent-rgb));
 
   @variant dark {
     color-scheme: dark;
     --grace-canvas: #000000;
-    --grace-sidebar: color-mix(in srgb, #0a0a0a 97%, #ffffff);
-    --grace-deck: color-mix(in srgb, #0a0a0a 97%, #ffffff);
-    --grace-surface: rgb(255 255 255 / 4%);
-    --grace-elevated: color-mix(in srgb, #0a0a0a 96%, #ffffff);
-    --grace-card: color-mix(in srgb, #0a0a0a 97%, #ffffff);
+    --grace-sidebar: #0b0c0d;
+    --grace-deck: #090a0b;
+    --grace-surface: #121316;
+    --grace-elevated: #181a1e;
+    --grace-card: #111214;
     --grace-hover: rgb(255 255 255 / 5%);
-    --grace-active: rgb(255 255 255 / 9%);
+    --grace-active: rgb(126 200 190 / 16%);
     --grace-border: rgb(255 255 255 / 8%);
-    --grace-border-strong: rgb(255 255 255 / 13%);
-    --grace-ink: #f5f5f5;
-    --grace-ink-secondary: #a3a3a3;
-    --grace-ink-muted: #737373;
-    --grace-live: #22c55e;
+    --grace-border-strong: rgb(255 255 255 / 14%);
+    --grace-ink: #f3f2ee;
+    --grace-ink-secondary: #9d9b95;
+    --grace-ink-muted: #6b6964;
+    --grace-live: #7ec8be;
     --grace-scrubber-track: rgb(255 255 255 / 16%);
-    --grace-scrubber-fill: #ffffff;
-    --grace-theme-accent: oklch(0.571 0.21 264);
-    --grace-theme-accent-soft: color-mix(in oklch, oklch(0.571 0.21 264) 22%, transparent);
+    --grace-scrubber-fill: #f3f2ee;
+    --grace-theme-accent: #7ec8be;
+    --grace-theme-accent-soft: rgb(126 200 190 / 18%);
     --glass-blur: 16px;
-    --glass-opacity: 80%;
+    --glass-opacity: 82%;
     --glass-saturation: 1.08;
   }
 }
@@ -159,19 +159,16 @@
 
 .grace-now-playing-backdrop {
   color-scheme: dark;
-  background-color: #09090b;
+  --grace-scrubber-fill: #f5f4f0;
+  --grace-scrubber-track: rgb(255 255 255 / 20%);
+  background-color: #090a0c;
   background-image:
     radial-gradient(
-      ellipse 85% 65% at 25% 18%,
-      rgba(var(--grace-backdrop-rgb), 0.88),
-      transparent 70%
+      ellipse 80% 60% at 30% 18%,
+      rgba(var(--grace-backdrop-rgb), 0.72),
+      transparent 72%
     ),
-    radial-gradient(
-      ellipse 80% 60% at 82% 85%,
-      rgba(var(--grace-backdrop-rgb), 0.48),
-      transparent 75%
-    ),
-    linear-gradient(180deg, #101016 0%, #09090b 100%);
+    linear-gradient(180deg, rgba(var(--grace-backdrop-rgb), 0.28) 0%, #0d0e11 55%, #090a0c 100%);
 }
 
 .grace-scroll-fade {
@@ -194,16 +191,6 @@
   display: none;
 }
 
-@keyframes grace-eq {
-  0%,
-  100% {
-    transform: scaleY(0.35);
-  }
-  50% {
-    transform: scaleY(1);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -212,5 +199,198 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+.room-head,
+.room {
+  width: min(89%, 1160px);
+  margin-inline: auto;
+}
+.room-head,
+.room-nav,
+.room-head button,
+.action,
+.recent,
+.rail {
+  display: flex;
+  align-items: center;
+}
+.room-head {
+  padding-top: max(1rem, env(safe-area-inset-top));
+  gap: 1rem;
+  font-size: 0.9rem;
+  color: var(--grace-ink-secondary);
+}
+.room-head button,
+.room-nav button {
+  min-height: 44px;
+  gap: 0.55rem;
+}
+.brand {
+  font-weight: 660;
+  letter-spacing: -0.055em;
+  font-size: 1.38rem;
+  color: var(--grace-ink);
+  margin-right: 4vw;
+}
+.room-nav {
+  gap: clamp(1rem, 3vw, 2.5rem);
+  margin-right: auto;
+  color: var(--grace-ink-secondary);
+}
+.room-nav [aria-current] {
+  box-shadow: inset 0 -2px var(--grace-theme-accent);
+  color: var(--grace-theme-accent);
+  font-weight: 600;
+}
+.room {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: clamp(1.6rem, 3.5vw, 3rem);
+  padding-block: clamp(2rem, 5vw, 4.5rem) max(4rem, env(safe-area-inset-bottom));
+}
+.room h1 {
+  font-size: clamp(2.6rem, 5vw, 4.6rem);
+  font-weight: 540;
+  line-height: 1.06;
+  letter-spacing: -0.065em;
+}
+.room h2 {
+  font-size: 1.24rem;
+  font-weight: 580;
+  letter-spacing: -0.035em;
+  margin-bottom: 1rem;
+  color: var(--grace-ink);
+}
+.room-nav,
+.action {
+  font-size: 0.9rem;
+}
+.room button:enabled,
+.room-head button {
+  cursor: pointer;
+}
+.room button:disabled {
+  opacity: 0.5;
+}
+.action {
+  gap: 0.6rem;
+  padding: 0.7rem 1.1rem;
+  border-radius: 2rem;
+  color: var(--grace-theme-accent);
+  background: var(--grace-theme-accent-soft);
+  font-weight: 550;
+}
+.rail {
+  align-items: flex-start;
+  overflow-x: auto;
+  gap: clamp(1rem, 2vw, 1.6rem);
+  scroll-snap-type: x proximity;
+  scrollbar-width: thin;
+  scrollbar-color: var(--grace-border) transparent;
+}
+.collection {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr));
+  gap: 2rem 1.5rem;
+}
+.sleeve,
+.recent {
+  position: relative;
+  text-align: left;
+  min-width: 0;
+  scroll-snap-align: start;
+  font-size: 0.86rem;
+  color: var(--grace-ink-secondary);
+}
+.sleeve {
+  flex: 0 0 clamp(9.5rem, 18vw, 13.2rem);
+}
+.sleeve button:first-child {
+  width: 100%;
+  text-align: left;
+}
+.art {
+  display: block;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 5px;
+  background: var(--grace-surface);
+}
+.sleeve .art {
+  margin-bottom: 0.75rem;
+}
+.recent {
+  gap: 0.9rem;
+  flex: 0 0 clamp(14rem, 23vw, 18rem);
+}
+.recent .art {
+  width: 3.75rem;
+  flex: none;
+}
+.sleeve strong,
+.recent strong {
+  font-size: 0.96rem;
+  color: var(--grace-ink);
+  font-weight: 550;
+  letter-spacing: -0.02em;
+}
+.sleeve strong,
+.recent strong,
+.sleeve strong + span,
+.recent strong + span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.play-album {
+  position: absolute;
+  top: 0.55rem;
+  right: 0.55rem;
+  background: #f5f4f0;
+  color: #090a0c;
+  padding: 0.8rem;
+  border-radius: 50%;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.sleeve:focus-within .play-album,
+.sleeve:hover .play-album {
+  opacity: 1;
+}
+@media (hover: none) {
+  .play-album {
+    opacity: 1;
+  }
+}
+@media (max-width: 640px) {
+  .room-head,
+  .room {
+    width: 90%;
+  }
+  .room-head {
+    flex-wrap: wrap;
+    gap: 0 1.4rem;
+    padding-top: max(0.4rem, env(safe-area-inset-top));
+  }
+  .brand {
+    margin-right: auto;
+  }
+  .room-head nav {
+    order: 1;
+    width: 100%;
+    gap: 2rem;
+  }
+  .room .room-nav {
+    width: 100%;
+    justify-content: space-between;
+    gap: 0.4rem;
+    font-size: 0.85rem;
+  }
+  .collection {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1.5rem 1rem;
   }
 }

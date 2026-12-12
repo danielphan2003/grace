@@ -33,7 +33,6 @@ export function KaraokeLyrics({
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
   const activeLineIndex = activeLyric.lineIndex;
   const activeWordIndex = activeLyric.wordIndex;
-  const wordPct = Math.max(0, Math.min(100, Math.round(activeLyric.wordProgress * 100)));
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- imperatively centers the active karaoke lyric DOM node when the active line changes
   useEffect(() => {
@@ -49,10 +48,7 @@ export function KaraokeLyrics({
     });
   }, [activeLineIndex, trackId, prefs.autoScroll]);
 
-  const lines = (lyrics?.lines ?? []).filter(
-    (line) => prefs.showBackgroundVoices || line.voice !== "background",
-  );
-
+  const lines = lyrics?.lines ?? [];
   if (lines.length === 0) {
     return (
       <div className="flex h-full min-h-[160px] flex-col items-center justify-center px-6 text-center">
@@ -64,17 +60,18 @@ export function KaraokeLyrics({
   const baseActiveFontPx = compact
     ? Math.max(20, Math.min(30, prefs.fontSizePx - 2))
     : Math.max(22, Math.min(38, prefs.fontSizePx));
-  const baseInactiveFontPx = Math.round(baseActiveFontPx * 0.82);
+  const baseInactiveFontPx = baseActiveFontPx;
 
   const hasDuet = lines.some((line) => line.voice === "duet");
 
   return (
     <div
-      className="grace-scroll-fade min-h-0 flex-1 overflow-y-auto pt-3 pb-24 pr-1"
+      className="grace-scroll-fade min-h-0 flex-1 overflow-y-auto py-[12vh] pr-1"
       aria-label="Lyrics"
     >
       <div className={cn("flex flex-col", compact ? "gap-4" : "gap-5")}>
         {lines.map((line, lineIdx) => {
+          if (!prefs.showBackgroundVoices && line.voice === "background") return null;
           const isActive = lineIdx === activeLineIndex;
           const isPast = activeLineIndex >= 0 && lineIdx < activeLineIndex;
           const isDuet = line.voice === "duet";
@@ -138,7 +135,7 @@ export function KaraokeLyrics({
                   isBackground
                     ? "text-[14px] font-normal italic leading-[1.45] text-white/60"
                     : isActive
-                      ? "font-bold leading-[1.26]"
+                      ? "font-semibold leading-[1.35]"
                       : "font-semibold leading-[1.35]",
                   !isBackground &&
                     !isActive &&
@@ -162,33 +159,17 @@ export function KaraokeLyrics({
                         : isPast
                           ? "sung"
                           : "upcoming";
-                      if (!isBackground && wordState === "singing") {
+                      if (!isBackground && wordState === "singing")
                         return (
                           <span
-                            key={`${word.startMs}-${wordIdx}`}
+                            key={wordIdx}
                             data-word-state="singing"
-                            className={cn(
-                              "relative inline-block align-baseline",
-                              !addSpace && nextWord !== undefined ? "mr-[0.03em]" : "",
-                            )}
+                            className="text-[rgb(var(--grace-accent-rgb))]"
                           >
-                            <span className={isDuet ? "text-amber-100/52" : "text-white/48"}>
-                              {word.text}
-                            </span>
-                            <span
-                              aria-hidden="true"
-                              className={cn(
-                                "pointer-events-none absolute inset-y-0 left-0 overflow-hidden whitespace-nowrap",
-                                isDuet ? "text-amber-200" : "text-white",
-                              )}
-                              style={{ width: `${wordPct}%` }}
-                            >
-                              {word.text}
-                            </span>
+                            {word.text}
                             {addSpace ? " " : ""}
                           </span>
                         );
-                      }
                       return (
                         <span
                           key={`${word.startMs}-${wordIdx}`}

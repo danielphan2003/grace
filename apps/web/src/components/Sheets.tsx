@@ -1,3 +1,4 @@
+// @effect-diagnostics globalDate:off -- display the browser sleep deadline when the sheet opens.
 import { Dialog } from "@base-ui/react/dialog";
 import type { Track } from "@grace/contracts";
 import {
@@ -94,7 +95,7 @@ export function QueueSheet({
               <Dialog.Title className="m-0 text-base font-bold text-ink">Up next</Dialog.Title>
               <p className="m-0 mt-0.5 text-xs tabular-nums text-ink-secondary">
                 {state.queue.length > 0
-                  ? `${Math.max(1, state.queueIndex + 1)} of ${state.queue.length} · ${formatTotalTime(totalMs)} (${formatTotalTime(remainingMs)} left)`
+                  ? `${Math.max(1, state.queueIndex + 1)} of ${state.queue.length}, ${formatTotalTime(totalMs)} (${formatTotalTime(remainingMs)} left)`
                   : "Queue is empty"}
               </p>
             </div>
@@ -192,7 +193,7 @@ export function QueueSheet({
                             {track.title}
                           </span>
                           <span className="block truncate text-xs text-ink-secondary">
-                            {track.artist} · {formatDuration(track.durationMs)}
+                            {track.artist}, {formatDuration(track.durationMs)}
                           </span>
                         </span>
                       </button>
@@ -275,7 +276,7 @@ export function AudioDspSheet({
           <div className="space-y-5">
             <div>
               <div className="mb-2 flex items-baseline justify-between">
-                <span className="text-xs font-semibold uppercase tracking-[0.08em] text-ink-secondary">
+                <span className="text-xs font-semibold text-ink-secondary">
                   ReplayGain 2.0 (-18 LUFS)
                 </span>
                 <span className="text-xs tabular-nums text-ink-muted">
@@ -309,9 +310,7 @@ export function AudioDspSheet({
 
             <div>
               <div className="mb-2 flex items-baseline justify-between">
-                <span className="text-xs font-semibold uppercase tracking-[0.08em] text-ink-secondary">
-                  Playback speed
-                </span>
+                <span className="text-xs font-semibold text-ink-secondary">Playback speed</span>
                 <span className="text-xs tabular-nums text-ink-muted">
                   {state.audio.playbackRate.toFixed(2).replace(/\.00$/u, "")}x
                 </span>
@@ -344,7 +343,7 @@ export function AudioDspSheet({
                   <dt className="text-ink-secondary">Source format</dt>
                   <dd className="m-0 font-medium tabular-nums text-ink">
                     {track.codec.toUpperCase()}
-                    {sampleRate !== null ? ` · ${sampleRate}` : ""}
+                    {sampleRate !== null ? `, ${sampleRate}` : ""}
                   </dd>
                 </div>
                 <div className="flex justify-between py-2.5">
@@ -390,7 +389,7 @@ export function SleepTimerSheet({ state, open, onClose, onSetSleepTimer }: Sleep
               <span className="font-medium text-ink">
                 {state.sleepTimerMode === "end-of-track"
                   ? "Pausing after current track"
-                  : `Pausing in ${formatTotalTime(state.sleepTimerRemainingMs ?? 0)}`}
+                  : `Pausing in ${formatTotalTime(Math.max(0, (state.sleepDeadlineMs ?? 0) - Date.now()))}`}
               </span>
               <button
                 type="button"
@@ -575,7 +574,7 @@ export function TrackActionSheet({
                 {activeTrack.title}
               </Dialog.Title>
               <p className="m-0 truncate text-xs text-ink-secondary">
-                {activeTrack.artist} · {activeTrack.album}
+                {activeTrack.artist}, {activeTrack.album}
               </p>
             </div>
             <Button variant="icon" size="icon" aria-label="Close actions" onClick={onClose}>

@@ -6,8 +6,8 @@ export interface DynamicCoverPalette {
 }
 
 export const DEFAULT_COVER_PALETTE: DynamicCoverPalette = {
-  accentRgb: "125, 211, 252",
-  backdropRgb: "30, 58, 138",
+  accentRgb: "126, 200, 190",
+  backdropRgb: "28, 52, 49",
 };
 
 const rgbToHsl = (r: number, g: number, b: number): readonly [number, number, number] => {

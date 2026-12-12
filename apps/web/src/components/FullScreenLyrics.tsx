@@ -1,8 +1,12 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { Lock, LockOpen, Minus, Plus, Settings2, X } from "lucide-react";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 
-import type { GracePlayerState, LyricsDisplayPrefs } from "../audio/GracePlayerStore.ts";
+import {
+  gracePlayerStore,
+  type GracePlayerState,
+  type LyricsDisplayPrefs,
+} from "../audio/GracePlayerStore.ts";
 import { cn } from "../lib/cn.ts";
 import { KaraokeLyrics } from "./KaraokeLyrics.tsx";
 import { Button } from "./ui/Button.tsx";
@@ -25,14 +29,17 @@ export function FullScreenLyrics({
   onUpdatePrefs,
 }: FullScreenLyricsProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const clock = useSyncExternalStore(
+    gracePlayerStore.lyricsClock,
+    gracePlayerStore.getClockSnapshot,
+  );
   const track = state.currentTrack;
 
   return (
     <Dialog.Root open={open} onOpenChange={(next) => (!next ? onClose() : undefined)}>
       <Dialog.Portal>
         <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/92" />
-        <Dialog.Popup className="fixed inset-0 z-50 flex h-dvh w-full flex-col bg-[#080a08] text-white outline-none">
-          {/* Symfonium-style clean top bar: subtle track context + circular X close */}
+        <Dialog.Popup className="fixed inset-0 z-50 flex h-dvh w-full flex-col grace-now-playing-backdrop text-white outline-none">
           <div className="flex shrink-0 items-center justify-between px-5 pt-[max(1rem,env(safe-area-inset-top))] pb-2">
             <div className="min-w-0">
               <Dialog.Title className="m-0 truncate text-sm font-semibold text-white/85">
@@ -54,13 +61,10 @@ export function FullScreenLyrics({
             </Button>
           </div>
 
-          {/* Live Settings Drawer (Symfonium Lyrics Settings) */}
           {settingsOpen ? (
             <div className="mx-5 mb-2 shrink-0 rounded-2xl border border-white/[0.1] bg-[#141714] p-4">
               <div className="mb-3 flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase tracking-[0.1em] text-white/65">
-                  Lyrics display
-                </span>
+                <span className="text-xs font-semibold text-white/65">Lyrics display</span>
                 <span className="text-xs tabular-nums text-white/60">
                   {state.lyricsPrefs.fontSizePx}px
                 </span>
@@ -117,13 +121,12 @@ export function FullScreenLyrics({
             <KaraokeLyrics
               trackId={track?.id ?? null}
               lyrics={state.lyrics}
-              activeLyric={state.activeLyric}
+              activeLyric={clock.activeLyric}
               prefs={state.lyricsPrefs}
               onSeekToMs={onSeekToMs}
             />
           </div>
 
-          {/* Symfonium Bottom Control Strip: Auto-scroll lock | - 0 ms + Sync Offset | Settings */}
           <div className="flex shrink-0 items-center justify-between border-t border-white/[0.08] px-5 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))]">
             <Button
               variant="secondary"

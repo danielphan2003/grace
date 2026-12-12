@@ -54,23 +54,14 @@ export function TrackRow({
             : "grid-cols-[42px_minmax(0,1fr)_auto] md:grid-cols-[24px_42px_minmax(0,1fr)_auto]",
         )}
       >
-        {/* Desktop track number / hover play / active equalizer */}
         <span className="hidden w-6 items-center justify-center text-xs tabular-nums text-ink-muted md:flex">
           {isActive && isPlaying ? (
-            <span className="flex h-3.5 items-end gap-[2px]">
-              <span className="h-2 w-[2.5px] animate-[grace-eq_0.85s_ease-in-out_infinite] rounded-full bg-accent" />
-              <span className="h-3.5 w-[2.5px] animate-[grace-eq_0.68s_ease-in-out_0.16s_infinite] rounded-full bg-accent" />
-              <span className="h-2.5 w-[2.5px] animate-[grace-eq_0.78s_ease-in-out_0.3s_infinite] rounded-full bg-accent" />
-            </span>
+            <Pause size={13} className="fill-current" />
           ) : (
             <>
               <span className="group-any-hover:hidden">{index + 1}</span>
               <span className="hidden text-ink group-any-hover:inline-flex">
-                {isActive ? (
-                  <Pause className="h-3.5 w-3.5 fill-current" />
-                ) : (
-                  <Play className="h-3.5 w-3.5 translate-x-[0.5px] fill-current" />
-                )}
+                <Play className="h-3.5 w-3.5 fill-current" />
               </span>
             </>
           )}
@@ -94,12 +85,6 @@ export function TrackRow({
             )}
           >
             {isActive && isPlaying ? (
-              <span className="flex h-3 items-end gap-[2px]">
-                <span className="h-1.5 w-[2px] animate-[grace-eq_0.85s_ease-in-out_infinite] rounded-full bg-white" />
-                <span className="h-3 w-[2px] animate-[grace-eq_0.68s_ease-in-out_0.16s_infinite] rounded-full bg-white" />
-                <span className="h-2 w-[2px] animate-[grace-eq_0.78s_ease-in-out_0.3s_infinite] rounded-full bg-white" />
-              </span>
-            ) : isActive ? (
               <Pause className="h-3.5 w-3.5 fill-white text-white" />
             ) : (
               <Play className="h-3.5 w-3.5 translate-x-[0.5px] fill-white text-white" />
@@ -120,7 +105,7 @@ export function TrackRow({
           <span className="mt-0.5 flex items-center gap-1.5 text-xs text-ink-secondary">
             <span className="truncate">{track.artist}</span>
             <span className="shrink-0 tabular-nums text-ink-muted sm:hidden">
-              · {formatDuration(track.durationMs)}
+              {formatDuration(track.durationMs)}
             </span>
             {isFavorite ? (
               <Heart
@@ -160,7 +145,6 @@ export function TrackRow({
         </span>
       </button>
 
-      {/* Symfonium multi-select checkbox OR per-track More Actions (⋮) */}
       {selectionMode ? (
         <button
           type="button"

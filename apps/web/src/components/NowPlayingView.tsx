@@ -1,3 +1,4 @@
+import { subscribeMobileViewport, getMobileViewportSnapshot } from "../lib/viewport.ts";
 import { Dialog } from "@base-ui/react/dialog";
 import {
   ChevronDown,
@@ -19,13 +20,13 @@ import {
 } from "lucide-react";
 import { useSyncExternalStore } from "react";
 
-import type { GracePlayerState } from "../audio/GracePlayerStore.ts";
+import { gracePlayerStore, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { cn } from "../lib/cn.ts";
 import { formatDuration, formatSampleRate } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { KaraokeLyrics } from "./KaraokeLyrics.tsx";
 import { Button } from "./ui/Button.tsx";
-import { WaveformScrubber } from "./ui/WaveformScrubber.tsx";
+import { Scrubber } from "./ui/Scrubber.tsx";
 
 export interface NowPlayingViewProps {
   readonly state: GracePlayerState;
@@ -50,18 +51,6 @@ export interface NowPlayingViewProps {
 }
 
 const SPEED_CYCLE = [1, 1.25, 1.5, 2, 0.75] as const;
-
-const MOBILE_QUERY = "(max-width: 767px)";
-
-const subscribeMobileViewport = (onChange: () => void): (() => void) => {
-  if (typeof window === "undefined") return () => {};
-  const mql = window.matchMedia(MOBILE_QUERY);
-  mql.addEventListener("change", onChange);
-  return () => mql.removeEventListener("change", onChange);
-};
-
-const getMobileViewportSnapshot = (): boolean =>
-  typeof window !== "undefined" ? window.matchMedia(MOBILE_QUERY).matches : false;
 
 export function NowPlayingView({
   state,
@@ -90,6 +79,12 @@ export function NowPlayingView({
     () => false,
   );
 
+  const clock = useSyncExternalStore(
+    isMobileViewport && !inlineLyricsOpen
+      ? gracePlayerStore.timeline
+      : gracePlayerStore.lyricsClock,
+    gracePlayerStore.getClockSnapshot,
+  );
   const track = state.currentTrack;
   const isFavorite = track !== null && state.favoriteIds.has(track.id);
   const sampleRateLabel = formatSampleRate(track?.sampleRateHz);
@@ -97,7 +92,7 @@ export function NowPlayingView({
     track !== null
       ? track.codec === "flac"
         ? sampleRateLabel !== null
-          ? `Lossless · ${sampleRateLabel}`
+          ? `Lossless, ${sampleRateLabel}`
           : "Lossless"
         : track.codec.toUpperCase()
       : null;
@@ -127,18 +122,6 @@ export function NowPlayingView({
             : "pointer-events-none translate-y-8 opacity-0",
         )}
       >
-        {track?.coverHash !== undefined ? (
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute -inset-16 z-0 bg-cover bg-center opacity-[0.34] blur-[90px] saturate-150 transition-all duration-700"
-            style={{ backgroundImage: `url(/api/covers/${track.coverHash})` }}
-          />
-        ) : null}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 z-0 bg-gradient-to-b from-black/30 via-black/45 to-[#09090b]/92"
-        />
-
         {/* Top Bar */}
         <div className="relative z-10 flex h-16 shrink-0 items-center justify-between px-6">
           <button
@@ -180,11 +163,10 @@ export function NowPlayingView({
           </div>
         </div>
 
-        {/* Desktop Split: Left Album Art + Title + Favorite + Waveform, Right Live Synced Lyrics */}
-        <div className="relative z-10 mx-auto grid min-h-0 w-full max-w-[1320px] flex-1 grid-cols-[minmax(320px,0.88fr)_minmax(420px,1.15fr)] gap-12 px-10 pb-8 pt-2">
+        <div className="relative z-10 mx-auto grid min-h-0 w-full max-w-[1320px] flex-1 grid-cols-[minmax(0,0.88fr)_minmax(0,1.15fr)] gap-8 px-6 pb-8 pt-2">
           <div className="flex flex-col items-center justify-center">
             <div className="w-[min(390px,44vh)] max-w-full">
-              <div className="relative aspect-square w-full overflow-hidden rounded-2xl bg-elevated ring-1 ring-white/[0.14] shadow-[0_32px_90px_rgba(0,0,0,0.72)]">
+              <div className="relative aspect-square w-full overflow-hidden rounded-md bg-black/20">
                 <CoverArt
                   coverHash={track?.coverHash}
                   seedText={track?.album ?? track?.title ?? "Grace"}
@@ -227,7 +209,7 @@ export function NowPlayingView({
             <KaraokeLyrics
               trackId={track?.id ?? null}
               lyrics={state.lyrics}
-              activeLyric={state.activeLyric}
+              activeLyric={clock.activeLyric}
               prefs={state.lyricsPrefs}
               onSeekToMs={onSeekTo}
             />
@@ -237,22 +219,14 @@ export function NowPlayingView({
     );
   }
 
-  /* Mobile Symfonium Unified Single-Screen Now Playing (in-place Artwork <-> Lyrics swap, zero tab duplication!) */
   return (
     <Dialog.Root open={open} onOpenChange={(next) => (!next ? onClose() : undefined)}>
       <Dialog.Portal>
         <Dialog.Backdrop className="fixed inset-0 z-40 bg-black/85 transition-opacity duration-200 data-ending-style:opacity-0 data-starting-style:opacity-0 md:hidden" />
         <Dialog.Popup className="grace-now-playing-backdrop fixed inset-0 z-50 flex h-dvh w-full flex-col overflow-hidden text-white outline-none transition-[transform,opacity] duration-250 ease-[cubic-bezier(0.32,0.72,0,1)] data-ending-style:translate-y-8 data-ending-style:opacity-0 data-starting-style:translate-y-8 data-starting-style:opacity-0 md:hidden">
-          {track?.coverHash !== undefined ? (
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute -inset-12 z-0 bg-cover bg-center opacity-[0.34] blur-[80px] saturate-150"
-              style={{ backgroundImage: `url(/api/covers/${track.coverHash})` }}
-            />
-          ) : null}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-0 z-0 bg-gradient-to-b from-black/25 via-black/48 to-[#09090b]/96"
+            className="pointer-events-none absolute inset-0 z-0 bg-gradient-to-b from-black/25 via-black/48 to-[#090a0c]"
           />
 
           {/* Top Bar */}
@@ -286,13 +260,12 @@ export function NowPlayingView({
             )}
           </div>
 
-          {/* Symfonium Hero Slot: Album Artwork OR Live Inline Lyrics (swaps cleanly in place!) */}
           <div className="relative z-10 flex min-h-0 flex-1 flex-col justify-center px-5">
             {inlineLyricsOpen ? (
               <KaraokeLyrics
                 trackId={track?.id ?? null}
                 lyrics={state.lyrics}
-                activeLyric={state.activeLyric}
+                activeLyric={clock.activeLyric}
                 prefs={state.lyricsPrefs}
                 onSeekToMs={onSeekTo}
                 compact
@@ -318,7 +291,6 @@ export function NowPlayingView({
             )}
           </div>
 
-          {/* Bottom Unified Symfonium Control Stack (tightens gracefully in inline lyrics mode) */}
           <div
             className={cn(
               "relative z-10 shrink-0 px-5 pb-[max(0.75rem,env(safe-area-inset-bottom))]",
@@ -373,20 +345,20 @@ export function NowPlayingView({
               </div>
             </div>
 
-            {/* Symfonium Waveform Scrubber + Elapsed / Lossless Pill / Duration */}
             <div className={inlineLyricsOpen ? "mt-1.5" : "mt-2.5"}>
-              <WaveformScrubber
-                seed={track?.id ?? "grace-idle"}
-                value={state.audio.positionMs}
+              <Scrubber
+                alwaysShowThumb
+                step={250}
+                value={clock.positionMs}
                 max={Math.max(1, state.audio.durationMs)}
                 disabled={track === null}
                 label="Seek playback position"
-                valueText={`${formatDuration(state.audio.positionMs)} of ${formatDuration(state.audio.durationMs)}`}
+                valueText={`${formatDuration(clock.positionMs)} of ${formatDuration(state.audio.durationMs)}`}
                 onChange={onSeekTo}
                 className={inlineLyricsOpen ? "h-10" : "h-12"}
               />
               <div className="-mt-0.5 flex items-center justify-between text-2xs tabular-nums text-white/60">
-                <span>{formatDuration(state.audio.positionMs)}</span>
+                <span>{formatDuration(clock.positionMs)}</span>
                 {qualityBadge !== null && !inlineLyricsOpen ? (
                   <span className="rounded-md bg-white/[0.08] px-2 py-0.5 text-3xs font-medium text-white/75">
                     {qualityBadge}
@@ -430,9 +402,9 @@ export function NowPlayingView({
                 aria-label={state.audio.isPlaying ? "Pause" : "Play"}
                 disabled={state.tracks.length === 0}
                 onClick={onTogglePlay}
-                style={{ backgroundColor: "rgb(var(--grace-accent-rgb))" }}
+                style={{ backgroundColor: "#f5f4f0" }}
                 className={cn(
-                  "flex cursor-pointer items-center justify-center rounded-full border-0 text-[#09090b] shadow-[0_10px_28px_rgba(0,0,0,0.45)] transition-transform active:scale-95 disabled:opacity-40",
+                  "flex cursor-pointer items-center justify-center rounded-full border-0 text-[#111214] shadow-[0_10px_28px_rgba(0,0,0,0.45)] transition-transform active:scale-95 disabled:opacity-40",
                   inlineLyricsOpen ? "h-13 w-13" : "h-16 w-16",
                 )}
               >

@@ -1,4 +1,5 @@
 // @effect-diagnostics globalTimers:off -- Web Audio playback engine drives browser AudioContext and MediaSession.
+import { DEFAULT_PREFETCH_BYTE_BUDGET } from "@grace/domain";
 import type { Track, TrackId } from "@grace/contracts";
 
 import type { OpfsAudioCache } from "./OpfsCache.ts";
@@ -56,6 +57,50 @@ export class WebAudioEngine {
   private replayGainMode: ReplayGainMode = "track";
   private errorMessage: string | null = null;
   private playGeneration = 0;
+  private lookahead: AbortController | null = null;
+  private nextTrack: Track | undefined;
+  private scheduled: { source: AudioBufferSourceNode; start: number } | null = null;
+  private unschedule() {
+    if (!this.scheduled) return;
+    this.scheduled.source.stop();
+    this.scheduled.source.disconnect();
+    this.scheduled = null;
+  }
+  private scheduleTransition() {
+    this.unschedule();
+    if (!this.ctx || !this.gainNode || !this.currentBuffer || !this.nextBuffer || !this.isPlaying)
+      return;
+    const start =
+      this.startedAtCtxSec + (this.currentBuffer.duration - this.offsetSec) / this.playbackRate;
+    if (start <= this.ctx.currentTime) return;
+    const source = this.ctx.createBufferSource();
+    source.buffer = this.nextBuffer.buffer;
+    source.playbackRate.value = this.playbackRate;
+    source.connect(this.gainNode);
+    source.start(start);
+    this.scheduled = { source, start };
+  }
+  reset(track?: Track, positionMs = 0) {
+    this.pause();
+    this.invalidateLookahead();
+    this.currentBuffer = null;
+    this.currentTrack = track;
+    this.errorMessage = null;
+    this.offsetSec = positionMs / 1000;
+    this.updateMediaSession(track);
+    this.emit();
+  }
+  private stopLookahead() {
+    this.unschedule();
+    this.lookahead?.abort();
+    this.lookahead = null;
+    this.nextBuffer = null;
+  }
+  invalidateLookahead() {
+    this.stopLookahead();
+    this.nextTrack = undefined;
+  }
+  private suspendTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     cache: OpfsAudioCache,
@@ -185,25 +230,43 @@ export class WebAudioEngine {
     this.onSnapshot(this.getSnapshot());
   }
 
-  private startBufferAt(offsetSec: number): void {
-    if (this.currentBuffer === null) return;
-    const ctx = this.ensureContext();
-    if (ctx.state === "suspended") {
-      void ctx.resume();
+  private clearSuspendTimer(): void {
+    if (this.suspendTimer !== null) {
+      clearTimeout(this.suspendTimer);
+      this.suspendTimer = null;
     }
+  }
+
+  private scheduleSuspendWhenIdle(): void {
+    this.clearSuspendTimer();
+    this.suspendTimer = setTimeout(() => {
+      this.suspendTimer = null;
+      if (!this.isPlaying && this.ctx !== null && this.ctx.state === "running") {
+        void this.ctx.suspend().catch(() => undefined);
+      }
+    }, 1_500);
+  }
+
+  private startBufferAt(offsetSec: number, scheduled: typeof this.scheduled = null): void {
+    if (this.currentBuffer === null) return;
+    this.clearSuspendTimer();
+    const ctx = this.ensureContext();
+
     this.stopCurrentSource();
 
     const clampedOffset = Math.max(
       0,
       Math.min(offsetSec, Math.max(0, this.currentBuffer.duration - 0.01)),
     );
-    const source = ctx.createBufferSource();
-    source.buffer = this.currentBuffer;
-    source.playbackRate.value = this.playbackRate;
-    if (this.gainNode !== null) {
-      source.connect(this.gainNode);
-    } else {
-      source.connect(ctx.destination);
+    const source = scheduled?.source ?? ctx.createBufferSource();
+    if (!scheduled) {
+      source.buffer = this.currentBuffer;
+      source.playbackRate.value = this.playbackRate;
+      if (this.gainNode !== null) {
+        source.connect(this.gainNode);
+      } else {
+        source.connect(ctx.destination);
+      }
     }
     this.applyGain();
 
@@ -215,6 +278,9 @@ export class WebAudioEngine {
         this.isPlaying = false;
         this.offsetSec = this.currentBuffer?.duration ?? 0;
         this.currentSource = null;
+        source.disconnect();
+        this.scheduleSuspendWhenIdle();
+        this.updateMediaSession(this.currentTrack);
         this.emit();
         this.onTrackEndedAdvance();
       },
@@ -222,16 +288,34 @@ export class WebAudioEngine {
     );
 
     this.offsetSec = clampedOffset;
-    this.startedAtCtxSec = ctx.currentTime;
+    this.startedAtCtxSec = scheduled?.start ?? ctx.currentTime;
     this.isPlaying = true;
     this.currentSource = source;
-    source.start(0, clampedOffset);
+    if (ctx.state === "suspended")
+      void ctx.resume().catch(() => {
+        if (this.currentSource === source) this.pause();
+      });
+    if (!scheduled) source.start(0, clampedOffset);
     this.updateMediaSession(this.currentTrack);
     this.emit();
   }
 
   async loadAndPlay(track: Track, nextTrack?: Track, startPositionMs = 0): Promise<void> {
     const gen = ++this.playGeneration;
+    this.clearSuspendTimer();
+    const armed = this.nextBuffer?.trackId === track.id ? this.nextBuffer.buffer : null;
+    const scheduled =
+      armed &&
+      startPositionMs === 0 &&
+      this.scheduled &&
+      this.ctx &&
+      this.ctx.currentTime >= this.scheduled.start
+        ? this.scheduled
+        : null;
+    if (scheduled) this.scheduled = null;
+    this.stopLookahead();
+    this.nextTrack = nextTrack;
+    this.currentBuffer = null;
     this.stopCurrentSource();
     this.currentTrack = track;
     this.isPlaying = false;
@@ -247,67 +331,89 @@ export class WebAudioEngine {
       }
 
       let decoded: AudioBuffer;
-      if (this.nextBuffer !== null && this.nextBuffer.trackId === track.id) {
-        decoded = this.nextBuffer.buffer;
-        this.nextBuffer = null;
+      if (armed) {
+        decoded = armed;
       } else {
+        if (gen !== this.playGeneration) return;
         const raw = await this.cache.fetchAndCache(track.id);
+        if (gen !== this.playGeneration) return;
         decoded = await ctx.decodeAudioData(raw.slice(0));
       }
 
       if (this.playGeneration !== gen) return;
       this.currentBuffer = decoded;
       this.isLoading = false;
-      this.startBufferAt(startPositionMs / 1_000);
+      this.startBufferAt(this.offsetSec, scheduled);
 
-      if (nextTrack !== undefined) {
-        void this.predecodeNext(nextTrack, gen);
-      } else {
-        this.nextBuffer = null;
-      }
+      this.prepareNext();
     } catch (error) {
       if (this.playGeneration !== gen) return;
       this.isLoading = false;
       this.isPlaying = false;
+      this.scheduleSuspendWhenIdle();
       this.errorMessage = error instanceof Error ? error.message : "Could not decode audio track.";
       this.emit();
     }
   }
 
-  private async predecodeNext(nextTrack: Track, gen: number): Promise<void> {
-    try {
-      const ctx = this.ensureContext();
-      const raw = await this.cache.fetchAndCache(nextTrack.id);
-      const decoded = await ctx.decodeAudioData(raw.slice(0));
-      if (this.playGeneration !== gen) return;
-      this.nextBuffer = { trackId: nextTrack.id, buffer: decoded };
-      this.emit();
-    } catch {
-      // Pre-decode failure is non-fatal; loadAndPlay retries when advancing.
-    }
+  private prepareNext() {
+    if (!this.nextTrack || this.nextBuffer || this.lookahead || !this.ctx) return;
+    const track = this.nextTrack;
+    const ctx = this.ctx;
+    // Web Audio decodes to float PCM at the context sample rate.
+    const canDecode =
+      track.durationMs > 0 &&
+      (track.durationMs / 1000) * ctx.sampleRate * 2 * 4 <= DEFAULT_PREFETCH_BYTE_BUDGET;
+    const controller = new AbortController();
+    this.lookahead = controller;
+    void this.cache
+      .lookAhead(track, controller.signal)
+      .then(async (raw) => {
+        if (!raw || controller.signal.aborted) return;
+        if (!canDecode) {
+          this.emit();
+          return;
+        }
+        const buffer = await ctx.decodeAudioData(raw);
+        if (controller.signal.aborted) return;
+        if (buffer.length * buffer.numberOfChannels * 4 <= DEFAULT_PREFETCH_BYTE_BUDGET)
+          this.nextBuffer = { trackId: track.id, buffer };
+        this.scheduleTransition();
+        this.emit();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.lookahead === controller) this.lookahead = null;
+      });
   }
 
   pause(): void {
-    if (!this.isPlaying) return;
+    if (!this.isPlaying && !this.isLoading) return;
+    this.isLoading = false;
+    this.stopLookahead();
     this.offsetSec = this.getPositionMs() / 1_000;
     this.playGeneration += 1;
     this.stopCurrentSource();
     this.isPlaying = false;
     this.updateMediaSession(this.currentTrack);
+    this.scheduleSuspendWhenIdle();
     this.emit();
   }
 
   resume(): void {
     if (this.isPlaying || this.currentBuffer === null) return;
     this.playGeneration += 1;
-    this.startBufferAt(this.offsetSec);
+    this.startBufferAt(this.offsetSec >= this.currentBuffer.duration ? 0 : this.offsetSec);
+    this.prepareNext();
   }
 
   seekTo(positionMs: number): void {
     const targetSec = Math.max(0, positionMs / 1_000);
     if (this.isPlaying && this.currentBuffer !== null) {
       this.playGeneration += 1;
+      this.unschedule();
       this.startBufferAt(targetSec);
+      this.scheduleTransition();
       return;
     }
     this.offsetSec = targetSec;
@@ -336,6 +442,7 @@ export class WebAudioEngine {
       }
     }
     this.playbackRate = clamped;
+    this.scheduleTransition();
     this.emit();
   }
 }

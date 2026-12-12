@@ -1,3 +1,4 @@
+import { subscribeMobileViewport, getMobileViewportSnapshot } from "../lib/viewport.ts";
 import {
   ChevronDown,
   ChevronUp,
@@ -15,9 +16,9 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { type CSSProperties, useState } from "react";
+import { type CSSProperties, useState, useSyncExternalStore } from "react";
 
-import type { GracePlayerState } from "../audio/GracePlayerStore.ts";
+import { gracePlayerStore, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { cn } from "../lib/cn.ts";
 import { formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
@@ -60,18 +61,14 @@ export function PlayerBar({
   onCoverImageLoad,
 }: PlayerBarProps) {
   const [preMuteVolume, setPreMuteVolume] = useState(0.85);
+  const mobile = useSyncExternalStore(subscribeMobileViewport, getMobileViewportSnapshot);
   const currentTrack = state.currentTrack;
   const isFavorite = currentTrack !== null && state.favoriteIds.has(currentTrack.id);
   const isMuted = state.audio.volume <= 0.001;
-  const isCached = currentTrack !== null && state.cachedTrackIds.has(currentTrack.id);
+
   const canNext =
     currentTrack !== null &&
     (state.repeatMode !== "off" || state.queueIndex < state.queue.length - 1);
-  const progressPct =
-    state.audio.durationMs > 0
-      ? Math.min(100, Math.max(0, (state.audio.positionMs / state.audio.durationMs) * 100))
-      : 0;
-
   const toggleMute = () => {
     if (isMuted) {
       onSetVolume(preMuteVolume > 0.05 ? preMuteVolume : 0.8);
@@ -83,25 +80,8 @@ export function PlayerBar({
 
   return (
     <>
-      {/* Mobile Symfonium Full-Bleed Tonal-Progress Mini-Player */}
       <div className="relative shrink-0 overflow-hidden border-t border-edge bg-deck pb-[env(safe-area-inset-bottom)] md:hidden">
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-y-0 left-0 transition-[width] duration-150"
-          style={{
-            width: `${progressPct}%`,
-            backgroundColor: "color-mix(in srgb, var(--grace-theme-accent) 16%, transparent)",
-          }}
-        />
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute top-0 left-0 h-[2px] transition-[width] duration-150"
-          style={{
-            width: `${progressPct}%`,
-            backgroundColor: "var(--grace-theme-accent)",
-          }}
-        />
-
+        {mobile && !nowPlayingOpen && <MiniProgress state={state} />}
         <div className="relative z-10 flex h-[64px] items-center gap-0.5 px-3">
           <button
             type="button"
@@ -173,15 +153,12 @@ export function PlayerBar({
         </div>
       </div>
 
-      {/* Desktop Docked Player Bar: exact symmetric 80px grid with uniform h-5 scrubbers */}
       <footer
         aria-label="Playback controls"
         style={
           nowPlayingOpen
             ? ({
-                backgroundColor: "rgba(9, 9, 11, 0.58)",
-                backgroundImage:
-                  "linear-gradient(90deg, rgba(var(--grace-backdrop-rgb), 0.24), rgba(var(--grace-backdrop-rgb), 0.14))",
+                backgroundColor: "#090a0c",
                 "--grace-scrubber-track": "rgb(255 255 255 / 18%)",
                 "--grace-scrubber-fill": "#ffffff",
                 "--grace-theme-accent": "rgb(var(--grace-accent-rgb))",
@@ -189,10 +166,8 @@ export function PlayerBar({
             : undefined
         }
         className={cn(
-          "relative z-40 hidden h-[80px] shrink-0 grid-cols-[minmax(220px,1fr)_minmax(380px,1.5fr)_minmax(240px,1fr)] items-center gap-6 border-t px-5 md:grid",
-          nowPlayingOpen
-            ? "border-white/[0.06] text-white backdrop-blur-2xl"
-            : "border-edge bg-deck text-ink",
+          "relative z-40 hidden h-[80px] shrink-0 grid-cols-[minmax(0,1fr)_minmax(260px,1.5fr)_minmax(175px,1fr)] items-center gap-3 border-t px-5 md:grid",
+          nowPlayingOpen ? "border-white/[0.06] text-white" : "border-edge bg-deck text-ink",
         )}
       >
         {/* Left: Cover + Title/Artist + Favorite Heart (single desktop heart) */}
@@ -298,7 +273,7 @@ export function PlayerBar({
           ) : null}
         </div>
 
-        {/* Center: Transport + tight h-[18px] Scrubber */}
+        {/* Center: Transport + tight h-6 Scrubber */}
         <div className="flex flex-col items-center justify-center gap-1">
           <div className="flex items-center gap-2">
             <Button
@@ -340,11 +315,7 @@ export function PlayerBar({
               aria-label={state.audio.isPlaying ? "Pause" : "Play"}
               disabled={state.tracks.length === 0}
               onClick={onTogglePlay}
-              style={
-                nowPlayingOpen
-                  ? { backgroundColor: "rgb(var(--grace-accent-rgb))", color: "#09090b" }
-                  : undefined
-              }
+              style={nowPlayingOpen ? { backgroundColor: "#f5f4f0", color: "#111214" } : undefined}
               className={cn(
                 "mx-1 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border-0 shadow-sm transition-transform hover:scale-105 active:scale-95 disabled:opacity-40",
                 nowPlayingOpen ? "" : "bg-ink text-canvas",
@@ -395,38 +366,9 @@ export function PlayerBar({
             </Button>
           </div>
 
-          <div className="flex w-full max-w-[580px] items-center gap-3">
-            <span
-              className={cn(
-                "w-10 text-right text-xs tabular-nums",
-                nowPlayingOpen ? "text-white/75" : "text-ink-secondary",
-              )}
-            >
-              {formatDuration(state.audio.positionMs)}
-            </span>
-            <Scrubber
-              label="Seek playback position"
-              min={0}
-              max={Math.max(1, state.audio.durationMs)}
-              step={250}
-              value={state.audio.positionMs}
-              disabled={currentTrack === null}
-              cached={isCached}
-              alwaysShowThumb
-              valueText={`${formatDuration(state.audio.positionMs)} of ${formatDuration(state.audio.durationMs)}`}
-              formatTooltip={formatDuration}
-              onChange={onSeekTo}
-              className="h-[18px]"
-            />
-            <span
-              className={cn(
-                "w-10 text-xs tabular-nums",
-                nowPlayingOpen ? "text-white/55" : "text-ink-muted",
-              )}
-            >
-              {formatDuration(state.audio.durationMs)}
-            </span>
-          </div>
+          {!mobile && (
+            <Timeline state={state} nowPlayingOpen={nowPlayingOpen} onSeekTo={onSeekTo} />
+          )}
         </div>
 
         {/* Right: Lyrics, Queue, Audio/DSP, Volume (tight h-5 scrubber), Expand */}
@@ -477,7 +419,7 @@ export function PlayerBar({
             <SlidersHorizontal className="h-4 w-4" />
           </Button>
 
-          <div className="ml-1 flex items-center gap-1.5">
+          <div className="ml-1 hidden items-center gap-1.5 lg:flex">
             <Button
               variant="icon"
               size="icon-sm"
@@ -528,5 +470,67 @@ export function PlayerBar({
         </div>
       </footer>
     </>
+  );
+}
+
+function MiniProgress({ state }: Pick<PlayerBarProps, "state">) {
+  const clock = useSyncExternalStore(gracePlayerStore.miniClock, gracePlayerStore.getClockSnapshot);
+  const progressPct =
+    state.audio.durationMs > 0
+      ? Math.min(100, Math.max(0, (clock.positionMs / state.audio.durationMs) * 100))
+      : 0;
+
+  return (
+    <div
+      aria-hidden="true"
+      className="pointer-events-none absolute top-0 left-0 h-[2px] "
+      style={{
+        width: `${progressPct}%`,
+        backgroundColor: "var(--grace-theme-accent)",
+      }}
+    />
+  );
+}
+function Timeline({
+  state,
+  nowPlayingOpen,
+  onSeekTo,
+}: Pick<PlayerBarProps, "state" | "nowPlayingOpen" | "onSeekTo">) {
+  const { currentTrack } = state;
+  const isCached = currentTrack !== null && state.cachedTrackIds.has(currentTrack.id);
+  const clock = useSyncExternalStore(gracePlayerStore.timeline, gracePlayerStore.getClockSnapshot);
+  return (
+    <div className="flex w-full max-w-[580px] items-center gap-3">
+      <span
+        className={cn(
+          "w-10 text-right text-xs tabular-nums",
+          nowPlayingOpen ? "text-white/75" : "text-ink-secondary",
+        )}
+      >
+        {formatDuration(clock.positionMs)}
+      </span>
+      <Scrubber
+        label="Seek playback position"
+        min={0}
+        max={Math.max(1, state.audio.durationMs)}
+        step={250}
+        value={clock.positionMs}
+        disabled={currentTrack === null}
+        cached={isCached}
+        alwaysShowThumb
+        valueText={`${formatDuration(clock.positionMs)} of ${formatDuration(state.audio.durationMs)}`}
+        formatTooltip={formatDuration}
+        onChange={onSeekTo}
+        className="h-6"
+      />
+      <span
+        className={cn(
+          "w-10 text-xs tabular-nums",
+          nowPlayingOpen ? "text-white/55" : "text-ink-muted",
+        )}
+      >
+        {formatDuration(state.audio.durationMs)}
+      </span>
+    </div>
   );
 }

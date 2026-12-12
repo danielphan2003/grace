@@ -41,7 +41,7 @@ export function Scrubber({
   const safeMax = Math.max(min + step, max);
   const span = safeMax - min;
   const clampedValue = clamp(value, min, safeMax);
-  const ratio = span > 0 ? (clampedValue - min) / span : 0;
+  const ratio = dragging && hoverFraction !== null ? hoverFraction : (clampedValue - min) / span;
 
   const fractionFromClientX = (clientX: number): number => {
     const rect = trackRef.current?.getBoundingClientRect();
@@ -68,7 +68,7 @@ export function Scrubber({
       aria-disabled={disabled}
       aria-valuemin={min}
       aria-valuemax={safeMax}
-      aria-valuenow={Math.round(clampedValue)}
+      aria-valuenow={clampedValue}
       aria-valuetext={valueText}
       className={cn(
         "group relative flex h-11 w-full touch-none select-none items-center",
@@ -80,18 +80,19 @@ export function Scrubber({
         event.currentTarget.setPointerCapture(event.pointerId);
         setDragging(true);
         setHoverFraction(fractionFromClientX(event.clientX));
-        commitFromClientX(event.clientX);
+        if (max <= 1) commitFromClientX(event.clientX);
       }}
       onPointerMove={(event) => {
         if (disabled) return;
         const fraction = fractionFromClientX(event.clientX);
         setHoverFraction(fraction);
-        if (dragging) {
+        if (dragging && max <= 1) {
           commitFromClientX(event.clientX);
         }
       }}
       onPointerUp={(event) => {
         if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          commitFromClientX(event.clientX);
           event.currentTarget.releasePointerCapture(event.pointerId);
         }
         setDragging(false);
@@ -144,7 +145,7 @@ export function Scrubber({
       <div
         className={cn(
           "relative w-full overflow-hidden rounded-full transition-[height] duration-150",
-          dragging ? "h-1.5" : "h-1 group-hover:h-1.5",
+          dragging ? "h-1.5" : "h-[2px] group-hover:h-1",
         )}
         style={{ backgroundColor: "var(--grace-scrubber-track)" }}
       >

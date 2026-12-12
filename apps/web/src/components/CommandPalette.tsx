@@ -112,7 +112,7 @@ export function CommandPalette({
       id: "action-dsp",
       group: "Actions",
       title: "Audio & DSP settings",
-      subtitle: `ReplayGain: ${state.audio.replayGainMode} · ${state.audio.playbackRate}x`,
+      subtitle: `ReplayGain: ${state.audio.replayGainMode}, ${state.audio.playbackRate}x`,
       hasChevron: true,
       icon: SlidersHorizontal,
       onSelect: () => {
@@ -180,7 +180,7 @@ export function CommandPalette({
       id: `track-${track.id}`,
       group: "Songs",
       title: track.title,
-      subtitle: `${track.artist} · ${track.album}`,
+      subtitle: `${track.artist}, ${track.album}`,
       trailing: formatDuration(track.durationMs),
       icon: Music,
       onSelect: () => {
@@ -269,7 +269,6 @@ export function CommandPalette({
             />
           </div>
 
-          {/* Compact T3 Code command rows */}
           <div className="min-h-0 flex-1 overflow-y-auto px-2 py-1.5">
             {entries.length === 0 ? (
               <div className="px-4 py-10 text-center text-sm text-ink-muted">
@@ -339,7 +338,6 @@ export function CommandPalette({
             )}
           </div>
 
-          {/* Exact T3 Code keycap footer */}
           <div className="flex items-center gap-4 border-t border-edge px-4 py-2.5 text-xs text-ink-muted">
             <span className="inline-flex items-center gap-1.5">
               <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded border border-edge bg-surface px-1 text-[11px] font-medium text-ink-secondary">

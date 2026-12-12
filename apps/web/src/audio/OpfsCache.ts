@@ -1,9 +1,8 @@
 // @effect-diagnostics globalFetch:off globalDate:off -- browser OPFS prefetch cache outside Effect runtime.
-import { type CachedTrackEntry, planLookaheadPrefetch } from "@grace/client-runtime";
+import { WEB_TRANSIENT_CACHE_DEFAULT_BYTES, DEFAULT_PREFETCH_BYTE_BUDGET } from "@grace/domain";
 import { type Track, TrackId } from "@grace/contracts";
 
 const CACHE_DIR_NAME = "grace-audio-cache";
-const DEFAULT_MAX_CACHE_BYTES = 64 * 1024 * 1024;
 
 type BrowserConnection = {
   readonly type?: string;
@@ -22,7 +21,6 @@ interface CacheRecord {
   readonly trackId: TrackId;
   readonly sizeBytes: number;
   lastUsedAtMs: number;
-  readonly pinned: boolean;
 }
 
 export class OpfsAudioCache {
@@ -33,7 +31,7 @@ export class OpfsAudioCache {
   private dirPromise: Promise<FileSystemDirectoryHandle | null> | null = null;
   private storageMode: "opfs" | "memory" = "memory";
 
-  constructor(maxCacheBytes = DEFAULT_MAX_CACHE_BYTES) {
+  constructor(maxCacheBytes = WEB_TRANSIENT_CACHE_DEFAULT_BYTES) {
     this.maxCacheBytes = maxCacheBytes;
   }
 
@@ -48,9 +46,6 @@ export class OpfsAudioCache {
         return null;
       }
       try {
-        if (typeof navigator.storage.persist === "function") {
-          void navigator.storage.persist();
-        }
         const root = await navigator.storage.getDirectory();
         const dir = await root.getDirectoryHandle(CACHE_DIR_NAME, { create: true });
         this.storageMode = "opfs";
@@ -82,7 +77,6 @@ export class OpfsAudioCache {
             trackId,
             sizeBytes: file.size,
             lastUsedAtMs: file.lastModified > 0 ? file.lastModified : Date.now(),
-            pinned: false,
           });
         } catch {
           // Skip unreadable OPFS cache entry.
@@ -91,9 +85,31 @@ export class OpfsAudioCache {
     } catch {
       // Directory iteration unsupported or restricted.
     }
+    await this.serialize(() => this.trim());
   }
 
-  async clear(): Promise<void> {
+  private writes = Promise.resolve();
+  private serialize(task: () => Promise<void>) {
+    const job = this.writes.then(task);
+    this.writes = job.catch(() => undefined);
+    return job;
+  }
+  private async trim(incoming = 0) {
+    let bytes = this.getCachedBytes() + incoming;
+    const expired: TrackId[] = [];
+    for (const entry of [...this.records.values()].sort(
+      (a, b) => a.lastUsedAtMs - b.lastUsedAtMs,
+    )) {
+      if (bytes <= this.maxCacheBytes) break;
+      expired.push(entry.trackId);
+      bytes -= entry.sizeBytes;
+    }
+    if (expired.length) await this.evict(expired);
+  }
+  clear() {
+    return this.serialize(() => this.removeAll());
+  }
+  private async removeAll() {
     this.records.clear();
     this.memoryFallback.clear();
     const dir = await this.getDirectory();
@@ -141,19 +157,6 @@ export class OpfsAudioCache {
     return new Set(this.records.keys());
   }
 
-  private snapshotEntries(): ReadonlyArray<CachedTrackEntry> {
-    const out: Array<CachedTrackEntry> = [];
-    for (const record of this.records.values()) {
-      out.push({
-        trackId: record.trackId,
-        sizeBytes: record.sizeBytes,
-        lastUsedAtMs: record.lastUsedAtMs,
-        pinned: record.pinned,
-      });
-    }
-    return out;
-  }
-
   async read(trackId: TrackId): Promise<ArrayBuffer | null> {
     const record = this.records.get(trackId);
     if (record !== undefined) {
@@ -170,13 +173,14 @@ export class OpfsAudioCache {
     try {
       const handle = await dir.getFileHandle(this.fileNameFor(trackId));
       const file = await handle.getFile();
+      if (!file.size || file.size > this.maxCacheBytes) return null;
       const buffer = await file.arrayBuffer();
+
       if (!this.records.has(trackId)) {
         this.records.set(trackId, {
           trackId,
           sizeBytes: buffer.byteLength,
           lastUsedAtMs: Date.now(),
-          pinned: false,
         });
       }
       return buffer;
@@ -185,7 +189,15 @@ export class OpfsAudioCache {
     }
   }
 
-  async write(trackId: TrackId, buffer: ArrayBuffer): Promise<void> {
+  write(trackId: TrackId, buffer: ArrayBuffer) {
+    return this.serialize(async () => {
+      if (buffer.byteLength > this.maxCacheBytes) return;
+      if (this.records.has(trackId)) await this.evict([trackId]);
+      await this.trim(buffer.byteLength);
+      await this.store(trackId, buffer);
+    });
+  }
+  private async store(trackId: TrackId, buffer: ArrayBuffer) {
     const dir = await this.getDirectory();
     if (dir !== null) {
       try {
@@ -197,7 +209,6 @@ export class OpfsAudioCache {
           trackId,
           sizeBytes: buffer.byteLength,
           lastUsedAtMs: Date.now(),
-          pinned: false,
         });
         return;
       } catch {
@@ -210,7 +221,6 @@ export class OpfsAudioCache {
       trackId,
       sizeBytes: buffer.byteLength,
       lastUsedAtMs: Date.now(),
-      pinned: false,
     });
   }
 
@@ -254,30 +264,27 @@ export class OpfsAudioCache {
     }
   }
 
-  async prefetchQueue(
-    queue: ReadonlyArray<Track>,
-    currentIndex: number,
-    onProgress?: () => void,
-  ): Promise<void> {
-    const plan = planLookaheadPrefetch({
-      queue,
-      currentIndex,
-      network: getNetworkProfile(),
-      cached: this.snapshotEntries(),
-      maxCacheBytes: this.maxCacheBytes,
-    });
-
-    if (plan.evictTrackIds.length > 0) {
-      await this.evict(plan.evictTrackIds);
+  async lookAhead(track: Track, signal: AbortSignal) {
+    if (
+      getNetworkProfile() !== "lan-wifi" ||
+      track.sizeBytes <= 0 ||
+      track.sizeBytes > Math.min(this.maxCacheBytes, DEFAULT_PREFETCH_BYTE_BUDGET)
+    )
+      return null;
+    if (!this.isCached(track.id) && this.getCachedBytes() + track.sizeBytes > this.maxCacheBytes)
+      return null;
+    const hit = await this.read(track.id);
+    if (hit) return hit;
+    if (signal.aborted || getNetworkProfile() !== "lan-wifi") return null;
+    const response = await fetch(`/api/tracks/${encodeURIComponent(track.id)}/stream`, { signal });
+    const length = Number(response.headers.get("content-length"));
+    if (!response.ok || length !== track.sizeBytes) {
+      await response.body?.cancel();
+      return null;
     }
-
-    for (const target of plan.targets) {
-      try {
-        await this.fetchAndCache(target.trackId);
-        onProgress?.();
-      } catch {
-        // Ignore transient prefetch failure; playback fetches on demand.
-      }
-    }
+    const raw = await response.arrayBuffer();
+    if (signal.aborted || raw.byteLength !== length) return null;
+    await this.write(track.id, raw);
+    return raw;
   }
 }

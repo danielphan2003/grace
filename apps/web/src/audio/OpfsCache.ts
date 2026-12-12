@@ -3,7 +3,20 @@ import { type CachedTrackEntry, planLookaheadPrefetch } from "@grace/client-runt
 import { type Track, TrackId } from "@grace/contracts";
 
 const CACHE_DIR_NAME = "grace-audio-cache";
-const DEFAULT_MAX_CACHE_BYTES = 256 * 1024 * 1024;
+const DEFAULT_MAX_CACHE_BYTES = 64 * 1024 * 1024;
+
+type BrowserConnection = {
+  readonly type?: string;
+  readonly saveData?: boolean;
+};
+
+const getNetworkProfile = () => {
+  if (typeof navigator === "undefined") return "cellular" as const;
+  const connection = (navigator as Navigator & { readonly connection?: BrowserConnection })
+    .connection;
+  if (connection?.saveData === true || connection?.type === "cellular") return "cellular" as const;
+  return connection?.type === "wifi" ? ("lan-wifi" as const) : ("cellular" as const);
+};
 
 interface CacheRecord {
   readonly trackId: TrackId;
@@ -249,7 +262,7 @@ export class OpfsAudioCache {
     const plan = planLookaheadPrefetch({
       queue,
       currentIndex,
-      network: "lan-wifi",
+      network: getNetworkProfile(),
       cached: this.snapshotEntries(),
       maxCacheBytes: this.maxCacheBytes,
     });

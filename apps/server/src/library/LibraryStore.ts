@@ -42,6 +42,7 @@ export interface UpsertTrackInput {
   readonly track: Track;
   readonly filePath: string;
   readonly mtimeMs?: number | undefined;
+  readonly sourceFingerprint?: string | undefined;
 }
 
 export interface TrackFileRecord {
@@ -55,6 +56,7 @@ export interface TrackIndexEntry {
   readonly filePath: string;
   readonly mtimeMs: number;
   readonly sizeBytes: number;
+  readonly sourceFingerprint: string | undefined;
 }
 
 export interface CoverAsset {
@@ -242,6 +244,7 @@ const TrackIndexRow = Schema.Struct({
   file_path: Schema.String,
   mtime_ms: Schema.Int,
   size_bytes: Schema.Int,
+  source_fingerprint: Schema.NullOr(Schema.String),
 });
 const decodeTrackIndexRows = Schema.decodeUnknownEffect(Schema.Array(TrackIndexRow));
 
@@ -425,6 +428,7 @@ const make = Effect.gen(function* () {
     track,
     filePath,
     mtimeMs = 0,
+    sourceFingerprint = undefined,
   }: UpsertTrackInput) {
     const now = yield* Clock.currentTimeMillis;
     const searchText = SearchText.foldSearchText(`${track.title} ${track.artist} ${track.album}`);
@@ -435,7 +439,7 @@ const make = Effect.gen(function* () {
               id, title, artist, album, track_number, disc_number, duration_ms, size_bytes,
               sample_rate_hz, bit_depth, bitrate_kbps, codec, replay_gain_track_db,
               replay_gain_album_db, replay_gain_track_peak, replay_gain_album_peak,
-              has_lyrics, lyrics_format, cover_hash, file_path, mtime_ms, updated_at_ms, search_text
+              has_lyrics, lyrics_format, cover_hash, file_path, mtime_ms, source_fingerprint, updated_at_ms, search_text
             ) VALUES (
               ${track.id}, ${track.title}, ${track.artist}, ${track.album},
               ${track.trackNumber ?? null}, ${track.discNumber ?? null},
@@ -445,7 +449,7 @@ const make = Effect.gen(function* () {
               ${track.replayGainTrackDb ?? null}, ${track.replayGainAlbumDb ?? null},
               ${track.replayGainTrackPeak ?? null}, ${track.replayGainAlbumPeak ?? null},
               ${track.hasLyrics ? 1 : 0}, ${track.lyricsFormat ?? null},
-              ${track.coverHash ?? null}, ${filePath}, ${mtimeMs}, ${track.updatedAtMs}, ${searchText}
+              ${track.coverHash ?? null}, ${filePath}, ${mtimeMs}, ${sourceFingerprint ?? null}, ${track.updatedAtMs}, ${searchText}
             )
             ON CONFLICT(id) DO UPDATE SET
               title = excluded.title,
@@ -468,9 +472,13 @@ const make = Effect.gen(function* () {
               cover_hash = excluded.cover_hash,
               file_path = excluded.file_path,
               mtime_ms = excluded.mtime_ms,
+              source_fingerprint = excluded.source_fingerprint,
               updated_at_ms = excluded.updated_at_ms,
               search_text = excluded.search_text
           `;
+        if (!track.hasLyrics) {
+          yield* writer`DELETE FROM lyrics_cache WHERE track_id = ${track.id}`;
+        }
         yield* writer`DELETE FROM tracks_fts WHERE track_id = ${track.id}`;
         yield* writer`
             INSERT INTO tracks_fts (track_id, title, artist, album, search_text)
@@ -542,13 +550,14 @@ const make = Effect.gen(function* () {
 
   const listTrackIndex = Effect.fn("LibraryStore.listTrackIndex")(function* () {
     const rows = yield* reader`
-        SELECT id, file_path, mtime_ms, size_bytes FROM tracks
+        SELECT id, file_path, mtime_ms, size_bytes, source_fingerprint FROM tracks
       `.pipe(Effect.flatMap(decodeTrackIndexRows));
     return rows.map((row) => ({
       id: TrackId.make(row.id),
       filePath: row.file_path,
       mtimeMs: row.mtime_ms,
       sizeBytes: row.size_bytes,
+      sourceFingerprint: row.source_fingerprint ?? undefined,
     }));
   }, storeError("LibraryStore.listTrackIndex"));
 

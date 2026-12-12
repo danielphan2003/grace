@@ -1,4 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+// @effect-diagnostics nodeBuiltinImport:off -- utimesSync preserves the audio fixture's mtime.
+import * as NodeFS from "node:fs";
 import { describe, expect, it } from "@effect/vitest";
 import { TrackId } from "@grace/contracts";
 import * as Effect from "effect/Effect";
@@ -130,5 +132,74 @@ describe("@grace/server/scanner", () => {
           expect(delta.removedTrackIds).toHaveLength(1);
         }).pipe(Effect.provide(layer));
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("refreshes sidecars and folder or embedded covers without audio stat changes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-scan-freshness-" });
+      for (const file of ["01-grace-note.flac", "02-tau-ceti-dawn.flac", "cover.png"]) {
+        yield* fs.copyFile(path.join(FIXTURES_TRACKS_DIR, file), path.join(tempDir, file));
+      }
+
+      const layer = makeTestServicesLayer({ musicDir: tempDir });
+      yield* Effect.gen(function* () {
+        const scanner = yield* LibraryScanner.LibraryScanner;
+        const store = yield* LibraryStore.LibraryStore;
+        const sidecarPath = path.join(tempDir, "02-tau-ceti-dawn.lrc");
+        const coverPath = path.join(tempDir, "cover.png");
+        const embeddedPath = path.join(tempDir, "01-grace-note.flac");
+
+        yield* scanner.scanNow();
+        const initialTracks = yield* store.searchTracks("");
+        const folderTrack = initialTracks.find((track) => track.title === "Tau Ceti Dawn");
+        const sidecarTrack = initialTracks.find((track) => track.title === "Tau Ceti Dawn");
+        const embeddedTrack = initialTracks.find((track) => track.title === "Grace Note");
+        expect(folderTrack?.coverHash).toBeDefined();
+        expect(sidecarTrack).toBeDefined();
+        expect(embeddedTrack?.coverHash).toBeDefined();
+
+        yield* fs.writeFileString(sidecarPath, "[00:00.00]added");
+        const added = yield* scanner.scanNow();
+        expect(added.indexedTracks).toBe(1);
+        expect(Option.isSome(yield* store.getLyrics(sidecarTrack!.id))).toBe(true);
+
+        yield* fs.writeFileString(sidecarPath, "[00:00.00]edited");
+        expect((yield* scanner.scanNow()).indexedTracks).toBe(1);
+        yield* fs.remove(sidecarPath);
+        expect((yield* scanner.scanNow()).indexedTracks).toBe(1);
+        expect(Option.isSome(yield* store.getLyrics(sidecarTrack!.id))).toBe(false);
+
+        const oldFolderHash = folderTrack?.coverHash;
+        const oldCover = yield* fs.readFile(coverPath);
+        const changedCover = new Uint8Array(oldCover.length);
+        changedCover.set(oldCover);
+        changedCover[changedCover.length - 1] = changedCover.at(-1)! ^ 0xff;
+        yield* fs.writeFile(coverPath, changedCover);
+        expect((yield* scanner.scanNow()).indexedTracks).toBe(1);
+        const refreshedFolderTrack = (yield* store.searchTracks("")).find(
+          (track) => track.id === folderTrack?.id,
+        );
+        expect(refreshedFolderTrack?.coverHash).not.toBe(oldFolderHash);
+
+        const audioStat = NodeFS.statSync(embeddedPath);
+        const audio = yield* fs.readFile(embeddedPath);
+        const pngStart = audio.findIndex(
+          (byte, index) => byte === 0x89 && audio[index + 1] === 0x50,
+        );
+        expect(pngStart).toBeGreaterThanOrEqual(0);
+        const changedAudio = new Uint8Array(audio);
+        changedAudio[pngStart + 32] = changedAudio[pngStart + 32]! ^ 0xff;
+        yield* fs.writeFile(embeddedPath, changedAudio);
+        NodeFS.utimesSync(embeddedPath, audioStat.atimeMs / 1000, (audioStat.mtimeMs - 1) / 1000);
+        expect(NodeFS.statSync(embeddedPath).size).toBe(audioStat.size);
+        expect((yield* scanner.scanNow()).indexedTracks).toBe(1);
+        const refreshedEmbeddedTrack = (yield* store.searchTracks("")).find(
+          (track) => track.id === embeddedTrack?.id,
+        );
+        expect(refreshedEmbeddedTrack?.coverHash).not.toBe(embeddedTrack?.coverHash);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

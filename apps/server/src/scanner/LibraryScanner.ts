@@ -182,23 +182,40 @@ const make = Effect.gen(function* () {
       const info = yield* fs.stat(file.absPath);
       const mtimeMs = toMillis(info.mtime);
       const sizeBytes = Number(info.size);
+      const audioBytes = yield* fs.readFile(file.absPath);
+      const flacMeta = file.codec === "flac" ? FlacParser.parseFlacMetadata(audioBytes) : undefined;
+
+      const sidecarLyrics = yield* findSidecarLyrics(file.absPath);
+      const folderCover =
+        flacMeta?.picture === undefined
+          ? yield* findFolderCover(path.dirname(file.absPath))
+          : Option.none();
+      const sourceFingerprint = sha256Hex(
+        [
+          Option.isSome(sidecarLyrics)
+            ? `sidecar:${sidecarLyrics.value.format}:${sidecarLyrics.value.content}`
+            : "sidecar:none",
+          Option.isSome(folderCover)
+            ? `folder:${folderCover.value.mimeType}:${sha256Hex(folderCover.value.data)}`
+            : "folder:none",
+          flacMeta?.picture === undefined
+            ? "embedded:none"
+            : `embedded:${sha256Hex(flacMeta.picture.data)}`,
+        ].join("\0"),
+      );
 
       const existing = existingByPath.get(file.relPath);
       if (
         existing !== undefined &&
         existing.mtimeMs === mtimeMs &&
-        existing.sizeBytes === sizeBytes
+        existing.sizeBytes === sizeBytes &&
+        existing.sourceFingerprint === sourceFingerprint
       ) {
         skippedUnchanged += 1;
         continue;
       }
 
       const trackId = deterministicTrackId(file.relPath);
-      const flacMeta =
-        file.codec === "flac"
-          ? FlacParser.parseFlacMetadata(yield* fs.readFile(file.absPath))
-          : undefined;
-
       const baseTitle = path.basename(file.relPath, path.extname(file.relPath));
       const parentDirName = path.basename(path.dirname(file.absPath));
 
@@ -217,7 +234,6 @@ const make = Effect.gen(function* () {
         const dirPath = path.dirname(file.absPath);
         let cached = folderCoverCache.get(dirPath);
         if (cached === undefined) {
-          const folderCover = yield* findFolderCover(dirPath);
           if (Option.isSome(folderCover)) {
             const hash = sha256Hex(folderCover.value.data).slice(0, 24);
             yield* store.upsertCover({
@@ -236,7 +252,6 @@ const make = Effect.gen(function* () {
         if (cached !== null) coverHash = cached;
       }
 
-      const sidecarLyrics = yield* findSidecarLyrics(file.absPath);
       let parsedLyricsFormat: LyricsFormat | undefined;
       let parsedLyricsDoc: ReturnType<typeof LyricsParser.parseLyricsByFormat> | undefined;
       let lyricsMtimeMs = mtimeMs;
@@ -302,6 +317,7 @@ const make = Effect.gen(function* () {
         track,
         filePath: file.relPath,
         mtimeMs,
+        sourceFingerprint,
       });
       indexedTracks += 1;
 

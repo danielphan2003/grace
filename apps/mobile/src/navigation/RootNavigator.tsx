@@ -24,6 +24,7 @@ import {
 } from "../screens/CollectionScreens.tsx";
 import { EqualizerDspScreen } from "../screens/EqualizerDspScreen.tsx";
 import { HomeScreen } from "../screens/HomeScreen.tsx";
+import { LibraryScreen } from "../screens/LibraryScreen.tsx";
 import { SearchScreen } from "../screens/SearchScreen.tsx";
 import {
   SettingsAccountScreen,
@@ -67,6 +68,7 @@ const PredictiveSettingsAccountScreen = withPredictiveBack(SettingsAccountScreen
 const PredictiveSettingsAudioScreen = withPredictiveBack(SettingsAudioScreen);
 const PredictiveSettingsLyricsScreen = withPredictiveBack(SettingsLyricsScreen);
 const PredictiveSettingsStorageScreen = withPredictiveBack(SettingsStorageScreen);
+const PredictiveLibraryScreen = withPredictiveBack(LibraryScreen);
 
 const PREDICTIVE_CARD_OPTIONS = {
   presentation: "transparentModal" as const,
@@ -179,6 +181,11 @@ export function RootNavigator({
           }}
         >
           <Stack.Screen name="Home" component={HomeScreen} />
+          <Stack.Screen
+            name="Library"
+            component={PredictiveLibraryScreen}
+            options={PREDICTIVE_CARD_OPTIONS}
+          />
           <Stack.Screen
             name="Favorites"
             component={PredictiveFavoritesScreen}

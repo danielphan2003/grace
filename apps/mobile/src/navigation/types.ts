@@ -1,5 +1,6 @@
 export type GraceRootStackParamList = {
   Home: undefined;
+  Library: undefined;
   Favorites: undefined;
   Albums: undefined;
   Artists: undefined;

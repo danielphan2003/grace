@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Disc3,
   Heart,
+  LibraryBig,
   LogIn,
   Pin,
   RefreshCw,
@@ -66,6 +67,15 @@ export function HomeScreen() {
         </View>
 
         <View className="flex-row items-center">
+          <IconPressable
+            accessibilityRole="button"
+            accessibilityLabel="Open library"
+            haptic="light"
+            onPress={() => navigation.navigate("Library")}
+            className="h-12 w-12 items-center justify-center"
+          >
+            <LibraryBig size={20} color={tokens.inkSecondary} strokeWidth={1.9} />
+          </IconPressable>
           <IconPressable
             accessibilityRole="button"
             accessibilityLabel="Search library"

@@ -195,6 +195,40 @@ export const MobilePairResponse = Schema.Struct({
 });
 export interface MobilePairResponse extends Schema.Schema.Type<typeof MobilePairResponse> {}
 
+export const FavoriteMutation = Schema.TaggedUnion({
+  SetFavorite: {
+    trackId: TrackId,
+    favorite: Schema.Boolean,
+  },
+});
+export type FavoriteMutation = typeof FavoriteMutation.Type;
+
+export const QueueMutation = Schema.TaggedUnion({
+  ReplaceQueue: {
+    input: UpdatePlaybackQueueInput,
+  },
+});
+export type QueueMutation = typeof QueueMutation.Type;
+
+export const SyncMutation = Schema.TaggedUnion({
+  Favorite: {
+    mutation: FavoriteMutation,
+  },
+  Queue: {
+    mutation: QueueMutation,
+  },
+});
+export type SyncMutation = typeof SyncMutation.Type;
+
+export const MutationEnvelope = Schema.Struct({
+  version: Schema.Literal(1),
+  mutationId: Schema.NonEmptyString,
+  userId: UserId,
+  issuedAtMs: Schema.Int,
+  mutation: SyncMutation,
+});
+export interface MutationEnvelope extends Schema.Schema.Type<typeof MutationEnvelope> {}
+
 export const SyncEvent = Schema.TaggedUnion({
   TrackUpserted: {
     cursor: SyncCursor,
@@ -208,8 +242,19 @@ export const SyncEvent = Schema.TaggedUnion({
     cursor: SyncCursor,
     memory: MusicMemory,
   },
+  FavoritesChanged: {
+    cursor: SyncCursor,
+    userId: UserId,
+    trackIds: Schema.Array(TrackId),
+  },
+  QueueChanged: {
+    cursor: SyncCursor,
+    queue: PlaybackQueueState,
+  },
 });
 export type SyncEvent = typeof SyncEvent.Type;
+export const DurableEvent = SyncEvent;
+export type DurableEvent = SyncEvent;
 
 export const WsServerMessage = Schema.TaggedUnion({
   Hello: {
@@ -249,7 +294,12 @@ export const decodePlaybackQueueState = Schema.decodeUnknownEffect(PlaybackQueue
 export const decodeUpdatePlaybackQueueInput = Schema.decodeUnknownEffect(UpdatePlaybackQueueInput);
 export const decodeScanSummary = Schema.decodeUnknownEffect(ScanSummary);
 export const decodeSyncDeltaResponse = Schema.decodeUnknownEffect(SyncDeltaResponse);
+export const decodeFavoriteMutation = Schema.decodeUnknownEffect(FavoriteMutation);
+export const decodeQueueMutation = Schema.decodeUnknownEffect(QueueMutation);
+export const decodeSyncMutation = Schema.decodeUnknownEffect(SyncMutation);
+export const decodeMutationEnvelope = Schema.decodeUnknownEffect(MutationEnvelope);
 export const decodeSyncEvent = Schema.decodeUnknownEffect(SyncEvent);
+export const decodeDurableEvent = decodeSyncEvent;
 export const decodeTrackSearchResponse = Schema.decodeUnknownEffect(TrackSearchResponse);
 export const decodeUserIdentity = Schema.decodeUnknownEffect(UserIdentity);
 export const decodeMobileExchangeRequest = Schema.decodeUnknownEffect(MobileExchangeRequest);

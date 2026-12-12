@@ -2,8 +2,10 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
 import {
+  decodeDurableEvent,
   decodeHealthResponse,
   decodeLyricsDocument,
+  decodeMutationEnvelope,
   decodeMobileExchangeRequest,
   decodeMobilePairResponse,
   decodeSyncDeltaResponse,
@@ -108,6 +110,76 @@ describe("@grace/contracts", () => {
         pairUri: "grace://pair?server=https%3A%2F%2Fgrace.c-137.me&code=pair_123",
       });
       expect(pair.code).toBe("pair_123");
+    }),
+  );
+
+  it.effect("decodes versioned mutations and durable library events", () =>
+    Effect.gen(function* () {
+      const mutation = yield* decodeMutationEnvelope({
+        version: 1,
+        mutationId: "mutation-01",
+        userId: "user-01",
+        issuedAtMs: 1_796_880_000_000,
+        mutation: {
+          _tag: "Queue",
+          mutation: {
+            _tag: "ReplaceQueue",
+            input: {
+              trackIds: ["trk_01", "trk_02"],
+              currentIndex: 0,
+              positionMs: 12_500,
+              isPlaying: true,
+            },
+          },
+        },
+      });
+
+      expect(mutation.version).toBe(1);
+      expect(mutation.mutation._tag).toBe("Queue");
+
+      const favoriteMutation = yield* decodeMutationEnvelope({
+        version: 1,
+        mutationId: "mutation-02",
+        userId: "user-01",
+        issuedAtMs: 1_796_880_000_001,
+        mutation: {
+          _tag: "Favorite",
+          mutation: {
+            _tag: "SetFavorite",
+            trackId: "trk_02",
+            favorite: true,
+          },
+        },
+      });
+      expect(favoriteMutation.mutation._tag).toBe("Favorite");
+
+      const favoriteEvent = yield* decodeDurableEvent({
+        _tag: "FavoritesChanged",
+        cursor: 7,
+        userId: "user-01",
+        trackIds: ["trk_01", "trk_02"],
+      });
+      expect(favoriteEvent.cursor).toBe(7);
+      if (favoriteEvent._tag === "FavoritesChanged") {
+        expect(favoriteEvent.trackIds).toEqual([TrackId.make("trk_01"), TrackId.make("trk_02")]);
+      }
+
+      const queueEvent = yield* decodeDurableEvent({
+        _tag: "QueueChanged",
+        cursor: 8,
+        queue: {
+          userId: "user-01",
+          trackIds: ["trk_01"],
+          currentIndex: 0,
+          positionMs: 12_500,
+          isPlaying: true,
+          revision: 3,
+          updatedAtMs: 1_796_880_000_000,
+        },
+      });
+      if (queueEvent._tag === "QueueChanged") {
+        expect(queueEvent.queue.revision).toBe(3);
+      }
     }),
   );
 });

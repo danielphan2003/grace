@@ -9,6 +9,7 @@ import {
   decodeMobileExchangeRequest,
   decodeMobilePairResponse,
   decodeSyncDeltaResponse,
+  decodeSyncEvent,
   decodeTrack,
   decodeWsServerMessage,
   decodeWsTicketResponse,
@@ -164,7 +165,7 @@ describe("@grace/contracts", () => {
         expect(favoriteEvent.trackIds).toEqual([TrackId.make("trk_01"), TrackId.make("trk_02")]);
       }
 
-      const queueEvent = yield* decodeDurableEvent({
+      const queueEvent = yield* decodeSyncEvent({
         _tag: "QueueChanged",
         cursor: 8,
         queue: {

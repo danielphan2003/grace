@@ -253,8 +253,6 @@ export const SyncEvent = Schema.TaggedUnion({
   },
 });
 export type SyncEvent = typeof SyncEvent.Type;
-export const DurableEvent = SyncEvent;
-export type DurableEvent = SyncEvent;
 
 export const WsServerMessage = Schema.TaggedUnion({
   Hello: {
@@ -299,7 +297,8 @@ export const decodeQueueMutation = Schema.decodeUnknownEffect(QueueMutation);
 export const decodeSyncMutation = Schema.decodeUnknownEffect(SyncMutation);
 export const decodeMutationEnvelope = Schema.decodeUnknownEffect(MutationEnvelope);
 export const decodeSyncEvent = Schema.decodeUnknownEffect(SyncEvent);
-export const decodeDurableEvent = decodeSyncEvent;
+export const decodeDurableEvent = (...args: Parameters<typeof decodeSyncEvent>) =>
+  decodeSyncEvent(...args);
 export const decodeTrackSearchResponse = Schema.decodeUnknownEffect(TrackSearchResponse);
 export const decodeUserIdentity = Schema.decodeUnknownEffect(UserIdentity);
 export const decodeMobileExchangeRequest = Schema.decodeUnknownEffect(MobileExchangeRequest);

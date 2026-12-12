@@ -9,6 +9,7 @@ import { FlatList, RefreshControl, Text, View } from "react-native";
 import { AlbumCard } from "../components/AlbumCard.tsx";
 import { CoverArt } from "../components/CoverArt.tsx";
 import { IconPressable } from "../components/IconPressable.tsx";
+import { PrimaryDestinationNav } from "../components/PrimaryDestinationNav.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
 import { TrackRow } from "../components/TrackRow.tsx";
 import { GRACE_SHAPE, TABULAR_NUMS_STYLE } from "../lib/typography.ts";
@@ -21,10 +22,12 @@ function CollectionHeader({
   title,
   count,
   trailing,
+  active,
 }: {
   readonly title: string;
   readonly count?: number;
   readonly trailing?: ReactNode;
+  readonly active?: "offline";
 }) {
   const navigation = useNavigation<StackNav>();
   const { tokens, insets } = useGraceApp();
@@ -67,6 +70,7 @@ function CollectionHeader({
           </IconPressable>
         )}
       </View>
+      {active === "offline" ? <PrimaryDestinationNav active="offline" /> : null}
     </View>
   );
 }
@@ -276,7 +280,7 @@ export function OfflineScreen() {
 
   return (
     <View className="flex-1 bg-canvas">
-      <CollectionHeader title="Offline" count={offlineTracks.length} />
+      <CollectionHeader title="Offline" count={offlineTracks.length} active="offline" />
       <FlatList
         data={offlineTracks}
         keyExtractor={(item) => item.id}

@@ -21,6 +21,7 @@ import { FlatList, RefreshControl, ScrollView, Text, TextInput, View } from "rea
 import { AlbumCard } from "../components/AlbumCard.tsx";
 import { IconPressable } from "../components/IconPressable.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
+import { PrimaryDestinationNav } from "../components/PrimaryDestinationNav.tsx";
 import { TrackRow } from "../components/TrackRow.tsx";
 import { GRACE_SHAPE, TABULAR_NUMS_STYLE } from "../lib/typography.ts";
 import { useGraceApp } from "../navigation/GraceAppContext.tsx";
@@ -96,6 +97,8 @@ export function HomeScreen() {
           </IconPressable>
         </View>
       </View>
+
+      <PrimaryDestinationNav active="listen" />
 
       {state.tracks.length === 0 ? (
         <ScrollView

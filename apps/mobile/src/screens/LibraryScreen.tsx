@@ -15,6 +15,7 @@ import { ScrollView, Text, View } from "react-native";
 
 import { IconPressable } from "../components/IconPressable.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
+import { PrimaryDestinationNav } from "../components/PrimaryDestinationNav.tsx";
 import { useGraceApp } from "../navigation/GraceAppContext.tsx";
 import type { GraceRootStackParamList } from "../navigation/types.ts";
 
@@ -86,6 +87,8 @@ export function LibraryScreen() {
           </IconPressable>
         </View>
       </View>
+
+      <PrimaryDestinationNav active="library" />
 
       <ScrollView
         contentContainerStyle={{

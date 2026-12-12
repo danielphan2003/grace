@@ -5,11 +5,14 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   decodeHealthResponse,
   decodeLibraryStats,
+  decodeListeningHistoryResponse,
   decodeLyricsDocument,
   decodeMobilePairResponse,
+  decodeMutationReceipt,
   decodePlaybackQueueState,
   decodeScanSummary,
   decodeSyncDeltaResponse,
+  decodeSyncEventsResponse,
   decodeTrackSearchResponse,
   decodeUserIdentity,
   decodeWsTicketResponse,
@@ -753,5 +756,114 @@ describe("@grace/server", () => {
         const messages = yield* Fiber.join(collected);
         expect(messages).toEqual([{ _tag: "FavoritesUpdated", trackIds: [track.id] }]);
       }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
+    "applies idempotent mutations, records listening history, and replays durable events",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(makeTestHttpLayer())),
+        (webHandler) =>
+          Effect.gen(function* () {
+            const scanRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
+            );
+            expect(scanRes.status).toBe(200);
+            const scan = yield* decodeScanSummary(yield* Effect.promise(() => scanRes.json()));
+
+            const listRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/tracks")),
+            );
+            const list = yield* decodeTrackSearchResponse(
+              yield* Effect.promise(() => listRes.json()),
+            );
+            const track = list.tracks[0];
+            expect(track).toBeDefined();
+            if (track === undefined) return;
+
+            const favEnvelope = {
+              version: 1,
+              mutationId: "mut_fav_001",
+              userId: "usr_danie",
+              issuedAtMs: 1_796_880_000_000,
+              mutation: {
+                _tag: "Favorite",
+                mutation: { _tag: "SetFavorite", trackId: track.id, favorite: true },
+              },
+            };
+
+            const mut1Res = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/mutations", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(favEnvelope),
+                }),
+              ),
+            );
+            expect(mut1Res.status).toBe(200);
+            const receipt1 = yield* decodeMutationReceipt(
+              yield* Effect.promise(() => mut1Res.json()),
+            );
+            expect(receipt1.applied).toBe(true);
+            expect(receipt1.cursor).toBeGreaterThan(scan.syncCursor);
+
+            const mut2Res = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/mutations", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(favEnvelope),
+                }),
+              ),
+            );
+            expect(mut2Res.status).toBe(200);
+            const receipt2 = yield* decodeMutationReceipt(
+              yield* Effect.promise(() => mut2Res.json()),
+            );
+            expect(receipt2.applied).toBe(false);
+            expect(receipt2.cursor).toBe(receipt1.cursor);
+
+            const playRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/history/play", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    trackId: track.id,
+                    positionMs: 42_000,
+                    playedAtMs: 1_796_880_050_000,
+                  }),
+                }),
+              ),
+            );
+            expect(playRes.status).toBe(200);
+
+            const historyRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/history?limit=10")),
+            );
+            expect(historyRes.status).toBe(200);
+            const history = yield* decodeListeningHistoryResponse(
+              yield* Effect.promise(() => historyRes.json()),
+            );
+            expect(history.entries).toHaveLength(1);
+            expect(history.entries[0]?.trackId).toBe(track.id);
+            expect(history.entries[0]?.lastPositionMs).toBe(42_000);
+            expect(history.entries[0]?.playCount).toBe(1);
+
+            const eventsRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/sync/events?cursor=${scan.syncCursor}`),
+              ),
+            );
+            expect(eventsRes.status).toBe(200);
+            const feed = yield* decodeSyncEventsResponse(
+              yield* Effect.promise(() => eventsRes.json()),
+            );
+            expect(feed.events.map((e) => e._tag)).toEqual(["FavoritesChanged", "HistoryChanged"]);
+            expect(feed.serverMaxCursor).toBe(feed.cursor);
+          }),
+        (webHandler) => Effect.promise(() => webHandler.dispose()),
+      ),
   );
 });

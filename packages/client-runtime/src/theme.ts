@@ -1,6 +1,6 @@
 export type GraceAppearanceMode = "system" | "light" | "dark";
 export type GraceResolvedAppearance = "light" | "dark";
-export type GraceThemeId = "t3-code" | "t3-chat" | "iris" | "ocean" | "grove" | "ember";
+export type GraceThemeId = "grace" | "t3-code" | "t3-chat" | "iris" | "ocean" | "grove" | "ember";
 export type GraceMobileThemeId = GraceThemeId | "material-you";
 
 export type GraceUniwindThemeName =
@@ -50,13 +50,57 @@ export interface GraceThemePreset {
   readonly dark: GraceThemeTokens;
 }
 
-export const DEFAULT_GRACE_THEME_ID: GraceThemeId = "t3-code";
+export const DEFAULT_GRACE_THEME_ID: GraceThemeId = "grace";
 
 /**
- * Single source of truth for Grace's 6 built-in T3 Code palettes,
+ * Single source of truth for Grace's built-in palettes,
  * shared by both web (CSS custom properties) and mobile (Uniwind + native sRGB).
  */
 export const GRACE_BUILT_IN_THEMES: ReadonlyArray<GraceThemePreset> = [
+  {
+    id: "grace",
+    label: "Grace",
+    light: {
+      canvas: "#f8f7f4",
+      sidebar: "#f2f0ea",
+      deck: "#f8f7f4",
+      surface: "#efece6",
+      elevated: "#ffffff",
+      card: "#efece6",
+      hover: "rgb(20 20 19 / 5%)",
+      active: "rgb(31 94 91 / 12%)",
+      border: "#e3dfd6",
+      borderStrong: "#d2cdc2",
+      ink: "#141413",
+      inkSecondary: "#5a5853",
+      inkMuted: "#8a867e",
+      live: "#1f5e5b",
+      accent: "#1f5e5b",
+      accentSoft: "rgb(31 94 91 / 13%)",
+      scrubberTrack: "rgb(20 20 19 / 14%)",
+      scrubberFill: "#141413",
+    },
+    dark: {
+      canvas: "#000000",
+      sidebar: "#0b0c0d",
+      deck: "#090a0b",
+      surface: "#121316",
+      elevated: "#181a1e",
+      card: "#111214",
+      hover: "rgb(255 255 255 / 5%)",
+      active: "rgb(126 200 190 / 16%)",
+      border: "rgb(255 255 255 / 8%)",
+      borderStrong: "rgb(255 255 255 / 14%)",
+      ink: "#f3f2ee",
+      inkSecondary: "#9d9b95",
+      inkMuted: "#6b6964",
+      live: "#7ec8be",
+      accent: "#7ec8be",
+      accentSoft: "rgb(126 200 190 / 18%)",
+      scrubberTrack: "rgb(255 255 255 / 16%)",
+      scrubberFill: "#f3f2ee",
+    },
+  },
   {
     id: "t3-code",
     label: "T3 Code",

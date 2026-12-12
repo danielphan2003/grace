@@ -8,6 +8,7 @@ import Migration0003 from "./Migrations/003_Favorites.ts";
 import Migration0004 from "./Migrations/004_ApiTokens.ts";
 import Migration0005 from "./Migrations/005_AuthSyncAndSearch.ts";
 import Migration0006 from "./Migrations/006_ScannerSourceFingerprint.ts";
+import Migration0007 from "./Migrations/007_DurableMutationsAndHistory.ts";
 
 const migrationEntries = [
   [1, "InitialLibrary", Migration0001],
@@ -16,6 +17,7 @@ const migrationEntries = [
   [4, "ApiTokens", Migration0004],
   [5, "AuthSyncAndSearch", Migration0005],
   [6, "ScannerSourceFingerprint", Migration0006],
+  [7, "DurableMutationsAndHistory", Migration0007],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

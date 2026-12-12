@@ -195,6 +195,28 @@ export const MobilePairResponse = Schema.Struct({
 });
 export interface MobilePairResponse extends Schema.Schema.Type<typeof MobilePairResponse> {}
 
+export const ListeningHistoryEntry = Schema.Struct({
+  trackId: TrackId,
+  lastPlayedAtMs: Schema.Int,
+  lastPositionMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  playCount: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(1))),
+});
+export interface ListeningHistoryEntry extends Schema.Schema.Type<typeof ListeningHistoryEntry> {}
+
+export const ListeningHistoryResponse = Schema.Struct({
+  entries: Schema.Array(ListeningHistoryEntry),
+});
+export interface ListeningHistoryResponse extends Schema.Schema.Type<
+  typeof ListeningHistoryResponse
+> {}
+
+export const RecordPlayInput = Schema.Struct({
+  trackId: TrackId,
+  positionMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  playedAtMs: Schema.optionalKey(Schema.Int),
+});
+export interface RecordPlayInput extends Schema.Schema.Type<typeof RecordPlayInput> {}
+
 export const FavoriteMutation = Schema.TaggedUnion({
   SetFavorite: {
     trackId: TrackId,
@@ -210,12 +232,22 @@ export const QueueMutation = Schema.TaggedUnion({
 });
 export type QueueMutation = typeof QueueMutation.Type;
 
+export const HistoryMutation = Schema.TaggedUnion({
+  RecordPlay: {
+    input: RecordPlayInput,
+  },
+});
+export type HistoryMutation = typeof HistoryMutation.Type;
+
 export const SyncMutation = Schema.TaggedUnion({
   Favorite: {
     mutation: FavoriteMutation,
   },
   Queue: {
     mutation: QueueMutation,
+  },
+  History: {
+    mutation: HistoryMutation,
   },
 });
 export type SyncMutation = typeof SyncMutation.Type;
@@ -228,6 +260,13 @@ export const MutationEnvelope = Schema.Struct({
   mutation: SyncMutation,
 });
 export interface MutationEnvelope extends Schema.Schema.Type<typeof MutationEnvelope> {}
+
+export const MutationReceipt = Schema.Struct({
+  mutationId: Schema.NonEmptyString,
+  applied: Schema.Boolean,
+  cursor: SyncCursor,
+});
+export interface MutationReceipt extends Schema.Schema.Type<typeof MutationReceipt> {}
 
 export const SyncEvent = Schema.TaggedUnion({
   TrackUpserted: {
@@ -251,8 +290,22 @@ export const SyncEvent = Schema.TaggedUnion({
     cursor: SyncCursor,
     queue: PlaybackQueueState,
   },
+  HistoryChanged: {
+    cursor: SyncCursor,
+    userId: UserId,
+    entry: ListeningHistoryEntry,
+  },
 });
 export type SyncEvent = typeof SyncEvent.Type;
+
+export const SyncEventsResponse = Schema.Struct({
+  fromCursor: SyncCursor,
+  cursor: SyncCursor,
+  serverMaxCursor: SyncCursor,
+  hasMore: Schema.Boolean,
+  events: Schema.Array(SyncEvent),
+});
+export interface SyncEventsResponse extends Schema.Schema.Type<typeof SyncEventsResponse> {}
 
 export const WsServerMessage = Schema.TaggedUnion({
   Hello: {
@@ -268,6 +321,9 @@ export const WsServerMessage = Schema.TaggedUnion({
   },
   FavoritesUpdated: {
     trackIds: Schema.Array(TrackId),
+  },
+  HistoryUpdated: {
+    entry: ListeningHistoryEntry,
   },
   Pong: {
     serverTimeMs: Schema.Int,
@@ -292,11 +348,15 @@ export const decodePlaybackQueueState = Schema.decodeUnknownEffect(PlaybackQueue
 export const decodeUpdatePlaybackQueueInput = Schema.decodeUnknownEffect(UpdatePlaybackQueueInput);
 export const decodeScanSummary = Schema.decodeUnknownEffect(ScanSummary);
 export const decodeSyncDeltaResponse = Schema.decodeUnknownEffect(SyncDeltaResponse);
+export const decodeRecordPlayInput = Schema.decodeUnknownEffect(RecordPlayInput);
+export const decodeListeningHistoryResponse = Schema.decodeUnknownEffect(ListeningHistoryResponse);
 export const decodeFavoriteMutation = Schema.decodeUnknownEffect(FavoriteMutation);
 export const decodeQueueMutation = Schema.decodeUnknownEffect(QueueMutation);
 export const decodeSyncMutation = Schema.decodeUnknownEffect(SyncMutation);
 export const decodeMutationEnvelope = Schema.decodeUnknownEffect(MutationEnvelope);
+export const decodeMutationReceipt = Schema.decodeUnknownEffect(MutationReceipt);
 export const decodeSyncEvent = Schema.decodeUnknownEffect(SyncEvent);
+export const decodeSyncEventsResponse = Schema.decodeUnknownEffect(SyncEventsResponse);
 export const decodeDurableEvent = (...args: Parameters<typeof decodeSyncEvent>) =>
   decodeSyncEvent(...args);
 export const decodeTrackSearchResponse = Schema.decodeUnknownEffect(TrackSearchResponse);

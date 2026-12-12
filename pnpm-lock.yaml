@@ -317,6 +317,9 @@ importers:
       '@grace/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@grace/domain':
+        specifier: workspace:*
+        version: link:../../packages/domain
       '@grace/mobile-audio-native':
         specifier: workspace:*
         version: link:modules/grace-audio
@@ -460,6 +463,9 @@ importers:
       '@grace/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@grace/domain':
+        specifier: workspace:*
+        version: link:../../packages/domain
       class-variance-authority:
         specifier: 'catalog:'
         version: 0.7.1
@@ -521,10 +527,6 @@ importers:
       '@grace/contracts':
         specifier: workspace:*
         version: link:../contracts
-    devDependencies:
-      '@effect/vitest':
-        specifier: 'catalog:'
-        version: 4.2.1(effect@4.2.1)
 
 packages:
 

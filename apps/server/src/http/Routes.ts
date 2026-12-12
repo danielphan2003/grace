@@ -1,7 +1,10 @@
 import {
   decodeMobileExchangeRequest,
+  decodeMutationEnvelope,
+  decodeRecordPlayInput,
   decodeUpdatePlaybackQueueInput,
   HealthResponse,
+  ListeningHistoryResponse,
   MobilePairResponse,
   TrackId,
   TrackSearchResponse,
@@ -165,6 +168,83 @@ const apiRoutes = Effect.gen(function* () {
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
       LibraryStoreError: () => Effect.succeed(json({ error: "sync unavailable" }, 503)),
+    }),
+  );
+
+  const syncEvents = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const url = new URL(request.url, "http://grace.local");
+    const cursor = Number.parseInt(url.searchParams.get("cursor") ?? "0", 10);
+    const limit = Number.parseInt(url.searchParams.get("limit") ?? "100", 10);
+    const feed = yield* store.listSyncEvents(
+      user.id,
+      Number.isFinite(cursor) ? cursor : 0,
+      Number.isFinite(limit) ? limit : 100,
+    );
+    return json(feed);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "sync unavailable" }, 503)),
+    }),
+  );
+
+  const postMutation = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const rawBody = yield* request.json;
+    const envelope = yield* decodeMutationEnvelope(rawBody);
+    const result = yield* store.applyMutation(user.id, envelope);
+    if (result.receipt.applied) {
+      if (result.favoriteTrackIds !== undefined) {
+        yield* hub.publishFavorites(user.id, result.favoriteTrackIds);
+      }
+      if (result.queue !== undefined) {
+        yield* hub.publishQueue(result.queue);
+      }
+      if (result.historyEntry !== undefined) {
+        yield* hub.publishHistory(user.id, result.historyEntry);
+      }
+    }
+    return json(result.receipt);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
+      SchemaError: () => Effect.succeed(json({ error: "invalid mutation envelope" }, 400)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "mutation failed" }, 503)),
+    }),
+  );
+
+  const getHistory = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const url = new URL(request.url, "http://grace.local");
+    const limit = Number.parseInt(url.searchParams.get("limit") ?? "24", 10);
+    const entries = yield* store.listHistory(user.id, Number.isFinite(limit) ? limit : 24);
+    return json(ListeningHistoryResponse.make({ entries }));
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "history unavailable" }, 503)),
+    }),
+  );
+
+  const postHistoryPlay = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const rawBody = yield* request.json;
+    const input = yield* decodeRecordPlayInput(rawBody);
+    const recorded = yield* store.recordPlay(user.id, input);
+    yield* hub.publishHistory(user.id, recorded.entry);
+    return json(recorded.entry);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
+      SchemaError: () => Effect.succeed(json({ error: "invalid history payload" }, 400)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "history unavailable" }, 503)),
     }),
   );
 
@@ -492,7 +572,7 @@ const apiRoutes = Effect.gen(function* () {
     .card { max-width: 360px; width: 100%; background: #141418; border: 1px solid rgba(255,255,255,0.1); border-radius: 16px; padding: 24px; text-align: center; }
     h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
     p { margin: 0 0 20px; font-size: 14px; color: #a1a1aa; }
-    a { display: inline-block; background: #3b82f6; color: #fff; text-decoration: none; font-weight: 600; font-size: 14px; padding: 12px 20px; border-radius: 10px; }
+    a { display: inline-block; background: #1f5e5b; color: #f8f7f4; text-decoration: none; font-weight: 600; font-size: 14px; padding: 12px 20px; border-radius: 999px; }
   </style>
 </head>
 <body>
@@ -615,6 +695,10 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("DELETE", "/api/tracks/:id/favorite", toggleTrackFavorite(false)),
     HttpRouter.route("GET", "/api/covers/:hash", coverAsset),
     HttpRouter.route("GET", "/api/sync", syncDelta),
+    HttpRouter.route("GET", "/api/sync/events", syncEvents),
+    HttpRouter.route("POST", "/api/mutations", postMutation),
+    HttpRouter.route("GET", "/api/history", getHistory),
+    HttpRouter.route("POST", "/api/history/play", postHistoryPlay),
     HttpRouter.route("POST", "/api/scan", triggerScan),
     HttpRouter.route("GET", "/api/queue", getQueue),
     HttpRouter.route("PUT", "/api/queue", putQueue),

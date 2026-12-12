@@ -11,8 +11,5 @@
   },
   "dependencies": {
     "@grace/contracts": "workspace:*"
-  },
-  "devDependencies": {
-    "@effect/vitest": "catalog:"
   }
 }

@@ -328,7 +328,7 @@ export class MobileGraceController {
   private disposed = false;
   private unsubscribeAudio: (() => void) | null = null;
   private unsubscribeRemoteAction: (() => void) | null = null;
-  private rafId: number | null = null;
+  private clockTimerId: ReturnType<typeof setInterval> | null = null;
   private sleepTimeoutId: ReturnType<typeof setTimeout> | null = null;
   private sleepFinishCurrentTrack = false;
   private wsReconnectTimeoutId: ReturnType<typeof setTimeout> | null = null;
@@ -395,8 +395,10 @@ export class MobileGraceController {
 
   subscribeClock = (listener: () => void): (() => void) => {
     this.clockListeners.add(listener);
+    this.ensureKaraokeClock(this.state.playback.state === "playing");
     return () => {
       this.clockListeners.delete(listener);
+      if (this.clockListeners.size === 0) this.stopKaraokeClock();
     };
   };
 
@@ -539,10 +541,7 @@ export class MobileGraceController {
   dispose(): void {
     this.disposed = true;
     this.disconnectWebSocket();
-    if (this.rafId !== null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
+    this.stopKaraokeClock();
     if (this.sleepTimeoutId !== null) {
       clearTimeout(this.sleepTimeoutId);
       this.sleepTimeoutId = null;
@@ -695,25 +694,25 @@ export class MobileGraceController {
   }
 
   private ensureKaraokeClock(running: boolean): void {
-    if (!this.deps.enableAnimationClock || typeof requestAnimationFrame !== "function") return;
-    if (!running) {
-      if (this.rafId !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(this.rafId);
-        this.rafId = null;
-      }
+    if (!this.deps.enableAnimationClock || !running || this.clockListeners.size === 0) {
+      this.stopKaraokeClock();
       return;
     }
-    if (this.rafId !== null) return;
-
-    const tick = () => {
+    if (this.clockTimerId !== null) return;
+    this.clockTimerId = setInterval(() => {
       if (this.state.playback.state !== "playing") {
-        this.rafId = null;
+        this.stopKaraokeClock();
         return;
       }
       this.sampleKaraokeClock();
-      this.rafId = requestAnimationFrame(tick);
-    };
-    this.rafId = requestAnimationFrame(tick);
+    }, 100);
+  }
+
+  private stopKaraokeClock(): void {
+    if (this.clockTimerId !== null) {
+      clearInterval(this.clockTimerId);
+      this.clockTimerId = null;
+    }
   }
 
   // Direct synchronous JSI clock read routed exclusively to clock subscribers so playback never re-renders the root app tree.
@@ -1101,12 +1100,14 @@ export class MobileGraceController {
   handleAppStateChange(nextState: string): void {
     if (nextState === "background") {
       this.wsSuspended = true;
+      this.stopKaraokeClock();
       this.disconnectWebSocket();
       return;
     }
     if (nextState === "active") {
       const wasSuspended = this.wsSuspended;
       this.wsSuspended = false;
+      this.ensureKaraokeClock(this.state.playback.state === "playing");
       if (this.state.authToken.trim().length > 0 || this.state.connectionState === "online") {
         if (wasSuspended || this.state.wsStatus === "disconnected") {
           void this.connectWebSocket();

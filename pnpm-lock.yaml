@@ -516,6 +516,16 @@ importers:
         specifier: 'catalog:'
         version: 4.2.1
 
+  packages/domain:
+    dependencies:
+      '@grace/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+    devDependencies:
+      '@effect/vitest':
+        specifier: 'catalog:'
+        version: 4.2.1(effect@4.2.1)
+
 packages:
 
   2g@1.0.1:

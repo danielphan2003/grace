@@ -29,6 +29,8 @@ export interface PrefetchPlanInput {
   readonly cached: ReadonlyArray<CachedTrackEntry>;
   readonly maxCacheBytes: number;
   readonly lookaheadCount?: number;
+  readonly allowCellularPrefetch?: boolean;
+  readonly maxPrefetchBytes?: number;
 }
 
 const OPUS_320_BYTES_PER_SECOND = 40_000;
@@ -41,7 +43,11 @@ export const estimateTrackBytes = (track: Track, quality: StreamQuality): number
 
 export const planLookaheadPrefetch = (input: PrefetchPlanInput): PrefetchPlan => {
   const quality: StreamQuality = input.network === "lan-wifi" ? "lossless" : "opus-320";
-  const lookahead = input.lookaheadCount ?? (input.network === "lan-wifi" ? 2 : 1);
+  const cellularAllowed = input.allowCellularPrefetch === true;
+  const defaultLookahead = input.network === "lan-wifi" ? 1 : cellularAllowed ? 1 : 0;
+  const lookahead = input.lookaheadCount ?? defaultLookahead;
+  const prefetchBudget =
+    input.maxPrefetchBytes ?? (input.network === "lan-wifi" ? 50_000_000 : 20_000_000);
 
   const cachedIds = new Set(input.cached.map((entry) => entry.trackId));
   let totalCachedBytes = 0;
@@ -77,8 +83,10 @@ export const planLookaheadPrefetch = (input: PrefetchPlanInput): PrefetchPlan =>
   const targets: Array<PrefetchTarget> = [];
   let evictCursor = 0;
 
+  let plannedBytes = 0;
   for (const target of upcoming) {
     if (target.estimatedBytes > input.maxCacheBytes) continue;
+    if (plannedBytes + target.estimatedBytes > prefetchBudget) break;
 
     while (
       totalCachedBytes + target.estimatedBytes > input.maxCacheBytes &&
@@ -94,6 +102,7 @@ export const planLookaheadPrefetch = (input: PrefetchPlanInput): PrefetchPlan =>
     if (totalCachedBytes + target.estimatedBytes <= input.maxCacheBytes) {
       targets.push(target);
       totalCachedBytes += target.estimatedBytes;
+      plannedBytes += target.estimatedBytes;
     }
   }
 

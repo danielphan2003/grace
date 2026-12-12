@@ -85,7 +85,7 @@ describe("@grace/client-runtime", () => {
     expect(plan.projectedCacheBytes).toBe(80_000_000);
   });
 
-  it("switches to opus-320 with 1-track lookahead on cellular", () => {
+  it("does not prefetch on cellular unless the listener opts in", () => {
     const queue = [
       makeTrack("t1", 30_000_000, 100_000),
       makeTrack("t2", 30_000_000, 100_000),
@@ -100,7 +100,18 @@ describe("@grace/client-runtime", () => {
       cached: [],
     });
 
-    expect(plan.targets).toEqual([
+    expect(plan.targets).toEqual([]);
+
+    const optedIn = planLookaheadPrefetch({
+      queue,
+      currentIndex: 0,
+      network: "cellular",
+      allowCellularPrefetch: true,
+      maxCacheBytes: 50_000_000,
+      cached: [],
+    });
+
+    expect(optedIn.targets).toEqual([
       { trackId: TrackId.make("t2"), quality: "opus-320", estimatedBytes: 4_000_000 },
     ]);
   });

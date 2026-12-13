@@ -2,6 +2,8 @@
 import { WEB_TRANSIENT_CACHE_DEFAULT_BYTES, DEFAULT_PREFETCH_BYTE_BUDGET } from "@grace/domain";
 import { type Track, TrackId } from "@grace/contracts";
 
+const pinStore = "grace-pins-v1";
+const pinKey = (id: TrackId) => "/.grace/pins/" + encodeURIComponent(id);
 const CACHE_DIR_NAME = "grace-audio-cache";
 
 type BrowserConnection = {
@@ -157,7 +159,44 @@ export class OpfsAudioCache {
     return new Set(this.records.keys());
   }
 
+  async listPins() {
+    try {
+      const entries = await (await caches.open(pinStore)).keys();
+      return new Set(
+        entries.map((entry) =>
+          TrackId.make(decodeURIComponent(new URL(entry.url).pathname.split("/").at(-1)!)),
+        ),
+      );
+    } catch {
+      return new Set<TrackId>();
+    }
+  }
+
+  async setPinned(track: Track, pinned: boolean) {
+    const storage = await caches.open(pinStore);
+    const key = pinKey(track.id);
+    if (!pinned) {
+      await storage.delete(key);
+      return;
+    }
+    const existing = await this.read(track.id);
+    const response = existing
+      ? new Response(existing)
+      : await fetch(`/api/tracks/${encodeURIComponent(track.id)}/stream`);
+    if (response.status !== 200 || response.redirected) throw new Error("Stream unavailable");
+    const blob = await response.blob();
+    if (!blob.size || (track.sizeBytes > 0 && blob.size !== track.sizeBytes))
+      throw new Error("Incomplete stream");
+    await storage.put(key, new Response(blob));
+  }
+
   async read(trackId: TrackId): Promise<ArrayBuffer | null> {
+    try {
+      const pin = await caches.match(pinKey(trackId), { cacheName: pinStore });
+      if (pin) return await pin.arrayBuffer();
+    } catch {
+      // Cache Storage can be unavailable on insecure LAN origins.
+    }
     const record = this.records.get(trackId);
     if (record !== undefined) {
       record.lastUsedAtMs = Date.now();

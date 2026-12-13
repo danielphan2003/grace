@@ -54,6 +54,8 @@ export interface GracePlayerState {
   readonly repeatMode: DomainRepeatMode;
   readonly sleepTimerMode: SleepTimerMode;
   readonly sleepDeadlineMs: number | null;
+  readonly pinned: ReadonlySet<TrackId>;
+  readonly pinning: ReadonlySet<TrackId>;
   readonly cachedTrackCount: number;
   readonly cachedBytes: number;
   readonly cachedTrackIds: ReadonlySet<TrackId>;
@@ -131,6 +133,8 @@ class GracePlayerStore {
       repeatMode: "off",
       sleepTimerMode: "off",
       sleepDeadlineMs: null,
+      pinned: new Set(),
+      pinning: new Set(),
       cachedTrackCount: 0,
       cachedBytes: 0,
       cachedTrackIds: new Set<TrackId>(),
@@ -176,6 +180,7 @@ class GracePlayerStore {
     });
     this.catalog.restore();
     void this.hydrateCache();
+    void this.cache.listPins().then((pinned) => this.setState({ pinned }));
     this.sync.reconcile();
     document.addEventListener("visibilitychange", () => {
       this.clock.refresh();
@@ -193,6 +198,29 @@ class GracePlayerStore {
     });
   }
 
+  async togglePin(track: Track) {
+    if (this.state.pinning.has(track.id)) return;
+    const remove = this.state.pinned.has(track.id);
+    this.setState({ pinning: new Set(this.state.pinning).add(track.id) });
+    try {
+      await this.cache.setPinned(track, !remove);
+      const pinned = new Set(this.state.pinned);
+      if (remove) pinned.delete(track.id);
+      else pinned.add(track.id);
+      this.setState({ pinned });
+    } catch {
+      this.setState({
+        statusMessage: remove
+          ? "Could not remove pin."
+          : "Could not pin song. Check your connection and available storage.",
+      });
+    } finally {
+      const pinning = new Set(this.state.pinning);
+      pinning.delete(track.id);
+      this.setState({ pinning });
+    }
+  }
+
   async clearOfflineCache(): Promise<void> {
     this.engine.invalidateLookahead();
     await this.cache.clear();
@@ -201,7 +229,7 @@ class GracePlayerStore {
       cachedBytes: this.cache.getCachedBytes(),
       cachedTrackIds: this.cache.getCachedTrackIds(),
       cacheStorageMode: this.cache.getStorageMode(),
-      statusMessage: "Offline audio cache cleared.",
+      statusMessage: "Streaming cache cleared.",
     });
   }
 

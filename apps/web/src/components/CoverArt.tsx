@@ -1,59 +1,47 @@
-import { coverGradientPalette, coverMonogram } from "@grace/client-runtime";
-import type { CSSProperties } from "react";
+import type { Track } from "@grace/contracts";
+import { useId, useState } from "react";
 
-import { cn } from "../lib/cn.ts";
-
-export interface CoverArtProps {
-  readonly coverHash?: string | undefined;
-  readonly seedText: string;
-  readonly alt?: string;
-  readonly className?: string;
-  readonly imgClassName?: string;
-  readonly sizes?: number;
-  readonly loading?: "lazy" | "eager";
-  readonly onImageLoad?: (image: HTMLImageElement) => void;
+// Match Kotlin String.hashCode over UTF-16 code units, including surrogate pairs.
+function sky(seed: string) {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) hash = (Math.imul(31, hash) + seed.charCodeAt(i)) | 0;
+  return seed === "Grace" ? 232 : (hash & 65535) % 360;
 }
 
-export function CoverArt({
-  coverHash,
-  seedText,
-  alt = "",
-  className,
-  imgClassName,
-  sizes,
-  loading = "lazy",
-  onImageLoad,
-}: CoverArtProps) {
-  if (coverHash !== undefined) {
+export function CoverArt({ track, large = false }: { track?: Track | undefined; large?: boolean }) {
+  const [failed, setFailed] = useState<string>();
+  const id = useId();
+  const hash = track?.coverHash;
+  if (hash && hash !== failed)
     return (
       <img
-        className={cn("h-full w-full object-cover", imgClassName, className)}
-        src={`/api/covers/${coverHash}`}
-        alt={alt}
-        width={sizes}
-        height={sizes}
-        loading={loading}
-        crossOrigin="anonymous"
-        onLoad={(event) => onImageLoad?.(event.currentTarget)}
+        className="grace-thumb"
+        alt=""
+        loading={large ? "eager" : "lazy"}
+        src={`/api/covers/${encodeURIComponent(hash)}`}
+        onError={() => setFailed(hash)}
       />
     );
-  }
-
-  const palette = coverGradientPalette(seedText);
-  const style: CSSProperties = {
-    backgroundImage: `linear-gradient(135deg, ${palette.startHex}, ${palette.endHex})`,
-  };
-
+  const hue = sky(track?.album || "Grace");
   return (
-    <span
-      aria-hidden="true"
-      style={style}
-      className={cn(
-        "flex h-full w-full items-center justify-center font-semibold tracking-tight text-white/85 select-none",
-        className,
-      )}
-    >
-      {coverMonogram(seedText)}
-    </span>
+    <svg aria-hidden="true" className="grace-thumb" viewBox="0 0 100 100">
+      <defs>
+        <linearGradient id={id} x2="0" y2="1">
+          <stop stopColor={`hsl(${hue} 52% 34%)`} />
+          <stop offset="1" stopColor={`hsl(${hue + 34} 80% 78%)`} />
+        </linearGradient>
+      </defs>
+      <rect width="100" height="100" fill={`url(#${id})`} />
+      <circle cx="62" cy="46" r="29" fill="#ffe4bb" />
+      {[0, 1, 2].map((n) => (
+        <path
+          key={n}
+          transform={`translate(0 ${n * 8.5})`}
+          fill={`hsl(${hue} 48% ${42 - n * 11}%)`}
+          d="M0 70C30 35 55 102 100 56V100H0Z"
+        />
+      ))}
+      <path fill="white" d="M26 38Q40 35 46 43Q55 30 74 29Q52 39 46 53Q41 42 26 38" />
+    </svg>
   );
 }

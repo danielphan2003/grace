@@ -1,4 +1,4 @@
-const shell = "grace-shell-v2";
+const shell = "grace-shell-v3";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -16,7 +16,13 @@ self.addEventListener("install", (event) => {
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(Promise.all([caches.delete("grace-shell-v1"), self.clients.claim()]));
+  event.waitUntil(
+    Promise.all([
+      caches.delete("grace-shell-v1"),
+      caches.delete("grace-shell-v2"),
+      self.clients.claim(),
+    ]),
+  );
 });
 
 self.addEventListener("fetch", (event) => {

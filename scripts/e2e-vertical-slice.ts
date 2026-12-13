@@ -115,9 +115,9 @@ try {
 
   await page.goto(origin, { waitUntil: "networkidle" });
 
-  // Verify live WebSocket connection via the compact topbar settings icon and empty initial library state.
+  // Verify live WebSocket connection via the Offline shortcut and empty initial library state.
   const settingsBtn = page.getByRole("button", {
-    name: /Library and sync settings \(Live sync\)/u,
+    name: /Offline \(Live sync\)/u,
   });
   await settingsBtn.waitFor({ state: "visible", timeout: 10_000 });
   await page.getByRole("button", { name: "Scan music folder" }).click();
@@ -144,7 +144,7 @@ try {
 
   // Click Grace Note to play via Web Audio API, favorite it, and open Now Playing Lyrics.
   await graceRow.click();
-  await page.getByRole("button", { name: "Lyrics" }).click();
+  await page.getByRole("button", { name: "Lyrics", exact: true }).click();
 
   await page.getByText("hoshi o kiku").waitFor({ state: "visible", timeout: 10_000 });
   await page.getByText("listening to the stars").waitFor({ state: "visible", timeout: 10_000 });
@@ -165,20 +165,20 @@ try {
     throw new Error(`Desktop horizontal overflow detected: ${desktopOverflow}px`);
   }
 
-  // Open Audio & DSP sheet from the Player Bar and switch ReplayGain from track to album.
-  await page.getByRole("button", { name: "Audio and DSP settings" }).click();
+  // Switch ReplayGain from track to album in Playback settings.
+  await page.getByRole("button", { name: "Playback settings", exact: true }).click();
   await page.getByRole("button", { name: "ReplayGain: album" }).click();
-  await page.getByRole("button", { name: "Close audio settings" }).click();
+  await page.getByRole("button", { name: "Close Playback settings", exact: true }).click();
 
-  // Open Settings dialog (General) to verify 2 tracks cached offline.
-  await page.getByRole("button", { name: "Back to library" }).click();
+  // Verify both tracks in the streaming cache.
+  await page.getByRole("button", { name: "Collection", exact: true }).click();
   await settingsBtn.click();
   await page.getByText(/2 cached/u).waitFor({ state: "visible", timeout: 10_000 });
-  await page.getByRole("button", { name: "Close library settings" }).click();
+  await page.getByRole("button", { name: "Close Offline", exact: true }).click();
 
-  // Verify Ctrl+K Command Palette opens and searches tracks.
+  // Verify Ctrl+K opens the collection search field.
   await page.keyboard.press("Control+k");
-  await page.getByRole("dialog", { name: /Search library and commands/u }).waitFor({
+  await page.getByRole("searchbox", { name: "Search collection" }).waitFor({
     state: "visible",
     timeout: 5_000,
   });

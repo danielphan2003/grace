@@ -1,4 +1,4 @@
-const MOBILE_QUERY = "(max-width: 767px)";
+const MOBILE_QUERY = "(max-width: 820px)";
 
 export const subscribeMobileViewport = (onChange: () => void): (() => void) => {
   if (typeof window === "undefined") return () => {};

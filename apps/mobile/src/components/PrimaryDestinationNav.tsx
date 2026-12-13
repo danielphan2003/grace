@@ -1,46 +1,70 @@
-import { useNavigation } from "@react-navigation/native";
-import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { Headphones, LibraryBig, Pin } from "lucide-react-native";
-import { Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 
-import { RowPressable } from "./RowPressable.tsx";
+import { tickLight } from "../lib/haptics.ts";
 import { useGraceApp } from "../navigation/GraceAppContext.tsx";
-import type { GraceRootStackParamList } from "../navigation/types.ts";
 
-type PrimaryDestination = "listen" | "library" | "offline";
-type PrimaryDestinationNavigation = NativeStackNavigationProp<GraceRootStackParamList>;
+export type PrimaryDestination = "listen" | "library" | "offline";
 
-export function PrimaryDestinationNav({ active }: { readonly active: PrimaryDestination }) {
-  const navigation = useNavigation<PrimaryDestinationNavigation>();
-  const { tokens } = useGraceApp();
+export const PRIMARY_TAB_BAR_BASE_HEIGHT = 58;
+
+export function PrimaryDestinationNav({
+  active,
+  onSelect,
+}: {
+  readonly active: PrimaryDestination;
+  readonly onSelect: (destination: PrimaryDestination) => void;
+}) {
+  const { tokens, insets } = useGraceApp();
 
   const destinations = [
-    { id: "listen", label: "Listen", icon: Headphones, route: "Home" },
-    { id: "library", label: "Library", icon: LibraryBig, route: "Library" },
-    { id: "offline", label: "Offline", icon: Pin, route: "Offline" },
+    { id: "listen", label: "Listen", icon: Headphones },
+    { id: "library", label: "Library", icon: LibraryBig },
+    { id: "offline", label: "Offline", icon: Pin },
   ] as const;
 
+  const bottomPad = Math.max(insets.bottom, 8);
+
   return (
-    <View className="mx-4 mt-1 flex-row rounded-2xl bg-grouped-card p-1">
-      {destinations.map(({ id, label, icon: Icon, route }) => {
+    <View
+      style={{
+        height: PRIMARY_TAB_BAR_BASE_HEIGHT + bottomPad,
+        paddingBottom: bottomPad,
+        backgroundColor: tokens.canvas,
+        borderTopWidth: StyleSheet.hairlineWidth,
+        borderTopColor: tokens.border,
+      }}
+      className="shrink-0 flex-row items-center px-4"
+    >
+      {destinations.map(({ id, label, icon: Icon }) => {
         const selected = active === id;
         return (
-          <RowPressable
+          <Pressable
             key={id}
             accessibilityRole="tab"
             accessibilityState={{ selected }}
             accessibilityLabel={label}
-            haptic="light"
-            onPress={() => navigation.navigate(route)}
-            className={`h-11 flex-1 flex-row items-center justify-center rounded-xl ${selected ? "bg-canvas" : ""}`}
+            android_ripple={undefined}
+            onPress={() => {
+              if (!selected) {
+                tickLight();
+                onSelect(id);
+              }
+            }}
+            className="h-full flex-1 items-center justify-center active:opacity-70"
           >
-            <Icon size={16} color={selected ? tokens.accent : tokens.inkMuted} strokeWidth={1.9} />
+            <Icon
+              size={20}
+              color={selected ? tokens.accent : tokens.inkMuted}
+              strokeWidth={selected ? 2.15 : 1.75}
+            />
             <Text
-              className={`ml-2 font-grace-medium text-xs ${selected ? "text-ink" : "text-ink-muted"}`}
+              style={{ color: selected ? tokens.ink : tokens.inkMuted }}
+              className={`mt-1 text-[11px] tracking-tight ${selected ? "font-grace-bold" : "font-grace-medium"}`}
             >
               {label}
             </Text>
-          </RowPressable>
+          </Pressable>
         );
       })}
     </View>

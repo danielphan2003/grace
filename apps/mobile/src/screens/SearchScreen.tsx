@@ -28,12 +28,7 @@ export function SearchScreen() {
   const matchedTracks = hasQuery ? controller.queryLocalTracks(trimmedQuery) : [];
 
   const matchedIndex = hasQuery
-    ? buildLibraryIndex(
-        matchedTracks,
-        state.favoriteIds,
-        state.cachedTrackIds,
-        state.pinnedTrackIds,
-      )
+    ? buildLibraryIndex(matchedTracks, state.favoriteIds, state.pinnedTrackIds)
     : null;
 
   const matchedArtists = matchedIndex?.artists.slice(0, 5) ?? [];
@@ -268,7 +263,6 @@ export function SearchScreen() {
               isActive={state.currentTrack?.id === item.id}
               isPlaying={isPlaying}
               isFavorite={state.favoriteIds.has(item.id)}
-              isCached={state.cachedTrackIds.has(item.id)}
               isPinned={state.pinnedTrackIds.has(item.id)}
               onPress={() => {
                 controller.recordRecentSearch(trimmedQuery);

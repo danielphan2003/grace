@@ -626,7 +626,7 @@ export function TrackActionSheet({
                 style={{ color: tokens.inkSecondary }}
                 className="mt-0.5 font-grace text-xs"
               >
-                {track.artist} · {track.album}
+                {track.artist}, {track.album}
               </Text>
             </View>
 

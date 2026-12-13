@@ -1,5 +1,5 @@
 import type { GraceThemeTokens } from "@grace/client-runtime";
-import { Text, View } from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 
 import { cn } from "../lib/cn.ts";
 import type { AlbumSummary } from "../lib/library.ts";
@@ -38,12 +38,19 @@ export function AlbumCard({
       accessibilityLabel={`View album ${item.album} by ${item.artist}`}
       haptic="light"
       onPress={onPress}
-      className={cn("shrink-0 rounded-xl px-0.5 pb-1", className)}
+      className={cn("shrink-0 pb-1", className)}
     >
       <View
-        style={artSize !== undefined ? { width: artSize, height: artSize } : undefined}
+        style={[
+          artSize !== undefined ? { width: artSize, height: artSize } : undefined,
+          {
+            borderRadius: 14,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: tokens.border,
+          },
+        ]}
         className={cn(
-          "relative overflow-hidden rounded-2xl bg-grouped-card",
+          "relative overflow-hidden bg-grouped-card",
           artSize === undefined ? "aspect-square w-full" : undefined,
         )}
       >
@@ -56,7 +63,7 @@ export function AlbumCard({
         />
       </View>
 
-      <View className="mt-2 flex-row items-center" style={{ gap: 6 }}>
+      <View className="mt-2.5 flex-row items-center" style={{ gap: 6 }}>
         {isActive ? (
           isPlaying ? (
             <EqualizerBars isPlaying={true} color={tokens.accent} height={10} barWidth={1.75} />

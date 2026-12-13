@@ -1,5 +1,4 @@
 import {
-  formatBytes,
   getNativeThemeTokens,
   getThemePreset,
   GRACE_BUILT_IN_THEMES,
@@ -37,7 +36,7 @@ import { IconPressable } from "../components/IconPressable.tsx";
 import { ListRow, ListSection, ListSwitchRow } from "../components/ListSection.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
 import { cn } from "../lib/cn.ts";
-import { formatPlaybackRate } from "../lib/library.ts";
+import { formatPlaybackRate, formatTemporaryAudio } from "../lib/library.ts";
 import { TABULAR_NUMS_STYLE } from "../lib/typography.ts";
 import { useGraceApp } from "../navigation/GraceAppContext.tsx";
 import type { GraceRootStackParamList } from "../navigation/types.ts";
@@ -112,9 +111,9 @@ export function SettingsScreen() {
   const { state, tokens } = useGraceApp();
   const baseThemeLabel =
     state.themeId === "material-you" ? "Material You" : getThemePreset(state.themeId).label;
-  const themeLabel = state.matchSongColors ? `${baseThemeLabel} · Song` : baseThemeLabel;
+  const themeLabel = state.matchSongColors ? `${baseThemeLabel} with song colors` : baseThemeLabel;
   const connectionLabel = CONNECTION_LABELS[state.connectionState];
-  const audioValue = `${REPLAY_GAIN_LABELS[state.replayGainMode]} · ${formatPlaybackRate(state.playbackRate)}`;
+  const audioValue = `${REPLAY_GAIN_LABELS[state.replayGainMode]}, ${formatPlaybackRate(state.playbackRate)}`;
 
   return (
     <SettingsShell title="Settings">
@@ -157,7 +156,7 @@ export function SettingsScreen() {
           showDivider
           leading={<HardDrive size={19} color={tokens.inkSecondary} strokeWidth={1.9} />}
           title="Storage & About"
-          value={formatBytes(state.playback.cacheUsedBytes)}
+          value={formatTemporaryAudio(state.playback.cacheUsedBytes)}
           showChevron
           tokens={tokens}
           onPress={() => navigation.navigate("SettingsStorage")}
@@ -189,7 +188,7 @@ export function SettingsAppearanceScreen() {
   const materialYouSupported = state.materialYouPalettes !== null;
   const materialYouPreview =
     state.materialYouPalettes?.[resolvedAppearance] ??
-    getNativeThemeTokens("t3-code", resolvedAppearance);
+    getNativeThemeTokens("grace", resolvedAppearance);
 
   const builtInItems: ReadonlyArray<PaletteGridItem> = GRACE_BUILT_IN_THEMES.map((preset) => ({
     id: preset.id,
@@ -401,28 +400,15 @@ export function SettingsAccountScreen() {
   const serverHost = formatServerHost(state.serverUrl) || "Not configured";
 
   const statusHeadline =
-    state.connectionState === "online"
-      ? state.wsStatus === "live"
-        ? "Connected"
-        : "Connected"
+    state.connectionState === "online" && state.wsStatus === "live"
+      ? "Connected with live updates"
       : CONNECTION_LABELS[state.connectionState];
-
   const statusDetail =
-    state.connectionState === "online"
-      ? state.wsStatus === "live"
-        ? `${serverHost} · Live updates active`
-        : state.wsStatus === "connecting"
-          ? `${serverHost} · Connecting live updates...`
-          : `${serverHost} · Manual sync only (tap Sync or Reconnect)`
-      : state.connectionState === "auth-expired"
-        ? `${serverHost} · Sign in again to refresh your token`
-        : state.connectionState === "offline"
-          ? state.trackCount > 0
-            ? `${serverHost} · Offline (${state.trackCount} local)`
-            : `${serverHost} · Server unreachable`
-          : state.connectionState === "connecting"
-            ? `${serverHost} · Checking server...`
-            : "Sign in to sync your library";
+    state.connectionState === "auth-expired"
+      ? "Sign in again to resume sync."
+      : state.connectionState === "online" && state.wsStatus !== "live"
+        ? serverHost + " (manual sync)"
+        : serverHost;
 
   const badgeColor =
     state.connectionState === "online"
@@ -461,10 +447,10 @@ export function SettingsAccountScreen() {
               accessibilityRole="button"
               haptic="light"
               onPress={() => void openAutheliaSignIn()}
-              style={{ backgroundColor: tokens.ink }}
+              style={{ backgroundColor: tokens.accent }}
               className="h-12 flex-row items-center justify-center rounded-full px-5"
             >
-              <LogIn size={16} color={tokens.canvas} strokeWidth={2} />
+              <LogIn size={16} color={tokens.canvas} strokeWidth={2.1} />
               <Text style={{ color: tokens.canvas }} className="ml-2 font-grace-bold text-sm">
                 Sign in with Authelia
               </Text>
@@ -518,8 +504,7 @@ export function SettingsAccountScreen() {
       <ListSection>
         <ListRow
           leading={<Wifi size={18} color={tokens.inkSecondary} strokeWidth={1.9} />}
-          title="Advanced: Server URL & token"
-          subtitle={state.serverUrl}
+          title="Server URL & token"
           trailing={
             advancedOpen ? (
               <ChevronUp size={18} color={tokens.inkMuted} />
@@ -555,12 +540,7 @@ export function SettingsAccountScreen() {
 
             <View>
               <Text className="mb-1.5 font-grace-medium text-xs text-ink-secondary">
-                Bearer token{" "}
-                {isSignedIn
-                  ? state.connectionState === "online"
-                    ? "(active)"
-                    : "(saved)"
-                  : "(manual override)"}
+                Bearer token
               </Text>
               <TextInput
                 value={state.authToken}
@@ -613,7 +593,7 @@ const REPLAY_GAIN_OPTIONS: ReadonlyArray<{
 const SPEED_PRESETS: ReadonlyArray<number> = [0.75, 1.0, 1.25, 1.5, 2.0];
 
 export function SettingsAudioScreen() {
-  const { controller, state } = useGraceApp();
+  const { controller, state, tokens } = useGraceApp();
 
   return (
     <SettingsShell title="Audio & Playback">
@@ -683,43 +663,16 @@ export function SettingsAudioScreen() {
       </ListSection>
 
       <ListSection
-        title="Streaming quality"
-        footer="Stream full lossless FLAC or bandwidth-saving Opus 320 kbps."
+        title="Battery & prefetch"
+        footer="On unmetered Wi-Fi, Grace buffers one song ahead, up to 48 MiB. At normal speed, compatible devices can use hardware audio offload."
       >
-        <View className="p-2">
-          <View className="flex-row rounded-2xl bg-surface p-1" style={{ gap: 6 }}>
-            {(
-              [
-                { id: "lan-wifi", label: "Lossless FLAC" },
-                { id: "cellular", label: "Opus 320 kbps" },
-              ] as const
-            ).map((opt) => {
-              const active = state.network === opt.id;
-              return (
-                <RowPressable
-                  key={opt.id}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: active }}
-                  haptic="selection"
-                  onPress={() => controller.setNetworkProfile(opt.id)}
-                  className={cn(
-                    "h-12 flex-1 items-center justify-center rounded-xl",
-                    active ? "bg-elevated" : "bg-transparent",
-                  )}
-                >
-                  <Text
-                    className={cn(
-                      "text-xs",
-                      active ? "font-grace-bold text-ink" : "font-grace-medium text-ink-secondary",
-                    )}
-                  >
-                    {opt.label}
-                  </Text>
-                </RowPressable>
-              );
-            })}
-          </View>
-        </View>
+        <ListSwitchRow
+          title="Prefetch on cellular"
+          subtitle="Allow the same limit on mobile data and metered Wi-Fi"
+          value={state.cellularPrefetchEnabled}
+          tokens={tokens}
+          onValueChange={(value) => controller.setCellularPrefetchEnabled(value)}
+        />
       </ListSection>
     </SettingsShell>
   );
@@ -768,20 +721,15 @@ export function SettingsStorageScreen() {
         <ListRow title="Pinned tracks" value={String(state.pinnedTrackIds.size)} tokens={tokens} />
         <ListRow
           showDivider
-          title="Cached tracks"
-          value={String(state.cachedTrackIds.size)}
-          tokens={tokens}
-        />
-        <ListRow
-          showDivider
-          title="Audio cache used"
-          value={formatBytes(state.playback.cacheUsedBytes)}
+          title="Temporary audio"
+          value={formatTemporaryAudio(state.playback.cacheUsedBytes)}
           tokens={tokens}
         />
         <ListRow
           showDivider
           leading={<Trash2 size={18} color="#ef4444" strokeWidth={1.9} />}
-          title="Clear offline cache"
+          title="Clear temporary audio"
+          subtitle="Keeps pinned songs"
           destructive
           tokens={tokens}
           onPress={() => controller.clearOfflineCache()}
@@ -789,15 +737,13 @@ export function SettingsStorageScreen() {
       </ListSection>
 
       <ListSection title="About">
-        <ListRow title="Version" value="0.1.0 (26121008)" tokens={tokens} />
+        <ListRow title="Version" value="0.2.0 (26121301)" tokens={tokens} />
         <ListRow
           showDivider
           title="Indexed tracks"
           value={String(state.trackCount)}
           tokens={tokens}
         />
-        <ListRow showDivider title="Sync cursor" value={String(state.syncCursor)} tokens={tokens} />
-        <ListRow showDivider title="Engine" value="Nitro Media3 + SQLite FTS4" tokens={tokens} />
       </ListSection>
     </SettingsShell>
   );

@@ -19,6 +19,7 @@ export interface GraceAppContextValue {
   readonly artistMap: ReadonlyMap<string, ArtistSummary>;
   readonly favoriteTracks: ReadonlyArray<Track>;
   readonly offlineTracks: ReadonlyArray<Track>;
+  readonly recentTracks: ReadonlyArray<Track>;
   readonly openAutheliaSignIn: () => Promise<void>;
   readonly openTrackActions: (
     track: Track,

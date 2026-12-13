@@ -342,7 +342,7 @@ class HybridGraceStore : HybridGraceStoreSpec() {
   override fun searchTracksJson(query: String, limit: Double): String {
     synchronized(lock) {
       val database = requireDb()
-      val clamped = limit.toInt().coerceIn(1, 200)
+      val clamped = if (query.isBlank()) limit.toInt().coerceAtLeast(1) else limit.toInt().coerceIn(1, 200)
       val tokens = toFoldedTokens(query)
       val ftsQuery = toFtsQuery(query)
       val results = JSONArray()

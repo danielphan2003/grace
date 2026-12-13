@@ -8,6 +8,7 @@ import type {
 } from "@grace/mobile-audio-native";
 import type { GraceStore } from "@grace/mobile-store-native";
 
+import { buildLibraryIndex } from "../lib/library.ts";
 import { createMobileGraceController, type MobileWebSocketLike } from "./MobileGraceStore.ts";
 
 class FakeGraceAudio implements GraceAudio {
@@ -34,6 +35,12 @@ class FakeGraceAudio implements GraceAudio {
     bufferedMs: 0,
     cacheUsedBytes: 0,
   };
+
+  reorderQueue(items: AudioQueueItem[], currentIndex: number) {
+    this.queue = items;
+    this.snapshot = { ...this.snapshot, currentIndex };
+    this.emit();
+  }
 
   async loadQueue(items: AudioQueueItem[], startIndex: number): Promise<void> {
     this.queue = [...items];
@@ -156,7 +163,6 @@ class FakeGraceAudio implements GraceAudio {
   }
 
   clearCache(): void {
-    this.pinned.clear();
     this.cached.clear();
   }
 
@@ -432,7 +438,7 @@ const makeTrack = (id: string, title: string, sizeBytes = 30_000_000): Track =>
   });
 
 describe("@grace/mobile runtime", () => {
-  it("syncs delta library into native store, plans lookahead prefetch, and samples 120fps karaoke clock", async () => {
+  it("syncs delta library into native store, plans lookahead prefetch, and samples the native karaoke clock", async () => {
     const track1 = makeTrack("trk_01", "Grace Note");
     const track2 = makeTrack("trk_02", "Tau Ceti Dawn");
     const lyrics1 = LyricsDocument.make({
@@ -1144,6 +1150,164 @@ describe("@grace/mobile runtime", () => {
     expect(controller.getClockSnapshot().positionMs).toBe(3000);
 
     unsubRoot();
+    controller.dispose();
+  });
+
+  it("uses one demand-driven timer and stops it on pause, background and unsubscribe", async () => {
+    vi.useFakeTimers();
+    try {
+      const audio = new FakeGraceAudio();
+      const store = new FakeGraceStore();
+      const track = makeTrack("trk_01", "Night");
+      store.saveLyricsJson(
+        track.id,
+        JSON.stringify(
+          LyricsDocument.make({
+            trackId: track.id,
+            format: "ttml",
+            lines: [{ startMs: 320, endMs: 1000, text: "Night", voice: "lead", words: [] }],
+          }),
+        ),
+      );
+      const controller = createMobileGraceController({ audio, store });
+      controller.initialize();
+      await controller.playFromList([track], 0);
+      expect(vi.getTimerCount()).toBe(0);
+      const mini = controller.subscribeClock(() => {}, "mini");
+      expect(vi.getTimerCount()).toBe(1);
+      audio.clockMs = 800;
+      vi.advanceTimersByTime(1999);
+      expect(controller.getClockSnapshot().positionMs).toBe(0);
+      vi.advanceTimersByTime(1);
+      expect(controller.getClockSnapshot().positionMs).toBe(800);
+      audio.clockMs = 0;
+      const timeline = controller.subscribeClock(() => {}, "timeline");
+      audio.clockMs = 1000;
+      vi.advanceTimersByTime(1000);
+      expect(controller.getClockSnapshot().positionMs).toBe(1000);
+      audio.clockMs = 0;
+      const lyrics = controller.subscribeClock(() => {}, "lyrics");
+      audio.clockMs = 320;
+      vi.advanceTimersByTime(319);
+      expect(controller.getClockSnapshot().activeLyric.lineIndex).toBe(-1);
+      vi.advanceTimersByTime(1);
+      expect(controller.getClockSnapshot().activeLyric.lineIndex).toBe(0);
+      expect(vi.getTimerCount()).toBe(1);
+      controller.handleAppStateChange("background");
+      expect(vi.getTimerCount()).toBe(0);
+      controller.handleAppStateChange("active");
+      expect(vi.getTimerCount()).toBe(1);
+      audio.pause();
+      expect(vi.getTimerCount()).toBe(0);
+      audio.play();
+      lyrics();
+      timeline();
+      mini();
+      expect(vi.getTimerCount()).toBe(0);
+      controller.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("hydrates every song and keeps temporary streams out of Offline", async () => {
+    const audio = new FakeGraceAudio();
+    const store = new FakeGraceStore();
+    const tracks = Array.from({ length: 1801 }, (_, index) =>
+      makeTrack("song_" + index, "Song " + index),
+    );
+    store.upsertTracksJson(JSON.stringify(tracks));
+    audio.cached.add("song_0");
+    const controller = createMobileGraceController({ audio, store });
+    controller.initialize();
+    expect(controller.getSnapshot().tracks).toHaveLength(1801);
+    const target = tracks[1800]!;
+    await controller.pinTrack(target);
+    const { favoriteIds, pinnedTrackIds } = controller.getSnapshot();
+    expect(buildLibraryIndex(tracks, favoriteIds, pinnedTrackIds).offlineTracks).toEqual([target]);
+    controller.clearOfflineCache();
+    expect(audio.pinned.has(target.id)).toBe(true);
+    expect(controller.getSnapshot().cachedTrackIds).toEqual(new Set([target.id]));
+    expect(controller.getSnapshot().pinnedTrackIds.has(target.id)).toBe(true);
+    controller.dispose();
+  });
+
+  it("keeps the active track across shuffle and restores the edited order", async () => {
+    const audio = new FakeGraceAudio();
+    const store = new FakeGraceStore();
+    const tracks = ["A", "B", "C", "D"].map((title) => makeTrack("song_" + title, title));
+    const controller = createMobileGraceController({ audio, store });
+    controller.initialize();
+    await controller.playFromList(tracks, 2);
+    controller.toggleShuffle();
+    expect(controller.getSnapshot().currentTrack).toEqual(tracks[2]);
+    expect(audio.queue.map((item) => item.trackId)).toEqual(
+      controller.getSnapshot().queue.map((track) => track.id),
+    );
+    await controller.removeQueueItem(
+      controller.getSnapshot().queue.findIndex((track) => track.title === "B"),
+    );
+    controller.toggleShuffle();
+    expect(controller.getSnapshot().queue.map((track) => track.title)).toEqual(["A", "C", "D"]);
+    expect(controller.getSnapshot().currentIndex).toBe(1);
+    controller.playNext();
+    expect(controller.getSnapshot().currentTrack).toEqual(tracks[3]);
+    controller.cycleRepeatMode();
+    controller.playNext();
+    expect(controller.getSnapshot().currentTrack).toEqual(tracks[0]);
+    controller.dispose();
+  });
+
+  it("hydrates history, resumes the saved position and wakes on HistoryUpdated", async () => {
+    const audio = new FakeGraceAudio();
+    const store = new FakeGraceStore();
+    const socket = new FakeWebSocket();
+    const track = { ...makeTrack("song_a", "A"), durationMs: 200_000 };
+    const history = {
+      trackId: track.id,
+      lastPlayedAtMs: 1000,
+      lastPositionMs: 45000,
+      playCount: 2,
+    };
+    let reads = 0;
+    const plays: string[] = [];
+    const fetcher = (async (input: string | Request | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/history?")) {
+        reads++;
+        return Response.json({ entries: [history] });
+      }
+      if (url.endsWith("/api/history/play")) {
+        plays.push(String(init?.body));
+        return Response.json({});
+      }
+      if (url.endsWith("/api/auth/ws-ticket")) return Response.json({ ticket: "test" });
+      if (url.includes("/api/sync?"))
+        return Response.json({
+          fromCursor: 0,
+          cursor: 1,
+          hasMore: false,
+          upsertedTracks: [track],
+          removedTrackIds: [],
+        });
+      return new Response("", { status: 404 });
+    }) as typeof fetch;
+    const controller = createMobileGraceController({
+      audio,
+      store,
+      fetcher,
+      createWebSocket: () => socket,
+    });
+    controller.initialize();
+    await controller.syncLibrary();
+    expect(controller.getSnapshot().recentTrackIds).toEqual([track.id]);
+    await controller.resumeRecent([track]);
+    expect(audio.clockMs).toBe(45000);
+    expect(plays).toEqual([JSON.stringify({ trackId: track.id, positionMs: 45000 })]);
+    await controller.connectWebSocket();
+    socket.triggerOpen();
+    socket.triggerMessage({ _tag: "HistoryUpdated", entry: history });
+    expect(reads).toBe(2);
     controller.dispose();
   });
 });

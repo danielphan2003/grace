@@ -140,13 +140,26 @@ function GraceMobileShell() {
     popNavigation: () => {
       if (navigationRef.isReady() && navigationRef.canGoBack()) {
         navigationRef.goBack();
+        return;
+      }
+      if (
+        navigationRef.isReady() &&
+        (currentRouteName === "Library" || currentRouteName === "Offline")
+      ) {
+        navigationRef.reset({ index: 0, routes: [{ name: "Home" }] });
       }
     },
     getCardBackTargetId: () => {
       if (nowPlayingPanel !== null) {
         return `panel:${nowPlayingPanel}`;
       }
-      if (currentRouteName !== "Home" && !playerExpanded && navigationRef.isReady()) {
+      if (
+        currentRouteName !== "Home" &&
+        currentRouteName !== "Library" &&
+        currentRouteName !== "Offline" &&
+        !playerExpanded &&
+        navigationRef.isReady()
+      ) {
         return navigationRef.getCurrentRoute()?.key ?? null;
       }
       return null;
@@ -156,7 +169,7 @@ function GraceMobileShell() {
   const baseTokens =
     state.themeId === "material-you"
       ? (state.materialYouPalettes?.[resolvedAppearance] ??
-        getNativeThemeTokens("t3-code", resolvedAppearance))
+        getNativeThemeTokens("grace", resolvedAppearance))
       : getNativeThemeTokens(state.themeId, resolvedAppearance);
 
   const usesSongTint = state.matchSongColors && state.songPalette !== null;
@@ -242,6 +255,9 @@ function GraceMobileShell() {
       controller.setPredictiveBackMode("none");
     } else if (currentRouteName === "Home") {
       controller.setPredictiveBackMode("system");
+    } else if (currentRouteName === "Library" || currentRouteName === "Offline") {
+      // Secondary root destinations return cleanly to Listen on back without a card-peel animation.
+      controller.setPredictiveBackMode("none");
     } else {
       controller.setPredictiveBackMode("card");
     }
@@ -321,6 +337,7 @@ function GraceMobileShell() {
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- subscribes to AppState foreground/background transitions for live WebSocket sync
   useEffect(() => {
+    controller.handleAppStateChange(AppState.currentState ?? "active");
     const subscription = AppState.addEventListener("change", (nextState) => {
       controller.handleAppStateChange(nextState);
     });
@@ -362,12 +379,28 @@ function GraceMobileShell() {
   const openSpeedSheet = () => setSpeedOpen(true);
   const openLyricsOffset = () => setLyricsOffsetOpen(true);
 
-  const libraryIndex = buildLibraryIndex(
-    state.tracks,
-    state.favoriteIds,
-    state.cachedTrackIds,
-    state.pinnedTrackIds,
-  );
+  const libraryIndex = buildLibraryIndex(state.tracks, state.favoriteIds, state.pinnedTrackIds);
+
+  const trackById = new Map<string, Track>();
+  for (const track of state.tracks) {
+    trackById.set(track.id, track);
+  }
+  const recentTracks: Array<Track> = [];
+  for (const id of state.recentTrackIds) {
+    const match = trackById.get(id);
+    if (match !== undefined) recentTracks.push(match);
+  }
+
+  const isPrimaryDestinationRoute =
+    currentRouteName === "Home" || currentRouteName === "Library" || currentRouteName === "Offline";
+
+  const miniPlayerInset = isPrimaryDestinationRoute
+    ? state.currentTrack !== null
+      ? 80
+      : 20
+    : state.currentTrack !== null
+      ? 72 + Math.max(insets.bottom, 8) + 8
+      : Math.max(insets.bottom, 16) + 12;
 
   const navTheme = {
     ...DefaultTheme,
@@ -383,11 +416,6 @@ function GraceMobileShell() {
     },
   };
 
-  const miniPlayerInset =
-    state.currentTrack !== null
-      ? 68 + Math.max(insets.bottom, 8) + 12
-      : Math.max(insets.bottom, 16) + 12;
-
   const appContextValue = {
     controller,
     state,
@@ -401,6 +429,7 @@ function GraceMobileShell() {
     artistMap: libraryIndex.artistMap,
     favoriteTracks: libraryIndex.favoriteTracks,
     offlineTracks: libraryIndex.offlineTracks,
+    recentTracks,
     openAutheliaSignIn,
     openTrackActions,
     openQueue,

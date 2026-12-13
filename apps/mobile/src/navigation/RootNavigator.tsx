@@ -7,6 +7,11 @@ import Animated, { Easing, SlideInRight, type SharedValue } from "react-native-r
 
 import { PlayerSheet } from "../components/PlayerSheet.tsx";
 import {
+  PRIMARY_TAB_BAR_BASE_HEIGHT,
+  PrimaryDestinationNav,
+  type PrimaryDestination,
+} from "../components/PrimaryDestinationNav.tsx";
+import {
   LyricsOffsetDialog,
   PlaybackSpeedDialog,
   SleepTimerDialog,
@@ -58,7 +63,6 @@ function withPredictiveBack<P extends object>(ScreenComponent: ComponentType<P>)
 const PredictiveFavoritesScreen = withPredictiveBack(FavoritesScreen);
 const PredictiveAlbumsScreen = withPredictiveBack(AlbumsScreen);
 const PredictiveArtistsScreen = withPredictiveBack(ArtistsScreen);
-const PredictiveOfflineScreen = withPredictiveBack(OfflineScreen);
 const PredictiveAlbumDetailScreen = withPredictiveBack(AlbumDetailScreen);
 const PredictiveArtistDetailScreen = withPredictiveBack(ArtistDetailScreen);
 const PredictiveSearchScreen = withPredictiveBack(SearchScreen);
@@ -68,7 +72,10 @@ const PredictiveSettingsAccountScreen = withPredictiveBack(SettingsAccountScreen
 const PredictiveSettingsAudioScreen = withPredictiveBack(SettingsAudioScreen);
 const PredictiveSettingsLyricsScreen = withPredictiveBack(SettingsLyricsScreen);
 const PredictiveSettingsStorageScreen = withPredictiveBack(SettingsStorageScreen);
-const PredictiveLibraryScreen = withPredictiveBack(LibraryScreen);
+
+const PRIMARY_TAB_OPTIONS = {
+  animation: "none" as const,
+};
 
 const PREDICTIVE_CARD_OPTIONS = {
   presentation: "transparentModal" as const,
@@ -134,11 +141,34 @@ export function RootNavigator({
   const { controller, state, tokens, insets, openLyricsOffset, openDsp } = useGraceApp();
 
   const dockHidden = MINI_PLAYER_HIDDEN_ROUTES.has(currentRouteName);
+  const activePrimaryDestination: PrimaryDestination | null =
+    currentRouteName === "Home"
+      ? "listen"
+      : currentRouteName === "Library"
+        ? "library"
+        : currentRouteName === "Offline"
+          ? "offline"
+          : null;
+  const showTabBar = activePrimaryDestination !== null;
+  const tabBarHeight = PRIMARY_TAB_BAR_BASE_HEIGHT + Math.max(insets.bottom, 8);
+  const bottomDockOffset = showTabBar ? tabBarHeight + 8 : Math.max(insets.bottom, 8) + 8;
   const showMiniPlayerOffset = state.currentTrack !== null && !dockHidden && !playerExpanded;
 
   const toastBottomOffset = showMiniPlayerOffset
-    ? 68 + Math.max(insets.bottom, 8) + 12
-    : Math.max(insets.bottom, 16) + 12;
+    ? 62 + bottomDockOffset + 10
+    : showTabBar
+      ? tabBarHeight + 12
+      : Math.max(insets.bottom, 16) + 12;
+
+  const selectPrimaryDestination = (destination: PrimaryDestination) => {
+    if (!navigationRef.isReady() || destination === activePrimaryDestination) return;
+    const routeName =
+      destination === "listen" ? "Home" : destination === "library" ? "Library" : "Offline";
+    navigationRef.reset({
+      index: 0,
+      routes: [{ name: routeName }],
+    });
+  };
 
   const navigateToAlbum = (album: string, artist: string) => {
     if (!navigationRef.isReady()) return;
@@ -160,7 +190,7 @@ export function RootNavigator({
 
   const nowPlayingBaseDark =
     state.themeId === "material-you"
-      ? (state.materialYouPalettes?.dark ?? getNativeThemeTokens("t3-code", "dark"))
+      ? (state.materialYouPalettes?.dark ?? getNativeThemeTokens("grace", "dark"))
       : getNativeThemeTokens(state.themeId, "dark");
   const nowPlayingOverlayTokens =
     state.songPalette !== null
@@ -180,12 +210,8 @@ export function RootNavigator({
             contentStyle: { backgroundColor: tokens.canvas },
           }}
         >
-          <Stack.Screen name="Home" component={HomeScreen} />
-          <Stack.Screen
-            name="Library"
-            component={PredictiveLibraryScreen}
-            options={PREDICTIVE_CARD_OPTIONS}
-          />
+          <Stack.Screen name="Home" component={HomeScreen} options={PRIMARY_TAB_OPTIONS} />
+          <Stack.Screen name="Library" component={LibraryScreen} options={PRIMARY_TAB_OPTIONS} />
           <Stack.Screen
             name="Favorites"
             component={PredictiveFavoritesScreen}
@@ -201,11 +227,7 @@ export function RootNavigator({
             component={PredictiveArtistsScreen}
             options={PREDICTIVE_CARD_OPTIONS}
           />
-          <Stack.Screen
-            name="Offline"
-            component={PredictiveOfflineScreen}
-            options={PREDICTIVE_CARD_OPTIONS}
-          />
+          <Stack.Screen name="Offline" component={OfflineScreen} options={PRIMARY_TAB_OPTIONS} />
           <Stack.Screen
             name="AlbumDetail"
             component={PredictiveAlbumDetailScreen}
@@ -254,11 +276,20 @@ export function RootNavigator({
         </Stack.Navigator>
       </View>
 
-      {/* Persistent Unified Expandable Player Sheet (MiniPlayer <-> Now Playing) */}
+      {showTabBar && activePrimaryDestination !== null ? (
+        <PrimaryDestinationNav
+          active={activePrimaryDestination}
+          onSelect={selectPrimaryDestination}
+        />
+      ) : null}
+
+      {/* Persistent Unified Expandable Player Sheet (Floating MiniPlayer <-> Full Now Playing) */}
       <PlayerSheet
         expandProgress={playerExpandProgress}
         isExpanded={playerExpanded}
+        covered={nowPlayingPanel !== null}
         dockHidden={dockHidden}
+        bottomDockOffset={bottomDockOffset}
         onExpandedChange={onPlayerExpandedChange}
         onNavigateArtist={navigateToArtist}
         onNavigateAlbum={navigateToAlbum}

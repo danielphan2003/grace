@@ -46,14 +46,16 @@ import type { MobileGraceController } from "../runtime/MobileGraceStore.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { IconPressable } from "./IconPressable.tsx";
 import { KaraokeLyrics } from "./KaraokeLyrics.tsx";
-import { WaveformScrubber } from "./WaveformScrubber.tsx";
+import { PlaybackScrubber } from "./PlaybackScrubber.tsx";
 
 const SHEET_SPRING = { damping: 28, stiffness: 300, mass: 0.85 };
 
 export interface PlayerSheetProps {
   readonly expandProgress: SharedValue<number>;
   readonly isExpanded: boolean;
+  readonly covered: boolean;
   readonly dockHidden: boolean;
+  readonly bottomDockOffset: number;
   readonly onExpandedChange: (expanded: boolean) => void;
   readonly onNavigateArtist: (artist: string) => void;
   readonly onNavigateAlbum: (album: string, artist: string) => void;
@@ -82,11 +84,12 @@ const NowPlayingBackdropSvg = memo(function NowPlayingBackdropSvg({
         <Defs>
           <LinearGradient id="npBaseWash" x1="0%" y1="0%" x2="0%" y2="100%">
             <Stop offset="0%" stopColor={backdropTop} stopOpacity="1" />
-            <Stop offset="52%" stopColor={backdropMid} stopOpacity="1" />
-            <Stop offset="100%" stopColor={backdropBottom} stopOpacity="1" />
+            <Stop offset="48%" stopColor={backdropMid} stopOpacity="1" />
+            <Stop offset="84%" stopColor={backdropBottom} stopOpacity="1" />
+            <Stop offset="100%" stopColor="#090a0c" stopOpacity="1" />
           </LinearGradient>
-          <RadialGradient id="npAccentBloom" cx="30%" cy="22%" r="72%">
-            <Stop offset="0%" stopColor={accentHex} stopOpacity="0.30" />
+          <RadialGradient id="npAccentBloom" cx="35%" cy="18%" r="66%">
+            <Stop offset="0%" stopColor={accentHex} stopOpacity="0.18" />
             <Stop offset="100%" stopColor={backdropTop} stopOpacity="0" />
           </RadialGradient>
         </Defs>
@@ -110,18 +113,18 @@ const MiniPlayerProgressBar = memo(function MiniPlayerProgressBar({
 }) {
   const progress = useSharedValue(0);
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- drives GPU scaleX progress rail directly from the playback clock with zero React re-renders
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- drives GPU scaleX progress rail at 0.5Hz from the playback clock with zero React re-renders
   useEffect(() => {
     let lastPosMs = -1;
     const syncProgress = (force: boolean) => {
       const posMs = controller.getClockSnapshot().positionMs;
-      if (!force && lastPosMs >= 0 && Math.abs(posMs - lastPosMs) < 150) return;
+      if (!force && lastPosMs >= 0 && Math.abs(posMs - lastPosMs) < 500) return;
       lastPosMs = posMs;
       progress.value = durationMs > 0 ? Math.min(1, Math.max(0, posMs / durationMs)) : 0;
     };
     syncProgress(true);
     if (!active) return;
-    return controller.subscribeClock(() => syncProgress(false));
+    return controller.subscribeClock(() => syncProgress(false), "mini");
   }, [active, controller, durationMs, progress]);
 
   const barStyle = useAnimatedStyle(() => ({
@@ -134,7 +137,7 @@ const MiniPlayerProgressBar = memo(function MiniPlayerProgressBar({
       style={[
         {
           position: "absolute",
-          top: 0,
+          bottom: 0,
           left: 0,
           right: 0,
           height: 2,
@@ -171,7 +174,7 @@ const NowPlayingTimeline = memo(function NowPlayingTimeline({
   );
   const liveRatio = useSharedValue(Math.min(1, Math.max(0, initialPosMs / safeDuration)));
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- updates playhead SharedValue at 60fps on UI thread and only reconciles React text/bars at 1Hz as a non-urgent transition
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- updates playhead SharedValue and elapsed label on 1Hz second boundaries
   useEffect(() => {
     const syncNow = () => {
       const posMs = controller.getClockSnapshot().positionMs;
@@ -183,13 +186,12 @@ const NowPlayingTimeline = memo(function NowPlayingTimeline({
     };
     syncNow();
     if (!active) return;
-    return controller.subscribeClock(syncNow);
+    return controller.subscribeClock(syncNow, "timeline");
   }, [active, controller, liveRatio, safeDuration, trackId]);
 
   return (
     <View className="mt-3">
-      <WaveformScrubber
-        seed={trackId}
+      <PlaybackScrubber
         value={displaySecondMs}
         max={safeDuration}
         accentColor={accentHex}
@@ -234,29 +236,20 @@ const NowPlayingLyricsSlot = memo(function NowPlayingLyricsSlot({
   const { state } = useGraceApp();
   const [activeLyric, setActiveLyric] = useState(() => controller.getClockSnapshot().activeLyric);
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- reconciles lyrics as a throttled concurrent transition so dense TTML karaoke never trips React nested update limits
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- subscribe to native clock cue changes while the lyrics surface is visible
   useEffect(() => {
-    let lastPosMs = -1;
-    let lastLine = -2;
-    let lastWord = -2;
-    const syncLyric = (force: boolean) => {
-      const snap = controller.getClockSnapshot();
-      const next = snap.activeLyric;
-      if (next.lineIndex === lastLine && next.wordIndex === lastWord) return;
-      const lineChanged = next.lineIndex !== lastLine;
-      if (!force && !lineChanged && lastPosMs >= 0 && Math.abs(snap.positionMs - lastPosMs) < 60) {
-        return;
-      }
-      lastPosMs = snap.positionMs;
-      lastLine = next.lineIndex;
-      lastWord = next.wordIndex;
-      startTransition(() => {
-        setActiveLyric(next);
-      });
+    const syncLyric = () => {
+      const next = controller.getClockSnapshot().activeLyric;
+      startTransition(() =>
+        setActiveLyric((prev) =>
+          prev.lineIndex === next.lineIndex && prev.wordIndex === next.wordIndex ? prev : next,
+        ),
+      );
     };
-    syncLyric(true);
-    return controller.subscribeClock(() => syncLyric(false));
-  }, [controller, state.lyrics]);
+    const unsubscribe = controller.subscribeClock(syncLyric, "lyrics");
+    syncLyric();
+    return unsubscribe;
+  }, [controller]);
 
   return (
     <KaraokeLyrics
@@ -275,7 +268,9 @@ const NowPlayingLyricsSlot = memo(function NowPlayingLyricsSlot({
 export function PlayerSheet({
   expandProgress,
   isExpanded,
+  covered,
   dockHidden,
+  bottomDockOffset,
   onExpandedChange,
   onNavigateArtist,
   onNavigateAlbum,
@@ -301,7 +296,8 @@ export function PlayerSheet({
     readonly height: number;
   }>({ width: 0, height: 0 });
 
-  const miniHeight = 68 + Math.max(insets.bottom, 8);
+  const miniCardHeight = 62;
+  const miniHeight = miniCardHeight + bottomDockOffset;
   const collapsedY = Math.max(1, screenHeight - miniHeight);
 
   const dockOffset = useSharedValue(dockHidden ? miniHeight + 24 : 0);
@@ -460,6 +456,10 @@ export function PlayerSheet({
     };
   }, [collapsedY]);
 
+  const sheetBackdropAnimatedStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(expandProgress.value, [0, 0.14], [0, 1], Extrapolation.CLAMP),
+  }));
+
   const miniChromeAnimatedStyle = useAnimatedStyle(() => ({
     opacity: interpolate(expandProgress.value, [0, 0.22], [1, 0], Extrapolation.CLAMP),
   }));
@@ -485,23 +485,22 @@ export function PlayerSheet({
   const qualityBadge =
     track.codec === "flac"
       ? sampleRateLabel !== null
-        ? `FLAC · ${sampleRateLabel}`
+        ? `FLAC ${sampleRateLabel}`
         : "Lossless"
       : track.codec.toUpperCase();
 
   const fallbackPalette = coverGradientPalette(track.album || track.title || "Grace");
   const songPalette = state.songPalette;
   const backdropTop = songPalette?.backdropTopHex ?? fallbackPalette.backdropHex;
-  const backdropMid = songPalette?.backdropMidHex ?? "#14161a";
-  const backdropBottom = songPalette?.backdropBottomHex ?? "#0a0b0e";
-  const accentHex = songPalette?.accentHex ?? fallbackPalette.accentHex;
-  const accentOnHex = songPalette?.accentOnHex ?? "#09090b";
+  const backdropMid = songPalette?.backdropMidHex ?? "#121417";
+  const backdropBottom = songPalette?.backdropBottomHex ?? "#090a0c";
+  const accentHex = songPalette?.accentHex ?? "#7ec8be";
 
   const durationMs = state.playback.durationMs || track.durationMs || 0;
-  const maxArtworkWidth = Math.max(260, screenWidth - 32);
+  const maxArtworkWidth = Math.max(1, screenWidth - 32);
   const artworkSize =
     heroBounds.width > 0 && heroBounds.height > 0
-      ? Math.max(240, Math.min(heroBounds.width, heroBounds.height - 8, maxArtworkWidth))
+      ? Math.max(1, Math.min(heroBounds.width - 32, heroBounds.height - 8, maxArtworkWidth))
       : maxArtworkWidth;
 
   const hasCustomSpeed = Math.abs(state.playbackRate - 1) >= 0.01;
@@ -517,6 +516,7 @@ export function PlayerSheet({
 
       {/* Unified Persistent Expandable Sheet */}
       <Animated.View
+        pointerEvents={isExpanded ? "auto" : "box-none"}
         style={[
           {
             position: "absolute",
@@ -524,21 +524,29 @@ export function PlayerSheet({
             right: 0,
             top: 0,
             height: screenHeight,
-            backgroundColor: backdropBottom,
+            backgroundColor: "transparent",
             overflow: "hidden",
           },
           sheetAnimatedStyle,
         ]}
       >
-        {/* Full-bleed lightweight SVG gradient backdrop */}
-        <NowPlayingBackdropSvg
-          backdropTop={backdropTop}
-          backdropMid={backdropMid}
-          backdropBottom={backdropBottom}
-          accentHex={accentHex}
-        />
+        {/* Full-bleed dark tonal veil (fades in smoothly as sheet lifts from floating MiniPlayer) */}
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            StyleSheet.absoluteFill,
+            { backgroundColor: "#090a0c" },
+            sheetBackdropAnimatedStyle,
+          ]}
+        >
+          <NowPlayingBackdropSvg
+            backdropTop={backdropTop}
+            backdropMid={backdropMid}
+            backdropBottom={backdropBottom}
+            accentHex={accentHex}
+          />
+        </Animated.View>
 
-        {/* FULL NOW PLAYING CONTENT (crossfades in as sheet expands) */}
         <Animated.View
           pointerEvents={isExpanded ? "auto" : "none"}
           accessibilityElementsHidden={!isExpanded}
@@ -552,7 +560,6 @@ export function PlayerSheet({
             fullChromeAnimatedStyle,
           ]}
         >
-          {/* Whisper-quiet Top Handle & Header */}
           <GestureDetector gesture={headerCollapsePan}>
             <View className="z-10 shrink-0">
               <View className="items-center pt-1.5 pb-0.5">
@@ -581,7 +588,6 @@ export function PlayerSheet({
             </View>
           </GestureDetector>
 
-          {/* Locked Hero Region: Persistent Artwork + Instant In-Place Lyrics Overlay */}
           <View
             onLayout={(event) => {
               const { width, height } = event.nativeEvent.layout;
@@ -597,6 +603,8 @@ export function PlayerSheet({
             <GestureDetector gesture={artworkCollapsePan}>
               <View
                 pointerEvents={lyricsVisible ? "none" : "auto"}
+                accessibilityElementsHidden={lyricsVisible}
+                importantForAccessibility={lyricsVisible ? "no-hide-descendants" : "auto"}
                 style={{ opacity: lyricsVisible ? 0 : 1 }}
                 className="flex-1 items-center justify-center"
               >
@@ -626,7 +634,7 @@ export function PlayerSheet({
               </View>
             </GestureDetector>
 
-            {lyricsVisible && isExpanded ? (
+            {lyricsVisible && isExpanded && !covered ? (
               state.lyrics !== null && state.lyrics.lines.length > 0 ? (
                 <Animated.View
                   key="lyrics-hero"
@@ -732,10 +740,9 @@ export function PlayerSheet({
               </View>
             </View>
 
-            {/* Waveform Scrubber + Timestamps + Codec Readout (isolated clock leaf) */}
             <NowPlayingTimeline
               controller={controller}
-              active={isExpanded}
+              active={isExpanded && !covered}
               trackId={track.id}
               durationMs={durationMs}
               accentHex={accentHex}
@@ -783,7 +790,7 @@ export function PlayerSheet({
                     {
                       width: 64,
                       height: 64,
-                      backgroundColor: accentHex,
+                      backgroundColor: "#f5f4f0",
                       alignItems: "center",
                       justifyContent: "center",
                     },
@@ -791,9 +798,9 @@ export function PlayerSheet({
                   ]}
                 >
                   {isPlaying ? (
-                    <Pause size={26} color={accentOnHex} fill={accentOnHex} />
+                    <Pause size={26} color="#111214" fill="#111214" />
                   ) : (
-                    <Play size={26} color={accentOnHex} fill={accentOnHex} />
+                    <Play size={26} color="#111214" fill="#111214" />
                   )}
                 </Animated.View>
               </Pressable>
@@ -829,78 +836,53 @@ export function PlayerSheet({
               </IconPressable>
             </View>
 
-            {/* Clean 5-Icon Bottom Utility Dock (zero rectangular highlight boxes!) */}
-            <View className="mt-5 flex-row items-center justify-between px-1">
-              <IconPressable
-                accessibilityRole="button"
-                accessibilityLabel="Sleep timer"
-                haptic="light"
-                onPress={openSleepTimer}
-                className="h-11 flex-1 items-center justify-center"
-              >
-                <Moon
-                  size={19}
-                  color={state.sleepTimerMode !== "off" ? accentHex : "rgba(255,255,255,0.68)"}
-                  strokeWidth={1.9}
-                />
-              </IconPressable>
-
-              <IconPressable
-                accessibilityRole="button"
-                accessibilityLabel="Playback speed"
-                haptic="light"
-                onPress={openSpeedSheet}
-                className="h-11 flex-1 items-center justify-center"
-              >
-                <Gauge
-                  size={19}
-                  color={hasCustomSpeed ? accentHex : "rgba(255,255,255,0.68)"}
-                  strokeWidth={1.9}
-                />
-              </IconPressable>
-
-              <IconPressable
-                accessibilityRole="button"
-                accessibilityLabel="Up next queue"
-                haptic="light"
-                onPress={openQueue}
-                className="h-11 flex-1 items-center justify-center"
-              >
-                <ListMusic size={19} color="rgba(255,255,255,0.68)" strokeWidth={1.9} />
-              </IconPressable>
-
-              <IconPressable
-                accessibilityRole="button"
-                accessibilityLabel={lyricsVisible ? "Show album artwork" : "Show synced lyrics"}
-                haptic="selection"
-                onPress={() => setLyricsVisible((prev) => !prev)}
-                className="h-11 flex-1 items-center justify-center"
-              >
-                <MicVocal
-                  size={19}
-                  color={lyricsVisible ? accentHex : "rgba(255,255,255,0.68)"}
-                  strokeWidth={1.9}
-                />
-              </IconPressable>
-
-              <IconPressable
-                accessibilityRole="button"
-                accessibilityLabel="Audio and DSP"
-                haptic="light"
-                onPress={openDsp}
-                className="h-11 flex-1 items-center justify-center"
-              >
-                <SlidersHorizontal
-                  size={19}
-                  color={state.replayGainMode !== "off" ? accentHex : "rgba(255,255,255,0.68)"}
-                  strokeWidth={1.9}
-                />
-              </IconPressable>
+            <View className="mt-3 flex-row items-center justify-between">
+              {[
+                {
+                  label: "Sleep",
+                  Icon: Moon,
+                  active: state.sleepTimerMode !== "off",
+                  press: openSleepTimer,
+                },
+                { label: "Speed", Icon: Gauge, active: hasCustomSpeed, press: openSpeedSheet },
+                { label: "Queue", Icon: ListMusic, active: false, press: openQueue },
+                {
+                  label: "Lyrics",
+                  Icon: MicVocal,
+                  active: lyricsVisible,
+                  press: () => setLyricsVisible((prev) => !prev),
+                },
+                {
+                  label: "Audio",
+                  Icon: SlidersHorizontal,
+                  active: state.replayGainMode !== "off",
+                  press: openDsp,
+                },
+              ].map(({ label, Icon, active, press }) => {
+                const color = active ? accentHex : "rgba(245,244,240,0.72)";
+                return (
+                  <IconPressable
+                    key={label}
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      label === "Lyrics" && lyricsVisible ? "Show artwork" : label
+                    }
+                    haptic="light"
+                    onPress={press}
+                    className="h-12 flex-1 items-center justify-center gap-1"
+                  >
+                    <Icon size={19} color={color} strokeWidth={1.8} />
+                    <Text style={{ color }} className="font-grace-medium text-2xs">
+                      {label}
+                    </Text>
+                  </IconPressable>
+                );
+              })}
             </View>
           </View>
         </Animated.View>
 
-        {/* DOCKED MINI-PLAYER CHROME (permanently mounted at top of collapsed sheet!) */}
+        {/* FLOATING STUDIO MINI-PLAYER (sits cleanly above bottom tab bar, expands into full Now Playing) */}
         <GestureDetector gesture={miniPanGesture}>
           <Animated.View
             pointerEvents={isExpanded || dockHidden ? "none" : "auto"}
@@ -910,13 +892,14 @@ export function PlayerSheet({
               {
                 position: "absolute",
                 top: 0,
-                left: 0,
-                right: 0,
-                height: miniHeight,
-                paddingBottom: Math.max(insets.bottom, 8),
-                backgroundColor: deckTokens.deck,
-                borderTopWidth: StyleSheet.hairlineWidth,
-                borderTopColor: deckTokens.border,
+                left: 10,
+                right: 10,
+                height: miniCardHeight,
+                borderRadius: 16,
+                backgroundColor: deckTokens.elevated,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderColor: deckTokens.borderStrong,
+                overflow: "hidden",
               },
               miniChromeAnimatedStyle,
             ]}
@@ -930,7 +913,7 @@ export function PlayerSheet({
 
             <Animated.View
               style={[{ gap: 4 }, miniTrackSlideStyle]}
-              className="h-[68px] flex-row items-center px-4"
+              className="h-full flex-row items-center pl-2.5 pr-1.5"
             >
               <Pressable
                 accessibilityRole="button"
@@ -939,16 +922,25 @@ export function PlayerSheet({
                   tickLight();
                   expandAnimated();
                 }}
-                className="min-h-[52px] flex-1 flex-row items-center py-1 pr-2 active:opacity-80"
+                className="h-full flex-1 flex-row items-center pr-2 active:opacity-80"
               >
-                <View className="flex-1 flex-row items-center" style={{ gap: 12 }}>
-                  <View className="h-11 w-11 shrink-0 overflow-hidden rounded-xl">
+                <View className="flex-1 flex-row items-center" style={{ gap: 11 }}>
+                  <View
+                    style={{
+                      width: 42,
+                      height: 42,
+                      borderRadius: 10,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: deckTokens.border,
+                    }}
+                    className="shrink-0 overflow-hidden bg-grouped-card"
+                  >
                     <CoverArt
                       serverUrl={state.serverUrl}
                       authToken={state.authToken}
                       coverHash={track.coverHash}
                       seedText={track.album || track.title}
-                      size={44}
+                      size={42}
                       monogramClassName="text-base"
                     />
                   </View>
@@ -978,12 +970,12 @@ export function PlayerSheet({
                   accessibilityLabel={isPlaying ? "Pause" : "Play"}
                   haptic="light"
                   onPress={() => controller.togglePlay()}
-                  className="h-12 w-12 items-center justify-center"
+                  className="h-11 w-11 items-center justify-center"
                 >
                   {isPlaying ? (
-                    <Pause size={21} color={deckTokens.ink} fill={deckTokens.ink} />
+                    <Pause size={19} color={deckTokens.ink} fill={deckTokens.ink} />
                   ) : (
-                    <Play size={21} color={deckTokens.ink} fill={deckTokens.ink} />
+                    <Play size={19} color={deckTokens.ink} fill={deckTokens.ink} />
                   )}
                 </IconPressable>
 
@@ -994,9 +986,9 @@ export function PlayerSheet({
                   haptic="light"
                   onPress={() => controller.playNext()}
                   style={{ opacity: canNext ? 1 : 0.35 }}
-                  className="h-12 w-12 items-center justify-center"
+                  className="h-11 w-11 items-center justify-center"
                 >
-                  <SkipForward size={20} color={deckTokens.inkSecondary} strokeWidth={1.9} />
+                  <SkipForward size={18} color={deckTokens.inkSecondary} strokeWidth={1.9} />
                 </IconPressable>
               </View>
             </Animated.View>

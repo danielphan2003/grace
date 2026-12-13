@@ -22,7 +22,6 @@ export const buildAlbumKey = (album: string, artist: string): string => `${album
 export const buildLibraryIndex = (
   tracks: ReadonlyArray<Track>,
   favoriteIds: ReadonlySet<TrackId>,
-  cachedTrackIds: ReadonlySet<TrackId>,
   pinnedTrackIds: ReadonlySet<TrackId>,
 ) => {
   const albumMap = new Map<
@@ -51,7 +50,7 @@ export const buildLibraryIndex = (
     if (favoriteIds.has(track.id)) {
       favoriteTracks.push(track);
     }
-    if (pinnedTrackIds.has(track.id) || cachedTrackIds.has(track.id)) {
+    if (pinnedTrackIds.has(track.id)) {
       offlineTracks.push(track);
     }
 
@@ -114,3 +113,6 @@ export const formatPlaybackRate = (rate: number): string => {
   const rounded = Math.round(rate * 100) / 100;
   return Number.isInteger(rounded) ? `${rounded}.0x` : `${rounded}x`;
 };
+
+export const formatTemporaryAudio = (bytes: number) =>
+  (Math.max(0, bytes) / (1024 * 1024)).toFixed(1) + " MiB";

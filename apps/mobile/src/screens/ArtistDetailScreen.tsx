@@ -224,7 +224,7 @@ export function ArtistDetailScreen() {
                 </Text>
 
                 <Text style={TABULAR_NUMS_STYLE} className="font-grace mt-1 text-xs text-ink-muted">
-                  {artistEntry.albumCount} {artistEntry.albumCount === 1 ? "album" : "albums"} ·{" "}
+                  {artistEntry.albumCount} {artistEntry.albumCount === 1 ? "album" : "albums"},{" "}
                   {artistEntry.trackCount} {artistEntry.trackCount === 1 ? "song" : "songs"}
                 </Text>
 
@@ -301,7 +301,6 @@ export function ArtistDetailScreen() {
             isActive={state.currentTrack?.id === item.id}
             isPlaying={isPlaying}
             isFavorite={state.favoriteIds.has(item.id)}
-            isCached={state.cachedTrackIds.has(item.id)}
             isPinned={state.pinnedTrackIds.has(item.id)}
             onPress={() =>
               void controller.playFromList(artistEntry.tracks, index, artistEntry.artist)

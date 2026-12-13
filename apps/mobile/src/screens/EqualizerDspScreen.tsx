@@ -120,55 +120,6 @@ export function EqualizerDspScreen({ onClose, panelTokens }: EqualizerDspScreenP
           </Text>
         </View>
 
-        {/* Streaming quality */}
-        <View className="gap-2">
-          <Text style={{ color: tokens.inkMuted }} className="px-4 font-grace-medium text-sm">
-            Streaming quality
-          </Text>
-          <View
-            style={{ borderRadius: GRACE_SHAPE.group, backgroundColor: tokens.card }}
-            className="overflow-hidden p-2"
-          >
-            <View
-              style={{ backgroundColor: tokens.surface, gap: 6 }}
-              className="flex-row rounded-2xl p-1"
-            >
-              {(
-                [
-                  { id: "lan-wifi", label: "Lossless FLAC" },
-                  { id: "cellular", label: "Opus 320 kbps" },
-                ] as const
-              ).map((opt) => {
-                const active = state.network === opt.id;
-                return (
-                  <RowPressable
-                    key={opt.id}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    haptic="selection"
-                    onPress={() => controller.setNetworkProfile(opt.id)}
-                    style={{ backgroundColor: active ? tokens.elevated : "transparent" }}
-                    className="h-12 flex-1 items-center justify-center rounded-xl"
-                  >
-                    <Text
-                      style={{ color: active ? tokens.ink : tokens.inkSecondary }}
-                      className={active ? "font-grace-bold text-xs" : "font-grace-medium text-xs"}
-                    >
-                      {opt.label}
-                    </Text>
-                  </RowPressable>
-                );
-              })}
-            </View>
-          </View>
-          <Text
-            style={{ color: tokens.inkMuted }}
-            className="px-4 font-grace text-xs leading-[17px]"
-          >
-            Stream full lossless FLAC or bandwidth-saving Opus 320 kbps.
-          </Text>
-        </View>
-
         {/* Speed dial */}
         <View className="gap-2">
           <Text style={{ color: tokens.inkMuted }} className="px-4 font-grace-medium text-sm">

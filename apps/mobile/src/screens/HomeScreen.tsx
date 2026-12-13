@@ -1,29 +1,15 @@
+import { useState } from "react";
 import { useNavigation } from "@react-navigation/native";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
-import {
-  ChevronDown,
-  ChevronRight,
-  ChevronUp,
-  Disc3,
-  Heart,
-  LibraryBig,
-  LogIn,
-  Pin,
-  RefreshCw,
-  Search,
-  Settings,
-  Shuffle,
-  Users,
-} from "lucide-react-native";
-import { useState } from "react";
-import { FlatList, RefreshControl, ScrollView, Text, TextInput, View } from "react-native";
+import { ChevronRight, Disc3, Play, Search, Settings, Shuffle } from "lucide-react-native";
+import { FlatList, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import { AlbumCard } from "../components/AlbumCard.tsx";
+import { CoverArt } from "../components/CoverArt.tsx";
 import { IconPressable } from "../components/IconPressable.tsx";
 import { RowPressable } from "../components/RowPressable.tsx";
-import { PrimaryDestinationNav } from "../components/PrimaryDestinationNav.tsx";
-import { TrackRow } from "../components/TrackRow.tsx";
-import { GRACE_SHAPE, TABULAR_NUMS_STYLE } from "../lib/typography.ts";
+import { TRACK_ROW_HEIGHT, TrackRow } from "../components/TrackRow.tsx";
+import { TABULAR_NUMS_STYLE } from "../lib/typography.ts";
 import { useGraceApp } from "../navigation/GraceAppContext.tsx";
 import type { GraceRootStackParamList } from "../navigation/types.ts";
 
@@ -38,75 +24,53 @@ export function HomeScreen() {
     insets,
     miniPlayerInset,
     albums,
+    recentTracks,
     openAutheliaSignIn,
     openTrackActions,
   } = useGraceApp();
-  const [advancedOpen, setAdvancedOpen] = useState(false);
 
+  const [shelfHeight, setShelfHeight] = useState(0);
   const isPlaying = state.playback.state === "playing";
-  const isLive = state.wsStatus === "live";
+  const resumeTrack = state.currentTrack === null ? recentTracks[0] : undefined;
+  const shelf = recentTracks.filter(
+    (track) => track.id !== state.currentTrack?.id && track.id !== resumeTrack?.id,
+  );
 
   return (
     <View style={{ flex: 1, paddingTop: insets.top }} className="bg-canvas">
-      {/* Borderless Grace Music Header */}
-      <View className="h-14 shrink-0 flex-row items-center justify-between px-4">
-        <View className="flex-row items-center" style={{ gap: 8 }}>
-          <View className="flex-row items-baseline" style={{ gap: 5 }}>
-            <Text className="font-grace-bold text-title tracking-tight text-ink">Grace</Text>
-            <Text className="font-grace-medium text-base text-ink-muted">Music</Text>
-          </View>
-          <View
-            accessibilityLabel={isLive ? "Live sync connected" : "Live sync idle"}
-            style={{
-              width: 7,
-              height: 7,
-              borderRadius: 999,
-              backgroundColor: isLive ? tokens.live : tokens.inkMuted,
-              opacity: isLive ? 1 : 0.35,
-            }}
-          />
-        </View>
+      {/* Calm editorial header */}
+      <View className="h-14 shrink-0 flex-row items-center justify-between px-5">
+        <Text className="font-grace-bold text-2xl tracking-tight text-ink">Listen</Text>
 
         <View className="flex-row items-center">
-          <IconPressable
-            accessibilityRole="button"
-            accessibilityLabel="Open library"
-            haptic="light"
-            onPress={() => navigation.navigate("Library")}
-            className="h-12 w-12 items-center justify-center"
-          >
-            <LibraryBig size={20} color={tokens.inkSecondary} strokeWidth={1.9} />
-          </IconPressable>
           <IconPressable
             accessibilityRole="button"
             accessibilityLabel="Search library"
             haptic="light"
             onPress={() => navigation.navigate("Search")}
-            className="h-12 w-12 items-center justify-center"
+            className="h-11 w-11 items-center justify-center"
           >
-            <Search size={20} color={tokens.inkSecondary} strokeWidth={1.9} />
+            <Search size={20} color={tokens.inkSecondary} strokeWidth={1.85} />
           </IconPressable>
           <IconPressable
             accessibilityRole="button"
             accessibilityLabel="Open settings"
             haptic="light"
             onPress={() => navigation.navigate("Settings")}
-            className="-mr-2 h-12 w-12 items-center justify-center"
+            className="-mr-2 h-11 w-11 items-center justify-center"
           >
-            <Settings size={20} color={tokens.inkSecondary} strokeWidth={1.9} />
+            <Settings size={20} color={tokens.inkSecondary} strokeWidth={1.85} />
           </IconPressable>
         </View>
       </View>
-
-      <PrimaryDestinationNav active="listen" />
 
       {state.tracks.length === 0 ? (
         <ScrollView
           contentContainerStyle={{
             flexGrow: 1,
             justifyContent: "center",
-            paddingHorizontal: 20,
-            paddingBottom: 36,
+            paddingHorizontal: 24,
+            paddingBottom: 40,
           }}
           refreshControl={
             <RefreshControl
@@ -116,130 +80,41 @@ export function HomeScreen() {
             />
           }
         >
-          {state.query.length > 0 ? (
-            <View className="items-center px-4 py-12">
-              <Text className="font-grace-bold text-headline text-ink">No matching songs</Text>
-              <Text className="font-grace mt-1.5 text-center text-sm text-ink-secondary">
-                Clear the active search filter to view your library.
-              </Text>
+          <View className="items-center gap-3">
+            <Disc3 size={40} strokeWidth={1.4} color={tokens.accent} />
+            <Text className="font-grace-bold text-title text-ink">
+              {state.isSyncing
+                ? "Loading your library"
+                : state.authToken
+                  ? "No songs yet"
+                  : "Sign in to Grace"}
+            </Text>
+            {!state.isSyncing ? (
               <RowPressable
                 accessibilityRole="button"
                 haptic="light"
-                onPress={() => controller.searchLocal("")}
+                onPress={() =>
+                  state.authToken ? void controller.syncLibrary() : void openAutheliaSignIn()
+                }
                 style={{ backgroundColor: tokens.accent }}
-                className="mt-6 h-12 flex-row items-center justify-center rounded-full px-6"
+                className="mt-2 h-12 flex-row items-center justify-center rounded-full px-6"
               >
-                <Text className="font-grace-bold text-sm text-white">Show all songs</Text>
+                <Text style={{ color: tokens.canvas }} className="font-grace-bold text-sm">
+                  {state.authToken ? "Sync library" : "Sign in with Authelia"}
+                </Text>
               </RowPressable>
-            </View>
-          ) : (
-            <View className="items-center px-2">
-              <View className="mb-6 h-16 w-16 items-center justify-center rounded-3xl bg-grouped-card">
-                <Disc3 size={30} color={tokens.accent} strokeWidth={1.8} />
-              </View>
-
-              <Text className="text-center font-grace-bold text-2xl tracking-tight text-ink">
-                Your lossless music, anywhere
+            ) : null}
+            <RowPressable
+              accessibilityRole="button"
+              haptic="light"
+              onPress={() => navigation.navigate("SettingsAccount")}
+              className="h-11 justify-center"
+            >
+              <Text className="font-grace-medium text-sm text-ink-secondary">
+                Account &amp; Server
               </Text>
-              <Text className="font-grace mt-2.5 max-w-[300px] text-center text-sm leading-5 text-ink-secondary">
-                Stream FLAC, keep albums offline, and follow synced word-by-word lyrics from your
-                Grace server.
-              </Text>
-
-              <View className="mt-7 w-full max-w-[340px]" style={{ gap: 12 }}>
-                <RowPressable
-                  accessibilityRole="button"
-                  haptic="light"
-                  onPress={() => void openAutheliaSignIn()}
-                  style={{ backgroundColor: tokens.ink }}
-                  className="h-12 flex-row items-center justify-center rounded-full px-6"
-                >
-                  <LogIn size={17} color={tokens.canvas} strokeWidth={2} />
-                  <Text style={{ color: tokens.canvas }} className="ml-2 font-grace-bold text-sm">
-                    Sign in with Authelia
-                  </Text>
-                </RowPressable>
-
-                <RowPressable
-                  accessibilityRole="button"
-                  haptic="light"
-                  onPress={() => setAdvancedOpen((prev) => !prev)}
-                  className="h-12 flex-row items-center justify-center rounded-full px-4"
-                >
-                  <Text className="font-grace-medium text-xs text-ink-muted">
-                    Advanced: Server URL & token
-                  </Text>
-                  {advancedOpen ? (
-                    <ChevronUp size={15} color={tokens.inkMuted} className="ml-1" />
-                  ) : (
-                    <ChevronDown size={15} color={tokens.inkMuted} className="ml-1" />
-                  )}
-                </RowPressable>
-
-                {advancedOpen ? (
-                  <View
-                    style={{ borderRadius: GRACE_SHAPE.group, gap: 12 }}
-                    className="bg-grouped-card p-4"
-                  >
-                    <View>
-                      <Text className="mb-1.5 font-grace-medium text-xs text-ink-secondary">
-                        Server URL
-                      </Text>
-                      <TextInput
-                        value={state.serverUrl}
-                        onChangeText={(url) => controller.setServerUrl(url)}
-                        autoCapitalize="none"
-                        autoCorrect={false}
-                        keyboardType="url"
-                        placeholder="https://grace.c-137.me"
-                        placeholderTextColor={tokens.inkMuted}
-                        selectionColor={tokens.accent}
-                        style={{ color: tokens.ink, fontFamily: "DMSans_400Regular" }}
-                        className="h-12 rounded-2xl bg-elevated px-3.5 text-sm"
-                      />
-                    </View>
-
-                    <View>
-                      <Text className="mb-1.5 font-grace-medium text-xs text-ink-secondary">
-                        Bearer token (optional)
-                      </Text>
-                      <TextInput
-                        value={state.authToken}
-                        onChangeText={(token) => controller.setAuthToken(token)}
-                        autoCapitalize="none"
-                        autoCorrect={false}
-                        secureTextEntry
-                        placeholder="grc_..."
-                        placeholderTextColor={tokens.inkMuted}
-                        selectionColor={tokens.accent}
-                        style={{ color: tokens.ink, fontFamily: "DMSans_400Regular" }}
-                        className="h-12 rounded-2xl bg-elevated px-3.5 text-sm"
-                      />
-                    </View>
-
-                    <RowPressable
-                      accessibilityRole="button"
-                      disabled={state.isSyncing}
-                      haptic="light"
-                      onPress={() => {
-                        void controller.syncLibrary({ silent: false }).then(() => {
-                          if (state.authToken.trim().length > 0) {
-                            void controller.connectWebSocket();
-                          }
-                        });
-                      }}
-                      className="h-12 flex-row items-center justify-center rounded-full bg-elevated px-4"
-                    >
-                      <RefreshCw size={15} color={tokens.accent} strokeWidth={2} />
-                      <Text className="ml-2 font-grace-medium text-sm text-ink">
-                        {state.isSyncing ? "Syncing..." : "Sync library"}
-                      </Text>
-                    </RowPressable>
-                  </View>
-                ) : null}
-              </View>
-            </View>
-          )}
+            </RowPressable>
+          </View>
         </ScrollView>
       ) : (
         <FlatList
@@ -249,7 +124,12 @@ export function HomeScreen() {
           maxToRenderPerBatch={8}
           windowSize={5}
           removeClippedSubviews
-          contentContainerStyle={{ paddingTop: 4, paddingBottom: miniPlayerInset }}
+          getItemLayout={(_data, index) => ({
+            length: TRACK_ROW_HEIGHT,
+            offset: shelfHeight + TRACK_ROW_HEIGHT * index,
+            index,
+          })}
+          contentContainerStyle={{ paddingBottom: miniPlayerInset }}
           refreshControl={
             <RefreshControl
               refreshing={state.isSyncing}
@@ -258,69 +138,117 @@ export function HomeScreen() {
             />
           }
           ListHeaderComponent={
-            <View className="mb-3" style={{ gap: 22 }}>
-              {/* 16px-aligned 48dp tonal pill chips */}
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={{ paddingHorizontal: 16, gap: 10 }}
-              >
+            <View
+              onLayout={(event) => setShelfHeight(event.nativeEvent.layout.height)}
+              className="pb-3 pt-1.5"
+              style={{ gap: 24 }}
+            >
+              {resumeTrack ? (
                 <RowPressable
                   accessibilityRole="button"
+                  accessibilityLabel={"Resume " + resumeTrack.title}
                   haptic="light"
-                  onPress={() => void controller.playShuffleAll()}
-                  style={{ backgroundColor: tokens.accentSoft }}
-                  className="h-12 flex-row items-center rounded-full px-4"
+                  onPress={() => void controller.resumeRecent(recentTracks)}
                 >
-                  <Shuffle size={15} color={tokens.accent} strokeWidth={2.1} />
-                  <Text className="ml-2 font-grace-bold text-xs text-ink">Shuffle</Text>
+                  <View className="flex-row items-center gap-4 px-5">
+                    <View className="overflow-hidden rounded-xl">
+                      <CoverArt
+                        serverUrl={state.serverUrl}
+                        authToken={state.authToken}
+                        coverHash={resumeTrack.coverHash}
+                        seedText={resumeTrack.album || resumeTrack.title}
+                        size={84}
+                        monogramClassName="text-2xl"
+                      />
+                    </View>
+                    <View className="min-w-0 flex-1">
+                      <Text className="font-grace-medium text-xs text-ink-secondary">
+                        Continue listening
+                      </Text>
+                      <Text
+                        numberOfLines={1}
+                        className="mt-1 font-grace-bold text-lg tracking-tight text-ink"
+                      >
+                        {resumeTrack.title}
+                      </Text>
+                      <Text numberOfLines={1} className="font-grace text-sm text-ink-secondary">
+                        {resumeTrack.artist}
+                      </Text>
+                    </View>
+                    <View
+                      style={{ backgroundColor: tokens.accent }}
+                      className="h-11 w-11 items-center justify-center rounded-full"
+                    >
+                      <Play size={17} color={tokens.canvas} fill={tokens.canvas} />
+                    </View>
+                  </View>
                 </RowPressable>
+              ) : null}
 
-                <RowPressable
-                  accessibilityRole="button"
-                  haptic="light"
-                  onPress={() => navigation.navigate("Favorites")}
-                  className="h-12 flex-row items-center rounded-full bg-grouped-card px-4"
-                >
-                  <Heart size={15} color={tokens.inkSecondary} strokeWidth={1.9} />
-                  <Text className="ml-2 font-grace-medium text-xs text-ink">Favorites</Text>
-                </RowPressable>
+              {/* Recently played shelf */}
+              {shelf.length > 0 ? (
+                <View>
+                  <View className="mb-3 flex-row items-center justify-between px-5">
+                    <Text className="font-grace-bold text-headline tracking-tight text-ink">
+                      Recently played
+                    </Text>
+                  </View>
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={{ paddingHorizontal: 20, gap: 12 }}
+                  >
+                    {shelf.slice(0, 12).map((track, index) => (
+                      <RowPressable
+                        key={track.id}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Play ${track.title} by ${track.artist}`}
+                        haptic="light"
+                        onPress={() =>
+                          void controller.playFromList(shelf, index, "Recently played")
+                        }
+                        className="w-[132px] shrink-0"
+                      >
+                        <View
+                          style={{
+                            width: 132,
+                            height: 132,
+                            borderRadius: 14,
+                            borderWidth: StyleSheet.hairlineWidth,
+                            borderColor: tokens.border,
+                          }}
+                          className="overflow-hidden bg-grouped-card"
+                        >
+                          <CoverArt
+                            serverUrl={state.serverUrl}
+                            authToken={state.authToken}
+                            coverHash={track.coverHash}
+                            seedText={track.album || track.title}
+                            size={132}
+                            monogramClassName="text-3xl"
+                          />
+                        </View>
+                        <Text
+                          numberOfLines={1}
+                          className="mt-2 font-grace-medium text-xs tracking-tight text-ink"
+                        >
+                          {track.title}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          className="font-grace mt-0.5 text-2xs text-ink-secondary"
+                        >
+                          {track.artist}
+                        </Text>
+                      </RowPressable>
+                    ))}
+                  </ScrollView>
+                </View>
+              ) : null}
 
-                <RowPressable
-                  accessibilityRole="button"
-                  haptic="light"
-                  onPress={() => navigation.navigate("Artists")}
-                  className="h-12 flex-row items-center rounded-full bg-grouped-card px-4"
-                >
-                  <Users size={15} color={tokens.inkSecondary} strokeWidth={1.9} />
-                  <Text className="ml-2 font-grace-medium text-xs text-ink">Artists</Text>
-                </RowPressable>
-
-                <RowPressable
-                  accessibilityRole="button"
-                  haptic="light"
-                  onPress={() => navigation.navigate("Albums")}
-                  className="h-12 flex-row items-center rounded-full bg-grouped-card px-4"
-                >
-                  <Disc3 size={15} color={tokens.inkSecondary} strokeWidth={1.9} />
-                  <Text className="ml-2 font-grace-medium text-xs text-ink">Albums</Text>
-                </RowPressable>
-
-                <RowPressable
-                  accessibilityRole="button"
-                  haptic="light"
-                  onPress={() => navigation.navigate("Offline")}
-                  className="h-12 flex-row items-center rounded-full bg-grouped-card px-4"
-                >
-                  <Pin size={15} color={tokens.inkSecondary} strokeWidth={1.9} />
-                  <Text className="ml-2 font-grace-medium text-xs text-ink">Offline</Text>
-                </RowPressable>
-              </ScrollView>
-
-              {/* Albums Shelf */}
               {albums.length > 0 ? (
                 <View>
-                  <View className="mb-2 flex-row items-center justify-between px-4">
+                  <View className="mb-2.5 flex-row items-center justify-between px-5">
                     <Text className="font-grace-bold text-headline tracking-tight text-ink">
                       Albums
                     </Text>
@@ -329,7 +257,7 @@ export function HomeScreen() {
                       accessibilityLabel="See all albums"
                       haptic="light"
                       onPress={() => navigation.navigate("Albums")}
-                      className="h-10 flex-row items-center rounded-full pl-3 pr-1.5"
+                      className="h-9 flex-row items-center rounded-full pl-3 pr-1"
                     >
                       <Text className="font-grace-medium text-xs text-ink-secondary">See all</Text>
                       <ChevronRight size={15} color={tokens.inkMuted} strokeWidth={2} />
@@ -339,17 +267,17 @@ export function HomeScreen() {
                   <ScrollView
                     horizontal
                     showsHorizontalScrollIndicator={false}
-                    contentContainerStyle={{ paddingHorizontal: 16, gap: 12 }}
+                    contentContainerStyle={{ paddingHorizontal: 20, gap: 14 }}
                   >
-                    {albums.slice(0, 16).map((item) => (
+                    {albums.slice(0, 14).map((item) => (
                       <AlbumCard
                         key={item.key}
                         item={item}
                         serverUrl={state.serverUrl}
                         authToken={state.authToken}
                         tokens={tokens}
-                        artSize={136}
-                        className="w-[136px]"
+                        artSize={148}
+                        className="w-[148px]"
                         isActive={
                           state.currentTrack !== null &&
                           `${state.currentTrack.album}::${state.currentTrack.artist}` === item.key
@@ -362,12 +290,24 @@ export function HomeScreen() {
                 </View>
               ) : null}
 
-              {/* Songs Heading */}
-              <View className="flex-row items-baseline justify-between px-4">
-                <Text className="font-grace-bold text-headline tracking-tight text-ink">Songs</Text>
-                <Text style={TABULAR_NUMS_STYLE} className="font-grace text-xs text-ink-muted">
-                  {state.tracks.length}
-                </Text>
+              <View className="flex-row items-center justify-between px-5">
+                <View className="flex-row items-baseline gap-2">
+                  <Text className="font-grace-bold text-headline tracking-tight text-ink">
+                    Songs
+                  </Text>
+                  <Text style={TABULAR_NUMS_STYLE} className="font-grace text-xs text-ink-muted">
+                    {state.tracks.length}
+                  </Text>
+                </View>
+                <IconPressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Shuffle songs"
+                  haptic="light"
+                  onPress={() => void controller.playShuffleAll()}
+                  className="h-11 w-11 items-center justify-center"
+                >
+                  <Shuffle size={18} color={tokens.accent} />
+                </IconPressable>
               </View>
             </View>
           }
@@ -380,7 +320,6 @@ export function HomeScreen() {
               isActive={state.currentTrack?.id === item.id}
               isPlaying={isPlaying}
               isFavorite={state.favoriteIds.has(item.id)}
-              isCached={state.cachedTrackIds.has(item.id)}
               isPinned={state.pinnedTrackIds.has(item.id)}
               onPress={() => void controller.playFromList(state.tracks, index, "Library")}
               onOpenActions={() => openTrackActions(item)}

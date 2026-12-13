@@ -4,7 +4,7 @@ const config: ExpoConfig = {
   name: "Grace",
   slug: "grace",
   scheme: "grace",
-  version: "0.1.0",
+  version: "0.2.0",
   icon: "./assets/icon.png",
   orientation: "portrait",
   userInterfaceStyle: "automatic",
@@ -13,7 +13,7 @@ const config: ExpoConfig = {
   },
   android: {
     package: "me.c137.grace",
-    versionCode: 26121008,
+    versionCode: 26121301,
     predictiveBackGestureEnabled: true,
     permissions: [
       "android.permission.INTERNET",
@@ -41,10 +41,10 @@ const config: ExpoConfig = {
       {
         image: "./assets/splash-icon-light.png",
         imageWidth: 168,
-        backgroundColor: "#ffffff",
+        backgroundColor: "#f8f7f4",
         dark: {
           image: "./assets/splash-icon-dark.png",
-          backgroundColor: "#0a0a0a",
+          backgroundColor: "#000000",
         },
       },
     ],

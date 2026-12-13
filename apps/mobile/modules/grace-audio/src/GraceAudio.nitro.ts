@@ -35,15 +35,17 @@ export interface GraceAudio extends HybridObject<{ ios: "swift"; android: "kotli
   pause(): void;
   seekTo(positionMs: number): void;
   skipToIndex(index: number): void;
+  reorderQueue(items: AudioQueueItem[], currentIndex: number): void;
   setReplayGain(mode: ReplayGainMode, preampDb: number): void;
   setAuthHeader(headerValue: string): void;
   configurePrefetch(
     maxCacheBytes: number,
     lookaheadCount: number,
     quality: AudioStreamQuality,
+    allowCellular: boolean,
   ): void;
   prefetchTracks(items: AudioQueueItem[]): Promise<void>;
-  // Synchronous JSI read so the 120 fps karaoke clock avoids async bridge hops.
+  // Synchronous JSI read at a timeline or lyric boundary.
   getPlaybackClockMs(): number;
   getSnapshot(): AudioPlaybackSnapshot;
   onStateChange(listener: (snapshot: AudioPlaybackSnapshot) => void): () => void;

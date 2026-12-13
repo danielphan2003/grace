@@ -140,7 +140,7 @@ const UpNextRow = memo(function UpNextRow({
                   style={[TABULAR_NUMS_STYLE, { color: tokens.inkMuted }]}
                   className="font-grace text-xs"
                 >
-                  · {formatDuration(track.durationMs)}
+                  {formatDuration(track.durationMs)}
                 </Text>
               </View>
             </View>
@@ -269,7 +269,7 @@ export function UpNextScreen({ onClose, panelTokens }: UpNextScreenProps) {
                 className="font-grace text-xs"
               >
                 {queue.length > 0
-                  ? `${currentPos > 0 ? `${currentPos} of ` : ""}${queue.length} · ${formatTotalQueueDuration(totalMs)}`
+                  ? `${currentPos > 0 ? `${currentPos} of ` : ""}${queue.length}, ${formatTotalQueueDuration(totalMs)}`
                   : "Queue is empty"}
               </Text>
             </View>

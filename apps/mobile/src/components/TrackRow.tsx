@@ -1,8 +1,8 @@
 import { formatDuration, type GraceThemeTokens } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
-import { CheckCircle2, Heart, MoreVertical, Pin } from "lucide-react-native";
+import { Heart, MoreVertical, Pin } from "lucide-react-native";
 import { memo } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 
 import { cn } from "../lib/cn.ts";
 import { tickLight } from "../lib/haptics.ts";
@@ -10,6 +10,8 @@ import { TABULAR_NUMS_STYLE } from "../lib/typography.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { EqualizerBars } from "./EqualizerBars.tsx";
 import { RowPressable } from "./RowPressable.tsx";
+
+export const TRACK_ROW_HEIGHT = 64;
 
 export interface TrackRowProps {
   readonly track: Track;
@@ -19,7 +21,6 @@ export interface TrackRowProps {
   readonly isActive: boolean;
   readonly isPlaying: boolean;
   readonly isFavorite: boolean;
-  readonly isCached?: boolean;
   readonly isPinned?: boolean;
   readonly onPress: () => void;
   readonly onOpenActions: () => void;
@@ -33,33 +34,39 @@ export const TrackRow = memo(function TrackRow({
   isActive,
   isPlaying,
   isFavorite,
-  isCached = false,
   isPinned = false,
   onPress,
   onOpenActions,
 }: TrackRowProps) {
   return (
     <View
-      className={cn(
-        "min-h-[60px] w-full flex-row items-center rounded-2xl",
-        isActive ? "bg-grouped-card" : "bg-transparent",
-      )}
+      style={{ height: TRACK_ROW_HEIGHT }}
+      className={cn("w-full flex-row items-center", isActive ? "bg-active" : "bg-transparent")}
     >
       <RowPressable
         accessibilityRole="button"
         accessibilityLabel={`Play ${track.title} by ${track.artist}`}
         haptic="light"
         onPress={onPress}
-        className="min-h-[60px] flex-1 flex-row items-center rounded-2xl py-2 pl-4 pr-1"
+        className="h-full flex-1 flex-row items-center pl-4 pr-1"
       >
-        <View className="flex-1 flex-row items-center" style={{ gap: 12 }}>
-          <View className="h-11 w-11 shrink-0 overflow-hidden rounded-xl bg-grouped-card">
+        <View className="flex-1 flex-row items-center" style={{ gap: 13 }}>
+          <View
+            style={{
+              width: 46,
+              height: 46,
+              borderRadius: 10,
+              borderWidth: StyleSheet.hairlineWidth,
+              borderColor: tokens.border,
+            }}
+            className="shrink-0 overflow-hidden bg-grouped-card"
+          >
             <CoverArt
               serverUrl={serverUrl}
               authToken={authToken}
               coverHash={track.coverHash}
               seedText={track.album || track.title}
-              size={44}
+              size={46}
               monogramClassName="text-sm"
             />
           </View>
@@ -88,7 +95,7 @@ export const TrackRow = memo(function TrackRow({
               <Text
                 numberOfLines={1}
                 className={cn(
-                  "min-w-0 flex-1 text-sm tracking-tight",
+                  "min-w-0 flex-1 text-[15px] tracking-tight",
                   isActive ? "font-grace-bold text-accent" : "font-grace-medium text-ink",
                 )}
               >
@@ -103,14 +110,10 @@ export const TrackRow = memo(function TrackRow({
                 style={TABULAR_NUMS_STYLE}
                 className="font-grace shrink-0 text-xs text-ink-muted"
               >
-                · {formatDuration(track.durationMs)}
+                {formatDuration(track.durationMs)}
               </Text>
-              {isPinned ? (
-                <Pin size={11} color={tokens.accent} strokeWidth={2.2} />
-              ) : isCached ? (
-                <CheckCircle2 size={11} color={tokens.live} strokeWidth={2.2} />
-              ) : null}
-              {isFavorite ? <Heart size={11} color={tokens.accent} fill={tokens.accent} /> : null}
+              {isPinned ? <Pin size={10} color={tokens.accent} strokeWidth={2.2} /> : null}
+              {isFavorite ? <Heart size={10} color={tokens.accent} fill={tokens.accent} /> : null}
             </View>
           </View>
         </View>
@@ -126,7 +129,7 @@ export const TrackRow = memo(function TrackRow({
         }}
         className="mr-1 h-12 w-12 shrink-0 items-center justify-center active:opacity-50"
       >
-        <MoreVertical size={18} color={tokens.inkMuted} strokeWidth={1.9} />
+        <MoreVertical size={18} color={tokens.inkMuted} strokeWidth={1.8} />
       </Pressable>
     </View>
   );

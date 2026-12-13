@@ -5,6 +5,8 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -23,6 +25,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
@@ -33,9 +36,9 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
-import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.CacheBitmapLoader
@@ -85,11 +88,14 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
   @Volatile private var replayGainPreampDb: Double = 0.0
   @Volatile private var playbackRate: Double = 1.0
   @Volatile private var repeatModeValue: Int = Player.REPEAT_MODE_OFF
-  @Volatile private var maxCacheBytes: Long = 512L * 1024L * 1024L
-  @Volatile private var lookaheadCount: Int = 2
-  @Volatile private var streamQuality: AudioStreamQuality = AudioStreamQuality.LOSSLESS
+  @Volatile private var maxCacheBytes: Long = 128L * 1024L * 1024L
+  @Volatile private var lookaheadCount: Int = 1
+  @Volatile private var allowCellular = false
+  private var pendingTarget: String? = null
+  private val lastClearGeneration = AtomicLong(0L)
+  private val prefetchGeneration = AtomicLong(0L)
 
-  // Lock-free playback clock anchor so synchronous JSI getPlaybackClockMs() runs at 120 fps without main-thread hops.
+  // Clock reads interpolate from player events without posting work to the main thread.
   private val clockAnchorPositionMs = AtomicLong(0L)
   private val clockAnchorElapsedMs = AtomicLong(0L)
   private val clockRunning = AtomicBoolean(false)
@@ -119,6 +125,7 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     private const val ACTION_TOGGLE_SHUFFLE = "me.c137.grace.ACTION_TOGGLE_SHUFFLE"
     private const val ACTION_CYCLE_REPEAT = "me.c137.grace.ACTION_CYCLE_REPEAT"
     private const val PINNED_MEDIA_DIR = "pinned-media"
+    private const val MAX_LOOKAHEAD_PREFETCH_BYTES = 48L * 1024L * 1024L
   }
 
   private fun buildNotificationButtons(player: ExoPlayer): List<CommandButton> {
@@ -266,19 +273,7 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     return File(dir, encoded)
   }
 
-  private fun getPinnedDirSizeBytes(): Long {
-    val ctx = runCatching { requireContext() }.getOrNull() ?: return 0L
-    val dir = File(ctx.filesDir, PINNED_MEDIA_DIR)
-    if (!dir.isDirectory) return 0L
-    var total = 0L
-    dir.listFiles()?.forEach { file ->
-      if (file.isFile && !file.name.endsWith(".part")) {
-        total += file.length()
-      }
-    }
-    return total
-  }
-
+  @Synchronized
   private fun ensureCacheFactory(): DataSource.Factory {
     mediaDataSourceFactory?.let { return it }
     val ctx = requireContext()
@@ -290,7 +285,7 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     simpleCache = cache
 
     val httpFactory = DefaultHttpDataSource.Factory()
-      .setUserAgent("GraceAndroid/0.1.0")
+      .setUserAgent("GraceAndroid/0.2.0")
       .setAllowCrossProtocolRedirects(true)
       .setConnectTimeoutMs(10_000)
       .setReadTimeoutMs(15_000)
@@ -326,13 +321,20 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
       .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
       .build()
 
-    val player = ExoPlayer.Builder(ctx)
-      .setMediaSourceFactory(mediaSourceFactory)
-      .setAudioAttributes(audioAttributes, true)
-      .setHandleAudioBecomingNoisy(true)
-      .setWakeMode(C.WAKE_MODE_NETWORK)
+    val loadControl = DefaultLoadControl.Builder()
+      .setBufferDurationsMs(15_000, 45_000, 1_500, 3_000)
+      .setPrioritizeTimeOverSizeThresholds(true)
       .build()
 
+    val player = ExoPlayer.Builder(ctx)
+      .setMediaSourceFactory(mediaSourceFactory)
+      .setLoadControl(loadControl)
+      .setAudioAttributes(audioAttributes, true)
+      .setHandleAudioBecomingNoisy(true)
+      .setWakeMode(C.WAKE_MODE_LOCAL)
+      .build()
+
+    applyAudioOffloadOnMain(player)
     player.setPlaybackSpeed(playbackRate.toFloat())
     player.repeatMode = repeatModeValue
 
@@ -377,17 +379,31 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     if (!item.artworkUrl.isNullOrEmpty()) {
       metaBuilder.setArtworkUri(Uri.parse(item.artworkUrl))
     }
-    val pinnedFile = getPinnedFile(item.trackId)
-    val mediaUri = if (pinnedFile != null && pinnedFile.isFile && pinnedFile.length() > 0L) {
-      Uri.fromFile(pinnedFile)
-    } else {
-      Uri.parse(item.streamUrl)
-    }
+    // Resolve pins at open time so pinning or unpinning never invalidates a queued URI.
     return MediaItem.Builder()
       .setMediaId(item.trackId)
-      .setUri(mediaUri)
+      .setUri(Uri.parse(item.streamUrl))
       .setCustomCacheKey(item.trackId)
       .setMediaMetadata(metaBuilder.build())
+      .build()
+  }
+
+  private fun applyAudioOffloadOnMain(player: ExoPlayer) {
+    val canOffload = kotlin.math.abs(playbackRate - 1.0) < 0.01
+    val offloadPrefs = TrackSelectionParameters.AudioOffloadPreferences.Builder()
+      .setAudioOffloadMode(
+        if (canOffload) {
+          TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
+        } else {
+          TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
+        },
+      )
+      .setIsGaplessSupportRequired(true)
+      .setIsSpeedChangeSupportRequired(false)
+      .build()
+    player.trackSelectionParameters = player.trackSelectionParameters
+      .buildUpon()
+      .setAudioOffloadPreferences(offloadPrefs)
       .build()
   }
 
@@ -420,7 +436,7 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
       queueItems.getOrNull(player.currentMediaItemIndex)?.durationMs?.toLong() ?: 0L
     }
     val bufferedMs = max(0L, player.bufferedPosition)
-    val cacheBytes = (simpleCache?.cacheSpace ?: 0L) + getPinnedDirSizeBytes()
+    val cacheBytes = simpleCache?.cacheSpace ?: 0L
 
     clockAnchorPositionMs.set(posMs)
     clockAnchorElapsedMs.set(SystemClock.elapsedRealtime())
@@ -428,7 +444,7 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
 
     val snapshot = AudioPlaybackSnapshot(
       state = mapState(player, errorMessage),
-      currentIndex = player.currentMediaItemIndex.toDouble(),
+      currentIndex = if (player.mediaItemCount == 0) -1.0 else player.currentMediaItemIndex.toDouble(),
       positionMs = posMs.toDouble(),
       durationMs = durationMs.toDouble(),
       bufferedMs = bufferedMs.toDouble(),
@@ -441,30 +457,90 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     }
   }
 
+  private fun canPrefetch(): Boolean {
+    if (lookaheadCount == 0) return false
+    val manager = requireContext().getSystemService(ConnectivityManager::class.java) ?: return false
+    val network = manager.activeNetwork ?: return false
+    val capabilities = manager.getNetworkCapabilities(network) ?: return false
+    return allowCellular || (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
+      !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))
+  }
+
+  @Synchronized
+  private fun cancelPrefetch() {
+    prefetchGeneration.incrementAndGet()
+    pendingTarget = null
+  }
+
+  // Both the native gapless transition and the JS planner request the same single job.
+  @Synchronized
   private fun scheduleLookaheadPrefetch(currentIndex: Int) {
-    val items = queueItems
-    if (currentIndex < 0 || items.isEmpty() || lookaheadCount <= 0) return
-    val endIdx = min(items.size, currentIndex + 1 + lookaheadCount)
-    if (currentIndex + 1 >= endIdx) return
-    val upcoming = items.subList(currentIndex + 1, endIdx)
+    val item = queueItems.getOrNull(currentIndex + 1)
+    if (currentIndex < 0 || item == null || lookaheadCount == 0) {
+      cancelPrefetch()
+      return
+    }
+    if (pendingTarget == item.trackId) return
+    val generation = prefetchGeneration.incrementAndGet()
+    pendingTarget = item.trackId
     prefetchExecutor.execute {
-      runCatching { ensureCacheFactory() }.getOrNull() ?: return@execute
-      val cacheFactory = cacheDataSourceFactory ?: return@execute
-      val dataSource = cacheFactory.createDataSource()
-      for (item in upcoming) {
-        val pinned = getPinnedFile(item.trackId)
-        if (pinned != null && pinned.isFile && pinned.length() > 0L) continue
-        runCatching {
-          val dataSpec = DataSpec.Builder()
-            .setUri(Uri.parse(item.streamUrl))
-            .setKey(item.trackId)
-            .build()
-          CacheWriter(dataSource, dataSpec, null, null).cache()
+      try {
+        if (generation != prefetchGeneration.get() || !canPrefetch()) return@execute
+        if (getPinnedFile(item.trackId)?.isFile == true) return@execute
+        ensureCacheFactory()
+        val source = cacheDataSourceFactory?.createDataSource() ?: return@execute
+        var remaining = item.sizeBytes.toLong().takeIf { it > 0L }
+          ?.coerceAtMost(MAX_LOOKAHEAD_PREFETCH_BYTES) ?: MAX_LOOKAHEAD_PREFETCH_BYTES
+        if (simpleCache?.isCached(item.trackId, 0L, remaining) == true) return@execute
+        val spec = DataSpec.Builder()
+          .setUri(Uri.parse(item.streamUrl))
+          .setKey(item.trackId)
+          .setLength(remaining)
+          .build()
+        try {
+          source.open(spec)
+          val buffer = ByteArray(64 * 1024)
+          var untilNetworkCheck = 1024 * 1024
+          while (remaining > 0L && generation == prefetchGeneration.get()) {
+            val read = source.read(buffer, 0, min(buffer.size.toLong(), remaining).toInt())
+            if (read <= 0) break
+            remaining -= read
+            untilNetworkCheck -= read
+            if (untilNetworkCheck <= 0) {
+              if (!canPrefetch()) break
+              untilNetworkCheck = 1024 * 1024
+            }
+          }
+        } finally {
+          source.close()
+          // Closing a cancelled CacheDataSource can commit its last partial span.
+          if (generation < lastClearGeneration.get()) simpleCache?.removeResource(item.trackId)
+        }
+      } catch (_: Exception) {
+        // Speculative reads are optional. Playback retries on demand.
+      } finally {
+        mainHandler.post {
+          if (generation == prefetchGeneration.get()) {
+            exoPlayer?.let { syncFromPlayer(it, null) }
+          }
         }
       }
-      mainHandler.post {
-        exoPlayer?.let { syncFromPlayer(it, null) }
-      }
+    }
+  }
+
+  override fun reorderQueue(items: Array<AudioQueueItem>, currentIndex: Double) {
+    val reordered = items.toList()
+    val target = currentIndex.toInt()
+    mainHandler.post {
+      val player = exoPlayer ?: return@post
+      if (reordered.getOrNull(target)?.trackId != player.currentMediaItem?.mediaId) return@post
+      // Leave the playing MediaSource in place, including its buffered samples and position.
+      val current = player.currentMediaItemIndex
+      queueItems = reordered
+      player.replaceMediaItems(current + 1, player.mediaItemCount, reordered.drop(target + 1).map(::buildMediaItem))
+      player.replaceMediaItems(0, current, reordered.take(target).map(::buildMediaItem))
+      syncFromPlayer(player, null)
+      scheduleLookaheadPrefetch(target)
     }
   }
 
@@ -665,6 +741,7 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
         clockAnchorPositionMs.set(posMs)
         clockAnchorElapsedMs.set(SystemClock.elapsedRealtime())
         clockRunning.set(player.isPlaying)
+        applyAudioOffloadOnMain(player)
         player.setPlaybackSpeed(clamped.toFloat())
       }
     }
@@ -705,37 +782,22 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     maxCacheBytes: Double,
     lookaheadCount: Double,
     quality: AudioStreamQuality,
+    allowCellular: Boolean,
   ) {
     this.maxCacheBytes = max(16L * 1024L * 1024L, maxCacheBytes.toLong())
-    this.lookaheadCount = max(0, min(5, lookaheadCount.toInt()))
-    this.streamQuality = quality
+    cancelPrefetch()
+    this.allowCellular = allowCellular
+    this.lookaheadCount = lookaheadCount.toInt().coerceIn(0, 1)
   }
 
   override fun prefetchTracks(items: Array<AudioQueueItem>): Promise<Unit> {
     val promise = Promise<Unit>()
-    val list = items.toList()
-    prefetchExecutor.execute {
-      try {
-        ensureCacheFactory()
-        val cacheFactory = cacheDataSourceFactory
-          ?: throw IllegalStateException("Cache data source factory is not initialized.")
-        val dataSource = cacheFactory.createDataSource()
-        for (item in list) {
-          val pinned = getPinnedFile(item.trackId)
-          if (pinned != null && pinned.isFile && pinned.length() > 0L) continue
-          val dataSpec = DataSpec.Builder()
-            .setUri(Uri.parse(item.streamUrl))
-            .setKey(item.trackId)
-            .build()
-          CacheWriter(dataSource, dataSpec, null, null).cache()
-        }
-        mainHandler.post {
-          exoPlayer?.let { syncFromPlayer(it, null) }
-        }
-        promise.resolve(Unit)
-      } catch (t: Throwable) {
-        promise.reject(t)
+    mainHandler.post {
+      val index = exoPlayer?.currentMediaItemIndex ?: -1
+      if (index >= 0 && items.firstOrNull()?.trackId == queueItems.getOrNull(index + 1)?.trackId) {
+        scheduleLookaheadPrefetch(index)
       }
+      prefetchExecutor.execute { promise.resolve(Unit) }
     }
     return promise
   }
@@ -774,12 +836,13 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
       promise.resolve(Unit)
       return promise
     }
+    cancelPrefetch()
     prefetchExecutor.execute {
       try {
         ensureCacheFactory()
         val dir = getPinnedDir()
-        val httpFactory = httpDataSourceFactory
-          ?: throw IllegalStateException("HTTP data source factory is not initialized.")
+        val cacheFactory = cacheDataSourceFactory
+          ?: throw IllegalStateException("Cache data source factory is not initialized.")
 
         for (item in list) {
           val encoded = Uri.encode(item.trackId)
@@ -789,12 +852,16 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
             continue
           }
           val partFile = File(dir, "$encoded.part")
-          val dataSource = httpFactory.createDataSource()
+          val dataSource = cacheFactory.createDataSource()
+          // A known range lets SimpleCache finish a complete pin without probing HTTP for EOF.
+          val size = item.sizeBytes.toLong()
           val dataSpec = DataSpec.Builder()
+            .apply { if (size > 0L) setLength(size) }
             .setUri(Uri.parse(item.streamUrl))
+            .setKey(item.trackId)
             .build()
           try {
-            dataSource.open(dataSpec)
+            val length = dataSource.open(dataSpec)
             FileOutputStream(partFile).use { out ->
               val buffer = ByteArray(64 * 1024)
               while (true) {
@@ -804,15 +871,11 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
               }
               out.flush()
             }
-            if (partFile.length() > 0L) {
-              if (targetFile.exists()) targetFile.delete()
-              if (!partFile.renameTo(targetFile)) {
-                partFile.copyTo(targetFile, overwrite = true)
-                partFile.delete()
-              }
-            } else {
-              partFile.delete()
+            val expected = if (size > 0L) size else length
+            check(partFile.length() > 0L && (expected <= 0L || partFile.length() == expected)) {
+              "Incomplete offline download."
             }
+            check(partFile.renameTo(targetFile)) { "Cannot publish offline download." }
           } catch (t: Throwable) {
             partFile.delete()
             throw t
@@ -845,16 +908,15 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
   }
 
   override fun clearCache() {
+    synchronized(this) {
+      cancelPrefetch()
+      lastClearGeneration.set(prefetchGeneration.get())
+    }
     synchronized(cacheLock) {
+      // Clear transient streaming cache only; explicitly pinned offline files stay intact until unpinned.
       simpleCache?.let { cache ->
         for (key in cache.keys.toList()) {
           cache.removeResource(key)
-        }
-      }
-      val pinnedDir = runCatching { getPinnedDir() }.getOrNull()
-      if (pinnedDir != null && pinnedDir.isDirectory) {
-        pinnedDir.listFiles()?.forEach { file ->
-          if (file.isFile) file.delete()
         }
       }
     }
@@ -883,7 +945,8 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     return computed.toDouble()
   }
 
-  override fun getSnapshot(): AudioPlaybackSnapshot = currentSnapshot
+  override fun getSnapshot(): AudioPlaybackSnapshot =
+    currentSnapshot.copy(cacheUsedBytes = (simpleCache?.cacheSpace ?: 0L).toDouble())
 
   override fun onStateChange(listener: (snapshot: AudioPlaybackSnapshot) -> Unit): () -> Unit {
     listeners.add(listener)
@@ -1025,16 +1088,16 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
         val accentHsl = FloatArray(3)
         ColorUtils.colorToHSL(accentSeed, accentHsl)
 
-        // Keep hue authentic while normalizing saturation/lightness into lush, Symfonium-grade tonal washes.
+        // Keep hue authentic while normalizing saturation and luminance into a calm, seamless dark veil.
         val washHue = baseHsl[0]
-        val washSat = baseHsl[1].coerceIn(0.12f, 0.42f)
+        val washSat = baseHsl[1].coerceIn(0.10f, 0.36f)
 
-        val backdropTop = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat, 0.26f))
-        val backdropMid = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.92f, 0.14f))
-        val backdropBottom = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.85f, 0.08f))
-        val darkSurface = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.85f, 0.12f))
-        val darkElevated = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.78f, 0.17f))
-        val darkCard = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.8f, 0.15f))
+        val backdropTop = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat, 0.20f))
+        val backdropMid = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.85f, 0.10f))
+        val backdropBottom = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.65f, 0.04f))
+        val darkSurface = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.72f, 0.09f))
+        val darkElevated = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.68f, 0.14f))
+        val darkCard = ColorUtils.HSLToColor(floatArrayOf(washHue, washSat * 0.70f, 0.12f))
 
         val darkAccentHue = accentHsl[0]
         val darkAccentSat = accentHsl[1].coerceIn(0.28f, 0.68f)

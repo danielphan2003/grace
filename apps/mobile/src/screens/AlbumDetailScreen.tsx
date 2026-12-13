@@ -260,7 +260,6 @@ export function AlbumDetailScreen() {
             isActive={state.currentTrack?.id === item.id}
             isPlaying={isPlaying}
             isFavorite={state.favoriteIds.has(item.id)}
-            isCached={state.cachedTrackIds.has(item.id)}
             isPinned={state.pinnedTrackIds.has(item.id)}
             onPress={() => void controller.playFromList(album.tracks, index, album.album)}
             onOpenActions={() => openTrackActions(item)}

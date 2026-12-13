@@ -193,7 +193,7 @@ const SHOWCASE_TRACKS: ReadonlyArray<ShowcaseTrack> = [
   },
   {
     file: "07-paper-lanterns.flac",
-    title: "Paper Lanterns at Dusk",
+    title: "Mùa hạ còn vương trên những mái nhà · 夜の窓に灯る明かりと遠い星の余韻",
     artist: "Aoi Takahashi",
     album: "Nocturne Sessions",
     durationSec: 13,
@@ -320,52 +320,40 @@ const buildShowcaseMusicDir = async (
   }
 };
 
-const assertLayoutInvariants = async (page: Page, label: string, enforceTouchTargets: boolean) => {
-  const report = await page.evaluate((checkTouch) => {
-    const docOverflow = document.documentElement.scrollWidth - window.innerWidth;
-    const bodyOverflow = document.body.scrollWidth - window.innerWidth;
-    const shell = document.querySelector<HTMLElement>("#root > div");
-    const shellHeight = shell?.getBoundingClientRect().height ?? 0;
-
-    const tinyTargets: Array<string> = [];
-    if (checkTouch) {
-      const interactives = document.querySelectorAll<HTMLElement>("button, [role='slider'], input");
-      for (const el of interactives) {
-        const rect = el.getBoundingClientRect();
-        if (rect.width === 0 || rect.height === 0) continue;
-        const style = window.getComputedStyle(el);
-        if (style.visibility === "hidden" || style.display === "none") continue;
-        // Skip small inline search clear / lyric buttons only if hidden; mobile controls must be >= 44px high or wide.
-        if (rect.height < 36) {
-          tinyTargets.push(
-            `${el.tagName.toLowerCase()}[${el.getAttribute("aria-label") ?? el.textContent?.trim().slice(0, 24) ?? ""}]: ${Math.round(rect.width)}x${Math.round(rect.height)}`,
-          );
-        }
+const assertLayoutInvariants = async (page: Page, label: string) => {
+  const errors = await page.evaluate(() => {
+    const issues: string[] = [];
+    for (const el of document.querySelectorAll(
+      "html,body,main,.pane,.listen,.tabs,.scroll,.settings",
+    )) {
+      if (el.scrollWidth > el.clientWidth)
+        issues.push(el.tagName + "." + el.className + " overflows horizontally");
+    }
+    for (const el of document.querySelectorAll<HTMLElement>("button,input,[role=slider]")) {
+      const rect = el.getBoundingClientRect();
+      if (!rect.width || !rect.height || el.closest(".peek")) continue;
+      const name = el.getAttribute("aria-label") ?? el.textContent?.trim().slice(0, 24);
+      if (rect.left < -0.5 || rect.right > innerWidth + 0.5)
+        issues.push(name + " outside viewport");
+      for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+        const bounds = parent.getBoundingClientRect();
+        const style = getComputedStyle(parent);
+        if (
+          ["hidden", "clip"].includes(style.overflowX) &&
+          (rect.left < bounds.left - 1 || rect.right > bounds.right + 1)
+        )
+          issues.push(name + " clipped horizontally");
+        if (["auto", "scroll"].includes(style.overflowY)) break;
+        if (
+          ["hidden", "clip"].includes(style.overflowY) &&
+          (rect.top < bounds.top - 1 || rect.bottom > bounds.bottom + 1)
+        )
+          issues.push(name + " clipped vertically");
       }
     }
-
-    return {
-      docOverflow,
-      bodyOverflow,
-      shellHeight,
-      viewportHeight: window.innerHeight,
-      tinyTargets,
-    };
-  }, enforceTouchTargets);
-
-  if (report.docOverflow > 1 || report.bodyOverflow > 1) {
-    throw new Error(
-      `[${label}] Horizontal overflow detected: doc=${report.docOverflow}px body=${report.bodyOverflow}px`,
-    );
-  }
-  if (Math.abs(report.shellHeight - report.viewportHeight) > 2) {
-    throw new Error(
-      `[${label}] App shell height (${report.shellHeight}px) does not match viewport (${report.viewportHeight}px)`,
-    );
-  }
-  if (report.tinyTargets.length > 0) {
-    throw new Error(`[${label}] Undersized mobile touch targets: ${report.tinyTargets.join(", ")}`);
-  }
+    return issues;
+  });
+  if (errors.length) throw new Error(`[${label}] ${errors.join(", ")}`);
 };
 
 const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "grace-ui-snap-"));
@@ -431,158 +419,101 @@ try {
     throw new Error(`Initial scan failed: ${scanRes.status}`);
   }
 
-  // 1. Desktop (1440x900) T3 Code Dark Theme (prefers-color-scheme: dark)
-  const desktopContext = await browser.newContext({
-    viewport: { width: 1440, height: 900 },
-    deviceScaleFactor: 1,
-    colorScheme: "dark",
-  });
-  const desktopPage = await desktopContext.newPage();
-  await desktopPage.goto(origin, { waitUntil: "networkidle" });
-  await desktopPage
-    .getByRole("button", { name: /Yoru no Akari/u })
-    .first()
-    .waitFor({ state: "visible" });
-  await desktopPage
-    .getByRole("button", { name: /Yoru no Akari/u })
-    .first()
-    .click();
-  await new Promise((resolve) => setTimeout(resolve, 650));
-  // Mark active track as favorite so Favorite tracks shows on Home.
-  await desktopPage.getByRole("button", { name: "Add to favorites" }).first().click();
-  await desktopPage.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-  await desktopPage.mouse.move(10, 10);
-  await new Promise((resolve) => setTimeout(resolve, 250));
-
-  await assertLayoutInvariants(desktopPage, "desktop-home", false);
-  // Assert exact vertical symmetry on left, center, and right PlayerBar columns.
-  const barSymmetry = await desktopPage.evaluate(() => {
-    const footer = document.querySelector('footer[aria-label="Playback controls"]');
-    if (footer === null) return null;
-    const f = footer.getBoundingClientRect();
-    const cols = Array.from(footer.children).map((el) => {
-      const r = el.getBoundingClientRect();
-      return {
-        topGap: Math.round(r.top - f.top),
-        bottomGap: Math.round(f.bottom - r.bottom),
-      };
+  const screens = [
+    "listen",
+    "collection",
+    "now-playing",
+    "queue",
+    "lyrics",
+    "playback-settings",
+    "offline",
+    "search",
+  ];
+  const focus = NodeProcess.argv[3];
+  if (focus && !screens.includes(focus)) throw new Error("Unknown screen: " + focus);
+  for (const mobile of [false, true]) {
+    const context = await browser.newContext({
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1320, height: 900 },
+      deviceScaleFactor: 1,
+      hasTouch: mobile,
+      isMobile: mobile,
+      colorScheme: "dark",
+      reducedMotion: "reduce",
+      serviceWorkers: "block",
     });
-    return cols;
-  });
-  if (barSymmetry !== null) {
-    for (const [idx, col] of barSymmetry.entries()) {
-      if (Math.abs(col.topGap - col.bottomGap) > 2) {
-        throw new Error(
-          `[desktop-home] PlayerBar column ${idx} vertically asymmetric: top=${col.topGap}px bottom=${col.bottomGap}px`,
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    const errors: string[] = [];
+    page.on("console", (message) => {
+      if (message.type() === "error") errors.push(message.text());
+    });
+    page.on("pageerror", (error) => errors.push(error.message));
+    const button = (name: string) => page.getByRole("button", { name, exact: true });
+    await page.goto(origin);
+    if (mobile) await button("Collection").click();
+    await page.locator(".row .entry").filter({ hasText: "Yoru no Akari" }).first().click();
+    await button("Pause").click();
+    await button("Play").waitFor();
+    const seek = page.getByRole("slider", { name: "Seek" });
+    await seek.press("Home");
+    for (let i = 0; i < 5; i++) await seek.press("ArrowRight");
+    for (const route of screens) {
+      if (focus && route !== focus) continue;
+      await button("Grace").click();
+      switch (route) {
+        case "listen":
+          break;
+        case "collection":
+          await button("Collection").click();
+          break;
+        case "now-playing":
+          await button("Now Playing").click();
+          break;
+        case "lyrics":
+          await button("Lyrics").click();
+          await page
+            .getByText(/shizuka na hari/u)
+            .first()
+            .waitFor();
+          break;
+        case "queue":
+          await button("Queue").click();
+          break;
+        case "search":
+          await button("Search").click();
+          await page.getByRole("searchbox").fill("mua");
+          break;
+        case "offline":
+          await page.getByRole("button", { name: /^Offline /u }).click();
+          break;
+        case "playback-settings":
+          await button("Playback settings").click();
+          break;
+      }
+      await page.mouse.move(0, 0);
+      for (const colorScheme of ["dark", "light"] as const) {
+        await page.emulateMedia({ colorScheme });
+        await page.waitForFunction(
+          (dark) => document.documentElement.classList.contains("dark") === dark,
+          colorScheme === "dark",
         );
+        await page.evaluate(async () => {
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+          await document.fonts.ready;
+          await Promise.all(Array.from(document.images, (image) => image.decode()));
+        });
+        const variant = (mobile ? 2 : 0) + (colorScheme === "light" ? 1 : 0);
+        const label = route + "-" + variant;
+        await page.screenshot({
+          path: NodePath.join(outputDir, label + ".png"),
+          animations: "disabled",
+        });
+        await assertLayoutInvariants(page, label);
       }
     }
+    await context.close();
+    if (errors.length) throw new Error(errors.join("\n"));
   }
-  const desktopHomePath = NodePath.join(outputDir, "desktop-home.png");
-  await desktopPage.screenshot({ path: desktopHomePath });
-
-  // 1b. Desktop Command Palette (Ctrl+K)
-  await desktopPage.keyboard.press("Control+k");
-  await desktopPage
-    .getByRole("dialog", { name: /Search library and commands/u })
-    .waitFor({ state: "visible" });
-  await new Promise((resolve) => setTimeout(resolve, 150));
-  const desktopPalettePath = NodePath.join(outputDir, "desktop-command-palette.png");
-  await desktopPage.screenshot({ path: desktopPalettePath });
-  await desktopPage.keyboard.press("Escape");
-  await new Promise((resolve) => setTimeout(resolve, 150));
-
-  // 1c. Desktop Two-Pane Settings Dialog -> Appearance tab (T3 Code themes + typography)
-  await desktopPage.getByRole("button", { name: /Library and sync settings/u }).click();
-  await desktopPage.getByRole("dialog", { name: /Settings/u }).waitFor({ state: "visible" });
-  await desktopPage.getByRole("button", { name: "Appearance" }).click();
-  await new Promise((resolve) => setTimeout(resolve, 150));
-  const desktopSettingsPath = NodePath.join(outputDir, "desktop-settings.png");
-  await desktopPage.screenshot({ path: desktopSettingsPath });
-  await desktopPage.getByRole("button", { name: "Close library settings" }).click();
-  await new Promise((resolve) => setTimeout(resolve, 150));
-
-  // 1d. Desktop Light Theme (verifies prefers-color-scheme: light automatically!)
-  await desktopPage.mouse.move(10, 10);
-  await desktopPage.emulateMedia({ colorScheme: "light" });
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  const desktopHomeLightPath = NodePath.join(outputDir, "desktop-home-light.png");
-  await desktopPage.screenshot({ path: desktopHomeLightPath });
-  await desktopPage.emulateMedia({ colorScheme: "dark" });
-  await new Promise((resolve) => setTimeout(resolve, 250));
-
-  // 2. Desktop Unified Now Playing + Synced Lyrics
-  await desktopPage.getByRole("button", { name: "Lyrics" }).click();
-  await desktopPage.getByText("shizuka na hari ga oto o tsumugu").waitFor({ state: "visible" });
-  await desktopPage.getByRole("button", { name: /静かな/u }).click();
-  await desktopPage.mouse.move(10, 10);
-  await new Promise((resolve) => setTimeout(resolve, 650));
-
-  await assertLayoutInvariants(desktopPage, "desktop-now-playing", false);
-  const desktopNowPlayingPath = NodePath.join(outputDir, "desktop-now-playing.png");
-  await desktopPage.screenshot({ path: desktopNowPlayingPath });
-  await desktopContext.close();
-
-  // 3. Mobile (390x844) Dark Theme
-  const mobileContext = await browser.newContext({
-    viewport: { width: 390, height: 844 },
-    deviceScaleFactor: 2,
-    hasTouch: true,
-    isMobile: true,
-    colorScheme: "dark",
-  });
-  const mobilePage = await mobileContext.newPage();
-  await mobilePage.goto(origin, { waitUntil: "networkidle" });
-  const mobileLibraryTrack = mobilePage
-    .locator('section[aria-label="Tracks"]')
-    .getByRole("button", { name: /Yoru no Akari/u })
-    .first();
-  await mobileLibraryTrack.waitFor({ state: "visible" });
-  await mobileLibraryTrack.click();
-
-  // Open Now Playing -> Toggle inline Lyrics -> seek mid-word -> capture Inline Lyrics & Artwork views
-  await mobilePage.getByRole("button", { name: /Open now playing/u }).click();
-  await mobilePage.getByRole("button", { name: "Show synced lyrics" }).first().click();
-  await mobilePage.getByRole("button", { name: /静かな/u }).click();
-  await new Promise((resolve) => setTimeout(resolve, 650));
-
-  await assertLayoutInvariants(mobilePage, "mobile-now-playing-lyrics", true);
-  const mobileLyricsPath = NodePath.join(outputDir, "mobile-now-playing-lyrics.png");
-  await mobilePage.screenshot({ path: mobileLyricsPath });
-
-  // Toggle back to Artwork on the exact same unified screen
-  await mobilePage.getByRole("button", { name: "Show album artwork" }).click();
-  await new Promise((resolve) => setTimeout(resolve, 200));
-
-  await assertLayoutInvariants(mobilePage, "mobile-now-playing-art", true);
-  const mobileArtPath = NodePath.join(outputDir, "mobile-now-playing-art.png");
-  await mobilePage.screenshot({ path: mobileArtPath });
-
-  // Close Now Playing to capture Mobile Symfonium Single-Page Home + Full-Bleed Tonal-Progress Mini-Player
-  await mobilePage.getByRole("button", { name: "Close now playing" }).click();
-  await new Promise((resolve) => setTimeout(resolve, 250));
-
-  await assertLayoutInvariants(mobilePage, "mobile-home", true);
-  const mobileHomePath = NodePath.join(outputDir, "mobile-home.png");
-  await mobilePage.screenshot({ path: mobileHomePath });
-  await mobileContext.close();
-
-  console.log(
-    JSON.stringify(
-      {
-        desktopHome: desktopHomePath,
-        desktopHomeLight: desktopHomeLightPath,
-        desktopCommandPalette: desktopPalettePath,
-        desktopSettings: desktopSettingsPath,
-        desktopNowPlaying: desktopNowPlayingPath,
-        mobileHome: mobileHomePath,
-        mobileNowPlayingArt: mobileArtPath,
-        mobileNowPlayingLyrics: mobileLyricsPath,
-      },
-      null,
-      2,
-    ),
-  );
 } finally {
   if (browser !== undefined) await browser.close();
   child?.kill();

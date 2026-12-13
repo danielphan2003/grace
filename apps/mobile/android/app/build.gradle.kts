@@ -15,6 +15,7 @@ android {
         ndk { abiFilters += providers.gradleProperty("graceAbi").getOrElse("arm64-v8a") }
     }
     buildFeatures { compose = true }
+    testOptions.unitTests.isIncludeAndroidResources = true
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -38,5 +39,17 @@ dependencies {
     implementation("io.coil-kt.coil3:coil-network-okhttp:3.3.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("org.json:json:20250517")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     testImplementation("junit:junit:4.13.2")
+}
+
+tasks.withType<Test>().configureEach {
+    systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+    providers.gradleProperty("visual").orNull?.let {
+        systemProperty("visual", it)
+        systemProperty("screen", providers.gradleProperty("screen").getOrElse(""))
+        outputs.upToDateWhen { false }
+    }
 }

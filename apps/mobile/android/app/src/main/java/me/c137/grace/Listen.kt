@@ -26,7 +26,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.lifecycle.*
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.navigation.NavHostController
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.pointer.pointerInput
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import kotlinx.coroutines.delay
@@ -60,24 +61,27 @@ fun Sunrise(seed: String) {
 }
 
 @Composable
-fun Cover(lib: Library, s: Song, modifier: Modifier) {
-    val context = LocalContext.current
+fun Cover(actions: Actions, s: Song, modifier: Modifier) {
     Box(modifier.clip(RoundedCornerShape(5.dp))) {
         Sunrise(s.album)
-        if (s.cover.isNotBlank()) {
-            val request = remember(s.cover, lib) {
-                ImageRequest.Builder(context).data(lib.cover(s)).diskCacheKey(lib.account + s.cover).build()
-            }
-            AsyncImage(request, null, lib.images, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        }
+        if (s.cover.isNotBlank()) actions.image(s)
     }
 }
 
 @Composable
-fun Play(p: Playback, size: Int = 64) {
-    FilledIconButton(p::toggle, Modifier.size(size.dp)) {
-        Icon(if (p.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-            if (p.playing) "Pause" else "Play", Modifier.size((size * .56f).dp))
+fun CoverImage(lib: Library, s: Song) {
+    val context = LocalContext.current
+    val request = remember(s.cover, lib) {
+        ImageRequest.Builder(context).data(lib.cover(s)).diskCacheKey(lib.account + s.cover).build()
+    }
+    AsyncImage(request, null, lib.images, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+}
+
+@Composable
+fun Play(playing: Boolean, toggle: () -> Unit, size: Int = 64) {
+    FilledIconButton(toggle, Modifier.size(size.dp)) {
+        Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+            if (playing) "Pause" else "Play", Modifier.size((size * .56f).dp))
     }
 }
 
@@ -90,15 +94,15 @@ fun Titles(s: Song, modifier: Modifier) {
 }
 
 @Composable
-fun Mini(lib: Library, p: Playback, nav: NavHostController) {
-    val s = p.song ?: return
+fun Mini(state: ScreenState, actions: Actions) {
+    val s = state.song ?: return
     Row(Modifier.padding(12.dp).fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(colors.surfaceVariant)
-        .clickable(onClickLabel = "Now Playing") { nav.open("Now Playing") }.padding(10.dp),
+        .clickable(onClickLabel = "Now Playing") { actions.open("Now Playing") }.padding(10.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Cover(lib, s, Modifier.size(46.dp))
+        Cover(actions, s, Modifier.size(46.dp))
         Titles(s, Modifier.weight(1f))
-        Play(p, 48)
-        Glyph(Icons.Rounded.SkipNext, "Next") { p.go(p.current + 1) }
+        Play(state.playing, actions.toggle, 48)
+        Glyph(Icons.Rounded.SkipNext, "Next") { actions.go(state.current + 1) }
     }
 }
 
@@ -119,40 +123,73 @@ fun position(p: Playback, interval: Long, verses: List<Verse> = emptyList()): Lo
 }
 
 @Composable
-@OptIn(ExperimentalMaterial3Api::class)
-private fun Rail(lib: Library, p: Playback, s: Song) {
-    val time = position(p, 250)
-    var drag by remember(s, p.playing, p.seekEpoch) { mutableStateOf<Float?>(null) }
-    val duration = s.duration.coerceAtLeast(1).toFloat()
-    val shown = drag ?: time.toFloat().coerceIn(0f, duration)
-    Slider(shown, { drag = it }, Modifier.fillMaxWidth().semantics { contentDescription = "Playback position" },
-        valueRange = 0f..duration, onValueChangeFinished = {
-            p.player.seekTo((drag ?: shown).toLong())
-            if (p.playing) drag = null
-        }, thumb = { Box(Modifier.size(12.dp).background(colors.primary, CircleShape)) },
-        track = {
-            Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(colors.surfaceVariant)) {
-                Box(Modifier.fillMaxWidth(shown / duration).fillMaxHeight().background(colors.primary))
+fun GraceSeekBar(s: Song, saved: Boolean, time: Long, seek: (Long) -> Unit, modifier: Modifier) {
+    val duration = s.duration.coerceAtLeast(1)
+    var drag by remember(s.id) { mutableStateOf<Long?>(null) }
+    val shown = drag ?: time.coerceIn(0, duration)
+    val indicator by animateDpAsState(if (drag == null) 10.dp else 22.dp)
+    val accent = colors.primary
+    val base = colors.onSurface.copy(alpha = .16f)
+    val commit by rememberUpdatedState(seek)
+    Canvas(modifier.height(48.dp).semantics {
+        contentDescription = "Playback position"
+        stateDescription = "${clock(shown)} of ${clock(duration)}"
+        progressBarRangeInfo = ProgressBarRangeInfo(shown.toFloat(), 0f..duration.toFloat())
+        setProgress { seek(it.toLong().coerceIn(0, duration)); true }
+    }.onKeyEvent {
+        if (it.type != KeyEventType.KeyDown) return@onKeyEvent false
+        val target = when (it.key) {
+            Key.DirectionLeft -> shown - 5000
+            Key.DirectionRight -> shown + 5000
+            Key.MoveHome -> 0L
+            Key.MoveEnd -> duration
+            else -> return@onKeyEvent false
+        }
+        seek(target.coerceIn(0, duration))
+        true
+    }.focusable().pointerInput(s.id, duration) {
+        fun at(x: Float) = (x / size.width * duration).toLong().coerceIn(0, duration)
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            drag = at(down.position.x)
+            try {
+                do {
+                    val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                    if (change.isConsumed) break
+                    drag = at(change.position.x)
+                    change.consume()
+                    if (!change.pressed) commit(at(change.position.x))
+                } while (change.pressed)
+            } finally {
+                drag = null
             }
-        })
+        }
+    }) {
+        val x = shown.toFloat() / duration * size.width
+        val top = Offset(0f, center.y - 1.dp.toPx())
+        drawRect(base, top, Size(size.width, 2.dp.toPx()))
+        drawRect(accent, top, Size(x, 2.dp.toPx()))
+        val w = if (drag == null) 3.dp.toPx() else 5.dp.toPx()
+        drawRect(accent, Offset((x - w / 2).coerceIn(0f, size.width - w), center.y - indicator.toPx() / 2),
+            Size(w, indicator.toPx()))
+    }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         val style = TextStyle(fontSize = 12.sp, fontFeatureSettings = "tnum", color = colors.onSurfaceVariant)
-        Text(clock(shown.toLong()), style = style)
-        Text((if (s.id in lib.pins) "✓  " else "") + s.quality, Modifier.weight(1f).padding(horizontal = 6.dp),
+        Text(clock(shown), style = style)
+        Text((if (saved) "✓  " else "") + s.quality, Modifier.weight(1f).padding(horizontal = 6.dp),
             style = style, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
         Text(clock(s.duration), style = style)
     }
 }
 
 @Composable
-private fun Sleeves(lib: Library, p: Playback, nav: NavHostController, full: Boolean) {
-    val s = p.song ?: return
-    val next = p.queue.getOrNull(p.current + 1)
+private fun Sleeves(state: ScreenState, actions: Actions, full: Boolean, width: Dp) {
+    val s = state.song ?: return
+    val next = state.queue.getOrNull(state.current + 1)
     val haptic = LocalHapticFeedback.current
     var offset by remember { mutableFloatStateOf(0f) }
     val slide by animateFloatAsState(offset, spring(stiffness = 900f))
-    BoxWithConstraints(Modifier.fillMaxWidth().clip(RectangleShape)) {
-        val width = if (full || next == null) maxWidth else maxWidth * .91f
+    Box(Modifier.fillMaxWidth().clip(RectangleShape)) {
         val stride = width + 12.dp
         val threshold = with(LocalDensity.current) { width.toPx() * .21f }
         val moving = rememberDraggableState { offset = (offset + it).coerceIn(-threshold * 1.5f, threshold * 1.5f) }
@@ -161,88 +198,96 @@ private fun Sleeves(lib: Library, p: Playback, nav: NavHostController, full: Boo
                 (slideInHorizontally(tween(300)) { it } + fadeIn()) togetherWith
                     (slideOutHorizontally(tween(300)) { -it } + fadeOut())
             }, label = "Sleeve") { track ->
-                Cover(lib, track, Modifier.size(width).semantics { contentDescription = track.album }
+                Cover(actions, track, Modifier.size(width).testTag("artwork").semantics { contentDescription = track.album }
                     .draggable(moving, Orientation.Horizontal, onDragStopped = { velocity ->
                         val target = when {
-                            offset < -threshold || velocity < -900 -> p.current + 1
-                            offset > threshold || velocity > 900 -> p.current - 1
+                            offset < -threshold || velocity < -900 -> state.current + 1
+                            offset > threshold || velocity > 900 -> state.current - 1
                             else -> -1
                         }
                         offset = 0f
-                        if (target in p.queue.indices) {
+                        if (target in state.queue.indices) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            p.go(target)
+                            actions.go(target)
                         }
                     }).clickable(onClickLabel = if (full) "Album" else "Now Playing") {
-                        nav.open(if (full) "Album/${Uri.encode(track.id)}" else "Now Playing")
+                        actions.open(if (full) "Album/${Uri.encode(track.id)}" else "Now Playing")
                     })
             }
-            if (!full && next != null) Cover(lib, next, Modifier.offset(x = stride).size(width)
-                .clickable(onClickLabel = "Play next") { p.go(p.current + 1) }
-                .semantics { contentDescription = "Next: ${next.title}" })
+            if (!full && next != null) Cover(actions, next, Modifier.offset(x = stride).size(width))
         }
     }
 }
 
 @Composable
-fun PlayerScreen(lib: Library, p: Playback, nav: NavHostController, full: Boolean) {
+fun PlayerContent(state: ScreenState, actions: Actions, full: Boolean, time: @Composable () -> Long) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 76.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 72.dp), verticalAlignment = Alignment.CenterVertically) {
             if (full) {
-                Glyph(Icons.AutoMirrored.Rounded.ArrowBack, "Back") {
-                    if (nav.currentDestination?.route == "Now Playing") nav.popBackStack()
-                }
-                Text("Now Playing", Modifier.weight(1f), fontFamily = FontFamily.Serif, fontSize = 23.sp)
+                Glyph(Icons.AutoMirrored.Rounded.ArrowBack, "Back", click = actions.back)
+                Text("Now Playing", Modifier.weight(1f), fontFamily = FontFamily.Serif,
+                    fontSize = if (LocalDensity.current.fontScale > 1.15f) 19.sp else 22.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Glyph(Icons.Rounded.Lyrics, "Lyrics") { actions.open("Lyrics") }
+                Glyph(Icons.Rounded.Tune, "Playback settings") { actions.open("Playback settings") }
             } else {
-                Mark()
-                Spacer(Modifier.weight(1f))
-                Glyph(Icons.Rounded.Search, "Search") { nav.open("Search") }
-                Glyph(Icons.Rounded.OfflinePin, "Offline") { nav.open("Offline") }
+                val scaled = LocalDensity.current.fontScale > 1.15f
+                Mark(if (scaled) 32 else 38, Modifier.weight(1f))
+                if (scaled) {
+                    Glyph(Icons.Rounded.LibraryMusic, "Collection") { actions.open("Collection") }
+                } else TextButton({ actions.open("Collection") }) { Text("Collection", fontSize = 16.sp) }
+                Glyph(Icons.Rounded.Search, "Search") { actions.open("Search") }
             }
-            Glyph(Icons.Rounded.Tune, "Playback settings") { nav.open("Playback settings") }
         }
-        val s = p.song
+        val s = state.song
         if (s == null) {
             Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(8.dp))) { Sunrise("Grace") }
-            Text(if (lib.syncing) "Finding your music…" else "Your library is quiet", Modifier.padding(vertical = 22.dp),
+            Text(if (state.syncing) "Finding your music…" else "Your library is quiet", Modifier.padding(vertical = 22.dp),
                 fontFamily = FontFamily.Serif, fontSize = 28.sp)
-            Button(lib::refresh) { Text("Sync library") }
+            Button(actions.refresh) { Text("Sync library") }
         } else {
-            Sleeves(lib, p, nav, full)
-            Row(Modifier.fillMaxWidth().padding(top = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text(s.title, Modifier.clickable { nav.open(if (full) "Album/${Uri.encode(s.id)}" else "Now Playing") },
-                        fontSize = 34.sp, lineHeight = 42.sp, letterSpacing = (-.8).sp, fontFamily = FontFamily.Serif)
-                    Text(s.artist, Modifier.clickable { nav.open("Artist/${Uri.encode(s.id)}") }.padding(vertical = 6.dp),
-                        fontSize = 17.sp, color = colors.onSurfaceVariant)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val width = if (full || state.current == state.queue.lastIndex) maxWidth else maxWidth * .91f
+                Column {
+                    Sleeves(state, actions, full, width)
+                    Row(Modifier.width(width).padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(s.title, Modifier.testTag("title").widthIn(min = 48.dp).clickable {
+                                actions.open(if (full) "Album/${Uri.encode(s.id)}" else "Now Playing")
+                            }.heightIn(min = 48.dp), fontSize = 32.sp, lineHeight = 39.sp, letterSpacing = (-.8).sp,
+                                fontFamily = FontFamily.Serif)
+                            Text(s.artist, Modifier.widthIn(min = 48.dp).clickable {
+                                actions.open("Artist/${Uri.encode(s.id)}")
+                            }.heightIn(min = 48.dp), fontSize = 17.sp, color = colors.onSurfaceVariant)
+                        }
+                        if (full) Star(state, actions, s) else Play(state.playing, actions.toggle)
+                    }
+                    GraceSeekBar(s, s.id in state.pins, time(), actions.seek, Modifier.width(width))
                 }
-                if (full) Star(lib, s) else Play(p)
             }
-            Rail(lib, p, s)
-            if (full) Row(Modifier.fillMaxWidth().padding(top = 20.dp), horizontalArrangement = Arrangement.SpaceBetween,
+            if (full) Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically) {
-                Pin(lib, s)
-                Glyph(Icons.Rounded.SkipPrevious, "Previous") { p.player.seekToPrevious() }
-                Play(p)
-                Glyph(Icons.Rounded.SkipNext, "Next") { p.go(p.current + 1) }
-                Glyph(Icons.Rounded.Album, "Album") { nav.open("Album/${Uri.encode(s.id)}") }
+                Pin(state, actions, s)
+                Glyph(Icons.Rounded.SkipPrevious, "Previous", click = actions.previous)
+                Play(state.playing, actions.toggle)
+                Glyph(Icons.Rounded.SkipNext, "Next") { actions.go(state.current + 1) }
+                Glyph(Icons.Rounded.Album, "Album") { actions.open("Album/${Uri.encode(s.id)}") }
+            }
+            Row(Modifier.fillMaxWidth().padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Up next", Modifier.weight(1f), fontFamily = FontFamily.Serif, fontSize = 24.sp)
+                TextButton({ actions.open("Queue") }) { Text("Queue", fontSize = 16.sp) }
+            }
+            if (state.current == state.queue.lastIndex) Text("End of queue", color = colors.onSurfaceVariant)
+            for (index in state.current + 1..minOf(state.current + 2, state.queue.lastIndex)) {
+                val track = state.queue[index]
+                Row(Modifier.fillMaxWidth().clickable { actions.go(index) }.padding(vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Cover(actions, track, Modifier.size(46.dp))
+                    Titles(track, Modifier.weight(1f))
+                }
             }
         }
-        Row(Modifier.fillMaxWidth().padding(vertical = 16.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            listOf("Collection", "Lyrics", "Queue").forEach { route ->
-                TextButton({ nav.open(route) }) { Text(route, fontSize = 16.sp) }
-            }
-        }
-        if (p.problem.isNotEmpty()) Text(p.problem, color = colors.error)
-        if (lib.status.isNotEmpty()) TextButton(lib::refresh) { Text(lib.status) }
-        p.queue.getOrNull(p.current + 1)?.let {
-            HorizontalDivider(color = colors.surfaceVariant)
-            Row(Modifier.fillMaxWidth().clickable { nav.open("Queue") }.padding(vertical = 16.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Up next", color = colors.onSurfaceVariant, fontSize = 13.sp)
-                Titles(it, Modifier.weight(1f))
-                Glyph(Icons.Rounded.SkipNext, "Play next") { p.go(p.current + 1) }
-            }
-        }
+        if (state.problem.isNotEmpty()) Text(state.problem, color = colors.error)
+        if (state.status.isNotEmpty()) TextButton(actions.refresh) { Text(state.status) }
     }
 }

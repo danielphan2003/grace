@@ -18,17 +18,29 @@ fun Lyrics(lib: Library, p: Playback) {
     val song = p.song ?: return
     var roman by rememberSaveable { mutableStateOf(lib.prefs.getBoolean("roman", true)) }
     var translation by rememberSaveable { mutableStateOf(lib.prefs.getBoolean("translation", true)) }
-    var follow by rememberSaveable(song.id) { mutableStateOf(true) }
     var lines by remember(song) { mutableStateOf<List<Verse>?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
     LaunchedEffect(song, attempt) {
         lines = withContext(Dispatchers.IO) { runCatching { lib.lyrics(song) }.getOrDefault(emptyList()) }
     }
-    val verses = lines
+    LyricsContent(song, lines, roman, translation, position(p, 1000, lines.orEmpty()),
+        { attempt++ }, { p.player.seekTo(it) }, {
+            roman = !roman
+            lib.prefs.edit().putBoolean("roman", roman).apply()
+        }, {
+            translation = !translation
+            lib.prefs.edit().putBoolean("translation", translation).apply()
+        })
+}
+
+@Composable
+fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation: Boolean, time: Long,
+                  retry: () -> Unit, seek: (Long) -> Unit, toggleRoman: () -> Unit, toggleTranslation: () -> Unit) {
+    var follow by rememberSaveable(song.id) { mutableStateOf(true) }
     if (verses.isNullOrEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             if (verses == null) CircularProgressIndicator()
-            else TextButton({ attempt++ }) { Text("Lyrics unavailable · Retry") }
+            else TextButton(retry) { Text("Lyrics unavailable · Retry") }
         }
         return
     }
@@ -36,21 +48,14 @@ fun Lyrics(lib: Library, p: Playback) {
     val dragging by state.interactionSource.collectIsDraggedAsState()
     LaunchedEffect(dragging) { if (dragging) follow = false }
     val timed = verses.any { it.start > 0 || it.words.isNotEmpty() }
-    val time = position(p, 1000, verses)
     val current = if (timed) activeVerse(verses, time) else -1
     LaunchedEffect(current, follow, song) {
         if (follow && current >= 0) state.animateScrollToItem(current, -state.layoutInfo.viewportEndOffset / 4)
     }
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            FilterChip(roman, {
-                roman = !roman
-                lib.prefs.edit().putBoolean("roman", roman).apply()
-            }, { Text("Romanization") })
-            FilterChip(translation, {
-                translation = !translation
-                lib.prefs.edit().putBoolean("translation", translation).apply()
-            }, { Text("Translation") })
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            FilterChip(roman, toggleRoman, { Text("Romanization") })
+            FilterChip(translation, toggleTranslation, { Text("Translation") })
         }
         Box(Modifier.weight(1f)) {
             LazyColumn(state = state, contentPadding = PaddingValues(top = 30.dp, bottom = 240.dp)) {
@@ -59,7 +64,7 @@ fun Lyrics(lib: Library, p: Playback) {
                     val ink = if (!timed || active) colors.onSurface else colors.onSurfaceVariant
                     val accent = colors.primary
                     Column(Modifier.fillMaxWidth().clickable(enabled = timed) {
-                        p.player.seekTo(line.start)
+                        seek(line.start)
                         follow = true
                     }.padding(vertical = 13.dp)) {
                         val text = if (active && line.words.isNotEmpty()) buildAnnotatedString {

@@ -37,16 +37,7 @@ class MainActivity : ComponentActivity(), ServiceConnection {
         if (savedInstanceState == null) incoming = intent.data
         bindService(Intent(this, Playback::class.java).setAction("me.c137.grace.LOCAL"), this, BIND_AUTO_CREATE)
         setContent {
-            val dark = isSystemInDarkTheme()
-            MaterialTheme(colorScheme = if (dark) darkColorScheme(
-                background = Color.Black, surface = Color.Black, onSurface = Color(0xFFF5F3FA),
-                surfaceVariant = Color(0xFF191A21), onSurfaceVariant = Color(0xFFABAAB8),
-                primary = Color(0xFFB4C3FF), onPrimary = Color(0xFF152352), tertiary = Color(0xFF89D9C5)
-            ) else lightColorScheme(
-                background = Color(0xFFF7F8FF), surface = Color(0xFFF7F8FF), onSurface = Color(0xFF151622),
-                surfaceVariant = Color(0xFFE8EAF4), onSurfaceVariant = Color(0xFF606176),
-                primary = Color(0xFF384FAD), onPrimary = Color.White, tertiary = Color(0xFF176E60)
-            )) {
+            GraceTheme(isSystemInDarkTheme()) {
                 LaunchedEffect(incoming, app.busy) {
                     if (!app.busy && incoming != null) {
                         app.handle(incoming)
@@ -109,9 +100,10 @@ fun Glyph(icon: ImageVector, label: String, color: Color = colors.onSurface, cli
 }
 
 @Composable
-fun Mark(size: Int = 38) {
-    Text("Grace", fontFamily = FontFamily.Serif, fontStyle = FontStyle.Italic, fontSize = size.sp,
-        letterSpacing = (-1.5).sp, lineHeight = (size + 10).sp)
+fun Mark(size: Int = 38, modifier: Modifier = Modifier) {
+    Text("Grace", modifier.fillMaxWidth(), fontFamily = FontFamily.Serif, fontStyle = FontStyle.Italic,
+        fontSize = size.sp, letterSpacing = (-1.5).sp, lineHeight = (size + 10).sp,
+        maxLines = 1, softWrap = false)
 }
 
 @Composable
@@ -151,38 +143,27 @@ fun NavHostController.open(route: String) {
 fun Screens(lib: Library, p: Playback) {
     val nav = rememberNavController()
     NavHost(nav, startDestination = "Listen", modifier = Modifier.widthIn(max = 620.dp).fillMaxSize()) {
-        composable("Listen") { PlayerScreen(lib, p, nav, false) }
-        composable("Now Playing") { PlayerScreen(lib, p, nav, true) }
-        listOf("Collection", "Offline", "Search", "Queue", "Lyrics", "Playback settings",
-            "Album/{id}", "Artist/{id}").forEach { route ->
+        listOf("Listen", "Now Playing", "Collection", "Offline", "Search", "Queue", "Lyrics",
+            "Playback settings", "Album/{id}", "Artist/{id}").forEach { route ->
             composable(route) { entry ->
                 val detail = entry.arguments?.getString("id")?.let(lib.index::get)
-                val name = when {
-                    route.startsWith("Album") -> detail?.album ?: "Album"
-                    route.startsWith("Artist") -> detail?.artist ?: "Artist"
-                    else -> route
-                }
-                Column(Modifier.fillMaxSize()) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Glyph(Icons.AutoMirrored.Rounded.ArrowBack, "Back") {
-                            if (entry.lifecycle.currentState == Lifecycle.State.RESUMED) nav.popBackStack()
-                        }
-                        Text(name, Modifier.weight(1f), fontFamily = FontFamily.Serif, fontSize = 25.sp,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (route == "Collection") Glyph(Icons.Rounded.Search, "Search") { nav.open("Search") }
-                        if (route != "Playback settings") Glyph(Icons.Rounded.Tune, "Playback settings") { nav.open("Playback settings") }
-                    }
-                    Box(Modifier.weight(1f)) {
-                        when (route) {
-                            "Lyrics" -> Lyrics(lib, p)
-                            "Queue" -> Queue(lib, p)
-                            "Playback settings" -> Settings(lib, p)
-                            else -> Collection(lib, p, nav, route, detail)
-                        }
-                    }
-                    if (p.song != null) Mini(lib, p, nav)
+                Route(lib, p, nav, route, detail) {
+                    if (entry.lifecycle.currentState == Lifecycle.State.RESUMED) nav.popBackStack()
                 }
             }
         }
     }
+}
+
+@Composable
+fun GraceTheme(dark: Boolean, content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = if (dark) darkColorScheme(
+        background = Color.Black, surface = Color.Black, onSurface = Color(0xFFF5F3FA),
+                surfaceVariant = Color(0xFF191A21), onSurfaceVariant = Color(0xFFABAAB8),
+                primary = Color(0xFFB4C3FF), onPrimary = Color(0xFF152352), tertiary = Color(0xFF89D9C5)
+            ) else lightColorScheme(
+                background = Color(0xFFF7F8FF), surface = Color(0xFFF7F8FF), onSurface = Color(0xFF151622),
+                surfaceVariant = Color(0xFFE8EAF4), onSurfaceVariant = Color(0xFF606176),
+                primary = Color(0xFF384FAD), onPrimary = Color.White, tertiary = Color(0xFF176E60)
+            ), content = content)
 }

@@ -1,0 +1,186 @@
+package me.c137.grace
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import java.util.Base64
+import androidx.compose.runtime.*
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.*
+import okhttp3.*
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.*
+
+fun ByteArray.encoded() = Base64.getUrlEncoder().withoutPadding().encodeToString(this)
+fun digest(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).encoded()
+fun randomString() = ByteArray(32).also { SecureRandom().nextBytes(it) }.encoded()
+fun json(vararg pairs: Pair<String, Any>) = JSONObject(mapOf(*pairs))
+fun JSONArray.strings() = List(length()) { getString(it) }
+fun JSONArray.objects() = List(length()) { getJSONObject(it) }
+fun serverUrl(input: String): String {
+    val url = input.trim().toHttpUrl()
+    require(url.isHttps || url.host in listOf("localhost", "127.0.0.1"))
+    require(url.username.isEmpty() && url.password.isEmpty() && url.query == null && url.fragment == null)
+    return url.toString().trimEnd('/')
+}
+
+class HttpFailure(val status: Int) : java.io.IOException()
+
+class Api(val server: String, private val token: String) {
+    val client = OkHttpClient.Builder().followRedirects(false).addInterceptor { chain ->
+        val req = chain.request()
+        val origin = server.toHttpUrl()
+        require(req.url.host == origin.host && req.url.port == origin.port && req.url.scheme == origin.scheme)
+        chain.proceed(if (token.isEmpty()) req else req.newBuilder()
+            .header("Authorization", "Bearer $token").build())
+    }.build()
+
+    // Prefer replay-safe writes. Only fall back if the server lacks the mutation route.
+    fun mutate(envelope: JSONObject) {
+        try {
+            val receipt = call("mutations", envelope)
+            check(receipt.getString("mutationId") == envelope.getString("mutationId"))
+        } catch (e: HttpFailure) {
+            if (e.status != 404 && e.status != 405) throw e
+            val edit = envelope.getJSONObject("mutation").getJSONObject("mutation")
+            when (edit.getString("_tag")) {
+                "ReplaceQueue" -> call("queue", edit.getJSONObject("input"), "PUT")
+                "RecordPlay" -> call("history/play", edit.getJSONObject("input"))
+                "SetFavorite" -> {
+                    val path = "tracks/${Uri.encode(edit.getString("trackId"))}/favorite"
+                    if (edit.getBoolean("favorite")) call(path, JSONObject(), "PUT")
+                    else call(path, method = "DELETE")
+                }
+                else -> throw e
+            }
+        }
+    }
+
+    fun request(path: String) = Request.Builder().url("$server/api/$path")
+    fun call(path: String, body: JSONObject? = null, method: String = if (body == null) "GET" else "POST"): JSONObject {
+        val req = request(path).method(method, body?.toString()?.toRequestBody("application/json".toMediaType())).build()
+        return client.newCall(req).execute().use {
+            if (!it.isSuccessful) throw HttpFailure(it.code)
+            JSONObject(it.body!!.string())
+        }
+    }
+}
+
+// Only ciphertext lives in preferences. A restore without the device key requires sign-in.
+private fun crypt(value: String, encrypt: Boolean): String {
+    val alias = "grace-session"
+    val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    val key = store.getKey(alias, null) as? SecretKey ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").run {
+        init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes("GCM").setEncryptionPaddings("NoPadding").build())
+        generateKey()
+    }
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    if (encrypt) {
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        return (cipher.iv + cipher.doFinal(value.toByteArray())).encoded()
+    }
+    val data = Base64.getUrlDecoder().decode(value)
+    cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, data, 0, 12))
+    return String(cipher.doFinal(data, 12, data.size - 12))
+}
+
+class Grace : Application() {
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val prefs by lazy { getSharedPreferences("grace", MODE_PRIVATE) }
+    var library by mutableStateOf<Library?>(null)
+    var busy by mutableStateOf(true)
+    var message by mutableStateOf("")
+    var pairing by mutableStateOf<Uri?>(null)
+    var foreground = false
+    val address get() = prefs.getString("server", "https://grace.c-137.me")!!
+
+    override fun onCreate() {
+        super.onCreate()
+        scope.launch {
+            val saved = prefs.getString("session", null)
+            if (saved != null) runCatching {
+                val data = withContext(Dispatchers.IO) { JSONObject(crypt(saved, false)) }
+                open(Api(address, data.getString("token")), data.getString("id"))
+            }.onFailure { message = "Please connect again." }
+            busy = false
+        }
+    }
+
+    private suspend fun open(api: Api, id: String) {
+        val lib = withContext(Dispatchers.IO) { Library(this@Grace, api, id) }
+        library = lib
+        if (foreground) lib.start()
+    }
+
+    fun login(input: String) {
+        runCatching {
+            val url = serverUrl(input)
+            val state = randomString()
+            val verifier = randomString()
+            prefs.edit().putString("pending", url).putString("state", state).putString("verifier", verifier).apply()
+            val path = "auth/mobile-login?code_challenge=${digest(verifier)}&code_challenge_method=S256&state=$state"
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$url/api/$path")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.onFailure { message = "Check the server address and browser." }
+    }
+
+    fun handle(uri: Uri?) {
+        if (uri == null || !uri.isHierarchical || uri.scheme != "grace" || library != null) return
+        val code = uri.getQueryParameter("code")?.takeIf { it.isNotBlank() } ?: return
+        if (uri.host == "pair") {
+            pairing = uri
+        } else if (uri.host == "auth" && uri.path == "/callback") {
+            val state = prefs.getString("state", null) ?: return
+            if (uri.getQueryParameter("state") != state) {
+                message = "Sign-in expired. Try again."
+                return
+            }
+            val url = prefs.getString("pending", null) ?: return
+            val verifier = prefs.getString("verifier", null) ?: return
+            prefs.edit().remove("state").remove("pending").remove("verifier").apply()
+            connect(url, "", json("code" to code, "state" to state, "codeVerifier" to verifier))
+        }
+    }
+
+    fun connect(input: String, token: String, exchange: JSONObject? = null) {
+        if (busy || library != null) return
+        busy = true
+        message = ""
+        scope.launch {
+            runCatching {
+                val (api, id) = withContext(Dispatchers.IO) {
+                    val url = serverUrl(input)
+                    val bearer = if (exchange == null) token.trim()
+                        else Api(url, "").call("auth/mobile-exchange", exchange).getString("token")
+                    val api = Api(url, bearer)
+                    api.call("health")
+                    val id = api.call("me").getString("id")
+                    val data = crypt(json("token" to bearer, "id" to id).toString(), true)
+                    prefs.edit().putString("server", url).putString("session", data).commit()
+                    api to id
+                }
+                pairing = null
+                open(api, id)
+            }.onFailure { message = "Couldn’t connect. Check the address, sign-in and network." }
+            busy = false
+        }
+    }
+
+    fun disconnect() {
+        val old = library ?: return
+        library = null
+        prefs.edit().remove("session").apply()
+        old.close()
+        scope.launch(Dispatchers.IO) { runCatching { old.api.call("auth/logout", JSONObject()) } }
+    }
+}

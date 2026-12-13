@@ -2,7 +2,7 @@
   "name": "@grace/root",
   "version": "0.1.0",
   "private": true,
-  "description": "Grace self-hosted music platform (Bun AOT server, PWA web/desktop, React Native + Nitro mobile).",
+  "description": "Grace self-hosted music platform (Bun AOT server, PWA web/desktop, native Android).",
   "license": "AGPL-3.0-only",
   "author": "Daniel Phan",
   "type": "module",

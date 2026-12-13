@@ -13,7 +13,12 @@ const walkFiles = (root: string): Array<string> => {
     const dir = stack.pop();
     if (dir === undefined) break;
     for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name === "build" || entry.name === ".cxx" || entry.name === "node_modules") {
+      if (
+        entry.name === "build" ||
+        entry.name.startsWith(".") ||
+        entry.name === "local.properties" ||
+        entry.name === "node_modules"
+      ) {
         continue;
       }
       const abs = NodePath.join(dir, entry.name);
@@ -31,39 +36,15 @@ const walkFiles = (root: string): Array<string> => {
 export const computeMobileNativeFingerprint = (mobileDir: string): string => {
   const hash = NodeCrypto.createHash("sha256");
 
-  const directFiles = [
-    "app.config.ts",
-    "package.json",
-    "fingerprint.config.js",
-    "modules/grace-audio/nitro.json",
-    "modules/grace-audio/src/GraceAudio.nitro.ts",
-    "modules/grace-store/nitro.json",
-    "modules/grace-store/src/GraceStore.nitro.ts",
-  ];
-
-  for (const rel of directFiles) {
-    const abs = NodePath.join(mobileDir, rel);
-    if (!NodeFS.existsSync(abs)) continue;
+  for (const file of [
+    NodePath.join(mobileDir, "package.json"),
+    ...walkFiles(NodePath.join(mobileDir, "android")),
+  ]) {
+    const rel = NodePath.relative(mobileDir, file).split(NodePath.sep).join("/");
     hash.update(rel);
     hash.update("\0");
-    hash.update(NodeFS.readFileSync(abs));
+    hash.update(NodeFS.readFileSync(file));
     hash.update("\0");
-  }
-
-  for (const dirRel of [
-    "assets",
-    "plugins",
-    "modules/grace-audio/android",
-    "modules/grace-store/android",
-  ]) {
-    const absDir = NodePath.join(mobileDir, dirRel);
-    for (const file of walkFiles(absDir)) {
-      const rel = NodePath.relative(mobileDir, file).replaceAll("\\", "/");
-      hash.update(rel);
-      hash.update("\0");
-      hash.update(NodeFS.readFileSync(file));
-      hash.update("\0");
-    }
   }
 
   return hash.digest("hex");

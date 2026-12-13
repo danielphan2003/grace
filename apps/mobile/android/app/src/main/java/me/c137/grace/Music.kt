@@ -1,0 +1,50 @@
+package me.c137.grace
+
+import java.text.Normalizer
+import java.util.Locale
+import kotlin.math.pow
+
+private val accents = Regex("\\p{M}+")
+fun fold(text: String) = Normalizer.normalize(text.lowercase(Locale.ROOT).replace('đ', 'd'),
+    Normalizer.Form.NFD).replace(accents, "")
+
+fun clock(ms: Long) = "%d:%02d".format(Locale.ROOT, ms / 60000, ms / 1000 % 60)
+
+data class Song(
+    val id: String, val title: String, val artist: String, val album: String,
+    val cover: String, val duration: Long, val bytes: Long, val quality: String,
+    val trackGain: Double?, val albumGain: Double?, val trackPeak: Double?, val albumPeak: Double?,
+    val disc: Int, val number: Int, val updated: Long
+) {
+    val key = fold("$title $artist $album")
+    fun volume(mode: String): Float {
+        if (mode == "Off") return 1f
+        val album = mode == "Album" && albumGain != null
+        val db = (if (album) albumGain else trackGain) ?: return 1f
+        val peak = (if (album) albumPeak else trackPeak) ?: 1.0
+        return minOf(10.0.pow(db / 20), 1 / peak.coerceAtLeast(1.0)).toFloat()
+    }
+}
+
+data class Word(val start: Long, val end: Long, val text: String, val roman: String)
+data class Verse(val start: Long, val text: String, val roman: String, val translation: String, val words: List<Word>)
+fun activeVerse(lines: List<Verse>, time: Long): Int {
+    var low = 0
+    var high = lines.size
+    while (low < high) {
+        val mid = (low + high) ushr 1
+        if (lines[mid].start <= time) low = mid + 1 else high = mid
+    }
+    return low - 1
+}
+
+fun <T> List<T>.moved(from: Int, to: Int) = toMutableList().apply {
+    if (from in indices && to in indices) add(to, removeAt(from))
+}
+
+fun nextCue(lines: List<Verse>, time: Long): Long? {
+    val index = activeVerse(lines, time)
+    val word = lines.getOrNull(index)?.words?.firstOrNull { it.start > time }?.start
+    val next = lines.getOrNull(index + 1)?.start
+    return if (word == null || (next != null && next < word)) next else word
+}

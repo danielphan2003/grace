@@ -6,10 +6,10 @@ Grace is Daniel's self-hosted music platform (`projects/grace/` inside `factory`
 
 - **Server (`apps/server`, `@grace/server`):** TypeScript on Bun with Effect v4, SQLite WAL + FTS5 (`@effect/sql-sqlite-bun` in Bun runtime and `@effect/sql-sqlite-node` in Vitest), zero-copy `Bun.file()` streaming, compiled to a standalone Bun AOT binary (`bun build --compile --bytecode --format=esm --minify --target=bun --compile-exec-argv="--smol"`).
 - **Web & Desktop (`apps/web`, `@grace/web`):** First-class installable PWA (Vite + React 19, Web Audio API gapless playback and ReplayGain, OPFS cache, Media Session API). No Tauri, no platform webviews, no Electron.
-- **Mobile (`apps/mobile`, `@grace/mobile`):** Expo + React Native with Nitro Modules (`react-native-nitro-modules` + `nitrogen`) for native Media3/ExoPlayer and AVPlayer playback, lookahead FLAC prefetching over 600 Mbps Wi-Fi with cellular fallback, byte-budgeted disk cache, native SQLite/FTS5 store, 120 fps karaoke clock, and mic acoustic fingerprinting for Music Memories. Distributed via `patchbay` (`apps.c-137.me` / Obtainium).
+- **Android (`apps/mobile/android`, `@grace/mobile`):** Kotlin, Jetpack Compose and a single Navigation Compose host. A Media3 session service owns ExoPlayer. Android SQLite stores the library and pending mutations. The package scripts are build entry points. See [the Android decision](docs/rewrite.md#android-decision).
 - **Shared packages:**
   - `packages/contracts` (`@grace/contracts`): Effect Schema wire contracts, branded IDs, sync cursors, lyrics cues, and Music Memories models.
-  - `packages/client-runtime` (`@grace/client-runtime`): Hermes-safe client domain logic (lyrics cue lookup, lookahead prefetch planner, connection runtime, sync state reducers) shared by web and mobile.
+  - `packages/client-runtime` (`@grace/client-runtime`): TypeScript client logic used by web. Android consumes the server wire format directly.
 
 ## Verify
 
@@ -21,7 +21,8 @@ Run builds, installs, and heavy checks on `bridge` (32 GiB RAM) rather than `sup
 - `pnpm test:bun-smoke` verifies the compiled Bun AOT binary boots, enables WAL + incremental auto_vacuum + FTS5, and answers `/api/health` and `/api/stats`.
 - `pnpm test:e2e` runs the real-app Playwright vertical slice against the compiled `grace-server` binary and built `apps/web/dist` PWA.
 - `pnpm --filter @grace/mobile fingerprint` computes the deterministic native fingerprint for `me.c137.grace`.
-- `pnpm --filter @grace/mobile android:apk` runs `nitrogen`, `expo prebuild --clean --platform android`, and Gradle (`arm64-v8a`) on `bridge`, outputting the APK path, SHA-256, and native fingerprint for `patchbay` TPM re-signing (`apps.c-137.me` / Obtainium). Pass `-- --release` for release APKs.
+- `pnpm --filter @grace/mobile android:apk` runs the checked-in Gradle wrapper for `arm64-v8a` by default. Pass `-- --release` for R8 and set `GRACE_ANDROID_ABI=x86_64` for emulator QA. The local debug signature is replaced by the patchbay signer for distribution.
+- From `apps/mobile/android` use JDK 21 and `./gradlew testDebugUnitTest`. The optional loopback integration test is documented in [rewrite.md](docs/rewrite.md#verification).
 
 ## Engineering conventions (aligned with T3 Code)
 
@@ -43,7 +44,7 @@ Run builds, installs, and heavy checks on `bridge` (32 GiB RAM) rather than `sup
 
 ### Client, React Compiler, and testing
 
-- Keep `packages/contracts`, `packages/client-runtime`, and `apps/mobile` Hermes-safe (`grace/no-hermes-unsupported-apis`).
+- Keep `packages/contracts` and `packages/client-runtime` Hermes-safe (`grace/no-hermes-unsupported-apis`).
 - Rely on the React Compiler instead of manual `useMemo`/`useCallback` (`grace/no-manual-memo`, `grace/no-hookless-use-function`). Every kept `useEffect` must state what external system it syncs with (`grace/no-unreasoned-state-sync`).
 - Background workers use `DrainableWorker` (`TxQueue` + `TxRef`) so tests deterministically drain both queued and in-flight work.
 - Tests must be deterministic: `it.effect` with `TestClock`, `Deferred`, or `DrainableWorker.drain`; never real-time sleeps, polling loops, wall-clock deltas, or per-test timeouts.

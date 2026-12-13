@@ -41,7 +41,6 @@ const env: NodeJS.ProcessEnv = {
   ...NodeProcess.env,
   ANDROID_HOME: androidHome,
   ANDROID_SDK_ROOT: androidHome,
-  EXPO_NO_GIT_STATUS: "1",
   ...(javaHome.length > 0
     ? {
         JAVA_HOME: javaHome,
@@ -61,15 +60,8 @@ const run = (cmd: string, args: ReadonlyArray<string>, cwd: string) => {
 const fingerprint = computeMobileNativeFingerprint(mobileDir);
 console.log(`Grace mobile native fingerprint: ${fingerprint.slice(0, 16)}`);
 
-run("pnpm", ["--filter", "@grace/mobile", "nitro:codegen"], graceDir);
-run("pnpm", ["exec", "expo", "prebuild", "--clean", "--platform", "android"], mobileDir);
-
 const gradleTask = variant === "release" ? "assembleRelease" : "assembleDebug";
-run(
-  "./gradlew",
-  [gradleTask, `-PreactNativeArchitectures=${abi}`, "--no-daemon"],
-  NodePath.join(mobileDir, "android"),
-);
+run("./gradlew", [gradleTask, `-PgraceAbi=${abi}`], NodePath.join(mobileDir, "android"));
 
 const apkPath = NodePath.join(
   mobileDir,

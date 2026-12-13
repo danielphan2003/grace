@@ -7,7 +7,6 @@ export default defineConfig({
     include: [
       "packages/*/src/**/*.test.ts",
       "apps/server/src/**/*.test.ts",
-      "apps/mobile/src/**/*.test.ts",
       "scripts/**/*.test.ts",
     ],
     // Flaky tests are fixed, not retried.
@@ -24,9 +23,6 @@ export default defineConfig({
       "*.tsbuildinfo",
       "fixtures",
       "apps/mobile/android",
-      "apps/mobile/ios",
-      "apps/mobile/modules/*/nitrogen",
-      "apps/mobile/uniwind-types.d.ts",
     ],
     sortPackageJson: {},
   },
@@ -38,12 +34,6 @@ export default defineConfig({
       "*.tsbuildinfo",
       "fixtures",
       "apps/mobile/android",
-      "apps/mobile/ios",
-      "apps/mobile/modules/*/nitrogen",
-      "apps/mobile/babel.config.js",
-      "apps/mobile/metro.config.js",
-      "apps/mobile/fingerprint.config.js",
-      "apps/mobile/uniwind-types.d.ts",
       "apps/web/public/sw.js",
     ],
     plugins: ["eslint", "oxc", "unicorn", "typescript"],
@@ -108,18 +98,13 @@ export default defineConfig({
     },
     overrides: [
       {
-        files: [
-          "packages/contracts/src/**/*.ts",
-          "packages/client-runtime/src/**/*.ts",
-          "apps/mobile/src/**/*.{ts,tsx}",
-          "apps/mobile/modules/*/src/**/*.{ts,tsx}",
-        ],
+        files: ["packages/contracts/src/**/*.ts", "packages/client-runtime/src/**/*.ts"],
         rules: {
           "grace/no-hermes-unsupported-apis": "error",
         },
       },
       {
-        files: ["apps/web/src/**/*.{ts,tsx}", "apps/mobile/src/**/*.{ts,tsx}"],
+        files: ["apps/web/src/**/*.{ts,tsx}"],
         rules: {
           "grace/no-manual-memo": "error",
           "grace/no-hookless-use-function": "error",

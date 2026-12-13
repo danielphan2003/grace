@@ -1,48 +1,9 @@
 {
   "name": "@grace/mobile",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "main": "index.ts",
   "scripts": {
     "android:apk": "node ../../scripts/build-android-apk.ts",
-    "dev": "expo start",
-    "fingerprint": "node ../../scripts/mobile-fingerprint.ts",
-    "generate:themes": "node scripts/generate-uniwind-themes.mts",
-    "nitro:codegen": "pnpm --filter @grace/mobile-audio-native --filter @grace/mobile-store-native codegen",
-    "typecheck": "tsc --noEmit"
-  },
-  "dependencies": {
-    "@expo-google-fonts/dm-sans": "^0.4.2",
-    "@grace/client-runtime": "workspace:*",
-    "@grace/contracts": "workspace:*",
-    "@grace/domain": "workspace:*",
-    "@grace/mobile-audio-native": "workspace:*",
-    "@grace/mobile-store-native": "workspace:*",
-    "@react-navigation/native": "7.5.1",
-    "@react-navigation/native-stack": "7.21.0",
-    "expo": "catalog:",
-    "expo-crypto": "~58.0.9",
-    "expo-font": "~58.0.12",
-    "expo-haptics": "~58.0.8",
-    "expo-image": "~58.0.19",
-    "expo-splash-screen": "~58.0.15",
-    "expo-web-browser": "~58.1.0",
-    "lucide-react-native": "^1.89.0",
-    "react": "catalog:",
-    "react-native": "catalog:",
-    "react-native-gesture-handler": "~3.5.1",
-    "react-native-nitro-modules": "catalog:",
-    "react-native-reanimated": "4.8.0",
-    "react-native-safe-area-context": "^5.11.1",
-    "react-native-screens": "^4.31.0",
-    "react-native-svg": "^15.16.2",
-    "react-native-worklets": "0.14.0",
-    "tailwind-merge": "catalog:",
-    "uniwind": "1.13.2"
-  },
-  "devDependencies": {
-    "@types/react": "catalog:",
-    "nitrogen": "catalog:",
-    "tailwindcss": "catalog:"
+    "fingerprint": "node ../../scripts/mobile-fingerprint.ts"
   }
 }

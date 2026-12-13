@@ -1,6 +1,0 @@
-android/
-ios/
-.expo/
-modules/*/nitrogen/
-**/*.test.ts
-**/*.test.tsx

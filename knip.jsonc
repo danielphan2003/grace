@@ -12,15 +12,5 @@
       // Registered by URL string in navigator.serviceWorker.register("/sw.js").
       "entry": ["public/sw.js"],
     },
-    "apps/mobile": {
-      "entry": ["fingerprint.config.js"],
-      "ignoreDependencies": ["babel-preset-expo", "expo-system-ui", "expo-updates", "nitrogen"],
-    },
-    "apps/mobile/modules/grace-audio": {
-      "entry": ["src/*.nitro.ts"],
-    },
-    "apps/mobile/modules/grace-store": {
-      "entry": ["src/*.nitro.ts"],
-    },
   },
 }

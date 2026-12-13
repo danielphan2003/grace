@@ -226,7 +226,7 @@ fun PlayerContent(state: ScreenState, actions: Actions, full: Boolean, time: @Co
             if (full) {
                 Glyph(Icons.AutoMirrored.Rounded.ArrowBack, "Back", click = actions.back)
                 Text("Now Playing", Modifier.weight(1f), fontFamily = FontFamily.Serif,
-                    fontSize = if (LocalDensity.current.fontScale > 1.15f) 19.sp else 22.sp,
+                    fontSize = if (LocalDensity.current.fontScale > 1.15f) 16.sp else 20.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Glyph(Icons.Rounded.Lyrics, "Lyrics") { actions.open("Lyrics") }
                 Glyph(Icons.Rounded.Tune, "Playback settings") { actions.open("Playback settings") }

@@ -132,7 +132,7 @@ fun CollectionContent(state: ScreenState, actions: Actions, route: String, detai
         LaunchedEffect(tab, query) { if (list.firstVisibleItemIndex >= songs.size) list.scrollToItem(0) }
         if (songs.isEmpty()) Text(if (state.syncing) "Syncing…" else if (offline) "No downloads yet" else "No matches",
             Modifier.padding(vertical = 32.dp), color = colors.onSurfaceVariant)
-        LazyColumn(state = list) {
+        LazyColumn(state = list, contentPadding = PaddingValues(bottom = 24.dp)) {
             itemsIndexed(songs, key = { _, song -> song.id }) { index, song ->
                 var expanded by rememberSaveable { mutableStateOf(false) }
                 val id = Uri.encode(song.id)
@@ -177,11 +177,12 @@ fun CollectionContent(state: ScreenState, actions: Actions, route: String, detai
 
 @Composable
 fun QueueContent(state: ScreenState, actions: Actions) {
-    val list = rememberLazyListState(state.current.coerceAtLeast(0))
+    val list = rememberLazyListState((state.current - 1).coerceAtLeast(0))
     val haptic = LocalHapticFeedback.current
     val height = maxOf(70.dp, 50.dp * LocalDensity.current.fontScale + 16.dp)
     val rowHeight = with(LocalDensity.current) { height.toPx() }
-    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), state = list) {
+    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp), state = list,
+        contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp)) {
         itemsIndexed(state.queue) { i, s ->
             var offset by remember { mutableFloatStateOf(0f) }
             val active = i == state.current
@@ -220,7 +221,8 @@ fun QueueContent(state: ScreenState, actions: Actions) {
 @Composable
 fun SettingsContent(state: ScreenState, actions: Actions) {
     var cleared by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+        .padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 36.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("ReplayGain", fontSize = 22.sp, fontFamily = FontFamily.Serif)
         Choices(listOf("Off", "Track", "Album"), state.gain, actions.changeGain)

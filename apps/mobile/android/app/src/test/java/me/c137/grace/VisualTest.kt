@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.test.*
 import androidx.compose.ui.semantics.*
@@ -118,9 +119,14 @@ class VisualTest {
             }
         }
         for (node in ui.onAllNodes(hasClickAction()).fetchSemanticsNodes()) {
-            val bounds = node.touchBoundsInRoot
-            val min = with(ui.density) { 48.dp.toPx() }
-            if (bounds.width < min || bounds.height < min) println("ISSUE $label target $bounds: ${node.config}")
+            val visible = node.touchBoundsInRoot
+            if (visible.width <= 0f || visible.height <= 0f) continue
+            val min = with(ui.density) { 48.dp.toPx() } - 1f
+            val laidW = maxOf(visible.width, node.size.width.toFloat())
+            val laidH = maxOf(visible.height, node.size.height.toFloat())
+            check(laidW >= min && laidH >= min) {
+                "$label target too small (${laidW}x${laidH} < $min): ${node.config}"
+            }
         }
         if (route == "Listen" || route == "Now Playing") {
             val art = ui.onNodeWithTag("artwork").getUnclippedBoundsInRoot()
@@ -142,5 +148,33 @@ class VisualTest {
             ui.onNodeWithText("Sign out").performScrollTo().assertIsDisplayed()
         }
         if (route == "Collection") ui.onNodeWithText("Recent").assertIsDisplayed()
+    }
+
+    @Test
+    fun contrastInvariants() {
+        fun lum(c: Color): Double {
+            fun ch(v: Float) = if (v <= 0.03928f) v / 12.92 else Math.pow((v + 0.055) / 1.055, 2.4)
+            return 0.2126 * ch(c.red) + 0.7152 * ch(c.green) + 0.0722 * ch(c.blue)
+        }
+        fun ratio(a: Color, b: Color): Double {
+            val la = lum(a)
+            val lb = lum(b)
+            return (maxOf(la, lb) + 0.05) / (minOf(la, lb) + 0.05)
+        }
+        lateinit var darkScheme: androidx.compose.material3.ColorScheme
+        lateinit var lightScheme: androidx.compose.material3.ColorScheme
+        ui.setContent {
+            GraceTheme(true) { darkScheme = colors }
+            GraceTheme(false) { lightScheme = colors }
+        }
+        ui.waitForIdle()
+        for ((mode, scheme) in listOf("dark" to darkScheme, "light" to lightScheme)) {
+            check(ratio(scheme.onSurface, scheme.background) >= 12.0) { "$mode ink/ground" }
+            check(ratio(scheme.onSurfaceVariant, scheme.background) >= 4.5) { "$mode quiet/ground" }
+            check(ratio(scheme.onSurfaceVariant, scheme.surfaceVariant) >= 4.5) { "$mode quiet/surface" }
+            check(ratio(scheme.primary, scheme.background) >= 4.5) { "$mode iris/ground" }
+            check(ratio(scheme.onPrimary, scheme.primary) >= 4.5) { "$mode onPrimary/primary" }
+            check(ratio(scheme.tertiary, scheme.background) >= 4.5) { "$mode pinned/ground" }
+        }
     }
 }

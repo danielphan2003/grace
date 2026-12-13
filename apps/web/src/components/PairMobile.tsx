@@ -212,7 +212,7 @@ export function PairMobile() {
             <button
               type="button"
               onClick={() => copyValue("server", serverUrl)}
-              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-2.5 text-xs font-medium text-ink transition-colors hover:bg-hover"
+              className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-3 text-sm font-medium text-ink transition-colors hover:bg-hover"
             >
               {copiedKey === "server" ? (
                 <Check className="h-3.5 w-3.5 text-live" />
@@ -232,7 +232,7 @@ export function PairMobile() {
             type="button"
             disabled={pairingBusy}
             onClick={() => void handleCreatePairCode()}
-            className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-3 text-xs font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
+            className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-3.5 text-sm font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
           >
             <Smartphone className="h-3.5 w-3.5" />
             <span>
@@ -265,7 +265,7 @@ export function PairMobile() {
                 type="button"
                 disabled={pairExpired}
                 onClick={() => copyValue("pair", pairState.pairUri)}
-                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-2.5 text-xs font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
+                className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-3 text-sm font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
               >
                 {copiedKey === "pair" ? (
                   <Check className="h-3.5 w-3.5 text-live" />
@@ -288,13 +288,13 @@ export function PairMobile() {
               value={label}
               onChange={(event) => setLabel(event.target.value)}
               placeholder="Device label"
-              className="h-9 w-36 rounded-lg border border-edge bg-surface px-2.5 text-xs text-ink outline-none focus:border-accent"
+              className="min-h-11 w-40 rounded-lg border border-edge bg-surface px-3 text-sm text-ink outline-none focus:border-accent"
             />
             <button
               type="button"
               disabled={busy}
               onClick={() => void handleGenerate()}
-              className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-3 text-xs font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
+              className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-3.5 text-sm font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
             >
               <KeyRound className="h-3.5 w-3.5" />
               <span>{busy ? "Creating..." : "Create token"}</span>
@@ -314,7 +314,7 @@ export function PairMobile() {
               <button
                 type="button"
                 onClick={() => copyValue("token", freshToken)}
-                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-2.5 text-xs font-medium text-ink transition-colors hover:bg-hover"
+                className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-edge-strong bg-surface px-3 text-sm font-medium text-ink transition-colors hover:bg-hover"
               >
                 {copiedKey === "token" ? (
                   <Check className="h-3.5 w-3.5 text-live" />
@@ -347,14 +347,14 @@ export function PairMobile() {
                     <button
                       type="button"
                       onClick={() => void handleRevoke(item.id)}
-                      className="inline-flex h-8 cursor-pointer items-center rounded-lg border border-red-500/40 bg-red-500/15 px-2.5 text-xs font-semibold text-red-500 transition-colors hover:bg-red-500/25"
+                      className="inline-flex min-h-11 cursor-pointer items-center rounded-lg border border-red-500/40 bg-red-500/15 px-3 text-sm font-semibold text-red-500 transition-colors hover:bg-red-500/25"
                     >
                       Confirm revoke
                     </button>
                     <button
                       type="button"
                       onClick={() => setConfirmRevokeId(null)}
-                      className="inline-flex h-8 cursor-pointer items-center rounded-lg border border-edge bg-surface px-2.5 text-xs font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+                      className="inline-flex min-h-11 cursor-pointer items-center rounded-lg border border-edge bg-surface px-3 text-sm font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
                     >
                       Cancel
                     </button>
@@ -364,7 +364,7 @@ export function PairMobile() {
                     type="button"
                     aria-label={`Revoke ${item.label}`}
                     onClick={() => setConfirmRevokeId(item.id)}
-                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-edge bg-surface px-2.5 text-xs font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
+                    className="inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-lg border border-edge bg-surface px-3 text-sm font-medium text-ink-secondary transition-colors hover:bg-hover hover:text-ink"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     <span>Revoke</span>

@@ -166,12 +166,12 @@ export function Scrubber({
           aria-hidden="true"
           style={{ left: `${ratio * 100}%`, backgroundColor: "var(--grace-scrubber-fill)" }}
           className={cn(
-            "pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full shadow-[0_2px_8px_rgba(0,0,0,0.4)] transition-[width,height,opacity,transform] duration-150",
+            "pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-[1.5px] transition-[width,height,opacity] duration-150",
             dragging
-              ? "h-3.5 w-3.5 opacity-100"
+              ? "h-5 w-[5px] opacity-100"
               : alwaysShowThumb
-                ? "h-3 w-3 opacity-100"
-                : "h-2.5 w-2.5 opacity-0 group-hover:h-3 group-hover:w-3 group-hover:opacity-100 group-focus-visible:h-3 group-focus-visible:w-3 group-focus-visible:opacity-100",
+                ? "h-[11px] w-[3px] opacity-100"
+                : "h-[10px] w-[3px] opacity-0 group-hover:h-3.5 group-hover:w-[4px] group-hover:opacity-100 group-focus-visible:h-3.5 group-focus-visible:w-[4px] group-focus-visible:opacity-100",
           )}
         />
       ) : null}

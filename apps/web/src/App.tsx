@@ -8,7 +8,6 @@ import {
   Ellipsis,
   GripVertical,
   Search,
-  SlidersHorizontal,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -153,18 +152,18 @@ export function App() {
         <button className="mark" onClick={() => open(null)}>
           Grace
         </button>
+        <button
+          className="header-link"
+          aria-current={page === "Collection" ? "page" : undefined}
+          onClick={() => open("Collection")}
+        >
+          Collection
+        </button>
         <button title="Search (/)" aria-label="Search" onClick={() => open("Search")}>
           <Search />
         </button>
         <button title="Offline" aria-label={`Offline (${sync})`} onClick={() => open("Offline")}>
           <CheckCircle2 />
-        </button>
-        <button
-          title="Playback settings"
-          aria-label="Playback settings"
-          onClick={() => open("Playback settings")}
-        >
-          <SlidersHorizontal />
         </button>
       </header>
       {page && (
@@ -177,7 +176,7 @@ export function App() {
             )}
             <h1>{title}</h1>
             {page === "Queue" && list.length > 0 && (
-              <button className="quiet" onClick={() => player.clearQueue()}>
+              <button className="clear-action" onClick={() => player.clearQueue()}>
                 Clear queue
               </button>
             )}
@@ -421,6 +420,7 @@ export function App() {
           open={open}
           page={page}
           full={full}
+          mobile={mobile}
           onFull={setFull}
           onAlbum={(t) => browse("Albums", t)}
           onArtist={(t) => browse("Artists", t)}

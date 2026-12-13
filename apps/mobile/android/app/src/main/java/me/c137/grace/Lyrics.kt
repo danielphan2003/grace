@@ -57,11 +57,12 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
             FilterChip(roman, toggleRoman, { Text("Romanization") })
             FilterChip(translation, toggleTranslation, { Text("Translation") })
         }
+        Spacer(Modifier.height(8.dp))
         Box(Modifier.weight(1f)) {
-            LazyColumn(state = state, contentPadding = PaddingValues(top = 30.dp, bottom = 240.dp)) {
+            LazyColumn(state = state, contentPadding = PaddingValues(top = 16.dp, bottom = 240.dp)) {
                 itemsIndexed(verses) { i, line ->
                     val active = current == i
-                    val ink = if (!timed || active) colors.onSurface else colors.onSurfaceVariant
+                    val ink = if (!timed || active) colors.onSurface else colors.onSurface.copy(alpha = 0.72f)
                     val accent = colors.primary
                     Column(Modifier.fillMaxWidth().clickable(enabled = timed) {
                         seek(line.start)

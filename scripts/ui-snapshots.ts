@@ -320,9 +320,54 @@ const buildShowcaseMusicDir = async (
   }
 };
 
-const assertLayoutInvariants = async (page: Page, label: string) => {
-  const errors = await page.evaluate(() => {
+const assertLayoutInvariants = async (page: Page, label: string): Promise<string[]> => {
+  const isMobile = label.endsWith("-2") || label.endsWith("-3");
+  const errors = await page.evaluate((mobile) => {
     const issues: string[] = [];
+    const parseRgb = (css: string): [number, number, number, number] | null => {
+      const m = css.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/u);
+      if (!m) return null;
+      return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+    };
+    const composite = (
+      fg: [number, number, number, number],
+      bg: [number, number, number],
+    ): [number, number, number] => {
+      const a = fg[3];
+      return [
+        fg[0] * a + bg[0] * (1 - a),
+        fg[1] * a + bg[1] * (1 - a),
+        fg[2] * a + bg[2] * (1 - a),
+      ];
+    };
+    const effectiveBg = (el: HTMLElement): [number, number, number] => {
+      const chain: [number, number, number, number][] = [];
+      for (let cur: HTMLElement | null = el; cur; cur = cur.parentElement) {
+        const parsed = parseRgb(getComputedStyle(cur).backgroundColor);
+        if (parsed && parsed[3] > 0) {
+          chain.push(parsed);
+          if (parsed[3] >= 0.999) break;
+        }
+      }
+      let bg: [number, number, number] = [0, 0, 0];
+      for (let i = chain.length - 1; i >= 0; i--) {
+        bg = composite(chain[i]!, bg);
+      }
+      return bg;
+    };
+    const relLum = ([r, g, b]: [number, number, number]) => {
+      const ch = (v: number) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+    };
+    const contrast = (fg: [number, number, number], bg: [number, number, number]) => {
+      const l1 = relLum(fg);
+      const l2 = relLum(bg);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
     for (const el of document.querySelectorAll(
       "html,body,main,.pane,.listen,.tabs,.scroll,.settings",
     )) {
@@ -335,6 +380,17 @@ const assertLayoutInvariants = async (page: Page, label: string) => {
       const name = el.getAttribute("aria-label") ?? el.textContent?.trim().slice(0, 24);
       if (rect.left < -0.5 || rect.right > innerWidth + 0.5)
         issues.push(name + " outside viewport");
+      if (
+        mobile &&
+        !el.classList.contains("song") &&
+        !el.classList.contains("artist") &&
+        !el.closest(".sleeves") &&
+        (rect.height < 43.5 || rect.width < 43.5)
+      ) {
+        issues.push(
+          `${name} target too small (${Math.round(rect.width)}x${Math.round(rect.height)})`,
+        );
+      }
       for (let parent = el.parentElement; parent; parent = parent.parentElement) {
         const bounds = parent.getBoundingClientRect();
         const style = getComputedStyle(parent);
@@ -351,9 +407,39 @@ const assertLayoutInvariants = async (page: Page, label: string) => {
           issues.push(name + " clipped vertically");
       }
     }
+    for (const el of document.querySelectorAll<HTMLElement>(
+      "button,h1,h2,h3,p,small,time,span,strong,label",
+    )) {
+      const rect = el.getBoundingClientRect();
+      if (!rect.width || !rect.height || el.closest(".peek")) continue;
+      const hasDirectText = Array.from(el.childNodes).some(
+        (n) => n.nodeType === Node.TEXT_NODE && (n.textContent?.trim().length ?? 0) > 0,
+      );
+      if (!hasDirectText) continue;
+      const style = getComputedStyle(el);
+      const fontSize = parseFloat(style.fontSize);
+      const minFont = el.tagName === "BUTTON" ? 13.5 : 11.9;
+      if (fontSize < minFont) {
+        issues.push(`tiny text (${fontSize.toFixed(1)}px): ${el.textContent?.trim().slice(0, 20)}`);
+      }
+      const opacity = parseFloat(style.opacity);
+      if (el.hasAttribute("disabled") || opacity < 0.99) continue;
+      const fgParsed = parseRgb(style.color);
+      if (!fgParsed) continue;
+      const bg = effectiveBg(el);
+      const fg = composite(fgParsed, bg);
+      const ratio = contrast(fg, bg);
+      const large = fontSize >= 24 || (fontSize >= 18.66 && Number(style.fontWeight) >= 700);
+      const minRatio = large ? 3.0 : 4.5;
+      if (ratio < minRatio) {
+        issues.push(
+          `low contrast (${ratio.toFixed(2)} < ${minRatio}): ${el.textContent?.trim().slice(0, 20)}`,
+        );
+      }
+    }
     return issues;
-  });
-  if (errors.length) throw new Error(`[${label}] ${errors.join(", ")}`);
+  }, isMobile);
+  return errors.length ? [`[${label}] ${errors.join("; ")}`] : [];
 };
 
 const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "grace-ui-snap-"));
@@ -470,14 +556,15 @@ try {
           await button("Now Playing").click();
           break;
         case "lyrics":
-          await button("Lyrics").click();
+          if (mobile) await button("Now Playing").click();
+          await button("Lyrics").first().click();
           await page
             .getByText(/shizuka na hari/u)
             .first()
             .waitFor();
           break;
         case "queue":
-          await button("Queue").click();
+          await button("Queue").first().click();
           break;
         case "search":
           await button("Search").click();
@@ -487,7 +574,8 @@ try {
           await page.getByRole("button", { name: /^Offline /u }).click();
           break;
         case "playback-settings":
-          await button("Playback settings").click();
+          if (mobile) await button("Now Playing").click();
+          await button("Playback settings").first().click();
           break;
       }
       await page.mouse.move(0, 0);
@@ -508,7 +596,7 @@ try {
           path: NodePath.join(outputDir, label + ".png"),
           animations: "disabled",
         });
-        await assertLayoutInvariants(page, label);
+        errors.push(...(await assertLayoutInvariants(page, label)));
       }
     }
     await context.close();

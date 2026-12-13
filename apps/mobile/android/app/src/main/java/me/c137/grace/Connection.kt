@@ -1,15 +1,18 @@
 package me.c137.grace
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import java.util.Base64
 import androidx.compose.runtime.*
+import java.io.File
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -34,16 +37,27 @@ fun serverUrl(input: String): String {
     return url.toString().trimEnd('/')
 }
 
-class HttpFailure(val status: Int) : java.io.IOException()
+fun Context.isNetworkMetered(): Boolean = runCatching {
+    getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered == true
+}.getOrDefault(false)
 
-class Api(val server: String, private val token: String) {
-    val client = OkHttpClient.Builder().followRedirects(false).addInterceptor { chain ->
-        val req = chain.request()
-        val origin = server.toHttpUrl()
-        require(req.url.host == origin.host && req.url.port == origin.port && req.url.scheme == origin.scheme)
-        chain.proceed(if (token.isEmpty()) req else req.newBuilder()
-            .header("Authorization", "Bearer $token").build())
-    }.build()
+class HttpFailure(val status: Int) : java.io.IOException("HTTP $status")
+
+class Api(val server: String, private val token: String, cacheDir: File? = null) {
+    val client = OkHttpClient.Builder()
+        .followRedirects(false)
+        .apply { if (cacheDir != null) cache(Cache(cacheDir, 32L shl 20)) }
+        .addInterceptor { chain ->
+            val req = chain.request()
+            val origin = server.toHttpUrl()
+            require(req.url.host == origin.host && req.url.port == origin.port && req.url.scheme == origin.scheme)
+            val builder = req.newBuilder()
+            if (token.isNotEmpty()) builder.header("Authorization", "Bearer $token")
+            if (req.url.encodedPath.contains("/api/covers/") && req.header("Accept") == null) {
+                builder.header("Accept", "image/webp, image/jpeg;q=0.9, */*;q=0.8")
+            }
+            chain.proceed(builder.build())
+        }.build()
 
     // Prefer replay-safe writes. Only fall back if the server lacks the mutation route.
     fun mutate(envelope: JSONObject) {
@@ -105,16 +119,43 @@ class Grace : Application() {
     var foreground = false
     val address get() = prefs.getString("server", "https://grace.c-137.me")!!
 
+    private val sessionLock = Any()
+    private var sessionJob: CompletableDeferred<Library?>? = null
+
     override fun onCreate() {
         super.onCreate()
+        if (prefs.getString("session", null) == null) {
+            busy = false
+            return
+        }
         scope.launch {
-            val saved = prefs.getString("session", null)
-            if (saved != null) runCatching {
-                val data = withContext(Dispatchers.IO) { JSONObject(crypt(saved, false)) }
-                open(Api(address, data.getString("token")), data.getString("id"))
-            }.onFailure { message = "Please connect again." }
+            val lib = ensureSessionDeferred().await()
+            if (lib != null) {
+                if (library == null) {
+                    library = lib
+                    if (foreground) lib.start()
+                }
+            } else if (library == null) {
+                message = "Please connect again."
+            }
             busy = false
         }
+    }
+
+    internal fun ensureSessionDeferred(): Deferred<Library?> = synchronized(sessionLock) {
+        sessionJob?.let { return it }
+        val job = CompletableDeferred<Library?>()
+        sessionJob = job
+        scope.launch(Dispatchers.IO) {
+            val lib = runCatching {
+                val saved = prefs.getString("session", null) ?: return@runCatching null
+                val data = JSONObject(crypt(saved, false))
+                val api = Api(address, data.getString("token"), File(cacheDir, "http"))
+                Library(this@Grace, api, data.getString("id"))
+            }.getOrNull()
+            job.complete(lib)
+        }
+        job
     }
 
     private suspend fun open(api: Api, id: String) {
@@ -160,9 +201,10 @@ class Grace : Application() {
             runCatching {
                 val (api, id) = withContext(Dispatchers.IO) {
                     val url = serverUrl(input)
+                    val httpCache = File(cacheDir, "http")
                     val bearer = if (exchange == null) token.trim()
-                        else Api(url, "").call("auth/mobile-exchange", exchange).getString("token")
-                    val api = Api(url, bearer)
+                        else Api(url, "", httpCache).call("auth/mobile-exchange", exchange).getString("token")
+                    val api = Api(url, bearer, httpCache)
                     api.call("health")
                     val id = api.call("me").getString("id")
                     val data = crypt(json("token" to bearer, "id" to id).toString(), true)
@@ -179,8 +221,12 @@ class Grace : Application() {
     fun disconnect() {
         val old = library ?: return
         library = null
+        synchronized(sessionLock) { sessionJob = null }
         prefs.edit().remove("session").apply()
         old.close()
-        scope.launch(Dispatchers.IO) { runCatching { old.api.call("auth/logout", JSONObject()) } }
+        scope.launch(Dispatchers.IO) {
+            runCatching { old.api.client.cache?.evictAll() }
+            runCatching { old.api.call("auth/logout", JSONObject()) }
+        }
     }
 }

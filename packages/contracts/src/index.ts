@@ -45,6 +45,7 @@ export const Track = Schema.Struct({
   lyricsFormat: Schema.optionalKey(LyricsFormat),
   coverHash: Schema.optionalKey(Schema.NonEmptyString),
   updatedAtMs: Schema.Int,
+  audioUpdatedAtMs: Schema.optionalKey(Schema.Int),
 });
 export interface Track extends Schema.Schema.Type<typeof Track> {}
 
@@ -112,6 +113,9 @@ export const PlaybackQueueState = Schema.Struct({
   positionMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
   isPlaying: Schema.Boolean,
   revision: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  membershipRevision: Schema.optionalKey(
+    Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  ),
   updatedAtMs: Schema.Int,
 });
 export interface PlaybackQueueState extends Schema.Schema.Type<typeof PlaybackQueueState> {}
@@ -124,6 +128,29 @@ export const UpdatePlaybackQueueInput = Schema.Struct({
 });
 export interface UpdatePlaybackQueueInput extends Schema.Schema.Type<
   typeof UpdatePlaybackQueueInput
+> {}
+
+export const UpdatePlaybackStateInput = Schema.Struct({
+  baseRevision: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  currentIndex: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(-1))),
+  positionMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  isPlaying: Schema.Boolean,
+});
+export interface UpdatePlaybackStateInput extends Schema.Schema.Type<
+  typeof UpdatePlaybackStateInput
+> {}
+
+export const PlaybackQueueStatePatch = Schema.Struct({
+  userId: UserId,
+  currentIndex: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(-1))),
+  positionMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  isPlaying: Schema.Boolean,
+  revision: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  membershipRevision: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  updatedAtMs: Schema.Int,
+});
+export interface PlaybackQueueStatePatch extends Schema.Schema.Type<
+  typeof PlaybackQueueStatePatch
 > {}
 
 export const LibraryStats = Schema.Struct({
@@ -229,6 +256,9 @@ export const QueueMutation = Schema.TaggedUnion({
   ReplaceQueue: {
     input: UpdatePlaybackQueueInput,
   },
+  UpdatePlaybackState: {
+    input: UpdatePlaybackStateInput,
+  },
 });
 export type QueueMutation = typeof QueueMutation.Type;
 
@@ -265,6 +295,12 @@ export const MutationReceipt = Schema.Struct({
   mutationId: Schema.NonEmptyString,
   applied: Schema.Boolean,
   cursor: SyncCursor,
+  queueRevision: Schema.optionalKey(
+    Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  ),
+  queueMembershipRevision: Schema.optionalKey(
+    Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  ),
 });
 export interface MutationReceipt extends Schema.Schema.Type<typeof MutationReceipt> {}
 
@@ -289,6 +325,10 @@ export const SyncEvent = Schema.TaggedUnion({
   QueueChanged: {
     cursor: SyncCursor,
     queue: PlaybackQueueState,
+  },
+  QueueStateChanged: {
+    cursor: SyncCursor,
+    state: PlaybackQueueStatePatch,
   },
   HistoryChanged: {
     cursor: SyncCursor,
@@ -316,6 +356,9 @@ export const WsServerMessage = Schema.TaggedUnion({
   QueueUpdated: {
     queue: PlaybackQueueState,
   },
+  QueueStateUpdated: {
+    state: PlaybackQueueStatePatch,
+  },
   LibraryUpdated: {
     syncCursor: SyncCursor,
   },
@@ -336,6 +379,9 @@ export const WsClientMessage = Schema.TaggedUnion({
   UpdateQueue: {
     input: UpdatePlaybackQueueInput,
   },
+  UpdatePlaybackState: {
+    input: UpdatePlaybackStateInput,
+  },
 });
 export type WsClientMessage = typeof WsClientMessage.Type;
 
@@ -345,7 +391,9 @@ export const decodeLibraryStats = Schema.decodeUnknownEffect(LibraryStats);
 export const decodeLyricsDocument = Schema.decodeUnknownEffect(LyricsDocument);
 export const decodeMusicMemory = Schema.decodeUnknownEffect(MusicMemory);
 export const decodePlaybackQueueState = Schema.decodeUnknownEffect(PlaybackQueueState);
+export const decodePlaybackQueueStatePatch = Schema.decodeUnknownEffect(PlaybackQueueStatePatch);
 export const decodeUpdatePlaybackQueueInput = Schema.decodeUnknownEffect(UpdatePlaybackQueueInput);
+export const decodeUpdatePlaybackStateInput = Schema.decodeUnknownEffect(UpdatePlaybackStateInput);
 export const decodeScanSummary = Schema.decodeUnknownEffect(ScanSummary);
 export const decodeSyncDeltaResponse = Schema.decodeUnknownEffect(SyncDeltaResponse);
 export const decodeRecordPlayInput = Schema.decodeUnknownEffect(RecordPlayInput);

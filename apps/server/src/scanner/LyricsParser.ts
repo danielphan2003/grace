@@ -287,10 +287,10 @@ const parsePlainLyrics = (trackId: TrackId, content: string): LyricsDocument => 
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .filter((line) => line.length > 0)
-    .map((text, idx) =>
+    .map((text) =>
       LyricLine.make({
-        startMs: idx * 3_000,
-        endMs: (idx + 1) * 3_000,
+        startMs: 0,
+        endMs: 0,
         text,
         voice: "lead",
         words: [],

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import { LyricsDocument, Track, TrackId } from "@grace/contracts";
 
-import { findActiveLyricPosition, planLookaheadPrefetch } from "./index.ts";
+import { findActiveLyricPosition, formatBytes, planLookaheadPrefetch } from "./index.ts";
 
 const makeTrack = (id: string, sizeBytes: number, durationMs = 200_000): Track =>
   Track.make({
@@ -114,5 +114,15 @@ describe("@grace/client-runtime", () => {
     expect(optedIn.targets).toEqual([
       { trackId: TrackId.make("t2"), quality: "opus-320", estimatedBytes: 4_000_000 },
     ]);
+  });
+
+  it("formats byte counts using binary IEC units (B, KiB, MiB, GiB)", () => {
+    expect(formatBytes(0)).toBe("0 B");
+    expect(formatBytes(-10)).toBe("0 B");
+    expect(formatBytes(512)).toBe("512 B");
+    expect(formatBytes(1024)).toBe("1 KiB");
+    expect(formatBytes(512 * 1024)).toBe("512 KiB");
+    expect(formatBytes(64 * 1024 * 1024)).toBe("64.0 MiB");
+    expect(formatBytes(2.5 * 1024 * 1024 * 1024)).toBe("2.5 GiB");
   });
 });

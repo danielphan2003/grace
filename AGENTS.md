@@ -23,7 +23,7 @@ Run builds, installs, and heavy checks on `bridge` (32 GiB RAM) rather than `sup
 - `pnpm --filter @grace/mobile fingerprint` computes the deterministic native fingerprint for `me.c137.grace`.
 - `pnpm --filter @grace/mobile android:apk` runs the checked-in Gradle wrapper for `arm64-v8a` by default. Pass `-- --release` for R8 and set `GRACE_ANDROID_ABI=x86_64` for emulator QA. The local debug signature is replaced by the patchbay signer for distribution.
 - From `apps/mobile/android` use JDK 21 and `./gradlew testDebugUnitTest`. The optional loopback integration test is documented in [rewrite.md](docs/rewrite.md#verification).
-- `pnpm visual <android|web|all> [screen]` runs deterministic layout invariant tests and stitches Light/Dark/compact/large-text contact sheets under `.visual/` (gitignored) without booting an emulator. Use it to visually inspect UI edits before running full emulator QA.
+- `pnpm visual <android|web|all> [screen]` runs deterministic layout invariant tests and stitches Light/Dark/compact/large-text contact sheets under `.visual/` (gitignored) without booting an emulator. Run it after UI edits, open the resulting sheets, and fix clipping before emulator QA. For a quick pass use `pnpm visual android listen` or `pnpm visual web playback-settings`. Requires Python 3 with Pillow and DejaVu Sans, JDK 21 for Android, and Chromium plus ffmpeg for web.
 
 ## Engineering conventions (aligned with T3 Code)
 

@@ -2,6 +2,8 @@ import type { LyricsDocument } from "@grace/contracts";
 
 export const MOBILE_TRANSIENT_CACHE_DEFAULT_BYTES = 128 * 1024 * 1024;
 export const WEB_TRANSIENT_CACHE_DEFAULT_BYTES = 64 * 1024 * 1024;
+export const WEB_DECODED_PCM_CAP_MOBILE_BYTES = 48 * 1024 * 1024;
+export const WEB_DECODED_PCM_CAP_DESKTOP_BYTES = 160 * 1024 * 1024;
 export const DEFAULT_PREFETCH_BYTE_BUDGET = 48 * 1024 * 1024;
 
 export type ClockSubscriberDemand = "none" | "mini" | "timeline" | "lyrics";
@@ -40,9 +42,10 @@ export const computeNextClockWakeupMs = (input: ClockWakeupInput): number | null
   }
 
   // Karaoke lyrics demand: sleep directly until the next word or line cue boundary.
+  // Absent, empty, or plain unsynced lyrics have no cues and never need karaoke clock wakeups.
   const lyrics = input.lyrics;
-  if (lyrics === null || lyrics.lines.length === 0) {
-    return 500;
+  if (lyrics === null || lyrics.format === "plain" || lyrics.lines.length === 0) {
+    return null;
   }
 
   const effectiveMs = Math.max(0, input.positionMs + input.lyricsOffsetMs);
@@ -75,7 +78,7 @@ export const computeNextClockWakeupMs = (input: ClockWakeupInput): number | null
   }
 
   const rawDelta = Math.ceil((nextBoundaryMs - effectiveMs) / rate);
-  return Math.max(45, Math.min(1_000, rawDelta));
+  return Math.max(100, Math.min(1_000, rawDelta));
 };
 
 export const shouldKeepLiveConnection = (input: {

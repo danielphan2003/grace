@@ -1,10 +1,14 @@
-import { isGraceAppearanceMode, type GraceAppearanceMode } from "@grace/client-runtime";
+export type GraceAppearanceMode = "system" | "light" | "dark";
+
+const isGraceAppearanceMode = (value: unknown): value is GraceAppearanceMode =>
+  value === "system" || value === "light" || value === "dark";
 
 const key = "grace:appearance:v1";
 const system = window.matchMedia("(prefers-color-scheme: dark)");
 function apply(mode: GraceAppearanceMode) {
   const dark = mode === "dark" || (mode === "system" && system.matches);
   document.documentElement.classList.toggle("dark", dark);
+  document.documentElement.classList.toggle("light", mode === "light");
   document
     .querySelector('meta[name="theme-color"]')
     ?.setAttribute("content", dark ? "#000000" : "#F7F8FF");

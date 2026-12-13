@@ -1,6 +1,11 @@
-// @effect-diagnostics nodeBuiltinImport:off -- computes PKCE S256 code_challenge in test.
+// @effect-diagnostics nodeBuiltinImport:off -- computes PKCE S256 code_challenge and preserves mtime in tests.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
 
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import {
   decodeHealthResponse,
@@ -10,11 +15,13 @@ import {
   decodeMobilePairResponse,
   decodeMutationReceipt,
   decodePlaybackQueueState,
+  decodePlaybackQueueStatePatch,
   decodeScanSummary,
   decodeSyncDeltaResponse,
   decodeSyncEventsResponse,
   decodeTrackSearchResponse,
   decodeUserIdentity,
+  decodeWsServerMessage,
   decodeWsTicketResponse,
   MemoryId,
   MusicMemory,
@@ -24,14 +31,33 @@ import {
 } from "@grace/contracts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Reactivity from "effect/reactivity/Reactivity";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServer from "effect/http/HttpServer";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as AuthService from "./auth/AuthService.ts";
+import * as ServerConfig from "./config/ServerConfig.ts";
 import * as LibraryStore from "./library/LibraryStore.ts";
+import * as Main from "./Main.ts";
+import * as Sqlite from "./persistence/Sqlite.ts";
+import * as LibraryScanner from "./scanner/LibraryScanner.ts";
+import * as LyricsParser from "./scanner/LyricsParser.ts";
 import * as SyncHub from "./sync/SyncHub.ts";
-import { makeTestHttpLayer, testHttpLayer, testServicesLayer } from "./testing/app.testkit.ts";
+import {
+  FIXTURES_TRACKS_DIR,
+  makeTestHttpLayer,
+  makeTestServicesLayer,
+  testHttpLayer,
+  testServicesLayer,
+} from "./testing/app.testkit.ts";
 
 const sampleTrack = Track.make({
   id: TrackId.make("trk_grace_note"),
@@ -502,6 +528,12 @@ describe("@grace/server", () => {
           );
           expect(mobileLoginRes.status).toBe(200);
           const loginHtml = yield* Effect.promise(() => mobileLoginRes.text());
+          expect(loginHtml).not.toContain("#1f5e5b");
+          expect(loginHtml).toContain("#384FAD");
+          expect(loginHtml).toContain("#B4C3FF");
+          expect(loginHtml).toContain("#F7F8FF");
+          expect(loginHtml).toContain("#191A21");
+          expect(loginHtml).toContain("#152352");
           const codeMatch = /grace:\/\/auth\/callback\?code=([^"&']+)/u.exec(loginHtml);
           expect(codeMatch).not.toBeNull();
           const code = decodeURIComponent(codeMatch?.[1] ?? "");
@@ -864,6 +896,1494 @@ describe("@grace/server", () => {
             expect(feed.serverMaxCursor).toBe(feed.cursor);
           }),
         (webHandler) => Effect.promise(() => webHandler.dispose()),
+      ),
+  );
+
+  it.effect(
+    "serves cover variants, conditional 304 JSON, coalesced QueueChanged sync events, and Subsonic XML/scrobble/opus",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(makeTestHttpLayer())),
+        (webHandler) =>
+          Effect.gen(function* () {
+            const scanRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
+            );
+            expect(scanRes.status).toBe(200);
+            const scan = yield* decodeScanSummary(yield* Effect.promise(() => scanRes.json()));
+
+            const listRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/tracks")),
+            );
+            const list = yield* decodeTrackSearchResponse(
+              yield* Effect.promise(() => listRes.json()),
+            );
+            const track = list.tracks[0];
+            expect(track).toBeDefined();
+            if (track === undefined) return;
+
+            // Cover variants: WebP + JPEG fallback + snapped width + HEAD + 304.
+            expect(track.coverHash).toBeDefined();
+            if (track.coverHash !== undefined) {
+              const headRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request(`http://grace.local/api/covers/${track.coverHash}?w=128`, {
+                    method: "HEAD",
+                    headers: { accept: "image/webp" },
+                  }),
+                ),
+              );
+              expect(headRes.status).toBe(200);
+              expect(headRes.headers.get("content-type")).toBe("image/webp");
+              expect(headRes.headers.get("vary")).toBe("Accept");
+              expect(headRes.headers.get("etag")).toBe(`"${track.coverHash}-w128-webp"`);
+              expect((yield* Effect.promise(() => headRes.arrayBuffer())).byteLength).toBe(0);
+
+              const jpegRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request(`http://grace.local/api/covers/${track.coverHash}?w=200`, {
+                    headers: { accept: "image/png" },
+                  }),
+                ),
+              );
+              expect(jpegRes.status).toBe(200);
+              expect(jpegRes.headers.get("content-type")).toBe("image/jpeg");
+              expect(jpegRes.headers.get("vary")).toBe("Accept");
+              expect(jpegRes.headers.get("etag")).toBe(`"${track.coverHash}-w256-jpeg"`);
+
+              const subCoverRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request(
+                    `http://grace.local/rest/getCoverArt?id=${track.coverHash}&size=128`,
+                    { headers: { accept: "image/webp" } },
+                  ),
+                ),
+              );
+              expect(subCoverRes.status).toBe(200);
+              expect(subCoverRes.headers.get("content-type")).toBe("image/webp");
+              expect(subCoverRes.headers.get("vary")).toBe("Accept");
+            }
+
+            // Conditional 304 on /api/stats, /api/favorites, /api/queue, /api/history.
+            for (const endpoint of ["/api/stats", "/api/favorites", "/api/queue", "/api/history"]) {
+              const firstRes = yield* Effect.promise(() =>
+                webHandler.handler(new Request(`http://grace.local${endpoint}`)),
+              );
+              expect(firstRes.status).toBe(200);
+              expect(firstRes.headers.get("cache-control")).toBe("private, no-cache");
+              const etag = firstRes.headers.get("etag") ?? "";
+              expect(etag.length).toBeGreaterThan(0);
+
+              const notModRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request(`http://grace.local${endpoint}`, {
+                    headers: { "if-none-match": etag },
+                  }),
+                ),
+              );
+              expect(notModRes.status).toBe(304);
+              expect((yield* Effect.promise(() => notModRes.arrayBuffer())).byteLength).toBe(0);
+            }
+
+            // Queue PUT 5 times -> listSyncEvents coalesces to the latest QueueChanged snapshot.
+            for (let step = 1; step <= 5; step += 1) {
+              const putRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request("http://grace.local/api/queue", {
+                    method: "PUT",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({
+                      trackIds: [track.id],
+                      currentIndex: 0,
+                      positionMs: step * 1_000,
+                      isPlaying: true,
+                    }),
+                  }),
+                ),
+              );
+              expect(putRes.status).toBe(200);
+            }
+
+            const coalescedRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/sync/events?cursor=${scan.syncCursor}`),
+              ),
+            );
+            expect(coalescedRes.status).toBe(200);
+            const coalescedFeed = yield* decodeSyncEventsResponse(
+              yield* Effect.promise(() => coalescedRes.json()),
+            );
+            const queueEvents = coalescedFeed.events.filter((ev) => ev._tag === "QueueChanged");
+            expect(queueEvents).toHaveLength(1);
+            if (queueEvents[0]?._tag === "QueueChanged") {
+              expect(queueEvents[0].queue.positionMs).toBe(5_000);
+              expect(queueEvents[0].queue.revision).toBe(5);
+            }
+            expect(coalescedFeed.cursor).toBe(coalescedFeed.serverMaxCursor);
+
+            // Subsonic f=xml serialization for getSong, getArtists, getAlbumList2, getPlayQueue.
+            const xmlSongRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/rest/getSong?f=xml&id=${track.id}`),
+              ),
+            );
+            expect(xmlSongRes.status).toBe(200);
+            expect(xmlSongRes.headers.get("content-type")).toContain("application/xml");
+            const xmlSong = yield* Effect.promise(() => xmlSongRes.text());
+            expect(xmlSong).toContain(`<song id="${track.id}"`);
+            expect(xmlSong).toContain(`title="${track.title}"`);
+
+            const xmlArtistsRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/rest/getArtists?f=xml")),
+            );
+            const xmlArtists = yield* Effect.promise(() => xmlArtistsRes.text());
+            expect(xmlArtists).toContain("<artists>");
+            expect(xmlArtists).toContain("<artist ");
+
+            const xmlQueueRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/rest/getPlayQueue?f=xml")),
+            );
+            const xmlQueue = yield* Effect.promise(() => xmlQueueRes.text());
+            expect(xmlQueue).toContain("<playQueue ");
+            expect(xmlQueue).toContain(`<entry id="${track.id}"`);
+
+            // Subsonic scrobble -> records play in listening history.
+            const scrobbleRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(
+                  `http://grace.local/rest/scrobble?f=xml&id=${track.id}&time=1796880099000`,
+                ),
+              ),
+            );
+            expect(scrobbleRes.status).toBe(200);
+            expect(yield* Effect.promise(() => scrobbleRes.text())).toContain('status="ok"');
+
+            const histRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/history?limit=10")),
+            );
+            const hist = yield* decodeListeningHistoryResponse(
+              yield* Effect.promise(() => histRes.json()),
+            );
+            expect(hist.entries).toHaveLength(1);
+            expect(hist.entries[0]?.trackId).toBe(track.id);
+            expect(hist.entries[0]?.lastPlayedAtMs).toBe(1_796_880_099_000);
+
+            // Subsonic stream with format=opus&maxBitRate=128.
+            const subOpusRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(
+                  `http://grace.local/rest/stream?id=${track.id}&format=opus&maxBitRate=128`,
+                ),
+              ),
+            );
+            expect(subOpusRes.status).toBe(200);
+            expect(subOpusRes.headers.get("content-type")).toBe("audio/ogg");
+            const subOpusBytes = new Uint8Array(
+              yield* Effect.promise(() => subOpusRes.arrayBuffer()),
+            );
+            expect(String.fromCharCode(...subOpusBytes.subarray(0, 4))).toBe("OggS");
+
+            // Uncached Opus HEAD returns 200 immediately without transcoding; satisfiable multi-range returns 200 full body.
+            const uncachedHeadRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(
+                  `http://grace.local/api/tracks/${track.id}/stream?format=opus&bitrate=96`,
+                  { method: "HEAD" },
+                ),
+              ),
+            );
+            expect(uncachedHeadRes.status).toBe(200);
+            expect(uncachedHeadRes.headers.get("content-type")).toBe("audio/ogg");
+            expect(uncachedHeadRes.headers.get("accept-ranges")).toBe("bytes");
+            expect(uncachedHeadRes.headers.get("etag")).toBeTruthy();
+
+            const multiRangeRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/tracks/${track.id}/stream`, {
+                  headers: { range: "bytes=0-15, 32-47" },
+                }),
+              ),
+            );
+            expect(multiRangeRes.status).toBe(200);
+            expect((yield* Effect.promise(() => multiRangeRes.arrayBuffer())).byteLength).toBe(
+              track.sizeBytes,
+            );
+          }),
+        (webHandler) => Effect.promise(() => webHandler.dispose()),
+      ),
+  );
+
+  it.effect("skips reading unchanged FLAC files completely on no-op rescans", () =>
+    Effect.gen(function* () {
+      const realFs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tmpDir = yield* realFs.makeTempDirectoryScoped({ prefix: "grace-noop-scan-" });
+      const fixtures = yield* realFs.readDirectory(FIXTURES_TRACKS_DIR);
+      for (const name of fixtures) {
+        const src = path.join(FIXTURES_TRACKS_DIR, name);
+        const info = yield* realFs.stat(src);
+        if (info.type === "File") {
+          yield* realFs.copyFile(src, path.join(tmpDir, name));
+        }
+      }
+
+      let flacOpenCount = 0;
+      let flacReadFileCount = 0;
+      const spyFs: FileSystem.FileSystem = {
+        ...realFs,
+        open: (filePath, options) => {
+          if (filePath.endsWith(".flac")) flacOpenCount += 1;
+          return realFs.open(filePath, options);
+        },
+        readFile: (filePath) => {
+          if (filePath.endsWith(".flac")) flacReadFileCount += 1;
+          return realFs.readFile(filePath);
+        },
+      };
+
+      const scannerTestLayer = LibraryScanner.layer.pipe(
+        Layer.provideMerge(LibraryStore.layer),
+        Layer.provideMerge(
+          Sqlite.makeLayer(
+            { open: (options) => SqliteClient.make(options) },
+            { filename: ":memory:", backgroundMaintenance: false },
+          ),
+        ),
+        Layer.provideMerge(Reactivity.layer),
+        Layer.provideMerge(
+          Layer.succeed(ServerConfig.ServerConfig, {
+            host: "127.0.0.1",
+            port: 0,
+            unixSocket: Option.none(),
+            dbPath: ":memory:",
+            musicDir: tmpDir,
+            webDistDir: Option.none(),
+            version: "0.1.0-test",
+            trustProxyAuth: true,
+            adminGroups: ["admins"],
+            devUser: Option.some("danie"),
+            scanOnStart: false,
+            scanIntervalSec: 0,
+          }),
+        ),
+        Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, spyFs)),
+        Layer.provideMerge(NodeServices.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const scanner = yield* LibraryScanner.LibraryScanner;
+        const firstScan = yield* scanner.scanNow();
+        expect(firstScan.indexedTracks).toBe(2);
+        expect(flacOpenCount).toBe(2);
+        expect(flacReadFileCount).toBe(0);
+
+        flacOpenCount = 0;
+        flacReadFileCount = 0;
+        const secondScan = yield* scanner.scanNow();
+        expect(secondScan.indexedTracks).toBe(0);
+        expect(secondScan.removedTracks).toBe(0);
+        expect(flacOpenCount).toBe(0);
+        expect(flacReadFileCount).toBe(0);
+      }).pipe(Effect.provide(scannerTestLayer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "preserves play position on Subsonic scrobble, rejects missing tracks, and scopes/coalesces sync events",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const danie = yield* store.upsertUser({
+          username: "danie",
+          displayName: "Daniel",
+          role: "admin",
+        });
+        const katt = yield* store.upsertUser({
+          username: "katt",
+          displayName: "Katt",
+          role: "member",
+        });
+
+        const trackA = sampleTrack;
+        const trackB = Track.make({
+          ...sampleTrack,
+          id: TrackId.make("trk_second_note"),
+          title: "Second Note",
+        });
+
+        const baseCursor = yield* store.upsertTrack({
+          track: trackA,
+          filePath: "01-grace-note.flac",
+        });
+        yield* store.upsertTrack({ track: trackA, filePath: "01-grace-note.flac" });
+        yield* store.upsertTrack({ track: trackB, filePath: "02-second-note.flac" });
+        yield* store.removeTrackById(trackB.id);
+
+        yield* store.setFavorite(danie.id, trackA.id, true);
+        yield* store.setFavorite(danie.id, trackA.id, false);
+        yield* store.setFavorite(danie.id, trackA.id, true);
+
+        const danieFeedBeforeKatt = yield* store.listSyncEvents(danie.id, baseCursor - 1, 50);
+        expect(danieFeedBeforeKatt.events.map((ev) => ev._tag)).toEqual([
+          "TrackUpserted",
+          "TrackRemoved",
+          "FavoritesChanged",
+        ]);
+        const danieMaxBeforeKatt = danieFeedBeforeKatt.serverMaxCursor;
+        expect(yield* store.getUserSyncCursor(danie.id)).toBe(danieMaxBeforeKatt);
+
+        // Another user's private events must not advance danie's serverMaxCursor.
+        yield* store.setFavorite(katt.id, trackA.id, true);
+        const danieFeedAfterKatt = yield* store.listSyncEvents(danie.id, danieMaxBeforeKatt, 50);
+        expect(danieFeedAfterKatt.events).toHaveLength(0);
+        expect(danieFeedAfterKatt.serverMaxCursor).toBe(danieMaxBeforeKatt);
+        expect(yield* store.getUserSyncCursor(danie.id)).toBe(danieMaxBeforeKatt);
+        expect(yield* store.getUserSyncCursor(katt.id)).toBeGreaterThan(danieMaxBeforeKatt);
+
+        // Preserving position on Subsonic scrobble without erasing saved positionMs,
+        // and coalescing HistoryChanged events per (user_id, entity_id).
+        const historyCursorBase = yield* store.getUserSyncCursor(danie.id);
+        yield* store.recordPlay(danie.id, {
+          trackId: trackA.id,
+          positionMs: 42_000,
+          playedAtMs: 1_796_880_050_000,
+        });
+        const latestTrackAPlay = yield* store.recordPlay(
+          danie.id,
+          {
+            trackId: trackA.id,
+            positionMs: 0,
+            playedAtMs: 1_796_880_099_000,
+          },
+          { preservePosition: true },
+        );
+        const latestTrackBPlay = yield* store.recordPlay(danie.id, {
+          trackId: trackB.id,
+          positionMs: 12_000,
+          playedAtMs: 1_796_880_120_000,
+        });
+        yield* store.recordPlay(katt.id, {
+          trackId: trackA.id,
+          positionMs: 5_000,
+          playedAtMs: 1_796_880_130_000,
+        });
+
+        const coalescedHistoryFeed = yield* store.listSyncEvents(danie.id, historyCursorBase, 50);
+        const historyEvents = coalescedHistoryFeed.events.filter(
+          (ev) => ev._tag === "HistoryChanged",
+        );
+        expect(historyEvents).toHaveLength(2);
+        expect(historyEvents[0]?.cursor).toBe(latestTrackAPlay.cursor);
+        if (historyEvents[0]?._tag === "HistoryChanged") {
+          expect(historyEvents[0].entry.trackId).toBe(trackA.id);
+          expect(historyEvents[0].entry.playCount).toBe(2);
+        }
+        expect(historyEvents[1]?.cursor).toBe(latestTrackBPlay.cursor);
+        if (historyEvents[1]?._tag === "HistoryChanged") {
+          expect(historyEvents[1].entry.trackId).toBe(trackB.id);
+          expect(historyEvents[1].entry.playCount).toBe(1);
+        }
+
+        const history = yield* store.listHistory(danie.id, 10);
+        expect(history).toHaveLength(2);
+        const histA = history.find((entry) => entry.trackId === trackA.id);
+        expect(histA?.lastPositionMs).toBe(42_000);
+        expect(histA?.playCount).toBe(2);
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
+    "rejects Subsonic scrobble for nonexistent tracks and preserves existing position over HTTP",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(makeTestHttpLayer())),
+        (webHandler) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
+            );
+            const listRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/tracks")),
+            );
+            const list = yield* decodeTrackSearchResponse(
+              yield* Effect.promise(() => listRes.json()),
+            );
+            const track = list.tracks[0];
+            expect(track).toBeDefined();
+            if (track === undefined) return;
+
+            const missingScrobble = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/rest/scrobble?f=json&id=trk_does_not_exist"),
+              ),
+            );
+            expect(missingScrobble.status).toBe(200);
+            const missingPayload = (yield* Effect.promise(() => missingScrobble.json())) as {
+              readonly "subsonic-response": {
+                readonly status: string;
+                readonly error?: { readonly code: number };
+              };
+            };
+            expect(missingPayload["subsonic-response"].status).toBe("failed");
+            expect(missingPayload["subsonic-response"].error?.code).toBe(70);
+
+            yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/history/play", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    trackId: track.id,
+                    positionMs: 55_500,
+                    playedAtMs: 1_796_880_050_000,
+                  }),
+                }),
+              ),
+            );
+            const okScrobble = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(
+                  `http://grace.local/rest/scrobble?f=json&id=${track.id}&time=1796880099000`,
+                ),
+              ),
+            );
+            expect(okScrobble.status).toBe(200);
+            const histRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/history?limit=10")),
+            );
+            const hist = yield* decodeListeningHistoryResponse(
+              yield* Effect.promise(() => histRes.json()),
+            );
+            expect(hist.entries[0]?.lastPositionMs).toBe(55_500);
+            expect(hist.entries[0]?.playCount).toBe(2);
+          }),
+        (webHandler) => Effect.promise(() => webHandler.dispose()),
+      ),
+  );
+
+  it.effect("enforces case-sensitive OpenSubsonic p= password verification", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-subsonic-auth-" });
+      const dbPath = path.join(tmpDir, "grace.sqlite");
+
+      const sqliteLayer = Sqlite.makeLayer(
+        { open: (options) => SqliteClient.make(options) },
+        { filename: dbPath, backgroundMaintenance: false },
+      );
+      const configLayer = Layer.succeed(ServerConfig.ServerConfig, {
+        host: "127.0.0.1",
+        port: 0,
+        unixSocket: Option.none(),
+        dbPath,
+        musicDir: FIXTURES_TRACKS_DIR,
+        webDistDir: Option.none(),
+        version: "0.1.0-test",
+        trustProxyAuth: false,
+        adminGroups: ["admins"],
+        devUser: Option.none(),
+        scanOnStart: false,
+        scanIntervalSec: 0,
+      });
+
+      const servicesLayer = LibraryStore.layer.pipe(
+        Layer.provideMerge(sqliteLayer),
+        Layer.provideMerge(Reactivity.layer),
+        Layer.provideMerge(configLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        yield* store.upsertUser({
+          username: "katt",
+          displayName: "Katt",
+          role: "member",
+          subsonicPassword: "MixedCasePassword123",
+        });
+      }).pipe(Effect.provide(servicesLayer));
+
+      const routerLayer = Main.router.pipe(
+        Layer.provideMerge(
+          Sqlite.makeLayer(
+            { open: (options) => SqliteClient.make(options) },
+            { filename: dbPath, backgroundMaintenance: false },
+          ),
+        ),
+        Layer.provideMerge(Reactivity.layer),
+        Layer.provideMerge(configLayer),
+        Layer.provideMerge(Layer.merge(HttpServer.layerServices, NodeServices.layer)),
+      );
+
+      yield* Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(routerLayer)),
+        (webHandler) =>
+          Effect.gen(function* () {
+            const exactRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/rest/ping?f=json&u=katt&p=MixedCasePassword123"),
+              ),
+            );
+            expect(exactRes.status).toBe(200);
+            const exactJson = (yield* Effect.promise(() => exactRes.json())) as {
+              readonly "subsonic-response": { readonly status: string };
+            };
+            expect(exactJson["subsonic-response"].status).toBe("ok");
+
+            const wrongCaseRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/rest/ping?f=json&u=katt&p=mixedcasepassword123"),
+              ),
+            );
+            expect(wrongCaseRes.status).toBe(200);
+            const wrongCaseJson = (yield* Effect.promise(() => wrongCaseRes.json())) as {
+              readonly "subsonic-response": {
+                readonly status: string;
+                readonly error?: { readonly code: number };
+              };
+            };
+            expect(wrongCaseJson["subsonic-response"].status).toBe("failed");
+            expect(wrongCaseJson["subsonic-response"].error?.code).toBe(40);
+
+            const encExact = `enc:${Buffer.from("MixedCasePassword123", "utf8").toString("hex")}`;
+            const encExactRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/rest/ping?f=json&u=katt&p=${encExact}`),
+              ),
+            );
+            const encExactJson = (yield* Effect.promise(() => encExactRes.json())) as {
+              readonly "subsonic-response": { readonly status: string };
+            };
+            expect(encExactJson["subsonic-response"].status).toBe("ok");
+
+            const encWrongCase = `enc:${Buffer.from("mixedcasepassword123", "utf8").toString("hex")}`;
+            const encWrongCaseRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/rest/ping?f=json&u=katt&p=${encWrongCase}`),
+              ),
+            );
+            const encWrongCaseJson = (yield* Effect.promise(() => encWrongCaseRes.json())) as {
+              readonly "subsonic-response": {
+                readonly status: string;
+                readonly error?: { readonly code: number };
+              };
+            };
+            expect(encWrongCaseJson["subsonic-response"].status).toBe("failed");
+            expect(encWrongCaseJson["subsonic-response"].error?.code).toBe(40);
+          }),
+        (webHandler) => Effect.promise(() => webHandler.dispose()),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("expires verifiedUsersCache after 60s TTL and invalidates on user mutation", () =>
+    Effect.gen(function* () {
+      let getUserCalls = 0;
+      const baseStoreLayer = LibraryStore.layer.pipe(
+        Layer.provideMerge(
+          Sqlite.makeLayer(
+            { open: (options) => SqliteClient.make(options) },
+            { filename: ":memory:", backgroundMaintenance: false },
+          ),
+        ),
+        Layer.provideMerge(Reactivity.layer),
+      );
+
+      const spyStoreLayer = Layer.effect(
+        LibraryStore.LibraryStore,
+        Effect.gen(function* () {
+          const inner = yield* LibraryStore.LibraryStore;
+          return LibraryStore.LibraryStore.of({
+            ...inner,
+            getUserByUsername: (username) => {
+              getUserCalls += 1;
+              return inner.getUserByUsername(username);
+            },
+          });
+        }),
+      ).pipe(Layer.provideMerge(baseStoreLayer));
+
+      const configLayer = Layer.succeed(ServerConfig.ServerConfig, {
+        host: "127.0.0.1",
+        port: 0,
+        unixSocket: Option.none(),
+        dbPath: ":memory:",
+        musicDir: FIXTURES_TRACKS_DIR,
+        webDistDir: Option.none(),
+        version: "0.1.0-test",
+        trustProxyAuth: true,
+        adminGroups: ["admins"],
+        devUser: Option.none(),
+        scanOnStart: false,
+        scanIntervalSec: 0,
+      });
+
+      const testLayer = AuthService.layer.pipe(
+        Layer.provideMerge(spyStoreLayer),
+        Layer.provideMerge(configLayer),
+        Layer.provideMerge(NodeServices.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const auth = yield* AuthService.AuthService;
+        const store = yield* LibraryStore.LibraryStore;
+        const req = HttpServerRequest.fromWeb(
+          new Request("http://grace.local/api/me", {
+            headers: {
+              "remote-user": "katt",
+              "remote-name": "Katt",
+              "remote-groups": "music",
+            },
+          }),
+        );
+
+        yield* auth.authenticateRequest(req);
+        expect(getUserCalls).toBe(1);
+
+        yield* TestClock.adjust("30 seconds");
+        yield* auth.authenticateRequest(req);
+        expect(getUserCalls).toBe(1);
+
+        yield* TestClock.adjust("31 seconds");
+        yield* auth.authenticateRequest(req);
+        expect(getUserCalls).toBe(2);
+
+        yield* store.upsertUser({
+          username: "katt",
+          displayName: "Katt",
+          role: "member",
+        });
+        yield* auth.authenticateRequest(req);
+        expect(getUserCalls).toBe(3);
+      }).pipe(Effect.provide(testLayer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it("emits zero startMs and endMs for every plain unsynced lyric line", () => {
+    const doc = LyricsParser.parseLyricsByFormat(
+      TrackId.make("trk_plain_01"),
+      "plain",
+      "First line of verse\n\nSecond line of verse\r\nThird line of chorus\n",
+    );
+    expect(doc.format).toBe("plain");
+    expect(doc.lines).toHaveLength(3);
+    for (const line of doc.lines) {
+      expect(line.startMs).toBe(0);
+      expect(line.endMs).toBe(0);
+      expect(line.words).toEqual([]);
+    }
+  });
+
+  it.effect(
+    "backfills null audio_updated_at_ms on existing databases and detects size-only audio edits without advancing on sidecar edits",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-audio-updated-" });
+        const dbPath = path.join(tmpDir, "grace.sqlite");
+        const musicDir = path.join(tmpDir, "music");
+        yield* fs.makeDirectory(musicDir, { recursive: true });
+
+        // Simulate a legacy DB that has tracks rows with NULL audio_updated_at_ms.
+        const sqliteOnlyLayer = Sqlite.makeLayer(
+          { open: (options) => SqliteClient.make(options) },
+          { filename: dbPath, backgroundMaintenance: false },
+        ).pipe(Layer.provideMerge(Reactivity.layer), Layer.provideMerge(NodeServices.layer));
+
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            INSERT INTO tracks (
+              id, title, artist, album, duration_ms, size_bytes, codec,
+              has_lyrics, file_path, mtime_ms, updated_at_ms
+            ) VALUES
+              ('trk_legacy_mtime', 'Legacy Mtime', 'Artist', 'Album', 1000, 500, 'flac', 0, 'legacy1.flac', 1700000001000, 1700000009999),
+              ('trk_legacy_nomtime', 'Legacy NoMtime', 'Artist', 'Album', 1000, 500, 'flac', 0, 'legacy2.flac', 0, 1700000005555)
+          `;
+        }).pipe(Effect.provide(sqliteOnlyLayer));
+
+        const reopenedStoreLayer = LibraryStore.layer.pipe(
+          Layer.provideMerge(
+            Sqlite.makeLayer(
+              { open: (options) => SqliteClient.make(options) },
+              { filename: dbPath, backgroundMaintenance: false },
+            ),
+          ),
+          Layer.provideMerge(Reactivity.layer),
+          Layer.provideMerge(NodeServices.layer),
+        );
+
+        yield* Effect.gen(function* () {
+          const store = yield* LibraryStore.LibraryStore;
+          const legacyMtime = yield* store.getTrack(TrackId.make("trk_legacy_mtime"));
+          const legacyNoMtime = yield* store.getTrack(TrackId.make("trk_legacy_nomtime"));
+          expect(Option.isSome(legacyMtime)).toBe(true);
+          expect(Option.isSome(legacyNoMtime)).toBe(true);
+          if (Option.isSome(legacyMtime)) {
+            expect(legacyMtime.value.audioUpdatedAtMs).toBe(1_700_000_001_000);
+          }
+          if (Option.isSome(legacyNoMtime)) {
+            expect(legacyNoMtime.value.audioUpdatedAtMs).toBe(1_700_000_005_555);
+          }
+        }).pipe(Effect.provide(reopenedStoreLayer));
+
+        // Now verify size-only audio edits (same mtimeMs, changed sizeBytes) vs sidecar edits.
+        const flacPath = path.join(musicDir, "01-grace-note.flac");
+        const sidecarPath = path.join(musicDir, "01-grace-note.lrc");
+        yield* fs.copyFile(path.join(FIXTURES_TRACKS_DIR, "01-grace-note.flac"), flacPath);
+        const pinnedTimeSec = 1_700_000_010;
+        NodeFS.utimesSync(flacPath, pinnedTimeSec, pinnedTimeSec);
+
+        const scannerLayer = makeTestServicesLayer({ musicDir });
+        yield* Effect.gen(function* () {
+          const scanner = yield* LibraryScanner.LibraryScanner;
+          const store = yield* LibraryStore.LibraryStore;
+
+          const first = yield* scanner.scanNow();
+          expect(first.indexedTracks).toBe(1);
+          const initial = (yield* store.searchTracks(""))[0]!;
+          const originalStat = NodeFS.statSync(flacPath);
+          const initialAudioUpdatedAt = initial.audioUpdatedAtMs!;
+
+          // Append trailing bytes while restoring exact original mtimeMs.
+          const origBytes = yield* fs.readFile(flacPath);
+          const grown = new Uint8Array(origBytes.length + 128);
+          grown.set(origBytes);
+          yield* fs.writeFile(flacPath, grown);
+          NodeFS.utimesSync(flacPath, pinnedTimeSec, pinnedTimeSec);
+          expect(Math.trunc(NodeFS.statSync(flacPath).mtimeMs)).toBe(
+            Math.trunc(originalStat.mtimeMs),
+          );
+          expect(NodeFS.statSync(flacPath).size).toBe(originalStat.size + 128);
+
+          const afterSizeChange = yield* scanner.scanNow();
+          expect(afterSizeChange.indexedTracks).toBe(1);
+          expect(afterSizeChange.skippedUnchanged).toBe(0);
+
+          const updatedOpt = yield* store.getTrack(initial.id);
+          expect(Option.isSome(updatedOpt)).toBe(true);
+          if (Option.isSome(updatedOpt)) {
+            expect(updatedOpt.value.sizeBytes).toBe(originalStat.size + 128);
+            expect(updatedOpt.value.audioUpdatedAtMs).toBeGreaterThan(initialAudioUpdatedAt);
+
+            // Sidecar edit with unchanged audio mtimeMs and sizeBytes must preserve audioUpdatedAtMs.
+            const bumpedAudioUpdatedAt = updatedOpt.value.audioUpdatedAtMs!;
+            yield* TestClock.adjust("10 millis");
+            yield* fs.writeFileString(sidecarPath, "[00:00.50]Sidecar line\n");
+            const afterSidecar = yield* scanner.scanNow();
+            expect(afterSidecar.indexedTracks).toBe(1);
+
+            const afterSidecarTrack = yield* store.getTrack(initial.id);
+            expect(Option.isSome(afterSidecarTrack)).toBe(true);
+            if (Option.isSome(afterSidecarTrack)) {
+              expect(afterSidecarTrack.value.hasLyrics).toBe(true);
+              expect(afterSidecarTrack.value.audioUpdatedAtMs).toBe(bumpedAudioUpdatedAt);
+            }
+          }
+        }).pipe(Effect.provide(scannerLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "scans libraries exceeding SCAN_BATCH_SIZE in bounded batches with exact summary metrics",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-batch-scan-" });
+        const srcFlac = path.join(FIXTURES_TRACKS_DIR, "01-grace-note.flac");
+        const srcFolderFlac = path.join(FIXTURES_TRACKS_DIR, "02-tau-ceti-dawn.flac");
+        yield* fs.copyFile(
+          path.join(FIXTURES_TRACKS_DIR, "cover.png"),
+          path.join(tmpDir, "cover.png"),
+        );
+
+        const totalFiles = 40;
+        for (let i = 1; i <= totalFiles; i += 1) {
+          const name = `${String(i).padStart(2, "0")}-track.flac`;
+          yield* fs.copyFile(i % 2 === 0 ? srcFlac : srcFolderFlac, path.join(tmpDir, name));
+        }
+        yield* fs.writeFileString(path.join(tmpDir, "01-track.lrc"), "[00:00.00]Batch line 1\n");
+        yield* fs.writeFileString(path.join(tmpDir, "35-track.txt"), "Plain batch lyric\n");
+
+        const layer = makeTestServicesLayer({ musicDir: tmpDir });
+        yield* Effect.gen(function* () {
+          const scanner = yield* LibraryScanner.LibraryScanner;
+          const store = yield* LibraryStore.LibraryStore;
+
+          const first = yield* scanner.scanNow();
+          expect(first.scannedFiles).toBe(totalFiles);
+          expect(first.indexedTracks).toBe(totalFiles);
+          expect(first.skippedUnchanged).toBe(0);
+          expect(first.removedTracks).toBe(0);
+          expect(first.lyricsIndexed).toBe(2);
+          // 20 tracks with embedded covers + 1 folder cover extracted once across batches.
+          expect(first.coversExtracted).toBe(21);
+
+          const stats1 = yield* store.stats();
+          expect(stats1.trackCount).toBe(totalFiles);
+
+          const second = yield* scanner.scanNow();
+          expect(second.scannedFiles).toBe(totalFiles);
+          expect(second.indexedTracks).toBe(0);
+          expect(second.skippedUnchanged).toBe(totalFiles);
+
+          // Remove two tracks (one from batch 1, one from batch 2) and verify cleanup.
+          yield* fs.remove(path.join(tmpDir, "02-track.flac"));
+          yield* fs.remove(path.join(tmpDir, "38-track.flac"));
+          const third = yield* scanner.scanNow();
+          expect(third.scannedFiles).toBe(totalFiles - 2);
+          expect(third.skippedUnchanged).toBe(totalFiles - 2);
+          expect(third.removedTracks).toBe(2);
+
+          const stats3 = yield* store.stats();
+          expect(stats3.trackCount).toBe(totalFiles - 2);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "scopes GET /api/sync serverMaxCursor per user so another user's private events do not advance it",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() =>
+          HttpRouter.toWebHandler(
+            makeTestHttpLayer({ trustProxyAuth: true, devUser: Option.none() }),
+          ),
+        ),
+        (webHandler) =>
+          Effect.gen(function* () {
+            const adminHeaders = {
+              "remote-user": "danie",
+              "remote-name": "Daniel",
+              "remote-groups": "admins",
+            };
+            const kattHeaders = {
+              "remote-user": "katt",
+              "remote-name": "Katt",
+              "remote-groups": "music",
+            };
+
+            const scanRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/scan", {
+                  method: "POST",
+                  headers: adminHeaders,
+                }),
+              ),
+            );
+            expect(scanRes.status).toBe(200);
+            const scan = yield* decodeScanSummary(yield* Effect.promise(() => scanRes.json()));
+
+            const tracksRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/tracks", { headers: adminHeaders }),
+              ),
+            );
+            const tracks = yield* decodeTrackSearchResponse(
+              yield* Effect.promise(() => tracksRes.json()),
+            );
+            const trackId = tracks.tracks[0]!.id;
+
+            // Another user (katt) generates private favorite + queue sync events after the scan.
+            const favRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/tracks/${trackId}/favorite`, {
+                  method: "PUT",
+                  headers: kattHeaders,
+                }),
+              ),
+            );
+            expect(favRes.status).toBe(200);
+
+            const kattQueueRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/queue", {
+                  method: "PUT",
+                  headers: { ...kattHeaders, "content-type": "application/json" },
+                  body: JSON.stringify({
+                    trackIds: [trackId],
+                    currentIndex: 0,
+                    positionMs: 1_500,
+                    isPlaying: true,
+                  }),
+                }),
+              ),
+            );
+            expect(kattQueueRes.status).toBe(200);
+
+            const danieSyncRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/sync?cursor=0&limit=50", {
+                  headers: adminHeaders,
+                }),
+              ),
+            );
+            expect(danieSyncRes.status).toBe(200);
+            const danieDelta = yield* decodeSyncDeltaResponse(
+              yield* Effect.promise(() => danieSyncRes.json()),
+            );
+            expect(danieDelta.cursor).toBe(scan.syncCursor);
+            expect(danieDelta.serverMaxCursor).toBe(scan.syncCursor);
+
+            const kattSyncRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/sync?cursor=0&limit=50", {
+                  headers: kattHeaders,
+                }),
+              ),
+            );
+            expect(kattSyncRes.status).toBe(200);
+            const kattDelta = yield* decodeSyncDeltaResponse(
+              yield* Effect.promise(() => kattSyncRes.json()),
+            );
+            expect(kattDelta.cursor).toBe(scan.syncCursor);
+            expect(kattDelta.serverMaxCursor).toBeGreaterThan(scan.syncCursor);
+
+            // GET /api/stats must also scope syncCursor per authenticated user and avoid ETag collisions.
+            const danieStatsRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/stats", { headers: adminHeaders }),
+              ),
+            );
+            expect(danieStatsRes.status).toBe(200);
+            const danieStats = yield* decodeLibraryStats(
+              yield* Effect.promise(() => danieStatsRes.json()),
+            );
+            expect(danieStats.syncCursor).toBe(scan.syncCursor);
+
+            const kattStatsRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/stats", { headers: kattHeaders }),
+              ),
+            );
+            expect(kattStatsRes.status).toBe(200);
+            const kattStats = yield* decodeLibraryStats(
+              yield* Effect.promise(() => kattStatsRes.json()),
+            );
+            expect(kattStats.syncCursor).toBeGreaterThan(scan.syncCursor);
+            expect(danieStatsRes.headers.get("etag")).not.toBe(kattStatsRes.headers.get("etag"));
+          }),
+        (webHandler) => Effect.promise(() => webHandler.dispose()),
+      ),
+  );
+
+  it.effect(
+    "supports compact playback-state updates via HTTP, durable mutations, and WebSocket with membershipRevision and stale-revision protection",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(makeTestHttpLayer())),
+        (webHandler) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
+            );
+            const listRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/tracks")),
+            );
+            const list = yield* decodeTrackSearchResponse(
+              yield* Effect.promise(() => listRes.json()),
+            );
+            const trackA = list.tracks[0]!;
+            const trackB = list.tracks[1]!;
+
+            // Initial state update before any queue exists -> 409 mismatch.
+            const emptyStateRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/queue/state", {
+                  method: "PATCH",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    baseRevision: 0,
+                    currentIndex: 0,
+                    positionMs: 100,
+                    isPlaying: true,
+                  }),
+                }),
+              ),
+            );
+            expect(emptyStateRes.status).toBe(409);
+
+            // ReplaceQueue creates row with revision=1, membershipRevision=1.
+            const put1Res = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/queue", {
+                  method: "PUT",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    trackIds: [trackA.id, trackB.id],
+                    currentIndex: 0,
+                    positionMs: 500,
+                    isPlaying: true,
+                  }),
+                }),
+              ),
+            );
+            expect(put1Res.status).toBe(200);
+            const q1 = yield* decodePlaybackQueueState(yield* Effect.promise(() => put1Res.json()));
+            expect(q1.revision).toBe(1);
+            expect(q1.membershipRevision).toBe(1);
+
+            // PUT /api/queue with identical trackIds increments revision=2, preserves membershipRevision=1.
+            const put2Res = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/queue", {
+                  method: "PUT",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    trackIds: [trackA.id, trackB.id],
+                    currentIndex: 0,
+                    positionMs: 1_000,
+                    isPlaying: true,
+                  }),
+                }),
+              ),
+            );
+            const q2 = yield* decodePlaybackQueueState(yield* Effect.promise(() => put2Res.json()));
+            expect(q2.revision).toBe(2);
+            expect(q2.membershipRevision).toBe(1);
+
+            const q2StatsRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/stats")),
+            );
+            const q2Stats = yield* decodeLibraryStats(
+              yield* Effect.promise(() => q2StatsRes.json()),
+            );
+
+            // PATCH /api/queue/state matching membershipRevision=1 succeeds, increments revision=3, keeps membershipRevision=1, and returns compact patch (no trackIds).
+            const patchRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/queue/state", {
+                  method: "PATCH",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    baseRevision: 1,
+                    currentIndex: 1,
+                    positionMs: 2_500,
+                    isPlaying: false,
+                  }),
+                }),
+              ),
+            );
+            expect(patchRes.status).toBe(200);
+            const patchText = yield* Effect.promise(() => patchRes.text());
+            expect(Buffer.byteLength(patchText, "utf8")).toBeLessThan(300);
+            const patchJson = JSON.parse(patchText) as Record<string, unknown>;
+            expect("trackIds" in patchJson).toBe(false);
+            const q3 = yield* decodePlaybackQueueStatePatch(patchJson);
+            expect(q3.revision).toBe(3);
+            expect(q3.membershipRevision).toBe(1);
+            expect(q3.currentIndex).toBe(1);
+            expect(q3.positionMs).toBe(2_500);
+            expect(q3.isPlaying).toBe(false);
+
+            // PUT /api/queue/state matching revision=3 succeeds -> revision=4, membershipRevision=1, compact patch.
+            const putStateRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/queue/state", {
+                  method: "PUT",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    baseRevision: 3,
+                    currentIndex: 0,
+                    positionMs: 3_200,
+                    isPlaying: true,
+                  }),
+                }),
+              ),
+            );
+            expect(putStateRes.status).toBe(200);
+            const putStateText = yield* Effect.promise(() => putStateRes.text());
+            expect(Buffer.byteLength(putStateText, "utf8")).toBeLessThan(300);
+            const putStateJson = JSON.parse(putStateText) as Record<string, unknown>;
+            expect("trackIds" in putStateJson).toBe(false);
+            const q4 = yield* decodePlaybackQueueStatePatch(putStateJson);
+            expect(q4.revision).toBe(4);
+            expect(q4.membershipRevision).toBe(1);
+
+            // /api/sync/events after q2 (only QueueStateChanged rows) coalesces to single QueueStateChanged with no trackIds.
+            const patchOnlyEventsRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/sync/events?cursor=${q2Stats.syncCursor}`),
+              ),
+            );
+            expect(patchOnlyEventsRes.status).toBe(200);
+            const patchOnlyFeed = yield* decodeSyncEventsResponse(
+              yield* Effect.promise(() => patchOnlyEventsRes.json()),
+            );
+            const stateEvents = patchOnlyFeed.events.filter(
+              (ev) => ev._tag === "QueueStateChanged",
+            );
+            expect(stateEvents).toHaveLength(1);
+            if (stateEvents[0]?._tag === "QueueStateChanged") {
+              expect(stateEvents[0].state.revision).toBe(4);
+              expect(stateEvents[0].state.membershipRevision).toBe(1);
+              expect(stateEvents[0].state.positionMs).toBe(3_200);
+              expect("trackIds" in stateEvents[0].state).toBe(false);
+            }
+
+            // ReplaceQueue with different trackIds bumps membershipRevision=5.
+            const put3Res = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/queue", {
+                  method: "PUT",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    trackIds: [trackB.id],
+                    currentIndex: 0,
+                    positionMs: 0,
+                    isPlaying: true,
+                  }),
+                }),
+              ),
+            );
+            const q5 = yield* decodePlaybackQueueState(yield* Effect.promise(() => put3Res.json()));
+            expect(q5.revision).toBe(5);
+            expect(q5.membershipRevision).toBe(5);
+
+            // Stale PATCH /api/queue/state with baseRevision=1 returns 409 with current queue.
+            const stalePatchRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/queue/state", {
+                  method: "PATCH",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    baseRevision: 1,
+                    currentIndex: 1,
+                    positionMs: 9_999,
+                    isPlaying: false,
+                  }),
+                }),
+              ),
+            );
+            expect(stalePatchRes.status).toBe(409);
+            const staleBody = (yield* Effect.promise(() => stalePatchRes.json())) as {
+              readonly error: string;
+              readonly queue: unknown;
+            };
+            expect(staleBody.error).toBe("queue revision mismatch");
+            const reconciled = yield* decodePlaybackQueueState(staleBody.queue);
+            expect(reconciled.revision).toBe(5);
+            expect(reconciled.trackIds).toEqual([trackB.id]);
+
+            // Durable mutation QueueMutation.UpdatePlaybackState (valid baseRevision -> applied: true, includes queueMembershipRevision).
+            const mutOkRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/mutations", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    version: 1,
+                    mutationId: "mut_queue_state_ok",
+                    userId: "usr_danie",
+                    issuedAtMs: 1_796_880_000_000,
+                    mutation: {
+                      _tag: "Queue",
+                      mutation: {
+                        _tag: "UpdatePlaybackState",
+                        input: {
+                          baseRevision: 5,
+                          currentIndex: 0,
+                          positionMs: 4_400,
+                          isPlaying: false,
+                        },
+                      },
+                    },
+                  }),
+                }),
+              ),
+            );
+            expect(mutOkRes.status).toBe(200);
+            const receiptOk = yield* decodeMutationReceipt(
+              yield* Effect.promise(() => mutOkRes.json()),
+            );
+            expect(receiptOk.applied).toBe(true);
+            expect(receiptOk.queueRevision).toBe(6);
+            expect(receiptOk.queueMembershipRevision).toBe(5);
+
+            // /api/sync/events across ReplaceQueue (put3Res) + UpdatePlaybackState (mutOkRes) folds into single QueueChanged with updated cursor and state.
+            const foldedEventsRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/sync/events?cursor=${patchOnlyFeed.cursor}`),
+              ),
+            );
+            expect(foldedEventsRes.status).toBe(200);
+            const foldedFeed = yield* decodeSyncEventsResponse(
+              yield* Effect.promise(() => foldedEventsRes.json()),
+            );
+            const foldedQueueEvents = foldedFeed.events.filter(
+              (ev) => ev._tag === "QueueChanged" || ev._tag === "QueueStateChanged",
+            );
+            expect(foldedQueueEvents).toHaveLength(1);
+            expect(foldedQueueEvents[0]?._tag).toBe("QueueChanged");
+            if (foldedQueueEvents[0]?._tag === "QueueChanged") {
+              expect(foldedQueueEvents[0].cursor).toBe(receiptOk.cursor);
+              expect(foldedQueueEvents[0].queue.trackIds).toEqual([trackB.id]);
+              expect(foldedQueueEvents[0].queue.revision).toBe(6);
+              expect(foldedQueueEvents[0].queue.membershipRevision).toBe(5);
+              expect(foldedQueueEvents[0].queue.positionMs).toBe(4_400);
+              expect(foldedQueueEvents[0].queue.isPlaying).toBe(false);
+            }
+
+            // Durable mutation QueueMutation.UpdatePlaybackState (stale baseRevision -> applied: false, includes queueMembershipRevision).
+            const mutStaleRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/mutations", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    version: 1,
+                    mutationId: "mut_queue_state_stale",
+                    userId: "usr_danie",
+                    issuedAtMs: 1_796_880_001_000,
+                    mutation: {
+                      _tag: "Queue",
+                      mutation: {
+                        _tag: "UpdatePlaybackState",
+                        input: {
+                          baseRevision: 1,
+                          currentIndex: 0,
+                          positionMs: 12_345,
+                          isPlaying: true,
+                        },
+                      },
+                    },
+                  }),
+                }),
+              ),
+            );
+            expect(mutStaleRes.status).toBe(200);
+            const receiptStale = yield* decodeMutationReceipt(
+              yield* Effect.promise(() => mutStaleRes.json()),
+            );
+            expect(receiptStale.applied).toBe(false);
+            expect(receiptStale.queueRevision).toBe(6);
+            expect(receiptStale.queueMembershipRevision).toBe(5);
+
+            // Durable mutation QueueMutation.ReplaceQueue includes queueMembershipRevision on both initial apply and idempotent replay.
+            const replaceEnvelope = {
+              version: 1,
+              mutationId: "mut_queue_replace_1",
+              userId: "usr_danie",
+              issuedAtMs: 1_796_880_002_000,
+              mutation: {
+                _tag: "Queue",
+                mutation: {
+                  _tag: "ReplaceQueue",
+                  input: {
+                    trackIds: [trackA.id, trackB.id],
+                    currentIndex: 1,
+                    positionMs: 750,
+                    isPlaying: true,
+                  },
+                },
+              },
+            };
+            const mutReplaceRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/mutations", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(replaceEnvelope),
+                }),
+              ),
+            );
+            expect(mutReplaceRes.status).toBe(200);
+            const receiptReplace = yield* decodeMutationReceipt(
+              yield* Effect.promise(() => mutReplaceRes.json()),
+            );
+            expect(receiptReplace.applied).toBe(true);
+            expect(receiptReplace.queueRevision).toBe(7);
+            expect(receiptReplace.queueMembershipRevision).toBe(7);
+
+            const mutReplaceReplayRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/mutations", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(replaceEnvelope),
+                }),
+              ),
+            );
+            expect(mutReplaceReplayRes.status).toBe(200);
+            const receiptReplaceReplay = yield* decodeMutationReceipt(
+              yield* Effect.promise(() => mutReplaceReplayRes.json()),
+            );
+            expect(receiptReplaceReplay.applied).toBe(false);
+            expect(receiptReplaceReplay.cursor).toBe(receiptReplace.cursor);
+            expect(receiptReplaceReplay.queueRevision).toBe(7);
+            expect(receiptReplaceReplay.queueMembershipRevision).toBe(7);
+
+            // /api/sync/events from cursor=0 across ReplaceQueue + QueueStateChanged + newer ReplaceQueue supersedes earlier queue events.
+            const supersedeFeedRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/sync/events?cursor=0")),
+            );
+            expect(supersedeFeedRes.status).toBe(200);
+            const supersedeFeed = yield* decodeSyncEventsResponse(
+              yield* Effect.promise(() => supersedeFeedRes.json()),
+            );
+            const supersededQueueEvents = supersedeFeed.events.filter(
+              (ev) => ev._tag === "QueueChanged" || ev._tag === "QueueStateChanged",
+            );
+            expect(supersededQueueEvents).toHaveLength(1);
+            expect(supersededQueueEvents[0]?._tag).toBe("QueueChanged");
+            if (supersededQueueEvents[0]?._tag === "QueueChanged") {
+              expect(supersededQueueEvents[0].cursor).toBe(receiptReplace.cursor);
+              expect(supersededQueueEvents[0].queue.revision).toBe(7);
+              expect(supersededQueueEvents[0].queue.membershipRevision).toBe(7);
+            }
+
+            const afterMutQueueRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/queue")),
+            );
+            const afterMutQueue = yield* decodePlaybackQueueState(
+              yield* Effect.promise(() => afterMutQueueRes.json()),
+            );
+            expect(afterMutQueue.revision).toBe(7);
+            expect(afterMutQueue.membershipRevision).toBe(7);
+            expect(afterMutQueue.positionMs).toBe(750);
+          }),
+        (webHandler) => Effect.promise(() => webHandler.dispose()),
+      ),
+  );
+
+  it.live(
+    "handles WsClientMessage.UpdatePlaybackState over WebSocket and reconciles stale revisions",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const serverLayer = HttpRouter.serve(Main.router, { disableLogger: true }).pipe(
+            Layer.provideMerge(
+              NodeHttpServer.layer(() => NodeHttp.createServer(), { host: "127.0.0.1", port: 0 }),
+            ),
+            Layer.provideMerge(
+              Sqlite.makeLayer(
+                { open: (options) => SqliteClient.make(options) },
+                { filename: ":memory:", backgroundMaintenance: false },
+              ),
+            ),
+            Layer.provideMerge(Reactivity.layer),
+            Layer.provideMerge(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                host: "127.0.0.1",
+                port: 0,
+                unixSocket: Option.none(),
+                dbPath: ":memory:",
+                musicDir: FIXTURES_TRACKS_DIR,
+                webDistDir: Option.none(),
+                version: "0.1.0-test",
+                trustProxyAuth: true,
+                adminGroups: ["admins"],
+                devUser: Option.some("danie"),
+                scanOnStart: false,
+                scanIntervalSec: 0,
+              }),
+            ),
+            Layer.provideMerge(NodeServices.layer),
+          );
+
+          const ctx = yield* Layer.build(serverLayer);
+          const httpServer = yield* Effect.service(HttpServer.HttpServer).pipe(Effect.provide(ctx));
+          const scanner = yield* Effect.service(LibraryScanner.LibraryScanner).pipe(
+            Effect.provide(ctx),
+          );
+          const store = yield* Effect.service(LibraryStore.LibraryStore).pipe(Effect.provide(ctx));
+          const address = httpServer.address;
+          if (address._tag !== "InetAddressV4" && address._tag !== "InetAddressV6") {
+            return yield* Effect.die(new Error(`Expected Inet address, got ${address._tag}`));
+          }
+          const wsUrl = `ws://127.0.0.1:${address.port}/api/ws`;
+
+          // Seed user, library, and initial queue.
+          const user = yield* store.upsertUser({
+            username: "danie",
+            displayName: "Daniel",
+            role: "admin",
+          });
+          yield* scanner.scanNow();
+          const tracks = yield* store.searchTracks("");
+          const trackId = tracks[0]!.id;
+          const initialQueue = yield* store.saveQueue(user.id, {
+            trackIds: [trackId],
+            currentIndex: 0,
+            positionMs: 500,
+            isPlaying: true,
+          });
+          expect(initialQueue.revision).toBe(1);
+          expect(initialQueue.membershipRevision).toBe(1);
+
+          const wsResults = yield* Effect.callback<ReadonlyArray<string>, string>((resume) => {
+            const received: Array<string> = [];
+            const ws = new WebSocket(wsUrl);
+            ws.addEventListener("message", (event) => {
+              const text = String(event.data);
+              received.push(text);
+              if (received.length === 1) {
+                ws.send(
+                  JSON.stringify({
+                    _tag: "UpdatePlaybackState",
+                    input: {
+                      baseRevision: 1,
+                      currentIndex: 0,
+                      positionMs: 2_200,
+                      isPlaying: false,
+                    },
+                  }),
+                );
+              } else if (received.length === 2) {
+                ws.send(
+                  JSON.stringify({
+                    _tag: "UpdatePlaybackState",
+                    input: {
+                      baseRevision: 99,
+                      currentIndex: 0,
+                      positionMs: 9_999,
+                      isPlaying: true,
+                    },
+                  }),
+                );
+              } else if (received.length >= 3) {
+                ws.close();
+                resume(Effect.succeed(received));
+              }
+            });
+            ws.addEventListener("error", () => {
+              resume(Effect.fail("WebSocket client error"));
+            });
+            return Effect.sync(() => {
+              ws.close();
+            });
+          }).pipe(Effect.timeout("5 seconds"));
+
+          const hello = yield* decodeWsServerMessage(JSON.parse(wsResults[0]!));
+          expect(hello._tag).toBe("Hello");
+          if (hello._tag === "Hello") {
+            expect(hello.queue.revision).toBe(1);
+            expect(hello.queue.membershipRevision).toBe(1);
+          }
+
+          const rawUpdated = JSON.parse(wsResults[1]!) as Record<string, unknown>;
+          expect(Buffer.byteLength(wsResults[1]!, "utf8")).toBeLessThan(300);
+          const updated = yield* decodeWsServerMessage(rawUpdated);
+          expect(updated._tag).toBe("QueueStateUpdated");
+          if (updated._tag === "QueueStateUpdated") {
+            expect("trackIds" in updated.state).toBe(false);
+            expect(updated.state.revision).toBe(2);
+            expect(updated.state.membershipRevision).toBe(1);
+            expect(updated.state.positionMs).toBe(2_200);
+            expect(updated.state.isPlaying).toBe(false);
+          }
+
+          const reconciled = yield* decodeWsServerMessage(JSON.parse(wsResults[2]!));
+          expect(reconciled._tag).toBe("QueueUpdated");
+          if (reconciled._tag === "QueueUpdated") {
+            expect(reconciled.queue.revision).toBe(2);
+            expect(reconciled.queue.membershipRevision).toBe(1);
+            expect(reconciled.queue.positionMs).toBe(2_200);
+          }
+        }),
       ),
   );
 });

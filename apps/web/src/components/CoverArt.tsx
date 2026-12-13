@@ -8,17 +8,27 @@ function sky(seed: string) {
   return seed === "Grace" ? 232 : (hash & 65535) % 360;
 }
 
-export function CoverArt({ track, large = false }: { track?: Track | undefined; large?: boolean }) {
+export function CoverArt({
+  track,
+  large = false,
+  size,
+}: {
+  track?: Track | undefined;
+  large?: boolean;
+  size?: number;
+}) {
   const [failed, setFailed] = useState<string>();
   const id = useId();
   const hash = track?.coverHash;
+  const targetWidth = (size ?? (large ? 512 : 46)) <= 96 ? 128 : 512;
   if (hash && hash !== failed)
     return (
       <img
         className="grace-thumb"
         alt=""
         loading={large ? "eager" : "lazy"}
-        src={`/api/covers/${encodeURIComponent(hash)}`}
+        decoding="async"
+        src={`/api/covers/${encodeURIComponent(hash)}?w=${targetWidth}`}
         onError={() => setFailed(hash)}
       />
     );

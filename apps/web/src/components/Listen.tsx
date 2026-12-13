@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   Download,
+  Ellipsis,
   Heart,
   ListMusic,
   MessageSquareText,
@@ -21,13 +22,25 @@ import { Scrubber } from "./ui/Scrubber.tsx";
 export type Page = "Collection" | "Lyrics" | "Queue" | "Offline" | "Playback settings" | "Search";
 export type Surface = { state: GracePlayerState; open: (page: Page) => void };
 
-export function Pin({ state, track }: { state: GracePlayerState; track: Track }) {
+export function Pin({
+  state,
+  track,
+  className,
+}: {
+  state: GracePlayerState;
+  track: Track;
+  className?: string;
+}) {
   const pinned = state.pinned.has(track.id);
   const pending = state.pinning.has(track.id);
-  const label = pending ? "Updating pin" : pinned ? "Remove offline pin" : "Pin offline";
+  const label = pending
+    ? `Cancel offline download for ${track.title} by ${track.artist}`
+    : pinned
+      ? `Remove ${track.title} by ${track.artist} from offline`
+      : `Download ${track.title} by ${track.artist} for offline`;
   return (
     <button
-      className={pinned ? "mint" : ""}
+      className={(pinned ? "mint" : "pin-unpinned") + (className ? " " + className : "")}
       aria-label={label}
       title={label}
       disabled={pending}
@@ -57,16 +70,17 @@ function Timeline({ track, state }: { track: Track; state: GracePlayerState }) {
     : track.durationMs;
   const position = state.currentTrack ? clock.positionMs : 0;
   const pinned = state.pinned.has(track.id);
+  const hasDuration = duration > 0;
   return (
     <div className="timeline">
       <Scrubber
         label="Seek"
-        max={duration}
+        max={hasDuration ? duration : 0}
         value={position}
-        disabled={!state.currentTrack}
+        disabled={!state.currentTrack || !hasDuration}
         alwaysShowThumb
         step={1000}
-        valueText={formatDuration(position)}
+        valueText={hasDuration ? formatDuration(position) : "--:--"}
         formatTooltip={formatDuration}
         onChange={(ms) => player.seekTo(ms)}
       />
@@ -82,7 +96,7 @@ function Timeline({ track, state }: { track: Track; state: GracePlayerState }) {
             .filter(Boolean)
             .join(" · ")}
         </span>
-        <time>{formatDuration(duration)}</time>
+        <time>{hasDuration ? formatDuration(duration) : "--:--"}</time>
       </div>
     </div>
   );
@@ -96,6 +110,7 @@ export function Listen({
   page,
   onAlbum,
   onArtist,
+  onActions,
 }: Surface & {
   full: boolean;
   mobile: boolean;
@@ -103,6 +118,7 @@ export function Listen({
   page: Page | null;
   onAlbum: (track: Track) => void;
   onArtist: (track: Track) => void;
+  onActions?: (track: Track) => void;
 }) {
   const origin = useRef<number | null>(null);
   const swiped = useRef(false);
@@ -118,17 +134,32 @@ export function Listen({
       : void player.playFromList(state.tracks, 1 + offset);
   const favorite = track && state.favoriteIds.has(track.id);
   const calmMobileListen = mobile && !full;
+  const showFullBar = mobile && full;
   const speed = state.audio.playbackRate;
-  const speedLabel = Number.isInteger(speed) ? `${speed}×` : `${speed}×`;
+  const speedLabel = `${speed}×`;
 
   return (
     <section className="listen" aria-label="Listening sleeve">
-      <div className="record">
-        {full && (
+      <div className={"record" + (calmMobileListen ? " calm-listen" : "")}>
+        {mobile && <h1 className="sr-only">{full ? "Now Playing" : "Listen"}</h1>}
+        {!mobile && (
+          <div className="spread now-playing-head">
+            <h2>Now Playing</h2>
+            {track && onActions && (
+              <button
+                aria-label={`More actions for ${track.title} by ${track.artist}`}
+                onClick={() => onActions(track)}
+              >
+                <Ellipsis />
+              </button>
+            )}
+          </div>
+        )}
+        {showFullBar && (
           <div className="spread full-bar">
-            <button className="back" onClick={() => onFull(false)}>
+            <button className="back" aria-label="Now Playing, back" onClick={() => onFull(false)}>
               <ArrowLeft />
-              Now Playing
+              <span>Now Playing</span>
             </button>
             <div className="full-bar-actions">
               <button aria-label="Lyrics" onClick={() => open("Lyrics")}>
@@ -143,7 +174,23 @@ export function Listen({
         <div className="sleeves">
           <button
             disabled={!track}
-            aria-label={full ? "Open album" : "Now Playing"}
+            aria-label={
+              track
+                ? calmMobileListen
+                  ? `Now Playing: ${track.title}`
+                  : `Open album: ${track.album}`
+                : "No track loaded"
+            }
+            aria-keyshortcuts="ArrowLeft ArrowRight"
+            onKeyDown={(event) => {
+              if (event.key === "ArrowRight" && next) {
+                event.preventDefault();
+                skipTo(0);
+              } else if (event.key === "ArrowLeft" && state.queueIndex > 0) {
+                event.preventDefault();
+                void player.playQueueAt(state.queueIndex - 1);
+              }
+            }}
             onPointerDown={(event) => {
               swiped.current = false;
               origin.current = event.clientX;
@@ -163,16 +210,25 @@ export function Listen({
             }}
             onClick={(event) => {
               if (event.detail && swiped.current) return;
-              if (full && track) onAlbum(track);
-              else onFull(true);
+              if (calmMobileListen) onFull(true);
+              else if (track) onAlbum(track);
             }}
           >
             <CoverArt track={track} large />
           </button>
-          {!full && next && (
+          {calmMobileListen && next && (
             <button
               className="peek"
               aria-label={"Play next: " + next.title}
+              onFocus={(event) =>
+                event.currentTarget.scrollIntoView({
+                  block: "nearest",
+                  inline: "nearest",
+                  behavior: matchMedia("(prefers-reduced-motion: reduce)").matches
+                    ? "instant"
+                    : "smooth",
+                })
+              }
               onClick={() => skipTo(0)}
             >
               <CoverArt track={next} large />
@@ -182,12 +238,13 @@ export function Listen({
         {track ? (
           <>
             <div className="spread titleline">
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <button
                   className="song"
+                  title={track.title}
                   onClick={() => (calmMobileListen ? onFull(true) : onAlbum(track))}
                 >
-                  {track.title}
+                  <span className="song-text">{track.title}</span>
                 </button>
                 <button className="artist" onClick={() => onArtist(track)}>
                   {track.artist}
@@ -225,14 +282,25 @@ export function Listen({
                   >
                     <SkipForward fill="currentColor" />
                   </button>
-                  <button
-                    aria-label="Playback settings"
-                    title="Playback settings"
-                    aria-current={page === "Playback settings" ? "page" : undefined}
-                    onClick={() => open("Playback settings")}
-                  >
-                    <SlidersHorizontal />
-                  </button>
+                  {mobile ? (
+                    <button
+                      aria-label="Queue"
+                      title="Queue"
+                      aria-current={page === "Queue" ? "page" : undefined}
+                      onClick={() => open("Queue")}
+                    >
+                      <ListMusic />
+                    </button>
+                  ) : (
+                    <button
+                      aria-label="Playback settings"
+                      title="Playback settings"
+                      aria-current={page === "Playback settings" ? "page" : undefined}
+                      onClick={() => open("Playback settings")}
+                    >
+                      <SlidersHorizontal />
+                    </button>
+                  )}
                 </div>
                 {!mobile && (
                   <nav className="pill-nav" aria-label="Player destinations">
@@ -282,7 +350,7 @@ export function Listen({
                     <strong>{item.title}</strong>
                     <small>{item.artist}</small>
                   </span>
-                  <time>{formatDuration(item.durationMs)}</time>
+                  <time>{item.durationMs > 0 ? formatDuration(item.durationMs) : "--:--"}</time>
                 </button>
               ))
             )}

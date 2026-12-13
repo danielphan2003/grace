@@ -2,9 +2,14 @@
 import { DEFAULT_PREFETCH_BYTE_BUDGET } from "@grace/domain";
 import type { Track, TrackId } from "@grace/contracts";
 
-import type { OpfsAudioCache } from "./OpfsCache.ts";
+import { audioRevisionOf } from "./Catalog.ts";
+import { getNetworkProfile, isPrivateOrLocalOrigin, type OpfsAudioCache } from "./OpfsCache.ts";
 
 export type ReplayGainMode = "track" | "album" | "off";
+
+const DESKTOP_PCM_BYTE_BUDGET = 160 * 1024 * 1024;
+const LOOKAHEAD_PLAYBACK_THRESHOLD_MS = 15_000;
+const LOOKAHEAD_COMMIT_WINDOW_MS = 30_000;
 
 export interface AudioEngineSnapshot {
   readonly isPlaying: boolean;
@@ -36,10 +41,28 @@ const computeLinearGain = (gainDb: number, peak: number | undefined, volume: num
   return Math.max(0, Math.min(2, linear * volume));
 };
 
+const codecMimeType = (track: Track, isOpus: boolean): string => {
+  if (isOpus || track.codec === "opus") return "audio/ogg";
+  switch (track.codec) {
+    case "flac":
+      return "audio/flac";
+    case "mp3":
+      return "audio/mpeg";
+    case "aac":
+    case "alac":
+      return "audio/mp4";
+    case "wav":
+      return "audio/wav";
+  }
+};
+
 export class WebAudioEngine {
   private readonly cache: OpfsAudioCache;
   private readonly onSnapshot: (snapshot: AudioEngineSnapshot) => void;
   private readonly onTrackEndedAdvance: () => void;
+  private readonly getStreamUrl: (track: Track) => string;
+  private readonly getLookaheadUrl: ((track: Track) => string) | undefined;
+  private readonly onTranscodeFallback: (() => void) | undefined;
 
   private ctx: AudioContext | null = null;
   private gainNode: GainNode | null = null;
@@ -57,12 +80,65 @@ export class WebAudioEngine {
   private replayGainMode: ReplayGainMode = "track";
   private errorMessage: string | null = null;
   private playGeneration = 0;
+  private loadAbort: AbortController | null = null;
   private lookahead: AbortController | null = null;
+  private lookaheadTimer: ReturnType<typeof setTimeout> | null = null;
+  private mediaCommitTimer: ReturnType<typeof setTimeout> | null = null;
   private nextTrack: Track | undefined;
   private scheduled: { source: AudioBufferSourceNode; start: number } | null = null;
+  private activeMedia: {
+    readonly trackId: TrackId;
+    readonly audio: HTMLAudioElement;
+    readonly objectUrl: string | null;
+    readonly cleanup: () => void;
+  } | null = null;
+  private nextMedia: {
+    readonly trackId: TrackId;
+    readonly audio: HTMLAudioElement;
+    readonly objectUrl: string | null;
+  } | null = null;
+
+  private getDecodedPcmBudgetBytes(): number {
+    if (typeof navigator !== "undefined" && navigator.maxTouchPoints === 0) {
+      return DESKTOP_PCM_BYTE_BUDGET;
+    }
+    return DEFAULT_PREFETCH_BYTE_BUDGET;
+  }
+
+  private exceedsDecodedPcmBudget(track: Track): boolean {
+    if (track.durationMs <= 0) return true;
+    const sampleRate = this.ctx?.sampleRate ?? track.sampleRateHz ?? 48_000;
+    return (track.durationMs / 1_000) * sampleRate * 2 * 4 > this.getDecodedPcmBudgetBytes();
+  }
+
+  private disposeMedia(
+    media: {
+      readonly audio: HTMLAudioElement;
+      readonly objectUrl: string | null;
+      readonly cleanup?: () => void;
+    } | null,
+  ): void {
+    if (!media) return;
+    media.cleanup?.();
+    try {
+      media.audio.pause();
+      media.audio.removeAttribute?.("src");
+      media.audio.load?.();
+    } catch {
+      // Ignore teardown errors on synthetic audio elements.
+    }
+    if (media.objectUrl !== null) {
+      URL.revokeObjectURL(media.objectUrl);
+    }
+  }
+
   private unschedule() {
     if (!this.scheduled) return;
-    this.scheduled.source.stop();
+    try {
+      this.scheduled.source.stop();
+    } catch {
+      // Scheduled source may have already finished or never started.
+    }
     this.scheduled.source.disconnect();
     this.scheduled = null;
   }
@@ -82,19 +158,45 @@ export class WebAudioEngine {
   }
   reset(track?: Track, positionMs = 0) {
     this.pause();
+    this.loadAbort?.abort();
+    this.loadAbort = null;
     this.invalidateLookahead();
+    this.disposeMedia(this.activeMedia);
+    this.activeMedia = null;
     this.currentBuffer = null;
     this.currentTrack = track;
     this.errorMessage = null;
     this.offsetSec = positionMs / 1000;
+    if (this.ctx !== null) {
+      this.scheduleIdleSuspend();
+    }
     this.updateMediaSession(track);
     this.emit();
   }
+  private clearLookaheadTimer(): void {
+    if (this.lookaheadTimer !== null) {
+      clearTimeout(this.lookaheadTimer);
+      this.lookaheadTimer = null;
+    }
+  }
+  private clearMediaCommitTimer(): void {
+    if (this.mediaCommitTimer !== null) {
+      clearTimeout(this.mediaCommitTimer);
+      this.mediaCommitTimer = null;
+    }
+  }
+  private clearLookaheadTimers(): void {
+    this.clearLookaheadTimer();
+    this.clearMediaCommitTimer();
+  }
   private stopLookahead() {
+    this.clearLookaheadTimers();
     this.unschedule();
     this.lookahead?.abort();
     this.lookahead = null;
     this.nextBuffer = null;
+    this.disposeMedia(this.nextMedia);
+    this.nextMedia = null;
   }
   invalidateLookahead() {
     this.stopLookahead();
@@ -106,10 +208,23 @@ export class WebAudioEngine {
     cache: OpfsAudioCache,
     onSnapshot: (snapshot: AudioEngineSnapshot) => void,
     onTrackEndedAdvance: () => void,
+    getStreamUrl: (track: Track) => string = (track) =>
+      `/api/tracks/${encodeURIComponent(track.id)}/stream`,
+    getLookaheadUrl?: (track: Track) => string,
+    onTranscodeFallback?: () => void,
   ) {
     this.cache = cache;
     this.onSnapshot = onSnapshot;
     this.onTrackEndedAdvance = onTrackEndedAdvance;
+    this.getStreamUrl = getStreamUrl;
+    this.getLookaheadUrl = getLookaheadUrl;
+    this.onTranscodeFallback = onTranscodeFallback;
+  }
+
+  clearError(): void {
+    if (this.errorMessage === null) return;
+    this.errorMessage = null;
+    this.emit();
   }
 
   private ensureContext(): AudioContext {
@@ -127,9 +242,12 @@ export class WebAudioEngine {
       this.replayGainMode === "album"
         ? (this.currentTrack?.replayGainAlbumPeak ?? this.currentTrack?.replayGainTrackPeak)
         : (this.currentTrack?.replayGainTrackPeak ?? this.currentTrack?.replayGainAlbumPeak);
+    const linear = computeLinearGain(gainDb, peak, this.volume);
     if (this.gainNode !== null && this.ctx !== null) {
-      const linear = computeLinearGain(gainDb, peak, this.volume);
       this.gainNode.gain.setTargetAtTime(linear, this.ctx.currentTime, 0.015);
+    }
+    if (this.activeMedia !== null) {
+      this.activeMedia.audio.volume = Math.max(0, Math.min(1, linear));
     }
     return gainDb;
   }
@@ -146,7 +264,12 @@ export class WebAudioEngine {
       album: track.album,
       artwork:
         track.coverHash !== undefined
-          ? [{ src: `/api/covers/${track.coverHash}`, sizes: "512x512", type: "image/png" }]
+          ? [
+              {
+                src: `/api/covers/${encodeURIComponent(track.coverHash)}?w=512`,
+                sizes: "512x512",
+              },
+            ]
           : [],
     });
     navigator.mediaSession.playbackState = this.isPlaying ? "playing" : "paused";
@@ -189,10 +312,23 @@ export class WebAudioEngine {
   }
 
   getLoadedTrackId(): TrackId | null {
-    return this.currentBuffer !== null ? (this.currentTrack?.id ?? null) : null;
+    return this.currentBuffer !== null || this.activeMedia !== null
+      ? (this.currentTrack?.id ?? null)
+      : null;
   }
 
   getPositionMs(): number {
+    if (this.activeMedia !== null) {
+      const durationSec =
+        Number.isFinite(this.activeMedia.audio.duration) && this.activeMedia.audio.duration > 0
+          ? this.activeMedia.audio.duration
+          : (this.currentTrack?.durationMs ?? 0) / 1_000;
+      const rawSec = Number.isFinite(this.activeMedia.audio.currentTime)
+        ? this.activeMedia.audio.currentTime
+        : this.offsetSec;
+      const rawMs = Math.max(0, Math.round(rawSec * 1_000));
+      return durationSec > 0 ? Math.min(Math.round(durationSec * 1_000), rawMs) : rawMs;
+    }
     if (this.currentBuffer === null) return Math.round(this.offsetSec * 1_000);
     if (!this.isPlaying || this.ctx === null) {
       return Math.min(
@@ -207,21 +343,31 @@ export class WebAudioEngine {
     );
   }
 
+  private getCurrentDurationMs(): number {
+    if (this.currentBuffer !== null) {
+      return Math.round(this.currentBuffer.duration * 1_000);
+    }
+    if (
+      this.activeMedia !== null &&
+      Number.isFinite(this.activeMedia.audio.duration) &&
+      this.activeMedia.audio.duration > 0
+    ) {
+      return Math.round(this.activeMedia.audio.duration * 1_000);
+    }
+    return this.currentTrack?.durationMs ?? 0;
+  }
+
   getSnapshot(): AudioEngineSnapshot {
-    const durationMs =
-      this.currentBuffer !== null
-        ? Math.round(this.currentBuffer.duration * 1_000)
-        : (this.currentTrack?.durationMs ?? 0);
     return {
       isPlaying: this.isPlaying,
       isLoading: this.isLoading,
       positionMs: this.getPositionMs(),
-      durationMs,
+      durationMs: this.getCurrentDurationMs(),
       volume: this.volume,
       playbackRate: this.playbackRate,
       replayGainMode: this.replayGainMode,
       appliedGainDb: computeReplayGainDb(this.currentTrack, this.replayGainMode),
-      gaplessArmedTrackId: this.nextBuffer?.trackId ?? null,
+      gaplessArmedTrackId: this.nextBuffer?.trackId ?? this.nextMedia?.trackId ?? null,
       errorMessage: this.errorMessage,
     };
   }
@@ -237,11 +383,16 @@ export class WebAudioEngine {
     }
   }
 
-  private scheduleSuspendWhenIdle(): void {
+  private scheduleIdleSuspend(): void {
     this.clearSuspendTimer();
+    if (this.ctx === null || this.ctx.state !== "running") return;
     this.suspendTimer = setTimeout(() => {
       this.suspendTimer = null;
-      if (!this.isPlaying && this.ctx !== null && this.ctx.state === "running") {
+      if (
+        (!this.isPlaying || this.activeMedia !== null) &&
+        this.ctx !== null &&
+        this.ctx.state === "running"
+      ) {
         void this.ctx.suspend().catch(() => undefined);
       }
     }, 1_500);
@@ -254,12 +405,27 @@ export class WebAudioEngine {
 
     this.stopCurrentSource();
 
+    // Guard against throttled background tabs where a scheduled source already ended before JS resumed.
+    let activeScheduled = scheduled;
+    if (
+      activeScheduled !== null &&
+      ctx.currentTime >= activeScheduled.start + this.currentBuffer.duration / this.playbackRate
+    ) {
+      try {
+        activeScheduled.source.stop();
+      } catch {
+        // Scheduled source already finished while tab was throttled.
+      }
+      activeScheduled.source.disconnect();
+      activeScheduled = null;
+    }
+
     const clampedOffset = Math.max(
       0,
       Math.min(offsetSec, Math.max(0, this.currentBuffer.duration - 0.01)),
     );
-    const source = scheduled?.source ?? ctx.createBufferSource();
-    if (!scheduled) {
+    const source = activeScheduled?.source ?? ctx.createBufferSource();
+    if (!activeScheduled) {
       source.buffer = this.currentBuffer;
       source.playbackRate.value = this.playbackRate;
       if (this.gainNode !== null) {
@@ -275,11 +441,12 @@ export class WebAudioEngine {
       "ended",
       () => {
         if (this.playGeneration !== gen || !this.isPlaying) return;
+        this.clearLookaheadTimers();
         this.isPlaying = false;
         this.offsetSec = this.currentBuffer?.duration ?? 0;
         this.currentSource = null;
         source.disconnect();
-        this.scheduleSuspendWhenIdle();
+        this.scheduleIdleSuspend();
         this.updateMediaSession(this.currentTrack);
         this.emit();
         this.onTrackEndedAdvance();
@@ -288,33 +455,193 @@ export class WebAudioEngine {
     );
 
     this.offsetSec = clampedOffset;
-    this.startedAtCtxSec = scheduled?.start ?? ctx.currentTime;
+    this.startedAtCtxSec = activeScheduled?.start ?? ctx.currentTime;
     this.isPlaying = true;
     this.currentSource = source;
     if (ctx.state === "suspended")
       void ctx.resume().catch(() => {
         if (this.currentSource === source) this.pause();
       });
-    if (!scheduled) source.start(0, clampedOffset);
+    if (!activeScheduled) source.start(0, clampedOffset);
     this.updateMediaSession(this.currentTrack);
     this.emit();
   }
 
+  private async startMediaFallback(
+    track: Track,
+    startPositionMs: number,
+    gen: number,
+    preloaded: {
+      readonly trackId: TrackId;
+      readonly audio: HTMLAudioElement;
+      readonly objectUrl: string | null;
+    } | null,
+  ): Promise<void> {
+    if (this.ctx !== null && this.ctx.state === "running") {
+      void this.ctx.suspend().catch(() => undefined);
+    }
+    let audio = preloaded?.audio ?? null;
+    let objectUrl = preloaded?.objectUrl ?? null;
+    try {
+      if (audio === null) {
+        const streamUrl = this.getStreamUrl(track);
+        const cached = await this.cache.read(track.id, streamUrl);
+        if (this.playGeneration !== gen) return;
+        audio = new Audio();
+        audio.preload = "auto";
+        if (cached !== null) {
+          const isOpus = streamUrl.includes("format=opus") && !this.cache.isCached(track.id);
+          objectUrl = URL.createObjectURL(
+            new Blob([cached], { type: codecMimeType(track, isOpus) }),
+          );
+          audio.src = objectUrl;
+        } else {
+          audio.src = streamUrl;
+        }
+      } else {
+        audio.preload = "auto";
+      }
+      const mediaAudio = audio;
+
+      const targetSec = Math.max(0, startPositionMs / 1_000);
+      let appliedTargetSeek = false;
+      let active!: NonNullable<WebAudioEngine["activeMedia"]>;
+      const onEnded = () => {
+        if (this.activeMedia !== active || !this.isPlaying) return;
+        this.clearLookaheadTimers();
+        this.isPlaying = false;
+        this.offsetSec = Number.isFinite(mediaAudio.duration)
+          ? mediaAudio.duration
+          : track.durationMs / 1_000;
+        this.disposeMedia(active);
+        this.activeMedia = null;
+        this.scheduleIdleSuspend();
+        this.updateMediaSession(this.currentTrack);
+        this.emit();
+        this.onTrackEndedAdvance();
+      };
+      const onError = () => {
+        if (this.activeMedia !== active) return;
+        this.stopLookahead();
+        this.isLoading = false;
+        this.isPlaying = false;
+        this.errorMessage = "Could not play audio stream.";
+        this.disposeMedia(active);
+        this.activeMedia = null;
+        this.scheduleIdleSuspend();
+        this.updateMediaSession(this.currentTrack);
+        this.emit();
+      };
+      const emitResolvedDuration = () => {
+        if (this.activeMedia !== active) return;
+        if (Number.isFinite(mediaAudio.duration) && mediaAudio.duration > 0) {
+          this.emit();
+          if (this.isPlaying) {
+            if (!this.nextBuffer && !this.nextMedia && !this.lookahead) {
+              this.schedulePrepareNext();
+            } else if (this.nextMedia !== null) {
+              this.scheduleMediaCommitTimer();
+            }
+          }
+        }
+      };
+      const onMetadata = () => {
+        if (this.activeMedia !== active) return;
+        if (targetSec > 0 && !appliedTargetSeek) {
+          appliedTargetSeek = true;
+          mediaAudio.currentTime = targetSec;
+        }
+        emitResolvedDuration();
+      };
+      const onDurationChange = () => {
+        emitResolvedDuration();
+      };
+
+      active = {
+        trackId: track.id,
+        audio: mediaAudio,
+        objectUrl,
+        cleanup: () => {
+          mediaAudio.removeEventListener("ended", onEnded);
+          mediaAudio.removeEventListener("error", onError);
+          mediaAudio.removeEventListener("loadedmetadata", onMetadata);
+          mediaAudio.removeEventListener("durationchange", onDurationChange);
+        },
+      };
+
+      mediaAudio.addEventListener("ended", onEnded);
+      mediaAudio.addEventListener("error", onError);
+      mediaAudio.addEventListener("loadedmetadata", onMetadata);
+      mediaAudio.addEventListener("durationchange", onDurationChange);
+      if (targetSec > 0 && mediaAudio.readyState >= 1) {
+        appliedTargetSeek = true;
+        mediaAudio.currentTime = targetSec;
+      }
+
+      this.activeMedia = active;
+      objectUrl = null;
+      mediaAudio.playbackRate = this.playbackRate;
+      this.applyGain();
+      await mediaAudio.play();
+      if (this.playGeneration !== gen) {
+        if (this.activeMedia === active) {
+          this.disposeMedia(active);
+          this.activeMedia = null;
+        }
+        if (!this.isPlaying && !this.isLoading) {
+          this.scheduleIdleSuspend();
+        }
+        return;
+      }
+      this.isLoading = false;
+      this.isPlaying = true;
+      this.scheduleIdleSuspend();
+      this.updateMediaSession(this.currentTrack);
+      this.emit();
+      this.schedulePrepareNext();
+    } catch (error) {
+      if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
+      if (this.activeMedia?.audio === audio) {
+        this.disposeMedia(this.activeMedia);
+        this.activeMedia = null;
+      }
+      if (this.playGeneration !== gen) {
+        if (!this.isPlaying && !this.isLoading) {
+          this.scheduleIdleSuspend();
+        }
+        return;
+      }
+      this.isLoading = false;
+      this.isPlaying = false;
+      this.scheduleIdleSuspend();
+      this.errorMessage = error instanceof Error ? error.message : "Could not play audio stream.";
+      this.emit();
+    }
+  }
+
   async loadAndPlay(track: Track, nextTrack?: Track, startPositionMs = 0): Promise<void> {
     const gen = ++this.playGeneration;
+    this.loadAbort?.abort();
+    const loadController = new AbortController();
+    this.loadAbort = loadController;
     this.clearSuspendTimer();
+    const preloadedMedia = this.nextMedia?.trackId === track.id ? this.nextMedia : null;
+    if (preloadedMedia !== null) this.nextMedia = null;
     const armed = this.nextBuffer?.trackId === track.id ? this.nextBuffer.buffer : null;
     const scheduled =
       armed &&
       startPositionMs === 0 &&
       this.scheduled &&
       this.ctx &&
-      this.ctx.currentTime >= this.scheduled.start
+      this.ctx.currentTime >= this.scheduled.start &&
+      this.ctx.currentTime < this.scheduled.start + armed.duration / this.playbackRate
         ? this.scheduled
         : null;
     if (scheduled) this.scheduled = null;
     this.stopLookahead();
     this.nextTrack = nextTrack;
+    this.disposeMedia(this.activeMedia);
+    this.activeMedia = null;
     this.currentBuffer = null;
     this.stopCurrentSource();
     this.currentTrack = track;
@@ -323,6 +650,15 @@ export class WebAudioEngine {
     this.errorMessage = null;
     this.offsetSec = startPositionMs / 1_000;
     this.emit();
+
+    if (
+      typeof Audio !== "undefined" &&
+      (preloadedMedia !== null || (!armed && this.exceedsDecodedPcmBudget(track)))
+    ) {
+      await this.startMediaFallback(track, startPositionMs, gen, preloadedMedia);
+      if (this.loadAbort === loadController) this.loadAbort = null;
+      return;
+    }
 
     try {
       const ctx = this.ensureContext();
@@ -335,9 +671,14 @@ export class WebAudioEngine {
         decoded = armed;
       } else {
         if (gen !== this.playGeneration) return;
-        const raw = await this.cache.fetchAndCache(track.id);
+        const raw = await this.cache.fetchAndCache(
+          track.id,
+          loadController.signal,
+          this.getStreamUrl(track),
+          this.onTranscodeFallback,
+        );
         if (gen !== this.playGeneration) return;
-        decoded = await ctx.decodeAudioData(raw.slice(0));
+        decoded = await ctx.decodeAudioData(raw);
       }
 
       if (this.playGeneration !== gen) return;
@@ -345,75 +686,272 @@ export class WebAudioEngine {
       this.isLoading = false;
       this.startBufferAt(this.offsetSec, scheduled);
 
-      this.prepareNext();
+      this.schedulePrepareNext();
     } catch (error) {
       if (this.playGeneration !== gen) return;
       this.isLoading = false;
       this.isPlaying = false;
-      this.scheduleSuspendWhenIdle();
+      this.scheduleIdleSuspend();
       this.errorMessage = error instanceof Error ? error.message : "Could not decode audio track.";
       this.emit();
+    } finally {
+      if (this.loadAbort === loadController) this.loadAbort = null;
     }
   }
 
+  private computeRemainingTrackMs(): number | null {
+    const durationMs = this.getCurrentDurationMs();
+    if (durationMs <= 0) return null;
+    return Math.max(0, durationMs - this.getPositionMs());
+  }
+
+  private computeLookaheadDelayMs(): number {
+    const rate = Math.max(0.5, this.playbackRate);
+    const durationMs = this.getCurrentDurationMs();
+    if (durationMs <= 0) {
+      return Math.round(
+        (isPrivateOrLocalOrigin() ? LOOKAHEAD_PLAYBACK_THRESHOLD_MS : LOOKAHEAD_COMMIT_WINDOW_MS) /
+          rate,
+      );
+    }
+    const posMs = this.getPositionMs();
+    const remainingMs = Math.max(0, durationMs - posMs);
+    if (remainingMs <= LOOKAHEAD_COMMIT_WINDOW_MS) return 0;
+    const untilCommitWindow = Math.max(0, remainingMs - LOOKAHEAD_COMMIT_WINDOW_MS);
+    if (!isPrivateOrLocalOrigin()) {
+      return Math.round(untilCommitWindow / rate);
+    }
+    const untilThreshold = Math.max(0, LOOKAHEAD_PLAYBACK_THRESHOLD_MS - posMs);
+    return Math.round(Math.min(untilThreshold, untilCommitWindow) / rate);
+  }
+
+  private schedulePrepareNext(): void {
+    this.clearLookaheadTimer();
+    if (!this.isPlaying || !this.nextTrack || this.nextBuffer || this.nextMedia || this.lookahead) {
+      return;
+    }
+    const delayMs = this.computeLookaheadDelayMs();
+    if (delayMs <= 0) {
+      this.prepareNext();
+      return;
+    }
+    const gen = this.playGeneration;
+    this.lookaheadTimer = setTimeout(() => {
+      this.lookaheadTimer = null;
+      if (this.playGeneration !== gen || !this.isPlaying) return;
+      this.prepareNext();
+    }, delayMs);
+  }
+
+  private scheduleMediaCommitTimer(): void {
+    this.clearMediaCommitTimer();
+    if (!this.isPlaying || this.nextMedia === null) return;
+    const remainingMs = this.computeRemainingTrackMs();
+    if (remainingMs === null) return;
+    if (remainingMs <= LOOKAHEAD_COMMIT_WINDOW_MS) {
+      this.nextMedia.audio.preload = "auto";
+      return;
+    }
+    const rate = Math.max(0.5, this.playbackRate);
+    const commitDelayMs = Math.round((remainingMs - LOOKAHEAD_COMMIT_WINDOW_MS) / rate);
+    const trackId = this.nextMedia.trackId;
+    const gen = this.playGeneration;
+    this.mediaCommitTimer = setTimeout(() => {
+      this.mediaCommitTimer = null;
+      if (this.playGeneration !== gen || !this.isPlaying) return;
+      if (this.nextMedia?.trackId === trackId) {
+        this.nextMedia.audio.preload = "auto";
+      }
+    }, commitDelayMs);
+  }
+
+  private resolveLookaheadStreamUrl(track: Track): string {
+    return this.getLookaheadUrl !== undefined
+      ? this.getLookaheadUrl(track)
+      : this.getStreamUrl(track);
+  }
+
+  private async preloadNextMedia(track: Track, signal: AbortSignal): Promise<void> {
+    const streamUrl = this.resolveLookaheadStreamUrl(track);
+    const cached = await this.cache.read(track.id, streamUrl);
+    if (signal.aborted) return;
+    if (
+      cached === null &&
+      (getNetworkProfile() !== "lan-wifi" ||
+        (!streamUrl.includes("format=opus") &&
+          track.sizeBytes > 0 &&
+          track.sizeBytes > DEFAULT_PREFETCH_BYTE_BUDGET))
+    ) {
+      return;
+    }
+    const audio = new Audio();
+    const remainingMs = this.computeRemainingTrackMs();
+    const atCommitPoint = remainingMs !== null && remainingMs <= LOOKAHEAD_COMMIT_WINDOW_MS;
+    audio.preload = cached !== null || atCommitPoint ? "auto" : "metadata";
+    const isOpus = streamUrl.includes("format=opus") && !this.cache.isCached(track.id);
+    const objectUrl =
+      cached !== null
+        ? URL.createObjectURL(new Blob([cached], { type: codecMimeType(track, isOpus) }))
+        : null;
+    audio.src = objectUrl ?? streamUrl;
+    if (signal.aborted) {
+      this.disposeMedia({ audio, objectUrl });
+      return;
+    }
+    this.nextMedia = { trackId: track.id, audio, objectUrl };
+    this.scheduleMediaCommitTimer();
+    this.emit();
+  }
+
   private prepareNext() {
-    if (!this.nextTrack || this.nextBuffer || this.lookahead || !this.ctx) return;
+    if (!this.nextTrack || this.nextBuffer || this.nextMedia || this.lookahead) return;
     const track = this.nextTrack;
-    const ctx = this.ctx;
-    // Web Audio decodes to float PCM at the context sample rate.
-    const canDecode =
-      track.durationMs > 0 &&
-      (track.durationMs / 1000) * ctx.sampleRate * 2 * 4 <= DEFAULT_PREFETCH_BYTE_BUDGET;
+    if (
+      typeof Audio !== "undefined" &&
+      (getNetworkProfile() === "cellular" || this.exceedsDecodedPcmBudget(track))
+    ) {
+      const controller = new AbortController();
+      this.lookahead = controller;
+      void this.preloadNextMedia(track, controller.signal)
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.lookahead === controller) this.lookahead = null;
+          if (!this.nextMedia) {
+            this.scheduleIdleSuspend();
+          }
+        });
+      return;
+    }
+    const budget = this.getDecodedPcmBudgetBytes();
+    const estimatedSampleRate = this.ctx?.sampleRate ?? track.sampleRateHz ?? 48_000;
+    const canEstimateDecode =
+      track.durationMs > 0 && (track.durationMs / 1000) * estimatedSampleRate * 2 * 4 <= budget;
     const controller = new AbortController();
     this.lookahead = controller;
     void this.cache
-      .lookAhead(track, controller.signal)
+      .lookAhead(
+        track,
+        controller.signal,
+        this.resolveLookaheadStreamUrl(track),
+        this.onTranscodeFallback,
+      )
       .then(async (raw) => {
-        if (!raw || controller.signal.aborted) return;
+        if (!raw || controller.signal.aborted) {
+          this.scheduleIdleSuspend();
+          return;
+        }
+        if (!canEstimateDecode) {
+          this.scheduleIdleSuspend();
+          this.emit();
+          return;
+        }
+        const ctx = this.ensureContext();
+        // Web Audio decodes to float PCM at the context sample rate.
+        const canDecode =
+          track.durationMs > 0 && (track.durationMs / 1000) * ctx.sampleRate * 2 * 4 <= budget;
         if (!canDecode) {
+          this.scheduleIdleSuspend();
           this.emit();
           return;
         }
         const buffer = await ctx.decodeAudioData(raw);
-        if (controller.signal.aborted) return;
-        if (buffer.length * buffer.numberOfChannels * 4 <= DEFAULT_PREFETCH_BYTE_BUDGET)
+        if (controller.signal.aborted) {
+          this.scheduleIdleSuspend();
+          return;
+        }
+        if (buffer.length * buffer.numberOfChannels * 4 <= budget)
           this.nextBuffer = { trackId: track.id, buffer };
         this.scheduleTransition();
+        if (this.activeMedia !== null || !this.isPlaying) {
+          this.scheduleIdleSuspend();
+        }
         this.emit();
       })
-      .catch(() => undefined)
+      .catch(() => {
+        this.scheduleIdleSuspend();
+      })
       .finally(() => {
         if (this.lookahead === controller) this.lookahead = null;
       });
   }
 
   pause(): void {
-    if (!this.isPlaying && !this.isLoading) return;
+    if (!this.isPlaying && !this.isLoading) {
+      this.scheduleIdleSuspend();
+      return;
+    }
     this.isLoading = false;
+    this.loadAbort?.abort();
+    this.loadAbort = null;
     this.stopLookahead();
     this.offsetSec = this.getPositionMs() / 1_000;
     this.playGeneration += 1;
     this.stopCurrentSource();
+    if (this.activeMedia !== null) {
+      this.activeMedia.audio.pause();
+    }
     this.isPlaying = false;
     this.updateMediaSession(this.currentTrack);
-    this.scheduleSuspendWhenIdle();
+    this.scheduleIdleSuspend();
     this.emit();
   }
 
   resume(): void {
-    if (this.isPlaying || this.currentBuffer === null) return;
+    if (this.isPlaying) return;
+    if (this.activeMedia !== null) {
+      const gen = ++this.playGeneration;
+      if (this.ctx !== null && this.ctx.state === "running") {
+        void this.ctx.suspend().catch(() => undefined);
+      }
+      const { audio } = this.activeMedia;
+      if (
+        Number.isFinite(audio.duration) &&
+        audio.duration > 0 &&
+        this.offsetSec >= audio.duration
+      ) {
+        audio.currentTime = 0;
+        this.offsetSec = 0;
+      }
+      audio.playbackRate = this.playbackRate;
+      this.applyGain();
+      this.isPlaying = true;
+      void audio.play().catch(() => {
+        if (this.playGeneration === gen && this.activeMedia?.audio === audio) {
+          this.pause();
+        }
+      });
+      this.updateMediaSession(this.currentTrack);
+      this.emit();
+      this.schedulePrepareNext();
+      this.scheduleMediaCommitTimer();
+      return;
+    }
+    if (this.currentBuffer === null) return;
     this.playGeneration += 1;
     this.startBufferAt(this.offsetSec >= this.currentBuffer.duration ? 0 : this.offsetSec);
-    this.prepareNext();
+    this.schedulePrepareNext();
+    this.scheduleMediaCommitTimer();
   }
 
   seekTo(positionMs: number): void {
     const targetSec = Math.max(0, positionMs / 1_000);
+    if (this.activeMedia !== null) {
+      this.activeMedia.audio.currentTime = targetSec;
+      this.offsetSec = targetSec;
+      this.emit();
+      if (this.isPlaying) {
+        this.schedulePrepareNext();
+        this.scheduleMediaCommitTimer();
+      }
+      return;
+    }
     if (this.isPlaying && this.currentBuffer !== null) {
       this.playGeneration += 1;
       this.unschedule();
       this.startBufferAt(targetSec);
       this.scheduleTransition();
+      this.schedulePrepareNext();
+      this.scheduleMediaCommitTimer();
       return;
     }
     this.offsetSec = targetSec;
@@ -434,7 +972,9 @@ export class WebAudioEngine {
 
   setPlaybackRate(rate: number): void {
     const clamped = Math.max(0.5, Math.min(2, rate));
-    if (this.isPlaying && this.ctx !== null) {
+    if (this.activeMedia !== null) {
+      this.activeMedia.audio.playbackRate = clamped;
+    } else if (this.isPlaying && this.ctx !== null) {
       this.offsetSec = this.getPositionMs() / 1_000;
       this.startedAtCtxSec = this.ctx.currentTime;
       if (this.currentSource !== null) {
@@ -443,6 +983,38 @@ export class WebAudioEngine {
     }
     this.playbackRate = clamped;
     this.scheduleTransition();
+    if (this.isPlaying) {
+      this.schedulePrepareNext();
+      this.scheduleMediaCommitTimer();
+    }
     this.emit();
+  }
+
+  reconcileTracks(currentTrack: Track | undefined, nextTrack: Track | undefined): void {
+    if (
+      currentTrack !== undefined &&
+      this.currentTrack?.id === currentTrack.id &&
+      currentTrack !== this.currentTrack
+    ) {
+      this.currentTrack = currentTrack;
+      this.applyGain();
+      this.updateMediaSession(currentTrack);
+      this.emit();
+    }
+    const nextChanged =
+      this.nextTrack?.id !== nextTrack?.id ||
+      (this.nextTrack !== undefined &&
+        nextTrack !== undefined &&
+        audioRevisionOf(this.nextTrack) !== audioRevisionOf(nextTrack));
+    if (nextChanged) {
+      this.invalidateLookahead();
+      this.nextTrack = nextTrack;
+      if (this.isPlaying && nextTrack !== undefined) {
+        this.schedulePrepareNext();
+      }
+      this.emit();
+    } else if (nextTrack !== undefined) {
+      this.nextTrack = nextTrack;
+    }
   }
 }

@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 
-import { cn } from "../../lib/cn.ts";
+const cx = (...parts: ReadonlyArray<string | false | null | undefined>): string =>
+  parts.filter(Boolean).join(" ");
 
 export interface ScrubberProps {
   readonly value: number;
@@ -70,7 +71,7 @@ export function Scrubber({
       aria-valuemax={safeMax}
       aria-valuenow={clampedValue}
       aria-valuetext={valueText}
-      className={cn(
+      className={cx(
         "group relative flex h-11 w-full touch-none select-none items-center",
         disabled ? "cursor-default opacity-35" : "cursor-pointer",
         className,
@@ -96,6 +97,9 @@ export function Scrubber({
           event.currentTarget.releasePointerCapture(event.pointerId);
         }
         setDragging(false);
+        if (event.pointerType !== "mouse") {
+          setHoverFraction(null);
+        }
       }}
       onPointerCancel={() => {
         setDragging(false);
@@ -135,7 +139,7 @@ export function Scrubber({
       tooltipValue !== null &&
       !disabled ? (
         <span
-          className="pointer-events-none absolute -top-2 z-10 -translate-x-1/2 rounded-md border border-white/12 bg-elevated px-1.5 py-0.5 text-2xs font-medium tabular-nums text-ink shadow-lg"
+          className="pointer-events-none absolute -top-2 z-10 -translate-x-1/2 rounded-md border border-edge bg-elevated px-1.5 py-0.5 text-xs font-medium tabular-nums text-ink shadow-lg"
           style={{ left: `${hoverFraction * 100}%` }}
         >
           {formatTooltip(tooltipValue)}
@@ -143,7 +147,7 @@ export function Scrubber({
       ) : null}
 
       <div
-        className={cn(
+        className={cx(
           "relative w-full overflow-hidden rounded-full transition-[height] duration-150",
           dragging ? "h-1.5" : "h-[2px] group-hover:h-1",
         )}
@@ -165,13 +169,13 @@ export function Scrubber({
         <span
           aria-hidden="true"
           style={{ left: `${ratio * 100}%`, backgroundColor: "var(--grace-scrubber-fill)" }}
-          className={cn(
+          className={cx(
             "pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-[1.5px] transition-[width,height,opacity] duration-150",
             dragging
               ? "h-5 w-[5px] opacity-100"
               : alwaysShowThumb
-                ? "h-[11px] w-[3px] opacity-100"
-                : "h-[10px] w-[3px] opacity-0 group-hover:h-3.5 group-hover:w-[4px] group-hover:opacity-100 group-focus-visible:h-3.5 group-focus-visible:w-[4px] group-focus-visible:opacity-100",
+                ? "h-[11px] w-[3px] opacity-100 group-hover:h-3.5 group-hover:w-[4px] group-focus-visible:h-4 group-focus-visible:w-[5px] group-focus-visible:ring-2 group-focus-visible:ring-accent group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-canvas"
+                : "h-[10px] w-[3px] opacity-0 group-hover:h-3.5 group-hover:w-[4px] group-hover:opacity-100 group-focus-visible:h-4 group-focus-visible:w-[5px] group-focus-visible:opacity-100 group-focus-visible:ring-2 group-focus-visible:ring-accent group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-canvas",
           )}
         />
       ) : null}

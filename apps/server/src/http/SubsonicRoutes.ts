@@ -6,49 +6,147 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as AuthService from "../auth/AuthService.ts";
+import * as ServerConfig from "../config/ServerConfig.ts";
+import * as CoverVariants from "../library/CoverVariants.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as MediaFiles from "../library/MediaFiles.ts";
+import * as SyncHub from "../sync/SyncHub.ts";
 import * as HttpConditional from "./HttpConditional.ts";
 
 const SUBSONIC_VERSION = "1.16.1";
 const SERVER_NAME = "grace-server";
 const SERVER_VERSION = "0.1.0";
+const COVER_CACHE_CONTROL = "private, max-age=31536000, immutable";
+const COVER_FALLBACK_CACHE_CONTROL = "private, max-age=60";
+const SUBSONIC_RESPONSE_CACHE_CONTROL = "private, no-cache";
+const textEncoder = new TextEncoder();
 
-const subsonicOk = (payload: Record<string, unknown>, format: string) => {
-  if (format === "xml") {
-    return HttpServerResponse.text(
-      `<?xml version="1.0" encoding="UTF-8"?><subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="${SUBSONIC_VERSION}" type="${SERVER_NAME}" serverVersion="${SERVER_VERSION}" openSubsonic="true"/>`,
-      { status: 200, headers: { "content-type": "application/xml; charset=utf-8" } },
-    );
+const escapeXml = (raw: string): string =>
+  raw
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isXmlPrimitive = (value: unknown): value is string | number | boolean =>
+  typeof value === "string" || typeof value === "number" || typeof value === "boolean";
+
+const serializeXmlEntry = (tagName: string, value: unknown): string => {
+  if (value === undefined || value === null) return "";
+  if (Array.isArray(value)) {
+    return value.map((item) => serializeXmlEntry(tagName, item)).join("");
   }
-  return HttpServerResponse.jsonUnsafe({
-    "subsonic-response": {
-      status: "ok",
-      version: SUBSONIC_VERSION,
-      type: SERVER_NAME,
-      serverVersion: SERVER_VERSION,
-      openSubsonic: true,
-      ...payload,
-    },
+  if (isXmlPrimitive(value)) {
+    return `<${tagName}>${escapeXml(String(value))}</${tagName}>`;
+  }
+  if (!isPlainObject(value)) {
+    return "";
+  }
+
+  const attrs: Array<string> = [];
+  const children: Array<string> = [];
+  for (const [key, child] of Object.entries(value)) {
+    if (child === undefined || child === null) continue;
+    if (isXmlPrimitive(child)) {
+      attrs.push(`${key}="${escapeXml(String(child))}"`);
+    } else {
+      children.push(serializeXmlEntry(key, child));
+    }
+  }
+
+  const attrPart = attrs.length > 0 ? ` ${attrs.join(" ")}` : "";
+  const childPart = children.join("");
+  if (childPart.length === 0) {
+    return `<${tagName}${attrPart}/>`;
+  }
+  return `<${tagName}${attrPart}>${childPart}</${tagName}>`;
+};
+
+const serializeXmlPayload = (payload: Record<string, unknown>): string => {
+  const parts: Array<string> = [];
+  for (const [key, value] of Object.entries(payload)) {
+    parts.push(serializeXmlEntry(key, value));
+  }
+  return parts.join("");
+};
+
+const subsonicOk = (
+  request: HttpServerRequest.HttpServerRequest,
+  payload: Record<string, unknown>,
+  format: string,
+) => {
+  if (format === "xml") {
+    const body = serializeXmlPayload(payload);
+    const rootAttrs = `xmlns="http://subsonic.org/restapi" status="ok" version="${SUBSONIC_VERSION}" type="${SERVER_NAME}" serverVersion="${SERVER_VERSION}" openSubsonic="true"`;
+    const xml =
+      body.length === 0
+        ? `<?xml version="1.0" encoding="UTF-8"?><subsonic-response ${rootAttrs}/>`
+        : `<?xml version="1.0" encoding="UTF-8"?><subsonic-response ${rootAttrs}>${body}</subsonic-response>`;
+    const bytes = textEncoder.encode(xml);
+    return HttpConditional.respondWithConditionalBytes(request, {
+      data: bytes,
+      contentType: "application/xml; charset=utf-8",
+      etag: `subsonic-xml-${HttpConditional.sha256Prefix(bytes)}`,
+      cacheControl: SUBSONIC_RESPONSE_CACHE_CONTROL,
+    });
+  }
+  const bytes = textEncoder.encode(
+    JSON.stringify({
+      "subsonic-response": {
+        status: "ok",
+        version: SUBSONIC_VERSION,
+        type: SERVER_NAME,
+        serverVersion: SERVER_VERSION,
+        openSubsonic: true,
+        ...payload,
+      },
+    }),
+  );
+  return HttpConditional.respondWithConditionalBytes(request, {
+    data: bytes,
+    contentType: "application/json; charset=utf-8",
+    etag: `subsonic-json-${HttpConditional.sha256Prefix(bytes)}`,
+    cacheControl: SUBSONIC_RESPONSE_CACHE_CONTROL,
   });
 };
 
-const subsonicError = (code: number, message: string, format: string) => {
+const subsonicError = (
+  request: HttpServerRequest.HttpServerRequest,
+  code: number,
+  message: string,
+  format: string,
+) => {
   if (format === "xml") {
-    return HttpServerResponse.text(
-      `<?xml version="1.0" encoding="UTF-8"?><subsonic-response xmlns="http://subsonic.org/restapi" status="failed" version="${SUBSONIC_VERSION}" type="${SERVER_NAME}" serverVersion="${SERVER_VERSION}" openSubsonic="true"><error code="${code}" message="${message.replaceAll('"', "&quot;")}"/></subsonic-response>`,
-      { status: 200, headers: { "content-type": "application/xml; charset=utf-8" } },
-    );
+    const xml = `<?xml version="1.0" encoding="UTF-8"?><subsonic-response xmlns="http://subsonic.org/restapi" status="failed" version="${SUBSONIC_VERSION}" type="${SERVER_NAME}" serverVersion="${SERVER_VERSION}" openSubsonic="true"><error code="${code}" message="${escapeXml(message)}"/></subsonic-response>`;
+    const bytes = textEncoder.encode(xml);
+    return HttpConditional.respondWithConditionalBytes(request, {
+      data: bytes,
+      contentType: "application/xml; charset=utf-8",
+      etag: `subsonic-err-xml-${HttpConditional.sha256Prefix(bytes)}`,
+      cacheControl: SUBSONIC_RESPONSE_CACHE_CONTROL,
+    });
   }
-  return HttpServerResponse.jsonUnsafe({
-    "subsonic-response": {
-      status: "failed",
-      version: SUBSONIC_VERSION,
-      type: SERVER_NAME,
-      serverVersion: SERVER_VERSION,
-      openSubsonic: true,
-      error: { code, message },
-    },
+  const bytes = textEncoder.encode(
+    JSON.stringify({
+      "subsonic-response": {
+        status: "failed",
+        version: SUBSONIC_VERSION,
+        type: SERVER_NAME,
+        serverVersion: SERVER_VERSION,
+        openSubsonic: true,
+        error: { code, message },
+      },
+    }),
+  );
+  return HttpConditional.respondWithConditionalBytes(request, {
+    data: bytes,
+    contentType: "application/json; charset=utf-8",
+    etag: `subsonic-err-json-${HttpConditional.sha256Prefix(bytes)}`,
+    cacheControl: SUBSONIC_RESPONSE_CACHE_CONTROL,
   });
 };
 
@@ -152,9 +250,11 @@ const toSubsonicAlbum = (album: LibraryStore.AlbumSummary) => {
 };
 
 const subsonicRoutes = Effect.gen(function* () {
+  const config = yield* ServerConfig.ServerConfig;
   const auth = yield* AuthService.AuthService;
   const store = yield* LibraryStore.LibraryStore;
   const media = yield* MediaFiles.MediaFiles;
+  const hub = yield* SyncHub.SyncHub;
 
   const handle = Effect.fn("SubsonicRoutes.handle")(function* (
     method: string,
@@ -173,14 +273,12 @@ const subsonicRoutes = Effect.gen(function* () {
     const format = (params.get("f") ?? "xml").toLowerCase();
     return yield* handler(params, request, format).pipe(
       Effect.catchTags({
-        UnauthorizedError: () =>
-          Effect.succeed(subsonicError(40, "Wrong username or password", format)),
-        LibraryStoreError: () =>
-          Effect.succeed(subsonicError(0, `Failed to execute ${method}`, format)),
+        UnauthorizedError: () => subsonicError(request, 40, "Wrong username or password", format),
+        LibraryStoreError: () => subsonicError(request, 0, `Failed to execute ${method}`, format),
         MediaFileNotFoundError: () =>
-          Effect.succeed(subsonicError(70, "Requested media not found", format)),
+          subsonicError(request, 70, "Requested media not found", format),
         MediaFilePathViolationError: () =>
-          Effect.succeed(subsonicError(50, "Forbidden media path", format)),
+          subsonicError(request, 50, "Forbidden media path", format),
         MediaFileRangeError: ({ sizeBytes }) =>
           Effect.succeed(
             HttpServerResponse.empty({
@@ -188,23 +286,23 @@ const subsonicRoutes = Effect.gen(function* () {
               headers: { "content-range": `bytes */${sizeBytes}` },
             }),
           ),
-        MediaFileReadError: () =>
-          Effect.succeed(subsonicError(0, "Failed to read media file", format)),
+        MediaFileReadError: () => subsonicError(request, 0, "Failed to read media file", format),
       }),
     );
   });
 
-  const ping = handle("ping", (params, _req, format) =>
+  const ping = handle("ping", (params, request, format) =>
     Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
-      return subsonicOk({}, format);
+      return yield* subsonicOk(request, {}, format);
     }),
   );
 
-  const extensions = handle("getOpenSubsonicExtensions", (params, _req, format) =>
+  const extensions = handle("getOpenSubsonicExtensions", (params, request, format) =>
     Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
-      return subsonicOk(
+      return yield* subsonicOk(
+        request,
         {
           openSubsonicExtensions: [
             { name: "songLyrics", versions: [1] },
@@ -216,18 +314,19 @@ const subsonicRoutes = Effect.gen(function* () {
     }),
   );
 
-  const license = handle("getLicense", (params, _req, format) =>
+  const license = handle("getLicense", (params, request, format) =>
     Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
-      return subsonicOk({ license: { valid: true } }, format);
+      return yield* subsonicOk(request, { license: { valid: true } }, format);
     }),
   );
 
-  const artists = handle("getArtists", (params, _req, format) =>
+  const artists = handle("getArtists", (params, request, format) =>
     Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
       const list = yield* store.listArtists();
-      return subsonicOk(
+      return yield* subsonicOk(
+        request,
         {
           artists: {
             index: [
@@ -243,12 +342,13 @@ const subsonicRoutes = Effect.gen(function* () {
     }),
   );
 
-  const albumList2 = handle("getAlbumList2", (params, _req, format) =>
+  const albumList2 = handle("getAlbumList2", (params, request, format) =>
     Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
       const size = Number.parseInt(params.get("size") ?? "50", 10);
       const albums = yield* store.listAlbums(undefined, Number.isFinite(size) ? size : 50);
-      return subsonicOk(
+      return yield* subsonicOk(
+        request,
         {
           albumList2: {
             album: albums.map(toSubsonicAlbum),
@@ -259,28 +359,29 @@ const subsonicRoutes = Effect.gen(function* () {
     }),
   );
 
-  const getSong = handle("getSong", (params, _req, format) =>
+  const getSong = handle("getSong", (params, request, format) =>
     Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
       const id = params.get("id")?.trim();
       if (id === undefined || id.length === 0) {
-        return subsonicError(10, "Missing required parameter: id", format);
+        return yield* subsonicError(request, 10, "Missing required parameter: id", format);
       }
       const found = yield* store.getTrack(TrackId.make(id));
       if (Option.isNone(found)) {
-        return subsonicError(70, "Song not found", format);
+        return yield* subsonicError(request, 70, "Song not found", format);
       }
-      return subsonicOk({ song: toSubsonicSong(found.value) }, format);
+      return yield* subsonicOk(request, { song: toSubsonicSong(found.value) }, format);
     }),
   );
 
-  const search3 = handle("search3", (params, _req, format) =>
+  const search3 = handle("search3", (params, request, format) =>
     Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
       const query = params.get("query") ?? "";
       const songCount = Number.parseInt(params.get("songCount") ?? "20", 10);
       const tracks = yield* store.searchTracks(query, Number.isFinite(songCount) ? songCount : 20);
-      return subsonicOk(
+      return yield* subsonicOk(
+        request,
         {
           searchResult3: {
             song: tracks.map(toSubsonicSong),
@@ -291,18 +392,19 @@ const subsonicRoutes = Effect.gen(function* () {
     }),
   );
 
-  const lyricsBySongId = handle("getLyricsBySongId", (params, _req, format) =>
+  const lyricsBySongId = handle("getLyricsBySongId", (params, request, format) =>
     Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
       const id = params.get("id")?.trim();
       if (id === undefined || id.length === 0) {
-        return subsonicError(10, "Missing required parameter: id", format);
+        return yield* subsonicError(request, 10, "Missing required parameter: id", format);
       }
       const doc = yield* store.getLyrics(TrackId.make(id));
       if (Option.isNone(doc)) {
-        return subsonicOk({ lyricsList: { structuredLyrics: [] } }, format);
+        return yield* subsonicOk(request, { lyricsList: { structuredLyrics: [] } }, format);
       }
-      return subsonicOk(
+      return yield* subsonicOk(
+        request,
         {
           lyricsList: {
             structuredLyrics: toStructuredLyrics(doc.value),
@@ -318,23 +420,31 @@ const subsonicRoutes = Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
       const id = params.get("id")?.trim();
       if (id === undefined || id.length === 0) {
-        return subsonicError(10, "Missing required parameter: id", format);
+        return yield* subsonicError(request, 10, "Missing required parameter: id", format);
       }
       const found = yield* store.getTrackFile(TrackId.make(id));
       if (Option.isNone(found)) {
-        return subsonicError(70, "Song not found", format);
+        return yield* subsonicError(request, 70, "Song not found", format);
       }
       const rangeHeader = HttpConditional.readHeaderValue(request.headers, "range");
       const ifNoneMatchHeader = HttpConditional.readHeaderValue(request.headers, "if-none-match");
       const ifRangeHeader = HttpConditional.readHeaderValue(request.headers, "if-range");
+      const transcode = MediaFiles.parseOpusTranscodeOptions(
+        params.get("format"),
+        params.get("maxBitRate"),
+      );
       return yield* media.streamTrack({
+        trackId: found.value.track.id,
         relPath: found.value.filePath,
         codec: found.value.track.codec,
         rangeHeader,
-        etag: `${found.value.track.id}-${found.value.mtimeMs}`,
+        etag: `${found.value.track.id}-${found.value.mtimeMs}-${found.value.track.sizeBytes}`,
+        mtimeMs: found.value.mtimeMs,
+        sizeBytes: found.value.track.sizeBytes,
         ifNoneMatchHeader,
         ifRangeHeader,
         method: request.method,
+        transcode,
       });
     }),
   );
@@ -344,30 +454,105 @@ const subsonicRoutes = Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
       const id = params.get("id")?.trim();
       if (id === undefined || id.length === 0) {
-        return subsonicError(10, "Missing required parameter: id", format);
+        return yield* subsonicError(request, 10, "Missing required parameter: id", format);
       }
-      const cover = yield* store.getCover(id);
+      const meta = yield* store.getCoverMeta(id);
+      if (Option.isNone(meta)) {
+        return yield* subsonicError(request, 70, "Cover art not found", format);
+      }
+
+      const width = CoverVariants.parseCoverWidth(params.get("size"));
+      const variantFormat =
+        width !== undefined
+          ? CoverVariants.selectCoverFormat(
+              HttpConditional.readHeaderValue(request.headers, "accept"),
+            )
+          : undefined;
+      const etag = CoverVariants.coverVariantEtag(meta.value.hash, width, variantFormat);
+      const vary = width !== undefined ? "Accept" : undefined;
+
+      if (
+        HttpConditional.matchesIfNoneMatch(
+          HttpConditional.readHeaderValue(request.headers, "if-none-match"),
+          etag,
+        )
+      ) {
+        return HttpConditional.notModifiedResponse(etag, COVER_CACHE_CONTROL, vary);
+      }
+
+      if (request.method === "HEAD") {
+        if (width !== undefined && variantFormat !== undefined) {
+          const cachedSize = yield* CoverVariants.statCachedVariant(
+            config.dbPath,
+            meta.value.hash,
+            width,
+            variantFormat,
+          );
+          return HttpServerResponse.empty({
+            status: 200,
+            headers: {
+              "content-type": CoverVariants.coverVariantMimeType(variantFormat),
+              etag: HttpConditional.formatEtag(etag),
+              "cache-control": COVER_CACHE_CONTROL,
+              vary: "Accept",
+              ...(cachedSize !== undefined ? { "content-length": String(cachedSize) } : {}),
+            },
+          });
+        }
+        return HttpServerResponse.empty({
+          status: 200,
+          headers: {
+            "content-type": meta.value.mimeType,
+            "content-length": String(meta.value.sizeBytes),
+            etag: HttpConditional.formatEtag(etag),
+            "cache-control": COVER_CACHE_CONTROL,
+          },
+        });
+      }
+
+      if (width !== undefined && variantFormat !== undefined) {
+        const variant = yield* CoverVariants.getOrCreateVariant({
+          dbPath: config.dbPath,
+          hash: meta.value.hash,
+          width,
+          format: variantFormat,
+          loadOriginal: store.getCover(meta.value.hash),
+        });
+        if (Option.isNone(variant)) {
+          return yield* subsonicError(request, 70, "Cover art not found", format);
+        }
+        return yield* HttpConditional.respondWithConditionalBytes(request, {
+          data: variant.value.bytes,
+          contentType: variant.value.contentType,
+          etag: variant.value.isFallback ? meta.value.hash : etag,
+          cacheControl: variant.value.isFallback
+            ? COVER_FALLBACK_CACHE_CONTROL
+            : COVER_CACHE_CONTROL,
+          vary: "Accept",
+        });
+      }
+
+      const cover = yield* store.getCover(meta.value.hash);
       if (Option.isNone(cover)) {
-        return subsonicError(70, "Cover art not found", format);
+        return yield* subsonicError(request, 70, "Cover art not found", format);
       }
-      return HttpConditional.respondWithConditionalBytes(request, {
+      return yield* HttpConditional.respondWithConditionalBytes(request, {
         data: cover.value.data,
         contentType: cover.value.mimeType,
-        etag: cover.value.hash,
-        cacheControl: "private, max-age=31536000, immutable",
+        etag,
+        cacheControl: COVER_CACHE_CONTROL,
       });
     }),
   );
 
-  const getPlayQueue = handle("getPlayQueue", (params, _req, format) =>
+  const getPlayQueue = handle("getPlayQueue", (params, request, format) =>
     Effect.gen(function* () {
       const user = yield* auth.authenticateSubsonicParams(params);
       const queue = yield* store.getQueue(user.id);
-      const entries = yield* Effect.forEach(queue.trackIds, (trackId) => store.getTrack(trackId));
-      const songs = entries.flatMap((item) =>
-        Option.isSome(item) ? [toSubsonicSong(item.value)] : [],
-      );
-      return subsonicOk(
+      const tracks = yield* store.getTracksByIds(queue.trackIds);
+      const songs = tracks.map(toSubsonicSong);
+      return yield* subsonicOk(
+        request,
         {
           playQueue: {
             username: user.username,
@@ -383,10 +568,47 @@ const subsonicRoutes = Effect.gen(function* () {
     }),
   );
 
-  const scrobble = handle("scrobble", (params, _req, format) =>
+  const scrobble = handle("scrobble", (params, request, format) =>
     Effect.gen(function* () {
-      yield* auth.authenticateSubsonicParams(params);
-      return subsonicOk({}, format);
+      const user = yield* auth.authenticateSubsonicParams(params);
+      const ids = params
+        .getAll("id")
+        .map((id) => id.trim())
+        .filter((id) => id.length > 0);
+      if (ids.length === 0) {
+        return yield* subsonicError(request, 10, "Missing required parameter: id", format);
+      }
+      const trackIds = ids.map((rawId) => TrackId.make(rawId));
+      for (const trackId of trackIds) {
+        const found = yield* store.getTrack(trackId);
+        if (Option.isNone(found)) {
+          return yield* subsonicError(request, 70, "Song not found", format);
+        }
+      }
+      const submissionParam = params.get("submission")?.trim().toLowerCase();
+      const isSubmission = submissionParam !== "false";
+      if (isSubmission) {
+        const times = params.getAll("time");
+        for (const [index, trackId] of trackIds.entries()) {
+          const rawTime = times[index] ?? times[0];
+          const parsedTime =
+            rawTime !== undefined && rawTime.trim().length > 0
+              ? Number.parseInt(rawTime.trim(), 10)
+              : Number.NaN;
+          const playedAtMs = Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : undefined;
+          const recorded = yield* store.recordPlay(
+            user.id,
+            {
+              trackId,
+              positionMs: 0,
+              ...(playedAtMs !== undefined ? { playedAtMs } : {}),
+            },
+            { preservePosition: true },
+          );
+          yield* hub.publishHistory(user.id, recorded.entry);
+        }
+      }
+      return yield* subsonicOk(request, {}, format);
     }),
   );
 

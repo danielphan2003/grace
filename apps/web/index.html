@@ -4,6 +4,34 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#f7f8ff" />
+    <script>
+      (() => {
+        try {
+          const raw =
+            localStorage.getItem("grace:appearance:v1") ??
+            localStorage.getItem("grace.appearance.v1");
+          let mode = "system";
+          if (raw) {
+            if (raw.startsWith("{")) {
+              const parsed = JSON.parse(raw).mode;
+              if (parsed === "light" || parsed === "dark" || parsed === "system") {
+                mode = parsed;
+              }
+            } else if (raw === "light" || raw === "dark" || raw === "system") {
+              mode = raw;
+            }
+          }
+          const dark =
+            mode === "dark" ||
+            (mode === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          const root = document.documentElement;
+          root.classList.toggle("dark", dark);
+          root.classList.toggle("light", mode === "light");
+          const meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute("content", dark ? "#000000" : "#F7F8FF");
+        } catch {}
+      })();
+    </script>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <title>Grace</title>

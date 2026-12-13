@@ -1,9 +1,14 @@
+// @effect-diagnostics nodeBuiltinImport:off -- computes SHA-256 content ETags for conditional responses and static assets.
+import * as NodeCrypto from "node:crypto";
+
 import {
   decodeMobileExchangeRequest,
   decodeMutationEnvelope,
   decodeRecordPlayInput,
   decodeUpdatePlaybackQueueInput,
+  decodeUpdatePlaybackStateInput,
   HealthResponse,
+  LibraryStats,
   ListeningHistoryResponse,
   MobilePairResponse,
   TrackId,
@@ -25,6 +30,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
+import * as CoverVariants from "../library/CoverVariants.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as MediaFiles from "../library/MediaFiles.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -45,6 +51,57 @@ const CreateTokenBody = Schema.Struct({
 });
 const decodeCreateTokenBody = Schema.decodeUnknownEffect(CreateTokenBody);
 const textDecoder = new TextDecoder("utf-8");
+const textEncoder = new TextEncoder();
+
+const COVER_CACHE_CONTROL = "private, max-age=31536000, immutable";
+const COVER_FALLBACK_CACHE_CONTROL = "private, max-age=60";
+const STATIC_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const STATIC_CACHE_MAX_ENTRIES = 64;
+const STATIC_IN_MEMORY_MAX_FILE_BYTES = 2 * 1024 * 1024;
+
+interface StaticAssetCacheEntry {
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly bytes: Uint8Array;
+  readonly gzipBytes: Uint8Array | undefined;
+  readonly etag: string;
+}
+
+interface BunLikeFile {
+  stream(): ReadableStream<Uint8Array>;
+}
+
+interface BunLikeGlobal {
+  readonly file: (path: string) => BunLikeFile;
+}
+
+const getBunGlobal = (): BunLikeGlobal | undefined => {
+  if (!("Bun" in globalThis)) return undefined;
+  const candidate = (globalThis as { readonly Bun?: unknown }).Bun;
+  if (typeof candidate === "object" && candidate !== null && "file" in candidate) {
+    return candidate as BunLikeGlobal;
+  }
+  return undefined;
+};
+
+const sha256Prefix = (data: Uint8Array): string =>
+  NodeCrypto.createHash("sha256").update(data).digest("hex").slice(0, 24);
+
+const conditionalJson = (
+  request: HttpServerRequest.HttpServerRequest,
+  body: unknown,
+  etagPrefix: string,
+  cacheControl = "private, no-cache",
+) => {
+  const bytes = textEncoder.encode(JSON.stringify(body));
+  const etag = `${etagPrefix}-${sha256Prefix(bytes)}`;
+  return HttpConditional.respondWithConditionalBytes(request, {
+    data: bytes,
+    contentType: "application/json; charset=utf-8",
+    etag,
+    cacheControl,
+  });
+};
 
 const resolveRequestOrigin = (request: HttpServerRequest.HttpServerRequest): string => {
   const forwardedProto = HttpConditional.readHeaderValue(request.headers, "x-forwarded-proto")
@@ -95,8 +152,10 @@ const apiRoutes = Effect.gen(function* () {
   const path = yield* Path.Path;
 
   const health = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
     const [dbStatus, libStats] = yield* Effect.all([db.status(), store.stats()]);
-    return json(
+    return yield* HttpConditional.jsonResponse(
+      request,
       HealthResponse.make({
         status: "ok",
         service: "grace-server",
@@ -118,7 +177,7 @@ const apiRoutes = Effect.gen(function* () {
   const me = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
-    return json(user);
+    return yield* HttpConditional.jsonResponse(request, user);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -128,9 +187,16 @@ const apiRoutes = Effect.gen(function* () {
 
   const stats = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    yield* auth.authenticateRequest(request);
-    const payload = yield* store.stats();
-    return json(payload);
+    const user = yield* auth.authenticateRequest(request);
+    const [libStats, userSyncCursor] = yield* Effect.all([
+      store.stats(),
+      store.getUserSyncCursor(user.id),
+    ]);
+    const payload = LibraryStats.make({
+      ...libStats,
+      syncCursor: userSyncCursor,
+    });
+    return yield* conditionalJson(request, payload, `stats-${user.id}`);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -145,7 +211,7 @@ const apiRoutes = Effect.gen(function* () {
     const query = url.searchParams.get("q") ?? "";
     const limitParam = Number.parseInt(url.searchParams.get("limit") ?? "50", 10);
     const tracks = yield* store.searchTracks(query, Number.isFinite(limitParam) ? limitParam : 50);
-    return json(TrackSearchResponse.make({ query, tracks }));
+    return yield* conditionalJson(request, TrackSearchResponse.make({ query, tracks }), "tracks");
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -155,15 +221,20 @@ const apiRoutes = Effect.gen(function* () {
 
   const syncDelta = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    yield* auth.authenticateRequest(request);
+    const user = yield* auth.authenticateRequest(request);
     const url = new URL(request.url, "http://grace.local");
     const cursor = Number.parseInt(url.searchParams.get("cursor") ?? "0", 10);
     const limit = Number.parseInt(url.searchParams.get("limit") ?? "100", 10);
     const delta = yield* store.syncDelta(
       Number.isFinite(cursor) ? cursor : 0,
       Number.isFinite(limit) ? limit : 100,
+      user.id,
     );
-    return json(delta);
+    return yield* conditionalJson(
+      request,
+      delta,
+      `sync-${user.id}-${delta.fromCursor}-${delta.cursor}-${delta.serverMaxCursor ?? 0}`,
+    );
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -182,7 +253,11 @@ const apiRoutes = Effect.gen(function* () {
       Number.isFinite(cursor) ? cursor : 0,
       Number.isFinite(limit) ? limit : 100,
     );
-    return json(feed);
+    return yield* conditionalJson(
+      request,
+      feed,
+      `events-${user.id}-${feed.fromCursor}-${feed.cursor}-${feed.serverMaxCursor}`,
+    );
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -200,14 +275,16 @@ const apiRoutes = Effect.gen(function* () {
       if (result.favoriteTrackIds !== undefined) {
         yield* hub.publishFavorites(user.id, result.favoriteTrackIds);
       }
-      if (result.queue !== undefined) {
+      if (result.queueStatePatch !== undefined) {
+        yield* hub.publishQueueState(result.queueStatePatch);
+      } else if (result.queue !== undefined) {
         yield* hub.publishQueue(result.queue);
       }
       if (result.historyEntry !== undefined) {
         yield* hub.publishHistory(user.id, result.historyEntry);
       }
     }
-    return json(result.receipt);
+    return yield* HttpConditional.jsonResponse(request, result.receipt);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -221,9 +298,14 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
     const url = new URL(request.url, "http://grace.local");
-    const limit = Number.parseInt(url.searchParams.get("limit") ?? "24", 10);
-    const entries = yield* store.listHistory(user.id, Number.isFinite(limit) ? limit : 24);
-    return json(ListeningHistoryResponse.make({ entries }));
+    const limitParam = Number.parseInt(url.searchParams.get("limit") ?? "24", 10);
+    const limit = Number.isFinite(limitParam) ? limitParam : 24;
+    const entries = yield* store.listHistory(user.id, limit);
+    return yield* conditionalJson(
+      request,
+      ListeningHistoryResponse.make({ entries }),
+      `history-${user.id}-${limit}`,
+    );
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -238,7 +320,7 @@ const apiRoutes = Effect.gen(function* () {
     const input = yield* decodeRecordPlayInput(rawBody);
     const recorded = yield* store.recordPlay(user.id, input);
     yield* hub.publishHistory(user.id, recorded.entry);
-    return json(recorded.entry);
+    return yield* HttpConditional.jsonResponse(request, recorded.entry);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -256,7 +338,7 @@ const apiRoutes = Effect.gen(function* () {
     if (summary.indexedTracks > 0 || summary.removedTracks > 0) {
       yield* hub.publishLibrary(summary.syncCursor);
     }
-    return json(summary);
+    return yield* HttpConditional.jsonResponse(request, summary);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -278,17 +360,26 @@ const apiRoutes = Effect.gen(function* () {
     if (Option.isNone(found)) {
       return json({ error: "track not found" }, 404);
     }
+    const url = new URL(request.url, "http://grace.local");
+    const transcode = MediaFiles.parseOpusTranscodeOptions(
+      url.searchParams.get("format"),
+      url.searchParams.get("bitrate"),
+    );
     const rangeHeader = HttpConditional.readHeaderValue(request.headers, "range");
     const ifNoneMatchHeader = HttpConditional.readHeaderValue(request.headers, "if-none-match");
     const ifRangeHeader = HttpConditional.readHeaderValue(request.headers, "if-range");
     return yield* media.streamTrack({
+      trackId: found.value.track.id,
       relPath: found.value.filePath,
       codec: found.value.track.codec,
       rangeHeader,
-      etag: `${found.value.track.id}-${found.value.mtimeMs}`,
+      etag: `${found.value.track.id}-${found.value.mtimeMs}-${found.value.track.sizeBytes}`,
+      mtimeMs: found.value.mtimeMs,
+      sizeBytes: found.value.track.sizeBytes,
       ifNoneMatchHeader,
       ifRangeHeader,
       method: request.method,
+      transcode,
     });
   }).pipe(
     Effect.catchTags({
@@ -319,7 +410,7 @@ const apiRoutes = Effect.gen(function* () {
     if (Option.isNone(doc)) {
       return json({ error: "lyrics not found" }, 404);
     }
-    return json(doc.value);
+    return yield* conditionalJson(request, doc.value, `lyrics-${rawId}`);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -335,15 +426,91 @@ const apiRoutes = Effect.gen(function* () {
     if (hash === undefined || hash.length === 0) {
       return json({ error: "missing cover hash" }, 400);
     }
-    const cover = yield* store.getCover(hash);
+
+    const meta = yield* store.getCoverMeta(hash);
+    if (Option.isNone(meta)) {
+      return json({ error: "cover not found" }, 404);
+    }
+
+    const url = new URL(request.url, "http://grace.local");
+    const width = CoverVariants.parseCoverWidth(url.searchParams.get("w"));
+    const variantFormat =
+      width !== undefined
+        ? CoverVariants.selectCoverFormat(
+            HttpConditional.readHeaderValue(request.headers, "accept"),
+          )
+        : undefined;
+    const etag = CoverVariants.coverVariantEtag(meta.value.hash, width, variantFormat);
+    const vary = width !== undefined ? "Accept" : undefined;
+
+    if (
+      HttpConditional.matchesIfNoneMatch(
+        HttpConditional.readHeaderValue(request.headers, "if-none-match"),
+        etag,
+      )
+    ) {
+      return HttpConditional.notModifiedResponse(etag, COVER_CACHE_CONTROL, vary);
+    }
+
+    if (request.method === "HEAD") {
+      if (width !== undefined && variantFormat !== undefined) {
+        const cachedSize = yield* CoverVariants.statCachedVariant(
+          config.dbPath,
+          meta.value.hash,
+          width,
+          variantFormat,
+        );
+        return HttpServerResponse.empty({
+          status: 200,
+          headers: {
+            "content-type": CoverVariants.coverVariantMimeType(variantFormat),
+            etag: HttpConditional.formatEtag(etag),
+            "cache-control": COVER_CACHE_CONTROL,
+            vary: "Accept",
+            ...(cachedSize !== undefined ? { "content-length": String(cachedSize) } : {}),
+          },
+        });
+      }
+      return HttpServerResponse.empty({
+        status: 200,
+        headers: {
+          "content-type": meta.value.mimeType,
+          "content-length": String(meta.value.sizeBytes),
+          etag: HttpConditional.formatEtag(etag),
+          "cache-control": COVER_CACHE_CONTROL,
+        },
+      });
+    }
+
+    if (width !== undefined && variantFormat !== undefined) {
+      const variant = yield* CoverVariants.getOrCreateVariant({
+        dbPath: config.dbPath,
+        hash: meta.value.hash,
+        width,
+        format: variantFormat,
+        loadOriginal: store.getCover(meta.value.hash),
+      });
+      if (Option.isNone(variant)) {
+        return json({ error: "cover not found" }, 404);
+      }
+      return yield* HttpConditional.respondWithConditionalBytes(request, {
+        data: variant.value.bytes,
+        contentType: variant.value.contentType,
+        etag: variant.value.isFallback ? meta.value.hash : etag,
+        cacheControl: variant.value.isFallback ? COVER_FALLBACK_CACHE_CONTROL : COVER_CACHE_CONTROL,
+        vary: "Accept",
+      });
+    }
+
+    const cover = yield* store.getCover(meta.value.hash);
     if (Option.isNone(cover)) {
       return json({ error: "cover not found" }, 404);
     }
-    return HttpConditional.respondWithConditionalBytes(request, {
+    return yield* HttpConditional.respondWithConditionalBytes(request, {
       data: cover.value.data,
       contentType: cover.value.mimeType,
-      etag: cover.value.hash,
-      cacheControl: "private, max-age=31536000, immutable",
+      etag,
+      cacheControl: COVER_CACHE_CONTROL,
     });
   }).pipe(
     Effect.catchTags({
@@ -356,7 +523,7 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
     const queue = yield* store.getQueue(user.id);
-    return json(queue);
+    return yield* conditionalJson(request, queue, `queue-${user.id}-${queue.revision}`);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -371,12 +538,32 @@ const apiRoutes = Effect.gen(function* () {
     const input = yield* decodeUpdatePlaybackQueueInput(rawBody);
     const saved = yield* store.saveQueue(user.id, input);
     yield* hub.publishQueue(saved);
-    return json(saved);
+    return yield* HttpConditional.jsonResponse(request, saved);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
       HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
       SchemaError: () => Effect.succeed(json({ error: "invalid queue payload" }, 400)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "queue unavailable" }, 503)),
+    }),
+  );
+
+  const updateQueueState = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const rawBody = yield* request.json;
+    const input = yield* decodeUpdatePlaybackStateInput(rawBody);
+    const res = yield* store.updatePlaybackState(user.id, input);
+    if (!res.applied) {
+      return json({ error: "queue revision mismatch", queue: res.queue }, 409);
+    }
+    yield* hub.publishQueueState(res.statePatch);
+    return yield* HttpConditional.jsonResponse(request, res.statePatch);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
+      SchemaError: () => Effect.succeed(json({ error: "invalid queue state payload" }, 400)),
       LibraryStoreError: () => Effect.succeed(json({ error: "queue unavailable" }, 503)),
     }),
   );
@@ -387,7 +574,10 @@ const apiRoutes = Effect.gen(function* () {
     const user = url.searchParams.has("ticket")
       ? yield* auth.consumeWsTicket(url.searchParams.get("ticket") ?? "")
       : yield* auth.authenticateRequest(request);
-    const [libStats, queue] = yield* Effect.all([store.stats(), store.getQueue(user.id)]);
+    const [syncCursor, queue] = yield* Effect.all([
+      store.getUserSyncCursor(user.id),
+      store.getQueue(user.id),
+    ]);
     const socket = yield* request.upgrade;
 
     yield* Effect.scoped(
@@ -403,7 +593,7 @@ const apiRoutes = Effect.gen(function* () {
         yield* send(
           WsServerMessage.cases.Hello.make({
             user,
-            syncCursor: libStats.syncCursor,
+            syncCursor,
             queue,
           }),
         );
@@ -416,6 +606,15 @@ const apiRoutes = Effect.gen(function* () {
           if (parsed._tag === "Ping") {
             const now = yield* Clock.currentTimeMillis;
             yield* send(WsServerMessage.cases.Pong.make({ serverTimeMs: now }));
+            return;
+          }
+          if (parsed._tag === "UpdatePlaybackState") {
+            const res = yield* store.updatePlaybackState(user.id, parsed.input);
+            if (res.applied) {
+              yield* hub.publishQueueState(res.statePatch);
+            } else {
+              yield* send(WsServerMessage.cases.QueueUpdated.make({ queue: res.queue }));
+            }
             return;
           }
           const saved = yield* store.saveQueue(user.id, parsed.input);
@@ -447,7 +646,7 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
     const trackIds = yield* store.listFavorites(user.id);
-    return json({ trackIds });
+    return yield* conditionalJson(request, { trackIds }, `favorites-${user.id}`);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -466,7 +665,7 @@ const apiRoutes = Effect.gen(function* () {
       }
       const trackIds = yield* store.setFavorite(user.id, TrackId.make(rawId), favorite);
       yield* hub.publishFavorites(user.id, trackIds);
-      return json({ trackIds });
+      return yield* HttpConditional.jsonResponse(request, { trackIds });
     },
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -478,7 +677,7 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
     const tokens = yield* store.listApiTokens(user.id);
-    return json({ tokens });
+    return yield* HttpConditional.jsonResponse(request, { tokens });
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -492,7 +691,8 @@ const apiRoutes = Effect.gen(function* () {
     const rawBody = yield* request.json.pipe(Effect.orElseSucceed(() => ({})));
     const parsed = yield* decodeCreateTokenBody(rawBody);
     const created = yield* auth.createApiToken(user, parsed.label ?? "Mobile device");
-    return json(
+    return yield* HttpConditional.jsonResponse(
+      request,
       {
         token: created.token,
         id: created.record.id,
@@ -521,7 +721,7 @@ const apiRoutes = Effect.gen(function* () {
     if (!deleted) {
       return json({ error: "token not found" }, 404);
     }
-    return json({ revoked: true, id: rawId });
+    return yield* HttpConditional.jsonResponse(request, { revoked: true, id: rawId });
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -565,14 +765,21 @@ const apiRoutes = Effect.gen(function* () {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#F7F8FF" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
   <meta http-equiv="refresh" content="0;url=${callbackUrl}" />
   <title>Sign in to Grace</title>
   <style>
-    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #000; color: #f4f4f6; font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif; padding: 24px; }
-    .card { max-width: 360px; width: 100%; background: #141418; border: 1px solid rgba(255,255,255,0.1); border-radius: 16px; padding: 24px; text-align: center; }
+    :root { color-scheme: light dark; --ground: #F7F8FF; --surface: #E8EAF4; --ink: #151622; --quiet: #606176; --border: rgba(21,22,34,0.12); --iris: #384FAD; --iris-ink: #FFFFFF; }
+    @media (prefers-color-scheme: dark) {
+      :root { --ground: #000000; --surface: #191A21; --ink: #F5F3FA; --quiet: #ABAAB8; --border: rgba(245,243,250,0.14); --iris: #B4C3FF; --iris-ink: #152352; }
+    }
+    body { margin: 0; min-height: 100dvh; display: grid; place-items: center; background: var(--ground); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; padding: 24px; }
+    .card { max-width: 360px; width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 24px; text-align: center; box-sizing: border-box; }
     h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
-    p { margin: 0 0 20px; font-size: 14px; color: #a1a1aa; }
-    a { display: inline-block; background: #1f5e5b; color: #f8f7f4; text-decoration: none; font-weight: 600; font-size: 14px; padding: 12px 20px; border-radius: 999px; }
+    p { margin: 0 0 20px; font-size: 14px; color: var(--quiet); }
+    a { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; background: var(--iris); color: var(--iris-ink); text-decoration: none; font-weight: 600; font-size: 14px; padding: 0 20px; border-radius: 999px; }
+    a:focus-visible { outline: 2px solid var(--iris); outline-offset: 2px; }
   </style>
 </head>
 <body>
@@ -610,7 +817,7 @@ const apiRoutes = Effect.gen(function* () {
         state: parsed.state,
       },
     );
-    return json({
+    return yield* HttpConditional.jsonResponse(request, {
       token: result.token,
       id: result.record.id,
       label: result.record.label,
@@ -635,7 +842,7 @@ const apiRoutes = Effect.gen(function* () {
         yield* auth.revokePresentingToken(rawToken);
       }
     }
-    return json({ ok: true });
+    return yield* HttpConditional.jsonResponse(request, { ok: true });
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -647,7 +854,7 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
     const issued = yield* auth.issueWsTicket(user);
-    return json(WsTicketResponse.make(issued));
+    return yield* HttpConditional.jsonResponse(request, WsTicketResponse.make(issued));
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -661,7 +868,8 @@ const apiRoutes = Effect.gen(function* () {
     const issued = yield* auth.issueMobileLoginCode(user);
     const origin = resolveRequestOrigin(request);
     const pairUri = `grace://pair?server=${encodeURIComponent(origin)}&code=${encodeURIComponent(issued.code)}`;
-    return json(
+    return yield* HttpConditional.jsonResponse(
+      request,
       MobilePairResponse.make({
         code: issued.code,
         expiresAtMs: issued.expiresAtMs,
@@ -695,6 +903,7 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("DELETE", "/api/tracks/:id/favorite", toggleTrackFavorite(false)),
     HttpRouter.route("GET", "/api/covers/:hash", coverAsset),
     HttpRouter.route("GET", "/api/sync", syncDelta),
+    HttpRouter.route("GET", "/api/sync/delta", syncDelta),
     HttpRouter.route("GET", "/api/sync/events", syncEvents),
     HttpRouter.route("POST", "/api/mutations", postMutation),
     HttpRouter.route("GET", "/api/history", getHistory),
@@ -702,11 +911,43 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("POST", "/api/scan", triggerScan),
     HttpRouter.route("GET", "/api/queue", getQueue),
     HttpRouter.route("PUT", "/api/queue", putQueue),
+    HttpRouter.route("PATCH", "/api/queue/state", updateQueueState),
+    HttpRouter.route("PUT", "/api/queue/state", updateQueueState),
     HttpRouter.route("GET", "/api/ws", liveWs),
   ];
 
   if (Option.isSome(config.webDistDir)) {
     const webRoot = path.resolve(config.webDistDir.value);
+    const staticCache = new Map<string, StaticAssetCacheEntry>();
+    let staticCacheBytes = 0;
+
+    // Untraced helper: called inside serveStatic span to avoid double stat/exists syscalls.
+    const statRegularFile = Effect.fnUntraced(function* (filePath: string) {
+      return yield* fs.stat(filePath).pipe(
+        Effect.map((info) => (info.type === "File" ? Option.some(info) : Option.none())),
+        Effect.catchTags({
+          PlatformError: (error) =>
+            error.reason._tag === "NotFound" ? Effect.succeedNone : Effect.fail(error),
+        }),
+      );
+    });
+
+    const evictStaticCacheIfNeeded = (incomingBytes: number) => {
+      while (
+        staticCache.size > 0 &&
+        (staticCache.size >= STATIC_CACHE_MAX_ENTRIES ||
+          staticCacheBytes + incomingBytes > STATIC_CACHE_MAX_BYTES)
+      ) {
+        const oldestKey = staticCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const removed = staticCache.get(oldestKey);
+        staticCache.delete(oldestKey);
+        if (removed !== undefined) {
+          staticCacheBytes -= removed.bytes.byteLength + (removed.gzipBytes?.byteLength ?? 0);
+        }
+      }
+    };
+
     const serveStatic = Effect.gen(function* () {
       const request = yield* HttpServerRequest.HttpServerRequest;
       const url = new URL(request.url, "http://grace.local");
@@ -718,23 +959,103 @@ const apiRoutes = Effect.gen(function* () {
         return json({ error: "forbidden" }, 403);
       }
 
-      const targetPath = (yield* fs.exists(candidate))
-        ? candidate
-        : path.join(webRoot, "index.html");
-      if (!(yield* fs.exists(targetPath))) {
+      const candidateStat = yield* statRegularFile(candidate);
+      let targetPath = candidate;
+      let fileInfo = Option.getOrUndefined(candidateStat);
+      if (fileInfo === undefined) {
+        targetPath = path.join(webRoot, "index.html");
+        const fallbackStat = yield* statRegularFile(targetPath);
+        fileInfo = Option.getOrUndefined(fallbackStat);
+      }
+      if (fileInfo === undefined) {
         return json({ error: "not found" }, 404);
       }
-      const bytes = yield* fs.readFile(targetPath);
+
+      const targetRelative = path.relative(webRoot, targetPath).replaceAll("\\", "/");
       const ext = path.extname(targetPath).toLowerCase();
-      return HttpServerResponse.uint8Array(bytes, {
-        status: 200,
-        headers: {
-          "content-type": STATIC_MIME[ext] ?? "application/octet-stream",
-          "cache-control":
-            ext === ".html" || targetPath.endsWith("sw.js")
-              ? "no-cache"
-              : "public, max-age=31536000, immutable",
-        },
+      const contentType = STATIC_MIME[ext] ?? "application/octet-stream";
+      const isNoCache = ext === ".html" || path.basename(targetPath) === "sw.js";
+      const isImmutableAsset = !isNoCache && targetRelative.startsWith("assets/");
+      const cacheControl = isNoCache
+        ? "no-cache"
+        : isImmutableAsset
+          ? "public, max-age=31536000, immutable"
+          : "public, max-age=3600, must-revalidate";
+      const size = Number(fileInfo.size);
+      const mtimeMs = Option.getOrUndefined(fileInfo.mtime)?.getTime() ?? 0;
+
+      if (size <= STATIC_IN_MEMORY_MAX_FILE_BYTES) {
+        const existing = staticCache.get(targetPath);
+        let entry: StaticAssetCacheEntry;
+        if (existing !== undefined && existing.mtimeMs === mtimeMs && existing.size === size) {
+          staticCache.delete(targetPath);
+          staticCache.set(targetPath, existing);
+          entry = existing;
+        } else {
+          if (existing !== undefined) {
+            staticCache.delete(targetPath);
+            staticCacheBytes -= existing.bytes.byteLength + (existing.gzipBytes?.byteLength ?? 0);
+          }
+          const bytes = yield* fs.readFile(targetPath);
+          const etag = `static-${sha256Prefix(bytes)}`;
+          const gzipBytes =
+            HttpConditional.isCompressibleContentType(contentType) && bytes.byteLength >= 512
+              ? yield* HttpConditional.gzipBytes(bytes)
+              : undefined;
+          entry = { mtimeMs, size, bytes, gzipBytes, etag };
+          const entryCost = bytes.byteLength + (gzipBytes?.byteLength ?? 0);
+          evictStaticCacheIfNeeded(entryCost);
+          staticCache.set(targetPath, entry);
+          staticCacheBytes += entryCost;
+        }
+
+        return yield* HttpConditional.respondWithConditionalBytes(request, {
+          data: entry.bytes,
+          precompressedGzip: entry.gzipBytes,
+          contentType,
+          etag: entry.etag,
+          cacheControl,
+        });
+      }
+
+      const largeEtag = `static-${size}-${mtimeMs}`;
+      if (
+        HttpConditional.matchesIfNoneMatch(
+          HttpConditional.readHeaderValue(request.headers, "if-none-match"),
+          largeEtag,
+        )
+      ) {
+        return HttpConditional.notModifiedResponse(largeEtag, cacheControl);
+      }
+      if (request.method === "HEAD") {
+        return HttpServerResponse.empty({
+          status: 200,
+          headers: {
+            "content-type": contentType,
+            "content-length": String(size),
+            etag: HttpConditional.formatEtag(largeEtag),
+            "cache-control": cacheControl,
+          },
+        });
+      }
+      const bun = getBunGlobal();
+      if (bun !== undefined) {
+        return HttpServerResponse.raw(bun.file(targetPath).stream(), {
+          status: 200,
+          headers: {
+            "content-type": contentType,
+            "content-length": String(size),
+            etag: HttpConditional.formatEtag(largeEtag),
+            "cache-control": cacheControl,
+          },
+        });
+      }
+      const bytes = yield* fs.readFile(targetPath);
+      return yield* HttpConditional.respondWithConditionalBytes(request, {
+        data: bytes,
+        contentType,
+        etag: largeEtag,
+        cacheControl,
       });
     }).pipe(
       Effect.catchTags({

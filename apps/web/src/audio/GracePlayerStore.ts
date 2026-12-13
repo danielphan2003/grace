@@ -1,15 +1,17 @@
 // @effect-diagnostics globalFetch:off globalTimers:off globalDate:off -- browser external store coordinating Web Audio, OPFS, WebSocket sync, real queue, favorites, and sleep timer.
-import { Catalog } from "./Catalog.ts";
+import { audioRevisionOf, Catalog, isNonEmptyString, isRecord } from "./Catalog.ts";
 import { PlaybackClock } from "./PlaybackClock.ts";
-import { LiveSync } from "./LiveSync.ts";
-import {
-  type LibraryStats,
-  ListeningHistoryResponse,
-  type LyricsDocument,
-  type PlaybackQueueState,
-  type ScanSummary,
-  type Track,
-  type TrackId,
+import { LiveSync, parseListeningHistoryResponse, parsePlaybackQueueState } from "./LiveSync.ts";
+import { foldSearchText } from "@grace/client-runtime";
+import type {
+  LibraryStats,
+  ListeningHistoryEntry,
+  LyricsDocument,
+  PlaybackQueueState,
+  PlaybackQueueStatePatch,
+  ScanSummary,
+  Track,
+  TrackId,
 } from "@grace/contracts";
 import {
   createPlaybackState,
@@ -20,10 +22,232 @@ import {
   WEB_TRANSIENT_CACHE_DEFAULT_BYTES,
 } from "@grace/domain";
 
-import { OpfsAudioCache } from "./OpfsCache.ts";
+import { getNetworkProfile, OpfsAudioCache } from "./OpfsCache.ts";
 import { type AudioEngineSnapshot, type ReplayGainMode, WebAudioEngine } from "./WebAudioEngine.ts";
 
 type SleepTimerMode = "off" | "end-of-track" | "countdown";
+
+const SLEEP_TIMER_STORAGE_KEY = "grace.sleepTimer.v1";
+const CELLULAR_LOSSLESS_STORAGE_KEY = "grace.cellularLossless.v1";
+const SYNC_STATE_STORAGE_KEY = "grace.syncState.v1";
+const PENDING_FAVORITES_STORAGE_KEY = "grace.pendingFavorites.v1";
+const PENDING_REPINS_STORAGE_KEY = "grace.pendingRepins.v1";
+
+interface PendingFavoriteMutation {
+  readonly favorited: boolean;
+  readonly updatedAtMs: number;
+}
+
+const readPersistedPendingFavorites = (): Map<TrackId, PendingFavoriteMutation> => {
+  const map = new Map<TrackId, PendingFavoriteMutation>();
+  try {
+    if (typeof localStorage === "undefined") return map;
+    const raw = localStorage.getItem(PENDING_FAVORITES_STORAGE_KEY);
+    if (!raw) return map;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) return map;
+    for (const [trackId, value] of Object.entries(parsed)) {
+      if (
+        isNonEmptyString(trackId) &&
+        isRecord(value) &&
+        typeof value.favorited === "boolean" &&
+        typeof value.updatedAtMs === "number" &&
+        Number.isFinite(value.updatedAtMs)
+      ) {
+        map.set(trackId as TrackId, {
+          favorited: value.favorited,
+          updatedAtMs: value.updatedAtMs,
+        });
+      }
+    }
+  } catch {
+    // Storage can be disabled in private browsing.
+  }
+  return map;
+};
+
+const writePersistedPendingFavorites = (
+  pending: ReadonlyMap<TrackId, PendingFavoriteMutation>,
+): void => {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (pending.size === 0) {
+      localStorage.removeItem(PENDING_FAVORITES_STORAGE_KEY);
+    } else {
+      localStorage.setItem(
+        PENDING_FAVORITES_STORAGE_KEY,
+        JSON.stringify(Object.fromEntries(pending)),
+      );
+    }
+  } catch {
+    // Storage can be disabled in private browsing.
+  }
+};
+
+const readPersistedPendingRepins = (): Set<TrackId> => {
+  const set = new Set<TrackId>();
+  try {
+    if (typeof localStorage === "undefined") return set;
+    const raw = localStorage.getItem(PENDING_REPINS_STORAGE_KEY);
+    if (!raw) return set;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return set;
+    for (const id of parsed) {
+      if (isNonEmptyString(id)) {
+        set.add(id as TrackId);
+      }
+    }
+  } catch {
+    // Storage can be disabled in private browsing.
+  }
+  return set;
+};
+
+const writePersistedPendingRepins = (pending: ReadonlySet<TrackId>): void => {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (pending.size === 0) {
+      localStorage.removeItem(PENDING_REPINS_STORAGE_KEY);
+    } else {
+      localStorage.setItem(PENDING_REPINS_STORAGE_KEY, JSON.stringify([...pending]));
+    }
+  } catch {
+    // Storage can be disabled in private browsing.
+  }
+};
+
+const readPersistedCellularLossless = (): boolean => {
+  try {
+    if (typeof localStorage === "undefined") return false;
+    return localStorage.getItem(CELLULAR_LOSSLESS_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+};
+
+const writePersistedCellularLossless = (enabled: boolean): void => {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(CELLULAR_LOSSLESS_STORAGE_KEY, enabled ? "true" : "false");
+  } catch {
+    // Storage can be disabled in private browsing.
+  }
+};
+
+interface PersistedSyncState {
+  readonly cursor: number;
+  readonly favoriteIds: ReadonlyArray<TrackId>;
+  readonly recentHistory: ReadonlyArray<{
+    readonly trackId: TrackId;
+    readonly lastPositionMs: number;
+  }>;
+}
+
+const readPersistedSyncState = (): PersistedSyncState | null => {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(SYNC_STATE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      !isRecord(parsed) ||
+      typeof parsed.cursor !== "number" ||
+      !Number.isInteger(parsed.cursor) ||
+      parsed.cursor < 0 ||
+      !Array.isArray(parsed.favoriteIds) ||
+      !parsed.favoriteIds.every(isNonEmptyString) ||
+      !Array.isArray(parsed.recentHistory)
+    ) {
+      return null;
+    }
+    const recentHistory: Array<{ trackId: TrackId; lastPositionMs: number }> = [];
+    for (const item of parsed.recentHistory) {
+      if (
+        isRecord(item) &&
+        isNonEmptyString(item.trackId) &&
+        typeof item.lastPositionMs === "number" &&
+        Number.isFinite(item.lastPositionMs)
+      ) {
+        recentHistory.push({
+          trackId: item.trackId as TrackId,
+          lastPositionMs: item.lastPositionMs,
+        });
+      }
+    }
+    return {
+      cursor: parsed.cursor,
+      favoriteIds: parsed.favoriteIds as unknown as ReadonlyArray<TrackId>,
+      recentHistory,
+    };
+  } catch {
+    return null;
+  }
+};
+
+const writePersistedSyncState = (value: PersistedSyncState): void => {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(SYNC_STATE_STORAGE_KEY, JSON.stringify(value));
+  } catch {
+    // Storage can be disabled in private browsing.
+  }
+};
+
+const buildSearchIndex = (tracks: ReadonlyArray<Track>): ReadonlyMap<TrackId, string> => {
+  const index = new Map<TrackId, string>();
+  for (const track of tracks) {
+    index.set(track.id, foldSearchText(`${track.title} ${track.album} ${track.artist}`));
+  }
+  return index;
+};
+
+interface PersistedSleepTimer {
+  readonly mode: SleepTimerMode;
+  readonly minutes: number | null;
+  readonly deadlineMs: number | null;
+}
+
+const readPersistedSleepTimer = (): PersistedSleepTimer | null => {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(SLEEP_TIMER_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedSleepTimer>;
+    if (parsed.mode === "end-of-track") {
+      return { mode: "end-of-track", minutes: null, deadlineMs: null };
+    }
+    if (
+      parsed.mode === "countdown" &&
+      typeof parsed.deadlineMs === "number" &&
+      Number.isFinite(parsed.deadlineMs)
+    ) {
+      return {
+        mode: "countdown",
+        minutes:
+          typeof parsed.minutes === "number" && Number.isFinite(parsed.minutes)
+            ? parsed.minutes
+            : null,
+        deadlineMs: parsed.deadlineMs,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+};
+
+const writePersistedSleepTimer = (value: PersistedSleepTimer | null): void => {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (value === null) {
+      localStorage.removeItem(SLEEP_TIMER_STORAGE_KEY);
+    } else {
+      localStorage.setItem(SLEEP_TIMER_STORAGE_KEY, JSON.stringify(value));
+    }
+  } catch {
+    // Storage can be disabled in private browsing.
+  }
+};
 
 export interface LyricsDisplayPrefs {
   readonly fontSizePx: number;
@@ -47,12 +271,15 @@ export interface GracePlayerState {
   readonly favoriteIds: ReadonlySet<TrackId>;
   readonly recentTrackIds: ReadonlyArray<TrackId>;
   readonly lyrics: LyricsDocument | null;
+  readonly lyricsStatus: "idle" | "loading" | "ready" | "absent" | "error";
   readonly lyricsOffsetMs: number;
   readonly lyricsPrefs: LyricsDisplayPrefs;
+  /** Snapshot captured on non-position audio transitions; live UI reads PlaybackClock instead. */
   readonly audio: AudioEngineSnapshot;
   readonly shuffle: boolean;
   readonly repeatMode: DomainRepeatMode;
   readonly sleepTimerMode: SleepTimerMode;
+  readonly sleepTimerMinutes: number | null;
   readonly sleepDeadlineMs: number | null;
   readonly pinned: ReadonlySet<TrackId>;
   readonly pinning: ReadonlySet<TrackId>;
@@ -63,6 +290,8 @@ export interface GracePlayerState {
   readonly wsStatus: "connecting" | "live" | "offline";
   readonly queueRevision: number;
   readonly statusMessage: string | null;
+  readonly cellularLossless: boolean;
+  readonly searchIndex: ReadonlyMap<TrackId, string>;
 }
 
 const DEFAULT_LYRICS_PREFS: LyricsDisplayPrefs = {
@@ -74,11 +303,19 @@ const DEFAULT_LYRICS_PREFS: LyricsDisplayPrefs = {
   autoScroll: true,
 };
 
-class GracePlayerStore {
+export class GracePlayerStore {
   private readonly listeners = new Set<() => void>();
   private readonly cache = new OpfsAudioCache(WEB_TRANSIENT_CACHE_DEFAULT_BYTES);
   private readonly engine: WebAudioEngine;
-  private readonly lyricsCache = new Map<TrackId, LyricsDocument | null>();
+  private readonly lyricsCache = new Map<
+    TrackId,
+    { readonly updatedAtMs: number; readonly doc: LyricsDocument | null }
+  >();
+  private lyricsFetchInFlight: {
+    readonly trackId: TrackId;
+    readonly updatedAtMs: number;
+    readonly promise: Promise<void>;
+  } | null = null;
 
   private readonly clock = new PlaybackClock(() => ({
     isPlaying: this.state.audio.isPlaying,
@@ -94,16 +331,50 @@ class GracePlayerStore {
   readonly lyricsClock = this.clock.subscribeClock("lyrics");
   private readonly sync = new LiveSync({
     status: (wsStatus) => this.setState({ wsStatus }),
+    isPlaying: () => this.state.audio.isPlaying,
+    getCursor: async () => {
+      await this.catalog.ready();
+      return Math.min(this.catalog.getCursor(), this.userSyncCursor);
+    },
+    onCursor: async (cursor) => {
+      this.userSyncCursor = cursor === 0 ? 0 : Math.max(this.userSyncCursor, cursor);
+      this.persistSyncState();
+      if (cursor === 0) {
+        await this.catalog.resetCursor();
+      } else {
+        await this.catalog.advanceCursor(this.userSyncCursor);
+      }
+    },
     library: () => this.refreshLibrary(),
-    favorites: () => this.refreshFavorites(),
-    history: () => this.refreshHistory(),
-    queue: (queue) => this.applyRemoteQueue(queue),
+    libraryDelta: (upserted, removedIds, cursor) =>
+      this.catalog.applyDelta(upserted, removedIds, cursor),
+    flushLibrary: () => this.catalog.flushPersist(),
+    favorites: (trackIds) => this.applyFavorites(trackIds),
+    hasPendingFavorites: () => this.pendingFavorites.size > 0,
+    replayPendingFavorites: () => this.replayPendingFavorites(),
+    historyEntry: (entry) => this.applyHistoryEntry(entry),
+    historyEntries: (entries) => this.applyHistoryEntries(entries),
+    replaceHistory: (entries) => this.applyHistorySnapshot(entries),
+    queue: (queue, force) => this.applyRemoteQueue(queue, undefined, force),
+    queueState: (patch) => this.applyRemoteQueueStatePatch(patch),
   });
   private sleepTimeout: ReturnType<typeof setTimeout> | null = null;
   private unshuffledQueue: ReadonlyArray<Track> | null = null;
   private pendingRemoteQueue: PlaybackQueueState | null = null;
+  private pendingFavorites = new Map<TrackId, PendingFavoriteMutation>();
+  private readonly favoriteSeqByTrack = new Map<TrackId, number>();
+  private readonly favoriteQueueByTrack = new Map<TrackId, Promise<void>>();
+  private pendingRepinIds = readPersistedPendingRepins();
+  private replayFavoritesInFlight: Promise<boolean> | null = null;
+  private queueSyncInFlight: Promise<void> | null = null;
+  private pendingQueueSyncRevision = 0;
+  private revisionReconcileChain: Promise<void> = Promise.resolve();
   private remotePosition = 0;
   private shuffleSalt = 17;
+  private userSyncCursor = 0;
+  private queueMembershipRevision = 0;
+  private syncedQueueTrackIds: ReadonlyArray<TrackId> = [];
+  private lyricsVisible = false;
   private initialized = false;
   private state: GracePlayerState;
   constructor() {
@@ -111,7 +382,25 @@ class GracePlayerStore {
       this.cache,
       (audio) => this.updateAudioSnapshot(audio),
       () => this.handleTrackEnded(),
+      (track) => this.resolveStreamUrl(track),
+      (track) => this.resolveLookaheadUrl(track),
+      () => {
+        if (getNetworkProfile() === "cellular" && !this.state.cellularLossless) {
+          this.setState({
+            statusMessage: "Opus transcode unavailable; streaming lossless",
+          });
+        }
+      },
     );
+
+    const persistedSync = readPersistedSyncState();
+    this.pendingFavorites = readPersistedPendingFavorites();
+    if (persistedSync !== null) {
+      this.userSyncCursor = persistedSync.cursor;
+      this.historyPositions = new Map(
+        persistedSync.recentHistory.map((item) => [item.trackId, item.lastPositionMs]),
+      );
+    }
 
     this.state = {
       tracks: [],
@@ -123,15 +412,17 @@ class GracePlayerStore {
       queueIndex: -1,
       queueSourceLabel: "Library",
       currentTrack: null,
-      favoriteIds: new Set<TrackId>(),
-      recentTrackIds: [],
+      favoriteIds: this.overlayPendingFavorites(persistedSync?.favoriteIds ?? []),
+      recentTrackIds: persistedSync?.recentHistory.map((item) => item.trackId) ?? [],
       lyrics: null,
+      lyricsStatus: "idle",
       lyricsOffsetMs: 0,
       lyricsPrefs: DEFAULT_LYRICS_PREFS,
       audio: this.engine.getSnapshot(),
       shuffle: false,
       repeatMode: "off",
       sleepTimerMode: "off",
+      sleepTimerMinutes: null,
       sleepDeadlineMs: null,
       pinned: new Set(),
       pinning: new Set(),
@@ -142,7 +433,69 @@ class GracePlayerStore {
       wsStatus: "connecting",
       queueRevision: 0,
       statusMessage: null,
+      cellularLossless: readPersistedCellularLossless(),
+      searchIndex: new Map<TrackId, string>(),
     };
+  }
+
+  private isAppVisible(): boolean {
+    return typeof document === "undefined" || !document.hidden;
+  }
+
+  private canFetchLyricsRemotely(): boolean {
+    return this.lyricsVisible && this.isAppVisible();
+  }
+
+  setLyricsVisible(visible: boolean): void {
+    this.lyricsVisible = visible;
+    if (visible && this.isAppVisible() && this.state.lyricsStatus === "idle") {
+      this.ensureLyricsLoaded();
+    }
+  }
+
+  ensureLyricsLoaded(): void {
+    const track = this.state.currentTrack;
+    if (track === null || this.state.lyricsStatus !== "idle") return;
+    void this.loadLyricsFor(track, false, true);
+  }
+
+  retryLyrics(): void {
+    const track = this.state.currentTrack;
+    if (track === null || this.state.lyricsStatus === "loading") return;
+    this.lyricsCache.delete(track.id);
+    void this.loadLyricsFor(track, true, true);
+  }
+
+  resolveStreamUrl(track: Track): string {
+    this.cache.rememberTrackRevision(track.id, audioRevisionOf(track));
+    const base = `/api/tracks/${encodeURIComponent(track.id)}/stream`;
+    if (
+      getNetworkProfile() === "cellular" &&
+      !this.state.cellularLossless &&
+      !this.state.pinned.has(track.id) &&
+      !this.cache.isCached(track.id)
+    ) {
+      return `${base}?format=opus&bitrate=160`;
+    }
+    return base;
+  }
+
+  resolveLookaheadUrl(track: Track): string {
+    return this.resolveStreamUrl(track);
+  }
+
+  setCellularLossless(enabled: boolean): void {
+    writePersistedCellularLossless(enabled);
+    this.engine.invalidateLookahead();
+    this.setState({ cellularLossless: enabled });
+    if (enabled && this.pendingRepinIds.size > 0) {
+      void this.processPendingRepins();
+    }
+  }
+
+  clearError(): void {
+    this.engine.clearError();
+    this.setState({ statusMessage: null });
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -178,28 +531,208 @@ class GracePlayerStore {
       onNext: () => this.advanceNext(),
       onSeek: (ms) => this.seekTo(ms),
     });
+    this.restoreSleepTimer();
     this.catalog.restore();
     void this.hydrateCache();
-    void this.cache.listPins().then((pinned) => this.setState({ pinned }));
     this.sync.reconcile();
-    document.addEventListener("visibilitychange", () => {
+    const handleWakeup = () => {
+      if (
+        !this.checkSleepTimerExpiry() &&
+        typeof document !== "undefined" &&
+        !document.hidden &&
+        this.state.sleepTimerMode === "countdown" &&
+        this.state.sleepDeadlineMs !== null
+      ) {
+        this.armSleepTimeout(Math.max(0, this.state.sleepDeadlineMs - Date.now()));
+      }
       this.clock.refresh();
       this.sync.reconcile();
-    });
+      if (this.lyricsVisible && this.isAppVisible() && this.state.lyricsStatus === "idle") {
+        this.ensureLyricsLoaded();
+      }
+      if (this.pendingFavorites.size > 0) {
+        void this.replayPendingFavorites();
+      }
+      if (this.pendingRepinIds.size > 0) {
+        void this.processPendingRepins();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          void this.catalog.flushPersist();
+        }
+        handleWakeup();
+      });
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", handleWakeup);
+      window.addEventListener("pageshow", handleWakeup);
+      window.addEventListener("pagehide", () => {
+        void this.catalog.flushPersist();
+      });
+      window.addEventListener("online", handleWakeup);
+    }
+    if (typeof navigator !== "undefined") {
+      const conn = (
+        navigator as Navigator & {
+          readonly connection?: {
+            readonly addEventListener?: (type: string, listener: () => void) => void;
+          };
+        }
+      ).connection;
+      conn?.addEventListener?.("change", () => {
+        if (this.pendingRepinIds.size > 0) {
+          void this.processPendingRepins();
+        }
+      });
+    }
   }
 
-  private async hydrateCache(): Promise<void> {
-    await this.cache.hydrate();
-    this.setState({
-      cachedTrackCount: this.cache.getCachedCount(),
-      cachedBytes: this.cache.getCachedBytes(),
-      cachedTrackIds: this.cache.getCachedTrackIds(),
-      cacheStorageMode: this.cache.getStorageMode(),
+  private hydrateCache(): Promise<void> {
+    const job = this.revisionReconcileChain.then(async () => {
+      await this.cache.hydrate();
+      const pinned = await this.cache.listPins();
+      this.setState({
+        pinned,
+        cachedTrackCount: this.cache.getCachedCount(),
+        cachedBytes: this.cache.getCachedBytes(),
+        cachedTrackIds: this.cache.getCachedTrackIds(),
+        cacheStorageMode: this.cache.getStorageMode(),
+      });
+      if (this.state.tracks.length > 0) {
+        await this.reconcileCachedRevisionsBody(this.state.tracks);
+      }
     });
+    this.revisionReconcileChain = job.catch(() => undefined);
+    return job;
+  }
+
+  private reconcileCachedRevisions(tracks: ReadonlyArray<Track>): Promise<void> {
+    const job = this.revisionReconcileChain.then(() => this.reconcileCachedRevisionsBody(tracks));
+    this.revisionReconcileChain = job.catch(() => undefined);
+    return job;
+  }
+
+  private isMeteredOrSaveData(): boolean {
+    if (typeof navigator !== "undefined") {
+      const conn = (
+        navigator as Navigator & { readonly connection?: { readonly saveData?: boolean } }
+      ).connection;
+      if (conn?.saveData === true) return true;
+    }
+    return getNetworkProfile() === "cellular" && !this.state.cellularLossless;
+  }
+
+  private processPendingRepins(): Promise<void> {
+    const job = this.revisionReconcileChain.then(() =>
+      this.processPendingRepinsBody(this.state.tracks),
+    );
+    this.revisionReconcileChain = job.catch(() => undefined);
+    return job;
+  }
+
+  private async processPendingRepinsBody(tracks: ReadonlyArray<Track>): Promise<void> {
+    if (this.pendingRepinIds.size === 0 || tracks.length === 0) return;
+    const online = typeof navigator === "undefined" || navigator.onLine !== false;
+    if (!online || this.isMeteredOrSaveData()) return;
+
+    const trackById = new Map(tracks.map((track) => [track.id, track]));
+    let pendingChanged = false;
+    for (const trackId of Array.from(this.pendingRepinIds)) {
+      const track = trackById.get(trackId);
+      if (track === undefined || this.state.pinned.has(trackId)) {
+        this.pendingRepinIds.delete(trackId);
+        pendingChanged = true;
+        continue;
+      }
+      const stillOnline = typeof navigator === "undefined" || navigator.onLine !== false;
+      if (!stillOnline || this.isMeteredOrSaveData()) break;
+
+      this.setState({ pinning: new Set(this.state.pinning).add(track.id) });
+      try {
+        await this.cache.setPinned(track, true);
+        this.pendingRepinIds.delete(track.id);
+        pendingChanged = true;
+        const pinnedAfterRepin = new Set(this.state.pinned);
+        pinnedAfterRepin.add(track.id);
+        this.setState({ pinned: pinnedAfterRepin });
+        if (
+          this.state.currentTrack?.id === track.id &&
+          track.hasLyrics &&
+          (this.canFetchLyricsRemotely() || this.state.lyricsStatus !== "idle")
+        ) {
+          void this.loadLyricsFor(track, false, this.canFetchLyricsRemotely());
+        }
+      } catch {
+        // Offline or stream unavailable; retain pending repin intent.
+      } finally {
+        const pinning = new Set(this.state.pinning);
+        pinning.delete(track.id);
+        this.setState({ pinning });
+      }
+    }
+    if (pendingChanged) {
+      writePersistedPendingRepins(this.pendingRepinIds);
+    }
+  }
+
+  private async reconcileCachedRevisionsBody(tracks: ReadonlyArray<Track>): Promise<void> {
+    const evictedTrackIds = await this.cache.evictStaleForTracks(tracks);
+    if (evictedTrackIds.size > 0) {
+      for (const id of evictedTrackIds) {
+        this.lyricsCache.delete(id);
+      }
+      this.engine.invalidateLookahead();
+      this.setState({
+        cachedTrackCount: this.cache.getCachedCount(),
+        cachedBytes: this.cache.getCachedBytes(),
+        cachedTrackIds: this.cache.getCachedTrackIds(),
+        cacheStorageMode: this.cache.getStorageMode(),
+      });
+    }
+
+    const online = typeof navigator === "undefined" || navigator.onLine !== false;
+    const staleMetaTracks = await this.cache.findStalePinMetadata(tracks);
+    for (const track of staleMetaTracks) {
+      this.lyricsCache.delete(track.id);
+      if (online) {
+        await this.cache.refreshPinnedMetadata(track);
+      }
+      if (this.state.currentTrack?.id === track.id) {
+        if (this.canFetchLyricsRemotely()) {
+          void this.loadLyricsFor(track, false, true);
+        } else if (this.state.audio.isPlaying || this.state.lyricsStatus !== "idle") {
+          this.setState({ lyrics: null, lyricsStatus: "idle" });
+          void this.loadLyricsFor(track, false, false);
+        } else {
+          this.setState({ lyrics: null, lyricsStatus: "idle" });
+        }
+      }
+    }
+
+    const stalePinnedTracks = await this.cache.findStalePins(tracks);
+    if (stalePinnedTracks.length > 0) {
+      this.engine.invalidateLookahead();
+      for (const track of stalePinnedTracks) {
+        this.lyricsCache.delete(track.id);
+        await this.cache.setPinned(track, false);
+        const pinnedAfterEvict = new Set(this.state.pinned);
+        pinnedAfterEvict.delete(track.id);
+        this.setState({ pinned: pinnedAfterEvict });
+        this.pendingRepinIds.add(track.id);
+      }
+      writePersistedPendingRepins(this.pendingRepinIds);
+    }
+
+    await this.processPendingRepinsBody(tracks);
   }
 
   async togglePin(track: Track) {
     if (this.state.pinning.has(track.id)) return;
+    if (this.pendingRepinIds.delete(track.id)) {
+      writePersistedPendingRepins(this.pendingRepinIds);
+    }
     const remove = this.state.pinned.has(track.id);
     this.setState({ pinning: new Set(this.state.pinning).add(track.id) });
     try {
@@ -208,6 +741,14 @@ class GracePlayerStore {
       if (remove) pinned.delete(track.id);
       else pinned.add(track.id);
       this.setState({ pinned });
+      if (
+        !remove &&
+        this.state.currentTrack?.id === track.id &&
+        track.hasLyrics &&
+        !this.state.lyrics
+      ) {
+        void this.loadLyricsFor(track, false, false);
+      }
     } catch {
       this.setState({
         statusMessage: remove
@@ -239,56 +780,124 @@ class GracePlayerStore {
     forceApply = false,
   ): void {
     if (!forceApply && remoteQueue.revision <= this.state.queueRevision) return;
+    this.pendingRemoteQueue = null;
+    this.queueMembershipRevision = remoteQueue.membershipRevision ?? remoteQueue.revision;
+    this.syncedQueueTrackIds = [...remoteQueue.trackIds];
 
     const libraryTracks = tracksOverride ?? this.state.tracks;
     if (libraryTracks.length === 0) {
       if (remoteQueue.trackIds.length > 0) {
         this.pendingRemoteQueue = remoteQueue;
+      } else if (this.state.queue.length > 0 || this.state.currentTrack !== null) {
+        this.engine.reset();
+        this.remotePosition = 0;
+        this.unshuffledQueue = null;
+        this.setState({
+          queue: [],
+          queueIndex: -1,
+          currentTrack: null,
+          lyrics: null,
+          lyricsStatus: "idle",
+          queueRevision: remoteQueue.revision,
+          shuffle: false,
+        });
+        return;
       }
       this.setState({ queueRevision: remoteQueue.revision });
       return;
     }
 
     const trackById = new Map(libraryTracks.map((track) => [track.id, track]));
-    const resolvedTracks = remoteQueue.trackIds
-      .map((id) => trackById.get(id))
-      .filter((track): track is Track => track !== undefined);
+    const resolvedTracks: Array<Track> = [];
+    let mappedIndex = -1;
+    for (let i = 0; i < remoteQueue.trackIds.length; i += 1) {
+      const track = trackById.get(remoteQueue.trackIds[i]!);
+      if (track === undefined) continue;
+      if (i === remoteQueue.currentIndex) {
+        mappedIndex = resolvedTracks.length;
+      }
+      resolvedTracks.push(track);
+    }
+
+    const selectedSurvived = mappedIndex >= 0;
+    const nextIdx = selectedSurvived ? mappedIndex : 0;
 
     if (
-      remoteQueue.currentIndex === this.state.queueIndex &&
-      remoteQueue.trackIds.length === this.state.queue.length &&
-      remoteQueue.trackIds.every((id, i) => id === this.state.queue[i]?.id)
+      resolvedTracks.length > 0 &&
+      nextIdx === this.state.queueIndex &&
+      resolvedTracks.length === this.state.queue.length &&
+      resolvedTracks.every((t, i) => t.id === this.state.queue[i]?.id)
     ) {
+      if (
+        !this.state.audio.isPlaying &&
+        !this.state.audio.isLoading &&
+        this.state.currentTrack !== null
+      ) {
+        const nextTrack = this.state.currentTrack;
+        const restoredPosition =
+          !selectedSurvived ||
+          (nextTrack.durationMs > 0 && remoteQueue.positionMs >= nextTrack.durationMs)
+            ? 0
+            : remoteQueue.positionMs;
+        if (!this.engine.getLoadedTrackId()) {
+          if (this.remotePosition !== restoredPosition) {
+            this.remotePosition = restoredPosition;
+            this.engine.reset(nextTrack, restoredPosition);
+          }
+        } else if (this.engine.getPositionMs() !== restoredPosition) {
+          this.engine.seekTo(restoredPosition);
+        }
+      }
       this.setState({ queueRevision: remoteQueue.revision });
       return;
     }
-    this.engine.invalidateLookahead();
     if (
       (this.state.audio.isPlaying || this.state.audio.isLoading) &&
       this.state.currentTrack !== null
     ) {
-      const activeIdx = resolvedTracks.findIndex((t) => t.id === this.state.currentTrack?.id);
+      const activeIdx =
+        selectedSurvived && resolvedTracks[nextIdx]?.id === this.state.currentTrack.id
+          ? nextIdx
+          : resolvedTracks[this.state.queueIndex]?.id === this.state.currentTrack.id
+            ? this.state.queueIndex
+            : resolvedTracks.findIndex((t) => t.id === this.state.currentTrack?.id);
       if (resolvedTracks.length > 0 && activeIdx >= 0) {
+        const membershipChanged =
+          resolvedTracks.length !== this.state.queue.length ||
+          resolvedTracks.some((t, i) => t.id !== this.state.queue[i]?.id);
+        if (membershipChanged) {
+          this.unshuffledQueue = null;
+        }
         this.setState({
           queue: resolvedTracks,
           queueIndex: activeIdx,
           queueRevision: remoteQueue.revision,
+          ...(membershipChanged ? { shuffle: false } : {}),
         });
+        this.engine.reconcileTracks(
+          this.state.currentTrack,
+          this.getNextUpcomingTrack(resolvedTracks, activeIdx),
+        );
       } else {
         this.setState({ queueRevision: remoteQueue.revision });
       }
       return;
     }
+    this.engine.invalidateLookahead();
 
     if (resolvedTracks.length === 0) {
       if (!remoteQueue.trackIds.length) {
         this.engine.reset();
+        this.remotePosition = 0;
+        this.unshuffledQueue = null;
         this.setState({
           queue: [],
           queueIndex: -1,
           currentTrack: null,
           lyrics: null,
+          lyricsStatus: "idle",
           queueRevision: remoteQueue.revision,
+          shuffle: false,
         });
         return;
       }
@@ -297,10 +906,18 @@ class GracePlayerStore {
       return;
     }
 
-    const nextIdx = Math.max(0, Math.min(resolvedTracks.length - 1, remoteQueue.currentIndex));
     const nextTrack = resolvedTracks[nextIdx] ?? null;
+    const restoredPosition =
+      !selectedSurvived || nextTrack === null || remoteQueue.positionMs >= nextTrack.durationMs
+        ? 0
+        : remoteQueue.positionMs;
     const trackChanged = nextTrack?.id !== this.state.currentTrack?.id;
-    this.unshuffledQueue = null;
+    const membershipChanged =
+      resolvedTracks.length !== this.state.queue.length ||
+      resolvedTracks.some((t, i) => t.id !== this.state.queue[i]?.id);
+    if (membershipChanged) {
+      this.unshuffledQueue = null;
+    }
 
     this.setState({
       queue: resolvedTracks,
@@ -308,37 +925,128 @@ class GracePlayerStore {
       currentTrack: nextTrack,
       queueSourceLabel: "Synced queue",
       queueRevision: remoteQueue.revision,
+      ...(membershipChanged ? { shuffle: false } : {}),
       ...(trackChanged
         ? {
             lyrics: null,
+            lyricsStatus: "idle",
             lyricsOffsetMs: 0,
           }
         : {}),
     });
 
     if (trackChanged && nextTrack !== null) {
-      this.engine.reset(
-        nextTrack,
-        remoteQueue.positionMs >= nextTrack.durationMs ? 0 : remoteQueue.positionMs,
-      );
-      this.remotePosition =
-        remoteQueue.positionMs >= nextTrack.durationMs ? 0 : remoteQueue.positionMs;
-      void this.loadLyricsFor(nextTrack);
+      this.engine.reset(nextTrack, restoredPosition);
+      this.remotePosition = restoredPosition;
+    } else if (!trackChanged && nextTrack !== null) {
+      if (!this.engine.getLoadedTrackId()) {
+        if (this.remotePosition !== restoredPosition) {
+          this.remotePosition = restoredPosition;
+          this.engine.reset(nextTrack, restoredPosition);
+        }
+      } else if (this.engine.getPositionMs() !== restoredPosition) {
+        this.engine.seekTo(restoredPosition);
+      }
+    } else if (!selectedSurvived && !this.engine.getLoadedTrackId()) {
+      this.remotePosition = 0;
     }
   }
 
+  private applyRemoteQueueStatePatch(patch: PlaybackQueueStatePatch): void {
+    if (patch.revision <= this.state.queueRevision) return;
+    if (
+      this.queueMembershipRevision > 0 &&
+      patch.membershipRevision === this.queueMembershipRevision
+    ) {
+      this.applyRemoteQueue({
+        userId: patch.userId,
+        trackIds: this.syncedQueueTrackIds,
+        currentIndex: patch.currentIndex,
+        positionMs: patch.positionMs,
+        isPlaying: patch.isPlaying,
+        revision: patch.revision,
+        membershipRevision: patch.membershipRevision,
+        updatedAtMs: patch.updatedAtMs,
+      });
+      return;
+    }
+    void this.syncQueueFromServer(patch.revision);
+  }
+
+  private async syncQueueFromServer(minRevision = 0): Promise<void> {
+    if (this.queueSyncInFlight !== null) {
+      this.pendingQueueSyncRevision = Math.max(this.pendingQueueSyncRevision, minRevision);
+      return this.queueSyncInFlight;
+    }
+    this.pendingQueueSyncRevision = minRevision;
+    const run = (async () => {
+      try {
+        while (true) {
+          const targetRev = this.pendingQueueSyncRevision;
+          const res = await fetch("/api/queue");
+          if (!res.ok) return;
+          const raw = (await res.json()) as unknown;
+          const queue = parsePlaybackQueueState(raw);
+          this.applyRemoteQueue(queue);
+          if (this.pendingQueueSyncRevision <= Math.max(targetRev, queue.revision)) {
+            break;
+          }
+        }
+      } catch {
+        // Non-fatal while offline; next Hello or sync will reconcile.
+      }
+    })();
+    this.queueSyncInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.queueSyncInFlight === run) {
+        this.queueSyncInFlight = null;
+      }
+    }
+  }
+
+  private isQueueMembershipSynced(): boolean {
+    if (this.queueMembershipRevision <= 0) return false;
+    if (this.state.queue.length !== this.syncedQueueTrackIds.length) return false;
+    for (let i = 0; i < this.state.queue.length; i += 1) {
+      if (this.state.queue[i]!.id !== this.syncedQueueTrackIds[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private syncQueueToServer(index: number, isPlaying: boolean) {
+    const positionMs = this.engine.getPositionMs();
+    if (this.isQueueMembershipSynced()) {
+      this.sync.publish({
+        _tag: "UpdatePlaybackState",
+        input: {
+          baseRevision: this.queueMembershipRevision,
+          currentIndex: index,
+          positionMs,
+          isPlaying,
+        },
+      });
+      return;
+    }
     this.sync.publish({
-      trackIds: this.state.queue.map((t) => t.id),
-      currentIndex: index,
-      positionMs: this.engine.getPositionMs(),
-      isPlaying,
+      _tag: "UpdateQueue",
+      input: {
+        trackIds: this.state.queue.map((t) => t.id),
+        currentIndex: index,
+        positionMs,
+        isPlaying,
+      },
     });
   }
 
   private updateAudioSnapshot(audio: AudioEngineSnapshot) {
+    // Ignore playing position ticks so PlaybackClock drives periodic UI ticks without store churn.
     const { positionMs: _positionMs, ...fields } = audio;
     if (
+      (!audio.isPlaying && this.state.audio.positionMs !== audio.positionMs) ||
       this.state.cachedBytes !== this.cache.getCachedBytes() ||
       Object.entries(fields).some(
         ([key, value]) => this.state.audio[key as keyof AudioEngineSnapshot] !== value,
@@ -351,6 +1059,9 @@ class GracePlayerStore {
         cachedTrackIds: this.cache.getCachedTrackIds(),
         cacheStorageMode: this.cache.getStorageMode(),
       });
+    }
+    if (audio.isPlaying) {
+      this.checkSleepTimerExpiry();
     }
     this.clock.refresh();
   }
@@ -372,40 +1083,236 @@ class GracePlayerStore {
       position < track.durationMs ? position : 0,
     );
   }
+  private persistSyncState(): void {
+    writePersistedSyncState({
+      cursor: this.userSyncCursor,
+      favoriteIds: [...this.state.favoriteIds],
+      recentHistory: this.state.recentTrackIds.map((trackId) => ({
+        trackId,
+        lastPositionMs: this.historyPositions.get(trackId) ?? 0,
+      })),
+    });
+  }
+
+  private applyHistorySnapshot(entries: ReadonlyArray<ListeningHistoryEntry>): void {
+    this.historyPositions = new Map(entries.map((entry) => [entry.trackId, entry.lastPositionMs]));
+    this.setState({ recentTrackIds: entries.slice(0, 24).map((entry) => entry.trackId) });
+    this.persistSyncState();
+  }
+
+  private applyHistoryEntry(entry: ListeningHistoryEntry): void {
+    this.applyHistoryEntries([entry]);
+  }
+
+  private applyHistoryEntries(entries: ReadonlyArray<ListeningHistoryEntry>): void {
+    if (entries.length === 0) return;
+    for (const entry of entries) {
+      this.historyPositions.set(entry.trackId, entry.lastPositionMs);
+    }
+    const seen = new Set<TrackId>();
+    const recentTrackIds: Array<TrackId> = [];
+    for (let i = entries.length - 1; i >= 0 && recentTrackIds.length < 24; i -= 1) {
+      const id = entries[i]!.trackId;
+      if (!seen.has(id)) {
+        seen.add(id);
+        recentTrackIds.push(id);
+      }
+    }
+    for (const id of this.state.recentTrackIds) {
+      if (recentTrackIds.length >= 24) break;
+      if (!seen.has(id)) {
+        seen.add(id);
+        recentTrackIds.push(id);
+      }
+    }
+    this.setState({ recentTrackIds });
+    this.persistSyncState();
+  }
+
+  private overlayPendingFavorites(serverIds: Iterable<TrackId>): Set<TrackId> {
+    const merged = new Set<TrackId>(serverIds);
+    for (const [trackId, mutation] of this.pendingFavorites) {
+      if (mutation.favorited) {
+        merged.add(trackId);
+      } else {
+        merged.delete(trackId);
+      }
+    }
+    return merged;
+  }
+
+  private persistPendingFavorites(): void {
+    writePersistedPendingFavorites(this.pendingFavorites);
+  }
+
+  private applyFavorites(trackIds: ReadonlyArray<TrackId>): void {
+    this.setState({ favoriteIds: this.overlayPendingFavorites(trackIds) });
+    this.persistSyncState();
+  }
+
+  private enqueueFavoriteMutation(trackId: TrackId, task: () => Promise<void>): Promise<void> {
+    const prev = this.favoriteQueueByTrack.get(trackId) ?? Promise.resolve();
+    const run = prev.then(task);
+    const tail = run
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.favoriteQueueByTrack.get(trackId) === tail) {
+          this.favoriteQueueByTrack.delete(trackId);
+        }
+      });
+    this.favoriteQueueByTrack.set(trackId, tail);
+    return run;
+  }
+
+  private applyFavoritesSnapshot(
+    serverIds: ReadonlyArray<TrackId>,
+    seqSnapshot: ReadonlyMap<TrackId, number>,
+  ): void {
+    const merged = new Set<TrackId>(serverIds);
+    for (const [trackId, seq] of this.favoriteSeqByTrack) {
+      if (seqSnapshot.get(trackId) !== seq) {
+        if (this.state.favoriteIds.has(trackId)) merged.add(trackId);
+        else merged.delete(trackId);
+      }
+    }
+    this.applyFavorites([...merged]);
+  }
+
+  async replayPendingFavorites(): Promise<boolean> {
+    if (this.replayFavoritesInFlight !== null) {
+      return this.replayFavoritesInFlight;
+    }
+    if (
+      this.pendingFavorites.size === 0 ||
+      (typeof navigator !== "undefined" && navigator.onLine === false)
+    ) {
+      return false;
+    }
+    const run = (async () => {
+      let replayedAny = false;
+      let appliedServerList = false;
+      const entries = [...this.pendingFavorites.entries()].sort(
+        (a, b) => a[1].updatedAtMs - b[1].updatedAtMs,
+      );
+      for (const [trackId, mutation] of entries) {
+        const seq = this.favoriteSeqByTrack.get(trackId) ?? 0;
+        let networkFailed = false;
+        await this.enqueueFavoriteMutation(trackId, async () => {
+          if ((this.favoriteSeqByTrack.get(trackId) ?? 0) !== seq) {
+            return;
+          }
+          const current = this.pendingFavorites.get(trackId);
+          if (
+            current === undefined ||
+            current.updatedAtMs !== mutation.updatedAtMs ||
+            current.favorited !== mutation.favorited
+          ) {
+            return;
+          }
+          try {
+            const res = await fetch(`/api/tracks/${encodeURIComponent(trackId)}/favorite`, {
+              method: mutation.favorited ? "PUT" : "DELETE",
+            });
+            if ((this.favoriteSeqByTrack.get(trackId) ?? 0) !== seq) {
+              return;
+            }
+            if (!res.ok) {
+              return;
+            }
+            const latest = this.pendingFavorites.get(trackId);
+            if (
+              latest !== undefined &&
+              latest.updatedAtMs === mutation.updatedAtMs &&
+              latest.favorited === mutation.favorited
+            ) {
+              this.pendingFavorites.delete(trackId);
+              this.persistPendingFavorites();
+            }
+            replayedAny = true;
+            try {
+              const payload = (await res.json()) as { readonly trackIds?: ReadonlyArray<TrackId> };
+              if (
+                (this.favoriteSeqByTrack.get(trackId) ?? 0) === seq &&
+                Array.isArray(payload.trackIds)
+              ) {
+                this.applyFavorites(payload.trackIds);
+                appliedServerList = true;
+              }
+            } catch {
+              // Empty or non-JSON 2xx body; refreshFavorites fallback below handles sync.
+            }
+          } catch {
+            networkFailed = true;
+          }
+        });
+        if (networkFailed) break;
+      }
+      if (replayedAny && !appliedServerList) {
+        try {
+          const seqSnapshot = new Map(this.favoriteSeqByTrack);
+          const res = await fetch("/api/favorites");
+          if (res.ok) {
+            const payload = (await res.json()) as { readonly trackIds?: ReadonlyArray<TrackId> };
+            if (Array.isArray(payload.trackIds)) {
+              this.applyFavoritesSnapshot(payload.trackIds, seqSnapshot);
+            }
+          }
+        } catch {
+          // Non-fatal while offline.
+        }
+      }
+      return replayedAny;
+    })();
+    this.replayFavoritesInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.replayFavoritesInFlight === run) {
+        this.replayFavoritesInFlight = null;
+      }
+    }
+  }
+
   async refreshHistory(): Promise<void> {
     try {
       const res = await fetch("/api/history?limit=24");
       if (!res.ok) return;
-      const { entries } = ListeningHistoryResponse.make(await res.json());
+      const { entries } = parseListeningHistoryResponse(await res.json());
       this.historyPositions = new Map(
         entries.map((entry) => [entry.trackId, entry.lastPositionMs]),
       );
       this.setState({ recentTrackIds: entries.map((entry) => entry.trackId) });
+      this.persistSyncState();
     } catch {
       // Non-fatal while offline.
     }
   }
 
   private recordPlay(trackId: TrackId, positionMs: number): void {
+    const pos = Math.max(0, Math.floor(positionMs));
+    this.historyPositions.set(trackId, pos);
     const nextRecent: Array<TrackId> = [
       trackId,
       ...this.state.recentTrackIds.filter((id) => id !== trackId),
     ].slice(0, 24);
     this.setState({ recentTrackIds: nextRecent });
+    this.persistSyncState();
     void fetch("/api/history/play", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ trackId, positionMs: Math.max(0, Math.floor(positionMs)) }),
+      body: JSON.stringify({ trackId, positionMs: pos }),
     }).catch(() => undefined);
   }
 
   async refreshFavorites(): Promise<void> {
+    await this.replayPendingFavorites();
     try {
+      const seqSnapshot = new Map(this.favoriteSeqByTrack);
       const res = await fetch("/api/favorites");
       if (!res.ok) return;
       const payload = (await res.json()) as { readonly trackIds?: ReadonlyArray<TrackId> };
       if (payload.trackIds !== undefined) {
-        this.setState({ favoriteIds: new Set(payload.trackIds) });
+        this.applyFavoritesSnapshot(payload.trackIds, seqSnapshot);
       }
     } catch {
       // Non-fatal while offline.
@@ -420,31 +1327,166 @@ class GracePlayerStore {
     } else {
       next.delete(trackId);
     }
+    const seq = (this.favoriteSeqByTrack.get(trackId) ?? 0) + 1;
+    this.favoriteSeqByTrack.set(trackId, seq);
+    const updatedAtMs = Date.now();
+    this.pendingFavorites.set(trackId, { favorited: shouldFavorite, updatedAtMs });
+    this.persistPendingFavorites();
     this.setState({ favoriteIds: next });
+    this.persistSyncState();
 
-    try {
-      const res = await fetch(`/api/tracks/${encodeURIComponent(trackId)}/favorite`, {
-        method: shouldFavorite ? "PUT" : "DELETE",
-      });
-      if (res.ok) {
-        const payload = (await res.json()) as { readonly trackIds?: ReadonlyArray<TrackId> };
-        if (payload.trackIds !== undefined) {
-          this.setState({ favoriteIds: new Set(payload.trackIds) });
-        }
-      }
-    } catch {
-      // Optimistic state stays intact offline.
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      return;
     }
+
+    await this.enqueueFavoriteMutation(trackId, async () => {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return;
+      }
+      try {
+        const res = await fetch(`/api/tracks/${encodeURIComponent(trackId)}/favorite`, {
+          method: shouldFavorite ? "PUT" : "DELETE",
+        });
+        if (this.favoriteSeqByTrack.get(trackId) !== seq) {
+          return;
+        }
+        if (res.ok) {
+          this.pendingFavorites.delete(trackId);
+          this.persistPendingFavorites();
+          try {
+            const payload = (await res.json()) as { readonly trackIds?: ReadonlyArray<TrackId> };
+            if (this.favoriteSeqByTrack.get(trackId) === seq && payload.trackIds !== undefined) {
+              this.applyFavorites(payload.trackIds);
+            }
+          } catch {
+            // Empty 2xx body; optimistic state already matches.
+          }
+        }
+      } catch {
+        // Optimistic state and pending mutation stay intact offline.
+      }
+    });
   }
 
   private readonly catalog = new Catalog((tracks, stats) => {
-    this.setState({ tracks, stats, statusMessage: null });
+    const searchIndex = buildSearchIndex(tracks);
+    this.setState({ tracks, stats, searchIndex, statusMessage: null });
+    this.reconcileQueueWithCatalog(tracks);
+    void this.reconcileCachedRevisions(tracks);
     if (this.pendingRemoteQueue && tracks.length) {
       const pending = this.pendingRemoteQueue;
       this.pendingRemoteQueue = null;
-      this.applyRemoteQueue(pending, tracks, true);
+      if (pending.revision >= this.state.queueRevision) {
+        this.applyRemoteQueue(pending, tracks, true);
+      }
     }
   });
+
+  private reconcileQueueWithCatalog(tracks: ReadonlyArray<Track>): void {
+    const queue = this.state.queue;
+    if (queue.length === 0) {
+      if (this.unshuffledQueue !== null && this.unshuffledQueue.length > 0) {
+        const trackById = new Map(tracks.map((track) => [track.id, track]));
+        const nextUnshuffled = this.unshuffledQueue
+          .map((track) => trackById.get(track.id))
+          .filter((track): track is Track => track !== undefined);
+        this.unshuffledQueue = nextUnshuffled.length > 0 ? nextUnshuffled : null;
+      }
+      return;
+    }
+
+    const trackById = new Map(tracks.map((track) => [track.id, track]));
+    const nextQueue: Array<Track> = [];
+    let mappedIndex = -1;
+    let queueChanged = false;
+
+    for (let i = 0; i < queue.length; i += 1) {
+      const existing = queue[i]!;
+      const updated = trackById.get(existing.id);
+      if (updated === undefined) {
+        queueChanged = true;
+        continue;
+      }
+      if (i === this.state.queueIndex) {
+        mappedIndex = nextQueue.length;
+      }
+      if (updated !== existing) {
+        queueChanged = true;
+      }
+      nextQueue.push(updated);
+    }
+
+    if (this.unshuffledQueue !== null) {
+      const nextUnshuffled = this.unshuffledQueue
+        .map((track) => trackById.get(track.id))
+        .filter((track): track is Track => track !== undefined);
+      this.unshuffledQueue = nextUnshuffled.length > 0 ? nextUnshuffled : null;
+    }
+
+    const previousCurrent = this.state.currentTrack;
+    const activeRemoved = this.state.queueIndex >= 0 && mappedIndex === -1;
+
+    if (nextQueue.length === 0) {
+      this.engine.reset();
+      this.remotePosition = 0;
+      this.unshuffledQueue = null;
+      this.setState({
+        queue: [],
+        queueIndex: -1,
+        currentTrack: null,
+        lyrics: null,
+        lyricsStatus: "idle",
+        lyricsOffsetMs: 0,
+        shuffle: false,
+      });
+      return;
+    }
+
+    if (activeRemoved) {
+      const fallbackIndex = Math.min(this.state.queueIndex, nextQueue.length - 1);
+      const fallbackTrack = nextQueue[fallbackIndex] ?? null;
+      this.remotePosition = 0;
+      this.engine.reset(fallbackTrack ?? undefined, 0);
+      this.setState({
+        queue: nextQueue,
+        queueIndex: fallbackTrack !== null ? fallbackIndex : -1,
+        currentTrack: fallbackTrack,
+        lyrics: null,
+        lyricsStatus: "idle",
+        lyricsOffsetMs: 0,
+      });
+      return;
+    }
+
+    const nextIndex = mappedIndex >= 0 ? mappedIndex : this.state.queueIndex;
+    const nextCurrent = nextIndex >= 0 ? (nextQueue[nextIndex] ?? null) : null;
+    const nextUpcoming = this.getNextUpcomingTrack(nextQueue, nextIndex);
+
+    if (!queueChanged && nextIndex === this.state.queueIndex && nextCurrent === previousCurrent) {
+      return;
+    }
+
+    this.setState({
+      queue: nextQueue,
+      queueIndex: nextIndex,
+      currentTrack: nextCurrent,
+    });
+
+    this.engine.reconcileTracks(nextCurrent ?? undefined, nextUpcoming);
+    if (
+      nextCurrent !== null &&
+      previousCurrent !== null &&
+      nextCurrent.id === previousCurrent.id &&
+      nextCurrent.updatedAtMs !== previousCurrent.updatedAtMs
+    ) {
+      this.lyricsCache.delete(nextCurrent.id);
+      if (this.canFetchLyricsRemotely()) {
+        void this.loadLyricsFor(nextCurrent, false, true);
+      } else {
+        void this.loadLyricsFor(nextCurrent, false, false);
+      }
+    }
+  }
   private async refreshLibrary() {
     try {
       await this.catalog.refresh();
@@ -477,46 +1519,127 @@ class GracePlayerStore {
     }
   }
 
-  private async loadLyricsFor(track: Track): Promise<void> {
-    if (!track.hasLyrics) return;
-    const cached = this.lyricsCache.get(track.id);
-    if (cached !== undefined) {
-      this.setState({ lyrics: cached });
+  private async loadLyricsFor(track: Track, force = false, allowNetwork = true): Promise<void> {
+    if (!track.hasLyrics) {
+      this.lyricsCache.set(track.id, { updatedAtMs: track.updatedAtMs, doc: null });
+      if (this.state.currentTrack?.id === track.id) {
+        this.setState({ lyrics: null, lyricsStatus: "absent" });
+      }
       return;
     }
-    try {
-      const res = await fetch(`/api/tracks/${encodeURIComponent(track.id)}/lyrics`);
-      if (!res.ok) {
-        this.lyricsCache.set(track.id, null);
+    if (!force) {
+      const cached = this.lyricsCache.get(track.id);
+      if (cached !== undefined && cached.updatedAtMs === track.updatedAtMs) {
+        if (this.state.currentTrack?.id === track.id) {
+          this.setState({
+            lyrics: cached.doc,
+            lyricsStatus: cached.doc !== null ? "ready" : "absent",
+          });
+        }
         return;
       }
-      const doc = (await res.json()) as LyricsDocument;
-      this.lyricsCache.set(track.id, doc);
-      if (this.state.currentTrack?.id === track.id) {
-        this.setState({ lyrics: doc });
-      }
-    } catch {
-      // Lyrics are optional; playback continues uninterrupted.
     }
+    const pinnedLyrics = await this.cache.readPinnedLyrics(track.id);
+    if (pinnedLyrics !== null) {
+      this.lyricsCache.set(track.id, { updatedAtMs: track.updatedAtMs, doc: pinnedLyrics });
+      if (this.state.currentTrack?.id === track.id) {
+        this.setState({ lyrics: pinnedLyrics, lyricsStatus: "ready" });
+      }
+      return;
+    }
+    if (!allowNetwork) {
+      return;
+    }
+    if (
+      !force &&
+      this.lyricsFetchInFlight !== null &&
+      this.lyricsFetchInFlight.trackId === track.id &&
+      this.lyricsFetchInFlight.updatedAtMs === track.updatedAtMs
+    ) {
+      return this.lyricsFetchInFlight.promise;
+    }
+
+    if (this.state.currentTrack?.id === track.id) {
+      this.setState({ lyrics: null, lyricsStatus: "loading" });
+    }
+
+    const request = (async () => {
+      try {
+        const res = await fetch(`/api/tracks/${encodeURIComponent(track.id)}/lyrics`);
+        if (res.status === 404) {
+          this.lyricsCache.set(track.id, { updatedAtMs: track.updatedAtMs, doc: null });
+          if (this.state.currentTrack?.id === track.id) {
+            this.setState({ lyrics: null, lyricsStatus: "absent" });
+          }
+          return;
+        }
+        if (!res.ok) {
+          if (this.state.currentTrack?.id === track.id) {
+            this.setState({ lyrics: null, lyricsStatus: "error" });
+          }
+          return;
+        }
+        const doc = (await res.json()) as LyricsDocument;
+        this.lyricsCache.set(track.id, { updatedAtMs: track.updatedAtMs, doc });
+        if (this.state.currentTrack?.id === track.id) {
+          this.setState({ lyrics: doc, lyricsStatus: "ready" });
+        }
+      } catch {
+        if (this.state.currentTrack?.id === track.id) {
+          this.setState({ lyrics: null, lyricsStatus: "error" });
+        }
+      }
+    })();
+
+    const tracker = { trackId: track.id, updatedAtMs: track.updatedAtMs, promise: request };
+    this.lyricsFetchInFlight = tracker;
+    try {
+      await request;
+    } finally {
+      if (this.lyricsFetchInFlight === tracker) {
+        this.lyricsFetchInFlight = null;
+      }
+    }
+  }
+
+  private getNextUpcomingTrack(
+    queue: ReadonlyArray<Track> = this.state.queue,
+    index = this.state.queueIndex,
+    repeatMode = this.state.repeatMode,
+    sleepTimerMode = this.state.sleepTimerMode,
+  ): Track | undefined {
+    if (
+      repeatMode === "one" ||
+      sleepTimerMode === "end-of-track" ||
+      index < 0 ||
+      index >= queue.length
+    ) {
+      return undefined;
+    }
+    if (index + 1 < queue.length) {
+      return queue[index + 1];
+    }
+    if (repeatMode === "all" && queue.length > 0) {
+      return queue[0];
+    }
+    return undefined;
   }
 
   async playQueueAt(index: number, positionMs = 0): Promise<void> {
     const track = this.state.queue[index];
     if (track === undefined) return;
     this.remotePosition = 0;
-    const nextTrack =
-      this.state.repeatMode === "one" || this.state.sleepTimerMode === "end-of-track"
-        ? undefined
-        : this.state.queue[index + 1];
+    const nextTrack = this.getNextUpcomingTrack(this.state.queue, index);
 
     this.setState({
       queueIndex: index,
       currentTrack: track,
       lyrics: null,
+      lyricsStatus: "idle",
       lyricsOffsetMs: 0,
     });
 
-    void this.loadLyricsFor(track);
+    void this.loadLyricsFor(track, false, this.canFetchLyricsRemotely());
     await this.engine.loadAndPlay(track, nextTrack, positionMs);
     if (this.state.currentTrack?.id !== track.id || !this.state.audio.isPlaying) return;
     this.recordPlay(track.id, positionMs);
@@ -589,24 +1712,76 @@ class GracePlayerStore {
   }
 
   private edit(command: PlaybackCommand, extra?: Track) {
-    this.engine.invalidateLookahead();
     const next = this.transition(command);
-    const tracks = new Map(this.state.queue.map((t) => [t.id, t]));
-    if (extra) tracks.set(extra.id, extra);
-    const resolve = (id: TrackId) => tracks.get(id)!;
-    this.unshuffledQueue = next.unshuffledQueue?.map(resolve) ?? null;
+    const byId = new Map<TrackId, Track>();
+    for (const track of this.state.tracks) byId.set(track.id, track);
+    for (const track of this.unshuffledQueue ?? []) byId.set(track.id, track);
+    for (const track of this.state.queue) byId.set(track.id, track);
+    if (extra) byId.set(extra.id, extra);
+
+    const nextQueue = next.queue
+      .map((id) => byId.get(id))
+      .filter((t): t is Track => t !== undefined);
+    const targetCurrentId = next.queue[next.currentIndex];
+    let nextIndex = -1;
+    if (nextQueue.length > 0) {
+      if (
+        next.currentIndex >= 0 &&
+        next.currentIndex < nextQueue.length &&
+        nextQueue[next.currentIndex]?.id === targetCurrentId
+      ) {
+        nextIndex = next.currentIndex;
+      } else {
+        const resolvedIndex =
+          targetCurrentId !== undefined ? nextQueue.findIndex((t) => t.id === targetCurrentId) : -1;
+        nextIndex =
+          resolvedIndex >= 0
+            ? resolvedIndex
+            : Math.max(0, Math.min(nextQueue.length - 1, next.currentIndex));
+      }
+    }
+
+    const nextUnshuffled =
+      next.unshuffledQueue?.map((id) => byId.get(id)).filter((t): t is Track => t !== undefined) ??
+      null;
+    this.unshuffledQueue =
+      nextUnshuffled !== null && nextUnshuffled.length > 0 ? nextUnshuffled : null;
     this.setState({
-      queue: next.queue.map(resolve),
-      queueIndex: next.currentIndex,
+      queue: nextQueue,
+      queueIndex: nextIndex,
       shuffle: next.shuffle,
     });
-    if (!next.queue.length) {
+    if (!nextQueue.length) {
       this.clearQueue();
       return;
     }
-    if (!this.state.currentTrack || next.queue[next.currentIndex] !== this.state.currentTrack.id) {
-      void this.playQueueAt(next.currentIndex);
-    } else this.syncQueueToServer(next.currentIndex, this.state.audio.isPlaying);
+    const nextTrack = nextQueue[nextIndex];
+    if (!this.state.currentTrack || nextTrack?.id !== this.state.currentTrack.id) {
+      if (nextTrack === undefined) return;
+      if (
+        this.state.currentTrack === null ||
+        this.state.audio.isPlaying ||
+        this.state.audio.isLoading
+      ) {
+        void this.playQueueAt(nextIndex);
+      } else {
+        this.remotePosition = 0;
+        this.setState({
+          currentTrack: nextTrack,
+          lyrics: null,
+          lyricsStatus: "idle",
+          lyricsOffsetMs: 0,
+        });
+        this.engine.reset(nextTrack, 0);
+        this.syncQueueToServer(nextIndex, false);
+      }
+    } else {
+      this.engine.reconcileTracks(
+        this.state.currentTrack,
+        this.getNextUpcomingTrack(nextQueue, nextIndex),
+      );
+      this.syncQueueToServer(nextIndex, this.state.audio.isPlaying);
+    }
   }
 
   playNext(track: Track) {
@@ -620,8 +1795,15 @@ class GracePlayerStore {
       void this.playFromList(tracks, 0, "Selection");
       return;
     }
-    this.setState({ queue: [...this.state.queue, ...tracks] });
+    const nextQueue = [...this.state.queue, ...tracks];
+    this.setState({ queue: nextQueue });
     if (this.unshuffledQueue) this.unshuffledQueue = [...this.unshuffledQueue, ...tracks];
+    if (this.state.currentTrack !== null) {
+      this.engine.reconcileTracks(
+        this.state.currentTrack,
+        this.getNextUpcomingTrack(nextQueue, this.state.queueIndex),
+      );
+    }
     this.syncQueueToServer(this.state.queueIndex, this.state.audio.isPlaying);
   }
   removeFromQueue(index: number) {
@@ -638,7 +1820,14 @@ class GracePlayerStore {
   clearQueue() {
     this.engine.reset();
     this.unshuffledQueue = null;
-    this.setState({ queue: [], queueIndex: -1, currentTrack: null, lyrics: null, shuffle: false });
+    this.setState({
+      queue: [],
+      queueIndex: -1,
+      currentTrack: null,
+      lyrics: null,
+      lyricsStatus: "idle",
+      shuffle: false,
+    });
     this.syncQueueToServer(-1, false);
   }
   toggleShuffle() {
@@ -649,8 +1838,14 @@ class GracePlayerStore {
     this.edit({ _tag: "ToggleShuffle", seed: ++this.shuffleSalt });
   }
   cycleRepeatMode() {
-    this.engine.invalidateLookahead();
-    this.setState({ repeatMode: this.transition({ _tag: "CycleRepeatMode" }).repeatMode });
+    const repeatMode = this.transition({ _tag: "CycleRepeatMode" }).repeatMode;
+    this.setState({ repeatMode });
+    if (this.state.currentTrack !== null) {
+      this.engine.reconcileTracks(
+        this.state.currentTrack,
+        this.getNextUpcomingTrack(this.state.queue, this.state.queueIndex, repeatMode),
+      );
+    }
   }
 
   togglePlay(): void {
@@ -661,20 +1856,34 @@ class GracePlayerStore {
       return;
     }
     if (this.state.audio.isPlaying || this.state.audio.isLoading) {
+      if (this.checkSleepTimerExpiry()) return;
       this.engine.pause();
       this.syncQueueToServer(this.state.queueIndex, false);
-    } else if (this.engine.getLoadedTrackId() === this.state.currentTrack.id) {
-      this.engine.resume();
-      this.syncQueueToServer(this.state.queueIndex, true);
     } else {
-      void this.playQueueAt(Math.max(0, this.state.queueIndex), this.remotePosition);
+      if (
+        this.state.sleepTimerMode === "countdown" &&
+        this.state.sleepDeadlineMs !== null &&
+        Date.now() >= this.state.sleepDeadlineMs
+      ) {
+        this.clearSleepTimer();
+      }
+      if (this.engine.getLoadedTrackId() === this.state.currentTrack.id) {
+        this.engine.resume();
+        this.syncQueueToServer(this.state.queueIndex, true);
+      } else {
+        void this.playQueueAt(Math.max(0, this.state.queueIndex), this.remotePosition);
+      }
     }
   }
 
   private handleTrackEnded(): void {
+    if (this.checkSleepTimerExpiry()) return;
     if (this.state.sleepTimerMode === "end-of-track") {
       this.clearSleepTimer();
       this.engine.pause();
+      if (this.state.queueIndex >= 0) {
+        this.syncQueueToServer(this.state.queueIndex, false);
+      }
       this.setState({ statusMessage: "Sleep timer finished after track." });
       return;
     }
@@ -722,38 +1931,121 @@ class GracePlayerStore {
     });
   }
 
-  clearSleepTimer(): void {
+  private armSleepTimeout(delayMs: number): void {
     if (this.sleepTimeout !== null) {
       clearTimeout(this.sleepTimeout);
       this.sleepTimeout = null;
     }
-    this.setState({
-      sleepTimerMode: "off",
-      sleepDeadlineMs: null,
-    });
+    this.sleepTimeout = setTimeout(
+      () => {
+        this.fireCountdownSleepTimer();
+      },
+      Math.max(0, delayMs),
+    );
   }
 
-  setSleepTimer(setting: number | "end-of-track" | null): void {
+  private fireCountdownSleepTimer(): void {
     this.clearSleepTimer();
-    if (setting === null) return;
-    if (setting === "end-of-track") {
+    const wasPlaying = this.state.audio.isPlaying || this.state.audio.isLoading;
+    this.engine.pause();
+    if (wasPlaying && this.state.queueIndex >= 0) {
+      this.syncQueueToServer(this.state.queueIndex, false);
+    }
+    this.setState({ statusMessage: "Sleep timer paused playback." });
+  }
+
+  private checkSleepTimerExpiry(): boolean {
+    if (this.state.sleepTimerMode !== "countdown" || this.state.sleepDeadlineMs === null) {
+      return false;
+    }
+    if (Date.now() >= this.state.sleepDeadlineMs) {
+      this.fireCountdownSleepTimer();
+      return true;
+    }
+    return false;
+  }
+
+  private restoreSleepTimer(): void {
+    const persisted = readPersistedSleepTimer();
+    if (!persisted) return;
+    if (persisted.mode === "end-of-track") {
       this.engine.invalidateLookahead();
       this.setState({
         sleepTimerMode: "end-of-track",
+        sleepTimerMinutes: null,
         sleepDeadlineMs: null,
       });
       return;
     }
-    const durationMs = Math.max(1, setting) * 60_000;
+    if (persisted.mode === "countdown" && persisted.deadlineMs !== null) {
+      const remainingMs = persisted.deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        this.clearSleepTimer();
+        return;
+      }
+      const minutes = persisted.minutes ?? Math.max(1, Math.ceil(remainingMs / 60_000));
+      this.setState({
+        sleepTimerMode: "countdown",
+        sleepTimerMinutes: minutes,
+        sleepDeadlineMs: persisted.deadlineMs,
+      });
+      this.armSleepTimeout(remainingMs);
+    }
+  }
+
+  private resetSleepTimerState(): void {
+    if (this.sleepTimeout !== null) {
+      clearTimeout(this.sleepTimeout);
+      this.sleepTimeout = null;
+    }
+    writePersistedSleepTimer(null);
+    this.setState({
+      sleepTimerMode: "off",
+      sleepTimerMinutes: null,
+      sleepDeadlineMs: null,
+    });
+  }
+
+  clearSleepTimer(): void {
+    this.resetSleepTimerState();
+    if (this.state.currentTrack !== null) {
+      this.engine.reconcileTracks(this.state.currentTrack, this.getNextUpcomingTrack());
+    }
+  }
+
+  setSleepTimer(setting: number | "end-of-track" | null): void {
+    this.resetSleepTimerState();
+    if (setting === null) {
+      if (this.state.currentTrack !== null) {
+        this.engine.reconcileTracks(this.state.currentTrack, this.getNextUpcomingTrack());
+      }
+      return;
+    }
+    if (setting === "end-of-track") {
+      writePersistedSleepTimer({ mode: "end-of-track", minutes: null, deadlineMs: null });
+      this.setState({
+        sleepTimerMode: "end-of-track",
+        sleepTimerMinutes: null,
+        sleepDeadlineMs: null,
+      });
+      if (this.state.currentTrack !== null) {
+        this.engine.reconcileTracks(this.state.currentTrack, this.getNextUpcomingTrack());
+      }
+      return;
+    }
+    const minutes = Math.max(1, setting);
+    const durationMs = minutes * 60_000;
+    const deadlineMs = Date.now() + durationMs;
+    writePersistedSleepTimer({ mode: "countdown", minutes, deadlineMs });
     this.setState({
       sleepTimerMode: "countdown",
-      sleepDeadlineMs: Date.now() + durationMs,
+      sleepTimerMinutes: minutes,
+      sleepDeadlineMs: deadlineMs,
     });
-    this.sleepTimeout = setTimeout(() => {
-      this.clearSleepTimer();
-      this.engine.pause();
-      this.setState({ statusMessage: "Sleep timer paused playback." });
-    }, durationMs);
+    if (this.state.currentTrack !== null) {
+      this.engine.reconcileTracks(this.state.currentTrack, this.getNextUpcomingTrack());
+    }
+    this.armSleepTimeout(durationMs);
   }
 
   dismissStatusMessage(): void {

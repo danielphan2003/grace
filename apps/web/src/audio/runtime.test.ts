@@ -1,12 +1,16 @@
-import { TrackId, type Track } from "@grace/contracts";
+import type { LyricsDocument, PlaybackQueueState, Track, TrackId, UserId } from "@grace/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { OpfsAudioCache } from "./OpfsCache.ts";
-import { Catalog } from "./Catalog.ts";
+import { isPrivateOrLocalOrigin, OpfsAudioCache } from "./OpfsCache.ts";
+import { audioRevisionOf, Catalog } from "./Catalog.ts";
+import { jitteredReconnectDelayMs, LiveSync } from "./LiveSync.ts";
+import { GracePlayerStore } from "./GracePlayerStore.ts";
 import { WebAudioEngine } from "./WebAudioEngine.ts";
 import { PlaybackClock } from "./PlaybackClock.ts";
 
+const tid = (id: string) => id as TrackId;
+
 const track: Track = {
-  id: TrackId.make("one"),
+  id: tid("one"),
   album: "B",
   title: "A",
   artist: "C",
@@ -116,6 +120,72 @@ describe("Offline pins", () => {
     await restored.setPinned(track, false);
     expect(await restored.read(track.id)).toBeNull();
   });
+  it("retains pinned lyrics and artwork across streaming cache clear and removes them on unpin", async () => {
+    const stores = new Map<string, Map<string, Response>>();
+    const getStore = (name: string) => {
+      let store = stores.get(name);
+      if (!store) {
+        store = new Map();
+        stores.set(name, store);
+      }
+      return store;
+    };
+    const storage = {
+      match: async (key: string, opts?: { readonly cacheName?: string }) => {
+        if (opts?.cacheName) return getStore(opts.cacheName).get(key)?.clone();
+        for (const store of stores.values()) {
+          const hit = store.get(key);
+          if (hit) return hit.clone();
+        }
+        return undefined;
+      },
+      open: async (name: string) => {
+        const store = getStore(name);
+        return {
+          keys: async () =>
+            [...store.keys()].map((path) => ({ url: new URL(path, "https://grace.test").href })),
+          match: async (key: string) => store.get(key)?.clone(),
+          put: async (key: string, value: Response) => store.set(key, value),
+          delete: async (key: string) => store.delete(key),
+        };
+      },
+    };
+    vi.stubGlobal("caches", storage);
+    const lyrics: LyricsDocument = {
+      trackId: track.id,
+      format: "lrc",
+      lines: [{ voice: "lead", startMs: 0, endMs: 1000, text: "hello", words: [] }],
+    };
+    const pinnedTrack: Track = { ...track, hasLyrics: true, coverHash: "cover123" };
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith("/lyrics")) return Response.json(lyrics);
+      if (url.startsWith("/api/covers/"))
+        return new Response(new Uint8Array([9, 8, 7]), {
+          headers: { "content-type": "image/png" },
+        });
+      return new Response(new Uint8Array([1, 2, 3, 4]));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const cache = new OpfsAudioCache(4);
+    await cache.setPinned(pinnedTrack, true);
+    expect(fetchMock).toHaveBeenCalledWith("/api/covers/cover123?w=512");
+    await cache.clear();
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("Offline");
+    });
+    const restored = new OpfsAudioCache();
+    expect(await restored.listPins()).toEqual(new Set([pinnedTrack.id]));
+    expect(await restored.readPinnedLyrics(pinnedTrack.id)).toEqual(lyrics);
+    const cachedCover = await storage.match("/api/covers/cover123?w=512", {
+      cacheName: "grace-pins-meta-v1",
+    });
+    expect((await cachedCover?.blob())?.size).toBe(3);
+    await restored.setPinned(pinnedTrack, false);
+    expect(await restored.readPinnedLyrics(pinnedTrack.id)).toBeNull();
+    expect(
+      await storage.match("/api/covers/cover123?w=512", { cacheName: "grace-pins-meta-v1" }),
+    ).toBeUndefined();
+  });
   it("does not save an incomplete download", async () => {
     const put = vi.fn();
     vi.stubGlobal("caches", { open: async () => ({ put }), match: async () => undefined });
@@ -127,7 +197,7 @@ describe("Offline pins", () => {
 describe("Transient cache", () => {
   it("serializes writes, evicts old entries and skips oversized files", async () => {
     const cache = new OpfsAudioCache(5);
-    const two = TrackId.make("two");
+    const two = tid("two");
     await Promise.all([
       cache.write(track.id, new ArrayBuffer(4)),
       cache.write(two, new ArrayBuffer(3)),
@@ -138,16 +208,48 @@ describe("Transient cache", () => {
     await cache.clear();
     expect(cache.getCachedBytes()).toBe(0);
   });
-  it.each([{ type: "cellular" }, { type: "wifi", saveData: true }, {}])(
-    "refuses speculative requests on %o",
-    async (connection) => {
-      vi.stubGlobal("navigator", { connection });
-      const request = vi.fn();
-      vi.stubGlobal("fetch", request);
-      await new OpfsAudioCache().lookAhead(track, new AbortController().signal);
-      expect(request).not.toHaveBeenCalled();
+  it.each([
+    { connection: { type: "cellular" } },
+    { connection: { type: "wifi", saveData: true } },
+    { connection: { effectiveType: "3g" } },
+    { connection: { effectiveType: "2g" } },
+    { connection: { effectiveType: "slow-2g" } },
+    {
+      connection: { effectiveType: "4g" },
+      userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9) Mobile",
     },
-  );
+    {
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile",
+    },
+  ])("refuses speculative requests on %o", async (nav) => {
+    vi.stubGlobal("navigator", nav);
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
+    await new OpfsAudioCache().lookAhead(track, new AbortController().signal);
+    expect(request).not.toHaveBeenCalled();
+  });
+  it.each([
+    { connection: { type: "wifi" } },
+    { connection: { type: "ethernet" } },
+    {
+      connection: { effectiveType: "4g", saveData: false },
+      userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0",
+    },
+    {
+      userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0",
+    },
+    {
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) Safari/605.1.15",
+    },
+  ])("allows bounded lookahead on desktop/ethernet/wifi profile %o", async (nav) => {
+    vi.stubGlobal("navigator", nav);
+    const request = vi.fn(
+      async () => new Response(new ArrayBuffer(4), { headers: { "content-length": "4" } }),
+    );
+    vi.stubGlobal("fetch", request);
+    await new OpfsAudioCache(16).lookAhead(track, new AbortController().signal);
+    expect(request).toHaveBeenCalledOnce();
+  });
   it("checks the Wi-Fi budget before fetching and reuses the cached file", async () => {
     vi.stubGlobal("navigator", { connection: { type: "wifi" } });
     const request = vi.fn(
@@ -250,4 +352,5433 @@ it("cancels idle suspension on quick resume and wakes the context after a long p
   engine.resume();
   expect(resume).toHaveBeenCalledOnce();
   expect(engine.getPositionMs()).toBe(500);
+});
+
+describe("WebAudioEngine hardening", () => {
+  it("handles unschedule() safely when scheduled.source.stop() throws", async () => {
+    const disconnect = vi.fn();
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(() => {
+            throw new Error("InvalidStateError");
+          }),
+          connect: vi.fn(),
+          disconnect,
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 2, length: 4, numberOfChannels: 2 };
+      }
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", Context);
+    vi.stubGlobal("navigator", { connection: { type: "ethernet" } });
+    const cache = new OpfsAudioCache();
+    const second: Track = { ...track, id: tid("two") };
+    await cache.write(track.id, new ArrayBuffer(4));
+    await cache.write(second.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    await engine.loadAndPlay(track, second);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(() => engine.invalidateLookahead()).not.toThrow();
+    expect(disconnect).toHaveBeenCalled();
+  });
+
+  it("recovers cleanly when waking from a throttled tab after scheduled track duration passed", async () => {
+    const sources: Array<{
+      start: ReturnType<typeof vi.fn>;
+      stop: ReturnType<typeof vi.fn>;
+      addEventListener: ReturnType<typeof vi.fn>;
+    }> = [];
+    let ctxCurrentTime = 0;
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      get currentTime() {
+        return ctxCurrentTime;
+      }
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        const src = {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+        sources.push(src);
+        return src;
+      }
+      async decodeAudioData() {
+        return { duration: 2, length: 4, numberOfChannels: 2 };
+      }
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", Context);
+    vi.stubGlobal("navigator", { connection: { type: "wifi" } });
+    const cache = new OpfsAudioCache();
+    const second: Track = { ...track, id: tid("two") };
+    await cache.write(track.id, new ArrayBuffer(4));
+    await cache.write(second.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    await engine.loadAndPlay(track, second);
+    await Promise.resolve();
+    await Promise.resolve();
+    ctxCurrentTime = 10;
+    await engine.loadAndPlay(second);
+    const activeSource = sources.at(-1)!;
+    expect(activeSource.start).toHaveBeenCalledWith(0, 0);
+    expect(activeSource.addEventListener).toHaveBeenCalledWith("ended", expect.any(Function), {
+      once: true,
+    });
+  });
+
+  it("uses HTMLAudioElement streaming fallback when decoded PCM exceeds 48 MiB", async () => {
+    const decodeAudioData = vi.fn();
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      async decodeAudioData() {
+        decodeAudioData();
+        return { duration: 2 };
+      }
+      async suspend() {}
+      async resume() {}
+    }
+    const created: Array<{
+      src: string;
+      preload: string;
+      volume: number;
+      playbackRate: number;
+      play: ReturnType<typeof vi.fn>;
+      pause: ReturnType<typeof vi.fn>;
+    }> = [];
+    class MockAudio {
+      src = "";
+      preload = "";
+      volume = 1;
+      playbackRate = 1;
+      currentTime = 0;
+      duration = 300;
+      readyState = 1;
+      play = vi.fn(async () => undefined);
+      pause = vi.fn();
+      load = vi.fn();
+      removeAttribute = vi.fn();
+      addEventListener = vi.fn();
+      removeEventListener = vi.fn();
+      constructor() {
+        created.push(this);
+      }
+    }
+    vi.stubGlobal("AudioContext", Context);
+    vi.stubGlobal("Audio", MockAudio);
+    const largeTrack: Track = { ...track, id: tid("large"), durationMs: 300_000 };
+    const engine = new WebAudioEngine(new OpfsAudioCache(), vi.fn(), vi.fn());
+    await engine.loadAndPlay(largeTrack);
+    expect(decodeAudioData).not.toHaveBeenCalled();
+    expect(created).toHaveLength(1);
+    expect(created[0]?.src).toBe("/api/tracks/large/stream");
+    expect(created[0]?.play).toHaveBeenCalledOnce();
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    engine.pause();
+    expect(created[0]?.pause).toHaveBeenCalledOnce();
+  });
+});
+
+describe("GracePlayerStore sleep timer and paused queue edits", () => {
+  const setupStoreEnv = () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        localMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        localMap.delete(k);
+      },
+    });
+    const docListeners = new Map<string, Array<() => void>>();
+    const doc = {
+      hidden: true,
+      addEventListener: (event: string, cb: () => void) => {
+        const list = docListeners.get(event) ?? [];
+        list.push(cb);
+        docListeners.set(event, list);
+      },
+    };
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", { addEventListener: vi.fn() });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        static OPEN = 1;
+        readyState = 1;
+        addEventListener = vi.fn();
+        send = vi.fn();
+        close = vi.fn();
+      },
+    );
+    vi.stubGlobal("caches", {
+      open: async () => ({
+        keys: async () => [],
+        match: async () => undefined,
+        put: async () => undefined,
+        delete: async () => false,
+      }),
+      match: async () => undefined,
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({})),
+    );
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 2, length: 4, numberOfChannels: 2 };
+      }
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", Context);
+    return {
+      localMap,
+      doc,
+      emitVisibility: () => {
+        for (const cb of docListeners.get("visibilitychange") ?? []) cb();
+      },
+    };
+  };
+
+  it("keeps playback paused when deleting the current track from a paused queue", async () => {
+    setupStoreEnv();
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    const t1: Track = { ...track, id: tid("t1"), title: "First" };
+    const t2: Track = { ...track, id: tid("t2"), title: "Second" };
+    await store.playFromList([t1, t2], 0, "Queue");
+    expect(store.getSnapshot().audio.isPlaying).toBe(true);
+    store.togglePlay();
+    expect(store.getSnapshot().audio.isPlaying).toBe(false);
+    store.removeFromQueue(0);
+    await Promise.resolve();
+    expect(store.getSnapshot().currentTrack?.id).toBe(t2.id);
+    expect(store.getSnapshot().audio.isPlaying).toBe(false);
+    unsub();
+  });
+
+  it("maintains sleepTimerMinutes, persists deadline, and pauses on visibility wakeup after expiry", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+    const { localMap, doc, emitVisibility } = setupStoreEnv();
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await store.playFromList([track], 0, "Queue");
+    store.setSleepTimer(15);
+    expect(store.getSnapshot().sleepTimerMode).toBe("countdown");
+    expect(store.getSnapshot().sleepTimerMinutes).toBe(15);
+    expect(store.getSnapshot().sleepDeadlineMs).toBe(1_000_000 + 15 * 60_000);
+    expect(localMap.get("grace.sleepTimer.v1")).toContain('"minutes":15');
+
+    const reloaded = new GracePlayerStore();
+    const unsubReloaded = reloaded.subscribe(() => {});
+    expect(reloaded.getSnapshot().sleepTimerMode).toBe("countdown");
+    expect(reloaded.getSnapshot().sleepTimerMinutes).toBe(15);
+    expect(reloaded.getSnapshot().sleepDeadlineMs).toBe(1_000_000 + 15 * 60_000);
+    unsubReloaded();
+
+    vi.setSystemTime(1_000_000 + 16 * 60_000);
+    doc.hidden = false;
+    emitVisibility();
+    expect(store.getSnapshot().audio.isPlaying).toBe(false);
+    expect(store.getSnapshot().sleepTimerMode).toBe("off");
+    expect(store.getSnapshot().sleepTimerMinutes).toBeNull();
+    expect(store.getSnapshot().sleepDeadlineMs).toBeNull();
+    expect(localMap.has("grace.sleepTimer.v1")).toBe(false);
+    unsub();
+  });
+
+  it("loads pinned offline lyrics in GracePlayerStore after streaming cache clear", async () => {
+    const { localMap: _localMap } = setupStoreEnv();
+    const stores = new Map<string, Map<string, Response>>();
+    const getStore = (name: string) => {
+      let s = stores.get(name);
+      if (!s) {
+        s = new Map();
+        stores.set(name, s);
+      }
+      return s;
+    };
+    vi.stubGlobal("caches", {
+      match: async (key: string, opts?: { readonly cacheName?: string }) =>
+        opts?.cacheName ? getStore(opts.cacheName).get(key)?.clone() : undefined,
+      open: async (name: string) => {
+        const s = getStore(name);
+        return {
+          keys: async () =>
+            [...s.keys()].map((path) => ({ url: new URL(path, "https://grace.test").href })),
+          match: async (key: string) => s.get(key)?.clone(),
+          put: async (key: string, value: Response) => s.set(key, value),
+          delete: async (key: string) => s.delete(key),
+        };
+      },
+    });
+    const lyrics: LyricsDocument = {
+      trackId: track.id,
+      format: "lrc",
+      lines: [{ voice: "lead", startMs: 0, endMs: 1000, text: "offline line", words: [] }],
+    };
+    const pinnedTrack: Track = { ...track, hasLyrics: true };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url.endsWith("/lyrics")
+          ? Response.json(lyrics)
+          : new Response(new Uint8Array([1, 2, 3, 4])),
+      ),
+    );
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await store.togglePin(pinnedTrack);
+    await store.clearOfflineCache();
+    unsub();
+
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("Offline");
+    });
+    const reloaded = new GracePlayerStore();
+    const unsubReloaded = reloaded.subscribe(() => {});
+    await reloaded.playFromList([pinnedTrack], 0, "Pins");
+    await Promise.resolve();
+    expect(reloaded.getSnapshot().lyrics).toEqual(lyrics);
+    unsubReloaded();
+  });
+});
+
+describe("Wave 2 Round 2 fixes", () => {
+  const createMockAudioClass = () => {
+    const instances: Array<{
+      src: string;
+      preload: string;
+      volume: number;
+      playbackRate: number;
+      currentTime: number;
+      duration: number;
+      readyState: number;
+      listeners: Map<string, Set<() => void>>;
+      play: ReturnType<typeof vi.fn>;
+      pause: ReturnType<typeof vi.fn>;
+      dispatch: (event: string) => void;
+    }> = [];
+    class MockAudio {
+      src = "";
+      preload = "";
+      volume = 1;
+      playbackRate = 1;
+      currentTime = 0;
+      duration = 300;
+      readyState = 1;
+      listeners = new Map<string, Set<() => void>>();
+      play = vi.fn(async () => undefined);
+      pause = vi.fn();
+      load = vi.fn();
+      removeAttribute = vi.fn();
+      addEventListener = vi.fn((event: string, cb: () => void) => {
+        let set = this.listeners.get(event);
+        if (!set) {
+          set = new Set();
+          this.listeners.set(event, set);
+        }
+        set.add(cb);
+      });
+      removeEventListener = vi.fn((event: string, cb: () => void) => {
+        this.listeners.get(event)?.delete(cb);
+      });
+      dispatch(event: string) {
+        for (const cb of Array.from(this.listeners.get(event) ?? [])) cb();
+      }
+      constructor() {
+        instances.push(this);
+      }
+    }
+    return { MockAudio, instances };
+  };
+
+  it("fires fallback onEnded after pause and resume and drops PlaybackClock timers to zero", async () => {
+    vi.useFakeTimers();
+    const { MockAudio, instances } = createMockAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    vi.stubGlobal("document", { hidden: false });
+
+    const onEndedAdvance = vi.fn();
+    const engine = new WebAudioEngine(
+      new OpfsAudioCache(),
+      () => {
+        clock.refresh();
+      },
+      onEndedAdvance,
+    );
+    const clock = new PlaybackClock(() => ({
+      isPlaying: engine.getSnapshot().isPlaying,
+      appVisible: true,
+      positionMs: engine.getPositionMs(),
+      playbackRate: 1,
+      lyricsOffsetMs: 0,
+      lyrics: null,
+    }));
+    const unsubClock = clock.subscribeClock("timeline")(() => {});
+
+    const largeTrack: Track = { ...track, id: tid("fallback-resume"), durationMs: 300_000 };
+    await engine.loadAndPlay(largeTrack);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+    engine.pause();
+    expect(engine.getSnapshot().isPlaying).toBe(false);
+    engine.resume();
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+
+    const media = instances[0]!;
+    media.currentTime = 300;
+    media.dispatch("ended");
+
+    expect(onEndedAdvance).toHaveBeenCalledOnce();
+    expect(engine.getSnapshot().isPlaying).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    unsubClock();
+  });
+
+  it("suspends running AudioContext when startMediaFallback runs", async () => {
+    vi.useFakeTimers();
+    const suspend = vi.fn();
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 2, length: 4, numberOfChannels: 2 };
+      }
+      async suspend() {
+        this.state = "suspended";
+        suspend();
+      }
+      async resume() {
+        this.state = "running";
+      }
+    }
+    const { MockAudio } = createMockAudioClass();
+    vi.stubGlobal("AudioContext", Context);
+    vi.stubGlobal("Audio", MockAudio);
+    vi.stubGlobal("navigator", { maxTouchPoints: 5 });
+
+    const cache = new OpfsAudioCache();
+    await cache.write(track.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    await engine.loadAndPlay(track);
+
+    const largeTrack: Track = { ...track, id: tid("large-suspend"), durationMs: 300_000 };
+    await engine.loadAndPlay(largeTrack);
+    expect(suspend).toHaveBeenCalled();
+  });
+
+  it("uses 160 MiB PCM budget on desktop (maxTouchPoints === 0) and 48 MiB on mobile", async () => {
+    const decodeAudioData = vi.fn(async () => ({ duration: 300, length: 4, numberOfChannels: 2 }));
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      decodeAudioData = decodeAudioData;
+      async suspend() {}
+      async resume() {}
+    }
+    const { MockAudio, instances } = createMockAudioClass();
+    vi.stubGlobal("AudioContext", Context);
+    vi.stubGlobal("Audio", MockAudio);
+
+    const song5Min: Track = { ...track, id: tid("five-min"), durationMs: 300_000 };
+    const cache = new OpfsAudioCache();
+    await cache.write(song5Min.id, new ArrayBuffer(4));
+
+    vi.stubGlobal("navigator", { maxTouchPoints: 0 });
+    const desktopEngine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    await desktopEngine.loadAndPlay(song5Min);
+    expect(decodeAudioData).toHaveBeenCalledOnce();
+    expect(instances).toHaveLength(0);
+
+    vi.stubGlobal("navigator", { maxTouchPoints: 5 });
+    const mobileEngine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    await mobileEngine.loadAndPlay(song5Min);
+    expect(instances).toHaveLength(1);
+  });
+
+  it("delays lookahead at t = 0s, cancels on pause, and uses metadata preload before commit", async () => {
+    vi.useFakeTimers();
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 180, length: 4, numberOfChannels: 2 };
+      }
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", Context);
+    vi.stubGlobal("navigator", { connection: { type: "wifi" }, maxTouchPoints: 0 });
+
+    const fetchMock = vi.fn(
+      async (_url: string) =>
+        new Response(new ArrayBuffer(4), { headers: { "content-length": "4" } }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const cache = new OpfsAudioCache();
+    const longTrack: Track = { ...track, id: tid("long-1"), durationMs: 180_000 };
+    const nextTrack: Track = { ...track, id: tid("next-2"), durationMs: 180_000 };
+    await cache.write(longTrack.id, new ArrayBuffer(4));
+
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    await engine.loadAndPlay(longTrack, nextTrack);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    engine.pause();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    engine.resume();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/tracks/next-2/stream");
+
+    const { MockAudio, instances } = createMockAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    vi.stubGlobal("navigator", { connection: { type: "wifi" }, maxTouchPoints: 5 });
+    const hugeNext: Track = {
+      ...track,
+      id: tid("huge-next"),
+      durationMs: 300_000,
+      sizeBytes: 1024,
+    };
+    const mobileEngine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    await mobileEngine.loadAndPlay(longTrack, hugeNext);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(instances).toHaveLength(2);
+    expect(instances[1]?.preload).toBe("metadata");
+    await vi.advanceTimersByTimeAsync(270_000);
+    expect(instances[1]?.preload).toBe("auto");
+  });
+
+  it("aborts abandoned fetchAndCache on skip and does not block TTFA on OPFS write", async () => {
+    const signals: Array<AbortSignal> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        if (init?.signal) signals.push(init.signal);
+        return new Response(new ArrayBuffer(8));
+      }),
+    );
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 2, length: 4, numberOfChannels: 2 };
+      }
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", Context);
+
+    const cache = new OpfsAudioCache();
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    vi.spyOn(cache, "write").mockImplementation(async () => writeGate);
+
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    const p1 = engine.loadAndPlay(track);
+    await Promise.resolve();
+    await Promise.resolve();
+    const second: Track = { ...track, id: tid("skip-2") };
+    const p2 = engine.loadAndPlay(second);
+    await Promise.all([p1, p2]);
+
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+    releaseWrite();
+  });
+
+  it("handles LiveSync Hello/FavoritesUpdated/QueueUpdated with zero HTTP calls, 0ms paused close, and 5s playing grace", () => {
+    vi.useFakeTimers();
+    const doc = { hidden: false };
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const fetchMock = vi.fn(async () => Response.json({}));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const status = vi.fn();
+    const favorites = vi.fn();
+    const historyEntry = vi.fn();
+    const queue = vi.fn();
+    const library = vi.fn(async () => undefined);
+    let playing = true;
+
+    const sync = new LiveSync(
+      {
+        status,
+        library,
+        favorites,
+        historyEntry,
+        queue,
+        isPlaying: () => playing,
+      },
+      7,
+    );
+    sync.reconcile();
+    expect(sockets).toHaveLength(1);
+    const ws = sockets[0]!;
+
+    const qState: PlaybackQueueState = {
+      userId: "u1" as PlaybackQueueState["userId"],
+      trackIds: [track.id],
+      currentIndex: 0,
+      positionMs: 0,
+      isPlaying: true,
+      revision: 3,
+      updatedAtMs: 100,
+    };
+    ws.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 7,
+        queue: qState,
+      }),
+    });
+    ws.emit("message", {
+      data: JSON.stringify({
+        _tag: "FavoritesUpdated",
+        trackIds: [track.id],
+      }),
+    });
+    ws.emit("message", {
+      data: JSON.stringify({
+        _tag: "QueueUpdated",
+        queue: { ...qState, revision: 4 },
+      }),
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(library).not.toHaveBeenCalled();
+    expect(favorites).toHaveBeenCalledWith([track.id]);
+    expect(queue).toHaveBeenCalledTimes(2);
+
+    // While playing, hiding starts the 5s grace window instead of closing immediately.
+    doc.hidden = true;
+    sync.reconcile();
+    vi.advanceTimersByTime(4_000);
+    expect(ws.close).not.toHaveBeenCalled();
+
+    doc.hidden = false;
+    sync.reconcile();
+    vi.advanceTimersByTime(10_000);
+    expect(ws.close).not.toHaveBeenCalled();
+    expect(sockets).toHaveLength(1);
+
+    doc.hidden = true;
+    sync.reconcile();
+    vi.advanceTimersByTime(5_000);
+    expect(ws.close).toHaveBeenCalledOnce();
+
+    // When paused, hiding closes the socket immediately (0ms).
+    playing = false;
+    doc.hidden = false;
+    sync.reconcile();
+    expect(sockets).toHaveLength(2);
+    const ws2 = sockets[1]!;
+    doc.hidden = true;
+    sync.reconcile();
+    expect(ws2.close).toHaveBeenCalledOnce();
+    sync.dispose();
+  });
+
+  it("applies /api/sync/events delta directly when syncCursor > localCursor without extra HTTP endpoints", async () => {
+    vi.stubGlobal("document", { hidden: false });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn();
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    const addedTrack: Track = { ...track, id: tid("delta-1"), title: "Delta Song" };
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith("/api/sync/events?cursor=2")) {
+        return Response.json({
+          fromCursor: 2,
+          cursor: 5,
+          serverMaxCursor: 5,
+          hasMore: false,
+          events: [
+            { _tag: "TrackUpserted", cursor: 3, track: addedTrack },
+            { _tag: "FavoritesChanged", cursor: 4, userId: "u1", trackIds: [addedTrack.id] },
+            {
+              _tag: "HistoryChanged",
+              cursor: 5,
+              userId: "u1",
+              entry: {
+                trackId: addedTrack.id,
+                lastPlayedAtMs: 200,
+                lastPositionMs: 1000,
+                playCount: 1,
+              },
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const library = vi.fn(async () => undefined);
+    const libraryDelta = vi.fn(async () => undefined);
+    const favorites = vi.fn();
+    const historyEntry = vi.fn();
+    const queue = vi.fn();
+    const onCursor = vi.fn();
+
+    const sync = new LiveSync(
+      {
+        status: vi.fn(),
+        onCursor,
+        library,
+        libraryDelta,
+        favorites,
+        historyEntry,
+        queue,
+      },
+      2,
+    );
+    sync.reconcile();
+    const ws = sockets[0]!;
+    ws.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 5,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(onCursor).toHaveBeenCalledWith(5));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(library).not.toHaveBeenCalled();
+    expect(libraryDelta).toHaveBeenCalledWith([addedTrack], [], 5);
+    expect(favorites).toHaveBeenCalledWith([addedTrack.id]);
+    expect(historyEntry).toHaveBeenCalledWith({
+      trackId: addedTrack.id,
+      lastPlayedAtMs: 200,
+      lastPositionMs: 1000,
+      playCount: 1,
+    });
+    sync.dispose();
+  });
+
+  it("precomputes folded searchIndex, persists cellularLossless stream URLs, and clears errors", async () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        localMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        localMap.delete(k);
+      },
+    });
+    vi.stubGlobal("document", { hidden: true, addEventListener: vi.fn() });
+    vi.stubGlobal("window", { addEventListener: vi.fn() });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+    vi.stubGlobal("navigator", { connection: { type: "cellular" } });
+    vi.stubGlobal("caches", {
+      open: async () => ({
+        keys: async () => [],
+        match: async () => undefined,
+        put: async () => undefined,
+        delete: async () => false,
+      }),
+      match: async () => undefined,
+    });
+
+    const vnTrack: Track = {
+      ...track,
+      id: tid("vn-1"),
+      title: "Tiếng Việt",
+      album: "Đà Nẵng",
+      artist: "Nghệ Sĩ",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/stats") {
+          return Response.json({
+            syncCursor: 1,
+            trackCount: 1,
+            albumCount: 1,
+            artistCount: 1,
+            memoryCount: 0,
+          });
+        }
+        if (url.startsWith("/api/sync?")) {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            hasMore: false,
+            upsertedTracks: [vnTrack],
+            removedTrackIds: [],
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    expect(store.resolveStreamUrl(vnTrack)).toBe("/api/tracks/vn-1/stream?format=opus&bitrate=160");
+
+    store.setCellularLossless(true);
+    expect(localMap.get("grace.cellularLossless.v1")).toBe("true");
+    expect(store.resolveStreamUrl(vnTrack)).toBe("/api/tracks/vn-1/stream");
+
+    const reloaded = new GracePlayerStore();
+    expect(reloaded.getSnapshot().cellularLossless).toBe(true);
+
+    vi.stubGlobal("document", { hidden: false, addEventListener: vi.fn() });
+    await (store as unknown as { catalog: Catalog }).catalog.refresh();
+    expect(store.getSnapshot().searchIndex.get(vnTrack.id)).toBe("tieng viet da nang nghe si");
+
+    store.clearError();
+    expect(store.getSnapshot().statusMessage).toBeNull();
+    expect(store.getSnapshot().audio.errorMessage).toBeNull();
+  });
+
+  it("notifies PlaybackClock timeline subscribers only on whole-second or playing changes", () => {
+    vi.useFakeTimers();
+    const input = {
+      appVisible: true,
+      isPlaying: true,
+      positionMs: 0,
+      playbackRate: 1,
+      lyricsOffsetMs: 0,
+      lyrics: {
+        trackId: track.id,
+        format: "ttml" as const,
+        lines: [
+          {
+            voice: "lead" as const,
+            startMs: 100,
+            endMs: 900,
+            text: "one",
+            words: [
+              { text: "o", startMs: 100, endMs: 400 },
+              { text: "ne", startMs: 400, endMs: 900 },
+            ],
+          },
+        ],
+      },
+    };
+    const clock = new PlaybackClock(() => input);
+    const timelineTick = vi.fn();
+    const lyricsTick = vi.fn();
+    const unsubTimeline = clock.subscribeClock("timeline")(timelineTick);
+    const unsubLyrics = clock.subscribeClock("lyrics")(lyricsTick);
+
+    input.positionMs = 100;
+    vi.advanceTimersByTime(100);
+    expect(lyricsTick).toHaveBeenCalledTimes(1);
+    expect(timelineTick).not.toHaveBeenCalled();
+
+    input.positionMs = 400;
+    vi.advanceTimersByTime(300);
+    expect(lyricsTick).toHaveBeenCalledTimes(2);
+    expect(timelineTick).not.toHaveBeenCalled();
+
+    input.positionMs = 1_000;
+    vi.advanceTimersByTime(600);
+    expect(timelineTick).toHaveBeenCalledTimes(1);
+
+    unsubTimeline();
+    unsubLyrics();
+  });
+});
+
+describe("Wave 3 Round 3 fixes", () => {
+  it("advances unified Catalog and userSyncCursor on user-only drain so reload fetches zero events", async () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        localMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        localMap.delete(k);
+      },
+    });
+    vi.stubGlobal("document", { hidden: false, addEventListener: vi.fn() });
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+
+    const stores = new Map<string, Map<string, Response>>();
+    const getStore = (name: string) => {
+      let s = stores.get(name);
+      if (!s) {
+        s = new Map();
+        stores.set(name, s);
+      }
+      return s;
+    };
+    vi.stubGlobal("caches", {
+      match: async (key: string, opts?: { readonly cacheName?: string }) =>
+        opts?.cacheName ? getStore(opts.cacheName).get(key)?.clone() : undefined,
+      open: async (name: string) => {
+        const s = getStore(name);
+        return {
+          keys: async () =>
+            [...s.keys()].map((path) => ({ url: new URL(path, "https://grace.test").href })),
+          match: async (key: string) => s.get(key)?.clone(),
+          put: async (key: string, value: Response) => {
+            s.set(key, value);
+          },
+          delete: async (key: string) => s.delete(key),
+        };
+      },
+    });
+
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn();
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith("/api/sync?cursor=0")) {
+        return Response.json({
+          fromCursor: 0,
+          cursor: 2,
+          serverMaxCursor: 2,
+          hasMore: false,
+          upsertedTracks: [track],
+          removedTrackIds: [],
+        });
+      }
+      if (url === "/api/favorites") {
+        return Response.json({ trackIds: [] });
+      }
+      if (url === "/api/history?limit=24") {
+        return Response.json({ entries: [] });
+      }
+      if (url.startsWith("/api/sync/events?cursor=2")) {
+        return Response.json({
+          fromCursor: 2,
+          cursor: 5,
+          serverMaxCursor: 5,
+          hasMore: false,
+          events: [
+            { _tag: "FavoritesChanged", cursor: 3, userId: "u1", trackIds: [track.id] },
+            {
+              _tag: "HistoryChanged",
+              cursor: 4,
+              userId: "u1",
+              entry: {
+                trackId: track.id,
+                lastPlayedAtMs: 500,
+                lastPositionMs: 1000,
+                playCount: 1,
+              },
+            },
+            {
+              _tag: "QueueChanged",
+              cursor: 5,
+              queue: {
+                userId: "u1",
+                trackIds: [track.id],
+                currentIndex: 0,
+                positionMs: 0,
+                isPlaying: false,
+                revision: 2,
+                updatedAtMs: 500,
+              },
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    const helloQueue: PlaybackQueueState = {
+      userId: "u1" as PlaybackQueueState["userId"],
+      trackIds: [],
+      currentIndex: -1,
+      positionMs: 0,
+      isPlaying: false,
+      revision: 1,
+      updatedAtMs: 100,
+    };
+
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 2,
+        queue: helloQueue,
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(1));
+
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "LibraryUpdated",
+        syncCursor: 5,
+      }),
+    });
+    await vi.waitFor(() => {
+      const savedSync = JSON.parse(localMap.get("grace.syncState.v1") ?? "{}") as {
+        cursor?: number;
+      };
+      expect(savedSync.cursor).toBe(5);
+    });
+    await (store as unknown as { catalog: Catalog }).catalog.ready();
+    expect((store as unknown as { catalog: Catalog }).catalog.getCursor()).toBe(5);
+    unsub();
+
+    // Simulate page reload: catalog and syncState both restore cursor 5, so Hello at 5 fetches 0 events.
+    fetchMock.mockClear();
+    const reloaded = new GracePlayerStore();
+    const unsubReloaded = reloaded.subscribe(() => {});
+    sockets[1]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 5,
+        queue: helloQueue,
+      }),
+    });
+    await (reloaded as unknown as { catalog: Catalog }).catalog.ready();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fetchMock).not.toHaveBeenCalled();
+    unsubReloaded();
+  });
+
+  it("keeps prefetching and LRU-evicting in lookAhead when near maxCacheBytes", async () => {
+    vi.stubGlobal("navigator", { connection: { type: "wifi" } });
+    vi.stubGlobal("location", { hostname: "192.168.1.100", href: "http://192.168.1.100/" });
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(new Uint8Array([1, 2, 3, 4]), { headers: { "content-length": "4" } }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const cache = new OpfsAudioCache(10);
+    const t1: Track = { ...track, id: tid("s1"), sizeBytes: 4 };
+    const t2: Track = { ...track, id: tid("s2"), sizeBytes: 4 };
+    const t3: Track = { ...track, id: tid("s3"), sizeBytes: 4 };
+    const t4: Track = { ...track, id: tid("s4"), sizeBytes: 4 };
+
+    await cache.lookAhead(t1, new AbortController().signal);
+    await cache.lookAhead(t2, new AbortController().signal);
+    expect(cache.getCachedBytes()).toBe(8);
+
+    // Cache is at 8/10 bytes: adding a 4-byte track must still prefetch and LRU-evict t1.
+    const third = await cache.lookAhead(t3, new AbortController().signal);
+    expect(third).not.toBeNull();
+    expect(cache.isCached(t1.id)).toBe(false);
+    expect(cache.isCached(t2.id)).toBe(true);
+    expect(cache.isCached(t3.id)).toBe(true);
+    expect(cache.getCachedBytes()).toBe(8);
+
+    const fourth = await cache.lookAhead(t4, new AbortController().signal);
+    expect(fourth).not.toBeNull();
+    expect(cache.isCached(t2.id)).toBe(false);
+    expect(cache.isCached(t3.id)).toBe(true);
+    expect(cache.isCached(t4.id)).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("caches cellular Opus streams in OPFS and uses Opus 160 for public WAN Wi-Fi lookahead", async () => {
+    const opusTrack: Track = {
+      ...track,
+      id: tid("opus-1"),
+      sizeBytes: 20_000_000,
+      durationMs: 180_000,
+    };
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(new Uint8Array([5, 6, 7, 8]), {
+          headers: { "content-length": "4" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    // Cellular Opus fetch caches under :opus160 and serves replays with 0 network bytes.
+    vi.stubGlobal("navigator", { connection: { type: "cellular" } });
+    const cache = new OpfsAudioCache(1024);
+    const opusUrl = `/api/tracks/${opusTrack.id}/stream?format=opus&bitrate=160`;
+    const first = await cache.fetchAndCache(opusTrack.id, undefined, opusUrl);
+    expect(new Uint8Array(first)).toEqual(new Uint8Array([5, 6, 7, 8]));
+    await vi.waitFor(() => expect(cache.isCached(opusTrack.id, opusUrl)).toBe(true));
+    expect(cache.isCached(opusTrack.id)).toBe(false);
+    expect(cache.getCachedTrackIds()).toEqual(new Set([opusTrack.id]));
+
+    const replay = await cache.fetchAndCache(opusTrack.id, undefined, opusUrl);
+    expect(new Uint8Array(replay)).toEqual(new Uint8Array([5, 6, 7, 8]));
+    expect(fetchMock).toHaveBeenCalledOnce();
+
+    // Public WAN Wi-Fi lookahead matches resolveStreamUrl (lossless, no codec mismatch) and skips oversized files.
+    expect(isPrivateOrLocalOrigin("music.c-137.me")).toBe(false);
+    expect(isPrivateOrLocalOrigin("localhost")).toBe(true);
+    expect(isPrivateOrLocalOrigin("127.0.0.1")).toBe(true);
+    expect(isPrivateOrLocalOrigin("[::1]")).toBe(true);
+    expect(isPrivateOrLocalOrigin("10.0.0.8")).toBe(true);
+    expect(isPrivateOrLocalOrigin("192.168.1.100")).toBe(true);
+    expect(isPrivateOrLocalOrigin("172.16.4.2")).toBe(true);
+    expect(isPrivateOrLocalOrigin("172.32.0.1")).toBe(false);
+    expect(isPrivateOrLocalOrigin("100.100.1.2")).toBe(true);
+    expect(isPrivateOrLocalOrigin("supercomputer.local")).toBe(true);
+
+    vi.stubGlobal("navigator", { connection: { type: "wifi" } });
+    vi.stubGlobal("location", { hostname: "music.c-137.me", href: "https://music.c-137.me/" });
+    const oversizedWanTrack: Track = {
+      ...track,
+      id: tid("wan-big"),
+      sizeBytes: 20_000_000,
+      durationMs: 60_000,
+    };
+    const wanTrack: Track = {
+      ...track,
+      id: tid("wan-2"),
+      sizeBytes: 4,
+      durationMs: 60_000,
+    };
+    const wanCache = new OpfsAudioCache(4_000_000);
+    fetchMock.mockClear();
+    await wanCache.lookAhead(oversizedWanTrack, new AbortController().signal);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await wanCache.lookAhead(wanTrack, new AbortController().signal);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/tracks/wan-2/stream",
+      expect.objectContaining({ signal: expect.any(Object) }),
+    );
+  });
+
+  it("sets MediaSession artwork to ?w=512 with no hardcoded image/png type", async () => {
+    const metadataCalls: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "MediaMetadata",
+      vi.fn(function (init: Record<string, unknown>) {
+        metadataCalls.push(init);
+        return init;
+      }),
+    );
+    vi.stubGlobal("navigator", {
+      mediaSession: {
+        metadata: null,
+        playbackState: "none",
+        setActionHandler: vi.fn(),
+      },
+    });
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 2, length: 4, numberOfChannels: 2 };
+      }
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", Context);
+
+    const cache = new OpfsAudioCache();
+    const coverTrack: Track = { ...track, id: tid("ms-1"), coverHash: "abc/123" };
+    await cache.write(coverTrack.id, new ArrayBuffer(4));
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    await engine.loadAndPlay(coverTrack);
+
+    const latest = metadataCalls.at(-1) as { artwork?: Array<Record<string, unknown>> };
+    expect(latest.artwork).toEqual([{ src: "/api/covers/abc%2F123?w=512", sizes: "512x512" }]);
+    expect("type" in (latest.artwork?.[0] ?? {})).toBe(false);
+  });
+
+  it("pauses LiveSync reconnect while offline, resumes on online, applies jitter, and batches history writes", async () => {
+    expect(jitteredReconnectDelayMs(0, 0)).toBe(800);
+    expect(jitteredReconnectDelayMs(0, 0.5)).toBe(1000);
+    expect(jitteredReconnectDelayMs(0, 1)).toBe(1200);
+    expect(jitteredReconnectDelayMs(6, 0.5)).toBe(60_000);
+
+    vi.useFakeTimers();
+    const doc = { hidden: false };
+    const winListeners = new Map<string, Set<() => void>>();
+    const nav = { onLine: false };
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("navigator", nav);
+    vi.stubGlobal("window", {
+      addEventListener: (event: string, cb: () => void) => {
+        let set = winListeners.get(event);
+        if (!set) {
+          set = new Set();
+          winListeners.set(event, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener: (event: string, cb: () => void) => {
+        winListeners.get(event)?.delete(cb);
+      },
+    });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    const status = vi.fn();
+    const sync = new LiveSync(
+      {
+        status,
+        library: vi.fn(async () => undefined),
+        favorites: vi.fn(),
+        historyEntry: vi.fn(),
+        queue: vi.fn(),
+      },
+      0,
+    );
+    sync.reconcile();
+    expect(sockets).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+
+    nav.onLine = true;
+    for (const cb of winListeners.get("online") ?? []) cb();
+    expect(sockets).toHaveLength(1);
+
+    nav.onLine = false;
+    sockets[0]!.emit("close", {});
+    expect(vi.getTimerCount()).toBe(0);
+
+    nav.onLine = true;
+    for (const cb of winListeners.get("online") ?? []) cb();
+    expect(sockets).toHaveLength(2);
+    sync.dispose();
+
+    // Verify GracePlayerStore batches multiple HistoryChanged events in a single write.
+    const localMap = new Map<string, string>();
+    const setItemSpy = vi.fn((k: string, v: string) => {
+      localMap.set(k, v);
+    });
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: setItemSpy,
+      removeItem: (k: string) => {
+        localMap.delete(k);
+      },
+    });
+    vi.stubGlobal("document", { hidden: false, addEventListener: vi.fn() });
+    vi.stubGlobal("caches", {
+      open: async () => ({
+        keys: async () => [],
+        match: async () => undefined,
+        put: async () => undefined,
+        delete: async () => false,
+      }),
+      match: async () => undefined,
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.startsWith("/api/sync?cursor=0")) {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: [],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") {
+          return Response.json({ trackIds: [] });
+        }
+        if (url === "/api/history?limit=24") {
+          return Response.json({ entries: [] });
+        }
+        return Response.json({
+          fromCursor: 1,
+          cursor: 4,
+          serverMaxCursor: 4,
+          hasMore: false,
+          events: [
+            {
+              _tag: "HistoryChanged",
+              cursor: 2,
+              userId: "u1",
+              entry: { trackId: tid("h1"), lastPlayedAtMs: 10, lastPositionMs: 100, playCount: 1 },
+            },
+            {
+              _tag: "HistoryChanged",
+              cursor: 3,
+              userId: "u1",
+              entry: { trackId: tid("h2"), lastPlayedAtMs: 20, lastPositionMs: 200, playCount: 1 },
+            },
+            {
+              _tag: "HistoryChanged",
+              cursor: 4,
+              userId: "u1",
+              entry: { trackId: tid("h3"), lastPlayedAtMs: 30, lastPositionMs: 300, playCount: 1 },
+            },
+          ],
+        });
+      }),
+    );
+    sockets.length = 0;
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(localMap.get("grace.catalogCursor.v1")).toBe("1"));
+    setItemSpy.mockClear();
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "LibraryUpdated",
+        syncCursor: 4,
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().recentTrackIds).toEqual(["h3", "h2", "h1"]));
+    const syncStateWrites = setItemSpy.mock.calls.filter(([k]) => k === "grace.syncState.v1");
+    // One batch write for all 3 history entries + one cursor persistence write (never 3 per-entry writes).
+    expect(syncStateWrites).toHaveLength(2);
+    unsub();
+  });
+
+  it("surfaces a clear statusMessage when cellular Opus falls back to lossless", async () => {
+    vi.stubGlobal("navigator", { connection: { type: "cellular" } });
+    vi.stubGlobal("document", { hidden: true, addEventListener: vi.fn() });
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+    vi.stubGlobal("caches", {
+      open: async () => ({
+        keys: async () => [],
+        match: async () => undefined,
+        put: async () => undefined,
+        delete: async () => false,
+      }),
+      match: async () => undefined,
+    });
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 2, length: 4, numberOfChannels: 2 };
+      }
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", Context);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(new Uint8Array([1, 2, 3, 4]), {
+            headers: { "X-Grace-Transcode": "fallback" },
+          }),
+      ),
+    );
+
+    const store = new GracePlayerStore();
+    await store.playFromList([track], 0, "Cellular");
+    expect(store.getSnapshot().statusMessage).toBe(
+      "Opus transcode unavailable; streaming lossless",
+    );
+  });
+});
+
+describe("Hillclimb 10 regression fixes", () => {
+  const setupStoreEnv = () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        localMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        localMap.delete(k);
+      },
+    });
+    vi.stubGlobal("document", { hidden: false, addEventListener: vi.fn() });
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+
+    const stores = new Map<string, Map<string, Response>>();
+    const getStore = (name: string) => {
+      let s = stores.get(name);
+      if (!s) {
+        s = new Map();
+        stores.set(name, s);
+      }
+      return s;
+    };
+    vi.stubGlobal("caches", {
+      match: async (key: string, opts?: { readonly cacheName?: string }) =>
+        opts?.cacheName ? getStore(opts.cacheName).get(key)?.clone() : undefined,
+      open: async (name: string) => {
+        const s = getStore(name);
+        return {
+          keys: async () =>
+            [...s.keys()].map((path) => ({ url: new URL(path, "https://grace.test").href })),
+          match: async (key: string) => s.get(key)?.clone(),
+          put: async (key: string, value: Response) => {
+            s.set(key, value);
+          },
+          delete: async (key: string) => s.delete(key),
+        };
+      },
+    });
+
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn();
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 2, length: 4, numberOfChannels: 2 };
+      }
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", Context);
+
+    return { localMap, sockets, stores };
+  };
+
+  it("remaps currentIndex when remote queue filters missing tracks and resets position if selected track disappeared", async () => {
+    const { sockets } = setupStoreEnv();
+    const trackB: Track = { ...track, id: tid("b"), title: "Song B", durationMs: 120_000 };
+    const trackC: Track = { ...track, id: tid("c"), title: "Song C", durationMs: 120_000 };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.startsWith("/api/sync?cursor=0")) {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 2,
+            serverMaxCursor: 2,
+            hasMore: false,
+            upsertedTracks: [trackB, trackC],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") {
+          return Response.json({ trackIds: [] });
+        }
+        if (url === "/api/history?limit=24") {
+          return Response.json({ entries: [] });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 2,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(2));
+
+    // [missing, B, C] at currentIndex = 1 -> remaps to B at index 0 with B's 75s position.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "QueueUpdated",
+        queue: {
+          userId: "u1",
+          trackIds: ["missing-a", "b", "c"],
+          currentIndex: 1,
+          positionMs: 75_000,
+          isPlaying: false,
+          revision: 2,
+          updatedAtMs: 200,
+        },
+      }),
+    });
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([trackB.id, trackC.id]);
+    expect(store.getSnapshot().queueIndex).toBe(0);
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackB.id);
+    expect(store.getSnapshot().audio.positionMs).toBe(75_000);
+
+    // [missing, C, B] at currentIndex = 0 -> selected track disappeared -> resets position to 0.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "QueueUpdated",
+        queue: {
+          userId: "u1",
+          trackIds: ["missing-x", "c", "b"],
+          currentIndex: 0,
+          positionMs: 42_000,
+          isPlaying: false,
+          revision: 3,
+          updatedAtMs: 300,
+        },
+      }),
+    });
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([trackC.id, trackB.id]);
+    expect(store.getSnapshot().queueIndex).toBe(0);
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackC.id);
+    expect(store.getSnapshot().audio.positionMs).toBe(0);
+    unsub();
+  });
+
+  it("discards superseded pendingRemoteQueue when empty queue revision 3 arrives before catalog loads", async () => {
+    const { sockets } = setupStoreEnv();
+    const trackB: Track = { ...track, id: tid("b"), title: "Song B", durationMs: 120_000 };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.startsWith("/api/sync?cursor=0")) {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: [trackB],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") {
+          return Response.json({ trackIds: [] });
+        }
+        if (url === "/api/history?limit=24") {
+          return Response.json({ entries: [] });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+
+    // Revision 2 arrives while catalog is still empty and is queued as pendingRemoteQueue.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 0,
+        queue: {
+          userId: "u1",
+          trackIds: ["b"],
+          currentIndex: 0,
+          positionMs: 25_000,
+          isPlaying: false,
+          revision: 2,
+          updatedAtMs: 200,
+        },
+      }),
+    });
+    expect(store.getSnapshot().queueRevision).toBe(2);
+
+    // Revision 3 arrives with an explicitly empty cleared queue before catalog loads.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "QueueUpdated",
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 3,
+          updatedAtMs: 300,
+        },
+      }),
+    });
+    expect(store.getSnapshot().queueRevision).toBe(3);
+
+    // Catalog now loads track B; pending revision 2 must NOT resurrect the cleared queue.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "LibraryUpdated",
+        syncCursor: 1,
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(1));
+    expect(store.getSnapshot().queue).toEqual([]);
+    expect(store.getSnapshot().queueIndex).toBe(-1);
+    expect(store.getSnapshot().currentTrack).toBeNull();
+    expect(store.getSnapshot().queueRevision).toBe(3);
+    unsub();
+  });
+
+  it("persists offline favorite mutations across failed PUT/reload and replays before authoritative refresh", async () => {
+    const { localMap, sockets } = setupStoreEnv();
+    const nav = { onLine: true };
+    vi.stubGlobal("navigator", nav);
+
+    const trackB: Track = { ...track, id: tid("fav-b"), title: "Fav B" };
+    const callLog: Array<string> = [];
+    const serverFavorites = new Set<TrackId>();
+    let failWrites = true;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        callLog.push(`${method} ${url}`);
+        if (url === `/api/tracks/${encodeURIComponent(trackB.id)}/favorite`) {
+          if (failWrites) {
+            return new Response("Unavailable", { status: 503 });
+          }
+          if (method === "PUT") serverFavorites.add(trackB.id);
+          if (method === "DELETE") serverFavorites.delete(trackB.id);
+          return Response.json({ trackIds: [...serverFavorites] });
+        }
+        if (url === "/api/favorites") {
+          return Response.json({ trackIds: [...serverFavorites] });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await store.toggleFavorite(trackB.id);
+
+    expect(store.getSnapshot().favoriteIds.has(trackB.id)).toBe(true);
+    const persistedRaw = localMap.get("grace.pendingFavorites.v1");
+    expect(persistedRaw).toBeDefined();
+    expect(JSON.parse(persistedRaw!)[trackB.id]).toMatchObject({ favorited: true });
+    unsub();
+
+    // Reload while offline: pending favorite survives and remains in favoriteIds.
+    nav.onLine = false;
+    const reloaded = new GracePlayerStore();
+    const unsubReloaded = reloaded.subscribe(() => {});
+    expect(reloaded.getSnapshot().favoriteIds.has(trackB.id)).toBe(true);
+    unsubReloaded();
+
+    // Reload when socket connects but PUT still fails (503): FavoritesUpdated([]) must keep pending favorite overlaid.
+    nav.onLine = true;
+    callLog.length = 0;
+    const reconnected = new GracePlayerStore();
+    const unsubReconnected = reconnected.subscribe(() => {});
+    sockets[1]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "FavoritesUpdated",
+        trackIds: [],
+      }),
+    });
+    await vi.waitFor(() =>
+      expect(callLog).toContain(`PUT /api/tracks/${encodeURIComponent(trackB.id)}/favorite`),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(reconnected.getSnapshot().favoriteIds.has(trackB.id)).toBe(true);
+    expect(localMap.has("grace.pendingFavorites.v1")).toBe(true);
+
+    // Once server recovers, refreshFavorites replays PUT before GET /api/favorites and clears pending queue.
+    failWrites = false;
+    callLog.length = 0;
+    await reconnected.refreshFavorites();
+
+    expect(callLog).toEqual([
+      `PUT /api/tracks/${encodeURIComponent(trackB.id)}/favorite`,
+      "GET /api/favorites",
+    ]);
+    expect(localMap.has("grace.pendingFavorites.v1")).toBe(false);
+    expect(reconnected.getSnapshot().favoriteIds.has(trackB.id)).toBe(true);
+    unsubReconnected();
+  });
+
+  it("invalidates stale OPFS cache and pinned track audio when Catalog updates updatedAtMs", async () => {
+    const { sockets } = setupStoreEnv();
+    const nav = { onLine: true };
+    vi.stubGlobal("navigator", nav);
+
+    const opfsFiles = new Map<string, Uint8Array>();
+    vi.stubGlobal("navigator", {
+      ...nav,
+      storage: {
+        getDirectory: async () => ({
+          getDirectoryHandle: async () => ({
+            entries: async function* () {
+              for (const name of opfsFiles.keys()) {
+                yield [
+                  name,
+                  {
+                    kind: "file" as const,
+                    getFile: async () => {
+                      const bytes = opfsFiles.get(name)!;
+                      return {
+                        size: bytes.byteLength,
+                        lastModified: 100,
+                        text: async () => new TextDecoder().decode(bytes),
+                        arrayBuffer: async () => bytes.slice().buffer,
+                      };
+                    },
+                  },
+                ];
+              }
+            },
+            getFileHandle: async (name: string, opts?: { create?: boolean }) => {
+              if (!opfsFiles.has(name) && !opts?.create) {
+                throw new Error("NotFoundError");
+              }
+              return {
+                getFile: async () => {
+                  const bytes = opfsFiles.get(name)!;
+                  return {
+                    size: bytes.byteLength,
+                    lastModified: 100,
+                    text: async () => new TextDecoder().decode(bytes),
+                    arrayBuffer: async () => bytes.slice().buffer,
+                  };
+                },
+                createWritable: async () => {
+                  let written = new Uint8Array(0);
+                  return {
+                    write: async (data: ArrayBuffer | string) => {
+                      written =
+                        typeof data === "string"
+                          ? new TextEncoder().encode(data)
+                          : new Uint8Array(data);
+                    },
+                    close: async () => {
+                      opfsFiles.set(name, written);
+                    },
+                  };
+                },
+              };
+            },
+            removeEntry: async (name: string) => {
+              opfsFiles.delete(name);
+            },
+          }),
+        }),
+      },
+    });
+
+    const trackV1: Track = {
+      ...track,
+      id: tid("rev-track"),
+      sizeBytes: 4,
+      hasLyrics: true,
+      updatedAtMs: 100,
+    };
+    const transientV1: Track = {
+      ...track,
+      id: tid("transient-track"),
+      sizeBytes: 4,
+      updatedAtMs: 100,
+    };
+    const trackV2: Track = { ...trackV1, updatedAtMs: 200 };
+    const transientV2: Track = { ...transientV1, updatedAtMs: 200 };
+
+    let currentBytes = new Uint8Array([1, 2, 3, 4]);
+    let currentLyrics = "v1 lyrics";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/stream")) {
+          return new Response(currentBytes);
+        }
+        if (url.endsWith("/lyrics")) {
+          return Response.json({
+            trackId: trackV1.id,
+            format: "lrc",
+            lines: [{ voice: "lead", startMs: 0, endMs: 1000, text: currentLyrics, words: [] }],
+          });
+        }
+        if (url.startsWith("/api/sync?cursor=0")) {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 2,
+            serverMaxCursor: 2,
+            hasMore: false,
+            upsertedTracks: [trackV1, transientV1],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") {
+          return Response.json({ trackIds: [] });
+        }
+        if (url === "/api/history?limit=24") {
+          return Response.json({ entries: [] });
+        }
+        if (url.startsWith("/api/sync/events?cursor=2")) {
+          return Response.json({
+            fromCursor: 2,
+            cursor: 4,
+            serverMaxCursor: 4,
+            hasMore: false,
+            events: [
+              { _tag: "TrackUpserted", cursor: 3, track: trackV2 },
+              { _tag: "TrackUpserted", cursor: 4, track: transientV2 },
+            ],
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 2,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(2));
+
+    const cache = (store as unknown as { cache: OpfsAudioCache }).cache;
+    await cache.write(transientV1.id, currentBytes.buffer, transientV1.updatedAtMs);
+    await store.togglePin(trackV1);
+    expect(store.getSnapshot().pinned.has(trackV1.id)).toBe(true);
+    expect((await cache.readPinMeta(trackV1.id))?.updatedAtMs).toBe(100);
+    expect(cache.isCached(transientV1.id)).toBe(true);
+
+    // Server replaces both tracks with v2 bytes and updatedAtMs = 200.
+    currentBytes = new Uint8Array([5, 6, 7, 8]);
+    currentLyrics = "v2 lyrics";
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "LibraryUpdated",
+        syncCursor: 4,
+      }),
+    });
+    await vi.waitFor(async () => {
+      const meta = await cache.readPinMeta(trackV1.id);
+      expect(meta?.updatedAtMs).toBe(200);
+    });
+    expect(cache.isCached(transientV1.id)).toBe(false);
+    expect(new Uint8Array((await cache.read(trackV2.id))!)).toEqual(new Uint8Array([5, 6, 7, 8]));
+    expect((await cache.readPinnedLyrics(trackV2.id))?.lines[0]?.text).toBe("v2 lyrics");
+
+    // If offline when an even newer revision (300) arrives, stale pin is evicted and cleared cleanly.
+    nav.onLine = false;
+    (navigator as { onLine: boolean }).onLine = false;
+    await (
+      store as unknown as {
+        catalog: Catalog;
+      }
+    ).catalog.applyDelta([{ ...trackV2, updatedAtMs: 300 }], [], 3);
+    await vi.waitFor(() => expect(store.getSnapshot().pinned.has(trackV2.id)).toBe(false));
+    expect(await cache.read(trackV2.id)).toBeNull();
+    unsub();
+  });
+});
+
+describe("Wave 4 Round 4 fixes", () => {
+  const setupFullStoreEnv = () => {
+    const localMap = new Map<string, string>();
+    const setItemSpy = vi.fn((k: string, v: string) => {
+      localMap.set(k, v);
+    });
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: setItemSpy,
+      removeItem: (k: string) => {
+        localMap.delete(k);
+      },
+    });
+    const docListeners = new Map<string, Array<() => void>>();
+    const doc = {
+      hidden: false,
+      addEventListener: vi.fn((event: string, cb: () => void) => {
+        const list = docListeners.get(event) ?? [];
+        list.push(cb);
+        docListeners.set(event, list);
+      }),
+    };
+    vi.stubGlobal("document", doc);
+    const winListeners = new Map<string, Array<() => void>>();
+    vi.stubGlobal("window", {
+      addEventListener: vi.fn((event: string, cb: () => void) => {
+        const list = winListeners.get(event) ?? [];
+        list.push(cb);
+        winListeners.set(event, list);
+      }),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("location", {
+      hostname: "127.0.0.1",
+      href: "http://127.0.0.1/",
+      protocol: "http:",
+    });
+
+    const stores = new Map<string, Map<string, Response>>();
+    const putSpies = new Map<string, ReturnType<typeof vi.fn>>();
+    const getStore = (name: string) => {
+      let s = stores.get(name);
+      if (!s) {
+        s = new Map();
+        stores.set(name, s);
+      }
+      return s;
+    };
+    vi.stubGlobal("caches", {
+      match: async (key: string, opts?: { readonly cacheName?: string }) =>
+        opts?.cacheName ? getStore(opts.cacheName).get(key)?.clone() : undefined,
+      open: async (name: string) => {
+        const s = getStore(name);
+        let putSpy = putSpies.get(name);
+        if (!putSpy) {
+          putSpy = vi.fn(async (key: string, value: Response) => {
+            s.set(key, value);
+          });
+          putSpies.set(name, putSpy);
+        }
+        return {
+          keys: async () =>
+            [...s.keys()].map((path) => ({ url: new URL(path, "http://127.0.0.1").href })),
+          match: async (key: string) => s.get(key)?.clone(),
+          put: putSpy,
+          delete: async (key: string) => s.delete(key),
+        };
+      },
+    });
+
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 2, length: 4, numberOfChannels: 2 };
+      }
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", Context);
+
+    return { localMap, setItemSpy, doc, docListeners, winListeners, stores, putSpies, sockets };
+  };
+
+  it("commits only consumed pageCursor in LiveSync.drain so mid-drain notifications are not skipped", async () => {
+    vi.stubGlobal("document", { hidden: false });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn();
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    let releasePage11!: () => void;
+    const page11Gate = new Promise<void>((resolve) => {
+      releasePage11 = resolve;
+    });
+    const track11: Track = { ...track, id: tid("t-11"), title: "Eleven" };
+    const track12: Track = { ...track, id: tid("t-12"), title: "Twelve" };
+    const fetchedCursors: Array<string> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        fetchedCursors.push(url);
+        if (url.startsWith("/api/sync/events?cursor=10")) {
+          await page11Gate;
+          return Response.json({
+            fromCursor: 10,
+            cursor: 11,
+            serverMaxCursor: 11,
+            hasMore: false,
+            events: [{ _tag: "TrackUpserted", cursor: 11, track: track11 }],
+          });
+        }
+        if (url.startsWith("/api/sync/events?cursor=11")) {
+          return Response.json({
+            fromCursor: 11,
+            cursor: 12,
+            serverMaxCursor: 12,
+            hasMore: false,
+            events: [{ _tag: "TrackUpserted", cursor: 12, track: track12 }],
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    const appliedTracks: Array<string> = [];
+    const cursorUpdates: Array<number> = [];
+    const sync = new LiveSync(
+      {
+        status: vi.fn(),
+        library: vi.fn(async () => undefined),
+        libraryDelta: async (upserts, _removed, cursor) => {
+          for (const t of upserts) appliedTracks.push(t.id);
+          cursorUpdates.push(cursor);
+        },
+        favorites: vi.fn(),
+        historyEntry: vi.fn(),
+        queue: vi.fn(),
+        isPlaying: () => true,
+      },
+      10,
+    );
+    sync.reconcile();
+
+    // Receive notification for cursor 11.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 11 }),
+    });
+    await vi.waitFor(() =>
+      expect(fetchedCursors).toEqual(["/api/sync/events?cursor=10&limit=200"]),
+    );
+
+    // While cursor 11 is in-flight, notification 12 arrives on WebSocket.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 12 }),
+    });
+    releasePage11();
+
+    await vi.waitFor(() => expect(appliedTracks).toEqual(["t-11", "t-12"]));
+    expect(fetchedCursors).toEqual([
+      "/api/sync/events?cursor=10&limit=200",
+      "/api/sync/events?cursor=11&limit=200",
+    ]);
+    expect(cursorUpdates).toEqual([11, 12]);
+    sync.dispose();
+  });
+
+  it("uses snapshot endpoints on cold-start cursor=0 instead of walking /api/sync/events", async () => {
+    const { localMap, sockets } = setupFullStoreEnv();
+    const tA: Track = { ...track, id: tid("cold-a"), title: "Cold A" };
+    const tB: Track = { ...track, id: tid("cold-b"), title: "Cold B" };
+    const urls: Array<string> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        urls.push(url);
+        if (url.startsWith("/api/sync?cursor=0")) {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 25,
+            serverMaxCursor: 40,
+            hasMore: false,
+            upsertedTracks: [tA, tB],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") {
+          return Response.json({ trackIds: [tB.id] });
+        }
+        if (url === "/api/history?limit=24") {
+          return Response.json({
+            entries: [
+              { trackId: tB.id, lastPlayedAtMs: 200, lastPositionMs: 1200, playCount: 2 },
+              { trackId: tA.id, lastPlayedAtMs: 100, lastPositionMs: 500, playCount: 1 },
+            ],
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 40,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(2));
+    await vi.waitFor(() => expect(localMap.get("grace.catalogCursor.v1")).toBe("40"));
+    expect(urls.some((u) => u.startsWith("/api/sync/events"))).toBe(false);
+    expect(urls).toContain("/api/favorites");
+    expect(urls).toContain("/api/history?limit=24");
+    expect(store.getSnapshot().favoriteIds.has(tB.id)).toBe(true);
+    expect(store.getSnapshot().recentTrackIds).toEqual([tB.id, tA.id]);
+    expect(JSON.parse(localMap.get("grace.syncState.v1") ?? "{}").cursor).toBe(40);
+    unsub();
+  });
+
+  it("serializes rapid favorite PUT -> DELETE per track and discards superseded responses", async () => {
+    const { localMap } = setupFullStoreEnv();
+    vi.stubGlobal("navigator", { onLine: true });
+    const favTrack: Track = { ...track, id: tid("rapid-fav") };
+
+    let releasePut!: (res: Response) => void;
+    const putGate = new Promise<Response>((resolve) => {
+      releasePut = resolve;
+    });
+    const methodOrder: Array<string> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        methodOrder.push(method);
+        if (method === "PUT") {
+          return putGate;
+        }
+        if (method === "DELETE") {
+          return Response.json({ trackIds: [] });
+        }
+        return Response.json({ trackIds: [] });
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+
+    const pPut = store.toggleFavorite(favTrack.id);
+    const pDelete = store.toggleFavorite(favTrack.id);
+    expect(store.getSnapshot().favoriteIds.has(favTrack.id)).toBe(false);
+
+    // Server returns delayed stale PUT response saying favTrack is favorited.
+    releasePut(Response.json({ trackIds: [favTrack.id] }));
+    await Promise.all([pPut, pDelete]);
+
+    expect(methodOrder).toEqual(["PUT", "DELETE"]);
+    expect(store.getSnapshot().favoriteIds.has(favTrack.id)).toBe(false);
+    expect(localMap.has("grace.pendingFavorites.v1")).toBe(false);
+    unsub();
+  });
+
+  it("tracks lyricsStatus states cleanly, skips paused remote lyrics fetches, and retries 503 errors", async () => {
+    const { sockets } = setupFullStoreEnv();
+    const lyricTrack: Track = {
+      ...track,
+      id: tid("lyr-1"),
+      hasLyrics: true,
+      durationMs: 120_000,
+    };
+    const noLyricTrack: Track = {
+      ...track,
+      id: tid("lyr-404"),
+      hasLyrics: true,
+      durationMs: 120_000,
+    };
+    const fetchedUrls: Array<string> = [];
+    let failFirstLyrics = true;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        fetchedUrls.push(url);
+        if (url.startsWith("/api/sync?cursor=0")) {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: [lyricTrack, noLyricTrack],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === `/api/tracks/${lyricTrack.id}/lyrics`) {
+          if (failFirstLyrics) {
+            failFirstLyrics = false;
+            return new Response("Try again", { status: 503 });
+          }
+          return Response.json({
+            trackId: lyricTrack.id,
+            format: "lrc",
+            lines: [{ voice: "lead", startMs: 0, endMs: 1000, text: "Recovered line", words: [] }],
+          } satisfies LyricsDocument);
+        }
+        if (url === `/api/tracks/${noLyricTrack.id}/lyrics`) {
+          return new Response("Missing", { status: 404 });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: {
+          userId: "u1",
+          trackIds: [lyricTrack.id],
+          currentIndex: 0,
+          positionMs: 1000,
+          isPlaying: false,
+          revision: 2,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().currentTrack?.id).toBe(lyricTrack.id));
+
+    // Paused remote queue hydration must NOT trigger /lyrics over the network.
+    expect(fetchedUrls.some((u) => u.endsWith("/lyrics"))).toBe(false);
+    expect(store.getSnapshot().lyricsStatus).toBe("idle");
+
+    // Opening lyrics pane triggers load, hits 503 -> "error" (not negative-cached).
+    store.ensureLyricsLoaded();
+    await vi.waitFor(() => expect(store.getSnapshot().lyricsStatus).toBe("error"));
+    expect(store.getSnapshot().lyrics).toBeNull();
+
+    // retryLyrics fetches again and transitions to "ready".
+    store.retryLyrics();
+    await vi.waitFor(() => expect(store.getSnapshot().lyricsStatus).toBe("ready"));
+    expect(store.getSnapshot().lyrics?.lines[0]?.text).toBe("Recovered line");
+
+    // Confirmed 404 negative-caches "absent" with no duplicate fetch on ensureLyricsLoaded.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "QueueUpdated",
+        queue: {
+          userId: "u1",
+          trackIds: [noLyricTrack.id],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 3,
+          updatedAtMs: 200,
+        },
+      }),
+    });
+    store.ensureLyricsLoaded();
+    await vi.waitFor(() => expect(store.getSnapshot().lyricsStatus).toBe("absent"));
+    const count404 = fetchedUrls.filter(
+      (u) => u === `/api/tracks/${noLyricTrack.id}/lyrics`,
+    ).length;
+    store.ensureLyricsLoaded();
+    await Promise.resolve();
+    expect(fetchedUrls.filter((u) => u === `/api/tracks/${noLyricTrack.id}/lyrics`)).toHaveLength(
+      count404,
+    );
+    unsub();
+  });
+
+  const createLocalMockAudioClass = () => {
+    const instances: Array<{
+      src: string;
+      preload: string;
+      volume: number;
+      playbackRate: number;
+      currentTime: number;
+      duration: number;
+      readyState: number;
+      listeners: Map<string, Set<() => void>>;
+      play: ReturnType<typeof vi.fn>;
+      pause: ReturnType<typeof vi.fn>;
+      dispatch: (event: string) => void;
+    }> = [];
+    class MockAudio {
+      src = "";
+      preload = "";
+      volume = 1;
+      playbackRate = 1;
+      currentTime = 0;
+      duration = 300;
+      readyState = 1;
+      listeners = new Map<string, Set<() => void>>();
+      play = vi.fn(async () => undefined);
+      pause = vi.fn();
+      load = vi.fn();
+      removeAttribute = vi.fn();
+      addEventListener = vi.fn((event: string, cb: () => void) => {
+        let set = this.listeners.get(event);
+        if (!set) {
+          set = new Set();
+          this.listeners.set(event, set);
+        }
+        set.add(cb);
+      });
+      removeEventListener = vi.fn((event: string, cb: () => void) => {
+        this.listeners.get(event)?.delete(cb);
+      });
+      dispatch(event: string) {
+        for (const cb of Array.from(this.listeners.get(event) ?? [])) cb();
+      }
+      constructor() {
+        instances.push(this);
+      }
+    }
+    return { MockAudio, instances };
+  };
+
+  it("routes unknown durationMs=0 to HTMLAudioElement with codec MIME type, decodes zero cellular lookahead PCM, and delays WAN lookahead to 30s", async () => {
+    vi.useFakeTimers();
+    let decodedDurationSec = 120;
+    const decodeSpy = vi.fn(async () => ({
+      duration: decodedDurationSec,
+      length: 4,
+      numberOfChannels: 2,
+    }));
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      decodeAudioData = decodeSpy;
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", Context);
+
+    const blobCalls: Array<BlobPropertyBag | undefined> = [];
+    const OrigBlob = globalThis.Blob;
+    class SpyBlob extends OrigBlob {
+      constructor(parts?: Array<BlobPart>, options?: BlobPropertyBag) {
+        super(parts, options);
+        blobCalls.push(options);
+      }
+    }
+    vi.stubGlobal("Blob", SpyBlob);
+    vi.stubGlobal("URL", {
+      createObjectURL: vi.fn(() => "blob:grace-test"),
+      revokeObjectURL: vi.fn(),
+    });
+
+    const { MockAudio, instances } = createLocalMockAudioClass();
+    vi.stubGlobal("Audio", MockAudio);
+    vi.stubGlobal("navigator", { connection: { type: "wifi" }, maxTouchPoints: 0 });
+    vi.stubGlobal("location", { hostname: "127.0.0.1", href: "http://127.0.0.1/" });
+
+    const cache = new OpfsAudioCache();
+    const zeroDurTrack: Track = { ...track, id: tid("zero-dur"), durationMs: 0, codec: "mp3" };
+    await cache.write(zeroDurTrack.id, new ArrayBuffer(4));
+
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    await engine.loadAndPlay(zeroDurTrack);
+    expect(decodeSpy).not.toHaveBeenCalled();
+    expect(instances).toHaveLength(1);
+    expect(blobCalls[0]?.type).toBe("audio/mpeg");
+
+    // Cellular profile skips uncached network lookahead AND routes cached lookahead through HTMLAudioElement (zero PCM decode ahead).
+    vi.stubGlobal("navigator", { connection: { type: "cellular" }, maxTouchPoints: 5 });
+    const fetchMock = vi.fn(
+      async () => new Response(new ArrayBuffer(4), { headers: { "content-length": "4" } }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const cellCurrent: Track = { ...track, id: tid("cell-cur"), durationMs: 120_000 };
+    const cellNextUncached: Track = { ...track, id: tid("cell-uncached"), durationMs: 120_000 };
+    const cellNextCached: Track = { ...track, id: tid("cell-cached"), durationMs: 120_000 };
+    await cache.write(cellCurrent.id, new ArrayBuffer(4));
+    const cellUncachedEngine = new WebAudioEngine(
+      cache,
+      vi.fn(),
+      vi.fn(),
+      (t) => `/api/tracks/${t.id}/stream?format=opus&bitrate=160`,
+    );
+    await cellUncachedEngine.loadAndPlay(cellCurrent, cellNextUncached);
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(decodeSpy).toHaveBeenCalledTimes(1);
+    cellUncachedEngine.pause();
+
+    await cache.write(`${cellNextCached.id}:opus160`, new ArrayBuffer(4));
+    const cellCachedEngine = new WebAudioEngine(
+      cache,
+      vi.fn(),
+      vi.fn(),
+      (t) => `/api/tracks/${t.id}/stream?format=opus&bitrate=160`,
+    );
+    await cellCachedEngine.loadAndPlay(cellCurrent, cellNextCached);
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(decodeSpy).toHaveBeenCalledTimes(2); // Current tracks only; never cellNextCached.
+    expect(instances.length).toBeGreaterThanOrEqual(2);
+    cellCachedEngine.pause();
+
+    // Public WAN Wi-Fi delays lookahead until final 30s commit window of a 180s track (t = 150s).
+    fetchMock.mockClear();
+    decodedDurationSec = 180;
+    vi.stubGlobal("navigator", { connection: { type: "wifi" }, maxTouchPoints: 0 });
+    vi.stubGlobal("location", { hostname: "music.c-137.me", href: "https://music.c-137.me/" });
+    const wanCurrent: Track = { ...track, id: tid("wan-cur"), durationMs: 180_000 };
+    const wanNext: Track = { ...track, id: tid("wan-next"), durationMs: 180_000 };
+    await cache.write(wanCurrent.id, new ArrayBuffer(4));
+    const wanEngine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    await wanEngine.loadAndPlay(wanCurrent, wanNext);
+    await vi.advanceTimersByTimeAsync(149_999);
+    expect(fetchMock).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/tracks/wan-next/stream",
+      expect.objectContaining({ signal: expect.any(Object) }),
+    );
+  });
+
+  it("preserves audio on metadata-only updatedAtMs edits and defers automatic repin on cellular/saveData", async () => {
+    const { localMap, sockets } = setupFullStoreEnv();
+    const connListeners = new Map<string, Array<() => void>>();
+    const nav = {
+      onLine: true,
+      connection: {
+        type: "wifi",
+        saveData: false,
+        addEventListener: vi.fn((event: string, cb: () => void) => {
+          const list = connListeners.get(event) ?? [];
+          list.push(cb);
+          connListeners.set(event, list);
+        }),
+      },
+      storage: {
+        getDirectory: async () => {
+          throw new Error("Force Cache fallback");
+        },
+      },
+    };
+    vi.stubGlobal("navigator", nav);
+
+    const tV1: Track = {
+      ...track,
+      id: tid("audio-rev-1"),
+      sizeBytes: 4,
+      hasLyrics: true,
+      updatedAtMs: 100,
+      audioUpdatedAtMs: 100,
+    };
+    const fetchedUrls: Array<string> = [];
+    let audioBytes = new Uint8Array([1, 2, 3, 4]);
+    let lyricsText = "v1 lyrics";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        fetchedUrls.push(url);
+        if (url === `/api/tracks/${tV1.id}/stream`) {
+          return new Response(audioBytes);
+        }
+        if (url === `/api/tracks/${tV1.id}/lyrics`) {
+          return Response.json({
+            trackId: tV1.id,
+            format: "lrc",
+            lines: [{ voice: "lead", startMs: 0, endMs: 1000, text: lyricsText, words: [] }],
+          });
+        }
+        if (url === `/api/tracks/${tV1.id}/cover?w=512`) {
+          return new Response(new Uint8Array([9, 9]));
+        }
+        if (url.startsWith("/api/sync?cursor=0")) {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: [tV1],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url.startsWith("/api/sync/events?cursor=1")) {
+          // Metadata-only update: updatedAtMs moves 100 -> 150, audioUpdatedAtMs stays 100.
+          return Response.json({
+            fromCursor: 1,
+            cursor: 2,
+            serverMaxCursor: 2,
+            hasMore: false,
+            events: [
+              {
+                _tag: "TrackUpserted",
+                cursor: 2,
+                track: { ...tV1, title: "Updated Title", updatedAtMs: 150, audioUpdatedAtMs: 100 },
+              },
+            ],
+          });
+        }
+        if (url.startsWith("/api/sync/events?cursor=2")) {
+          // Real audio update: audioUpdatedAtMs moves 100 -> 200.
+          return Response.json({
+            fromCursor: 2,
+            cursor: 3,
+            serverMaxCursor: 3,
+            hasMore: false,
+            events: [
+              {
+                _tag: "TrackUpserted",
+                cursor: 3,
+                track: { ...tV1, title: "Remaster", updatedAtMs: 200, audioUpdatedAtMs: 200 },
+              },
+            ],
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(1));
+
+    await store.togglePin(tV1);
+    const cache = (store as unknown as { cache: OpfsAudioCache }).cache;
+    expect((await cache.readPinMeta(tV1.id))?.audioUpdatedAtMs).toBe(100);
+
+    // Metadata-only delta refreshes lyrics/cover + pinMeta without re-fetching /stream.
+    fetchedUrls.length = 0;
+    lyricsText = "v1.5 edited lyrics";
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 2 }),
+    });
+    await vi.waitFor(async () => {
+      const meta = await cache.readPinMeta(tV1.id);
+      expect(meta?.updatedAtMs).toBe(150);
+    });
+    expect(fetchedUrls).not.toContain(`/api/tracks/${tV1.id}/stream`);
+    expect((await cache.readPinnedLyrics(tV1.id))?.lines[0]?.text).toBe("v1.5 edited lyrics");
+
+    // Switch to metered/saveData cellular before audio revision 200 arrives: evict stale pin, defer repin.
+    nav.connection.type = "cellular";
+    nav.connection.saveData = true;
+    audioBytes = new Uint8Array([7, 7, 7, 7]);
+    fetchedUrls.length = 0;
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 3 }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().pinned.has(tV1.id)).toBe(false));
+    expect(fetchedUrls).not.toContain(`/api/tracks/${tV1.id}/stream`);
+    expect(JSON.parse(localMap.get("grace.pendingRepins.v1") ?? "[]")).toEqual([tV1.id]);
+
+    // Returning to Wi-Fi resumes pending repin and downloads remastered audio.
+    nav.connection.type = "wifi";
+    nav.connection.saveData = false;
+    for (const cb of connListeners.get("change") ?? []) cb();
+    await vi.waitFor(() => expect(store.getSnapshot().pinned.has(tV1.id)).toBe(true));
+    expect(fetchedUrls).toContain(`/api/tracks/${tV1.id}/stream`);
+    expect((await cache.readPinMeta(tV1.id))?.audioUpdatedAtMs).toBe(200);
+    expect(localMap.has("grace.pendingRepins.v1")).toBe(false);
+    unsub();
+  });
+
+  it("persists Catalog cursor separately without rewriting Cache Storage tracks and toggles dark/light classes in appearance.ts", async () => {
+    const { localMap, putSpies } = setupFullStoreEnv();
+    const onTracks = vi.fn();
+    const catalog = new Catalog(onTracks);
+    await catalog.applyDelta([track], [], 5);
+    await catalog.flushPersist();
+
+    const catalogPut = putSpies.get("grace-catalog-v1")!;
+    expect(catalogPut).toHaveBeenCalledTimes(1);
+    expect(localMap.get("grace.catalogCursor.v1")).toBe("5");
+
+    // Advancing cursor must NOT rewrite the full tracks snapshot in Cache Storage.
+    await catalog.advanceCursor(9);
+    expect(catalogPut).toHaveBeenCalledTimes(1);
+    expect(catalog.getCursor()).toBe(9);
+    expect(localMap.get("grace.catalogCursor.v1")).toBe("9");
+
+    // Verify restore sees the newer separately persisted cursor.
+    let restoredTracks: ReadonlyArray<Track> = [];
+    const restored = new Catalog((tracks) => {
+      restoredTracks = tracks;
+    });
+    await restored.restore();
+    expect(restored.getCursor()).toBe(9);
+    expect(restoredTracks).toHaveLength(1);
+
+    // Verify appearance.ts toggles both .dark and .light classes.
+    const classes = new Set<string>();
+    const themeMeta = { setAttribute: vi.fn() };
+    vi.stubGlobal("document", {
+      documentElement: {
+        classList: {
+          toggle: (name: string, force?: boolean) => {
+            if (force) classes.add(name);
+            else classes.delete(name);
+          },
+        },
+      },
+      querySelector: () => themeMeta,
+    });
+    vi.stubGlobal("window", {
+      matchMedia: () => ({
+        matches: false,
+        addEventListener: vi.fn(),
+      }),
+    });
+    vi.resetModules();
+    const appearance = await import("../lib/appearance.ts");
+    appearance.setAppearance("light");
+    expect(classes.has("light")).toBe(true);
+    expect(classes.has("dark")).toBe(false);
+    appearance.setAppearance("dark");
+    expect(classes.has("dark")).toBe(true);
+    expect(classes.has("light")).toBe(false);
+  });
+});
+
+describe("Wave 5 Round 5 fixes", () => {
+  const setupRound5Env = () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        localMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        localMap.delete(k);
+      },
+    });
+    const docListeners = new Map<string, Array<() => void>>();
+    const doc = {
+      hidden: false,
+      addEventListener: vi.fn((event: string, cb: () => void) => {
+        const list = docListeners.get(event) ?? [];
+        list.push(cb);
+        docListeners.set(event, list);
+      }),
+    };
+    vi.stubGlobal("document", doc);
+    const winListeners = new Map<string, Array<() => void>>();
+    vi.stubGlobal("window", {
+      addEventListener: vi.fn((event: string, cb: () => void) => {
+        const list = winListeners.get(event) ?? [];
+        list.push(cb);
+        winListeners.set(event, list);
+      }),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("location", {
+      hostname: "127.0.0.1",
+      href: "http://127.0.0.1/",
+      protocol: "http:",
+    });
+
+    const stores = new Map<string, Map<string, Response>>();
+    const putSpies = new Map<string, ReturnType<typeof vi.fn>>();
+    const getStore = (name: string) => {
+      let s = stores.get(name);
+      if (!s) {
+        s = new Map();
+        stores.set(name, s);
+      }
+      return s;
+    };
+    vi.stubGlobal("caches", {
+      match: async (key: string, opts?: { readonly cacheName?: string }) =>
+        opts?.cacheName ? getStore(opts.cacheName).get(key)?.clone() : undefined,
+      open: async (name: string) => {
+        const s = getStore(name);
+        let putSpy = putSpies.get(name);
+        if (!putSpy) {
+          putSpy = vi.fn(async (key: string, value: Response) => {
+            s.set(key, value);
+          });
+          putSpies.set(name, putSpy);
+        }
+        return {
+          keys: async () =>
+            [...s.keys()].map((path) => ({ url: new URL(path, "http://127.0.0.1").href })),
+          match: async (key: string) => s.get(key)?.clone(),
+          put: putSpy,
+          delete: async (key: string) => s.delete(key),
+        };
+      },
+    });
+
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    const contexts: Array<{
+      state: string;
+      currentTime: number;
+      suspend: ReturnType<typeof vi.fn>;
+      resume: ReturnType<typeof vi.fn>;
+    }> = [];
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1, setValueAtTime: vi.fn() },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 2, length: 4, numberOfChannels: 2 };
+      }
+      suspend = vi.fn(async () => {
+        this.state = "suspended";
+      });
+      resume = vi.fn(async () => {
+        this.state = "running";
+      });
+      constructor() {
+        contexts.push(this);
+      }
+    }
+    vi.stubGlobal("AudioContext", Context);
+
+    const audios: Array<{
+      src: string;
+      preload: string;
+      playbackRate: number;
+      currentTime: number;
+      duration: number;
+      paused: boolean;
+      error: { message: string } | null;
+      listeners: Map<string, Array<() => void>>;
+      setAttribute: ReturnType<typeof vi.fn>;
+      removeAttribute: ReturnType<typeof vi.fn>;
+      load: ReturnType<typeof vi.fn>;
+      play: ReturnType<typeof vi.fn>;
+      pause: ReturnType<typeof vi.fn>;
+      emit: (event: string) => void;
+    }> = [];
+    class MockAudio {
+      src = "";
+      preload = "";
+      playbackRate = 1;
+      currentTime = 0;
+      duration = Number.NaN;
+      paused = true;
+      error: { message: string } | null = null;
+      listeners = new Map<string, Array<() => void>>();
+      setAttribute = vi.fn();
+      removeAttribute = vi.fn();
+      load = vi.fn();
+      play = vi.fn(async () => {
+        this.paused = false;
+      });
+      pause = vi.fn(() => {
+        this.paused = true;
+      });
+      addEventListener(event: string, cb: () => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      removeEventListener(event: string, cb: () => void) {
+        const list = this.listeners.get(event);
+        if (!list) return;
+        this.listeners.set(
+          event,
+          list.filter((fn) => fn !== cb),
+        );
+      }
+      emit(event: string) {
+        const list = this.listeners.get(event);
+        if (!list) return;
+        for (const cb of Array.from(list)) cb();
+      }
+      constructor() {
+        audios.push(this);
+      }
+    }
+    vi.stubGlobal("Audio", MockAudio);
+
+    return {
+      localMap,
+      doc,
+      docListeners,
+      winListeners,
+      stores,
+      putSpies,
+      sockets,
+      contexts,
+      audios,
+    };
+  };
+
+  it("1. prevents durable Catalog cursor advance on Cache.put failure and rejects mismatched snapshotGeneration", async () => {
+    const { localMap, stores, putSpies } = setupRound5Env();
+    const idbData = new Map<string, unknown>();
+    vi.stubGlobal("indexedDB", {
+      open: () => {
+        const req: {
+          result: unknown;
+          listeners: Map<string, Array<() => void>>;
+          addEventListener: (event: string, cb: () => void) => void;
+        } = {
+          result: {
+            objectStoreNames: { contains: () => true },
+            createObjectStore: vi.fn(),
+            close: vi.fn(),
+            transaction: () => {
+              const txListeners = new Map<string, Array<() => void>>();
+              const tx = {
+                objectStore: () => ({
+                  get: (k: string) => {
+                    const getReq = {
+                      result: idbData.get(k),
+                      addEventListener: (event: string, cb: () => void) => {
+                        if (event === "success") queueMicrotask(cb);
+                      },
+                    };
+                    return getReq;
+                  },
+                  put: (v: unknown, k: string) => {
+                    idbData.set(k, v);
+                    queueMicrotask(() => {
+                      for (const cb of txListeners.get("complete") ?? []) cb();
+                    });
+                  },
+                }),
+                addEventListener: (event: string, cb: () => void) => {
+                  const list = txListeners.get(event) ?? [];
+                  list.push(cb);
+                  txListeners.set(event, list);
+                },
+              };
+              return tx;
+            },
+          },
+          listeners: new Map(),
+          addEventListener(event: string, cb: () => void) {
+            const list = this.listeners.get(event) ?? [];
+            list.push(cb);
+            this.listeners.set(event, list);
+            if (event === "success") queueMicrotask(cb);
+          },
+        };
+        return req;
+      },
+    });
+
+    const t1: Track = { ...track, id: tid("cat-1"), title: "One" };
+    const t2: Track = { ...track, id: tid("cat-2"), title: "Two" };
+    const catalog = new Catalog(() => {});
+    await catalog.applyDelta([t1], [], 5);
+    await catalog.flushPersist();
+
+    const catalogPut = putSpies.get("grace-catalog-v1")!;
+    expect(catalogPut).toHaveBeenCalledTimes(1);
+    expect(localMap.get("grace.catalogCursor.v1")).toBe("5");
+
+    // Make next Cache.put fail (e.g. quota exceeded).
+    catalogPut.mockRejectedValueOnce(new Error("QuotaExceededError"));
+    await catalog.applyDelta([t2], [], 6);
+    expect(await catalog.flushPersist()).toBe(false);
+    await catalog.advanceCursor(7);
+
+    // Durable cursors must remain at 5 instead of advancing past the unpersisted snapshot.
+    expect(localMap.get("grace.catalogCursor.v1")).toBe("5");
+
+    const restoredAfterFail = new Catalog(() => {});
+    let restoredTracks: ReadonlyArray<Track> = [];
+    const restoredTrackCapture = new Catalog((tracks) => {
+      restoredTracks = tracks;
+    });
+    await restoredTrackCapture.restore();
+    await restoredAfterFail.restore();
+    expect(restoredTrackCapture.getCursor()).toBe(5);
+    expect(restoredTracks.map((t) => t.id)).toEqual([t1.id]);
+
+    // Mismatched snapshotGeneration in cursor stores must also be rejected on restore.
+    const savedResp = stores.get("grace-catalog-v1")!.get("/.grace/catalog");
+    expect(savedResp).toBeDefined();
+    localMap.set(
+      "grace.catalogCursorMeta.v1",
+      JSON.stringify({ cursor: 12, snapshotGeneration: "stale-gen-ls" }),
+    );
+    idbData.set("cursor", { cursor: 15, snapshotGeneration: "stale-gen-idb" });
+
+    const restoredMismatch = new Catalog(() => {});
+    await restoredMismatch.restore();
+    expect(restoredMismatch.getCursor()).toBe(5);
+  });
+
+  it("2. invalidates cached and pinned OPFS entries on size-only change even with unchanged mtime", async () => {
+    const { stores } = setupRound5Env();
+    const files = new Map<string, Uint8Array>();
+    vi.stubGlobal("navigator", {
+      storage: {
+        getDirectory: async () => ({
+          getFileHandle: async (name: string, opts?: { create?: boolean }) => {
+            if (!files.has(name) && !opts?.create) throw new Error("NotFound");
+            return {
+              getFile: async () => {
+                const bytes = files.get(name) ?? new Uint8Array();
+                return {
+                  size: bytes.byteLength,
+                  text: async () => new TextDecoder().decode(bytes),
+                  arrayBuffer: async () =>
+                    bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+                };
+              },
+              createWritable: async () => {
+                let pending = new Uint8Array();
+                return {
+                  write: async (data: Uint8Array | string) => {
+                    pending =
+                      typeof data === "string"
+                        ? new TextEncoder().encode(data)
+                        : new Uint8Array(data);
+                  },
+                  close: async () => {
+                    files.set(name, pending);
+                  },
+                };
+              },
+            };
+          },
+          removeEntry: async (name: string) => {
+            files.delete(name);
+          },
+          async *entries() {
+            for (const key of files.keys()) {
+              yield [key, {}] as const;
+            }
+          },
+        }),
+      },
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 })),
+    );
+
+    const tPin: Track = {
+      ...track,
+      id: tid("pin-size"),
+      updatedAtMs: 100,
+      audioUpdatedAtMs: 100,
+      sizeBytes: 4,
+    };
+    const tTransient: Track = {
+      ...track,
+      id: tid("cache-size"),
+      updatedAtMs: 100,
+      audioUpdatedAtMs: 100,
+      sizeBytes: 4,
+    };
+
+    const cache = new OpfsAudioCache();
+    await cache.hydrate();
+    await cache.setPinned(tPin, true);
+    await cache.write(
+      tTransient.id,
+      new Uint8Array([9, 8, 7, 6]).buffer,
+      audioRevisionOf(tTransient),
+    );
+
+    expect(stores.get("grace-pins-v1")!.size).toBeGreaterThan(0);
+    expect(cache.isCached(tTransient.id)).toBe(true);
+
+    // Same updatedAtMs and audioUpdatedAtMs (100), but sizeBytes changed 4 -> 5.
+    const tPinResized: Track = { ...tPin, sizeBytes: 5 };
+    const tTransientResized: Track = { ...tTransient, sizeBytes: 5 };
+
+    const evicted = await cache.evictStaleForTracks([tPinResized, tTransientResized]);
+    expect(evicted.has(tTransient.id)).toBe(true);
+    expect(cache.isCached(tTransient.id)).toBe(false);
+
+    const stalePins = await cache.findStalePins([tPinResized, tTransientResized]);
+    expect(stalePins.map((t) => t.id)).toEqual([tPin.id]);
+  });
+
+  it("3. reconciles queue metadata updates and deleted tracks across Catalog deltas without breaking position or duplicates", async () => {
+    const { audios, sockets } = setupRound5Env();
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+
+    const tA: Track = {
+      ...track,
+      id: tid("rec-a"),
+      title: "Original A",
+      durationMs: 180_000,
+      sizeBytes: 25_000_000,
+      updatedAtMs: 10,
+      audioUpdatedAtMs: 10,
+    };
+    const tB: Track = {
+      ...track,
+      id: tid("rec-b"),
+      title: "Original B",
+      durationMs: 180_000,
+      sizeBytes: 25_000_000,
+      updatedAtMs: 10,
+      audioUpdatedAtMs: 10,
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/stats") {
+          return Response.json({
+            syncCursor: 1,
+            trackCount: 2,
+            albumCount: 1,
+            artistCount: 1,
+            memoryCount: 0,
+          });
+        }
+        if (url.startsWith("/api/sync?")) {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: [tA, tB],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === "/api/history/play") return Response.json({}, { status: 204 });
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          updatedAtMs: 10,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(2));
+
+    // Queue with duplicates [tA, tB, tA], playing index 2 (second occurrence of tA).
+    await store.playFromList([tA, tB, tA], 2, "Test");
+    audios[0]!.currentTime = 42;
+    expect(store.getSnapshot().audio.isPlaying).toBe(true);
+
+    // Metadata update for tA and removal of tB: position must stay ~42s, duplicates preserved, queueIndex remapped 2 -> 1.
+    const tAUpdated: Track = { ...tA, title: "Renamed A", updatedAtMs: 20 };
+    const catalog = (store as unknown as { catalog: Catalog }).catalog;
+    await catalog.applyDelta([tAUpdated], [tB.id], 2);
+
+    expect(store.getSnapshot().queue.map((t) => t.title)).toEqual(["Renamed A", "Renamed A"]);
+    expect(store.getSnapshot().queueIndex).toBe(1);
+    expect(store.getSnapshot().currentTrack?.title).toBe("Renamed A");
+    expect(store.getSnapshot().audio.isPlaying).toBe(true);
+    expect((store as unknown as { engine: WebAudioEngine }).engine.getPositionMs()).toBe(42_000);
+
+    // Removing the active track itself resets playback cleanly.
+    await catalog.applyDelta([], [tA.id], 3);
+    expect(store.getSnapshot().queue).toEqual([]);
+    expect(store.getSnapshot().queueIndex).toBe(-1);
+    expect(store.getSnapshot().currentTrack).toBeNull();
+    expect(store.getSnapshot().audio.isPlaying).toBe(false);
+    unsub();
+  });
+
+  it("4. commits user-scoped cold-start boundaryCursor and drains post-boundary events + preserves mid-bootstrap WS favorites", async () => {
+    const { localMap, sockets } = setupRound5Env();
+    vi.stubGlobal("navigator", { onLine: true });
+
+    const t1: Track = { ...track, id: tid("boot-1"), title: "Boot 1" };
+    const tFavWs: Track = { ...track, id: tid("boot-fav-ws"), title: "Boot Fav WS" };
+    let releaseFavHttp!: () => void;
+    const favHttpGate = new Promise<void>((resolve) => {
+      releaseFavHttp = resolve;
+    });
+    const fetchUrls: Array<string> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        fetchUrls.push(url);
+        if (url === "/api/sync?cursor=0&limit=200") {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 15,
+            serverMaxCursor: 15,
+            hasMore: false,
+            upsertedTracks: [t1],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") {
+          await favHttpGate;
+          return Response.json({ trackIds: [] });
+        }
+        if (url === "/api/history?limit=24") {
+          return Response.json({ entries: [] });
+        }
+        if (url === "/api/queue") {
+          return Response.json({
+            userId: "u1",
+            trackIds: [],
+            currentIndex: -1,
+            positionMs: 0,
+            isPlaying: false,
+            revision: 1,
+            membershipRevision: 1,
+            updatedAtMs: 100,
+          });
+        }
+        if (url.startsWith("/api/sync/events?cursor=15")) {
+          return Response.json({
+            fromCursor: 15,
+            cursor: 16,
+            serverMaxCursor: 16,
+            hasMore: false,
+            events: [{ _tag: "TrackUpserted", cursor: 16, track: tFavWs }],
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+
+    // Start cold-start bootstrap from Hello with boundary syncCursor 15.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 15,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+
+    // Wait until /api/sync?cursor=0 was fetched and /api/favorites is suspended in flight.
+    await vi.waitFor(() => expect(fetchUrls).toContain("/api/favorites"));
+
+    // Mid-bootstrap WS arrives with FavoritesUpdated AND cursor 16 (> boundaryCursor 15).
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "FavoritesUpdated", trackIds: [tFavWs.id] }),
+    });
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 16 }),
+    });
+
+    // Now resolve the stale HTTP /api/favorites [] response.
+    releaseFavHttp();
+
+    // Expect boundaryCursor 15 to drain cleanly to 16 (without looping back to 0) and keep WS favorite!
+    await vi.waitFor(() => expect(localMap.get("grace.catalogCursor.v1")).toBe("16"));
+    expect(store.getSnapshot().tracks.map((t) => t.id)).toEqual([t1.id, tFavWs.id]);
+    expect(store.getSnapshot().favoriteIds.has(tFavWs.id)).toBe(true);
+    expect(fetchUrls.filter((u) => u === "/api/sync?cursor=0&limit=200")).toHaveLength(1);
+    expect(fetchUrls.some((u) => u.startsWith("/api/sync/events?cursor=15"))).toBe(true);
+    unsub();
+  });
+
+  it("5. sends compact UpdatePlaybackState on 1000-song queue, reconciles HTTP 409, and retains hidden pauses", async () => {
+    const { doc, docListeners, sockets, winListeners } = setupRound5Env();
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+
+    const bigCatalog: Array<Track> = Array.from({ length: 1_000 }, (_, i) => ({
+      ...track,
+      id: tid(`big-${i}`),
+      title: `Song ${i}`,
+      durationMs: 180_000,
+      sizeBytes: 25_000_000,
+      updatedAtMs: 100,
+      audioUpdatedAtMs: 100,
+    }));
+    const bigIds = bigCatalog.map((t) => t.id);
+
+    const patchCalls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    let nextPatchStatus: "ok" | "409" | "reject" = "ok";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === "/api/sync?cursor=0&limit=200") {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: bigCatalog,
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === "/api/history/play") return Response.json({}, { status: 204 });
+        if (url === "/api/queue/state") {
+          patchCalls.push({ url, init });
+          if (nextPatchStatus === "reject") {
+            throw new Error("Network down");
+          }
+          if (nextPatchStatus === "409") {
+            return Response.json(
+              {
+                queue: {
+                  userId: "u1",
+                  trackIds: bigIds,
+                  currentIndex: 1,
+                  positionMs: 0,
+                  isPlaying: false,
+                  revision: 12,
+                  membershipRevision: 12,
+                  updatedAtMs: 200,
+                },
+              },
+              { status: 409 },
+            );
+          }
+          return Response.json({
+            userId: "u1",
+            trackIds: bigIds,
+            currentIndex: 1,
+            positionMs: 0,
+            isPlaying: false,
+            revision: 11,
+            membershipRevision: 10,
+            updatedAtMs: 150,
+          });
+        }
+        if (url === "/api/queue") {
+          return Response.json({
+            userId: "u1",
+            trackIds: bigIds,
+            currentIndex: 0,
+            positionMs: 0,
+            isPlaying: false,
+            revision: 10,
+            membershipRevision: 10,
+            updatedAtMs: 100,
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+
+    const initialQueue: PlaybackQueueState = {
+      userId: "u1" as UserId,
+      trackIds: bigIds,
+      currentIndex: 0,
+      positionMs: 0,
+      isPlaying: false,
+      revision: 10,
+      membershipRevision: 10,
+      updatedAtMs: 100,
+    };
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: initialQueue,
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().queue).toHaveLength(1_000));
+
+    // Track transition within synced 1000-song queue must use compact UpdatePlaybackState (< 250 bytes).
+    sockets[0]!.send.mockClear();
+    await store.playQueueAt(1);
+    expect(sockets[0]!.send).toHaveBeenCalledTimes(1);
+    const frame = sockets[0]!.send.mock.calls[0]![0] as string;
+    expect(frame.length).toBeLessThan(250);
+    expect(frame).not.toContain("trackIds");
+    expect(JSON.parse(frame)).toMatchObject({
+      _tag: "UpdatePlaybackState",
+      input: {
+        baseRevision: 10,
+        currentIndex: 1,
+        isPlaying: true,
+      },
+    });
+
+    // Hidden pause while WebSocket is closed must send keepalive PATCH /api/queue/state.
+    sockets[0]!.readyState = 3;
+    doc.hidden = true;
+    for (const cb of docListeners.get("visibilitychange") ?? []) cb();
+    nextPatchStatus = "ok";
+    store.togglePlay();
+    await vi.waitFor(() => expect(patchCalls).toHaveLength(1));
+    expect(patchCalls[0]!.init?.method).toBe("PATCH");
+    expect(patchCalls[0]!.init?.keepalive).toBe(true);
+    expect(JSON.parse(String(patchCalls[0]!.init?.body))).toMatchObject({
+      baseRevision: 10,
+      currentIndex: 1,
+      isPlaying: false,
+    });
+
+    // HTTP 409 returns newer server queue revision 12 and reconciles local state.
+    nextPatchStatus = "409";
+    doc.hidden = false;
+    sockets[0]!.readyState = 1;
+    await store.playQueueAt(1);
+    sockets[0]!.readyState = 3;
+    store.togglePlay();
+    await vi.waitFor(() => expect(store.getSnapshot().queueRevision).toBe(12));
+
+    // Failed offline hidden pause is retained in pendingPublish and flushed on next Hello / online.
+    nextPatchStatus = "reject";
+    sockets[0]!.readyState = 1;
+    await store.playQueueAt(1);
+    sockets[0]!.readyState = 3;
+    doc.hidden = true;
+    for (const cb of docListeners.get("visibilitychange") ?? []) cb();
+    store.togglePlay();
+    await vi.waitFor(() => expect(patchCalls).toHaveLength(3));
+
+    nextPatchStatus = "ok";
+    sockets[0]!.readyState = 1;
+    doc.hidden = false;
+    for (const cb of winListeners.get("online") ?? []) cb();
+    sockets[0]!.send.mockClear();
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: { ...initialQueue, revision: 12, membershipRevision: 12 },
+      }),
+    });
+    expect(sockets[0]!.send).toHaveBeenCalled();
+    expect(JSON.parse(sockets[0]!.send.mock.calls[0]![0] as string)).toMatchObject({
+      _tag: "UpdatePlaybackState",
+      input: { isPlaying: false },
+    });
+    unsub();
+  });
+
+  it("6. avoids creating AudioContext during media-element playback and suspends any existing context after sleep-timer end-of-song", async () => {
+    vi.useFakeTimers();
+    const { audios, contexts, sockets } = setupRound5Env();
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+
+    const tWan1: Track = {
+      ...track,
+      id: tid("wan-1"),
+      durationMs: 180_000,
+      sizeBytes: 25_000_000,
+    };
+    const tWan2: Track = {
+      ...track,
+      id: tid("wan-2"),
+      durationMs: 180_000,
+      sizeBytes: 25_000_000,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/stats") {
+          return Response.json({
+            syncCursor: 1,
+            trackCount: 2,
+            albumCount: 1,
+            artistCount: 1,
+            memoryCount: 0,
+          });
+        }
+        if (url.startsWith("/api/sync?")) {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: [tWan1, tWan2],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === "/api/history/play") return Response.json({}, { status: 204 });
+        return new Response(null, { status: 404 });
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(2));
+
+    // Part A: Pure media-element playback + lookahead miss creates ZERO AudioContext instances.
+    await store.playFromList([tWan1, tWan2], 0, "WAN");
+    audios[0]!.duration = 180;
+    audios[0]!.emit("loadedmetadata");
+    // Advance to lookahead point (150s) where next track fetch fails/misses cache.
+    audios[0]!.currentTime = 150;
+    await vi.advanceTimersByTimeAsync(150_000);
+    expect(contexts).toHaveLength(0);
+
+    // Part B: If an AudioContext already existed, ending a media track via sleep timer suspends it.
+    const tShortCached: Track = {
+      ...track,
+      id: tid("short-cached"),
+      durationMs: 2_000,
+      sizeBytes: 4,
+    };
+    const cache = (store as unknown as { cache: OpfsAudioCache }).cache;
+    const engine = (store as unknown as { engine: WebAudioEngine }).engine;
+    await cache.write(
+      tShortCached.id,
+      new Uint8Array([1, 2, 3, 4]).buffer,
+      audioRevisionOf(tShortCached),
+    );
+    // Warm up context by briefly starting a cached small track via engine.loadAndPlay, then switch back to media fallback.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 })),
+    );
+    await engine.loadAndPlay(tShortCached);
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]!.state).toBe("running");
+
+    await store.playFromList([tWan2], 0, "WAN");
+    store.setSleepTimer("end-of-track");
+    audios[1]!.emit("ended");
+    await vi.advanceTimersByTimeAsync(3_500);
+    expect(contexts[0]!.suspend).toHaveBeenCalled();
+    unsub();
+  });
+
+  it("7. recalculates lookahead and media commit timers on setPlaybackRate changes", async () => {
+    vi.useFakeTimers();
+    const { audios } = setupRound5Env();
+    vi.stubGlobal("location", {
+      hostname: "grace.c-137.me",
+      href: "https://grace.c-137.me/",
+      protocol: "https:",
+    });
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+
+    const lookaheadFetches: Array<string> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        lookaheadFetches.push(url);
+        return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+      }),
+    );
+
+    const tWan1: Track = {
+      ...track,
+      id: tid("rate-1"),
+      durationMs: 180_000,
+      sizeBytes: 25_000_000,
+    };
+    const tShortNext: Track = {
+      ...track,
+      id: tid("rate-next-short"),
+      durationMs: 10_000,
+      sizeBytes: 4,
+    };
+
+    const cache = new OpfsAudioCache();
+    const onSnapshot = vi.fn();
+    const engine = new WebAudioEngine(cache, onSnapshot, vi.fn());
+    await engine.loadAndPlay(tWan1, tShortNext, 0);
+
+    // WAN threshold = 180s - 30s = 150s. At 2x, lookahead triggers at 75s instead of 150s.
+    engine.setPlaybackRate(2);
+    await vi.advanceTimersByTimeAsync(74_900);
+    expect(lookaheadFetches).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(lookaheadFetches).toContain(`/api/tracks/${tShortNext.id}/stream`);
+
+    // Slow down: 1x -> 0.5x doubles remaining delay from 150s -> 300s.
+    lookaheadFetches.length = 0;
+    await engine.loadAndPlay(tWan1, tShortNext, 0);
+    engine.setPlaybackRate(0.5);
+    await vi.advanceTimersByTimeAsync(160_000);
+    expect(lookaheadFetches).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(140_100);
+    expect(lookaheadFetches).toContain(`/api/tracks/${tShortNext.id}/stream`);
+
+    // Also verify LAN mediaCommitTimer recalculation when nextMedia is armed with preload = "metadata".
+    vi.stubGlobal("location", {
+      hostname: "127.0.0.1",
+      href: "http://127.0.0.1/",
+      protocol: "http:",
+    });
+    const tWan2: Track = {
+      ...track,
+      id: tid("rate-wan-2"),
+      durationMs: 180_000,
+      sizeBytes: 25_000_000,
+    };
+    audios.length = 0;
+    await engine.loadAndPlay(tWan1, tWan2, 0);
+    // On private origin, lookahead arms nextMedia at 60s (120s remaining -> commit wait 90s at 1x).
+    audios[0]!.currentTime = 60;
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(audios).toHaveLength(2));
+    expect(audios[1]!.preload).toBe("metadata");
+
+    // Switching playbackRate to 2x recalculates mediaCommitTimer from 90s to 45s.
+    engine.setPlaybackRate(2);
+    await vi.advanceTimersByTimeAsync(44_900);
+    expect(audios[1]!.preload).toBe("metadata");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(audios[1]!.preload).toBe("auto");
+  });
+
+  it("8. suppresses remote lyrics downloads unless lyricsVisible && appVisible, then loads on reveal", async () => {
+    const { doc, sockets } = setupRound5Env();
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+
+    const lyricTrack1: Track = {
+      ...track,
+      id: tid("lyr-1"),
+      hasLyrics: true,
+      durationMs: 180_000,
+      sizeBytes: 25_000_000,
+    };
+    const lyricTrack2: Track = {
+      ...track,
+      id: tid("lyr-2"),
+      hasLyrics: true,
+      durationMs: 180_000,
+      sizeBytes: 25_000_000,
+    };
+    const fetchUrls: Array<string> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        fetchUrls.push(url);
+        if (url === "/api/stats") {
+          return Response.json({
+            syncCursor: 1,
+            trackCount: 2,
+            albumCount: 1,
+            artistCount: 1,
+            memoryCount: 0,
+          });
+        }
+        if (url.startsWith("/api/sync?")) {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: [lyricTrack1, lyricTrack2],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === "/api/history/play") return Response.json({}, { status: 204 });
+        if (url.endsWith("/lyrics")) {
+          return Response.json({
+            trackId: lyricTrack2.id,
+            format: "lrc",
+            lines: [{ voice: "lead", startMs: 0, endMs: 1000, text: "hello" }],
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(2));
+
+    // Default lyricsVisible is false -> zero remote lyrics downloads across track transitions.
+    doc.hidden = true;
+    await store.playFromList([lyricTrack1, lyricTrack2], 0, "Lyrics test");
+    await store.playQueueAt(1);
+    expect(fetchUrls.filter((u) => u.endsWith("/lyrics"))).toHaveLength(0);
+
+    // Even when visible on screen, lyricsVisible=false prevents fetching until setLyricsVisible(true).
+    doc.hidden = false;
+    await store.playQueueAt(1);
+    expect(fetchUrls.filter((u) => u.endsWith("/lyrics"))).toHaveLength(0);
+
+    // Revealing lyrics triggers immediate load of current track's lyrics.
+    store.setLyricsVisible(true);
+    await vi.waitFor(() => expect(fetchUrls).toContain(`/api/tracks/${lyricTrack2.id}/lyrics`));
+    await vi.waitFor(() => expect(store.getSnapshot().lyricsStatus).toBe("ready"));
+    unsub();
+  });
+
+  it("9. keeps unknown-duration fallback elapsed position unclamped and emits resolved duration on durationchange", async () => {
+    vi.useFakeTimers();
+    const { audios } = setupRound5Env();
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+
+    const lookaheadFetches: Array<string> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        lookaheadFetches.push(url);
+        return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+      }),
+    );
+
+    const unknownTrack: Track = {
+      ...track,
+      id: tid("unk-1"),
+      durationMs: 0,
+      sizeBytes: 25_000_000,
+    };
+    const nextTrack: Track = {
+      ...track,
+      id: tid("unk-2"),
+      durationMs: 10_000,
+      sizeBytes: 4,
+    };
+
+    const cache = new OpfsAudioCache();
+    const snapshots: Array<number> = [];
+    const engine = new WebAudioEngine(
+      cache,
+      (snap) => {
+        snapshots.push(snap.durationMs);
+      },
+      vi.fn(),
+    );
+
+    await engine.loadAndPlay(unknownTrack, nextTrack, 10_000);
+    const media = audios[0]!;
+    media.duration = Number.NaN;
+    media.currentTime = 12.5;
+    media.emit("loadedmetadata");
+    expect(media.currentTime).toBe(10);
+    media.currentTime = 12.5;
+    // Unclamped when duration is still unknown (0 / NaN).
+    expect(engine.getPositionMs()).toBe(12_500);
+    expect(engine.getSnapshot().durationMs).toBe(0);
+
+    // When duration resolves later via durationchange, snapshot emits immediately and lookahead arms.
+    media.duration = 95;
+    media.emit("durationchange");
+    expect(engine.getSnapshot().durationMs).toBe(95_000);
+    expect(snapshots).toContain(95_000);
+
+    // Rescheduled lookahead for 95s track fires after duration resolved.
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(lookaheadFetches).toContain(`/api/tracks/${nextTrack.id}/stream`);
+  });
+
+  it("10. schedules zero timers in PlaybackClock when only lyrics subscriber is mounted with plain lyrics", () => {
+    vi.useFakeTimers();
+    const input = {
+      appVisible: true,
+      isPlaying: true,
+      positionMs: 1_000,
+      playbackRate: 1,
+      lyricsOffsetMs: 0,
+      lyrics: {
+        trackId: track.id,
+        format: "plain" as const,
+        lines: [{ voice: "lead" as const, startMs: 0, endMs: 0, text: "plain line", words: [] }],
+      } satisfies LyricsDocument,
+    };
+    const clock = new PlaybackClock(() => input);
+    const unsubLyrics = clock.subscribeClock("lyrics")(() => {});
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Adding timeline wakes only on the 1s boundary cadence, never sub-second.
+    const timelineTick = vi.fn();
+    const unsubTimeline = clock.subscribeClock("timeline")(timelineTick);
+    expect(vi.getTimerCount()).toBe(1);
+    input.positionMs = 1_500;
+    vi.advanceTimersByTime(500);
+    expect(timelineTick).not.toHaveBeenCalled();
+    input.positionMs = 2_000;
+    vi.advanceTimersByTime(500);
+    expect(timelineTick).toHaveBeenCalledOnce();
+
+    unsubTimeline();
+    unsubLyrics();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("Wave 6 Round 6 fixes", () => {
+  const setupRound6Env = () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        localMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        localMap.delete(k);
+      },
+    });
+    const docListeners = new Map<string, Array<() => void>>();
+    const doc = {
+      hidden: false,
+      addEventListener: vi.fn((event: string, cb: () => void) => {
+        const list = docListeners.get(event) ?? [];
+        list.push(cb);
+        docListeners.set(event, list);
+      }),
+    };
+    vi.stubGlobal("document", doc);
+    const winListeners = new Map<string, Array<() => void>>();
+    vi.stubGlobal("window", {
+      addEventListener: vi.fn((event: string, cb: () => void) => {
+        const list = winListeners.get(event) ?? [];
+        list.push(cb);
+        winListeners.set(event, list);
+      }),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("location", {
+      hostname: "127.0.0.1",
+      href: "http://127.0.0.1/",
+      protocol: "http:",
+    });
+
+    const stores = new Map<string, Map<string, Response>>();
+    const putSpies = new Map<string, ReturnType<typeof vi.fn>>();
+    const getStore = (name: string) => {
+      let s = stores.get(name);
+      if (!s) {
+        s = new Map();
+        stores.set(name, s);
+      }
+      return s;
+    };
+    vi.stubGlobal("caches", {
+      match: async (key: string, opts?: { readonly cacheName?: string }) =>
+        opts?.cacheName ? getStore(opts.cacheName).get(key)?.clone() : undefined,
+      open: async (name: string) => {
+        const s = getStore(name);
+        let putSpy = putSpies.get(name);
+        if (!putSpy) {
+          putSpy = vi.fn(async (key: string, value: Response) => {
+            s.set(key, value);
+          });
+          putSpies.set(name, putSpy);
+        }
+        return {
+          keys: async () =>
+            [...s.keys()].map((path) => ({ url: new URL(path, "http://127.0.0.1").href })),
+          match: async (key: string) => s.get(key)?.clone(),
+          put: putSpy,
+          delete: async (key: string) => s.delete(key),
+        };
+      },
+    });
+
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1, setValueAtTime: vi.fn() },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 2, length: 4, numberOfChannels: 2 };
+      }
+      suspend = vi.fn(async () => {
+        this.state = "suspended";
+      });
+      resume = vi.fn(async () => {
+        this.state = "running";
+      });
+    }
+    vi.stubGlobal("AudioContext", Context);
+
+    class MockAudio {
+      src = "";
+      preload = "";
+      playbackRate = 1;
+      currentTime = 0;
+      duration = Number.NaN;
+      paused = true;
+      error: { message: string } | null = null;
+      listeners = new Map<string, Array<() => void>>();
+      setAttribute = vi.fn();
+      removeAttribute = vi.fn();
+      load = vi.fn();
+      play = vi.fn(async () => {
+        this.paused = false;
+      });
+      pause = vi.fn(() => {
+        this.paused = true;
+      });
+      addEventListener(event: string, cb: () => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      removeEventListener(event: string, cb: () => void) {
+        const list = this.listeners.get(event);
+        if (!list) return;
+        this.listeners.set(
+          event,
+          list.filter((fn) => fn !== cb),
+        );
+      }
+    }
+    vi.stubGlobal("Audio", MockAudio);
+
+    return {
+      localMap,
+      doc,
+      docListeners,
+      winListeners,
+      stores,
+      putSpies,
+      sockets,
+    };
+  };
+
+  it("1. schedules zero wakeups in PlaybackClock for absent, empty, or plain lyrics when only lyrics subscriber is mounted", () => {
+    vi.useFakeTimers();
+    const cases: Array<LyricsDocument | null> = [
+      null,
+      {
+        trackId: track.id,
+        format: "ttml",
+        lines: [],
+      },
+      {
+        trackId: track.id,
+        format: "lrc",
+        lines: [],
+      },
+      {
+        trackId: track.id,
+        format: "plain",
+        lines: [{ voice: "lead", startMs: 0, endMs: 0, text: "plain verse", words: [] }],
+      },
+    ];
+
+    for (const lyrics of cases) {
+      const input = {
+        appVisible: true,
+        isPlaying: true,
+        positionMs: 500,
+        playbackRate: 1,
+        lyricsOffsetMs: 0,
+        lyrics,
+      };
+      const clock = new PlaybackClock(() => input);
+      const unsubLyrics = clock.subscribeClock("lyrics")(() => {});
+      expect(vi.getTimerCount()).toBe(0);
+
+      const unsubTimeline = clock.subscribeClock("timeline")(() => {});
+      expect(vi.getTimerCount()).toBe(1);
+
+      unsubTimeline();
+      expect(vi.getTimerCount()).toBe(0);
+      unsubLyrics();
+    }
+  });
+
+  it("2. coalesces rapid Catalog.applyDelta bursts into one Cache.put and withholds durable cursor until persistence succeeds", async () => {
+    vi.useFakeTimers();
+    const { localMap, doc, docListeners, winListeners, putSpies } = setupRound6Env();
+
+    const published: Array<ReadonlyArray<Track>> = [];
+    const catalog = new Catalog((tracks) => {
+      published.push(tracks);
+    });
+
+    const t1: Track = { ...track, id: tid("burst-1"), title: "Alpha" };
+    const t2: Track = { ...track, id: tid("burst-2"), title: "Beta" };
+    const t3: Track = { ...track, id: tid("burst-3"), title: "Gamma" };
+
+    await catalog.applyDelta([t1], [], 2);
+    await catalog.advanceCursor(3);
+    await catalog.applyDelta([t2], [], 4);
+    await catalog.applyDelta([t3], [t1.id], 5);
+    await catalog.advanceCursor(6);
+
+    // UI listeners receive every update immediately, while Cache Storage and durable cursor stay untouched during the burst.
+    expect(published).toHaveLength(3);
+    expect(published[2]!.map((t) => t.id)).toEqual([t2.id, t3.id]);
+    const catalogPut = putSpies.get("grace-catalog-v1");
+    expect(catalogPut).toBeUndefined();
+    expect(localMap.has("grace.catalogCursor.v1")).toBe(false);
+    expect(localMap.has("grace.catalogCursorMeta.v1")).toBe(false);
+
+    // Advancing past the 250ms debounce persists the coalesced snapshot once and atomically commits cursor 6.
+    await vi.advanceTimersByTimeAsync(250);
+    await catalog.ready();
+    expect(putSpies.get("grace-catalog-v1")).toHaveBeenCalledTimes(1);
+    expect(localMap.get("grace.catalogCursor.v1")).toBe("6");
+
+    // Failed Cache.put keeps snapshotDirty=true and refuses to advance durable cursor even on advanceCursor.
+    putSpies.get("grace-catalog-v1")!.mockRejectedValueOnce(new Error("QuotaExceeded"));
+    await catalog.applyDelta([t1], [], 7);
+    await vi.advanceTimersByTimeAsync(250);
+    await catalog.ready();
+    await catalog.advanceCursor(8);
+    expect(localMap.get("grace.catalogCursor.v1")).toBe("6");
+
+    // visibilitychange (hidden) and pagehide in GracePlayerStore flush pending dirty catalog writes immediately.
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({})),
+    );
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    const storeCatalog = (store as unknown as { catalog: Catalog }).catalog;
+
+    await storeCatalog.applyDelta([t1], [], 10);
+    expect(localMap.get("grace.catalogCursor.v1")).toBe("6");
+    doc.hidden = true;
+    for (const cb of docListeners.get("visibilitychange") ?? []) cb();
+    await storeCatalog.ready();
+    expect(localMap.get("grace.catalogCursor.v1")).toBe("10");
+
+    await storeCatalog.applyDelta([t2], [], 11);
+    expect(localMap.get("grace.catalogCursor.v1")).toBe("10");
+    for (const cb of winListeners.get("pagehide") ?? []) cb();
+    await storeCatalog.ready();
+    expect(localMap.get("grace.catalogCursor.v1")).toBe("11");
+    unsub();
+  });
+
+  it("3. applies compact QueueStateUpdated, QueueStateChanged, and PATCH /api/queue/state acks without GET /api/queue when membershipRevision matches, and fetches on mismatch", async () => {
+    const { doc, docListeners, sockets } = setupRound6Env();
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+
+    const t1: Track = {
+      ...track,
+      id: tid("q-1"),
+      title: "Track 1",
+      durationMs: 120_000,
+      sizeBytes: 25_000_000,
+    };
+    const t2: Track = {
+      ...track,
+      id: tid("q-2"),
+      title: "Track 2",
+      durationMs: 120_000,
+      sizeBytes: 25_000_000,
+    };
+    const t3: Track = {
+      ...track,
+      id: tid("q-3"),
+      title: "Track 3",
+      durationMs: 120_000,
+      sizeBytes: 25_000_000,
+    };
+
+    let getQueueCalls = 0;
+    let serverMembershipRev = 10;
+    let serverQueueRevision = 10;
+    let serverCurrentIndex = 0;
+    let serverPositionMs = 0;
+    let serverQueueTracks = [t1.id, t2.id];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === "/api/sync?cursor=0&limit=200") {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: [t1, t2, t3],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === "/api/history/play") return Response.json({}, { status: 204 });
+        if (url === "/api/queue" && (!init?.method || init.method === "GET")) {
+          getQueueCalls += 1;
+          return Response.json({
+            userId: "u1",
+            trackIds: serverQueueTracks,
+            currentIndex: serverCurrentIndex,
+            positionMs: serverPositionMs,
+            isPlaying: false,
+            revision: serverQueueRevision,
+            membershipRevision: serverMembershipRev,
+            updatedAtMs: 500,
+          });
+        }
+        if (url === "/api/queue/state" && init?.method === "PATCH") {
+          return Response.json({
+            userId: "u1",
+            currentIndex: 1,
+            positionMs: 7_500,
+            isPlaying: false,
+            revision: 13,
+            membershipRevision: 10,
+            updatedAtMs: 400,
+          });
+        }
+        if (url.startsWith("/api/sync/events?cursor=1")) {
+          return Response.json({
+            fromCursor: 1,
+            cursor: 2,
+            serverMaxCursor: 2,
+            hasMore: false,
+            events: [
+              {
+                _tag: "QueueStateChanged",
+                cursor: 2,
+                state: {
+                  userId: "u1",
+                  currentIndex: 1,
+                  positionMs: 9_000,
+                  isPlaying: false,
+                  revision: 12,
+                  membershipRevision: 10,
+                  updatedAtMs: 300,
+                },
+              },
+            ],
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: {
+          userId: "u1",
+          trackIds: [t1.id, t2.id],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 10,
+          membershipRevision: 10,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+
+    await vi.waitFor(() => expect(store.getSnapshot().queue).toHaveLength(2));
+    // Reset counter after cold-start bootstrap (which fetches /api/queue once).
+    getQueueCalls = 0;
+
+    // 3a. WS QueueStateUpdated with matching membershipRevision=10 updates index, position, and revision with zero GET /api/queue.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "QueueStateUpdated",
+        state: {
+          userId: "u1",
+          currentIndex: 1,
+          positionMs: 5_000,
+          isPlaying: false,
+          revision: 11,
+          membershipRevision: 10,
+          updatedAtMs: 200,
+        },
+      }),
+    });
+    expect(store.getSnapshot().queueIndex).toBe(1);
+    expect(store.getSnapshot().currentTrack?.id).toBe(t2.id);
+    expect(store.getSnapshot().queueRevision).toBe(11);
+    expect((store as unknown as { engine: WebAudioEngine }).engine.getPositionMs()).toBe(5_000);
+    expect(getQueueCalls).toBe(0);
+
+    // 3b. /api/sync/events QueueStateChanged with matching membershipRevision=10 updates state with zero GET /api/queue.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 2 }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().queueRevision).toBe(12));
+    expect((store as unknown as { engine: WebAudioEngine }).engine.getPositionMs()).toBe(9_000);
+    expect(getQueueCalls).toBe(0);
+
+    // 3c. Compact PATCH /api/queue/state 200 ack (zero trackIds) with matching membershipRevision=10 updates revision=13 with zero GET /api/queue.
+    await store.playQueueAt(1);
+    sockets[0]!.readyState = 3;
+    doc.hidden = true;
+    for (const cb of docListeners.get("visibilitychange") ?? []) cb();
+    store.togglePlay();
+    await vi.waitFor(() => expect(store.getSnapshot().queueRevision).toBe(13));
+    expect(getQueueCalls).toBe(0);
+
+    // 3d. WS QueueStateUpdated with mismatched membershipRevision=11 triggers GET /api/queue to sync membership.
+    doc.hidden = false;
+    sockets[0]!.readyState = 1;
+    serverMembershipRev = 11;
+    serverQueueRevision = 15;
+    serverCurrentIndex = 2;
+    serverPositionMs = 12_000;
+    serverQueueTracks = [t1.id, t2.id, t3.id];
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "QueueStateUpdated",
+        state: {
+          userId: "u1",
+          currentIndex: 2,
+          positionMs: 12_000,
+          isPlaying: false,
+          revision: 15,
+          membershipRevision: 11,
+          updatedAtMs: 500,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(getQueueCalls).toBe(1));
+    await vi.waitFor(() => expect(store.getSnapshot().queue).toHaveLength(3));
+    expect(store.getSnapshot().queueIndex).toBe(2);
+    expect(store.getSnapshot().currentTrack?.id).toBe(t3.id);
+    expect(store.getSnapshot().queueRevision).toBe(15);
+    unsub();
+  });
+
+  it("4. does not advance userSyncCursor or Catalog cursor past serverMaxCursor from global stats.syncCursor", async () => {
+    const { localMap, sockets } = setupRound6Env();
+    vi.stubGlobal("navigator", { onLine: true, connection: { type: "wifi" } });
+
+    const t1: Track = { ...track, id: tid("cur-1"), title: "Cursor 1" };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/sync?cursor=0&limit=200") {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 5,
+            serverMaxCursor: 5,
+            hasMore: false,
+            upsertedTracks: [t1],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === "/api/queue") {
+          return Response.json({
+            userId: "u1",
+            trackIds: [],
+            currentIndex: -1,
+            positionMs: 0,
+            isPlaying: false,
+            revision: 1,
+            membershipRevision: 1,
+            updatedAtMs: 100,
+          });
+        }
+        if (url === "/api/scan") {
+          return Response.json({
+            scannedFiles: 1,
+            indexedTracks: 0,
+            skippedUnchanged: 1,
+            removedTracks: 0,
+            lyricsIndexed: 0,
+            coversExtracted: 0,
+            syncCursor: 25,
+          });
+        }
+        if (url === "/api/stats") {
+          return Response.json({
+            trackCount: 1,
+            albumCount: 1,
+            artistCount: 1,
+            memoryCount: 0,
+            syncCursor: 25,
+          });
+        }
+        if (url === "/api/sync?cursor=5&limit=200") {
+          return Response.json({
+            fromCursor: 5,
+            cursor: 5,
+            serverMaxCursor: 5,
+            hasMore: false,
+            upsertedTracks: [],
+            removedTrackIds: [],
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 5,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+
+    await vi.waitFor(() => expect(localMap.get("grace.catalogCursor.v1")).toBe("5"));
+    expect(JSON.parse(localMap.get("grace.syncState.v1") ?? "{}").cursor).toBe(5);
+
+    // Triggering scan returns global stats.syncCursor=25 while user-scoped serverMaxCursor is still 5.
+    await store.triggerScan();
+    const storeCatalog = (store as unknown as { catalog: Catalog }).catalog;
+    await storeCatalog.ready();
+
+    expect(storeCatalog.getCursor()).toBe(5);
+    expect(localMap.get("grace.catalogCursor.v1")).toBe("5");
+    expect(JSON.parse(localMap.get("grace.syncState.v1") ?? "{}").cursor).toBe(5);
+    expect((store as unknown as { userSyncCursor: number }).userSyncCursor).toBe(5);
+    unsub();
+  });
+});
+
+describe("Wave 7 Round 7 gapless lookahead preservation", () => {
+  const setupRound7Env = () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        localMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        localMap.delete(k);
+      },
+    });
+    const docListeners = new Map<string, Array<() => void>>();
+    const doc = {
+      hidden: false,
+      addEventListener: vi.fn((event: string, cb: () => void) => {
+        const list = docListeners.get(event) ?? [];
+        list.push(cb);
+        docListeners.set(event, list);
+      }),
+    };
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("location", {
+      hostname: "127.0.0.1",
+      href: "http://127.0.0.1/",
+      protocol: "http:",
+    });
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      connection: { type: "wifi" },
+      maxTouchPoints: 0,
+    });
+
+    const stores = new Map<string, Map<string, Response>>();
+    const getStore = (name: string) => {
+      let s = stores.get(name);
+      if (!s) {
+        s = new Map();
+        stores.set(name, s);
+      }
+      return s;
+    };
+    vi.stubGlobal("caches", {
+      match: async (key: string, opts?: { readonly cacheName?: string }) =>
+        opts?.cacheName ? getStore(opts.cacheName).get(key)?.clone() : undefined,
+      open: async (name: string) => {
+        const s = getStore(name);
+        return {
+          keys: async () =>
+            [...s.keys()].map((path) => ({ url: new URL(path, "http://127.0.0.1").href })),
+          match: async (key: string) => s.get(key)?.clone(),
+          put: async (key: string, value: Response) => s.set(key, value),
+          delete: async (key: string) => s.delete(key),
+        };
+      },
+    });
+
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1, setValueAtTime: vi.fn() },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 2, length: 4, numberOfChannels: 2 };
+      }
+      suspend = vi.fn(async () => {
+        this.state = "suspended";
+      });
+      resume = vi.fn(async () => {
+        this.state = "running";
+      });
+    }
+    vi.stubGlobal("AudioContext", Context);
+
+    return { sockets };
+  };
+
+  const makeTracks = () => {
+    const tA: Track = {
+      ...track,
+      id: tid("w7-a"),
+      title: "Track A",
+      durationMs: 2_000,
+      sizeBytes: 4,
+    };
+    const tB: Track = {
+      ...track,
+      id: tid("w7-b"),
+      title: "Track B",
+      durationMs: 2_000,
+      sizeBytes: 4,
+    };
+    const tC: Track = {
+      ...track,
+      id: tid("w7-c"),
+      title: "Track C",
+      durationMs: 2_000,
+      sizeBytes: 4,
+    };
+    const tD: Track = {
+      ...track,
+      id: tid("w7-d"),
+      title: "Track D",
+      durationMs: 2_000,
+      sizeBytes: 4,
+    };
+    return { tA, tB, tC, tD };
+  };
+
+  it("1. preserves armed lookahead for B when addToQueue or addTracksToQueue appends C after B", async () => {
+    setupRound7Env();
+    const { tA, tB, tC, tD } = makeTracks();
+    const streamFetches: Array<string> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.startsWith("/api/tracks/")) {
+          streamFetches.push(url);
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            headers: { "content-length": "4" },
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await store.playFromList([tA, tB], 0, "Queue");
+
+    await vi.waitFor(() => expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tB.id));
+    expect(streamFetches.filter((u) => u.includes(tB.id))).toHaveLength(1);
+
+    const engine = (store as unknown as { engine: WebAudioEngine }).engine;
+    const invalidateSpy = vi.spyOn(engine, "invalidateLookahead");
+
+    store.addToQueue(tC);
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([tA.id, tB.id, tC.id]);
+    expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tB.id);
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    store.addTracksToQueue([tD]);
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([tA.id, tB.id, tC.id, tD.id]);
+    expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tB.id);
+    expect(invalidateSpy).not.toHaveBeenCalled();
+    expect(streamFetches.filter((u) => u.includes(tB.id))).toHaveLength(1);
+    unsub();
+  });
+
+  it("2. replaces lookahead and re-arms scheduling for C when playNext inserts C before B", async () => {
+    setupRound7Env();
+    const { tA, tB, tC } = makeTracks();
+    const streamFetches: Array<string> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.startsWith("/api/tracks/")) {
+          streamFetches.push(url);
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            headers: { "content-length": "4" },
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await store.playFromList([tA, tB], 0, "Queue");
+    await vi.waitFor(() => expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tB.id));
+
+    store.playNext(tC);
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([tA.id, tC.id, tB.id]);
+    await vi.waitFor(() => expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tC.id));
+    expect(streamFetches.some((u) => u.includes(tC.id))).toBe(true);
+
+    // Removing C restores B as upcoming and re-arms B.
+    store.removeFromQueue(1);
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([tA.id, tB.id]);
+    await vi.waitFor(() => expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tB.id));
+    unsub();
+  });
+
+  it("3. preserves or re-arms lookahead on remote QueueUpdated and QueueStateUpdated during active playback", async () => {
+    const { sockets } = setupRound7Env();
+    const { tA, tB, tC } = makeTracks();
+    const streamFetches: Array<string> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/sync?cursor=0&limit=200") {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: [tA, tB, tC],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === "/api/history/play") return Response.json({}, { status: 204 });
+        if (url === "/api/queue") {
+          return Response.json({
+            userId: "u1",
+            trackIds: [tA.id, tB.id],
+            currentIndex: 0,
+            positionMs: 0,
+            isPlaying: false,
+            revision: 1,
+            membershipRevision: 1,
+            updatedAtMs: 100,
+          });
+        }
+        if (url.startsWith("/api/tracks/")) {
+          streamFetches.push(url);
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            headers: { "content-length": "4" },
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: {
+          userId: "u1",
+          trackIds: [tA.id, tB.id],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          membershipRevision: 1,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().queue).toHaveLength(2));
+
+    await store.playQueueAt(0);
+    await vi.waitFor(() => expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tB.id));
+    const bFetchCount = streamFetches.filter((u) => u.includes(tB.id)).length;
+
+    const engine = (store as unknown as { engine: WebAudioEngine }).engine;
+    const invalidateSpy = vi.spyOn(engine, "invalidateLookahead");
+
+    // Remote QueueUpdated appends tC after tB: B stays armed with zero invalidation or re-fetch.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "QueueUpdated",
+        queue: {
+          userId: "u1",
+          trackIds: [tA.id, tB.id, tC.id],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: true,
+          revision: 2,
+          membershipRevision: 2,
+          updatedAtMs: 200,
+        },
+      }),
+    });
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([tA.id, tB.id, tC.id]);
+    expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tB.id);
+    expect(invalidateSpy).not.toHaveBeenCalled();
+    expect(streamFetches.filter((u) => u.includes(tB.id))).toHaveLength(bFetchCount);
+
+    // Remote QueueStateUpdated with matching membershipRevision preserves lookahead while playing tA.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "QueueStateUpdated",
+        state: {
+          userId: "u1",
+          currentIndex: 2,
+          positionMs: 500,
+          isPlaying: true,
+          revision: 3,
+          membershipRevision: 2,
+          updatedAtMs: 300,
+        },
+      }),
+    });
+    expect(store.getSnapshot().queueIndex).toBe(0);
+    expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tB.id);
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    // Remote QueueUpdated inserts tC directly after tA: replaces lookahead and re-arms tC.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "QueueUpdated",
+        queue: {
+          userId: "u1",
+          trackIds: [tA.id, tC.id, tB.id],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: true,
+          revision: 4,
+          membershipRevision: 3,
+          updatedAtMs: 400,
+        },
+      }),
+    });
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([tA.id, tC.id, tB.id]);
+    await vi.waitFor(() => expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tC.id));
+    expect(streamFetches.some((u) => u.includes(tC.id))).toBe(true);
+    unsub();
+  });
+
+  it("4. clears lookahead on repeat-one or end-of-track sleep timer and re-arms on cycling back", async () => {
+    setupRound7Env();
+    const { tA, tB } = makeTracks();
+    const streamFetches: Array<string> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.startsWith("/api/tracks/")) {
+          streamFetches.push(url);
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            headers: { "content-length": "4" },
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await store.playFromList([tA, tB], 0, "Queue");
+    await vi.waitFor(() => expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tB.id));
+    const bFetchesBeforeCycle = streamFetches.filter((u) => u.includes(tB.id)).length;
+
+    // off -> all: B is still next, so lookahead is preserved with zero re-fetch.
+    store.cycleRepeatMode();
+    expect(store.getSnapshot().repeatMode).toBe("all");
+    expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tB.id);
+    expect(streamFetches.filter((u) => u.includes(tB.id))).toHaveLength(bFetchesBeforeCycle);
+
+    // all -> one: clears upcoming lookahead.
+    store.cycleRepeatMode();
+    expect(store.getSnapshot().repeatMode).toBe("one");
+    expect(store.getSnapshot().audio.gaplessArmedTrackId).toBeNull();
+
+    // one -> off: re-arms upcoming lookahead for B.
+    store.cycleRepeatMode();
+    expect(store.getSnapshot().repeatMode).toBe("off");
+    await vi.waitFor(() => expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tB.id));
+
+    // end-of-track sleep timer clears lookahead, and clearing it re-arms B.
+    store.setSleepTimer("end-of-track");
+    expect(store.getSnapshot().audio.gaplessArmedTrackId).toBeNull();
+    store.clearSleepTimer();
+    await vi.waitFor(() => expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tB.id));
+
+    // On last track (tB), cycling repeatMode to "all" arms tA.
+    await store.playQueueAt(1);
+    expect(store.getSnapshot().audio.gaplessArmedTrackId).toBeNull();
+    store.cycleRepeatMode();
+    expect(store.getSnapshot().repeatMode).toBe("all");
+    await vi.waitFor(() => expect(store.getSnapshot().audio.gaplessArmedTrackId).toBe(tA.id));
+    unsub();
+  });
+});
+
+describe("Wave 8 Round 8 shuffle after remote queue update", () => {
+  const setupRound8Env = () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        localMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        localMap.delete(k);
+      },
+    });
+    vi.stubGlobal("document", { hidden: false, addEventListener: vi.fn() });
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    vi.stubGlobal("location", {
+      hostname: "127.0.0.1",
+      href: "http://127.0.0.1/",
+      protocol: "http:",
+    });
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      connection: { type: "wifi" },
+      maxTouchPoints: 0,
+    });
+    vi.stubGlobal("caches", {
+      match: async () => undefined,
+      open: async () => ({
+        keys: async () => [],
+        match: async () => undefined,
+        put: async () => undefined,
+        delete: async () => false,
+      }),
+    });
+
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1, setValueAtTime: vi.fn() },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 2, length: 4, numberOfChannels: 2 };
+      }
+      suspend = vi.fn(async () => {
+        this.state = "suspended";
+      });
+      resume = vi.fn(async () => {
+        this.state = "running";
+      });
+    }
+    vi.stubGlobal("AudioContext", Context);
+
+    return { sockets };
+  };
+
+  const makeTracks = () => {
+    const tA: Track = { ...track, id: tid("w8-a"), title: "Track A" };
+    const tB: Track = { ...track, id: tid("w8-b"), title: "Track B" };
+    const tC: Track = { ...track, id: tid("w8-c"), title: "Track C" };
+    return { tA, tB, tC };
+  };
+
+  it("resets shuffle and clears unshuffledQueue on remote QueueUpdated during active playback so toggleShuffle never crashes", async () => {
+    const { sockets } = setupRound8Env();
+    const { tA, tB, tC } = makeTracks();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/sync?cursor=0&limit=200") {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: [tA, tB, tC],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === "/api/history/play") return Response.json({}, { status: 204 });
+        if (url === "/api/queue") {
+          return Response.json({
+            userId: "u1",
+            trackIds: [tA.id, tB.id],
+            currentIndex: 0,
+            positionMs: 0,
+            isPlaying: false,
+            revision: 1,
+            membershipRevision: 1,
+            updatedAtMs: 100,
+          });
+        }
+        if (url.startsWith("/api/tracks/")) {
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            headers: { "content-length": "4" },
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: {
+          userId: "u1",
+          trackIds: [tA.id, tB.id],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          membershipRevision: 1,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(3));
+
+    await store.playFromList([tA, tB], 0, "Queue", true);
+    expect(store.getSnapshot().shuffle).toBe(true);
+    expect(store.getSnapshot().audio.isPlaying).toBe(true);
+    expect(store.getSnapshot().currentTrack?.id).toBe(tA.id);
+    expect(
+      (store as unknown as { unshuffledQueue: ReadonlyArray<Track> | null }).unshuffledQueue,
+    ).not.toBeNull();
+
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "QueueUpdated",
+        queue: {
+          userId: "u1",
+          trackIds: [tA.id, tC.id],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: true,
+          revision: 2,
+          membershipRevision: 2,
+          updatedAtMs: 200,
+        },
+      }),
+    });
+
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([tA.id, tC.id]);
+    expect(store.getSnapshot().shuffle).toBe(false);
+    expect(
+      (store as unknown as { unshuffledQueue: ReadonlyArray<Track> | null }).unshuffledQueue,
+    ).toBeNull();
+
+    expect(() => store.toggleShuffle()).not.toThrow();
+    const afterShuffle = store.getSnapshot();
+    expect(afterShuffle.shuffle).toBe(true);
+    expect(afterShuffle.queue.every((t) => t !== undefined)).toBe(true);
+    expect(afterShuffle.queue).toHaveLength(2);
+    expect(new Set(afterShuffle.queue.map((t) => t.id))).toEqual(new Set([tA.id, tC.id]));
+    expect(afterShuffle.currentTrack?.id).toBe(tA.id);
+
+    expect(() => store.toggleShuffle()).not.toThrow();
+    expect(store.getSnapshot().shuffle).toBe(false);
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([tA.id, tC.id]);
+    unsub();
+  });
+
+  it("resets shuffle on remote QueueUpdated when paused and defensively filters unresolvable IDs in edit()", async () => {
+    const { sockets } = setupRound8Env();
+    const { tA, tB, tC } = makeTracks();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/sync?cursor=0&limit=200") {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: [tA, tB, tC],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === "/api/history/play") return Response.json({}, { status: 204 });
+        if (url === "/api/queue") {
+          return Response.json({
+            userId: "u1",
+            trackIds: [tA.id, tB.id],
+            currentIndex: 0,
+            positionMs: 0,
+            isPlaying: false,
+            revision: 1,
+            membershipRevision: 1,
+            updatedAtMs: 100,
+          });
+        }
+        if (url.startsWith("/api/tracks/")) {
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            headers: { "content-length": "4" },
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: {
+          userId: "u1",
+          trackIds: [tA.id, tB.id],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          membershipRevision: 1,
+          updatedAtMs: 100,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(3));
+
+    await store.playFromList([tA, tB], 0, "Queue", true);
+    store.togglePlay();
+    expect(store.getSnapshot().audio.isPlaying).toBe(false);
+    expect(store.getSnapshot().shuffle).toBe(true);
+
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "QueueUpdated",
+        queue: {
+          userId: "u1",
+          trackIds: [tB.id, tC.id],
+          currentIndex: 1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 2,
+          membershipRevision: 2,
+          updatedAtMs: 200,
+        },
+      }),
+    });
+
+    expect(store.getSnapshot().shuffle).toBe(false);
+    expect(
+      (store as unknown as { unshuffledQueue: ReadonlyArray<Track> | null }).unshuffledQueue,
+    ).toBeNull();
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([tB.id, tC.id]);
+
+    expect(() => store.toggleShuffle()).not.toThrow();
+    expect(store.getSnapshot().shuffle).toBe(true);
+    expect(store.getSnapshot().queue.every((t) => t !== undefined)).toBe(true);
+
+    // Verify edit() resolves from unshuffledQueue and filters out any unresolvable track IDs.
+    const ghost: Track = { ...track, id: tid("w8-ghost"), title: "Ghost" };
+    (store as unknown as { unshuffledQueue: ReadonlyArray<Track> | null }).unshuffledQueue = [
+      tB,
+      ghost,
+      tC,
+    ];
+    expect(() => store.toggleShuffle()).not.toThrow();
+    expect(store.getSnapshot().queue.every((t) => t !== undefined)).toBe(true);
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([tB.id, ghost.id, tC.id]);
+    expect(store.getSnapshot().queueIndex).toBeGreaterThanOrEqual(0);
+    expect(store.getSnapshot().queueIndex).toBeLessThan(store.getSnapshot().queue.length);
+
+    expect(() =>
+      (store as unknown as { edit: (command: unknown) => void }).edit({
+        _tag: "InsertNext",
+        trackId: tid("w8-missing"),
+      }),
+    ).not.toThrow();
+    expect(store.getSnapshot().queue.every((t) => t !== undefined)).toBe(true);
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([tB.id, ghost.id, tC.id]);
+    unsub();
+  });
 });

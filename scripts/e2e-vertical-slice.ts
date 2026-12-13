@@ -133,14 +133,15 @@ try {
       timeout: 10_000,
     });
 
-  // Verify embedded PNG cover art loaded cleanly.
-  const coverLoaded = await page.evaluate(() => {
-    const img = document.querySelector<HTMLImageElement>(".grace-thumb");
-    return img !== null && img.complete && img.naturalWidth > 0;
-  });
-  if (!coverLoaded) {
-    throw new Error("Expected embedded PNG cover art to load with naturalWidth > 0");
-  }
+  // Verify embedded PNG cover art loaded cleanly (resized WebP/JPEG variant).
+  await page.waitForFunction(
+    () => {
+      const img = document.querySelector<HTMLImageElement>("img.grace-thumb");
+      return img !== null && img.complete && img.naturalWidth > 0;
+    },
+    undefined,
+    { timeout: 5_000 },
+  );
 
   // Click Grace Note to play via Web Audio API, favorite it, and open Now Playing Lyrics.
   await graceRow.click();

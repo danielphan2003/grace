@@ -9,14 +9,17 @@ fun fold(text: String) = Normalizer.normalize(text.lowercase(Locale.ROOT).replac
     Normalizer.Form.NFD).replace(accents, "")
 
 fun clock(ms: Long) = "%d:%02d".format(Locale.ROOT, ms / 60000, ms / 1000 % 60)
+fun durationLabel(ms: Long): String = if (ms > 0L) clock(ms) else "--:--"
 
 data class Song(
     val id: String, val title: String, val artist: String, val album: String,
     val cover: String, val duration: Long, val bytes: Long, val quality: String,
     val trackGain: Double?, val albumGain: Double?, val trackPeak: Double?, val albumPeak: Double?,
-    val disc: Int, val number: Int, val updated: Long
+    val disc: Int, val number: Int, val updated: Long, val hasLyrics: Boolean = false,
+    val audioUpdated: Long = updated
 ) {
     val key = fold("$title $artist $album")
+    val titleKey = fold(title)
     fun volume(mode: String): Float {
         if (mode == "Off") return 1f
         val album = mode == "Album" && albumGain != null
@@ -27,7 +30,7 @@ data class Song(
 }
 
 data class Word(val start: Long, val end: Long, val text: String, val roman: String)
-data class Verse(val start: Long, val text: String, val roman: String, val translation: String, val words: List<Word>)
+data class Verse(val start: Long, val text: String, val roman: String, val translation: String, val words: List<Word>, val voice: String = "lead")
 fun activeVerse(lines: List<Verse>, time: Long): Int {
     var low = 0
     var high = lines.size

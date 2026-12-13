@@ -1,5 +1,134 @@
+// @effect-diagnostics nodeBuiltinImport:off -- uses async node:zlib gzip and node:crypto SHA-256 for non-blocking origin HTTP compression and ETags.
+import * as NodeCrypto from "node:crypto";
+import * as NodeZlib from "node:zlib";
+
+import * as Effect from "effect/Effect";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
+
+const GZIP_MIN_BYTES = 512;
+const GZIP_CACHE_MAX_ENTRIES = 64;
+const GZIP_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+const textEncoder = new TextEncoder();
+
+const COMPRESSIBLE_CONTENT_TYPES = new Set([
+  "application/json",
+  "application/xml",
+  "text/xml",
+  "text/html",
+  "application/javascript",
+  "text/javascript",
+  "text/css",
+  "image/svg+xml",
+  "text/plain",
+  "application/manifest+json",
+]);
+
+const gzipLruCache = new Map<string, Uint8Array>();
+let gzipLruTotalBytes = 0;
+let gzipCacheHits = 0;
+let gzipCacheMisses = 0;
+
+export const getGzipCacheStats = () => ({
+  hits: gzipCacheHits,
+  misses: gzipCacheMisses,
+  entries: gzipLruCache.size,
+  totalBytes: gzipLruTotalBytes,
+});
+
+export const sha256Prefix = (data: Uint8Array): string =>
+  NodeCrypto.createHash("sha256").update(data).digest("hex").slice(0, 24);
+
+const getCachedGzip = (key: string): Uint8Array | undefined => {
+  const hit = gzipLruCache.get(key);
+  if (hit === undefined) return undefined;
+  gzipLruCache.delete(key);
+  gzipLruCache.set(key, hit);
+  gzipCacheHits += 1;
+  return hit;
+};
+
+const putCachedGzip = (key: string, bytes: Uint8Array): void => {
+  if (bytes.byteLength > GZIP_CACHE_MAX_BYTES) return;
+  const existing = gzipLruCache.get(key);
+  if (existing !== undefined) {
+    gzipLruCache.delete(key);
+    gzipLruTotalBytes -= existing.byteLength;
+  }
+  while (
+    gzipLruCache.size > 0 &&
+    (gzipLruCache.size >= GZIP_CACHE_MAX_ENTRIES ||
+      gzipLruTotalBytes + bytes.byteLength > GZIP_CACHE_MAX_BYTES)
+  ) {
+    const oldestKey = gzipLruCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evicted = gzipLruCache.get(oldestKey);
+    gzipLruCache.delete(oldestKey);
+    if (evicted !== undefined) {
+      gzipLruTotalBytes -= evicted.byteLength;
+    }
+  }
+  gzipLruCache.set(key, bytes);
+  gzipLruTotalBytes += bytes.byteLength;
+};
+
+export const isCompressibleContentType = (contentType: string): boolean => {
+  const mime = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return COMPRESSIBLE_CONTENT_TYPES.has(mime);
+};
+
+const acceptsGzip = (request: HttpServerRequest.HttpServerRequest): boolean => {
+  const header = readHeaderValue(request.headers, "accept-encoding");
+  if (header === undefined) return false;
+  for (const part of header.split(",")) {
+    const segments = part
+      .trim()
+      .toLowerCase()
+      .split(";")
+      .map((s) => s.trim());
+    const coding = segments[0];
+    if (coding !== "gzip" && coding !== "*") continue;
+    const qParam = segments.slice(1).find((s) => s.startsWith("q="));
+    if (qParam !== undefined) {
+      const q = Number.parseFloat(qParam.slice(2));
+      if (Number.isFinite(q) && q <= 0) continue;
+    }
+    return true;
+  }
+  return false;
+};
+
+const mergeVaryHeader = (existing: string | undefined, token: string): string => {
+  const items: Array<string> = [];
+  const seen = new Set<string>();
+  for (const raw of [existing, token]) {
+    if (raw === undefined) continue;
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed.length === 0) continue;
+      const lower = trimmed.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        items.push(trimmed);
+      }
+    }
+  }
+  return items.join(", ");
+};
+
+export const gzipBytes = (data: Uint8Array): Effect.Effect<Uint8Array | undefined> =>
+  Effect.promise(
+    () =>
+      new Promise<Uint8Array | undefined>((resolve) => {
+        NodeZlib.gzip(data, (error, compressed) => {
+          if (error !== null || compressed === undefined) {
+            resolve(undefined);
+            return;
+          }
+          resolve(new Uint8Array(compressed.buffer, compressed.byteOffset, compressed.byteLength));
+        });
+      }),
+  );
 
 export const readHeaderValue = (
   headers: HttpServerRequest.HttpServerRequest["headers"],
@@ -42,14 +171,98 @@ export const matchesIfRange = (header: string | undefined, etag: string): boolea
 export const notModifiedResponse = (
   etag: string,
   cacheControl?: string,
+  vary?: string,
 ): HttpServerResponse.HttpServerResponse =>
   HttpServerResponse.empty({
     status: 304,
     headers: {
       etag: formatEtag(etag),
       ...(cacheControl !== undefined ? { "cache-control": cacheControl } : {}),
+      ...(vary !== undefined && vary.length > 0 ? { vary } : {}),
     },
   });
+
+const compressBytesResponse = Effect.fnUntraced(function* (
+  request: HttpServerRequest.HttpServerRequest,
+  options: {
+    readonly data: Uint8Array;
+    readonly contentType: string;
+    readonly status?: number | undefined;
+    readonly headers?: Readonly<Record<string, string>> | undefined;
+    readonly etag?: string | undefined;
+    readonly precompressedGzip?: Uint8Array | undefined;
+  },
+) {
+  const status = options.status ?? 200;
+  const compressible =
+    isCompressibleContentType(options.contentType) && options.data.byteLength >= GZIP_MIN_BYTES;
+  const existingVary = options.headers?.vary;
+  const vary = compressible ? mergeVaryHeader(existingVary, "Accept-Encoding") : existingVary;
+
+  const baseHeaders: Record<string, string> = {
+    ...options.headers,
+    "content-type": options.contentType,
+    ...(vary !== undefined && vary.length > 0 ? { vary } : {}),
+  };
+
+  if (request.method === "HEAD") {
+    return HttpServerResponse.empty({
+      status,
+      headers: {
+        ...baseHeaders,
+        "content-length": String(options.data.byteLength),
+      },
+    });
+  }
+
+  if (compressible && acceptsGzip(request)) {
+    const cacheKey = options.etag !== undefined ? formatEtag(options.etag) : undefined;
+    let compressed =
+      options.precompressedGzip ?? (cacheKey !== undefined ? getCachedGzip(cacheKey) : undefined);
+    if (compressed === undefined) {
+      gzipCacheMisses += 1;
+      compressed = yield* gzipBytes(options.data);
+      if (
+        compressed !== undefined &&
+        cacheKey !== undefined &&
+        compressed.byteLength < options.data.byteLength
+      ) {
+        putCachedGzip(cacheKey, compressed);
+      }
+    }
+    if (compressed !== undefined && compressed.byteLength < options.data.byteLength) {
+      return HttpServerResponse.uint8Array(compressed, {
+        status,
+        headers: {
+          ...baseHeaders,
+          "content-encoding": "gzip",
+          "content-length": String(compressed.byteLength),
+        },
+      });
+    }
+  }
+
+  return HttpServerResponse.uint8Array(options.data, {
+    status,
+    headers: {
+      ...baseHeaders,
+      "content-length": String(options.data.byteLength),
+    },
+  });
+});
+
+export const jsonResponse = (
+  request: HttpServerRequest.HttpServerRequest,
+  body: unknown,
+  status = 200,
+): Effect.Effect<HttpServerResponse.HttpServerResponse> => {
+  const bytes = textEncoder.encode(JSON.stringify(body));
+  return compressBytesResponse(request, {
+    data: bytes,
+    contentType: "application/json; charset=utf-8",
+    status,
+  });
+};
 
 export const respondWithConditionalBytes = (
   request: HttpServerRequest.HttpServerRequest,
@@ -58,19 +271,27 @@ export const respondWithConditionalBytes = (
     readonly contentType: string;
     readonly etag: string;
     readonly cacheControl: string;
+    readonly vary?: string | undefined;
+    readonly precompressedGzip?: Uint8Array | undefined;
   },
-): HttpServerResponse.HttpServerResponse => {
+): Effect.Effect<HttpServerResponse.HttpServerResponse> => {
+  const compressible =
+    isCompressibleContentType(options.contentType) && options.data.byteLength >= GZIP_MIN_BYTES;
+  const vary = compressible ? mergeVaryHeader(options.vary, "Accept-Encoding") : options.vary;
+
   if (matchesIfNoneMatch(readHeaderValue(request.headers, "if-none-match"), options.etag)) {
-    return notModifiedResponse(options.etag, options.cacheControl);
+    return Effect.succeed(notModifiedResponse(options.etag, options.cacheControl, vary));
   }
-  const headers = {
-    "content-type": options.contentType,
-    "content-length": String(options.data.byteLength),
-    etag: formatEtag(options.etag),
-    "cache-control": options.cacheControl,
-  };
-  if (request.method === "HEAD") {
-    return HttpServerResponse.empty({ status: 200, headers });
-  }
-  return HttpServerResponse.uint8Array(options.data, { status: 200, headers });
+  return compressBytesResponse(request, {
+    data: options.data,
+    contentType: options.contentType,
+    status: 200,
+    etag: options.etag,
+    headers: {
+      etag: formatEtag(options.etag),
+      "cache-control": options.cacheControl,
+      ...(vary !== undefined && vary.length > 0 ? { vary } : {}),
+    },
+    precompressedGzip: options.precompressedGzip,
+  });
 };

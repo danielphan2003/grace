@@ -59,4 +59,38 @@ class MusicTest {
             assertTrue(runCatching { serverUrl(it) }.isFailure)
         }
     }
+
+    @Test fun songJsonParsesHasLyricsAndPrecomputesTitleKey() {
+        val withLyrics = json(
+            "id" to "1", "title" to "Đêm Nay", "artist" to "A", "album" to "B",
+            "durationMs" to 1000L, "sizeBytes" to 100L, "codec" to "flac",
+            "updatedAtMs" to 1L, "hasLyrics" to true
+        ).song()
+        assertTrue(withLyrics.hasLyrics)
+        assertEquals("dem nay", withLyrics.titleKey)
+
+        val withoutLyrics = json(
+            "id" to "2", "title" to "Ánh", "artist" to "A", "album" to "B",
+            "durationMs" to 1000L, "sizeBytes" to 100L, "codec" to "flac",
+            "updatedAtMs" to 1L
+        ).song()
+        assertFalse(withoutLyrics.hasLyrics)
+        assertEquals("anh", withoutLyrics.titleKey)
+        assertEquals(1L, withoutLyrics.audioUpdated)
+
+        val sidecarUpdated = json(
+            "id" to "3", "title" to "Song", "artist" to "A", "album" to "B",
+            "durationMs" to 1000L, "sizeBytes" to 100L, "codec" to "flac",
+            "updatedAtMs" to 5000L, "audioUpdatedAtMs" to 1200L
+        ).song()
+        assertEquals(5000L, sidecarUpdated.updated)
+        assertEquals(1200L, sidecarUpdated.audioUpdated)
+
+        val nullAudioUpdated = json(
+            "id" to "4", "title" to "Song", "artist" to "A", "album" to "B",
+            "durationMs" to 1000L, "sizeBytes" to 100L, "codec" to "flac",
+            "updatedAtMs" to 5000L, "audioUpdatedAtMs" to org.json.JSONObject.NULL
+        ).song()
+        assertEquals(5000L, nullAudioUpdated.audioUpdated)
+    }
 }

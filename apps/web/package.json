@@ -10,16 +10,12 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@base-ui/react": "catalog:",
-    "@fontsource-variable/inter": "catalog:",
     "@grace/client-runtime": "workspace:*",
     "@grace/contracts": "workspace:*",
     "@grace/domain": "workspace:*",
-    "class-variance-authority": "catalog:",
     "lucide-react": "catalog:",
     "react": "catalog:",
-    "react-dom": "catalog:",
-    "tailwind-merge": "catalog:"
+    "react-dom": "catalog:"
   },
   "devDependencies": {
     "@tailwindcss/vite": "catalog:",

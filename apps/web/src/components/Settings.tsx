@@ -9,7 +9,7 @@ export function Settings({ state }: { state: GracePlayerState }) {
   const { audio, lyricsPrefs: prefs } = state;
   return (
     <div className="scroll settings @container">
-      <h3>Appearance</h3>
+      <h2>Appearance</h2>
       <div className="choices">
         {(["system", "light", "dark"] as const).map((value) => (
           <button
@@ -17,6 +17,7 @@ export function Settings({ state }: { state: GracePlayerState }) {
             aria-pressed={value === mode}
             onClick={() => {
               setAppearance(value);
+              document.documentElement.classList.toggle("light", value === "light");
               select(value);
             }}
           >
@@ -24,7 +25,7 @@ export function Settings({ state }: { state: GracePlayerState }) {
           </button>
         ))}
       </div>
-      <h3>ReplayGain</h3>
+      <h2>ReplayGain</h2>
       <div className="choices">
         {(["off", "track", "album"] as const).map((value) => (
           <button
@@ -38,7 +39,7 @@ export function Settings({ state }: { state: GracePlayerState }) {
         ))}
         <small>{audio.appliedGainDb.toFixed(1)} dB</small>
       </div>
-      <h3>Playback speed</h3>
+      <h2>Playback speed</h2>
       <div className="choices">
         {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((speed) => (
           <button
@@ -50,7 +51,7 @@ export function Settings({ state }: { state: GracePlayerState }) {
           </button>
         ))}
       </div>
-      <h3>Sleep timer</h3>
+      <h2>Sleep timer</h2>
       <div className="choices">
         <button
           aria-pressed={state.sleepTimerMode === "off"}
@@ -59,7 +60,11 @@ export function Settings({ state }: { state: GracePlayerState }) {
           Off
         </button>
         {[15, 30, 45, 60].map((minutes) => (
-          <button key={minutes} onClick={() => player.setSleepTimer(minutes)}>
+          <button
+            key={minutes}
+            aria-pressed={state.sleepTimerMinutes === minutes}
+            onClick={() => player.setSleepTimer(minutes)}
+          >
             {minutes} min
           </button>
         ))}
@@ -78,16 +83,32 @@ export function Settings({ state }: { state: GracePlayerState }) {
           </small>
         )}
       </div>
-      <h3>Volume · {Math.round(audio.volume * 100)}%</h3>
+      <h2>Volume · {Math.round(audio.volume * 100)}%</h2>
       <Scrubber
         label="Volume"
         value={audio.volume}
+        valueText={`${Math.round(audio.volume * 100)}%`}
         max={1}
         step={0.01}
         alwaysShowThumb
         onChange={(v) => player.setVolume(v)}
       />
-      <h3>Lyrics</h3>
+      <h2>Cellular streaming</h2>
+      <div className="choices">
+        <button
+          aria-pressed={!state.cellularLossless}
+          onClick={() => player.setCellularLossless(false)}
+        >
+          Opus 160
+        </button>
+        <button
+          aria-pressed={state.cellularLossless}
+          onClick={() => player.setCellularLossless(true)}
+        >
+          Lossless
+        </button>
+      </div>
+      <h2>Lyrics</h2>
       <div className="choices">
         <button
           aria-pressed={prefs.showBackgroundVoices}
@@ -104,6 +125,7 @@ export function Settings({ state }: { state: GracePlayerState }) {
           Center text
         </button>
         <button
+          aria-label="Smaller lyrics text"
           onClick={() =>
             player.updateLyricsPrefs({ fontSizePx: Math.max(20, prefs.fontSizePx - 2) })
           }
@@ -111,6 +133,7 @@ export function Settings({ state }: { state: GracePlayerState }) {
           Smaller
         </button>
         <button
+          aria-label="Larger lyrics text"
           onClick={() =>
             player.updateLyricsPrefs({ fontSizePx: Math.min(36, prefs.fontSizePx + 2) })
           }
@@ -120,13 +143,27 @@ export function Settings({ state }: { state: GracePlayerState }) {
       </div>
       <div className="choices">
         <small>Timing</small>
-        <button onClick={() => player.adjustLyricsOffset(-100)}>−100 ms</button>
-        <button title="Reset" onClick={() => player.adjustLyricsOffset(0)}>
+        <button
+          aria-label="Shift lyrics earlier 100 ms"
+          onClick={() => player.adjustLyricsOffset(-100)}
+        >
+          −100 ms
+        </button>
+        <button
+          title="Reset"
+          aria-label={`Reset lyrics timing offset, currently ${state.lyricsOffsetMs} ms`}
+          onClick={() => player.adjustLyricsOffset(0)}
+        >
           {state.lyricsOffsetMs} ms
         </button>
-        <button onClick={() => player.adjustLyricsOffset(100)}>+100 ms</button>
+        <button
+          aria-label="Shift lyrics later 100 ms"
+          onClick={() => player.adjustLyricsOffset(100)}
+        >
+          +100 ms
+        </button>
       </div>
-      <h3>Library</h3>
+      <h2>Library</h2>
       <button
         className="iris"
         disabled={state.isScanning}

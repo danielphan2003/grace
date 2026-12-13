@@ -10,6 +10,7 @@ const idle = { lineIndex: -1, wordIndex: -1, wordProgress: 0 };
 export class PlaybackClock {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private snapshot = { positionMs: 0, activeLyric: idle };
+  private prevIsPlaying: boolean | null = null;
   private listeners = new Map<() => void, ClockSubscriberDemand>();
   private readonly read: () => Omit<ClockWakeupInput, "demand">;
   constructor(read: () => Omit<ClockWakeupInput, "demand">) {
@@ -28,28 +29,47 @@ export class PlaybackClock {
     clearTimeout(this.timer);
     const input = this.read();
     const levels = new Set(this.listeners.values());
+    const isPlainLyrics = input.lyrics?.format === "plain";
+    const hasSyncedLyrics = Boolean(input.lyrics?.lines.length) && !isPlainLyrics;
     const demand =
-      levels.has("lyrics") && input.lyrics?.lines.length
+      levels.has("lyrics") && hasSyncedLyrics
         ? "lyrics"
-        : levels.has("timeline") || levels.has("lyrics")
+        : levels.has("timeline")
           ? "timeline"
           : levels.has("mini")
             ? "mini"
             : "none";
-    const { positionMs, lyrics, lyricsOffsetMs } = input;
+    const { positionMs, lyrics, lyricsOffsetMs, isPlaying } = input;
     const activeLyric =
       demand === "lyrics" && lyrics
         ? findActiveLyricPosition(lyrics, Math.max(0, positionMs + lyricsOffsetMs))
         : idle;
     const previous = this.snapshot;
-    if (
-      positionMs !== previous.positionMs ||
+    const lyricChanged =
       activeLyric.lineIndex !== previous.activeLyric.lineIndex ||
-      activeLyric.wordIndex !== previous.activeLyric.wordIndex
-    ) {
+      activeLyric.wordIndex !== previous.activeLyric.wordIndex;
+    const positionChanged = positionMs !== previous.positionMs;
+    const wholeSecondChanged =
+      Math.floor(Math.max(0, positionMs) / 1_000) !==
+        Math.floor(Math.max(0, previous.positionMs) / 1_000) ||
+      (positionMs === 0 && previous.positionMs !== 0);
+    const playingChanged = this.prevIsPlaying !== null && isPlaying !== this.prevIsPlaying;
+
+    if (positionChanged || lyricChanged) {
       this.snapshot = { positionMs, activeLyric };
-      for (const listener of this.listeners.keys()) listener();
     }
+    this.prevIsPlaying = isPlaying;
+
+    if (lyricChanged || wholeSecondChanged || playingChanged) {
+      for (const [listener, listenerDemand] of this.listeners) {
+        if (listenerDemand === "lyrics") {
+          if (lyricChanged || playingChanged) listener();
+        } else if (wholeSecondChanged || playingChanged) {
+          listener();
+        }
+      }
+    }
+
     const delay = computeNextClockWakeupMs({ ...input, demand });
     if (delay !== null) this.timer = setTimeout(this.refresh, delay);
   };

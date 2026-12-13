@@ -2,6 +2,11 @@ import { type LyricsDocument, SyncCursor, TrackId } from "@grace/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  WEB_DECODED_PCM_CAP_DESKTOP_BYTES,
+  WEB_DECODED_PCM_CAP_MOBILE_BYTES,
+  WEB_TRANSIENT_CACHE_DEFAULT_BYTES,
+} from "./battery.ts";
+import {
   acknowledgeOperation,
   appendPendingOperation,
   applyEvents,
@@ -223,6 +228,72 @@ describe("@grace/domain battery clock & live connection policy", () => {
         lyrics: SAMPLE_LYRICS,
       }),
     ).toBe(1_000);
+
+    // Near-cue wakeup floor is clamped at 100ms to avoid >10Hz timer wakeups.
+    expect(
+      computeNextClockWakeupMs({
+        isPlaying: true,
+        appVisible: true,
+        demand: "lyrics",
+        positionMs: 1_380,
+        playbackRate: 1,
+        lyricsOffsetMs: 0,
+        lyrics: SAMPLE_LYRICS,
+      }),
+    ).toBe(100);
+
+    // Absent, empty, or plain unsynced lyrics never schedule karaoke wakeups.
+    expect(
+      computeNextClockWakeupMs({
+        isPlaying: true,
+        appVisible: true,
+        demand: "lyrics",
+        positionMs: 1_100,
+        playbackRate: 1,
+        lyricsOffsetMs: 0,
+        lyrics: null,
+      }),
+    ).toBeNull();
+    expect(
+      computeNextClockWakeupMs({
+        isPlaying: true,
+        appVisible: true,
+        demand: "lyrics",
+        positionMs: 1_100,
+        playbackRate: 1,
+        lyricsOffsetMs: 0,
+        lyrics: { ...SAMPLE_LYRICS, lines: [] },
+      }),
+    ).toBeNull();
+    expect(
+      computeNextClockWakeupMs({
+        isPlaying: true,
+        appVisible: true,
+        demand: "lyrics",
+        positionMs: 1_100,
+        playbackRate: 1,
+        lyricsOffsetMs: 0,
+        lyrics: {
+          ...SAMPLE_LYRICS,
+          format: "plain",
+          lines: [
+            {
+              startMs: 0,
+              endMs: 0,
+              text: "Unsynced line",
+              voice: "lead",
+              words: [],
+            },
+          ],
+        },
+      }),
+    ).toBeNull();
+  });
+
+  it("exports device-class-aware decoded PCM ceilings and transient cache default", () => {
+    expect(WEB_DECODED_PCM_CAP_MOBILE_BYTES).toBe(48 * 1024 * 1024);
+    expect(WEB_DECODED_PCM_CAP_DESKTOP_BYTES).toBe(160 * 1024 * 1024);
+    expect(WEB_TRANSIENT_CACHE_DEFAULT_BYTES).toBe(64 * 1024 * 1024);
   });
 
   it("closes live WebSocket when app is hidden or unauthenticated", () => {

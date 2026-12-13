@@ -4,88 +4,231 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.*
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.*
+
+private val cjk = Regex("[\\u3040-\\u30ff\\u3400-\\u9fff\\uac00-\\ud7af]")
 
 @Composable
 fun Lyrics(lib: Library, p: Playback) {
     val song = p.song ?: return
     var roman by rememberSaveable { mutableStateOf(lib.prefs.getBoolean("roman", true)) }
     var translation by rememberSaveable { mutableStateOf(lib.prefs.getBoolean("translation", true)) }
+    var background by rememberSaveable { mutableStateOf(lib.prefs.getBoolean("background", true)) }
     var lines by remember(song) { mutableStateOf<List<Verse>?>(null) }
+    var failed by remember(song) { mutableStateOf(false) }
     var attempt by remember { mutableIntStateOf(0) }
     LaunchedEffect(song, attempt) {
-        lines = withContext(Dispatchers.IO) { runCatching { lib.lyrics(song) }.getOrDefault(emptyList()) }
+        failed = false
+        lines = null
+        try {
+            lines = withContext(Dispatchers.IO) { lib.lyrics(song) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            failed = true
+            lines = emptyList()
+        }
     }
-    LyricsContent(song, lines, roman, translation, position(p, 1000, lines.orEmpty()),
-        { attempt++ }, { p.player.seekTo(it) }, {
+    val timed = remember(lines) { lines?.any { it.start > 0L || it.words.isNotEmpty() } == true }
+    val timeState = if (timed) rememberPositionState(p, 1000, lines.orEmpty(), p.lyricsOffsetMs) else null
+    LyricsContent(
+        song = song,
+        verses = lines,
+        roman = roman,
+        translation = translation,
+        background = background,
+        timeProvider = { timeState?.value ?: 0L },
+        offsetMs = p.lyricsOffsetMs,
+        failed = failed,
+        retry = { attempt++ },
+        seek = { p.player.seekTo(it) },
+        toggleRoman = {
             roman = !roman
             lib.prefs.edit().putBoolean("roman", roman).apply()
-        }, {
+        },
+        toggleTranslation = {
             translation = !translation
             lib.prefs.edit().putBoolean("translation", translation).apply()
-        })
+        },
+        toggleBackground = {
+            background = !background
+            lib.prefs.edit().putBoolean("background", background).apply()
+        }
+    )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation: Boolean, time: Long,
-                  retry: () -> Unit, seek: (Long) -> Unit, toggleRoman: () -> Unit, toggleTranslation: () -> Unit) {
+fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation: Boolean,
+                  background: Boolean, timeProvider: () -> Long, offsetMs: Int = 0,
+                  retry: () -> Unit, seek: (Long) -> Unit,
+                  toggleRoman: () -> Unit, toggleTranslation: () -> Unit, toggleBackground: () -> Unit,
+                  failed: Boolean = false) {
     var follow by rememberSaveable(song.id) { mutableStateOf(true) }
-    if (verses.isNullOrEmpty()) {
+    if (verses == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            if (verses == null) CircularProgressIndicator()
-            else TextButton(retry) { Text("Lyrics unavailable · Retry") }
+            CircularProgressIndicator(Modifier.semantics { contentDescription = "Loading lyrics" })
         }
         return
+    }
+    if (verses.isEmpty()) {
+        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+            if (failed) {
+                TextButton(retry, Modifier.heightIn(min = 48.dp)) { Text("Lyrics unavailable · Retry") }
+            } else {
+                Text("No lyrics for this song.", color = colors.onSurfaceVariant)
+            }
+        }
+        return
+    }
+    val shown = remember(verses, background) {
+        if (background) verses else verses.filter { it.voice != "background" }
     }
     val state = rememberLazyListState()
     val dragging by state.interactionSource.collectIsDraggedAsState()
     LaunchedEffect(dragging) { if (dragging) follow = false }
-    val timed = verses.any { it.start > 0 || it.words.isNotEmpty() }
-    val current = if (timed) activeVerse(verses, time) else -1
-    LaunchedEffect(current, follow, song) {
-        if (follow && current >= 0) state.animateScrollToItem(current, -state.layoutInfo.viewportEndOffset / 4)
+    val timed = remember(shown) { shown.any { it.start > 0 || it.words.isNotEmpty() } }
+    val current by remember(shown, timed, offsetMs) {
+        derivedStateOf { if (timed) activeVerse(shown, timeProvider() + offsetMs) else -1 }
     }
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            FilterChip(roman, toggleRoman, { Text("Romanization") })
-            FilterChip(translation, toggleTranslation, { Text("Translation") })
-        }
-        Spacer(Modifier.height(8.dp))
-        Box(Modifier.weight(1f)) {
-            LazyColumn(state = state, contentPadding = PaddingValues(top = 16.dp, bottom = 240.dp)) {
-                itemsIndexed(verses) { i, line ->
+    LaunchedEffect(current, follow, song) {
+        if (follow && current >= 0) state.animateScrollToItem(current, 0)
+    }
+    val showTopFade by remember {
+        derivedStateOf { state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset > 0 }
+    }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val narrow = maxWidth < 360.dp
+        val scaled = LocalDensity.current.fontScale > 1.15f
+        val compactChip = narrow && scaled
+        Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(if (compactChip) 6.dp else 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                LyricsChip(roman, "Romanization", compactChip, toggleRoman)
+                LyricsChip(translation, "Translation", compactChip, toggleTranslation)
+                LyricsChip(background, "Background", compactChip, toggleBackground)
+            }
+            Spacer(Modifier.height(if (scaled) 6.dp else 10.dp))
+            Box(Modifier.weight(1f)) {
+                LazyColumn(state = state, contentPadding = PaddingValues(top = if (scaled) 32.dp else 24.dp, bottom = 120.dp)) {
+                itemsIndexed(shown) { i, line ->
                     val active = current == i
                     val ink = if (!timed || active) colors.onSurface else colors.onSurface.copy(alpha = 0.72f)
                     val accent = colors.primary
-                    Column(Modifier.fillMaxWidth().clickable(enabled = timed) {
-                        seek(line.start)
-                        follow = true
-                    }.padding(vertical = 13.dp)) {
-                        val text = if (active && line.words.isNotEmpty()) buildAnnotatedString {
-                            var cursor = 0
-                            for (word in line.words) {
-                                val start = line.text.indexOf(word.text, cursor)
-                                if (start >= cursor) append(line.text.substring(cursor, start))
-                                withStyle(SpanStyle(color = if (time >= word.start) accent else ink)) { append(word.text) }
-                                if (start >= 0) cursor = start + word.text.length
+                    val duet = line.voice == "duet"
+                    val bg = line.voice == "background"
+                    val align = if (duet) TextAlign.End else TextAlign.Start
+                    val style = if (bg) FontStyle.Italic else FontStyle.Normal
+                    val rowModifier = Modifier.fillMaxWidth().semantics {
+                        if (active) stateDescription = "Current line"
+                    }.let { base ->
+                        if (timed) {
+                            base.clickable(role = Role.Button, onClickLabel = "Jump to line") {
+                                seek((line.start - offsetMs).coerceAtLeast(0))
+                                follow = true
                             }
-                            if (cursor > 0) append(line.text.substring(cursor))
+                        } else base
+                    }.padding(vertical = 13.dp)
+                    Column(rowModifier, horizontalAlignment = if (duet) Alignment.End else Alignment.Start) {
+                        val text = if (active && line.words.isNotEmpty()) {
+                            val now = timeProvider() + offsetMs
+                            buildAnnotatedString {
+                                line.words.forEachIndexed { j, word ->
+                                    val sung = now >= word.start
+                                    withStyle(SpanStyle(
+                                        color = if (sung) accent else ink,
+                                        fontWeight = if (sung) FontWeight.SemiBold else FontWeight.Medium
+                                    )) {
+                                        append(word.text)
+                                    }
+                                    val next = line.words.getOrNull(j + 1)?.text
+                                    if (next != null && !(cjk.containsMatchIn(word.text) && cjk.containsMatchIn(next))) {
+                                        append(" ")
+                                    }
+                                }
+                            }
                         } else AnnotatedString(line.text)
-                        Text(text, color = ink, fontSize = if (active) 30.sp else 23.sp,
-                            fontWeight = FontWeight.Medium, lineHeight = if (active) 40.sp else 33.sp)
-                        if (roman && line.roman.isNotBlank()) Text(line.roman, color = colors.onSurfaceVariant, fontSize = 16.sp)
-                        if (translation && line.translation.isNotBlank()) Text(line.translation, color = ink, fontSize = 17.sp)
+                        val lineColor = if (active && line.words.isEmpty()) accent else ink
+                        val lineWeight = if (active && line.words.isEmpty()) FontWeight.SemiBold else FontWeight.Medium
+                        Text(text, Modifier.fillMaxWidth(), color = lineColor, fontSize = if (active) 30.sp else 23.sp,
+                            fontWeight = lineWeight, lineHeight = if (active) 40.sp else 33.sp,
+                            fontStyle = style, textAlign = align)
+                        if (roman && line.roman.isNotBlank()) {
+                            Text(line.roman, Modifier.fillMaxWidth(), color = colors.onSurfaceVariant,
+                                fontSize = 16.sp, fontStyle = style, textAlign = align)
+                        }
+                        if (translation && line.translation.isNotBlank()) {
+                            Text(line.translation, Modifier.fillMaxWidth(), color = ink,
+                                fontSize = 17.sp, fontStyle = FontStyle.Italic, textAlign = align)
+                        }
                     }
                 }
             }
+            if (showTopFade) {
+                Box(Modifier.fillMaxWidth().height(if (scaled) 38.dp else 32.dp).align(Alignment.TopCenter)
+                    .background(Brush.verticalGradient(
+                        0f to colors.background,
+                        0.55f to colors.background,
+                        1f to colors.background.copy(alpha = 0f)
+                    )))
+            }
             if (timed && !follow) Button({ follow = true }, Modifier.align(Alignment.BottomCenter)) { Text("Resume sync") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LyricsChip(selected: Boolean, label: String, compact: Boolean, onToggle: () -> Unit) {
+    Box(
+        Modifier.heightIn(min = 48.dp)
+            .toggleable(value = selected, role = Role.Checkbox, onValueChange = { onToggle() }),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            Modifier.testTag("lyrics-chip-pill")
+                .heightIn(min = 36.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (selected) colors.primary else colors.surfaceVariant)
+                .border(
+                    width = 1.dp,
+                    color = if (selected) Color.Transparent else colors.onSurface.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(8.dp)
+                )
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                label,
+                color = if (selected) colors.onPrimary else colors.onSurface,
+                fontSize = if (compact) 13.sp else 14.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
+            )
         }
     }
 }

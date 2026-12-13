@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-// @effect-diagnostics nodeBuiltinImport:off -- utimesSync preserves the audio fixture's mtime.
+// @effect-diagnostics nodeBuiltinImport:off -- utimesSync preserves audio mtime and ffmpeg synthesizes non-FLAC fixtures.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import { describe, expect, it } from "@effect/vitest";
 import { TrackId } from "@grace/contracts";
@@ -7,12 +8,27 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as LibraryStore from "../library/LibraryStore.ts";
 import { FIXTURES_TRACKS_DIR, makeTestServicesLayer } from "../testing/app.testkit.ts";
 import * as FlacParser from "./FlacParser.ts";
 import * as LibraryScanner from "./LibraryScanner.ts";
 import * as LyricsParser from "./LyricsParser.ts";
+
+const runFfmpeg = (args: ReadonlyArray<string>): Promise<void> =>
+  new Promise((resolve, reject) => {
+    const child = NodeChildProcess.spawn("ffmpeg", args, { stdio: ["ignore", "ignore", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (chunk: Uint8Array) => {
+      stderr += Buffer.from(chunk).toString("utf8");
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg exited with ${code}: ${stderr}`));
+    });
+  });
 
 describe("@grace/server/scanner", () => {
   it.effect("parses real FLAC Vorbis comments, ReplayGain 2.0, and embedded cover PNG", () =>
@@ -201,5 +217,88 @@ describe("@grace/server/scanner", () => {
         expect(refreshedEmbeddedTrack?.coverHash).not.toBe(embeddedTrack?.coverHash);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "probes non-FLAC metadata with ffprobe and preserves audioUpdatedAtMs across sidecar edits",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-scan-nonflac-" });
+        const opusPath = path.join(tempDir, "03-solar-drift.opus");
+        const sidecarPath = path.join(tempDir, "03-solar-drift.lrc");
+
+        yield* Effect.promise(() =>
+          runFfmpeg([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=523.25:duration=2",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "96k",
+            "-metadata",
+            "title=Solar Drift",
+            "-metadata",
+            "artist=Kepler Quartet",
+            "-metadata",
+            "album=Outer Rim",
+            "-metadata",
+            "track=3/9",
+            "-metadata",
+            "disc=1/2",
+            opusPath,
+          ]),
+        );
+
+        const expectedAudioUpdatedAtMs = Math.trunc(NodeFS.statSync(opusPath).mtimeMs);
+        const layer = makeTestServicesLayer({ musicDir: tempDir });
+
+        yield* Effect.gen(function* () {
+          const scanner = yield* LibraryScanner.LibraryScanner;
+          const store = yield* LibraryStore.LibraryStore;
+
+          const first = yield* scanner.scanNow();
+          expect(first.scannedFiles).toBe(1);
+          expect(first.indexedTracks).toBe(1);
+
+          const tracks = yield* store.searchTracks("");
+          expect(tracks).toHaveLength(1);
+          const initial = tracks[0];
+          expect(initial).toBeDefined();
+          if (initial === undefined) return;
+
+          expect(initial.codec).toBe("opus");
+          expect(initial.durationMs).toBeGreaterThanOrEqual(1_900);
+          expect(initial.title).toBe("Solar Drift");
+          expect(initial.artist).toBe("Kepler Quartet");
+          expect(initial.album).toBe("Outer Rim");
+          expect(initial.trackNumber).toBe(3);
+          expect(initial.discNumber).toBe(1);
+          expect(initial.sampleRateHz).toBe(48_000);
+          expect(initial.audioUpdatedAtMs).toBe(expectedAudioUpdatedAtMs);
+
+          // Advance TestClock so updatedAtMs increases on sidecar edit.
+          yield* TestClock.adjust("10 millis");
+          yield* fs.writeFileString(sidecarPath, "[00:00.50]Drifting past Jupiter\n");
+
+          const second = yield* scanner.scanNow();
+          expect(second.indexedTracks).toBe(1);
+
+          const refreshedOpt = yield* store.getTrack(initial.id);
+          expect(Option.isSome(refreshedOpt)).toBe(true);
+          if (Option.isSome(refreshedOpt)) {
+            const refreshed = refreshedOpt.value;
+            expect(refreshed.hasLyrics).toBe(true);
+            expect(refreshed.updatedAtMs).toBeGreaterThan(initial.updatedAtMs);
+            expect(refreshed.audioUpdatedAtMs).toBe(initial.audioUpdatedAtMs);
+          }
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

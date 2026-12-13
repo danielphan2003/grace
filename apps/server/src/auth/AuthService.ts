@@ -129,6 +129,84 @@ const make = Effect.gen(function* () {
   const adminGroups = new Set(config.adminGroups.map((group) => group.toLowerCase()));
   const MOBILE_CODE_TTL_MS = 120_000;
   const WS_TICKET_TTL_MS = 60_000;
+  const VERIFIED_USERS_CACHE_TTL_MS = 60_000;
+  const MAX_VERIFIED_USERS_CACHE = 256;
+  const verifiedUsersCache = new Map<
+    string,
+    { readonly identity: UserIdentity; readonly expiresAtMs: number }
+  >();
+  let lastKnownUserMutationEpoch = store.getUserMutationEpoch();
+
+  const syncUserMutationEpoch = (): void => {
+    const currentEpoch = store.getUserMutationEpoch();
+    if (currentEpoch !== lastKnownUserMutationEpoch) {
+      verifiedUsersCache.clear();
+      lastKnownUserMutationEpoch = currentEpoch;
+    }
+  };
+
+  const cacheVerifiedUser = (identity: UserIdentity, expiresAtMs: number): UserIdentity => {
+    if (verifiedUsersCache.has(identity.username)) {
+      verifiedUsersCache.delete(identity.username);
+    } else if (verifiedUsersCache.size >= MAX_VERIFIED_USERS_CACHE) {
+      const oldest = verifiedUsersCache.keys().next().value;
+      if (oldest !== undefined) {
+        verifiedUsersCache.delete(oldest);
+      }
+    }
+    verifiedUsersCache.set(identity.username, { identity, expiresAtMs });
+    return identity;
+  };
+
+  const resolveOrUpsertUser = Effect.fnUntraced(function* (input: {
+    readonly username: string;
+    readonly displayName: string;
+    readonly role: UserRole;
+  }) {
+    syncUserMutationEpoch();
+    const now = yield* Clock.currentTimeMillis;
+    const cached = verifiedUsersCache.get(input.username);
+    if (cached !== undefined) {
+      if (
+        cached.expiresAtMs > now &&
+        cached.identity.displayName === input.displayName &&
+        cached.identity.role === input.role
+      ) {
+        return cacheVerifiedUser(cached.identity, cached.expiresAtMs);
+      }
+      verifiedUsersCache.delete(input.username);
+    }
+
+    const existing = yield* store.getUserByUsername(input.username);
+    if (
+      Option.isSome(existing) &&
+      existing.value.displayName === input.displayName &&
+      existing.value.role === input.role
+    ) {
+      return cacheVerifiedUser(
+        UserIdentity.make({
+          id: existing.value.id,
+          username: existing.value.username,
+          displayName: existing.value.displayName,
+          role: existing.value.role,
+        }),
+        now + VERIFIED_USERS_CACHE_TTL_MS,
+      );
+    }
+
+    const upserted = yield* store.upsertUser(input);
+    // Re-sync after our own upsertUser so we do not invalidate the newly written entry on next read.
+    syncUserMutationEpoch();
+    return cacheVerifiedUser(
+      UserIdentity.make({
+        id: upserted.id,
+        username: upserted.username,
+        displayName: upserted.displayName,
+        role: upserted.role,
+      }),
+      now + VERIFIED_USERS_CACHE_TTL_MS,
+    );
+  });
 
   const resolveProxyRole = (groupsHeader: string | undefined): UserRole => {
     if (groupsHeader === undefined) return "member";
@@ -164,32 +242,20 @@ const make = Effect.gen(function* () {
       if (remoteUser !== undefined) {
         const displayName = readHeader(request.headers, "remote-name") ?? remoteUser;
         const role = resolveProxyRole(readHeader(request.headers, "remote-groups"));
-        const user = yield* store.upsertUser({
+        return yield* resolveOrUpsertUser({
           username: remoteUser,
           displayName,
           role,
-        });
-        return UserIdentity.make({
-          id: user.id,
-          username: user.username,
-          displayName: user.displayName,
-          role: user.role,
         });
       }
     }
 
     if (Option.isSome(config.devUser)) {
       const username = config.devUser.value;
-      const user = yield* store.upsertUser({
+      return yield* resolveOrUpsertUser({
         username,
         displayName: username,
         role: "admin",
-      });
-      return UserIdentity.make({
-        id: user.id,
-        username: user.username,
-        displayName: user.displayName,
-        role: user.role,
       });
     }
 
@@ -202,16 +268,10 @@ const make = Effect.gen(function* () {
     const username = params.get("u")?.trim();
     if (username === undefined || username.length === 0) {
       if (Option.isSome(config.devUser)) {
-        const dev = yield* store.upsertUser({
+        return yield* resolveOrUpsertUser({
           username: config.devUser.value,
           displayName: config.devUser.value,
           role: "admin",
-        });
-        return UserIdentity.make({
-          id: dev.id,
-          username: dev.username,
-          displayName: dev.displayName,
-          role: dev.role,
         });
       }
       return yield* new UnauthorizedError({ reason: "missing_subsonic_user" });
@@ -240,7 +300,7 @@ const make = Effect.gen(function* () {
       }
     } else if (passwordParam !== null) {
       const supplied = decodeSubsonicPassword(passwordParam);
-      if (!timingSafeEqualHex(supplied, storedPassword)) {
+      if (!timingSafeEqualUtf8(supplied, storedPassword)) {
         return yield* new UnauthorizedError({ reason: "invalid_subsonic_password" });
       }
     } else {

@@ -1,6 +1,7 @@
 import {
   type ListeningHistoryEntry,
   type PlaybackQueueState,
+  type PlaybackQueueStatePatch,
   type SyncCursor,
   type TrackId,
   type UserId,
@@ -14,6 +15,11 @@ import * as Stream from "effect/Stream";
 
 export type HubEvent =
   | { readonly _tag: "QueueUpdated"; readonly userId: UserId; readonly queue: PlaybackQueueState }
+  | {
+      readonly _tag: "QueueStateUpdated";
+      readonly userId: UserId;
+      readonly state: PlaybackQueueStatePatch;
+    }
   | { readonly _tag: "LibraryUpdated"; readonly syncCursor: SyncCursor }
   | {
       readonly _tag: "FavoritesUpdated";
@@ -30,6 +36,7 @@ export class SyncHub extends Context.Service<
   SyncHub,
   {
     readonly publishQueue: (queue: PlaybackQueueState) => Effect.Effect<void>;
+    readonly publishQueueState: (state: PlaybackQueueStatePatch) => Effect.Effect<void>;
     readonly publishLibrary: (syncCursor: SyncCursor) => Effect.Effect<void>;
     readonly publishFavorites: (
       userId: UserId,
@@ -48,6 +55,16 @@ const make = Effect.gen(function* () {
       _tag: "QueueUpdated",
       userId: queue.userId,
       queue,
+    });
+  });
+
+  const publishQueueState = Effect.fn("SyncHub.publishQueueState")(function* (
+    state: PlaybackQueueStatePatch,
+  ) {
+    yield* PubSub.publish(pubsub, {
+      _tag: "QueueStateUpdated",
+      userId: state.userId,
+      state,
     });
   });
 
@@ -93,12 +110,16 @@ const make = Effect.gen(function* () {
         if (event._tag === "HistoryUpdated") {
           return WsServerMessage.cases.HistoryUpdated.make({ entry: event.entry });
         }
+        if (event._tag === "QueueStateUpdated") {
+          return WsServerMessage.cases.QueueStateUpdated.make({ state: event.state });
+        }
         return WsServerMessage.cases.QueueUpdated.make({ queue: event.queue });
       }),
     );
 
   return SyncHub.of({
     publishQueue,
+    publishQueueState,
     publishLibrary,
     publishFavorites,
     publishHistory,

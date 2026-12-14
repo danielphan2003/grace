@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Uri
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import androidx.compose.runtime.*
@@ -43,6 +44,10 @@ fun Context.isNetworkMetered(): Boolean = runCatching {
     getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered == true
 }.getOrDefault(false)
 
+internal fun coverAcceptHeader(sdkInt: Int = Build.VERSION.SDK_INT): String =
+    if (sdkInt >= Build.VERSION_CODES.S) "image/avif, image/webp;q=0.9, image/jpeg;q=0.8, */*;q=0.7"
+    else "image/webp, image/jpeg;q=0.9, */*;q=0.8"
+
 class HttpFailure(val status: Int) : java.io.IOException("HTTP $status")
 
 class Api(val server: String, private val token: String, cacheDir: File? = null) {
@@ -61,7 +66,7 @@ class Api(val server: String, private val token: String, cacheDir: File? = null)
             val builder = req.newBuilder()
             if (token.isNotEmpty()) builder.header("Authorization", "Bearer $token")
             if (req.url.encodedPath.contains("/api/covers/") && req.header("Accept") == null) {
-                builder.header("Accept", "image/webp, image/jpeg;q=0.9, */*;q=0.8")
+                builder.header("Accept", coverAcceptHeader())
             }
             chain.proceed(builder.build())
         }.build()

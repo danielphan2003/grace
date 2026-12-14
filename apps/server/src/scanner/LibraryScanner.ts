@@ -660,16 +660,29 @@ const make = Effect.gen(function* () {
         const baseTitle = path.basename(file.relPath, path.extname(file.relPath));
         const parentDirName = path.basename(dirPath);
 
+        const storeCoverAsset = Effect.fnUntraced(function* (
+          rawBytes: Uint8Array,
+          rawMimeType: string,
+        ) {
+          const hash = sha256Hex(rawBytes).slice(0, 24);
+          const existingCover = yield* store.getCoverMeta(hash);
+          if (Option.isNone(existingCover)) {
+            const optimized = yield* Effect.promise(() =>
+              CoverVariants.optimizeCanonicalCover(rawBytes, rawMimeType),
+            );
+            yield* store.upsertCover({
+              hash,
+              mimeType: optimized.mimeType,
+              data: optimized.data,
+              sizeBytes: optimized.data.byteLength,
+            });
+          }
+          return hash;
+        });
+
         let coverHash: string | undefined;
         if (meta?.picture !== undefined) {
-          const hash = sha256Hex(meta.picture.data).slice(0, 24);
-          yield* store.upsertCover({
-            hash,
-            mimeType: meta.picture.mimeType,
-            data: meta.picture.data,
-            sizeBytes: meta.picture.data.length,
-          });
-          coverHash = hash;
+          coverHash = yield* storeCoverAsset(meta.picture.data, meta.picture.mimeType);
           coversExtracted += 1;
         } else {
           let cached = folderCoverHashCache.get(dirPath);
@@ -677,14 +690,7 @@ const make = Effect.gen(function* () {
             if (Option.isSome(folderStat)) {
               const folderData = yield* fs.readFile(folderStat.value.path);
               if (folderData.length > 0) {
-                const hash = sha256Hex(folderData).slice(0, 24);
-                yield* store.upsertCover({
-                  hash,
-                  mimeType: folderStat.value.mimeType,
-                  data: folderData,
-                  sizeBytes: folderData.length,
-                });
-                cached = hash;
+                cached = yield* storeCoverAsset(folderData, folderStat.value.mimeType);
                 coversExtracted += 1;
               } else {
                 cached = null;
@@ -790,6 +796,40 @@ const make = Effect.gen(function* () {
         latestCursor = yield* store.removeTrackById(existing.id);
         removedTracks += 1;
       }
+    }
+
+    let compactedCovers = 0;
+    const prunedCovers =
+      indexedTracks > 0 || removedTracks > 0 ? yield* store.deleteOrphanedCovers() : 0;
+    const optimizableHashes = yield* store.listOptimizableCoverHashes(
+      CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
+      1000,
+    );
+    if (optimizableHashes.length > 0) {
+      yield* Effect.forEach(
+        optimizableHashes,
+        (hash) =>
+          Effect.gen(function* () {
+            const cover = yield* store.getCover(hash);
+            if (Option.isNone(cover)) return;
+            const optimized = yield* Effect.promise(() =>
+              CoverVariants.optimizeCanonicalCover(cover.value.data, cover.value.mimeType),
+            );
+            if (optimized.optimized) {
+              yield* store.replaceCover({
+                hash,
+                mimeType: optimized.mimeType,
+                data: optimized.data,
+                sizeBytes: optimized.data.byteLength,
+              });
+              compactedCovers += 1;
+            }
+          }),
+        { concurrency: 4, discard: true },
+      );
+    }
+    if (prunedCovers > 0 || compactedCovers > 0) {
+      yield* store.reclaimFreeSpace();
     }
 
     if (indexedTracks > 0 || removedTracks > 0) {

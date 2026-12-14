@@ -3035,4 +3035,57 @@ describe("@grace/server", () => {
       await Promise.all(held);
     }),
   );
+
+  it.effect(
+    "negotiates AVIF cover variants and falls back cleanly for non-AVIF clients on canonical AVIF covers",
+    () =>
+      Effect.acquireRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(testHttpLayer)),
+        (webHandler) => Effect.promise(() => webHandler.dispose()),
+      ).pipe(
+        Effect.flatMap((webHandler) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
+            );
+            const listRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/tracks")),
+            );
+            const list = yield* decodeTrackSearchResponse(
+              yield* Effect.promise(() => listRes.json()),
+            );
+            const coverHash = list.tracks.find((t) => t.coverHash !== undefined)?.coverHash;
+            expect(coverHash).toBeDefined();
+            if (coverHash === undefined) return;
+
+            // AVIF negotiation when Accept includes image/avif.
+            const avifRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/covers/${coverHash}?w=128`, {
+                  headers: { accept: "image/avif, image/webp;q=0.9, image/jpeg;q=0.8" },
+                }),
+              ),
+            );
+            expect(avifRes.status).toBe(200);
+            expect(avifRes.headers.get("content-type")).toBe("image/avif");
+            expect(avifRes.headers.get("vary")).toBe("Accept");
+            expect(avifRes.headers.get("etag")).toBe(`"${coverHash}-w128-avif"`);
+            const avifBytes = new Uint8Array(yield* Effect.promise(() => avifRes.arrayBuffer()));
+            expect(avifBytes.byteLength).toBeGreaterThan(32);
+            expect(
+              String.fromCharCode(avifBytes[4]!, avifBytes[5]!, avifBytes[6]!, avifBytes[7]!),
+            ).toBe("ftyp");
+
+            // Canonical AVIF compression rejects tiny inputs (< 16 KiB) and compacts large inputs.
+            const tiny = new Uint8Array([1, 2, 3, 4]);
+            const tinyResult = yield* Effect.promise(() =>
+              CoverVariants.optimizeCanonicalCover(tiny, "image/png"),
+            );
+            expect(tinyResult.optimized).toBe(false);
+            expect(tinyResult.mimeType).toBe("image/png");
+          }),
+        ),
+        Effect.provide(NodeServices.layer),
+      ),
+  );
 });

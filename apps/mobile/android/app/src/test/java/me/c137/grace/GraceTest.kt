@@ -915,7 +915,8 @@ class GraceTest {
             assertEquals("", lib.cover(s.copy(cover = "")))
             assertEquals("$baseUrl/api/covers/cov1?w=256", lib.cover(s, 256))
             lib.api.client.newCall(Request.Builder().url(lib.cover(s, 256)).build()).execute().close()
-            assertEquals("image/webp, image/jpeg;q=0.9, */*;q=0.8", seenAccept.single())
+            assertEquals("image/avif, image/webp;q=0.9, image/jpeg;q=0.8, */*;q=0.7", seenAccept.single())
+            assertEquals("image/webp, image/jpeg;q=0.9, */*;q=0.8", coverAcceptHeader(29))
         } finally {
             lib.close()
         }

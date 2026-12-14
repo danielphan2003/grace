@@ -537,15 +537,17 @@ const apiRoutes = Effect.gen(function* () {
     }
 
     const url = new URL(request.url, "http://grace.local");
-    const width = CoverVariants.parseCoverWidth(url.searchParams.get("w"));
+    const acceptHeader = HttpConditional.readHeaderValue(request.headers, "accept");
+    const requestedWidth = CoverVariants.parseCoverWidth(url.searchParams.get("w"));
+    const needsAvifFallback =
+      requestedWidth === undefined &&
+      meta.value.mimeType === "image/avif" &&
+      !CoverVariants.acceptsCoverFormat(acceptHeader, "image/avif");
+    const width: CoverVariants.CoverWidth | undefined = needsAvifFallback ? 512 : requestedWidth;
     const variantFormat =
-      width !== undefined
-        ? CoverVariants.selectCoverFormat(
-            HttpConditional.readHeaderValue(request.headers, "accept"),
-          )
-        : undefined;
+      width !== undefined ? CoverVariants.selectCoverFormat(acceptHeader) : undefined;
     const etag = CoverVariants.coverVariantEtag(meta.value.hash, width, variantFormat);
-    const vary = width !== undefined ? "Accept" : undefined;
+    const vary = width !== undefined || meta.value.mimeType === "image/avif" ? "Accept" : undefined;
 
     if (
       HttpConditional.matchesIfNoneMatch(
@@ -582,6 +584,7 @@ const apiRoutes = Effect.gen(function* () {
           "content-length": String(meta.value.sizeBytes),
           etag: HttpConditional.formatEtag(etag),
           "cache-control": COVER_CACHE_CONTROL,
+          ...(vary !== undefined ? { vary } : {}),
         },
       });
     }
@@ -615,6 +618,7 @@ const apiRoutes = Effect.gen(function* () {
       contentType: cover.value.mimeType,
       etag,
       cacheControl: COVER_CACHE_CONTROL,
+      ...(vary !== undefined ? { vary } : {}),
     });
   }).pipe(
     Effect.catchTags({

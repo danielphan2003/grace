@@ -158,6 +158,13 @@ export class LibraryStore extends Context.Service<
       trackId: TrackId,
     ) => Effect.Effect<Option.Option<LyricsDocument>, LibraryStoreError>;
     readonly upsertCover: (cover: CoverAsset) => Effect.Effect<void, LibraryStoreError>;
+    readonly replaceCover: (cover: CoverAsset) => Effect.Effect<void, LibraryStoreError>;
+    readonly listOptimizableCoverHashes: (
+      minBytes: number,
+      limit?: number,
+    ) => Effect.Effect<ReadonlyArray<string>, LibraryStoreError>;
+    readonly deleteOrphanedCovers: () => Effect.Effect<number, LibraryStoreError>;
+    readonly reclaimFreeSpace: () => Effect.Effect<void, LibraryStoreError>;
     readonly getCover: (
       hash: string,
     ) => Effect.Effect<Option.Option<CoverAsset>, LibraryStoreError>;
@@ -899,6 +906,45 @@ const make = Effect.gen(function* () {
         ON CONFLICT(hash) DO NOTHING
       `;
   }, storeError("LibraryStore.upsertCover"));
+
+  const replaceCover = Effect.fn("LibraryStore.replaceCover")(function* (cover: CoverAsset) {
+    yield* writer`
+        UPDATE covers
+        SET mime_type = ${cover.mimeType}, data = ${cover.data}, size_bytes = ${cover.sizeBytes}
+        WHERE hash = ${cover.hash}
+      `;
+  }, storeError("LibraryStore.replaceCover"));
+
+  const listOptimizableCoverHashes = Effect.fn("LibraryStore.listOptimizableCoverHashes")(
+    function* (minBytes: number, limit = 250) {
+      const safeLimit = Math.max(1, Math.min(limit, 2000));
+      const rows = yield* reader<{ readonly hash: string }>`
+          SELECT hash FROM covers
+          WHERE mime_type != 'image/avif' AND size_bytes > ${minBytes}
+          ORDER BY size_bytes DESC
+          LIMIT ${safeLimit}
+        `;
+      return rows.map((row) => row.hash);
+    },
+    storeError("LibraryStore.listOptimizableCoverHashes"),
+  );
+
+  const deleteOrphanedCovers = Effect.fn("LibraryStore.deleteOrphanedCovers")(function* () {
+    const orphans = yield* reader<{ readonly hash: string }>`
+        SELECT hash FROM covers
+        WHERE hash NOT IN (SELECT DISTINCT cover_hash FROM tracks WHERE cover_hash IS NOT NULL)
+      `;
+    if (orphans.length === 0) return 0;
+    yield* writer`
+        DELETE FROM covers
+        WHERE hash NOT IN (SELECT DISTINCT cover_hash FROM tracks WHERE cover_hash IS NOT NULL)
+      `;
+    return orphans.length;
+  }, storeError("LibraryStore.deleteOrphanedCovers"));
+
+  const reclaimFreeSpace = Effect.fn("LibraryStore.reclaimFreeSpace")(function* () {
+    yield* writer`PRAGMA incremental_vacuum`;
+  }, storeError("LibraryStore.reclaimFreeSpace"));
 
   const getCover = Effect.fn("LibraryStore.getCover")(function* (hash: string) {
     const rows = yield* reader`
@@ -2216,6 +2262,10 @@ const make = Effect.gen(function* () {
     upsertLyrics,
     getLyrics,
     upsertCover,
+    replaceCover,
+    listOptimizableCoverHashes,
+    deleteOrphanedCovers,
+    reclaimFreeSpace,
     getCover,
     getCoverMeta,
     syncDelta,

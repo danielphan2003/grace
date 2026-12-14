@@ -12,8 +12,10 @@ import * as Option from "effect/Option";
 
 const ALLOWED_COVER_WIDTHS = [128, 256, 512] as const;
 export type CoverWidth = (typeof ALLOWED_COVER_WIDTHS)[number];
-export type CoverFormat = "webp" | "jpeg";
+export type CoverFormat = "avif" | "webp" | "jpeg";
 export const COVER_VARIANT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+export const CANONICAL_COVER_OPTIMIZE_MIN_BYTES = 16 * 1024;
+const CANONICAL_COVER_MAX_WIDTH = 1024;
 const COVER_FFMPEG_TIMEOUT_MS = 15_000;
 const ORPHAN_TMP_MAX_AGE_MS = 60 * 60 * 1_000;
 const FFMPEG_CONCURRENCY_LIMIT = 3;
@@ -93,7 +95,7 @@ const variantFilePath = (
   width: CoverWidth,
   format: CoverFormat,
 ): string => {
-  const ext = format === "webp" ? "webp" : "jpg";
+  const ext = format === "avif" ? "avif" : format === "webp" ? "webp" : "jpg";
   return NodePath.join(resolveCoverCacheDir(dbPath), `${sanitizeSegment(hash)}-${width}.${ext}`);
 };
 
@@ -108,22 +110,30 @@ export const parseCoverWidth = (raw: string | null | undefined): CoverWidth | un
   return 512;
 };
 
-export const selectCoverFormat = (acceptHeader: string | undefined): CoverFormat => {
-  if (acceptHeader === undefined) return "jpeg";
+export const acceptsCoverFormat = (acceptHeader: string | undefined, mimeType: string): boolean => {
+  if (acceptHeader === undefined) return false;
+  const target = mimeType.trim().toLowerCase();
   for (const part of acceptHeader.split(",")) {
     const segments = part
       .trim()
       .toLowerCase()
       .split(";")
       .map((s) => s.trim());
-    if (segments[0] !== "image/webp") continue;
+    if (segments[0] !== target) continue;
     const qParam = segments.slice(1).find((s) => s.startsWith("q="));
     if (qParam !== undefined) {
       const q = Number.parseFloat(qParam.slice(2));
       if (Number.isFinite(q) && q <= 0) continue;
     }
-    return "webp";
+    return true;
   }
+  return false;
+};
+
+export const selectCoverFormat = (acceptHeader: string | undefined): CoverFormat => {
+  if (acceptHeader === undefined) return "jpeg";
+  if (acceptsCoverFormat(acceptHeader, "image/avif")) return "avif";
+  if (acceptsCoverFormat(acceptHeader, "image/webp")) return "webp";
   return "jpeg";
 };
 
@@ -131,7 +141,7 @@ export const coverVariantEtag = (hash: string, width?: CoverWidth, format?: Cove
   width !== undefined && format !== undefined ? `${hash}-w${width}-${format}` : hash;
 
 export const coverVariantMimeType = (format: CoverFormat): string =>
-  format === "webp" ? "image/webp" : "image/jpeg";
+  format === "avif" ? "image/avif" : format === "webp" ? "image/webp" : "image/jpeg";
 
 const getDirCacheState = (dirPath: string): DirectoryCacheState => {
   const resolvedDir = NodePath.resolve(dirPath);
@@ -316,6 +326,194 @@ const ensureCacheInitialized = (cacheDir: string, nowMs: number): void => {
   void initializeDirectoryCache(cacheDir, COVER_VARIANT_CACHE_MAX_BYTES, nowMs);
 };
 
+const spawnFfmpegToFile = (
+  sourceBytes: Uint8Array,
+  args: ReadonlyArray<string>,
+): Promise<boolean> =>
+  new Promise<boolean>((resolve) => {
+    const child = NodeChildProcess.spawn("ffmpeg", args, {
+      stdio: ["pipe", "ignore", "ignore"],
+      timeout: COVER_FFMPEG_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+    });
+    child.on("error", () => resolve(false));
+    child.on("close", (code, signal) => resolve(code === 0 && signal === null));
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(sourceBytes);
+  });
+
+const buildCoverFfmpegArgs = (
+  maxWidth: number,
+  format: CoverFormat,
+  outPath: string,
+  crf = 32,
+  avifEncoder: "libsvtav1" | "libaom-av1" = "libsvtav1",
+): ReadonlyArray<string> => {
+  if (format === "avif") {
+    if (avifEncoder === "libsvtav1") {
+      return [
+        "-v",
+        "error",
+        "-y",
+        "-i",
+        "pipe:0",
+        "-vf",
+        `scale='min(${maxWidth},iw)':'min(${maxWidth},ih)':force_original_aspect_ratio=decrease:flags=lanczos,scale='max(2,trunc(iw/2)*2)':'max(2,trunc(ih/2)*2)',format=yuv420p`,
+        "-frames:v",
+        "1",
+        "-c:v",
+        "libsvtav1",
+        "-preset",
+        "8",
+        "-crf",
+        String(crf),
+        "-svtav1-params",
+        "avif=1:lp=2",
+        "-f",
+        "avif",
+        outPath,
+      ];
+    }
+    return [
+      "-v",
+      "error",
+      "-y",
+      "-i",
+      "pipe:0",
+      "-vf",
+      `scale='min(${maxWidth},iw)':'min(${maxWidth},ih)':force_original_aspect_ratio=decrease:flags=lanczos,format=yuv420p`,
+      "-frames:v",
+      "1",
+      "-c:v",
+      "libaom-av1",
+      "-still-picture",
+      "1",
+      "-cpu-used",
+      "6",
+      "-crf",
+      String(crf),
+      "-threads",
+      "2",
+      "-f",
+      "avif",
+      outPath,
+    ];
+  }
+  if (format === "webp") {
+    return [
+      "-v",
+      "error",
+      "-y",
+      "-i",
+      "pipe:0",
+      "-vf",
+      `scale='min(${maxWidth},iw)':'min(${maxWidth},ih)':force_original_aspect_ratio=decrease:flags=lanczos`,
+      "-frames:v",
+      "1",
+      "-c:v",
+      "libwebp",
+      "-quality",
+      "78",
+      "-compression_level",
+      "4",
+      "-f",
+      "webp",
+      outPath,
+    ];
+  }
+  return [
+    "-v",
+    "error",
+    "-y",
+    "-i",
+    "pipe:0",
+    "-vf",
+    `scale='min(${maxWidth},iw)':'min(${maxWidth},ih)':force_original_aspect_ratio=decrease:flags=lanczos,format=yuv420p`,
+    "-frames:v",
+    "1",
+    "-c:v",
+    "mjpeg",
+    "-q:v",
+    "4",
+    "-f",
+    "image2",
+    outPath,
+  ];
+};
+
+const encodeCoverToTmp = async (
+  sourceBytes: Uint8Array,
+  maxWidth: number,
+  format: CoverFormat,
+  tmpPath: string,
+  crf = 32,
+): Promise<Uint8Array | null> => {
+  const ok = await withCoverPermit(async () => {
+    if (format === "avif") {
+      const svtOk = await spawnFfmpegToFile(
+        sourceBytes,
+        buildCoverFfmpegArgs(maxWidth, "avif", tmpPath, crf, "libsvtav1"),
+      );
+      if (svtOk) return true;
+      await NodeFSP.unlink(tmpPath).catch(() => undefined);
+      return spawnFfmpegToFile(
+        sourceBytes,
+        buildCoverFfmpegArgs(maxWidth, "avif", tmpPath, crf, "libaom-av1"),
+      );
+    }
+    return spawnFfmpegToFile(sourceBytes, buildCoverFfmpegArgs(maxWidth, format, tmpPath, crf));
+  });
+
+  if (!ok) {
+    await NodeFSP.unlink(tmpPath).catch(() => undefined);
+    return null;
+  }
+
+  const bytes = await NodeFSP.readFile(tmpPath).catch(() => null);
+  if (bytes === null || bytes.byteLength === 0) {
+    await NodeFSP.unlink(tmpPath).catch(() => undefined);
+    return null;
+  }
+  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+};
+
+export const optimizeCanonicalCover = async (
+  sourceBytes: Uint8Array,
+  sourceMimeType: string,
+): Promise<{
+  readonly data: Uint8Array;
+  readonly mimeType: string;
+  readonly optimized: boolean;
+}> => {
+  if (
+    sourceMimeType.trim().toLowerCase() === "image/avif" ||
+    sourceBytes.byteLength <= CANONICAL_COVER_OPTIMIZE_MIN_BYTES
+  ) {
+    return { data: sourceBytes, mimeType: sourceMimeType, optimized: false };
+  }
+  const tmpPath = NodePath.join(
+    NodeOS.tmpdir(),
+    `grace-canonical-${NodeCrypto.randomBytes(6).toString("hex")}.avif`,
+  );
+  try {
+    const encoded = await encodeCoverToTmp(
+      sourceBytes,
+      CANONICAL_COVER_MAX_WIDTH,
+      "avif",
+      tmpPath,
+      30,
+    );
+    await NodeFSP.unlink(tmpPath).catch(() => undefined);
+    if (encoded !== null && encoded.byteLength > 0 && encoded.byteLength < sourceBytes.byteLength) {
+      return { data: encoded, mimeType: "image/avif", optimized: true };
+    }
+    return { data: sourceBytes, mimeType: sourceMimeType, optimized: false };
+  } catch {
+    await NodeFSP.unlink(tmpPath).catch(() => undefined);
+    return { data: sourceBytes, mimeType: sourceMimeType, optimized: false };
+  }
+};
+
 const runFfmpegCoverTranscode = async (
   sourceBytes: Uint8Array,
   width: CoverWidth,
@@ -327,74 +525,9 @@ const runFfmpegCoverTranscode = async (
   await NodeFSP.mkdir(dir, { recursive: true });
   const tmpPath = `${destPath}.tmp-${NodeCrypto.randomBytes(6).toString("hex")}`;
 
-  const filter =
-    format === "webp"
-      ? `scale='min(${width},iw)':'min(${width},ih)':force_original_aspect_ratio=decrease`
-      : `scale='min(${width},iw)':'min(${width},ih)':force_original_aspect_ratio=decrease,format=yuv420p`;
-
-  const args =
-    format === "webp"
-      ? [
-          "-v",
-          "error",
-          "-y",
-          "-i",
-          "pipe:0",
-          "-vf",
-          filter,
-          "-frames:v",
-          "1",
-          "-c:v",
-          "libwebp",
-          "-quality",
-          "82",
-          "-f",
-          "webp",
-          tmpPath,
-        ]
-      : [
-          "-v",
-          "error",
-          "-y",
-          "-i",
-          "pipe:0",
-          "-vf",
-          filter,
-          "-frames:v",
-          "1",
-          "-c:v",
-          "mjpeg",
-          "-q:v",
-          "4",
-          "-f",
-          "image2",
-          tmpPath,
-        ];
-
   try {
-    const ok = await withCoverPermit(
-      () =>
-        new Promise<boolean>((resolve) => {
-          const child = NodeChildProcess.spawn("ffmpeg", args, {
-            stdio: ["pipe", "ignore", "ignore"],
-            timeout: COVER_FFMPEG_TIMEOUT_MS,
-            killSignal: "SIGKILL",
-          });
-          child.on("error", () => resolve(false));
-          child.on("close", (code, signal) => resolve(code === 0 && signal === null));
-          child.stdin.on("error", () => undefined);
-          child.stdin.end(sourceBytes);
-        }),
-    );
-
-    if (!ok) {
-      await NodeFSP.unlink(tmpPath).catch(() => undefined);
-      return null;
-    }
-
-    const bytes = await NodeFSP.readFile(tmpPath);
-    if (bytes.byteLength === 0) {
-      await NodeFSP.unlink(tmpPath).catch(() => undefined);
+    const bytes = await encodeCoverToTmp(sourceBytes, width, format, tmpPath, 32);
+    if (bytes === null) {
       return null;
     }
 
@@ -407,7 +540,7 @@ const runFfmpegCoverTranscode = async (
       COVER_VARIANT_CACHE_MAX_BYTES,
       nowMs,
     );
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return bytes;
   } catch {
     await NodeFSP.unlink(tmpPath).catch(() => undefined);
     return null;

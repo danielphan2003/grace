@@ -572,15 +572,18 @@ const subsonicRoutes = Effect.gen(function* () {
         return yield* subsonicError(request, 70, "Cover art not found", format);
       }
 
-      const width = CoverVariants.parseCoverWidth(params.get("size"));
+      const acceptHeader = HttpConditional.readHeaderValue(request.headers, "accept");
+      const requestedWidth = CoverVariants.parseCoverWidth(params.get("size"));
+      const needsAvifFallback =
+        requestedWidth === undefined &&
+        meta.value.mimeType === "image/avif" &&
+        !CoverVariants.acceptsCoverFormat(acceptHeader, "image/avif");
+      const width: CoverVariants.CoverWidth | undefined = needsAvifFallback ? 512 : requestedWidth;
       const variantFormat =
-        width !== undefined
-          ? CoverVariants.selectCoverFormat(
-              HttpConditional.readHeaderValue(request.headers, "accept"),
-            )
-          : undefined;
+        width !== undefined ? CoverVariants.selectCoverFormat(acceptHeader) : undefined;
       const etag = CoverVariants.coverVariantEtag(meta.value.hash, width, variantFormat);
-      const vary = width !== undefined ? "Accept" : undefined;
+      const vary =
+        width !== undefined || meta.value.mimeType === "image/avif" ? "Accept" : undefined;
 
       if (
         HttpConditional.matchesIfNoneMatch(
@@ -617,6 +620,7 @@ const subsonicRoutes = Effect.gen(function* () {
             "content-length": String(meta.value.sizeBytes),
             etag: HttpConditional.formatEtag(etag),
             "cache-control": COVER_CACHE_CONTROL,
+            ...(vary !== undefined ? { vary } : {}),
           },
         });
       }
@@ -652,6 +656,7 @@ const subsonicRoutes = Effect.gen(function* () {
         contentType: cover.value.mimeType,
         etag,
         cacheControl: COVER_CACHE_CONTROL,
+        ...(vary !== undefined ? { vary } : {}),
       });
     }),
   );

@@ -7,6 +7,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
+import * as AudioMuseClient from "../library/AudioMuseClient.ts";
 import * as CoverVariants from "../library/CoverVariants.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as MediaFiles from "../library/MediaFiles.ts";
@@ -253,6 +254,7 @@ const subsonicRoutes = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const auth = yield* AuthService.AuthService;
   const store = yield* LibraryStore.LibraryStore;
+  const audioMuse = yield* AudioMuseClient.AudioMuseClient;
   const media = yield* MediaFiles.MediaFiles;
   const hub = yield* SyncHub.SyncHub;
 
@@ -346,7 +348,12 @@ const subsonicRoutes = Effect.gen(function* () {
     Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
       const size = Number.parseInt(params.get("size") ?? "50", 10);
-      const albums = yield* store.listAlbums(undefined, Number.isFinite(size) ? size : 50);
+      const offset = Number.parseInt(params.get("offset") ?? "0", 10);
+      const albums = yield* store.listAlbums(
+        undefined,
+        Number.isFinite(size) ? size : 50,
+        Number.isFinite(offset) ? offset : 0,
+      );
       return yield* subsonicOk(
         request,
         {
@@ -358,6 +365,82 @@ const subsonicRoutes = Effect.gen(function* () {
       );
     }),
   );
+
+  const getAlbum = handle("getAlbum", (params, request, format) =>
+    Effect.gen(function* () {
+      yield* auth.authenticateSubsonicParams(params);
+      const id = params.get("id")?.trim();
+      if (id === undefined || id.length === 0) {
+        return yield* subsonicError(request, 10, "Missing required parameter: id", format);
+      }
+      let artist: string | undefined;
+      let albumName = id;
+      if (id.startsWith("alb_")) {
+        const body = id.slice(4);
+        const sep = body.indexOf("::");
+        if (sep >= 0) {
+          artist = body.slice(0, sep);
+          albumName = body.slice(sep + 2);
+        } else {
+          albumName = body;
+        }
+      }
+      const tracks = yield* store.listTracksByAlbum(albumName, artist);
+      if (tracks.length === 0) {
+        return yield* subsonicError(request, 70, "Album not found", format);
+      }
+      const first = tracks[0];
+      const coverArt = tracks.find((track) => track.coverHash !== undefined)?.coverHash;
+      const durationMs = tracks.reduce((sum, track) => sum + track.durationMs, 0);
+      return yield* subsonicOk(
+        request,
+        {
+          album: {
+            id,
+            name: first?.album ?? albumName,
+            artist: first?.artist ?? artist ?? "Unknown Artist",
+            songCount: tracks.length,
+            duration: Math.round(durationMs / 1_000),
+            ...(coverArt !== undefined ? { coverArt } : {}),
+            song: tracks.map(toSubsonicSong),
+          },
+        },
+        format,
+      );
+    }),
+  );
+
+  const similarSongsHandler = (wrapperKey: "similarSongs" | "similarSongs2") =>
+    handle(
+      wrapperKey === "similarSongs" ? "getSimilarSongs" : "getSimilarSongs2",
+      (params, request, format) =>
+        Effect.gen(function* () {
+          yield* auth.authenticateSubsonicParams(params);
+          const id = params.get("id")?.trim();
+          if (id === undefined || id.length === 0) {
+            return yield* subsonicError(request, 10, "Missing required parameter: id", format);
+          }
+          const found = yield* store.getTrack(TrackId.make(id));
+          if (Option.isNone(found)) {
+            return yield* subsonicError(request, 70, "Song not found", format);
+          }
+          const countRaw = Number.parseInt(params.get("count") ?? "25", 10);
+          const count = Number.isFinite(countRaw) ? countRaw : 25;
+          const result = yield* audioMuse.similarTracks(found.value, count);
+          return yield* subsonicOk(
+            request,
+            {
+              [wrapperKey]: {
+                song: result.tracks.map(toSubsonicSong),
+              },
+            },
+            format,
+          );
+        }),
+    );
+
+  const getSimilarSongs = similarSongsHandler("similarSongs");
+  const getSimilarSongs2 = similarSongsHandler("similarSongs2");
 
   const getSong = handle("getSong", (params, request, format) =>
     Effect.gen(function* () {
@@ -627,7 +710,10 @@ const subsonicRoutes = Effect.gen(function* () {
     ["getLicense", license],
     ["getArtists", artists],
     ["getAlbumList2", albumList2],
+    ["getAlbum", getAlbum],
     ["getSong", getSong],
+    ["getSimilarSongs", getSimilarSongs],
+    ["getSimilarSongs2", getSimilarSongs2],
     ["search3", search3],
     ["getLyricsBySongId", lyricsBySongId],
     ["stream", stream],

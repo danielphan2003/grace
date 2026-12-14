@@ -20,6 +20,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config/ServerConfig.ts";
+import * as AudioMuseClient from "../library/AudioMuseClient.ts";
 import * as CoverVariants from "../library/CoverVariants.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as DrainableWorker from "../util/DrainableWorker.ts";
@@ -354,6 +355,7 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const store = yield* LibraryStore.LibraryStore;
+  const audioMuse = yield* AudioMuseClient.AudioMuseClient;
 
   const statIfFile = Effect.fnUntraced(function* (filePath: string) {
     return yield* fs.stat(filePath).pipe(
@@ -788,6 +790,10 @@ const make = Effect.gen(function* () {
         latestCursor = yield* store.removeTrackById(existing.id);
         removedTracks += 1;
       }
+    }
+
+    if (indexedTracks > 0 || removedTracks > 0) {
+      yield* audioMuse.triggerAnalysis();
     }
 
     return ScanSummary.make({

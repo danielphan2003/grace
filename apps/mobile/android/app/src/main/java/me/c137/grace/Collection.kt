@@ -32,10 +32,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import java.text.DateFormat
 import java.text.Normalizer
+import java.util.Date
 import kotlin.math.roundToLong
 
-enum class LibraryFilter { Favorites, Albums, Songs, Offline }
+enum class LibraryFilter { Favorites, Albums, Songs, Offline, Memories }
 enum class LibrarySort { Newest, Oldest, Title, Artist }
 
 class LibraryPreferences(private val prefs: SharedPreferences) {
@@ -120,16 +122,16 @@ private fun LibraryHeader(prefs: LibraryPreferences, actions: Actions, show: (Pa
             }
             val compact = narrow || scaled
             FlowRow(Modifier.fillMaxWidth().selectableGroup()
-                .padding(horizontal = if (compact) 10.dp else 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)) {
+                .padding(horizontal = if (compact) 10.dp else 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 LibraryFilter.entries.forEach { filter ->
                     val active = filter == prefs.filter
                     Box(Modifier.heightIn(min = 48.dp).selectable(active, role = Role.Tab) { prefs.select(filter) },
                         contentAlignment = Alignment.Center) {
                         Text(filter.name, Modifier.clip(RoundedCornerShape(24.dp))
                             .background(if (active) colors.secondaryContainer else androidx.compose.ui.graphics.Color.Transparent)
-                            .padding(horizontal = if (compact) 10.dp else 15.dp, vertical = 7.dp),
-                            fontSize = if (narrow) 12.sp else 14.sp, lineHeight = 21.sp,
+                            .padding(horizontal = if (compact) 9.dp else 11.dp, vertical = 7.dp),
+                            fontSize = if (narrow) 12.sp else 13.sp, lineHeight = 20.sp,
                             fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                             color = if (active) colors.onSecondaryContainer else colors.onSurfaceVariant)
                     }
@@ -189,17 +191,31 @@ fun CollectionContent(
     val album = route.startsWith("Album")
     val albums = library && tab == LibraryFilter.Albums
     val offline = library && tab == LibraryFilter.Offline
+    val memoriesTab = library && tab == LibraryFilter.Memories
     val list = rememberLazyListState()
     val grid = rememberLazyGridState()
+    LaunchedEffect(memoriesTab) {
+        if (memoriesTab) actions.loadMemories()
+    }
+    val songsById = remember(state.songs) { state.songs.associateBy(Song::id) }
+    val sortedMemories = remember(memoriesTab, state.memories, sort) {
+        if (!memoriesTab) emptyList() else when (sort) {
+            LibrarySort.Newest -> state.memories.sortedWith(compareByDescending<Memory> { it.heardAtMs }.thenBy(Memory::id))
+            LibrarySort.Oldest -> state.memories.sortedWith(compareBy<Memory> { it.heardAtMs }.thenBy(Memory::id))
+            LibrarySort.Title -> state.memories.sortedWith(compareBy<Memory> { fold(it.title) }.thenByDescending(Memory::heardAtMs))
+            LibrarySort.Artist -> state.memories.sortedWith(compareBy<Memory> { fold(it.artist) }.thenBy { fold(it.title) })
+        }
+    }
     val songs = remember(state.songs, state.pins, state.favorites, state.history, query, tab, sort, detail, route) {
         when {
-            search && query.isBlank() -> state.history.distinct().mapNotNull(state.songs.associateBy(Song::id)::get)
+            search && query.isBlank() -> state.history.distinct().mapNotNull(songsById::get)
             search -> state.songs.matching(query).ordered(sort)
             album -> state.songs.filter { it.album == detail?.album && it.artist == detail.artist }
                 .sortedWith(compareBy(Song::disc, Song::number, Song::id))
             !library -> state.songs.filter { it.artist == detail?.artist }
                 .sortedWith(compareBy(Song::album, Song::disc, Song::number))
             offline -> state.songs.filter { it.id in state.pins }.ordered(sort)
+            memoriesTab -> emptyList()
             tab == LibraryFilter.Favorites -> state.songs.filter { it.id in state.favorites }.ordered(sort)
             else -> state.songs.ordered(sort, albums)
         }
@@ -224,7 +240,34 @@ fun CollectionContent(
                 if (detail != null) Glyph(Icons.Rounded.MoreHoriz, "Track actions") { show(Panel.Track(detail)) }
             }
         }
-        if (albums && songs.isNotEmpty()) {
+        if (memoriesTab) {
+            LazyColumn(
+                Modifier.testTag("results"),
+                state = list,
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = inset),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (sortedMemories.isEmpty()) {
+                    item {
+                        Text(
+                            "Choose Save memory in a song's menu to remember where and when it found you.",
+                            Modifier.padding(vertical = 24.dp),
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    items(sortedMemories, key = Memory::id) { memory ->
+                        val linked = memory.trackId?.let(songsById::get)
+                        MemoryCard(memory, linked, state, actions) {
+                            if (linked != null) {
+                                actions.load(listOf(linked), 0)
+                                expand()
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (albums && songs.isNotEmpty()) {
             LazyVerticalGrid(GridCells.Fixed(2), state = grid, contentPadding = PaddingValues(20.dp, 8.dp, 20.dp, inset),
                 horizontalArrangement = Arrangement.spacedBy(15.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
                 items(songs, key = Song::id) { song ->
@@ -270,6 +313,91 @@ fun CollectionContent(
                     Text("${songs.size} saved · ${if (bytes in 1..1048575) "< 1" else bytes / 1048576} MiB",
                         Modifier.padding(vertical = 12.dp), color = colors.onSurfaceVariant)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MemoryCard(
+    memory: Memory,
+    linked: Song?,
+    state: ScreenState,
+    actions: Actions,
+    play: () -> Unit
+) {
+    val active = linked != null && state.song?.id == linked.id
+    val dateLabel = remember(memory.heardAtMs) {
+        DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(memory.heardAtMs))
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = colors.surfaceVariant.copy(alpha = 0.55f)
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                Modifier.weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .then(
+                        if (linked != null) Modifier.clickable(
+                            role = Role.Button,
+                            onClickLabel = "Play ${memory.title}",
+                            onClick = play
+                        ) else Modifier
+                    ),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (linked != null) {
+                    Cover(actions, linked, Modifier.size(46.dp))
+                } else {
+                    Box(
+                        Modifier.size(46.dp).clip(RoundedCornerShape(10.dp)).background(colors.surfaceVariant),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.MusicNote, null, tint = colors.onSurfaceVariant)
+                    }
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Titles(memory.title, memory.artist, active = active, lines = 2)
+                    FlowRow(
+                        modifier = Modifier.padding(top = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(dateLabel, fontSize = 12.sp, color = colors.onSurfaceVariant)
+                        if (!memory.place.isNullOrBlank()) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Icon(Icons.Rounded.LocationOn, null, Modifier.size(13.dp), tint = colors.primary)
+                                Text(
+                                    memory.place,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    if (!memory.note.isNullOrBlank()) {
+                        Text(
+                            memory.note,
+                            Modifier.padding(top = 4.dp),
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            color = colors.onSurface
+                        )
+                    }
+                }
+            }
+            Glyph(Icons.Rounded.DeleteOutline, "Delete memory for ${memory.title}", colors.onSurfaceVariant) {
+                actions.deleteMemory(memory.id)
             }
         }
     }

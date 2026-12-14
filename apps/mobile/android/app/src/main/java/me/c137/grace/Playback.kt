@@ -95,6 +95,24 @@ class Playback : MediaSessionService(), Player.Listener {
         originalOrder = songs.map { it.id }
     }
 
+    fun loadRadio(seed: Song, similar: List<Song>) {
+        if (similar.isEmpty()) return
+        originalOrder = null
+        if (ready && current in queue.indices && queue[current].id == seed.id && playing) {
+            val start = current + 1
+            loadingQueue = true
+            try {
+                player.replaceMediaItems(start, queue.size, similar.map(::item))
+                queue = queue.take(start) + similar
+            } finally {
+                loadingQueue = false
+            }
+            checkpoint()
+            return
+        }
+        load(listOf(seed) + similar, 0)
+    }
+
     // Edit only the unplayed tail, preserving the active MediaItem, play intent and position.
     // Media3 shuffle mode would make Up next and the synchronized queue disagree.
     fun toggleShuffle() {

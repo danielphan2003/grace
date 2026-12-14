@@ -23,6 +23,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 @Composable
 fun FabMenu(
@@ -32,19 +33,20 @@ fun FabMenu(
     // Inline overlays inherit the activity's consumed insets, including asymmetric cutouts.
     // Reapplying the union also protects standalone previews and alternate hosts.
     Box(Modifier.fillMaxSize().background(Color.Black.copy(.21f)).windowInsetsPadding(graceInsets)
-        .padding(12.dp), contentAlignment = if (panel is Panel.Track) Alignment.CenterEnd else Alignment.TopEnd) {
+        .padding(12.dp), contentAlignment = if (panel is Panel.Track || panel is Panel.Memory) Alignment.CenterEnd else Alignment.TopEnd) {
         Box(Modifier.matchParentSize().clickable(remember { MutableInteractionSource() }, null,
             onClickLabel = "Dismiss menu", onClick = dismiss))
         val title = when (panel) {
             Panel.Playback -> "Playback"
             is Panel.Track -> "Track actions"
+            is Panel.Memory -> "Save memory"
             Panel.Sort -> "Sort library"
             Panel.Pair -> "Pair a device"
         }
         val scaled = LocalDensity.current.fontScale > 1.15f
         val width = when {
             panel == Panel.Sort -> if (scaled) 246.dp else 210.dp
-            scaled || panel == Panel.Pair -> 356.dp
+            scaled || panel == Panel.Pair || panel is Panel.Memory -> 356.dp
             else -> 308.dp
         }
         Glass(Modifier.widthIn(max = width).fillMaxWidth().testTag("fab-menu").semantics { paneTitle = title },
@@ -77,7 +79,8 @@ fun FabMenu(
                             }
                             Panel.Playback -> PlaybackOptions(state, actions, show)
                             Panel.Pair -> PairDevice(actions)
-                            is Panel.Track -> TrackOptions(panel.song, state, actions, browse, dismiss)
+                            is Panel.Track -> TrackOptions(panel.song, state, actions, show, browse, dismiss)
+                            is Panel.Memory -> MemoryForm(panel.song, actions, dismiss)
                         }
                     }
                 }
@@ -147,7 +150,14 @@ private fun Entry(
 }
 
 @Composable
-private fun TrackOptions(s: Song, state: ScreenState, actions: Actions, browse: (String) -> Unit, dismiss: () -> Unit) {
+private fun TrackOptions(
+    s: Song,
+    state: ScreenState,
+    actions: Actions,
+    show: (Panel) -> Unit,
+    browse: (String) -> Unit,
+    dismiss: () -> Unit
+) {
     val favorite = s.id in state.favorites
     val pinned = s.id in state.pins
     Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically,
@@ -156,8 +166,10 @@ private fun TrackOptions(s: Song, state: ScreenState, actions: Actions, browse: 
         Titles(s.title, s.artist, lines = 2)
     }
     HorizontalDivider()
+    Entry("Start sonic radio", Icons.Rounded.Radio) { actions.radio(s); dismiss() }
     Entry("Play next", Icons.AutoMirrored.Rounded.PlaylistPlay) { actions.next(s); dismiss() }
     Entry("Add to queue", Icons.AutoMirrored.Rounded.PlaylistAdd) { actions.append(s); dismiss() }
+    Entry("Save memory", Icons.Rounded.BookmarkAdd) { show(Panel.Memory(s)) }
     Entry(if (favorite) "Remove from favorites" else "Add to favorites",
         if (favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, selected = favorite) {
         actions.star(s.id)
@@ -167,6 +179,63 @@ private fun TrackOptions(s: Song, state: ScreenState, actions: Actions, browse: 
     HorizontalDivider()
     Entry("View album", Icons.Rounded.Album, s.album) { browse("Album/${Uri.encode(s.id)}") }
     Entry("View artist", Icons.Rounded.Person, s.artist) { browse("Artist/${Uri.encode(s.id)}") }
+}
+
+@Composable
+private fun MemoryForm(s: Song, actions: Actions, dismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var place by remember(s.id) { mutableStateOf("") }
+    var note by remember(s.id) { mutableStateOf("") }
+    var saving by remember(s.id) { mutableStateOf(false) }
+
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Cover(actions, s, Modifier.size(46.dp))
+            Titles(s.title, s.artist, lines = 2)
+        }
+        OutlinedTextField(
+            value = place,
+            onValueChange = { if (it.length <= 120) place = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Place (optional)") },
+            placeholder = { Text("Where were you?") },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp)
+        )
+        OutlinedTextField(
+            value = note,
+            onValueChange = { if (it.length <= 500) note = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Note (optional)") },
+            placeholder = { Text("What stood out?") },
+            minLines = 2,
+            maxLines = 4,
+            shape = RoundedCornerShape(14.dp)
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(top = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(onClick = dismiss, enabled = !saving) { Text("Cancel") }
+            Button(
+                enabled = !saving,
+                onClick = {
+                    saving = true
+                    scope.launch {
+                        val ok = actions.saveMemory(s, place.trim(), note.trim())
+                        saving = false
+                        if (ok) dismiss()
+                    }
+                }
+            ) {
+                Text(if (saving) "Saving..." else "Save memory")
+            }
+        }
+    }
 }
 
 @Composable

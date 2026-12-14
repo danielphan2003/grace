@@ -10,6 +10,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.*
 import androidx.media3.common.Player
 import androidx.navigation.NavHostController
+import kotlinx.coroutines.launch
 
 data class ScreenState(
     val songs: List<Song>, val queue: List<Song>, val current: Int, val playing: Boolean,
@@ -18,7 +19,8 @@ data class ScreenState(
     val server: String, val gain: String, val speed: Float, val sleep: Int,
     val appearance: String = "system", val cellularLossless: Boolean = false,
     val activeGainDb: Double? = null, val lyricsOffsetMs: Int = 0, val resolvedDurationMs: Long = 0L,
-    val shuffled: Boolean = false, val repeatMode: Int = Player.REPEAT_MODE_OFF
+    val shuffled: Boolean = false, val repeatMode: Int = Player.REPEAT_MODE_OFF,
+    val memories: List<Memory> = emptyList()
 ) {
     val song get() = queue.getOrNull(current)?.let {
         if (it.duration > 0L || resolvedDurationMs <= 0L) it else it.copy(duration = resolvedDurationMs)
@@ -42,6 +44,10 @@ class Actions(
     val shuffle: () -> Unit = {},
     val repeat: () -> Unit = {},
     val pair: suspend () -> PairingCode = { error("Pairing unavailable") },
+    val radio: (Song) -> Unit = {},
+    val loadMemories: () -> Unit = {},
+    val saveMemory: suspend (Song, String, String) -> Boolean = { _, _, _ -> false },
+    val deleteMemory: (String) -> Unit = {},
     val image: @Composable (Song, Int) -> Unit
 )
 
@@ -63,7 +69,8 @@ fun Route(lib: Library, p: Playback, nav: NavHostController, route: String, deta
         server = lib.api.server, gain = p.gain, speed = p.speed, sleep = p.sleep,
         appearance = lib.appearance, cellularLossless = lib.cellularLossless,
         activeGainDb = p.activeGainDb(), lyricsOffsetMs = p.lyricsOffsetMs,
-        resolvedDurationMs = p.resolvedDurationMs, shuffled = p.shuffled, repeatMode = repeatMode
+        resolvedDurationMs = p.resolvedDurationMs, shuffled = p.shuffled, repeatMode = repeatMode,
+        memories = lib.memories
     )
     val actions = remember(lib, p, nav, back) {
         Actions(
@@ -108,6 +115,15 @@ fun Route(lib: Library, p: Playback, nav: NavHostController, route: String, deta
                 }
             },
             pair = { lib.api.pairDevice() },
+            radio = { seed ->
+                lib.scope.launch {
+                    val (_, similar) = lib.similarTracks(seed) ?: return@launch
+                    if (similar.isNotEmpty()) p.loadRadio(seed, similar)
+                }
+            },
+            loadMemories = lib::ensureMemoriesLoaded,
+            saveMemory = lib::saveMemory,
+            deleteMemory = lib::deleteMemory,
             image = { song, width -> CoverImage(lib, song, width) }
         )
     }
@@ -124,6 +140,7 @@ sealed interface Panel {
     data object Sort : Panel
     data object Pair : Panel
     data class Track(val song: Song) : Panel
+    data class Memory(val song: Song) : Panel
 }
 
 @Composable

@@ -19,6 +19,10 @@ export class ServerConfig extends Context.Service<
     readonly devUser: Option.Option<string>;
     readonly scanOnStart: boolean;
     readonly scanIntervalSec: number;
+    readonly audioMuseUrl: Option.Option<string>;
+    readonly audioMuseApiToken: Option.Option<string>;
+    readonly subsonicServiceUser: Option.Option<string>;
+    readonly subsonicServicePassword: Option.Option<string>;
   }
 >()("@grace/server/config/ServerConfig") {}
 
@@ -43,6 +47,14 @@ const make = Effect.gen(function* () {
   const devUser = yield* Config.String("GRACE_DEV_USER").pipe(Config.option);
   const scanOnStart = yield* Config.Boolean("GRACE_SCAN_ON_START").pipe(Config.withDefault(false));
   const scanIntervalSec = yield* Config.Int("GRACE_SCAN_INTERVAL_SEC").pipe(Config.withDefault(0));
+  const audioMuseUrl = yield* Config.String("GRACE_AUDIOMUSE_URL").pipe(Config.option);
+  const audioMuseApiToken = yield* Config.String("GRACE_AUDIOMUSE_API_TOKEN").pipe(Config.option);
+  const subsonicServiceUser = yield* Config.String("GRACE_SUBSONIC_SERVICE_USER").pipe(
+    Config.option,
+  );
+  const subsonicServicePassword = yield* Config.String("GRACE_SUBSONIC_SERVICE_PASSWORD").pipe(
+    Config.option,
+  );
 
   return ServerConfig.of({
     host,
@@ -57,6 +69,10 @@ const make = Effect.gen(function* () {
     devUser,
     scanOnStart,
     scanIntervalSec,
+    audioMuseUrl,
+    audioMuseApiToken,
+    subsonicServiceUser,
+    subsonicServicePassword,
   });
 });
 

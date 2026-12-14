@@ -31,6 +31,16 @@ data class Song(
 
 data class Word(val start: Long, val end: Long, val text: String, val roman: String)
 data class Verse(val start: Long, val text: String, val roman: String, val translation: String, val words: List<Word>, val voice: String = "lead")
+data class Memory(
+    val id: String,
+    val trackId: String?,
+    val title: String,
+    val artist: String,
+    val heardAtMs: Long,
+    val place: String?,
+    val note: String?,
+    val source: String
+)
 fun activeVerse(lines: List<Verse>, time: Long): Int {
     var low = 0
     var high = lines.size

@@ -1625,6 +1625,112 @@ button svg {
 .danger {
   color: light-dark(#9c2727, #ffb7b7);
 }
+.memories-items {
+  display: grid;
+  gap: 10px;
+  padding-top: 6px;
+}
+.memory-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 10px 6px 10px 10px;
+  border-radius: 16px;
+  background: var(--faint);
+}
+.memory-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  border-radius: 12px;
+}
+.memory-main .grace-thumb {
+  width: 47px;
+  height: 47px;
+  flex: none;
+}
+.memory-main .meta {
+  gap: 3px;
+}
+.memory-main[aria-current="true"] strong {
+  color: var(--tone);
+}
+.memory-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 2px;
+  font-size: 0.75rem;
+  color: var(--softer);
+  font-weight: 600;
+}
+.memory-place {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--tone);
+}
+.memory-place svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+.memory-note {
+  margin-top: 4px;
+  font-size: 0.875rem;
+  line-height: 1.45;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.memory-delete {
+  color: var(--quiet);
+  flex: none;
+}
+.memory-form {
+  display: grid;
+  gap: 12px;
+  padding: 4px 6px 8px;
+}
+.memory-field {
+  display: grid;
+  gap: 6px;
+  font-size: 0.8125rem;
+  font-weight: 650;
+  color: var(--quiet);
+}
+.memory-field input,
+.memory-field textarea {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  border-radius: 12px;
+  background: var(--faint);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: max(16px, 0.9375rem);
+  padding: 10px 12px;
+  resize: vertical;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.memory-field input:focus-visible,
+.memory-field textarea:focus-visible {
+  outline: 2px solid var(--tone);
+  outline-offset: 1px;
+}
+.memory-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
 @media (hover: hover) and (pointer: fine) {
   button:not(.glass, .open, .entry, .tile, .shuffle-row, .artist, .format):hover:not(:disabled) {
     background-color: var(--faint);

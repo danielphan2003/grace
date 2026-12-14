@@ -93,4 +93,37 @@ class MusicTest {
         ).song()
         assertEquals(5000L, nullAudioUpdated.audioUpdated)
     }
+
+    @Test fun memoryJsonParsesOptionalFields() {
+        val full = json(
+            "id" to "mem_1",
+            "userId" to "usr_danie",
+            "trackId" to "trk_1",
+            "recognizedTitle" to "Grace Note",
+            "recognizedArtist" to "Grace Quartet",
+            "heardAtMs" to 1_700_000_000_000L,
+            "placeLabel" to "Da Nang train",
+            "note" to "Late night rain",
+            "source" to "playback"
+        ).memory()
+        assertEquals("mem_1", full.id)
+        assertEquals("trk_1", full.trackId)
+        assertEquals("Da Nang train", full.place)
+        assertEquals("Late night rain", full.note)
+
+        val minimal = json(
+            "id" to "mem_2",
+            "userId" to "usr_danie",
+            "recognizedTitle" to "Tau Ceti Dawn",
+            "recognizedArtist" to "Grace Quartet",
+            "heardAtMs" to 1_700_000_100_000L,
+            "placeLabel" to org.json.JSONObject.NULL,
+            "note" to "   ",
+            "source" to "listen"
+        ).memory()
+        assertNull(minimal.trackId)
+        assertNull(minimal.place)
+        assertNull(minimal.note)
+        assertEquals("listen", minimal.source)
+    }
 }

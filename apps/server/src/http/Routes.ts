@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
+  decodeCreateMusicMemoryInput,
   decodeMobileExchangeRequest,
   decodeMutationEnvelope,
   decodeRecordPlayInput,
@@ -10,7 +11,11 @@ import {
   HealthResponse,
   LibraryStats,
   ListeningHistoryResponse,
+  MemoryId,
   MobilePairResponse,
+  MusicMemoriesResponse,
+  MusicMemory,
+  SimilarTracksResponse,
   TrackId,
   TrackSearchResponse,
   WsClientMessage,
@@ -30,6 +35,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
+import * as AudioMuseClient from "../library/AudioMuseClient.ts";
 import * as CoverVariants from "../library/CoverVariants.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as MediaFiles from "../library/MediaFiles.ts";
@@ -144,6 +150,7 @@ const apiRoutes = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const db = yield* Sqlite.Database;
   const store = yield* LibraryStore.LibraryStore;
+  const audioMuse = yield* AudioMuseClient.AudioMuseClient;
   const scanner = yield* LibraryScanner.LibraryScanner;
   const media = yield* MediaFiles.MediaFiles;
   const auth = yield* AuthService.AuthService;
@@ -883,6 +890,103 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const trackSimilar = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
+    const params = yield* HttpRouter.params;
+    const rawId = params.id;
+    if (rawId === undefined || rawId.length === 0) {
+      return json({ error: "missing track id" }, 400);
+    }
+    const found = yield* store.getTrack(TrackId.make(rawId));
+    if (Option.isNone(found)) {
+      return json({ error: "track not found" }, 404);
+    }
+    const url = new URL(request.url, "http://grace.local");
+    const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "25", 10);
+    const limit = Number.isFinite(rawLimit) ? rawLimit : 25;
+    const result = yield* audioMuse.similarTracks(found.value, limit);
+    return yield* HttpConditional.jsonResponse(
+      request,
+      SimilarTracksResponse.make({
+        seedTrackId: found.value.id,
+        source: result.source,
+        tracks: result.tracks,
+      }),
+    );
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "similar tracks unavailable" }, 503)),
+    }),
+  );
+
+  const listMemories = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const memories = yield* store.listMemories(user.id);
+    return yield* conditionalJson(
+      request,
+      MusicMemoriesResponse.make({ memories }),
+      `memories-${user.id}`,
+    );
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "memories unavailable" }, 503)),
+    }),
+  );
+
+  const createMemory = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const rawBody = yield* request.json;
+    const parsed = yield* decodeCreateMusicMemoryInput(rawBody);
+    const now = yield* Clock.currentTimeMillis;
+    const placeLabel = parsed.placeLabel?.trim();
+    const note = parsed.note?.trim();
+    const memory = MusicMemory.make({
+      id: MemoryId.make(`mem_${NodeCrypto.randomBytes(8).toString("hex")}`),
+      userId: user.id,
+      ...(parsed.trackId !== undefined ? { trackId: parsed.trackId } : {}),
+      recognizedTitle: parsed.recognizedTitle,
+      recognizedArtist: parsed.recognizedArtist,
+      heardAtMs: parsed.heardAtMs ?? now,
+      ...(placeLabel !== undefined && placeLabel.length > 0 ? { placeLabel } : {}),
+      ...(note !== undefined && note.length > 0 ? { note } : {}),
+      source: parsed.source ?? "playback",
+    });
+    yield* store.recordMemory(memory);
+    return yield* HttpConditional.jsonResponse(request, memory, 201);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
+      SchemaError: () => Effect.succeed(json({ error: "invalid memory payload" }, 400)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "memories unavailable" }, 503)),
+    }),
+  );
+
+  const deleteMemory = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const params = yield* HttpRouter.params;
+    const rawId = params.id;
+    if (rawId === undefined || rawId.length === 0) {
+      return json({ error: "missing memory id" }, 400);
+    }
+    const deleted = yield* store.deleteMemory(user.id, MemoryId.make(rawId));
+    if (!deleted) {
+      return json({ error: "memory not found" }, 404);
+    }
+    return HttpServerResponse.empty({ status: 204 });
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "memories unavailable" }, 503)),
+    }),
+  );
+
   const routes = [
     HttpRouter.route("GET", "/api/health", health),
     HttpRouter.route("GET", "/api/me", me),
@@ -898,6 +1002,10 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("GET", "/api/tracks", searchTracks),
     HttpRouter.route("GET", "/api/tracks/:id/stream", streamTrack),
     HttpRouter.route("GET", "/api/tracks/:id/lyrics", trackLyrics),
+    HttpRouter.route("GET", "/api/tracks/:id/similar", trackSimilar),
+    HttpRouter.route("GET", "/api/memories", listMemories),
+    HttpRouter.route("POST", "/api/memories", createMemory),
+    HttpRouter.route("DELETE", "/api/memories/:id", deleteMemory),
     HttpRouter.route("GET", "/api/favorites", getFavorites),
     HttpRouter.route("PUT", "/api/tracks/:id/favorite", toggleTrackFavorite(true)),
     HttpRouter.route("DELETE", "/api/tracks/:id/favorite", toggleTrackFavorite(false)),

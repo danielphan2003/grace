@@ -6372,4 +6372,100 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     expect(metaReadsDuringStore).toBeGreaterThanOrEqual(2);
     unsub();
   });
+
+  it("loads, saves, and deletes music memories and starts sonic radio", async () => {
+    const seed: Track = {
+      ...track,
+      id: tid("radio-seed"),
+      title: "Midnight Rain",
+      artist: "Grace Quartet",
+      album: "First Light",
+      updatedAtMs: 100,
+    };
+    const neighbor: Track = {
+      ...track,
+      id: tid("radio-neighbor"),
+      title: "Harbor Lights",
+      artist: "Grace Quartet",
+      album: "First Light",
+      updatedAtMs: 101,
+    };
+
+    const memoriesStore: Array<Record<string, unknown>> = [
+      {
+        id: "mem_existing",
+        userId: "usr_danie",
+        trackId: seed.id,
+        recognizedTitle: seed.title,
+        recognizedArtist: seed.artist,
+        heardAtMs: 1_700_000_000_000,
+        placeLabel: "Old quarter",
+        note: "Warm speakers",
+        source: "playback",
+      },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === "/api/memories" && (!init?.method || init.method === "GET")) {
+          return Response.json({ memories: memoriesStore });
+        }
+        if (url === "/api/memories" && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          const created = {
+            id: "mem_created",
+            userId: "usr_danie",
+            trackId: body.trackId,
+            recognizedTitle: body.recognizedTitle,
+            recognizedArtist: body.recognizedArtist,
+            heardAtMs: 1_700_000_050_000,
+            placeLabel: body.placeLabel,
+            note: body.note,
+            source: body.source ?? "playback",
+          };
+          memoriesStore.unshift(created);
+          return Response.json(created, { status: 201 });
+        }
+        if (url === "/api/memories/mem_created" && init?.method === "DELETE") {
+          return new Response(null, { status: 204 });
+        }
+        if (url === `/api/tracks/${encodeURIComponent(seed.id)}/similar?limit=25`) {
+          return Response.json({
+            seedTrackId: seed.id,
+            source: "audiomuse",
+            tracks: [neighbor],
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    await store.loadMemories();
+    expect(store.getSnapshot().memories.map((m) => m.id)).toEqual(["mem_existing"]);
+
+    const saved = await store.saveMemory({
+      trackId: neighbor.id,
+      recognizedTitle: neighbor.title,
+      recognizedArtist: neighbor.artist,
+      placeLabel: "Airport lounge",
+      note: "Late flight",
+      source: "playback",
+    });
+    expect(saved?.id).toBe("mem_created");
+    expect(store.getSnapshot().memories.map((m) => m.id)).toEqual(["mem_created", "mem_existing"]);
+
+    const deleted = await store.deleteMemory(
+      "mem_created" as typeof saved extends null ? never : NonNullable<typeof saved>["id"],
+    );
+    expect(deleted).toBe(true);
+    expect(store.getSnapshot().memories.map((m) => m.id)).toEqual(["mem_existing"]);
+
+    // Stub playFromList so we verify sonic radio builds [seed, ...similar] without touching audio hardware.
+    const playSpy = vi.spyOn(store, "playFromList").mockResolvedValue(undefined);
+    await store.startSonicRadio(seed);
+    expect(playSpy).toHaveBeenCalledWith([seed, neighbor], 0, "Sonic radio: Midnight Rain", false);
+    expect(store.getSnapshot().statusMessage).toBe("Sonic radio queued 1 song.");
+  });
 });

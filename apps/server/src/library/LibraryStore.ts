@@ -173,7 +173,12 @@ export class LibraryStore extends Context.Service<
     readonly listAlbums: (
       artist?: string,
       limit?: number,
+      offset?: number,
     ) => Effect.Effect<ReadonlyArray<AlbumSummary>, LibraryStoreError>;
+    readonly findTrackByTitleArtist: (
+      title: string,
+      artist: string,
+    ) => Effect.Effect<Option.Option<Track>, LibraryStoreError>;
     readonly listTracksByAlbum: (
       album: string,
       artist?: string,
@@ -248,6 +253,10 @@ export class LibraryStore extends Context.Service<
     readonly listMemories: (
       userId: string,
     ) => Effect.Effect<ReadonlyArray<MusicMemory>, LibraryStoreError>;
+    readonly deleteMemory: (
+      userId: string,
+      memoryId: MemoryId,
+    ) => Effect.Effect<boolean, LibraryStoreError>;
     readonly recordPlay: (
       userId: UserId,
       input: RecordPlayInput,
@@ -1021,8 +1030,13 @@ const make = Effect.gen(function* () {
     }));
   }, storeError("LibraryStore.listArtists"));
 
-  const listAlbums = Effect.fn("LibraryStore.listAlbums")(function* (artist?: string, limit = 100) {
+  const listAlbums = Effect.fn("LibraryStore.listAlbums")(function* (
+    artist?: string,
+    limit = 100,
+    offset = 0,
+  ) {
     const clampedLimit = Math.max(1, Math.min(limit, 500));
+    const safeOffset = Math.max(0, Math.floor(offset));
     const rows =
       artist !== undefined && artist.length > 0
         ? yield* reader`
@@ -1036,6 +1050,7 @@ const make = Effect.gen(function* () {
               WHERE artist = ${artist}
               ORDER BY album ASC
               LIMIT ${clampedLimit}
+              OFFSET ${safeOffset}
             `.pipe(Effect.flatMap(decodeAlbumRows))
         : yield* reader`
               SELECT
@@ -1047,6 +1062,7 @@ const make = Effect.gen(function* () {
               FROM album_summary
               ORDER BY album ASC, artist ASC
               LIMIT ${clampedLimit}
+              OFFSET ${safeOffset}
             `.pipe(Effect.flatMap(decodeAlbumRows));
     return rows.map((row) => ({
       name: row.name,
@@ -1056,6 +1072,21 @@ const make = Effect.gen(function* () {
       coverHash: row.cover_hash ?? undefined,
     }));
   }, storeError("LibraryStore.listAlbums"));
+
+  const findTrackByTitleArtist = Effect.fn("LibraryStore.findTrackByTitleArtist")(function* (
+    title: string,
+    artist: string,
+  ) {
+    const rows = yield* reader
+      .unsafe(
+        `SELECT ${TRACK_COLUMNS} FROM tracks WHERE LOWER(title) = LOWER(?) AND LOWER(artist) = LOWER(?) LIMIT 1`,
+        [title, artist],
+      )
+      .pipe(Effect.flatMap(decodeTrackRows));
+    const row = rows[0];
+    if (row === undefined) return Option.none();
+    return Option.some(yield* rowToTrack(row));
+  }, storeError("LibraryStore.findTrackByTitleArtist"));
 
   const listTracksByAlbum = Effect.fn("LibraryStore.listTracksByAlbum")(function* (
     album: string,
@@ -1395,6 +1426,21 @@ const make = Effect.gen(function* () {
       }),
     );
   }, storeError("LibraryStore.listMemories"));
+
+  const deleteMemory = Effect.fn("LibraryStore.deleteMemory")(function* (
+    userId: string,
+    memoryId: MemoryId,
+  ) {
+    const existing = yield* writer<{ readonly id: string }>`
+      SELECT id FROM music_memories WHERE id = ${memoryId} AND user_id = ${userId} LIMIT 1
+    `;
+    if (existing.length === 0) return false;
+    yield* writer`
+      DELETE FROM music_memories WHERE id = ${memoryId} AND user_id = ${userId}
+    `;
+    invalidateStats();
+    return true;
+  }, storeError("LibraryStore.deleteMemory"));
 
   const listFavorites = Effect.fn("LibraryStore.listFavorites")(function* (userId: UserId) {
     const rows = yield* reader<{ readonly track_id: string }>`
@@ -2175,6 +2221,7 @@ const make = Effect.gen(function* () {
     syncDelta,
     listArtists,
     listAlbums,
+    findTrackByTitleArtist,
     listTracksByAlbum,
     upsertUser,
     getUserMutationEpoch: () => userMutationEpoch,
@@ -2195,6 +2242,7 @@ const make = Effect.gen(function* () {
     consumeWsTicket,
     recordMemory,
     listMemories,
+    deleteMemory,
     recordPlay,
     listHistory,
     applyMutation,

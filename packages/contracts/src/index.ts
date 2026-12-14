@@ -95,6 +95,32 @@ export const MusicMemory = Schema.Struct({
 });
 export interface MusicMemory extends Schema.Schema.Type<typeof MusicMemory> {}
 
+export const CreateMusicMemoryInput = Schema.Struct({
+  trackId: Schema.optionalKey(TrackId),
+  recognizedTitle: Schema.NonEmptyString,
+  recognizedArtist: Schema.NonEmptyString,
+  heardAtMs: Schema.optionalKey(Schema.Int),
+  placeLabel: Schema.optionalKey(Schema.NonEmptyString),
+  note: Schema.optionalKey(Schema.String),
+  source: Schema.optionalKey(MemorySource),
+});
+export interface CreateMusicMemoryInput extends Schema.Schema.Type<typeof CreateMusicMemoryInput> {}
+
+export const MusicMemoriesResponse = Schema.Struct({
+  memories: Schema.Array(MusicMemory),
+});
+export interface MusicMemoriesResponse extends Schema.Schema.Type<typeof MusicMemoriesResponse> {}
+
+export const SimilarTracksSource = Schema.Literals(["audiomuse", "fallback"]);
+export type SimilarTracksSource = typeof SimilarTracksSource.Type;
+
+export const SimilarTracksResponse = Schema.Struct({
+  seedTrackId: TrackId,
+  source: SimilarTracksSource,
+  tracks: Schema.Array(Track),
+});
+export interface SimilarTracksResponse extends Schema.Schema.Type<typeof SimilarTracksResponse> {}
+
 export const UserRole = Schema.Literals(["admin", "member"]);
 export type UserRole = typeof UserRole.Type;
 
@@ -390,6 +416,9 @@ export const decodeHealthResponse = Schema.decodeUnknownEffect(HealthResponse);
 export const decodeLibraryStats = Schema.decodeUnknownEffect(LibraryStats);
 export const decodeLyricsDocument = Schema.decodeUnknownEffect(LyricsDocument);
 export const decodeMusicMemory = Schema.decodeUnknownEffect(MusicMemory);
+export const decodeCreateMusicMemoryInput = Schema.decodeUnknownEffect(CreateMusicMemoryInput);
+export const decodeMusicMemoriesResponse = Schema.decodeUnknownEffect(MusicMemoriesResponse);
+export const decodeSimilarTracksResponse = Schema.decodeUnknownEffect(SimilarTracksResponse);
 export const decodePlaybackQueueState = Schema.decodeUnknownEffect(PlaybackQueueState);
 export const decodePlaybackQueueStatePatch = Schema.decodeUnknownEffect(PlaybackQueueStatePatch);
 export const decodeUpdatePlaybackQueueInput = Schema.decodeUnknownEffect(UpdatePlaybackQueueInput);

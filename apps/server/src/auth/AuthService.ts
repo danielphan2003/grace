@@ -277,6 +277,46 @@ const make = Effect.gen(function* () {
       return yield* new UnauthorizedError({ reason: "missing_subsonic_user" });
     }
 
+    const verifySubsonicPassword = Effect.fn("AuthService.verifySubsonicPassword")(function* (
+      expectedPassword: string,
+    ) {
+      const token = params.get("t")?.trim();
+      const salt = params.get("s")?.trim();
+      const passwordParam = params.get("p");
+      if (token !== undefined && token.length > 0 && salt !== undefined && salt.length > 0) {
+        const expected = NodeCrypto.createHash("md5")
+          .update(`${expectedPassword}${salt}`)
+          .digest("hex");
+        if (!timingSafeEqualHex(token, expected)) {
+          return yield* new UnauthorizedError({ reason: "invalid_subsonic_token" });
+        }
+        return;
+      }
+      if (passwordParam !== null) {
+        const supplied = decodeSubsonicPassword(passwordParam);
+        if (!timingSafeEqualUtf8(supplied, expectedPassword)) {
+          return yield* new UnauthorizedError({ reason: "invalid_subsonic_password" });
+        }
+        return;
+      }
+      return yield* new UnauthorizedError({ reason: "missing_subsonic_credentials" });
+    });
+
+    if (
+      Option.isSome(config.subsonicServiceUser) &&
+      Option.isSome(config.subsonicServicePassword) &&
+      config.subsonicServiceUser.value.length > 0 &&
+      config.subsonicServicePassword.value.length > 0 &&
+      username === config.subsonicServiceUser.value
+    ) {
+      yield* verifySubsonicPassword(config.subsonicServicePassword.value);
+      return yield* resolveOrUpsertUser({
+        username,
+        displayName: username,
+        role: "member",
+      });
+    }
+
     const userOption = yield* store.getUserByUsername(username);
     if (Option.isNone(userOption)) {
       return yield* new UnauthorizedError({ reason: "unknown_subsonic_user" });
@@ -287,25 +327,7 @@ const make = Effect.gen(function* () {
       return yield* new UnauthorizedError({ reason: "subsonic_password_not_set" });
     }
 
-    const token = params.get("t")?.trim();
-    const salt = params.get("s")?.trim();
-    const passwordParam = params.get("p");
-
-    if (token !== undefined && token.length > 0 && salt !== undefined && salt.length > 0) {
-      const expected = NodeCrypto.createHash("md5")
-        .update(`${storedPassword}${salt}`)
-        .digest("hex");
-      if (!timingSafeEqualHex(token, expected)) {
-        return yield* new UnauthorizedError({ reason: "invalid_subsonic_token" });
-      }
-    } else if (passwordParam !== null) {
-      const supplied = decodeSubsonicPassword(passwordParam);
-      if (!timingSafeEqualUtf8(supplied, storedPassword)) {
-        return yield* new UnauthorizedError({ reason: "invalid_subsonic_password" });
-      }
-    } else {
-      return yield* new UnauthorizedError({ reason: "missing_subsonic_credentials" });
-    }
+    yield* verifySubsonicPassword(storedPassword);
 
     return UserIdentity.make({
       id: user.id,

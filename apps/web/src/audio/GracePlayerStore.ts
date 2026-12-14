@@ -1,15 +1,26 @@
 // @effect-diagnostics globalFetch:off globalTimers:off globalDate:off -- browser external store coordinating Web Audio, OPFS, WebSocket sync, real queue, favorites, and sleep timer.
-import { audioRevisionOf, Catalog, isNonEmptyString, isRecord } from "./Catalog.ts";
+import {
+  audioRevisionOf,
+  Catalog,
+  isInt,
+  isNonEmptyString,
+  isRecord,
+  parseTrack,
+} from "./Catalog.ts";
 import { PlaybackClock } from "./PlaybackClock.ts";
 import { LiveSync, parseListeningHistoryResponse, parsePlaybackQueueState } from "./LiveSync.ts";
 import { foldSearchText } from "@grace/client-runtime";
 import type {
+  CreateMusicMemoryInput,
   LibraryStats,
   ListeningHistoryEntry,
   LyricsDocument,
+  MemoryId,
+  MusicMemory,
   PlaybackQueueState,
   PlaybackQueueStatePatch,
   ScanSummary,
+  SimilarTracksSource,
   Track,
   TrackId,
 } from "@grace/contracts";
@@ -270,6 +281,7 @@ export interface GracePlayerState {
   readonly currentTrack: Track | null;
   readonly favoriteIds: ReadonlySet<TrackId>;
   readonly recentTrackIds: ReadonlyArray<TrackId>;
+  readonly memories: ReadonlyArray<MusicMemory>;
   readonly lyrics: LyricsDocument | null;
   readonly lyricsStatus: "idle" | "loading" | "ready" | "absent" | "error";
   readonly lyricsOffsetMs: number;
@@ -375,6 +387,7 @@ export class GracePlayerStore {
   private queueMembershipRevision = 0;
   private syncedQueueTrackIds: ReadonlyArray<TrackId> = [];
   private lyricsVisible = false;
+  private memoriesLoaded = false;
   private initialized = false;
   private state: GracePlayerState;
   constructor() {
@@ -414,6 +427,7 @@ export class GracePlayerStore {
       currentTrack: null,
       favoriteIds: this.overlayPendingFavorites(persistedSync?.favoriteIds ?? []),
       recentTrackIds: persistedSync?.recentHistory.map((item) => item.trackId) ?? [],
+      memories: [],
       lyrics: null,
       lyricsStatus: "idle",
       lyricsOffsetMs: 0,
@@ -2124,6 +2138,169 @@ export class GracePlayerStore {
 
   dismissStatusMessage(): void {
     this.setState({ statusMessage: null });
+  }
+
+  private parseMusicMemory(raw: unknown): MusicMemory | null {
+    if (
+      !isRecord(raw) ||
+      !isNonEmptyString(raw.id) ||
+      !isNonEmptyString(raw.userId) ||
+      !isNonEmptyString(raw.recognizedTitle) ||
+      !isNonEmptyString(raw.recognizedArtist) ||
+      !isInt(raw.heardAtMs) ||
+      (raw.source !== "listen" && raw.source !== "playback")
+    ) {
+      return null;
+    }
+    return {
+      id: raw.id as MemoryId,
+      userId: raw.userId as MusicMemory["userId"],
+      ...(isNonEmptyString(raw.trackId) ? { trackId: raw.trackId as TrackId } : {}),
+      recognizedTitle: raw.recognizedTitle,
+      recognizedArtist: raw.recognizedArtist,
+      heardAtMs: raw.heardAtMs,
+      ...(isNonEmptyString(raw.placeLabel) ? { placeLabel: raw.placeLabel } : {}),
+      ...(typeof raw.note === "string" && raw.note.length > 0 ? { note: raw.note } : {}),
+      source: raw.source,
+    };
+  }
+
+  ensureMemoriesLoaded(): void {
+    if (this.memoriesLoaded) return;
+    void this.loadMemories();
+  }
+
+  async loadMemories(): Promise<void> {
+    try {
+      const response = await fetch("/api/memories", {
+        headers: { accept: "application/json" },
+      });
+      if (!response.ok) return;
+      const body = (await response.json()) as unknown;
+      if (!isRecord(body) || !Array.isArray(body.memories)) return;
+      const memories: Array<MusicMemory> = [];
+      for (const item of body.memories) {
+        const parsed = this.parseMusicMemory(item);
+        if (parsed !== null) memories.push(parsed);
+      }
+      this.memoriesLoaded = true;
+      this.setState({ memories });
+    } catch {
+      // Offline or unauthenticated; keep existing state.
+    }
+  }
+
+  async saveMemory(input: CreateMusicMemoryInput): Promise<MusicMemory | null> {
+    try {
+      const response = await fetch("/api/memories", {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(input),
+      });
+      if (!response.ok) {
+        this.setState({ statusMessage: "Could not save memory." });
+        return null;
+      }
+      const created = this.parseMusicMemory((await response.json()) as unknown);
+      if (created === null) {
+        this.setState({ statusMessage: "Could not save memory." });
+        return null;
+      }
+      this.setState({
+        memories: [created, ...this.state.memories.filter((m) => m.id !== created.id)],
+        statusMessage: `Saved memory for ${created.recognizedTitle}.`,
+      });
+      return created;
+    } catch {
+      this.setState({ statusMessage: "Could not save memory while offline." });
+      return null;
+    }
+  }
+
+  async deleteMemory(id: MemoryId): Promise<boolean> {
+    try {
+      const response = await fetch(`/api/memories/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      if (!response.ok && response.status !== 404) {
+        this.setState({ statusMessage: "Could not delete memory." });
+        return false;
+      }
+      this.setState({
+        memories: this.state.memories.filter((m) => m.id !== id),
+        statusMessage: "Memory deleted.",
+      });
+      return true;
+    } catch {
+      this.setState({ statusMessage: "Could not delete memory while offline." });
+      return false;
+    }
+  }
+
+  async startSonicRadio(seed: Track): Promise<void> {
+    this.setState({ statusMessage: `Tuning sonic radio for ${seed.title}...` });
+    try {
+      const response = await fetch(`/api/tracks/${encodeURIComponent(seed.id)}/similar?limit=25`, {
+        headers: { accept: "application/json" },
+      });
+      if (!response.ok) {
+        this.setState({ statusMessage: "Sonic radio is unavailable right now." });
+        return;
+      }
+      const body = (await response.json()) as unknown;
+      if (!isRecord(body) || !Array.isArray(body.tracks)) {
+        this.setState({ statusMessage: "Sonic radio returned no tracks." });
+        return;
+      }
+      const source: SimilarTracksSource = body.source === "audiomuse" ? "audiomuse" : "fallback";
+      const byId = new Map(this.state.tracks.map((t) => [t.id, t]));
+      const similar: Array<Track> = [];
+      const seen = new Set<TrackId>([seed.id]);
+      for (const rawTrack of body.tracks) {
+        try {
+          const parsed = parseTrack(rawTrack);
+          if (seen.has(parsed.id)) continue;
+          seen.add(parsed.id);
+          similar.push(byId.get(parsed.id) ?? parsed);
+        } catch {
+          // Skip malformed entries.
+        }
+      }
+      if (similar.length === 0) {
+        this.setState({ statusMessage: "No similar songs found yet." });
+        return;
+      }
+
+      const radioList: ReadonlyArray<Track> = [seed, ...similar];
+      const label = `Sonic radio: ${seed.title}`;
+      const noun = similar.length === 1 ? "song" : "songs";
+      const statusText =
+        source === "audiomuse"
+          ? `Sonic radio queued ${similar.length} ${noun}.`
+          : `Queued ${similar.length} similar ${noun}.`;
+
+      if (this.state.currentTrack?.id === seed.id && this.state.audio.isPlaying) {
+        this.unshuffledQueue = null;
+        this.setState({
+          queue: radioList,
+          queueIndex: 0,
+          queueSourceLabel: label,
+          shuffle: false,
+          statusMessage: statusText,
+        });
+        this.engine.reconcileTracks(seed, radioList[1]);
+        this.syncQueueToServer(0, true);
+        return;
+      }
+
+      this.setState({ shuffle: false, statusMessage: statusText });
+      await this.playFromList(radioList, 0, label, false);
+    } catch {
+      this.setState({ statusMessage: "Sonic radio requires a connection to Grace." });
+    }
   }
 }
 

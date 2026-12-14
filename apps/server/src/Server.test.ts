@@ -13,10 +13,13 @@ import {
   decodeListeningHistoryResponse,
   decodeLyricsDocument,
   decodeMobilePairResponse,
+  decodeMusicMemoriesResponse,
+  decodeMusicMemory,
   decodeMutationReceipt,
   decodePlaybackQueueState,
   decodePlaybackQueueStatePatch,
   decodeScanSummary,
+  decodeSimilarTracksResponse,
   decodeSyncDeltaResponse,
   decodeSyncEventsResponse,
   decodeTrackSearchResponse,
@@ -45,6 +48,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as AuthService from "./auth/AuthService.ts";
 import * as ServerConfig from "./config/ServerConfig.ts";
+import * as AudioMuseClient from "./library/AudioMuseClient.ts";
 import * as CoverVariants from "./library/CoverVariants.ts";
 import * as LibraryStore from "./library/LibraryStore.ts";
 import * as Main from "./Main.ts";
@@ -1143,6 +1147,7 @@ describe("@grace/server", () => {
       };
 
       const scannerTestLayer = LibraryScanner.layer.pipe(
+        Layer.provideMerge(AudioMuseClient.layer),
         Layer.provideMerge(LibraryStore.layer),
         Layer.provideMerge(
           Sqlite.makeLayer(
@@ -1165,6 +1170,10 @@ describe("@grace/server", () => {
             devUser: Option.some("danie"),
             scanOnStart: false,
             scanIntervalSec: 0,
+            audioMuseUrl: Option.none(),
+            audioMuseApiToken: Option.none(),
+            subsonicServiceUser: Option.none(),
+            subsonicServicePassword: Option.none(),
           }),
         ),
         Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, spyFs)),
@@ -1386,6 +1395,10 @@ describe("@grace/server", () => {
         devUser: Option.none(),
         scanOnStart: false,
         scanIntervalSec: 0,
+        audioMuseUrl: Option.none(),
+        audioMuseApiToken: Option.none(),
+        subsonicServiceUser: Option.none(),
+        subsonicServicePassword: Option.none(),
       });
 
       const servicesLayer = LibraryStore.layer.pipe(
@@ -1518,6 +1531,10 @@ describe("@grace/server", () => {
         devUser: Option.none(),
         scanOnStart: false,
         scanIntervalSec: 0,
+        audioMuseUrl: Option.none(),
+        audioMuseApiToken: Option.none(),
+        subsonicServiceUser: Option.none(),
+        subsonicServicePassword: Option.none(),
       });
 
       const testLayer = AuthService.layer.pipe(
@@ -2280,6 +2297,10 @@ describe("@grace/server", () => {
                 devUser: Option.some("danie"),
                 scanOnStart: false,
                 scanIntervalSec: 0,
+                audioMuseUrl: Option.none(),
+                audioMuseApiToken: Option.none(),
+                subsonicServiceUser: Option.none(),
+                subsonicServicePassword: Option.none(),
               }),
             ),
             Layer.provideMerge(NodeServices.layer),
@@ -2596,5 +2617,333 @@ describe("@grace/server", () => {
       releaseFfmpeg2();
       await Promise.all([...ffprobeJobs, ...ffmpegJobs]);
     }),
+  );
+
+  it.effect(
+    "authenticates Subsonic service credentials, serves getAlbum + paginated getAlbumList2, and proxies AudioMuse similar tracks with legacy title/artist fallback",
+    () =>
+      Effect.gen(function* () {
+        const receivedAuth: Array<string | undefined> = [];
+        const receivedQueries: Array<string> = [];
+        let analysisTriggered = 0;
+
+        const mockAudioMuse = NodeHttp.createServer((req, res) => {
+          const url = new URL(req.url ?? "/", "http://127.0.0.1");
+          receivedAuth.push(req.headers.authorization);
+          if (req.method === "POST" && url.pathname === "/api/analysis/start") {
+            analysisTriggered += 1;
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ status: "started" }));
+            return;
+          }
+          if (req.method === "GET" && url.pathname === "/api/similar_tracks") {
+            receivedQueries.push(url.searchParams.toString());
+            if (url.searchParams.has("item_id")) {
+              // Simulate legacy embeddings that do not know Grace's trk_* ID yet.
+              res.writeHead(404, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: "not found" }));
+              return;
+            }
+            if (
+              url.searchParams.get("title") === "Grace Note" &&
+              url.searchParams.get("artist") === "Erid Ensemble"
+            ) {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify([
+                  {
+                    item_id: "legacy-aurral-id-2",
+                    title: "Tau Ceti Dawn",
+                    author: "Erid Ensemble",
+                    album: "Tau Ceti Sessions",
+                    distance: 0.14,
+                  },
+                ]),
+              );
+              return;
+            }
+          }
+          res.writeHead(404);
+          res.end();
+        });
+
+        const baseUrl = yield* Effect.promise(
+          () =>
+            new Promise<string>((resolve, reject) => {
+              mockAudioMuse.once("error", reject);
+              mockAudioMuse.listen(0, "127.0.0.1", () => {
+                const addr = mockAudioMuse.address();
+                if (addr === null || typeof addr === "string") {
+                  reject(new Error("failed to bind mock AudioMuse server"));
+                  return;
+                }
+                resolve(`http://127.0.0.1:${addr.port}`);
+              });
+            }),
+        );
+
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            HttpRouter.toWebHandler(
+              makeTestHttpLayer({
+                audioMuseUrl: Option.some(baseUrl),
+                audioMuseApiToken: Option.some("am-secret-token"),
+                subsonicServiceUser: Option.some("audiomuse-svc"),
+                subsonicServicePassword: Option.some("svc-pass-123"),
+              }),
+            ),
+          ),
+          (webHandler) =>
+            Effect.promise(async () => {
+              await webHandler.dispose();
+              await new Promise<void>((resolve) => mockAudioMuse.close(() => resolve()));
+            }),
+        ).pipe(
+          Effect.flatMap((webHandler) =>
+            Effect.gen(function* () {
+              // Trigger a scan so tracks are indexed and AudioMuse analysis is nudged.
+              const scanRes = yield* Effect.promise(() =>
+                webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
+              );
+              expect(scanRes.status).toBe(200);
+              expect(analysisTriggered).toBe(1);
+
+              // Subsonic service credentials work via MD5 token + salt.
+              const salt = "am1234";
+              const token = NodeCrypto.createHash("md5")
+                .update(`svc-pass-123${salt}`)
+                .digest("hex");
+              const qs = `f=json&u=audiomuse-svc&t=${token}&s=${salt}`;
+
+              const albumsPage1Res = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request(`http://grace.local/rest/getAlbumList2.view?${qs}&size=1&offset=0`),
+                ),
+              );
+              const albumsPage1 = (yield* Effect.promise(() => albumsPage1Res.json())) as {
+                readonly "subsonic-response": {
+                  readonly status: string;
+                  readonly albumList2: {
+                    readonly album: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+                  };
+                };
+              };
+              expect(albumsPage1["subsonic-response"].status).toBe("ok");
+              expect(albumsPage1["subsonic-response"].albumList2.album.length).toBeGreaterThan(0);
+
+              const firstAlbum = albumsPage1["subsonic-response"].albumList2.album[0]!;
+              const getAlbumRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request(
+                    `http://grace.local/rest/getAlbum.view?${qs}&id=${encodeURIComponent(firstAlbum.id)}`,
+                  ),
+                ),
+              );
+              const albumJson = (yield* Effect.promise(() => getAlbumRes.json())) as {
+                readonly "subsonic-response": {
+                  readonly status: string;
+                  readonly album: {
+                    readonly id: string;
+                    readonly songCount: number;
+                    readonly song: ReadonlyArray<{ readonly id: string; readonly title: string }>;
+                  };
+                };
+              };
+              expect(albumJson["subsonic-response"].status).toBe("ok");
+              expect(albumJson["subsonic-response"].album.songCount).toBeGreaterThan(0);
+              expect(albumJson["subsonic-response"].album.song.length).toBe(
+                albumJson["subsonic-response"].album.songCount,
+              );
+
+              const graceNote = albumJson["subsonic-response"].album.song.find(
+                (song) => song.title === "Grace Note",
+              )!;
+              expect(graceNote).toBeDefined();
+
+              // Native /api/tracks/:id/similar should query AudioMuse with Bearer auth,
+              // fall back on 404 from item_id to title+artist, and resolve the matching Grace track.
+              const similarRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request(`http://grace.local/api/tracks/${graceNote.id}/similar?limit=5`),
+                ),
+              );
+              expect(similarRes.status).toBe(200);
+              const similar = yield* decodeSimilarTracksResponse(
+                yield* Effect.promise(() => similarRes.json()),
+              );
+              expect(similar.source).toBe("audiomuse");
+              expect(similar.seedTrackId).toBe(graceNote.id);
+              expect(similar.tracks.map((track) => track.title)).toEqual(["Tau Ceti Dawn"]);
+              expect(receivedAuth.every((header) => header === "Bearer am-secret-token")).toBe(
+                true,
+              );
+              expect(receivedQueries.some((q) => q.includes("item_id="))).toBe(true);
+              expect(receivedQueries.some((q) => q.includes("title=Grace+Note"))).toBe(true);
+
+              // Subsonic getSimilarSongs2 returns the same sonic radio tracks.
+              const subSimilarRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request(
+                    `http://grace.local/rest/getSimilarSongs2.view?${qs}&id=${encodeURIComponent(graceNote.id)}&count=5`,
+                  ),
+                ),
+              );
+              const subSimilarJson = (yield* Effect.promise(() => subSimilarRes.json())) as {
+                readonly "subsonic-response": {
+                  readonly status: string;
+                  readonly similarSongs2: {
+                    readonly song: ReadonlyArray<{ readonly title: string }>;
+                  };
+                };
+              };
+              expect(subSimilarJson["subsonic-response"].status).toBe("ok");
+              expect(
+                subSimilarJson["subsonic-response"].similarSongs2.song.map((s) => s.title),
+              ).toEqual(["Tau Ceti Dawn"]);
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "creates, lists, and deletes user-scoped music memories and falls back when AudioMuse is unconfigured",
+    () =>
+      Effect.acquireRelease(
+        Effect.sync(() =>
+          HttpRouter.toWebHandler(
+            makeTestHttpLayer({
+              trustProxyAuth: true,
+              devUser: Option.none(),
+            }),
+          ),
+        ),
+        (webHandler) => Effect.promise(() => webHandler.dispose()),
+      ).pipe(
+        Effect.flatMap((webHandler) =>
+          Effect.gen(function* () {
+            const danieHeaders = {
+              "remote-user": "danie",
+              "remote-name": "Daniel",
+              "remote-groups": "admins",
+            };
+            const guestHeaders = {
+              "remote-user": "katt",
+              "remote-name": "Katt",
+              "remote-groups": "music",
+            };
+
+            yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/scan", {
+                  method: "POST",
+                  headers: danieHeaders,
+                }),
+              ),
+            );
+            const tracksRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/tracks", { headers: danieHeaders }),
+              ),
+            );
+            const tracks = yield* decodeTrackSearchResponse(
+              yield* Effect.promise(() => tracksRes.json()),
+            );
+            const seed = tracks.tracks[0]!;
+
+            // Fallback similar tracks when AudioMuse URL is unset.
+            const similarRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/tracks/${seed.id}/similar`, {
+                  headers: danieHeaders,
+                }),
+              ),
+            );
+            expect(similarRes.status).toBe(200);
+            const similar = yield* decodeSimilarTracksResponse(
+              yield* Effect.promise(() => similarRes.json()),
+            );
+            expect(similar.source).toBe("fallback");
+            expect(similar.tracks.every((t) => t.id !== seed.id)).toBe(true);
+
+            // Create a memory for danie.
+            const createRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/memories", {
+                  method: "POST",
+                  headers: { ...danieHeaders, "content-type": "application/json" },
+                  body: JSON.stringify({
+                    trackId: seed.id,
+                    recognizedTitle: seed.title,
+                    recognizedArtist: seed.artist,
+                    placeLabel: "Night train to Da Nang",
+                    note: "Rain on the window",
+                    source: "playback",
+                  }),
+                }),
+              ),
+            );
+            expect(createRes.status).toBe(201);
+            const created = yield* decodeMusicMemory(yield* Effect.promise(() => createRes.json()));
+            expect(created.placeLabel).toBe("Night train to Da Nang");
+            expect(created.note).toBe("Rain on the window");
+
+            // Danie sees it; katt does not and cannot delete it.
+            const listDanie = yield* decodeMusicMemoriesResponse(
+              yield* Effect.promise(async () =>
+                (
+                  await webHandler.handler(
+                    new Request("http://grace.local/api/memories", { headers: danieHeaders }),
+                  )
+                ).json(),
+              ),
+            );
+            expect(listDanie.memories.map((m) => m.id)).toEqual([created.id]);
+
+            const listGuest = yield* decodeMusicMemoriesResponse(
+              yield* Effect.promise(async () =>
+                (
+                  await webHandler.handler(
+                    new Request("http://grace.local/api/memories", { headers: guestHeaders }),
+                  )
+                ).json(),
+              ),
+            );
+            expect(listGuest.memories).toEqual([]);
+
+            const guestDeleteRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/memories/${created.id}`, {
+                  method: "DELETE",
+                  headers: guestHeaders,
+                }),
+              ),
+            );
+            expect(guestDeleteRes.status).toBe(404);
+
+            const danieDeleteRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/memories/${created.id}`, {
+                  method: "DELETE",
+                  headers: danieHeaders,
+                }),
+              ),
+            );
+            expect(danieDeleteRes.status).toBe(204);
+
+            const afterDelete = yield* decodeMusicMemoriesResponse(
+              yield* Effect.promise(async () =>
+                (
+                  await webHandler.handler(
+                    new Request("http://grace.local/api/memories", { headers: danieHeaders }),
+                  )
+                ).json(),
+              ),
+            );
+            expect(afterDelete.memories).toEqual([]);
+          }),
+        ),
+        Effect.provide(NodeServices.layer),
+      ),
   );
 });

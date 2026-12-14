@@ -237,6 +237,10 @@ describe("@grace/server transfer budgets", () => {
               devUser: Option.some("danie"),
               scanOnStart: false,
               scanIntervalSec: 0,
+              audioMuseUrl: Option.none(),
+              audioMuseApiToken: Option.none(),
+              subsonicServiceUser: Option.none(),
+              subsonicServicePassword: Option.none(),
             }),
           ),
           Layer.provideMerge(Layer.merge(HttpServer.layerServices, NodeServices.layer)),
@@ -502,6 +506,10 @@ describe("@grace/server transfer budgets", () => {
           devUser: Option.some("danie"),
           scanOnStart: false,
           scanIntervalSec: 0,
+          audioMuseUrl: Option.none(),
+          audioMuseApiToken: Option.none(),
+          subsonicServiceUser: Option.none(),
+          subsonicServicePassword: Option.none(),
         });
 
         const routerLayer = Main.router.pipe(

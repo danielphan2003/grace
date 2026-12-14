@@ -25,6 +25,10 @@ export interface TestAppOptions {
   readonly musicDir?: string | undefined;
   readonly trustProxyAuth?: boolean | undefined;
   readonly devUser?: Option.Option<string> | undefined;
+  readonly audioMuseUrl?: Option.Option<string> | undefined;
+  readonly audioMuseApiToken?: Option.Option<string> | undefined;
+  readonly subsonicServiceUser?: Option.Option<string> | undefined;
+  readonly subsonicServicePassword?: Option.Option<string> | undefined;
 }
 
 const makeTestConfigLayer = (options: TestAppOptions = {}) =>
@@ -41,6 +45,10 @@ const makeTestConfigLayer = (options: TestAppOptions = {}) =>
     devUser: options.devUser ?? Option.some("danie"),
     scanOnStart: false,
     scanIntervalSec: 0,
+    audioMuseUrl: options.audioMuseUrl ?? Option.none(),
+    audioMuseApiToken: options.audioMuseApiToken ?? Option.none(),
+    subsonicServiceUser: options.subsonicServiceUser ?? Option.none(),
+    subsonicServicePassword: options.subsonicServicePassword ?? Option.none(),
   });
 
 const makeMemorySqliteLayer = () =>

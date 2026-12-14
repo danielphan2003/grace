@@ -1,6 +1,7 @@
 import type { Track } from "@grace/contracts";
 import {
   AudioLines,
+  BookmarkPlus,
   ChevronDown,
   Disc3,
   Download,
@@ -15,6 +16,7 @@ import {
   MoonStar,
   Palette,
   Plus,
+  Radio,
   RefreshCw,
   Signal,
   Smartphone,
@@ -268,12 +270,14 @@ export function SongActions({
   state,
   track,
   onGroup,
+  onMemory,
   close,
   select,
 }: {
   state: GracePlayerState;
   track: Track;
   onGroup: (kind: "album" | "artist", track: Track) => void;
+  onMemory: (track: Track) => void;
   close: () => void;
   select: (() => void) | undefined;
 }) {
@@ -289,6 +293,16 @@ export function SongActions({
           <small>{track.artist}</small>
         </span>
       </div>
+      <button
+        className="menu-item"
+        onClick={() => {
+          void player.startSonicRadio(track);
+          close();
+        }}
+      >
+        <Radio />
+        Start sonic radio
+      </button>
       <button
         className="menu-item"
         onClick={() => {
@@ -308,6 +322,10 @@ export function SongActions({
       >
         <ListEnd />
         Add to queue
+      </button>
+      <button className="menu-item" onClick={() => onMemory(track)}>
+        <BookmarkPlus />
+        Save memory
       </button>
       <button
         className="menu-item"
@@ -346,5 +364,69 @@ export function SongActions({
         </button>
       )}
     </>
+  );
+}
+
+export function MemoryComposer({ track, close }: { track: Track; close: () => void }) {
+  const [place, setPlace] = useState("");
+  const [note, setNote] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const submit = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (saving) return;
+    setSaving(true);
+    const trimmedPlace = place.trim();
+    const trimmedNote = note.trim();
+    const saved = await player.saveMemory({
+      trackId: track.id,
+      recognizedTitle: track.title,
+      recognizedArtist: track.artist,
+      ...(trimmedPlace.length > 0 ? { placeLabel: trimmedPlace } : {}),
+      ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
+      source: "playback",
+    });
+    setSaving(false);
+    if (saved !== null) close();
+  };
+
+  return (
+    <form className="memory-form" onSubmit={(e) => void submit(e)}>
+      <div className="device">
+        <CoverArt track={track} />
+        <span className="meta">
+          <strong>{track.title}</strong>
+          <small>{track.artist}</small>
+        </span>
+      </div>
+      <label className="memory-field">
+        <span>Place</span>
+        <input
+          type="text"
+          maxLength={120}
+          placeholder="Where were you? (optional)"
+          value={place}
+          onChange={(e) => setPlace(e.currentTarget.value)}
+        />
+      </label>
+      <label className="memory-field">
+        <span>Note</span>
+        <textarea
+          rows={3}
+          maxLength={500}
+          placeholder="What stood out? (optional)"
+          value={note}
+          onChange={(e) => setNote(e.currentTarget.value)}
+        />
+      </label>
+      <div className="memory-actions">
+        <button type="button" className="button" onClick={close}>
+          Cancel
+        </button>
+        <button type="submit" className="button glass primary" disabled={saving}>
+          {saving ? "Saving..." : "Save memory"}
+        </button>
+      </div>
+    </form>
   );
 }

@@ -54,6 +54,21 @@ internal fun JSONObject.song(): Song {
         optBoolean("hasLyrics", false), audioUpdatedAtMs)
 }
 
+internal fun JSONObject.memory(): Memory {
+    fun optionalString(name: String): String? =
+        if (isNull(name)) null else optString(name).trim().takeIf(String::isNotEmpty)
+    return Memory(
+        id = getString("id"),
+        trackId = optionalString("trackId"),
+        title = getString("recognizedTitle"),
+        artist = getString("recognizedArtist"),
+        heardAtMs = getLong("heardAtMs"),
+        place = optionalString("placeLabel"),
+        note = optionalString("note"),
+        source = optString("source", "playback")
+    )
+}
+
 internal fun parseLyrics(doc: JSONObject): List<Verse> {
     val plain = doc.optString("format") == "plain"
     return doc.getJSONArray("lines").objects().map { line ->
@@ -284,6 +299,8 @@ class Library(val app: Grace, val api: Api, val user: String) {
     var index by mutableStateOf(initialSorted.associateBy { it.id })
     var favorites by mutableStateOf(prefs.getStringSet("stars", emptySet())!!.toSet())
     var history by mutableStateOf(JSONArray(prefs.getString("recent", "[]")).strings())
+    var memories by mutableStateOf<List<Memory>>(emptyList())
+    @Volatile private var memoriesLoaded = false
     var queue by mutableStateOf(prefs.getString("queue", null)?.let(::JSONObject))
     var status by mutableStateOf("")
     var syncing by mutableStateOf(false)
@@ -2334,6 +2351,62 @@ class Library(val app: Grace, val api: Api, val user: String) {
                 socket = null
             }
         }
+    }
+
+    fun ensureMemoriesLoaded() {
+        if (memoriesLoaded) return
+        loadMemories()
+    }
+
+    fun loadMemories() {
+        scope.launch {
+            runCatching { api.memories() }
+                .onSuccess {
+                    memoriesLoaded = true
+                    memories = it
+                }
+        }
+    }
+
+    suspend fun saveMemory(song: Song, place: String, note: String): Boolean =
+        runCatching { api.saveMemory(song, place, note) }
+            .onSuccess { created ->
+                memoriesLoaded = true
+                memories = listOf(created) + memories.filterNot { it.id == created.id }
+                status = "Saved memory for ${created.title}."
+            }
+            .onFailure { status = "Could not save memory." }
+            .isSuccess
+
+    fun deleteMemory(id: String) {
+        scope.launch {
+            runCatching { api.deleteMemory(id) }
+                .onSuccess {
+                    memories = memories.filterNot { it.id == id }
+                    status = "Memory deleted."
+                }
+                .onFailure { status = "Could not delete memory." }
+        }
+    }
+
+    suspend fun similarTracks(song: Song, limit: Int = 25): Pair<String, List<Song>>? {
+        status = "Tuning sonic radio for ${song.title}..."
+        return runCatching { api.similarTracks(song.id, limit) }
+            .map { (source, fetched) ->
+                val resolved = fetched.mapNotNull { candidate ->
+                    if (candidate.id == song.id) null else index[candidate.id] ?: candidate
+                }
+                source to resolved
+            }
+            .onSuccess { (source, resolved) ->
+                status = when {
+                    resolved.isEmpty() -> "No similar songs found yet."
+                    source == "audiomuse" -> "Sonic radio queued ${resolved.size} ${if (resolved.size == 1) "song" else "songs"}."
+                    else -> "Queued ${resolved.size} similar ${if (resolved.size == 1) "song" else "songs"}."
+                }
+            }
+            .onFailure { status = "Sonic radio is unavailable right now." }
+            .getOrNull()
     }
 
     fun close() {

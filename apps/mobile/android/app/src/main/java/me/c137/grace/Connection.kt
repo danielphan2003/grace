@@ -89,6 +89,12 @@ class Api(val server: String, private val token: String, cacheDir: File? = null)
             JSONObject(it.body!!.string())
         }
     }
+    fun delete(path: String) {
+        val req = request(path).delete().build()
+        client.newCall(req).execute().use {
+            if (!it.isSuccessful && it.code != 404) throw HttpFailure(it.code)
+        }
+    }
 }
 
 // A single-use credential. Keep it out of saved state and generated toString() output.
@@ -101,6 +107,34 @@ suspend fun Api.pairDevice() = withContext(Dispatchers.IO) {
     require(code.isNotBlank() && uri.scheme == "grace" && uri.host == "pair" &&
         uri.getQueryParameter("code") == code && uri.getQueryParameter("server")?.let(::serverUrl) == server)
     PairingCode(code, uri.toString(), issued.getLong("expiresAtMs"))
+}
+
+suspend fun Api.similarTracks(songId: String, limit: Int = 25): Pair<String, List<Song>> = withContext(Dispatchers.IO) {
+    val res = call("tracks/${Uri.encode(songId)}/similar?limit=$limit")
+    val source = res.optString("source", "fallback")
+    val tracks = res.optJSONArray("tracks")?.objects().orEmpty().map(JSONObject::song)
+    source to tracks
+}
+
+suspend fun Api.memories(): List<Memory> = withContext(Dispatchers.IO) {
+    val res = call("memories")
+    res.optJSONArray("memories")?.objects().orEmpty().map(JSONObject::memory)
+}
+
+suspend fun Api.saveMemory(song: Song, place: String?, note: String?): Memory = withContext(Dispatchers.IO) {
+    val body = JSONObject().apply {
+        put("trackId", song.id)
+        put("recognizedTitle", song.title)
+        put("recognizedArtist", song.artist)
+        place?.trim()?.takeIf(String::isNotEmpty)?.let { put("placeLabel", it) }
+        note?.trim()?.takeIf(String::isNotEmpty)?.let { put("note", it) }
+        put("source", "playback")
+    }
+    call("memories", body).memory()
+}
+
+suspend fun Api.deleteMemory(id: String) = withContext(Dispatchers.IO) {
+    delete("memories/${Uri.encode(id)}")
 }
 
 // Only ciphertext lives in preferences. A restore without the device key requires sign-in.

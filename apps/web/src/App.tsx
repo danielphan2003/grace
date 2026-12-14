@@ -7,7 +7,7 @@ import { Listen, type Layer } from "./components/Listen.tsx";
 import { Menu } from "./components/Menu.tsx";
 import { usePalette } from "./components/Palette.ts";
 import { PairMobile } from "./components/PairMobile.tsx";
-import { Settings, SongActions } from "./components/Settings.tsx";
+import { MemoryComposer, Settings, SongActions } from "./components/Settings.tsx";
 import { getMobileViewportSnapshot, subscribeMobileViewport } from "./lib/viewport.ts";
 
 interface Navigation {
@@ -23,6 +23,7 @@ interface Navigation {
 type Panel = { anchor: HTMLElement } & (
   | { kind: "sort" | "settings" | "pair" }
   | { kind: "song"; track: Track; selectable: boolean }
+  | { kind: "memory"; track: Track }
 );
 const filterKey = "grace:library:filter",
   sortKey = "grace:library:sort";
@@ -260,23 +261,28 @@ export function App() {
           title={
             panel.kind === "song"
               ? "Track actions"
-              : panel.kind === "sort"
-                ? "Sort library"
-                : panel.kind === "pair"
-                  ? "Device approval"
-                  : "Playback settings"
+              : panel.kind === "memory"
+                ? "Save memory"
+                : panel.kind === "sort"
+                  ? "Sort library"
+                  : panel.kind === "pair"
+                    ? "Device approval"
+                    : "Playback settings"
           }
         >
           {panel.kind === "settings" ? (
             <Settings state={state} pair={() => setPanel({ kind: "pair", anchor: panel.anchor })} />
           ) : panel.kind === "pair" ? (
             <PairMobile />
+          ) : panel.kind === "memory" ? (
+            <MemoryComposer track={panel.track} close={close} />
           ) : panel.kind === "song" ? (
             <SongActions
               state={state}
               track={panel.track}
               close={close}
               onGroup={openGroup}
+              onMemory={(item) => setPanel({ kind: "memory", track: item, anchor: panel.anchor })}
               select={panel.selectable ? () => toggle(panel.track.id) : undefined}
             />
           ) : (

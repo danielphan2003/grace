@@ -30,7 +30,7 @@ class VisualTest {
     @get:Rule val ui = createAndroidComposeRule<androidx.activity.ComponentActivity>()
 
     private val routes = listOf("Library", "Now Playing", "Queue", "Lyrics", "Albums", "Songs",
-        "Offline", "Playback settings", "Track actions", "Sort", "Search", "Album", "Artist")
+        "Offline", "Memories", "Playback settings", "Track actions", "Sort", "Search", "Album", "Artist")
     private val songs = listOf(
         "Midnight Sun" to "Aoi Takahashi",
         "Mùa hạ còn vương trên những mái nhà" to "Nguyễn Minh Anh",
@@ -75,9 +75,15 @@ class VisualTest {
         { removed = it }, { nextSong = it }, {}, {}, {}, {}, {}, {}, {}, {}, image = { _, _ -> })
     private data class Frame(val route: String, val variant: Int)
 
+    private val sampleMemories = listOf(
+        Memory("mem_1", "0", "Midnight Sun", "Aoi Takahashi", 1_733_900_000_000L, "Old quarter cafe", "Warm tube amp while it rained outside", "playback"),
+        Memory("mem_2", "1", "Mùa hạ còn vương trên những mái nhà", "Nguyễn Minh Anh", 1_733_800_000_000L, "Da Nang night train", null, "playback")
+    )
+
     private fun sample(index: Int = 0, playing: Boolean = false) = ScreenState(
         songs, songs, index, playing, setOf("0", "1", "2", "3"), setOf("0", "3"), listOf("1"), emptyMap(),
-        false, "", "", "https://music.example.org", "Track", 1f, 30, activeGainDb = -6.2
+        false, "", "", "https://music.example.org", "Track", 1f, 30, activeGainDb = -6.2,
+        memories = sampleMemories
     )
 
     private fun preferences(name: String = "library") = LibraryPreferences(ui.activity.getSharedPreferences(name, 0))

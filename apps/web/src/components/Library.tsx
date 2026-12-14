@@ -97,7 +97,9 @@ function libraryRows({ state, tab, sort, group, query }: Props, searching: boole
     rows = [...byAlbum.values()];
   } else if (tab === "Songs") rows = [...tracks];
   else if (tab === "Memories") rows = [];
-  else rows = tracks.filter((t) => (tab === "Offline" ? pinned : favoriteIds).has(t.id));
+  else if (tab === "Offline") {
+    rows = tracks.filter((t) => pinned.has(t.id) || state.pinning.has(t.id));
+  } else rows = tracks.filter((t) => favoriteIds.has(t.id));
   const title = albums ? "album" : "title";
   return rows.sort((a, b) => {
     if (sort === "Newest") return newest(a, b);
@@ -229,6 +231,28 @@ export function Library(props: Props) {
   const offline = root && tab === "Offline";
   const activeOfflinePolicy =
     OFFLINE_POLICIES.find((p) => p.id === state.offlinePolicy) ?? OFFLINE_POLICIES[3]!;
+  const offlineProgress = state.offlineProgress;
+  const downloadingOffline = offlineProgress.active || state.pinning.size > 0;
+  const offlineBannerTitle =
+    offlineProgress.active && offlineProgress.total > 0
+      ? `Downloading offline · ${offlineProgress.completed} / ${offlineProgress.total}`
+      : state.pinning.size > 0
+        ? `Downloading offline · ${state.pinning.size} ${state.pinning.size === 1 ? "song" : "songs"}`
+        : `Offline policy · ${activeOfflinePolicy.label}`;
+  const offlineBannerSummary =
+    offlineProgress.active && offlineProgress.total > 0
+      ? offlineProgress.currentTitle || activeOfflinePolicy.label
+      : state.pinning.size > 0
+        ? `${activeOfflinePolicy.label} · ${activeOfflinePolicy.summary}`
+        : state.offlinePolicy !== "custom" && offlineProgress.total > 0
+          ? offlineProgress.failed > 0
+            ? `${offlineProgress.completed} of ${offlineProgress.total} saved · ${offlineProgress.failed} failed, tap to retry`
+            : `All ${offlineProgress.total} ${offlineProgress.total === 1 ? "song" : "songs"} saved offline`
+          : activeOfflinePolicy.summary;
+  const offlineBannerPercent =
+    offlineProgress.active && offlineProgress.total > 0
+      ? Math.min(100, Math.round((offlineProgress.completed / offlineProgress.total) * 100))
+      : null;
   const memoriesTab = root && tab === "Memories";
   const recent = searching && !query.trim();
   const list = libraryRows(props, searching);
@@ -375,6 +399,9 @@ export function Library(props: Props) {
               }}
             >
               {value}
+              {value === "Offline" && downloadingOffline && (
+                <span className="tab-dot" aria-hidden="true" />
+              )}
             </button>
           ))}
         </div>
@@ -462,12 +489,26 @@ export function Library(props: Props) {
                   aria-haspopup="dialog"
                   onClick={(e) => onOfflinePolicy(e.currentTarget)}
                 >
-                  <Download className="policy-icon" />
-                  <span className="meta">
-                    <strong>Offline policy · {activeOfflinePolicy.label}</strong>
-                    <small>{activeOfflinePolicy.summary}</small>
+                  <span className="policy-banner-top">
+                    <Download className="policy-icon" />
+                    <span className="meta">
+                      <strong>{offlineBannerTitle}</strong>
+                      <small>{offlineBannerSummary}</small>
+                    </span>
+                    <ChevronRight className="policy-chevron" />
                   </span>
-                  <ChevronRight className="policy-chevron" />
+                  {downloadingOffline && (
+                    <span className="policy-progress" aria-hidden="true">
+                      <span
+                        className={offlineBannerPercent === null ? "indeterminate" : undefined}
+                        style={
+                          offlineBannerPercent !== null
+                            ? { width: offlineBannerPercent + "%" }
+                            : undefined
+                        }
+                      />
+                    </span>
+                  )}
                 </button>
               )}
               {!list.length ? (
@@ -510,6 +551,7 @@ export function Library(props: Props) {
               );
             const current = state.currentTrack?.id === t.id;
             const pinned = state.pinned.has(t.id);
+            const pinning = state.pinning.has(t.id);
             const favorite = state.favoriteIds.has(t.id);
             return (
               <div className={"row" + (current ? " active" : "")} key={t.id} data-index={i}>
@@ -526,7 +568,7 @@ export function Library(props: Props) {
                   <CoverArt track={t} />
                   <span className="meta">
                     <strong>{t.title}</strong>
-                    <small>{t.artist}</small>
+                    <small>{pinning ? "Saving…" : t.artist}</small>
                   </span>
                   <span className="end">
                     {pinned && <CheckCircle2 className="pinned" aria-label="Pinned offline" />}

@@ -113,7 +113,12 @@ internal fun TrackDuration(song: Song) {
 }
 
 @Composable
-private fun LibraryHeader(prefs: LibraryPreferences, actions: Actions, show: (Panel) -> Unit) {
+private fun LibraryHeader(
+    prefs: LibraryPreferences,
+    actions: Actions,
+    downloadingOffline: Boolean,
+    show: (Panel) -> Unit
+) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val scaled = LocalDensity.current.fontScale > 1.15f
         val narrow = maxWidth < 360.dp
@@ -156,14 +161,22 @@ private fun LibraryHeader(prefs: LibraryPreferences, actions: Actions, show: (Pa
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            filter.name,
-                            fontSize = if (narrow) 13.sp else 14.sp,
-                            lineHeight = 20.sp,
-                            maxLines = 1,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
-                            color = if (active) colors.onSecondaryContainer else colors.onSurfaceVariant
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                filter.name,
+                                fontSize = if (narrow) 13.sp else 14.sp,
+                                lineHeight = 20.sp,
+                                maxLines = 1,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+                                color = if (active) colors.onSecondaryContainer else colors.onSurfaceVariant
+                            )
+                            if (filter == LibraryFilter.Offline && downloadingOffline) {
+                                Spacer(Modifier.size(7.dp).background(colors.primary, CircleShape))
+                            }
+                        }
                     }
                 }
             }
@@ -259,10 +272,14 @@ fun CollectionContent(
     LaunchedEffect(tab, sort, query) {
         if (albums) grid.scrollToItem(0) else list.scrollToItem(0)
     }
+    val activeDownloads = remember(state.transfers) {
+        state.transfers.values.count { it.startsWith("Saving") }
+    }
+    val downloadingOffline = state.offlineProgress.active || activeDownloads > 0
     Column(Modifier.fillMaxSize()) {
         when {
             search -> SearchHeader(actions, query) { query = it }
-            library -> LibraryHeader(prefs, actions, show)
+            library -> LibraryHeader(prefs, actions, downloadingOffline, show)
             else -> Row(Modifier.fillMaxWidth().padding(horizontal = ControlGutter, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Glyph(Icons.AutoMirrored.Rounded.ArrowBack, "Back", click = actions.back)
@@ -316,7 +333,9 @@ fun CollectionContent(
                         Modifier.padding(horizontal = 12.dp, vertical = 10.dp), 19)
                 }
                 if (offline) item {
-                    OfflinePolicyBanner(state.offlinePolicy) { show(Panel.OfflinePolicy) }
+                    OfflinePolicyBanner(state.offlinePolicy, state.offlineProgress, activeDownloads) {
+                        show(Panel.OfflinePolicy)
+                    }
                 }
                 if (album && detail != null && songs.isNotEmpty()) item {
                     Box(Modifier.padding(horizontal = 12.dp)) {
@@ -442,39 +461,94 @@ private fun MemoryCard(
 }
 
 @Composable
-private fun OfflinePolicyBanner(policy: OfflinePolicy, click: () -> Unit) {
-    Row(
+private fun OfflinePolicyBanner(
+    policy: OfflinePolicy,
+    progress: OfflineProgress,
+    activeTransfers: Int,
+    click: () -> Unit
+) {
+    val isDownloading = progress.active && progress.total > 0
+    val title = when {
+        isDownloading -> "Downloading offline · ${progress.completed} / ${progress.total}"
+        activeTransfers > 0 -> "Downloading offline · $activeTransfers ${if (activeTransfers == 1) "song" else "songs"}"
+        else -> "Offline policy · ${policy.label}"
+    }
+    val subtitle = when {
+        isDownloading -> {
+            val pct = progress.currentPercent
+            when {
+                progress.currentTitle.isNotBlank() && pct in 0..100 -> "${progress.currentTitle} · $pct%"
+                progress.currentTitle.isNotBlank() -> progress.currentTitle
+                else -> policy.label
+            }
+        }
+        activeTransfers > 0 -> "${policy.label} · ${policy.summary}"
+        policy != OfflinePolicy.Custom && progress.total > 0 && progress.failed > 0 ->
+            "${progress.completed} of ${progress.total} saved · ${progress.failed} failed, tap to retry"
+        policy != OfflinePolicy.Custom && progress.total > 0 ->
+            "All ${progress.total} ${if (progress.total == 1) "song" else "songs"} saved offline"
+        else -> policy.summary
+    }
+    val fraction = if (isDownloading) {
+        val partial = progress.currentPercent.coerceIn(0, 100) / 100f
+        ((progress.completed + partial) / progress.total.coerceAtLeast(1)).coerceIn(0f, 1f)
+    } else null
+
+    Column(
         Modifier.fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 6.dp)
-            .heightIn(min = 56.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(colors.surfaceVariant.copy(alpha = .68f))
             .clickable(role = Role.Button, onClickLabel = "Change offline policy", onClick = click)
             .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Icon(Icons.Rounded.OfflinePin, null, Modifier.size(ActionIconSize), tint = colors.primary)
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                "Offline policy · ${policy.label}",
-                fontSize = 14.sp,
-                lineHeight = 19.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = colors.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 38.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                if (isDownloading || activeTransfers > 0) Icons.Rounded.Downloading else Icons.Rounded.OfflinePin,
+                null,
+                Modifier.size(ActionIconSize),
+                tint = colors.primary
             )
-            Text(
-                policy.summary,
-                fontSize = 12.sp,
-                lineHeight = 16.sp,
-                color = colors.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    title,
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    subtitle,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Icon(Icons.Rounded.ChevronRight, null, Modifier.size(ActionIconSize), tint = colors.onSurfaceVariant)
+        }
+        if (fraction != null) {
+            LinearProgressIndicator(
+                progress = { fraction },
+                modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                color = colors.primary,
+                trackColor = colors.onSurface.copy(alpha = .12f)
+            )
+        } else if (activeTransfers > 0) {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                color = colors.primary,
+                trackColor = colors.onSurface.copy(alpha = .12f)
             )
         }
-        Icon(Icons.Rounded.ChevronRight, null, Modifier.size(ActionIconSize), tint = colors.onSurfaceVariant)
     }
 }
 
@@ -572,10 +646,31 @@ private fun SongRow(s: Song, state: ScreenState, actions: Actions, show: (Panel)
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Cover(actions, s, Modifier.size(48.dp))
-            Titles(s.title, state.transfers[s.id] ?: s.artist, Modifier.weight(1f), active, if (scaled) 2 else 1)
-            if (s.id in state.pins) Icon(Icons.Rounded.OfflinePin, "Pinned offline", Modifier.size(InlineIconSize), tint = colors.primary)
+            val transfer = state.transfers[s.id]
+            val saving = transfer?.startsWith("Saving") == true
+            Titles(s.title, transfer ?: s.artist, Modifier.weight(1f), active, if (scaled) 2 else 1)
+            if (saving) {
+                val pct = transfer.substringAfter("· ", "").removeSuffix("%").toIntOrNull()
+                if (pct != null) {
+                    CircularProgressIndicator(
+                        progress = { (pct / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier.size(InlineIconSize),
+                        strokeWidth = 2.dp,
+                        color = colors.primary,
+                        trackColor = colors.onSurface.copy(alpha = .14f)
+                    )
+                } else {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(InlineIconSize),
+                        strokeWidth = 2.dp,
+                        color = colors.primary
+                    )
+                }
+            } else if (s.id in state.pins) {
+                Icon(Icons.Rounded.OfflinePin, "Pinned offline", Modifier.size(InlineIconSize), tint = colors.primary)
+            }
             if (active && state.playing) Icon(Icons.Rounded.GraphicEq, "Playing", Modifier.size(InlineIconSize), tint = colors.primary)
-            else if (!scaled) TrackDuration(s)
+            else if (!scaled && !saving) TrackDuration(s)
         }
         FavoriteHeartButton(
             favorite = favorite,

@@ -235,7 +235,11 @@ export function Settings({
       <button className="menu-item" onClick={onOfflinePolicy}>
         <Download />
         Offline downloads
-        <span className="value truncate">{activePolicy.label}</span>
+        <span className="value truncate">
+          {state.offlineProgress.active && state.offlineProgress.total > 0
+            ? `${state.offlineProgress.completed} / ${state.offlineProgress.total}`
+            : activePolicy.label}
+        </span>
       </button>
       <Setting icon={MessageSquareText} name="Lyrics" value={prefs.fontSizePx + " px"}>
         <button

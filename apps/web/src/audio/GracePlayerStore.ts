@@ -376,6 +376,22 @@ export interface LyricsDisplayPrefs {
   readonly autoScroll: boolean;
 }
 
+export interface OfflineProgress {
+  readonly active: boolean;
+  readonly completed: number;
+  readonly total: number;
+  readonly currentTitle: string;
+  readonly failed: number;
+}
+
+const IDLE_OFFLINE_PROGRESS: OfflineProgress = {
+  active: false,
+  completed: 0,
+  total: 0,
+  currentTitle: "",
+  failed: 0,
+};
+
 export interface GracePlayerState {
   readonly tracks: ReadonlyArray<Track>;
 
@@ -411,6 +427,7 @@ export interface GracePlayerState {
   readonly statusMessage: string | null;
   readonly cellularLossless: boolean;
   readonly offlinePolicy: OfflinePolicy;
+  readonly offlineProgress: OfflineProgress;
   readonly searchIndex: ReadonlyMap<TrackId, string>;
 }
 
@@ -557,6 +574,7 @@ export class GracePlayerStore {
       statusMessage: null,
       cellularLossless: readPersistedCellularLossless(),
       offlinePolicy: readPersistedOfflinePolicy(),
+      offlineProgress: IDLE_OFFLINE_PROGRESS,
       searchIndex: new Map<TrackId, string>(),
     };
   }
@@ -621,16 +639,16 @@ export class GracePlayerStore {
   }
 
   setOfflinePolicy(policy: OfflinePolicy): void {
-    if (this.state.offlinePolicy === policy) return;
+    const same = this.state.offlinePolicy === policy;
     writePersistedOfflinePolicy(policy);
     if (policy === "custom") {
       this.policyReconcileEpoch += 1;
       this.policyManagedPinIds.clear();
       writePersistedPolicyPins(this.policyManagedPinIds);
-      this.setState({ offlinePolicy: policy });
+      this.setState({ offlinePolicy: policy, offlineProgress: IDLE_OFFLINE_PROGRESS });
       return;
     }
-    this.setState({ offlinePolicy: policy });
+    if (!same) this.setState({ offlinePolicy: policy });
     void this.reconcileOfflinePolicy();
   }
 
@@ -672,27 +690,98 @@ export class GracePlayerStore {
     }
     if (managedChanged) writePersistedPolicyPins(this.policyManagedPinIds);
 
-    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    const total = desired.size;
+    let completed = 0;
+    const pending: Array<Track> = [];
     for (const id of desired) {
+      if (this.state.pinned.has(id)) {
+        completed += 1;
+      } else {
+        const track = byId.get(id);
+        if (track) pending.push(track);
+      }
+    }
+    if (pending.length === 0) {
+      this.setState({
+        offlineProgress: { active: false, completed, total, currentTitle: "", failed: 0 },
+      });
+      return;
+    }
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      this.setState({
+        offlineProgress: {
+          active: false,
+          completed,
+          total,
+          currentTitle: "",
+          failed: pending.length,
+        },
+      });
+      return;
+    }
+
+    let failed = 0;
+    this.setState({
+      offlineProgress: {
+        active: true,
+        completed,
+        total,
+        currentTitle: pending[0]!.title,
+        failed: 0,
+      },
+    });
+    for (const track of pending) {
       if (epoch !== this.policyReconcileEpoch || this.state.offlinePolicy !== policy) return;
-      if (this.state.pinned.has(id) || this.state.pinning.has(id)) continue;
-      const track = byId.get(id);
-      if (!track) continue;
-      this.setState({ pinning: new Set(this.state.pinning).add(id) });
+      if (this.state.pinned.has(track.id) || this.state.pinning.has(track.id)) continue;
+      this.setState({
+        pinning: new Set(this.state.pinning).add(track.id),
+        offlineProgress: {
+          active: true,
+          completed,
+          total,
+          currentTitle: track.title,
+          failed,
+        },
+      });
       try {
         await this.cache.setPinned(track, true);
         const nextPinned = new Set(this.state.pinned);
-        nextPinned.add(id);
-        this.policyManagedPinIds.add(id);
+        nextPinned.add(track.id);
+        this.policyManagedPinIds.add(track.id);
         writePersistedPolicyPins(this.policyManagedPinIds);
-        this.setState({ pinned: nextPinned });
+        completed += 1;
+        this.setState({
+          pinned: nextPinned,
+          offlineProgress: {
+            active: completed + failed < total,
+            completed,
+            total,
+            currentTitle: track.title,
+            failed,
+          },
+        });
       } catch {
+        failed += 1;
+        this.setState({
+          offlineProgress: {
+            active: false,
+            completed,
+            total,
+            currentTitle: track.title,
+            failed,
+          },
+        });
         break;
       } finally {
         const nextPinning = new Set(this.state.pinning);
-        nextPinning.delete(id);
+        nextPinning.delete(track.id);
         this.setState({ pinning: nextPinning });
       }
+    }
+    if (epoch === this.policyReconcileEpoch && this.state.offlinePolicy === policy) {
+      this.setState({
+        offlineProgress: { active: false, completed, total, currentTitle: "", failed },
+      });
     }
   }
 
@@ -1913,13 +2002,34 @@ export class GracePlayerStore {
     return undefined;
   }
 
+  private queueTrackAtOffset(
+    queue: ReadonlyArray<Track>,
+    index: number,
+    offset: number,
+  ): Track | undefined {
+    if (queue.length === 0) return undefined;
+    const target = index + offset;
+    if (target >= 0 && target < queue.length) return queue[target];
+    if (this.state.repeatMode === "all" && queue.length > 1) {
+      return queue[((target % queue.length) + queue.length) % queue.length];
+    }
+    return undefined;
+  }
+
   private prewarmAdjacentMedia(index: number): void {
     const queue = this.state.queue;
-    const prev = index > 0 ? queue[index - 1] : undefined;
-    const next = this.getNextUpcomingTrack(queue, index);
+    const current = queue[index];
+    const neighbors = [
+      this.queueTrackAtOffset(queue, index, 1),
+      this.queueTrackAtOffset(queue, index, 2),
+      this.queueTrackAtOffset(queue, index, 3),
+      this.queueTrackAtOffset(queue, index, -1),
+    ];
     if (typeof Image !== "undefined") {
-      for (const neighbor of [prev, next]) {
-        if (neighbor?.coverHash) {
+      const seen = new Set<string>();
+      for (const neighbor of neighbors) {
+        if (neighbor?.coverHash && !seen.has(neighbor.coverHash)) {
+          seen.add(neighbor.coverHash);
           const img = new Image();
           img.decoding = "async";
           img.src = `/api/covers/${encodeURIComponent(neighbor.coverHash)}?w=512`;
@@ -1927,17 +2037,23 @@ export class GracePlayerStore {
       }
     }
     if (
-      next &&
       typeof navigator !== "undefined" &&
       navigator.onLine !== false &&
       getNetworkProfile() === "cellular" &&
-      !this.state.cellularLossless &&
-      !this.state.pinned.has(next.id) &&
-      !this.cache.isCached(next.id)
+      !this.state.cellularLossless
     ) {
-      void fetch(`/api/tracks/${encodeURIComponent(next.id)}/prewarm?format=opus&bitrate=160`, {
-        method: "POST",
-      }).catch(() => undefined);
+      for (const next of neighbors.slice(0, 2)) {
+        if (
+          next &&
+          next.id !== current?.id &&
+          !this.state.pinned.has(next.id) &&
+          !this.cache.isCached(next.id)
+        ) {
+          void fetch(`/api/tracks/${encodeURIComponent(next.id)}/prewarm?format=opus&bitrate=160`, {
+            method: "POST",
+          }).catch(() => undefined);
+        }
+      }
     }
   }
 

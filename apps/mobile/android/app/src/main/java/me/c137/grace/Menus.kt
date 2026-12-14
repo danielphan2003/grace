@@ -307,7 +307,12 @@ private fun PlaybackOptions(state: ScreenState, actions: Actions, show: (Panel) 
     }
     Entry("Cellular lossless", Icons.Rounded.SignalCellularAlt, if (state.cellularLossless) "On" else "Off",
         state.cellularLossless) { actions.changeCellularLossless(!state.cellularLossless) }
-    Entry("Offline downloads", Icons.Rounded.OfflinePin, state.offlinePolicy.label) {
+    val offlineSummary = if (state.offlineProgress.active && state.offlineProgress.total > 0) {
+        "${state.offlineProgress.completed} / ${state.offlineProgress.total}"
+    } else {
+        state.offlinePolicy.label
+    }
+    Entry("Offline downloads", Icons.Rounded.OfflinePin, offlineSummary) {
         show(Panel.OfflinePolicy)
     }
     val appearanceLabel = state.appearance.replaceFirstChar(Char::uppercase)

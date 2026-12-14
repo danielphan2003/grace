@@ -118,6 +118,7 @@ class Playback : MediaSessionService(), Player.Listener {
                 loadingQueue = false
             }
             checkpoint()
+            prewarmNeighbors(current, warmAudio = playing)
             return
         }
         load(listOf(seed) + similar, 0)
@@ -148,6 +149,7 @@ class Playback : MediaSessionService(), Player.Listener {
             loadingQueue = false
         }
         checkpoint()
+        prewarmNeighbors(current, warmAudio = playing)
     }
 
     fun clearQueue() {
@@ -860,33 +862,48 @@ class Playback : MediaSessionService(), Player.Listener {
         prewarmNeighbors(index, warmAudio = play)
     }
 
+    private fun queueSongAtOffset(activeIndex: Int, offset: Int): Song? {
+        if (queue.isEmpty()) return null
+        val target = activeIndex + offset
+        return when {
+            target in queue.indices -> queue[target]
+            player.repeatMode == Player.REPEAT_MODE_ALL && queue.size > 1 -> queue[target.mod(queue.size)]
+            else -> null
+        }
+    }
+
     private fun prewarmNeighbors(activeIndex: Int, warmAudio: Boolean) {
         if (!ready || !::lib.isInitialized || activeIndex !in queue.indices) return
         val currentSong = queue[activeIndex]
-        val nextSong = queue.getOrNull(activeIndex + 1)
-            ?: if (player.repeatMode == Player.REPEAT_MODE_ALL && queue.size > 1) queue.first() else null
-        val prevSong = queue.getOrNull(activeIndex - 1)
-        lib.prefetchCovers(listOfNotNull(currentSong, nextSong, prevSong))
+        val next1 = queueSongAtOffset(activeIndex, 1)
+        val next2 = queueSongAtOffset(activeIndex, 2)
+        val next3 = queueSongAtOffset(activeIndex, 3)
+        val prev1 = queueSongAtOffset(activeIndex, -1)
+        lib.prefetchCovers(listOfNotNull(currentSong, next1, next2, next3, prev1))
         prewarmJob?.cancel()
         prewarmJob = null
-        if (!warmAudio || nextSong == null || nextSong.id == currentSong.id) return
-        if (nextSong.id in lib.pins && lib.file(nextSong.id).isFile) return
+        if (!warmAudio || next1 == null || next1.id == currentSong.id) return
         val activeCache = cache ?: return
         val factory = cacheFactory ?: return
         prewarmJob = scope.launch(Dispatchers.IO) {
-            delay(150L)
+            delay(120L)
             val metered = lib.app.isNetworkMetered() && !lib.cellularLossless
-            if (metered) {
-                lib.api.prewarm(nextSong.id, lib.cellularProfile.format, lib.cellularProfile.bitrateKbps)
-                return@launch
+            val upcoming = listOfNotNull(next1, next2).distinctBy { it.id }.filter { it.id != currentSong.id }
+            for (candidate in upcoming) {
+                if (candidate.id in lib.pins && lib.file(candidate.id).isFile) continue
+                if (metered) {
+                    lib.api.prewarm(candidate.id, lib.cellularProfile.format, lib.cellularProfile.bitrateKbps)
+                } else {
+                    lib.api.prewarm(candidate.id)
+                }
             }
-            lib.api.prewarm(nextSong.id)
-            val cacheKey = lib.losslessCacheKey(nextSong)
+            if (metered || (next1.id in lib.pins && lib.file(next1.id).isFile)) return@launch
+            val cacheKey = lib.losslessCacheKey(next1)
             val prewarmBytes = 256L * 1024L
-            val targetBytes = if (nextSong.bytes > 0L) minOf(nextSong.bytes, prewarmBytes) else prewarmBytes
+            val targetBytes = if (next1.bytes > 0L) minOf(next1.bytes, prewarmBytes) else prewarmBytes
             if (activeCache.isCached(cacheKey, 0L, targetBytes)) return@launch
             val spec = DataSpec.Builder()
-                .setUri(Uri.parse(lib.stream(nextSong.id, metered = false)))
+                .setUri(Uri.parse(lib.stream(next1.id, metered = false)))
                 .setKey(cacheKey)
                 .setPosition(0L)
                 .setLength(targetBytes)
@@ -946,6 +963,7 @@ class Playback : MediaSessionService(), Player.Listener {
         current = player.currentMediaItemIndex
         recorded = resolveMovedRecorded(recorded, current)
         checkpoint()
+        prewarmNeighbors(current, warmAudio = playing)
     }
 
     fun remove(index: Int) {
@@ -957,6 +975,7 @@ class Playback : MediaSessionService(), Player.Listener {
             recorded -= 1
         }
         checkpoint()
+        prewarmNeighbors(current, warmAudio = playing)
     }
 
     fun next(s: Song) {
@@ -973,6 +992,7 @@ class Playback : MediaSessionService(), Player.Listener {
             updateOffload()
         }
         checkpoint()
+        prewarmNeighbors(current, warmAudio = playing)
     }
 
     private fun queueSnapshot(): JSONObject = json(

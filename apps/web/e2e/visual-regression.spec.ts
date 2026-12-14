@@ -165,7 +165,7 @@ describe.skipIf(!artifactsReady)(
 
         const rows = page.locator(".row");
         await rows.first().waitFor({ state: "visible" });
-        const actionButtons = page.locator(".row button.icon");
+        const actionButtons = page.locator(".row button.icon[aria-haspopup='dialog']");
         const count = await actionButtons.count();
         expect(count).toBeGreaterThan(0);
 
@@ -173,12 +173,16 @@ describe.skipIf(!artifactsReady)(
           const row = rows.nth(idx);
           const title = (await row.locator(".meta strong").textContent())?.trim() ?? "";
           const artist = (await row.locator(".meta small").textContent())?.trim() ?? "";
-          const actionLabel = await row.locator("button.icon").getAttribute("aria-label");
+          const actionLabel = await row
+            .locator("button.icon[aria-haspopup='dialog']")
+            .getAttribute("aria-label");
           expect(actionLabel).toBe(`More actions for ${title} by ${artist}`);
+          const heartLabel = await row.locator("button.row-heart").getAttribute("aria-label");
+          expect(heartLabel).toContain(title);
         }
 
         const firstRow = rows.first();
-        await firstRow.locator("button.icon").click();
+        await firstRow.locator("button.icon[aria-haspopup='dialog']").click();
         await page.getByRole("button", { name: "Pin offline" }).click();
         await firstRow.locator('[aria-label="Pinned offline"]').waitFor({ state: "visible" });
         await page

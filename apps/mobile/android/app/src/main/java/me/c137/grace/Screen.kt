@@ -24,6 +24,7 @@ data class ScreenState(
     val server: String, val gain: String, val speed: Float, val sleep: Int,
     val appearance: String = "system", val cellularLossless: Boolean = false,
     val offlinePolicy: OfflinePolicy = OfflinePolicy.Custom,
+    val offlineProgress: OfflineProgress = OfflineProgress(),
     val activeGainDb: Double? = null, val lyricsOffsetMs: Int = 0, val resolvedDurationMs: Long = 0L,
     val shuffled: Boolean = false, val repeatMode: Int = Player.REPEAT_MODE_OFF,
     val memories: List<Memory> = emptyList()
@@ -75,7 +76,7 @@ fun Route(lib: Library, p: Playback, nav: NavHostController, route: String, deta
         transfers = lib.transfers.toMap(), syncing = lib.syncing, status = lib.status, problem = p.problem,
         server = lib.api.server, gain = p.gain, speed = p.speed, sleep = p.sleep,
         appearance = lib.appearance, cellularLossless = lib.cellularLossless,
-        offlinePolicy = lib.offlinePolicy,
+        offlinePolicy = lib.offlinePolicy, offlineProgress = lib.offlineProgress,
         activeGainDb = p.activeGainDb(), lyricsOffsetMs = p.lyricsOffsetMs,
         resolvedDurationMs = p.resolvedDurationMs, shuffled = p.shuffled, repeatMode = repeatMode,
         memories = lib.memories

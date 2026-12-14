@@ -18,13 +18,21 @@ export function Queue({
 }) {
   const first = state.queueIndex + 1;
   const rows = state.queue.slice(first);
+  const duration = rows.reduce((total, track) => total + track.durationMs, 0);
+  const minutes = Math.floor(duration / 60_000);
   const [action, setAction] = useState<{
     index: number;
     anchor: HTMLElement;
     queue: readonly Track[];
   } | null>(null);
   const [announcement, say] = useState("");
-  const drag = useRef<{ y: number; row: HTMLElement; offset: number; id: number } | null>(null);
+  const drag = useRef<{
+    y: number;
+    row: HTMLElement;
+    unit: number;
+    offset: number;
+    id: number;
+  } | null>(null);
   const moved = useRef(false);
   const close = () => setAction(null);
   const move = (from: number, to: number) => {
@@ -34,9 +42,9 @@ export function Queue({
     say("Moved " + track.title + " to position " + (to - first + 1) + " of " + rows.length);
     close();
   };
-  const finish = (index: number, cancel = false) => {
+  const finish = (index: number, pointerId: number, cancel = false) => {
     const d = drag.current;
-    if (!d) return;
+    if (!d || d.id !== pointerId) return;
     d.row.style.removeProperty("transform");
     d.row.classList.remove("moving");
     drag.current = null;
@@ -49,7 +57,9 @@ export function Queue({
         <h2>Up next</h2>
         <small>
           {rows.length} {rows.length === 1 ? "track" : "tracks"} ·{" "}
-          {formatDuration(rows.reduce((n, t) => n + t.durationMs, 0))}
+          {minutes >= 60
+            ? Math.floor(minutes / 60) + " hr " + (minutes % 60) + " min"
+            : formatDuration(duration)}
         </small>
       </div>
       <div className="sr-only" aria-live="polite">
@@ -101,13 +111,15 @@ export function Queue({
                   }
                 }}
                 onPointerDown={(e) => {
-                  if (e.button !== 0 || !e.isPrimary) return;
+                  if (e.button !== 0 || !e.isPrimary || drag.current) return;
                   moved.current = false;
                   e.currentTarget.setPointerCapture(e.pointerId);
+                  const row = e.currentTarget.parentElement!;
                   drag.current = {
                     id: e.pointerId,
                     y: e.clientY,
-                    row: e.currentTarget.parentElement!,
+                    row,
+                    unit: row.offsetHeight,
                     offset: 0,
                   };
                 }}
@@ -117,14 +129,15 @@ export function Queue({
                   const delta = e.clientY - d.y;
                   if (Math.abs(delta) < 5 && !moved.current) return;
                   moved.current = true;
-                  const unit = d.row.offsetHeight;
+                  const { unit } = d;
                   const y = Math.max(-i * unit, Math.min(delta, (rows.length - i - 1) * unit));
                   d.offset = Math.round(y / unit);
                   d.row.classList.add("moving");
                   d.row.style.transform = "translateY(" + y + "px)";
                 }}
-                onPointerUp={() => finish(index)}
-                onPointerCancel={() => finish(index, true)}
+                onPointerUp={(e) => finish(index, e.pointerId)}
+                onPointerCancel={(e) => finish(index, e.pointerId, true)}
+                onLostPointerCapture={(e) => finish(index, e.pointerId, true)}
               >
                 <GripHorizontal />
               </button>

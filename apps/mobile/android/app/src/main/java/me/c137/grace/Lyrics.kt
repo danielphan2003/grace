@@ -1,5 +1,7 @@
 package me.c137.grace
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
@@ -26,11 +28,25 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.*
 
 private val cjk = Regex("[\\u3040-\\u30ff\\u3400-\\u9fff\\uac00-\\ud7af]")
+
+// The server joins timed syllables with spaces. Keep the same text and metrics
+// before, during and after the highlight so a cue never rewraps the verse.
+private fun Verse.lyricText(now: Long?, accent: Color) = buildAnnotatedString {
+    if (words.isEmpty()) append(text)
+    words.forEachIndexed { i, word ->
+        val start = length
+        append(word.text)
+        if (now != null && now >= word.start) addStyle(SpanStyle(color = accent), start, length)
+        val next = words.getOrNull(i + 1)?.text
+        if (next != null && !(cjk.containsMatchIn(word.text) && cjk.containsMatchIn(next))) append(" ")
+    }
+}
 
 @Composable
 fun Lyrics(lib: Library, p: Playback) {
@@ -93,10 +109,10 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
         val narrow = maxWidth < 360.dp
         val scaled = LocalDensity.current.fontScale > 1.15f
         val compactChip = narrow && scaled
-        val horizontalPad = 20.dp
+        val horizontalPad = ContentGutter
         if (verses == null) {
             Column(Modifier.fillMaxSize()) {
-                Heading("Lyrics", Modifier.padding(start = horizontalPad, end = horizontalPad, top = 16.dp, bottom = 8.dp))
+                PlayerHeading("Lyrics")
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(Modifier.semantics { contentDescription = "Loading lyrics" })
                 }
@@ -105,7 +121,7 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
         }
         if (verses.isEmpty()) {
             Column(Modifier.fillMaxSize()) {
-                Heading("Lyrics", Modifier.padding(start = horizontalPad, end = horizontalPad, top = 16.dp, bottom = 8.dp))
+                PlayerHeading("Lyrics")
                 Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = horizontalPad, vertical = 24.dp),
                     contentAlignment = Alignment.Center) {
                     if (failed) {
@@ -135,12 +151,7 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
             derivedStateOf { state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset > 0 }
         }
         Column(Modifier.fillMaxSize()) {
-            FlowRow(
-                Modifier.fillMaxWidth().padding(start = horizontalPad, end = horizontalPad, top = 10.dp, bottom = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                Heading("Lyrics", Modifier.align(Alignment.CenterVertically).padding(end = 4.dp))
+            PlayerHeading("Lyrics") {
                 if (verses.any { it.translation.isNotBlank() }) LyricsChip(translation, "Translation", compactChip, toggleTranslation)
                 if (verses.any { it.roman.isNotBlank() }) LyricsChip(roman, "Rōmaji", compactChip, toggleRoman)
                 if (verses.any { it.voice == "background" }) LyricsChip(background, "Background", compactChip, toggleBackground)
@@ -158,13 +169,15 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                     contentPadding = PaddingValues(
                         start = horizontalPad - 4.dp,
                         end = horizontalPad - 4.dp,
-                        top = 12.dp,
+                        top = 4.dp,
                         bottom = 120.dp
                     )
                 ) {
                     itemsIndexed(shown) { i, line ->
                         val active = current == i
-                        val ink = if (!timed || active) colors.onSurface else colors.onSurface.copy(alpha = 0.72f)
+                        val ink by animateColorAsState(
+                            colors.onSurface.copy(alpha = if (!timed || active) 1f else .72f),
+                            spring(stiffness = 800f), label = "Lyric emphasis")
                         val accent = colors.primary
                         val duet = line.voice == "duet"
                         val bg = line.voice == "background"
@@ -179,34 +192,18 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                                     follow = true
                                 }
                             } else base
-                        }.padding(horizontal = 4.dp, vertical = 12.dp)
+                        }.heightIn(min = ControlSize).padding(horizontal = 4.dp, vertical = 12.dp)
                         Column(
                             rowModifier,
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                             horizontalAlignment = if (duet) Alignment.End else Alignment.Start
                         ) {
-                            val text = if (active && line.words.isNotEmpty()) {
-                                val now = timeProvider() + offsetMs
-                                buildAnnotatedString {
-                                    line.words.forEachIndexed { j, word ->
-                                        val sung = now >= word.start
-                                        withStyle(SpanStyle(
-                                            color = if (sung) accent else ink,
-                                            fontWeight = if (sung) FontWeight.SemiBold else FontWeight.Medium
-                                        )) {
-                                            append(word.text)
-                                        }
-                                        val next = line.words.getOrNull(j + 1)?.text
-                                        if (next != null && !(cjk.containsMatchIn(word.text) && cjk.containsMatchIn(next))) {
-                                            append(" ")
-                                        }
-                                    }
-                                }
-                            } else AnnotatedString(line.text)
+                            val now = if (active && line.words.isNotEmpty()) timeProvider() + offsetMs else null
+                            val text = remember(line, now, accent) { line.lyricText(now, accent) }
                             val lineColor = if (active && line.words.isEmpty()) accent else ink
-                            val lineWeight = FontWeight.Bold
-                            Text(text, Modifier.fillMaxWidth(), color = lineColor, fontSize = if (narrow) 21.sp else 25.sp,
-                                fontWeight = lineWeight, lineHeight = if (narrow) 29.sp else 34.sp,
+                            Text(text, Modifier.fillMaxWidth(), color = lineColor, fontSize = if (narrow) 21.sp else 24.sp,
+                                fontWeight = FontWeight.Bold, lineHeight = if (narrow) 30.sp else 34.sp,
+                                letterSpacing = 0.sp, style = LocalTextStyle.current.copy(lineBreak = LineBreak.Heading),
                                 fontStyle = style, textAlign = align)
                             if (roman && line.roman.isNotBlank()) {
                                 Text(line.roman, Modifier.fillMaxWidth(), color = colors.onSurfaceVariant,
@@ -232,7 +229,7 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
 @Composable
 private fun LyricsChip(selected: Boolean, label: String, compact: Boolean, onToggle: () -> Unit) {
     Box(
-        Modifier.heightIn(min = 48.dp)
+        Modifier.sizeIn(minWidth = ControlSize, minHeight = ControlSize).clip(RoundedCornerShape(24.dp))
             .toggleable(value = selected, role = Role.Checkbox, onValueChange = { onToggle() }),
         contentAlignment = Alignment.Center
     ) {
@@ -253,6 +250,7 @@ private fun LyricsChip(selected: Boolean, label: String, compact: Boolean, onTog
                 label,
                 color = if (selected) colors.onSecondaryContainer else colors.onSurface,
                 fontSize = if (compact) 12.sp else 13.sp,
+                lineHeight = if (compact) 17.sp else 18.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 softWrap = false

@@ -3,6 +3,8 @@ package me.c137.grace
 import android.content.SharedPreferences
 import androidx.core.content.edit
 import android.net.Uri
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -24,6 +26,7 @@ import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.*
@@ -100,12 +103,18 @@ fun Heading(label: String, modifier: Modifier = Modifier, size: Int = 24) {
 }
 
 @Composable
+internal fun TrackDuration(song: Song) {
+    Text(durationLabel(song.duration), color = colors.onSurfaceVariant, maxLines = 1,
+        style = TextStyle(fontSize = 12.sp, lineHeight = 18.sp, fontFeatureSettings = "tnum"))
+}
+
+@Composable
 private fun LibraryHeader(prefs: LibraryPreferences, actions: Actions, show: (Panel) -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val scaled = LocalDensity.current.fontScale > 1.15f
         val narrow = maxWidth < 360.dp
         Column {
-            Row(Modifier.fillMaxWidth().padding(start = if (narrow) 14.dp else 20.dp, end = 8.dp)
+            Row(Modifier.fillMaxWidth().padding(start = ContentGutter, end = ControlGutter)
                 .heightIn(min = 68.dp), verticalAlignment = Alignment.CenterVertically) {
                 Heading("Library", Modifier.weight(1f), if (narrow && scaled) 26 else 32)
                 Row(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
@@ -113,7 +122,7 @@ private fun LibraryHeader(prefs: LibraryPreferences, actions: Actions, show: (Pa
                     .semantics { contentDescription = "Sort library"; stateDescription = prefs.sort.name }
                     .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                    Icon(Icons.AutoMirrored.Rounded.Sort, null, Modifier.size(21.dp))
+                    Icon(Icons.AutoMirrored.Rounded.Sort, null, Modifier.size(ActionIconSize))
                     if (!narrow && !scaled) Text(prefs.sort.name, Modifier.padding(start = 6.dp), fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold)
                 }
@@ -121,18 +130,21 @@ private fun LibraryHeader(prefs: LibraryPreferences, actions: Actions, show: (Pa
                 Glyph(Icons.Rounded.Settings, "Playback settings") { show(Panel.Playback) }
             }
             val compact = narrow || scaled
+            val tabPadding = if (compact) 8.dp else 10.dp
             FlowRow(Modifier.fillMaxWidth().selectableGroup()
-                .padding(horizontal = if (compact) 10.dp else 12.dp, vertical = 4.dp),
+                .padding(horizontal = ContentGutter - tabPadding, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 LibraryFilter.entries.forEach { filter ->
                     val active = filter == prefs.filter
-                    Box(Modifier.heightIn(min = 48.dp).selectable(active, role = Role.Tab) { prefs.select(filter) },
+                    val tint by animateColorAsState(if (active) colors.secondaryContainer else Color.Transparent,
+                        spring(stiffness = 900f), label = "Library filter")
+                    Box(Modifier.sizeIn(minWidth = ControlSize, minHeight = ControlSize)
+                        .clip(RoundedCornerShape(24.dp)).selectable(active, role = Role.Tab) { prefs.select(filter) },
                         contentAlignment = Alignment.Center) {
-                        Text(filter.name, Modifier.clip(RoundedCornerShape(24.dp))
-                            .background(if (active) colors.secondaryContainer else androidx.compose.ui.graphics.Color.Transparent)
-                            .padding(horizontal = if (compact) 9.dp else 11.dp, vertical = 7.dp),
+                        Text(filter.name, Modifier.background(tint, RoundedCornerShape(24.dp))
+                            .padding(horizontal = tabPadding, vertical = 7.dp),
                             fontSize = if (narrow) 12.sp else 13.sp, lineHeight = 20.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                            fontWeight = FontWeight.SemiBold,
                             color = if (active) colors.onSecondaryContainer else colors.onSurfaceVariant)
                     }
                 }
@@ -148,7 +160,7 @@ private fun SearchHeader(actions: Actions, committed: String, publish: (String) 
     val focus = LocalFocusManager.current
     val requester = remember { FocusRequester() }
     LaunchedEffect(Unit) { requester.requestFocus() }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp),
+    Row(Modifier.fillMaxWidth().padding(start = ControlGutter, end = ContentGutter, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Glyph(Icons.AutoMirrored.Rounded.ArrowBack, "Back") { focus.clearFocus(); actions.back() }
         BasicTextField(field, { value ->
@@ -233,7 +245,7 @@ fun CollectionContent(
         when {
             search -> SearchHeader(actions, query) { query = it }
             library -> LibraryHeader(prefs, actions, show)
-            else -> Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+            else -> Row(Modifier.fillMaxWidth().padding(horizontal = ControlGutter, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Glyph(Icons.AutoMirrored.Rounded.ArrowBack, "Back", click = actions.back)
                 Heading(if (album) detail?.album ?: "Album" else detail?.artist ?: "Artist", Modifier.weight(1f))
@@ -244,7 +256,7 @@ fun CollectionContent(
             LazyColumn(
                 Modifier.testTag("results"),
                 state = list,
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = inset),
+                contentPadding = PaddingValues(start = ContentGutter, end = ContentGutter, top = 6.dp, bottom = inset),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 if (sortedMemories.isEmpty()) {
@@ -268,7 +280,7 @@ fun CollectionContent(
                 }
             }
         } else if (albums && songs.isNotEmpty()) {
-            LazyVerticalGrid(GridCells.Fixed(2), state = grid, contentPadding = PaddingValues(20.dp, 8.dp, 20.dp, inset),
+            LazyVerticalGrid(GridCells.Fixed(2), state = grid, contentPadding = PaddingValues(ContentGutter, 8.dp, ContentGutter, inset),
                 horizontalArrangement = Arrangement.spacedBy(15.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
                 items(songs, key = Song::id) { song ->
                     Column(Modifier.clickable(role = Role.Button) { actions.open("Album/${Uri.encode(song.id)}") }) {
@@ -280,12 +292,14 @@ fun CollectionContent(
             }
         } else {
             LazyColumn(Modifier.testTag("results"), state = list,
-                contentPadding = PaddingValues(start = 16.dp, end = 10.dp, bottom = inset)) {
+                contentPadding = PaddingValues(start = ContentGutter, end = ControlGutter, bottom = inset)) {
                 if (search) item {
                     Heading(if (query.isBlank()) "Recently played" else "Songs", Modifier.padding(vertical = 10.dp), 19)
                 }
                 if (album && detail != null && songs.isNotEmpty()) item {
-                    AlbumHero(detail, songs, state, actions, expand)
+                    Box(Modifier.padding(end = ContentGutter - ControlGutter)) {
+                        AlbumHero(detail, songs, state, actions, expand)
+                    }
                 }
                 if (library && !albums && songs.isNotEmpty()) item {
                     ShuffleRow(tab, songs, actions) { actions.shufflePlay(songs); expand() }
@@ -337,7 +351,7 @@ private fun MemoryCard(
     ) {
         Row(
             Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.Top,
+            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
@@ -350,17 +364,17 @@ private fun MemoryCard(
                             onClick = play
                         ) else Modifier
                     ),
-                verticalAlignment = Alignment.Top,
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 if (linked != null) {
-                    Cover(actions, linked, Modifier.size(46.dp))
+                    Cover(actions, linked, Modifier.size(48.dp))
                 } else {
                     Box(
-                        Modifier.size(46.dp).clip(RoundedCornerShape(10.dp)).background(colors.surfaceVariant),
+                        Modifier.size(48.dp).clip(RoundedCornerShape(10.dp)).background(colors.surfaceVariant),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Rounded.MusicNote, null, tint = colors.onSurfaceVariant)
+                        Icon(Icons.Rounded.MusicNote, null, Modifier.size(ActionIconSize), tint = colors.onSurfaceVariant)
                     }
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -373,7 +387,7 @@ private fun MemoryCard(
                         Text(dateLabel, fontSize = 12.sp, color = colors.onSurfaceVariant)
                         if (!memory.place.isNullOrBlank()) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Icon(Icons.Rounded.LocationOn, null, Modifier.size(13.dp), tint = colors.primary)
+                                Icon(Icons.Rounded.LocationOn, null, Modifier.size(InlineIconSize), tint = colors.primary)
                                 Text(
                                     memory.place,
                                     fontSize = 12.sp,
@@ -412,12 +426,12 @@ private fun SongRow(s: Song, state: ScreenState, actions: Actions, show: (Panel)
             if (active) stateDescription = "Now playing"
         }.then(if (play != null) Modifier.clickable(role = Role.Button, onClickLabel = "Play ${s.title}", onClick = play)
             else Modifier).padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Cover(actions, s, Modifier.size(if (scaled) 42.dp else 47.dp))
+            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Cover(actions, s, Modifier.size(48.dp))
             Titles(s.title, state.transfers[s.id] ?: s.artist, Modifier.weight(1f), active, if (scaled) 2 else 1)
-            if (s.id in state.pins) Icon(Icons.Rounded.OfflinePin, "Pinned offline", Modifier.size(16.dp), tint = colors.primary)
-            if (active && state.playing) Icon(Icons.Rounded.GraphicEq, "Playing", Modifier.size(18.dp), tint = colors.primary)
-            else if (!scaled) Text(durationLabel(s.duration), color = colors.onSurfaceVariant, fontSize = 12.sp)
+            if (s.id in state.pins) Icon(Icons.Rounded.OfflinePin, "Pinned offline", Modifier.size(InlineIconSize), tint = colors.primary)
+            if (active && state.playing) Icon(Icons.Rounded.GraphicEq, "Playing", Modifier.size(InlineIconSize), tint = colors.primary)
+            else if (!scaled) TrackDuration(s)
         }
         Glyph(Icons.Rounded.MoreHoriz, "Song actions for ${s.title}, ${s.artist}", colors.onSurfaceVariant) {
             show(Panel.Track(s))
@@ -441,11 +455,11 @@ private fun ShuffleRow(tab: LibraryFilter, songs: List<Song>, actions: Actions, 
     Row(Modifier.fillMaxWidth().heightIn(min = 66.dp).clickable(role = Role.Button, onClick = play)
         .padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Box(Modifier.size(47.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
             Cover(actions, songs.first(), Modifier.size(38.dp).offset((-3).dp, (-3).dp).rotate(-14f))
             Cover(actions, songs.getOrElse(1) { songs.first() }, Modifier.size(38.dp).offset(2.dp, (-1).dp).rotate(5f))
             Glass(Modifier.size(38.dp).offset(4.dp, 4.dp), 10.dp, primary = true) {
-                Icon(Icons.Rounded.Shuffle, null)
+                Icon(Icons.Rounded.Shuffle, null, Modifier.size(ActionIconSize))
             }
         }
         Titles("Shuffle ${tab.name.lowercase()}", remember(songs) { songSummary(songs) }, active = true, lines = 2)
@@ -463,14 +477,14 @@ private fun AlbumHero(s: Song, songs: List<Song>, state: ScreenState, actions: A
                 Glass(Modifier.heightIn(min = 48.dp), 26.dp, true) {
                     Row(Modifier.clickable(role = Role.Button) { actions.load(songs, 0); expand() }
                         .heightIn(min = 48.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.PlayArrow, null)
-                        Text("Play album", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Icon(Icons.Rounded.PlayArrow, null, Modifier.size(ActionIconSize))
+                        Text("Play album", Modifier.padding(start = 4.dp), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
                 Glass(Modifier.heightIn(min = 48.dp), 26.dp) {
                     Row(Modifier.clickable(role = Role.Button) { actions.shufflePlay(songs); expand() }
                         .heightIn(min = 48.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.Shuffle, "Shuffle album")
+                        Icon(Icons.Rounded.Shuffle, "Shuffle album", Modifier.size(ActionIconSize))
                         if (!compact) Text("Shuffle", Modifier.padding(start = 6.dp), fontSize = 14.sp)
                     }
                 }

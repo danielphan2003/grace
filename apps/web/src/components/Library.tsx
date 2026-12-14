@@ -502,12 +502,15 @@ export function Library(props: Props) {
                     <strong>{t.title}</strong>
                     <small>{t.artist}</small>
                   </span>
-                  {pinned && <CheckCircle2 className="pinned" aria-label="Pinned offline" />}
-                  {current && state.audio.isPlaying ? (
-                    <AudioLines className="playing" aria-label="Playing" />
-                  ) : (
-                    <time>{t.durationMs ? formatDuration(t.durationMs) : "--:--"}</time>
-                  )}
+                  <span className="end">
+                    {pinned && <CheckCircle2 className="pinned" aria-label="Pinned offline" />}
+                    <span className="duration">
+                      <time>{t.durationMs ? formatDuration(t.durationMs) : "--:--"}</time>
+                      {current && state.audio.isPlaying && (
+                        <AudioLines className="playing" aria-label="Playing" />
+                      )}
+                    </span>
+                  </span>
                 </button>
                 {selection.length ? (
                   <button

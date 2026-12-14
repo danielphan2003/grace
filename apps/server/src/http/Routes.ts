@@ -33,6 +33,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
+import { renderCoverArtSvg } from "../../../../packages/client-runtime/src/coverArt.ts";
 import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as AudioMuseClient from "../library/AudioMuseClient.ts";
@@ -60,6 +61,23 @@ const textDecoder = new TextDecoder("utf-8");
 const textEncoder = new TextEncoder();
 
 const COVER_CACHE_CONTROL = "private, max-age=31536000, immutable";
+
+export const generatedCoverResponse = (
+  request: HttpServerRequest.HttpServerRequest,
+  album: string,
+  artist: string,
+  title: string,
+  size = 720,
+) => {
+  const data = textEncoder.encode(renderCoverArtSvg({ album, artist, title, size }));
+  return HttpConditional.respondWithConditionalBytes(request, {
+    data,
+    contentType: "image/svg+xml",
+    etag: `generated-${HttpConditional.sha256Prefix(data)}`,
+    cacheControl: COVER_CACHE_CONTROL,
+  });
+};
+
 const COVER_FALLBACK_CACHE_CONTROL = "private, max-age=60";
 const STATIC_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const STATIC_CACHE_MAX_ENTRIES = 64;
@@ -422,6 +440,23 @@ const apiRoutes = Effect.gen(function* () {
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
       LibraryStoreError: () => Effect.succeed(json({ error: "lyrics unavailable" }, 503)),
+    }),
+  );
+
+  const generatedCover = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
+    const params = new URL(request.url, "http://grace.local").searchParams;
+    return yield* generatedCoverResponse(
+      request,
+      params.get("album") ?? "",
+      params.get("artist") ?? "",
+      params.get("title") ?? "",
+      CoverVariants.parseCoverWidth(params.get("w")),
+    );
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
     }),
   );
 
@@ -1009,6 +1044,7 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("GET", "/api/favorites", getFavorites),
     HttpRouter.route("PUT", "/api/tracks/:id/favorite", toggleTrackFavorite(true)),
     HttpRouter.route("DELETE", "/api/tracks/:id/favorite", toggleTrackFavorite(false)),
+    HttpRouter.route("GET", "/api/covers/generated", generatedCover),
     HttpRouter.route("GET", "/api/covers/:hash", coverAsset),
     HttpRouter.route("GET", "/api/sync", syncDelta),
     HttpRouter.route("GET", "/api/sync/delta", syncDelta),

@@ -126,4 +126,21 @@ class MusicTest {
         assertNull(minimal.note)
         assertEquals("listen", minimal.source)
     }
+
+    @Test fun cellularProfilePrefersHardwareDspOffload() {
+        val opusOffload = selectCellularProfile(supportsOpusOffload = true, supportsAacOffload = true)
+        assertEquals("opus", opusOffload.format)
+        assertEquals(128, opusOffload.bitrateKbps)
+        assertTrue(opusOffload.hardwareOffload)
+
+        val aacOffload = selectCellularProfile(supportsOpusOffload = false, supportsAacOffload = true)
+        assertEquals("aac", aacOffload.format)
+        assertEquals(128, aacOffload.bitrateKbps)
+        assertTrue(aacOffload.hardwareOffload)
+
+        val fallback = selectCellularProfile(supportsOpusOffload = false, supportsAacOffload = false)
+        assertEquals("opus", fallback.format)
+        assertEquals(128, fallback.bitrateKbps)
+        assertFalse(fallback.hardwareOffload)
+    }
 }

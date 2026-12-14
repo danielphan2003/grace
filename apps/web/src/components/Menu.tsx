@@ -38,8 +38,11 @@ export function Menu({
       const left = !compact && x < area.width / 2;
       panel.classList.toggle("below", below);
       panel.classList.toggle("left", left);
-      panel.style.left = Math.max(0, Math.min(area.width - w, left ? x - 22 : x + 22 - w)) + "px";
-      panel.style.top = Math.max(0, Math.min(area.height - h, below ? y - 22 : y + 22 - h)) + "px";
+      const panelX = Math.max(0, Math.min(area.width - w, left ? x - 22 : x + 22 - w));
+      const panelY = Math.max(0, Math.min(area.height - h, below ? y - 22 : y + 22 - h));
+      panel.style.left = panelX + "px";
+      panel.style.top = panelY + "px";
+      panel.style.setProperty("--origin", x - panelX + "px " + (y - panelY) + "px");
     };
     const observer = new ResizeObserver(place);
     observer.observe(panel);

@@ -2946,4 +2946,43 @@ describe("@grace/server", () => {
         Effect.provide(NodeServices.layer),
       ),
   );
+
+  it.effect(
+    "transcodes FLAC tracks to faststart AAC-LC M4A when requested via ?format=aac&bitrate=128",
+    () =>
+      Effect.acquireRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(testHttpLayer)),
+        (webHandler) => Effect.promise(() => webHandler.dispose()),
+      ).pipe(
+        Effect.flatMap((webHandler) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
+            );
+            const listRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/tracks")),
+            );
+            const list = yield* decodeTrackSearchResponse(
+              yield* Effect.promise(() => listRes.json()),
+            );
+            const track = list.tracks[0]!;
+
+            const aacRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(
+                  `http://grace.local/api/tracks/${track.id}/stream?format=aac&bitrate=128`,
+                ),
+              ),
+            );
+            expect(aacRes.status).toBe(200);
+            expect(aacRes.headers.get("content-type")).toBe("audio/mp4");
+            const bytes = new Uint8Array(yield* Effect.promise(() => aacRes.arrayBuffer()));
+            expect(bytes.byteLength).toBeGreaterThan(64);
+            // Verify ISO BMFF 'ftyp' box header for faststart M4A.
+            expect(String.fromCharCode(bytes[4]!, bytes[5]!, bytes[6]!, bytes[7]!)).toBe("ftyp");
+          }),
+        ),
+        Effect.provide(NodeServices.layer),
+      ),
+  );
 });

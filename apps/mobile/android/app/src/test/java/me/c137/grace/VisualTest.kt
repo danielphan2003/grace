@@ -125,7 +125,8 @@ class VisualTest {
                 val index = listOf(0, 0, 1, 2)[variant]
                 val density = LocalDensity.current
                 CompositionLocalProvider(LocalDensity provides Density(density.density, if (variant == 3) 1.5f else 1f)) {
-                    GraceTheme(variant % 2 == 0, ArtworkPalette(seedHue(songs[index].album))) {
+                    val activeSong = songs[index]
+                    GraceTheme(variant % 2 == 0, ArtworkPalette(coverArtHue(activeSong.album, activeSong.artist, activeSong.title))) {
                         Surface(Modifier.size(if (compact) 320.dp else 412.dp,
                             if (compact) 680.dp else 860.dp).testTag("screen")) {
                             Render(route, sample(index, variant == 0), listOf(120000L, 0L, 240000L, 120000L)[variant])

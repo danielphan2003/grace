@@ -842,7 +842,7 @@ class GraceTest {
             val pinnedItem = service.mediaItemFor(pinned)
             assertEquals("grace://track/p1", pinnedItem.localConfiguration?.uri.toString())
 
-            // Dynamic resolver priority: pinned -> cached lossless -> Opus 160 on metered -> lossless on Wi-Fi.
+            // Dynamic resolver priority: pinned -> cached lossless -> battery-efficient cellular codec on metered -> lossless on Wi-Fi.
             val pinnedSpec = service.resolveStreamSpec(DataSpec.Builder().setUri(pinnedItem.localConfiguration!!.uri).build())
             assertTrue(pinnedSpec.uri.toString().startsWith("file://"))
 
@@ -853,7 +853,10 @@ class GraceTest {
             assertEquals(losslessKey, cachedSpec.key)
 
             val meteredOpusSpec = service.resolveStreamSpec(DataSpec.Builder().setUri(unpinnedItem.localConfiguration!!.uri).build())
-            assertEquals("$baseUrl/api/tracks/u1/stream?format=opus&bitrate=160", meteredOpusSpec.uri.toString())
+            assertEquals(
+                "$baseUrl/api/tracks/u1/stream?format=${lib.cellularProfile.format}&bitrate=${lib.cellularProfile.bitrateKbps}",
+                meteredOpusSpec.uri.toString()
+            )
             assertEquals(lib.opusCacheKey(unpinned), meteredOpusSpec.key)
 
             lib.setCellularLossless(true)

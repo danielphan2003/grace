@@ -2,10 +2,14 @@ package me.c137.grace
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.media.AudioAttributes as PlatformAudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
 import androidx.compose.runtime.*
@@ -240,6 +244,55 @@ private data class SyncPageOutcome(
     val droppedTrackCovers: Map<String, String>
 )
 
+internal data class CellularStreamProfile(
+    val format: String,
+    val bitrateKbps: Int,
+    val hardwareOffload: Boolean
+) {
+    val cacheTag: String get() = "${format}${bitrateKbps}"
+}
+
+internal fun selectCellularProfile(
+    supportsOpusOffload: Boolean,
+    supportsAacOffload: Boolean
+): CellularStreamProfile = when {
+    // Prefer DSP-offloaded Opus 128 kbps first (lowest cellular bytes + CPU deep sleep),
+    // then DSP-offloaded AAC-LC 128 kbps (hardware audio DSP offload across Android/Pixel HALs),
+    // falling back to Opus 128 kbps when neither codec reports hardware offload.
+    supportsOpusOffload -> CellularStreamProfile("opus", 128, hardwareOffload = true)
+    supportsAacOffload -> CellularStreamProfile("aac", 128, hardwareOffload = true)
+    else -> CellularStreamProfile("opus", 128, hardwareOffload = false)
+}
+
+internal fun probeDeviceCellularProfile(): CellularStreamProfile {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+        return selectCellularProfile(supportsOpusOffload = false, supportsAacOffload = false)
+    }
+    val attrs = PlatformAudioAttributes.Builder()
+        .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
+        .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
+
+    fun supports(encoding: Int): Boolean = runCatching {
+        val format = AudioFormat.Builder()
+            .setEncoding(encoding)
+            .setSampleRate(48_000)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            AudioManager.getPlaybackOffloadSupport(format, attrs) != AudioManager.PLAYBACK_OFFLOAD_NOT_SUPPORTED
+        } else {
+            @Suppress("DEPRECATION")
+            AudioManager.isOffloadedPlaybackSupported(format, attrs)
+        }
+    }.getOrDefault(false)
+
+    return selectCellularProfile(
+        supportsOpusOffload = supports(AudioFormat.ENCODING_OPUS),
+        supportsAacOffload = supports(AudioFormat.ENCODING_AAC_LC)
+    )
+}
+
 class Library(val app: Grace, val api: Api, val user: String) {
     val account = digest(api.server + "\n" + user)
     val prefs = app.getSharedPreferences(account, 0)
@@ -260,11 +313,12 @@ class Library(val app: Grace, val api: Api, val user: String) {
     internal fun pinnedCoverFile(coverHash: String) = File(folder, digest(coverHash) + ".cover")
     internal fun cachedLyricsFile(id: String) = File(lyricsCacheFolder, digest(id) + ".lyrics")
     internal fun cachedLyricsEtagFile(id: String) = File(lyricsCacheFolder, digest(id) + ".lyrics.etag")
+    internal val cellularProfile: CellularStreamProfile = probeDeviceCellularProfile()
     internal fun losslessCacheKey(song: Song) = "$account/${song.id}/${song.audioRevision()}"
-    internal fun opusCacheKey(song: Song) = "$account/${song.id}/${song.audioRevision()}/opus160"
+    internal fun opusCacheKey(song: Song) = "$account/${song.id}/${song.audioRevision()}/${cellularProfile.cacheTag}"
     fun stream(id: String, metered: Boolean = app.isNetworkMetered() && !cellularLossless): String {
         val base = "${api.server}/api/tracks/${Uri.encode(id)}/stream"
-        return if (metered) "$base?format=opus&bitrate=160" else base
+        return if (metered) "$base?format=${cellularProfile.format}&bitrate=${cellularProfile.bitrateKbps}" else base
     }
     fun cover(song: Song, width: Int = 512): String {
         if (song.cover.isBlank()) return ""

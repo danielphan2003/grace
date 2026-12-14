@@ -1,6 +1,7 @@
 import { type LyricsDocument, type Track, TrackId } from "@grace/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
@@ -13,6 +14,7 @@ import * as LibraryStore from "../library/LibraryStore.ts";
 import * as MediaFiles from "../library/MediaFiles.ts";
 import * as SyncHub from "../sync/SyncHub.ts";
 import * as HttpConditional from "./HttpConditional.ts";
+import * as Routes from "./Routes.ts";
 
 const SUBSONIC_VERSION = "1.16.1";
 const SERVER_NAME = "grace-server";
@@ -151,6 +153,16 @@ const subsonicError = (
   });
 };
 
+const generatedCover = Schema.StringFromBase64Url.pipe(
+  Schema.decodeTo(
+    Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.String, Schema.String])),
+  ),
+);
+const encodeCover = Schema.encodeSync(generatedCover);
+const decodeCover = Schema.decodeUnknownOption(generatedCover);
+const generatedCoverId = (album: string, artist: string, title = "") =>
+  `gen_${encodeCover([album, artist, album ? "" : title])}`;
+
 const toSubsonicSong = (track: Track) => ({
   id: track.id,
   title: track.title,
@@ -165,7 +177,7 @@ const toSubsonicSong = (track: Track) => ({
   ...(track.bitrateKbps !== undefined ? { bitRate: track.bitrateKbps } : {}),
   ...(track.sampleRateHz !== undefined ? { samplingRate: track.sampleRateHz } : {}),
   ...(track.bitDepth !== undefined ? { bitDepth: track.bitDepth } : {}),
-  ...(track.coverHash !== undefined ? { coverArt: track.coverHash } : {}),
+  coverArt: track.coverHash ?? generatedCoverId(track.album, track.artist, track.title),
   replayGain: {
     ...(track.replayGainTrackDb !== undefined ? { trackGain: track.replayGainTrackDb } : {}),
     ...(track.replayGainAlbumDb !== undefined ? { albumGain: track.replayGainAlbumDb } : {}),
@@ -246,7 +258,7 @@ const toSubsonicAlbum = (album: LibraryStore.AlbumSummary) => {
     songCount: album.trackCount,
     duration: Math.round(album.durationMs / 1_000),
   };
-  if (album.coverHash !== undefined) entry.coverArt = album.coverHash;
+  entry.coverArt = album.coverHash ?? generatedCoverId(album.name, album.artist);
   return entry;
 };
 
@@ -401,7 +413,12 @@ const subsonicRoutes = Effect.gen(function* () {
             artist: first?.artist ?? artist ?? "Unknown Artist",
             songCount: tracks.length,
             duration: Math.round(durationMs / 1_000),
-            ...(coverArt !== undefined ? { coverArt } : {}),
+            coverArt:
+              coverArt ??
+              generatedCoverId(
+                first?.album ?? albumName,
+                first?.artist ?? artist ?? "Unknown Artist",
+              ),
             song: tracks.map(toSubsonicSong),
           },
         },
@@ -538,6 +555,17 @@ const subsonicRoutes = Effect.gen(function* () {
       const id = params.get("id")?.trim();
       if (id === undefined || id.length === 0) {
         return yield* subsonicError(request, 10, "Missing required parameter: id", format);
+      }
+      if (id.startsWith("gen_")) {
+        const fields = decodeCover(id.slice(4));
+        if (Option.isNone(fields)) {
+          return yield* subsonicError(request, 70, "Cover art not found", format);
+        }
+        return yield* Routes.generatedCoverResponse(
+          request,
+          ...fields.value,
+          CoverVariants.parseCoverWidth(params.get("size")),
+        );
       }
       const meta = yield* store.getCoverMeta(id);
       if (Option.isNone(meta)) {

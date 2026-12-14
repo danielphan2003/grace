@@ -1,10 +1,15 @@
 package me.c137.grace
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.*
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.*
@@ -182,8 +187,19 @@ fun ScreenContent(
                 PlayerSheet(state, actions, page, changePage, browse, show, miniSource, time, lyrics)
             }
         }
-        panel?.let {
-            FabMenu(it, state, actions, prefs, menuSource, show, browse) { panel = null }
+        AnimatedContent(panel, transitionSpec = {
+            (fadeIn(spring(stiffness = 900f)) togetherWith fadeOut(spring(stiffness = 1400f))).using(null)
+        }, label = "Player menu") { visible ->
+            if (visible != null) {
+                val scale by transition.animateFloat(transitionSpec = { spring(stiffness = 900f) },
+                    label = "Menu surface") { if (it == EnterExitState.Visible) 1f else .96f }
+                val origin = if (visible is Panel.Track || visible is Panel.Memory) .5f else 0f
+                FabMenu(visible, state, actions, prefs, menuSource, show, browse, Modifier.graphicsLayer {
+                    transformOrigin = TransformOrigin(1f, origin)
+                    scaleX = scale
+                    scaleY = scale
+                }) { panel = null }
+            }
         }
     }
 }

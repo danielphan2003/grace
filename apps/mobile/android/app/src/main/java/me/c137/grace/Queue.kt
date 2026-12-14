@@ -1,5 +1,6 @@
 package me.c137.grace
 
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.layout.*
@@ -33,16 +34,14 @@ fun QueueContent(state: ScreenState, actions: Actions) {
         state.queue.map { "${it.id}:${counts.merge(it.id, 1, Int::plus)}" }
     }
     var opened by remember { mutableStateOf<String?>(null) }
-    val scaled = LocalDensity.current.fontScale > 1.15f
-    val height = with(LocalDensity.current) { maxOf(56.dp, 20.sp.toDp() + 18.sp.toDp() + 16.dp) }
-    val rowHeight = with(LocalDensity.current) { height.toPx() }
-    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 20.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-        Heading("Up next")
-        Text(remember(upcoming) { songSummary(upcoming) }, Modifier.padding(start = 8.dp),
-            fontSize = 13.sp, color = colors.onSurfaceVariant)
+    val density = LocalDensity.current
+    val height = with(density) { maxOf(60.dp, 20.sp.toDp() + 18.sp.toDp() + 17.dp) }
+    val rowHeight = with(density) { height.roundToPx().toFloat() }
+    PlayerHeading("Up next", Arrangement.SpaceBetween) {
+        Text(remember(upcoming) { songSummary(upcoming) }, Modifier.align(Alignment.CenterVertically),
+            fontSize = 13.sp, lineHeight = 18.sp, color = colors.onSurfaceVariant)
     }
-    LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 8.dp, bottom = 16.dp)) {
+    LazyColumn(contentPadding = PaddingValues(start = ContentGutter, end = ControlGutter, bottom = 16.dp)) {
         if (upcoming.isEmpty()) item {
             Text("End of queue", Modifier.padding(vertical = 12.dp), color = colors.onSurfaceVariant)
         }
@@ -50,26 +49,28 @@ fun QueueContent(state: ScreenState, actions: Actions) {
             val i = start + index
             val key = keys[i]
             val expanded = opened == key
-            var offset by remember { mutableFloatStateOf(0f) }
+            val scope = rememberCoroutineScope()
+            val offset = remember { DragOffset() }
+            val lifted by remember { derivedStateOf { offset.pixels != 0f } }
             var focused by remember { mutableStateOf(false) }
             val reorder = buildList {
                 if (i > start) add(CustomAccessibilityAction("Move up") { actions.move(i, i - 1); true })
                 if (i < end) add(CustomAccessibilityAction("Move down") { actions.move(i, i + 1); true })
                 add(CustomAccessibilityAction("Remove from queue") { actions.remove(i); true })
             }
-            Column(Modifier.fillMaxWidth().animateItem().zIndex(if (offset == 0f) 0f else 1f)
-                .graphicsLayer { translationY = offset }
-                .then(if (offset == 0f) Modifier else Modifier.background(colors.secondaryContainer, RoundedCornerShape(12.dp)))) {
+            Column(Modifier.fillMaxWidth().animateItem(placementSpec = if (lifted) null else spring())
+                .zIndex(if (lifted) 1f else 0f).graphicsLayer { translationY = offset.pixels }
+                .then(if (lifted) Modifier.background(colors.secondaryContainer, RoundedCornerShape(12.dp)) else Modifier)) {
                 Row(Modifier.fillMaxWidth().height(height), verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f).fillMaxHeight().semantics { customActions = reorder }
                         .clickable(role = Role.Button, onClickLabel = "Play ${song.title}") { actions.go(i) },
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Cover(actions, song, Modifier.size(40.dp))
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Cover(actions, song, Modifier.size(44.dp))
                         Titles(song.title, song.artist, Modifier.weight(1f))
-                        if (!scaled) Text(durationLabel(song.duration), fontSize = 12.sp, color = colors.onSurfaceVariant)
+                        TrackDuration(song)
                     }
                     val label = "Reorder ${song.title}, item ${index + 1} of ${upcoming.size}"
-                    Box(Modifier.size(48.dp).clip(RoundedCornerShape(10.dp))
+                    Box(Modifier.size(ControlSize).clip(RoundedCornerShape(10.dp))
                         .then(if (focused) Modifier.border(2.dp, colors.primary, RoundedCornerShape(10.dp)) else Modifier)
                         .semantics {
                             stateDescription = if (expanded) "Expanded" else "Collapsed"
@@ -83,17 +84,22 @@ fun QueueContent(state: ScreenState, actions: Actions) {
                                 else -> false
                             }
                         }.clickable(role = Role.Button, onClickLabel = label) { opened = if (expanded) null else key }
-                        .draggable(rememberDraggableState {
-                            offset = (offset + it).coerceIn((start - i) * rowHeight, (end - i) * rowHeight)
-                        }, Orientation.Vertical, onDragStarted = { opened = null }, onDragStopped = {
-                            val to = i + (offset / rowHeight).roundToInt()
-                            offset = 0f
+                        .playerDrag(Orientation.Vertical, onStart = {
+                            offset.grab()
+                            opened = null
+                        }, onDrag = {
+                            offset.pixels = (offset.pixels + it).coerceIn((start - i) * rowHeight, (end - i) * rowHeight)
+                        }, onStop = { velocity ->
+                            val to = if (velocity == null) i else
+                                (i + (offset.pixels / rowHeight).roundToInt()).coerceIn(start, end)
                             if (to != i) {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                haptic.performHapticFeedback(HapticFeedbackType.GestureEnd)
+                                offset.pixels -= (to - i) * rowHeight
                                 actions.move(i, to)
                             }
+                            offset.settle(scope, velocity?.coerceIn(-rowHeight * 3, rowHeight * 3) ?: 0f)
                         }), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Rounded.DragHandle, label, tint = colors.onSurfaceVariant)
+                        Icon(Icons.Rounded.DragHandle, label, Modifier.size(ActionIconSize), tint = colors.onSurfaceVariant)
                     }
                 }
                 if (expanded) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {

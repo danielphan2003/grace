@@ -16,7 +16,7 @@ import {
   SkipBack,
   SkipForward,
 } from "lucide-react";
-import { useRef, useSyncExternalStore } from "react";
+import { useLayoutEffect, useRef, useSyncExternalStore, type PointerEvent } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
@@ -53,6 +53,33 @@ function PlayButton({ state, big = false }: { state: GracePlayerState; big?: boo
     </button>
   );
 }
+function MiniProgress({ state, track }: { state: GracePlayerState; track: Track }) {
+  const { positionMs } = useSyncExternalStore(player.miniClock, player.getClockSnapshot);
+  const { durationMs, isPlaying, playbackRate } = state.audio;
+  const duration = durationMs || track.durationMs;
+  const fraction = duration > 0 ? Math.min(1, Math.max(0, positionMs / duration)) : 0;
+  const fill = useRef<HTMLSpanElement>(null);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- interpolate the low-frequency mini clock on the compositor, resyncing after a seek or rate change
+  useLayoutEffect(() => {
+    if (
+      !isPlaying ||
+      !duration ||
+      fraction >= 1 ||
+      matchMedia("(prefers-reduced-motion: reduce)").matches
+    )
+      return;
+    const progress = fill.current!.animate(
+      [{ transform: "scaleX(" + fraction + ")" }, { transform: "scaleX(1)" }],
+      { duration: (duration - positionMs) / playbackRate, fill: "forwards" },
+    );
+    return () => progress.cancel();
+  }, [isPlaying, duration, fraction, positionMs, playbackRate]);
+  return (
+    <span className="mini-progress" aria-hidden="true">
+      <span ref={fill} style={{ transform: "scaleX(" + fraction + ")" }} />
+    </span>
+  );
+}
 function Timeline({ state, track }: { state: GracePlayerState; track: Track }) {
   const clock = useSyncExternalStore(player.timeline, player.getClockSnapshot);
   const duration = (state.currentTrack && state.audio.durationMs) || track.durationMs;
@@ -77,48 +104,167 @@ function Timeline({ state, track }: { state: GracePlayerState; track: Track }) {
     </div>
   );
 }
-function Sheet({ state, track, layer, back, onGroup, clearQueue }: Props) {
-  const drag = useRef<{ y: number; time: number } | null>(null);
-  return (
-    <section
-      className="sheet"
-      aria-label={layer ?? undefined}
-      onPointerDown={(e) => {
-        if (
-          !e.isPrimary ||
-          e.button !== 0 ||
-          !(e.target instanceof Element) ||
-          e.target.closest(".scroll,.overlay")
-        )
+// Use the independent translate property so horizontal movement composes with
+// the player's existing cover scale and vertical expansion transform.
+function swipeSurface(node: HTMLElement, sheet: boolean) {
+  const target = node.classList.contains("mini") ? node.closest<HTMLElement>(".player")! : node;
+  const extent = sheet ? node.offsetHeight : node.offsetWidth;
+  const origin = sheet
+    ? node.getBoundingClientRect().top - node.parentElement!.getBoundingClientRect().top
+    : parseFloat(target.style.translate) || 0;
+  if (sheet) target.style.transition = "none";
+  return {
+    target,
+    extent,
+    origin,
+    draw(value: number) {
+      target.style.translate = sheet ? "0 " + value + "px" : value + "px";
+    },
+  };
+}
+
+function settleSwipe(
+  surface: ReturnType<typeof swipeSurface>,
+  position: number,
+  velocity: number,
+  dismiss?: () => void,
+) {
+  const goal = dismiss ? surface.extent : 0;
+  const finish = () => {
+    if (dismiss) dismiss();
+    else {
+      surface.target.style.removeProperty("translate");
+      surface.target.style.removeProperty("transition");
+    }
+  };
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    finish();
+    return;
+  }
+  let frame = 0;
+  let last = performance.now();
+  let speed = Math.max(-2500, Math.min(2500, velocity));
+  const tick = (now: number) => {
+    if (!surface.target.isConnected) return;
+    // Small integration steps keep the release stable across refresh rates.
+    let remaining = Math.min(0.048, (now - last) / 1000);
+    last = now;
+    while (remaining > 0) {
+      const dt = Math.min(0.006, remaining);
+      speed += ((goal - position) * 625 - speed * (dismiss ? 50 : 41)) * dt;
+      position += speed * dt;
+      remaining -= dt;
+    }
+    surface.draw(position);
+    if (dismiss ? position >= goal - 1 : Math.abs(position) < 0.5 && Math.abs(speed) < 5) finish();
+    else frame = requestAnimationFrame(tick);
+  };
+  frame = requestAnimationFrame(tick);
+  return () => {
+    cancelAnimationFrame(frame);
+    return !!surface.target.style.translate;
+  };
+}
+
+function useSwipe(
+  action:
+    | { dismiss: () => void }
+    | { skip: (forward: boolean) => void; canNext: boolean; canPrevious: boolean },
+) {
+  const sheet = "dismiss" in action;
+  const stop = useRef<(() => boolean) | undefined>(undefined);
+  const drag = useRef<{
+    id: number;
+    x: number;
+    y: number;
+    last: number;
+    time: number;
+    velocity: number;
+    position: number;
+    surface?: ReturnType<typeof swipeSurface>;
+  } | null>(null);
+  const finish = (event: PointerEvent<HTMLElement>, cancel: boolean) => {
+    const d = drag.current;
+    if (!d || d.id !== event.pointerId) return;
+    drag.current = null;
+    if (!d.surface) return;
+    const velocity = cancel || event.timeStamp - d.time > 90 ? 0 : d.velocity;
+    const delta = sheet ? d.position : d.last;
+    const distance = Math.abs(delta);
+    const flick = distance > 32 && Math.abs(velocity) > (sheet ? 500 : 900);
+    const commit =
+      !cancel &&
+      (!sheet || delta > 0) &&
+      (flick ? velocity * delta > 0 : distance >= d.surface.extent * (sheet ? 0.36 : 0.21));
+    if (!sheet && commit) action.skip(delta < 0);
+    stop.current = settleSwipe(
+      d.surface,
+      d.position,
+      velocity,
+      sheet && commit ? action.dismiss : undefined,
+    );
+  };
+  return {
+    onPointerDown(event: PointerEvent<HTMLElement>) {
+      if (!event.isPrimary || event.button !== 0 || !(event.target instanceof Element)) return;
+      if (event.target.closest(".scroll,.overlay,button:not(.entry),[role=slider],input")) return;
+      drag.current = {
+        id: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        last: 0,
+        time: event.timeStamp,
+        velocity: 0,
+        position: 0,
+      };
+      // Catch a returning cover or closing sheet on contact. Waiting until
+      // the first move lets a fast spring slide out from under the pointer.
+      if (stop.current?.()) {
+        const surface = swipeSurface(event.currentTarget, sheet);
+        drag.current.surface = surface;
+        drag.current.position = surface.origin;
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }
+    },
+    onPointerMove(event: PointerEvent<HTMLElement>) {
+      const d = drag.current;
+      if (!d || d.id !== event.pointerId) return;
+      const dx = event.clientX - d.x;
+      const dy = event.clientY - d.y;
+      const delta = sheet ? dy : dx;
+      if (!d.surface) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) < 5) return;
+        const horizontal = Math.abs(dx) > Math.abs(dy);
+        if (horizontal === sheet) {
+          // The parent player owns vertical expansion and minimization.
+          drag.current = null;
           return;
-        drag.current = { y: e.clientY, time: e.timeStamp };
-      }}
-      onPointerMove={(e) => {
-        if (!drag.current) return;
-        const offset = e.clientY - drag.current.y;
-        if (offset < 5 && !e.currentTarget.hasPointerCapture(e.pointerId)) return;
-        e.currentTarget.setPointerCapture(e.pointerId);
-        e.currentTarget.style.transition = "none";
-        e.currentTarget.style.transform = "translateY(" + Math.max(0, offset) + "px)";
-      }}
-      onPointerCancel={(e) => {
-        drag.current = null;
-        e.currentTarget.style.cssText = "";
-      }}
-      onPointerUp={(e) => {
-        const start = drag.current;
-        if (!start) return;
-        drag.current = null;
-        const delta = e.clientY - start.y;
-        const dismiss =
-          delta > e.currentTarget.clientHeight * 0.38 ||
-          (delta > 32 && delta / (e.timeStamp - start.time) > 0.5);
-        const sheet = e.currentTarget;
-        sheet.style.transition = "";
-        sheet.style.transform = "";
-        if (dismiss) back();
-      }}
-    >
+        }
+        d.surface = swipeSurface(event.currentTarget, sheet);
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }
+      event.stopPropagation();
+      const dt = event.timeStamp - d.time;
+      if (dt > 0) d.velocity = 0.3 * d.velocity + (700 * (delta - d.last)) / dt;
+      d.last = delta;
+      d.time = event.timeStamp;
+      const offset = d.surface.origin + delta;
+      const blocked = sheet ? offset < 0 : offset < 0 ? !action.canNext : !action.canPrevious;
+      d.position = blocked ? offset / (1 + Math.abs(offset) / 32) : offset;
+      d.surface.draw(d.position);
+    },
+    onPointerUp: (event: PointerEvent<HTMLElement>) => finish(event, false),
+    onPointerCancel: (event: PointerEvent<HTMLElement>) => finish(event, true),
+    onLostPointerCapture(event: PointerEvent<HTMLElement>) {
+      if (event.target === event.currentTarget) finish(event, true);
+    },
+  };
+}
+
+function Sheet({ state, track, layer, back, onGroup, clearQueue }: Props) {
+  const swipe = useSwipe({ dismiss: back });
+  return (
+    <section {...swipe} className="sheet" aria-label={layer ?? undefined}>
       <div className="track-head">
         <button className="icon" aria-label="Back to cover" onClick={back}>
           <ChevronDown />
@@ -156,17 +302,21 @@ export function Listen(props: Props) {
     ? state.queueIndex < state.queue.length - 1 || state.repeatMode === "all"
     : state.tracks.length > 1;
   const skip = (forward: boolean) => {
-    if (!forward) player.playPrevious();
-    else if (canNext) {
+    if (!forward) {
+      if (state.currentTrack) player.playPrevious();
+    } else if (canNext) {
       if (state.currentTrack) player.advanceNext();
       else void player.playFromList(state.tracks, 1);
     }
   };
   const queue = () => onLayer("Up next");
   const events = usePlayerMotion(mobile, full, expand, back, queue, skip);
+  const tracks = { skip, canNext, canPrevious: !!state.currentTrack };
+  const coverSwipe = useSwipe(tracks);
+  const miniSwipe = useSwipe(tracks);
   const mini = mobile && !full;
   const artwork = (
-    <div className="artwork" inert={mini || !!layer} aria-hidden={mini || !!layer}>
+    <div {...coverSwipe} className="artwork" inert={mini || !!layer} aria-hidden={mini || !!layer}>
       <CoverArt track={track} large />
       <button
         className="heart glass primary"
@@ -190,11 +340,12 @@ export function Listen(props: Props) {
       className={"player" + (mini ? " minimized" : "")}
       aria-label={mini ? "Mini player" : "Now Playing"}
     >
-      <div className="skin glass">
+      <div className="skin glass" inert={!!layer}>
         <div className="haze" />
       </div>
       {mobile && (
-        <div className="mini" inert={!mini} aria-hidden={!mini}>
+        <div {...miniSwipe} className="mini" inert={!mini} aria-hidden={!mini}>
+          {mini && <MiniProgress key={track.id} state={state} track={track} />}
           <button
             className="entry open"
             aria-label={"Open Now Playing, " + track.title}
@@ -213,7 +364,7 @@ export function Listen(props: Props) {
         <div className="player-head">
           {mobile ? (
             <button className="icon" aria-label="Minimize player" onClick={back}>
-              <ChevronDown size={26} />
+              <ChevronDown />
             </button>
           ) : (
             <span className="icon" />

@@ -4,6 +4,7 @@ export {
   hashCoverHue,
   type CoverGradientPalette,
 } from "./cover.ts";
+export { coverArtHue, coverArtSpec, renderCoverArtSvg } from "./coverArt.ts";
 export { formatBytes, formatDuration, formatSampleRate } from "./format.ts";
 export { findActiveLyricPosition, type ActiveLyricPosition } from "./lyrics.ts";
 export {

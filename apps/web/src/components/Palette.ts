@@ -50,6 +50,11 @@ export function usePalette(track: Track | undefined) {
       image.removeEventListener("load", sampleCover);
     };
   }, [hash, src]);
-  const hue = sample && sample.hash === hash ? sample.hue : track ? sky(track.album) : 165;
+  const hue =
+    sample && sample.hash === hash
+      ? sample.hue
+      : track
+        ? sky(track.album, track.artist, track.title)
+        : 165;
   return { "--hue": hue, "--art": src ? 'url("' + src + '")' : "none" } as CSSProperties;
 }

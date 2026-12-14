@@ -1,4 +1,4 @@
-import { useRef, useState, type CSSProperties } from "react";
+import { useRef, type CSSProperties, type PointerEvent } from "react";
 
 const cx = (...parts: ReadonlyArray<string | false | null | undefined>): string =>
   parts.filter(Boolean).join(" ");
@@ -35,34 +35,44 @@ export function Scrubber({
   onChange,
   className,
 }: ScrubberProps) {
-  const trackRef = useRef<HTMLDivElement | null>(null);
-  const [dragging, setDragging] = useState(false);
-  const [hoverFraction, setHoverFraction] = useState<number | null>(null);
-
-  const safeMax = Math.max(min + step, max);
+  const pointer = useRef<{ id: number; bounds: DOMRect } | null>(null);
+  const tooltip = useRef<HTMLSpanElement>(null);
+  const safeMax = max > min ? max : min + step;
   const span = safeMax - min;
   const clampedValue = clamp(value, min, safeMax);
-  const ratio = dragging && hoverFraction !== null ? hoverFraction : (clampedValue - min) / span;
+  const ratio = (clampedValue - min) / span;
 
-  const fractionFromClientX = (clientX: number): number => {
-    const rect = trackRef.current?.getBoundingClientRect();
-    if (rect === undefined || rect.width <= 0) return 0;
-    return clamp((clientX - rect.left) / rect.width, 0, 1);
-  };
-
-  const commitFromClientX = (clientX: number) => {
-    if (disabled) return;
-    const fraction = fractionFromClientX(clientX);
+  // Keep the preview local to the slider so seeking never re-renders the
+  // timeline on each pointer move. Volume still updates the audio engine live.
+  const preview = (event: PointerEvent<HTMLDivElement>, commit = false) => {
+    const slider = event.currentTarget;
+    const bounds = pointer.current?.bounds ?? slider.getBoundingClientRect();
+    if (!bounds.width) return;
+    const fraction = clamp((event.clientX - bounds.left) / bounds.width, 0, 1);
     const raw = min + fraction * span;
-    const snapped = Math.round(raw / step) * step;
-    onChange(clamp(snapped, min, safeMax));
+    const percent = fraction * 100 + "%";
+    if (tooltip.current && formatTooltip) {
+      tooltip.current.textContent = formatTooltip(raw);
+      tooltip.current.style.left = "clamp(2rem, " + percent + ", 100% - 2rem)";
+      tooltip.current.hidden = false;
+    }
+    if (!pointer.current) return;
+    slider.style.setProperty("--scrubbed", percent);
+    if (commit || max <= 1) {
+      const snapped = min + Math.round((raw - min) / step) * step;
+      onChange(fraction === 1 ? safeMax : clamp(snapped, min, safeMax));
+    }
   };
-
-  const tooltipValue = hoverFraction !== null ? min + hoverFraction * span : null;
+  const release = (event: PointerEvent<HTMLDivElement>) => {
+    if (pointer.current?.id !== event.pointerId) return;
+    pointer.current = null;
+    event.currentTarget.style.removeProperty("--scrubbed");
+    delete event.currentTarget.dataset.scrubbing;
+    if (tooltip.current) tooltip.current.hidden = true;
+  };
 
   return (
     <div
-      ref={trackRef}
       role="slider"
       tabIndex={disabled ? -1 : 0}
       aria-label={label}
@@ -71,44 +81,32 @@ export function Scrubber({
       aria-valuemax={safeMax}
       aria-valuenow={clampedValue}
       aria-valuetext={valueText}
-      className={cx(
-        "group relative flex h-11 w-full touch-none select-none items-center",
-        disabled ? "cursor-default opacity-35" : "cursor-pointer",
-        className,
-      )}
+      className={cx("scrubber", className)}
+      style={{ "--elapsed": ratio * 100 + "%" } as CSSProperties}
       onPointerDown={(event) => {
-        if (disabled) return;
-        event.currentTarget.setPointerCapture(event.pointerId);
-        setDragging(true);
-        setHoverFraction(fractionFromClientX(event.clientX));
-        if (max <= 1) commitFromClientX(event.clientX);
+        if (disabled || !event.isPrimary || event.button !== 0 || pointer.current) return;
+        const slider = event.currentTarget;
+        pointer.current = { id: event.pointerId, bounds: slider.getBoundingClientRect() };
+        slider.setPointerCapture(event.pointerId);
+        slider.dataset.scrubbing = "";
+        preview(event);
       }}
       onPointerMove={(event) => {
-        if (disabled) return;
-        const fraction = fractionFromClientX(event.clientX);
-        setHoverFraction(fraction);
-        if (dragging && max <= 1) {
-          commitFromClientX(event.clientX);
-        }
+        if (disabled || !event.isPrimary) return;
+        if (
+          pointer.current ? pointer.current.id === event.pointerId : event.pointerType === "mouse"
+        )
+          preview(event);
       }}
       onPointerUp={(event) => {
-        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-          commitFromClientX(event.clientX);
-          event.currentTarget.releasePointerCapture(event.pointerId);
-        }
-        setDragging(false);
-        if (event.pointerType !== "mouse") {
-          setHoverFraction(null);
-        }
+        if (pointer.current?.id !== event.pointerId) return;
+        if (!disabled) preview(event, true);
+        release(event);
       }}
-      onPointerCancel={() => {
-        setDragging(false);
-        setHoverFraction(null);
-      }}
+      onPointerCancel={release}
+      onLostPointerCapture={release}
       onPointerLeave={() => {
-        if (!dragging) {
-          setHoverFraction(null);
-        }
+        if (!pointer.current && tooltip.current) tooltip.current.hidden = true;
       }}
       onKeyDown={(event) => {
         if (disabled || event.nativeEvent.isComposing) return;
@@ -134,56 +132,24 @@ export function Scrubber({
         }
       }}
     >
-      {formatTooltip !== undefined &&
-      hoverFraction !== null &&
-      tooltipValue !== null &&
-      !disabled ? (
-        <span
-          className="pointer-events-none absolute -top-2 z-10 -translate-x-1/2 rounded-md border border-edge bg-elevated px-1.5 py-0.5 text-xs font-medium tabular-nums text-ink shadow-lg"
-          style={{ left: `clamp(2rem, ${hoverFraction * 100}%, 100% - 2rem)` }}
-        >
-          {formatTooltip(tooltipValue)}
-        </span>
-      ) : null}
-
-      <div
-        className={cx(
-          "relative w-full overflow-hidden rounded-full transition-[height] duration-150",
-          dragging ? "h-1.5" : "h-[2px] group-hover:h-1",
-        )}
-        style={
-          {
-            "--elapsed": `${ratio * 100}%`,
-            backgroundColor: "var(--grace-scrubber-track)",
-          } as CSSProperties
-        }
-      >
-        {cached ? (
-          <div className="absolute inset-0 bg-current opacity-10" aria-hidden="true" />
-        ) : null}
-        <div
-          className="absolute inset-y-0 left-0 rounded-full transition-colors"
-          style={{
-            width: `${ratio * 100}%`,
-            backgroundColor: dragging ? "var(--grace-theme-accent)" : "var(--grace-scrubber-fill)",
-          }}
-        />
+      <div className="scrubber-track" aria-hidden="true">
+        {cached && <div className="absolute inset-0 bg-current opacity-10" />}
+        <div className="scrubber-fill" />
       </div>
-
-      {!disabled ? (
+      {!disabled && (
         <span
           aria-hidden="true"
-          style={{ left: `${ratio * 100}%`, backgroundColor: "var(--grace-scrubber-fill)" }}
-          className={cx(
-            "pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-[1.5px] transition-[width,height,opacity] duration-150",
-            dragging
-              ? "h-5 w-[5px] opacity-100"
-              : alwaysShowThumb
-                ? "h-[11px] w-[3px] opacity-100 group-hover:h-3.5 group-hover:w-[4px] group-focus-visible:h-4 group-focus-visible:w-[5px] group-focus-visible:ring-2 group-focus-visible:ring-accent group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-canvas"
-                : "h-[10px] w-[3px] opacity-0 group-hover:h-3.5 group-hover:w-[4px] group-hover:opacity-100 group-focus-visible:h-4 group-focus-visible:w-[5px] group-focus-visible:opacity-100 group-focus-visible:ring-2 group-focus-visible:ring-accent group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-canvas",
-          )}
+          className={cx("scrubber-thumb", alwaysShowThumb && "visible-thumb")}
         />
-      ) : null}
+      )}
+      {formatTooltip && !disabled && (
+        <span
+          ref={tooltip}
+          hidden
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-2 z-10 -translate-x-1/2 rounded-md border border-edge bg-elevated px-1.5 py-0.5 text-xs font-medium tabular-nums text-ink shadow-lg"
+        />
+      )}
     </div>
   );
 }

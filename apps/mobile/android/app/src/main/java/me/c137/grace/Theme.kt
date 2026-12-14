@@ -36,7 +36,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
-internal fun seedHue(album: String) = ((album.hashCode() and 65535) % 360).toFloat()
+// Align the icon viewport with text and artwork while leaving space for its touch target.
+internal val ContentGutter = 20.dp
+internal val ControlSize = 48.dp
+internal val ActionIconSize = 24.dp
+internal val InlineIconSize = 18.dp
+internal val ControlGutter = ContentGutter - (ControlSize - ActionIconSize) / 2
+
+internal fun seedHue(album: String, artist: String = "", title: String = "") =
+    coverArtHue(album, artist, title)
 
 // Prefer a recurring saturated tone to white margins, lettering and black backgrounds.
 internal fun artworkHue(bitmap: Bitmap, fallback: Float): Float {
@@ -67,7 +75,7 @@ private val LocalArt = staticCompositionLocalOf<ImageBitmap?> { null }
 
 @Composable
 fun trackPalette(lib: Library?, song: Song?): ArtworkPalette {
-    val seed = song?.let { seedHue(it.album.ifBlank { it.id }) } ?: 165f
+    val seed = song?.let { coverArtHue(it.album.ifBlank { it.id }, it.artist, it.title) } ?: 165f
     if (lib == null || song == null || song.cover.isBlank()) return ArtworkPalette(seed)
     return key(lib, song.cover, song.cover in lib.pinnedCovers) {
         val palette by produceState(ArtworkPalette(seed)) {

@@ -24,8 +24,14 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.CacheBitmapLoader
+import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
+import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import java.io.File
@@ -62,6 +68,8 @@ class Playback : MediaSessionService(), Player.Listener {
     private val binder = Local()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var session: MediaSession? = null
+    private val favoriteCommand = SessionCommand("me.c137.grace.TOGGLE_FAVORITE", Bundle.EMPTY)
+    private var favoriteJob: Job? = null
     private var cache: SimpleCache? = null
     private val attachMutex = Mutex()
     private lateinit var lib: Library
@@ -188,6 +196,9 @@ class Playback : MediaSessionService(), Player.Listener {
 
     override fun onCreate() {
         super.onCreate()
+        setMediaNotificationProvider(DefaultMediaNotificationProvider(this).apply {
+            setSmallIcon(R.drawable.ic_notification)
+        })
         ContextCompat.registerReceiver(this, sleepReceiver, IntentFilter(ACTION_SLEEP_EXPIRED), ContextCompat.RECEIVER_NOT_EXPORTED)
         val app = application as? Grace ?: return
         if (app.library != null) {
@@ -543,6 +554,47 @@ class Playback : MediaSessionService(), Player.Listener {
             .build()
     }
 
+    private fun updateHeart(session: MediaSession, id: String?) {
+        val buttons = if (id == null) emptyList() else {
+            val starred = id in lib.favorites
+            val icon = if (starred) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED
+            if (session.mediaButtonPreferences.firstOrNull()?.icon == icon) return
+            listOf(CommandButton.Builder(icon)
+                .setCustomIconResId(if (starred) R.drawable.ic_favorite_filled else R.drawable.ic_favorite_border)
+                .setDisplayName(if (starred) "Remove from favorites" else "Add to favorites")
+                .setSessionCommand(favoriteCommand)
+                .setSlots(CommandButton.SLOT_OVERFLOW)
+                .build())
+        }
+        session.setCustomLayout(buttons)
+        session.setMediaButtonPreferences(buttons)
+    }
+
+    private val mediaCallback = object : MediaSession.Callback {
+        override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
+            if (!controller.isTrusted && !session.isMediaNotificationController(controller)) {
+                return super.onConnect(session, controller)
+            }
+            val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+                .add(favoriteCommand).build()
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(commands).build()
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession, controller: MediaSession.ControllerInfo, customCommand: SessionCommand, args: Bundle
+        ): ListenableFuture<SessionResult> {
+            if (customCommand != favoriteCommand) return super.onCustomCommand(session, controller, customCommand, args)
+            val active = song
+            if (session !== this@Playback.session || active == null || active.id != player.currentMediaItem?.mediaId) {
+                return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
+            }
+            lib.star(active.id)
+            updateHeart(session, active.id)
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+    }
+
     internal fun createBitmapLoader(library: Library): BitmapLoader = CacheBitmapLoader(object : BitmapLoader {
         override fun supportsMimeType(mimeType: String): Boolean =
             Util.isBitmapFactorySupportedMimeType(mimeType)
@@ -568,6 +620,12 @@ class Playback : MediaSessionService(), Player.Listener {
             val future = SettableFuture.create<Bitmap>()
             scope.launch(Dispatchers.IO) {
                 try {
+                    if (uri.scheme == "grace-generated") {
+                        val id = requireNotNull(uri.lastPathSegment)
+                        val track = library.index[id] ?: queue.first { it.id == id }
+                        future.set(renderGeneratedCoverBitmap(track, 512))
+                        return@launch
+                    }
                     val bytes = if (uri.scheme == "file") {
                         val path = requireNotNull(uri.path) { "Missing file path for $uri" }
                         File(path).readBytes()
@@ -655,6 +713,7 @@ class Playback : MediaSessionService(), Player.Listener {
             })
             player.addListener(this)
             session = MediaSession.Builder(this, player)
+                .setCallback(mediaCallback)
                 .setSessionActivity(
                     PendingIntent.getActivity(
                         this,
@@ -665,7 +724,13 @@ class Playback : MediaSessionService(), Player.Listener {
                 )
                 .setBitmapLoader(createBitmapLoader(library))
                 .build()
-            addSession(requireNotNull(session))
+            val activeSession = requireNotNull(session)
+            addSession(activeSession)
+            favoriteJob = scope.launch {
+                snapshotFlow { song?.let { it.id in library.favorites } }.collect {
+                    updateHeart(activeSession, song?.id)
+                }
+            }
             lib.onRemoteQueue = { remote -> handleRemoteQueue(remote) }
             lib.onCatalogUpdated = { reconcileQueueWithCatalog() }
             lib.copyCachedLossless = { song, dest -> copyFromCache(song, dest) }
@@ -747,9 +812,9 @@ class Playback : MediaSessionService(), Player.Listener {
             .setArtist(s.artist)
             .setAlbumTitle(s.album)
         val coverUri = lib.cover(s, 512)
-        if (coverUri.isNotBlank()) {
-            metadata.setArtworkUri(Uri.parse(coverUri))
-        }
+        metadata.setArtworkUri(if (coverUri.isBlank()) {
+            uri.buildUpon().scheme("grace-generated").appendQueryParameter("v", s.updated.toString()).build()
+        } else Uri.parse(coverUri))
         return MediaItem.Builder()
             .setMediaId(s.id)
             .setUri(uri)
@@ -921,6 +986,7 @@ class Playback : MediaSessionService(), Player.Listener {
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
         if (!ready) return
         val newId = mediaItem?.mediaId
+        session?.let { updateHeart(it, newId) }
         val shouldResetRecorded = reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED ||
             newId != lastTransitionMediaId
         lastTransitionReason = reason
@@ -1135,6 +1201,8 @@ class Playback : MediaSessionService(), Player.Listener {
 
     fun releasePlayer() {
         if (session == null) return
+        favoriteJob?.cancel()
+        favoriteJob = null
         pauseSleepTimer()
         publishJob?.cancel()
         publishJob = null

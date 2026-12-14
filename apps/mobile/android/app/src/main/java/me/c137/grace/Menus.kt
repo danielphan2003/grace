@@ -1,7 +1,9 @@
 package me.c137.grace
 
 import android.net.Uri
+import androidx.compose.animation.*
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -28,11 +30,13 @@ import kotlinx.coroutines.launch
 @Composable
 fun FabMenu(
     panel: Panel, state: ScreenState, actions: Actions, prefs: LibraryPreferences,
-    source: Backdrop?, show: (Panel) -> Unit, browse: (String) -> Unit, dismiss: () -> Unit
+    source: Backdrop?, show: (Panel) -> Unit, browse: (String) -> Unit,
+    surface: Modifier = Modifier, dismiss: () -> Unit
 ) {
     // Inline overlays inherit the activity's consumed insets, including asymmetric cutouts.
     // Reapplying the union also protects standalone previews and alternate hosts.
     Box(Modifier.fillMaxSize().background(Color.Black.copy(.21f)).windowInsetsPadding(graceInsets)
+        .then(if (panel is Panel.Memory) Modifier.imePadding() else Modifier)
         .padding(12.dp), contentAlignment = if (panel is Panel.Track || panel is Panel.Memory) Alignment.CenterEnd else Alignment.TopEnd) {
         Box(Modifier.matchParentSize().clickable(remember { MutableInteractionSource() }, null,
             onClickLabel = "Dismiss menu", onClick = dismiss))
@@ -49,7 +53,7 @@ fun FabMenu(
             scaled || panel == Panel.Pair || panel is Panel.Memory -> 356.dp
             else -> 308.dp
         }
-        Glass(Modifier.widthIn(max = width).fillMaxWidth().testTag("fab-menu").semantics { paneTitle = title },
+        Glass(surface.widthIn(max = width).fillMaxWidth().testTag("fab-menu").semantics { paneTitle = title },
             26.dp, source = source, opacity = .965f) {
             Column(Modifier.fillMaxWidth().padding(10.dp)) {
                 Row(
@@ -100,7 +104,8 @@ private fun Entry(
     click: () -> Unit
 ) {
     val scaled = LocalDensity.current.fontScale > 1.15f
-    val chevronRotation by animateFloatAsState(if (expanded) 180f else 0f, label = "Menu chevron")
+    val chevronRotation by animateFloatAsState(if (expanded) 180f else 0f,
+        spring(stiffness = 650f), label = "Menu chevron")
     Row(
         Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(14.dp))
             .semantics {
@@ -109,42 +114,26 @@ private fun Entry(
             }
             .clickable(role = Role.Button, onClick = click).padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        if (icon != null) Icon(icon, null, Modifier.size(20.dp)) else Spacer(Modifier.width(20.dp))
-        Text(
-            label,
-            Modifier.weight(1f),
-            fontSize = if (scaled) 14.sp else 15.sp,
-            lineHeight = 20.sp,
-            fontWeight = FontWeight.SemiBold
-        )
-        if (value.isNotBlank() || expandable) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                if (value.isNotBlank()) {
-                    Text(
-                        value,
-                        Modifier.widthIn(max = if (scaled) 90.dp else 108.dp),
-                        fontSize = if (scaled) 12.sp else 13.sp,
-                        lineHeight = 17.sp,
-                        maxLines = if (expandable) 1 else 2,
-                        overflow = TextOverflow.Ellipsis,
-                        color = colors.onSurfaceVariant,
-                        textAlign = TextAlign.End
-                    )
-                }
-                if (expandable) {
-                    Icon(
-                        Icons.Rounded.KeyboardArrowDown,
-                        null,
-                        Modifier.size(18.dp).graphicsLayer { rotationZ = chevronRotation },
-                        tint = colors.onSurfaceVariant
-                    )
-                }
+        if (icon != null) Icon(icon, null, Modifier.size(ActionIconSize)) else Spacer(Modifier.width(ActionIconSize))
+        Column(Modifier.weight(1f)) {
+            Text(label, fontSize = if (scaled) 14.sp else 15.sp,
+                lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
+            if (scaled && value.isNotBlank()) {
+                Text(value, color = colors.onSurfaceVariant, fontSize = 12.sp, lineHeight = 17.sp,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
+        }
+        if (!scaled && value.isNotBlank()) {
+            Text(value, Modifier.widthIn(max = 108.dp), fontSize = 13.sp, lineHeight = 17.sp,
+                maxLines = if (expandable) 1 else 2, overflow = TextOverflow.Ellipsis,
+                color = colors.onSurfaceVariant, textAlign = TextAlign.End)
+        }
+        if (expandable) {
+            Icon(Icons.Rounded.KeyboardArrowDown, null,
+                Modifier.size(ActionIconSize).graphicsLayer { rotationZ = chevronRotation },
+                tint = colors.onSurfaceVariant)
         }
     }
 }
@@ -162,8 +151,8 @@ private fun TrackOptions(
     val pinned = s.id in state.pins
     Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Cover(actions, s, Modifier.size(46.dp))
-        Titles(s.title, s.artist, lines = 2)
+        Cover(actions, s, Modifier.size(48.dp))
+        Titles(s.title, s.artist, Modifier.weight(1f), lines = 2)
     }
     HorizontalDivider()
     Entry("Start sonic radio", Icons.Rounded.Radio) { actions.radio(s); dismiss() }
@@ -189,12 +178,12 @@ private fun MemoryForm(s: Song, actions: Actions, dismiss: () -> Unit) {
     var saving by remember(s.id) { mutableStateOf(false) }
 
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Cover(actions, s, Modifier.size(46.dp))
-            Titles(s.title, s.artist, lines = 2)
+            Cover(actions, s, Modifier.size(48.dp))
+            Titles(s.title, s.artist, Modifier.weight(1f), lines = 2)
         }
         OutlinedTextField(
             value = place,
@@ -215,10 +204,10 @@ private fun MemoryForm(s: Song, actions: Actions, dismiss: () -> Unit) {
             maxLines = 4,
             shape = RoundedCornerShape(14.dp)
         )
-        Row(
+        FlowRow(
             Modifier.fillMaxWidth().padding(top = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             TextButton(onClick = dismiss, enabled = !saving) { Text("Cancel") }
             Button(
@@ -239,14 +228,23 @@ private fun MemoryForm(s: Song, actions: Actions, dismiss: () -> Unit) {
 }
 
 @Composable
+private fun MenuChoices(visible: Boolean, content: @Composable () -> Unit) {
+    AnimatedVisibility(visible,
+        enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
+        exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut()) {
+        content()
+    }
+}
+
+@Composable
 private fun PlaybackOptions(state: ScreenState, actions: Actions, show: (Panel) -> Unit) {
     var active by remember { mutableStateOf("") }
     var cleared by remember { mutableStateOf(false) }
     val quality = state.song?.quality.orEmpty()
     Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Icon(Icons.Rounded.Headphones, null, Modifier.size(30.dp))
-        Titles("System audio", quality.ifBlank { "No track selected" }, lines = 2)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Icon(Icons.Rounded.Headphones, null, Modifier.size(ActionIconSize))
+        Titles("System audio", quality.ifBlank { "No track selected" }, Modifier.weight(1f), lines = 2)
     }
     HorizontalDivider()
     @Composable
@@ -260,34 +258,37 @@ private fun PlaybackOptions(state: ScreenState, actions: Actions, show: (Panel) 
     ) {
         val isOpen = active == label
         Entry(label, icon, value, expandable = true, expanded = isOpen) { active = if (isOpen) "" else label }
-        if (isOpen) FlowRow(
-            Modifier.fillMaxWidth().padding(start = 36.dp, end = 6.dp, top = 2.dp, bottom = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            choices.forEach { choice ->
-                val isSelected = choice.equals(selectedChoice, ignoreCase = true)
-                Box(
-                    Modifier.heightIn(min = 40.dp).clip(RoundedCornerShape(16.dp))
-                        .background(if (isSelected) colors.primaryContainer else colors.surfaceVariant)
-                        .semantics { selected = isSelected }
-                        .clickable(role = Role.Button) { choose(choice); active = "" }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        choice,
-                        color = if (isSelected) colors.onPrimaryContainer else colors.onSurface,
-                        fontSize = 13.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                    )
+        MenuChoices(isOpen) {
+            FlowRow(
+                Modifier.fillMaxWidth().padding(start = 42.dp, end = 10.dp, top = 2.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                choices.forEach { choice ->
+                    val isSelected = choice.equals(selectedChoice, ignoreCase = true)
+                    Box(
+                        Modifier.sizeIn(minWidth = ControlSize, minHeight = ControlSize).clip(RoundedCornerShape(16.dp))
+                            .background(if (isSelected) colors.primaryContainer else colors.surfaceVariant)
+                            .semantics { selected = isSelected }
+                            .clickable(role = Role.Button) { choose(choice); active = "" }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            choice,
+                            color = if (isSelected) colors.onPrimaryContainer else colors.onSurface,
+                            fontSize = 13.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                        )
+                    }
                 }
             }
         }
     }
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Rounded.Speed, null, Modifier.size(20.dp))
-        Text("Speed", Modifier.weight(1f).padding(start = 10.dp), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Icon(Icons.Rounded.Speed, null, Modifier.size(ActionIconSize))
+        Text("Speed", Modifier.weight(1f).padding(start = 8.dp), fontSize = if (LocalDensity.current.fontScale > 1.15f) 14.sp else 15.sp,
+            lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
         Glyph(Icons.Rounded.Remove, "Slow down", enabled = state.speed > .75f) {
             actions.changeSpeed((state.speed - .25f).coerceAtLeast(.75f))
         }
@@ -312,26 +313,28 @@ private fun PlaybackOptions(state: ScreenState, actions: Actions, show: (Panel) 
     Entry("More settings", Icons.Rounded.Tune, expandable = true, expanded = active == "More") {
         active = if (active == "More") "" else "More"
     }
-    if (active == "More") {
-        Entry("Lyrics timing", Icons.Rounded.Lyrics, "${state.lyricsOffsetMs} ms") {
-            actions.shiftLyricsOffset(-state.lyricsOffsetMs)
+    MenuChoices(active == "More") {
+        Column {
+            Entry("Lyrics timing", Icons.Rounded.Lyrics, "${state.lyricsOffsetMs} ms") {
+                actions.shiftLyricsOffset(-state.lyricsOffsetMs)
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                TextButton({ actions.shiftLyricsOffset(-100) }) { Text("-100 ms", color = colors.onSurface) }
+                TextButton({ actions.shiftLyricsOffset(100) }) { Text("+100 ms", color = colors.onSurface) }
+            }
+            Entry(if (cleared) "Cache cleared" else "Clear cache", Icons.Rounded.CleaningServices, "128 MiB") {
+                actions.clearCache()
+                cleared = true
+            }
+            if (state.queue.isNotEmpty()) Entry("Clear queue", Icons.Rounded.ClearAll, click = actions.clearQueue)
+            Text(state.server, Modifier.padding(horizontal = 10.dp, vertical = 4.dp), fontSize = 12.sp,
+                color = colors.onSurfaceVariant)
+            if (state.status.isNotBlank()) Text(state.status, Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
+                fontSize = 12.sp, color = colors.onSurfaceVariant)
+            Entry(if (state.syncing) "Syncing…" else "Sync now", Icons.Rounded.Sync, "${state.songs.size} songs") {
+                if (!state.syncing) actions.refresh()
+            }
+            Entry("Sign out", Icons.AutoMirrored.Rounded.Logout, click = actions.signOut)
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-            TextButton({ actions.shiftLyricsOffset(-100) }) { Text("-100 ms", color = colors.onSurface) }
-            TextButton({ actions.shiftLyricsOffset(100) }) { Text("+100 ms", color = colors.onSurface) }
-        }
-        Entry(if (cleared) "Cache cleared" else "Clear cache", Icons.Rounded.CleaningServices, "128 MiB") {
-            actions.clearCache()
-            cleared = true
-        }
-        if (state.queue.isNotEmpty()) Entry("Clear queue", Icons.Rounded.ClearAll, click = actions.clearQueue)
-        Text(state.server, Modifier.padding(horizontal = 10.dp, vertical = 4.dp), fontSize = 12.sp,
-            color = colors.onSurfaceVariant)
-        if (state.status.isNotBlank()) Text(state.status, Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
-            fontSize = 12.sp, color = colors.onSurfaceVariant)
-        Entry(if (state.syncing) "Syncing…" else "Sync now", Icons.Rounded.Sync, "${state.songs.size} songs") {
-            if (!state.syncing) actions.refresh()
-        }
-        Entry("Sign out", Icons.AutoMirrored.Rounded.Logout, click = actions.signOut)
     }
 }

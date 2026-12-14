@@ -68,11 +68,12 @@ export interface ByteRange {
   readonly end: number;
 }
 
-const ALLOWED_OPUS_BITRATES = [96, 128, 160, 192, 256, 320] as const;
-export type OpusBitrate = (typeof ALLOWED_OPUS_BITRATES)[number];
+const ALLOWED_TRANSCODE_BITRATES = [96, 128, 160, 192, 256, 320] as const;
+export type OpusBitrate = (typeof ALLOWED_TRANSCODE_BITRATES)[number];
+export type TranscodeFormat = "opus" | "aac";
 
 export interface OpusTranscodeOptions {
-  readonly format: "opus";
+  readonly format: TranscodeFormat;
   readonly bitrateKbps: OpusBitrate;
 }
 
@@ -87,15 +88,22 @@ export const parseOpusTranscodeOptions = (
   rawBitrate: string | null | undefined,
 ): OpusTranscodeOptions | undefined => {
   if (rawFormat === null || rawFormat === undefined) return undefined;
-  if (rawFormat.trim().toLowerCase() !== "opus") return undefined;
+  const normalized = rawFormat.trim().toLowerCase();
+  const format: TranscodeFormat | undefined =
+    normalized === "opus"
+      ? "opus"
+      : normalized === "aac" || normalized === "m4a"
+        ? "aac"
+        : undefined;
+  if (format === undefined) return undefined;
 
-  let bitrateKbps: OpusBitrate = 160;
+  let bitrateKbps: OpusBitrate = format === "aac" ? 128 : 160;
   if (rawBitrate !== null && rawBitrate !== undefined && rawBitrate.trim().length > 0) {
     const parsed = Number.parseInt(rawBitrate.trim(), 10);
     if (Number.isFinite(parsed) && parsed > 0) {
-      let best: OpusBitrate = 160;
+      let best: OpusBitrate = bitrateKbps;
       let bestDiff = Number.POSITIVE_INFINITY;
-      for (const candidate of ALLOWED_OPUS_BITRATES) {
+      for (const candidate of ALLOWED_TRANSCODE_BITRATES) {
         const diff = Math.abs(candidate - parsed);
         if (diff < bestDiff) {
           bestDiff = diff;
@@ -106,7 +114,7 @@ export const parseOpusTranscodeOptions = (
     }
   }
 
-  return { format: "opus", bitrateKbps };
+  return { format, bitrateKbps };
 };
 
 const parseSingleByteRange = (spec: string, sizeBytes: number): ByteRange | "invalid" => {
@@ -208,45 +216,66 @@ const checkCachedTranscode = async (cacheFilePath: string, nowMs: number): Promi
   }
 };
 
-const runFfmpegOpusTranscode = async (
+const runFfmpegTranscode = async (
   sourcePath: string,
   cacheFilePath: string,
-  bitrateKbps: OpusBitrate,
+  options: OpusTranscodeOptions,
   nowMs: number,
 ): Promise<boolean> => {
   const dir = NodePath.dirname(cacheFilePath);
   await NodeFSP.mkdir(dir, { recursive: true });
   const tmpPath = `${cacheFilePath}.tmp-${NodeCrypto.randomBytes(6).toString("hex")}`;
 
+  const ffmpegArgs =
+    options.format === "aac"
+      ? [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          sourcePath,
+          "-vn",
+          "-c:a",
+          "aac",
+          "-profile:a",
+          "aac_low",
+          "-b:a",
+          `${options.bitrateKbps}k`,
+          "-movflags",
+          "+faststart",
+          "-f",
+          "mp4",
+          tmpPath,
+        ]
+      : [
+          "-v",
+          "error",
+          "-y",
+          "-i",
+          sourcePath,
+          "-vn",
+          "-c:a",
+          "libopus",
+          "-b:a",
+          `${options.bitrateKbps}k`,
+          "-vbr",
+          "on",
+          "-application",
+          "audio",
+          "-f",
+          "ogg",
+          tmpPath,
+        ];
+
   try {
     const ok = await CoverVariants.withFfmpegPermit(
       () =>
         new Promise<boolean>((resolve) => {
-          const child = NodeChildProcess.spawn(
-            "ffmpeg",
-            [
-              "-v",
-              "error",
-              "-y",
-              "-i",
-              sourcePath,
-              "-vn",
-              "-c:a",
-              "libopus",
-              "-b:a",
-              `${bitrateKbps}k`,
-              "-vbr",
-              "on",
-              "-f",
-              "ogg",
-              tmpPath,
-            ],
-            {
-              stdio: ["ignore", "ignore", "ignore"],
-              timeout: OPUS_FFMPEG_TIMEOUT_MS,
-              killSignal: "SIGKILL",
-            },
-          );
+          const child = NodeChildProcess.spawn("ffmpeg", ffmpegArgs, {
+            stdio: ["ignore", "ignore", "ignore"],
+            timeout: OPUS_FFMPEG_TIMEOUT_MS,
+            killSignal: "SIGKILL",
+          });
           child.on("error", () => resolve(false));
           child.on("close", (code, signal) => resolve(code === 0 && signal === null));
         }),
@@ -279,10 +308,10 @@ const runFfmpegOpusTranscode = async (
   }
 };
 
-const ensureOpusTranscode = async (
+const ensureTranscode = async (
   sourcePath: string,
   cacheFilePath: string,
-  bitrateKbps: OpusBitrate,
+  options: OpusTranscodeOptions,
   nowMs: number,
 ): Promise<boolean> => {
   if (await checkCachedTranscode(cacheFilePath, nowMs)) {
@@ -292,7 +321,7 @@ const ensureOpusTranscode = async (
   if (existing !== undefined) {
     return existing;
   }
-  const job = runFfmpegOpusTranscode(sourcePath, cacheFilePath, bitrateKbps, nowMs).finally(() => {
+  const job = runFfmpegTranscode(sourcePath, cacheFilePath, options, nowMs).finally(() => {
     inFlightTranscodes.delete(cacheFilePath);
   });
   inFlightTranscodes.set(cacheFilePath, job);
@@ -520,22 +549,24 @@ const make = Effect.gen(function* () {
 
     let fallbackHeaders: Record<string, string> | undefined;
 
-    if (input.transcode !== undefined && input.codec !== "opus") {
-      const opusEtag =
+    if (input.transcode !== undefined && input.codec !== input.transcode.format) {
+      const { format, bitrateKbps } = input.transcode;
+      const transcodeContentType = format === "aac" ? "audio/mp4" : "audio/ogg";
+      const transcodeExt = format === "aac" ? "m4a" : "ogg";
+      const transcodeEtag =
         input.trackId !== undefined
-          ? `${input.trackId}-${srcMtimeMs}-${srcSizeBytes}-opus-${input.transcode.bitrateKbps}`
-          : `${input.etag}-opus-${input.transcode.bitrateKbps}`;
+          ? `${input.trackId}-${srcMtimeMs}-${srcSizeBytes}-${format}-${bitrateKbps}`
+          : `${input.etag}-${format}-${bitrateKbps}`;
 
-      if (HttpConditional.matchesIfNoneMatch(input.ifNoneMatchHeader, opusEtag)) {
-        return HttpConditional.notModifiedResponse(opusEtag, STREAM_CACHE_CONTROL);
+      if (HttpConditional.matchesIfNoneMatch(input.ifNoneMatchHeader, transcodeEtag)) {
+        return HttpConditional.notModifiedResponse(transcodeEtag, STREAM_CACHE_CONTROL);
       }
 
       const keyPrefix = sanitizeSegment(input.trackId ?? input.etag);
       const cacheFilePath = path.join(
         transcodeCacheDir,
-        `${keyPrefix}-${srcMtimeMs}-${srcSizeBytes}-opus-${input.transcode.bitrateKbps}.ogg`,
+        `${keyPrefix}-${srcMtimeMs}-${srcSizeBytes}-${format}-${bitrateKbps}.${transcodeExt}`,
       );
-      const bitrateKbps = input.transcode.bitrateKbps;
       const nowMs = yield* Clock.currentTimeMillis;
 
       if (input.method === "HEAD") {
@@ -543,9 +574,9 @@ const make = Effect.gen(function* () {
         if (cached) {
           return yield* streamAudioFile({
             absPath: cacheFilePath,
-            contentType: "audio/ogg",
+            contentType: transcodeContentType,
             rangeHeader: input.rangeHeader,
-            etag: opusEtag,
+            etag: transcodeEtag,
             cacheControl: STREAM_CACHE_CONTROL,
             ifNoneMatchHeader: input.ifNoneMatchHeader,
             ifRangeHeader: input.ifRangeHeader,
@@ -555,23 +586,23 @@ const make = Effect.gen(function* () {
         return HttpServerResponse.empty({
           status: 200,
           headers: {
-            "content-type": "audio/ogg",
+            "content-type": transcodeContentType,
             "accept-ranges": "bytes",
-            etag: HttpConditional.formatEtag(opusEtag),
+            etag: HttpConditional.formatEtag(transcodeEtag),
             "cache-control": STREAM_CACHE_CONTROL,
           },
         });
       }
 
       const ready = yield* Effect.promise(() =>
-        ensureOpusTranscode(resolved, cacheFilePath, bitrateKbps, nowMs),
+        ensureTranscode(resolved, cacheFilePath, input.transcode!, nowMs),
       );
       if (ready) {
         return yield* streamAudioFile({
           absPath: cacheFilePath,
-          contentType: "audio/ogg",
+          contentType: transcodeContentType,
           rangeHeader: input.rangeHeader,
-          etag: opusEtag,
+          etag: transcodeEtag,
           cacheControl: STREAM_CACHE_CONTROL,
           ifNoneMatchHeader: input.ifNoneMatchHeader,
           ifRangeHeader: input.ifRangeHeader,

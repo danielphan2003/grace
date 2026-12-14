@@ -326,23 +326,19 @@ const ensureCacheInitialized = (cacheDir: string, nowMs: number): void => {
   void initializeDirectoryCache(cacheDir, COVER_VARIANT_CACHE_MAX_BYTES, nowMs);
 };
 
-const spawnFfmpegToFile = (
-  sourceBytes: Uint8Array,
-  args: ReadonlyArray<string>,
-): Promise<boolean> =>
+const spawnFfmpegToFile = (args: ReadonlyArray<string>): Promise<boolean> =>
   new Promise<boolean>((resolve) => {
     const child = NodeChildProcess.spawn("ffmpeg", args, {
-      stdio: ["pipe", "ignore", "ignore"],
+      stdio: ["ignore", "ignore", "ignore"],
       timeout: COVER_FFMPEG_TIMEOUT_MS,
       killSignal: "SIGKILL",
     });
     child.on("error", () => resolve(false));
     child.on("close", (code, signal) => resolve(code === 0 && signal === null));
-    child.stdin.on("error", () => undefined);
-    child.stdin.end(sourceBytes);
   });
 
 const buildCoverFfmpegArgs = (
+  inPath: string,
   maxWidth: number,
   format: CoverFormat,
   outPath: string,
@@ -356,7 +352,7 @@ const buildCoverFfmpegArgs = (
         "error",
         "-y",
         "-i",
-        "pipe:0",
+        inPath,
         "-vf",
         `scale='min(${maxWidth},iw)':'min(${maxWidth},ih)':force_original_aspect_ratio=decrease:flags=lanczos,scale='max(2,trunc(iw/2)*2)':'max(2,trunc(ih/2)*2)',format=yuv420p`,
         "-frames:v",
@@ -379,7 +375,7 @@ const buildCoverFfmpegArgs = (
       "error",
       "-y",
       "-i",
-      "pipe:0",
+      inPath,
       "-vf",
       `scale='min(${maxWidth},iw)':'min(${maxWidth},ih)':force_original_aspect_ratio=decrease:flags=lanczos,format=yuv420p`,
       "-frames:v",
@@ -405,7 +401,7 @@ const buildCoverFfmpegArgs = (
       "error",
       "-y",
       "-i",
-      "pipe:0",
+      inPath,
       "-vf",
       `scale='min(${maxWidth},iw)':'min(${maxWidth},ih)':force_original_aspect_ratio=decrease:flags=lanczos`,
       "-frames:v",
@@ -426,7 +422,7 @@ const buildCoverFfmpegArgs = (
     "error",
     "-y",
     "-i",
-    "pipe:0",
+    inPath,
     "-vf",
     `scale='min(${maxWidth},iw)':'min(${maxWidth},ih)':force_original_aspect_ratio=decrease:flags=lanczos,format=yuv420p`,
     "-frames:v",
@@ -448,33 +444,39 @@ const encodeCoverToTmp = async (
   tmpPath: string,
   crf = 32,
 ): Promise<Uint8Array | null> => {
-  const ok = await withCoverPermit(async () => {
-    if (format === "avif") {
-      const svtOk = await spawnFfmpegToFile(
-        sourceBytes,
-        buildCoverFfmpegArgs(maxWidth, "avif", tmpPath, crf, "libsvtav1"),
-      );
-      if (svtOk) return true;
+  // ISOBMFF/AVIF inputs require a seekable file because ffmpeg's mov/mp4 demuxer
+  // cannot seek back to container boxes over pipe:0.
+  const inPath = `${tmpPath}.in`;
+  await NodeFSP.writeFile(inPath, sourceBytes);
+  try {
+    const ok = await withCoverPermit(async () => {
+      if (format === "avif") {
+        const svtOk = await spawnFfmpegToFile(
+          buildCoverFfmpegArgs(inPath, maxWidth, "avif", tmpPath, crf, "libsvtav1"),
+        );
+        if (svtOk) return true;
+        await NodeFSP.unlink(tmpPath).catch(() => undefined);
+        return spawnFfmpegToFile(
+          buildCoverFfmpegArgs(inPath, maxWidth, "avif", tmpPath, crf, "libaom-av1"),
+        );
+      }
+      return spawnFfmpegToFile(buildCoverFfmpegArgs(inPath, maxWidth, format, tmpPath, crf));
+    });
+
+    if (!ok) {
       await NodeFSP.unlink(tmpPath).catch(() => undefined);
-      return spawnFfmpegToFile(
-        sourceBytes,
-        buildCoverFfmpegArgs(maxWidth, "avif", tmpPath, crf, "libaom-av1"),
-      );
+      return null;
     }
-    return spawnFfmpegToFile(sourceBytes, buildCoverFfmpegArgs(maxWidth, format, tmpPath, crf));
-  });
 
-  if (!ok) {
-    await NodeFSP.unlink(tmpPath).catch(() => undefined);
-    return null;
+    const bytes = await NodeFSP.readFile(tmpPath).catch(() => null);
+    if (bytes === null || bytes.byteLength === 0) {
+      await NodeFSP.unlink(tmpPath).catch(() => undefined);
+      return null;
+    }
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  } finally {
+    await NodeFSP.unlink(inPath).catch(() => undefined);
   }
-
-  const bytes = await NodeFSP.readFile(tmpPath).catch(() => null);
-  if (bytes === null || bytes.byteLength === 0) {
-    await NodeFSP.unlink(tmpPath).catch(() => undefined);
-    return null;
-  }
-  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 };
 
 export const optimizeCanonicalCover = async (

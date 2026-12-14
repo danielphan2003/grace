@@ -3076,6 +3076,20 @@ describe("@grace/server", () => {
               String.fromCharCode(avifBytes[4]!, avifBytes[5]!, avifBytes[6]!, avifBytes[7]!),
             ).toBe("ftyp");
 
+            // Verify decoding a canonical AVIF source into both AVIF and WebP variants works (seekable input).
+            const avifToWebp = yield* CoverVariants.getOrCreateVariant({
+              dbPath: ":memory:",
+              hash: `${coverHash}_avif_src`,
+              width: 128,
+              format: "webp",
+              loadOriginal: Effect.succeedSome({ data: avifBytes, mimeType: "image/avif" }),
+            });
+            expect(Option.isSome(avifToWebp)).toBe(true);
+            if (Option.isSome(avifToWebp)) {
+              expect(avifToWebp.value.isFallback).toBe(false);
+              expect(avifToWebp.value.contentType).toBe("image/webp");
+            }
+
             // Canonical AVIF compression rejects tiny inputs (< 16 KiB) and compacts large inputs.
             const tiny = new Uint8Array([1, 2, 3, 4]);
             const tinyResult = yield* Effect.promise(() =>

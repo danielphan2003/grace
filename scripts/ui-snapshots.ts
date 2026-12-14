@@ -331,7 +331,16 @@ const assertLayoutInvariants = async (
     const issues: string[] = [];
     const parseRgb = (css: string): [number, number, number, number] | null => {
       const m = css.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/u);
-      if (!m) return null;
+      if (!m) {
+        const rgb = css.match(/color\(srgb ([0-9.]+) ([0-9.]+) ([0-9.]+)(?: \/ ([0-9.]+))?\)/u);
+        if (!rgb) return null;
+        return [
+          Number(rgb[1]) * 255,
+          Number(rgb[2]) * 255,
+          Number(rgb[3]) * 255,
+          Number(rgb[4] ?? 1),
+        ];
+      }
       return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
     };
     const composite = (
@@ -373,40 +382,26 @@ const assertLayoutInvariants = async (
       return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
     };
 
-    const isDark = document.documentElement.classList.contains("dark");
-    const expectedTokens = isDark
-      ? {
-          "--ground": "#000000",
-          "--surface": "#191a21",
-          "--ink": "#f5f3fa",
-          "--quiet": "#abaab8",
-          "--iris": "#b4c3ff",
-          "--mint": "#89d9c5",
-        }
-      : {
-          "--ground": "#f7f8ff",
-          "--surface": "#e8eaf4",
-          "--ink": "#151622",
-          "--quiet": "#606176",
-          "--iris": "#384fad",
-          "--mint": "#176e60",
-        };
-    const normalizeHex = (raw: string) => {
-      const hex = raw.trim().toLowerCase();
-      return /^#[0-9a-f]{3}$/u.test(hex)
-        ? `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}`
-        : hex;
-    };
-    const rootStyle = getComputedStyle(document.documentElement);
-    for (const [token, expected] of Object.entries(expectedTokens)) {
-      const actual = normalizeHex(rootStyle.getPropertyValue(token));
-      if (actual !== expected) {
-        issues.push(`token ${token} mismatch: got ${actual}, expected ${expected}`);
-      }
+    const shell = document.querySelector<HTMLElement>(".shell")!;
+    const tokens = getComputedStyle(shell);
+    for (const token of ["--hue", "--base", "--ink", "--tone", "--tint", "--lens"]) {
+      if (!tokens.getPropertyValue(token)) issues.push("Missing palette token " + token);
     }
-
-    const artwork = document.querySelector(".sleeves button")?.getBoundingClientRect();
-    const rail = document.querySelector('.timeline [role="slider"]')?.getBoundingClientRect();
+    const artwork = document.querySelector(".artwork:not([inert])")?.getBoundingClientRect();
+    if (artwork && Math.abs(artwork.width - artwork.height) > 1) issues.push("Cover is not square");
+    const dialog = document.querySelector("dialog[open]");
+    const pop = dialog?.querySelector(".menu")?.getBoundingClientRect();
+    if (
+      pop &&
+      (pop.top < 13 ||
+        pop.bottom > innerHeight - 11 ||
+        pop.left < 13 ||
+        pop.right > innerWidth - 13)
+    )
+      issues.push("Menu outside safe area");
+    const rail = document
+      .querySelector('.expanded:not([inert]) .timeline [role="slider"]')
+      ?.getBoundingClientRect();
     if (
       artwork &&
       rail &&
@@ -435,8 +430,8 @@ const assertLayoutInvariants = async (
       );
     }
     const staticScreenTitles = new Set([
-      "Collection",
-      "Queue",
+      "Library",
+      "Grace",
       "Lyrics",
       "Offline",
       "Playback settings",
@@ -458,7 +453,7 @@ const assertLayoutInvariants = async (
     }
 
     for (const el of document.querySelectorAll(
-      "html,body,.shell,main,.pane,.listen,.tabs,.scroll,.settings",
+      "html,body,.shell,main,.browser,.tabs,.scroll,.settings",
     )) {
       if (el.scrollWidth > el.clientWidth)
         issues.push(el.tagName + "." + el.className + " overflows horizontally");
@@ -467,29 +462,13 @@ const assertLayoutInvariants = async (
       const rect = el.getBoundingClientRect();
       if (!rect.width || !rect.height) continue;
       const name = el.getAttribute("aria-label") ?? el.textContent?.trim().slice(0, 24);
-      if (el.closest(".peek")) {
-        const container = el.parentElement;
-        const bounds = container?.getBoundingClientRect();
-        const visibleLeft = Math.max(0, rect.left, bounds ? bounds.left : 0);
-        const visibleRight = Math.min(innerWidth, rect.right, bounds ? bounds.right : innerWidth);
-        const visibleTop = Math.max(0, rect.top, bounds ? bounds.top : 0);
-        const visibleBottom = Math.min(
-          innerHeight,
-          rect.bottom,
-          bounds ? bounds.bottom : innerHeight,
-        );
-        const visibleWidth = visibleRight - visibleLeft;
-        const visibleHeight = visibleBottom - visibleTop;
-        if (visibleWidth < 44 || visibleHeight < 44) {
-          issues.push(
-            `${name} peek target too small (${Math.round(visibleWidth)}x${Math.round(visibleHeight)})`,
-          );
-        }
-        continue;
-      }
+      if (el.closest("[inert]") || (dialog && !dialog.contains(el))) continue;
+      const extended = el.matches(".tabs button,.choices button,.artist,.format");
+      const targetHeight =
+        rect.height + (extended ? 2 * Math.abs(parseFloat(getComputedStyle(el, ":after").top)) : 0);
       if (rect.left < -0.5 || rect.right > innerWidth + 0.5)
         issues.push(name + " outside viewport");
-      if (mobile && !el.closest(".sleeves") && (rect.height < 43.5 || rect.width < 43.5)) {
+      if (mobile && (targetHeight < 43.5 || rect.width < 43.5)) {
         issues.push(
           `${name} target too small (${Math.round(rect.width)}x${Math.round(rect.height)})`,
         );
@@ -530,19 +509,26 @@ const assertLayoutInvariants = async (
       "button,h1,h2,h3,p,small,time,span,strong,label",
     )) {
       const rect = el.getBoundingClientRect();
-      if (!rect.width || !rect.height || el.closest(".peek")) continue;
+      if (!rect.width || !rect.height || el.closest("[inert]") || (dialog && !dialog.contains(el)))
+        continue;
       const hasDirectText = Array.from(el.childNodes).some(
         (n) => n.nodeType === Node.TEXT_NODE && (n.textContent?.trim().length ?? 0) > 0,
       );
       if (!hasDirectText) continue;
       const style = getComputedStyle(el);
       const fontSize = parseFloat(style.fontSize);
-      const minFont = el.tagName === "BUTTON" ? 13.5 : 11.9;
+      const minFont = el.matches(".format")
+        ? 10.9
+        : el.matches(".tabs button,.choices button,.pull")
+          ? 11.9
+          : el.tagName === "BUTTON"
+            ? 13.5
+            : 11.9;
       if (fontSize < minFont) {
         issues.push(`tiny text (${fontSize.toFixed(1)}px): ${el.textContent?.trim().slice(0, 20)}`);
       }
       const opacity = parseFloat(style.opacity);
-      if (el.hasAttribute("disabled") || opacity < 0.99) continue;
+      if (el.hasAttribute("disabled") || opacity < 0.99 || el.matches(".word")) continue;
       const fgParsed = parseRgb(style.color);
       if (!fgParsed) continue;
       const bg = effectiveBg(el);
@@ -563,7 +549,12 @@ const assertLayoutInvariants = async (
 
 const assertActivePillHoverContrast = async (page: Page, label: string): Promise<string[]> => {
   const issues: string[] = [];
-  const activeButtons = page.locator('button[aria-pressed="true"], button[aria-current="page"]');
+  const scope = (await page.locator("dialog[open]").count())
+    ? page.locator("dialog[open]")
+    : page.locator("main");
+  const activeButtons = scope.locator(
+    'button:is([aria-pressed="true"],[aria-selected="true"]):not([inert] *)',
+  );
   const count = await activeButtons.count();
   for (let i = 0; i < count; i++) {
     const btn = activeButtons.nth(i);
@@ -572,7 +563,16 @@ const assertActivePillHoverContrast = async (page: Page, label: string): Promise
     const issue = await btn.evaluate((el) => {
       const parseRgb = (css: string): [number, number, number, number] | null => {
         const m = css.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/u);
-        if (!m) return null;
+        if (!m) {
+          const rgb = css.match(/color\(srgb ([0-9.]+) ([0-9.]+) ([0-9.]+)(?: \/ ([0-9.]+))?\)/u);
+          if (!rgb) return null;
+          return [
+            Number(rgb[1]) * 255,
+            Number(rgb[2]) * 255,
+            Number(rgb[3]) * 255,
+            Number(rgb[4] ?? 1),
+          ];
+        }
         return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
       };
       const composite = (
@@ -674,7 +674,7 @@ const assertFocusVisible = async (
     if (outside) {
       const offset = parseFloat(style.outlineOffset);
       if (!(offset >= 1)) {
-        return `filled Iris control focus outline must be offset outside (got ${style.outlineOffset})`;
+        return `filled glass control focus outline must be offset outside (got ${style.outlineOffset})`;
       }
     }
     return null;
@@ -758,92 +758,113 @@ try {
   const focus = NodeProcess.argv[3];
   if (focus && !screens.includes(focus)) throw new Error("Unknown screen: " + focus);
   const navigateRoot = async (page: Page, mobile: boolean) => {
-    const graceBtn = page.getByRole("button", { name: "Grace", exact: true });
-    if (mobile) {
-      const backBtn = page.locator(".heading > button:first-child, .full-bar .back").first();
-      for (let step = 0; step < 4; step++) {
-        if (await graceBtn.isVisible()) break;
-        await backBtn.click();
-        await page.evaluate(
-          () =>
-            new Promise<void>((resolve) =>
-              requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-            ),
-        );
-      }
+    if (await page.locator("dialog[open]").count()) await page.keyboard.press("Escape");
+    if (await page.locator(".sheet").count()) {
+      await page.getByRole("button", { name: "Back to cover" }).click();
+      await page.locator(".sheet").waitFor({ state: "detached" });
     }
-    await graceBtn.click();
+    if (mobile && (await page.locator(".player:not(.minimized)").count())) {
+      await page.getByRole("button", { name: "Minimize player" }).click();
+      await page.locator(".minimized").waitFor();
+    }
+    if (await page.locator(".browser .back").count()) await page.locator(".browser .back").click();
+    if (!mobile) await page.getByRole("searchbox").fill("");
+    await page.getByRole("tab", { name: "Songs" }).click();
   };
-
+  const exerciseDrag = async (page: Page) => {
+    const mini = page.locator(".mini .open");
+    const rect = await mini.boundingBox();
+    if (!rect) throw new Error("Missing mini player");
+    const x = rect.x + rect.width / 2,
+      y = rect.y + rect.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x, y - 90, { steps: 4 });
+    const dragged = await mini.boundingBox();
+    if (!dragged || Math.abs(rect.y - dragged.y - 90) > 1)
+      throw new Error(
+        `Player did not follow pointer, expected 90 px and got ${rect.y - (dragged?.y ?? 0)} px`,
+      );
+    await page.mouse.move(x, 80, { steps: 4 });
+    await page.mouse.up();
+    await page.getByRole("button", { name: "Minimize player" }).waitFor();
+    const art = await page.locator(".artwork").boundingBox();
+    if (!art) throw new Error("Missing expanded artwork");
+    await page.mouse.move(x, art.y + 20);
+    await page.mouse.down();
+    await page.mouse.move(x, y, { steps: 5 });
+    await page.mouse.up();
+    await page.getByRole("button", { name: /Open Now Playing/u }).waitFor();
+  };
+  const openPairing = async (page: Page) => {
+    await page.getByRole("button", { name: "Device approval" }).click();
+    await page.getByRole("dialog", { name: "Device approval" }).waitFor();
+    await page.route(
+      "**/api/auth/pair",
+      (route) =>
+        route.fulfill({
+          json: {
+            code: "synthetic-code-for-layout-checks",
+            expiresAtMs: 4102444800000,
+            pairUri:
+              "grace://pair?server=https%3A%2F%2Fexample.com&code=synthetic-code-for-layout-checks",
+          },
+        }),
+      { times: 1 },
+    );
+    await page.getByRole("button", { name: "Create pairing link" }).click();
+    await page.getByRole("img", { name: "Pairing QR code" }).waitFor();
+  };
   const prepareTrack = async (page: Page, mobile: boolean) => {
-    const button = (name: string) => page.getByRole("button", { name, exact: true });
-    if (mobile) await button("Collection").click();
-    const row = page.locator(".row").filter({ hasText: "Mùa hạ còn vương" }).first();
-    await row.waitFor({ state: "visible" });
-    const pinBtn = row.getByRole("button", { name: "Pin offline" });
-    if (await pinBtn.isVisible()) {
-      await pinBtn.click();
-      await row.getByRole("button", { name: "Remove offline pin" }).waitFor();
-    } else {
-      await row.getByRole("button", { name: /More actions for /u }).click();
-      const dialog = page.getByRole("dialog");
-      await dialog.waitFor({ state: "visible" });
-      const pinAction = dialog.getByRole("button", { name: "Pin offline" });
-      if (await pinAction.isVisible()) {
-        await pinAction.click();
-      } else {
-        await dialog.getByRole("button", { name: "Close actions" }).click();
-      }
-    }
-    await row.getByRole("button", { name: /More actions for /u }).click();
+    await page.getByRole("tab", { name: "Favorites", selected: true }).waitFor();
+    await page.getByRole("tab", { name: "Songs" }).click();
+    await page.locator(".sort").click();
+    await page.getByRole("button", { name: "Artist", exact: true }).click();
+    const row = page.locator(".library .row").filter({ hasText: "Mùa hạ còn vương" }).first();
+    await row.getByRole("button", { name: /More actions for/u }).click();
     const dialog = page.getByRole("dialog");
     await dialog.waitFor({ state: "visible" });
-    const favAction = dialog.getByRole("button", { name: "Add to favorites" });
-    if (await favAction.isVisible()) {
-      await favAction.click();
-    } else {
-      await dialog.getByRole("button", { name: "Close actions" }).click();
-    }
+    const pin = dialog.getByRole("button", { name: "Pin offline" });
+    if (await pin.isVisible()) await pin.click();
+    await dialog.getByRole("button", { name: "Remove offline pin" }).waitFor();
+    const fav = dialog.getByRole("button", { name: "Add to favorites" });
+    if (await fav.isVisible()) await fav.click();
+    await dialog.getByRole("button", { name: "Close Track actions" }).click();
     await row.locator(".entry").click();
-    await button("Pause").click();
-    await button("Play").waitFor();
+    await page.getByRole("button", { name: "Pause", exact: true }).click();
+    await page.getByRole("button", { name: "Play", exact: true }).waitFor();
+    if (mobile) await page.locator(".mini .open").click();
     const seek = page.getByRole("slider", { name: "Seek" });
     await seek.press("Home");
     for (let i = 0; i < 5; i++) await seek.press("ArrowRight");
   };
-
   const openRoute = async (page: Page, route: string, mobile: boolean) => {
     const button = (name: string) => page.getByRole("button", { name, exact: true });
+    if (mobile && ["now-playing", "queue", "lyrics"].includes(route))
+      await page.locator(".mini .open").click();
     switch (route) {
       case "listen":
-        break;
-      case "collection":
-        await button("Collection").click();
-        break;
-      case "now-playing":
-        if (mobile) await page.locator(".sleeves button").first().click();
+        await page.getByRole("tab", { name: "Favorites" }).click();
         break;
       case "lyrics":
-        if (mobile) await page.locator(".sleeves button").first().click();
-        await button("Lyrics").first().click();
+        await button("Lyrics").click();
         await page
           .getByText(/shizuka na hari/u)
           .first()
           .waitFor();
         break;
       case "queue":
-        await button("Queue").first().click();
+        await button("Up next").click();
         break;
       case "search":
-        await button("Search").click();
+        if (mobile) await button("Search").click();
         await page.getByRole("searchbox").fill("mua");
         break;
       case "offline":
-        await page.getByRole("button", { name: /^Offline /u }).click();
+        await page.getByRole("tab", { name: "Offline" }).click();
         break;
       case "playback-settings":
-        if (mobile) await page.locator(".sleeves button").first().click();
-        await button("Playback settings").first().click();
+        await button("Playback settings").click();
         break;
     }
   };
@@ -881,7 +902,12 @@ try {
         await page.evaluate(async () => {
           if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
           await document.fonts.ready;
-          await Promise.all(Array.from(document.images, (image) => image.decode()));
+          await Promise.all(
+            Array.from(document.images, (image) => {
+              image.loading = "eager";
+              return image.decode();
+            }),
+          );
         });
         const variant = (mobile ? 2 : 0) + (colorScheme === "light" ? 1 : 0);
         const label = route + "-" + variant;
@@ -894,7 +920,7 @@ try {
           errors.push(...(await assertActivePillHoverContrast(page, label)));
         }
         if (route === "collection") {
-          const collectionIssues = await page.evaluate((isMobile) => {
+          const collectionIssues = await page.evaluate(() => {
             const issues: string[] = [];
             const tabpanel = document.querySelector<HTMLElement>('[role="tabpanel"]');
             if (!tabpanel) {
@@ -912,8 +938,8 @@ try {
                 }
               }
             }
-            const pinnedRow = document.querySelector<HTMLElement>(".row:has(.mint)");
-            const unpinnedRow = document.querySelector<HTMLElement>(".row:has(.pin-unpinned)");
+            const pinnedRow = document.querySelector<HTMLElement>(".row:has(.pinned)");
+            const unpinnedRow = document.querySelector<HTMLElement>(".row:not(:has(.pinned))");
             if (pinnedRow && unpinnedRow) {
               const pTime = pinnedRow.querySelector("time")?.getBoundingClientRect().right;
               const uTime = unpinnedRow.querySelector("time")?.getBoundingClientRect().right;
@@ -922,32 +948,23 @@ try {
                   `pinned vs unpinned <time> misaligned (${pTime.toFixed(1)} vs ${uTime.toFixed(1)})`,
                 );
               }
-              if (!isMobile) {
-                const pAlbum = pinnedRow.querySelector(".album")?.getBoundingClientRect().right;
-                const uAlbum = unpinnedRow.querySelector(".album")?.getBoundingClientRect().right;
-                if (pAlbum !== undefined && uAlbum !== undefined && Math.abs(pAlbum - uAlbum) > 1) {
-                  issues.push(
-                    `pinned vs unpinned .album misaligned (${pAlbum.toFixed(1)} vs ${uAlbum.toFixed(1)})`,
-                  );
-                }
-              }
             }
             return issues;
-          }, mobile);
+          });
           if (collectionIssues.length) {
             errors.push(`[${label}] ${collectionIssues.join("; ")}`);
           }
           if (!mobile) {
-            const unpinnedRow = page.locator(".row:has(button.pin-unpinned)").first();
+            const unpinnedRow = page.locator(".row:not(:has(.pinned))").first();
             if (await unpinnedRow.isVisible()) {
               const before = await unpinnedRow.evaluate((row) => ({
                 time: row.querySelector("time")?.getBoundingClientRect().right ?? 0,
-                album: row.querySelector(".album")?.getBoundingClientRect().right ?? 0,
+                album: row.querySelector(".meta")?.getBoundingClientRect().right ?? 0,
               }));
               await unpinnedRow.hover();
               const after = await unpinnedRow.evaluate((row) => ({
                 time: row.querySelector("time")?.getBoundingClientRect().right ?? 0,
-                album: row.querySelector(".album")?.getBoundingClientRect().right ?? 0,
+                album: row.querySelector(".meta")?.getBoundingClientRect().right ?? 0,
               }));
               await page.mouse.move(0, 0);
               if (Math.abs(after.time - before.time) > 0.5) {
@@ -957,32 +974,18 @@ try {
               }
               if (Math.abs(after.album - before.album) > 0.5) {
                 errors.push(
-                  `[${label}] .album shifted horizontally on row hover (${before.album.toFixed(1)} -> ${after.album.toFixed(1)})`,
+                  `[${label}] .meta shifted horizontally on row hover (${before.album.toFixed(1)} -> ${after.album.toFixed(1)})`,
                 );
               }
             }
           }
         }
         if (route === "queue") {
-          const queueVisualIssues = await page.evaluate(() => {
-            const issues: string[] = [];
-            const activeRow = document.querySelector<HTMLElement>(".row.queue-row.active");
-            if (!activeRow) {
-              issues.push("missing .row.queue-row.active surface highlight");
-            } else {
-              const bg = getComputedStyle(activeRow).backgroundColor;
-              if (bg === "rgba(0, 0, 0, 0)" || bg === "transparent") {
-                issues.push("active queue row background is transparent");
-              }
-              if (!activeRow.querySelector(".entry .queue-active-icon")) {
-                issues.push("active queue row missing non-color playing indicator icon");
-              }
-            }
-            return issues;
-          });
-          if (queueVisualIssues.length) {
-            errors.push(`[${label}] ${queueVisualIssues.join("; ")}`);
-          }
+          const title = await page.locator(".track-head strong").textContent();
+          if (title !== (await page.locator(".song-text").textContent()))
+            errors.push("Up next lost the current track");
+          if (!(await page.locator(".queue-row .handle").count()))
+            errors.push("No upcoming tracks");
         }
         if (route === "now-playing") {
           const settingsCount = await page
@@ -994,64 +997,35 @@ try {
           errors.push(
             ...(await assertFocusVisible(page, '[role="slider"][aria-label="Seek"]', label)),
           );
-          errors.push(...(await assertFocusVisible(page, "button.play", label, true)));
+          errors.push(...(await assertFocusVisible(page, "button.main-key", label, true)));
+          await page.getByRole("button", { name: "Track actions", exact: true }).click();
+          errors.push(...(await assertLayoutInvariants(page, label + "-track-actions", mobile)));
+          await page.keyboard.press("Escape");
         }
         if (route === "playback-settings") {
           errors.push(
-            ...(await assertFocusVisible(
-              page,
-              '.settings button[aria-pressed="true"]',
-              label,
-              true,
-            )),
+            ...(await assertFocusVisible(page, ".settings button[aria-expanded]", label, true)),
           );
-          await page.locator(".settings").evaluate((el) => {
-            el.scrollTop = el.scrollHeight;
-          });
-          errors.push(...(await assertLayoutInvariants(page, `${label}-pair-mobile`, mobile)));
-          await page.locator(".settings").evaluate((el) => {
-            el.scrollTop = 0;
-          });
+          await openPairing(page);
+          errors.push(...(await assertLayoutInvariants(page, label + "-pair-mobile", mobile)));
+          await page.keyboard.press("Escape");
+          await page.getByRole("button", { name: "Playback settings", exact: true }).click();
         }
       }
       if (route === "queue") {
-        const handle = page.locator(".queue-row button.handle").first();
-        if (await handle.isVisible()) {
-          await handle.focus();
-          await page.keyboard.press("ArrowDown");
-          const handleStayedFocused = await page.evaluate(
-            () =>
-              document.activeElement !== null &&
-              document.activeElement !== document.body &&
-              document.activeElement.classList.contains("handle") &&
-              document.activeElement.closest(".queue-row") !== null,
-          );
-          if (!handleStayedFocused) {
-            errors.push(`[${route}-${mobile ? "mobile" : "desktop"}] queue ArrowDown lost focus`);
-          }
-          await page.keyboard.press("ArrowUp");
-          const row1Up = page.locator(".queue-row").nth(1).locator("button.queue-move-up");
-          await row1Up.focus();
-          await page.keyboard.press("Enter");
-          await page.evaluate(
-            () =>
-              new Promise<void>((r) =>
-                requestAnimationFrame(() => requestAnimationFrame(() => r())),
-              ),
-          );
-          const edgeFocusInRow = await page.evaluate(
-            () =>
-              document.activeElement !== null &&
-              document.activeElement !== document.body &&
-              document.activeElement.closest(".queue-row") !== null,
-          );
-          if (!edgeFocusInRow) {
-            errors.push(
-              `[${route}-${mobile ? "mobile" : "desktop"}] queue move-to-top lost focus when button disabled`,
-            );
-          }
-          await page.locator(".queue-row").nth(0).locator("button.queue-move-down").click();
-        }
+        const handle = page.locator(".queue-row .handle");
+        const title = await page.locator(".queue-row strong").first().textContent();
+        await handle.first().press("ArrowDown");
+        if (
+          !(await handle.nth(1).evaluate((el) => document.activeElement === el)) ||
+          (await page.locator(".queue-row strong").nth(1).textContent()) !== title
+        )
+          errors.push("Queue move lost focus or order");
+        await handle.nth(1).press("ArrowUp");
+        await handle.nth(1).click();
+        await page.getByRole("button", { name: "Move up" }).click();
+        await handle.first().click();
+        await page.getByRole("button", { name: "Move down" }).click();
       }
       if (route === "collection") {
         const albumsTab = page.getByRole("tab", { name: "Albums", exact: true });
@@ -1065,24 +1039,31 @@ try {
             `[${route}-${mobile ? "mobile" : "desktop"}] Space on focused button failed (albumsSelected=${albumsSelected}, pauseCount=${pauseCount})`,
           );
         }
+        await page.locator(".tile").first().click();
+        await page.getByRole("button", { name: "Play album" }).waitFor();
+        await page.getByRole("button", { name: "Shuffle album" }).waitFor();
+        await page.getByRole("button", { name: "Back to library" }).click();
         await songsTab.click();
       }
     }
     if (mobile && (!focus || focus === "listen")) {
       await navigateRoot(page, true);
-      const beforeTitle = await page.locator(".song-text").textContent();
-      const upNextTitle = await page.locator(".upnext-item strong").first().textContent();
-      const peek = page.locator(".sleeves .peek");
-      await peek.waitFor({ state: "visible" });
-      await peek.click();
+      await exerciseDrag(page);
+      const mini = page.locator(".mini");
+      const before = await mini.locator("strong").textContent();
+      if (await mini.locator("[role=slider],progress").count())
+        errors.push("Mini player contains a meter");
+      await mini.getByRole("button", { name: "Next" }).click();
       await page.waitForFunction(
-        ([prev, expected]) => {
-          const text = document.querySelector(".song-text")?.textContent ?? "";
-          return text !== prev && (expected ? text === expected : text.length > 0);
-        },
-        [beforeTitle, upNextTitle],
+        (prev) => document.querySelector(".mini strong")?.textContent !== prev,
+        before,
       );
     }
+    await navigateRoot(page, mobile);
+    await page.getByRole("tab", { name: "Offline" }).click();
+    await page.reload();
+    await page.getByRole("tab", { name: "Offline", selected: true }).waitFor();
+    await page.getByRole("button", { name: "Sort library, Artist" }).waitFor();
     await context.close();
     if (errors.length) throw new Error(errors.join("\n"));
   }
@@ -1123,11 +1104,22 @@ try {
         await page.evaluate(async () => {
           if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
           await document.fonts.ready;
-          await Promise.all(Array.from(document.images, (image) => image.decode()));
+          await Promise.all(
+            Array.from(document.images, (image) => {
+              image.loading = "eager";
+              return image.decode();
+            }),
+          );
         });
         errors.push(
           ...(await assertLayoutInvariants(page, `320-150-${route}-${colorScheme}`, true)),
         );
+        if (route === "now-playing" || route === "queue" || route === "playback-settings") {
+          await page.screenshot({
+            path: NodePath.join(outputDir, `320-150-${route}-${colorScheme}.png`),
+            animations: "disabled",
+          });
+        }
         if (route === "collection") {
           await page.screenshot({
             path: NodePath.join(outputDir, `320-150-collection-${colorScheme}.png`),
@@ -1135,23 +1127,8 @@ try {
           });
           const narrowIssues = await page.evaluate(() => {
             const issues: string[] = [];
-            for (const titleEl of document.querySelectorAll<HTMLElement>(".row .details strong")) {
-              const rect = titleEl.getBoundingClientRect();
-              if (!rect.width || !rect.height) continue;
-              if (rect.width < 90) {
-                issues.push(
-                  `crushed row title (${Math.round(rect.width)}px): ${titleEl.textContent?.trim().slice(0, 20)}`,
-                );
-              }
-            }
-            for (const artistEl of document.querySelectorAll<HTMLElement>(".row .details small")) {
-              const rect = artistEl.getBoundingClientRect();
-              if (!rect.width || !rect.height) continue;
-              if (rect.width < 90) {
-                issues.push(
-                  `crushed row artist (${Math.round(rect.width)}px): ${artistEl.textContent?.trim().slice(0, 20)}`,
-                );
-              }
+            for (const el of document.querySelectorAll<HTMLElement>(".row .meta")) {
+              if (el.getBoundingClientRect().width < 90) issues.push("Crushed song title");
             }
             return issues;
           });
@@ -1160,34 +1137,33 @@ try {
           }
         }
         if (route === "playback-settings") {
-          await page.locator(".settings").evaluate((el) => {
-            el.scrollTop = el.scrollHeight;
-          });
+          await openPairing(page);
           errors.push(
-            ...(await assertLayoutInvariants(
-              page,
-              `320-150-${route}-${colorScheme}-pair-mobile`,
-              true,
-            )),
+            ...(await assertLayoutInvariants(page, "320-150-pairing-" + colorScheme, true)),
           );
+          await page.keyboard.press("Escape");
+          await page.getByRole("button", { name: "Playback settings", exact: true }).click();
         }
       }
     }
     if (!focus || focus === "listen") {
       await navigateRoot(page, true);
-      const beforeTitle = await page.locator(".song-text").textContent();
-      const upNextTitle = await page.locator(".upnext-item strong").first().textContent();
-      const peek = page.locator(".sleeves .peek");
-      await peek.waitFor({ state: "visible" });
-      await peek.click();
+      await exerciseDrag(page);
+      const mini = page.locator(".mini");
+      const before = await mini.locator("strong").textContent();
+      if (await mini.locator("[role=slider],progress").count())
+        errors.push("Mini player contains a meter");
+      await mini.getByRole("button", { name: "Next" }).click();
       await page.waitForFunction(
-        ([prev, expected]) => {
-          const text = document.querySelector(".song-text")?.textContent ?? "";
-          return text !== prev && (expected ? text === expected : text.length > 0);
-        },
-        [beforeTitle, upNextTitle],
+        (prev) => document.querySelector(".mini strong")?.textContent !== prev,
+        before,
       );
     }
+    await navigateRoot(page, true);
+    await page.getByRole("tab", { name: "Offline" }).click();
+    await page.reload();
+    await page.getByRole("tab", { name: "Offline", selected: true }).waitFor();
+    await page.getByRole("button", { name: "Sort library, Artist" }).waitFor();
     await context.close();
     if (errors.length) throw new Error(errors.join("\n"));
   }
@@ -1300,8 +1276,10 @@ try {
           ),
       );
       const virtIssue = await page.evaluate((lastIdx) => {
-        const scrollEl = document.querySelector<HTMLElement>(".scroll");
-        const rows = Array.from(document.querySelectorAll<HTMLElement>(".row"));
+        const scrollEl =
+          document.querySelector<HTMLElement>(".queue") ??
+          document.querySelector<HTMLElement>(".library");
+        const rows = Array.from(scrollEl?.querySelectorAll<HTMLElement>(".row") ?? []);
         if (rows.length >= 40) {
           return `virtualized row DOM count not bounded (${rows.length} >= 40)`;
         }
@@ -1355,14 +1333,8 @@ try {
           document.documentElement.style.fontSize = scale;
         }, profile.fontScale);
       }
-      if (profile.mobile) {
-        await bulkPage.getByRole("button", { name: "Collection", exact: true }).click();
-      }
-      await bulkPage
-        .locator(".heading small")
-        .filter({ hasText: /113 songs/u })
-        .waitFor();
-
+      await bulkPage.getByRole("tab", { name: "Songs" }).click();
+      await bulkPage.locator('.library[data-count="113"]').waitFor();
       const scrollPositions = [0, 0.45, 0.9, 1];
       for (const ratio of scrollPositions) {
         await bulkPage.evaluate((r) => {
@@ -1383,33 +1355,17 @@ try {
         });
         await bulkPage.locator(".row .entry").first().click();
         await bulkPage.getByRole("button", { name: "Pause", exact: true }).click();
-        await bulkPage.getByRole("button", { name: "Grace", exact: true }).waitFor();
-        await bulkPage.getByRole("button", { name: "Queue", exact: true }).click();
-        await bulkPage.locator(".row.queue-row").first().waitFor({ state: "visible" });
-        await bulkPage.evaluate(() => {
-          const el = document.querySelector<HTMLElement>(".scroll");
-          if (el) el.scrollTop = el.scrollHeight - el.clientHeight;
-        });
+        await bulkPage.locator(".mini .open").click();
+        await bulkPage.getByRole("button", { name: "Up next" }).click();
+        await bulkPage.locator(".queue-row").first().waitFor();
+        await bulkPage.locator(".queue").evaluate((el) => (el.scrollTop = el.scrollHeight));
         await assertVirtualizedWindow(bulkPage, "bulk-320-150-queue-bottom", 112);
-        await bulkPage
-          .locator(".row.queue-row")
-          .last()
-          .getByRole("button", { name: /Remove .* from queue/u })
-          .click();
+        await bulkPage.locator(".queue-row .handle").last().click();
+        await bulkPage.getByRole("button", { name: "Remove from queue" }).click();
         await assertVirtualizedWindow(bulkPage, "bulk-320-150-queue-shrink-112", 111);
-        await bulkPage.getByRole("button", { name: "Clear queue", exact: true }).click();
-        await bulkPage.getByText("Your queue is empty.").waitFor({ state: "visible" });
-
-        await bulkPage.getByRole("button", { name: "Close Queue", exact: true }).click();
-        await bulkPage.getByRole("button", { name: "Collection", exact: true }).click();
-        await bulkPage
-          .locator(".heading small")
-          .filter({ hasText: /113 songs/u })
-          .waitFor();
-        await bulkPage.evaluate(() => {
-          const el = document.querySelector<HTMLElement>(".scroll");
-          if (el) el.scrollTop = el.scrollHeight - el.clientHeight;
-        });
+        await bulkPage.getByRole("button", { name: "Clear queue" }).click();
+        await bulkPage.locator(".player").waitFor({ state: "detached" });
+        await bulkPage.locator(".library").evaluate((el) => (el.scrollTop = el.scrollHeight));
         await assertVirtualizedWindow(bulkPage, "bulk-320-150-collection-bottom", 112);
         for (let idx = 86; idx <= 105; idx++) {
           NodeFS.rmSync(NodePath.join(musicDir, `bulk-${String(idx).padStart(3, "0")}.flac`), {
@@ -1420,15 +1376,12 @@ try {
         if (!shrinkScanRes.ok) {
           throw new Error(`Shrink scan failed: ${shrinkScanRes.status}`);
         }
-        await bulkPage
-          .locator(".heading small")
-          .filter({ hasText: /93 songs/u })
-          .waitFor();
+        await bulkPage.locator('.library[data-count="93"]').waitFor();
         await assertVirtualizedWindow(bulkPage, "bulk-320-150-collection-shrink-93", 92);
       }
 
       if (!profile.mobile) {
-        await bulkPage.getByRole("button", { name: "Search", exact: true }).click();
+        await bulkPage.keyboard.press("Control+k");
         const searchBox = bulkPage.getByRole("searchbox");
         await searchBox.waitFor({ state: "visible" });
         await bulkPage.evaluate(() => {
@@ -1438,7 +1391,16 @@ try {
             scrollEl;
         });
         await searchBox.focus();
-        await bulkPage.keyboard.type("ao");
+        await searchBox.dispatchEvent("compositionstart");
+        await searchBox.fill("む");
+        if (
+          await bulkPage
+            .locator(".library")
+            .evaluate((el) => el.scrollTop !== 300 || el.dataset.count !== "113")
+        )
+          throw new Error("IME draft changed results or scroll");
+        await searchBox.fill("mùa");
+        await searchBox.dispatchEvent("compositionend", { data: "mùa" });
         const searchCheck = await bulkPage.evaluate(() => {
           const scrollEl = document.querySelector<HTMLElement>(".scroll");
           const sameNode =

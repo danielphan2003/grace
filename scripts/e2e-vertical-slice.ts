@@ -115,14 +115,15 @@ try {
 
   await page.goto(origin, { waitUntil: "networkidle" });
 
-  // Verify live WebSocket connection via the Offline shortcut and empty initial library state.
-  const settingsBtn = page.getByRole("button", {
-    name: /Offline \(Live sync\)/u,
+  // Verify initial Favorites-first Library state and empty-library scan button.
+  await page.getByRole("tab", { name: "Favorites", selected: true }).waitFor({
+    state: "visible",
+    timeout: 10_000,
   });
-  await settingsBtn.waitFor({ state: "visible", timeout: 10_000 });
   await page.getByRole("button", { name: "Scan music folder" }).click();
 
-  // Verify both real FLAC fixtures appear after scanning.
+  // Switch to Songs and verify both real FLAC fixtures appear after scanning.
+  await page.getByRole("tab", { name: "Songs" }).click();
   const graceRow = page.getByRole("button", { name: /Grace Note/u }).first();
   await graceRow.waitFor({ state: "visible", timeout: 10_000 });
   await page
@@ -143,20 +144,19 @@ try {
     { timeout: 5_000 },
   );
 
-  // Click Grace Note to play via Web Audio API, favorite it, and open Now Playing Lyrics.
+  // Click Grace Note to play via Web Audio API, favorite it via cover heart, and open Lyrics.
   await graceRow.click();
-  await page.getByRole("button", { name: "Lyrics", exact: true }).click();
-
-  await page.getByText("hoshi o kiku").waitFor({ state: "visible", timeout: 10_000 });
-  await page.getByText("listening to the stars").waitFor({ state: "visible", timeout: 10_000 });
-
-  // Verify Favorite persists via SQLite API.
   const favBtn = page.getByRole("button", { name: "Add to favorites" }).first();
   await favBtn.click();
   await page.getByRole("button", { name: "Remove from favorites" }).first().waitFor({
     state: "visible",
     timeout: 5_000,
   });
+  await page.getByRole("button", { name: "Lyrics", exact: true }).click();
+
+  await page.getByText("hoshi o kiku").waitFor({ state: "visible", timeout: 10_000 });
+  await page.getByText("listening to the stars").waitFor({ state: "visible", timeout: 10_000 });
+  await page.getByRole("button", { name: "Back to cover", exact: true }).click();
 
   // Verify zero horizontal overflow on desktop.
   const desktopOverflow = await page.evaluate(
@@ -168,16 +168,15 @@ try {
 
   // Switch ReplayGain from track to album in Playback settings.
   await page.getByRole("button", { name: "Playback settings", exact: true }).click();
+  await page.getByRole("button", { name: /ReplayGain/u }).click();
   await page.getByRole("button", { name: "ReplayGain: album" }).click();
   await page.getByRole("button", { name: "Close Playback settings", exact: true }).click();
 
-  // Verify both tracks in the streaming cache.
-  await page.getByRole("button", { name: "Collection", exact: true }).click();
-  await settingsBtn.click();
+  // Verify both tracks in the streaming cache on the Offline tab.
+  await page.getByRole("tab", { name: "Offline" }).click();
   await page.getByText(/2 cached/u).waitFor({ state: "visible", timeout: 10_000 });
-  await page.getByRole("button", { name: "Close Offline", exact: true }).click();
 
-  // Verify Ctrl+K opens the collection search field.
+  // Verify Ctrl+K focuses the collection search field.
   await page.keyboard.press("Control+k");
   await page.getByRole("searchbox", { name: "Search collection" }).waitFor({
     state: "visible",

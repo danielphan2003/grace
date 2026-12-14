@@ -1,0 +1,187 @@
+package me.c137.grace
+
+import android.net.Uri
+import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.*
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.*
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.*
+import java.util.Locale
+
+@Composable
+fun FabMenu(
+    panel: Panel, state: ScreenState, actions: Actions, prefs: LibraryPreferences,
+    source: Backdrop?, show: (Panel) -> Unit, browse: (String) -> Unit, dismiss: () -> Unit
+) {
+    // Inline overlays inherit the activity's consumed insets, including asymmetric cutouts.
+    // Reapplying the union also protects standalone previews and alternate hosts.
+    Box(Modifier.fillMaxSize().background(Color.Black.copy(.21f)).windowInsetsPadding(graceInsets)
+        .padding(12.dp), contentAlignment = if (panel is Panel.Track) Alignment.CenterEnd else Alignment.TopEnd) {
+        Box(Modifier.matchParentSize().clickable(remember { MutableInteractionSource() }, null,
+            onClickLabel = "Dismiss menu", onClick = dismiss))
+        val title = when (panel) {
+            Panel.Playback -> "Playback"
+            is Panel.Track -> "Track actions"
+            Panel.Sort -> "Sort library"
+            Panel.Pair -> "Pair a device"
+        }
+        val scaled = LocalDensity.current.fontScale > 1.15f
+        val width = when {
+            panel == Panel.Sort -> if (scaled) 246.dp else 210.dp
+            scaled || panel == Panel.Pair -> 356.dp
+            else -> 308.dp
+        }
+        Glass(Modifier.widthIn(max = width).fillMaxWidth().testTag("fab-menu").semantics { paneTitle = title },
+            26.dp, source = source, opacity = .965f) {
+            Column(Modifier.fillMaxWidth().padding(10.dp)) {
+                Row(Modifier.fillMaxWidth().padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Heading(title, Modifier.weight(1f), if (LocalDensity.current.fontScale > 1.15f) 19 else 22)
+                    Glass(Modifier.size(48.dp), 24.dp, primary = true) {
+                        Glyph(Icons.Rounded.Close, "Close menu", colors.onPrimaryContainer, click = dismiss)
+                    }
+                }
+                key(panel) {
+                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).testTag("menu-scroll")) {
+                        when (panel) {
+                            Panel.Sort -> LibrarySort.entries.forEach { sort ->
+                                if (sort == LibrarySort.Newest || sort == LibrarySort.Title) {
+                                    Text(if (sort == LibrarySort.Newest) "Date added" else "A to Z",
+                                        Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        fontSize = 13.sp, color = colors.onSurfaceVariant)
+                                }
+                                Entry(sort.name, if (prefs.sort == sort) Icons.Rounded.Check else null,
+                                    selected = prefs.sort == sort) { prefs.sortBy(sort); dismiss() }
+                            }
+                            Panel.Playback -> PlaybackOptions(state, actions, show)
+                            Panel.Pair -> PairDevice(actions)
+                            is Panel.Track -> TrackOptions(panel.song, state, actions, browse, dismiss)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Entry(label: String, icon: ImageVector?, value: String = "", selected: Boolean? = null, click: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(14.dp))
+        .semantics { if (selected != null) this.selected = selected }
+        .clickable(role = Role.Button, onClick = click).padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (icon != null) Icon(icon, null, Modifier.size(20.dp)) else Spacer(Modifier.width(20.dp))
+        val scaled = LocalDensity.current.fontScale > 1.15f
+        Text(label, Modifier.weight(1f), fontSize = if (scaled) 14.sp else 15.sp,
+            lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
+        if (value.isNotBlank()) Text(value, Modifier.widthIn(max = if (scaled) 93.dp else 105.dp),
+            fontSize = if (scaled) 12.sp else 13.sp, lineHeight = 17.sp, maxLines = 2,
+            overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant, textAlign = TextAlign.End)
+    }
+}
+
+@Composable
+private fun TrackOptions(s: Song, state: ScreenState, actions: Actions, browse: (String) -> Unit, dismiss: () -> Unit) {
+    val favorite = s.id in state.favorites
+    val pinned = s.id in state.pins
+    Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Cover(actions, s, Modifier.size(46.dp))
+        Titles(s.title, s.artist, lines = 2)
+    }
+    HorizontalDivider()
+    Entry("Play next", Icons.AutoMirrored.Rounded.PlaylistPlay) { actions.next(s); dismiss() }
+    Entry("Add to queue", Icons.AutoMirrored.Rounded.PlaylistAdd) { actions.append(s); dismiss() }
+    Entry(if (favorite) "Remove from favorites" else "Add to favorites",
+        if (favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder, selected = favorite) {
+        actions.star(s.id)
+    }
+    Entry(if (pinned) "Unpin offline" else "Pin offline", if (pinned) Icons.Rounded.OfflinePin else Icons.Rounded.Download,
+        state.transfers[s.id].orEmpty(), pinned) { actions.pin(s) }
+    HorizontalDivider()
+    Entry("View album", Icons.Rounded.Album, s.album) { browse("Album/${Uri.encode(s.id)}") }
+    Entry("View artist", Icons.Rounded.Person, s.artist) { browse("Artist/${Uri.encode(s.id)}") }
+}
+
+@Composable
+private fun PlaybackOptions(state: ScreenState, actions: Actions, show: (Panel) -> Unit) {
+    var active by remember { mutableStateOf("") }
+    var cleared by remember { mutableStateOf(false) }
+    val quality = state.song?.quality.orEmpty()
+    Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Icon(Icons.Rounded.Headphones, null, Modifier.size(30.dp))
+        Titles("System audio", quality.ifBlank { "No track selected" }, lines = 2)
+    }
+    HorizontalDivider()
+    @Composable
+    fun Options(label: String, icon: ImageVector, value: String, choices: List<String>, choose: (String) -> Unit) {
+        Entry(label, icon, "$value ⌄") { active = if (active == label) "" else label }
+        if (active == label) FlowRow(Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            choices.forEach { choice ->
+                TextButton({ choose(choice); active = "" }, Modifier.heightIn(min = 48.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp)) { Text(choice, color = colors.onSurface) }
+            }
+        }
+    }
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Rounded.Speed, null, Modifier.size(20.dp))
+        Text("Speed", Modifier.weight(1f).padding(start = 10.dp), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Glyph(Icons.Rounded.Remove, "Slow down", enabled = state.speed > .75f) {
+            actions.changeSpeed((state.speed - .25f).coerceAtLeast(.75f))
+        }
+        Text("${state.speed.toString().removeSuffix(".0")}×", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        Glyph(Icons.Rounded.Add, "Speed up", enabled = state.speed < 2f) {
+            actions.changeSpeed((state.speed + .25f).coerceAtMost(2f))
+        }
+    }
+    val gain = if (LocalDensity.current.fontScale > 1.15f) state.gain else state.activeGainDb?.let { "${state.gain} %.1f dB".format(Locale.ROOT, it) } ?: state.gain
+    Options("ReplayGain", Icons.Rounded.GraphicEq, gain, listOf("Off", "Track", "Album"), actions.changeGain)
+    val sleep = when (state.sleep) { 0 -> "Off"; -1 -> "End"; else -> "${state.sleep}m" }
+    Options("Sleep timer", Icons.Rounded.Bedtime, sleep, listOf("Off", "15m", "30m", "45m", "60m", "End")) {
+        actions.sleepAfter(if (it == "End") -1 else it.removeSuffix("m").toIntOrNull() ?: 0)
+    }
+    Entry("Cellular lossless", Icons.Rounded.SignalCellularAlt, if (state.cellularLossless) "On" else "Off",
+        state.cellularLossless) { actions.changeCellularLossless(!state.cellularLossless) }
+    Options("Appearance", Icons.Rounded.Contrast, state.appearance.replaceFirstChar(Char::uppercase),
+        listOf("System", "Light", "Dark")) { actions.changeAppearance(it.lowercase()) }
+    Entry("Pair a device", Icons.Rounded.QrCode2) { show(Panel.Pair) }
+    HorizontalDivider()
+    Entry("More settings", Icons.Rounded.Tune, if (active == "More") "⌃" else "⌄") {
+        active = if (active == "More") "" else "More"
+    }
+    if (active == "More") {
+        Entry("Lyrics timing", Icons.Rounded.Lyrics, "${state.lyricsOffsetMs} ms") {
+            actions.shiftLyricsOffset(-state.lyricsOffsetMs)
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            TextButton({ actions.shiftLyricsOffset(-100) }) { Text("-100 ms", color = colors.onSurface) }
+            TextButton({ actions.shiftLyricsOffset(100) }) { Text("+100 ms", color = colors.onSurface) }
+        }
+        Entry(if (cleared) "Cache cleared" else "Clear cache", Icons.Rounded.CleaningServices, "128 MiB") {
+            actions.clearCache()
+            cleared = true
+        }
+        if (state.queue.isNotEmpty()) Entry("Clear queue", Icons.Rounded.ClearAll, click = actions.clearQueue)
+        Text(state.server, Modifier.padding(horizontal = 12.dp), fontSize = 13.sp)
+        if (state.status.isNotBlank()) Text(state.status, Modifier.padding(horizontal = 12.dp), fontSize = 13.sp)
+        Entry(if (state.syncing) "Syncing…" else "Sync now", Icons.Rounded.Sync, "${state.songs.size} songs") {
+            if (!state.syncing) actions.refresh()
+        }
+        Entry("Sign out", Icons.AutoMirrored.Rounded.Logout, click = actions.signOut)
+    }
+}

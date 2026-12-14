@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useRef, useState, type CSSProperties } from "react";
 
 const cx = (...parts: ReadonlyArray<string | false | null | undefined>): string =>
   parts.filter(Boolean).join(" ");
@@ -111,7 +111,7 @@ export function Scrubber({
         }
       }}
       onKeyDown={(event) => {
-        if (disabled) return;
+        if (disabled || event.nativeEvent.isComposing) return;
         const coarseStep = Math.max(step, span / 20);
         const fineStep = Math.max(step, span / 100);
         let next: number | null = null;
@@ -140,7 +140,7 @@ export function Scrubber({
       !disabled ? (
         <span
           className="pointer-events-none absolute -top-2 z-10 -translate-x-1/2 rounded-md border border-edge bg-elevated px-1.5 py-0.5 text-xs font-medium tabular-nums text-ink shadow-lg"
-          style={{ left: `${hoverFraction * 100}%` }}
+          style={{ left: `clamp(2rem, ${hoverFraction * 100}%, 100% - 2rem)` }}
         >
           {formatTooltip(tooltipValue)}
         </span>
@@ -151,7 +151,12 @@ export function Scrubber({
           "relative w-full overflow-hidden rounded-full transition-[height] duration-150",
           dragging ? "h-1.5" : "h-[2px] group-hover:h-1",
         )}
-        style={{ backgroundColor: "var(--grace-scrubber-track)" }}
+        style={
+          {
+            "--elapsed": `${ratio * 100}%`,
+            backgroundColor: "var(--grace-scrubber-track)",
+          } as CSSProperties
+        }
       >
         {cached ? (
           <div className="absolute inset-0 bg-current opacity-10" aria-hidden="true" />

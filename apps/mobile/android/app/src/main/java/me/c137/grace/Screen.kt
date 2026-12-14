@@ -1,18 +1,14 @@
 package me.c137.grace
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.*
-import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.*
-import androidx.lifecycle.Lifecycle
+import androidx.media3.common.Player
 import androidx.navigation.NavHostController
 
 data class ScreenState(
@@ -21,7 +17,8 @@ data class ScreenState(
     val transfers: Map<String, String>, val syncing: Boolean, val status: String, val problem: String,
     val server: String, val gain: String, val speed: Float, val sleep: Int,
     val appearance: String = "system", val cellularLossless: Boolean = false,
-    val activeGainDb: Double? = null, val lyricsOffsetMs: Int = 0, val resolvedDurationMs: Long = 0L
+    val activeGainDb: Double? = null, val lyricsOffsetMs: Int = 0, val resolvedDurationMs: Long = 0L,
+    val shuffled: Boolean = false, val repeatMode: Int = Player.REPEAT_MODE_OFF
 ) {
     val song get() = queue.getOrNull(current)?.let {
         if (it.duration > 0L || resolvedDurationMs <= 0L) it else it.copy(duration = resolvedDurationMs)
@@ -41,11 +38,24 @@ class Actions(
     val changeCellularLossless: (Boolean) -> Unit = {},
     val shiftLyricsOffset: (Int) -> Unit = {},
     val append: (Song) -> Unit = {},
+    val shufflePlay: (List<Song>) -> Unit = { load(it.shuffled(), 0) },
+    val shuffle: () -> Unit = {},
+    val repeat: () -> Unit = {},
+    val pair: suspend () -> PairingCode = { error("Pairing unavailable") },
     val image: @Composable (Song, Int) -> Unit
 )
 
 @Composable
 fun Route(lib: Library, p: Playback, nav: NavHostController, route: String, detail: Song?, back: () -> Unit) {
+    var repeatMode by remember(p) { mutableIntStateOf(p.player.repeatMode) }
+    DisposableEffect(p) {
+        val player = p.player
+        val listener = object : Player.Listener {
+            override fun onRepeatModeChanged(mode: Int) { repeatMode = mode }
+        }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
+    }
     val state = ScreenState(
         songs = lib.songs, queue = p.queue, current = p.current, playing = p.playing,
         favorites = lib.favorites, pins = lib.pins, history = lib.history,
@@ -53,7 +63,7 @@ fun Route(lib: Library, p: Playback, nav: NavHostController, route: String, deta
         server = lib.api.server, gain = p.gain, speed = p.speed, sleep = p.sleep,
         appearance = lib.appearance, cellularLossless = lib.cellularLossless,
         activeGainDb = p.activeGainDb(), lyricsOffsetMs = p.lyricsOffsetMs,
-        resolvedDurationMs = p.resolvedDurationMs
+        resolvedDurationMs = p.resolvedDurationMs, shuffled = p.shuffled, repeatMode = repeatMode
     )
     val actions = remember(lib, p, nav, back) {
         Actions(
@@ -88,47 +98,75 @@ fun Route(lib: Library, p: Playback, nav: NavHostController, route: String, deta
                     p.checkpoint()
                 }
             },
+            shufflePlay = p::shufflePlay,
+            shuffle = p::toggleShuffle,
+            repeat = {
+                p.player.repeatMode = when (p.player.repeatMode) {
+                    Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+                    Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+                    else -> Player.REPEAT_MODE_OFF
+                }
+            },
+            pair = { lib.api.pairDevice() },
             image = { song, width -> CoverImage(lib, song, width) }
         )
     }
     val timeProvider = remember(p) {
         @Composable { rememberPositionState(p, 1000).value }
     }
-    ScreenContent(route, detail, state, actions, timeProvider) { Lyrics(lib, p) }
+    val prefs = remember(lib) { LibraryPreferences(lib.prefs) }
+    ScreenContent(route, detail, state, actions, timeProvider, prefs) { Lyrics(lib, p) }
+}
+
+enum class PlayerPage { Mini, Cover, Queue, Lyrics }
+sealed interface Panel {
+    data object Playback : Panel
+    data object Sort : Panel
+    data object Pair : Panel
+    data class Track(val song: Song) : Panel
 }
 
 @Composable
-fun ScreenContent(route: String, detail: Song?, state: ScreenState, actions: Actions,
-                  time: @Composable () -> Long, lyrics: @Composable () -> Unit) {
-    if (route == "Listen" || route == "Now Playing") {
-        PlayerContent(state, actions, route == "Now Playing", time)
-        return
+fun ScreenContent(
+    route: String, detail: Song?, state: ScreenState, actions: Actions,
+    time: @Composable () -> Long, prefs: LibraryPreferences,
+    initialPage: PlayerPage = PlayerPage.Mini, initialPanel: Panel? = null,
+    lyrics: @Composable () -> Unit
+) {
+    var page by rememberSaveable { mutableStateOf(initialPage) }
+    var panel by remember { mutableStateOf(initialPanel) }
+    val focus = LocalFocusManager.current
+    val show: (Panel) -> Unit = { focus.clearFocus(); panel = it }
+    val changePage: (PlayerPage) -> Unit = { focus.clearFocus(); page = it }
+    val browse: (String) -> Unit = { panel = null; page = PlayerPage.Mini; actions.open(it) }
+    LaunchedEffect(state.song == null) {
+        if (state.song == null) page = PlayerPage.Mini
     }
-    val name = when {
-        route.startsWith("Album") -> detail?.album ?: "Album"
-        route.startsWith("Artist") -> detail?.artist ?: "Artist"
-        else -> route
+    BackHandler(panel != null || page != PlayerPage.Mini) {
+        when {
+            panel != null -> panel = null
+            page == PlayerPage.Cover -> page = PlayerPage.Mini
+            else -> page = PlayerPage.Cover
+        }
     }
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Glyph(Icons.AutoMirrored.Rounded.ArrowBack, "Back", click = actions.back)
-            Text(name, Modifier.weight(1f).semantics { heading() }, fontFamily = FontFamily.Serif, fontSize = 25.sp,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (route == "Collection") {
-                Glyph(Icons.Rounded.OfflinePin, "Offline") { actions.open("Offline") }
-                Glyph(Icons.Rounded.Search, "Search") { actions.open("Search") }
-            } else if (route == "Queue" && state.queue.isNotEmpty()) {
-                TextButton(actions.clearQueue, Modifier.heightIn(min = 48.dp)) { Text("Clear queue") }
+    val menuSource = rememberBackdrop()
+    val miniSource = rememberBackdrop()
+    Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().backdrop(menuSource)
+            .then(if (panel != null) Modifier.clearAndSetSemantics {} else Modifier)) {
+            Box(Modifier.fillMaxSize().backdrop(miniSource)
+                .then(if (page != PlayerPage.Mini) Modifier.clearAndSetSemantics {} else Modifier)) {
+                Haze()
+                CollectionContent(state, actions, route, detail, prefs, show) {
+                    changePage(PlayerPage.Cover)
+                }
+            }
+            state.song?.let {
+                PlayerSheet(state, actions, page, changePage, browse, show, miniSource, time, lyrics)
             }
         }
-        Box(Modifier.weight(1f)) {
-            when (route) {
-                "Lyrics" -> lyrics()
-                "Queue" -> QueueContent(state, actions)
-                "Playback settings" -> SettingsContent(state, actions)
-                else -> CollectionContent(state, actions, route, detail)
-            }
+        panel?.let {
+            FabMenu(it, state, actions, prefs, menuSource, show, browse) { panel = null }
         }
-        Mini(state, actions)
     }
 }

@@ -18,6 +18,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPOutputStream
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.unit.dp
 import androidx.activity.compose.setContent
 import androidx.media3.common.C
 import androidx.media3.common.FlagSet
@@ -26,7 +27,6 @@ import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.datasource.DataSpec
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -1426,13 +1426,8 @@ class GraceTest {
         activity.setContent {
             val host = rememberNavController()
             nav = host
-            NavHost(host, startDestination = "Listen") {
-                listOf(
-                    "Listen", "Now Playing", "Collection", "Offline", "Search",
-                    "Queue", "Lyrics", "Playback settings", "Album/{id}", "Artist/{id}"
-                ).forEach { route ->
-                    composable(route) {}
-                }
+            NavHost(host, startDestination = "Library") {
+                graceDestinations { _, _ -> }
             }
         }
         shadowOf(Looper.getMainLooper()).idle()
@@ -1440,27 +1435,12 @@ class GraceTest {
         fun routesOnStack(): List<String?> =
             nav.currentBackStack.value.mapNotNull { it.destination.route }
 
-        // Listen -> Now Playing -> Queue -> Now Playing -> Queue -> Now Playing
-        nav.open("Now Playing")
+        assertEquals(listOf("Library"), routesOnStack())
+        nav.open("Search")
         shadowOf(Looper.getMainLooper()).idle()
-        nav.open("Queue")
+        nav.open("Search")
         shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(listOf("Listen", "Now Playing", "Queue"), routesOnStack())
-
-        nav.open("Now Playing")
-        shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(listOf("Listen", "Now Playing"), routesOnStack())
-
-        nav.open("Queue")
-        shadowOf(Looper.getMainLooper()).idle()
-        nav.open("Now Playing")
-        shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(listOf("Listen", "Now Playing"), routesOnStack())
-
-        // Opening the already-active destination is a no-op.
-        nav.open("Now Playing")
-        shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(listOf("Listen", "Now Playing"), routesOnStack())
+        assertEquals(listOf("Library", "Search"), routesOnStack())
 
         // Parameterized routes with distinct IDs do not collide; same route pops back cleanly.
         nav.open("Album/s1")
@@ -1469,12 +1449,105 @@ class GraceTest {
         shadowOf(Looper.getMainLooper()).idle()
         nav.open("Album/s2")
         shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(listOf("Listen", "Now Playing", "Album/{id}", "Artist/{id}", "Album/{id}"), routesOnStack())
+        assertEquals(listOf("Library", "Search", "Album/{id}", "Artist/{id}", "Album/{id}"), routesOnStack())
         assertEquals("s2", nav.currentBackStackEntry?.arguments?.getString("id"))
 
-        nav.open("Now Playing")
+        nav.open("Album/s1")
         shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(listOf("Listen", "Now Playing"), routesOnStack())
+        assertEquals(listOf("Library", "Search", "Album/{id}"), routesOnStack())
+        assertEquals("s1", nav.currentBackStackEntry?.arguments?.getString("id"))
+
+        nav.open("Search")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("Library", "Search"), routesOnStack())
+    }
+
+    @Test
+    fun libraryPreferencesAreScopedAndChronologicalWithStableTies() {
+        val prefs = app.getSharedPreferences("library-test", 0)
+        val selection = LibraryPreferences(prefs)
+        assertEquals(LibraryFilter.Favorites, selection.filter)
+        assertEquals(LibrarySort.Newest, selection.sort)
+        val songs = listOf(testSong("c", updated = 7), testSong("b", updated = 23), testSong("a", updated = 23))
+        assertEquals(listOf("a", "b", "c"), songs.ordered(selection.sort).map(Song::id))
+        assertEquals(listOf("c", "a", "b"), songs.ordered(LibrarySort.Oldest).map(Song::id))
+        assertEquals("a", songs.ordered(LibrarySort.Title).first().id)
+        assertEquals("a", songs.ordered(LibrarySort.Artist).first().id)
+        selection.select(LibraryFilter.Offline)
+        selection.sortBy(LibrarySort.Artist)
+        val restored = LibraryPreferences(prefs)
+        assertEquals(LibraryFilter.Offline, restored.filter)
+        assertEquals(LibrarySort.Artist, restored.sort)
+        assertEquals(LibraryFilter.Favorites, LibraryPreferences(app.getSharedPreferences("other-user", 0)).filter)
+        assertEquals("3 songs · 9 min", songSummary(songs))
+    }
+
+    @Test
+    fun composingTelexAndJapanesePreserveCommittedSearchAndSingleBottomInset() {
+        val songs = listOf(testSong("a").copy(title = "Mùa hạ"), testSong("b").copy(title = "夜の窓"))
+        for ((input, result) in listOf("Mùa" to "a", "夜の" to "b")) {
+            val composing = androidx.compose.ui.text.input.TextFieldValue(input,
+                composition = androidx.compose.ui.text.TextRange(0, input.length))
+            assertEquals("previous", committedQuery("previous", composing))
+            val committed = committedQuery("previous", composing.copy(composition = null))
+            assertEquals(result, songs.matching(committed).single().id)
+        }
+        assertEquals("a", songs.matching("mua ha").single().id)
+        assertEquals(94.dp, resultsInset(94.dp, 0.dp))
+        assertEquals(264.dp, resultsInset(94.dp, 264.dp))
+    }
+
+    @Test
+    fun devicePairingUsesAuthenticatedSingleUseCodeAndKeepsDeepLinkForApproval() {
+        val link = "grace://pair?server=${Uri.encode(baseUrl)}&code=fixture"
+        server.createContext("/api/auth/pair") { request ->
+            val valid = request.requestMethod == "POST" && request.requestHeaders.getFirst("Authorization") == "Bearer tok"
+            val bytes = json("code" to "fixture", "pairUri" to link, "expiresAtMs" to 999999L).toString().toByteArray()
+            request.sendResponseHeaders(if (valid) 200 else 401, bytes.size.toLong())
+            request.responseBody.use { it.write(bytes) }
+        }
+        val issued = runBlocking { Api(baseUrl, "tok").pairDevice() }
+        assertEquals("fixture", issued.code)
+        assertEquals(link, issued.uri)
+        assertEquals(512, pairingQr(issued.uri).width)
+        app.handle(Uri.parse(link))
+        assertEquals(link, app.pairing.toString())
+        assertNull(app.library)
+        app.pairing = null
+    }
+
+    @Test
+    fun shuffleOnlyReplacesTailAndPreservesPausedPlayerAndQueueEdits() {
+        val service = Robolectric.buildService(Playback::class.java).create().get()
+        val lib = testLibrary()
+        val streams = AtomicInteger()
+        server.createContext("/api/tracks") { request ->
+            streams.incrementAndGet()
+            request.sendResponseHeaders(404, -1)
+            request.close()
+        }
+        try {
+            runBlocking { service.attach(lib) }
+            val songs = listOf("a", "b", "c", "d").map { testSong(it) }
+            service.load(songs, 1, 12000L, play = false)
+            service.toggleShuffle()
+            assertTrue(service.shuffled)
+            assertEquals(listOf("a", "b", "d", "c"), service.queue.map(Song::id))
+            assertEquals(service.queue.map(Song::id), service.queue.indices.map { service.player.getMediaItemAt(it).mediaId })
+            assertEquals(1, service.current)
+            assertEquals(12000L, service.player.currentPosition)
+            service.remove(2)
+            service.toggleShuffle()
+            assertFalse(service.shuffled)
+            assertEquals(listOf("a", "b", "c"), service.queue.map(Song::id))
+            assertFalse(service.player.playWhenReady)
+            assertEquals(Player.STATE_IDLE, service.player.playbackState)
+            assertEquals(0, streams.get())
+        } finally {
+            service.releasePlayer()
+            service.onDestroy()
+            lib.close()
+        }
     }
 
     @Test

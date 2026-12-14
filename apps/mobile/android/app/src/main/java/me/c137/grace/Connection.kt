@@ -8,6 +8,7 @@ import android.net.Uri
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import androidx.compose.runtime.*
+import androidx.core.net.toUri
 import java.io.File
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -88,6 +89,18 @@ class Api(val server: String, private val token: String, cacheDir: File? = null)
             JSONObject(it.body!!.string())
         }
     }
+}
+
+// A single-use credential. Keep it out of saved state and generated toString() output.
+class PairingCode(val code: String, val uri: String, val expiresAt: Long)
+
+suspend fun Api.pairDevice() = withContext(Dispatchers.IO) {
+    val issued = call("auth/pair", JSONObject())
+    val code = issued.getString("code")
+    val uri = issued.getString("pairUri").toUri()
+    require(code.isNotBlank() && uri.scheme == "grace" && uri.host == "pair" &&
+        uri.getQueryParameter("code") == code && uri.getQueryParameter("server")?.let(::serverUrl) == server)
+    PairingCode(code, uri.toString(), issued.getLong("expiresAtMs"))
 }
 
 // Only ciphertext lives in preferences. A restore without the device key requires sign-in.
@@ -191,6 +204,11 @@ class Grace : Application() {
             prefs.edit().remove("state").remove("pending").remove("verifier").apply()
             connect(url, "", json("code" to code, "state" to state, "codeVerifier" to verifier))
         }
+    }
+
+    fun approvePairing(input: String, code: String) {
+        if (code.isBlank()) return
+        connect(input, "", json("code" to code.trim(), "label" to android.os.Build.MODEL))
     }
 
     fun connect(input: String, token: String, exchange: JSONObject? = null) {

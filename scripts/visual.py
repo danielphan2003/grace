@@ -27,7 +27,19 @@ def stitch(platform, labels):
         height = max(image.height for image in frames) + 84
         sheet = Image.new("RGB", (columns * width, height * (len(frames) // columns)), "#252630")
         draw = ImageDraw.Draw(sheet)
-        font = ImageFont.truetype("DejaVuSans.ttf", 24)
+        font = None
+        for candidate in (
+            "DejaVuSans.ttf",
+            "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+        ):
+            try:
+                font = ImageFont.truetype(candidate, 24)
+                break
+            except OSError:
+                continue
+        if font is None:
+            font = ImageFont.load_default(size=24)
         for i, (frame, label) in enumerate(zip(frames, labels)):
             x = (i % columns) * width + (width - frame.width) // 2
             y = (i // columns) * height

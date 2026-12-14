@@ -122,7 +122,7 @@ describe.skipIf(!artifactsReady)(
       }
     });
 
-    it("gives the mobile Now Playing back button the accessible name 'Now Playing, back'", async () => {
+    it("gives the mobile Now Playing collapse button the accessible name 'Minimize player'", async () => {
       const context = await browser!.newContext({
         viewport: { width: 390, height: 844 },
         hasTouch: true,
@@ -133,22 +133,26 @@ describe.skipIf(!artifactsReady)(
       try {
         const page = await context.newPage();
         await page.goto(origin, { waitUntil: "networkidle" });
-        await page.locator(".sleeves button").first().click();
+        await page.getByRole("tab", { name: "Songs" }).click();
+        await page.locator(".row .entry").first().click();
 
-        const backButton = page.locator(".full-bar .back");
+        const openPlayer = page.locator(".mini .open");
+        if (await openPlayer.isVisible()) {
+          await openPlayer.click();
+        }
+
+        const backButton = page.locator('.player-head button[aria-label="Minimize player"]');
         await backButton.waitFor({ state: "visible" });
-        expect(await backButton.getAttribute("aria-label")).toBe("Now Playing, back");
-        expect((await backButton.textContent())?.trim()).toBe("Now Playing");
         const box = await backButton.boundingBox();
         expect(box).not.toBeNull();
-        expect(box!.width).toBeGreaterThanOrEqual(120);
-        expect(box!.height).toBeLessThanOrEqual(64);
+        expect(box!.width).toBeGreaterThanOrEqual(40);
+        expect(box!.height).toBeGreaterThanOrEqual(40);
       } finally {
         await context.close();
       }
     });
 
-    it("includes track title and artist in collection pin button aria-labels", async () => {
+    it("includes track title and artist in collection action aria-labels and toggles offline pin", async () => {
       const context = await browser!.newContext({
         viewport: { width: 1320, height: 900 },
         reducedMotion: "reduce",
@@ -157,27 +161,28 @@ describe.skipIf(!artifactsReady)(
       try {
         const page = await context.newPage();
         await page.goto(origin, { waitUntil: "networkidle" });
+        await page.getByRole("tab", { name: "Songs" }).click();
 
         const rows = page.locator(".row");
         await rows.first().waitFor({ state: "visible" });
-        const pinButtons = page.locator(".row button.pin-btn");
-        const count = await pinButtons.count();
+        const actionButtons = page.locator(".row button.icon");
+        const count = await actionButtons.count();
         expect(count).toBeGreaterThan(0);
 
         for (let idx = 0; idx < count; idx += 1) {
           const row = rows.nth(idx);
-          const title = (await row.locator(".details strong").textContent())?.trim() ?? "";
-          const artist = (await row.locator(".details small").textContent())?.trim() ?? "";
-          const pinLabel = await row.locator("button.pin-btn").getAttribute("aria-label");
-          expect(pinLabel).toBe(`Download ${title} by ${artist} for offline`);
+          const title = (await row.locator(".meta strong").textContent())?.trim() ?? "";
+          const artist = (await row.locator(".meta small").textContent())?.trim() ?? "";
+          const actionLabel = await row.locator("button.icon").getAttribute("aria-label");
+          expect(actionLabel).toBe(`More actions for ${title} by ${artist}`);
         }
 
         const firstRow = rows.first();
-        const firstTitle = (await firstRow.locator(".details strong").textContent())?.trim() ?? "";
-        const firstArtist = (await firstRow.locator(".details small").textContent())?.trim() ?? "";
-        await firstRow.locator("button.pin-btn").click();
-        await firstRow
-          .getByRole("button", { name: `Remove ${firstTitle} by ${firstArtist} from offline` })
+        await firstRow.locator("button.icon").click();
+        await page.getByRole("button", { name: "Pin offline" }).click();
+        await firstRow.locator('[aria-label="Pinned offline"]').waitFor({ state: "visible" });
+        await page
+          .getByRole("button", { name: "Remove offline pin" })
           .waitFor({ state: "visible" });
       } finally {
         await context.close();
@@ -213,16 +218,19 @@ describe.skipIf(!artifactsReady)(
         });
 
         await page.goto(origin, { waitUntil: "networkidle" });
+        await page.getByRole("tab", { name: "Songs" }).click();
         await page.locator(".row .entry").first().click();
         await page.getByRole("button", { name: "Lyrics", exact: true }).click();
         await page.getByText("First plain verse").waitFor({ state: "visible" });
 
         const inspection = await page.evaluate(() => {
-          const verses = document.querySelector(".verses");
+          const verses = document.querySelector<HTMLElement>(".verses");
           const paragraphs = Array.from(verses?.querySelectorAll("p") ?? []);
           const buttons = Array.from(verses?.querySelectorAll("button") ?? []);
           const ariaCurrents = Array.from(verses?.querySelectorAll("[aria-current]") ?? []);
-          const inkColor = getComputedStyle(document.body).color;
+          const inkColor = verses
+            ? getComputedStyle(verses).color
+            : getComputedStyle(document.body).color;
           const colors = paragraphs.map((p) => getComputedStyle(p).color);
           const opacities = paragraphs.map((p) => Number.parseFloat(getComputedStyle(p).opacity));
           return {
@@ -247,7 +255,7 @@ describe.skipIf(!artifactsReady)(
       }
     });
 
-    it("keeps >= 4px vertical separation between adjacent .choices rows in Playback settings", async () => {
+    it("keeps Playback settings menu cutout-safe and separates expanded choices cleanly", async () => {
       for (const mobile of [false, true]) {
         const context = await browser!.newContext({
           viewport: mobile ? { width: 390, height: 844 } : { width: 1320, height: 900 },
@@ -259,27 +267,43 @@ describe.skipIf(!artifactsReady)(
         try {
           const page = await context.newPage();
           await page.goto(origin, { waitUntil: "networkidle" });
-          if (mobile) {
-            await page.locator(".sleeves button").first().click();
-          }
           await page.getByRole("button", { name: "Playback settings" }).first().click();
+          await page.locator(".settings").waitFor({ state: "visible" });
+          await page.getByRole("button", { name: /ReplayGain/u }).click();
+          await page.getByRole("button", { name: /Cellular/u }).click();
           await page.locator(".settings .choices").first().waitFor({ state: "visible" });
 
-          const gaps = await page.evaluate(() => {
-            const results: number[] = [];
-            for (const row of document.querySelectorAll<HTMLElement>(".settings .choices")) {
-              const next = row.nextElementSibling;
-              if (next instanceof HTMLElement && next.classList.contains("choices")) {
-                results.push(next.getBoundingClientRect().top - row.getBoundingClientRect().bottom);
-              }
-            }
-            return results;
+          const layout = await page.evaluate(() => {
+            const menu = document.querySelector<HTMLElement>(".menu");
+            const menuRect = menu?.getBoundingClientRect();
+            const choiceRows = Array.from(
+              document.querySelectorAll<HTMLElement>(".settings .choices"),
+            );
+            const heights = choiceRows.map((row) => row.getBoundingClientRect().height);
+            const itemOverlaps = choiceRows.some((row) => {
+              const prev = row.previousElementSibling;
+              return (
+                prev instanceof HTMLElement &&
+                row.getBoundingClientRect().top < prev.getBoundingClientRect().bottom - 0.5
+              );
+            });
+            return {
+              menuTop: menuRect?.top ?? -1,
+              menuBottom: menuRect?.bottom ?? -1,
+              viewportHeight: window.innerHeight,
+              choiceCount: choiceRows.length,
+              heights,
+              itemOverlaps,
+            };
           });
 
-          expect(gaps.length).toBeGreaterThan(0);
-          for (const gap of gaps) {
-            expect(gap).toBeGreaterThanOrEqual(4);
+          expect(layout.menuTop).toBeGreaterThanOrEqual(8);
+          expect(layout.menuBottom).toBeLessThanOrEqual(layout.viewportHeight);
+          expect(layout.choiceCount).toBe(2);
+          for (const height of layout.heights) {
+            expect(height).toBeGreaterThanOrEqual(28);
           }
+          expect(layout.itemOverlaps).toBe(false);
         } finally {
           await context.close();
         }

@@ -431,6 +431,7 @@ export class LiveSync {
     }
     if (remoteCursor < this.cursor) {
       this.cursor = 0;
+      this.targetCursor = remoteCursor;
       await this.receive.onCursor?.(0);
       if (this.socket !== socket || signal.aborted) return;
     }
@@ -758,6 +759,11 @@ export class LiveSync {
           await this.receive.onCursor?.(this.cursor);
         }
         if (pageCursor <= startCursor && !(startCursor === 0 && this.targetCursor > this.cursor)) {
+          // A successful response made no forward cursor progress; clamp any stale
+          // targetCursor so the finally block does not spin in a recursive drain loop.
+          if (this.targetCursor > this.cursor) {
+            this.targetCursor = this.cursor;
+          }
           break;
         }
       }

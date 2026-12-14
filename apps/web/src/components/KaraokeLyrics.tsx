@@ -1,218 +1,173 @@
 import type { LyricLine } from "@grace/contracts";
-import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Languages } from "lucide-react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 
 const cjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u;
-
-interface LyricLineRowProps {
-  readonly line: LyricLine;
-  readonly isTimed: boolean;
-  readonly isActive: boolean;
-  readonly activeWordIndex: number;
-  readonly fontSizePx: number;
-  readonly centerText: boolean;
-  readonly showRomanization: boolean;
-  readonly showTranslation: boolean;
-  readonly lyricsOffsetMs: number;
-  readonly activeRef: React.RefObject<HTMLButtonElement | null> | undefined;
-  readonly onFollow: (follow: boolean) => void;
-}
-
-const LyricLineRow = memo(function LyricLineRow({
+function Line({
   line,
-  isTimed,
-  isActive,
-  activeWordIndex,
-  fontSizePx,
-  centerText,
-  showRomanization,
-  showTranslation,
-  lyricsOffsetMs,
-  activeRef,
-  onFollow,
-}: LyricLineRowProps) {
-  if (!isTimed) {
-    return (
-      <p
-        data-voice={line.voice}
-        style={{
-          fontSize: fontSizePx / 16 + "rem",
-          textAlign: centerText ? "center" : line.voice === "duet" ? "right" : "left",
-          color: "var(--ink)",
-          lineHeight: 1.5,
-          fontWeight: 500,
-          marginBottom: "24px",
-          overflowWrap: "anywhere",
-        }}
-      >
-        {line.words.length ? (
-          line.words.map((word, j) => {
+  prefs,
+  active,
+}: {
+  line: LyricLine;
+  prefs: GracePlayerState["lyricsPrefs"];
+  active: boolean;
+}) {
+  return (
+    <>
+      {line.words.length
+        ? line.words.map((word, j) => {
             const next = line.words[j + 1]?.text;
             return (
-              <span key={j}>
+              <span key={j} className={active ? "word" : undefined}>
                 {word.text}
                 {next && !(cjk.test(word.text) && cjk.test(next)) ? " " : ""}
               </span>
             );
           })
-        ) : (
-          <span>{line.text}</span>
-        )}
-        {showRomanization && line.romanization && <small>{line.romanization}</small>}
-        {showTranslation && line.translation && (
-          <small>
-            <i>{line.translation}</i>
-          </small>
-        )}
-      </p>
-    );
-  }
-  return (
-    <button
-      ref={activeRef}
-      data-voice={line.voice}
-      aria-current={isActive ? "true" : undefined}
-      style={{
-        fontSize: (fontSizePx + (isActive ? 4 : -3)) / 16 + "rem",
-        textAlign: centerText ? "center" : line.voice === "duet" ? "right" : "left",
-      }}
-      onClick={() => {
-        player.seekTo(Math.max(0, line.startMs - lyricsOffsetMs));
-        onFollow(true);
-      }}
-    >
-      {line.words.length ? (
-        line.words.map((word, j) => {
-          const next = line.words[j + 1]?.text;
-          return (
-            <span key={j} className={isActive && j <= activeWordIndex ? "sung iris" : ""}>
-              {word.text}
-              {next && !(cjk.test(word.text) && cjk.test(next)) ? " " : ""}
-            </span>
-          );
-        })
-      ) : (
-        <span className={isActive ? "sung iris" : ""}>{line.text}</span>
-      )}
-      {showRomanization && line.romanization && <small>{line.romanization}</small>}
-      {showTranslation && line.translation && (
-        <small>
-          <i>{line.translation}</i>
-        </small>
-      )}
-    </button>
+        : line.text}
+      {prefs.showRomanization && line.romanization && <small>{line.romanization}</small>}
+      {prefs.showTranslation && line.translation && <small>{line.translation}</small>}
+    </>
   );
-});
-
+}
 export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
   const {
-    activeLyric: { lineIndex, wordIndex },
+    activeLyric: { lineIndex, wordIndex, wordProgress },
   } = useSyncExternalStore(player.lyricsClock, player.getClockSnapshot);
-  const [follow, setFollow] = useState(true);
+  const { lyricsPrefs: prefs, lyrics, lyricsStatus, currentTrack: track, audio } = state;
+  const [follow, setFollow] = useState(prefs.autoScroll);
   const ref = useRef<HTMLButtonElement>(null);
-  const { lyricsPrefs: prefs, lyrics, lyricsStatus } = state;
-  const isTimed = lyrics !== null && lyrics.format !== "plain";
-  const currentTrackId = state.currentTrack?.id;
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- load lyrics on demand when Lyrics opens or the current track changes
+  const timed = !!lyrics && lyrics.format !== "plain";
+  const words = lyrics?.lines[lineIndex]?.words;
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- request the current track's lyrics from the audio store on demand
   useEffect(() => {
-    if (currentTrackId !== undefined) {
-      player.ensureLyricsLoaded();
-    }
-  }, [currentTrackId]);
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- center the active line in the lyrics scroll container
+    if (track) player.ensureLyricsLoaded();
+  }, [track]);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- align the active cue with the browser's lyrics viewport until the listener scrolls
   useEffect(() => {
-    if (isTimed && follow)
+    if (timed && follow)
       ref.current?.scrollIntoView({
         block: "center",
         behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
       });
-  }, [isTimed, lineIndex, follow, lyrics]);
-  if (!state.currentTrack) {
-    return <p className="empty">Play a song to see its lyrics.</p>;
-  }
-  if (lyricsStatus === "loading" && !lyrics?.lines.length) {
-    return (
-      <p className="empty" aria-live="polite">
-        Loading lyrics...
-      </p>
+  }, [timed, lineIndex, follow, lyrics, prefs.showRomanization, prefs.showTranslation]);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- interpolate between audio clock word cues with the Web Animations API, including after pauses and seeks
+  useEffect(() => {
+    const nodes = ref.current?.querySelectorAll<HTMLElement>(".word");
+    if (!nodes || !words) return;
+    nodes.forEach((node, i) => {
+      node.style.backgroundSize =
+        (i < wordIndex ? 100 : i === wordIndex ? wordProgress * 100 : 0) + "% 100%";
+    });
+    const word = words[wordIndex],
+      node = nodes[wordIndex];
+    if (!word || !node || !audio.isPlaying) return;
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      node.style.backgroundSize = "100% 100%";
+      return;
+    }
+    const remaining = ((word.endMs - word.startMs) * (1 - wordProgress)) / audio.playbackRate;
+    const animation = node.animate(
+      [{ backgroundSize: node.style.backgroundSize }, { backgroundSize: "100% 100%" }],
+      { duration: Math.max(0, remaining), fill: "forwards" },
     );
-  }
-  if (lyricsStatus === "error" && !lyrics?.lines.length) {
-    return (
-      <div className="empty">
-        <p>Lyrics unavailable</p>
-        <button className="iris" onClick={() => player.retryLyrics()}>
-          Retry
-        </button>
-      </div>
-    );
-  }
-  if (lyricsStatus === "absent" || !lyrics?.lines.length) {
-    return <p className="empty">No lyrics for this song.</p>;
-  }
+    return () => animation.cancel();
+  }, [words, wordIndex, wordProgress, audio.isPlaying, audio.playbackRate]);
   return (
     <>
-      <div className="choices">
-        <button
-          aria-pressed={prefs.showRomanization}
-          onClick={() => player.updateLyricsPrefs({ showRomanization: !prefs.showRomanization })}
-        >
-          Romanization
-        </button>
-        <button
-          aria-pressed={prefs.showTranslation}
-          onClick={() => player.updateLyricsPrefs({ showTranslation: !prefs.showTranslation })}
-        >
-          Translation
-        </button>
-        <button
-          aria-pressed={prefs.showBackgroundVoices}
-          onClick={() =>
-            player.updateLyricsPrefs({ showBackgroundVoices: !prefs.showBackgroundVoices })
-          }
-        >
-          Background
-        </button>
-        {isTimed && !follow && (
-          <button className="iris" onClick={() => setFollow(true)}>
-            Resume sync
-          </button>
-        )}
-      </div>
-      <div
-        className="verses"
-        onWheel={isTimed ? () => setFollow(false) : undefined}
-        onTouchMove={isTimed ? () => setFollow(false) : undefined}
-        onKeyDown={
-          isTimed
-            ? (e) => {
-                if (["PageDown", "PageUp", "ArrowDown", "ArrowUp", "End", "Home"].includes(e.key))
-                  setFollow(false);
+      <div className="page-head">
+        <h2>Lyrics</h2>
+        <div className="choices">
+          {timed && !follow && <button onClick={() => setFollow(true)}>Sync</button>}
+          {lyrics?.lines.some((l) => l.translation) && (
+            <button
+              aria-pressed={prefs.showTranslation}
+              onClick={() => player.updateLyricsPrefs({ showTranslation: !prefs.showTranslation })}
+            >
+              <Languages />
+              Translation
+            </button>
+          )}
+          {lyrics?.lines.some((l) => l.romanization) && (
+            <button
+              aria-label="Romanization"
+              aria-pressed={prefs.showRomanization}
+              onClick={() =>
+                player.updateLyricsPrefs({ showRomanization: !prefs.showRomanization })
               }
-            : undefined
-        }
-      >
-        {lyrics.lines.map((line, i) => {
-          if (!prefs.showBackgroundVoices && line.voice === "background") return null;
-          const active = isTimed && i === lineIndex;
-          return (
-            <LyricLineRow
-              key={i}
-              line={line}
-              isTimed={isTimed}
-              isActive={active}
-              activeWordIndex={active ? wordIndex : -1}
-              fontSizePx={prefs.fontSizePx}
-              centerText={prefs.centerText}
-              showRomanization={prefs.showRomanization}
-              showTranslation={prefs.showTranslation}
-              lyricsOffsetMs={state.lyricsOffsetMs}
-              activeRef={active ? ref : undefined}
-              onFollow={setFollow}
-            />
-          );
-        })}
+            >
+              Romanize
+            </button>
+          )}
+        </div>
       </div>
+      {!track ? (
+        <p className="empty">Play a song to see its lyrics.</p>
+      ) : !lyrics?.lines.length ? (
+        <div className="empty" role="status">
+          {lyricsStatus === "loading" ? (
+            "Loading lyrics…"
+          ) : lyricsStatus === "error" ? (
+            <>
+              Lyrics unavailable
+              <button className="button" onClick={() => player.retryLyrics()}>
+                Retry
+              </button>
+            </>
+          ) : (
+            "No lyrics for this song."
+          )}
+        </div>
+      ) : (
+        <div
+          className="verses scroll"
+          aria-label="Lyrics"
+          style={{
+            fontSize: prefs.fontSizePx / 16 + "rem",
+            textAlign: prefs.centerText ? "center" : "left",
+          }}
+          onWheel={() => setFollow(false)}
+          onTouchMove={() => setFollow(false)}
+          onKeyDown={(e) => {
+            if (
+              !e.nativeEvent.isComposing &&
+              ["PageDown", "PageUp", "ArrowDown", "ArrowUp", "End", "Home"].includes(e.key)
+            )
+              setFollow(false);
+          }}
+        >
+          {lyrics.lines.map((line, i) => {
+            if (!prefs.showBackgroundVoices && line.voice === "background") return null;
+            const active = timed && lineIndex === i;
+            const body = <Line line={line} prefs={prefs} active={active} />;
+            const style = {
+              textAlign:
+                !prefs.centerText && line.voice === "duet"
+                  ? ("right" as const)
+                  : ("inherit" as const),
+            };
+            return timed ? (
+              <button
+                key={i}
+                ref={active ? ref : undefined}
+                aria-current={active || undefined}
+                style={style}
+                onClick={() => {
+                  player.seekTo(Math.max(0, line.startMs - state.lyricsOffsetMs));
+                  setFollow(true);
+                }}
+              >
+                {body}
+              </button>
+            ) : (
+              <p key={i} style={style}>
+                {body}
+              </p>
+            );
+          })}
+        </div>
+      )}
     </>
   );
 }

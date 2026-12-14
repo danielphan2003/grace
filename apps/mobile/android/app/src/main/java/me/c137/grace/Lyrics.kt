@@ -11,7 +11,11 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -85,6 +89,7 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                   toggleRoman: () -> Unit, toggleTranslation: () -> Unit, toggleBackground: () -> Unit,
                   failed: Boolean = false) {
     var follow by rememberSaveable(song.id) { mutableStateOf(true) }
+    if (verses.isNullOrEmpty()) Heading("Lyrics", Modifier.padding(start = 20.dp, top = 12.dp))
     if (verses == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator(Modifier.semantics { contentDescription = "Loading lyrics" })
@@ -108,11 +113,12 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
     val dragging by state.interactionSource.collectIsDraggedAsState()
     LaunchedEffect(dragging) { if (dragging) follow = false }
     val timed = remember(shown) { shown.any { it.start > 0 || it.words.isNotEmpty() } }
+    val clock by rememberUpdatedState(timeProvider)
     val current by remember(shown, timed, offsetMs) {
-        derivedStateOf { if (timed) activeVerse(shown, timeProvider() + offsetMs) else -1 }
+        derivedStateOf { if (timed) activeVerse(shown, clock() + offsetMs) else -1 }
     }
     LaunchedEffect(current, follow, song) {
-        if (follow && current >= 0) state.animateScrollToItem(current, 0)
+        if (follow && current >= 0) state.animateScrollToItem(current, -state.layoutInfo.viewportSize.height / 4)
     }
     val showTopFade by remember {
         derivedStateOf { state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset > 0 }
@@ -123,79 +129,77 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
         val compactChip = narrow && scaled
         Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
             FlowRow(
-                Modifier.fillMaxWidth(),
+                Modifier.fillMaxWidth().padding(top = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(if (compactChip) 6.dp else 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                LyricsChip(roman, "Romanization", compactChip, toggleRoman)
-                LyricsChip(translation, "Translation", compactChip, toggleTranslation)
-                LyricsChip(background, "Background", compactChip, toggleBackground)
+                Heading("Lyrics", Modifier.align(Alignment.CenterVertically).padding(end = 4.dp))
+                if (verses.any { it.translation.isNotBlank() }) LyricsChip(translation, "Translation", compactChip, toggleTranslation)
+                if (verses.any { it.roman.isNotBlank() }) LyricsChip(roman, "Rōmaji", compactChip, toggleRoman)
+                if (verses.any { it.voice == "background" }) LyricsChip(background, "Background", compactChip, toggleBackground)
             }
             Spacer(Modifier.height(if (scaled) 6.dp else 10.dp))
             Box(Modifier.weight(1f)) {
-                LazyColumn(state = state, contentPadding = PaddingValues(top = if (scaled) 32.dp else 24.dp, bottom = 120.dp)) {
-                itemsIndexed(shown) { i, line ->
-                    val active = current == i
-                    val ink = if (!timed || active) colors.onSurface else colors.onSurface.copy(alpha = 0.72f)
-                    val accent = colors.primary
-                    val duet = line.voice == "duet"
-                    val bg = line.voice == "background"
-                    val align = if (duet) TextAlign.End else TextAlign.Start
-                    val style = if (bg) FontStyle.Italic else FontStyle.Normal
-                    val rowModifier = Modifier.fillMaxWidth().semantics {
-                        if (active) stateDescription = "Current line"
-                    }.let { base ->
-                        if (timed) {
-                            base.clickable(role = Role.Button, onClickLabel = "Jump to line") {
-                                seek((line.start - offsetMs).coerceAtLeast(0))
-                                follow = true
-                            }
-                        } else base
-                    }.padding(vertical = 13.dp)
-                    Column(rowModifier, horizontalAlignment = if (duet) Alignment.End else Alignment.Start) {
-                        val text = if (active && line.words.isNotEmpty()) {
-                            val now = timeProvider() + offsetMs
-                            buildAnnotatedString {
-                                line.words.forEachIndexed { j, word ->
-                                    val sung = now >= word.start
-                                    withStyle(SpanStyle(
-                                        color = if (sung) accent else ink,
-                                        fontWeight = if (sung) FontWeight.SemiBold else FontWeight.Medium
-                                    )) {
-                                        append(word.text)
-                                    }
-                                    val next = line.words.getOrNull(j + 1)?.text
-                                    if (next != null && !(cjk.containsMatchIn(word.text) && cjk.containsMatchIn(next))) {
-                                        append(" ")
+                LazyColumn(modifier = Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                    .drawWithContent {
+                        drawContent()
+                        if (showTopFade) drawRect(Brush.verticalGradient(
+                            listOf(Color.Transparent, Color.Black), endY = 32.dp.toPx()), blendMode = BlendMode.DstIn)
+                    }, state = state, contentPadding = PaddingValues(top = if (scaled) 32.dp else 24.dp, bottom = 120.dp)) {
+                    itemsIndexed(shown) { i, line ->
+                        val active = current == i
+                        val ink = if (!timed || active) colors.onSurface else colors.onSurface.copy(alpha = 0.72f)
+                        val accent = colors.primary
+                        val duet = line.voice == "duet"
+                        val bg = line.voice == "background"
+                        val align = if (duet) TextAlign.End else TextAlign.Start
+                        val style = if (bg) FontStyle.Italic else FontStyle.Normal
+                        val rowModifier = Modifier.fillMaxWidth().semantics {
+                            if (active) stateDescription = "Current line"
+                        }.let { base ->
+                            if (timed) {
+                                base.clickable(role = Role.Button, onClickLabel = "Jump to line") {
+                                    seek((line.start - offsetMs).coerceAtLeast(0))
+                                    follow = true
+                                }
+                            } else base
+                        }.padding(vertical = 13.dp)
+                        Column(rowModifier, horizontalAlignment = if (duet) Alignment.End else Alignment.Start) {
+                            val text = if (active && line.words.isNotEmpty()) {
+                                val now = timeProvider() + offsetMs
+                                buildAnnotatedString {
+                                    line.words.forEachIndexed { j, word ->
+                                        val sung = now >= word.start
+                                        withStyle(SpanStyle(
+                                            color = if (sung) accent else ink,
+                                            fontWeight = if (sung) FontWeight.SemiBold else FontWeight.Medium
+                                        )) {
+                                            append(word.text)
+                                        }
+                                        val next = line.words.getOrNull(j + 1)?.text
+                                        if (next != null && !(cjk.containsMatchIn(word.text) && cjk.containsMatchIn(next))) {
+                                            append(" ")
+                                        }
                                     }
                                 }
+                            } else AnnotatedString(line.text)
+                            val lineColor = if (active && line.words.isEmpty()) accent else ink
+                            val lineWeight = FontWeight.Bold
+                            Text(text, Modifier.fillMaxWidth(), color = lineColor, fontSize = if (narrow) 21.sp else 25.sp,
+                                fontWeight = lineWeight, lineHeight = if (narrow) 29.sp else 34.sp,
+                                fontStyle = style, textAlign = align)
+                            if (roman && line.roman.isNotBlank()) {
+                                Text(line.roman, Modifier.fillMaxWidth(), color = colors.onSurfaceVariant,
+                                    fontSize = 16.sp, fontStyle = style, textAlign = align)
                             }
-                        } else AnnotatedString(line.text)
-                        val lineColor = if (active && line.words.isEmpty()) accent else ink
-                        val lineWeight = if (active && line.words.isEmpty()) FontWeight.SemiBold else FontWeight.Medium
-                        Text(text, Modifier.fillMaxWidth(), color = lineColor, fontSize = if (active) 30.sp else 23.sp,
-                            fontWeight = lineWeight, lineHeight = if (active) 40.sp else 33.sp,
-                            fontStyle = style, textAlign = align)
-                        if (roman && line.roman.isNotBlank()) {
-                            Text(line.roman, Modifier.fillMaxWidth(), color = colors.onSurfaceVariant,
-                                fontSize = 16.sp, fontStyle = style, textAlign = align)
-                        }
-                        if (translation && line.translation.isNotBlank()) {
-                            Text(line.translation, Modifier.fillMaxWidth(), color = ink,
-                                fontSize = 17.sp, fontStyle = FontStyle.Italic, textAlign = align)
+                            if (translation && line.translation.isNotBlank()) {
+                                Text(line.translation, Modifier.fillMaxWidth(), color = ink,
+                                    fontSize = 17.sp, fontStyle = FontStyle.Italic, textAlign = align)
+                            }
                         }
                     }
                 }
-            }
-            if (showTopFade) {
-                Box(Modifier.fillMaxWidth().height(if (scaled) 38.dp else 32.dp).align(Alignment.TopCenter)
-                    .background(Brush.verticalGradient(
-                        0f to colors.background,
-                        0.55f to colors.background,
-                        1f to colors.background.copy(alpha = 0f)
-                    )))
-            }
-            if (timed && !follow) Button({ follow = true }, Modifier.align(Alignment.BottomCenter)) { Text("Resume sync") }
+                if (timed && !follow) Button({ follow = true }, Modifier.align(Alignment.BottomCenter)) { Text("Resume sync") }
             }
         }
     }
@@ -211,20 +215,20 @@ private fun LyricsChip(selected: Boolean, label: String, compact: Boolean, onTog
         Box(
             Modifier.testTag("lyrics-chip-pill")
                 .heightIn(min = 36.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(if (selected) colors.primary else colors.surfaceVariant)
+                .clip(RoundedCornerShape(22.dp))
+                .background(if (selected) colors.secondaryContainer else colors.surfaceVariant)
                 .border(
                     width = 1.dp,
                     color = if (selected) Color.Transparent else colors.onSurface.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(8.dp)
+                    shape = RoundedCornerShape(22.dp)
                 )
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
                 label,
-                color = if (selected) colors.onPrimary else colors.onSurface,
-                fontSize = if (compact) 13.sp else 14.sp,
+                color = if (selected) colors.onSecondaryContainer else colors.onSurface,
+                fontSize = if (compact) 12.sp else 13.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 softWrap = false

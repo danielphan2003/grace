@@ -1466,19 +1466,27 @@ export class GracePlayerStore {
       return;
     }
 
+    const sameTrackRevisionChanged =
+      nextCurrent !== null &&
+      previousCurrent !== null &&
+      nextCurrent.id === previousCurrent.id &&
+      nextCurrent.updatedAtMs !== previousCurrent.updatedAtMs;
+
     this.setState({
       queue: nextQueue,
       queueIndex: nextIndex,
       currentTrack: nextCurrent,
+      ...(sameTrackRevisionChanged ? { lyrics: null, lyricsStatus: "idle" as const } : {}),
     });
 
-    this.engine.reconcileTracks(nextCurrent ?? undefined, nextUpcoming);
-    if (
-      nextCurrent !== null &&
-      previousCurrent !== null &&
-      nextCurrent.id === previousCurrent.id &&
-      nextCurrent.updatedAtMs !== previousCurrent.updatedAtMs
-    ) {
+    const currentAudioInvalidated = this.engine.reconcileTracks(
+      nextCurrent ?? undefined,
+      nextUpcoming,
+    );
+    if (currentAudioInvalidated) {
+      this.remotePosition = this.engine.getPositionMs();
+    }
+    if (sameTrackRevisionChanged && nextCurrent !== null) {
       this.lyricsCache.delete(nextCurrent.id);
       if (this.canFetchLyricsRemotely()) {
         void this.loadLyricsFor(nextCurrent, false, true);
@@ -1540,9 +1548,21 @@ export class GracePlayerStore {
       }
     }
     const pinnedLyrics = await this.cache.readPinnedLyrics(track.id);
+    if (
+      this.state.currentTrack?.id === track.id &&
+      this.state.currentTrack.updatedAtMs !== track.updatedAtMs
+    ) {
+      return;
+    }
     if (pinnedLyrics !== null) {
-      this.lyricsCache.set(track.id, { updatedAtMs: track.updatedAtMs, doc: pinnedLyrics });
-      if (this.state.currentTrack?.id === track.id) {
+      const existingCached = this.lyricsCache.get(track.id);
+      if (existingCached === undefined || existingCached.updatedAtMs <= track.updatedAtMs) {
+        this.lyricsCache.set(track.id, { updatedAtMs: track.updatedAtMs, doc: pinnedLyrics });
+      }
+      if (
+        this.state.currentTrack?.id === track.id &&
+        this.state.currentTrack.updatedAtMs === track.updatedAtMs
+      ) {
         this.setState({ lyrics: pinnedLyrics, lyricsStatus: "ready" });
       }
       return;
@@ -1559,33 +1579,45 @@ export class GracePlayerStore {
       return this.lyricsFetchInFlight.promise;
     }
 
-    if (this.state.currentTrack?.id === track.id) {
+    if (
+      this.state.currentTrack?.id === track.id &&
+      this.state.currentTrack.updatedAtMs === track.updatedAtMs
+    ) {
       this.setState({ lyrics: null, lyricsStatus: "loading" });
     }
 
     const request = (async () => {
+      const isCurrentRevision = () =>
+        this.state.currentTrack?.id === track.id &&
+        this.state.currentTrack.updatedAtMs === track.updatedAtMs;
+      const storeInCache = (doc: LyricsDocument | null) => {
+        const existingCached = this.lyricsCache.get(track.id);
+        if (existingCached === undefined || existingCached.updatedAtMs <= track.updatedAtMs) {
+          this.lyricsCache.set(track.id, { updatedAtMs: track.updatedAtMs, doc });
+        }
+      };
       try {
         const res = await fetch(`/api/tracks/${encodeURIComponent(track.id)}/lyrics`);
         if (res.status === 404) {
-          this.lyricsCache.set(track.id, { updatedAtMs: track.updatedAtMs, doc: null });
-          if (this.state.currentTrack?.id === track.id) {
+          storeInCache(null);
+          if (isCurrentRevision()) {
             this.setState({ lyrics: null, lyricsStatus: "absent" });
           }
           return;
         }
         if (!res.ok) {
-          if (this.state.currentTrack?.id === track.id) {
+          if (isCurrentRevision()) {
             this.setState({ lyrics: null, lyricsStatus: "error" });
           }
           return;
         }
         const doc = (await res.json()) as LyricsDocument;
-        this.lyricsCache.set(track.id, { updatedAtMs: track.updatedAtMs, doc });
-        if (this.state.currentTrack?.id === track.id) {
+        storeInCache(doc);
+        if (isCurrentRevision()) {
           this.setState({ lyrics: doc, lyricsStatus: "ready" });
         }
       } catch {
-        if (this.state.currentTrack?.id === track.id) {
+        if (isCurrentRevision()) {
           this.setState({ lyrics: null, lyricsStatus: "error" });
         }
       }
@@ -1858,6 +1890,7 @@ export class GracePlayerStore {
     if (this.state.audio.isPlaying || this.state.audio.isLoading) {
       if (this.checkSleepTimerExpiry()) return;
       this.engine.pause();
+      this.remotePosition = this.engine.getPositionMs();
       this.syncQueueToServer(this.state.queueIndex, false);
     } else {
       if (

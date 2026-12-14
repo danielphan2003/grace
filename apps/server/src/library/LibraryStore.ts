@@ -837,13 +837,34 @@ const make = Effect.gen(function* () {
   ) {
     const safeFrom = Math.max(0, Math.floor(fromCursor));
     const clampedLimit = Math.max(1, Math.min(limit, 200));
-    const eventRows = yield* reader`
-        SELECT cursor, event_tag, entity_id
-        FROM sync_events
-        WHERE cursor > ${safeFrom} AND event_tag IN ('TrackUpserted', 'TrackRemoved')
-        ORDER BY cursor ASC
-        LIMIT ${clampedLimit + 1}
-      `.pipe(Effect.flatMap(decodeSyncEventRows));
+    // Capture the upper cursor boundary first and constrain the event page to
+    // cursor <= boundary so concurrent inserts after the boundary can never be
+    // skipped when a cold-start client advances to serverMaxCursor.
+    const maxRows =
+      userId !== undefined
+        ? yield* reader`
+            SELECT COALESCE(MAX(cursor), 0) AS cursor
+            FROM sync_events
+            WHERE user_id IS NULL OR user_id = ${userId}
+          `.pipe(Effect.flatMap(decodeCursorRows))
+        : yield* reader`
+            SELECT COALESCE(MAX(cursor), 0) AS cursor FROM sync_events
+          `.pipe(Effect.flatMap(decodeCursorRows));
+    const boundary = maxRows[0]?.cursor ?? 0;
+    const serverMaxCursor = SyncCursor.make(boundary);
+
+    const eventRows =
+      boundary <= safeFrom
+        ? []
+        : yield* reader`
+            SELECT cursor, event_tag, entity_id
+            FROM sync_events
+            WHERE cursor > ${safeFrom}
+              AND cursor <= ${boundary}
+              AND event_tag IN ('TrackUpserted', 'TrackRemoved')
+            ORDER BY cursor ASC
+            LIMIT ${clampedLimit + 1}
+          `.pipe(Effect.flatMap(decodeSyncEventRows));
 
     const hasMore = eventRows.length > clampedLimit;
     const page = hasMore ? eventRows.slice(0, clampedLimit) : eventRows;
@@ -883,18 +904,6 @@ const make = Effect.gen(function* () {
               return track !== undefined ? [track] : [];
             });
           });
-
-    const maxRows =
-      userId !== undefined
-        ? yield* reader`
-            SELECT COALESCE(MAX(cursor), 0) AS cursor
-            FROM sync_events
-            WHERE user_id IS NULL OR user_id = ${userId}
-          `.pipe(Effect.flatMap(decodeCursorRows))
-        : yield* reader`
-            SELECT COALESCE(MAX(cursor), 0) AS cursor FROM sync_events
-          `.pipe(Effect.flatMap(decodeCursorRows));
-    const serverMaxCursor = SyncCursor.make(maxRows[0]?.cursor ?? 0);
 
     return SyncDeltaResponse.make({
       fromCursor: SyncCursor.make(safeFrom),

@@ -5781,4 +5781,336 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([tB.id, ghost.id, tC.id]);
     unsub();
   });
+
+  it("resets targetCursor on server cursor rollback instead of looping /api/sync/events", async () => {
+    const { sockets } = setupRound8Env();
+    let currentCursor = 10;
+    const eventRequests: Array<string> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/sync?cursor=0&limit=200") {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 2,
+            serverMaxCursor: 2,
+            hasMore: false,
+            upsertedTracks: [],
+            removedTrackIds: [],
+          });
+        }
+        if (url.startsWith("/api/sync/events")) {
+          eventRequests.push(url);
+          return Response.json({
+            fromCursor: 2,
+            cursor: 2,
+            serverMaxCursor: 2,
+            hasMore: false,
+            events: [],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === "/api/queue") {
+          return Response.json({
+            userId: "u1",
+            trackIds: [],
+            currentIndex: 0,
+            positionMs: 0,
+            isPlaying: false,
+            revision: 0,
+            membershipRevision: 0,
+            updatedAtMs: 0,
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const sync = new LiveSync(
+      {
+        status: () => {},
+        library: async () => {},
+        libraryDelta: async () => {},
+        queue: () => {},
+        favorites: () => {},
+        historyEntry: () => {},
+        getCursor: () => currentCursor,
+        onCursor: (c) => {
+          currentCursor = c;
+        },
+      },
+      10,
+    );
+    sync.reconcile();
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    sockets[0]!.emit("open", {});
+    const emptyQueue = {
+      userId: "u1",
+      trackIds: [],
+      currentIndex: 0,
+      positionMs: 0,
+      isPlaying: false,
+      revision: 0,
+      membershipRevision: 0,
+      updatedAtMs: 0,
+    };
+    const user = { id: "u1", username: "danie", displayName: "Daniel", role: "admin" };
+    // First establish cursor=10 and targetCursor=10, then simulate reconnecting to a
+    // restored server whose max cursor rolled back to 2.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "Hello", user, syncCursor: 10, queue: emptyQueue }),
+    });
+    await Promise.resolve();
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "Hello", user, syncCursor: 2, queue: emptyQueue }),
+    });
+    await vi.waitFor(() => expect(currentCursor).toBe(2));
+    // Give any runaway drain loop several microtask ticks to fire if unfixed.
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    expect(currentCursor).toBe(2);
+    expect(eventRequests.length).toBeLessThanOrEqual(1);
+    sync.dispose();
+  });
+
+  it("invalidates paused audio buffer on same-track audio revision change and reloads v2 on resume", async () => {
+    const { sockets } = setupRound8Env();
+    const tV1: Track = {
+      ...track,
+      id: tid("r6-audio"),
+      title: "Audio Track",
+      sizeBytes: 4,
+      updatedAtMs: 100,
+      audioUpdatedAtMs: 100,
+    };
+    const tV2: Track = {
+      ...tV1,
+      sizeBytes: 8,
+      updatedAtMs: 200,
+      audioUpdatedAtMs: 200,
+    };
+    const streamUrls: Array<string> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/sync?cursor=0&limit=200") {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: [tV1],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/sync/events?cursor=1&limit=200") {
+          return Response.json({
+            fromCursor: 1,
+            cursor: 2,
+            serverMaxCursor: 2,
+            hasMore: false,
+            events: [
+              {
+                _tag: "TrackUpserted",
+                cursor: 2,
+                track: tV2,
+              },
+            ],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === "/api/history/play") return Response.json({}, { status: 204 });
+        if (url === "/api/queue") {
+          return Response.json({
+            userId: "u1",
+            trackIds: [],
+            currentIndex: 0,
+            positionMs: 0,
+            isPlaying: false,
+            revision: 0,
+            membershipRevision: 0,
+            updatedAtMs: 0,
+          });
+        }
+        if (url.startsWith("/api/tracks/") && url.includes("/stream")) {
+          streamUrls.push(url);
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            headers: { "content-length": "4" },
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    sockets[0]!.emit("open", {});
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 0,
+          membershipRevision: 0,
+          updatedAtMs: 0,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(1));
+
+    await store.playFromList([tV1], 0, "Library");
+    await vi.waitFor(() => expect(streamUrls.length).toBe(1));
+
+    store.seekTo(600);
+    store.togglePlay();
+    expect(store.getSnapshot().audio.isPlaying).toBe(false);
+
+    // Push rev 2 with updated audioUpdatedAtMs and sizeBytes while paused.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 2 }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().currentTrack?.audioUpdatedAtMs).toBe(200));
+
+    // Resuming must fetch the new audio revision instead of replaying rev 1's buffer.
+    store.togglePlay();
+    await vi.waitFor(() => expect(streamUrls.length).toBe(2));
+    unsub();
+  });
+
+  it("clears stale lyrics when track revision updates while lyrics are hidden and reloads v2 on reopen", async () => {
+    const { sockets } = setupRound8Env();
+    const tV1: Track = {
+      ...track,
+      id: tid("r6-lyr"),
+      title: "Lyric Track",
+      hasLyrics: true,
+      updatedAtMs: 100,
+    };
+    const tV2: Track = {
+      ...tV1,
+      updatedAtMs: 200,
+    };
+    let lyricsVersion = 1;
+    let lyricsFetches = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/sync?cursor=0&limit=200") {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: [tV1],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/sync/events?cursor=1&limit=200") {
+          return Response.json({
+            fromCursor: 1,
+            cursor: 2,
+            serverMaxCursor: 2,
+            hasMore: false,
+            events: [
+              {
+                _tag: "TrackUpserted",
+                cursor: 2,
+                track: tV2,
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/lyrics")) {
+          lyricsFetches += 1;
+          return Response.json({
+            trackId: tV1.id,
+            format: "lrc",
+            lines: [
+              {
+                startMs: 0,
+                endMs: 1000,
+                text: `Line v${lyricsVersion}`,
+                voice: "lead",
+                words: [],
+              },
+            ],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === "/api/history/play") return Response.json({}, { status: 204 });
+        if (url === "/api/queue") {
+          return Response.json({
+            userId: "u1",
+            trackIds: [],
+            currentIndex: 0,
+            positionMs: 0,
+            isPlaying: false,
+            revision: 0,
+            membershipRevision: 0,
+            updatedAtMs: 0,
+          });
+        }
+        if (url.startsWith("/api/tracks/") && url.includes("/stream")) {
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            headers: { "content-length": "4" },
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    sockets[0]!.emit("open", {});
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 0,
+          membershipRevision: 0,
+          updatedAtMs: 0,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(1));
+
+    store.setLyricsVisible(true);
+    await store.playFromList([tV1], 0, "Library");
+    await vi.waitFor(() => expect(store.getSnapshot().lyrics?.lines[0]?.text).toBe("Line v1"));
+    expect(lyricsFetches).toBe(1);
+
+    // Leave Lyrics, apply same-track metadata update with lyrics v2, then reopen Lyrics.
+    store.setLyricsVisible(false);
+    lyricsVersion = 2;
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 2 }),
+    });
+    await vi.waitFor(() => expect(store.getSnapshot().lyricsStatus).toBe("idle"));
+    expect(store.getSnapshot().lyrics).toBeNull();
+
+    store.setLyricsVisible(true);
+    await vi.waitFor(() => expect(store.getSnapshot().lyrics?.lines[0]?.text).toBe("Line v2"));
+    expect(lyricsFetches).toBe(2);
+    unsub();
+  });
 });

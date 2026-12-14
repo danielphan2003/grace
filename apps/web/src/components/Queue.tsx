@@ -1,0 +1,186 @@
+import type { Track } from "@grace/contracts";
+import { ArrowDown, ArrowUp, Disc3, GripHorizontal, ListStart, X } from "lucide-react";
+import { useRef, useState } from "react";
+import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
+import { formatDuration } from "../lib/format.ts";
+import { CoverArt } from "./CoverArt.tsx";
+import { Menu } from "./Menu.tsx";
+import { WindowedList } from "./WindowedList.tsx";
+
+export function Queue({
+  state,
+  onAlbum,
+  clearQueue,
+}: {
+  state: GracePlayerState;
+  clearQueue: () => void;
+  onAlbum: (track: Track) => void;
+}) {
+  const first = state.queueIndex + 1;
+  const rows = state.queue.slice(first);
+  const [action, setAction] = useState<{
+    index: number;
+    anchor: HTMLElement;
+    queue: readonly Track[];
+  } | null>(null);
+  const [announcement, say] = useState("");
+  const drag = useRef<{ y: number; row: HTMLElement; offset: number; id: number } | null>(null);
+  const moved = useRef(false);
+  const close = () => setAction(null);
+  const move = (from: number, to: number) => {
+    const track = state.queue[from];
+    if (!track || from === to || to < first || to >= state.queue.length) return;
+    player.moveQueueItem(from, to);
+    say("Moved " + track.title + " to position " + (to - first + 1) + " of " + rows.length);
+    close();
+  };
+  const finish = (index: number, cancel = false) => {
+    const d = drag.current;
+    if (!d) return;
+    d.row.style.removeProperty("transform");
+    d.row.classList.remove("moving");
+    drag.current = null;
+    if (!cancel && d.offset) move(index, index + d.offset);
+  };
+  const current = action && action.queue === state.queue ? state.queue[action.index] : null;
+  return (
+    <>
+      <div className="page-head">
+        <h2>Up next</h2>
+        <small>
+          {rows.length} {rows.length === 1 ? "track" : "tracks"} ·{" "}
+          {formatDuration(rows.reduce((n, t) => n + t.durationMs, 0))}
+        </small>
+      </div>
+      <div className="sr-only" aria-live="polite">
+        {announcement}
+      </div>
+      <WindowedList
+        tracks={rows}
+        className="queue"
+        before={!rows.length && <p className="empty">End of queue</p>}
+        after={
+          state.queue.length > 0 && (
+            <button className="clear" onClick={clearQueue}>
+              Clear queue
+            </button>
+          )
+        }
+        renderRow={(track, i) => {
+          const index = i + first;
+          return (
+            <div key={index} data-index={index} className="row queue-row">
+              <button className="entry" onClick={() => void player.playQueueAt(index)}>
+                <CoverArt track={track} />
+                <span className="meta">
+                  <strong>{track.title}</strong>
+                  <small>{track.artist}</small>
+                </span>
+                <time>{formatDuration(track.durationMs)}</time>
+              </button>
+              <button
+                className="icon handle"
+                aria-haspopup="dialog"
+                aria-label={"Move " + track.title + " or open queue options"}
+                onClick={(e) => {
+                  if (e.detail && moved.current) return;
+                  setAction({ index, anchor: e.currentTarget, queue: state.queue });
+                }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                    e.preventDefault();
+                    const to = index + (e.key === "ArrowDown" ? 1 : -1);
+                    if (to >= first && to < state.queue.length) {
+                      const host = e.currentTarget.closest(".queue");
+                      move(index, to);
+                      host
+                        ?.querySelector<HTMLButtonElement>(`[data-index="${to}"] .handle`)
+                        ?.focus();
+                    }
+                  }
+                }}
+                onPointerDown={(e) => {
+                  if (e.button !== 0 || !e.isPrimary) return;
+                  moved.current = false;
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  drag.current = {
+                    id: e.pointerId,
+                    y: e.clientY,
+                    row: e.currentTarget.parentElement!,
+                    offset: 0,
+                  };
+                }}
+                onPointerMove={(e) => {
+                  const d = drag.current;
+                  if (!d || d.id !== e.pointerId) return;
+                  const delta = e.clientY - d.y;
+                  if (Math.abs(delta) < 5 && !moved.current) return;
+                  moved.current = true;
+                  const unit = d.row.offsetHeight;
+                  const y = Math.max(-i * unit, Math.min(delta, (rows.length - i - 1) * unit));
+                  d.offset = Math.round(y / unit);
+                  d.row.classList.add("moving");
+                  d.row.style.transform = "translateY(" + y + "px)";
+                }}
+                onPointerUp={() => finish(index)}
+                onPointerCancel={() => finish(index, true)}
+              >
+                <GripHorizontal />
+              </button>
+            </div>
+          );
+        }}
+      />
+      {action && current && (
+        <Menu anchor={action.anchor} title="Queue options" close={close}>
+          <div className="device">
+            <CoverArt track={current} />
+            <span className="meta">
+              <strong>{current.title}</strong>
+              <small>{current.artist}</small>
+            </span>
+          </div>
+          <button
+            className="menu-item"
+            disabled={action.index === first}
+            onClick={() => move(action.index, first)}
+          >
+            <ListStart />
+            Play next
+          </button>
+          <button
+            className="menu-item"
+            disabled={action.index === first}
+            onClick={() => move(action.index, action.index - 1)}
+          >
+            <ArrowUp />
+            Move up
+          </button>
+          <button
+            className="menu-item"
+            disabled={action.index === state.queue.length - 1}
+            onClick={() => move(action.index, action.index + 1)}
+          >
+            <ArrowDown />
+            Move down
+          </button>
+          <button className="menu-item" onClick={() => onAlbum(current)}>
+            <Disc3 />
+            View album
+          </button>
+          <button
+            className="menu-item"
+            onClick={() => {
+              player.removeFromQueue(action.index);
+              close();
+            }}
+          >
+            <X />
+            Remove from queue
+          </button>
+        </Menu>
+      )}
+    </>
+  );
+}

@@ -1,6 +1,7 @@
 // @effect-diagnostics globalFetch:off globalDate:off -- Pair mobile calls same-origin /api/tokens and /api/auth/pair endpoints and ticks pairing countdown in browser UI.
 import { Check, Copy, KeyRound, Smartphone, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { pairingQr } from "./pairingQr.ts";
 
 interface SettingRowProps {
   readonly title: string;
@@ -30,6 +31,7 @@ interface PairCodeState {
   readonly code: string;
   readonly expiresAtMs: number;
   readonly pairUri: string;
+  readonly qr: ReturnType<typeof pairingQr>;
 }
 
 const formatTokenDate = (ms: number): string =>
@@ -133,6 +135,7 @@ export function PairMobile() {
         code: created.code,
         expiresAtMs: created.expiresAtMs,
         pairUri,
+        qr: pairingQr(pairUri),
       });
     } catch {
       setError("Server unreachable.");
@@ -196,9 +199,73 @@ export function PairMobile() {
   const pairExpired = pairState !== null && pairRemainingMs <= 0;
 
   return (
-    <section>
-      <h2>Pair mobile</h2>
-      <div className="pair-list">
+    <section className="pair">
+      {(!pairState || pairExpired) && (
+        <span className="glass symbol">
+          <Smartphone />
+        </span>
+      )}
+      <h2>Connect a device</h2>
+      <p>
+        {pairState && !pairExpired
+          ? pairState.qr
+            ? "Scan with your new device or enter this code in Grace."
+            : "Enter this code on your new device or copy the link."
+          : "Only create a sign-in link for a device you trust."}
+      </p>
+      {pairState && !pairExpired ? (
+        <div className="pair-block">
+          {pairState.qr && (
+            <svg
+              className="pair-qr"
+              role="img"
+              aria-label="Pairing QR code"
+              viewBox={pairState.qr.viewBox}
+              shapeRendering="crispEdges"
+            >
+              <path d={pairState.qr.path} />
+            </svg>
+          )}
+          <strong className="pair-code-inline" dir="ltr">
+            {pairState.code}
+          </strong>
+          <small>Expires in {formatCountdown(pairRemainingMs)}</small>
+          <button
+            className="button glass primary"
+            onClick={() => copyValue("pair", pairState.pairUri)}
+          >
+            {copiedKey === "pair" ? <Check /> : <Copy />}
+            {copiedKey === "pair" ? "Copied" : "Copy link"}
+          </button>
+          <details className="pair-link">
+            <summary>Show pairing link</summary>
+            <code className="pair-code">{pairState.pairUri}</code>
+          </details>
+        </div>
+      ) : (
+        <>
+          {pairExpired && <p role="status">Code expired</p>}
+          <button
+            className="button glass primary"
+            disabled={pairingBusy}
+            onClick={() => void handleCreatePairCode()}
+          >
+            {pairingBusy
+              ? "Creating link…"
+              : pairExpired
+                ? "Get a new code"
+                : "Create pairing link"}
+          </button>
+        </>
+      )}
+      {error !== null ? (
+        <div className="pair-danger-text" role="alert">
+          {error}
+        </div>
+      ) : null}
+
+      <details className="pair-list">
+        <summary>Manual setup and devices</summary>
         <SettingRow
           title="Server URL"
           description="Copy this origin URL when setting up Grace on your phone."
@@ -217,50 +284,8 @@ export function PairMobile() {
         </SettingRow>
 
         <SettingRow
-          title="One-tap mobile pairing"
-          description="Generate a short-lived pairing link for the Grace Android app."
-        >
-          <button
-            type="button"
-            className="pair-pill"
-            disabled={pairingBusy}
-            onClick={() => void handleCreatePairCode()}
-          >
-            <Smartphone />
-            <span>
-              {pairingBusy ? "Generating..." : pairState !== null ? "New pair link" : "Pair device"}
-            </span>
-          </button>
-        </SettingRow>
-
-        {pairState !== null ? (
-          <div className="pair-block">
-            <div className="pair-block-head">
-              <span className="quiet">
-                Pair code: <strong className="pair-code-inline">{pairState.code}</strong>
-              </span>
-              <span className={pairExpired ? "pair-danger-text" : "quiet"}>
-                {pairExpired ? "Expired" : `Expires in ${formatCountdown(pairRemainingMs)}`}
-              </span>
-            </div>
-            <div className="pair-inline">
-              <code className="pair-code pair-code-grow">{pairState.pairUri}</code>
-              <button
-                type="button"
-                className="pair-pill"
-                disabled={pairExpired}
-                onClick={() => copyValue("pair", pairState.pairUri)}
-              >
-                {copiedKey === "pair" ? <Check className="mint" /> : <Copy />}
-                <span>{copiedKey === "pair" ? "Copied" : "Copy link"}</span>
-              </button>
-            </div>
-          </div>
-        ) : null}
-
-        <SettingRow
           title="Generate mobile token"
-          description="Create a revocable Bearer token for manual setup."
+          description="Create a token you can revoke later."
         >
           <div className="pair-inline">
             <input
@@ -299,12 +324,6 @@ export function PairMobile() {
                 <span>{copiedKey === "token" ? "Copied" : "Copy"}</span>
               </button>
             </div>
-          </div>
-        ) : null}
-
-        {error !== null ? (
-          <div className="pair-danger-text" role="alert">
-            {error}
           </div>
         ) : null}
 
@@ -353,7 +372,7 @@ export function PairMobile() {
             );
           })
         )}
-      </div>
+      </details>
     </section>
   );
 }

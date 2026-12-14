@@ -1,0 +1,473 @@
+import { foldSearchText } from "@grace/client-runtime";
+import type { Track, TrackId } from "@grace/contracts";
+import {
+  ArrowDownWideNarrow,
+  ArrowLeft,
+  AudioLines,
+  CheckCircle2,
+  Circle,
+  Ellipsis,
+  Play,
+  Search,
+  Settings2,
+  Shuffle,
+  X,
+} from "lucide-react";
+import { useRef, useState, type RefObject } from "react";
+import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
+import { formatBytes, formatDuration } from "../lib/format.ts";
+import { CoverArt } from "./CoverArt.tsx";
+import { WindowedList } from "./WindowedList.tsx";
+
+export const filters = ["Favorites", "Albums", "Songs", "Offline"] as const;
+export const sorts = ["Newest", "Oldest", "Title", "Artist"] as const;
+export type Filter = (typeof filters)[number];
+export type Sort = (typeof sorts)[number];
+interface Props {
+  state: GracePlayerState;
+  mobile: boolean;
+  hidden: boolean;
+  tab: Filter;
+  sort: Sort;
+  group: { kind: "album" | "artist"; track: Track } | null;
+  search: boolean;
+  query: string;
+  selection: readonly TrackId[];
+  positions: Map<string, number>;
+  input: RefObject<HTMLInputElement | null>;
+  settingsButton: RefObject<HTMLButtonElement | null>;
+  back: () => void;
+  onSearch: () => void;
+  onFilter: (tab: Filter) => void;
+  onQuery: (query: string) => void;
+  onAlbum: (track: Track) => void;
+  toggle: (id: TrackId) => void;
+  onSettings: (anchor: HTMLElement) => void;
+  onSort: (anchor: HTMLElement) => void;
+  onSong: (track: Track, anchor: HTMLElement) => void;
+}
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const albumKey = (track: Track) => track.artist + "\0" + track.album;
+const tie = (a: Track, b: Track) => (a.id === b.id ? 0 : a.id < b.id ? -1 : 1);
+const newest = (a: Track, b: Track) => b.updatedAtMs - a.updatedAtMs || tie(a, b);
+function libraryRows({ state, tab, sort, group, query }: Props, searching: boolean) {
+  const { tracks, favoriteIds, pinned, recentTrackIds, searchIndex } = state;
+  if (group?.kind === "album") {
+    const key = albumKey(group.track);
+    return tracks
+      .filter((t) => albumKey(t) === key)
+      .sort(
+        (a, b) =>
+          (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
+          (a.trackNumber ?? 0) - (b.trackNumber ?? 0) ||
+          tie(a, b),
+      );
+  }
+  if (searching && !query.trim()) {
+    const byId = new Map(tracks.map((t) => [t.id, t]));
+    return recentTrackIds.map((id) => byId.get(id)).filter((t) => t !== undefined);
+  }
+  const albums = !searching && !group && tab === "Albums";
+  let rows: Track[];
+  if (group) rows = tracks.filter((t) => t.artist === group.track.artist);
+  else if (searching) {
+    const terms = query.trim().normalize("NFC").toLowerCase().split(/\s+/u);
+    rows = tracks.filter((t) => {
+      const text = [t.title, t.album, t.artist].join(" ").normalize("NFC").toLowerCase();
+      const folded = searchIndex.get(t.id) || foldSearchText(text);
+      return terms.every((term) => (foldSearchText(term) === term ? folded : text).includes(term));
+    });
+  } else if (albums) {
+    const byAlbum = new Map<string, Track>();
+    for (const track of tracks) {
+      const key = albumKey(track);
+      const existing = byAlbum.get(key);
+      if (!existing || newest(track, existing) < 0) byAlbum.set(key, track);
+    }
+    rows = [...byAlbum.values()];
+  } else if (tab === "Songs") rows = [...tracks];
+  else rows = tracks.filter((t) => (tab === "Offline" ? pinned : favoriteIds).has(t.id));
+  const title = albums ? "album" : "title";
+  return rows.sort((a, b) => {
+    if (sort === "Newest") return newest(a, b);
+    if (sort === "Oldest") return a.updatedAtMs - b.updatedAtMs || tie(a, b);
+    const artist = sort === "Artist" ? collator.compare(a.artist, b.artist) : 0;
+    return artist || collator.compare(a[title], b[title]) || tie(a, b);
+  });
+}
+
+function SearchField({ input, query, onQuery }: Pick<Props, "input" | "query" | "onQuery">) {
+  const composing = useRef(false);
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <div className="field">
+      <Search />
+      <input
+        ref={input}
+        type="search"
+        aria-label="Search collection"
+        placeholder="Songs, albums, artists"
+        value={draft ?? query}
+        onCompositionStart={(e) => {
+          composing.current = true;
+          setDraft(e.currentTarget.value);
+        }}
+        onCompositionEnd={(e) => {
+          composing.current = false;
+          setDraft(null);
+          onQuery(e.currentTarget.value);
+        }}
+        onChange={(e) => {
+          if (
+            composing.current ||
+            (e.nativeEvent instanceof InputEvent && e.nativeEvent.isComposing)
+          )
+            setDraft(e.currentTarget.value);
+          else onQuery(e.currentTarget.value);
+        }}
+      />
+      {(draft ?? query) && (
+        <button
+          className="icon"
+          aria-label="Clear search"
+          onClick={() => {
+            composing.current = false;
+            setDraft(null);
+            onQuery("");
+            input.current?.focus();
+          }}
+        >
+          <X />
+        </button>
+      )}
+    </div>
+  );
+}
+function ShuffleRow({
+  tracks,
+  tab,
+  shuffle,
+}: {
+  tracks: readonly Track[];
+  tab: Filter;
+  shuffle: () => void;
+}) {
+  const totalMs = tracks.reduce((n, t) => n + Math.max(0, t.durationMs), 0);
+  const minutes = Math.round(totalMs / 60000);
+  const duration =
+    minutes === 0
+      ? formatDuration(totalMs)
+      : minutes < 60
+        ? minutes + " min"
+        : Math.floor(minutes / 60) + " hr" + (minutes % 60 ? " " + (minutes % 60) + " min" : "");
+  return (
+    <button className="shuffle-row" onClick={shuffle}>
+      <span className="stack">
+        <CoverArt track={tracks[1] ?? tracks[0]} />
+        <CoverArt track={tracks[0]} />
+        <span className="glass primary">
+          <Shuffle />
+        </span>
+      </span>
+      <span className="meta">
+        <strong>Shuffle {tab.toLowerCase()}</strong>
+        <small>
+          {tracks.length.toLocaleString()} {tracks.length === 1 ? "song" : "songs"} · {duration}
+        </small>
+      </span>
+    </button>
+  );
+}
+export function Library(props: Props) {
+  const {
+    mobile,
+    hidden,
+    tab,
+    sort,
+    state,
+    group,
+    query,
+    search,
+    selection,
+    back,
+    positions,
+    onSearch,
+    onSort,
+    onSettings,
+    onFilter,
+    onAlbum,
+    onSong,
+    toggle,
+  } = props;
+  const searching = !group && (search || !!query);
+  const root = !group && !searching;
+  const albums = root && tab === "Albums";
+  const offline = root && tab === "Offline";
+  const recent = searching && !query.trim();
+  const list = libraryRows(props, searching);
+  const selected = new Set(selection);
+  const view = group ? group.kind + group.track.id : searching ? "search" : tab;
+  const name = group
+    ? group.kind === "album"
+      ? group.track.album
+      : group.track.artist
+    : searching
+      ? "Search"
+      : tab;
+  const shuffle = () => {
+    if (!list.length) return;
+    void player.playFromList(
+      list,
+      crypto.getRandomValues(new Uint32Array(1))[0]! % list.length,
+      name,
+      true,
+    );
+  };
+  const add = (play: boolean) => {
+    player.addTracksToQueue(
+      list.filter((t) => selected.has(t.id)),
+      play,
+    );
+    back();
+  };
+  const searchBox = <SearchField input={props.input} query={query} onQuery={props.onQuery} />;
+  const previous = (
+    <button className="icon back" aria-label="Back to library" onClick={back}>
+      <ArrowLeft />
+    </button>
+  );
+  const empty = !state.tracks.length ? (
+    <>
+      <h2>Your library is quiet</h2>
+      <button
+        className="button glass primary"
+        disabled={state.isScanning}
+        onClick={() => void player.triggerScan()}
+      >
+        Scan music folder
+      </button>
+    </>
+  ) : recent ? (
+    "No recently played songs."
+  ) : searching ? (
+    "No matches."
+  ) : offline ? (
+    "Choose Keep offline in a song’s menu to save it here."
+  ) : tab === "Favorites" ? (
+    "Tap the heart on a song to save it here."
+  ) : (
+    "No songs yet."
+  );
+  return (
+    <section className="browser" aria-label="Library" inert={hidden} aria-hidden={hidden}>
+      <div className={"browser-head" + (searching && mobile ? " searching" : "")}>
+        {group ? (
+          <>
+            {previous}
+            <h1 className="truncate" title={name}>
+              {name}
+            </h1>
+          </>
+        ) : mobile && searching ? (
+          <>
+            {previous}
+            <h1 className="sr-only">Search</h1>
+            {searchBox}
+          </>
+        ) : (
+          <>
+            <h1>
+              {mobile ? (
+                "Library"
+              ) : (
+                <>
+                  <AudioLines />
+                  Grace
+                </>
+              )}
+            </h1>
+            <button
+              className="sort"
+              aria-label={"Sort library, " + sort}
+              aria-haspopup="dialog"
+              onClick={(e) => onSort(e.currentTarget)}
+            >
+              <ArrowDownWideNarrow />
+              <span>{sort}</span>
+            </button>
+            {mobile && (
+              <button className="icon" aria-label="Search" onClick={onSearch}>
+                <Search />
+              </button>
+            )}
+          </>
+        )}
+        <button
+          className="icon"
+          ref={props.settingsButton}
+          aria-label="Playback settings"
+          aria-haspopup="dialog"
+          onClick={(e) => onSettings(e.currentTarget)}
+        >
+          <Settings2 />
+        </button>
+      </div>
+      {!mobile && !group && searchBox}
+      {root && (
+        <div className="tabs" role="tablist" aria-label="Library views">
+          {filters.map((value, i) => (
+            <button
+              key={value}
+              id={"tab-" + value}
+              role="tab"
+              aria-selected={value === tab}
+              aria-controls="library-panel"
+              tabIndex={tab === value ? 0 : -1}
+              onClick={() => onFilter(value)}
+              onKeyDown={(e) => {
+                if (
+                  e.nativeEvent.isComposing ||
+                  !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)
+                )
+                  return;
+                e.preventDefault();
+                const idx =
+                  e.key === "Home"
+                    ? 0
+                    : e.key === "End"
+                      ? filters.length - 1
+                      : (i + (e.key === "ArrowRight" ? 1 : -1) + filters.length) % filters.length;
+                onFilter(filters[idx]!);
+                document.getElementById("tab-" + filters[idx])?.focus();
+              }}
+            >
+              {value}
+            </button>
+          ))}
+        </div>
+      )}
+      {!!selection.length && (
+        <div className="choices selection">
+          <button onClick={back}>Cancel</button>
+          <button onClick={() => add(true)}>Play {selection.length}</button>
+          <button onClick={() => add(false)}>Add to queue</button>
+        </div>
+      )}
+      <WindowedList
+        reset={JSON.stringify([sort, searching ? query : ""])}
+        tracks={list}
+        className={"library" + (albums ? " albums" : "") + (state.currentTrack ? " with-mini" : "")}
+        tab={root ? tab : undefined}
+        position={positions}
+        view={view}
+        before={
+          <div>
+            {searching && <h2>{recent ? "Recently played" : "Songs"}</h2>}
+            {!list.length ? (
+              <div className="empty">{empty}</div>
+            ) : group?.kind === "album" ? (
+              <div className="album-hero">
+                <CoverArt track={group.track} large />
+                <div>
+                  <button
+                    className="button glass primary"
+                    onClick={() => {
+                      if (state.shuffle) player.toggleShuffle();
+                      void player.playFromList(list, 0, name);
+                    }}
+                  >
+                    <Play fill="currentColor" />
+                    Play album
+                  </button>
+                  <button className="button glass" aria-label="Shuffle album" onClick={shuffle}>
+                    <Shuffle />
+                    <span>Shuffle</span>
+                  </button>
+                </div>
+              </div>
+            ) : root && !albums && !selection.length ? (
+              <ShuffleRow tracks={list} tab={tab} shuffle={shuffle} />
+            ) : null}
+          </div>
+        }
+        renderRow={(t, i) => {
+          if (albums)
+            return (
+              <button key={albumKey(t)} className="tile" onClick={() => onAlbum(t)}>
+                <CoverArt track={t} size={160} />
+                <span className="meta">
+                  <strong>{t.album}</strong>
+                  <small>{t.artist}</small>
+                </span>
+              </button>
+            );
+          const current = state.currentTrack?.id === t.id;
+          const pinned = state.pinned.has(t.id);
+          return (
+            <div className="row" key={t.id} data-index={i}>
+              <button
+                className="entry"
+                aria-current={current || undefined}
+                aria-pressed={selection.length ? selected.has(t.id) : undefined}
+                onClick={() => {
+                  if (selection.length) toggle(t.id);
+                  else if (recent) player.resumeRecent(list, i);
+                  else void player.playFromList(list, i, name);
+                }}
+              >
+                <CoverArt track={t} />
+                <span className="meta">
+                  <strong>{t.title}</strong>
+                  <small>{t.artist}</small>
+                </span>
+                {pinned && <CheckCircle2 className="pinned" aria-label="Pinned offline" />}
+                {current && state.audio.isPlaying ? (
+                  <AudioLines className="playing" aria-label="Playing" />
+                ) : (
+                  <time>{t.durationMs ? formatDuration(t.durationMs) : "--:--"}</time>
+                )}
+              </button>
+              {selection.length ? (
+                <button
+                  className="icon"
+                  aria-label={"Select " + t.title}
+                  aria-pressed={selected.has(t.id)}
+                  onClick={() => toggle(t.id)}
+                >
+                  {selected.has(t.id) ? <CheckCircle2 /> : <Circle />}
+                </button>
+              ) : (
+                <button
+                  className="icon"
+                  aria-label={"More actions for " + t.title + " by " + t.artist}
+                  aria-haspopup="dialog"
+                  onClick={(e) => onSong(t, e.currentTarget)}
+                >
+                  <Ellipsis />
+                </button>
+              )}
+            </div>
+          );
+        }}
+        after={
+          offline && (
+            <div className="storage">
+              <h2>Streaming cache</h2>
+              <p>
+                {state.cachedTrackCount} cached ({formatBytes(state.cachedBytes)}) · 64 MiB limit
+              </p>
+              <button
+                className="button"
+                disabled={!state.cachedTrackCount}
+                onClick={() => void player.clearOfflineCache()}
+              >
+                Clear streaming cache
+              </button>
+              <p>Saved songs stay on this device when the cache clears.</p>
+            </div>
+          )
+        }
+      />
+    </section>
+  );
+}

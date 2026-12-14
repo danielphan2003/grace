@@ -2,7 +2,7 @@ import type { Track } from "@grace/contracts";
 import { useId, useState } from "react";
 
 // Match Kotlin String.hashCode over UTF-16 code units, including surrogate pairs.
-function sky(seed: string) {
+export function sky(seed: string) {
   let hash = 0;
   for (let i = 0; i < seed.length; i++) hash = (Math.imul(31, hash) + seed.charCodeAt(i)) | 0;
   return seed === "Grace" ? 232 : (hash & 65535) % 360;
@@ -25,6 +25,7 @@ export function CoverArt({
     return (
       <img
         className="grace-thumb"
+        draggable={false}
         alt=""
         loading={large ? "eager" : "lazy"}
         decoding="async"

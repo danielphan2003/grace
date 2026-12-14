@@ -86,7 +86,44 @@ class Playback : MediaSessionService(), Player.Listener {
         else -> null
     }
     internal var clearedExplicitly by mutableStateOf(false)
+    private var originalOrder by mutableStateOf<List<String>?>(null)
+    val shuffled get() = originalOrder != null
+
+    fun shufflePlay(songs: List<Song>) {
+        if (songs.isEmpty()) return
+        load(songs.shuffled(), 0)
+        originalOrder = songs.map { it.id }
+    }
+
+    // Edit only the unplayed tail, preserving the active MediaItem, play intent and position.
+    // Media3 shuffle mode would make Up next and the synchronized queue disagree.
+    fun toggleShuffle() {
+        if (!ready || current !in queue.indices) return
+        val start = current + 1
+        val tail = queue.drop(start)
+        val order = originalOrder
+        val next = if (order == null) {
+            originalOrder = tail.map { it.id }
+            val random = tail.shuffled()
+            if (tail.size > 1 && random == tail) tail.drop(1) + tail.first() else random
+        } else {
+            originalOrder = null
+            val rank = order.withIndex().associate { it.value to it.index }
+            tail.sortedBy { rank[it.id] ?: Int.MAX_VALUE }
+        }
+        if (next == tail) return
+        loadingQueue = true
+        try {
+            player.replaceMediaItems(start, queue.size, next.map(::item))
+            queue = queue.take(start) + next
+        } finally {
+            loadingQueue = false
+        }
+        checkpoint()
+    }
+
     fun clearQueue() {
+        originalOrder = null
         queue = emptyList()
         current = -1
         playing = false
@@ -255,6 +292,7 @@ class Playback : MediaSessionService(), Player.Listener {
         val targetIndex = remote.optInt("currentIndex", 0)
         val mappedIndex = if (found.isEmpty()) -1 else ids.take(targetIndex.coerceAtLeast(0)).count { it in lib.index }.coerceIn(found.indices)
         if (ids.isEmpty() && queue.isNotEmpty() && !(playing || player.isPlaying)) {
+            originalOrder = null
             queue = emptyList()
             current = -1
             playing = false
@@ -358,6 +396,7 @@ class Playback : MediaSessionService(), Player.Listener {
         val oldPos = player.currentPosition.coerceAtLeast(0L)
 
         if (nextQueue.isEmpty()) {
+            originalOrder = null
             queue = emptyList()
             current = -1
             playing = false
@@ -702,6 +741,7 @@ class Playback : MediaSessionService(), Player.Listener {
 
     fun load(list: List<Song>, index: Int, position: Long = 0, play: Boolean = true) {
         if (index !in list.indices) return
+        originalOrder = null
         clearedExplicitly = false
         problem = ""
         recorded = -1

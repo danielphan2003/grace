@@ -69,6 +69,7 @@ export class WebAudioEngine {
   private currentSource: AudioBufferSourceNode | null = null;
   private currentBuffer: AudioBuffer | null = null;
   private currentTrack: Track | undefined;
+  private currentAudioStale = false;
   private nextBuffer: { readonly trackId: TrackId; readonly buffer: AudioBuffer } | null = null;
 
   private isPlaying = false;
@@ -891,6 +892,9 @@ export class WebAudioEngine {
       this.activeMedia.audio.pause();
     }
     this.isPlaying = false;
+    if (this.currentAudioStale) {
+      this.invalidateCurrentLoadedSource(this.getPositionMs());
+    }
     this.updateMediaSession(this.currentTrack);
     this.scheduleIdleSuspend();
     this.emit();
@@ -990,13 +994,47 @@ export class WebAudioEngine {
     this.emit();
   }
 
-  reconcileTracks(currentTrack: Track | undefined, nextTrack: Track | undefined): void {
+  private invalidateCurrentLoadedSource(preservedPosMs: number): void {
+    this.currentAudioStale = false;
+    this.playGeneration += 1;
+    this.loadAbort?.abort();
+    this.loadAbort = null;
+    this.isLoading = false;
+    this.clearLookaheadTimers();
+    this.unschedule();
+    this.stopCurrentSource();
+    this.currentBuffer = null;
+    if (this.activeMedia !== null) {
+      this.disposeMedia(this.activeMedia);
+      this.activeMedia = null;
+    }
+    const maxSec =
+      this.currentTrack !== undefined && this.currentTrack.durationMs > 0
+        ? this.currentTrack.durationMs / 1_000
+        : Number.POSITIVE_INFINITY;
+    this.offsetSec = Math.max(0, Math.min(maxSec, preservedPosMs / 1_000));
+  }
+
+  reconcileTracks(currentTrack: Track | undefined, nextTrack: Track | undefined): boolean {
+    let currentAudioInvalidated = false;
     if (
       currentTrack !== undefined &&
       this.currentTrack?.id === currentTrack.id &&
       currentTrack !== this.currentTrack
     ) {
+      const audioBytesChanged =
+        audioRevisionOf(this.currentTrack) !== audioRevisionOf(currentTrack) ||
+        this.currentTrack.sizeBytes !== currentTrack.sizeBytes;
+      const preservedPosMs = this.getPositionMs();
       this.currentTrack = currentTrack;
+      if (audioBytesChanged) {
+        if (this.isPlaying) {
+          this.currentAudioStale = true;
+        } else if (this.currentBuffer !== null || this.activeMedia !== null || this.isLoading) {
+          this.invalidateCurrentLoadedSource(preservedPosMs);
+          currentAudioInvalidated = true;
+        }
+      }
       this.applyGain();
       this.updateMediaSession(currentTrack);
       this.emit();
@@ -1005,7 +1043,8 @@ export class WebAudioEngine {
       this.nextTrack?.id !== nextTrack?.id ||
       (this.nextTrack !== undefined &&
         nextTrack !== undefined &&
-        audioRevisionOf(this.nextTrack) !== audioRevisionOf(nextTrack));
+        (audioRevisionOf(this.nextTrack) !== audioRevisionOf(nextTrack) ||
+          this.nextTrack.sizeBytes !== nextTrack.sizeBytes));
     if (nextChanged) {
       this.invalidateLookahead();
       this.nextTrack = nextTrack;
@@ -1016,5 +1055,6 @@ export class WebAudioEngine {
     } else if (nextTrack !== undefined) {
       this.nextTrack = nextTrack;
     }
+    return currentAudioInvalidated;
   }
 }

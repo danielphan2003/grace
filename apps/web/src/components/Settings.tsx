@@ -1,32 +1,143 @@
-import { useState } from "react";
+import type { Track } from "@grace/contracts";
+import {
+  AudioLines,
+  ChevronDown,
+  Disc3,
+  Download,
+  Gauge,
+  Headphones,
+  Heart,
+  ListChecks,
+  ListEnd,
+  ListPlus,
+  MessageSquareText,
+  Minus,
+  MoonStar,
+  Palette,
+  Plus,
+  RefreshCw,
+  Signal,
+  Smartphone,
+  UserRound,
+  Volume2,
+  type LucideIcon,
+} from "lucide-react";
+import { useState, type ReactNode } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { initialMode, setAppearance } from "../lib/appearance.ts";
-import { PairMobile } from "./PairMobile.tsx";
+import { formatSampleRate } from "../lib/format.ts";
+import { CoverArt } from "./CoverArt.tsx";
 import { Scrubber } from "./ui/Scrubber.tsx";
 
-export function Settings({ state }: { state: GracePlayerState }) {
-  const [mode, select] = useState(initialMode);
-  const { audio, lyricsPrefs: prefs } = state;
+function Setting({
+  icon: Icon,
+  name,
+  value,
+  children,
+}: {
+  icon: LucideIcon;
+  name: string;
+  value: string;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
   return (
-    <div className="scroll settings @container">
-      <h2>Appearance</h2>
-      <div className="choices">
-        {(["system", "light", "dark"] as const).map((value) => (
-          <button
-            key={value}
-            aria-pressed={value === mode}
-            onClick={() => {
-              setAppearance(value);
-              document.documentElement.classList.toggle("light", value === "light");
-              select(value);
-            }}
-          >
-            {value.charAt(0).toUpperCase() + value.slice(1)}
-          </button>
-        ))}
+    <>
+      <button className="menu-item" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Icon />
+        {name}
+        <span className="value">
+          <span className="truncate">{value}</span>
+          <ChevronDown />
+        </span>
+      </button>
+      {open && <div className="choices">{children}</div>}
+    </>
+  );
+}
+function Sleep({ state }: { state: GracePlayerState }) {
+  const timer =
+    state.sleepTimerMode === "end-of-track"
+      ? "End of song"
+      : state.sleepDeadlineMs
+        ? new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(state.sleepDeadlineMs)
+        : "Off";
+  return (
+    <Setting icon={MoonStar} name="Sleep" value={timer}>
+      <button
+        aria-pressed={state.sleepTimerMode === "off"}
+        onClick={() => player.clearSleepTimer()}
+      >
+        Off
+      </button>
+      {[15, 30, 45, 60].map((m) => (
+        <button
+          key={m}
+          aria-pressed={state.sleepTimerMinutes === m}
+          onClick={() => player.setSleepTimer(m)}
+        >
+          {m}m
+        </button>
+      ))}
+      <button
+        aria-pressed={state.sleepTimerMode === "end-of-track"}
+        onClick={() => player.setSleepTimer("end-of-track")}
+      >
+        End of song
+      </button>
+    </Setting>
+  );
+}
+const label = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
+export function Settings({ state, pair }: { state: GracePlayerState; pair: () => void }) {
+  const [mode, select] = useState(initialMode);
+  const { audio, lyricsPrefs: prefs, currentTrack: track } = state;
+  const volume = Math.round(audio.volume * 100) + "%";
+  const rate = audio.playbackRate;
+  const quality = track
+    ? [
+        track.codec.toUpperCase(),
+        track.bitDepth && track.bitDepth + "-bit",
+        formatSampleRate(track.sampleRateHz),
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "Playback settings";
+  return (
+    <div className="settings">
+      <div className="device">
+        <span className="output">
+          <Headphones />
+        </span>
+        <span className="meta">
+          <strong>System audio</strong>
+          <small>{quality}</small>
+        </span>
       </div>
-      <h2>ReplayGain</h2>
-      <div className="choices">
+      <div className="menu-item">
+        <Gauge />
+        Speed
+        <div className="stepper">
+          <button
+            className="icon"
+            aria-label="Slow down"
+            disabled={rate <= 0.5}
+            onClick={() => player.setPlaybackRate(rate - 0.25)}
+          >
+            <Minus />
+          </button>
+          <span aria-live="polite">{rate}×</span>
+          <button
+            className="icon"
+            aria-label="Speed up"
+            disabled={rate >= 2}
+            onClick={() => player.setPlaybackRate(rate + 0.25)}
+          >
+            <Plus />
+          </button>
+        </div>
+      </div>
+      <Setting icon={AudioLines} name="ReplayGain" value={label(audio.replayGainMode)}>
         {(["off", "track", "album"] as const).map((value) => (
           <button
             key={value}
@@ -34,67 +145,28 @@ export function Settings({ state }: { state: GracePlayerState }) {
             aria-pressed={audio.replayGainMode === value}
             onClick={() => player.setReplayGainMode(value)}
           >
-            {value.charAt(0).toUpperCase() + value.slice(1)}
+            {label(value)}
           </button>
         ))}
         <small>{audio.appliedGainDb.toFixed(1)} dB</small>
-      </div>
-      <h2>Playback speed</h2>
-      <div className="choices">
-        {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((speed) => (
-          <button
-            key={speed}
-            aria-pressed={audio.playbackRate === speed}
-            onClick={() => player.setPlaybackRate(speed)}
-          >
-            {speed}×
-          </button>
-        ))}
-      </div>
-      <h2>Sleep timer</h2>
-      <div className="choices">
-        <button
-          aria-pressed={state.sleepTimerMode === "off"}
-          onClick={() => player.clearSleepTimer()}
-        >
-          Off
-        </button>
-        {[15, 30, 45, 60].map((minutes) => (
-          <button
-            key={minutes}
-            aria-pressed={state.sleepTimerMinutes === minutes}
-            onClick={() => player.setSleepTimer(minutes)}
-          >
-            {minutes} min
-          </button>
-        ))}
-        <button
-          aria-pressed={state.sleepTimerMode === "end-of-track"}
-          onClick={() => player.setSleepTimer("end-of-track")}
-        >
-          End of song
-        </button>
-        {state.sleepDeadlineMs && (
-          <small>
-            Stops at{" "}
-            {new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(
-              state.sleepDeadlineMs,
-            )}
-          </small>
-        )}
-      </div>
-      <h2>Volume · {Math.round(audio.volume * 100)}%</h2>
-      <Scrubber
-        label="Volume"
-        value={audio.volume}
-        valueText={`${Math.round(audio.volume * 100)}%`}
-        max={1}
-        step={0.01}
-        alwaysShowThumb
-        onChange={(v) => player.setVolume(v)}
-      />
-      <h2>Cellular streaming</h2>
-      <div className="choices">
+      </Setting>
+      <Sleep state={state} />
+      <Setting icon={Volume2} name="Volume" value={volume}>
+        <Scrubber
+          label="Volume"
+          value={audio.volume}
+          valueText={volume}
+          max={1}
+          step={0.01}
+          alwaysShowThumb
+          onChange={(v) => player.setVolume(v)}
+        />
+      </Setting>
+      <Setting
+        icon={Signal}
+        name="Cellular"
+        value={state.cellularLossless ? "Lossless" : "Opus 160"}
+      >
         <button
           aria-pressed={!state.cellularLossless}
           onClick={() => player.setCellularLossless(false)}
@@ -107,9 +179,8 @@ export function Settings({ state }: { state: GracePlayerState }) {
         >
           Lossless
         </button>
-      </div>
-      <h2>Lyrics</h2>
-      <div className="choices">
+      </Setting>
+      <Setting icon={MessageSquareText} name="Lyrics" value={prefs.fontSizePx + " px"}>
         <button
           aria-pressed={prefs.showBackgroundVoices}
           onClick={() =>
@@ -126,6 +197,7 @@ export function Settings({ state }: { state: GracePlayerState }) {
         </button>
         <button
           aria-label="Smaller lyrics text"
+          disabled={prefs.fontSizePx <= 20}
           onClick={() =>
             player.updateLyricsPrefs({ fontSizePx: Math.max(20, prefs.fontSizePx - 2) })
           }
@@ -134,44 +206,145 @@ export function Settings({ state }: { state: GracePlayerState }) {
         </button>
         <button
           aria-label="Larger lyrics text"
+          disabled={prefs.fontSizePx >= 36}
           onClick={() =>
             player.updateLyricsPrefs({ fontSizePx: Math.min(36, prefs.fontSizePx + 2) })
           }
         >
           Larger
         </button>
-      </div>
-      <div className="choices">
-        <small>Timing</small>
-        <button
-          aria-label="Shift lyrics earlier 100 ms"
-          onClick={() => player.adjustLyricsOffset(-100)}
-        >
-          −100 ms
-        </button>
-        <button
-          title="Reset"
-          aria-label={`Reset lyrics timing offset, currently ${state.lyricsOffsetMs} ms`}
-          onClick={() => player.adjustLyricsOffset(0)}
-        >
-          {state.lyricsOffsetMs} ms
-        </button>
-        <button
-          aria-label="Shift lyrics later 100 ms"
-          onClick={() => player.adjustLyricsOffset(100)}
-        >
-          +100 ms
-        </button>
-      </div>
-      <h2>Library</h2>
+        <div className="choices">
+          <button
+            aria-label="Shift lyrics earlier 100 ms"
+            onClick={() => player.adjustLyricsOffset(-100)}
+          >
+            −100 ms
+          </button>
+          <button
+            aria-label={"Reset lyrics timing offset, currently " + state.lyricsOffsetMs + " ms"}
+            onClick={() => player.adjustLyricsOffset(0)}
+          >
+            {state.lyricsOffsetMs} ms
+          </button>
+          <button
+            aria-label="Shift lyrics later 100 ms"
+            onClick={() => player.adjustLyricsOffset(100)}
+          >
+            +100 ms
+          </button>
+        </div>
+      </Setting>
+      <Setting icon={Palette} name="Appearance" value={label(mode)}>
+        {(["system", "light", "dark"] as const).map((value) => (
+          <button
+            key={value}
+            aria-pressed={value === mode}
+            onClick={() => {
+              setAppearance(value);
+              select(value);
+            }}
+          >
+            {label(value)}
+          </button>
+        ))}
+      </Setting>
       <button
-        className="iris"
+        className="menu-item"
         disabled={state.isScanning}
         onClick={() => void player.triggerScan()}
       >
-        Scan music folder
+        <RefreshCw />
+        {state.isScanning ? "Scanning…" : "Scan music folder"}
       </button>
-      <PairMobile />
+      <button className="menu-item" onClick={pair}>
+        <Smartphone />
+        Device approval
+      </button>
     </div>
+  );
+}
+
+export function SongActions({
+  state,
+  track,
+  onGroup,
+  close,
+  select,
+}: {
+  state: GracePlayerState;
+  track: Track;
+  onGroup: (kind: "album" | "artist", track: Track) => void;
+  close: () => void;
+  select: (() => void) | undefined;
+}) {
+  const pinned = state.pinned.has(track.id);
+  const pending = state.pinning.has(track.id);
+  const favorite = state.favoriteIds.has(track.id);
+  return (
+    <>
+      <div className="device">
+        <CoverArt track={track} />
+        <span className="meta">
+          <strong>{track.title}</strong>
+          <small>{track.artist}</small>
+        </span>
+      </div>
+      <button
+        className="menu-item"
+        onClick={() => {
+          player.playNext(track);
+          close();
+        }}
+      >
+        <ListPlus />
+        Play next
+      </button>
+      <button
+        className="menu-item"
+        onClick={() => {
+          player.addToQueue(track);
+          close();
+        }}
+      >
+        <ListEnd />
+        Add to queue
+      </button>
+      <button
+        className="menu-item"
+        aria-pressed={pinned}
+        disabled={pending}
+        aria-label={
+          pending ? "Downloading " + track.title : pinned ? "Remove offline pin" : "Pin offline"
+        }
+        onClick={() => void player.togglePin(track)}
+      >
+        <Download />
+        {pending ? "Downloading…" : "Keep offline"}
+        <span className="toggle" />
+      </button>
+      <button
+        className="menu-item"
+        aria-pressed={favorite}
+        onClick={() => void player.toggleFavorite(track.id)}
+      >
+        <Heart fill={favorite ? "currentColor" : "none"} />
+        {favorite ? "Remove from favorites" : "Add to favorites"}
+      </button>
+      <button className="menu-item" onClick={() => onGroup("album", track)}>
+        <Disc3 />
+        View album<span className="value truncate">{track.album}</span>
+      </button>
+      <button className="menu-item" onClick={() => onGroup("artist", track)}>
+        <UserRound />
+        View artist<span className="value truncate">{track.artist}</span>
+      </button>
+      <Sleep state={state} />
+      {select && (
+        <button className="menu-item" onClick={select}>
+          <ListChecks />
+          Select multiple
+        </button>
+      )}
+    </>
   );
 }

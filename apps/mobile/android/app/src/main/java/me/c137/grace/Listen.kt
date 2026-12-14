@@ -33,6 +33,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import androidx.compose.ui.util.lerp
 import androidx.lifecycle.*
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.Player
@@ -41,7 +42,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.exp
 import kotlin.math.roundToInt
 
 @Composable
@@ -215,13 +218,21 @@ internal class DragOffset {
 
     fun grab() { rebound?.cancel() }
 
-    fun settle(scope: CoroutineScope, velocity: Float) {
+    fun settle(scope: CoroutineScope, velocity: Float, dampingRatio: Float = .88f, stiffness: Float = 560f) {
+        rebound?.cancel()
         rebound = scope.launch {
-            animate(pixels, 0f, initialVelocity = velocity, animationSpec = spring(.86f, 580f)) { value, _ ->
+            animate(pixels, 0f, initialVelocity = velocity, animationSpec = spring(dampingRatio, stiffness)) { value, _ ->
                 pixels = value
             }
         }
     }
+}
+
+internal fun rubberBand(distance: Float, maxTravel: Float): Float {
+    if (distance == 0f || maxTravel <= 0f) return 0f
+    val sign = if (distance >= 0f) 1f else -1f
+    val absDistance = abs(distance)
+    return sign * maxTravel * (1f - exp((-absDistance / (maxTravel * 1.15f)).toDouble()).toFloat())
 }
 
 // A system cancellation after crossing the distance threshold is not a drop.
@@ -266,54 +277,159 @@ private fun ScreenState.adjacent(step: Int): Int? {
 }
 
 @Composable
-private fun Modifier.trackSwipe(state: ScreenState, actions: Actions): Modifier {
+private fun BoxScope.MiniProgress(song: Song, playing: Boolean, speed: Float, time: @Composable () -> Long) {
+    if (song.duration <= 0L) return
+    val tint = colors.primary.copy(alpha = .16f)
+    val anchorMs = time().coerceIn(0L, song.duration)
+    val anchorFraction = (anchorMs.toFloat() / song.duration.toFloat()).coerceIn(0f, 1f)
+    val progress = remember(song.id) { Animatable(anchorFraction) }
+    var lastAnchorMs by remember(song.id) { mutableLongStateOf(anchorMs) }
+    LaunchedEffect(song.id, anchorMs, playing, speed) {
+        val deltaMs = anchorMs - lastAnchorMs
+        lastAnchorMs = anchorMs
+        if (!playing || song.duration <= 0L) {
+            progress.snapTo(anchorFraction)
+            return@LaunchedEffect
+        }
+        if (deltaMs == 0L) {
+            // Keep initial settled state exact (and test-clock friendly) until playback ticks.
+            progress.snapTo(anchorFraction)
+            return@LaunchedEffect
+        }
+        val expectedMs = (progress.value * song.duration).toLong()
+        if (abs(anchorMs - expectedMs) > 1_500L) {
+            progress.snapTo(anchorFraction)
+        }
+        val stepMs = 1_000L
+        val targetFraction = ((anchorMs + stepMs).coerceAtMost(song.duration).toFloat() / song.duration.toFloat()).coerceIn(0f, 1f)
+        val durationMs = ((stepMs / speed.coerceAtLeast(.25f)).roundToInt()).coerceIn(250, 1_600)
+        progress.animateTo(targetFraction, tween(durationMs, easing = LinearEasing))
+    }
+    Canvas(Modifier.matchParentSize()) {
+        drawRect(tint, size = Size(size.width * progress.value, size.height))
+    }
+}
+
+@Composable
+private fun MiniPlayerPill(
+    state: ScreenState,
+    song: Song,
+    actions: Actions,
+    mini: Dp,
+    source: Backdrop?,
+    hideCover: Boolean,
+    level: () -> Float,
+    time: @Composable () -> Long,
+    openCover: () -> Unit
+) {
     val offset = remember { DragOffset() }
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
-    val flick = with(density) { 650.dp.toPx() }
-    var width by remember { mutableFloatStateOf(0f) }
-    var distance by remember { mutableFloatStateOf(0f) }
+    val maxTravel = with(density) { 52.dp.toPx() }
+    val blockedTravel = with(density) { 18.dp.toPx() }
+    val commitThreshold = with(density) { 44.dp.toPx() }
+    val flickVelocity = with(density) { 600.dp.toPx() }
+    var rawDistance by remember { mutableFloatStateOf(0f) }
     val previous = state.adjacent(-1)
     val next = state.adjacent(1)
-    return onSizeChanged { width = it.width.toFloat() }
-        .playerDrag(Orientation.Horizontal,
-            onStart = {
-                offset.grab()
-                distance = offset.pixels
-            },
-            onDrag = { delta ->
-                distance += delta
-                val blocked = if (distance > 0f) previous == null else next == null
-                offset.pixels = if (blocked) distance * .18f else distance
-            },
-            onStop = { velocity ->
-                val threshold = minOf(width * .24f, with(density) { 96.dp.toPx() })
-                val target = when {
-                    velocity == null -> null
-                    velocity <= -flick -> next
-                    velocity >= flick -> previous
-                    distance < -threshold -> next
-                    distance > threshold -> previous
-                    else -> null
-                }
-                if (target != null) {
-                    haptic.performHapticFeedback(HapticFeedbackType.GestureEnd)
-                    actions.go(target)
-                }
-                offset.settle(scope, velocity?.coerceIn(-2 * flick, 2 * flick) ?: 0f)
-            })
-        .graphicsLayer { translationX = offset.pixels }
-}
 
-@Composable
-private fun BoxScope.MiniProgress(song: Song, time: @Composable () -> Long) {
-    if (song.duration <= 0L) return
-    val tint = colors.primary.copy(alpha = .15f)
-    val fraction by animateFloatAsState((time().toFloat() / song.duration).coerceIn(0f, 1f),
-        spring(stiffness = 365f), visibilityThreshold = .0001f, label = "Mini playback progress")
-    Canvas(Modifier.matchParentSize()) {
-        drawRect(tint, size = Size(size.width * fraction, size.height))
+    Box(
+        Modifier.padding(horizontal = 12.dp)
+            .fillMaxWidth()
+            .height(mini)
+            .graphicsLayer { alpha = (1f - level() / .24f).coerceIn(0f, 1f) },
+        contentAlignment = Alignment.Center
+    ) {
+        val px = offset.pixels
+        if (abs(px) > 2f) {
+            val reveal = (abs(px) / with(density) { 38.dp.toPx() }).coerceIn(0f, 1f)
+            val ready = abs(rawDistance) >= commitThreshold
+            val goingPrev = px > 0f
+            val canGo = if (goingPrev) previous != null else next != null
+            if (canGo) {
+                Box(
+                    Modifier.align(if (goingPrev) Alignment.CenterStart else Alignment.CenterEnd)
+                        .padding(horizontal = 10.dp)
+                        .size(36.dp)
+                        .graphicsLayer {
+                            alpha = reveal
+                            val s = .78f + .22f * reveal
+                            scaleX = s
+                            scaleY = s
+                        }
+                        .clip(CircleShape)
+                        .background(if (ready) colors.primaryContainer else colors.surfaceVariant),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        if (goingPrev) Icons.Rounded.SkipPrevious else Icons.Rounded.SkipNext,
+                        null,
+                        Modifier.size(20.dp),
+                        tint = if (ready) colors.onPrimaryContainer else colors.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        Glass(
+            Modifier.fillMaxSize()
+                .playerDrag(
+                    Orientation.Horizontal,
+                    onStart = {
+                        offset.grab()
+                        rawDistance = 0f
+                    },
+                    onDrag = { delta ->
+                        rawDistance += delta
+                        val blocked = if (rawDistance > 0f) previous == null else next == null
+                        offset.pixels = rubberBand(rawDistance, if (blocked) blockedTravel else maxTravel)
+                    },
+                    onStop = { velocity ->
+                        val target = when {
+                            velocity == null -> null
+                            velocity <= -flickVelocity -> next
+                            velocity >= flickVelocity -> previous
+                            rawDistance <= -commitThreshold -> next
+                            rawDistance >= commitThreshold -> previous
+                            else -> null
+                        }
+                        if (target != null) {
+                            haptic.performHapticFeedback(HapticFeedbackType.GestureEnd)
+                            actions.go(target)
+                        }
+                        offset.settle(scope, ((velocity ?: 0f) * .22f).coerceIn(-flickVelocity, flickVelocity))
+                        rawDistance = 0f
+                    }
+                )
+                .graphicsLayer { translationX = offset.pixels }
+                .testTag("mini"),
+            23.dp,
+            source = source,
+            opacity = .93f
+        ) {
+            key(song.id) { MiniProgress(song, state.playing, state.speed, time) }
+            Row(
+                Modifier.fillMaxWidth().height(mini).padding(start = 8.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    Modifier.weight(1f).fillMaxHeight()
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable(role = Role.Button, onClickLabel = "Open Now Playing", onClick = openCover),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Cover(
+                        actions,
+                        song,
+                        Modifier.size(52.dp).graphicsLayer { alpha = if (hideCover) 0f else 1f },
+                        radius = 13.dp
+                    )
+                    Titles(song.title, song.artist, Modifier.weight(1f).padding(end = 6.dp), titleSize = 16)
+                }
+                CompactControls(state, actions)
+            }
+        }
     }
 }
 
@@ -350,6 +466,18 @@ fun PlayerSheet(
         val showMini by remember { derivedStateOf { level < .24f } }
         val showCover by remember { derivedStateOf { level > 0f && level < 2f } }
         val showSecondary by remember { derivedStateOf { level > 1f } }
+        val heroTransitioning by remember { derivedStateOf { level > .001f && level < .999f } }
+        var destArtRect by remember { mutableStateOf<Rect?>(null) }
+        val fallbackArtRect = remember(maxWidth, maxHeight, density) {
+            with(density) {
+                val side = (maxWidth * .0645f).coerceIn(16.dp, 32.dp)
+                val short = maxHeight < 490.dp
+                val artSize = if (short) 160.dp.toPx() else (maxWidth - side * 2).toPx().coerceAtMost((maxHeight * .44f).toPx())
+                val left = ((maxWidth.toPx() - artSize) / 2f).coerceAtLeast(side.toPx())
+                val top = (if (short) 76.dp else 96.dp).toPx()
+                Rect(left, top, left + artSize, top + artSize)
+            }
+        }
         SideEffect {
             if (page.level() == 2f) secondary = page
             else if (!showSecondary) secondary = PlayerPage.Queue
@@ -389,7 +517,7 @@ fun PlayerSheet(
             val velocity = if (drag == null) position.velocity else releaseVelocity
             drag?.let { position.snapTo(it) }
             drag = null
-            position.animateTo(page.level(), spring(stiffness = 365f), initialVelocity = velocity)
+            position.animateTo(page.level(), spring(dampingRatio = .88f, stiffness = 420f), initialVelocity = velocity)
         }
         // A list keeps its own scroll until it reaches the top. Only the leftover pull moves the page.
         val pull = remember {
@@ -413,25 +541,55 @@ fun PlayerSheet(
         Box(Modifier.fillMaxSize().offset { IntOffset(0, ((1f - level.coerceAtMost(1f)) * travel).roundToInt()) }
             .then(gesture)) {
             if (showMini) {
-                Glass(Modifier.padding(horizontal = 12.dp).fillMaxWidth().height(mini)
-                    .trackSwipe(state, actions).graphicsLayer { alpha = (1f - level / .24f).coerceIn(0f, 1f) }
-                    .testTag("mini"), 23.dp, source = source, opacity = .93f) {
-                    key(song.id) { MiniProgress(song, time) }
-                    Row(Modifier.fillMaxWidth().height(mini)
-                        .padding(start = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Row(Modifier.weight(1f).fillMaxHeight().clickable(role = Role.Button,
-                            onClickLabel = "Open Now Playing") { change(PlayerPage.Cover) },
-                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            if (!showCover) Cover(actions, song, Modifier.size(52.dp), radius = 13.dp)
-                            else Spacer(Modifier.width(52.dp))
-                            Titles(song.title, song.artist, Modifier.weight(1f).padding(end = 6.dp), titleSize = 16)
-                        }
-                        CompactControls(state, actions)
-                    }
-                }
+                MiniPlayerPill(
+                    state = state,
+                    song = song,
+                    actions = actions,
+                    mini = mini,
+                    source = source,
+                    hideCover = heroTransitioning,
+                    level = { level },
+                    time = time,
+                    openCover = { change(PlayerPage.Cover) }
+                )
             }
             if (showCover) {
-                CoverScreen(state, actions, { level.coerceAtMost(1f) }, browse, show, change, time)
+                CoverScreen(
+                    state = state,
+                    actions = actions,
+                    progress = { level.coerceAtMost(1f) },
+                    hideHeroCover = heroTransitioning,
+                    onArtBounds = { destArtRect = it },
+                    browse = browse,
+                    show = show,
+                    change = change,
+                    time = time
+                )
+            }
+            if (heroTransitioning) {
+                val targetRect = destArtRect ?: fallbackArtRect
+                val artSizeDp = with(density) { targetRect.width.coerceAtLeast(1f).toDp() }
+                Box(
+                    Modifier.size(artSizeDp)
+                        .graphicsLayer {
+                            val t = level.coerceIn(0f, 1f)
+                            val startX = ContentGutter.toPx()
+                            val startY = (mini - 52.dp).toPx() / 2f
+                            val startSizePx = 52.dp.toPx()
+                            val destWidth = targetRect.width.coerceAtLeast(1f)
+                            val scale = lerp(startSizePx / destWidth, 1f, t)
+                            transformOrigin = TransformOrigin(0f, 0f)
+                            translationX = lerp(startX, targetRect.left, t)
+                            translationY = lerp(startY, targetRect.top, t)
+                            scaleX = scale
+                            scaleY = scale
+                            val visualRadiusPx = lerp(13.dp.toPx(), 20.dp.toPx(), t)
+                            shape = RoundedCornerShape(visualRadiusPx / scale.coerceAtLeast(.05f))
+                            clip = true
+                        }
+                ) {
+                    Cover(actions, song, Modifier.fillMaxSize(), width = 512, radius = 0.dp)
+                }
             }
             if (showSecondary) {
                 Box(Modifier.fillMaxSize().offset { IntOffset(0, ((2f - level) * height).roundToInt()) }
@@ -476,13 +634,153 @@ private fun NextControl(state: ScreenState, actions: Actions, content: @Composab
 }
 
 @Composable
+private fun CoverCarousel(
+    state: ScreenState,
+    song: Song,
+    actions: Actions,
+    side: Dp,
+    short: Boolean,
+    hideCover: Boolean,
+    sheet: LayoutCoordinates?,
+    onArtBounds: (Rect) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val offset = remember { DragOffset() }
+    val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val gapPx = with(density) { 20.dp.toPx() }
+    val flickVelocity = with(density) { 620.dp.toPx() }
+    var artWidthPx by remember { mutableFloatStateOf(0f) }
+    var rawDistance by remember { mutableFloatStateOf(0f) }
+    val previousIndex = state.adjacent(-1)
+    val nextIndex = state.adjacent(1)
+    val prevSong = previousIndex?.let(state.queue::getOrNull)
+    val nextSong = nextIndex?.let(state.queue::getOrNull)
+    val stridePx = (artWidthPx + gapPx).coerceAtLeast(1f)
+
+    Box(
+        modifier
+            .fillMaxWidth()
+            .clipToBounds()
+            .playerDrag(
+                Orientation.Horizontal,
+                onStart = {
+                    offset.grab()
+                    rawDistance = offset.pixels
+                },
+                onDrag = { delta ->
+                    rawDistance += delta
+                    val blocked = if (rawDistance > 0f) previousIndex == null else nextIndex == null
+                    offset.pixels = if (blocked) {
+                        rubberBand(rawDistance, with(density) { 42.dp.toPx() })
+                    } else {
+                        rawDistance.coerceIn(-stridePx, stridePx)
+                    }
+                },
+                onStop = { velocity ->
+                    val threshold = minOf(artWidthPx * .26f, with(density) { 96.dp.toPx() }).coerceAtLeast(48f)
+                    val target = when {
+                        velocity == null -> null
+                        velocity <= -flickVelocity -> nextIndex
+                        velocity >= flickVelocity -> previousIndex
+                        rawDistance <= -threshold -> nextIndex
+                        rawDistance >= threshold -> previousIndex
+                        else -> null
+                    }
+                    if (target != null) {
+                        haptic.performHapticFeedback(HapticFeedbackType.GestureEnd)
+                        val goingNext = target == nextIndex && rawDistance <= 0f || (velocity != null && velocity <= -flickVelocity)
+                        // Shift offset by one stride so the incoming neighbor occupies the exact pixel
+                        // it was peeking from as state.song switches immediately.
+                        offset.pixels = if (goingNext) offset.pixels + stridePx else offset.pixels - stridePx
+                        actions.go(target)
+                    }
+                    offset.settle(
+                        scope,
+                        velocity = (velocity ?: 0f).coerceIn(-2.2f * flickVelocity, 2.2f * flickVelocity),
+                        dampingRatio = .90f,
+                        stiffness = 540f
+                    )
+                    rawDistance = 0f
+                }
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        val artBoxModifier = if (short) {
+            Modifier.size(160.dp)
+        } else {
+            Modifier.padding(horizontal = side).fillMaxWidth().aspectRatio(1f)
+        }
+        val px = offset.pixels
+
+        if (!hideCover && prevSong != null && px > 1f) {
+            val reveal = (px / stridePx).coerceIn(0f, 1f)
+            Box(
+                artBoxModifier.graphicsLayer {
+                    translationX = px - stridePx
+                    val s = .90f + .10f * reveal
+                    scaleX = s
+                    scaleY = s
+                    alpha = .55f + .45f * reveal
+                }
+            ) {
+                Cover(actions, prevSong, Modifier.fillMaxSize(), width = 512, radius = 20.dp)
+            }
+        }
+        if (!hideCover && nextSong != null && px < -1f) {
+            val reveal = (-px / stridePx).coerceIn(0f, 1f)
+            Box(
+                artBoxModifier.graphicsLayer {
+                    translationX = px + stridePx
+                    val s = .90f + .10f * reveal
+                    scaleX = s
+                    scaleY = s
+                    alpha = .55f + .45f * reveal
+                }
+            ) {
+                Cover(actions, nextSong, Modifier.fillMaxSize(), width = 512, radius = 20.dp)
+            }
+        }
+
+        Box(
+            artBoxModifier
+                .onPlaced { art ->
+                    artWidthPx = art.size.width.toFloat()
+                    sheet?.let {
+                        val pos = it.localPositionOf(art, Offset.Zero)
+                        onArtBounds(Rect(pos, Size(art.size.width.toFloat(), art.size.height.toFloat())))
+                    }
+                }
+                .graphicsLayer {
+                    val dragFraction = (abs(px) / stridePx).coerceIn(0f, 1f)
+                    val s = 1f - .04f * dragFraction
+                    translationX = px
+                    scaleX = s
+                    scaleY = s
+                    alpha = if (hideCover) 0f else 1f
+                }
+                .testTag("album-art")
+        ) {
+            Cover(actions, song, Modifier.fillMaxSize(), width = 512, radius = 20.dp)
+        }
+    }
+}
+
+@Composable
 private fun CoverScreen(
-    state: ScreenState, actions: Actions, progress: () -> Float, browse: (String) -> Unit,
-    show: (Panel) -> Unit, change: (PlayerPage) -> Unit, time: @Composable () -> Long
+    state: ScreenState,
+    actions: Actions,
+    progress: () -> Float,
+    hideHeroCover: Boolean,
+    onArtBounds: (Rect) -> Unit,
+    browse: (String) -> Unit,
+    show: (Panel) -> Unit,
+    change: (PlayerPage) -> Unit,
+    time: @Composable () -> Long
 ) {
     val song = state.song ?: return
     val favorite = song.id in state.favorites
-    val artSource = rememberBackdrop()
     val haze = rememberBackdrop()
     val fade = Modifier.graphicsLayer { alpha = ((progress() - .18f) / .54f).coerceIn(0f, 1f) }
     var sheet by remember { mutableStateOf<LayoutCoordinates?>(null) }
@@ -490,7 +788,6 @@ private fun CoverScreen(
         val compact = maxHeight < 690.dp || maxWidth < 355.dp
         val scaled = LocalDensity.current.fontScale > 1.15f
         val side = (maxWidth * .0645f).coerceIn(16.dp, 32.dp)
-        val mini = miniHeight()
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = (progress() / .24f).coerceAtMost(1f) }.backdrop(haze)) {
             Haze(strong = true)
         }
@@ -513,38 +810,26 @@ private fun CoverScreen(
                         .background(colors.primary, CircleShape))
                 }
             }
-            Column(Modifier.fillMaxWidth().then(if (short) Modifier else Modifier.weight(1f)).padding(horizontal = side),
+            Column(Modifier.fillMaxWidth().then(if (short) Modifier else Modifier.weight(1f)),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                var dest by remember { mutableStateOf(Offset.Zero) }
-                val imageSize = if (short) Modifier.size(160.dp) else Modifier.weight(1f, fill = false).aspectRatio(1f)
-                // Measure before either gesture transform, in the moving sheet's own coordinates.
-                Box(imageSize.onPlaced { art -> sheet?.let { dest = it.localPositionOf(art, Offset.Zero) } }
-                    .trackSwipe(state, actions)
-                    .graphicsLayer {
-                        val fraction = progress()
-                        val start = Offset(ContentGutter.toPx(), (mini - 52.dp).toPx() / 2f)
-                        val delta = (start - dest) * (1f - fraction)
-                        translationX = delta.x
-                        translationY = delta.y
-                        transformOrigin = TransformOrigin(0f, 0f)
-                        val scale = fraction + (1f - fraction) * 52.dp.toPx() / size.width.coerceAtLeast(1f)
-                        scaleX = scale
-                        scaleY = scale
-                    }.testTag("album-art")) {
-                    Cover(actions, song, Modifier.fillMaxSize().backdrop(artSource), 768, 20.dp)
-                    val showHeart by remember(progress) { derivedStateOf { progress() > .78f } }
-                    if (showHeart) Glass(Modifier.align(Alignment.BottomEnd).padding(13.dp).size(ControlSize)
-                        .graphicsLayer { alpha = ((progress() - .78f) / .22f).coerceIn(0f, 1f) }, 24.dp,
-                        primary = true, source = artSource, opacity = if (favorite) .93f else .76f) {
-                        Glyph(if (favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                            if (favorite) "Remove from favorites" else "Add to favorites", colors.onPrimaryContainer) {
-                            actions.star(song.id)
-                        }
-                    }
-                }
+                CoverCarousel(
+                    state = state,
+                    song = song,
+                    actions = actions,
+                    side = side,
+                    short = short,
+                    hideCover = hideHeroCover,
+                    sheet = sheet,
+                    onArtBounds = onArtBounds,
+                    modifier = if (short) Modifier else Modifier.weight(1f, fill = false)
+                )
                 Spacer(Modifier.height(if (compact) 14.dp else 24.dp))
-                Row(Modifier.fillMaxWidth().then(fade), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                Row(
+                    Modifier.fillMaxWidth().then(fade).padding(horizontal = side),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Column(Modifier.weight(1f).padding(end = 4.dp)) {
                         val titleSize = if (scaled || compact || song.title.length > 12) 21 else 30
                         Text(song.title, fontSize = titleSize.sp, lineHeight = (titleSize + 6).sp,
                             fontWeight = FontWeight.Bold, letterSpacing = (-.8).sp, maxLines = if (scaled) 3 else 2,
@@ -557,6 +842,11 @@ private fun CoverScreen(
                                 overflow = TextOverflow.Ellipsis)
                         }
                     }
+                    FavoriteHeartButton(
+                        favorite = favorite,
+                        label = if (favorite) "Remove from favorites" else "Add to favorites",
+                        prominent = true
+                    ) { actions.star(song.id) }
                     Glyph(Icons.Rounded.Lyrics, "Lyrics", colors.onSurfaceVariant) { change(PlayerPage.Lyrics) }
                     Glass(Modifier.size(48.dp), 16.dp, source = haze) {
                         Glyph(Icons.Rounded.MoreHoriz, "Track actions") { show(Panel.Track(song)) }

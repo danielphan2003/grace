@@ -14,7 +14,10 @@ import android.os.Looper
 import android.os.SystemClock
 import androidx.compose.runtime.*
 import coil3.ImageLoader
+import coil3.disk.DiskCache
+import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import okio.Path.Companion.toOkioPath
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -293,6 +296,33 @@ internal fun probeDeviceCellularProfile(): CellularStreamProfile {
     )
 }
 
+enum class OfflinePolicy(val id: String, val label: String, val summary: String) {
+    Favorites("favorites", "Only favorites", "Keep all favorite songs downloaded"),
+    FavoritesAndRecent("favorites_recent", "Favorites & recent", "Keep favorites and recent plays offline"),
+    Recent("recent", "Only recent", "Keep your 25 most recent plays offline"),
+    Custom("custom", "Custom", "Only songs you pin manually");
+
+    companion object {
+        fun fromId(raw: String?): OfflinePolicy = entries.firstOrNull { it.id == raw } ?: Custom
+    }
+}
+
+internal fun desiredPolicyPinIds(
+    policy: OfflinePolicy,
+    index: Map<String, Song>,
+    favorites: Set<String>,
+    history: List<String>,
+    recentLimit: Int = 25
+): Set<String> = when (policy) {
+    OfflinePolicy.Custom -> emptySet()
+    OfflinePolicy.Favorites -> favorites.filterTo(LinkedHashSet()) { it in index }
+    OfflinePolicy.Recent -> history.asSequence().filter { it in index }.take(recentLimit).toCollection(LinkedHashSet())
+    OfflinePolicy.FavoritesAndRecent -> LinkedHashSet<String>().apply {
+        favorites.filterTo(this) { it in index }
+        history.asSequence().filter { it in index }.take(recentLimit).forEach { add(it) }
+    }
+}
+
 class Library(val app: Grace, val api: Api, val user: String) {
     val account = digest(api.server + "\n" + user)
     val prefs = app.getSharedPreferences(account, 0)
@@ -303,9 +333,21 @@ class Library(val app: Grace, val api: Api, val user: String) {
         execSQL("CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY, data TEXT)")
         execSQL("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER)")
     }
-    val images = ImageLoader.Builder(app).components {
-        add(OkHttpNetworkFetcherFactory(callFactory = { api.client }))
-    }.build()
+    val images = ImageLoader.Builder(app)
+        .memoryCache {
+            MemoryCache.Builder()
+                .maxSizePercent(app, 0.25)
+                .build()
+        }
+        .diskCache {
+            DiskCache.Builder()
+                .directory(File(app.cacheDir, "covers").toOkioPath())
+                .maxSizeBytes(64L shl 20)
+                .build()
+        }
+        .components {
+            add(OkHttpNetworkFetcherFactory(callFactory = { api.client }))
+        }.build()
     private val folder = File(app.filesDir, account).apply { mkdirs() }
     private val lyricsCacheFolder = File(app.cacheDir, "$account/lyrics").apply { mkdirs() }
     fun file(id: String) = File(folder, digest(id))
@@ -323,12 +365,26 @@ class Library(val app: Grace, val api: Api, val user: String) {
     fun cover(song: Song, width: Int = 512): String {
         if (song.cover.isBlank()) return ""
         if (song.cover in pinnedCovers) return Uri.fromFile(pinnedCoverFile(song.cover)).toString()
-        return "${api.server}/api/covers/${Uri.encode(song.cover)}?w=$width"
+        val effective = normalizeCoverWidth(width)
+        return "${api.server}/api/covers/${Uri.encode(song.cover)}?w=$effective"
+    }
+    fun prefetchCovers(targets: List<Song>) {
+        val seen = HashSet<String>()
+        for (target in targets) {
+            if (target.cover.isBlank() || !seen.add(target.cover)) continue
+            images.enqueue(artRequest(this, target, 128))
+            images.enqueue(artRequest(this, target, 512))
+        }
     }
     private val appearanceState = mutableStateOf(prefs.getString("appearance", "system") ?: "system")
     val appearance: String get() = appearanceState.value
     private val cellularLosslessState = mutableStateOf(prefs.getBoolean("cellularLossless", false))
     val cellularLossless: Boolean get() = cellularLosslessState.value
+    private val offlinePolicyState = mutableStateOf(OfflinePolicy.fromId(prefs.getString("offline_policy", null)))
+    val offlinePolicy: OfflinePolicy get() = offlinePolicyState.value
+    private val policyManagedPins: MutableSet<String> =
+        prefs.getStringSet("policy_pins", emptySet())?.toMutableSet() ?: mutableSetOf()
+    private var policyReconcileJob: Job? = null
     fun setAppearance(mode: String) {
         val next = when (mode) { "light", "dark", "system" -> mode else -> "system" }
         appearanceState.value = next
@@ -337,6 +393,65 @@ class Library(val app: Grace, val api: Api, val user: String) {
     fun setCellularLossless(enabled: Boolean) {
         cellularLosslessState.value = enabled
         prefs.edit().putBoolean("cellularLossless", enabled).apply()
+    }
+    fun setOfflinePolicy(policy: OfflinePolicy) {
+        if (offlinePolicyState.value == policy) return
+        offlinePolicyState.value = policy
+        if (policy == OfflinePolicy.Custom) {
+            policyManagedPins.clear()
+            prefs.edit()
+                .putString("offline_policy", policy.id)
+                .putStringSet("policy_pins", emptySet())
+                .apply()
+            policyReconcileJob?.cancel()
+            policyReconcileJob = null
+            return
+        }
+        prefs.edit().putString("offline_policy", policy.id).apply()
+        reconcileOfflinePolicy()
+    }
+    private fun savePolicyManagedPins() {
+        prefs.edit().putStringSet("policy_pins", policyManagedPins.toSet()).apply()
+    }
+    internal fun reconcileOfflinePolicy() {
+        val policy = offlinePolicy
+        if (policy == OfflinePolicy.Custom) return
+        policyReconcileJob?.cancel()
+        policyReconcileJob = scope.launch {
+            val desired = desiredPolicyPinIds(policy, index, favorites, history)
+            val staleManaged = policyManagedPins.filter { it !in desired }
+            for (id in staleManaged) {
+                policyManagedPins.remove(id)
+                if (id in pins) {
+                    val song = index[id]
+                    if (song != null) unpinInternal(song)
+                }
+            }
+            if (staleManaged.isNotEmpty()) savePolicyManagedPins()
+
+            for (id in desired) {
+                if (!isActive || offlinePolicy != policy) return@launch
+                if (id in pins || transfers[id] == "Saving…") continue
+                val song = index[id] ?: continue
+                transfers[id] = "Saving…"
+                val failure = performPinDownload(song)
+                if (failure == null) {
+                    pins += id
+                    pinVersions[id] = song.audioRevision()
+                    policyManagedPins += id
+                    transfers.remove(id)
+                    savePins()
+                    savePolicyManagedPins()
+                    launch(Dispatchers.IO) {
+                        runCatching { lyrics(song) }
+                        persistPinnedCover(song)
+                    }
+                } else {
+                    transfers[id] = failure
+                    break
+                }
+            }
+        }
     }
     private fun readSongsMap(): MutableMap<String, Song> =
         db.rawQuery("SELECT id, data FROM tracks ORDER BY id", null).use { rows ->
@@ -890,28 +1005,34 @@ class Library(val app: Grace, val api: Api, val user: String) {
         return@withContext "Failed"
     }
 
+    private fun unpinInternal(song: Song) {
+        val id = song.id
+        val nextPins = pins - id
+        pins = nextPins
+        pinVersions.remove(id)
+        if (policyManagedPins.remove(id)) savePolicyManagedPins()
+        val coverHash = song.cover.takeIf { it.isNotBlank() }
+        val unusedCover = coverHash?.takeIf { hash -> nextPins.none { index[it]?.cover == hash } }
+        if (unusedCover != null) {
+            synchronized(coverLock) { pinnedCovers = pinnedCovers - unusedCover }
+        }
+        savePins()
+        val prevUnpin = unpinJobs[id]
+        val job = scope.launch(io, start = CoroutineStart.LAZY) {
+            prevUnpin?.join()
+            file(id).delete()
+            pinnedLyricsFile(id).delete()
+            if (unusedCover != null) pinnedCoverFile(unusedCover).delete()
+        }
+        unpinJobs[id] = job
+        job.invokeOnCompletion { unpinJobs.remove(id, job) }
+        job.start()
+    }
+
     fun pin(song: Song) {
         val id = song.id
         if (id in pins) {
-            val nextPins = pins - id
-            pins = nextPins
-            pinVersions.remove(id)
-            val coverHash = song.cover.takeIf { it.isNotBlank() }
-            val unusedCover = coverHash?.takeIf { hash -> nextPins.none { index[it]?.cover == hash } }
-            if (unusedCover != null) {
-                synchronized(coverLock) { pinnedCovers = pinnedCovers - unusedCover }
-            }
-            savePins()
-            val prevUnpin = unpinJobs[id]
-            val job = scope.launch(io, start = CoroutineStart.LAZY) {
-                prevUnpin?.join()
-                file(id).delete()
-                pinnedLyricsFile(id).delete()
-                if (unusedCover != null) pinnedCoverFile(unusedCover).delete()
-            }
-            unpinJobs[id] = job
-            job.invokeOnCompletion { unpinJobs.remove(id, job) }
-            job.start()
+            unpinInternal(song)
             return
         }
         if (transfers[id] == "Saving…") return
@@ -1013,6 +1134,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
     private fun replaceFavorites(ids: Set<String>) {
         favorites = ids
         prefs.edit().putStringSet("stars", ids).apply()
+        reconcileOfflinePolicy()
     }
 
     fun star(id: String) {
@@ -1024,6 +1146,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
     private fun prependHistory(id: String) {
         history = (listOf(id) + (history - id)).take(50)
         prefs.edit().putString("recent", JSONArray(history).toString()).apply()
+        reconcileOfflinePolicy()
     }
 
     fun record(id: String, position: Long) {
@@ -1729,6 +1852,9 @@ class Library(val app: Grace, val api: Api, val user: String) {
                     scope.launch(Dispatchers.Main.immediate) { onCatalogUpdated?.invoke() }
                 }
             }
+            if (offlinePolicy != OfflinePolicy.Custom) {
+                scope.launch(Dispatchers.Main.immediate) { reconcileOfflinePolicy() }
+            }
         }
 
         batch.pendingRemoteQueue?.let { remoteQ ->
@@ -2374,6 +2500,8 @@ class Library(val app: Grace, val api: Api, val user: String) {
         visible = true
         stopCloseJob?.cancel()
         stopCloseJob = null
+        policyReconcileJob?.cancel()
+        policyReconcileJob = null
         reconnectJob?.cancel()
         reconnectJob = null
         reconnectAttempt = 0
@@ -2392,6 +2520,8 @@ class Library(val app: Grace, val api: Api, val user: String) {
         reconnectAttempt = 0
         stopCloseJob?.cancel()
         stopCloseJob = null
+        policyReconcileJob?.cancel()
+        policyReconcileJob = null
         if (!isPlaying) {
             socket?.cancel()
             socket = null
@@ -2469,6 +2599,8 @@ class Library(val app: Grace, val api: Api, val user: String) {
         visible = false
         stopCloseJob?.cancel()
         stopCloseJob = null
+        policyReconcileJob?.cancel()
+        policyReconcileJob = null
         connectJob?.cancel()
         connectJob = null
         reconnectJob?.cancel()

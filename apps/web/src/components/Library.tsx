@@ -5,8 +5,11 @@ import {
   ArrowLeft,
   AudioLines,
   CheckCircle2,
+  ChevronRight,
   Circle,
+  Download,
   Ellipsis,
+  Heart,
   MapPin,
   Play,
   Search,
@@ -16,7 +19,11 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
+import {
+  gracePlayerStore as player,
+  OFFLINE_POLICIES,
+  type GracePlayerState,
+} from "../audio/GracePlayerStore.ts";
 import { formatBytes, formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { WindowedList } from "./WindowedList.tsx";
@@ -45,6 +52,7 @@ interface Props {
   onAlbum: (track: Track) => void;
   toggle: (id: TrackId) => void;
   onSettings: (anchor: HTMLElement) => void;
+  onOfflinePolicy: (anchor: HTMLElement) => void;
   onSort: (anchor: HTMLElement) => void;
   onSong: (track: Track, anchor: HTMLElement) => void;
 }
@@ -209,6 +217,7 @@ export function Library(props: Props) {
     onSearch,
     onSort,
     onSettings,
+    onOfflinePolicy,
     onFilter,
     onAlbum,
     onSong,
@@ -218,6 +227,8 @@ export function Library(props: Props) {
   const root = !group && !searching;
   const albums = root && tab === "Albums";
   const offline = root && tab === "Offline";
+  const activeOfflinePolicy =
+    OFFLINE_POLICIES.find((p) => p.id === state.offlinePolicy) ?? OFFLINE_POLICIES[3]!;
   const memoriesTab = root && tab === "Memories";
   const recent = searching && !query.trim();
   const list = libraryRows(props, searching);
@@ -274,9 +285,9 @@ export function Library(props: Props) {
   ) : searching ? (
     "No matches."
   ) : offline ? (
-    "Choose Keep offline in a song’s menu to save it here."
+    "Pin songs or pick an offline policy to listen without a connection."
   ) : tab === "Favorites" ? (
-    "Tap the heart on a song to save it here."
+    "Tap the heart on any song to save it here."
   ) : (
     "No songs yet."
   );
@@ -445,6 +456,20 @@ export function Library(props: Props) {
           before={
             <div>
               {searching && <h2>{recent ? "Recently played" : "Songs"}</h2>}
+              {offline && (
+                <button
+                  className="policy-banner"
+                  aria-haspopup="dialog"
+                  onClick={(e) => onOfflinePolicy(e.currentTarget)}
+                >
+                  <Download className="policy-icon" />
+                  <span className="meta">
+                    <strong>Offline policy · {activeOfflinePolicy.label}</strong>
+                    <small>{activeOfflinePolicy.summary}</small>
+                  </span>
+                  <ChevronRight className="policy-chevron" />
+                </button>
+              )}
               {!list.length ? (
                 <div className="empty">{empty}</div>
               ) : group?.kind === "album" ? (
@@ -485,8 +510,9 @@ export function Library(props: Props) {
               );
             const current = state.currentTrack?.id === t.id;
             const pinned = state.pinned.has(t.id);
+            const favorite = state.favoriteIds.has(t.id);
             return (
-              <div className="row" key={t.id} data-index={i}>
+              <div className={"row" + (current ? " active" : "")} key={t.id} data-index={i}>
                 <button
                   className="entry"
                   aria-current={current || undefined}
@@ -522,14 +548,28 @@ export function Library(props: Props) {
                     {selected.has(t.id) ? <CheckCircle2 /> : <Circle />}
                   </button>
                 ) : (
-                  <button
-                    className="icon"
-                    aria-label={"More actions for " + t.title + " by " + t.artist}
-                    aria-haspopup="dialog"
-                    onClick={(e) => onSong(t, e.currentTarget)}
-                  >
-                    <Ellipsis />
-                  </button>
+                  <>
+                    <button
+                      className="icon row-heart"
+                      aria-label={
+                        favorite
+                          ? "Remove " + t.title + " from favorites"
+                          : "Add " + t.title + " to favorites"
+                      }
+                      aria-pressed={favorite}
+                      onClick={() => void player.toggleFavorite(t.id)}
+                    >
+                      <Heart fill={favorite ? "currentColor" : "none"} />
+                    </button>
+                    <button
+                      className="icon"
+                      aria-label={"More actions for " + t.title + " by " + t.artist}
+                      aria-haspopup="dialog"
+                      onClick={(e) => onSong(t, e.currentTarget)}
+                    >
+                      <Ellipsis />
+                    </button>
+                  </>
                 )}
               </div>
             );

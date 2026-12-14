@@ -70,7 +70,9 @@ class Playback : MediaSessionService(), Player.Listener {
     private var session: MediaSession? = null
     private val favoriteCommand = SessionCommand("me.c137.grace.TOGGLE_FAVORITE", Bundle.EMPTY)
     private var favoriteJob: Job? = null
+    private var prewarmJob: Job? = null
     private var cache: SimpleCache? = null
+    private var cacheFactory: CacheDataSource.Factory? = null
     private val attachMutex = Mutex()
     private lateinit var lib: Library
     lateinit var player: ExoPlayer
@@ -155,6 +157,8 @@ class Playback : MediaSessionService(), Player.Listener {
         playing = false
         resolvedDurationMs = 0L
         clearedExplicitly = true
+        prewarmJob?.cancel()
+        prewarmJob = null
         publishJob?.cancel()
         publishJob = null
         if (ready) {
@@ -563,7 +567,7 @@ class Playback : MediaSessionService(), Player.Listener {
                 .setCustomIconResId(if (starred) R.drawable.ic_favorite_filled else R.drawable.ic_favorite_border)
                 .setDisplayName(if (starred) "Remove from favorites" else "Add to favorites")
                 .setSessionCommand(favoriteCommand)
-                .setSlots(CommandButton.SLOT_OVERFLOW)
+                .setSlots(CommandButton.SLOT_FORWARD_SECONDARY, CommandButton.SLOT_OVERFLOW)
                 .build())
         }
         session.setCustomLayout(buttons)
@@ -681,6 +685,7 @@ class Playback : MediaSessionService(), Player.Listener {
                         .setCacheControl(CacheControl.Builder().noStore().build())
                 )
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            cacheFactory = streaming
             val source = ResolvingDataSource.Factory(DefaultDataSource.Factory(this, streaming)) { spec ->
                 resolveStreamSpec(spec)
             }
@@ -689,7 +694,7 @@ class Playback : MediaSessionService(), Player.Listener {
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                 .build()
             val loadControl = DefaultLoadControl.Builder()
-                .setBufferDurationsMs(30_000, 90_000, 1_500, 2_500)
+                .setBufferDurationsMs(30_000, 90_000, 250, 500)
                 .setBackBuffer(15_000, true)
                 .build()
             player = ExoPlayer.Builder(this)
@@ -852,6 +857,49 @@ class Playback : MediaSessionService(), Player.Listener {
             loadingQueue = false
         }
         checkpoint(play, immediate = play, positionChanged = play)
+        prewarmNeighbors(index, warmAudio = play)
+    }
+
+    private fun prewarmNeighbors(activeIndex: Int, warmAudio: Boolean) {
+        if (!ready || !::lib.isInitialized || activeIndex !in queue.indices) return
+        val currentSong = queue[activeIndex]
+        val nextSong = queue.getOrNull(activeIndex + 1)
+            ?: if (player.repeatMode == Player.REPEAT_MODE_ALL && queue.size > 1) queue.first() else null
+        val prevSong = queue.getOrNull(activeIndex - 1)
+        lib.prefetchCovers(listOfNotNull(currentSong, nextSong, prevSong))
+        prewarmJob?.cancel()
+        prewarmJob = null
+        if (!warmAudio || nextSong == null || nextSong.id == currentSong.id) return
+        if (nextSong.id in lib.pins && lib.file(nextSong.id).isFile) return
+        val activeCache = cache ?: return
+        val factory = cacheFactory ?: return
+        prewarmJob = scope.launch(Dispatchers.IO) {
+            delay(150L)
+            val metered = lib.app.isNetworkMetered() && !lib.cellularLossless
+            if (metered) {
+                lib.api.prewarm(nextSong.id, lib.cellularProfile.format, lib.cellularProfile.bitrateKbps)
+                return@launch
+            }
+            lib.api.prewarm(nextSong.id)
+            val cacheKey = lib.losslessCacheKey(nextSong)
+            val prewarmBytes = 256L * 1024L
+            val targetBytes = if (nextSong.bytes > 0L) minOf(nextSong.bytes, prewarmBytes) else prewarmBytes
+            if (activeCache.isCached(cacheKey, 0L, targetBytes)) return@launch
+            val spec = DataSpec.Builder()
+                .setUri(Uri.parse(lib.stream(nextSong.id, metered = false)))
+                .setKey(cacheKey)
+                .setPosition(0L)
+                .setLength(targetBytes)
+                .build()
+            val writer = CacheWriter(factory.createDataSourceForDownloading(), spec, null, null)
+            val job = coroutineContext.job
+            val cancelHandle = job.invokeOnCompletion { writer.cancel() }
+            try {
+                runCatching { writer.cache() }
+            } finally {
+                cancelHandle.dispose()
+            }
+        }
     }
 
     fun toggle() {
@@ -864,6 +912,7 @@ class Playback : MediaSessionService(), Player.Listener {
             if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
             player.prepare()
             player.play()
+            prewarmNeighbors(current, warmAudio = true)
         }
     }
 
@@ -887,6 +936,7 @@ class Playback : MediaSessionService(), Player.Listener {
             loadingQueue = false
         }
         checkpoint(true, immediate = true, positionChanged = true)
+        prewarmNeighbors(index, warmAudio = true)
     }
 
     fun move(from: Int, to: Int) {
@@ -1033,6 +1083,7 @@ class Playback : MediaSessionService(), Player.Listener {
             resolvedDurationMs = 0L
             this.player.volume = song?.volume(gain) ?: 1f
             updateOffload()
+            prewarmNeighbors(current, warmAudio = playing)
             if (lastTransitionReason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
                 recorded = -1
             }
@@ -1203,6 +1254,9 @@ class Playback : MediaSessionService(), Player.Listener {
         if (session == null) return
         favoriteJob?.cancel()
         favoriteJob = null
+        prewarmJob?.cancel()
+        prewarmJob = null
+        cacheFactory = null
         pauseSleepTimer()
         publishJob?.cancel()
         publishJob = null

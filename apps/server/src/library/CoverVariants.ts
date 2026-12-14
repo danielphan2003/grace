@@ -16,7 +16,8 @@ export type CoverFormat = "webp" | "jpeg";
 export const COVER_VARIANT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const COVER_FFMPEG_TIMEOUT_MS = 15_000;
 const ORPHAN_TMP_MAX_AGE_MS = 60 * 60 * 1_000;
-const FFMPEG_CONCURRENCY_LIMIT = 2;
+const FFMPEG_CONCURRENCY_LIMIT = 3;
+const COVER_FFMPEG_CONCURRENCY_LIMIT = 6;
 const FFPROBE_CONCURRENCY_LIMIT = 8;
 
 export interface CoverVariantResult {
@@ -71,6 +72,7 @@ const createPermitPool = (limit: number) => {
 };
 
 export const withFfmpegPermit = createPermitPool(FFMPEG_CONCURRENCY_LIMIT);
+export const withCoverPermit = createPermitPool(COVER_FFMPEG_CONCURRENCY_LIMIT);
 export const withFfprobePermit = createPermitPool(FFPROBE_CONCURRENCY_LIMIT);
 
 export const resolveCacheRoot = (dbPath: string): string => {
@@ -370,7 +372,7 @@ const runFfmpegCoverTranscode = async (
         ];
 
   try {
-    const ok = await withFfmpegPermit(
+    const ok = await withCoverPermit(
       () =>
         new Promise<boolean>((resolve) => {
           const child = NodeChildProcess.spawn("ffmpeg", args, {

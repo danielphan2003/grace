@@ -1,6 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off -- spawns ffmpeg and manages bounded on-disk Opus transcode LRU cache.
+// @effect-diagnostics nodeBuiltinImport:off -- spawns ffmpeg and manages bounded on-disk Opus/AAC transcode LRU cache.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
@@ -13,6 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as ServerConfig from "../config/ServerConfig.ts";
@@ -308,6 +310,202 @@ const runFfmpegTranscode = async (
   }
 };
 
+const isOpenFromStartRange = (header: string | undefined): boolean => {
+  if (header === undefined) return true;
+  const trimmed = header.trim().toLowerCase();
+  return trimmed.length === 0 || trimmed === "bytes=0-";
+};
+
+const closeWriteStream = (stream: NodeFS.WriteStream): Promise<void> =>
+  new Promise((resolve) => {
+    if (stream.closed || stream.destroyed) {
+      resolve();
+      return;
+    }
+    const done = () => resolve();
+    stream.once("close", done);
+    stream.once("error", done);
+    stream.end();
+  });
+
+const startLiveTranscode = (
+  sourcePath: string,
+  cacheFilePath: string,
+  options: OpusTranscodeOptions,
+  nowMs: number,
+): Promise<ReadableStream<Uint8Array> | undefined> => {
+  if (inFlightTranscodes.has(cacheFilePath)) {
+    return Promise.resolve(undefined);
+  }
+
+  let resolveReady!: (stream: ReadableStream<Uint8Array> | undefined) => void;
+  const readyPromise = new Promise<ReadableStream<Uint8Array> | undefined>((resolve) => {
+    resolveReady = resolve;
+  });
+
+  const completionJob = CoverVariants.withFfmpegPermit(async (): Promise<boolean> => {
+    const dir = NodePath.dirname(cacheFilePath);
+    const tmpPath = `${cacheFilePath}.tmp-${NodeCrypto.randomBytes(6).toString("hex")}`;
+    let resolvedReady = false;
+    let clientCancelled = false;
+    let writeFailed = false;
+    let totalBytes = 0;
+
+    const finishReady = (value: ReadableStream<Uint8Array> | undefined) => {
+      if (!resolvedReady) {
+        resolvedReady = true;
+        resolveReady(value);
+      }
+    };
+
+    try {
+      await NodeFSP.mkdir(dir, { recursive: true });
+      const fileWriter = NodeFS.createWriteStream(tmpPath);
+      fileWriter.on("error", () => {
+        writeFailed = true;
+      });
+
+      let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+      const readable = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+        },
+        cancel() {
+          clientCancelled = true;
+        },
+      });
+
+      const ffmpegArgs =
+        options.format === "aac"
+          ? [
+              "-v",
+              "error",
+              "-y",
+              "-i",
+              sourcePath,
+              "-vn",
+              "-c:a",
+              "aac",
+              "-profile:a",
+              "aac_low",
+              "-b:a",
+              `${options.bitrateKbps}k`,
+              "-movflags",
+              "frag_keyframe+empty_moov+default_base_moof",
+              "-frag_duration",
+              "500000",
+              "-flush_packets",
+              "1",
+              "-f",
+              "mp4",
+              "pipe:1",
+            ]
+          : [
+              "-v",
+              "error",
+              "-y",
+              "-i",
+              sourcePath,
+              "-vn",
+              "-c:a",
+              "libopus",
+              "-b:a",
+              `${options.bitrateKbps}k`,
+              "-vbr",
+              "on",
+              "-application",
+              "audio",
+              "-page_duration",
+              "200000",
+              "-flush_packets",
+              "1",
+              "-f",
+              "ogg",
+              "pipe:1",
+            ];
+
+      const exitOk = await new Promise<boolean>((resolveExit) => {
+        const child = NodeChildProcess.spawn("ffmpeg", ffmpegArgs, {
+          stdio: ["ignore", "pipe", "ignore"],
+          timeout: OPUS_FFMPEG_TIMEOUT_MS,
+          killSignal: "SIGKILL",
+        });
+
+        child.stdout.on("data", (chunk: Buffer) => {
+          if (chunk.byteLength === 0) return;
+          totalBytes += chunk.byteLength;
+          if (!writeFailed) {
+            fileWriter.write(chunk);
+          }
+          const copy = new Uint8Array(chunk.byteLength);
+          copy.set(chunk);
+          if (!clientCancelled && streamController !== undefined) {
+            try {
+              streamController.enqueue(copy);
+            } catch {
+              clientCancelled = true;
+            }
+          }
+          if (!resolvedReady) {
+            finishReady(readable);
+          }
+        });
+
+        child.on("error", () => resolveExit(false));
+        child.on("close", (code, signal) => resolveExit(code === 0 && signal === null));
+      });
+
+      await closeWriteStream(fileWriter);
+
+      let committed = exitOk && !writeFailed && totalBytes > 0;
+      if (committed) {
+        try {
+          await NodeFSP.rename(tmpPath, cacheFilePath);
+          void CoverVariants.recordCacheWrite(
+            dir,
+            cacheFilePath,
+            totalBytes,
+            nowMs,
+            TRANSCODE_CACHE_MAX_BYTES,
+            nowMs,
+          );
+        } catch {
+          committed = false;
+        }
+      }
+
+      if (!committed) {
+        await NodeFSP.unlink(tmpPath).catch(() => undefined);
+      }
+
+      if (!resolvedReady) {
+        finishReady(undefined);
+      } else if (!clientCancelled && streamController !== undefined) {
+        try {
+          if (committed) {
+            streamController.close();
+          } else {
+            streamController.error(new Error("Live transcode ended prematurely."));
+          }
+        } catch {
+          // Client already closed or errored the stream.
+        }
+      }
+
+      return committed;
+    } catch {
+      await NodeFSP.unlink(tmpPath).catch(() => undefined);
+      finishReady(undefined);
+      return false;
+    }
+  }).finally(() => {
+    inFlightTranscodes.delete(cacheFilePath);
+  });
+
+  inFlightTranscodes.set(cacheFilePath, completionJob);
+  return readyPromise;
+};
+
 const ensureTranscode = async (
   sourcePath: string,
   cacheFilePath: string,
@@ -344,6 +542,14 @@ export class MediaFiles extends Context.Service<
       readonly method?: string | undefined;
       readonly transcode?: OpusTranscodeOptions | undefined;
     }) => Effect.Effect<HttpServerResponse.HttpServerResponse, MediaFileError>;
+    readonly prewarmTrack: (input: {
+      readonly trackId: string;
+      readonly relPath: string;
+      readonly codec: AudioCodec;
+      readonly mtimeMs?: number | undefined;
+      readonly sizeBytes?: number | undefined;
+      readonly transcode?: OpusTranscodeOptions | undefined;
+    }) => Effect.Effect<boolean, MediaFileError>;
     readonly streamAudioFile: (input: {
       readonly absPath: string;
       readonly contentType: string;
@@ -594,10 +800,8 @@ const make = Effect.gen(function* () {
         });
       }
 
-      const ready = yield* Effect.promise(() =>
-        ensureTranscode(resolved, cacheFilePath, input.transcode!, nowMs),
-      );
-      if (ready) {
+      const cached = yield* Effect.promise(() => checkCachedTranscode(cacheFilePath, nowMs));
+      if (cached) {
         return yield* streamAudioFile({
           absPath: cacheFilePath,
           contentType: transcodeContentType,
@@ -609,9 +813,51 @@ const make = Effect.gen(function* () {
           method: input.method,
         });
       }
-      fallbackHeaders = {
-        "x-grace-transcode": "fallback",
-      };
+
+      if (isOpenFromStartRange(input.rangeHeader) && !inFlightTranscodes.has(cacheFilePath)) {
+        const liveStream = yield* Effect.promise(() =>
+          startLiveTranscode(resolved, cacheFilePath, input.transcode!, nowMs),
+        );
+        if (liveStream !== undefined) {
+          return HttpServerResponse.stream(
+            Stream.fromReadableStream({
+              evaluate: () => liveStream,
+              onError: (cause) => new MediaFileReadError({ cause }),
+            }),
+            {
+              status: 200,
+              headers: {
+                "content-type": transcodeContentType,
+                "accept-ranges": "bytes",
+                etag: HttpConditional.formatEtag(transcodeEtag),
+                "cache-control": STREAM_CACHE_CONTROL,
+              },
+            },
+          );
+        }
+        fallbackHeaders = {
+          "x-grace-transcode": "fallback",
+        };
+      } else {
+        const ready = yield* Effect.promise(() =>
+          ensureTranscode(resolved, cacheFilePath, input.transcode!, nowMs),
+        );
+        if (ready) {
+          return yield* streamAudioFile({
+            absPath: cacheFilePath,
+            contentType: transcodeContentType,
+            rangeHeader: input.rangeHeader,
+            etag: transcodeEtag,
+            cacheControl: STREAM_CACHE_CONTROL,
+            ifNoneMatchHeader: input.ifNoneMatchHeader,
+            ifRangeHeader: input.ifRangeHeader,
+            method: input.method,
+          });
+        }
+        fallbackHeaders = {
+          "x-grace-transcode": "fallback",
+        };
+      }
     }
 
     return yield* serveStatedAudioFile(resolved, Number(info.size), {
@@ -627,7 +873,39 @@ const make = Effect.gen(function* () {
     });
   });
 
-  return MediaFiles.of({ streamTrack, streamAudioFile });
+  const prewarmTrack = Effect.fn("MediaFiles.prewarmTrack")(function* (input: {
+    readonly trackId: string;
+    readonly relPath: string;
+    readonly codec: AudioCodec;
+    readonly mtimeMs?: number | undefined;
+    readonly sizeBytes?: number | undefined;
+    readonly transcode?: OpusTranscodeOptions | undefined;
+  }) {
+    if (input.transcode === undefined || input.codec === input.transcode.format) {
+      return false;
+    }
+    const resolved = path.resolve(musicRoot, input.relPath);
+    const relative = path.relative(musicRoot, resolved);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) {
+      return yield* new MediaFilePathViolationError({ path: input.relPath });
+    }
+    const info = yield* statRegularFile(resolved, input.relPath);
+    const srcSizeBytes = input.sizeBytes ?? Number(info.size);
+    const srcMtimeMs = input.mtimeMs ?? Option.getOrUndefined(info.mtime)?.getTime() ?? 0;
+    const { format, bitrateKbps } = input.transcode;
+    const transcodeExt = format === "aac" ? "m4a" : "ogg";
+    const keyPrefix = sanitizeSegment(input.trackId);
+    const cacheFilePath = path.join(
+      transcodeCacheDir,
+      `${keyPrefix}-${srcMtimeMs}-${srcSizeBytes}-${format}-${bitrateKbps}.${transcodeExt}`,
+    );
+    const nowMs = yield* Clock.currentTimeMillis;
+    return yield* Effect.promise(() =>
+      ensureTranscode(resolved, cacheFilePath, input.transcode!, nowMs),
+    );
+  });
+
+  return MediaFiles.of({ streamTrack, prewarmTrack, streamAudioFile });
 });
 
 export const layer = Layer.effect(MediaFiles, make);

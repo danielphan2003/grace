@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.*
 import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.get
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.request.allowHardware
@@ -64,11 +65,25 @@ internal fun artworkHue(bitmap: Bitmap, fallback: Float): Float {
     return if (buckets[best] > 0f) best * 10f + 5f else fallback
 }
 
-internal fun artRequest(lib: Library, song: Song, width: Int) = ImageRequest.Builder(lib.app)
-    .data(lib.cover(song, width)).size(width)
-    .diskCacheKey("${lib.account}:${song.cover}:$width")
-    .allowHardware(width > 128)
-    .build()
+internal fun normalizeCoverWidth(width: Int): Int = when {
+    width <= 128 -> 128
+    width <= 256 -> 256
+    else -> 512
+}
+
+internal fun artRequest(lib: Library, song: Song, width: Int): ImageRequest {
+    val effective = normalizeCoverWidth(width)
+    val builder = ImageRequest.Builder(lib.app)
+        .data(lib.cover(song, effective))
+        .size(effective)
+        .memoryCacheKey("${lib.account}:${song.cover}:$effective")
+        .diskCacheKey("${lib.account}:${song.cover}:$effective")
+        .allowHardware(effective > 128)
+    if (effective > 128 && song.cover.isNotBlank()) {
+        builder.placeholderMemoryCacheKey(MemoryCache.Key("${lib.account}:${song.cover}:128"))
+    }
+    return builder.build()
+}
 
 data class ArtworkPalette(val hue: Float, val thumbnail: ImageBitmap? = null)
 private val LocalArt = staticCompositionLocalOf<ImageBitmap?> { null }

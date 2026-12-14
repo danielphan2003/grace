@@ -4183,4 +4183,25 @@ class GraceTest {
             lib.close()
         }
     }
+
+    @Test
+    fun offlinePolicyDesiredPinsAndRubberBandClampWorkAsExpected() {
+        val index = listOf("a", "b", "c", "d").associateWith { testSong(it) }
+        val favorites = setOf("a", "c", "missing")
+        val history = listOf("d", "b", "c", "missing")
+        assertEquals(emptySet<String>(), desiredPolicyPinIds(OfflinePolicy.Custom, index, favorites, history))
+        assertEquals(setOf("a", "c"), desiredPolicyPinIds(OfflinePolicy.Favorites, index, favorites, history))
+        assertEquals(setOf("d", "b"), desiredPolicyPinIds(OfflinePolicy.Recent, index, favorites, history, recentLimit = 2))
+        assertEquals(
+            setOf("a", "c", "d", "b"),
+            desiredPolicyPinIds(OfflinePolicy.FavoritesAndRecent, index, favorites, history, recentLimit = 2)
+        )
+        assertEquals(OfflinePolicy.FavoritesAndRecent, OfflinePolicy.fromId("favorites_recent"))
+        assertEquals(OfflinePolicy.Custom, OfflinePolicy.fromId("unknown"))
+
+        val clamped = rubberBand(500f, 52f)
+        assertTrue("Expected rubberBand to cap travel below maxTravel", clamped in 40f..52f)
+        assertTrue("Expected negative rubberBand to preserve sign", rubberBand(-500f, 52f) in -52f..-40f)
+        assertEquals(0f, rubberBand(0f, 52f))
+    }
 }

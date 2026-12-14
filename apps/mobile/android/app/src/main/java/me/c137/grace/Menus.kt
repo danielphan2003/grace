@@ -45,6 +45,7 @@ fun FabMenu(
             is Panel.Track -> "Track actions"
             is Panel.Memory -> "Save memory"
             Panel.Sort -> "Sort library"
+            Panel.OfflinePolicy -> "Offline downloads"
             Panel.Pair -> "Pair a device"
         }
         val scaled = LocalDensity.current.fontScale > 1.15f
@@ -82,6 +83,7 @@ fun FabMenu(
                                     selected = prefs.sort == sort) { prefs.sortBy(sort); dismiss() }
                             }
                             Panel.Playback -> PlaybackOptions(state, actions, show)
+                            Panel.OfflinePolicy -> OfflinePolicyOptions(state, actions, dismiss)
                             Panel.Pair -> PairDevice(actions)
                             is Panel.Track -> TrackOptions(panel.song, state, actions, show, browse, dismiss)
                             is Panel.Memory -> MemoryForm(panel.song, actions, dismiss)
@@ -305,6 +307,9 @@ private fun PlaybackOptions(state: ScreenState, actions: Actions, show: (Panel) 
     }
     Entry("Cellular lossless", Icons.Rounded.SignalCellularAlt, if (state.cellularLossless) "On" else "Off",
         state.cellularLossless) { actions.changeCellularLossless(!state.cellularLossless) }
+    Entry("Offline downloads", Icons.Rounded.OfflinePin, state.offlinePolicy.label) {
+        show(Panel.OfflinePolicy)
+    }
     val appearanceLabel = state.appearance.replaceFirstChar(Char::uppercase)
     Options("Appearance", Icons.Rounded.Contrast, appearanceLabel, appearanceLabel,
         listOf("System", "Light", "Dark")) { actions.changeAppearance(it.lowercase()) }
@@ -335,6 +340,49 @@ private fun PlaybackOptions(state: ScreenState, actions: Actions, show: (Panel) 
                 if (!state.syncing) actions.refresh()
             }
             Entry("Sign out", Icons.AutoMirrored.Rounded.Logout, click = actions.signOut)
+        }
+    }
+}
+
+@Composable
+private fun OfflinePolicyOptions(state: ScreenState, actions: Actions, dismiss: () -> Unit) {
+    val scaled = LocalDensity.current.fontScale > 1.15f
+    OfflinePolicy.entries.forEach { policy ->
+        val selected = state.offlinePolicy == policy
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 56.dp).clip(RoundedCornerShape(14.dp))
+                .background(if (selected) colors.secondaryContainer.copy(alpha = .72f) else Color.Transparent)
+                .semantics { this.selected = selected }
+                .clickable(role = Role.Button) {
+                    actions.changeOfflinePolicy(policy)
+                    dismiss()
+                }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (selected) {
+                Icon(Icons.Rounded.Check, null, Modifier.size(ActionIconSize), tint = colors.primary)
+            } else {
+                Spacer(Modifier.size(ActionIconSize))
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    policy.label,
+                    fontSize = if (scaled) 14.sp else 15.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                    color = colors.onSurface
+                )
+                Text(
+                    policy.summary,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

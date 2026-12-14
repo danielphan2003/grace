@@ -423,6 +423,68 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const prewarmTrack = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
+    const params = yield* HttpRouter.params;
+    const rawId = params.id;
+    if (rawId === undefined || rawId.length === 0) {
+      return json({ error: "missing track id" }, 400);
+    }
+    const found = yield* store.getTrackFile(TrackId.make(rawId));
+    if (Option.isNone(found)) {
+      return json({ error: "track not found" }, 404);
+    }
+    const url = new URL(request.url, "http://grace.local");
+    const transcode = MediaFiles.parseOpusTranscodeOptions(
+      url.searchParams.get("format"),
+      url.searchParams.get("bitrate"),
+    );
+    const coverFormat = CoverVariants.selectCoverFormat(
+      HttpConditional.readHeaderValue(request.headers, "accept"),
+    );
+    const track = found.value.track;
+    const coverHash = track.coverHash;
+    const warmAudio =
+      transcode !== undefined && track.codec !== transcode.format
+        ? media
+            .prewarmTrack({
+              trackId: track.id,
+              relPath: found.value.filePath,
+              codec: track.codec,
+              mtimeMs: found.value.mtimeMs,
+              sizeBytes: track.sizeBytes,
+              transcode,
+            })
+            .pipe(Effect.ignore)
+        : Effect.void;
+    const warmCover =
+      coverHash !== undefined
+        ? Effect.forEach(
+            [128, 512] as const,
+            (width) =>
+              CoverVariants.getOrCreateVariant({
+                dbPath: config.dbPath,
+                hash: coverHash,
+                width,
+                format: coverFormat,
+                loadOriginal: store.getCover(coverHash),
+              }).pipe(Effect.ignore),
+            { concurrency: 2, discard: true },
+          )
+        : Effect.void;
+    yield* Effect.all([warmCover, warmAudio], { concurrency: 2, discard: true }).pipe(
+      Effect.ignore,
+      Effect.forkDetach,
+    );
+    return json({ accepted: true, trackId: track.id }, 202);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "library unavailable" }, 503)),
+    }),
+  );
+
   const trackLyrics = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     yield* auth.authenticateRequest(request);
@@ -1036,6 +1098,7 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("GET", "/api/stats", stats),
     HttpRouter.route("GET", "/api/tracks", searchTracks),
     HttpRouter.route("GET", "/api/tracks/:id/stream", streamTrack),
+    HttpRouter.route("POST", "/api/tracks/:id/prewarm", prewarmTrack),
     HttpRouter.route("GET", "/api/tracks/:id/lyrics", trackLyrics),
     HttpRouter.route("GET", "/api/tracks/:id/similar", trackSimilar),
     HttpRouter.route("GET", "/api/memories", listMemories),

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { isPrivateOrLocalOrigin, OpfsAudioCache } from "./OpfsCache.ts";
 import { audioRevisionOf, Catalog } from "./Catalog.ts";
 import { jitteredReconnectDelayMs, LiveSync } from "./LiveSync.ts";
-import { GracePlayerStore } from "./GracePlayerStore.ts";
+import { computeDesiredPolicyPins, GracePlayerStore } from "./GracePlayerStore.ts";
 import { WebAudioEngine } from "./WebAudioEngine.ts";
 import { PlaybackClock } from "./PlaybackClock.ts";
 
@@ -6467,5 +6467,29 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     await store.startSonicRadio(seed);
     expect(playSpy).toHaveBeenCalledWith([seed, neighbor], 0, "Sonic radio: Midnight Rain", false);
     expect(store.getSnapshot().statusMessage).toBe("Sonic radio queued 1 song.");
+  });
+
+  it("computes desired offline policy pins across favorites, recent, combined, and custom modes", () => {
+    const tracks: ReadonlyArray<Track> = [
+      { ...track, id: tid("a") },
+      { ...track, id: tid("b") },
+      { ...track, id: tid("c") },
+      { ...track, id: tid("d") },
+    ];
+    const favorites = new Set([tid("a"), tid("c"), tid("missing")]);
+    const recent = [tid("d"), tid("b"), tid("c"), tid("missing")];
+
+    expect([...computeDesiredPolicyPins("custom", tracks, favorites, recent)]).toEqual([]);
+    expect([...computeDesiredPolicyPins("favorites", tracks, favorites, recent)]).toEqual([
+      tid("a"),
+      tid("c"),
+    ]);
+    expect([...computeDesiredPolicyPins("recent", tracks, favorites, recent, 2)]).toEqual([
+      tid("d"),
+      tid("b"),
+    ]);
+    expect([...computeDesiredPolicyPins("favorites_recent", tracks, favorites, recent, 2)]).toEqual(
+      [tid("a"), tid("c"), tid("d"), tid("b")],
+    );
   });
 });

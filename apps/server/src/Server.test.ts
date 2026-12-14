@@ -2978,11 +2978,61 @@ describe("@grace/server", () => {
             expect(aacRes.headers.get("content-type")).toBe("audio/mp4");
             const bytes = new Uint8Array(yield* Effect.promise(() => aacRes.arrayBuffer()));
             expect(bytes.byteLength).toBeGreaterThan(64);
-            // Verify ISO BMFF 'ftyp' box header for faststart M4A.
+            // Verify ISO BMFF 'ftyp' box header for live-streamed fragmented M4A.
             expect(String.fromCharCode(bytes[4]!, bytes[5]!, bytes[6]!, bytes[7]!)).toBe("ftyp");
+
+            // Follow-up range request should hit the populated transcode cache with 206.
+            const rangeRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(
+                  `http://grace.local/api/tracks/${track.id}/stream?format=aac&bitrate=128`,
+                  { headers: { range: "bytes=0-63" } },
+                ),
+              ),
+            );
+            expect(rangeRes.status).toBe(206);
+            expect(rangeRes.headers.get("content-range")).toBe(`bytes 0-63/${bytes.byteLength}`);
+            expect((yield* Effect.promise(() => rangeRes.arrayBuffer())).byteLength).toBe(64);
+
+            // Prewarm endpoint accepts immediately without blocking.
+            const prewarmRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(
+                  `http://grace.local/api/tracks/${track.id}/prewarm?format=opus&bitrate=128`,
+                  { method: "POST" },
+                ),
+              ),
+            );
+            expect(prewarmRes.status).toBe(202);
           }),
         ),
         Effect.provide(NodeServices.layer),
       ),
+  );
+
+  it.effect("keeps cover permits isolated from audio transcode permits", () =>
+    Effect.promise(async () => {
+      const releases: Array<() => void> = [];
+      const held: Array<Promise<void>> = [];
+      // Saturate all audio transcode permits (3).
+      for (let i = 0; i < 3; i += 1) {
+        held.push(
+          CoverVariants.withFfmpegPermit(
+            () =>
+              new Promise<void>((resolve) => {
+                releases.push(resolve);
+              }),
+          ),
+        );
+      }
+      // Cover permit must still run immediately without waiting for audio permits.
+      let coverRan = false;
+      await CoverVariants.withCoverPermit(async () => {
+        coverRan = true;
+      });
+      expect(coverRan).toBe(true);
+      for (const release of releases) release();
+      await Promise.all(held);
+    }),
   );
 });

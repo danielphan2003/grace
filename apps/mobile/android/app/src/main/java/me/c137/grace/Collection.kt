@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import androidx.core.content.edit
 import android.net.Uri
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -11,6 +12,7 @@ import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -28,6 +30,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.TextStyle
@@ -129,23 +133,37 @@ private fun LibraryHeader(prefs: LibraryPreferences, actions: Actions, show: (Pa
                 Glyph(Icons.Rounded.Search, "Search") { actions.open("Search") }
                 Glyph(Icons.Rounded.Settings, "Playback settings") { show(Panel.Playback) }
             }
-            val compact = narrow || scaled
-            val tabPadding = if (compact) 8.dp else 10.dp
-            FlowRow(Modifier.fillMaxWidth().selectableGroup()
-                .padding(horizontal = ContentGutter - tabPadding, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                Modifier.fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .selectableGroup()
+                    .padding(horizontal = ContentGutter, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 LibraryFilter.entries.forEach { filter ->
                     val active = filter == prefs.filter
-                    val tint by animateColorAsState(if (active) colors.secondaryContainer else Color.Transparent,
-                        spring(stiffness = 900f), label = "Library filter")
-                    Box(Modifier.sizeIn(minWidth = ControlSize, minHeight = ControlSize)
-                        .clip(RoundedCornerShape(24.dp)).selectable(active, role = Role.Tab) { prefs.select(filter) },
-                        contentAlignment = Alignment.Center) {
-                        Text(filter.name, Modifier.background(tint, RoundedCornerShape(24.dp))
-                            .padding(horizontal = tabPadding, vertical = 7.dp),
-                            fontSize = if (narrow) 12.sp else 13.sp, lineHeight = 20.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (active) colors.onSecondaryContainer else colors.onSurfaceVariant)
+                    val bg by animateColorAsState(
+                        if (active) colors.secondaryContainer else colors.surfaceVariant.copy(alpha = .58f),
+                        spring(stiffness = 900f),
+                        label = "Library filter"
+                    )
+                    Box(
+                        Modifier.sizeIn(minWidth = ControlSize, minHeight = ControlSize)
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(bg)
+                            .selectable(active, role = Role.Tab) { prefs.select(filter) }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            filter.name,
+                            fontSize = if (narrow) 13.sp else 14.sp,
+                            lineHeight = 20.sp,
+                            maxLines = 1,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+                            color = if (active) colors.onSecondaryContainer else colors.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -292,12 +310,16 @@ fun CollectionContent(
             }
         } else {
             LazyColumn(Modifier.testTag("results"), state = list,
-                contentPadding = PaddingValues(start = ContentGutter, end = ControlGutter, bottom = inset)) {
+                contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = inset)) {
                 if (search) item {
-                    Heading(if (query.isBlank()) "Recently played" else "Songs", Modifier.padding(vertical = 10.dp), 19)
+                    Heading(if (query.isBlank()) "Recently played" else "Songs",
+                        Modifier.padding(horizontal = 12.dp, vertical = 10.dp), 19)
+                }
+                if (offline) item {
+                    OfflinePolicyBanner(state.offlinePolicy) { show(Panel.OfflinePolicy) }
                 }
                 if (album && detail != null && songs.isNotEmpty()) item {
-                    Box(Modifier.padding(end = ContentGutter - ControlGutter)) {
+                    Box(Modifier.padding(horizontal = 12.dp)) {
                         AlbumHero(detail, songs, state, actions, expand)
                     }
                 }
@@ -310,13 +332,15 @@ fun CollectionContent(
                         state.songs.isEmpty() -> "Your library is quiet"
                         search && query.isBlank() -> "Recently played songs will appear here."
                         search -> "No matches. Try another title or artist."
-                        offline -> "Pin songs to listen offline."
-                        library && tab == LibraryFilter.Favorites -> "Tap the heart on a cover to save a song."
+                        offline -> "Pin songs or pick an offline policy to listen without a connection."
+                        library && tab == LibraryFilter.Favorites -> "Tap the heart on any song to save it here."
                         else -> "No songs available."
                     }
-                    Text(message, Modifier.padding(vertical = 24.dp), color = colors.onSurfaceVariant)
-                    if (state.songs.isEmpty() && !state.syncing) TextButton(actions.refresh) { Text("Sync library") }
-                    else if (library && !state.syncing) TextButton({ prefs.select(LibraryFilter.Songs) }) { Text("Browse songs") }
+                    Column(Modifier.padding(horizontal = 12.dp)) {
+                        Text(message, Modifier.padding(vertical = 24.dp), color = colors.onSurfaceVariant)
+                        if (state.songs.isEmpty() && !state.syncing) TextButton(actions.refresh) { Text("Sync library") }
+                        else if (library && !state.syncing) TextButton({ prefs.select(LibraryFilter.Songs) }) { Text("Browse songs") }
+                    }
                 }
                 itemsIndexed(songs, key = { _, s -> s.id }) { index, s ->
                     SongRow(s, state, actions, show) { actions.load(songs, index); expand() }
@@ -325,7 +349,7 @@ fun CollectionContent(
                 if (offline && songs.isNotEmpty()) item {
                     val bytes = songs.sumOf { it.bytes }
                     Text("${songs.size} saved · ${if (bytes in 1..1048575) "< 1" else bytes / 1048576} MiB",
-                        Modifier.padding(vertical = 12.dp), color = colors.onSurfaceVariant)
+                        Modifier.padding(horizontal = 12.dp, vertical = 12.dp), color = colors.onSurfaceVariant)
                 }
             }
         }
@@ -418,21 +442,145 @@ private fun MemoryCard(
 }
 
 @Composable
+private fun OfflinePolicyBanner(policy: OfflinePolicy, click: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .heightIn(min = 56.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.surfaceVariant.copy(alpha = .68f))
+            .clickable(role = Role.Button, onClickLabel = "Change offline policy", onClick = click)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(Icons.Rounded.OfflinePin, null, Modifier.size(ActionIconSize), tint = colors.primary)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                "Offline policy · ${policy.label}",
+                fontSize = 14.sp,
+                lineHeight = 19.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                policy.summary,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Icon(Icons.Rounded.ChevronRight, null, Modifier.size(ActionIconSize), tint = colors.onSurfaceVariant)
+    }
+}
+
+@Composable
+internal fun FavoriteHeartButton(
+    favorite: Boolean,
+    label: String,
+    prominent: Boolean = false,
+    click: () -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+    val scale by animateFloatAsState(
+        if (favorite) 1.08f else 1f,
+        spring(dampingRatio = .52f, stiffness = 750f),
+        label = "Favorite heart scale"
+    )
+    val bg by animateColorAsState(
+        when {
+            prominent && favorite -> colors.primaryContainer
+            prominent -> colors.surfaceVariant.copy(alpha = .75f)
+            favorite -> colors.primary.copy(alpha = .15f)
+            else -> Color.Transparent
+        },
+        spring(stiffness = 800f),
+        label = "Favorite heart bg"
+    )
+    val tint by animateColorAsState(
+        when {
+            prominent && favorite -> colors.onPrimaryContainer
+            favorite -> colors.primary
+            prominent -> colors.onSurface
+            else -> colors.onSurfaceVariant
+        },
+        spring(stiffness = 800f),
+        label = "Favorite heart tint"
+    )
+    Box(
+        Modifier.size(ControlSize)
+            .clip(CircleShape)
+            .clickable(role = Role.Button, onClickLabel = label) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                click()
+            }
+            .semantics {
+                contentDescription = label
+                selected = favorite
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            Modifier.size(if (prominent) 42.dp else 36.dp)
+                .clip(CircleShape)
+                .background(bg),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                if (favorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                null,
+                Modifier.size(if (prominent) 23.dp else 21.dp).graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                },
+                tint = tint
+            )
+        }
+    }
+}
+
+@Composable
 private fun SongRow(s: Song, state: ScreenState, actions: Actions, show: (Panel) -> Unit, play: (() -> Unit)?) {
     val active = state.song?.id == s.id
+    val favorite = s.id in state.favorites
     val scaled = LocalDensity.current.fontScale > 1.15f
-    Row(Modifier.fillMaxWidth().heightIn(min = 66.dp), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).heightIn(min = 66.dp).semantics {
-            if (active) stateDescription = "Now playing"
-        }.then(if (play != null) Modifier.clickable(role = Role.Button, onClickLabel = "Play ${s.title}", onClick = play)
-            else Modifier).padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    Row(
+        Modifier.fillMaxWidth()
+            .heightIn(min = 68.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (active) colors.secondaryContainer.copy(alpha = .32f) else Color.Transparent),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            Modifier.weight(1f)
+                .heightIn(min = 68.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .semantics { if (active) stateDescription = "Now playing" }
+                .then(
+                    if (play != null) Modifier.clickable(
+                        role = Role.Button,
+                        onClickLabel = "Play ${s.title}",
+                        onClick = play
+                    ) else Modifier
+                )
+                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
             Cover(actions, s, Modifier.size(48.dp))
             Titles(s.title, state.transfers[s.id] ?: s.artist, Modifier.weight(1f), active, if (scaled) 2 else 1)
             if (s.id in state.pins) Icon(Icons.Rounded.OfflinePin, "Pinned offline", Modifier.size(InlineIconSize), tint = colors.primary)
             if (active && state.playing) Icon(Icons.Rounded.GraphicEq, "Playing", Modifier.size(InlineIconSize), tint = colors.primary)
             else if (!scaled) TrackDuration(s)
         }
+        FavoriteHeartButton(
+            favorite = favorite,
+            label = if (favorite) "Remove ${s.title} from favorites" else "Add ${s.title} to favorites"
+        ) { actions.star(s.id) }
         Glyph(Icons.Rounded.MoreHoriz, "Song actions for ${s.title}, ${s.artist}", colors.onSurfaceVariant) {
             show(Panel.Track(s))
         }
@@ -452,9 +600,15 @@ internal fun songSummary(songs: List<Song>): String {
 
 @Composable
 private fun ShuffleRow(tab: LibraryFilter, songs: List<Song>, actions: Actions, play: () -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 66.dp).clickable(role = Role.Button, onClick = play)
-        .padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    Row(
+        Modifier.fillMaxWidth()
+            .heightIn(min = 68.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(role = Role.Button, onClick = play)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
         Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
             Cover(actions, songs.first(), Modifier.size(38.dp).offset((-3).dp, (-3).dp).rotate(-14f))
             Cover(actions, songs.getOrElse(1) { songs.first() }, Modifier.size(38.dp).offset(2.dp, (-1).dp).rotate(5f))

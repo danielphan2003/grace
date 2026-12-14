@@ -7,7 +7,12 @@ import { Listen, type Layer } from "./components/Listen.tsx";
 import { Menu } from "./components/Menu.tsx";
 import { usePalette } from "./components/Palette.ts";
 import { PairMobile } from "./components/PairMobile.tsx";
-import { MemoryComposer, Settings, SongActions } from "./components/Settings.tsx";
+import {
+  MemoryComposer,
+  OfflinePolicyPicker,
+  Settings,
+  SongActions,
+} from "./components/Settings.tsx";
 import { getMobileViewportSnapshot, subscribeMobileViewport } from "./lib/viewport.ts";
 
 interface Navigation {
@@ -21,7 +26,7 @@ interface Navigation {
   layer: Layer;
 }
 type Panel = { anchor: HTMLElement } & (
-  | { kind: "sort" | "settings" | "pair" }
+  | { kind: "sort" | "settings" | "pair" | "offline" }
   | { kind: "song"; track: Track; selectable: boolean }
   | { kind: "memory"; track: Track }
 );
@@ -208,6 +213,7 @@ export function App() {
         onSearch={startSearch}
         onAlbum={(item) => openGroup("album", item)}
         onSettings={settings}
+        onOfflinePolicy={(anchor) => setPanel({ kind: "offline", anchor })}
         onSort={(anchor) => setPanel({ kind: "sort", anchor })}
         onSong={(item, anchor) => song(item, anchor, true)}
       />
@@ -265,13 +271,21 @@ export function App() {
                 ? "Save memory"
                 : panel.kind === "sort"
                   ? "Sort library"
-                  : panel.kind === "pair"
-                    ? "Device approval"
-                    : "Playback settings"
+                  : panel.kind === "offline"
+                    ? "Offline downloads"
+                    : panel.kind === "pair"
+                      ? "Device approval"
+                      : "Playback settings"
           }
         >
           {panel.kind === "settings" ? (
-            <Settings state={state} pair={() => setPanel({ kind: "pair", anchor: panel.anchor })} />
+            <Settings
+              state={state}
+              pair={() => setPanel({ kind: "pair", anchor: panel.anchor })}
+              onOfflinePolicy={() => setPanel({ kind: "offline", anchor: panel.anchor })}
+            />
+          ) : panel.kind === "offline" ? (
+            <OfflinePolicyPicker state={state} close={close} />
           ) : panel.kind === "pair" ? (
             <PairMobile />
           ) : panel.kind === "memory" ? (

@@ -49,7 +49,6 @@ function controller(root: HTMLElement, initial: boolean) {
       expanded.style.transform = "translateY(" + y + "px)";
       expanded.style.opacity = String(clamp((p - 0.12) / 0.65));
       art.style.pointerEvents = p === 1 ? "auto" : "none";
-      art.style.setProperty("--heart-opacity", String(clamp((p - 0.65) / 0.35)));
     };
     paint();
   };

@@ -22,13 +22,24 @@ export function CoverArt({
   const src = original
     ? `/api/covers/${encodeURIComponent(hash)}?w=${targetWidth}`
     : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(renderCoverArtSvg(track ?? { album: "Grace" }))}`;
+  const thumbFallback =
+    large && original
+      ? {
+          backgroundImage: `url("/api/covers/${encodeURIComponent(hash)}?w=128")`,
+          backgroundSize: "contain",
+          backgroundPosition: "center",
+          backgroundRepeat: "no-repeat",
+        }
+      : undefined;
   return (
     <img
       className="grace-thumb"
       draggable={false}
       alt=""
       loading={large ? "eager" : "lazy"}
+      fetchPriority={large ? "high" : undefined}
       decoding="async"
+      style={thumbFallback}
       src={src}
       onError={original ? () => setFailed(hash) : undefined}
     />

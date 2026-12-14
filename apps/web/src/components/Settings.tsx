@@ -2,6 +2,7 @@ import type { Track } from "@grace/contracts";
 import {
   AudioLines,
   BookmarkPlus,
+  Check,
   ChevronDown,
   Disc3,
   Download,
@@ -25,7 +26,11 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
-import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
+import {
+  gracePlayerStore as player,
+  OFFLINE_POLICIES,
+  type GracePlayerState,
+} from "../audio/GracePlayerStore.ts";
 import { initialMode, setAppearance } from "../lib/appearance.ts";
 import { formatSampleRate } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
@@ -90,10 +95,55 @@ function Sleep({ state }: { state: GracePlayerState }) {
     </Setting>
   );
 }
+export function OfflinePolicyPicker({
+  state,
+  close,
+}: {
+  state: GracePlayerState;
+  close?: () => void;
+}) {
+  return (
+    <div className="policy-list">
+      {OFFLINE_POLICIES.map((policy) => {
+        const selected = state.offlinePolicy === policy.id;
+        return (
+          <button
+            key={policy.id}
+            className="policy-option"
+            aria-pressed={selected}
+            onClick={() => {
+              player.setOfflinePolicy(policy.id);
+              close?.();
+            }}
+          >
+            <span className="policy-check" aria-hidden="true">
+              {selected && <Check />}
+            </span>
+            <span className="meta">
+              <strong>{policy.label}</strong>
+              <small>{policy.summary}</small>
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 const label = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
-export function Settings({ state, pair }: { state: GracePlayerState; pair: () => void }) {
+export function Settings({
+  state,
+  pair,
+  onOfflinePolicy,
+}: {
+  state: GracePlayerState;
+  pair: () => void;
+  onOfflinePolicy: () => void;
+}) {
   const [mode, select] = useState(initialMode);
   const { audio, lyricsPrefs: prefs, currentTrack: track } = state;
+  const activePolicy =
+    OFFLINE_POLICIES.find((p) => p.id === state.offlinePolicy) ?? OFFLINE_POLICIES[3]!;
   const volume = Math.round(audio.volume * 100) + "%";
   const rate = audio.playbackRate;
   const quality = track
@@ -182,6 +232,11 @@ export function Settings({ state, pair }: { state: GracePlayerState; pair: () =>
           Lossless
         </button>
       </Setting>
+      <button className="menu-item" onClick={onOfflinePolicy}>
+        <Download />
+        Offline downloads
+        <span className="value truncate">{activePolicy.label}</span>
+      </button>
       <Setting icon={MessageSquareText} name="Lyrics" value={prefs.fontSizePx + " px"}>
         <button
           aria-pressed={prefs.showBackgroundVoices}

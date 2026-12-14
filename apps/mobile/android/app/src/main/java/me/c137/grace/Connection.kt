@@ -14,6 +14,7 @@ import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -47,6 +48,11 @@ class HttpFailure(val status: Int) : java.io.IOException("HTTP $status")
 class Api(val server: String, private val token: String, cacheDir: File? = null) {
     val client = OkHttpClient.Builder()
         .followRedirects(false)
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 24
+        })
+        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
         .apply { if (cacheDir != null) cache(Cache(cacheDir, 32L shl 20)) }
         .addInterceptor { chain ->
             val req = chain.request()
@@ -94,6 +100,16 @@ class Api(val server: String, private val token: String, cacheDir: File? = null)
         client.newCall(req).execute().use {
             if (!it.isSuccessful && it.code != 404) throw HttpFailure(it.code)
         }
+    }
+    fun prewarm(songId: String, format: String? = null, bitrateKbps: Int? = null) {
+        val query = if (format != null && bitrateKbps != null) "?format=$format&bitrate=$bitrateKbps" else ""
+        val req = request("tracks/${Uri.encode(songId)}/prewarm$query")
+            .post(ByteArray(0).toRequestBody(null))
+            .build()
+        client.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: java.io.IOException) {}
+            override fun onResponse(call: Call, response: Response) { response.close() }
+        })
     }
 }
 

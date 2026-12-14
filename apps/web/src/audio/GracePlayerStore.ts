@@ -37,9 +37,39 @@ import { getNetworkProfile, OpfsAudioCache } from "./OpfsCache.ts";
 import { type AudioEngineSnapshot, type ReplayGainMode, WebAudioEngine } from "./WebAudioEngine.ts";
 
 type SleepTimerMode = "off" | "end-of-track" | "countdown";
+export type OfflinePolicy = "favorites" | "favorites_recent" | "recent" | "custom";
+
+export const OFFLINE_POLICIES: ReadonlyArray<{
+  readonly id: OfflinePolicy;
+  readonly label: string;
+  readonly summary: string;
+}> = [
+  {
+    id: "favorites",
+    label: "Only favorites",
+    summary: "Keep all favorite songs downloaded",
+  },
+  {
+    id: "favorites_recent",
+    label: "Favorites & recent",
+    summary: "Keep favorites and recent plays offline",
+  },
+  {
+    id: "recent",
+    label: "Only recent",
+    summary: "Keep your 25 most recent plays offline",
+  },
+  {
+    id: "custom",
+    label: "Custom",
+    summary: "Only songs you pin manually",
+  },
+];
 
 const SLEEP_TIMER_STORAGE_KEY = "grace.sleepTimer.v1";
 const CELLULAR_LOSSLESS_STORAGE_KEY = "grace.cellularLossless.v1";
+const OFFLINE_POLICY_STORAGE_KEY = "grace.offlinePolicy.v1";
+const POLICY_PINS_STORAGE_KEY = "grace.policyPins.v1";
 const SYNC_STATE_STORAGE_KEY = "grace.syncState.v1";
 const PENDING_FAVORITES_STORAGE_KEY = "grace.pendingFavorites.v1";
 const PENDING_REPINS_STORAGE_KEY = "grace.pendingRepins.v1";
@@ -143,6 +173,83 @@ const writePersistedCellularLossless = (enabled: boolean): void => {
   } catch {
     // Storage can be disabled in private browsing.
   }
+};
+
+const readPersistedOfflinePolicy = (): OfflinePolicy => {
+  try {
+    if (typeof localStorage === "undefined") return "custom";
+    const raw = localStorage.getItem(OFFLINE_POLICY_STORAGE_KEY);
+    if (raw === "favorites" || raw === "favorites_recent" || raw === "recent" || raw === "custom") {
+      return raw;
+    }
+    return "custom";
+  } catch {
+    return "custom";
+  }
+};
+
+const writePersistedOfflinePolicy = (policy: OfflinePolicy): void => {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(OFFLINE_POLICY_STORAGE_KEY, policy);
+  } catch {
+    // Storage can be disabled in private browsing.
+  }
+};
+
+const readPersistedPolicyPins = (): Set<TrackId> => {
+  const set = new Set<TrackId>();
+  try {
+    if (typeof localStorage === "undefined") return set;
+    const raw = localStorage.getItem(POLICY_PINS_STORAGE_KEY);
+    if (!raw) return set;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return set;
+    for (const id of parsed) {
+      if (isNonEmptyString(id)) set.add(id as TrackId);
+    }
+  } catch {
+    // Storage can be disabled in private browsing.
+  }
+  return set;
+};
+
+const writePersistedPolicyPins = (pins: ReadonlySet<TrackId>): void => {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (pins.size === 0) localStorage.removeItem(POLICY_PINS_STORAGE_KEY);
+    else localStorage.setItem(POLICY_PINS_STORAGE_KEY, JSON.stringify([...pins]));
+  } catch {
+    // Storage can be disabled in private browsing.
+  }
+};
+
+export const computeDesiredPolicyPins = (
+  policy: OfflinePolicy,
+  tracks: ReadonlyArray<Track>,
+  favoriteIds: ReadonlySet<TrackId>,
+  recentTrackIds: ReadonlyArray<TrackId>,
+  recentLimit = 25,
+): Set<TrackId> => {
+  if (policy === "custom") return new Set();
+  const valid = new Set(tracks.map((t) => t.id));
+  const desired = new Set<TrackId>();
+  if (policy === "favorites" || policy === "favorites_recent") {
+    for (const id of favoriteIds) {
+      if (valid.has(id)) desired.add(id);
+    }
+  }
+  if (policy === "recent" || policy === "favorites_recent") {
+    let added = 0;
+    for (const id of recentTrackIds) {
+      if (added >= recentLimit) break;
+      if (valid.has(id)) {
+        desired.add(id);
+        added += 1;
+      }
+    }
+  }
+  return desired;
 };
 
 interface PersistedSyncState {
@@ -303,6 +410,7 @@ export interface GracePlayerState {
   readonly queueRevision: number;
   readonly statusMessage: string | null;
   readonly cellularLossless: boolean;
+  readonly offlinePolicy: OfflinePolicy;
   readonly searchIndex: ReadonlyMap<TrackId, string>;
 }
 
@@ -448,6 +556,7 @@ export class GracePlayerStore {
       queueRevision: 0,
       statusMessage: null,
       cellularLossless: readPersistedCellularLossless(),
+      offlinePolicy: readPersistedOfflinePolicy(),
       searchIndex: new Map<TrackId, string>(),
     };
   }
@@ -498,12 +607,92 @@ export class GracePlayerStore {
     return this.resolveStreamUrl(track);
   }
 
+  private readonly policyManagedPinIds = readPersistedPolicyPins();
+  private policyReconcileEpoch = 0;
+  private policyReconcileChain: Promise<void> = Promise.resolve();
+
   setCellularLossless(enabled: boolean): void {
     writePersistedCellularLossless(enabled);
     this.engine.invalidateLookahead();
     this.setState({ cellularLossless: enabled });
     if (enabled && this.pendingRepinIds.size > 0) {
       void this.processPendingRepins();
+    }
+  }
+
+  setOfflinePolicy(policy: OfflinePolicy): void {
+    if (this.state.offlinePolicy === policy) return;
+    writePersistedOfflinePolicy(policy);
+    if (policy === "custom") {
+      this.policyReconcileEpoch += 1;
+      this.policyManagedPinIds.clear();
+      writePersistedPolicyPins(this.policyManagedPinIds);
+      this.setState({ offlinePolicy: policy });
+      return;
+    }
+    this.setState({ offlinePolicy: policy });
+    void this.reconcileOfflinePolicy();
+  }
+
+  private reconcileOfflinePolicy(): Promise<void> {
+    if (this.state.offlinePolicy === "custom") return Promise.resolve();
+    const epoch = ++this.policyReconcileEpoch;
+    const job = this.policyReconcileChain.then(() => this.reconcileOfflinePolicyBody(epoch));
+    this.policyReconcileChain = job.catch(() => undefined);
+    return job;
+  }
+
+  private async reconcileOfflinePolicyBody(epoch: number): Promise<void> {
+    const policy = this.state.offlinePolicy;
+    if (policy === "custom" || epoch !== this.policyReconcileEpoch) return;
+    const byId = new Map(this.state.tracks.map((t) => [t.id, t]));
+    const desired = computeDesiredPolicyPins(
+      policy,
+      this.state.tracks,
+      this.state.favoriteIds,
+      this.state.recentTrackIds,
+    );
+
+    let managedChanged = false;
+    for (const id of this.policyManagedPinIds) {
+      if (epoch !== this.policyReconcileEpoch) return;
+      if (!desired.has(id)) {
+        this.policyManagedPinIds.delete(id);
+        managedChanged = true;
+        if (this.state.pinned.has(id)) {
+          const track = byId.get(id);
+          if (track) {
+            await this.cache.setPinned(track, false).catch(() => undefined);
+            const nextPinned = new Set(this.state.pinned);
+            nextPinned.delete(id);
+            this.setState({ pinned: nextPinned });
+          }
+        }
+      }
+    }
+    if (managedChanged) writePersistedPolicyPins(this.policyManagedPinIds);
+
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    for (const id of desired) {
+      if (epoch !== this.policyReconcileEpoch || this.state.offlinePolicy !== policy) return;
+      if (this.state.pinned.has(id) || this.state.pinning.has(id)) continue;
+      const track = byId.get(id);
+      if (!track) continue;
+      this.setState({ pinning: new Set(this.state.pinning).add(id) });
+      try {
+        await this.cache.setPinned(track, true);
+        const nextPinned = new Set(this.state.pinned);
+        nextPinned.add(id);
+        this.policyManagedPinIds.add(id);
+        writePersistedPolicyPins(this.policyManagedPinIds);
+        this.setState({ pinned: nextPinned });
+      } catch {
+        break;
+      } finally {
+        const nextPinning = new Set(this.state.pinning);
+        nextPinning.delete(id);
+        this.setState({ pinning: nextPinning });
+      }
     }
   }
 
@@ -793,8 +982,14 @@ export class GracePlayerStore {
       await this.cache.setPinned(track, !remove);
       this.reconciledPinSignatures.delete(track.id);
       const pinned = new Set(this.state.pinned);
-      if (remove) pinned.delete(track.id);
-      else pinned.add(track.id);
+      if (remove) {
+        pinned.delete(track.id);
+        if (this.policyManagedPinIds.delete(track.id)) {
+          writePersistedPolicyPins(this.policyManagedPinIds);
+        }
+      } else {
+        pinned.add(track.id);
+      }
       this.setState({ pinned });
       if (
         !remove &&
@@ -1389,6 +1584,9 @@ export class GracePlayerStore {
     this.persistPendingFavorites();
     this.setState({ favoriteIds: next });
     this.persistSyncState();
+    if (this.state.offlinePolicy !== "custom") {
+      void this.reconcileOfflinePolicy();
+    }
 
     if (typeof navigator !== "undefined" && navigator.onLine === false) {
       return;
@@ -1428,6 +1626,9 @@ export class GracePlayerStore {
     this.setState({ tracks, stats, searchIndex, statusMessage: null });
     this.reconcileQueueWithCatalog(tracks);
     void this.reconcileCachedRevisions(tracks);
+    if (this.state.offlinePolicy !== "custom") {
+      void this.reconcileOfflinePolicy();
+    }
     if (this.pendingRemoteQueue && tracks.length) {
       const pending = this.pendingRemoteQueue;
       this.pendingRemoteQueue = null;
@@ -1712,6 +1913,34 @@ export class GracePlayerStore {
     return undefined;
   }
 
+  private prewarmAdjacentMedia(index: number): void {
+    const queue = this.state.queue;
+    const prev = index > 0 ? queue[index - 1] : undefined;
+    const next = this.getNextUpcomingTrack(queue, index);
+    if (typeof Image !== "undefined") {
+      for (const neighbor of [prev, next]) {
+        if (neighbor?.coverHash) {
+          const img = new Image();
+          img.decoding = "async";
+          img.src = `/api/covers/${encodeURIComponent(neighbor.coverHash)}?w=512`;
+        }
+      }
+    }
+    if (
+      next &&
+      typeof navigator !== "undefined" &&
+      navigator.onLine !== false &&
+      getNetworkProfile() === "cellular" &&
+      !this.state.cellularLossless &&
+      !this.state.pinned.has(next.id) &&
+      !this.cache.isCached(next.id)
+    ) {
+      void fetch(`/api/tracks/${encodeURIComponent(next.id)}/prewarm?format=opus&bitrate=160`, {
+        method: "POST",
+      }).catch(() => undefined);
+    }
+  }
+
   async playQueueAt(index: number, positionMs = 0): Promise<void> {
     const track = this.state.queue[index];
     if (track === undefined) return;
@@ -1729,7 +1958,11 @@ export class GracePlayerStore {
     void this.loadLyricsFor(track, false, this.canFetchLyricsRemotely());
     await this.engine.loadAndPlay(track, nextTrack, positionMs);
     if (this.state.currentTrack?.id !== track.id || !this.state.audio.isPlaying) return;
+    this.prewarmAdjacentMedia(index);
     this.recordPlay(track.id, positionMs);
+    if (this.state.offlinePolicy !== "custom") {
+      void this.reconcileOfflinePolicy();
+    }
     this.syncQueueToServer(index, true);
   }
 

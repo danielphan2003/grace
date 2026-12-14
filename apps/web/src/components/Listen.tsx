@@ -16,7 +16,7 @@ import {
   SkipBack,
   SkipForward,
 } from "lucide-react";
-import { useLayoutEffect, useRef, useSyncExternalStore, type PointerEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore, type PointerEvent } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
@@ -59,21 +59,61 @@ function MiniProgress({ state, track }: { state: GracePlayerState; track: Track 
   const duration = durationMs || track.durationMs;
   const fraction = duration > 0 ? Math.min(1, Math.max(0, positionMs / duration)) : 0;
   const fill = useRef<HTMLSpanElement>(null);
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- interpolate the low-frequency mini clock on the compositor, resyncing after a seek or rate change
+  const running = useRef<{
+    anim: Animation;
+    trackId: string;
+    startPosMs: number;
+    startedAt: number;
+    rate: number;
+    duration: number;
+  } | null>(null);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- drive compositor progress smoothly without cancelling on every 1-second clock tick
   useLayoutEffect(() => {
-    if (
-      !isPlaying ||
-      !duration ||
-      fraction >= 1 ||
-      matchMedia("(prefers-reduced-motion: reduce)").matches
-    )
+    const el = fill.current;
+    if (!el) return;
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!isPlaying || !duration || fraction >= 1 || reduced) {
+      running.current?.anim.cancel();
+      running.current = null;
+      el.style.transform = "scaleX(" + fraction + ")";
       return;
-    const progress = fill.current!.animate(
+    }
+    const current = running.current;
+    if (
+      current &&
+      current.trackId === track.id &&
+      current.duration === duration &&
+      current.rate === playbackRate
+    ) {
+      const expectedMs =
+        current.startPosMs + (performance.now() - current.startedAt) * current.rate;
+      if (Math.abs(positionMs - expectedMs) < 650) return;
+    }
+    current?.anim.cancel();
+    const anim = el.animate(
       [{ transform: "scaleX(" + fraction + ")" }, { transform: "scaleX(1)" }],
-      { duration: (duration - positionMs) / playbackRate, fill: "forwards" },
+      {
+        duration: Math.max(16, (duration - positionMs) / playbackRate),
+        fill: "forwards",
+      },
     );
-    return () => progress.cancel();
-  }, [isPlaying, duration, fraction, positionMs, playbackRate]);
+    running.current = {
+      anim,
+      trackId: track.id,
+      startPosMs: positionMs,
+      startedAt: performance.now(),
+      rate: playbackRate,
+      duration,
+    };
+  }, [track.id, isPlaying, duration, fraction, positionMs, playbackRate]);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- cancel the active Web Animation when the mini progress bar unmounts
+  useEffect(
+    () => () => {
+      running.current?.anim.cancel();
+      running.current = null;
+    },
+    [],
+  );
   return (
     <span className="mini-progress" aria-hidden="true">
       <span ref={fill} style={{ transform: "scaleX(" + fraction + ")" }} />
@@ -104,21 +144,36 @@ function Timeline({ state, track }: { state: GracePlayerState; track: Track }) {
     </div>
   );
 }
+function rubberBand(distance: number, maxTravel: number) {
+  if (distance === 0 || maxTravel <= 0) return 0;
+  const sign = distance >= 0 ? 1 : -1;
+  return sign * maxTravel * (1 - Math.exp(-Math.abs(distance) / (maxTravel * 1.15)));
+}
+
 // Use the independent translate property so horizontal movement composes with
 // the player's existing cover scale and vertical expansion transform.
-function swipeSurface(node: HTMLElement, sheet: boolean) {
-  const target = node.classList.contains("mini") ? node.closest<HTMLElement>(".player")! : node;
+function swipeSurface(node: HTMLElement, mode: "sheet" | "mini" | "cover") {
+  const sheet = mode === "sheet";
+  const target = mode === "mini" ? node.closest<HTMLElement>(".player")! : node;
   const extent = sheet ? node.offsetHeight : node.offsetWidth;
   const origin = sheet
     ? node.getBoundingClientRect().top - node.parentElement!.getBoundingClientRect().top
     : parseFloat(target.style.translate) || 0;
   if (sheet) target.style.transition = "none";
+  if (mode === "cover") target.dataset.swiping = "true";
   return {
     target,
+    mode,
     extent,
     origin,
     draw(value: number) {
       target.style.translate = sheet ? "0 " + value + "px" : value + "px";
+      if (mode === "cover") {
+        const stride = Math.max(1, extent + 20);
+        const reveal = Math.min(1, Math.abs(value) / stride);
+        target.style.setProperty("--peek-reveal", String(reveal));
+        target.style.setProperty("--peek-dir", value > 1 ? "prev" : value < -1 ? "next" : "none");
+      }
     },
   };
 }
@@ -135,6 +190,11 @@ function settleSwipe(
     else {
       surface.target.style.removeProperty("translate");
       surface.target.style.removeProperty("transition");
+      if (surface.mode === "cover") {
+        delete surface.target.dataset.swiping;
+        surface.target.style.removeProperty("--peek-reveal");
+        surface.target.style.removeProperty("--peek-dir");
+      }
     }
   };
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -168,10 +228,16 @@ function settleSwipe(
 
 function useSwipe(
   action:
-    | { dismiss: () => void }
-    | { skip: (forward: boolean) => void; canNext: boolean; canPrevious: boolean },
+    | { mode: "sheet"; dismiss: () => void }
+    | {
+        mode: "mini" | "cover";
+        skip: (forward: boolean) => void;
+        canNext: boolean;
+        canPrevious: boolean;
+      },
 ) {
-  const sheet = "dismiss" in action;
+  const sheet = action.mode === "sheet";
+  const mini = action.mode === "mini";
   const stop = useRef<(() => boolean) | undefined>(undefined);
   const drag = useRef<{
     id: number;
@@ -191,16 +257,27 @@ function useSwipe(
     const velocity = cancel || event.timeStamp - d.time > 90 ? 0 : d.velocity;
     const delta = sheet ? d.position : d.last;
     const distance = Math.abs(delta);
-    const flick = distance > 32 && Math.abs(velocity) > (sheet ? 500 : 900);
-    const commit =
-      !cancel &&
-      (!sheet || delta > 0) &&
-      (flick ? velocity * delta > 0 : distance >= d.surface.extent * (sheet ? 0.36 : 0.21));
-    if (!sheet && commit) action.skip(delta < 0);
+    const flick = distance > 24 && Math.abs(velocity) > (sheet ? 500 : mini ? 600 : 750);
+    const threshold = sheet
+      ? d.surface.extent * 0.36
+      : mini
+        ? 44
+        : Math.min(96, d.surface.extent * 0.24);
+    const allowed = sheet ? delta > 0 : delta < 0 ? action.canNext : action.canPrevious;
+    const commit = !cancel && allowed && (flick ? velocity * delta > 0 : distance >= threshold);
+    let settleStart = d.position;
+    if (!sheet && commit) {
+      if (action.mode === "cover") {
+        const stride = d.surface.extent + 20;
+        settleStart = delta < 0 ? d.position + stride : d.position - stride;
+        d.surface.draw(settleStart);
+      }
+      action.skip(delta < 0);
+    }
     stop.current = settleSwipe(
       d.surface,
-      d.position,
-      velocity,
+      settleStart,
+      mini ? velocity * 0.25 : velocity,
       sheet && commit ? action.dismiss : undefined,
     );
   };
@@ -220,7 +297,7 @@ function useSwipe(
       // Catch a returning cover or closing sheet on contact. Waiting until
       // the first move lets a fast spring slide out from under the pointer.
       if (stop.current?.()) {
-        const surface = swipeSurface(event.currentTarget, sheet);
+        const surface = swipeSurface(event.currentTarget, action.mode);
         drag.current.surface = surface;
         drag.current.position = surface.origin;
         event.currentTarget.setPointerCapture(event.pointerId);
@@ -240,7 +317,7 @@ function useSwipe(
           drag.current = null;
           return;
         }
-        d.surface = swipeSurface(event.currentTarget, sheet);
+        d.surface = swipeSurface(event.currentTarget, action.mode);
         event.currentTarget.setPointerCapture(event.pointerId);
       }
       event.stopPropagation();
@@ -250,7 +327,14 @@ function useSwipe(
       d.time = event.timeStamp;
       const offset = d.surface.origin + delta;
       const blocked = sheet ? offset < 0 : offset < 0 ? !action.canNext : !action.canPrevious;
-      d.position = blocked ? offset / (1 + Math.abs(offset) / 32) : offset;
+      if (mini) {
+        d.position = rubberBand(offset, blocked ? 18 : 52);
+      } else if (action.mode === "cover") {
+        const stride = d.surface.extent + 20;
+        d.position = blocked ? rubberBand(offset, 42) : Math.max(-stride, Math.min(stride, offset));
+      } else {
+        d.position = blocked ? offset / (1 + Math.abs(offset) / 32) : offset;
+      }
       d.surface.draw(d.position);
     },
     onPointerUp: (event: PointerEvent<HTMLElement>) => finish(event, false),
@@ -262,7 +346,7 @@ function useSwipe(
 }
 
 function Sheet({ state, track, layer, back, onGroup, clearQueue }: Props) {
-  const swipe = useSwipe({ dismiss: back });
+  const swipe = useSwipe({ mode: "sheet", dismiss: back });
   return (
     <section {...swipe} className="sheet" aria-label={layer ?? undefined}>
       <div className="track-head">
@@ -298,9 +382,22 @@ export function Listen(props: Props) {
   const { state, track, mobile, full, layer, back, expand, onGroup, onLayer, onSong, onSettings } =
     props;
   const favorite = state.favoriteIds.has(track.id);
-  const canNext = state.currentTrack
-    ? state.queueIndex < state.queue.length - 1 || state.repeatMode === "all"
-    : state.tracks.length > 1;
+  const prevTrack = state.currentTrack
+    ? state.queueIndex > 0
+      ? state.queue[state.queueIndex - 1]
+      : state.repeatMode === "all" && state.queue.length > 1
+        ? state.queue[state.queue.length - 1]
+        : undefined
+    : undefined;
+  const nextTrack = state.currentTrack
+    ? state.queueIndex < state.queue.length - 1
+      ? state.queue[state.queueIndex + 1]
+      : state.repeatMode === "all" && state.queue.length > 1
+        ? state.queue[0]
+        : undefined
+    : state.tracks[1];
+  const canNext = !!nextTrack;
+  const canPrevious = !!prevTrack || !!state.currentTrack;
   const skip = (forward: boolean) => {
     if (!forward) {
       if (state.currentTrack) player.playPrevious();
@@ -311,21 +408,24 @@ export function Listen(props: Props) {
   };
   const queue = () => onLayer("Up next");
   const events = usePlayerMotion(mobile, full, expand, back, queue, skip);
-  const tracks = { skip, canNext, canPrevious: !!state.currentTrack };
-  const coverSwipe = useSwipe(tracks);
-  const miniSwipe = useSwipe(tracks);
+  const coverSwipe = useSwipe({ mode: "cover", skip, canNext, canPrevious });
+  const miniSwipe = useSwipe({ mode: "mini", skip, canNext, canPrevious });
   const mini = mobile && !full;
   const artwork = (
     <div {...coverSwipe} className="artwork" inert={mini || !!layer} aria-hidden={mini || !!layer}>
-      <CoverArt track={track} large />
-      <button
-        className="heart glass primary"
-        aria-label={favorite ? "Remove from favorites" : "Add to favorites"}
-        aria-pressed={favorite}
-        onClick={() => void player.toggleFavorite(track.id)}
-      >
-        <Heart fill={favorite ? "currentColor" : "none"} />
-      </button>
+      {prevTrack && (
+        <div className="peek-cover prev" aria-hidden="true">
+          <CoverArt track={prevTrack} large />
+        </div>
+      )}
+      <div className="artwork-frame">
+        <CoverArt track={track} large />
+      </div>
+      {nextTrack && (
+        <div className="peek-cover next" aria-hidden="true">
+          <CoverArt track={nextTrack} large />
+        </div>
+      )}
     </div>
   );
   const info = (
@@ -411,6 +511,14 @@ export function Listen(props: Props) {
                 </button>
               </div>
             </div>
+            <button
+              className="heart-btn"
+              aria-label={favorite ? "Remove from favorites" : "Add to favorites"}
+              aria-pressed={favorite}
+              onClick={() => void player.toggleFavorite(track.id)}
+            >
+              <Heart fill={favorite ? "currentColor" : "none"} />
+            </button>
             <button className="icon words" aria-label="Lyrics" onClick={() => onLayer("Lyrics")}>
               <MessageSquareText />
             </button>

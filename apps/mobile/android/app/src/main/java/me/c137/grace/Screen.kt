@@ -23,6 +23,7 @@ data class ScreenState(
     val transfers: Map<String, String>, val syncing: Boolean, val status: String, val problem: String,
     val server: String, val gain: String, val speed: Float, val sleep: Int,
     val appearance: String = "system", val cellularLossless: Boolean = false,
+    val offlinePolicy: OfflinePolicy = OfflinePolicy.Custom,
     val activeGainDb: Double? = null, val lyricsOffsetMs: Int = 0, val resolvedDurationMs: Long = 0L,
     val shuffled: Boolean = false, val repeatMode: Int = Player.REPEAT_MODE_OFF,
     val memories: List<Memory> = emptyList()
@@ -43,6 +44,7 @@ class Actions(
     val clearQueue: () -> Unit = {},
     val changeAppearance: (String) -> Unit = {},
     val changeCellularLossless: (Boolean) -> Unit = {},
+    val changeOfflinePolicy: (OfflinePolicy) -> Unit = {},
     val shiftLyricsOffset: (Int) -> Unit = {},
     val append: (Song) -> Unit = {},
     val shufflePlay: (List<Song>) -> Unit = { load(it.shuffled(), 0) },
@@ -73,6 +75,7 @@ fun Route(lib: Library, p: Playback, nav: NavHostController, route: String, deta
         transfers = lib.transfers.toMap(), syncing = lib.syncing, status = lib.status, problem = p.problem,
         server = lib.api.server, gain = p.gain, speed = p.speed, sleep = p.sleep,
         appearance = lib.appearance, cellularLossless = lib.cellularLossless,
+        offlinePolicy = lib.offlinePolicy,
         activeGainDb = p.activeGainDb(), lyricsOffsetMs = p.lyricsOffsetMs,
         resolvedDurationMs = p.resolvedDurationMs, shuffled = p.shuffled, repeatMode = repeatMode,
         memories = lib.memories
@@ -100,6 +103,7 @@ fun Route(lib: Library, p: Playback, nav: NavHostController, route: String, deta
             clearQueue = p::clearQueue,
             changeAppearance = lib::setAppearance,
             changeCellularLossless = lib::setCellularLossless,
+            changeOfflinePolicy = lib::setOfflinePolicy,
             shiftLyricsOffset = p::shiftLyricsOffset,
             append = { song ->
                 if (p.queue.isEmpty()) {
@@ -143,6 +147,7 @@ enum class PlayerPage { Mini, Cover, Queue, Lyrics }
 sealed interface Panel {
     data object Playback : Panel
     data object Sort : Panel
+    data object OfflinePolicy : Panel
     data object Pair : Panel
     data class Track(val song: Song) : Panel
     data class Memory(val song: Song) : Panel

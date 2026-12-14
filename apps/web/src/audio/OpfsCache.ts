@@ -413,36 +413,51 @@ export class OpfsAudioCache {
     }
   }
 
-  async findStalePins(tracks: ReadonlyArray<Track>): Promise<ReadonlyArray<Track>> {
-    const pinnedIds = await this.listPins();
-    if (pinnedIds.size === 0) return [];
-    const stale: Array<Track> = [];
-    for (const track of tracks) {
-      if (!pinnedIds.has(track.id)) continue;
-      const meta = await this.readPinMeta(track.id);
-      if (isRevisionStale(pinAudioRevisionOf(meta), audioRevisionOf(track))) {
-        stale.push(track);
+  async inspectStalePins(
+    tracks: ReadonlyArray<Track>,
+    knownPinnedIds?: ReadonlySet<TrackId>,
+  ): Promise<{
+    readonly pinnedIds: ReadonlySet<TrackId>;
+    readonly staleAudio: ReadonlyArray<Track>;
+    readonly staleMetadata: ReadonlyArray<Track>;
+  }> {
+    const pinnedIds = knownPinnedIds ?? (await this.listPins());
+    if (pinnedIds.size === 0 || tracks.length === 0) {
+      return { pinnedIds, staleAudio: [], staleMetadata: [] };
+    }
+    const candidates = tracks.filter((track) => pinnedIds.has(track.id));
+    if (candidates.length === 0) {
+      return { pinnedIds, staleAudio: [], staleMetadata: [] };
+    }
+    const metas = new Array<PinMetaEntry | null>(candidates.length).fill(null);
+    let cursor = 0;
+    const workerCount = Math.min(12, candidates.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < candidates.length) {
+          const index = cursor;
+          cursor += 1;
+          metas[index] = await this.readPinMeta(candidates[index]!.id);
+        }
+      }),
+    );
+    const staleAudio: Array<Track> = [];
+    const staleMetadata: Array<Track> = [];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const track = candidates[i]!;
+      const meta = metas[i] ?? null;
+      const audioRev = audioRevisionOf(track);
+      if (isRevisionStale(pinAudioRevisionOf(meta), audioRev)) {
+        staleAudio.push(track);
+      } else if (isRevisionStale(meta?.updatedAtMs, track.updatedAtMs)) {
+        staleMetadata.push(track);
       }
     }
-    return stale;
+    return { pinnedIds, staleAudio, staleMetadata };
   }
 
-  async findStalePinMetadata(tracks: ReadonlyArray<Track>): Promise<ReadonlyArray<Track>> {
-    const pinnedIds = await this.listPins();
-    if (pinnedIds.size === 0) return [];
-    const stale: Array<Track> = [];
-    for (const track of tracks) {
-      if (!pinnedIds.has(track.id)) continue;
-      const meta = await this.readPinMeta(track.id);
-      const audioRev = audioRevisionOf(track);
-      if (
-        !isRevisionStale(pinAudioRevisionOf(meta), audioRev) &&
-        isRevisionStale(meta?.updatedAtMs, track.updatedAtMs)
-      ) {
-        stale.push(track);
-      }
-    }
-    return stale;
+  async findStalePins(tracks: ReadonlyArray<Track>): Promise<ReadonlyArray<Track>> {
+    return (await this.inspectStalePins(tracks)).staleAudio;
   }
 
   async refreshPinnedMetadata(track: Track): Promise<void> {

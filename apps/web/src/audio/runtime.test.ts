@@ -6113,4 +6113,263 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     expect(lyricsFetches).toBe(2);
     unsub();
   });
+
+  it("inspects pinned metadata concurrently in one pass and skips unchanged pins across catalog publishes", async () => {
+    const pinAudio = new Map<string, Response>();
+    const pinMeta = new Map<string, Response>();
+    let listKeysCalls = 0;
+    let activeMetaReads = 0;
+    let maxConcurrentMetaReads = 0;
+    let totalMetaReads = 0;
+    const pendingMetaReads: Array<() => void> = [];
+
+    const makeTrack = (i: number, updatedAtMs = 100, audioUpdatedAtMs = 100): Track => ({
+      ...track,
+      id: `trk_pin_${i}` as TrackId,
+      title: `Pinned ${i}`,
+      updatedAtMs,
+      audioUpdatedAtMs,
+    });
+    const tracks = Array.from({ length: 6 }, (_, i) => makeTrack(i));
+    for (const track of tracks) {
+      pinAudio.set(
+        `/.grace/pins/${encodeURIComponent(track.id)}`,
+        new Response(new Uint8Array([1, 2])),
+      );
+      const isStaleAudio = track.id === tracks[0]!.id;
+      const isStaleMeta = track.id === tracks[1]!.id;
+      pinMeta.set(
+        `/.grace/pin-meta/${encodeURIComponent(track.id)}`,
+        Response.json({
+          updatedAtMs: isStaleAudio || isStaleMeta ? 50 : 100,
+          audioUpdatedAtMs: isStaleAudio ? 50 : 100,
+        }),
+      );
+    }
+
+    const storage = {
+      open: async (name: string) => {
+        const map = name === "grace-pins-v1" ? pinAudio : pinMeta;
+        return {
+          keys: async () => {
+            if (name === "grace-pins-v1") listKeysCalls += 1;
+            return [...map.keys()].map((path) => ({
+              url: new URL(path, "https://grace.test").href,
+            }));
+          },
+          put: async (key: string, value: Response) => {
+            map.set(key, value);
+          },
+          delete: async (key: string) => map.delete(key),
+        };
+      },
+      match: async (key: string, opts?: { readonly cacheName?: string }) => {
+        if (opts?.cacheName === "grace-pins-meta-v1") {
+          totalMetaReads += 1;
+          activeMetaReads += 1;
+          maxConcurrentMetaReads = Math.max(maxConcurrentMetaReads, activeMetaReads);
+          await new Promise<void>((resolve) => {
+            pendingMetaReads.push(resolve);
+            if (pendingMetaReads.length === 6) {
+              while (pendingMetaReads.length > 0) {
+                pendingMetaReads.shift()!();
+              }
+            }
+          });
+          activeMetaReads -= 1;
+          return pinMeta.get(key)?.clone();
+        }
+        return pinAudio.get(key)?.clone();
+      },
+    };
+    vi.stubGlobal("caches", storage);
+
+    const cache = new OpfsAudioCache();
+    const inspected = await cache.inspectStalePins(tracks);
+    expect(listKeysCalls).toBe(1);
+    expect(totalMetaReads).toBe(6);
+    expect(maxConcurrentMetaReads).toBe(6);
+    expect(inspected.staleAudio.map((t) => t.id)).toEqual([tracks[0]!.id]);
+    expect(inspected.staleMetadata.map((t) => t.id)).toEqual([tracks[1]!.id]);
+
+    // Now verify GracePlayerStore skips repeated readPinMeta calls when pinned tracks are unchanged.
+    const { sockets } = setupRound8Env();
+    let metaReadsDuringStore = 0;
+    const storeTracks = [makeTrack(10, 100, 100), makeTrack(11, 100, 100)];
+    const storePinAudio = new Map<string, Response>([
+      [
+        `/.grace/pins/${encodeURIComponent(storeTracks[0]!.id)}`,
+        new Response(new Uint8Array([1, 2])),
+      ],
+    ]);
+    const storePinMeta = new Map<string, Response>([
+      [
+        `/.grace/pin-meta/${encodeURIComponent(storeTracks[0]!.id)}`,
+        Response.json({ updatedAtMs: 100, audioUpdatedAtMs: 100 }),
+      ],
+    ]);
+    const storeCaches = new Map<string, Map<string, Response>>([
+      ["grace-pins-v1", storePinAudio],
+      ["grace-pins-meta-v1", storePinMeta],
+    ]);
+    vi.stubGlobal("caches", {
+      open: async (name: string) => {
+        let map = storeCaches.get(name);
+        if (!map) {
+          map = new Map<string, Response>();
+          storeCaches.set(name, map);
+        }
+        return {
+          keys: async () =>
+            [...map.keys()].map((path) => ({ url: new URL(path, "https://grace.test").href })),
+          match: async (key: string) => map.get(key)?.clone(),
+          put: async (key: string, value: Response) => {
+            map.set(key, value);
+          },
+          delete: async (key: string) => map.delete(key),
+        };
+      },
+      match: async (key: string, opts?: { readonly cacheName?: string }) => {
+        if (opts?.cacheName === "grace-pins-meta-v1") {
+          metaReadsDuringStore += 1;
+          return storePinMeta.get(key)?.clone();
+        }
+        return storeCaches
+          .get(opts?.cacheName ?? "grace-pins-v1")
+          ?.get(key)
+          ?.clone();
+      },
+    });
+
+    let syncStep = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url === "/api/me") {
+          return Response.json({
+            id: "u1",
+            username: "danie",
+            displayName: "Daniel",
+            role: "admin",
+          });
+        }
+        if (url === "/api/stats") {
+          return Response.json({
+            trackCount: 2,
+            albumCount: 1,
+            artistCount: 1,
+            memoryCount: 0,
+            syncCursor: 1,
+          });
+        }
+        if (url === "/api/sync?cursor=0&limit=200") {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: storeTracks,
+            removedTrackIds: [],
+          });
+        }
+        if (url.startsWith("/api/sync/events")) {
+          syncStep += 1;
+          if (syncStep === 1) {
+            // Unrelated unpinned track updated: pinned track 10 must not be re-read from Cache Storage.
+            return Response.json({
+              fromCursor: 1,
+              cursor: 2,
+              hasMore: false,
+              events: [
+                {
+                  _tag: "TrackUpserted",
+                  cursor: 2,
+                  track: makeTrack(11, 200, 100),
+                },
+              ],
+              serverMaxCursor: 2,
+            });
+          }
+          // Pinned track 10 metadata updated: must be re-inspected once.
+          return Response.json({
+            fromCursor: 2,
+            cursor: 3,
+            hasMore: false,
+            events: [
+              {
+                _tag: "TrackUpserted",
+                cursor: 3,
+                track: makeTrack(10, 200, 100),
+              },
+            ],
+            serverMaxCursor: 3,
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === "/api/queue") {
+          return Response.json({
+            userId: "u1",
+            trackIds: [],
+            currentIndex: 0,
+            positionMs: 0,
+            isPlaying: false,
+            revision: 0,
+            membershipRevision: 0,
+            updatedAtMs: 0,
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    sockets[0]!.emit("open", {});
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 0,
+          membershipRevision: 0,
+          updatedAtMs: 0,
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(metaReadsDuringStore).toBe(1));
+
+    // Unrelated track update should not trigger any extra readPinMeta calls.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 2 }),
+    });
+    await vi.waitFor(() =>
+      expect(store.getSnapshot().tracks.find((t) => t.id === storeTracks[1]!.id)?.updatedAtMs).toBe(
+        200,
+      ),
+    );
+    await (store as unknown as { revisionReconcileChain: Promise<void> }).revisionReconcileChain;
+    expect(metaReadsDuringStore).toBe(1);
+
+    // Pinned track metadata update triggers inspection + refresh.
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 3 }),
+    });
+    await vi.waitFor(() =>
+      expect(store.getSnapshot().tracks.find((t) => t.id === storeTracks[0]!.id)?.updatedAtMs).toBe(
+        200,
+      ),
+    );
+    await (store as unknown as { revisionReconcileChain: Promise<void> }).revisionReconcileChain;
+    expect(metaReadsDuringStore).toBeGreaterThanOrEqual(2);
+    unsub();
+  });
 });

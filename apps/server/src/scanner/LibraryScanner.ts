@@ -207,7 +207,7 @@ const parseFfprobeJson = (raw: unknown): ProbedTrackMetadata | undefined => {
 };
 
 const probeWithFfprobe = (absPath: string): Promise<ProbedTrackMetadata | undefined> =>
-  CoverVariants.withFfmpegPermit(
+  CoverVariants.withFfprobePermit(
     () =>
       new Promise<ProbedTrackMetadata | undefined>((resolve) => {
         const child = NodeChildProcess.spawn(

@@ -17,6 +17,7 @@ export const COVER_VARIANT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const COVER_FFMPEG_TIMEOUT_MS = 15_000;
 const ORPHAN_TMP_MAX_AGE_MS = 60 * 60 * 1_000;
 const FFMPEG_CONCURRENCY_LIMIT = 2;
+const FFPROBE_CONCURRENCY_LIMIT = 8;
 
 export interface CoverVariantResult {
   readonly bytes: Uint8Array;
@@ -45,28 +46,32 @@ const inFlightVariants = new Map<
 >();
 const dirCaches = new Map<string, DirectoryCacheState>();
 
-let ffmpegActive = 0;
-const ffmpegWaiters: Array<() => void> = [];
-
-export const withFfmpegPermit = async <A>(fn: () => Promise<A>): Promise<A> => {
-  if (ffmpegActive >= FFMPEG_CONCURRENCY_LIMIT) {
-    await new Promise<void>((resolve) => {
-      ffmpegWaiters.push(resolve);
-    });
-  } else {
-    ffmpegActive += 1;
-  }
-  try {
-    return await fn();
-  } finally {
-    const next = ffmpegWaiters.shift();
-    if (next !== undefined) {
-      next();
+const createPermitPool = (limit: number) => {
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  return async <A>(fn: () => Promise<A>): Promise<A> => {
+    if (active >= limit) {
+      await new Promise<void>((resolve) => {
+        waiters.push(resolve);
+      });
     } else {
-      ffmpegActive -= 1;
+      active += 1;
     }
-  }
+    try {
+      return await fn();
+    } finally {
+      const next = waiters.shift();
+      if (next !== undefined) {
+        next();
+      } else {
+        active -= 1;
+      }
+    }
+  };
 };
+
+export const withFfmpegPermit = createPermitPool(FFMPEG_CONCURRENCY_LIMIT);
+export const withFfprobePermit = createPermitPool(FFPROBE_CONCURRENCY_LIMIT);
 
 export const resolveCacheRoot = (dbPath: string): string => {
   if (dbPath === ":memory:" || dbPath.startsWith("file::memory:")) {

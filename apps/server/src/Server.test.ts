@@ -45,6 +45,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as AuthService from "./auth/AuthService.ts";
 import * as ServerConfig from "./config/ServerConfig.ts";
+import * as CoverVariants from "./library/CoverVariants.ts";
 import * as LibraryStore from "./library/LibraryStore.ts";
 import * as Main from "./Main.ts";
 import * as Sqlite from "./persistence/Sqlite.ts";
@@ -2385,5 +2386,215 @@ describe("@grace/server", () => {
           }
         }),
       ),
+  );
+
+  it.effect(
+    "keeps external-content FTS5 triggers and browse summaries exact with indexed query plans",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+
+        const t1 = Track.make({
+          ...sampleTrack,
+          id: TrackId.make("trk_perf_1"),
+          title: "Solstice Drift",
+          artist: "Artist Alpha",
+          album: "Album One",
+          durationMs: 120_000,
+          coverHash: "cov_b",
+          updatedAtMs: 100,
+        });
+        const t2 = Track.make({
+          ...sampleTrack,
+          id: TrackId.make("trk_perf_2"),
+          title: "Midnight Harbour",
+          artist: "Artist Alpha",
+          album: "Album One",
+          durationMs: 180_000,
+          coverHash: "cov_a",
+          updatedAtMs: 100,
+        });
+        const t3 = Track.make({
+          ...sampleTrack,
+          id: TrackId.make("trk_perf_3"),
+          title: "Northern Lantern",
+          artist: "Artist Beta",
+          album: "Album Two",
+          durationMs: 200_000,
+          updatedAtMs: 100,
+        });
+
+        yield* store.upsertTrack({ track: t1, filePath: "a1.flac", mtimeMs: 1 });
+        yield* store.upsertTrack({ track: t2, filePath: "a2.flac", mtimeMs: 1 });
+        yield* store.upsertTrack({ track: t3, filePath: "b1.flac", mtimeMs: 1 });
+
+        expect(yield* store.listArtists()).toEqual([
+          { name: "Artist Alpha", albumCount: 1, trackCount: 2, coverHash: "cov_a" },
+          { name: "Artist Beta", albumCount: 1, trackCount: 1, coverHash: undefined },
+        ]);
+        expect(yield* store.listAlbums()).toEqual([
+          {
+            name: "Album One",
+            artist: "Artist Alpha",
+            trackCount: 2,
+            durationMs: 300_000,
+            coverHash: "cov_a",
+          },
+          {
+            name: "Album Two",
+            artist: "Artist Beta",
+            trackCount: 1,
+            durationMs: 200_000,
+            coverHash: undefined,
+          },
+        ]);
+
+        // Move t2 to a new artist and album, rename title, and drop coverHash.
+        const t2Moved = Track.make({
+          ...sampleTrack,
+          id: t2.id,
+          title: "Dawn Signals",
+          artist: "Artist Gamma",
+          album: "Album Three",
+          durationMs: t2.durationMs,
+          updatedAtMs: 200,
+        });
+        yield* store.upsertTrack({ track: t2Moved, filePath: "a2.flac", mtimeMs: 2 });
+
+        // Old title no longer matches FTS; new title does.
+        expect((yield* store.searchTracks("Harbour")).map((t) => t.id)).toEqual([]);
+        expect((yield* store.searchTracks("Dawn")).map((t) => t.id)).toEqual([t2.id]);
+
+        // Non-text update keeps FTS intact and refreshes cover_hash in summaries.
+        const t1NoCover = Track.make({
+          ...sampleTrack,
+          id: t1.id,
+          title: t1.title,
+          artist: t1.artist,
+          album: t1.album,
+          durationMs: t1.durationMs,
+          updatedAtMs: 300,
+        });
+        yield* store.upsertTrack({ track: t1NoCover, filePath: "a1.flac", mtimeMs: 3 });
+        expect((yield* store.searchTracks("Solstice")).map((t) => t.id)).toEqual([t1.id]);
+
+        expect(yield* store.listArtists()).toEqual([
+          { name: "Artist Alpha", albumCount: 1, trackCount: 1, coverHash: undefined },
+          { name: "Artist Beta", albumCount: 1, trackCount: 1, coverHash: undefined },
+          { name: "Artist Gamma", albumCount: 1, trackCount: 1, coverHash: undefined },
+        ]);
+
+        // Deleting a track removes its FTS entry and prunes empty artist/album summary rows.
+        yield* store.removeTrackById(t3.id);
+        expect((yield* store.searchTracks("Lantern")).map((t) => t.id)).toEqual([]);
+        expect((yield* store.listArtists()).map((a) => a.name)).toEqual([
+          "Artist Alpha",
+          "Artist Gamma",
+        ]);
+        expect((yield* store.listAlbums("Artist Gamma")).map((a) => a.name)).toEqual([
+          "Album Three",
+        ]);
+
+        // Verify FTS5 external-content index integrity matches tracks with zero drift.
+        yield* sql`INSERT INTO tracks_fts(tracks_fts) VALUES('integrity-check')`;
+
+        // Verify query plans avoid scanning tracks for browse summaries and join search by rowid.
+        const artistsPlan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT artist AS name, album_count, track_count, cover_hash
+          FROM artist_summary
+          ORDER BY artist ASC
+        `;
+        expect(artistsPlan.map((r) => r.detail).join(" | ")).toContain("artist_summary");
+        expect(artistsPlan.map((r) => r.detail).join(" | ")).not.toContain("tracks");
+
+        const albumsPlan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT album AS name, artist, track_count, duration_ms, cover_hash
+          FROM album_summary
+          ORDER BY album ASC, artist ASC
+          LIMIT 50
+        `;
+        expect(albumsPlan.map((r) => r.detail).join(" | ")).toContain(
+          "idx_album_summary_album_artist",
+        );
+
+        const searchPlan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT t.id
+          FROM (
+            SELECT rowid, bm25(tracks_fts) AS rank
+            FROM tracks_fts
+            WHERE tracks_fts MATCH '"dawn"*'
+            ORDER BY rank ASC
+            LIMIT 50
+          ) m
+          JOIN tracks t ON t.rowid = m.rowid
+          ORDER BY m.rank ASC, t.title ASC
+        `;
+        const searchPlanText = searchPlan.map((r) => r.detail).join(" | ");
+        expect(searchPlanText).toContain("tracks_fts");
+        expect(searchPlanText).toContain("INTEGER PRIMARY KEY (rowid=?)");
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect("runs ffprobe permit pool independently at higher concurrency than ffmpeg", () =>
+    Effect.promise(async () => {
+      let activeFfprobe = 0;
+      let maxFfprobe = 0;
+      const gates: Array<() => void> = [];
+      let allSixStartedResolve!: () => void;
+      const allSixStarted = new Promise<void>((resolve) => {
+        allSixStartedResolve = resolve;
+      });
+
+      // Hold both ffmpeg permits to verify ffprobe does not share ffmpeg's cap.
+      let releaseFfmpeg1!: () => void;
+      let releaseFfmpeg2!: () => void;
+      let ffmpegHeldCount = 0;
+      let bothFfmpegHeldResolve!: () => void;
+      const bothFfmpegHeld = new Promise<void>((resolve) => {
+        bothFfmpegHeldResolve = resolve;
+      });
+
+      const ffmpegJobs = [
+        CoverVariants.withFfmpegPermit(async () => {
+          ffmpegHeldCount += 1;
+          if (ffmpegHeldCount === 2) bothFfmpegHeldResolve();
+          await new Promise<void>((resolve) => {
+            releaseFfmpeg1 = resolve;
+          });
+        }),
+        CoverVariants.withFfmpegPermit(async () => {
+          ffmpegHeldCount += 1;
+          if (ffmpegHeldCount === 2) bothFfmpegHeldResolve();
+          await new Promise<void>((resolve) => {
+            releaseFfmpeg2 = resolve;
+          });
+        }),
+      ];
+      await bothFfmpegHeld;
+
+      const ffprobeJobs = Array.from({ length: 6 }, () =>
+        CoverVariants.withFfprobePermit(async () => {
+          activeFfprobe += 1;
+          maxFfprobe = Math.max(maxFfprobe, activeFfprobe);
+          if (activeFfprobe === 6) allSixStartedResolve();
+          await new Promise<void>((resolve) => {
+            gates.push(resolve);
+          });
+          activeFfprobe -= 1;
+        }),
+      );
+
+      await allSixStarted;
+      expect(maxFfprobe).toBe(6);
+
+      for (const release of gates) release();
+      releaseFfmpeg1();
+      releaseFfmpeg2();
+      await Promise.all([...ffprobeJobs, ...ffmpegJobs]);
+    }),
   );
 });

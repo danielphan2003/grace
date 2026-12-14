@@ -601,7 +601,7 @@ export class GracePlayerStore {
         cacheStorageMode: this.cache.getStorageMode(),
       });
       if (this.state.tracks.length > 0) {
-        await this.reconcileCachedRevisionsBody(this.state.tracks);
+        await this.reconcileCachedRevisionsBody(this.state.tracks, pinned);
       }
     });
     this.revisionReconcileChain = job.catch(() => undefined);
@@ -652,6 +652,7 @@ export class GracePlayerStore {
       this.setState({ pinning: new Set(this.state.pinning).add(track.id) });
       try {
         await this.cache.setPinned(track, true);
+        this.reconciledPinSignatures.delete(track.id);
         this.pendingRepinIds.delete(track.id);
         pendingChanged = true;
         const pinnedAfterRepin = new Set(this.state.pinned);
@@ -677,7 +678,16 @@ export class GracePlayerStore {
     }
   }
 
-  private async reconcileCachedRevisionsBody(tracks: ReadonlyArray<Track>): Promise<void> {
+  private readonly reconciledPinSignatures = new Map<TrackId, string>();
+
+  private pinRevisionSignature(track: Track, online: boolean): string {
+    return `${online ? 1 : 0}:${track.updatedAtMs}:${track.audioUpdatedAtMs ?? ""}:${track.coverHash ?? ""}:${track.hasLyrics ? 1 : 0}`;
+  }
+
+  private async reconcileCachedRevisionsBody(
+    tracks: ReadonlyArray<Track>,
+    preloadedPinnedIds?: ReadonlySet<TrackId>,
+  ): Promise<void> {
     const evictedTrackIds = await this.cache.evictStaleForTracks(tracks);
     if (evictedTrackIds.size > 0) {
       for (const id of evictedTrackIds) {
@@ -693,7 +703,30 @@ export class GracePlayerStore {
     }
 
     const online = typeof navigator === "undefined" || navigator.onLine !== false;
-    const staleMetaTracks = await this.cache.findStalePinMetadata(tracks);
+    const pinnedIds = preloadedPinnedIds ?? (await this.cache.listPins());
+    for (const trackId of this.reconciledPinSignatures.keys()) {
+      if (!pinnedIds.has(trackId)) {
+        this.reconciledPinSignatures.delete(trackId);
+      }
+    }
+
+    const changedPinnedTracks: Array<Track> = [];
+    if (pinnedIds.size > 0) {
+      for (const track of tracks) {
+        if (!pinnedIds.has(track.id)) continue;
+        if (
+          this.reconciledPinSignatures.get(track.id) !== this.pinRevisionSignature(track, online)
+        ) {
+          changedPinnedTracks.push(track);
+        }
+      }
+    }
+
+    const { staleMetadata: staleMetaTracks, staleAudio: stalePinnedTracks } =
+      changedPinnedTracks.length > 0
+        ? await this.cache.inspectStalePins(changedPinnedTracks, pinnedIds)
+        : { staleMetadata: [] as ReadonlyArray<Track>, staleAudio: [] as ReadonlyArray<Track> };
+
     for (const track of staleMetaTracks) {
       this.lyricsCache.delete(track.id);
       if (online) {
@@ -711,11 +744,11 @@ export class GracePlayerStore {
       }
     }
 
-    const stalePinnedTracks = await this.cache.findStalePins(tracks);
     if (stalePinnedTracks.length > 0) {
       this.engine.invalidateLookahead();
       for (const track of stalePinnedTracks) {
         this.lyricsCache.delete(track.id);
+        this.reconciledPinSignatures.delete(track.id);
         await this.cache.setPinned(track, false);
         const pinnedAfterEvict = new Set(this.state.pinned);
         pinnedAfterEvict.delete(track.id);
@@ -723,6 +756,13 @@ export class GracePlayerStore {
         this.pendingRepinIds.add(track.id);
       }
       writePersistedPendingRepins(this.pendingRepinIds);
+    }
+
+    const staleAudioIds = new Set(stalePinnedTracks.map((track) => track.id));
+    const deferredMetaIds = online ? null : new Set(staleMetaTracks.map((track) => track.id));
+    for (const track of changedPinnedTracks) {
+      if (staleAudioIds.has(track.id) || deferredMetaIds?.has(track.id)) continue;
+      this.reconciledPinSignatures.set(track.id, this.pinRevisionSignature(track, online));
     }
 
     await this.processPendingRepinsBody(tracks);
@@ -737,6 +777,7 @@ export class GracePlayerStore {
     this.setState({ pinning: new Set(this.state.pinning).add(track.id) });
     try {
       await this.cache.setPinned(track, !remove);
+      this.reconciledPinSignatures.delete(track.id);
       const pinned = new Set(this.state.pinned);
       if (remove) pinned.delete(track.id);
       else pinned.add(track.id);

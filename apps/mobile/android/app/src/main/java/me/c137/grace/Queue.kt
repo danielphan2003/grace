@@ -36,14 +36,16 @@ fun QueueContent(state: ScreenState, actions: Actions) {
     val scaled = LocalDensity.current.fontScale > 1.15f
     val height = with(LocalDensity.current) { maxOf(56.dp, 20.sp.toDp() + 18.sp.toDp() + 16.dp) }
     val rowHeight = with(LocalDensity.current) { height.toPx() }
-    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 18.dp),
+    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 20.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
         Heading("Up next")
         Text(remember(upcoming) { songSummary(upcoming) }, Modifier.padding(start = 8.dp),
             fontSize = 13.sp, color = colors.onSurfaceVariant)
     }
-    LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 8.dp, bottom = 16.dp)) {
-        if (upcoming.isEmpty()) item { Text("End of queue", color = colors.onSurfaceVariant) }
+    LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 8.dp, bottom = 16.dp)) {
+        if (upcoming.isEmpty()) item {
+            Text("End of queue", Modifier.padding(vertical = 12.dp), color = colors.onSurfaceVariant)
+        }
         itemsIndexed(upcoming, key = { i, _ -> keys[start + i] }) { index, song ->
             val i = start + index
             val key = keys[i]

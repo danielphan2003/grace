@@ -1,6 +1,7 @@
 package me.c137.grace
 
 import android.net.Uri
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -13,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.*
@@ -48,8 +50,12 @@ fun FabMenu(
         Glass(Modifier.widthIn(max = width).fillMaxWidth().testTag("fab-menu").semantics { paneTitle = title },
             26.dp, source = source, opacity = .965f) {
             Column(Modifier.fillMaxWidth().padding(10.dp)) {
-                Row(Modifier.fillMaxWidth().padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Heading(title, Modifier.weight(1f), if (LocalDensity.current.fontScale > 1.15f) 19 else 22)
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 10.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Heading(title, Modifier.weight(1f), if (scaled) 19 else 22)
                     Glass(Modifier.size(48.dp), 24.dp, primary = true) {
                         Glyph(Icons.Rounded.Close, "Close menu", colors.onPrimaryContainer, click = dismiss)
                     }
@@ -58,10 +64,13 @@ fun FabMenu(
                     Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).testTag("menu-scroll")) {
                         when (panel) {
                             Panel.Sort -> LibrarySort.entries.forEach { sort ->
+                                if (sort == LibrarySort.Title) {
+                                    HorizontalDivider(Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                                }
                                 if (sort == LibrarySort.Newest || sort == LibrarySort.Title) {
                                     Text(if (sort == LibrarySort.Newest) "Date added" else "A to Z",
-                                        Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                        fontSize = 13.sp, color = colors.onSurfaceVariant)
+                                        Modifier.padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 2.dp),
+                                        fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurfaceVariant)
                                 }
                                 Entry(sort.name, if (prefs.sort == sort) Icons.Rounded.Check else null,
                                     selected = prefs.sort == sort) { prefs.sortBy(sort); dismiss() }
@@ -78,18 +87,62 @@ fun FabMenu(
 }
 
 @Composable
-private fun Entry(label: String, icon: ImageVector?, value: String = "", selected: Boolean? = null, click: () -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(14.dp))
-        .semantics { if (selected != null) this.selected = selected }
-        .clickable(role = Role.Button, onClick = click).padding(horizontal = 10.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+private fun Entry(
+    label: String,
+    icon: ImageVector?,
+    value: String = "",
+    selected: Boolean? = null,
+    expandable: Boolean = false,
+    expanded: Boolean = false,
+    click: () -> Unit
+) {
+    val scaled = LocalDensity.current.fontScale > 1.15f
+    val chevronRotation by animateFloatAsState(if (expanded) 180f else 0f, label = "Menu chevron")
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(14.dp))
+            .semantics {
+                if (selected != null) this.selected = selected
+                if (expandable) stateDescription = if (expanded) "Expanded" else "Collapsed"
+            }
+            .clickable(role = Role.Button, onClick = click).padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
         if (icon != null) Icon(icon, null, Modifier.size(20.dp)) else Spacer(Modifier.width(20.dp))
-        val scaled = LocalDensity.current.fontScale > 1.15f
-        Text(label, Modifier.weight(1f), fontSize = if (scaled) 14.sp else 15.sp,
-            lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
-        if (value.isNotBlank()) Text(value, Modifier.widthIn(max = if (scaled) 93.dp else 105.dp),
-            fontSize = if (scaled) 12.sp else 13.sp, lineHeight = 17.sp, maxLines = 2,
-            overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant, textAlign = TextAlign.End)
+        Text(
+            label,
+            Modifier.weight(1f),
+            fontSize = if (scaled) 14.sp else 15.sp,
+            lineHeight = 20.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+        if (value.isNotBlank() || expandable) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (value.isNotBlank()) {
+                    Text(
+                        value,
+                        Modifier.widthIn(max = if (scaled) 90.dp else 108.dp),
+                        fontSize = if (scaled) 12.sp else 13.sp,
+                        lineHeight = 17.sp,
+                        maxLines = if (expandable) 1 else 2,
+                        overflow = TextOverflow.Ellipsis,
+                        color = colors.onSurfaceVariant,
+                        textAlign = TextAlign.End
+                    )
+                }
+                if (expandable) {
+                    Icon(
+                        Icons.Rounded.KeyboardArrowDown,
+                        null,
+                        Modifier.size(18.dp).graphicsLayer { rotationZ = chevronRotation },
+                        tint = colors.onSurfaceVariant
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -128,13 +181,38 @@ private fun PlaybackOptions(state: ScreenState, actions: Actions, show: (Panel) 
     }
     HorizontalDivider()
     @Composable
-    fun Options(label: String, icon: ImageVector, value: String, choices: List<String>, choose: (String) -> Unit) {
-        Entry(label, icon, "$value ⌄") { active = if (active == label) "" else label }
-        if (active == label) FlowRow(Modifier.fillMaxWidth().padding(horizontal = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+    fun Options(
+        label: String,
+        icon: ImageVector,
+        value: String,
+        selectedChoice: String,
+        choices: List<String>,
+        choose: (String) -> Unit
+    ) {
+        val isOpen = active == label
+        Entry(label, icon, value, expandable = true, expanded = isOpen) { active = if (isOpen) "" else label }
+        if (isOpen) FlowRow(
+            Modifier.fillMaxWidth().padding(start = 36.dp, end = 6.dp, top = 2.dp, bottom = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             choices.forEach { choice ->
-                TextButton({ choose(choice); active = "" }, Modifier.heightIn(min = 48.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp)) { Text(choice, color = colors.onSurface) }
+                val isSelected = choice.equals(selectedChoice, ignoreCase = true)
+                Box(
+                    Modifier.heightIn(min = 40.dp).clip(RoundedCornerShape(16.dp))
+                        .background(if (isSelected) colors.primaryContainer else colors.surfaceVariant)
+                        .semantics { selected = isSelected }
+                        .clickable(role = Role.Button) { choose(choice); active = "" }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        choice,
+                        color = if (isSelected) colors.onPrimaryContainer else colors.onSurface,
+                        fontSize = 13.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                    )
+                }
             }
         }
     }
@@ -150,25 +228,26 @@ private fun PlaybackOptions(state: ScreenState, actions: Actions, show: (Panel) 
         }
     }
     val gain = if (LocalDensity.current.fontScale > 1.15f) state.gain else state.activeGainDb?.let { "${state.gain} %.1f dB".format(Locale.ROOT, it) } ?: state.gain
-    Options("ReplayGain", Icons.Rounded.GraphicEq, gain, listOf("Off", "Track", "Album"), actions.changeGain)
+    Options("ReplayGain", Icons.Rounded.GraphicEq, gain, state.gain, listOf("Off", "Track", "Album"), actions.changeGain)
     val sleep = when (state.sleep) { 0 -> "Off"; -1 -> "End"; else -> "${state.sleep}m" }
-    Options("Sleep timer", Icons.Rounded.Bedtime, sleep, listOf("Off", "15m", "30m", "45m", "60m", "End")) {
+    Options("Sleep timer", Icons.Rounded.Bedtime, sleep, sleep, listOf("Off", "15m", "30m", "45m", "60m", "End")) {
         actions.sleepAfter(if (it == "End") -1 else it.removeSuffix("m").toIntOrNull() ?: 0)
     }
     Entry("Cellular lossless", Icons.Rounded.SignalCellularAlt, if (state.cellularLossless) "On" else "Off",
         state.cellularLossless) { actions.changeCellularLossless(!state.cellularLossless) }
-    Options("Appearance", Icons.Rounded.Contrast, state.appearance.replaceFirstChar(Char::uppercase),
+    val appearanceLabel = state.appearance.replaceFirstChar(Char::uppercase)
+    Options("Appearance", Icons.Rounded.Contrast, appearanceLabel, appearanceLabel,
         listOf("System", "Light", "Dark")) { actions.changeAppearance(it.lowercase()) }
     Entry("Pair a device", Icons.Rounded.QrCode2) { show(Panel.Pair) }
-    HorizontalDivider()
-    Entry("More settings", Icons.Rounded.Tune, if (active == "More") "⌃" else "⌄") {
+    HorizontalDivider(Modifier.padding(vertical = 4.dp))
+    Entry("More settings", Icons.Rounded.Tune, expandable = true, expanded = active == "More") {
         active = if (active == "More") "" else "More"
     }
     if (active == "More") {
         Entry("Lyrics timing", Icons.Rounded.Lyrics, "${state.lyricsOffsetMs} ms") {
             actions.shiftLyricsOffset(-state.lyricsOffsetMs)
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
             TextButton({ actions.shiftLyricsOffset(-100) }) { Text("-100 ms", color = colors.onSurface) }
             TextButton({ actions.shiftLyricsOffset(100) }) { Text("+100 ms", color = colors.onSurface) }
         }
@@ -177,8 +256,10 @@ private fun PlaybackOptions(state: ScreenState, actions: Actions, show: (Panel) 
             cleared = true
         }
         if (state.queue.isNotEmpty()) Entry("Clear queue", Icons.Rounded.ClearAll, click = actions.clearQueue)
-        Text(state.server, Modifier.padding(horizontal = 12.dp), fontSize = 13.sp)
-        if (state.status.isNotBlank()) Text(state.status, Modifier.padding(horizontal = 12.dp), fontSize = 13.sp)
+        Text(state.server, Modifier.padding(horizontal = 10.dp, vertical = 4.dp), fontSize = 12.sp,
+            color = colors.onSurfaceVariant)
+        if (state.status.isNotBlank()) Text(state.status, Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
+            fontSize = 12.sp, color = colors.onSurfaceVariant)
         Entry(if (state.syncing) "Syncing…" else "Sync now", Icons.Rounded.Sync, "${state.songs.size} songs") {
             if (!state.syncing) actions.refresh()
         }

@@ -306,7 +306,7 @@ fun PlayerSheet(
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             if (progress == 0f) Cover(actions, song, Modifier.size(52.dp), radius = 13.dp)
                             else Spacer(Modifier.width(52.dp))
-                            Titles(song.title, song.artist, titleSize = 16)
+                            Titles(song.title, song.artist, Modifier.weight(1f).padding(end = 6.dp), titleSize = 16)
                         }
                         CompactControls(state, actions)
                     }
@@ -327,7 +327,7 @@ fun PlayerSheet(
                                 change(PlayerPage.Cover)
                             }, horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Cover(actions, song, Modifier.size(44.dp))
-                                Titles(song.title, song.artist)
+                                Titles(song.title, song.artist, Modifier.weight(1f).padding(end = 6.dp))
                             }
                             CompactControls(state, actions)
                         }
@@ -421,7 +421,7 @@ private fun CoverScreen(
                 }
                 Spacer(Modifier.height(if (compact) 14.dp else 24.dp))
                 Row(Modifier.fillMaxWidth().then(fade), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
+                    Column(Modifier.weight(1f).padding(end = 8.dp)) {
                         val titleSize = if (scaled || compact || song.title.length > 12) 21 else 30
                         Text(song.title, fontSize = titleSize.sp, lineHeight = (titleSize + 6).sp,
                             fontWeight = FontWeight.Bold, letterSpacing = (-.8).sp, maxLines = if (scaled) 3 else 2,
@@ -429,7 +429,7 @@ private fun CoverScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(song.artist, Modifier.weight(1f, false), color = colors.onSurfaceVariant,
                                 fontSize = 16.sp, lineHeight = 22.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (song.quality.isNotBlank()) Text(" ·  ${song.quality.substringBefore(" · ")}",
+                            if (song.quality.isNotBlank()) Text(" · ${song.quality.substringBefore(" · ")}",
                                 color = colors.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1,
                                 overflow = TextOverflow.Ellipsis)
                         }

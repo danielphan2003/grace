@@ -89,63 +89,79 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                   toggleRoman: () -> Unit, toggleTranslation: () -> Unit, toggleBackground: () -> Unit,
                   failed: Boolean = false) {
     var follow by rememberSaveable(song.id) { mutableStateOf(true) }
-    if (verses.isNullOrEmpty()) Heading("Lyrics", Modifier.padding(start = 20.dp, top = 12.dp))
-    if (verses == null) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(Modifier.semantics { contentDescription = "Loading lyrics" })
-        }
-        return
-    }
-    if (verses.isEmpty()) {
-        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-            if (failed) {
-                TextButton(retry, Modifier.heightIn(min = 48.dp)) { Text("Lyrics unavailable · Retry") }
-            } else {
-                Text("No lyrics for this song.", color = colors.onSurfaceVariant)
-            }
-        }
-        return
-    }
-    val shown = remember(verses, background) {
-        if (background) verses else verses.filter { it.voice != "background" }
-    }
-    val state = rememberLazyListState()
-    val dragging by state.interactionSource.collectIsDraggedAsState()
-    LaunchedEffect(dragging) { if (dragging) follow = false }
-    val timed = remember(shown) { shown.any { it.start > 0 || it.words.isNotEmpty() } }
-    val clock by rememberUpdatedState(timeProvider)
-    val current by remember(shown, timed, offsetMs) {
-        derivedStateOf { if (timed) activeVerse(shown, clock() + offsetMs) else -1 }
-    }
-    LaunchedEffect(current, follow, song) {
-        if (follow && current >= 0) state.animateScrollToItem(current, -state.layoutInfo.viewportSize.height / 4)
-    }
-    val showTopFade by remember {
-        derivedStateOf { state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset > 0 }
-    }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val narrow = maxWidth < 360.dp
         val scaled = LocalDensity.current.fontScale > 1.15f
         val compactChip = narrow && scaled
-        Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+        val horizontalPad = 20.dp
+        if (verses == null) {
+            Column(Modifier.fillMaxSize()) {
+                Heading("Lyrics", Modifier.padding(start = horizontalPad, end = horizontalPad, top = 16.dp, bottom = 8.dp))
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(Modifier.semantics { contentDescription = "Loading lyrics" })
+                }
+            }
+            return@BoxWithConstraints
+        }
+        if (verses.isEmpty()) {
+            Column(Modifier.fillMaxSize()) {
+                Heading("Lyrics", Modifier.padding(start = horizontalPad, end = horizontalPad, top = 16.dp, bottom = 8.dp))
+                Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = horizontalPad, vertical = 24.dp),
+                    contentAlignment = Alignment.Center) {
+                    if (failed) {
+                        TextButton(retry, Modifier.heightIn(min = 48.dp)) { Text("Lyrics unavailable · Retry") }
+                    } else {
+                        Text("No lyrics for this song.", color = colors.onSurfaceVariant)
+                    }
+                }
+            }
+            return@BoxWithConstraints
+        }
+        val shown = remember(verses, background) {
+            if (background) verses else verses.filter { it.voice != "background" }
+        }
+        val state = rememberLazyListState()
+        val dragging by state.interactionSource.collectIsDraggedAsState()
+        LaunchedEffect(dragging) { if (dragging) follow = false }
+        val timed = remember(shown) { shown.any { it.start > 0 || it.words.isNotEmpty() } }
+        val clock by rememberUpdatedState(timeProvider)
+        val current by remember(shown, timed, offsetMs) {
+            derivedStateOf { if (timed) activeVerse(shown, clock() + offsetMs) else -1 }
+        }
+        LaunchedEffect(current, follow, song) {
+            if (follow && current >= 0) state.animateScrollToItem(current, -state.layoutInfo.viewportSize.height / 4)
+        }
+        val showTopFade by remember {
+            derivedStateOf { state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset > 0 }
+        }
+        Column(Modifier.fillMaxSize()) {
             FlowRow(
-                Modifier.fillMaxWidth().padding(top = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(if (compactChip) 6.dp else 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                Modifier.fillMaxWidth().padding(start = horizontalPad, end = horizontalPad, top = 10.dp, bottom = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Heading("Lyrics", Modifier.align(Alignment.CenterVertically).padding(end = 4.dp))
                 if (verses.any { it.translation.isNotBlank() }) LyricsChip(translation, "Translation", compactChip, toggleTranslation)
                 if (verses.any { it.roman.isNotBlank() }) LyricsChip(roman, "Rōmaji", compactChip, toggleRoman)
                 if (verses.any { it.voice == "background" }) LyricsChip(background, "Background", compactChip, toggleBackground)
             }
-            Spacer(Modifier.height(if (scaled) 6.dp else 10.dp))
-            Box(Modifier.weight(1f)) {
-                LazyColumn(modifier = Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                    .drawWithContent {
-                        drawContent()
-                        if (showTopFade) drawRect(Brush.verticalGradient(
-                            listOf(Color.Transparent, Color.Black), endY = 32.dp.toPx()), blendMode = BlendMode.DstIn)
-                    }, state = state, contentPadding = PaddingValues(top = if (scaled) 32.dp else 24.dp, bottom = 120.dp)) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize()
+                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                        .drawWithContent {
+                            drawContent()
+                            if (showTopFade) drawRect(Brush.verticalGradient(
+                                listOf(Color.Transparent, Color.Black), endY = 32.dp.toPx()), blendMode = BlendMode.DstIn)
+                        },
+                    state = state,
+                    contentPadding = PaddingValues(
+                        start = horizontalPad - 4.dp,
+                        end = horizontalPad - 4.dp,
+                        top = 12.dp,
+                        bottom = 120.dp
+                    )
+                ) {
                     itemsIndexed(shown) { i, line ->
                         val active = current == i
                         val ink = if (!timed || active) colors.onSurface else colors.onSurface.copy(alpha = 0.72f)
@@ -154,7 +170,7 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                         val bg = line.voice == "background"
                         val align = if (duet) TextAlign.End else TextAlign.Start
                         val style = if (bg) FontStyle.Italic else FontStyle.Normal
-                        val rowModifier = Modifier.fillMaxWidth().semantics {
+                        val rowModifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).semantics {
                             if (active) stateDescription = "Current line"
                         }.let { base ->
                             if (timed) {
@@ -163,8 +179,12 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                                     follow = true
                                 }
                             } else base
-                        }.padding(vertical = 13.dp)
-                        Column(rowModifier, horizontalAlignment = if (duet) Alignment.End else Alignment.Start) {
+                        }.padding(horizontal = 4.dp, vertical = 12.dp)
+                        Column(
+                            rowModifier,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalAlignment = if (duet) Alignment.End else Alignment.Start
+                        ) {
                             val text = if (active && line.words.isNotEmpty()) {
                                 val now = timeProvider() + offsetMs
                                 buildAnnotatedString {
@@ -190,16 +210,20 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                                 fontStyle = style, textAlign = align)
                             if (roman && line.roman.isNotBlank()) {
                                 Text(line.roman, Modifier.fillMaxWidth(), color = colors.onSurfaceVariant,
-                                    fontSize = 16.sp, fontStyle = style, textAlign = align)
+                                    fontSize = 15.sp, lineHeight = 22.sp, fontStyle = style, textAlign = align)
                             }
                             if (translation && line.translation.isNotBlank()) {
                                 Text(line.translation, Modifier.fillMaxWidth(), color = ink,
-                                    fontSize = 17.sp, fontStyle = FontStyle.Italic, textAlign = align)
+                                    fontSize = 16.sp, lineHeight = 23.sp, fontStyle = FontStyle.Italic, textAlign = align)
                             }
                         }
                     }
                 }
-                if (timed && !follow) Button({ follow = true }, Modifier.align(Alignment.BottomCenter)) { Text("Resume sync") }
+                if (timed && !follow) {
+                    Button({ follow = true }, Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp)) {
+                        Text("Resume sync")
+                    }
+                }
             }
         }
     }
@@ -222,7 +246,7 @@ private fun LyricsChip(selected: Boolean, label: String, compact: Boolean, onTog
                     color = if (selected) Color.Transparent else colors.onSurface.copy(alpha = 0.14f),
                     shape = RoundedCornerShape(22.dp)
                 )
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .padding(horizontal = if (compact) 9.dp else 11.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(

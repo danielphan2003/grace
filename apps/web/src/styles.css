@@ -1117,8 +1117,8 @@ button svg {
   pointer-events: auto;
   touch-action: none;
   background: var(--base);
-  padding: calc(var(--safe-top) + 7px) max(5.4%, env(safe-area-inset-right)) var(--bottom)
-    max(5.4%, env(safe-area-inset-left));
+  padding: calc(var(--safe-top) + 7px) max(20px, 5.4%, env(safe-area-inset-right)) var(--bottom)
+    max(20px, 5.4%, env(safe-area-inset-left));
   overflow: hidden;
   transition: transform 0.32s cubic-bezier(0.32, 0.72, 0, 1);
 }
@@ -1218,7 +1218,8 @@ button svg {
   display: block;
   font-size: 0.9375rem;
   font-weight: 590;
-  margin-top: 5px;
+  line-height: 1.44;
+  margin-top: 6px;
   letter-spacing: -0.01em;
   color: inherit;
 }
@@ -1381,6 +1382,7 @@ button svg {
 .menu-item svg {
   width: 19px;
   height: 19px;
+  flex: none;
   color: var(--quiet);
 }
 .menu-item .value {
@@ -1400,6 +1402,8 @@ button svg {
 }
 .value svg {
   width: 15px;
+  height: 15px;
+  flex: none;
   color: inherit;
   transition: transform 0.18s;
 }

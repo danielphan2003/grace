@@ -19,7 +19,7 @@ function Line({
         ? line.words.map((word, j) => {
             const next = line.words[j + 1]?.text;
             return (
-              <span key={j} className={active ? "word" : undefined}>
+              <span key={j} className={active ? "word" : undefined} data-word-start={word.startMs}>
                 {word.text}
                 {next && !(cjk.test(word.text) && cjk.test(next)) ? " " : ""}
               </span>
@@ -153,8 +153,14 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
                 ref={active ? ref : undefined}
                 aria-current={active || undefined}
                 style={style}
-                onClick={() => {
-                  player.seekTo(Math.max(0, line.startMs - state.lyricsOffsetMs));
+                onClick={(e) => {
+                  const tapped =
+                    e.target instanceof Element
+                      ? e.target.closest<HTMLElement>("[data-word-start]")?.dataset.wordStart
+                      : undefined;
+                  const parsed = tapped !== undefined ? Number(tapped) : Number.NaN;
+                  const targetMs = Number.isFinite(parsed) ? parsed : line.startMs;
+                  player.seekTo(Math.max(0, targetMs - state.lyricsOffsetMs));
                   setFollow(true);
                 }}
               >

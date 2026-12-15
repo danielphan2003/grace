@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.*
 import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.get
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import coil3.Extras
 import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
@@ -71,7 +72,9 @@ internal fun normalizeCoverWidth(width: Int): Int = when {
     else -> 512
 }
 
-internal fun artRequest(lib: Library, song: Song, width: Int): ImageRequest {
+private val ArtRetryExtraKey = Extras.Key(default = 0)
+
+internal fun artRequest(lib: Library, song: Song, width: Int, retryKey: Int = 0): ImageRequest {
     val effective = normalizeCoverWidth(width)
     val builder = ImageRequest.Builder(lib.app)
         .data(lib.cover(song, effective))
@@ -79,6 +82,9 @@ internal fun artRequest(lib: Library, song: Song, width: Int): ImageRequest {
         .memoryCacheKey("${lib.account}:${song.cover}:$effective")
         .diskCacheKey("${lib.account}:${song.cover}:$effective")
         .allowHardware(effective > 128)
+    if (retryKey > 0) {
+        builder.extras[ArtRetryExtraKey] = retryKey
+    }
     if (effective > 128 && song.cover.isNotBlank()) {
         builder.placeholderMemoryCacheKey(MemoryCache.Key("${lib.account}:${song.cover}:128"))
     }
@@ -93,12 +99,18 @@ fun trackPalette(lib: Library?, song: Song?): ArtworkPalette {
     val seed = song?.let { coverArtHue(it.album.ifBlank { it.id }, it.artist, it.title) } ?: 165f
     if (lib == null || song == null || song.cover.isBlank()) return ArtworkPalette(seed)
     return key(lib, song.cover, song.cover in lib.pinnedCovers) {
-        val palette by produceState(ArtworkPalette(seed)) {
+        var loaded by remember { mutableStateOf(false) }
+        val retryKey = if (loaded) 0 else lib.artRetryEpoch
+        val palette by produceState(ArtworkPalette(seed), retryKey) {
+            if (loaded) return@produceState
             // Share the thumbnail request and account-specific cache with the mini player.
-            val result = lib.images.execute(artRequest(lib, song, 128)) as? SuccessResult
-            if (result != null) value = withContext(Dispatchers.Default) {
-                val thumbnail = result.image.toBitmap()
-                ArtworkPalette(artworkHue(thumbnail, seed), thumbnail.asImageBitmap())
+            val result = lib.images.execute(artRequest(lib, song, 128, retryKey)) as? SuccessResult
+            if (result != null) {
+                loaded = true
+                value = withContext(Dispatchers.Default) {
+                    val thumbnail = result.image.toBitmap()
+                    ArtworkPalette(artworkHue(thumbnail, seed), thumbnail.asImageBitmap())
+                }
             }
         }
         palette

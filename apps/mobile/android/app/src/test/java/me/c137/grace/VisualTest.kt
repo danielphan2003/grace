@@ -431,6 +431,101 @@ class VisualTest {
         }
     }
 
+    @Test fun scrubberHoldSuppressesTouchMicroJitter() {
+        val song = songs.first() // 240_000L
+        var committed: Long? = null
+        ui.setContent {
+            GraceTheme(true) {
+                Surface(Modifier.width(360.dp)) {
+                    GraceSeekBar(song, time = { 60_000L }, seek = { committed = it })
+                }
+            }
+        }
+        val rail = ui.onNodeWithContentDescription("Playback position")
+        val observed = mutableListOf<Float>()
+        val center = Offset(rail.fetchSemanticsNode().size.width * 0.5f, rail.fetchSemanticsNode().size.height * 0.5f)
+        val jitterPx = with(ui.density) { 1.8.dp.toPx() }
+        rail.performTouchInput {
+            down(center)
+            // Simulate 120Hz capacitive touchscreen micro-jitter while holding stationary.
+            repeat(12) { step ->
+                val dx = if (step % 2 == 0) jitterPx else -jitterPx
+                moveTo(Offset(center.x + dx, center.y), delayMillis = 8L)
+            }
+        }
+        ui.waitForIdle()
+        // Measure max deviation from held center during stationary jitter.
+        val initial = rail.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
+        observed += initial
+        rail.performTouchInput {
+            moveTo(Offset(center.x + jitterPx, center.y), delayMillis = 8L)
+        }
+        ui.waitForIdle()
+        val afterPlus = rail.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
+        rail.performTouchInput {
+            moveTo(Offset(center.x - jitterPx, center.y), delayMillis = 8L)
+        }
+        ui.waitForIdle()
+        val afterMinus = rail.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
+        rail.performTouchInput { up() }
+        ui.waitForIdle()
+        val swingMs = kotlin.math.abs(afterPlus - afterMinus)
+        check(swingMs < 1f) {
+            "Held scrubber cursor vibrated by ${swingMs.toLong()}ms (plus=${afterPlus.toLong()}ms, minus=${afterMinus.toLong()}ms, committed=$committed)"
+        }
+        val released = checkNotNull(committed) { "Expected release commit near held center 120000ms, got null" }
+        check(kotlin.math.abs(released - 120_000L) < 1_000L) {
+            "Expected release commit near held center 120000ms, got $released"
+        }
+    }
+
+    @Test fun lyricsWordTapSeeksToTappedWord() {
+        val verse = Verse(
+            start = 10_000L,
+            text = "Hello wonderful world",
+            roman = "",
+            translation = "",
+            words = listOf(
+                Word(10_000L, 12_000L, "Hello", ""),
+                Word(12_000L, 14_000L, "wonderful", ""),
+                Word(14_000L, 16_000L, "world", "")
+            )
+        )
+        val annotated = verse.lyricText(null, androidx.compose.ui.graphics.Color.White)
+        check(annotated.wordStartAtOffset(0) == 10_000L)
+        check(annotated.wordStartAtOffset(7) == 12_000L)
+        check(annotated.wordStartAtOffset(18) == 14_000L)
+
+        var soughtMs: Long? = null
+        ui.setContent {
+            GraceTheme(true) {
+                Surface(Modifier.size(412.dp, 860.dp)) {
+                    LyricsContent(
+                        song = songs.first(),
+                        verses = listOf(verse),
+                        roman = false,
+                        translation = false,
+                        background = true,
+                        timeProvider = { 10_500L },
+                        offsetMs = 0,
+                        retry = {},
+                        seek = { soughtMs = it },
+                        toggleRoman = {},
+                        toggleTranslation = {},
+                        toggleBackground = {}
+                    )
+                }
+            }
+        }
+        val lineNode = ui.onNodeWithText("Hello wonderful world")
+        // Tap near the right side ("world") and verify it seeks to 14_000L, not line start 10_000L.
+        lineNode.performTouchInput { click(percentOffset(0.65f, 0.5f)) }
+        ui.waitForIdle()
+        check(soughtMs == 14_000L) {
+            "Expected tapping word 'world' to seek to 14000ms, got $soughtMs"
+        }
+    }
+
     @Test
     fun queueReorderKeyboardNavigation() {
         androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(false)

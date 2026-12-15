@@ -960,6 +960,7 @@ class Playback : MediaSessionService(), Player.Listener {
     }
 
     fun toggle() {
+        val recovering = problem.isNotEmpty() || reconnecting
         cancelAutoRetry()
         if (playing) {
             problem = ""
@@ -970,6 +971,7 @@ class Playback : MediaSessionService(), Player.Listener {
                 if (deadline in 1..SystemClock.elapsedRealtime()) sleepAfter(0)
             }
             problem = ""
+            if (recovering && ::lib.isInitialized) lib.retryArt()
             if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
             player.prepare()
             player.play()
@@ -1145,10 +1147,15 @@ class Playback : MediaSessionService(), Player.Listener {
         current = player.currentMediaItemIndex
         playing = player.playWhenReady && player.playbackState != Player.STATE_IDLE && player.playbackState != Player.STATE_ENDED && player.playerError == null
         if ((player.isPlaying || player.playbackState == Player.STATE_READY) && player.playerError == null) {
-            if (retryAttempt > 0 || reconnecting || retryNetworkCallback != null || retryJob != null) {
+            val recovered = retryAttempt > 0 || reconnecting || retryNetworkCallback != null || retryJob != null || problem.isNotEmpty()
+            if (recovered) {
                 cancelAutoRetry()
+                problem = ""
+                if (::lib.isInitialized) {
+                    lib.retryArt()
+                    song?.let { lib.prefetchCovers(listOf(it)) }
+                }
             }
-            if (problem.isNotEmpty()) problem = ""
         }
         if (events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION)) {
             resolvedDurationMs = 0L
@@ -1214,6 +1221,7 @@ class Playback : MediaSessionService(), Player.Listener {
                     retryJob = null
                     reconnecting = true
                     problem = "Reconnecting…"
+                    if (::lib.isInitialized) lib.retryArt()
                     executeAutoRetry(resumeIndex, resumePosMs)
                 }
             }

@@ -61,11 +61,37 @@ fun Cover(actions: Actions, s: Song, modifier: Modifier, width: Int = 128, radiu
 
 @Composable
 fun CoverImage(lib: Library, s: Song, width: Int = 512) {
-    val request = remember(s.cover, lib, width, s.cover in lib.pinnedCovers) { artRequest(lib, s, width) }
-    var loaded by remember(request) { mutableStateOf(false) }
-    AsyncImage(request, null, lib.images, Modifier.fillMaxSize()
-        .then(if (loaded) Modifier.background(colors.surfaceVariant) else Modifier),
-        onSuccess = { loaded = true }, contentScale = ContentScale.Fit)
+    var loaded by remember(s.cover, width) { mutableStateOf(false) }
+    var failed by remember(s.cover, width) { mutableStateOf(false) }
+    var retryKey by remember(s.cover, width) { mutableIntStateOf(0) }
+    val retryEpoch = lib.artRetryEpoch
+    var seenEpoch by remember(s.cover, width) { mutableIntStateOf(retryEpoch) }
+    LaunchedEffect(failed, retryEpoch) {
+        if (retryEpoch != seenEpoch) {
+            seenEpoch = retryEpoch
+            if (failed) {
+                failed = false
+                retryKey++
+            }
+        }
+    }
+    val request = remember(s.cover, lib, width, s.cover in lib.pinnedCovers, retryKey) {
+        artRequest(lib, s, width, retryKey)
+    }
+    AsyncImage(
+        request,
+        null,
+        lib.images,
+        Modifier.fillMaxSize().then(if (loaded) Modifier.background(colors.surfaceVariant) else Modifier),
+        onSuccess = {
+            loaded = true
+            failed = false
+        },
+        onError = {
+            failed = true
+        },
+        contentScale = ContentScale.Fit
+    )
 }
 
 @Composable
@@ -144,6 +170,40 @@ internal fun generateWaveformBars(seed: String, count: Int): FloatArray {
         val climax = 0.15f * exp(-d * d)
         val detail = (smooth[i] - 0.5f) * 0.42f
         ((phrase + climax + detail) * intro * outro).coerceIn(0.16f, 1f)
+    }
+}
+
+internal class ScrubFilter(
+    initialX: Float,
+    initialUptimeMs: Long,
+    private val holdSlopPx: Float,
+    private val settleQuietMs: Long = 75L
+) {
+    private var anchorX = initialX
+    var outputX = initialX
+        private set
+    private var moving = false
+    private var lastMoveUptimeMs = initialUptimeMs
+
+    fun update(rawX: Float, uptimeMs: Long): Float {
+        if (!moving) {
+            if (abs(rawX - anchorX) < holdSlopPx) return outputX
+            moving = true
+            outputX = rawX
+            anchorX = rawX
+            lastMoveUptimeMs = uptimeMs
+            return outputX
+        }
+        val delta = abs(rawX - outputX)
+        if (delta >= holdSlopPx * 0.35f) {
+            outputX += (rawX - outputX) * 0.72f
+            anchorX = outputX
+            lastMoveUptimeMs = uptimeMs
+        } else if (uptimeMs - lastMoveUptimeMs >= settleQuietMs) {
+            moving = false
+            anchorX = outputX
+        }
+        return outputX
     }
 }
 
@@ -261,9 +321,12 @@ fun GraceSeekBar(s: Song, time: @Composable () -> Long, seek: (Long) -> Unit) {
                 true
             }.onFocusChanged { focused = it.isFocused }.focusable().pointerInput(s.id, duration) {
                 fun at(x: Float) = (x / size.width * duration).toLong().coerceIn(0, duration)
+                val holdSlopPx = 3.dp.toPx()
                 awaitEachGesture {
                     val down = awaitFirstDown()
-                    val startPos = at(down.position.x)
+                    down.consume()
+                    val filter = ScrubFilter(down.position.x, down.uptimeMillis, holdSlopPx)
+                    val startPos = at(filter.outputX)
                     pendingSeek = null
                     drag = startPos
                     needlePosMs = startPos
@@ -271,13 +334,19 @@ fun GraceSeekBar(s: Song, time: @Composable () -> Long, seek: (Long) -> Unit) {
                         do {
                             val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
                             if (change.isConsumed) break
-                            val pos = at(change.position.x)
-                            drag = pos
-                            needlePosMs = pos
                             change.consume()
                             if (!change.pressed) {
-                                pendingSeek = pos
-                                commit(pos)
+                                val finalPos = at(filter.outputX)
+                                pendingSeek = finalPos
+                                needlePosMs = finalPos
+                                commit(finalPos)
+                            } else {
+                                val filteredX = filter.update(change.position.x, change.uptimeMillis)
+                                val pos = at(filteredX)
+                                if (pos != drag) {
+                                    drag = pos
+                                    needlePosMs = pos
+                                }
                             }
                         } while (change.pressed)
                     } finally {

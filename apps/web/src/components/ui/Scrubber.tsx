@@ -63,7 +63,15 @@ export function Scrubber({
   onChange,
   className,
 }: ScrubberProps) {
-  const pointer = useRef<{ id: number; bounds: DOMRect } | null>(null);
+  const pointer = useRef<{
+    id: number;
+    bounds: DOMRect;
+    touch: boolean;
+    anchorX: number;
+    outputX: number;
+    moving: boolean;
+    lastMoveMs: number;
+  } | null>(null);
   const pending = useRef<{
     slider: HTMLDivElement;
     targetRatio: number;
@@ -100,9 +108,40 @@ export function Scrubber({
   // timeline on each pointer move. Volume still updates the audio engine live.
   const preview = (event: PointerEvent<HTMLDivElement>, commit = false) => {
     const slider = event.currentTarget;
-    const bounds = pointer.current?.bounds ?? slider.getBoundingClientRect();
+    const active = pointer.current;
+    const bounds = active?.bounds ?? slider.getBoundingClientRect();
     if (!bounds.width) return;
-    const fraction = clamp((event.clientX - bounds.left) / bounds.width, 0, 1);
+    let clientX = event.clientX;
+    if (active && active.touch) {
+      if (commit) {
+        clientX = active.outputX;
+      } else {
+        const slop = 4;
+        const now = event.timeStamp;
+        if (!active.moving) {
+          if (Math.abs(clientX - active.anchorX) < slop) {
+            clientX = active.outputX;
+          } else {
+            active.moving = true;
+            active.outputX = clientX;
+            active.anchorX = clientX;
+            active.lastMoveMs = now;
+          }
+        } else {
+          const delta = Math.abs(clientX - active.outputX);
+          if (delta >= slop * 0.35) {
+            active.outputX += (clientX - active.outputX) * 0.72;
+            active.anchorX = active.outputX;
+            active.lastMoveMs = now;
+          } else if (now - active.lastMoveMs >= 75) {
+            active.moving = false;
+            active.anchorX = active.outputX;
+          }
+          clientX = active.outputX;
+        }
+      }
+    }
+    const fraction = clamp((clientX - bounds.left) / bounds.width, 0, 1);
     const raw = min + fraction * span;
     const percent = fraction * 100 + "%";
     if (tooltip.current && formatTooltip) {
@@ -156,7 +195,15 @@ export function Scrubber({
         if (disabled || !event.isPrimary || event.button !== 0 || pointer.current) return;
         clearPending();
         const slider = event.currentTarget;
-        pointer.current = { id: event.pointerId, bounds: slider.getBoundingClientRect() };
+        pointer.current = {
+          id: event.pointerId,
+          bounds: slider.getBoundingClientRect(),
+          touch: event.pointerType === "touch",
+          anchorX: event.clientX,
+          outputX: event.clientX,
+          moving: false,
+          lastMoveMs: event.timeStamp,
+        };
         slider.setPointerCapture(event.pointerId);
         slider.dataset.scrubbing = "";
         preview(event);

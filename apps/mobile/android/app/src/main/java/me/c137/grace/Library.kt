@@ -555,6 +555,16 @@ class Library(val app: Grace, val api: Api, val user: String) {
     var queue by mutableStateOf(prefs.getString("queue", null)?.let(::JSONObject))
     var status by mutableStateOf("")
     var syncing by mutableStateOf(false)
+    var artRetryEpoch by mutableIntStateOf(0)
+        private set
+
+    fun retryArt() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            artRetryEpoch++
+        } else {
+            scope.launch { artRetryEpoch++ }
+        }
+    }
     private val pinVersions = loadPinVersions()
     var pins by mutableStateOf(validateInitialPins())
     val transfers = mutableStateMapOf<String, String>()
@@ -720,6 +730,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
                     networkMetered = meteredNow
                     if (becameAvailable) {
                         scope.launch {
+                            retryArt()
                             if (visible) {
                                 refresh(automatic = true)
                                 if (socket == null && (!app.isNetworkMetered() || songs.isEmpty())) {

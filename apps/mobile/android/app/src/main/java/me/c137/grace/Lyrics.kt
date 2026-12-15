@@ -3,6 +3,7 @@ package me.c137.grace
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -19,6 +20,7 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -37,15 +39,26 @@ private val cjk = Regex("[\\u3040-\\u30ff\\u3400-\\u9fff\\uac00-\\ud7af]")
 
 // The server joins timed syllables with spaces. Keep the same text and metrics
 // before, during and after the highlight so a cue never rewraps the verse.
-private fun Verse.lyricText(now: Long?, accent: Color) = buildAnnotatedString {
+private const val WORD_START_TAG = "wordStart"
+
+internal fun Verse.lyricText(now: Long?, accent: Color) = buildAnnotatedString {
     if (words.isEmpty()) append(text)
     words.forEachIndexed { i, word ->
         val start = length
         append(word.text)
-        if (now != null && now >= word.start) addStyle(SpanStyle(color = accent), start, length)
+        val wordEnd = length
+        if (now != null && now >= word.start) addStyle(SpanStyle(color = accent), start, wordEnd)
         val next = words.getOrNull(i + 1)?.text
         if (next != null && !(cjk.containsMatchIn(word.text) && cjk.containsMatchIn(next))) append(" ")
+        addStringAnnotation(WORD_START_TAG, word.start.toString(), start, length)
     }
+}
+
+internal fun AnnotatedString.wordStartAtOffset(offset: Int): Long? {
+    if (isEmpty()) return null
+    val clamped = offset.coerceIn(0, lastIndex)
+    return getStringAnnotations(WORD_START_TAG, clamped, clamped)
+        .firstOrNull()?.item?.toLongOrNull()
 }
 
 @Composable
@@ -81,7 +94,7 @@ fun Lyrics(lib: Library, p: Playback) {
         offsetMs = p.lyricsOffsetMs,
         failed = failed,
         retry = { attempt++ },
-        seek = { p.player.seekTo(it) },
+        seek = p::seek,
         toggleRoman = {
             roman = !roman
             lib.prefs.edit().putBoolean("roman", roman).apply()
@@ -201,10 +214,23 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                             val now = if (active && line.words.isNotEmpty()) timeProvider() + offsetMs else null
                             val text = remember(line, now, accent) { line.lyricText(now, accent) }
                             val lineColor = if (active && line.words.isEmpty()) accent else ink
-                            Text(text, Modifier.fillMaxWidth(), color = lineColor, fontSize = if (narrow) 21.sp else 24.sp,
+                            var textLayout by remember(line) { mutableStateOf<TextLayoutResult?>(null) }
+                            val textModifier = Modifier.fillMaxWidth().let { base ->
+                                if (timed && line.words.isNotEmpty()) {
+                                    base.pointerInput(line, offsetMs) {
+                                        detectTapGestures { tapOffset ->
+                                            val charOffset = textLayout?.getOffsetForPosition(tapOffset)
+                                            val targetStart = charOffset?.let(text::wordStartAtOffset) ?: line.start
+                                            seek((targetStart - offsetMs).coerceAtLeast(0L))
+                                            follow = true
+                                        }
+                                    }
+                                } else base
+                            }
+                            Text(text, textModifier, color = lineColor, fontSize = if (narrow) 21.sp else 24.sp,
                                 fontWeight = FontWeight.Bold, lineHeight = if (narrow) 30.sp else 34.sp,
                                 letterSpacing = 0.sp, style = LocalTextStyle.current.copy(lineBreak = LineBreak.Heading),
-                                fontStyle = style, textAlign = align)
+                                fontStyle = style, textAlign = align, onTextLayout = { textLayout = it })
                             if (roman && line.roman.isNotBlank()) {
                                 Text(line.roman, Modifier.fillMaxWidth(), color = colors.onSurfaceVariant,
                                     fontSize = 15.sp, lineHeight = 22.sp, fontStyle = style, textAlign = align)

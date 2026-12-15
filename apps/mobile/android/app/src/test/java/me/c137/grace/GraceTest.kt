@@ -4242,5 +4242,38 @@ class GraceTest {
         assertTrue(barsA.contentEquals(barsA2))
         assertFalse(barsA.contentEquals(barsB))
         assertTrue(barsA.all { it in 0.16f..1f })
+
+        val filter = ScrubFilter(initialX = 200f, initialUptimeMs = 0L, holdSlopPx = 9f)
+        // Stationary capacitive jitter inside 9px deadband must not move outputX.
+        assertEquals(200f, filter.update(204f, 8L), 0.001f)
+        assertEquals(200f, filter.update(196f, 16L), 0.001f)
+        // Deliberate drag beyond deadband tracks smoothly.
+        assertEquals(230f, filter.update(230f, 24L), 0.001f)
+        val tracked = filter.update(260f, 32L)
+        assertTrue("Expected smooth tracking toward 260f, got $tracked", tracked in 248f..260f)
+        // Holding still at destination for >75ms re-engages deadband.
+        val settled = filter.update(tracked, 120L)
+        assertEquals(settled, filter.update(settled + 4f, 128L), 0.001f)
+        assertEquals(settled, filter.update(settled - 4f, 136L), 0.001f)
+    }
+
+    @Test
+    fun artRequestRetryKeyProducesDistinctCoilRequests() {
+        val lib = testLibrary()
+        try {
+            val s = testSong("t1").copy(cover = "cov123")
+            val req0 = artRequest(lib, s, 512, retryKey = 0)
+            val req0Again = artRequest(lib, s, 512, retryKey = 0)
+            val req1 = artRequest(lib, s, 512, retryKey = 1)
+            assertEquals(req0, req0Again)
+            assertNotEquals(req0, req1)
+            assertEquals(req0.memoryCacheKey, req1.memoryCacheKey)
+            assertEquals(req0.diskCacheKey, req1.diskCacheKey)
+            val before = lib.artRetryEpoch
+            lib.retryArt()
+            assertEquals(before + 1, lib.artRetryEpoch)
+        } finally {
+            lib.close()
+        }
     }
 }

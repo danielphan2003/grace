@@ -733,7 +733,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
                             retryArt()
                             if (visible) {
                                 refresh(automatic = true)
-                                if (socket == null && (!app.isNetworkMetered() || songs.isEmpty())) {
+                                if (socket == null) {
                                     startListening()
                                 }
                             }
@@ -757,7 +757,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
                         scope.launch {
                             if (visible) {
                                 refresh(automatic = true)
-                                if (socket == null && (!app.isNetworkMetered() || songs.isEmpty())) {
+                                if (socket == null) {
                                     startListening()
                                 }
                             }
@@ -2327,10 +2327,6 @@ class Library(val app: Grace, val api: Api, val user: String) {
     fun refresh() = refresh(automatic = false)
 
     internal fun refresh(automatic: Boolean) {
-        if (automatic && app.isNetworkMetered() && songs.isNotEmpty()) {
-            if (status.isEmpty()) status = "Metered network · Tap to sync"
-            return
-        }
         if (syncing) { refreshAgain = true; return }
         syncing = true
         scope.launch {
@@ -2462,7 +2458,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
                 }
                 lastSyncElapsedMs = nowElapsedMs()
                 status = ""
-                if (visible && socket == null && (!app.isNetworkMetered() || songs.isEmpty())) startListening()
+                if (visible && socket == null) startListening()
             }.onFailure { status = "Offline · Tap to retry" }
             syncing = false
             if (refreshAgain && visible) { refreshAgain = false; refresh(automatic = automatic) }
@@ -2536,7 +2532,6 @@ class Library(val app: Grace, val api: Api, val user: String) {
 
     internal fun startListening() {
         if (!visible || !networkAvailable || socket != null) return
-        if (app.isNetworkMetered() && songs.isNotEmpty()) return
         if (connectJob?.isActive == true) return
         reconnectJob?.cancel()
         reconnectJob = null
@@ -2558,7 +2553,6 @@ class Library(val app: Grace, val api: Api, val user: String) {
 
     private suspend fun listen() {
         if (!visible || !networkAvailable || socket != null) return
-        if (app.isNetworkMetered() && songs.isNotEmpty()) return
         val ticket = withContext(Dispatchers.IO) { api.call("auth/ws-ticket", JSONObject()).getString("ticket") }
         if (!visible || !networkAvailable || socket != null) return
         reconnectJob?.cancel()
@@ -2629,7 +2623,6 @@ class Library(val app: Grace, val api: Api, val user: String) {
 
     private fun scheduleReconnect() {
         if (!networkAvailable || !visible || socket != null || reconnectJob?.isActive == true || connectJob?.isActive == true) return
-        if (app.isNetworkMetered() && songs.isNotEmpty()) return
         val delayMs = jitteredReconnectDelayMs(reconnectAttempt)
         reconnectAttempt++
         reconnectJob = scope.launch {

@@ -14,6 +14,7 @@ import * as LibraryStore from "../library/LibraryStore.ts";
 import { FIXTURES_TRACKS_DIR, makeTestServicesLayer } from "../testing/app.testkit.ts";
 import * as FlacParser from "./FlacParser.ts";
 import * as LibraryScanner from "./LibraryScanner.ts";
+import * as LibraryWatcher from "./LibraryWatcher.ts";
 import * as LyricsParser from "./LyricsParser.ts";
 
 const runFfmpeg = (args: ReadonlyArray<string>): Promise<void> =>
@@ -301,4 +302,118 @@ describe("@grace/server/scanner", () => {
         }).pipe(Effect.provide(layer));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect("extracts embedded cover art from MP3 tracks and skips unchanged rescans", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-scan-mp3-cover-" });
+      const coverFixture = path.resolve(
+        import.meta.dirname,
+        "../../../../fixtures/tracks/cover.png",
+      );
+      const mp3Path = path.join(tempDir, "01-still-falling.mp3");
+
+      yield* Effect.promise(() =>
+        runFfmpeg([
+          "-v",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "sine=frequency=440:duration=2",
+          "-i",
+          coverFixture,
+          "-map",
+          "0:a",
+          "-map",
+          "1:v",
+          "-c:a",
+          "libmp3lame",
+          "-b:a",
+          "128k",
+          "-c:v",
+          "mjpeg",
+          "-disposition:v:0",
+          "attached_pic",
+          "-id3v2_version",
+          "3",
+          "-metadata",
+          "title=Still Falling for You",
+          "-metadata",
+          "artist=Ellie Goulding",
+          "-metadata",
+          "album=Still Falling for You",
+          mp3Path,
+        ]),
+      );
+
+      const layer = makeTestServicesLayer({ musicDir: tempDir });
+      yield* Effect.gen(function* () {
+        const scanner = yield* LibraryScanner.LibraryScanner;
+        const store = yield* LibraryStore.LibraryStore;
+
+        const first = yield* scanner.scanNow();
+        expect(first.scannedFiles).toBe(1);
+        expect(first.indexedTracks).toBe(1);
+        expect(first.coversExtracted).toBe(1);
+
+        const tracks = yield* store.searchTracks("Still Falling");
+        expect(tracks).toHaveLength(1);
+        const track = tracks[0];
+        expect(track?.codec).toBe("mp3");
+        expect(track?.coverHash).toBeDefined();
+        if (track?.coverHash !== undefined) {
+          const cover = yield* store.getCover(track.coverHash);
+          expect(Option.isSome(cover)).toBe(true);
+          if (Option.isSome(cover)) {
+            expect(cover.value.data.byteLength).toBeGreaterThan(0);
+          }
+        }
+
+        const second = yield* scanner.scanNow();
+        expect(second.indexedTracks).toBe(0);
+        expect(second.skippedUnchanged).toBe(1);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it("filters and debounces music directory watcher events", async () => {
+    expect(LibraryWatcher.shouldTriggerLibraryScan("Ellie/Still Falling.mp3")).toBe(true);
+    expect(LibraryWatcher.shouldTriggerLibraryScan("Artist/Album/track.ttml")).toBe(true);
+    expect(LibraryWatcher.shouldTriggerLibraryScan("Artist/Album/cover.jpg")).toBe(true);
+    expect(LibraryWatcher.shouldTriggerLibraryScan("NewAlbum")).toBe(true);
+    expect(LibraryWatcher.shouldTriggerLibraryScan(undefined)).toBe(true);
+    expect(LibraryWatcher.shouldTriggerLibraryScan("track.flac.part")).toBe(false);
+    expect(LibraryWatcher.shouldTriggerLibraryScan(".DS_Store")).toBe(false);
+    expect(LibraryWatcher.shouldTriggerLibraryScan("notes.pdf")).toBe(false);
+
+    const tempDir = NodeFS.mkdtempSync("/tmp/grace-watch-");
+    let triggers = 0;
+    let handle: LibraryWatcher.LibraryWatcherHandle | undefined;
+    const triggered = new Promise<void>((resolve) => {
+      handle = LibraryWatcher.startMusicDirWatcher({
+        dir: tempDir,
+        debounceMs: 60,
+        onTrigger: () => {
+          triggers += 1;
+          resolve();
+        },
+      });
+      expect(handle).toBeDefined();
+      const subDir = `${tempDir}/Artist`;
+      NodeFS.mkdirSync(subDir);
+      NodeFS.writeFileSync(`${subDir}/01.mp3`, "a");
+      NodeFS.writeFileSync(`${subDir}/02.mp3`, "b");
+      NodeFS.writeFileSync(`${subDir}/03.lrc`, "[00:00.00]hi");
+    });
+    try {
+      await triggered;
+      expect(triggers).toBe(1);
+    } finally {
+      handle?.close();
+      NodeFS.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

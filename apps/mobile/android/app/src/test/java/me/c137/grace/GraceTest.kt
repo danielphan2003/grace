@@ -419,7 +419,7 @@ class GraceTest {
     }
 
     @Test
-    fun meteredNetworkSkipsAutomaticRefreshWhenLibraryPopulated() {
+    fun meteredNetworkStillRunsLightweightAutomaticDeltaSync() {
         val syncCalls = AtomicInteger(0)
         server.createContext("/api/sync") { ex ->
             syncCalls.incrementAndGet()
@@ -428,7 +428,7 @@ class GraceTest {
                     listOf(
                         json(
                             "id" to "t1", "title" to "Song", "artist" to "A", "album" to "B",
-                            "coverHash" to "", "durationMs" to 1000L, "sizeBytes" to 5L,
+                            "coverHash" to "cov1", "durationMs" to 1000L, "sizeBytes" to 5L,
                             "codec" to "flac", "updatedAtMs" to 1000L
                         )
                     )
@@ -437,6 +437,21 @@ class GraceTest {
                 "cursor" to 1L,
                 "hasMore" to false
             ).toString().toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/favorites") { ex ->
+            val body = json("trackIds" to JSONArray()).toString().toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/history") { ex ->
+            val body = json("entries" to JSONArray()).toString().toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/api/queue") { ex ->
+            val body = json("trackIds" to JSONArray(), "currentIndex" to -1, "positionMs" to 0L, "isPlaying" to false, "revision" to 0L).toString().toByteArray()
             ex.sendResponseHeaders(200, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
@@ -451,8 +466,9 @@ class GraceTest {
         try {
             lib.songs = listOf(testSong("t1"))
             lib.refresh(automatic = true)
-            assertEquals(0, syncCalls.get())
-            assertTrue(lib.status.contains("Metered"))
+            awaitSync(lib)
+            assertTrue("Expected lightweight delta sync on metered cellular", syncCalls.get() >= 1)
+            assertEquals("cov1", lib.index["t1"]?.cover)
         } finally {
             lib.close()
         }
@@ -2577,15 +2593,18 @@ class GraceTest {
             assertEquals(listOf("t1", "t2", "t3"), bootstrapLib.songs.map { it.id })
             assertEquals(setOf("t1"), bootstrapLib.favorites)
 
-            // Now with songs non-empty on metered cellular, manual refresh() must sync HTTP without opening WS
+            // Now with songs non-empty on metered cellular, reactive sync opens live WebSocket too.
             bootstrapLib.visible = true
             bootstrapLib.networkAvailable = true
             wsTicketHits.set(0)
             bootstrapLib.refresh()
             awaitSync(bootstrapLib)
-            bootstrapLib.startListening()
-            assertEquals(0, wsTicketHits.get())
-            assertFalse(bootstrapLib.hasActiveConnectJob())
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (wsTicketHits.get() == 0 && System.currentTimeMillis() < deadline) {
+                shadowOf(Looper.getMainLooper()).idle()
+                delay(20L)
+            }
+            assertTrue("Expected live reactive WS to connect on metered cellular", wsTicketHits.get() >= 1)
         } finally {
             bootstrapLib.close()
         }

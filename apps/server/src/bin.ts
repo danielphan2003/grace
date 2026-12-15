@@ -6,6 +6,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Reactivity from "effect/reactivity/Reactivity";
@@ -14,6 +15,7 @@ import * as ServerConfig from "./config/ServerConfig.ts";
 import * as Main from "./Main.ts";
 import * as Sqlite from "./persistence/Sqlite.ts";
 import * as LibraryScanner from "./scanner/LibraryScanner.ts";
+import * as LibraryWatcher from "./scanner/LibraryWatcher.ts";
 import * as SyncHub from "./sync/SyncHub.ts";
 
 const bunSqliteDriver: Sqlite.SqliteDriver = {
@@ -40,7 +42,8 @@ const httpServerLayer = Layer.unwrap(
 const backgroundScanLayer = Layer.effectDiscard(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
-    if (!config.scanOnStart && config.scanIntervalSec <= 0) {
+    const watchEnabled = config.watchMusicDir !== false;
+    if (!config.scanOnStart && config.scanIntervalSec <= 0 && !watchEnabled) {
       return;
     }
     const scanner = yield* LibraryScanner.LibraryScanner;
@@ -70,12 +73,61 @@ const backgroundScanLayer = Layer.effectDiscard(
       }),
     );
 
-    const loop =
-      config.scanIntervalSec > 0
-        ? runScanOnce.pipe(Effect.repeat(Schedule.spaced(Duration.seconds(config.scanIntervalSec))))
-        : runScanOnce;
+    if (config.scanOnStart || config.scanIntervalSec > 0) {
+      const loop =
+        config.scanIntervalSec > 0
+          ? runScanOnce.pipe(
+              Effect.repeat(Schedule.spaced(Duration.seconds(config.scanIntervalSec))),
+            )
+          : runScanOnce;
+      yield* Effect.forkScoped(loop);
+    }
 
-    yield* Effect.forkScoped(loop);
+    if (watchEnabled) {
+      // Sliding queue of capacity 1 coalesces bursts of file-watcher events that arrive
+      // while a scan is already running into a single follow-up incremental scan.
+      const watchTriggers = yield* Queue.sliding<void>(1);
+      const watchErrors = yield* Queue.sliding<string>(4);
+      yield* Effect.forkScoped(
+        Queue.take(watchTriggers).pipe(Effect.andThen(runScanOnce), Effect.forever),
+      );
+      yield* Effect.forkScoped(
+        Queue.take(watchErrors).pipe(
+          Effect.flatMap((message) =>
+            Effect.logWarning("Music directory watcher error").pipe(
+              Effect.annotateLogs({ dir: config.musicDir, error: message }),
+            ),
+          ),
+          Effect.forever,
+        ),
+      );
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          LibraryWatcher.startMusicDirWatcher({
+            dir: config.musicDir,
+            debounceMs: config.watchDebounceMs ?? 2_500,
+            onTrigger: () => {
+              Queue.offerUnsafe(watchTriggers, undefined);
+            },
+            onError: (error) => {
+              Queue.offerUnsafe(watchErrors, String(error));
+            },
+          }),
+        ).pipe(
+          Effect.tap((handle) =>
+            handle !== undefined
+              ? Effect.log("Watching music directory for live library changes").pipe(
+                  Effect.annotateLogs({
+                    dir: config.musicDir,
+                    debounceMs: config.watchDebounceMs ?? 2_500,
+                  }),
+                )
+              : Effect.void,
+          ),
+        ),
+        (handle) => Effect.sync(() => handle?.close()),
+      );
+    }
   }),
 ).pipe(Layer.provide(Main.services));
 

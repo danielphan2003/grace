@@ -18,6 +18,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as AudioMuseClient from "../library/AudioMuseClient.ts";
@@ -72,8 +73,10 @@ const FOLDER_COVER_CANDIDATES: ReadonlyArray<{ readonly name: string; readonly m
   ];
 
 const FFPROBE_BIN = process.env.GRACE_FFPROBE_BIN ?? ["ff", "probe"].join("");
+const FFMPEG_BIN = process.env.GRACE_FFMPEG_BIN ?? ["ff", "mpeg"].join("");
 const FFPROBE_TIMEOUT_MS = 10_000;
 const FFPROBE_MAX_OUTPUT_BYTES = 1024 * 1024;
+const MAX_EMBEDDED_COVER_BYTES = 20 * 1024 * 1024;
 const SCAN_STAT_CONCURRENCY = 8;
 const SCAN_BATCH_SIZE = 32;
 
@@ -170,7 +173,32 @@ const findEmbeddedLyricsTag = (tags: Map<string, string>): string | undefined =>
   return undefined;
 };
 
-const parseFfprobeJson = (raw: unknown): ProbedTrackMetadata | undefined => {
+interface AttachedPictureRef {
+  readonly streamIndex: number;
+  readonly mimeType: string;
+}
+
+const pictureMimeFromCodec = (codecName: unknown): string => {
+  const name = asNonEmptyString(codecName)?.toLowerCase();
+  switch (name) {
+    case "png":
+      return "image/png";
+    case "webp":
+      return "image/webp";
+    case "gif":
+      return "image/gif";
+    case "bmp":
+      return "image/bmp";
+    default:
+      return "image/jpeg";
+  }
+};
+
+const parseFfprobeJson = (
+  raw: unknown,
+):
+  | { readonly meta: ProbedTrackMetadata; readonly attachedPic: AttachedPictureRef | undefined }
+  | undefined => {
   if (!isRecord(raw)) return undefined;
   const format = isRecord(raw.format) ? raw.format : undefined;
   const streams = Array.isArray(raw.streams) ? raw.streams : [];
@@ -181,36 +209,126 @@ const parseFfprobeJson = (raw: unknown): ProbedTrackMetadata | undefined => {
     return undefined;
   }
 
+  const pictureStream = streams.find((entry): entry is Record<string, unknown> => {
+    if (!isRecord(entry) || entry.codec_type !== "video") return false;
+    const disp = isRecord(entry.disposition) ? entry.disposition : undefined;
+    return disp?.attached_pic === 1 || disp?.attached_pic === "1";
+  });
+  const picStreamIndex =
+    pictureStream !== undefined &&
+    typeof pictureStream.index === "number" &&
+    Number.isInteger(pictureStream.index) &&
+    pictureStream.index >= 0
+      ? pictureStream.index
+      : undefined;
+  const attachedPic: AttachedPictureRef | undefined =
+    picStreamIndex !== undefined
+      ? { streamIndex: picStreamIndex, mimeType: pictureMimeFromCodec(pictureStream?.codec_name) }
+      : undefined;
+
   const tags = collectNormalizedTags([format?.tags, audioStream?.tags]);
   const formatDurationMs = parseDurationMs(format?.duration);
   const durationMs =
     formatDurationMs > 0 ? formatDurationMs : parseDurationMs(audioStream?.duration);
 
   return {
-    sampleRateHz: parsePositiveInt(audioStream?.sample_rate),
-    bitDepth:
-      parsePositiveInt(audioStream?.bits_per_raw_sample) ??
-      parsePositiveInt(audioStream?.bits_per_sample),
-    durationMs,
-    bitrateKbps: parseBitrateKbps(format?.bit_rate) ?? parseBitrateKbps(audioStream?.bit_rate),
-    title: tags.get("TITLE"),
-    artist: tags.get("ARTIST") ?? tags.get("ALBUMARTIST") ?? tags.get("ALBUM_ARTIST"),
-    album: tags.get("ALBUM"),
-    trackNumber: parsePositiveInt(tags.get("TRACK") ?? tags.get("TRACKNUMBER")),
-    discNumber: parsePositiveInt(tags.get("DISC") ?? tags.get("DISCNUMBER")),
-    replayGainTrackDb: parseReplayGainDb(tags.get("REPLAYGAIN_TRACK_GAIN")),
-    replayGainAlbumDb: parseReplayGainDb(tags.get("REPLAYGAIN_ALBUM_GAIN")),
-    replayGainTrackPeak: parseFiniteFloat(tags.get("REPLAYGAIN_TRACK_PEAK")),
-    replayGainAlbumPeak: parseFiniteFloat(tags.get("REPLAYGAIN_ALBUM_PEAK")),
-    embeddedLyrics: findEmbeddedLyricsTag(tags),
-    picture: undefined,
+    meta: {
+      sampleRateHz: parsePositiveInt(audioStream?.sample_rate),
+      bitDepth:
+        parsePositiveInt(audioStream?.bits_per_raw_sample) ??
+        parsePositiveInt(audioStream?.bits_per_sample),
+      durationMs,
+      bitrateKbps: parseBitrateKbps(format?.bit_rate) ?? parseBitrateKbps(audioStream?.bit_rate),
+      title: tags.get("TITLE"),
+      artist: tags.get("ARTIST") ?? tags.get("ALBUMARTIST") ?? tags.get("ALBUM_ARTIST"),
+      album: tags.get("ALBUM"),
+      trackNumber: parsePositiveInt(tags.get("TRACK") ?? tags.get("TRACKNUMBER")),
+      discNumber: parsePositiveInt(tags.get("DISC") ?? tags.get("DISCNUMBER")),
+      replayGainTrackDb: parseReplayGainDb(tags.get("REPLAYGAIN_TRACK_GAIN")),
+      replayGainAlbumDb: parseReplayGainDb(tags.get("REPLAYGAIN_ALBUM_GAIN")),
+      replayGainTrackPeak: parseFiniteFloat(tags.get("REPLAYGAIN_TRACK_PEAK")),
+      replayGainAlbumPeak: parseFiniteFloat(tags.get("REPLAYGAIN_ALBUM_PEAK")),
+      embeddedLyrics: findEmbeddedLyricsTag(tags),
+      picture: undefined,
+    },
+    attachedPic,
   };
 };
 
-const probeWithFfprobe = (absPath: string): Promise<ProbedTrackMetadata | undefined> =>
+const extractAttachedPicture = (
+  absPath: string,
+  ref: AttachedPictureRef,
+): Promise<FlacParser.EmbeddedPicture | undefined> =>
   CoverVariants.withFfprobePermit(
     () =>
-      new Promise<ProbedTrackMetadata | undefined>((resolve) => {
+      new Promise<FlacParser.EmbeddedPicture | undefined>((resolve) => {
+        const child = NodeChildProcess.spawn(
+          FFMPEG_BIN,
+          [
+            "-v",
+            "error",
+            "-i",
+            absPath,
+            "-map",
+            `0:${ref.streamIndex}`,
+            "-frames:v",
+            "1",
+            "-c:v",
+            "copy",
+            "-f",
+            "image2pipe",
+            "pipe:1",
+          ],
+          {
+            stdio: ["ignore", "pipe", "ignore"],
+            timeout: FFPROBE_TIMEOUT_MS,
+            killSignal: "SIGKILL",
+          },
+        );
+        const chunks: Array<Buffer> = [];
+        let totalBytes = 0;
+        let overflowed = false;
+        let settled = false;
+        const finish = (value: FlacParser.EmbeddedPicture | undefined) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        };
+        child.stdout.on("data", (chunk: Uint8Array) => {
+          if (overflowed) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (totalBytes + buf.byteLength > MAX_EMBEDDED_COVER_BYTES) {
+            overflowed = true;
+            child.kill("SIGKILL");
+            return;
+          }
+          chunks.push(buf);
+          totalBytes += buf.byteLength;
+        });
+        child.on("error", () => finish(undefined));
+        child.on("close", (code, signal) => {
+          if (code !== 0 || signal !== null || overflowed || totalBytes === 0) {
+            finish(undefined);
+            return;
+          }
+          finish({
+            mimeType: ref.mimeType,
+            data: new Uint8Array(Buffer.concat(chunks)),
+          });
+        });
+      }),
+  );
+
+const probeWithFfprobe = async (absPath: string): Promise<ProbedTrackMetadata | undefined> => {
+  const probed = await CoverVariants.withFfprobePermit(
+    () =>
+      new Promise<
+        | {
+            readonly meta: ProbedTrackMetadata;
+            readonly attachedPic: AttachedPictureRef | undefined;
+          }
+        | undefined
+      >((resolve) => {
         const child = NodeChildProcess.spawn(
           FFPROBE_BIN,
           ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", absPath],
@@ -223,7 +341,14 @@ const probeWithFfprobe = (absPath: string): Promise<ProbedTrackMetadata | undefi
         const chunks: Array<Buffer> = [];
         let totalBytes = 0;
         let settled = false;
-        const finish = (value: ProbedTrackMetadata | undefined) => {
+        const finish = (
+          value:
+            | {
+                readonly meta: ProbedTrackMetadata;
+                readonly attachedPic: AttachedPictureRef | undefined;
+              }
+            | undefined,
+        ) => {
           if (settled) return;
           settled = true;
           resolve(value);
@@ -249,6 +374,11 @@ const probeWithFfprobe = (absPath: string): Promise<ProbedTrackMetadata | undefi
         });
       }),
   );
+  if (probed === undefined) return undefined;
+  if (probed.attachedPic === undefined) return probed.meta;
+  const picture = await extractAttachedPicture(absPath, probed.attachedPic);
+  return picture !== undefined ? { ...probed.meta, picture } : probed.meta;
+};
 
 const sha256Hex = (data: string | Uint8Array): string =>
   NodeCrypto.createHash("sha256").update(data).digest("hex");
@@ -482,6 +612,7 @@ const make = Effect.gen(function* () {
       readonly sizeBytes: number;
     }>,
     hasEmbeddedPicture: boolean,
+    codec: AudioCodec,
   ): string => {
     const sidecarPart = Option.isSome(sidecarStat)
       ? `sidecar:${sidecarStat.value.format}:${sidecarStat.value.mtimeMs}:${sidecarStat.value.sizeBytes}`
@@ -492,10 +623,13 @@ const make = Effect.gen(function* () {
         : "folder:none";
     const embeddedPart = hasEmbeddedPicture ? "embedded:present" : "embedded:none";
     const digest = sha256Hex([sidecarPart, folderPart, embeddedPart].join("\0"));
-    return `${hasEmbeddedPicture ? "e1" : "e0"}:${digest}`;
+    const prefix = codec === "flac" ? "" : "v2:";
+    return `${prefix}${hasEmbeddedPicture ? "e1" : "e0"}:${digest}`;
   };
 
-  const scanNow = Effect.fn("LibraryScanner.scanNow")(function* () {
+  const scanSemaphore = yield* Semaphore.make(1);
+
+  const scanNowInner = Effect.fn("LibraryScanner.scanNow")(function* () {
     const rootDir = path.resolve(config.musicDir);
     const files = yield* collectAudioFiles(rootDir);
     const existingIndex = yield* store.listTrackIndex();
@@ -538,12 +672,13 @@ const make = Effect.gen(function* () {
       if (file === undefined || sidecarStat === undefined) continue;
       seenPaths.add(file.relPath);
       const existing = existingByPath.get(file.relPath);
+      const expectedEmbeddedPrefix = file.codec === "flac" ? "e1:" : "v2:e1:";
       if (
         existing !== undefined &&
         existing.mtimeMs === file.mtimeMs &&
         existing.sizeBytes === file.sizeBytes &&
         existing.sourceFingerprint !== undefined &&
-        existing.sourceFingerprint.startsWith("e1:")
+        existing.sourceFingerprint.startsWith(expectedEmbeddedPrefix)
       ) {
         continue;
       }
@@ -579,11 +714,18 @@ const make = Effect.gen(function* () {
         existing.sourceFingerprint !== undefined
       ) {
         let expectedFingerprint: string | undefined;
-        if (existing.sourceFingerprint.startsWith("e1:")) {
-          expectedFingerprint = buildSourceFingerprint(sidecarStat, Option.none(), true);
-        } else if (existing.sourceFingerprint.startsWith("e0:")) {
+        const embeddedPrefix = file.codec === "flac" ? "e1:" : "v2:e1:";
+        const noEmbeddedPrefix = file.codec === "flac" ? "e0:" : "v2:e0:";
+        if (existing.sourceFingerprint.startsWith(embeddedPrefix)) {
+          expectedFingerprint = buildSourceFingerprint(
+            sidecarStat,
+            Option.none(),
+            true,
+            file.codec,
+          );
+        } else if (existing.sourceFingerprint.startsWith(noEmbeddedPrefix)) {
           const folderStat = yield* getFolderCoverStat(dirPath);
-          expectedFingerprint = buildSourceFingerprint(sidecarStat, folderStat, false);
+          expectedFingerprint = buildSourceFingerprint(sidecarStat, folderStat, false, file.codec);
         }
 
         if (
@@ -654,6 +796,7 @@ const make = Effect.gen(function* () {
           sidecarStat,
           folderStat,
           hasEmbeddedPicture,
+          file.codec,
         );
 
         const trackId = deterministicTrackId(file.relPath);
@@ -846,6 +989,8 @@ const make = Effect.gen(function* () {
       syncCursor: SyncCursor.make(latestCursor),
     });
   }, scanError("LibraryScanner.scanNow"));
+
+  const scanNow = () => scanSemaphore.withPermits(1)(scanNowInner());
 
   const worker = yield* DrainableWorker.makeDrainableWorker((_trigger: "scan") =>
     scanNow().pipe(Effect.asVoid),

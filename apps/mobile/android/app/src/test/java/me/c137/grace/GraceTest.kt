@@ -4205,4 +4205,42 @@ class GraceTest {
         assertTrue("Expected negative rubberBand to preserve sign", rubberBand(-500f, 52f) in -52f..-40f)
         assertEquals(0f, rubberBand(0f, 52f))
     }
+
+    @Test
+    fun playbackErrorClassificationAndAutoRetryBackoff() {
+        val spec = androidx.media3.datasource.DataSpec(android.net.Uri.parse("https://grace.example/api/tracks/t1/stream"))
+        fun httpError(code: Int): androidx.media3.common.PlaybackException {
+            val cause = androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException(
+                code, "HTTP $code", null, emptyMap(), spec, ByteArray(0)
+            )
+            return androidx.media3.common.PlaybackException(
+                "HTTP $code", cause, androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+            )
+        }
+        val netError = androidx.media3.common.PlaybackException(
+            "Network drop", null, androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+        )
+
+        assertEquals(PlaybackErrorKind.Auth, classifyPlaybackError(httpError(401)))
+        assertEquals(PlaybackErrorKind.Auth, classifyPlaybackError(httpError(403)))
+        assertEquals(PlaybackErrorKind.Unavailable, classifyPlaybackError(httpError(404)))
+        assertEquals(PlaybackErrorKind.Unavailable, classifyPlaybackError(httpError(410)))
+        assertEquals(PlaybackErrorKind.Transient, classifyPlaybackError(httpError(502)))
+        assertEquals(PlaybackErrorKind.Transient, classifyPlaybackError(netError))
+
+        assertEquals(500L, playbackRetryDelayMs(PlaybackErrorKind.Transient, 0))
+        assertEquals(1_500L, playbackRetryDelayMs(PlaybackErrorKind.Transient, 1))
+        assertEquals(8_000L, playbackRetryDelayMs(PlaybackErrorKind.Transient, PLAYBACK_RETRY_DELAYS_MS.lastIndex))
+        assertNull(playbackRetryDelayMs(PlaybackErrorKind.Transient, PLAYBACK_RETRY_DELAYS_MS.size))
+        assertNull(playbackRetryDelayMs(PlaybackErrorKind.Auth, 0))
+        assertNull(playbackRetryDelayMs(PlaybackErrorKind.Unavailable, 0))
+
+        val barsA = generateWaveformBars("trk_1:240000", 64)
+        val barsA2 = generateWaveformBars("trk_1:240000", 64)
+        val barsB = generateWaveformBars("trk_2:240000", 64)
+        assertEquals(64, barsA.size)
+        assertTrue(barsA.contentEquals(barsA2))
+        assertFalse(barsA.contentEquals(barsB))
+        assertTrue(barsA.all { it in 0.16f..1f })
+    }
 }

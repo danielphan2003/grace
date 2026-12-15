@@ -463,7 +463,7 @@ const assertLayoutInvariants = async (
       if (!rect.width || !rect.height) continue;
       const name = el.getAttribute("aria-label") ?? el.textContent?.trim().slice(0, 24);
       if (el.closest("[inert]") || (dialog && !dialog.contains(el))) continue;
-      const extended = el.matches(".tabs button,.choices button,.artist,.format");
+      const extended = el.matches(".tabs button,.choices button,.artist");
       const targetHeight =
         rect.height + (extended ? 2 * Math.abs(parseFloat(getComputedStyle(el, ":after").top)) : 0);
       if (rect.left < -0.5 || rect.right > innerWidth + 0.5)

@@ -1,6 +1,5 @@
 import type { Track } from "@grace/contracts";
 import {
-  AudioLines,
   ChevronDown,
   ChevronUp,
   Disc3,
@@ -124,6 +123,7 @@ function Timeline({ state, track }: { state: GracePlayerState; track: Track }) {
   const clock = useSyncExternalStore(player.timeline, player.getClockSnapshot);
   const duration = (state.currentTrack && state.audio.durationMs) || track.durationMs;
   const position = state.currentTrack ? clock.positionMs : 0;
+  const codec = track.codec.trim().toUpperCase();
   return (
     <div className={state.audio.isPlaying ? "timeline playing" : "timeline"}>
       <Scrubber
@@ -131,7 +131,7 @@ function Timeline({ state, track }: { state: GracePlayerState; track: Track }) {
         max={duration}
         value={position}
         disabled={!state.currentTrack || !duration}
-        alwaysShowThumb
+        waveformSeed={`${track.id}:${duration}`}
         step={1000}
         valueText={duration ? formatDuration(position) : "--:--"}
         formatTooltip={formatDuration}
@@ -139,6 +139,7 @@ function Timeline({ state, track }: { state: GracePlayerState; track: Track }) {
       />
       <div className="times">
         <time>{formatDuration(position)}</time>
+        {codec && <span className="format">{codec}</span>}
         <time>{duration ? formatDuration(duration) : "--:--"}</time>
       </div>
     </div>
@@ -501,14 +502,6 @@ export function Listen(props: Props) {
                 <button className="artist" onClick={() => onGroup("artist", track)}>
                   <span className="truncate">{track.artist}</span>
                 </button>
-                <button
-                  className="format"
-                  aria-label="Source quality and playback"
-                  onClick={(e) => onSettings(e.currentTarget)}
-                >
-                  <AudioLines />
-                  {track.codec.toUpperCase()}
-                </button>
               </div>
             </div>
             <button
@@ -523,7 +516,7 @@ export function Listen(props: Props) {
               <MessageSquareText />
             </button>
             <button
-              className="glass fab"
+              className="icon"
               aria-label="Track actions"
               aria-haspopup="dialog"
               onClick={(e) => onSong(track, e.currentTarget)}

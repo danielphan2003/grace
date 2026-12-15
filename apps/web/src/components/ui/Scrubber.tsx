@@ -1,4 +1,5 @@
 import { useRef, type CSSProperties, type PointerEvent } from "react";
+import { generateWaveformBars } from "./waveform.ts";
 
 const cx = (...parts: ReadonlyArray<string | false | null | undefined>): string =>
   parts.filter(Boolean).join(" ");
@@ -11,6 +12,7 @@ export interface ScrubberProps {
   readonly disabled?: boolean;
   readonly cached?: boolean;
   readonly alwaysShowThumb?: boolean;
+  readonly waveformSeed?: string;
   readonly label: string;
   readonly valueText?: string;
   readonly formatTooltip?: (value: number) => string;
@@ -21,6 +23,31 @@ export interface ScrubberProps {
 const clamp = (value: number, min: number, max: number): number =>
   Math.min(max, Math.max(min, value));
 
+function buildWaveBars(waveformSeed: string) {
+  const count = 64;
+  const bars = generateWaveformBars(waveformSeed, count);
+  const width = 320;
+  const barW = 2.8;
+  const step = (width - barW) / (count - 1);
+  const baseline = 23;
+  const maxUp = 18;
+  const maxDown = 7;
+  const gap = 0.8;
+  return bars.map((amp, i) => {
+    const x = +(i * step).toFixed(2);
+    const upH = +Math.max(3, amp * maxUp).toFixed(2);
+    const downH = +Math.max(1.8, amp * maxDown).toFixed(2);
+    return {
+      x,
+      barW,
+      upY: +(baseline - upH).toFixed(2),
+      upH: +(upH - gap / 2).toFixed(2),
+      downY: +(baseline + gap / 2).toFixed(2),
+      downH,
+    };
+  });
+}
+
 export function Scrubber({
   value,
   min = 0,
@@ -29,6 +56,7 @@ export function Scrubber({
   disabled = false,
   cached = false,
   alwaysShowThumb = false,
+  waveformSeed,
   label,
   valueText,
   formatTooltip,
@@ -37,6 +65,7 @@ export function Scrubber({
 }: ScrubberProps) {
   const pointer = useRef<{ id: number; bounds: DOMRect } | null>(null);
   const tooltip = useRef<HTMLSpanElement>(null);
+  const waveBars = waveformSeed ? buildWaveBars(waveformSeed) : null;
   const safeMax = max > min ? max : min + step;
   const span = safeMax - min;
   const clampedValue = clamp(value, min, safeMax);
@@ -81,7 +110,7 @@ export function Scrubber({
       aria-valuemax={safeMax}
       aria-valuenow={clampedValue}
       aria-valuetext={valueText}
-      className={cx("scrubber", className)}
+      className={cx("scrubber", waveBars && "scrubber-waveform", className)}
       style={{ "--elapsed": ratio * 100 + "%" } as CSSProperties}
       onPointerDown={(event) => {
         if (disabled || !event.isPrimary || event.button !== 0 || pointer.current) return;
@@ -132,14 +161,57 @@ export function Scrubber({
         }
       }}
     >
-      <div className="scrubber-track" aria-hidden="true">
-        {cached && <div className="absolute inset-0 bg-current opacity-10" />}
-        <div className="scrubber-fill" />
-      </div>
+      {waveBars ? (
+        <>
+          <svg
+            className="scrubber-wave unplayed"
+            viewBox="0 0 320 34"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <g className="wave-upper">
+              {waveBars.map((b, i) => (
+                <rect key={i} x={b.x} y={b.upY} width={b.barW} height={b.upH} rx={1.4} />
+              ))}
+            </g>
+            <g className="wave-reflection">
+              {waveBars.map((b, i) => (
+                <rect key={i} x={b.x} y={b.downY} width={b.barW} height={b.downH} rx={1.4} />
+              ))}
+            </g>
+          </svg>
+          <svg
+            className="scrubber-wave played"
+            viewBox="0 0 320 34"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <g className="wave-upper">
+              {waveBars.map((b, i) => (
+                <rect key={i} x={b.x} y={b.upY} width={b.barW} height={b.upH} rx={1.4} />
+              ))}
+            </g>
+            <g className="wave-reflection">
+              {waveBars.map((b, i) => (
+                <rect key={i} x={b.x} y={b.downY} width={b.barW} height={b.downH} rx={1.4} />
+              ))}
+            </g>
+          </svg>
+        </>
+      ) : (
+        <div className="scrubber-track" aria-hidden="true">
+          {cached && <div className="absolute inset-0 bg-current opacity-10" />}
+          <div className="scrubber-fill" />
+        </div>
+      )}
       {!disabled && (
         <span
           aria-hidden="true"
-          className={cx("scrubber-thumb", alwaysShowThumb && "visible-thumb")}
+          className={cx(
+            "scrubber-thumb",
+            waveBars && "wave-thumb",
+            alwaysShowThumb && !waveBars && "visible-thumb",
+          )}
         />
       )}
       {formatTooltip && !disabled && (

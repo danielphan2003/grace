@@ -15,10 +15,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.*
@@ -29,8 +31,10 @@ import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.layout.*
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.*
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.util.lerp
@@ -100,6 +104,49 @@ fun rememberPositionState(p: Playback, interval: Long = 1000L, verses: List<Vers
 fun position(p: Playback, interval: Long = 1000L, verses: List<Verse> = emptyList(), offsetMs: Int = 0): Long =
     rememberPositionState(p, interval, verses, offsetMs).value
 
+internal fun generateWaveformBars(seed: String, count: Int): FloatArray {
+    if (count <= 0) return FloatArray(0)
+    var h = 0x811c9dc5.toInt()
+    for (ch in seed) {
+        h = (h xor ch.code) * 0x01000193
+    }
+    var state = if (h == 0) 0x9e3779b9.toInt() else h
+    fun nextFloat(): Float {
+        state = state xor (state shl 13)
+        state = state xor (state ushr 17)
+        state = state xor (state shl 5)
+        return ((state ushr 1) and 0x7fffffff).toFloat() / 0x7fffffff.toFloat()
+    }
+    val phase1 = nextFloat() * 6.2831855f
+    val phase2 = nextFloat() * 6.2831855f
+    val phase3 = nextFloat() * 6.2831855f
+    val peakCenter = 0.56f + nextFloat() * 0.18f
+    val raw = FloatArray(count) { nextFloat() }
+    val smooth = FloatArray(count) { i ->
+        val a = raw[(i - 1).coerceAtLeast(0)]
+        val b = raw[i]
+        val c = raw[(i + 1).coerceAtMost(count - 1)]
+        a * 0.25f + b * 0.50f + c * 0.25f
+    }
+    fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+    return FloatArray(count) { i ->
+        val t = if (count == 1) 0.5f else i.toFloat() / (count - 1).toFloat()
+        val intro = 0.34f + 0.66f * smoothstep(0f, 0.09f, t)
+        val outro = 0.30f + 0.70f * smoothstep(1f, 0.89f, t)
+        val phrase = 0.54f +
+            0.20f * kotlin.math.sin(t * 13.2f + phase1) +
+            0.13f * kotlin.math.sin(t * 27.6f + phase2) +
+            0.07f * kotlin.math.cos(t * 43.0f + phase3)
+        val d = (t - peakCenter) / 0.22f
+        val climax = 0.15f * exp(-d * d)
+        val detail = (smooth[i] - 0.5f) * 0.42f
+        ((phrase + climax + detail) * intro * outro).coerceIn(0.16f, 1f)
+    }
+}
+
 @Composable
 fun GraceSeekBar(s: Song, time: @Composable () -> Long, seek: (Long) -> Unit) {
     val knownDuration = s.duration > 0L
@@ -108,17 +155,73 @@ fun GraceSeekBar(s: Song, time: @Composable () -> Long, seek: (Long) -> Unit) {
     var focused by remember { mutableStateOf(false) }
     val current = time()
     val shown = if (knownDuration) (drag ?: current.coerceIn(0, duration)) else current.coerceAtLeast(0L)
-    val indicator by animateDpAsState(if (drag == null) 22.dp else 26.dp)
+    val dragLift by animateFloatAsState(
+        if (drag != null) 1f else 0f,
+        spring(dampingRatio = 0.75f, stiffness = 560f),
+        label = "Waveform scrub lift"
+    )
     val accent = colors.primary
     val dark = colors.background.luminance() < 0.5f
-    val base = colors.onSurface.copy(alpha = if (dark) 0.5f else 0.58f)
+    val unplayedBar = colors.onSurface.copy(alpha = if (dark) 0.32f else 0.34f)
+    val unplayedReflection = colors.onSurface.copy(alpha = if (dark) 0.12f else 0.13f)
+    val playedReflection = accent.copy(alpha = if (dark) 0.38f else 0.36f)
     val commit by rememberUpdatedState(seek)
+    val codec = s.quality.substringBefore(" · ").trim()
+    val waveformSeed = "${s.id}:${s.duration}"
     Box(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().padding(top = 34.dp),
-            horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            val style = TextStyle(fontSize = 12.sp, fontFeatureSettings = "tnum", color = colors.onSurfaceVariant)
-            Text(if (knownDuration) clock(shown) else if (current > 0L) clock(current) else "--:--", style = style)
-            Text(durationLabel(s.duration), style = style)
+        Box(
+            Modifier.fillMaxWidth().padding(top = 38.dp).heightIn(min = 24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            val style = TextStyle(
+                fontSize = 12.sp,
+                lineHeight = 14.sp,
+                fontWeight = FontWeight.Medium,
+                fontFeatureSettings = "tnum",
+                color = colors.onSurfaceVariant,
+                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                lineHeightStyle = LineHeightStyle(
+                    alignment = LineHeightStyle.Alignment.Center,
+                    trim = LineHeightStyle.Trim.Both
+                )
+            )
+            Text(
+                if (knownDuration) clock(shown) else if (current > 0L) clock(current) else "--:--",
+                Modifier.align(Alignment.CenterStart),
+                style = style
+            )
+            if (codec.isNotEmpty()) {
+                Box(
+                    Modifier
+                        .align(Alignment.Center)
+                        .background(
+                            if (dark) Color.Black.copy(alpha = 0.22f)
+                            else colors.onSurface.copy(alpha = 0.06f),
+                            RoundedCornerShape(8.dp)
+                        )
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        codec,
+                        maxLines = 1,
+                        softWrap = false,
+                        style = TextStyle(
+                            fontSize = 12.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            letterSpacing = 0.25.sp,
+                            color = colors.onSurfaceVariant,
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            lineHeightStyle = LineHeightStyle(
+                                alignment = LineHeightStyle.Alignment.Center,
+                                trim = LineHeightStyle.Trim.Both
+                            )
+                        )
+                    )
+                }
+            }
+            Text(durationLabel(s.duration), Modifier.align(Alignment.CenterEnd), style = style)
         }
         val railBase = Modifier.fillMaxWidth().height(48.dp).semantics {
             contentDescription = "Playback position"
@@ -163,34 +266,81 @@ fun GraceSeekBar(s: Song, time: @Composable () -> Long, seek: (Long) -> Unit) {
         } else {
             railBase
         }
+        var cachedCount by remember(waveformSeed) { mutableIntStateOf(0) }
+        var cachedBars by remember(waveformSeed) { mutableStateOf(FloatArray(0)) }
         Canvas(railModifier) {
-            val x = if (knownDuration) shown.toFloat() / duration * size.width else 0f
-            val railY = 18.dp.toPx()
+            val x = if (knownDuration) (shown.toFloat() / duration * size.width).coerceIn(0f, size.width) else 0f
+            val baselineY = 23.dp.toPx()
+            val barWidth = 2.75.dp.toPx()
+            val minGap = 2.0.dp.toPx()
+            val count = ((size.width + minGap) / (barWidth + minGap)).toInt().coerceIn(32, 84)
+            val bars = if (cachedCount == count) cachedBars else {
+                generateWaveformBars(waveformSeed, count).also {
+                    cachedCount = count
+                    cachedBars = it
+                }
+            }
+            val step = if (count > 1) (size.width - barWidth) / (count - 1) else 0f
+            val maxUp = 17.5.dp.toPx()
+            val maxDown = 6.8.dp.toPx()
+            val minUp = 3.0.dp.toPx()
+            val minDown = 1.6.dp.toPx()
+            val radius = CornerRadius(barWidth / 2f, barWidth / 2f)
+            val mirrorGap = 0.75.dp.toPx()
+
             if (focused && knownDuration) {
                 drawRoundRect(
                     color = accent,
                     topLeft = Offset(1.dp.toPx(), 1.dp.toPx()),
-                    size = Size(size.width - 2.dp.toPx(), 22.dp.toPx()),
-                    cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
+                    size = Size(size.width - 2.dp.toPx(), 32.dp.toPx()),
+                    cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
                     style = Stroke(width = 2.dp.toPx())
                 )
             }
-            val right = (x + 6.dp.toPx()).coerceAtMost(size.width)
-            drawLine(base, Offset(right, railY), Offset(size.width, railY), 4.dp.toPx(), StrokeCap.Round)
-            if (knownDuration) {
-                val end = (x - 6.dp.toPx()).coerceAtLeast(0f)
-                val wave = Path().apply {
-                    moveTo(0f, railY)
-                    var px = 0f
-                    while (px < end) {
-                        px = minOf(px + 1.dp.toPx(), end)
-                        lineTo(px, railY + 2.6.dp.toPx() * kotlin.math.sin(px / 3.dp.toPx()))
-                    }
+
+            fun drawBars(topColor: Color, reflectionColor: Color) {
+                for (i in bars.indices) {
+                    val left = i * step
+                    val cx = left + barWidth / 2f
+                    val boost = if (dragLift > 0.01f && knownDuration) {
+                        val dist = (cx - x) / (step * 3.6f).coerceAtLeast(1f)
+                        1f + dragLift * 0.24f * exp(-dist * dist)
+                    } else 1f
+                    val amp = bars[i]
+                    val upH = (amp * maxUp * boost).coerceIn(minUp, maxUp * 1.18f)
+                    val downH = (amp * maxDown * (1f + dragLift * 0.12f)).coerceAtLeast(minDown)
+                    drawRoundRect(
+                        color = topColor,
+                        topLeft = Offset(left, baselineY - upH),
+                        size = Size(barWidth, upH - mirrorGap / 2f),
+                        cornerRadius = radius
+                    )
+                    drawRoundRect(
+                        color = reflectionColor,
+                        topLeft = Offset(left, baselineY + mirrorGap / 2f),
+                        size = Size(barWidth, downH),
+                        cornerRadius = radius
+                    )
                 }
-                drawPath(wave, accent, style = Stroke(3.dp.toPx(), cap = StrokeCap.Round))
-                val w = 5.dp.toPx()
-                drawRoundRect(accent, Offset((x - w / 2).coerceIn(0f, (size.width - w).coerceAtLeast(0f)),
-                    railY - indicator.toPx() / 2), Size(w, indicator.toPx()), CornerRadius(w))
+            }
+
+            drawBars(unplayedBar, unplayedReflection)
+            if (knownDuration && x > 0f) {
+                clipRect(left = 0f, top = 0f, right = x, bottom = size.height) {
+                    drawBars(accent, playedReflection)
+                }
+            }
+            if (knownDuration && dragLift > 0.02f) {
+                val needleW = (2.6.dp + 0.6.dp * dragLift).toPx()
+                val needleTop = baselineY - maxUp - 2.dp.toPx()
+                val needleHeight = maxUp + maxDown + 4.dp.toPx()
+                val needleX = (x - needleW / 2f).coerceIn(0f, (size.width - needleW).coerceAtLeast(0f))
+                drawRoundRect(
+                    color = accent.copy(alpha = (0.95f * dragLift).coerceIn(0f, 1f)),
+                    topLeft = Offset(needleX, needleTop),
+                    size = Size(needleW, needleHeight),
+                    cornerRadius = CornerRadius(needleW / 2f, needleW / 2f)
+                )
             }
         }
     }
@@ -638,8 +788,7 @@ private fun CoverCarousel(
     state: ScreenState,
     song: Song,
     actions: Actions,
-    side: Dp,
-    short: Boolean,
+    artSize: Dp,
     hideCover: Boolean,
     sheet: LayoutCoordinates?,
     onArtBounds: (Rect) -> Unit,
@@ -707,11 +856,17 @@ private fun CoverCarousel(
             ),
         contentAlignment = Alignment.Center
     ) {
-        val artBoxModifier = if (short) {
-            Modifier.size(160.dp)
-        } else {
-            Modifier.padding(horizontal = side).fillMaxWidth().aspectRatio(1f)
-        }
+        val dark = colors.background.luminance() < 0.5f
+        val artShape = RoundedCornerShape(22.dp)
+        val artFrame = Modifier
+            .shadow(
+                elevation = if (dark) 16.dp else 12.dp,
+                shape = artShape,
+                ambientColor = Color.Black.copy(alpha = if (dark) 0.45f else 0.24f),
+                spotColor = Color.Black.copy(alpha = if (dark) 0.50f else 0.26f)
+            )
+            .border(1.dp, colors.onSurface.copy(alpha = if (dark) 0.10f else 0.14f), artShape)
+        val artBoxModifier = Modifier.size(artSize)
         val px = offset.pixels
 
         if (!hideCover && prevSong != null && px > 1f) {
@@ -725,7 +880,7 @@ private fun CoverCarousel(
                     alpha = .55f + .45f * reveal
                 }
             ) {
-                Cover(actions, prevSong, Modifier.fillMaxSize(), width = 512, radius = 20.dp)
+                Cover(actions, prevSong, Modifier.fillMaxSize().then(artFrame), width = 512, radius = 22.dp)
             }
         }
         if (!hideCover && nextSong != null && px < -1f) {
@@ -739,7 +894,7 @@ private fun CoverCarousel(
                     alpha = .55f + .45f * reveal
                 }
             ) {
-                Cover(actions, nextSong, Modifier.fillMaxSize(), width = 512, radius = 20.dp)
+                Cover(actions, nextSong, Modifier.fillMaxSize().then(artFrame), width = 512, radius = 22.dp)
             }
         }
 
@@ -762,7 +917,7 @@ private fun CoverCarousel(
                 }
                 .testTag("album-art")
         ) {
-            Cover(actions, song, Modifier.fillMaxSize(), width = 512, radius = 20.dp)
+            Cover(actions, song, Modifier.fillMaxSize().then(artFrame), width = 512, radius = 22.dp)
         }
     }
 }
@@ -787,14 +942,27 @@ private fun CoverScreen(
     BoxWithConstraints(Modifier.fillMaxSize().onPlaced { sheet = it }.testTag("cover")) {
         val compact = maxHeight < 690.dp || maxWidth < 355.dp
         val scaled = LocalDensity.current.fontScale > 1.15f
-        val side = (maxWidth * .0645f).coerceIn(16.dp, 32.dp)
+        val side = (maxWidth * .05f).coerceIn(16.dp, 28.dp)
+        val artSide = (maxWidth * .038f).coerceIn(12.dp, 20.dp)
+        val short = maxHeight < 490.dp
+        val controlsReserve = when {
+            scaled -> 440.dp
+            compact -> 372.dp
+            else -> 418.dp
+        }
+        val artSize = if (short) 160.dp else minOf(
+            maxWidth - artSide * 2,
+            (maxHeight - controlsReserve).coerceAtLeast(168.dp)
+        )
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = (progress() / .24f).coerceAtMost(1f) }.backdrop(haze)) {
             Haze(strong = true)
         }
-        val short = maxHeight < 490.dp
-        Column(Modifier.fillMaxSize().then(if (short) Modifier.verticalScroll(rememberScrollState()) else Modifier)) {
+        Column(
+            Modifier.fillMaxSize().then(if (short) Modifier.verticalScroll(rememberScrollState()) else Modifier),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
             Box(fade) { SheetHandle() }
-            Row(Modifier.fillMaxWidth().then(fade).heightIn(min = if (compact) ControlSize else 56.dp)
+            Row(Modifier.fillMaxWidth().then(fade).heightIn(min = if (compact) ControlSize else 50.dp)
                 .padding(horizontal = side - 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Glyph(Icons.Rounded.KeyboardArrowDown, "Minimize player") { change(PlayerPage.Mini) }
                 Row(Modifier.weight(1f).heightIn(min = 48.dp).clickable(role = Role.Button,
@@ -810,64 +978,116 @@ private fun CoverScreen(
                         .background(colors.primary, CircleShape))
                 }
             }
-            Column(Modifier.fillMaxWidth().then(if (short) Modifier else Modifier.weight(1f)),
-                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                CoverCarousel(
-                    state = state,
-                    song = song,
-                    actions = actions,
-                    side = side,
-                    short = short,
-                    hideCover = hideHeroCover,
-                    sheet = sheet,
-                    onArtBounds = onArtBounds,
-                    modifier = if (short) Modifier else Modifier.weight(1f, fill = false)
-                )
-                Spacer(Modifier.height(if (compact) 14.dp else 24.dp))
-                Row(
-                    Modifier.fillMaxWidth().then(fade).padding(horizontal = side),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Column(Modifier.weight(1f).padding(end = 4.dp)) {
-                        val titleSize = if (scaled || compact || song.title.length > 12) 21 else 30
-                        Text(song.title, fontSize = titleSize.sp, lineHeight = (titleSize + 6).sp,
-                            fontWeight = FontWeight.Bold, letterSpacing = (-.8).sp, maxLines = if (scaled) 3 else 2,
-                            overflow = TextOverflow.Ellipsis)
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(song.artist, Modifier.weight(1f, false), color = colors.onSurfaceVariant,
-                                fontSize = 16.sp, lineHeight = 22.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (song.quality.isNotBlank()) Text(" · ${song.quality.substringBefore(" · ")}",
-                                color = colors.primary, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1,
-                                overflow = TextOverflow.Ellipsis)
+            CoverCarousel(
+                state = state,
+                song = song,
+                actions = actions,
+                artSize = artSize,
+                hideCover = hideHeroCover,
+                sheet = sheet,
+                onArtBounds = onArtBounds,
+                modifier = Modifier.height(artSize + 20.dp)
+            )
+            if (short) {
+                Spacer(Modifier.height(10.dp))
+            } else {
+                Spacer(Modifier.weight(0.28f).defaultMinSize(minHeight = if (compact) 6.dp else 14.dp))
+            }
+            Row(
+                Modifier.fillMaxWidth().then(fade).padding(horizontal = side),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Column(Modifier.weight(1f).padding(end = 4.dp)) {
+                    val titleSize = if (scaled || compact || song.title.length > 12) 21 else 30
+                    Text(song.title, fontSize = titleSize.sp, lineHeight = (titleSize + 6).sp,
+                        fontWeight = FontWeight.Bold, letterSpacing = (-.8).sp, maxLines = if (scaled) 3 else 2,
+                        overflow = TextOverflow.Ellipsis)
+                    Text(song.artist, color = colors.onSurfaceVariant,
+                        fontSize = 16.sp, lineHeight = 22.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                FavoriteHeartButton(
+                    favorite = favorite,
+                    label = if (favorite) "Remove from favorites" else "Add to favorites",
+                    prominent = false
+                ) { actions.star(song.id) }
+                Glyph(Icons.Rounded.Lyrics, "Lyrics", colors.onSurfaceVariant) { change(PlayerPage.Lyrics) }
+                Glyph(Icons.Rounded.MoreHoriz, "Track actions", colors.onSurfaceVariant) { show(Panel.Track(song)) }
+            }
+            if (short) {
+                Spacer(Modifier.height(8.dp))
+            } else {
+                Spacer(Modifier.weight(0.32f).defaultMinSize(minHeight = if (compact) 8.dp else 16.dp))
+            }
+            Column(Modifier.fillMaxWidth().then(fade),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                if (state.problem.isNotBlank()) {
+                    if (state.reconnecting) {
+                        Row(
+                            Modifier
+                                .padding(horizontal = side, vertical = 4.dp)
+                                .clip(CircleShape)
+                                .background(colors.onSurface.copy(alpha = 0.08f))
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                Modifier.size(12.dp),
+                                color = colors.onSurfaceVariant,
+                                strokeWidth = 1.6.dp
+                            )
+                            Text(
+                                state.problem,
+                                color = colors.onSurfaceVariant,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else {
+                        Row(
+                            Modifier
+                                .padding(horizontal = side)
+                                .heightIn(min = ControlSize)
+                                .clip(CircleShape)
+                                .clickable(role = Role.Button, onClickLabel = "Retry playback") { actions.toggle() }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Rounded.Refresh, null, Modifier.size(15.dp), tint = colors.primary)
+                            Text(
+                                "${state.problem} · Retry",
+                                color = colors.primary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
-                    FavoriteHeartButton(
-                        favorite = favorite,
-                        label = if (favorite) "Remove from favorites" else "Add to favorites",
-                        prominent = true
-                    ) { actions.star(song.id) }
-                    Glyph(Icons.Rounded.Lyrics, "Lyrics", colors.onSurfaceVariant) { change(PlayerPage.Lyrics) }
-                    Glass(Modifier.size(48.dp), 16.dp, source = haze) {
-                        Glyph(Icons.Rounded.MoreHoriz, "Track actions") { show(Panel.Track(song)) }
-                    }
                 }
-            }
-            Column(Modifier.fillMaxWidth().then(fade).padding(top = if (compact) 8.dp else 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally) {
-                if (state.problem.isNotBlank()) Text(state.problem, color = colors.error,
-                    modifier = Modifier.padding(horizontal = side), maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Box(Modifier.padding(horizontal = side)) { GraceSeekBar(song, time, actions.seek) }
-                Spacer(Modifier.height(if (compact) 10.dp else 18.dp))
-                Transport(state, actions, side, haze)
-                Spacer(Modifier.height(if (compact) 10.dp else 22.dp))
-                Row(Modifier.clip(CircleShape).clickable(role = Role.Button) { change(PlayerPage.Queue) }
-                    .heightIn(min = 48.dp).padding(horizontal = 24.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.KeyboardArrowUp, null, Modifier.size(ActionIconSize), tint = colors.onSurfaceVariant)
-                    Text("Up next", Modifier.padding(start = 6.dp), color = colors.onSurfaceVariant,
-                        fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                }
+            }
+            if (short) {
+                Spacer(Modifier.height(10.dp))
+            } else {
+                Spacer(Modifier.weight(0.35f).defaultMinSize(minHeight = if (compact) 10.dp else 20.dp))
+            }
+            Box(Modifier.fillMaxWidth().then(fade)) { Transport(state, actions, side, haze) }
+            if (short) {
+                Spacer(Modifier.height(10.dp))
+            } else {
+                Spacer(Modifier.weight(0.45f).defaultMinSize(minHeight = if (compact) 6.dp else 20.dp))
+            }
+            Row(Modifier.then(fade).clip(CircleShape).clickable(role = Role.Button) { change(PlayerPage.Queue) }
+                .heightIn(min = 48.dp).padding(horizontal = 24.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.KeyboardArrowUp, null, Modifier.size(ActionIconSize), tint = colors.onSurfaceVariant)
+                Text("Up next", Modifier.padding(start = 6.dp), color = colors.onSurfaceVariant,
+                    fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             }
         }
     }

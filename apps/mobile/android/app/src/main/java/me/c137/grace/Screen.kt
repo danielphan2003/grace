@@ -27,7 +27,7 @@ data class ScreenState(
     val offlineProgress: OfflineProgress = OfflineProgress(),
     val activeGainDb: Double? = null, val lyricsOffsetMs: Int = 0, val resolvedDurationMs: Long = 0L,
     val shuffled: Boolean = false, val repeatMode: Int = Player.REPEAT_MODE_OFF,
-    val memories: List<Memory> = emptyList()
+    val memories: List<Memory> = emptyList(), val reconnecting: Boolean = false
 ) {
     val song get() = queue.getOrNull(current)?.let {
         if (it.duration > 0L || resolvedDurationMs <= 0L) it else it.copy(duration = resolvedDurationMs)
@@ -79,7 +79,7 @@ fun Route(lib: Library, p: Playback, nav: NavHostController, route: String, deta
         offlinePolicy = lib.offlinePolicy, offlineProgress = lib.offlineProgress,
         activeGainDb = p.activeGainDb(), lyricsOffsetMs = p.lyricsOffsetMs,
         resolvedDurationMs = p.resolvedDurationMs, shuffled = p.shuffled, repeatMode = repeatMode,
-        memories = lib.memories
+        memories = lib.memories, reconnecting = p.reconnecting
     )
     val actions = remember(lib, p, nav, back) {
         Actions(

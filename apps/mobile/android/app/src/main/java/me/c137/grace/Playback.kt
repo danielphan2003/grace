@@ -9,6 +9,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.*
 import androidx.compose.runtime.*
@@ -63,6 +66,27 @@ internal fun resolveRestoredSleep(mode: Int, deadlineMs: Long, nowMs: Long): Sle
     else -> SleepRestore(0, 0L)
 }
 
+internal enum class PlaybackErrorKind { Transient, Auth, Unavailable }
+
+internal val PLAYBACK_RETRY_DELAYS_MS = longArrayOf(500L, 1_500L, 3_000L, 5_000L, 8_000L)
+
+internal fun classifyPlaybackError(error: PlaybackException): PlaybackErrorKind {
+    if (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
+        val httpCode = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+        return when (httpCode) {
+            401, 403 -> PlaybackErrorKind.Auth
+            404, 410 -> PlaybackErrorKind.Unavailable
+            else -> PlaybackErrorKind.Transient
+        }
+    }
+    return PlaybackErrorKind.Transient
+}
+
+internal fun playbackRetryDelayMs(kind: PlaybackErrorKind, attempt: Int): Long? =
+    if (kind == PlaybackErrorKind.Transient && attempt in PLAYBACK_RETRY_DELAYS_MS.indices) {
+        PLAYBACK_RETRY_DELAYS_MS[attempt]
+    } else null
+
 class Playback : MediaSessionService(), Player.Listener {
     inner class Local : Binder() { val service get() = this@Playback }
     private val binder = Local()
@@ -71,6 +95,11 @@ class Playback : MediaSessionService(), Player.Listener {
     private val favoriteCommand = SessionCommand("me.c137.grace.TOGGLE_FAVORITE", Bundle.EMPTY)
     private var favoriteJob: Job? = null
     private var prewarmJob: Job? = null
+    private var retryJob: Job? = null
+    private var retryAttempt = 0
+    private var retryResumeIndex = -1
+    private var retryResumePosMs = 0L
+    private var retryNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var cache: SimpleCache? = null
     private var cacheFactory: CacheDataSource.Factory? = null
     private val attachMutex = Mutex()
@@ -83,6 +112,7 @@ class Playback : MediaSessionService(), Player.Listener {
     var resolvedDurationMs by mutableLongStateOf(0L)
     var seekEpoch by mutableIntStateOf(0)
     var problem by mutableStateOf("")
+    var reconnecting by mutableStateOf(false)
     var speed by mutableFloatStateOf(1f)
     var gain by mutableStateOf("Track")
     var sleep by mutableIntStateOf(0)
@@ -153,10 +183,12 @@ class Playback : MediaSessionService(), Player.Listener {
     }
 
     fun clearQueue() {
+        cancelAutoRetry()
         originalOrder = null
         queue = emptyList()
         current = -1
         playing = false
+        problem = ""
         resolvedDurationMs = 0L
         clearedExplicitly = true
         prewarmJob?.cancel()
@@ -831,6 +863,7 @@ class Playback : MediaSessionService(), Player.Listener {
 
     fun load(list: List<Song>, index: Int, position: Long = 0, play: Boolean = true) {
         if (index !in list.indices) return
+        cancelAutoRetry()
         originalOrder = null
         clearedExplicitly = false
         problem = ""
@@ -920,7 +953,11 @@ class Playback : MediaSessionService(), Player.Listener {
     }
 
     fun toggle() {
-        if (playing) player.pause() else {
+        cancelAutoRetry()
+        if (playing) {
+            problem = ""
+            player.pause()
+        } else {
             if (sleep > 0) {
                 val deadline = lib.prefs.getLong("sleep_deadline", 0L)
                 if (deadline in 1..SystemClock.elapsedRealtime()) sleepAfter(0)
@@ -935,6 +972,7 @@ class Playback : MediaSessionService(), Player.Listener {
 
     fun go(index: Int) {
         if (index !in queue.indices) return
+        cancelAutoRetry()
         problem = ""
         current = index
         playing = true
@@ -1099,6 +1137,12 @@ class Playback : MediaSessionService(), Player.Listener {
         if (events.contains(Player.EVENT_POSITION_DISCONTINUITY)) seekEpoch++
         current = player.currentMediaItemIndex
         playing = player.playWhenReady && player.playbackState != Player.STATE_IDLE && player.playbackState != Player.STATE_ENDED && player.playerError == null
+        if ((player.isPlaying || player.playbackState == Player.STATE_READY) && player.playerError == null) {
+            if (retryAttempt > 0 || reconnecting || retryNetworkCallback != null || retryJob != null) {
+                cancelAutoRetry()
+            }
+            if (problem.isNotEmpty()) problem = ""
+        }
         if (events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION)) {
             resolvedDurationMs = 0L
             this.player.volume = song?.volume(gain) ?: 1f
@@ -1127,7 +1171,115 @@ class Playback : MediaSessionService(), Player.Listener {
         }
     }
 
-    override fun onPlayerError(error: PlaybackException) { problem = "Playback interrupted · Tap play to retry" }
+    private fun hasInternetConnection(): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return true
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun unregisterRetryNetworkCallback() {
+        val cb = retryNetworkCallback ?: return
+        retryNetworkCallback = null
+        runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+    }
+
+    private fun cancelAutoRetry() {
+        retryJob?.cancel()
+        retryJob = null
+        retryAttempt = 0
+        retryResumeIndex = -1
+        retryResumePosMs = 0L
+        reconnecting = false
+        unregisterRetryNetworkCallback()
+    }
+
+    private fun waitForNetworkAndRetry(resumeIndex: Int, resumePosMs: Long) {
+        if (retryNetworkCallback != null) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val self = this
+                scope.launch {
+                    if (retryNetworkCallback !== self) return@launch
+                    unregisterRetryNetworkCallback()
+                    retryAttempt = 0
+                    retryJob?.cancel()
+                    retryJob = null
+                    reconnecting = true
+                    problem = "Reconnecting…"
+                    executeAutoRetry(resumeIndex, resumePosMs)
+                }
+            }
+        }
+        retryNetworkCallback = cb
+        runCatching { cm.registerDefaultNetworkCallback(cb) }.onFailure {
+            retryNetworkCallback = null
+        }
+    }
+
+    private fun executeAutoRetry(resumeIndex: Int, resumePosMs: Long) {
+        if (!ready || queue.isEmpty() || resumeIndex !in queue.indices) {
+            cancelAutoRetry()
+            return
+        }
+        if (resumeIndex == current && resumePosMs > 0L) {
+            player.seekTo(resumeIndex, resumePosMs)
+        }
+        player.prepare()
+        player.play()
+    }
+
+    override fun onPlayerError(error: PlaybackException) {
+        retryJob?.cancel()
+        retryJob = null
+        val kind = classifyPlaybackError(error)
+        if (kind == PlaybackErrorKind.Auth) {
+            cancelAutoRetry()
+            problem = "Session expired"
+            return
+        }
+        if (kind == PlaybackErrorKind.Unavailable) {
+            cancelAutoRetry()
+            problem = "Track unavailable"
+            return
+        }
+        if (!ready || queue.isEmpty() || current !in queue.indices) {
+            cancelAutoRetry()
+            return
+        }
+        val resumeIndex = current
+        val resumePosMs = player.currentPosition.coerceAtLeast(0L).let { pos ->
+            if (pos > 0L) pos else retryResumePosMs
+        }
+        retryResumeIndex = resumeIndex
+        retryResumePosMs = resumePosMs
+
+        val activeSong = queue.getOrNull(resumeIndex)
+        val pinnedLocally = activeSong != null && activeSong.id in lib.pins && lib.file(activeSong.id).isFile
+        if (!pinnedLocally && !hasInternetConnection()) {
+            reconnecting = true
+            problem = "Waiting for connection…"
+            waitForNetworkAndRetry(resumeIndex, resumePosMs)
+            return
+        }
+
+        val delayMs = playbackRetryDelayMs(kind, retryAttempt)
+        if (delayMs != null) {
+            val attempt = retryAttempt++
+            reconnecting = true
+            // Attempt 0 (500 ms) recovers silently so brief Wi-Fi/5G handoffs feel seamless.
+            problem = if (attempt == 0) "" else "Reconnecting…"
+            retryJob = scope.launch {
+                delay(delayMs)
+                retryJob = null
+                executeAutoRetry(resumeIndex, resumePosMs)
+            }
+        } else {
+            reconnecting = false
+            problem = "Connection lost"
+            waitForNetworkAndRetry(resumeIndex, resumePosMs)
+        }
+    }
 
     fun changeGain(value: String) {
         gain = value
@@ -1272,6 +1424,7 @@ class Playback : MediaSessionService(), Player.Listener {
 
     fun releasePlayer() {
         if (session == null) return
+        cancelAutoRetry()
         favoriteJob?.cancel()
         favoriteJob = null
         prewarmJob?.cancel()

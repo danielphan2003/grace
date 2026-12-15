@@ -229,15 +229,14 @@ const parseFfprobeJson = (
       : undefined;
 
   const tags = collectNormalizedTags([format?.tags, audioStream?.tags]);
-  const rawArtistValues = [tags.get("ARTIST"), tags.get("ARTISTS")].filter(
-    (v): v is string => v !== undefined,
-  );
+  const primaryArtistTag = tags.get("ARTISTS") ?? tags.get("ARTIST");
+  const fallbackAlbumArtist = tags.get("ALBUMARTIST") ?? tags.get("ALBUM_ARTIST");
   const artists = FlacParser.normalizeArtists(
-    rawArtistValues.length > 0
-      ? rawArtistValues
-      : [tags.get("ALBUMARTIST"), tags.get("ALBUM_ARTIST")].filter(
-          (v): v is string => v !== undefined,
-        ),
+    primaryArtistTag !== undefined
+      ? [primaryArtistTag]
+      : fallbackAlbumArtist !== undefined
+        ? [fallbackAlbumArtist]
+        : [],
   );
   const formatDurationMs = parseDurationMs(format?.duration);
   const durationMs =
@@ -470,19 +469,18 @@ const probeWithMediabunny = async (
     const bitrateKbps =
       durationMs > 0 && sizeBytes > 0 ? Math.round((sizeBytes * 8) / durationMs) : undefined;
     const embeddedLyrics = asNonEmptyString(tags.lyrics) ?? findEmbeddedLyricsTag(rawTags);
-    const rawArtistValues = [
-      asNonEmptyString(tags.artist),
-      rawTags.get("ARTIST"),
-      rawTags.get("ARTISTS"),
-    ].filter((v): v is string => v !== undefined);
+    const primaryArtistTag =
+      rawTags.get("ARTISTS") ?? asNonEmptyString(tags.artist) ?? rawTags.get("ARTIST");
+    const fallbackAlbumArtist =
+      asNonEmptyString(tags.albumArtist) ??
+      rawTags.get("ALBUMARTIST") ??
+      rawTags.get("ALBUM_ARTIST");
     const artists = FlacParser.normalizeArtists(
-      rawArtistValues.length > 0
-        ? rawArtistValues
-        : [
-            asNonEmptyString(tags.albumArtist),
-            rawTags.get("ALBUMARTIST"),
-            rawTags.get("ALBUM_ARTIST"),
-          ].filter((v): v is string => v !== undefined),
+      primaryArtistTag !== undefined
+        ? [primaryArtistTag]
+        : fallbackAlbumArtist !== undefined
+          ? [fallbackAlbumArtist]
+          : [],
     );
 
     return {
@@ -788,7 +786,7 @@ const make = Effect.gen(function* () {
         : "folder:none";
     const embeddedPart = hasEmbeddedPicture ? "embedded:present" : "embedded:none";
     const digest = sha256Hex([sidecarPart, folderPart, embeddedPart].join("\0"));
-    const prefix = "v3:";
+    const prefix = "v4:";
     return `${prefix}${hasEmbeddedPicture ? "e1" : "e0"}:${digest}`;
   };
 
@@ -846,8 +844,8 @@ const make = Effect.gen(function* () {
         existing.sourceFingerprint !== undefined
       ) {
         let expectedFingerprint: string | undefined;
-        const embeddedPrefix = "v3:e1:";
-        const noEmbeddedPrefix = "v3:e0:";
+        const embeddedPrefix = "v4:e1:";
+        const noEmbeddedPrefix = "v4:e0:";
         if (existing.sourceFingerprint.startsWith(embeddedPrefix)) {
           expectedFingerprint = buildSourceFingerprint(sidecarStat, Option.none(), true);
         } else if (existing.sourceFingerprint.startsWith(noEmbeddedPrefix)) {

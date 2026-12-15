@@ -664,6 +664,7 @@ describe("@grace/server/scanner", () => {
         const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-scan-artists-" });
         const collabPath = path.join(tempDir, "01-save-your-tears.mp3");
         const commaPath = path.join(tempDir, "02-earfquake.flac");
+        const mbPath = path.join(tempDir, "03-best-lover.flac");
 
         yield* Effect.promise(() =>
           Promise.all([
@@ -703,6 +704,26 @@ describe("@grace/server/scanner", () => {
               "album=IGOR",
               commaPath,
             ]),
+            runFfmpeg([
+              "-v",
+              "error",
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              "sine=frequency=600:duration=1",
+              "-c:a",
+              "flac",
+              "-metadata",
+              "title=Best Lover",
+              "-metadata",
+              "artist=88rising & BIBI",
+              "-metadata",
+              "artists=88rising;BIBI",
+              "-metadata",
+              "album=Head In The Clouds",
+              mbPath,
+            ]),
           ]),
         );
 
@@ -712,7 +733,7 @@ describe("@grace/server/scanner", () => {
           const store = yield* LibraryStore.LibraryStore;
 
           const result = yield* scanner.scanNow();
-          expect(result.indexedTracks).toBe(2);
+          expect(result.indexedTracks).toBe(3);
 
           const [collab] = yield* store.searchTracks("Save Your Tears");
           expect(collab?.artist).toBe("The Weeknd, Ariana Grande");
@@ -722,9 +743,15 @@ describe("@grace/server/scanner", () => {
           expect(comma?.artist).toBe("Tyler, The Creator");
           expect(comma?.artists).toEqual(["Tyler, The Creator"]);
 
+          const [mb] = yield* store.searchTracks("Best Lover");
+          expect(mb?.artist).toBe("88rising, BIBI");
+          expect(mb?.artists).toEqual(["88rising", "BIBI"]);
+
           const artists = yield* store.listArtists();
           expect(artists.map((entry) => entry.name)).toEqual([
+            "88rising",
             "Ariana Grande",
+            "BIBI",
             "The Weeknd",
             "Tyler, The Creator",
           ]);

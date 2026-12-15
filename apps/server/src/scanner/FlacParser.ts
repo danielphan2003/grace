@@ -196,11 +196,13 @@ export const parseFlacMetadata = (bytes: Uint8Array): FlacMetadata | undefined =
     if (isLast) break;
   }
 
-  const rawArtistValues = [...(multiTags.get("ARTIST") ?? []), ...(multiTags.get("ARTISTS") ?? [])];
+  const pluralArtists = multiTags.get("ARTISTS") ?? [];
+  const singularArtists = multiTags.get("ARTIST") ?? [];
+  const rawArtistValues = pluralArtists.length > 0 ? pluralArtists : singularArtists;
   const artists = normalizeArtists(
     rawArtistValues.length > 0
       ? rawArtistValues
-      : [...(multiTags.get("ALBUMARTIST") ?? []), ...(multiTags.get("ALBUM_ARTIST") ?? [])],
+      : (multiTags.get("ALBUMARTIST") ?? multiTags.get("ALBUM_ARTIST") ?? []),
   );
 
   return {

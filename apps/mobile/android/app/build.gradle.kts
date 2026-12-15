@@ -10,8 +10,8 @@ android {
         applicationId = "me.c137.grace"
         minSdk = 28
         targetSdk = 37
-        versionCode = 26121507
-        versionName = "0.3.8"
+        versionCode = 26121508
+        versionName = "0.3.9"
         ndk { abiFilters += providers.gradleProperty("graceAbi").getOrElse("arm64-v8a") }
     }
     buildFeatures { compose = true }

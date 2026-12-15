@@ -432,7 +432,7 @@ const subsonicRoutes = Effect.gen(function* () {
       wrapperKey === "similarSongs" ? "getSimilarSongs" : "getSimilarSongs2",
       (params, request, format) =>
         Effect.gen(function* () {
-          yield* auth.authenticateSubsonicParams(params);
+          const user = yield* auth.authenticateSubsonicParams(params);
           const id = params.get("id")?.trim();
           if (id === undefined || id.length === 0) {
             return yield* subsonicError(request, 10, "Missing required parameter: id", format);
@@ -443,7 +443,7 @@ const subsonicRoutes = Effect.gen(function* () {
           }
           const countRaw = Number.parseInt(params.get("count") ?? "25", 10);
           const count = Number.isFinite(countRaw) ? countRaw : 25;
-          const result = yield* audioMuse.similarTracks(found.value, count);
+          const result = yield* audioMuse.similarTracks(found.value, count, user.id);
           return yield* subsonicOk(
             request,
             {
@@ -474,12 +474,45 @@ const subsonicRoutes = Effect.gen(function* () {
     }),
   );
 
+  const musicFolders = handle("getMusicFolders", (params, request, format) =>
+    Effect.gen(function* () {
+      yield* auth.authenticateSubsonicParams(params);
+      return yield* subsonicOk(
+        request,
+        {
+          musicFolders: {
+            musicFolder: [{ id: 1, name: "Music" }],
+          },
+        },
+        format,
+      );
+    }),
+  );
+
+  const playlists = handle("getPlaylists", (params, request, format) =>
+    Effect.gen(function* () {
+      yield* auth.authenticateSubsonicParams(params);
+      return yield* subsonicOk(
+        request,
+        {
+          playlists: {
+            playlist: [],
+          },
+        },
+        format,
+      );
+    }),
+  );
+
   const search3 = handle("search3", (params, request, format) =>
     Effect.gen(function* () {
       yield* auth.authenticateSubsonicParams(params);
       const query = params.get("query") ?? "";
-      const songCount = Number.parseInt(params.get("songCount") ?? "20", 10);
-      const tracks = yield* store.searchTracks(query, Number.isFinite(songCount) ? songCount : 20);
+      const parsedCount = Number.parseInt(params.get("songCount") ?? "20", 10);
+      const parsedOffset = Number.parseInt(params.get("songOffset") ?? "0", 10);
+      const songCount = Number.isFinite(parsedCount) ? Math.max(0, parsedCount) : 20;
+      const songOffset = Number.isFinite(parsedOffset) ? Math.max(0, parsedOffset) : 0;
+      const tracks = songCount === 0 ? [] : yield* store.searchTracks(query, songCount, songOffset);
       return yield* subsonicOk(
         request,
         {
@@ -719,7 +752,7 @@ const subsonicRoutes = Effect.gen(function* () {
               positionMs: 0,
               ...(playedAtMs !== undefined ? { playedAtMs } : {}),
             },
-            { preservePosition: true },
+            { preservePosition: true, source: "subsonic" },
           );
           yield* hub.publishHistory(user.id, recorded.entry);
         }
@@ -741,6 +774,8 @@ const subsonicRoutes = Effect.gen(function* () {
     ["ping", ping],
     ["getOpenSubsonicExtensions", extensions],
     ["getLicense", license],
+    ["getMusicFolders", musicFolders],
+    ["getPlaylists", playlists],
     ["getArtists", artists],
     ["getAlbumList2", albumList2],
     ["getAlbum", getAlbum],

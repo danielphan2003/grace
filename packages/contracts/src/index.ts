@@ -270,6 +270,68 @@ export const RecordPlayInput = Schema.Struct({
 });
 export interface RecordPlayInput extends Schema.Schema.Type<typeof RecordPlayInput> {}
 
+export const ListeningStatsRange = Schema.Literals(["7d", "30d", "90d", "365d", "all"]);
+export type ListeningStatsRange = typeof ListeningStatsRange.Type;
+
+export const PlayEventSource = Schema.Literals(["grace", "subsonic", "backfill"]);
+export type PlayEventSource = typeof PlayEventSource.Type;
+
+export const TopTrackStat = Schema.Struct({
+  trackId: Schema.optionalKey(TrackId),
+  title: Schema.String,
+  artist: Schema.String,
+  album: Schema.String,
+  coverHash: Schema.optionalKey(Schema.String),
+  playCount: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(1))),
+  durationMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+});
+export interface TopTrackStat extends Schema.Schema.Type<typeof TopTrackStat> {}
+
+export const TopArtistStat = Schema.Struct({
+  artist: Schema.String,
+  coverHash: Schema.optionalKey(Schema.String),
+  playCount: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(1))),
+  durationMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  uniqueTracks: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(1))),
+});
+export interface TopArtistStat extends Schema.Schema.Type<typeof TopArtistStat> {}
+
+export const TopAlbumStat = Schema.Struct({
+  album: Schema.String,
+  artist: Schema.String,
+  coverHash: Schema.optionalKey(Schema.String),
+  playCount: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(1))),
+  durationMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+});
+export interface TopAlbumStat extends Schema.Schema.Type<typeof TopAlbumStat> {}
+
+export const PlayEventEntry = Schema.Struct({
+  id: Schema.Int,
+  trackId: Schema.optionalKey(TrackId),
+  title: Schema.String,
+  artist: Schema.String,
+  album: Schema.String,
+  coverHash: Schema.optionalKey(Schema.String),
+  playedAtMs: Schema.Int,
+  durationMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  source: PlayEventSource,
+});
+export interface PlayEventEntry extends Schema.Schema.Type<typeof PlayEventEntry> {}
+
+export const ListeningStatsResponse = Schema.Struct({
+  range: ListeningStatsRange,
+  totalPlays: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  totalDurationMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  uniqueTracks: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  uniqueArtists: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  streakDays: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  topTracks: Schema.Array(TopTrackStat),
+  topArtists: Schema.Array(TopArtistStat),
+  topAlbums: Schema.Array(TopAlbumStat),
+  recentPlays: Schema.Array(PlayEventEntry),
+});
+export interface ListeningStatsResponse extends Schema.Schema.Type<typeof ListeningStatsResponse> {}
+
 export const FavoriteMutation = Schema.TaggedUnion({
   SetFavorite: {
     trackId: TrackId,
@@ -427,6 +489,7 @@ export const decodeScanSummary = Schema.decodeUnknownEffect(ScanSummary);
 export const decodeSyncDeltaResponse = Schema.decodeUnknownEffect(SyncDeltaResponse);
 export const decodeRecordPlayInput = Schema.decodeUnknownEffect(RecordPlayInput);
 export const decodeListeningHistoryResponse = Schema.decodeUnknownEffect(ListeningHistoryResponse);
+export const decodeListeningStatsResponse = Schema.decodeUnknownEffect(ListeningStatsResponse);
 export const decodeFavoriteMutation = Schema.decodeUnknownEffect(FavoriteMutation);
 export const decodeQueueMutation = Schema.decodeUnknownEffect(QueueMutation);
 export const decodeSyncMutation = Schema.decodeUnknownEffect(SyncMutation);

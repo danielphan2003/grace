@@ -2,12 +2,16 @@ import {
   AudioCodec,
   LibraryStats,
   ListeningHistoryEntry,
+  type ListeningStatsRange,
+  ListeningStatsResponse,
   LyricsDocument,
   LyricsFormat,
   MemoryId,
   MusicMemory,
   type MutationEnvelope,
   MutationReceipt,
+  PlayEventEntry,
+  PlayEventSource,
   PlaybackQueueState,
   PlaybackQueueStatePatch,
   type RecordPlayInput,
@@ -15,6 +19,9 @@ import {
   SyncDeltaResponse,
   SyncEvent,
   SyncEventsResponse,
+  TopAlbumStat,
+  TopArtistStat,
+  TopTrackStat,
   Track,
   TrackId,
   type UpdatePlaybackQueueInput,
@@ -123,6 +130,14 @@ export interface MobileAuthCodeRecord {
 
 export interface RecordPlayOptions {
   readonly preservePosition?: boolean | undefined;
+  readonly source?: PlayEventSource | undefined;
+}
+
+export interface UserTasteProfile {
+  readonly favoriteTrackIds: ReadonlySet<string>;
+  readonly trackPlayCounts: ReadonlyMap<string, number>;
+  readonly artistPlayCounts: ReadonlyMap<string, number>;
+  readonly recentlyPlayedTrackIds: ReadonlySet<string>;
 }
 
 export interface AppliedMutationResult {
@@ -140,6 +155,7 @@ export class LibraryStore extends Context.Service<
     readonly searchTracks: (
       query: string,
       limit?: number,
+      offset?: number,
     ) => Effect.Effect<ReadonlyArray<Track>, LibraryStoreError>;
     readonly getTrack: (id: TrackId) => Effect.Effect<Option.Option<Track>, LibraryStoreError>;
     readonly getTracksByIds: (
@@ -280,6 +296,19 @@ export class LibraryStore extends Context.Service<
       userId: UserId,
       limit?: number,
     ) => Effect.Effect<ReadonlyArray<ListeningHistoryEntry>, LibraryStoreError>;
+    readonly getListeningStats: (
+      userId: UserId,
+      range?: ListeningStatsRange,
+      tzOffsetMin?: number,
+    ) => Effect.Effect<ListeningStatsResponse, LibraryStoreError>;
+    readonly exportPlayEvents: (
+      userId: UserId,
+      limit?: number,
+    ) => Effect.Effect<ReadonlyArray<PlayEventEntry>, LibraryStoreError>;
+    readonly getUserTasteProfile: (
+      userId: UserId,
+      recentWindowMs?: number,
+    ) => Effect.Effect<UserTasteProfile, LibraryStoreError>;
     readonly applyMutation: (
       userId: UserId,
       envelope: MutationEnvelope,
@@ -512,6 +541,61 @@ const HistoryRow = Schema.Struct({
   play_count: Schema.Int,
 });
 const decodeHistoryRows = Schema.decodeUnknownEffect(Schema.Array(HistoryRow));
+
+const PlayStatsTotalsRow = Schema.Struct({
+  total_plays: Schema.Int,
+  total_duration_ms: Schema.Int,
+  unique_tracks: Schema.Int,
+  unique_artists: Schema.Int,
+});
+const decodePlayStatsTotalsRows = Schema.decodeUnknownEffect(Schema.Array(PlayStatsTotalsRow));
+
+const TopTrackRow = Schema.Struct({
+  track_id: Schema.NullOr(Schema.String),
+  title: Schema.String,
+  artist: Schema.String,
+  album: Schema.String,
+  cover_hash: Schema.NullOr(Schema.String),
+  play_count: Schema.Int,
+  duration_ms: Schema.Int,
+});
+const decodeTopTrackRows = Schema.decodeUnknownEffect(Schema.Array(TopTrackRow));
+
+const TopArtistRow = Schema.Struct({
+  artist: Schema.String,
+  cover_hash: Schema.NullOr(Schema.String),
+  play_count: Schema.Int,
+  duration_ms: Schema.Int,
+  unique_tracks: Schema.Int,
+});
+const decodeTopArtistRows = Schema.decodeUnknownEffect(Schema.Array(TopArtistRow));
+
+const TopAlbumRow = Schema.Struct({
+  album: Schema.String,
+  artist: Schema.String,
+  cover_hash: Schema.NullOr(Schema.String),
+  play_count: Schema.Int,
+  duration_ms: Schema.Int,
+});
+const decodeTopAlbumRows = Schema.decodeUnknownEffect(Schema.Array(TopAlbumRow));
+
+const PlayEventRow = Schema.Struct({
+  id: Schema.Int,
+  track_id: Schema.NullOr(Schema.String),
+  title: Schema.String,
+  artist: Schema.String,
+  album: Schema.String,
+  cover_hash: Schema.NullOr(Schema.String),
+  played_at_ms: Schema.Int,
+  duration_ms: Schema.Int,
+  source: PlayEventSource,
+});
+const decodePlayEventRows = Schema.decodeUnknownEffect(Schema.Array(PlayEventRow));
+
+const DayBucketRow = Schema.Struct({
+  day_bucket: Schema.Int,
+});
+const decodeDayBucketRows = Schema.decodeUnknownEffect(Schema.Array(DayBucketRow));
 
 const AppliedMutationRow = Schema.Struct({
   result_cursor: Schema.Int,
@@ -768,15 +852,17 @@ const make = Effect.gen(function* () {
   const searchTracks = Effect.fn("LibraryStore.searchTracks")(function* (
     query: string,
     limit = 50,
+    offset = 0,
   ) {
-    const clampedLimit = Math.max(1, Math.min(limit, 200));
+    const clampedLimit = Math.max(1, Math.min(limit, 500));
+    const safeOffset = Math.max(0, Math.floor(offset));
     const ftsQuery = SearchText.buildFtsPrefixQuery(query);
     const rows =
       ftsQuery.length === 0
         ? yield* reader
             .unsafe(
-              `SELECT ${TRACK_COLUMNS} FROM tracks ORDER BY artist ASC, album ASC, disc_number ASC, track_number ASC, title ASC LIMIT ?`,
-              [clampedLimit],
+              `SELECT ${TRACK_COLUMNS} FROM tracks ORDER BY artist ASC, album ASC, disc_number ASC, track_number ASC, title ASC LIMIT ? OFFSET ?`,
+              [clampedLimit, safeOffset],
             )
             .pipe(Effect.flatMap(decodeTrackRows))
         : yield* reader`
@@ -792,6 +878,7 @@ const make = Effect.gen(function* () {
                 WHERE tracks_fts MATCH ${ftsQuery}
                 ORDER BY rank ASC
                 LIMIT ${clampedLimit}
+                OFFSET ${safeOffset}
               ) m
               JOIN tracks t ON t.rowid = m.rowid
               ORDER BY m.rank ASC, t.title ASC
@@ -1814,6 +1901,30 @@ const make = Effect.gen(function* () {
     );
   }, storeError("LibraryStore.consumeWsTicket"));
 
+  const insertPlayEventTx = Effect.fnUntraced(function* (
+    userId: UserId,
+    trackId: TrackId,
+    playedAtMs: number,
+    positionMs: number,
+    source: PlayEventSource,
+  ) {
+    yield* writer`
+      INSERT INTO play_events (
+        user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+      )
+      SELECT
+        ${userId},
+        ${trackId},
+        COALESCE((SELECT title FROM tracks WHERE id = ${trackId} LIMIT 1), ''),
+        COALESCE((SELECT artist FROM tracks WHERE id = ${trackId} LIMIT 1), ''),
+        COALESCE((SELECT album FROM tracks WHERE id = ${trackId} LIMIT 1), ''),
+        COALESCE((SELECT duration_ms FROM tracks WHERE id = ${trackId} LIMIT 1), 0),
+        ${playedAtMs},
+        ${positionMs},
+        ${source}
+    `;
+  });
+
   const recordPlay = Effect.fn("LibraryStore.recordPlay")(function* (
     userId: UserId,
     input: RecordPlayInput,
@@ -1823,6 +1934,7 @@ const make = Effect.gen(function* () {
     const playedAtMs = input.playedAtMs ?? now;
     const safePositionMs = Math.max(0, Math.floor(input.positionMs));
     const preservePosition = options?.preservePosition === true;
+    const source: PlayEventSource = options?.source ?? "grace";
     const result = yield* writer.withTransaction(
       Effect.gen(function* () {
         const rows = preservePosition
@@ -1858,6 +1970,7 @@ const make = Effect.gen(function* () {
                 play_count = listening_history.play_count + 1
               RETURNING track_id, last_played_at_ms, last_position_ms, play_count
             `.pipe(Effect.flatMap(decodeHistoryRows));
+        yield* insertPlayEventTx(userId, input.trackId, playedAtMs, safePositionMs, source);
         const row = rows[0];
         const entry = ListeningHistoryEntry.make({
           trackId: TrackId.make(row?.track_id ?? input.trackId),
@@ -1899,6 +2012,270 @@ const make = Effect.gen(function* () {
       }),
     );
   }, storeError("LibraryStore.listHistory"));
+
+  const getListeningStats = Effect.fn("LibraryStore.getListeningStats")(function* (
+    userId: UserId,
+    range: ListeningStatsRange = "30d",
+    tzOffsetMin = 0,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const dayMs = 86_400_000;
+    const sinceMs =
+      range === "7d"
+        ? now - 7 * dayMs
+        : range === "30d"
+          ? now - 30 * dayMs
+          : range === "90d"
+            ? now - 90 * dayMs
+            : range === "365d"
+              ? now - 365 * dayMs
+              : 0;
+    const clampedTzMin = Math.max(-840, Math.min(840, Math.trunc(tzOffsetMin)));
+    const tzOffsetMs = clampedTzMin * 60_000;
+
+    const totalsRows = yield* reader`
+      SELECT
+        COUNT(*) AS total_plays,
+        COALESCE(SUM(duration_ms), 0) AS total_duration_ms,
+        COUNT(DISTINCT COALESCE(track_id, artist || char(0) || title)) AS unique_tracks,
+        COUNT(DISTINCT CASE WHEN TRIM(artist) <> '' THEN LOWER(TRIM(artist)) END) AS unique_artists
+      FROM play_events
+      WHERE user_id = ${userId} AND played_at_ms >= ${sinceMs}
+    `.pipe(Effect.flatMap(decodePlayStatsTotalsRows));
+    const totals = totalsRows[0];
+
+    const topTrackRows = yield* reader`
+      SELECT
+        p.track_id,
+        COALESCE(t.title, p.title) AS title,
+        COALESCE(t.artist, p.artist) AS artist,
+        COALESCE(t.album, p.album) AS album,
+        t.cover_hash,
+        COUNT(*) AS play_count,
+        COALESCE(SUM(p.duration_ms), 0) AS duration_ms
+      FROM play_events p
+      LEFT JOIN tracks t ON t.id = p.track_id
+      WHERE p.user_id = ${userId} AND p.played_at_ms >= ${sinceMs}
+      GROUP BY COALESCE(p.track_id, p.artist || char(0) || p.title)
+      ORDER BY play_count DESC, duration_ms DESC, title ASC
+      LIMIT 10
+    `.pipe(Effect.flatMap(decodeTopTrackRows));
+
+    const topArtistRows = yield* reader`
+      SELECT
+        COALESCE(t.artist, p.artist) AS artist,
+        a.cover_hash,
+        COUNT(*) AS play_count,
+        COALESCE(SUM(p.duration_ms), 0) AS duration_ms,
+        COUNT(DISTINCT COALESCE(p.track_id, p.title)) AS unique_tracks
+      FROM play_events p
+      LEFT JOIN tracks t ON t.id = p.track_id
+      LEFT JOIN artist_summary a ON a.artist = COALESCE(t.artist, p.artist)
+      WHERE p.user_id = ${userId}
+        AND p.played_at_ms >= ${sinceMs}
+        AND TRIM(COALESCE(t.artist, p.artist)) <> ''
+      GROUP BY COALESCE(t.artist, p.artist)
+      ORDER BY play_count DESC, duration_ms DESC, artist ASC
+      LIMIT 10
+    `.pipe(Effect.flatMap(decodeTopArtistRows));
+
+    const topAlbumRows = yield* reader`
+      SELECT
+        COALESCE(t.album, p.album) AS album,
+        COALESCE(t.artist, p.artist) AS artist,
+        a.cover_hash,
+        COUNT(*) AS play_count,
+        COALESCE(SUM(p.duration_ms), 0) AS duration_ms
+      FROM play_events p
+      LEFT JOIN tracks t ON t.id = p.track_id
+      LEFT JOIN album_summary a
+        ON a.artist = COALESCE(t.artist, p.artist)
+        AND a.album = COALESCE(t.album, p.album)
+      WHERE p.user_id = ${userId}
+        AND p.played_at_ms >= ${sinceMs}
+        AND TRIM(COALESCE(t.album, p.album)) <> ''
+      GROUP BY COALESCE(t.artist, p.artist), COALESCE(t.album, p.album)
+      ORDER BY play_count DESC, duration_ms DESC, album ASC
+      LIMIT 10
+    `.pipe(Effect.flatMap(decodeTopAlbumRows));
+
+    const recentRows = yield* reader`
+      SELECT
+        p.id,
+        p.track_id,
+        COALESCE(t.title, p.title) AS title,
+        COALESCE(t.artist, p.artist) AS artist,
+        COALESCE(t.album, p.album) AS album,
+        t.cover_hash,
+        p.played_at_ms,
+        p.duration_ms,
+        p.source
+      FROM play_events p
+      LEFT JOIN tracks t ON t.id = p.track_id
+      WHERE p.user_id = ${userId} AND p.played_at_ms >= ${sinceMs}
+      ORDER BY p.played_at_ms DESC, p.id DESC
+      LIMIT 25
+    `.pipe(Effect.flatMap(decodePlayEventRows));
+
+    const dayRows = yield* reader`
+      SELECT DISTINCT CAST((played_at_ms + ${tzOffsetMs}) / ${dayMs} AS INTEGER) AS day_bucket
+      FROM play_events
+      WHERE user_id = ${userId} AND played_at_ms > 0
+      ORDER BY day_bucket DESC
+      LIMIT 366
+    `.pipe(Effect.flatMap(decodeDayBucketRows));
+
+    const todayBucket = Math.floor((now + tzOffsetMs) / dayMs);
+    let streakDays = 0;
+    const latestBucket = dayRows[0]?.day_bucket;
+    if (latestBucket !== undefined && latestBucket >= todayBucket - 1) {
+      let expected = latestBucket;
+      for (const row of dayRows) {
+        if (row.day_bucket === expected) {
+          streakDays += 1;
+          expected -= 1;
+        } else if (row.day_bucket < expected) {
+          break;
+        }
+      }
+    }
+
+    return ListeningStatsResponse.make({
+      range,
+      totalPlays: totals?.total_plays ?? 0,
+      totalDurationMs: totals?.total_duration_ms ?? 0,
+      uniqueTracks: totals?.unique_tracks ?? 0,
+      uniqueArtists: totals?.unique_artists ?? 0,
+      streakDays,
+      topTracks: topTrackRows.map((row) =>
+        TopTrackStat.make({
+          ...(row.track_id !== null ? { trackId: TrackId.make(row.track_id) } : {}),
+          title: row.title,
+          artist: row.artist,
+          album: row.album,
+          ...(row.cover_hash !== null ? { coverHash: row.cover_hash } : {}),
+          playCount: row.play_count,
+          durationMs: row.duration_ms,
+        }),
+      ),
+      topArtists: topArtistRows.map((row) =>
+        TopArtistStat.make({
+          artist: row.artist,
+          ...(row.cover_hash !== null ? { coverHash: row.cover_hash } : {}),
+          playCount: row.play_count,
+          durationMs: row.duration_ms,
+          uniqueTracks: row.unique_tracks,
+        }),
+      ),
+      topAlbums: topAlbumRows.map((row) =>
+        TopAlbumStat.make({
+          album: row.album,
+          artist: row.artist,
+          ...(row.cover_hash !== null ? { coverHash: row.cover_hash } : {}),
+          playCount: row.play_count,
+          durationMs: row.duration_ms,
+        }),
+      ),
+      recentPlays: recentRows.map((row) =>
+        PlayEventEntry.make({
+          id: row.id,
+          ...(row.track_id !== null ? { trackId: TrackId.make(row.track_id) } : {}),
+          title: row.title,
+          artist: row.artist,
+          album: row.album,
+          ...(row.cover_hash !== null ? { coverHash: row.cover_hash } : {}),
+          playedAtMs: row.played_at_ms,
+          durationMs: row.duration_ms,
+          source: row.source,
+        }),
+      ),
+    });
+  }, storeError("LibraryStore.getListeningStats"));
+
+  const getUserTasteProfile = Effect.fn("LibraryStore.getUserTasteProfile")(function* (
+    userId: UserId,
+    recentWindowMs = 6 * 3_600_000,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const recentCutoffMs = now - Math.max(0, recentWindowMs);
+
+    const favRows = yield* reader<{ readonly track_id: string }>`
+      SELECT track_id FROM favorite_tracks WHERE user_id = ${userId}
+    `;
+    const histRows = yield* reader<{
+      readonly track_id: string;
+      readonly play_count: number;
+      readonly artist: string | null;
+    }>`
+      SELECT h.track_id, h.play_count, t.artist
+      FROM listening_history h
+      LEFT JOIN tracks t ON t.id = h.track_id
+      WHERE h.user_id = ${userId} AND h.play_count > 0
+    `;
+    const recentRows = yield* reader<{ readonly track_id: string }>`
+      SELECT DISTINCT track_id
+      FROM play_events
+      WHERE user_id = ${userId}
+        AND track_id IS NOT NULL
+        AND played_at_ms >= ${recentCutoffMs}
+    `;
+
+    const favoriteTrackIds = new Set(favRows.map((row) => row.track_id));
+    const trackPlayCounts = new Map<string, number>();
+    const artistPlayCounts = new Map<string, number>();
+    for (const row of histRows) {
+      trackPlayCounts.set(row.track_id, row.play_count);
+      const artistKey = row.artist?.trim().toLowerCase();
+      if (artistKey !== undefined && artistKey.length > 0) {
+        artistPlayCounts.set(artistKey, (artistPlayCounts.get(artistKey) ?? 0) + row.play_count);
+      }
+    }
+    const recentlyPlayedTrackIds = new Set(recentRows.map((row) => row.track_id));
+
+    return {
+      favoriteTrackIds,
+      trackPlayCounts,
+      artistPlayCounts,
+      recentlyPlayedTrackIds,
+    } satisfies UserTasteProfile;
+  }, storeError("LibraryStore.getUserTasteProfile"));
+
+  const exportPlayEvents = Effect.fn("LibraryStore.exportPlayEvents")(function* (
+    userId: UserId,
+    limit = 10_000,
+  ) {
+    const clampedLimit = Math.max(1, Math.min(limit, 50_000));
+    const rows = yield* reader`
+      SELECT
+        p.id,
+        p.track_id,
+        COALESCE(t.title, p.title) AS title,
+        COALESCE(t.artist, p.artist) AS artist,
+        COALESCE(t.album, p.album) AS album,
+        t.cover_hash,
+        p.played_at_ms,
+        p.duration_ms,
+        p.source
+      FROM play_events p
+      LEFT JOIN tracks t ON t.id = p.track_id
+      WHERE p.user_id = ${userId}
+      ORDER BY p.played_at_ms DESC, p.id DESC
+      LIMIT ${clampedLimit}
+    `.pipe(Effect.flatMap(decodePlayEventRows));
+    return rows.map((row) =>
+      PlayEventEntry.make({
+        id: row.id,
+        ...(row.track_id !== null ? { trackId: TrackId.make(row.track_id) } : {}),
+        title: row.title,
+        artist: row.artist,
+        album: row.album,
+        ...(row.cover_hash !== null ? { coverHash: row.cover_hash } : {}),
+        playedAtMs: row.played_at_ms,
+        durationMs: row.duration_ms,
+        source: row.source,
+      }),
+    );
+  }, storeError("LibraryStore.exportPlayEvents"));
 
   const applyMutation = Effect.fn("LibraryStore.applyMutation")(function* (
     userId: UserId,
@@ -2041,6 +2418,7 @@ const make = Effect.gen(function* () {
             play_count = listening_history.play_count + 1
           RETURNING track_id, last_played_at_ms, last_position_ms, play_count
         `.pipe(Effect.flatMap(decodeHistoryRows));
+        yield* insertPlayEventTx(userId, histInput.trackId, playedAtMs, safePos, "grace");
         const histRow = histRows[0];
         const entry = ListeningHistoryEntry.make({
           trackId: TrackId.make(histRow?.track_id ?? histInput.trackId),
@@ -2358,6 +2736,9 @@ const make = Effect.gen(function* () {
     deleteMemory,
     recordPlay,
     listHistory,
+    getListeningStats,
+    exportPlayEvents,
+    getUserTasteProfile,
     applyMutation,
     listSyncEvents,
     getUserSyncCursor,

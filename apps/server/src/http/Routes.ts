@@ -11,6 +11,7 @@ import {
   HealthResponse,
   LibraryStats,
   ListeningHistoryResponse,
+  type ListeningStatsRange,
   MemoryId,
   MobilePairResponse,
   MusicMemoriesResponse,
@@ -335,6 +336,69 @@ const apiRoutes = Effect.gen(function* () {
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
       LibraryStoreError: () => Effect.succeed(json({ error: "history unavailable" }, 503)),
+    }),
+  );
+
+  const getHistoryStats = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const url = new URL(request.url, "http://grace.local");
+    const rawRange = url.searchParams.get("range") ?? "30d";
+    const range: ListeningStatsRange =
+      rawRange === "7d" ||
+      rawRange === "30d" ||
+      rawRange === "90d" ||
+      rawRange === "365d" ||
+      rawRange === "all"
+        ? rawRange
+        : "30d";
+    const rawTz = Number.parseInt(url.searchParams.get("tzOffsetMin") ?? "0", 10);
+    const tzOffsetMin = Number.isFinite(rawTz) ? rawTz : 0;
+    const stats = yield* store.getListeningStats(user.id, range, tzOffsetMin);
+    return yield* conditionalJson(
+      request,
+      stats,
+      `history-stats-${user.id}-${range}-${tzOffsetMin}`,
+    );
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "history stats unavailable" }, 503)),
+    }),
+  );
+
+  const exportHistory = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const url = new URL(request.url, "http://grace.local");
+    const limitParam = Number.parseInt(url.searchParams.get("limit") ?? "10000", 10);
+    const limit = Number.isFinite(limitParam) ? limitParam : 10_000;
+    const events = yield* store.exportPlayEvents(user.id, limit);
+    const exportedAtMs = yield* Clock.currentTimeMillis;
+    return yield* HttpConditional.jsonResponse(request, {
+      format: "listenbrainz",
+      exportedAtMs,
+      username: user.username,
+      count: events.length,
+      listens: events.map((event) => ({
+        listened_at: Math.floor(event.playedAtMs / 1000),
+        track_metadata: {
+          artist_name: event.artist,
+          track_name: event.title,
+          release_name: event.album,
+          additional_info: {
+            duration_ms: event.durationMs,
+            media_player: "Grace",
+            ...(event.trackId !== undefined ? { grace_track_id: event.trackId } : {}),
+            grace_source: event.source,
+          },
+        },
+      })),
+    });
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "history export unavailable" }, 503)),
     }),
   );
 
@@ -993,7 +1057,7 @@ const apiRoutes = Effect.gen(function* () {
 
   const trackSimilar = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    yield* auth.authenticateRequest(request);
+    const user = yield* auth.authenticateRequest(request);
     const params = yield* HttpRouter.params;
     const rawId = params.id;
     if (rawId === undefined || rawId.length === 0) {
@@ -1006,7 +1070,7 @@ const apiRoutes = Effect.gen(function* () {
     const url = new URL(request.url, "http://grace.local");
     const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "25", 10);
     const limit = Number.isFinite(rawLimit) ? rawLimit : 25;
-    const result = yield* audioMuse.similarTracks(found.value, limit);
+    const result = yield* audioMuse.similarTracks(found.value, limit, user.id);
     return yield* HttpConditional.jsonResponse(
       request,
       SimilarTracksResponse.make({
@@ -1118,6 +1182,8 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("GET", "/api/sync/events", syncEvents),
     HttpRouter.route("POST", "/api/mutations", postMutation),
     HttpRouter.route("GET", "/api/history", getHistory),
+    HttpRouter.route("GET", "/api/history/stats", getHistoryStats),
+    HttpRouter.route("GET", "/api/history/export", exportHistory),
     HttpRouter.route("POST", "/api/history/play", postHistoryPlay),
     HttpRouter.route("POST", "/api/scan", triggerScan),
     HttpRouter.route("GET", "/api/queue", getQueue),

@@ -1,5 +1,5 @@
 // @effect-diagnostics globalFetchInEffect:off -- calls local airgapped AudioMuse-AI socket bridge over loopback HTTP.
-import { type SimilarTracksSource, type Track, TrackId } from "@grace/contracts";
+import { type SimilarTracksSource, type Track, TrackId, type UserId } from "@grace/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -28,6 +28,7 @@ export class AudioMuseClient extends Context.Service<
     readonly similarTracks: (
       seed: Track,
       limit?: number,
+      userId?: UserId,
     ) => Effect.Effect<SimilarTracksResult, LibraryStore.LibraryStoreError>;
     readonly triggerAnalysis: () => Effect.Effect<boolean>;
   }
@@ -112,19 +113,64 @@ const make = Effect.gen(function* () {
     return { source: "fallback" as const, tracks: out };
   });
 
+  const rerankForUser = (
+    candidates: ReadonlyArray<Track>,
+    taste: LibraryStore.UserTasteProfile,
+    limit: number,
+  ): ReadonlyArray<Track> => {
+    if (
+      candidates.length <= 1 ||
+      (taste.favoriteTrackIds.size === 0 &&
+        taste.trackPlayCounts.size === 0 &&
+        taste.recentlyPlayedTrackIds.size === 0)
+    ) {
+      return candidates.slice(0, limit);
+    }
+    const total = candidates.length;
+    const scored = candidates.map((track, index) => {
+      const baseAcoustic = 1 - index / total;
+      const isFavorite = taste.favoriteTrackIds.has(track.id);
+      const trackPlays = taste.trackPlayCounts.get(track.id) ?? 0;
+      const artistPlays = taste.artistPlayCounts.get(track.artist.trim().toLowerCase()) ?? 0;
+      const recentlyPlayed = taste.recentlyPlayedTrackIds.has(track.id);
+      let score = baseAcoustic;
+      if (isFavorite) score += 0.22;
+      if (artistPlays > 0) score += Math.min(0.18, Math.log1p(artistPlays) * 0.05);
+      if (trackPlays > 0) score += Math.min(0.1, Math.log1p(trackPlays) * 0.04);
+      else if (artistPlays >= 2) score += 0.08;
+      if (recentlyPlayed) score -= 0.45;
+      return { track, index, score };
+    });
+    scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.index - b.index));
+    return scored.slice(0, limit).map((entry) => entry.track);
+  };
+
   const similarTracks = Effect.fn("AudioMuseClient.similarTracks")(function* (
     seed: Track,
     limit = 25,
+    userId?: UserId,
   ) {
     const clampedLimit = Math.max(1, Math.min(limit, 50));
+    const taste = userId !== undefined ? yield* store.getUserTasteProfile(userId) : undefined;
+    const poolLimit =
+      taste !== undefined
+        ? Math.min(60, Math.max(clampedLimit * 2, clampedLimit + 15))
+        : clampedLimit;
     if (Option.isNone(baseUrlOption)) {
-      return yield* fallbackSimilar(seed, clampedLimit);
+      const fallback = yield* fallbackSimilar(seed, poolLimit);
+      return {
+        source: fallback.source,
+        tracks:
+          taste !== undefined
+            ? rerankForUser(fallback.tracks, taste, clampedLimit)
+            : fallback.tracks.slice(0, clampedLimit),
+      };
     }
 
     const baseUrl = baseUrlOption.value;
     const byIdParams = new URLSearchParams({
       item_id: seed.id,
-      n: String(clampedLimit + 5),
+      n: String(poolLimit + 5),
     });
     let queried = yield* queryAudioMuse(baseUrl, byIdParams);
     if (queried.notFound) {
@@ -133,7 +179,7 @@ const make = Effect.gen(function* () {
       const byMetaParams = new URLSearchParams({
         title: seed.title,
         artist: seed.artist,
-        n: String(clampedLimit + 5),
+        n: String(poolLimit + 5),
       });
       queried = yield* queryAudioMuse(baseUrl, byMetaParams);
     }
@@ -142,7 +188,14 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => []),
     );
     if (decodedItems.length === 0) {
-      return yield* fallbackSimilar(seed, clampedLimit);
+      const fallback = yield* fallbackSimilar(seed, poolLimit);
+      return {
+        source: fallback.source,
+        tracks:
+          taste !== undefined
+            ? rerankForUser(fallback.tracks, taste, clampedLimit)
+            : fallback.tracks.slice(0, clampedLimit),
+      };
     }
 
     const candidateIds = decodedItems
@@ -171,13 +224,26 @@ const make = Effect.gen(function* () {
       if (matched === undefined || seen.has(matched.id)) continue;
       seen.add(matched.id);
       resolved.push(matched);
-      if (resolved.length >= clampedLimit) break;
+      if (resolved.length >= poolLimit) break;
     }
 
     if (resolved.length === 0) {
-      return yield* fallbackSimilar(seed, clampedLimit);
+      const fallback = yield* fallbackSimilar(seed, poolLimit);
+      return {
+        source: fallback.source,
+        tracks:
+          taste !== undefined
+            ? rerankForUser(fallback.tracks, taste, clampedLimit)
+            : fallback.tracks.slice(0, clampedLimit),
+      };
     }
-    return { source: "audiomuse" as const, tracks: resolved };
+    return {
+      source: "audiomuse" as const,
+      tracks:
+        taste !== undefined
+          ? rerankForUser(resolved, taste, clampedLimit)
+          : resolved.slice(0, clampedLimit),
+    };
   });
 
   const triggerAnalysis = Effect.fn("AudioMuseClient.triggerAnalysis")(function* () {

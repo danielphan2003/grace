@@ -11,6 +11,7 @@ import {
   decodeHealthResponse,
   decodeLibraryStats,
   decodeListeningHistoryResponse,
+  decodeListeningStatsResponse,
   decodeLyricsDocument,
   decodeMobilePairResponse,
   decodeMusicMemoriesResponse,
@@ -3097,6 +3098,237 @@ describe("@grace/server", () => {
             );
             expect(tinyResult.optimized).toBe(false);
             expect(tinyResult.mimeType).toBe("image/png");
+          }),
+        ),
+        Effect.provide(NodeServices.layer),
+      ),
+  );
+
+  it.effect(
+    "records per-user play_events, serves range-filtered listening stats and ListenBrainz export, and supports AudioMuse search3/folders/playlists",
+    () =>
+      Effect.acquireRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(testHttpLayer)),
+        (webHandler) => Effect.promise(() => webHandler.dispose()),
+      ).pipe(
+        Effect.flatMap((webHandler) =>
+          Effect.gen(function* () {
+            const scanRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
+            );
+            expect(scanRes.status).toBe(200);
+
+            const listRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/tracks")),
+            );
+            const list = yield* decodeTrackSearchResponse(
+              yield* Effect.promise(() => listRes.json()),
+            );
+            expect(list.tracks.length).toBeGreaterThanOrEqual(2);
+            const trackA = list.tracks[0]!;
+            const trackB = list.tracks[1]!;
+
+            // OpenSubsonic endpoints required by AudioMuse-AI: getMusicFolders, getPlaylists, search3 songOffset.
+            const foldersRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/rest/getMusicFolders.view?f=json"),
+              ),
+            );
+            expect(foldersRes.status).toBe(200);
+            const foldersJson = (yield* Effect.promise(() => foldersRes.json())) as {
+              "subsonic-response": {
+                musicFolders: { musicFolder: Array<{ id: number; name: string }> };
+              };
+            };
+            expect(foldersJson["subsonic-response"].musicFolders.musicFolder).toEqual([
+              { id: 1, name: "Music" },
+            ]);
+
+            const playlistsRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/rest/getPlaylists.view?f=json")),
+            );
+            expect(playlistsRes.status).toBe(200);
+            const playlistsJson = (yield* Effect.promise(() => playlistsRes.json())) as {
+              "subsonic-response": { playlists: { playlist: Array<unknown> } };
+            };
+            expect(playlistsJson["subsonic-response"].playlists.playlist).toEqual([]);
+
+            const page0Res = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(
+                  "http://grace.local/rest/search3.view?f=json&query=&songCount=1&songOffset=0",
+                ),
+              ),
+            );
+            const page1Res = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(
+                  "http://grace.local/rest/search3.view?f=json&query=&songCount=1&songOffset=1",
+                ),
+              ),
+            );
+            const emptyCountRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(
+                  "http://grace.local/rest/search3.view?f=json&query=&songCount=0&songOffset=0",
+                ),
+              ),
+            );
+            const page0 = (yield* Effect.promise(() => page0Res.json())) as {
+              "subsonic-response": { searchResult3: { song: Array<{ id: string }> } };
+            };
+            const page1 = (yield* Effect.promise(() => page1Res.json())) as {
+              "subsonic-response": { searchResult3: { song: Array<{ id: string }> } };
+            };
+            const emptyCount = (yield* Effect.promise(() => emptyCountRes.json())) as {
+              "subsonic-response": { searchResult3: { song: Array<{ id: string }> } };
+            };
+            expect(page0["subsonic-response"].searchResult3.song).toHaveLength(1);
+            expect(page1["subsonic-response"].searchResult3.song).toHaveLength(1);
+            expect(page0["subsonic-response"].searchResult3.song[0]?.id).not.toBe(
+              page1["subsonic-response"].searchResult3.song[0]?.id,
+            );
+            expect(emptyCount["subsonic-response"].searchResult3.song).toEqual([]);
+
+            // Multi-user play_events: danie plays trackA today + yesterday and trackB 40 days ago;
+            // another user (tuyet) plays trackB today and must stay strictly isolated.
+            const dayMs = 86_400_000;
+            const postPlay = (user: string, trackId: string, playedAtMs?: number) =>
+              Effect.promise(() =>
+                webHandler.handler(
+                  new Request("http://grace.local/api/history/play", {
+                    method: "POST",
+                    headers: {
+                      "content-type": "application/json",
+                      "remote-user": user,
+                      "remote-name": user,
+                      "remote-groups": user === "danie" ? "admins" : "music",
+                    },
+                    body: JSON.stringify({
+                      trackId,
+                      positionMs: 0,
+                      ...(playedAtMs !== undefined ? { playedAtMs } : {}),
+                    }),
+                  }),
+                ),
+              );
+
+            const firstPlayRes = yield* postPlay("danie", trackA.id);
+            expect(firstPlayRes.status).toBe(200);
+            const firstEntry = (yield* Effect.promise(() => firstPlayRes.json())) as {
+              lastPlayedAtMs: number;
+            };
+            const baseNow = firstEntry.lastPlayedAtMs;
+            expect((yield* postPlay("danie", trackA.id, baseNow - dayMs)).status).toBe(200);
+            expect((yield* postPlay("danie", trackB.id, baseNow - 40 * dayMs)).status).toBe(200);
+            expect((yield* postPlay("tuyet", trackB.id, baseNow)).status).toBe(200);
+
+            const stats7dRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/history/stats?range=7d&tzOffsetMin=0", {
+                  headers: { "remote-user": "danie", "remote-groups": "admins" },
+                }),
+              ),
+            );
+            expect(stats7dRes.status).toBe(200);
+            const stats7d = yield* decodeListeningStatsResponse(
+              yield* Effect.promise(() => stats7dRes.json()),
+            );
+            expect(stats7d.range).toBe("7d");
+            expect(stats7d.totalPlays).toBe(2);
+            expect(stats7d.uniqueTracks).toBe(1);
+            expect(stats7d.streakDays).toBe(2);
+            expect(stats7d.topTracks[0]?.trackId).toBe(trackA.id);
+            expect(stats7d.topTracks[0]?.playCount).toBe(2);
+
+            const statsAllRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/history/stats?range=all&tzOffsetMin=0", {
+                  headers: { "remote-user": "danie", "remote-groups": "admins" },
+                }),
+              ),
+            );
+            const statsAll = yield* decodeListeningStatsResponse(
+              yield* Effect.promise(() => statsAllRes.json()),
+            );
+            expect(statsAll.totalPlays).toBe(3);
+            expect(statsAll.uniqueTracks).toBe(2);
+
+            // Member user sees strictly their own plays.
+            const tuyetStatsRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/history/stats?range=all&tzOffsetMin=0", {
+                  headers: { "remote-user": "tuyet", "remote-groups": "music" },
+                }),
+              ),
+            );
+            const tuyetStats = yield* decodeListeningStatsResponse(
+              yield* Effect.promise(() => tuyetStatsRes.json()),
+            );
+            expect(tuyetStats.totalPlays).toBe(1);
+            expect(tuyetStats.topTracks[0]?.trackId).toBe(trackB.id);
+
+            // ListenBrainz JSON export is scoped to the authenticated user.
+            const exportRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/history/export", {
+                  headers: { "remote-user": "danie", "remote-groups": "admins" },
+                }),
+              ),
+            );
+            expect(exportRes.status).toBe(200);
+            const exported = (yield* Effect.promise(() => exportRes.json())) as {
+              format: string;
+              username: string;
+              count: number;
+              listens: Array<{ listened_at: number; track_metadata: { track_name: string } }>;
+            };
+            expect(exported.format).toBe("listenbrainz");
+            expect(exported.username).toBe("danie");
+            expect(exported.count).toBe(3);
+            expect(exported.listens[0]?.listened_at).toBe(Math.floor(baseNow / 1000));
+            expect(exported.listens[0]?.track_metadata.track_name).toBe(trackA.title);
+
+            // Per-user taste re-ranking on /api/tracks/:id/similar:
+            // When danie favorites trackB and just played trackA, trackB ranks ahead of trackA;
+            // another user (tuyet) who just played trackB sees trackA ranked ahead of trackB.
+            if (list.tracks.length >= 3) {
+              const seed = list.tracks[2]!;
+              const favRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request(`http://grace.local/api/tracks/${trackB.id}/favorite`, {
+                    method: "PUT",
+                    headers: { "remote-user": "danie", "remote-groups": "admins" },
+                  }),
+                ),
+              );
+              expect(favRes.status).toBe(200);
+
+              const danieSimRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request(`http://grace.local/api/tracks/${seed.id}/similar?limit=5`, {
+                    headers: { "remote-user": "danie", "remote-groups": "admins" },
+                  }),
+                ),
+              );
+              const tuyetSimRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request(`http://grace.local/api/tracks/${seed.id}/similar?limit=5`, {
+                    headers: { "remote-user": "tuyet", "remote-groups": "music" },
+                  }),
+                ),
+              );
+              const danieSim = (yield* Effect.promise(() => danieSimRes.json())) as {
+                tracks: Array<{ id: string }>;
+              };
+              const tuyetSim = (yield* Effect.promise(() => tuyetSimRes.json())) as {
+                tracks: Array<{ id: string }>;
+              };
+              const danieIds = danieSim.tracks.map((t) => t.id);
+              const tuyetIds = tuyetSim.tracks.map((t) => t.id);
+              expect(danieIds.indexOf(trackB.id)).toBeLessThan(danieIds.indexOf(trackA.id));
+              expect(tuyetIds.indexOf(trackA.id)).toBeLessThan(tuyetIds.indexOf(trackB.id));
+            }
           }),
         ),
         Effect.provide(NodeServices.layer),

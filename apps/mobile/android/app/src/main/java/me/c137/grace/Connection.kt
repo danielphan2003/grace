@@ -158,6 +158,38 @@ suspend fun Api.deleteMemory(id: String) = withContext(Dispatchers.IO) {
     delete("memories/${Uri.encode(id)}")
 }
 
+suspend fun Api.listeningStats(range: String = "30d", tzOffsetMin: Int = 0): ListeningStats = withContext(Dispatchers.IO) {
+    val res = call("history/stats?range=${Uri.encode(range)}&tzOffsetMin=$tzOffsetMin")
+    val topTracks = res.optJSONArray("topTracks")?.objects().orEmpty().map { obj ->
+        TopTrackStat(
+            trackId = if (obj.isNull("trackId")) null else obj.optString("trackId").takeIf(String::isNotBlank),
+            title = obj.optString("title"),
+            artist = obj.optString("artist"),
+            album = obj.optString("album"),
+            playCount = obj.optInt("playCount"),
+            durationMs = obj.optLong("durationMs")
+        )
+    }
+    val topArtists = res.optJSONArray("topArtists")?.objects().orEmpty().map { obj ->
+        TopArtistStat(
+            artist = obj.optString("artist"),
+            playCount = obj.optInt("playCount"),
+            durationMs = obj.optLong("durationMs"),
+            uniqueTracks = obj.optInt("uniqueTracks")
+        )
+    }
+    ListeningStats(
+        range = res.optString("range", range),
+        totalPlays = res.optInt("totalPlays"),
+        totalDurationMs = res.optLong("totalDurationMs"),
+        uniqueTracks = res.optInt("uniqueTracks"),
+        uniqueArtists = res.optInt("uniqueArtists"),
+        streakDays = res.optInt("streakDays"),
+        topTracks = topTracks,
+        topArtists = topArtists
+    )
+}
+
 // Only ciphertext lives in preferences. A restore without the device key requires sign-in.
 private fun crypt(value: String, encrypt: Boolean): String {
     val alias = "grace-session"

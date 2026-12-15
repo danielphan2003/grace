@@ -41,6 +41,30 @@ data class Memory(
     val note: String?,
     val source: String
 )
+data class TopTrackStat(
+    val trackId: String?,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val playCount: Int,
+    val durationMs: Long
+)
+data class TopArtistStat(
+    val artist: String,
+    val playCount: Int,
+    val durationMs: Long,
+    val uniqueTracks: Int
+)
+data class ListeningStats(
+    val range: String,
+    val totalPlays: Int,
+    val totalDurationMs: Long,
+    val uniqueTracks: Int,
+    val uniqueArtists: Int,
+    val streakDays: Int,
+    val topTracks: List<TopTrackStat>,
+    val topArtists: List<TopArtistStat>
+)
 fun activeVerse(lines: List<Verse>, time: Long): Int {
     var low = 0
     var high = lines.size

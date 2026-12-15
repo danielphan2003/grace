@@ -56,6 +56,7 @@ class Actions(
     val loadMemories: () -> Unit = {},
     val saveMemory: suspend (Song, String, String) -> Boolean = { _, _, _ -> false },
     val deleteMemory: (String) -> Unit = {},
+    val loadStats: suspend (String) -> ListeningStats? = { null },
     val image: @Composable (Song, Int) -> Unit
 )
 
@@ -134,6 +135,10 @@ fun Route(lib: Library, p: Playback, nav: NavHostController, route: String, deta
             loadMemories = lib::ensureMemoriesLoaded,
             saveMemory = lib::saveMemory,
             deleteMemory = lib::deleteMemory,
+            loadStats = { range ->
+                val tzMin = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000
+                runCatching { lib.api.listeningStats(range, tzMin) }.getOrNull()
+            },
             image = { song, width -> CoverImage(lib, song, width) }
         )
     }
@@ -149,6 +154,7 @@ sealed interface Panel {
     data object Playback : Panel
     data object Sort : Panel
     data object OfflinePolicy : Panel
+    data object Stats : Panel
     data object Pair : Panel
     data class Track(val song: Song) : Panel
     data class Memory(val song: Song) : Panel

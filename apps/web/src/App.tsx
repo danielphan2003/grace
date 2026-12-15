@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player } from "./audio/GracePlayerStore.ts";
 import { Library, filters, sorts, type Filter, type Sort } from "./components/Library.tsx";
 import { Listen, type Layer } from "./components/Listen.tsx";
+import { ListeningStats } from "./components/ListeningStats.tsx";
 import { Menu } from "./components/Menu.tsx";
 import { usePalette } from "./components/Palette.ts";
 import { PairMobile } from "./components/PairMobile.tsx";
@@ -26,7 +27,7 @@ interface Navigation {
   layer: Layer;
 }
 type Panel = { anchor: HTMLElement } & (
-  | { kind: "sort" | "settings" | "pair" | "offline" }
+  | { kind: "sort" | "settings" | "pair" | "offline" | "stats" }
   | { kind: "song"; track: Track; selectable: boolean }
   | { kind: "memory"; track: Track }
 );
@@ -273,9 +274,11 @@ export function App() {
                   ? "Sort library"
                   : panel.kind === "offline"
                     ? "Offline downloads"
-                    : panel.kind === "pair"
-                      ? "Device approval"
-                      : "Playback settings"
+                    : panel.kind === "stats"
+                      ? "Listening stats"
+                      : panel.kind === "pair"
+                        ? "Device approval"
+                        : "Playback settings"
           }
         >
           {panel.kind === "settings" ? (
@@ -283,9 +286,12 @@ export function App() {
               state={state}
               pair={() => setPanel({ kind: "pair", anchor: panel.anchor })}
               onOfflinePolicy={() => setPanel({ kind: "offline", anchor: panel.anchor })}
+              onStats={() => setPanel({ kind: "stats", anchor: panel.anchor })}
             />
           ) : panel.kind === "offline" ? (
             <OfflinePolicyPicker state={state} close={close} />
+          ) : panel.kind === "stats" ? (
+            <ListeningStats state={state} close={close} />
           ) : panel.kind === "pair" ? (
             <PairMobile />
           ) : panel.kind === "memory" ? (

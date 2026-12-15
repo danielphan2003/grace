@@ -1,0 +1,153 @@
+// @effect-diagnostics globalFetch:off globalDate:off -- ListeningStats fetches same-origin /api/history/stats and reads local browser timezone offset for day streaks.
+import type { ListeningStatsRange, ListeningStatsResponse } from "@grace/contracts";
+import { Download } from "lucide-react";
+import { useEffect, useState } from "react";
+import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
+import { CoverArt } from "./CoverArt.tsx";
+
+const RANGES: ReadonlyArray<{ readonly id: ListeningStatsRange; readonly label: string }> = [
+  { id: "7d", label: "7d" },
+  { id: "30d", label: "30d" },
+  { id: "90d", label: "90d" },
+  { id: "all", label: "All" },
+];
+
+function formatListenDuration(ms: number): string {
+  const totalMin = Math.max(0, Math.round(ms / 60_000));
+  if (totalMin < 60) return `${totalMin}m`;
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+}
+
+export function ListeningStats({ state, close }: { state: GracePlayerState; close: () => void }) {
+  const [range, setRange] = useState<ListeningStatsRange>("30d");
+  const [stats, setStats] = useState<ListeningStatsResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- fetch per-user listening stats when the stats panel opens or range changes
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+    const tzOffsetMin = -new Date().getTimezoneOffset();
+    void fetch(`/api/history/stats?range=${range}&tzOffsetMin=${tzOffsetMin}`, {
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return (await res.json()) as ListeningStatsResponse;
+      })
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          setStats(data);
+          setLoading(false);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : "Could not load stats");
+          setLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [range]);
+
+  const tracksById = new Map(state.tracks.map((t) => [t.id, t]));
+
+  return (
+    <div className="stats-panel">
+      <div className="choices stats-ranges" role="group" aria-label="Time range">
+        {RANGES.map((item) => (
+          <button key={item.id} aria-pressed={range === item.id} onClick={() => setRange(item.id)}>
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      {loading && !stats ? (
+        <p className="stats-note">Loading stats…</p>
+      ) : error ? (
+        <p className="stats-note">{error}</p>
+      ) : stats ? (
+        <>
+          <div className="stats-grid">
+            <div className="stats-card">
+              <strong>{stats.totalPlays}</strong>
+              <small>Plays</small>
+            </div>
+            <div className="stats-card">
+              <strong>{formatListenDuration(stats.totalDurationMs)}</strong>
+              <small>Listened</small>
+            </div>
+            <div className="stats-card">
+              <strong>{stats.uniqueArtists}</strong>
+              <small>Artists</small>
+            </div>
+            <div className="stats-card">
+              <strong>{stats.streakDays}d</strong>
+              <small>Streak</small>
+            </div>
+          </div>
+
+          {stats.topTracks.length > 0 && (
+            <div className="stats-section">
+              <h2>Top songs</h2>
+              {stats.topTracks.slice(0, 5).map((item, idx) => {
+                const track = item.trackId ? tracksById.get(item.trackId) : undefined;
+                return (
+                  <button
+                    key={`${item.trackId ?? item.title}-${idx}`}
+                    className="menu-item stats-row"
+                    disabled={!track}
+                    onClick={() => {
+                      if (!track) return;
+                      void player.playFromList([track], 0, "Listening stats");
+                      close();
+                    }}
+                  >
+                    {track && <CoverArt track={track} size={40} />}
+                    <span className="meta">
+                      <strong className="truncate">{item.title || "Untitled"}</strong>
+                      <small className="truncate">{item.artist}</small>
+                    </span>
+                    <span className="value">{item.playCount}×</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {stats.topArtists.length > 0 && (
+            <div className="stats-section">
+              <h2>Top artists</h2>
+              {stats.topArtists.slice(0, 5).map((item) => (
+                <div key={item.artist} className="stats-artist-row">
+                  <span className="truncate">{item.artist}</span>
+                  <small>
+                    {item.playCount} {item.playCount === 1 ? "play" : "plays"} ·{" "}
+                    {formatListenDuration(item.durationMs)}
+                  </small>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {stats.totalPlays === 0 && (
+            <p className="stats-note">No plays recorded in this window yet.</p>
+          )}
+
+          <a
+            className="menu-item stats-export"
+            href="/api/history/export"
+            download={`grace-listens-${range}.json`}
+          >
+            <Download />
+            Export ListenBrainz JSON
+          </a>
+        </>
+      ) : null}
+    </div>
+  );
+}

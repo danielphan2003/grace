@@ -46,12 +46,13 @@ fun FabMenu(
             is Panel.Memory -> "Save memory"
             Panel.Sort -> "Sort library"
             Panel.OfflinePolicy -> "Offline downloads"
+            Panel.Stats -> "Listening stats"
             Panel.Pair -> "Pair a device"
         }
         val scaled = LocalDensity.current.fontScale > 1.15f
         val width = when {
             panel == Panel.Sort -> if (scaled) 246.dp else 210.dp
-            scaled || panel == Panel.Pair || panel is Panel.Memory -> 356.dp
+            scaled || panel == Panel.Pair || panel == Panel.Stats || panel is Panel.Memory -> 356.dp
             else -> 308.dp
         }
         Glass(surface.widthIn(max = width).fillMaxWidth().testTag("fab-menu").semantics { paneTitle = title },
@@ -84,6 +85,7 @@ fun FabMenu(
                             }
                             Panel.Playback -> PlaybackOptions(state, actions, show)
                             Panel.OfflinePolicy -> OfflinePolicyOptions(state, actions, dismiss)
+                            Panel.Stats -> ListeningStatsPanel(state, actions, dismiss)
                             Panel.Pair -> PairDevice(actions)
                             is Panel.Track -> TrackOptions(panel.song, state, actions, show, browse, dismiss)
                             is Panel.Memory -> MemoryForm(panel.song, actions, dismiss)
@@ -318,6 +320,7 @@ private fun PlaybackOptions(state: ScreenState, actions: Actions, show: (Panel) 
     val appearanceLabel = state.appearance.replaceFirstChar(Char::uppercase)
     Options("Appearance", Icons.Rounded.Contrast, appearanceLabel, appearanceLabel,
         listOf("System", "Light", "Dark")) { actions.changeAppearance(it.lowercase()) }
+    Entry("Listening stats", Icons.Rounded.BarChart) { show(Panel.Stats) }
     Entry("Pair a device", Icons.Rounded.QrCode2) { show(Panel.Pair) }
     HorizontalDivider(Modifier.padding(vertical = 4.dp))
     Entry("More settings", Icons.Rounded.Tune, expandable = true, expanded = active == "More") {
@@ -389,5 +392,132 @@ private fun OfflinePolicyOptions(state: ScreenState, actions: Actions, dismiss: 
                 )
             }
         }
+    }
+}
+
+private fun formatListenDuration(ms: Long): String {
+    val totalMin = (ms / 60_000L).coerceAtLeast(0L)
+    if (totalMin < 60L) return "${totalMin}m"
+    val hours = totalMin / 60L
+    val mins = totalMin % 60L
+    return if (mins > 0L) "${hours}h ${mins}m" else "${hours}h"
+}
+
+@Composable
+private fun ListeningStatsPanel(state: ScreenState, actions: Actions, dismiss: () -> Unit) {
+    val ranges = listOf("7d" to "7d", "30d" to "30d", "90d" to "90d", "all" to "All")
+    var selectedRange by remember { mutableStateOf("30d") }
+    var stats by remember { mutableStateOf<ListeningStats?>(null) }
+    var loading by remember { mutableStateOf(true) }
+    val songsById = remember(state.songs) { state.songs.associateBy(Song::id) }
+
+    LaunchedEffect(selectedRange) {
+        loading = true
+        stats = actions.loadStats(selectedRange)
+        loading = false
+    }
+
+    Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            ranges.forEach { (id, label) ->
+                val isSelected = selectedRange == id
+                Box(
+                    Modifier.weight(1f).heightIn(min = 44.dp).clip(RoundedCornerShape(14.dp))
+                        .background(if (isSelected) colors.primaryContainer else colors.surfaceVariant)
+                        .semantics { selected = isSelected }
+                        .clickable(role = Role.Button) { selectedRange = id },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        label,
+                        color = if (isSelected) colors.onPrimaryContainer else colors.onSurface,
+                        fontSize = 13.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                    )
+                }
+            }
+        }
+
+        val current = stats
+        when {
+            loading && current == null -> {
+                Text("Loading stats…", Modifier.padding(8.dp), fontSize = 14.sp, color = colors.onSurfaceVariant)
+            }
+            current == null -> {
+                Text("Could not load listening stats right now.", Modifier.padding(8.dp), fontSize = 14.sp, color = colors.onSurfaceVariant)
+            }
+            else -> {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    StatCard("${current.totalPlays}", "Plays", Modifier.weight(1f))
+                    StatCard(formatListenDuration(current.totalDurationMs), "Listened", Modifier.weight(1f))
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    StatCard("${current.uniqueArtists}", "Artists", Modifier.weight(1f))
+                    StatCard("${current.streakDays}d", "Streak", Modifier.weight(1f))
+                }
+
+                if (current.topTracks.isNotEmpty()) {
+                    Text("Top songs", Modifier.padding(start = 4.dp, top = 4.dp), fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold, color = colors.onSurfaceVariant)
+                    current.topTracks.take(5).forEach { item ->
+                        val song = item.trackId?.let(songsById::get)
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
+                                .then(if (song != null) Modifier.clickable(role = Role.Button) {
+                                    actions.load(listOf(song), 0)
+                                    dismiss()
+                                } else Modifier)
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            if (song != null) Cover(actions, song, Modifier.size(36.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(item.title.ifBlank { "Untitled" }, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(item.artist, fontSize = 12.sp, color = colors.onSurfaceVariant,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            Text("${item.playCount}×", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurfaceVariant)
+                        }
+                    }
+                }
+
+                if (current.topArtists.isNotEmpty()) {
+                    Text("Top artists", Modifier.padding(start = 4.dp, top = 2.dp), fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold, color = colors.onSurfaceVariant)
+                    current.topArtists.take(5).forEach { item ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(item.artist, Modifier.weight(1f), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                "${item.playCount} ${if (item.playCount == 1) "play" else "plays"} · ${formatListenDuration(item.durationMs)}",
+                                fontSize = 12.sp,
+                                color = colors.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                if (current.totalPlays == 0) {
+                    Text("No plays recorded in this window yet.", Modifier.padding(8.dp), fontSize = 13.sp, color = colors.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatCard(value: String, label: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier.clip(RoundedCornerShape(14.dp)).background(colors.surfaceVariant.copy(alpha = .65f))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(value, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = colors.onSurface)
+        Text(label, fontSize = 12.sp, color = colors.onSurfaceVariant)
     }
 }

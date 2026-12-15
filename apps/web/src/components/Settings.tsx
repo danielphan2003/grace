@@ -1,6 +1,7 @@
 import type { Track } from "@grace/contracts";
 import {
   AudioLines,
+  BarChart3,
   BookmarkPlus,
   Check,
   ChevronDown,
@@ -135,10 +136,12 @@ export function Settings({
   state,
   pair,
   onOfflinePolicy,
+  onStats,
 }: {
   state: GracePlayerState;
   pair: () => void;
   onOfflinePolicy: () => void;
+  onStats: () => void;
 }) {
   const [mode, select] = useState(initialMode);
   const { audio, lyricsPrefs: prefs, currentTrack: track } = state;
@@ -316,6 +319,10 @@ export function Settings({
       >
         <RefreshCw />
         {state.isScanning ? "Scanning…" : "Scan music folder"}
+      </button>
+      <button className="menu-item" onClick={onStats}>
+        <BarChart3 />
+        Listening stats
       </button>
       <button className="menu-item" onClick={pair}>
         <Smartphone />

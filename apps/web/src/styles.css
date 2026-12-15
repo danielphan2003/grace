@@ -1757,6 +1757,85 @@ svg {
 .pop .choices [role="slider"] {
   margin-inline: 12px;
 }
+.stats-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px 6px 6px;
+}
+.stats-ranges {
+  padding: 0;
+}
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.stats-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--faint);
+}
+.stats-card strong {
+  font-size: 1.125rem;
+  font-weight: 740;
+  line-height: 1.2;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.stats-card small {
+  font-size: 0.75rem;
+  color: var(--quiet);
+}
+.stats-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.stats-section h2 {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--quiet);
+  margin: 4px 6px 4px;
+  letter-spacing: 0.01em;
+}
+.stats-row {
+  gap: 10px;
+}
+.stats-row .grace-thumb {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  flex: none;
+}
+.stats-artist-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  font-size: 0.875rem;
+  color: var(--ink);
+}
+.stats-artist-row small {
+  flex: none;
+  font-size: 0.75rem;
+  color: var(--quiet);
+  font-variant-numeric: tabular-nums;
+}
+.stats-note {
+  margin: 8px 6px;
+  font-size: 0.875rem;
+  color: var(--quiet);
+}
+.stats-export {
+  text-decoration: none;
+  margin-top: 2px;
+}
 .status {
   display: flex;
   align-items: center;

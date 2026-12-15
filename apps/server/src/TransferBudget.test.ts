@@ -2,9 +2,9 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeZlib from "node:zlib";
 
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
-import { describe, expect, it } from "@effect/vitest";
+import * as BunServices from "@effect/platform-bun/BunServices";
+import * as SqliteClient from "@effect/sql-sqlite-bun/SqliteClient";
+import { describe, expect, it } from "./testing/effectTest.ts";
 import { decodeScanSummary, Track, TrackId } from "@grace/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -243,7 +243,7 @@ describe("@grace/server transfer budgets", () => {
               subsonicServicePassword: Option.none(),
             }),
           ),
-          Layer.provideMerge(Layer.merge(HttpServer.layerServices, NodeServices.layer)),
+          Layer.provideMerge(Layer.merge(HttpServer.layerServices, BunServices.layer)),
         );
 
         yield* Effect.acquireUseRelease(
@@ -328,6 +328,24 @@ describe("@grace/server transfer budgets", () => {
               );
               expect(syncGzBytes.byteLength).toBeLessThan(syncRawBytes.byteLength);
               expect(NodeZlib.gunzipSync(syncGzBytes).byteLength).toBe(syncRawBytes.byteLength);
+
+              const syncZstdRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request("http://grace.local/api/sync/delta?cursor=0", {
+                    headers: { "accept-encoding": "zstd, gzip" },
+                  }),
+                ),
+              );
+              expect(syncZstdRes.status).toBe(200);
+              expect(syncZstdRes.headers.get("content-encoding")).toBe("zstd");
+              expect(syncZstdRes.headers.get("vary")).toContain("Accept-Encoding");
+              const syncZstdBytes = new Uint8Array(
+                yield* Effect.promise(() => syncZstdRes.arrayBuffer()),
+              );
+              expect(syncZstdBytes.byteLength).toBeLessThan(syncRawBytes.byteLength);
+              expect(Bun.zstdDecompressSync(syncZstdBytes).byteLength).toBe(
+                syncRawBytes.byteLength,
+              );
 
               const lyricsRawRes = yield* Effect.promise(() =>
                 webHandler.handler(new Request(`http://grace.local/api/tracks/${track.id}/lyrics`)),
@@ -430,7 +448,7 @@ describe("@grace/server transfer budgets", () => {
             }),
           (webHandler) => Effect.promise(() => webHandler.dispose()),
         );
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(BunServices.layer)),
   );
 
   it.effect(
@@ -516,7 +534,7 @@ describe("@grace/server transfer budgets", () => {
           Layer.provideMerge(sqliteLayer),
           Layer.provideMerge(Reactivity.layer),
           Layer.provideMerge(configLayer),
-          Layer.provideMerge(Layer.merge(HttpServer.layerServices, NodeServices.layer)),
+          Layer.provideMerge(Layer.merge(HttpServer.layerServices, BunServices.layer)),
         );
 
         yield* Effect.acquireUseRelease(
@@ -687,6 +705,6 @@ describe("@grace/server transfer budgets", () => {
             }),
           (webHandler) => Effect.promise(() => webHandler.dispose()),
         );
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(BunServices.layer)),
   );
 });

@@ -3,10 +3,10 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 
-import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
-import { describe, expect, it } from "@effect/vitest";
+import * as BunHttpServer from "@effect/platform-bun/BunHttpServer";
+import * as BunServices from "@effect/platform-bun/BunServices";
+import * as SqliteClient from "@effect/sql-sqlite-bun/SqliteClient";
+import { describe, expect, it } from "./testing/effectTest.ts";
 import {
   decodeHealthResponse,
   decodeLibraryStats,
@@ -1178,7 +1178,7 @@ describe("@grace/server", () => {
           }),
         ),
         Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, spyFs)),
-        Layer.provideMerge(NodeServices.layer),
+        Layer.provideMerge(BunServices.layer),
       );
 
       yield* Effect.gen(function* () {
@@ -1196,7 +1196,7 @@ describe("@grace/server", () => {
         expect(flacOpenCount).toBe(0);
         expect(flacReadFileCount).toBe(0);
       }).pipe(Effect.provide(scannerTestLayer));
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(BunServices.layer)),
   );
 
   it.effect(
@@ -1406,7 +1406,7 @@ describe("@grace/server", () => {
         Layer.provideMerge(sqliteLayer),
         Layer.provideMerge(Reactivity.layer),
         Layer.provideMerge(configLayer),
-        Layer.provideMerge(NodeServices.layer),
+        Layer.provideMerge(BunServices.layer),
       );
 
       yield* Effect.gen(function* () {
@@ -1428,7 +1428,7 @@ describe("@grace/server", () => {
         ),
         Layer.provideMerge(Reactivity.layer),
         Layer.provideMerge(configLayer),
-        Layer.provideMerge(Layer.merge(HttpServer.layerServices, NodeServices.layer)),
+        Layer.provideMerge(Layer.merge(HttpServer.layerServices, BunServices.layer)),
       );
 
       yield* Effect.acquireUseRelease(
@@ -1489,7 +1489,7 @@ describe("@grace/server", () => {
           }),
         (webHandler) => Effect.promise(() => webHandler.dispose()),
       );
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(BunServices.layer)),
   );
 
   it.effect("expires verifiedUsersCache after 60s TTL and invalidates on user mutation", () =>
@@ -1541,7 +1541,7 @@ describe("@grace/server", () => {
       const testLayer = AuthService.layer.pipe(
         Layer.provideMerge(spyStoreLayer),
         Layer.provideMerge(configLayer),
-        Layer.provideMerge(NodeServices.layer),
+        Layer.provideMerge(BunServices.layer),
       );
 
       yield* Effect.gen(function* () {
@@ -1576,7 +1576,7 @@ describe("@grace/server", () => {
         yield* auth.authenticateRequest(req);
         expect(getUserCalls).toBe(3);
       }).pipe(Effect.provide(testLayer));
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(BunServices.layer)),
   );
 
   it("emits zero startMs and endMs for every plain unsynced lyric line", () => {
@@ -1609,7 +1609,7 @@ describe("@grace/server", () => {
         const sqliteOnlyLayer = Sqlite.makeLayer(
           { open: (options) => SqliteClient.make(options) },
           { filename: dbPath, backgroundMaintenance: false },
-        ).pipe(Layer.provideMerge(Reactivity.layer), Layer.provideMerge(NodeServices.layer));
+        ).pipe(Layer.provideMerge(Reactivity.layer), Layer.provideMerge(BunServices.layer));
 
         yield* Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
@@ -1631,7 +1631,7 @@ describe("@grace/server", () => {
             ),
           ),
           Layer.provideMerge(Reactivity.layer),
-          Layer.provideMerge(NodeServices.layer),
+          Layer.provideMerge(BunServices.layer),
         );
 
         yield* Effect.gen(function* () {
@@ -1702,7 +1702,7 @@ describe("@grace/server", () => {
             }
           }
         }).pipe(Effect.provide(scannerLayer));
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(BunServices.layer)),
   );
 
   it.effect(
@@ -1760,7 +1760,7 @@ describe("@grace/server", () => {
           const stats3 = yield* store.stats();
           expect(stats3.trackCount).toBe(totalFiles - 2);
         }).pipe(Effect.provide(layer));
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(BunServices.layer)),
   );
 
   it.effect(
@@ -2274,9 +2274,7 @@ describe("@grace/server", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const serverLayer = HttpRouter.serve(Main.router, { disableLogger: true }).pipe(
-            Layer.provideMerge(
-              NodeHttpServer.layer(() => NodeHttp.createServer(), { host: "127.0.0.1", port: 0 }),
-            ),
+            Layer.provideMerge(BunHttpServer.layer({ hostname: "127.0.0.1", port: 0 })),
             Layer.provideMerge(
               Sqlite.makeLayer(
                 { open: (options) => SqliteClient.make(options) },
@@ -2304,7 +2302,7 @@ describe("@grace/server", () => {
                 subsonicServicePassword: Option.none(),
               }),
             ),
-            Layer.provideMerge(NodeServices.layer),
+            Layer.provideMerge(BunServices.layer),
           );
 
           const ctx = yield* Layer.build(serverLayer);
@@ -2773,7 +2771,7 @@ describe("@grace/server", () => {
                 yield* Effect.promise(() => similarRes.json()),
               );
               expect(similar.source).toBe("audiomuse");
-              expect(similar.seedTrackId).toBe(graceNote.id);
+              expect(String(similar.seedTrackId)).toBe(graceNote.id);
               expect(similar.tracks.map((track) => track.title)).toEqual(["Tau Ceti Dawn"]);
               expect(receivedAuth.every((header) => header === "Bearer am-secret-token")).toBe(
                 true,
@@ -2804,7 +2802,7 @@ describe("@grace/server", () => {
             }),
           ),
         );
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(BunServices.layer)),
   );
 
   it.effect(
@@ -2944,7 +2942,7 @@ describe("@grace/server", () => {
             expect(afterDelete.memories).toEqual([]);
           }),
         ),
-        Effect.provide(NodeServices.layer),
+        Effect.provide(BunServices.layer),
       ),
   );
 
@@ -3007,7 +3005,7 @@ describe("@grace/server", () => {
             expect(prewarmRes.status).toBe(202);
           }),
         ),
-        Effect.provide(NodeServices.layer),
+        Effect.provide(BunServices.layer),
       ),
   );
 
@@ -3059,11 +3057,26 @@ describe("@grace/server", () => {
             expect(coverHash).toBeDefined();
             if (coverHash === undefined) return;
 
-            // AVIF negotiation when Accept includes image/avif.
-            const avifRes = yield* Effect.promise(() =>
+            // WebP is preferred over AVIF when Accept includes image/webp so Bun.Image runs in-process.
+            const webpRes = yield* Effect.promise(() =>
               webHandler.handler(
                 new Request(`http://grace.local/api/covers/${coverHash}?w=128`, {
                   headers: { accept: "image/avif, image/webp;q=0.9, image/jpeg;q=0.8" },
+                }),
+              ),
+            );
+            expect(webpRes.status).toBe(200);
+            expect(webpRes.headers.get("content-type")).toBe("image/webp");
+            expect(webpRes.headers.get("vary")).toBe("Accept");
+            expect(webpRes.headers.get("etag")).toBe(`"${coverHash}-w128-webp"`);
+            const webpBytes = new Uint8Array(yield* Effect.promise(() => webpRes.arrayBuffer()));
+            expect(CoverVariants.isValidWebpPayload(webpBytes)).toBe(true);
+
+            // Explicit AVIF-only Accept still negotiates AVIF via ffmpeg fallback.
+            const avifRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(`http://grace.local/api/covers/${coverHash}?w=128`, {
+                  headers: { accept: "image/avif" },
                 }),
               ),
             );
@@ -3126,7 +3139,7 @@ describe("@grace/server", () => {
             expect(tinyResult.mimeType).toBe("image/png");
           }),
         ),
-        Effect.provide(NodeServices.layer),
+        Effect.provide(BunServices.layer),
       ),
   );
 
@@ -3357,7 +3370,7 @@ describe("@grace/server", () => {
             }
           }),
         ),
-        Effect.provide(NodeServices.layer),
+        Effect.provide(BunServices.layer),
       ),
   );
 });

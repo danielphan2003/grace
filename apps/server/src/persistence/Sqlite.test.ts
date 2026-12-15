@@ -1,6 +1,5 @@
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
-import { describe, expect, it } from "@effect/vitest";
+import * as BunServices from "@effect/platform-bun/BunServices";
+import * as SqliteClient from "@effect/sql-sqlite-bun/SqliteClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -8,14 +7,15 @@ import * as Path from "effect/Path";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { describe, expect, it } from "../testing/effectTest.ts";
 import * as Migrations from "./Migrations.ts";
 import * as Sqlite from "./Sqlite.ts";
 
-const nodeDriver: Sqlite.SqliteDriver = {
+const bunDriver: Sqlite.SqliteDriver = {
   open: (options) => SqliteClient.make(options),
 };
 
-const baseLayer = Layer.mergeAll(NodeServices.layer, Reactivity.layer);
+const baseLayer = Layer.mergeAll(BunServices.layer, Reactivity.layer);
 
 describe("@grace/server/persistence/Sqlite", () => {
   it.effect(
@@ -27,7 +27,7 @@ describe("@grace/server/persistence/Sqlite", () => {
         const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-sqlite-test-" });
         const dbPath = path.join(dir, "nested", "grace.sqlite");
 
-        const sqliteLayer = Sqlite.makeLayer(nodeDriver, {
+        const sqliteLayer = Sqlite.makeLayer(bunDriver, {
           filename: dbPath,
           backgroundMaintenance: false,
         }).pipe(Layer.provide(baseLayer));
@@ -48,7 +48,7 @@ describe("@grace/server/persistence/Sqlite", () => {
             SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id ASC
           `;
           expect(applied.map((row) => [row.migration_id, row.name])).toEqual(
-            Migrations.migrationManifest,
+            Migrations.migrationManifest.map(([id, name]) => [id, name]),
           );
           expect(yield* Migrations.hasPendingMigrations()).toBe(false);
 
@@ -71,7 +71,7 @@ describe("@grace/server/persistence/Sqlite", () => {
       const dbPath = path.join(dir, "corrupt.sqlite");
       yield* fs.writeFileString(dbPath, "definitely not a sqlite database header");
 
-      const sqliteLayer = Sqlite.makeLayer(nodeDriver, {
+      const sqliteLayer = Sqlite.makeLayer(bunDriver, {
         filename: dbPath,
         backgroundMaintenance: false,
       }).pipe(Layer.provide(baseLayer));

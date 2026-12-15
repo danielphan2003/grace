@@ -4,11 +4,7 @@ import { defineConfig } from "vite-plus";
 export default defineConfig({
   test: {
     environment: "node",
-    include: [
-      "packages/*/src/**/*.test.ts",
-      "apps/server/src/**/*.test.ts",
-      "scripts/**/*.test.ts",
-    ],
+    include: ["packages/*/src/**/*.test.ts", "scripts/**/*.test.ts"],
     // Flaky tests are fixed, not retried.
     retry: 0,
     allowOnly: !process.env.CI,

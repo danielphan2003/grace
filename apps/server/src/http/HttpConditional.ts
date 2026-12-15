@@ -77,7 +77,10 @@ export const isCompressibleContentType = (contentType: string): boolean => {
   return COMPRESSIBLE_CONTENT_TYPES.has(mime);
 };
 
-const acceptsGzip = (request: HttpServerRequest.HttpServerRequest): boolean => {
+const acceptsEncoding = (
+  request: HttpServerRequest.HttpServerRequest,
+  encoding: "zstd" | "gzip",
+): boolean => {
   const header = readHeaderValue(request.headers, "accept-encoding");
   if (header === undefined) return false;
   for (const part of header.split(",")) {
@@ -87,7 +90,7 @@ const acceptsGzip = (request: HttpServerRequest.HttpServerRequest): boolean => {
       .split(";")
       .map((s) => s.trim());
     const coding = segments[0];
-    if (coding !== "gzip" && coding !== "*") continue;
+    if (coding !== encoding && !(encoding === "gzip" && coding === "*")) continue;
     const qParam = segments.slice(1).find((s) => s.startsWith("q="));
     if (qParam !== undefined) {
       const q = Number.parseFloat(qParam.slice(2));
@@ -97,6 +100,22 @@ const acceptsGzip = (request: HttpServerRequest.HttpServerRequest): boolean => {
   }
   return false;
 };
+
+interface BunCompressionRuntime {
+  readonly zstdCompress?: (
+    data: Uint8Array,
+    options?: { readonly level?: number },
+  ) => Promise<Uint8Array>;
+}
+
+const getBunCompression = (): BunCompressionRuntime | undefined =>
+  (globalThis as { readonly Bun?: BunCompressionRuntime }).Bun;
+
+const zstdBytes = (
+  compress: NonNullable<BunCompressionRuntime["zstdCompress"]>,
+  data: Uint8Array,
+): Effect.Effect<Uint8Array | undefined> =>
+  Effect.promise(() => compress(data, { level: 3 }).catch(() => undefined));
 
 const mergeVaryHeader = (existing: string | undefined, token: string): string => {
   const items: Array<string> = [];
@@ -215,30 +234,63 @@ const compressBytesResponse = Effect.fnUntraced(function* (
     });
   }
 
-  if (compressible && acceptsGzip(request)) {
+  if (compressible) {
     const cacheKey = options.etag !== undefined ? formatEtag(options.etag) : undefined;
-    let compressed =
-      options.precompressedGzip ?? (cacheKey !== undefined ? getCachedGzip(cacheKey) : undefined);
-    if (compressed === undefined) {
-      gzipCacheMisses += 1;
-      compressed = yield* gzipBytes(options.data);
-      if (
-        compressed !== undefined &&
-        cacheKey !== undefined &&
-        compressed.byteLength < options.data.byteLength
-      ) {
-        putCachedGzip(cacheKey, compressed);
+    const zstdCompress = getBunCompression()?.zstdCompress;
+    const wantsZstd =
+      options.precompressedGzip === undefined &&
+      typeof zstdCompress === "function" &&
+      acceptsEncoding(request, "zstd");
+    if (wantsZstd) {
+      const zstdCacheKey = cacheKey !== undefined ? `zstd:${cacheKey}` : undefined;
+      let compressed = zstdCacheKey !== undefined ? getCachedGzip(zstdCacheKey) : undefined;
+      if (compressed === undefined) {
+        gzipCacheMisses += 1;
+        compressed = yield* zstdBytes(zstdCompress, options.data);
+        if (
+          compressed !== undefined &&
+          zstdCacheKey !== undefined &&
+          compressed.byteLength < options.data.byteLength
+        ) {
+          putCachedGzip(zstdCacheKey, compressed);
+        }
+      }
+      if (compressed !== undefined && compressed.byteLength < options.data.byteLength) {
+        return HttpServerResponse.uint8Array(compressed, {
+          status,
+          headers: {
+            ...baseHeaders,
+            "content-encoding": "zstd",
+            "content-length": String(compressed.byteLength),
+          },
+        });
       }
     }
-    if (compressed !== undefined && compressed.byteLength < options.data.byteLength) {
-      return HttpServerResponse.uint8Array(compressed, {
-        status,
-        headers: {
-          ...baseHeaders,
-          "content-encoding": "gzip",
-          "content-length": String(compressed.byteLength),
-        },
-      });
+
+    if (acceptsEncoding(request, "gzip")) {
+      let compressed =
+        options.precompressedGzip ?? (cacheKey !== undefined ? getCachedGzip(cacheKey) : undefined);
+      if (compressed === undefined) {
+        gzipCacheMisses += 1;
+        compressed = yield* gzipBytes(options.data);
+        if (
+          compressed !== undefined &&
+          cacheKey !== undefined &&
+          compressed.byteLength < options.data.byteLength
+        ) {
+          putCachedGzip(cacheKey, compressed);
+        }
+      }
+      if (compressed !== undefined && compressed.byteLength < options.data.byteLength) {
+        return HttpServerResponse.uint8Array(compressed, {
+          status,
+          headers: {
+            ...baseHeaders,
+            "content-encoding": "gzip",
+            "content-length": String(compressed.byteLength),
+          },
+        });
+      }
     }
   }
 

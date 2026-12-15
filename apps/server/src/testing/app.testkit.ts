@@ -1,8 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off -- resolves fixture directory relative to testkit module path.
 import * as NodePath from "node:path";
 
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
+import * as BunServices from "@effect/platform-bun/BunServices";
+import * as SqliteClient from "@effect/sql-sqlite-bun/SqliteClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as HttpServer from "effect/http/HttpServer";
@@ -17,7 +17,7 @@ export const FIXTURES_TRACKS_DIR = NodePath.resolve(
   "../../../../fixtures/tracks",
 );
 
-const nodeSqliteDriver: Sqlite.SqliteDriver = {
+const bunSqliteDriver: Sqlite.SqliteDriver = {
   open: (options) => SqliteClient.make(options),
 };
 
@@ -52,7 +52,7 @@ const makeTestConfigLayer = (options: TestAppOptions = {}) =>
   });
 
 const makeMemorySqliteLayer = () =>
-  Sqlite.makeLayer(nodeSqliteDriver, {
+  Sqlite.makeLayer(bunSqliteDriver, {
     filename: ":memory:",
     backgroundMaintenance: false,
   });
@@ -62,7 +62,7 @@ export const makeTestServicesLayer = (options?: TestAppOptions) =>
     Layer.provideMerge(makeMemorySqliteLayer()),
     Layer.provideMerge(Reactivity.layer),
     Layer.provideMerge(makeTestConfigLayer(options)),
-    Layer.provideMerge(NodeServices.layer),
+    Layer.provideMerge(BunServices.layer),
   );
 
 export const makeTestHttpLayer = (options?: TestAppOptions) =>
@@ -70,7 +70,7 @@ export const makeTestHttpLayer = (options?: TestAppOptions) =>
     Layer.provideMerge(makeMemorySqliteLayer()),
     Layer.provideMerge(Reactivity.layer),
     Layer.provideMerge(makeTestConfigLayer(options)),
-    Layer.provideMerge(Layer.merge(HttpServer.layerServices, NodeServices.layer)),
+    Layer.provideMerge(Layer.merge(HttpServer.layerServices, BunServices.layer)),
   );
 
 export const testServicesLayer = makeTestServicesLayer();

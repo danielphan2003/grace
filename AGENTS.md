@@ -4,7 +4,7 @@ Grace is Daniel's self-hosted music platform (`projects/grace/` inside `factory`
 
 ## Architecture
 
-- **Server (`apps/server`, `@grace/server`):** TypeScript on Bun with Effect v4, SQLite WAL + FTS5 (`@effect/sql-sqlite-bun` in Bun runtime and `@effect/sql-sqlite-node` in Vitest), zero-copy `Bun.file()` streaming, compiled to a standalone Bun AOT binary (`bun build --compile --bytecode --format=esm --minify --target=bun --compile-exec-argv="--smol"`).
+- **Server (`apps/server`, `@grace/server`):** TypeScript on Bun with Effect v4, SQLite WAL + FTS5 (`@effect/sql-sqlite-bun`), zero-copy `Bun.file()` streaming, `Bun.Image` cover resizing, compiled to a standalone Bun AOT binary (`bun build --compile --bytecode --format=esm --minify --target=bun`).
 - **Web & Desktop (`apps/web`, `@grace/web`):** First-class installable PWA (Vite + React 19, Web Audio API gapless playback and ReplayGain, OPFS cache, Media Session API). No Tauri, no platform webviews, no Electron.
 - **Android (`apps/mobile/android`, `@grace/mobile`):** Kotlin, Jetpack Compose and a single Navigation Compose host. A Media3 session service owns ExoPlayer. Android SQLite stores the library and pending mutations. The package scripts are build entry points. See [the Android decision](docs/rewrite.md#android-decision).
 - **Shared packages:**

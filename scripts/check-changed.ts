@@ -203,7 +203,14 @@ const main = () => {
     runCmd("pnpm", [...filterArgs, "typecheck"], graceDir);
   }
   if (plan.testTargets.length > 0) {
-    runCmd("pnpm", ["exec", "vp", "test", "run", ...plan.testTargets], graceDir);
+    const bunServerTargets = plan.testTargets.filter((target) => target === "apps/server/src");
+    const vpTargets = plan.testTargets.filter((target) => target !== "apps/server/src");
+    if (vpTargets.length > 0) {
+      runCmd("pnpm", ["exec", "vp", "test", "run", ...vpTargets], graceDir);
+    }
+    if (bunServerTargets.length > 0) {
+      runCmd("pnpm", ["--filter", "@grace/server", "test"], graceDir);
+    }
   }
   console.log("check:changed: all affected checks passed.");
 };

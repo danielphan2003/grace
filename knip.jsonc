@@ -8,6 +8,10 @@
   // OS-supplied binaries invoked by fixture scripts.
   "ignoreBinaries": ["ffmpeg"],
   "workspaces": {
+    "apps/server": {
+      // Server tests run under bun test rather than Vitest.
+      "entry": ["src/**/*.test.ts"],
+    },
     "apps/web": {
       // Registered by URL string in navigator.serviceWorker.register("/sw.js").
       "entry": ["public/sw.js"],

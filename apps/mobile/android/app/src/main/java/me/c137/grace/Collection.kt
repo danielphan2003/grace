@@ -73,12 +73,12 @@ class LibraryPreferences(private val prefs: SharedPreferences) {
 }
 
 internal fun List<Song>.ordered(sort: LibrarySort, albums: Boolean = false): List<Song> {
-    val title: (Song) -> String = if (albums) ({ fold(it.album) }) else Song::titleKey
+    val title: (Song) -> String = if (albums) Song::albumKey else Song::titleKey
     val comparator = when (sort) {
         LibrarySort.Newest -> compareByDescending(Song::updated)
         LibrarySort.Oldest -> compareBy(Song::updated)
         LibrarySort.Title -> compareBy(title)
-        LibrarySort.Artist -> compareBy<Song> { fold(it.artist) }.thenBy(title)
+        LibrarySort.Artist -> compareBy(Song::artistKey).thenBy(title)
     }.thenBy(Song::id)
     val rows = if (albums) groupBy { it.artist to it.album }.values.map { tracks ->
         tracks.maxWith(compareBy(Song::updated, Song::id))
@@ -292,11 +292,14 @@ fun CollectionContent(
         if (!memoriesTab) emptyList() else when (sort) {
             LibrarySort.Newest -> state.memories.sortedWith(compareByDescending<Memory> { it.heardAtMs }.thenBy(Memory::id))
             LibrarySort.Oldest -> state.memories.sortedWith(compareBy<Memory> { it.heardAtMs }.thenBy(Memory::id))
-            LibrarySort.Title -> state.memories.sortedWith(compareBy<Memory> { fold(it.title) }.thenByDescending(Memory::heardAtMs))
-            LibrarySort.Artist -> state.memories.sortedWith(compareBy<Memory> { fold(it.artist) }.thenBy { fold(it.title) })
+            LibrarySort.Title -> state.memories.sortedWith(compareBy(Memory::titleKey).thenByDescending(Memory::heardAtMs))
+            LibrarySort.Artist -> state.memories.sortedWith(compareBy(Memory::artistKey).thenBy(Memory::titleKey))
         }
     }
-    val songs = remember(state.songs, state.pins, state.favorites, state.history, query, tab, sort, detail, route) {
+    val relevantPins = if (offline) state.pins else null
+    val relevantFavorites = if (library && tab == LibraryFilter.Favorites) state.favorites else null
+    val relevantHistory = if (search && query.isBlank()) state.history else null
+    val songs = remember(state.songs, relevantPins, relevantFavorites, relevantHistory, query, tab, sort, detail, route) {
         when {
             search && query.isBlank() -> state.history.distinct().mapNotNull(songsById::get)
             search -> state.songs.matching(query).ordered(sort)

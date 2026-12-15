@@ -18,8 +18,10 @@ data class Song(
     val disc: Int, val number: Int, val updated: Long, val hasLyrics: Boolean = false,
     val audioUpdated: Long = updated
 ) {
-    val key = fold("$title $artist $album")
-    val titleKey = fold(title)
+    val titleKey: String by lazy(LazyThreadSafetyMode.PUBLICATION) { fold(title) }
+    val artistKey: String by lazy(LazyThreadSafetyMode.PUBLICATION) { fold(artist) }
+    val albumKey: String by lazy(LazyThreadSafetyMode.PUBLICATION) { fold(album) }
+    val key: String by lazy(LazyThreadSafetyMode.PUBLICATION) { "$titleKey $artistKey $albumKey" }
     fun volume(mode: String): Float {
         if (mode == "Off") return 1f
         val album = mode == "Album" && albumGain != null
@@ -40,7 +42,10 @@ data class Memory(
     val place: String?,
     val note: String?,
     val source: String
-)
+) {
+    val titleKey: String by lazy(LazyThreadSafetyMode.PUBLICATION) { fold(title) }
+    val artistKey: String by lazy(LazyThreadSafetyMode.PUBLICATION) { fold(artist) }
+}
 data class TopTrackStat(
     val trackId: String?,
     val title: String,

@@ -1,8 +1,8 @@
-import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as BunServices from "@effect/platform-bun/BunServices";
 // @effect-diagnostics nodeBuiltinImport:off -- utimesSync preserves audio mtime and ffmpeg synthesizes non-FLAC fixtures.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it } from "../testing/effectTest.ts";
 import { TrackId } from "@grace/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -52,7 +52,7 @@ describe("@grace/server/scanner", () => {
       expect(parsed?.replayGainTrackPeak).toBeCloseTo(0.921, 3);
       expect(parsed?.picture?.mimeType).toBe("image/png");
       expect((parsed?.picture?.data.length ?? 0) > 100).toBe(true);
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(BunServices.layer)),
   );
 
   it("parses TTML duet/background/romanization/translation and ELRC word timings", () => {
@@ -148,7 +148,7 @@ describe("@grace/server/scanner", () => {
           const delta = yield* store.syncDelta(first.syncCursor);
           expect(delta.removedTrackIds).toHaveLength(1);
         }).pipe(Effect.provide(layer));
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(BunServices.layer)),
   );
 
   it.effect("refreshes sidecars and folder or embedded covers without audio stat changes", () =>
@@ -217,7 +217,7 @@ describe("@grace/server/scanner", () => {
         );
         expect(refreshedEmbeddedTrack?.coverHash).not.toBe(embeddedTrack?.coverHash);
       }).pipe(Effect.provide(layer));
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(BunServices.layer)),
   );
 
   it.effect(
@@ -300,7 +300,7 @@ describe("@grace/server/scanner", () => {
             expect(refreshed.audioUpdatedAtMs).toBe(initial.audioUpdatedAtMs);
           }
         }).pipe(Effect.provide(layer));
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(BunServices.layer)),
   );
 
   it.effect("extracts embedded cover art from MP3 tracks and skips unchanged rescans", () =>
@@ -376,7 +376,7 @@ describe("@grace/server/scanner", () => {
         expect(second.indexedTracks).toBe(0);
         expect(second.skippedUnchanged).toBe(1);
       }).pipe(Effect.provide(layer));
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(BunServices.layer)),
   );
 
   it.effect(
@@ -604,7 +604,7 @@ describe("@grace/server/scanner", () => {
             expect(Option.isNone(yield* store.getCover(greenHash))).toBe(true);
           }
         }).pipe(Effect.provide(layer));
-      }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(BunServices.layer)),
   );
 
   it("filters and debounces music directory watcher events", async () => {

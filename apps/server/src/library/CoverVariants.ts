@@ -174,10 +174,21 @@ export const acceptsCoverFormat = (acceptHeader: string | undefined, mimeType: s
   return false;
 };
 
+export const isValidWebpPayload = (bytes: Uint8Array): boolean =>
+  bytes.byteLength > 12 &&
+  bytes[0] === 0x52 &&
+  bytes[1] === 0x49 &&
+  bytes[2] === 0x46 &&
+  bytes[3] === 0x46 &&
+  bytes[8] === 0x57 &&
+  bytes[9] === 0x45 &&
+  bytes[10] === 0x42 &&
+  bytes[11] === 0x50;
+
 export const selectCoverFormat = (acceptHeader: string | undefined): CoverFormat => {
   if (acceptHeader === undefined) return "jpeg";
-  if (acceptsCoverFormat(acceptHeader, "image/avif")) return "avif";
   if (acceptsCoverFormat(acceptHeader, "image/webp")) return "webp";
+  if (acceptsCoverFormat(acceptHeader, "image/avif")) return "avif";
   return "jpeg";
 };
 
@@ -481,13 +492,74 @@ const buildCoverFfmpegArgs = (
   ];
 };
 
+interface BunImageInstance {
+  resize(
+    width: number,
+    height?: number,
+    options?: {
+      readonly fit?: "fill" | "inside";
+      readonly withoutEnlargement?: boolean;
+    },
+  ): BunImageInstance;
+  webp(options?: { readonly quality?: number }): BunImageInstance;
+  jpeg(options?: { readonly quality?: number }): BunImageInstance;
+  bytes(): Promise<Uint8Array>;
+}
+
+interface BunImageConstructor {
+  new (input: Uint8Array): BunImageInstance;
+}
+
+const getBunImageCtor = (): BunImageConstructor | undefined => {
+  const candidate = (globalThis as { readonly Bun?: { readonly Image?: unknown } }).Bun?.Image;
+  return typeof candidate === "function" ? (candidate as BunImageConstructor) : undefined;
+};
+
+const encodeCoverWithBunImage = async (
+  sourceBytes: Uint8Array,
+  sourceMimeType: string | undefined,
+  maxWidth: number,
+  format: CoverFormat,
+  quality: number,
+): Promise<Uint8Array | null> => {
+  if (format === "avif") return null;
+  if (sourceMimeType?.trim().toLowerCase() === "image/avif") return null;
+  const BunImage = getBunImageCtor();
+  if (BunImage === undefined) return null;
+  try {
+    const pipeline = new BunImage(sourceBytes).resize(maxWidth, maxWidth, {
+      fit: "inside",
+      withoutEnlargement: true,
+    });
+    const encoded =
+      format === "webp"
+        ? await pipeline.webp({ quality }).bytes()
+        : await pipeline.jpeg({ quality }).bytes();
+    if (encoded.byteLength === 0) return null;
+    if (format === "webp" && !isValidWebpPayload(encoded)) return null;
+    return encoded;
+  } catch {
+    return null;
+  }
+};
+
 const encodeCoverToTmp = async (
   sourceBytes: Uint8Array,
   maxWidth: number,
   format: CoverFormat,
   tmpPath: string,
   crf = 26,
+  sourceMimeType?: string,
 ): Promise<Uint8Array | null> => {
+  const quality = crf <= 24 ? 84 : 82;
+  const bunEncoded = await withCoverPermit(() =>
+    encodeCoverWithBunImage(sourceBytes, sourceMimeType, maxWidth, format, quality),
+  );
+  if (bunEncoded !== null) {
+    await NodeFSP.writeFile(tmpPath, bunEncoded);
+    return bunEncoded;
+  }
+
   // ISOBMFF/AVIF inputs require a seekable file because ffmpeg's mov/mp4 demuxer
   // cannot seek back to container boxes over pipe:0.
   const inPath = `${tmpPath}.in`;
@@ -542,27 +614,40 @@ export const optimizeCanonicalCover = async (
   readonly mimeType: string;
   readonly optimized: boolean;
 }> => {
+  const normalizedMime = sourceMimeType.trim().toLowerCase();
   if (
-    sourceMimeType.trim().toLowerCase() === "image/avif" ||
+    normalizedMime === "image/webp" ||
+    normalizedMime === "image/avif" ||
     sourceBytes.byteLength <= CANONICAL_COVER_OPTIMIZE_MIN_BYTES
   ) {
     return { data: sourceBytes, mimeType: sourceMimeType, optimized: false };
   }
+  const bunEncoded = await withCoverPermit(() =>
+    encodeCoverWithBunImage(sourceBytes, normalizedMime, CANONICAL_COVER_MAX_WIDTH, "webp", 82),
+  );
+  if (
+    bunEncoded !== null &&
+    bunEncoded.byteLength > 0 &&
+    bunEncoded.byteLength < sourceBytes.byteLength
+  ) {
+    return { data: bunEncoded, mimeType: "image/webp", optimized: true };
+  }
   const tmpPath = NodePath.join(
     NodeOS.tmpdir(),
-    `grace-canonical-${NodeCrypto.randomBytes(6).toString("hex")}.avif`,
+    `grace-canonical-${NodeCrypto.randomBytes(6).toString("hex")}.webp`,
   );
   try {
     const encoded = await encodeCoverToTmp(
       sourceBytes,
       CANONICAL_COVER_MAX_WIDTH,
-      "avif",
+      "webp",
       tmpPath,
       24,
+      normalizedMime,
     );
     await NodeFSP.unlink(tmpPath).catch(() => undefined);
     if (encoded !== null && encoded.byteLength > 0 && encoded.byteLength < sourceBytes.byteLength) {
-      return { data: encoded, mimeType: "image/avif", optimized: true };
+      return { data: encoded, mimeType: "image/webp", optimized: true };
     }
     return { data: sourceBytes, mimeType: sourceMimeType, optimized: false };
   } catch {
@@ -571,8 +656,9 @@ export const optimizeCanonicalCover = async (
   }
 };
 
-const runFfmpegCoverTranscode = async (
+const runCoverTranscode = async (
   sourceBytes: Uint8Array,
+  sourceMimeType: string,
   width: CoverWidth,
   format: CoverFormat,
   destPath: string,
@@ -584,7 +670,7 @@ const runFfmpegCoverTranscode = async (
 
   try {
     const crf = width >= 1024 ? 24 : 26;
-    const bytes = await encodeCoverToTmp(sourceBytes, width, format, tmpPath, crf);
+    const bytes = await encodeCoverToTmp(sourceBytes, width, format, tmpPath, crf, sourceMimeType);
     if (bytes === null) {
       return null;
     }
@@ -677,24 +763,29 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
       if (Option.isNone(original)) {
         return Exit.succeed(Option.none<CoverVariantResult>());
       }
-      // Canonical covers in SQLite are already <= CANONICAL_COVER_MAX_WIDTH (1024px) AVIF;
-      // pass them through directly for 1024px AVIF requests to avoid double-lossy re-encoding.
+      // Canonical covers in SQLite are already <= CANONICAL_COVER_MAX_WIDTH (1024px) WebP or AVIF;
+      // pass them through directly for matching 1024px requests to avoid double-lossy re-encoding.
+      const originalMime = original.value.mimeType.trim().toLowerCase();
       if (
         options.width === CANONICAL_COVER_MAX_WIDTH &&
-        options.format === "avif" &&
-        original.value.mimeType.trim().toLowerCase() === "image/avif" &&
-        isValidAvifPayload(original.value.data)
+        ((options.format === "webp" &&
+          originalMime === "image/webp" &&
+          isValidWebpPayload(original.value.data)) ||
+          (options.format === "avif" &&
+            originalMime === "image/avif" &&
+            isValidAvifPayload(original.value.data)))
       ) {
         return Exit.succeed(
           Option.some<CoverVariantResult>({
             bytes: original.value.data,
-            contentType: "image/avif",
+            contentType: originalMime,
             isFallback: false,
           }),
         );
       }
-      const transcoded = await runFfmpegCoverTranscode(
+      const transcoded = await runCoverTranscode(
         original.value.data,
+        original.value.mimeType,
         options.width,
         options.format,
         destPath,

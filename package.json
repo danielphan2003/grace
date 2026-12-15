@@ -18,7 +18,7 @@
     "fmt:check": "vp fmt --check",
     "knip": "knip",
     "lint": "vp lint --report-unused-disable-directives",
-    "test": "vp test run",
+    "test": "vp test run && pnpm --filter @grace/server test",
     "test:bun-smoke": "pnpm --filter @grace/server test:bun-smoke",
     "test:e2e": "node scripts/e2e-vertical-slice.ts",
     "typecheck": "pnpm -r --workspace-concurrency=4 typecheck",

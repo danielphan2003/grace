@@ -243,13 +243,15 @@ const writeIdbCursorRecord = async (
   });
 };
 
+const trackCollator = new Intl.Collator(undefined, { usage: "sort" });
+
 function order(a: Track, b: Track) {
   return (
-    a.artist.localeCompare(b.artist) ||
-    a.album.localeCompare(b.album) ||
+    trackCollator.compare(a.artist, b.artist) ||
+    trackCollator.compare(a.album, b.album) ||
     (a.discNumber ?? 0) - (b.discNumber ?? 0) ||
     (a.trackNumber ?? 0) - (b.trackNumber ?? 0) ||
-    a.title.localeCompare(b.title)
+    trackCollator.compare(a.title, b.title)
   );
 }
 

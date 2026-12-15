@@ -379,6 +379,234 @@ describe("@grace/server/scanner", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect(
+    "inherits album cover art across tracks, updates when sibling cover changes, clears on removal, and skips generic buckets",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-album-cover-" });
+        const albumDir = path.join(tempDir, "Bruno Mars", "24K Magic");
+        const singlesDir = path.join(tempDir, "Bruno Mars", "Singles");
+        yield* fs.makeDirectory(albumDir, { recursive: true });
+        yield* fs.makeDirectory(singlesDir, { recursive: true });
+
+        const redCover = path.join(tempDir, "red.jpg");
+        const greenCover = path.join(tempDir, "green.jpg");
+        const blueCover = path.join(tempDir, "blue.jpg");
+        yield* Effect.promise(() =>
+          Promise.all([
+            runFfmpeg([
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              "color=c=red:s=64x64",
+              "-frames:v",
+              "1",
+              redCover,
+            ]),
+            runFfmpeg([
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              "color=c=green:s=64x64",
+              "-frames:v",
+              "1",
+              greenCover,
+            ]),
+            runFfmpeg([
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              "color=c=blue:s=64x64",
+              "-frames:v",
+              "1",
+              blueCover,
+            ]),
+          ]),
+        );
+
+        const untaggedTrackPath = path.join(albumDir, "01 - 24k Magic.mp3");
+        const siblingTrackPath = path.join(singlesDir, "That's What I Like.mp3");
+        const singleWithCoverPath = path.join(singlesDir, "Loose A.mp3");
+        const singleNoCoverPath = path.join(singlesDir, "Loose B.mp3");
+
+        yield* Effect.promise(() =>
+          Promise.all([
+            runFfmpeg([
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              "sine=frequency=440:duration=1",
+              "-c:a",
+              "libmp3lame",
+              "-metadata",
+              "title=24k Magic",
+              "-metadata",
+              "artist=Bruno Mars",
+              "-metadata",
+              "album=24K Magic",
+              untaggedTrackPath,
+            ]),
+            runFfmpeg([
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              "sine=frequency=520:duration=1",
+              "-i",
+              redCover,
+              "-map",
+              "0:a",
+              "-map",
+              "1:v",
+              "-c:a",
+              "libmp3lame",
+              "-c:v",
+              "mjpeg",
+              "-id3v2_version",
+              "3",
+              "-disposition:v",
+              "attached_pic",
+              "-metadata",
+              "title=That's What I Like",
+              "-metadata",
+              "artist=Bruno Mars",
+              "-metadata",
+              "album=24K Magic",
+              siblingTrackPath,
+            ]),
+            runFfmpeg([
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              "sine=frequency=600:duration=1",
+              "-i",
+              blueCover,
+              "-map",
+              "0:a",
+              "-map",
+              "1:v",
+              "-c:a",
+              "libmp3lame",
+              "-c:v",
+              "mjpeg",
+              "-id3v2_version",
+              "3",
+              "-disposition:v",
+              "attached_pic",
+              "-metadata",
+              "title=Loose A",
+              "-metadata",
+              "artist=Bruno Mars",
+              "-metadata",
+              "album=Singles",
+              singleWithCoverPath,
+            ]),
+            runFfmpeg([
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              "sine=frequency=660:duration=1",
+              "-c:a",
+              "libmp3lame",
+              "-metadata",
+              "title=Loose B",
+              "-metadata",
+              "artist=Bruno Mars",
+              "-metadata",
+              "album=Singles",
+              singleNoCoverPath,
+            ]),
+          ]),
+        );
+
+        const layer = makeTestServicesLayer({ musicDir: tempDir });
+        yield* Effect.gen(function* () {
+          const scanner = yield* LibraryScanner.LibraryScanner;
+          const store = yield* LibraryStore.LibraryStore;
+
+          const first = yield* scanner.scanNow();
+          expect(first.scannedFiles).toBe(4);
+
+          const [track24k] = yield* store.searchTracks("24k Magic");
+          const [sibling] = yield* store.searchTracks("That's What I Like");
+          const [looseA] = yield* store.searchTracks("Loose A");
+          const [looseB] = yield* store.searchTracks("Loose B");
+
+          expect(sibling?.coverHash).toBeDefined();
+          expect(track24k?.coverHash).toBe(sibling?.coverHash);
+          expect(looseA?.coverHash).toBeDefined();
+          expect(looseB?.coverHash).toBeUndefined();
+
+          // Unchanged rescan produces zero churn.
+          const second = yield* scanner.scanNow();
+          expect(second.indexedTracks).toBe(0);
+          expect(second.skippedUnchanged).toBe(4);
+
+          // Replacing the sibling's cover propagates the new hash to the inheriting track.
+          const beforeUpdateCursor = second.syncCursor;
+          yield* Effect.promise(() =>
+            runFfmpeg([
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              "sine=frequency=520:duration=1",
+              "-i",
+              greenCover,
+              "-map",
+              "0:a",
+              "-map",
+              "1:v",
+              "-c:a",
+              "libmp3lame",
+              "-c:v",
+              "mjpeg",
+              "-id3v2_version",
+              "3",
+              "-disposition:v",
+              "attached_pic",
+              "-metadata",
+              "title=That's What I Like",
+              "-metadata",
+              "artist=Bruno Mars",
+              "-metadata",
+              "album=24K Magic",
+              siblingTrackPath,
+            ]),
+          );
+          const nextTimeSec = (NodeFS.statSync(siblingTrackPath).mtimeMs + 5_000) / 1000;
+          NodeFS.utimesSync(siblingTrackPath, nextTimeSec, nextTimeSec);
+
+          const third = yield* scanner.scanNow();
+          expect(third.syncCursor).toBeGreaterThan(beforeUpdateCursor);
+          const [track24kUpdated] = yield* store.searchTracks("24k Magic");
+          const [siblingUpdated] = yield* store.searchTracks("That's What I Like");
+          expect(siblingUpdated?.coverHash).toBeDefined();
+          expect(siblingUpdated?.coverHash).not.toBe(sibling?.coverHash);
+          expect(track24kUpdated?.coverHash).toBe(siblingUpdated?.coverHash);
+
+          // Removing the sibling clears the inherited cover and prunes the orphaned asset.
+          const greenHash = siblingUpdated?.coverHash;
+          yield* fs.remove(siblingTrackPath);
+          const fourth = yield* scanner.scanNow();
+          expect(fourth.removedTracks).toBe(1);
+          const [track24kCleared] = yield* store.searchTracks("24k Magic");
+          expect(track24kCleared?.coverHash).toBeUndefined();
+          if (greenHash !== undefined) {
+            expect(Option.isNone(yield* store.getCover(greenHash))).toBe(true);
+          }
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it("filters and debounces music directory watcher events", async () => {
     expect(LibraryWatcher.shouldTriggerLibraryScan("Ellie/Still Falling.mp3")).toBe(true);
     expect(LibraryWatcher.shouldTriggerLibraryScan("Artist/Album/track.ttml")).toBe(true);

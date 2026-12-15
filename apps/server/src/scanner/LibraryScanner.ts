@@ -941,9 +941,16 @@ const make = Effect.gen(function* () {
       }
     }
 
+    const propagated = yield* store.propagateAlbumCovers();
+    if (propagated.updatedTracks > 0) {
+      latestCursor = propagated.cursor;
+    }
+
     let compactedCovers = 0;
     const prunedCovers =
-      indexedTracks > 0 || removedTracks > 0 ? yield* store.deleteOrphanedCovers() : 0;
+      indexedTracks > 0 || removedTracks > 0 || propagated.updatedTracks > 0
+        ? yield* store.deleteOrphanedCovers()
+        : 0;
     const optimizableHashes = yield* store.listOptimizableCoverHashes(
       CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
       1000,
@@ -981,7 +988,7 @@ const make = Effect.gen(function* () {
 
     return ScanSummary.make({
       scannedFiles: files.length,
-      indexedTracks,
+      indexedTracks: indexedTracks + propagated.updatedTracks,
       skippedUnchanged,
       removedTracks,
       lyricsIndexed,

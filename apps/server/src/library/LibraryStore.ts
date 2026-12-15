@@ -164,6 +164,10 @@ export class LibraryStore extends Context.Service<
       limit?: number,
     ) => Effect.Effect<ReadonlyArray<string>, LibraryStoreError>;
     readonly deleteOrphanedCovers: () => Effect.Effect<number, LibraryStoreError>;
+    readonly propagateAlbumCovers: () => Effect.Effect<
+      { readonly updatedTracks: number; readonly cursor: SyncCursor },
+      LibraryStoreError
+    >;
     readonly reclaimFreeSpace: () => Effect.Effect<void, LibraryStoreError>;
     readonly getCover: (
       hash: string,
@@ -441,6 +445,12 @@ const AlbumSummaryAggRow = Schema.Struct({
 });
 const decodeAlbumSummaryAggRows = Schema.decodeUnknownEffect(Schema.Array(AlbumSummaryAggRow));
 
+const PropagateCoverRow = Schema.Struct({
+  id: Schema.String,
+  target_cover_hash: Schema.NullOr(Schema.String),
+});
+const decodePropagateCoverRows = Schema.decodeUnknownEffect(Schema.Array(PropagateCoverRow));
+
 const ArtistSummaryAggRow = Schema.Struct({
   album_count: Schema.Int,
   track_count: Schema.Int,
@@ -630,7 +640,7 @@ const make = Effect.gen(function* () {
       SELECT
         COUNT(*) AS track_count,
         COALESCE(SUM(duration_ms), 0) AS duration_ms,
-        MIN(cover_hash) AS cover_hash
+        MIN(CASE WHEN cover_inherited = 0 THEN cover_hash END) AS cover_hash
       FROM tracks
       WHERE artist = ${artist} AND album = ${album}
     `.pipe(Effect.flatMap(decodeAlbumSummaryAggRows));
@@ -693,7 +703,7 @@ const make = Effect.gen(function* () {
               id, title, artist, album, track_number, disc_number, duration_ms, size_bytes,
               sample_rate_hz, bit_depth, bitrate_kbps, codec, replay_gain_track_db,
               replay_gain_album_db, replay_gain_track_peak, replay_gain_album_peak,
-              has_lyrics, lyrics_format, cover_hash, file_path, mtime_ms, source_fingerprint, updated_at_ms, audio_updated_at_ms, search_text
+              has_lyrics, lyrics_format, cover_hash, cover_inherited, file_path, mtime_ms, source_fingerprint, updated_at_ms, audio_updated_at_ms, search_text
             ) VALUES (
               ${track.id}, ${track.title}, ${track.artist}, ${track.album},
               ${track.trackNumber ?? null}, ${track.discNumber ?? null},
@@ -703,7 +713,7 @@ const make = Effect.gen(function* () {
               ${track.replayGainTrackDb ?? null}, ${track.replayGainAlbumDb ?? null},
               ${track.replayGainTrackPeak ?? null}, ${track.replayGainAlbumPeak ?? null},
               ${track.hasLyrics ? 1 : 0}, ${track.lyricsFormat ?? null},
-              ${track.coverHash ?? null}, ${filePath}, ${mtimeMs}, ${sourceFingerprint ?? null}, ${track.updatedAtMs}, ${track.audioUpdatedAtMs ?? null}, ${searchText}
+              ${track.coverHash ?? null}, 0, ${filePath}, ${mtimeMs}, ${sourceFingerprint ?? null}, ${track.updatedAtMs}, ${track.audioUpdatedAtMs ?? null}, ${searchText}
             )
             ON CONFLICT(id) DO UPDATE SET
               title = excluded.title,
@@ -724,6 +734,7 @@ const make = Effect.gen(function* () {
               has_lyrics = excluded.has_lyrics,
               lyrics_format = excluded.lyrics_format,
               cover_hash = excluded.cover_hash,
+              cover_inherited = 0,
               file_path = excluded.file_path,
               mtime_ms = excluded.mtime_ms,
               source_fingerprint = excluded.source_fingerprint,
@@ -941,6 +952,57 @@ const make = Effect.gen(function* () {
       `;
     return orphans.length;
   }, storeError("LibraryStore.deleteOrphanedCovers"));
+
+  const propagateAlbumCovers = Effect.fn("LibraryStore.propagateAlbumCovers")(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    const result = yield* writer.withTransaction(
+      Effect.gen(function* () {
+        const candidates = yield* writer`
+          SELECT
+            t.id,
+            CASE
+              WHEN LOWER(TRIM(t.album)) IN ('', 'unknown album', 'singles', 'single') THEN NULL
+              ELSE a.cover_hash
+            END AS target_cover_hash
+          FROM tracks t
+          LEFT JOIN album_summary a ON a.artist = t.artist AND a.album = t.album
+          WHERE (t.cover_hash IS NULL OR t.cover_inherited = 1)
+            AND t.cover_hash IS NOT (
+              CASE
+                WHEN LOWER(TRIM(t.album)) IN ('', 'unknown album', 'singles', 'single') THEN NULL
+                ELSE a.cover_hash
+              END
+            )
+          ORDER BY t.id ASC
+        `.pipe(Effect.flatMap(decodePropagateCoverRows));
+        if (candidates.length === 0) {
+          return { updatedTracks: 0, cursor: SyncCursor.make(0) };
+        }
+        let latestCursor = SyncCursor.make(0);
+        for (const row of candidates) {
+          const inherited = row.target_cover_hash !== null ? 1 : 0;
+          yield* writer`
+            UPDATE tracks
+            SET cover_hash = ${row.target_cover_hash},
+                cover_inherited = ${inherited},
+                updated_at_ms = ${now}
+            WHERE id = ${row.id}
+          `;
+          const cursorRows = yield* writer`
+            INSERT INTO sync_events (event_tag, entity_id, created_at_ms)
+            VALUES ('TrackUpserted', ${row.id}, ${now})
+            RETURNING cursor
+          `.pipe(Effect.flatMap(decodeCursorRows));
+          latestCursor = SyncCursor.make(cursorRows[0]?.cursor ?? 0);
+        }
+        return { updatedTracks: candidates.length, cursor: latestCursor };
+      }),
+    );
+    if (result.updatedTracks > 0) {
+      invalidateStats();
+    }
+    return result;
+  }, storeError("LibraryStore.propagateAlbumCovers"));
 
   const reclaimFreeSpace = Effect.fn("LibraryStore.reclaimFreeSpace")(function* () {
     yield* writer`PRAGMA incremental_vacuum`;
@@ -2265,6 +2327,7 @@ const make = Effect.gen(function* () {
     replaceCover,
     listOptimizableCoverHashes,
     deleteOrphanedCovers,
+    propagateAlbumCovers,
     reclaimFreeSpace,
     getCover,
     getCoverMeta,

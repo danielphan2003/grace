@@ -46,7 +46,8 @@ class MainActivity : ComponentActivity(), ServiceConnection {
                 "dark" -> true
                 else -> isSystemInDarkTheme()
             }
-            GraceTheme(dark, trackPalette(lib, playback?.song)) {
+            val palette = if (lib == null) ArtworkPalette(232f) else trackPalette(lib, playback?.song)
+            GraceTheme(dark, palette) {
                 SideEffect {
                     WindowInsetsControllerCompat(window, window.decorView).apply {
                         isAppearanceLightStatusBars = !dark

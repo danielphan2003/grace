@@ -338,8 +338,14 @@ class VisualTest {
 
     @Config(application = Grace::class)
     @Test fun welcomeScreenUsesDeviceApprovalWithoutAutheliaBranding() {
+        val output = System.getProperty("visual")?.let { File(it).apply { mkdirs() } }
         val graceApp = ui.activity.application as Grace
-        ui.setContent { GraceTheme(true) { Surface(Modifier.size(412.dp, 860.dp)) { Welcome(graceApp) } } }
+        var dark by mutableStateOf(true)
+        ui.setContent {
+            GraceTheme(dark, ArtworkPalette(232f)) {
+                Surface(Modifier.size(412.dp, 860.dp).testTag("screen")) { Welcome(graceApp) }
+            }
+        }
         ui.onNodeWithText("Sign in to Grace").assertIsDisplayed()
         ui.onNodeWithText("Pairing code").assertIsDisplayed()
         ui.onNodeWithText("Pair this device").assertIsDisplayed()
@@ -347,6 +353,19 @@ class VisualTest {
         check(ui.onAllNodesWithText("Authelia", substring = true, ignoreCase = true).fetchSemanticsNodes().isEmpty()) {
             "Welcome screen must not surface Authelia branding"
         }
+        output?.let { capture(File(it, "welcome-dark.png")) }
+
+        dark = false
+        ui.waitForIdle()
+        output?.let { capture(File(it, "welcome-light.png")) }
+
+        dark = true
+        ui.waitForIdle()
+        ui.onNodeWithText("Other connection options").performClick()
+        ui.waitForIdle()
+        ui.onNodeWithText("Bearer token (optional)").assertIsDisplayed()
+        ui.onNodeWithText("Connect").assertIsDisplayed()
+        output?.let { capture(File(it, "welcome-advanced-dark.png")) }
 
         graceApp.handle(android.net.Uri.parse("grace://pair?server=https://music.example.org&code=ABCD1234"))
         ui.waitForIdle()
@@ -356,6 +375,7 @@ class VisualTest {
         check(ui.onAllNodesWithText("Authelia", substring = true, ignoreCase = true).fetchSemanticsNodes().isEmpty()) {
             "Pairing approval screen must not surface Authelia branding"
         }
+        output?.let { capture(File(it, "welcome-pair-dark.png")) }
     }
 
     @Test fun playbackAndTrackMenusStayInsideSafeArea() {

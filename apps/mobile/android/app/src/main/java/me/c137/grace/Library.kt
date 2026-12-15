@@ -2692,7 +2692,6 @@ class Library(val app: Grace, val api: Api, val user: String) {
     suspend fun saveMemory(song: Song, place: String, note: String): Boolean =
         runCatching { api.saveMemory(song, place, note) }
             .onSuccess { created ->
-                memoriesLoaded = true
                 memories = listOf(created) + memories.filterNot { it.id == created.id }
                 status = "Saved memory for ${created.title}."
             }

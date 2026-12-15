@@ -28,7 +28,12 @@ import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -138,15 +143,57 @@ private fun LibraryHeader(
                 Glyph(Icons.Rounded.Search, "Search") { actions.open("Search") }
                 Glyph(Icons.Rounded.Settings, "Playback settings") { show(Panel.Playback) }
             }
-            Row(
-                Modifier.fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .selectableGroup()
-                    .padding(horizontal = ContentGutter, vertical = 6.dp),
+            val tabListState = rememberLazyListState()
+            LaunchedEffect(prefs.filter) {
+                val targetIndex = prefs.filter.ordinal
+                val visible = tabListState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == targetIndex }
+                val clipped = visible == null ||
+                    visible.offset < tabListState.layoutInfo.viewportStartOffset ||
+                    visible.offset + visible.size > tabListState.layoutInfo.viewportEndOffset
+                if (clipped) tabListState.animateScrollToItem(targetIndex)
+            }
+            val fadeLeft by remember { derivedStateOf { tabListState.canScrollBackward } }
+            val fadeRight by remember { derivedStateOf { tabListState.canScrollForward } }
+            LazyRow(
+                state = tabListState,
+                modifier = Modifier.fillMaxWidth()
+                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                    .drawWithContent {
+                        drawContent()
+                        val fadePx = 28.dp.toPx()
+                        if (fadeLeft && size.width > fadePx) {
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    0f to Color.Transparent,
+                                    1f to Color.Black,
+                                    startX = 0f,
+                                    endX = fadePx
+                                ),
+                                topLeft = Offset.Zero,
+                                size = Size(fadePx, size.height),
+                                blendMode = BlendMode.DstIn
+                            )
+                        }
+                        if (fadeRight && size.width > fadePx) {
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    0f to Color.Black,
+                                    1f to Color.Transparent,
+                                    startX = size.width - fadePx,
+                                    endX = size.width
+                                ),
+                                topLeft = Offset(size.width - fadePx, 0f),
+                                size = Size(fadePx, size.height),
+                                blendMode = BlendMode.DstIn
+                            )
+                        }
+                    }
+                    .selectableGroup(),
+                contentPadding = PaddingValues(horizontal = ContentGutter, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                LibraryFilter.entries.forEach { filter ->
+                items(LibraryFilter.entries, key = LibraryFilter::name) { filter ->
                     val active = filter == prefs.filter
                     val bg by animateColorAsState(
                         if (active) colors.secondaryContainer else colors.surfaceVariant.copy(alpha = .58f),
@@ -333,7 +380,7 @@ fun CollectionContent(
                         Modifier.padding(horizontal = 12.dp, vertical = 10.dp), 19)
                 }
                 if (offline) item {
-                    OfflinePolicyBanner(state.offlinePolicy, state.offlineProgress, activeDownloads) {
+                    OfflinePolicyBanner(state.offlinePolicy, state.offlineProgress, activeDownloads, songs.size) {
                         show(Panel.OfflinePolicy)
                     }
                 }
@@ -465,6 +512,7 @@ private fun OfflinePolicyBanner(
     policy: OfflinePolicy,
     progress: OfflineProgress,
     activeTransfers: Int,
+    savedCount: Int,
     click: () -> Unit
 ) {
     val isDownloading = progress.active && progress.total > 0
@@ -485,6 +533,10 @@ private fun OfflinePolicyBanner(
         activeTransfers > 0 -> "${policy.label} · ${policy.summary}"
         policy != OfflinePolicy.Custom && progress.total > 0 && progress.failed > 0 ->
             "${progress.completed} of ${progress.total} saved · ${progress.failed} failed, tap to retry"
+        policy != OfflinePolicy.Custom && progress.total > 0 && savedCount > progress.total -> {
+            val extra = savedCount - progress.total
+            "${progress.total} from policy · $extra manually pinned"
+        }
         policy != OfflinePolicy.Custom && progress.total > 0 ->
             "All ${progress.total} ${if (progress.total == 1) "song" else "songs"} saved offline"
         else -> policy.summary

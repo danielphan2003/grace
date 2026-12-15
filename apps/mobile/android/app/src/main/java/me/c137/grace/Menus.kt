@@ -35,9 +35,15 @@ fun FabMenu(
 ) {
     // Inline overlays inherit the activity's consumed insets, including asymmetric cutouts.
     // Reapplying the union also protects standalone previews and alternate hosts.
+    val centered = panel == Panel.Stats || panel == Panel.Pair
+    val alignment = when {
+        centered -> Alignment.TopCenter
+        panel is Panel.Track || panel is Panel.Memory -> Alignment.CenterEnd
+        else -> Alignment.TopEnd
+    }
     Box(Modifier.fillMaxSize().background(Color.Black.copy(.21f)).windowInsetsPadding(graceInsets)
         .then(if (panel is Panel.Memory) Modifier.imePadding() else Modifier)
-        .padding(12.dp), contentAlignment = if (panel is Panel.Track || panel is Panel.Memory) Alignment.CenterEnd else Alignment.TopEnd) {
+        .padding(12.dp), contentAlignment = alignment) {
         Box(Modifier.matchParentSize().clickable(remember { MutableInteractionSource() }, null,
             onClickLabel = "Dismiss menu", onClick = dismiss))
         val title = when (panel) {
@@ -68,8 +74,18 @@ fun FabMenu(
                         Glyph(Icons.Rounded.Close, "Close menu", colors.onPrimaryContainer, click = dismiss)
                     }
                 }
+                val scrollState = key(panel) { rememberScrollState() }
+                val dividerAlpha by animateFloatAsState(
+                    if (scrollState.value > 0) 0.7f else 0f,
+                    spring(stiffness = 700f),
+                    label = "Menu header divider"
+                )
+                HorizontalDivider(
+                    Modifier.padding(horizontal = 4.dp),
+                    color = colors.outlineVariant.copy(alpha = dividerAlpha)
+                )
                 key(panel) {
-                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).testTag("menu-scroll")) {
+                    Column(Modifier.weight(1f, fill = false).verticalScroll(scrollState).testTag("menu-scroll")) {
                         when (panel) {
                             Panel.Sort -> LibrarySort.entries.forEach { sort ->
                                 if (sort == LibrarySort.Title) {
@@ -130,8 +146,8 @@ private fun Entry(
             }
         }
         if (!scaled && value.isNotBlank()) {
-            Text(value, Modifier.widthIn(max = 108.dp), fontSize = 13.sp, lineHeight = 17.sp,
-                maxLines = if (expandable) 1 else 2, overflow = TextOverflow.Ellipsis,
+            Text(value, Modifier.widthIn(max = 128.dp), fontSize = 13.sp, lineHeight = 17.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
                 color = colors.onSurfaceVariant, textAlign = TextAlign.End)
         }
         if (expandable) {

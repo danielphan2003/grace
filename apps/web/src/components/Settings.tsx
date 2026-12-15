@@ -469,6 +469,7 @@ export function MemoryComposer({ track, close }: { track: Track; close: () => vo
         <span>Place</span>
         <input
           type="text"
+          size={1}
           maxLength={120}
           placeholder="Where were you? (optional)"
           value={place}

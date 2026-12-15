@@ -4295,4 +4295,113 @@ class GraceTest {
             lib.close()
         }
     }
+
+    @Test
+    fun saveMemoryBeforeLoadingStillFetchesExistingMemories() = runBlocking {
+        val stored = mutableListOf(
+            json(
+                "id" to "mem_existing",
+                "userId" to "usr_danie",
+                "trackId" to "t1",
+                "recognizedTitle" to "Existing Song",
+                "recognizedArtist" to "Existing Artist",
+                "heardAtMs" to 1_700_000_000_000L,
+                "placeLabel" to "Cafe",
+                "note" to "Earlier note",
+                "source" to "playback"
+            )
+        )
+        server.createContext("/api/memories") { ex ->
+            if (ex.requestMethod == "POST") {
+                val created = json(
+                    "id" to "mem_new",
+                    "userId" to "usr_danie",
+                    "trackId" to "t2",
+                    "recognizedTitle" to "New Song",
+                    "recognizedArtist" to "New Artist",
+                    "heardAtMs" to 1_700_000_001_000L,
+                    "placeLabel" to "Saigon",
+                    "note" to "Fresh note",
+                    "source" to "playback"
+                )
+                stored.add(0, created)
+                val body = created.toString().toByteArray()
+                ex.sendResponseHeaders(201, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            } else {
+                val arr = JSONArray().apply { stored.forEach(::put) }
+                val body = json("memories" to arr).toString().toByteArray()
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+        }
+        val lib = testLibrary("memories-before-load")
+        try {
+            val saved = lib.saveMemory(
+                testSong("t2").copy(title = "New Song", artist = "New Artist"),
+                "Saigon",
+                "Fresh note"
+            )
+            assertTrue(saved)
+            assertEquals(listOf("mem_new"), lib.memories.map(Memory::id))
+
+            // Opening the Memories tab afterward must still load pre-existing server memories.
+            lib.ensureMemoriesLoaded()
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (lib.memories.size < 2 && System.currentTimeMillis() < deadline) {
+                shadowOf(Looper.getMainLooper()).idle()
+                delay(20)
+            }
+            assertEquals(listOf("mem_new", "mem_existing"), lib.memories.map(Memory::id))
+        } finally {
+            lib.close()
+        }
+    }
+
+    @Test
+    fun bitmapLoaderFallsBackToWebpOrJpegWhenFirstDecodeFails() {
+        val seenAccepts = mutableListOf<String?>()
+        val bmp = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        val pngBytes = ByteArrayOutputStream().apply {
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, this)
+        }.toByteArray()
+        bmp.recycle()
+        server.createContext("/api/covers/cov-avif-fallback") { ex ->
+            val accept = ex.requestHeaders.getFirst("Accept")
+            seenAccepts += accept
+            val body = if (accept?.contains("image/avif") == true) {
+                "not-decodable-avif-bytes".toByteArray()
+            } else {
+                pngBytes
+            }
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        val lib = testLibrary("bitmap-fallback")
+        val service = Robolectric.buildService(Playback::class.java).create().get()
+        try {
+            runBlocking { service.attach(lib) }
+            val loader = service.createBitmapLoader(lib) { bytes ->
+                if (bytes.contentEquals(pngBytes)) android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size) else null
+            }
+            val loaded = loader.loadBitmap(Uri.parse("$baseUrl/api/covers/cov-avif-fallback?w=512"))
+                .get(5, TimeUnit.SECONDS)
+            assertNotNull(loaded)
+            assertEquals(4, loaded.width)
+            assertEquals(2, seenAccepts.size)
+            assertTrue(seenAccepts[0]?.contains("image/avif") == true)
+            assertFalse(seenAccepts[1]?.contains("image/avif") == true)
+        } finally {
+            service.releasePlayer()
+            service.onDestroy()
+            lib.close()
+        }
+    }
+
+    @Test
+    fun unwrapHueTakesShortestAngularArc() {
+        assertEquals(370f, unwrapHue(350f, 10f), 0.001f)
+        assertEquals(-10f, unwrapHue(10f, 350f), 0.001f)
+        assertEquals(200f, unwrapHue(180f, 200f), 0.001f)
+    }
 }

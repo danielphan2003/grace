@@ -313,5 +313,75 @@ describe.skipIf(!artifactsReady)(
         }
       }
     });
+
+    it("keeps Save memory popover inside bounds, supports Listening stats back, and anchors desktop status toast", async () => {
+      const mobileContext = await browser!.newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+        reducedMotion: "reduce",
+        serviceWorkers: "block",
+      });
+      try {
+        const page = await mobileContext.newPage();
+        await page.goto(origin, { waitUntil: "networkidle" });
+        await page.getByRole("tab", { name: "Songs" }).click();
+        await page.locator('.row button[aria-label^="More actions"]').first().click();
+        await page.getByRole("button", { name: "Save memory" }).click();
+        await page.locator(".memory-form").waitFor({ state: "visible" });
+
+        const fit = await page.evaluate(() => {
+          const pop = document.querySelector<HTMLElement>(".pop")!;
+          const popRect = pop.getBoundingClientRect();
+          const inputRect = document
+            .querySelector<HTMLElement>(".memory-form input")!
+            .getBoundingClientRect();
+          const submitRect = document
+            .querySelector<HTMLElement>('.memory-form button[type="submit"]')!
+            .getBoundingClientRect();
+          return {
+            scrollOverflow: pop.scrollWidth - pop.clientWidth,
+            inputRightDelta: inputRect.right - popRect.right,
+            submitRightDelta: submitRect.right - popRect.right,
+            submitViewportRight: submitRect.right,
+          };
+        });
+        expect(fit.scrollOverflow).toBeLessThanOrEqual(1);
+        expect(fit.inputRightDelta).toBeLessThanOrEqual(0.5);
+        expect(fit.submitRightDelta).toBeLessThanOrEqual(0.5);
+        expect(fit.submitViewportRight).toBeLessThanOrEqual(390);
+
+        await page.getByRole("button", { name: "Cancel" }).click();
+        await page.getByRole("button", { name: "Playback settings" }).first().click();
+        await page.getByRole("button", { name: "Listening stats" }).click();
+        await page.locator(".stats-panel").waitFor({ state: "visible" });
+        await page.getByRole("button", { name: "Back to Playback settings" }).click();
+        await page.locator(".settings").waitFor({ state: "visible" });
+      } finally {
+        await mobileContext.close();
+      }
+
+      const desktopContext = await browser!.newContext({
+        viewport: { width: 1280, height: 800 },
+        reducedMotion: "reduce",
+        serviceWorkers: "block",
+      });
+      try {
+        const page = await desktopContext.newPage();
+        await page.goto(origin, { waitUntil: "networkidle" });
+        await page.getByRole("tab", { name: "Songs" }).click();
+        await page.locator('.row button[aria-label^="More actions"]').first().click();
+        await page.getByRole("button", { name: "Save memory" }).click();
+        await page.locator('.memory-form button[type="submit"]').click();
+
+        const toast = page.locator(".status");
+        await toast.waitFor({ state: "visible" });
+        const toastBox = await toast.boundingBox();
+        expect(toastBox).not.toBeNull();
+        expect(toastBox!.x + toastBox!.width).toBeLessThan(640);
+      } finally {
+        await desktopContext.close();
+      }
+    });
   },
 );

@@ -185,6 +185,15 @@ export function App() {
       window.removeEventListener("keydown", keys);
     };
   }, [nav, panel, activeLayer, full]);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- auto-dismiss transient status toasts so they do not stay pinned over controls
+  useEffect(() => {
+    const message = state.statusMessage;
+    if (!message || message.endsWith("...")) return;
+    const timer = window.setTimeout(() => {
+      player.dismissStatusMessage();
+    }, 4500);
+    return () => window.clearTimeout(timer);
+  }, [state.statusMessage]);
   const close = () => setPanel(null);
   const status = state.audio.errorMessage || state.statusMessage;
   return (
@@ -291,7 +300,11 @@ export function App() {
           ) : panel.kind === "offline" ? (
             <OfflinePolicyPicker state={state} close={close} />
           ) : panel.kind === "stats" ? (
-            <ListeningStats state={state} close={close} />
+            <ListeningStats
+              state={state}
+              close={close}
+              onBack={() => setPanel({ kind: "settings", anchor: panel.anchor })}
+            />
           ) : panel.kind === "pair" ? (
             <PairMobile />
           ) : panel.kind === "memory" ? (

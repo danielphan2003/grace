@@ -633,7 +633,10 @@ class Playback : MediaSessionService(), Player.Listener {
         }
     }
 
-    internal fun createBitmapLoader(library: Library): BitmapLoader = CacheBitmapLoader(object : BitmapLoader {
+    internal fun createBitmapLoader(
+        library: Library,
+        decode: (ByteArray) -> Bitmap? = { BitmapFactory.decodeByteArray(it, 0, it.size) }
+    ): BitmapLoader = CacheBitmapLoader(object : BitmapLoader {
         override fun supportsMimeType(mimeType: String): Boolean =
             Util.isBitmapFactorySupportedMimeType(mimeType)
 
@@ -641,7 +644,7 @@ class Playback : MediaSessionService(), Player.Listener {
             val future = SettableFuture.create<Bitmap>()
             scope.launch(Dispatchers.IO) {
                 try {
-                    val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size)
+                    val bitmap = decode(data)
                         ?: throw IllegalArgumentException("Could not decode image data")
                     future.set(bitmap)
                 } catch (e: CancellationException) {
@@ -674,9 +677,21 @@ class Playback : MediaSessionService(), Player.Listener {
                             res.body?.bytes() ?: throw IOException("Empty bitmap response")
                         }
                     }
-                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        ?: throw IllegalArgumentException("Could not decode bitmap from $uri")
-                    future.set(bitmap)
+                    var bitmap = decode(bytes)
+                    if (bitmap == null && uri.scheme != "file") {
+                        // Devices without an AV1 codec cannot decode AVIF; retry requesting WebP or JPEG.
+                        val fallbackReq = Request.Builder()
+                            .url(uri.toString())
+                            .header("Accept", "image/webp, image/jpeg;q=0.9, image/png;q=0.8")
+                            .build()
+                        val fallbackBytes = library.api.client.newCall(fallbackReq).execute().use { res ->
+                            if (!res.isSuccessful) throw HttpFailure(res.code)
+                            res.body?.bytes() ?: throw IOException("Empty bitmap response")
+                        }
+                        bitmap = decode(fallbackBytes)
+                    }
+                    val decoded = bitmap ?: throw IllegalArgumentException("Could not decode bitmap from $uri")
+                    future.set(decoded)
                 } catch (e: CancellationException) {
                     future.cancel(false)
                     throw e

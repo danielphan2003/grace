@@ -169,6 +169,10 @@ svg {
   user-select: none;
   -webkit-user-drag: none;
 }
+:root:not(.dark) .grace-thumb {
+  outline: 1px solid color-mix(in srgb, var(--ink) 12%, transparent);
+  outline-offset: -1px;
+}
 .truncate,
 .meta strong,
 .meta small {
@@ -497,7 +501,11 @@ svg {
 }
 .row-heart[aria-pressed="true"] {
   color: var(--tone);
-  background-color: color-mix(in srgb, var(--tone) 14%, transparent);
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--tone) 15%, transparent) 0 17px,
+    transparent 17.5px
+  );
 }
 .row time,
 .row .end {
@@ -919,6 +927,7 @@ svg {
   border-radius: 0;
   pointer-events: none;
   object-fit: contain;
+  outline: none;
 }
 .heart-btn {
   width: var(--hit);
@@ -1754,6 +1763,11 @@ svg {
   min-width: 44px;
   padding-inline: 9px;
 }
+.pop .choices button[aria-pressed="true"] {
+  background-color: var(--tint);
+  color: var(--onmain);
+  font-weight: 740;
+}
 .pop .choices [role="slider"] {
   margin-inline: 12px;
 }
@@ -1762,6 +1776,15 @@ svg {
   flex-direction: column;
   gap: 10px;
   padding: 2px 6px 6px;
+}
+.stats-head {
+  margin: -2px -4px 0;
+}
+.stats-back {
+  min-height: 44px;
+  gap: 8px;
+  color: var(--quiet);
+  font-size: 0.8125rem;
 }
 .stats-ranges {
   padding: 0;
@@ -1852,6 +1875,13 @@ svg {
   z-index: 5;
   overflow-wrap: anywhere;
   color: var(--ink);
+}
+.desktop .status {
+  bottom: var(--bottom);
+  left: var(--gutter);
+  right: auto;
+  margin: 0;
+  max-width: min(420px, calc(50% - var(--gutter) * 2));
 }
 .pair {
   text-align: center;
@@ -2037,11 +2067,19 @@ svg {
 }
 .memory-form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 12px;
   padding: 4px 6px 8px;
 }
+.memory-form .device {
+  margin-inline: 0;
+  min-width: 0;
+}
 .memory-field {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 6px;
   font-size: 0.8125rem;
   font-weight: 650;
@@ -2049,8 +2087,10 @@ svg {
 }
 .memory-field input,
 .memory-field textarea {
+  box-sizing: border-box;
   width: 100%;
   min-width: 0;
+  max-width: 100%;
   min-height: var(--hit);
   border: 0;
   border-radius: 12px;
@@ -2070,6 +2110,7 @@ svg {
 }
 .memory-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   padding-top: 4px;

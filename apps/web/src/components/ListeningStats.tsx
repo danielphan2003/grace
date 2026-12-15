@@ -1,6 +1,6 @@
 // @effect-diagnostics globalFetch:off globalDate:off -- ListeningStats fetches same-origin /api/history/stats and reads local browser timezone offset for day streaks.
 import type { ListeningStatsRange, ListeningStatsResponse } from "@grace/contracts";
-import { Download } from "lucide-react";
+import { ArrowLeft, Download } from "lucide-react";
 import { useEffect, useState } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { CoverArt } from "./CoverArt.tsx";
@@ -20,7 +20,15 @@ function formatListenDuration(ms: number): string {
   return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
 }
 
-export function ListeningStats({ state, close }: { state: GracePlayerState; close: () => void }) {
+export function ListeningStats({
+  state,
+  close,
+  onBack,
+}: {
+  state: GracePlayerState;
+  close: () => void;
+  onBack?: () => void;
+}) {
   const [range, setRange] = useState<ListeningStatsRange>("30d");
   const [stats, setStats] = useState<ListeningStatsResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -58,6 +66,19 @@ export function ListeningStats({ state, close }: { state: GracePlayerState; clos
 
   return (
     <div className="stats-panel">
+      {onBack && (
+        <div className="stats-head">
+          <button
+            type="button"
+            className="menu-item stats-back"
+            aria-label="Back to Playback settings"
+            onClick={onBack}
+          >
+            <ArrowLeft />
+            Playback settings
+          </button>
+        </div>
+      )}
       <div className="choices stats-ranges" role="group" aria-label="Time range">
         {RANGES.map((item) => (
           <button key={item.id} aria-pressed={range === item.id} onClick={() => setRange(item.id)}>

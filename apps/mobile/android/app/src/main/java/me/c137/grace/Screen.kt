@@ -205,9 +205,10 @@ fun ScreenContent(
             if (visible != null) {
                 val scale by transition.animateFloat(transitionSpec = { spring(stiffness = 900f) },
                     label = "Menu surface") { if (it == EnterExitState.Visible) 1f else .96f }
-                val origin = if (visible is Panel.Track || visible is Panel.Memory) .5f else 0f
+                val originX = if (visible == Panel.Stats || visible == Panel.Pair) .5f else 1f
+                val originY = if (visible is Panel.Track || visible is Panel.Memory) .5f else 0f
                 FabMenu(visible, state, actions, prefs, menuSource, show, browse, Modifier.graphicsLayer {
-                    transformOrigin = TransformOrigin(1f, origin)
+                    transformOrigin = TransformOrigin(originX, originY)
                     scaleX = scale
                     scaleY = scale
                 }) { panel = null }

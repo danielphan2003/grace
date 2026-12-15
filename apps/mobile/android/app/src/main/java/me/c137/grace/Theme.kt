@@ -98,27 +98,32 @@ private val LocalArt = staticCompositionLocalOf<ImageBitmap?> { null }
 fun trackPalette(lib: Library?, song: Song?): ArtworkPalette {
     val seed = song?.let { coverArtHue(it.album.ifBlank { it.id }, it.artist, it.title) } ?: 165f
     if (lib == null || song == null || song.cover.isBlank()) return ArtworkPalette(seed)
-    return key(lib, song.cover, song.cover in lib.pinnedCovers) {
-        var loaded by remember { mutableStateOf(false) }
-        val retryKey = if (loaded) 0 else lib.artRetryEpoch
-        val palette by produceState(ArtworkPalette(seed), retryKey) {
-            if (loaded) return@produceState
-            // Share the thumbnail request and account-specific cache with the mini player.
-            val result = lib.images.execute(artRequest(lib, song, 128, retryKey)) as? SuccessResult
-            if (result != null) {
-                loaded = true
-                value = withContext(Dispatchers.Default) {
-                    val thumbnail = result.image.toBitmap()
-                    ArtworkPalette(artworkHue(thumbnail, seed), thumbnail.asImageBitmap())
-                }
+    val pinned = song.cover in lib.pinnedCovers
+    var loaded by remember(lib, song.cover, pinned) { mutableStateOf(false) }
+    val retryKey = if (loaded) 0 else lib.artRetryEpoch
+    val palette by produceState(ArtworkPalette(seed), lib, song.cover, pinned, seed, retryKey) {
+        if (loaded) return@produceState
+        // Share the thumbnail request and account-specific cache with the mini player.
+        val result = lib.images.execute(artRequest(lib, song, 128, retryKey)) as? SuccessResult
+        if (result != null) {
+            loaded = true
+            value = withContext(Dispatchers.Default) {
+                val thumbnail = result.image.toBitmap()
+                ArtworkPalette(artworkHue(thumbnail, seed), thumbnail.asImageBitmap())
             }
         }
-        palette
     }
+    return palette
+}
+
+internal fun unwrapHue(current: Float, target: Float): Float {
+    val delta = ((target - current) % 360f + 540f) % 360f - 180f
+    return current + delta
 }
 
 internal fun trackColors(dark: Boolean, hue: Float): ColorScheme {
-    fun tone(saturation: Float, lightness: Float) = Color.hsl(hue, saturation, lightness)
+    val normalized = ((hue % 360f) + 360f) % 360f
+    fun tone(saturation: Float, lightness: Float) = Color.hsl(normalized, saturation, lightness)
     val base = if (dark) tone(.25f, .084f) else tone(.19f, .97f)
     val quiet = if (dark) tone(.18f, .78f) else tone(.14f, .265f)
     val ink = if (dark) tone(.32f, .975f) else tone(.27f, .089f)
@@ -150,7 +155,12 @@ fun GraceTheme(dark: Boolean, palette: ArtworkPalette = ArtworkPalette(165f), co
             (Build.VERSION.SDK_INT >= 34 && context.getSystemService(UiModeManager::class.java).contrast > 0f)
         onPauseOrDispose {}
     }
-    val animated by animateFloatAsState(palette.hue, tween(320), label = "Artwork tint")
+    var unwrappedHue by remember { mutableFloatStateOf(palette.hue) }
+    SideEffect {
+        val next = unwrapHue(unwrappedHue, palette.hue)
+        if (next != unwrappedHue) unwrappedHue = next
+    }
+    val animated by animateFloatAsState(unwrappedHue, tween(320), label = "Artwork tint")
     CompositionLocalProvider(LocalOpaque provides opaque, LocalArt provides palette.thumbnail) {
         MaterialTheme(colorScheme = trackColors(dark, animated), content = content)
     }

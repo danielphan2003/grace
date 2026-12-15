@@ -2032,7 +2032,7 @@ export class GracePlayerStore {
           seen.add(neighbor.coverHash);
           const img = new Image();
           img.decoding = "async";
-          img.src = `/api/covers/${encodeURIComponent(neighbor.coverHash)}?w=512`;
+          img.src = `/api/covers/${encodeURIComponent(neighbor.coverHash)}?w=1024`;
         }
       }
     }

@@ -3091,6 +3091,32 @@ describe("@grace/server", () => {
               expect(avifToWebp.value.contentType).toBe("image/webp");
             }
 
+            // 1024 width tier parses cleanly and passes through canonical AVIF without double-encoding.
+            expect(CoverVariants.parseCoverWidth("512")).toBe(512);
+            expect(CoverVariants.parseCoverWidth("768")).toBe(1024);
+            expect(CoverVariants.parseCoverWidth("1024")).toBe(1024);
+            expect(CoverVariants.parseCoverWidth("2048")).toBe(1024);
+            expect(CoverVariants.isValidAvifPayload(avifBytes)).toBe(true);
+            const emptyMdatAvif = new Uint8Array([
+              0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0, 0, 0, 0, 0x61, 0x76,
+              0x69, 0x66, 0x6d, 0x69, 0x66, 0x31, 0, 0, 0, 8, 0x6d, 0x64, 0x61, 0x74,
+            ]);
+            expect(CoverVariants.isValidAvifPayload(emptyMdatAvif)).toBe(false);
+
+            const passThrough1024 = yield* CoverVariants.getOrCreateVariant({
+              dbPath: ":memory:",
+              hash: `${coverHash}_avif_1024_direct`,
+              width: 1024,
+              format: "avif",
+              loadOriginal: Effect.succeedSome({ data: avifBytes, mimeType: "image/avif" }),
+            });
+            expect(Option.isSome(passThrough1024)).toBe(true);
+            if (Option.isSome(passThrough1024)) {
+              expect(passThrough1024.value.isFallback).toBe(false);
+              expect(passThrough1024.value.contentType).toBe("image/avif");
+              expect(passThrough1024.value.bytes).toBe(avifBytes);
+            }
+
             // Canonical AVIF compression rejects tiny inputs (< 16 KiB) and compacts large inputs.
             const tiny = new Uint8Array([1, 2, 3, 4]);
             const tinyResult = yield* Effect.promise(() =>

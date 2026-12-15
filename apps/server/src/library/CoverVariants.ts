@@ -10,12 +10,12 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 
-const ALLOWED_COVER_WIDTHS = [128, 256, 512] as const;
+const ALLOWED_COVER_WIDTHS = [128, 256, 512, 1024] as const;
 export type CoverWidth = (typeof ALLOWED_COVER_WIDTHS)[number];
 export type CoverFormat = "avif" | "webp" | "jpeg";
 export const COVER_VARIANT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 export const CANONICAL_COVER_OPTIMIZE_MIN_BYTES = 16 * 1024;
-const CANONICAL_COVER_MAX_WIDTH = 1024;
+export const CANONICAL_COVER_MAX_WIDTH = 1024 as const;
 const COVER_FFMPEG_TIMEOUT_MS = 15_000;
 const ORPHAN_TMP_MAX_AGE_MS = 60 * 60 * 1_000;
 const FFMPEG_CONCURRENCY_LIMIT = 3;
@@ -107,7 +107,51 @@ export const parseCoverWidth = (raw: string | null | undefined): CoverWidth | un
   if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
   if (parsed <= 128) return 128;
   if (parsed <= 256) return 256;
-  return 512;
+  if (parsed <= 512) return 512;
+  return 1024;
+};
+
+/**
+ * Verify that an AVIF container has a valid ftyp header and at least one
+ * non-empty mdat box so header-only ffmpeg glitches (e.g. 289-byte stubs)
+ * are rejected before being stored or cached.
+ */
+export const isValidAvifPayload = (bytes: Uint8Array): boolean => {
+  if (bytes.byteLength < 32) return false;
+  const readFourCc = (offset: number): string =>
+    String.fromCharCode(bytes[offset]!, bytes[offset + 1]!, bytes[offset + 2]!, bytes[offset + 3]!);
+  const readUint32 = (offset: number): number =>
+    ((bytes[offset]! << 24) |
+      (bytes[offset + 1]! << 16) |
+      (bytes[offset + 2]! << 8) |
+      bytes[offset + 3]!) >>>
+    0;
+
+  let offset = 0;
+  let hasFtyp = false;
+  let hasNonEmptyMdat = false;
+  while (offset + 8 <= bytes.byteLength) {
+    const rawSize = readUint32(offset);
+    const boxType = readFourCc(offset + 4);
+    let headerSize = 8;
+    let boxSize: number;
+    if (rawSize === 0) {
+      boxSize = bytes.byteLength - offset;
+    } else if (rawSize === 1) {
+      if (offset + 16 > bytes.byteLength) return false;
+      headerSize = 16;
+      const hi = readUint32(offset + 8);
+      const lo = readUint32(offset + 12);
+      boxSize = hi * 0x1_0000_0000 + lo;
+    } else {
+      boxSize = rawSize;
+    }
+    if (boxSize < headerSize || offset + boxSize > bytes.byteLength) return false;
+    if (offset === 0 && boxType === "ftyp") hasFtyp = true;
+    if (boxType === "mdat" && boxSize > headerSize) hasNonEmptyMdat = true;
+    offset += boxSize;
+  }
+  return hasFtyp && hasNonEmptyMdat;
 };
 
 export const acceptsCoverFormat = (acceptHeader: string | undefined, mimeType: string): boolean => {
@@ -342,7 +386,7 @@ const buildCoverFfmpegArgs = (
   maxWidth: number,
   format: CoverFormat,
   outPath: string,
-  crf = 32,
+  crf = 26,
   avifEncoder: "libsvtav1" | "libaom-av1" = "libsvtav1",
 ): ReadonlyArray<string> => {
   if (format === "avif") {
@@ -360,11 +404,11 @@ const buildCoverFfmpegArgs = (
         "-c:v",
         "libsvtav1",
         "-preset",
-        "8",
+        "6",
         "-crf",
         String(crf),
         "-svtav1-params",
-        "avif=1:lp=2",
+        "avif=1:lp=2:tune=0",
         "-f",
         "avif",
         outPath,
@@ -409,7 +453,7 @@ const buildCoverFfmpegArgs = (
       "-c:v",
       "libwebp",
       "-quality",
-      "78",
+      "82",
       "-compression_level",
       "4",
       "-f",
@@ -430,7 +474,7 @@ const buildCoverFfmpegArgs = (
     "-c:v",
     "mjpeg",
     "-q:v",
-    "4",
+    "3",
     "-f",
     "image2",
     outPath,
@@ -442,38 +486,49 @@ const encodeCoverToTmp = async (
   maxWidth: number,
   format: CoverFormat,
   tmpPath: string,
-  crf = 32,
+  crf = 26,
 ): Promise<Uint8Array | null> => {
   // ISOBMFF/AVIF inputs require a seekable file because ffmpeg's mov/mp4 demuxer
   // cannot seek back to container boxes over pipe:0.
   const inPath = `${tmpPath}.in`;
   await NodeFSP.writeFile(inPath, sourceBytes);
   try {
-    const ok = await withCoverPermit(async () => {
+    const readValidOutput = async (): Promise<Uint8Array | null> => {
+      const bytes = await NodeFSP.readFile(tmpPath).catch(() => null);
+      if (bytes === null || bytes.byteLength === 0) return null;
+      const out = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (format === "avif" && !isValidAvifPayload(out)) return null;
+      return out;
+    };
+
+    const result = await withCoverPermit(async () => {
       if (format === "avif") {
         const svtOk = await spawnFfmpegToFile(
           buildCoverFfmpegArgs(inPath, maxWidth, "avif", tmpPath, crf, "libsvtav1"),
         );
-        if (svtOk) return true;
+        if (svtOk) {
+          const valid = await readValidOutput();
+          if (valid !== null) return valid;
+        }
         await NodeFSP.unlink(tmpPath).catch(() => undefined);
-        return spawnFfmpegToFile(
+        const aomOk = await spawnFfmpegToFile(
           buildCoverFfmpegArgs(inPath, maxWidth, "avif", tmpPath, crf, "libaom-av1"),
         );
+        if (!aomOk) return null;
+        return readValidOutput();
       }
-      return spawnFfmpegToFile(buildCoverFfmpegArgs(inPath, maxWidth, format, tmpPath, crf));
+      const ok = await spawnFfmpegToFile(
+        buildCoverFfmpegArgs(inPath, maxWidth, format, tmpPath, crf),
+      );
+      if (!ok) return null;
+      return readValidOutput();
     });
 
-    if (!ok) {
+    if (result === null) {
       await NodeFSP.unlink(tmpPath).catch(() => undefined);
       return null;
     }
-
-    const bytes = await NodeFSP.readFile(tmpPath).catch(() => null);
-    if (bytes === null || bytes.byteLength === 0) {
-      await NodeFSP.unlink(tmpPath).catch(() => undefined);
-      return null;
-    }
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return result;
   } finally {
     await NodeFSP.unlink(inPath).catch(() => undefined);
   }
@@ -503,7 +558,7 @@ export const optimizeCanonicalCover = async (
       CANONICAL_COVER_MAX_WIDTH,
       "avif",
       tmpPath,
-      30,
+      24,
     );
     await NodeFSP.unlink(tmpPath).catch(() => undefined);
     if (encoded !== null && encoded.byteLength > 0 && encoded.byteLength < sourceBytes.byteLength) {
@@ -528,7 +583,8 @@ const runFfmpegCoverTranscode = async (
   const tmpPath = `${destPath}.tmp-${NodeCrypto.randomBytes(6).toString("hex")}`;
 
   try {
-    const bytes = await encodeCoverToTmp(sourceBytes, width, format, tmpPath, 32);
+    const crf = width >= 1024 ? 24 : 26;
+    const bytes = await encodeCoverToTmp(sourceBytes, width, format, tmpPath, crf);
     if (bytes === null) {
       return null;
     }
@@ -620,6 +676,22 @@ export const getOrCreateVariant = Effect.fn("CoverVariants.getOrCreateVariant")(
       const original = originalExit.value;
       if (Option.isNone(original)) {
         return Exit.succeed(Option.none<CoverVariantResult>());
+      }
+      // Canonical covers in SQLite are already <= CANONICAL_COVER_MAX_WIDTH (1024px) AVIF;
+      // pass them through directly for 1024px AVIF requests to avoid double-lossy re-encoding.
+      if (
+        options.width === CANONICAL_COVER_MAX_WIDTH &&
+        options.format === "avif" &&
+        original.value.mimeType.trim().toLowerCase() === "image/avif" &&
+        isValidAvifPayload(original.value.data)
+      ) {
+        return Exit.succeed(
+          Option.some<CoverVariantResult>({
+            bytes: original.value.data,
+            contentType: "image/avif",
+            isFallback: false,
+          }),
+        );
       }
       const transcoded = await runFfmpegCoverTranscode(
         original.value.data,

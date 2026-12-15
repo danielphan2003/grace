@@ -361,7 +361,12 @@ class Library(val app: Grace, val api: Api, val user: String) {
     private val lyricsCacheFolder = File(app.cacheDir, "$account/lyrics").apply { mkdirs() }
     fun file(id: String) = File(folder, digest(id))
     internal fun pinnedLyricsFile(id: String) = File(folder, digest(id) + ".lyrics")
-    internal fun pinnedCoverFile(coverHash: String) = File(folder, digest(coverHash) + ".cover")
+    internal fun pinnedCoverFile(coverHash: String) = File(folder, digest(coverHash) + ".cover1024")
+    internal fun legacyPinnedCoverFile(coverHash: String) = File(folder, digest(coverHash) + ".cover")
+    private fun deletePinnedCoverFiles(coverHash: String) {
+        pinnedCoverFile(coverHash).delete()
+        legacyPinnedCoverFile(coverHash).delete()
+    }
     internal fun cachedLyricsFile(id: String) = File(lyricsCacheFolder, digest(id) + ".lyrics")
     internal fun cachedLyricsEtagFile(id: String) = File(lyricsCacheFolder, digest(id) + ".lyrics.etag")
     internal val cellularProfile: CellularStreamProfile = probeDeviceCellularProfile()
@@ -371,9 +376,12 @@ class Library(val app: Grace, val api: Api, val user: String) {
         val base = "${api.server}/api/tracks/${Uri.encode(id)}/stream"
         return if (metered) "$base?format=${cellularProfile.format}&bitrate=${cellularProfile.bitrateKbps}" else base
     }
-    fun cover(song: Song, width: Int = 512): String {
+    fun cover(song: Song, width: Int = 1024): String {
         if (song.cover.isBlank()) return ""
         if (song.cover in pinnedCovers) return Uri.fromFile(pinnedCoverFile(song.cover)).toString()
+        if (!networkAvailable && song.cover in legacyPinnedCovers) {
+            return Uri.fromFile(legacyPinnedCoverFile(song.cover)).toString()
+        }
         val effective = normalizeCoverWidth(width)
         return "${api.server}/api/covers/${Uri.encode(song.cover)}?w=$effective"
     }
@@ -382,7 +390,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
         for (target in targets) {
             if (target.cover.isBlank() || !seen.add(target.cover)) continue
             images.enqueue(artRequest(this, target, 128))
-            images.enqueue(artRequest(this, target, 512))
+            images.enqueue(artRequest(this, target, 1024))
         }
     }
     private val appearanceState = mutableStateOf(prefs.getString("appearance", "system") ?: "system")
@@ -571,6 +579,8 @@ class Library(val app: Grace, val api: Api, val user: String) {
     private val coverLock = Any()
     private val queuePersistLock = Any()
     @Volatile internal var pinnedCovers: Set<String> = emptySet()
+    @Volatile internal var legacyPinnedCovers: Set<String> = emptySet()
+    private var coverUpgradeJob: Job? = null
     private val writer = Mutex()
     private var socket: WebSocket? = null
     private var connectJob: Job? = null
@@ -641,8 +651,11 @@ class Library(val app: Grace, val api: Api, val user: String) {
             currentQueueRevision = it.optLong("revision", 0L)
         }
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            val scanned = scanPinnedCovers()
-            synchronized(coverLock) { pinnedCovers = pinnedCovers + scanned }
+            val (scanned, legacy) = scanPinnedCovers()
+            synchronized(coverLock) {
+                pinnedCovers = pinnedCovers + scanned
+                legacyPinnedCovers = legacyPinnedCovers + legacy
+            }
             val (totalQueue, replaceQueue) = countPendingQueueState()
             synchronized(queuePersistLock) {
                 pendingQueueCount = totalQueue
@@ -651,9 +664,15 @@ class Library(val app: Grace, val api: Api, val user: String) {
             }
         } else {
             scope.launch(io) {
-                val scanned = scanPinnedCovers()
-                synchronized(coverLock) { pinnedCovers = pinnedCovers + scanned }
+                val (scanned, legacy) = scanPinnedCovers()
+                synchronized(coverLock) {
+                    pinnedCovers = pinnedCovers + scanned
+                    legacyPinnedCovers = legacyPinnedCovers + legacy
+                }
                 writer.withLock { ensurePendingQueueCountLoaded() }
+                if (networkAvailable && !networkMetered) {
+                    schedulePinnedCoverUpgrade()
+                }
             }
         }
     }
@@ -665,11 +684,31 @@ class Library(val app: Grace, val api: Api, val user: String) {
 
     internal fun readCursor(): Long = currentCursor
 
-    private fun scanPinnedCovers(): Set<String> = buildSet {
+    private fun scanPinnedCovers(): Pair<Set<String>, Set<String>> {
+        val fresh = mutableSetOf<String>()
+        val legacy = mutableSetOf<String>()
         for (id in pins) {
             val coverHash = index[id]?.cover
-            if (!coverHash.isNullOrBlank() && pinnedCoverFile(coverHash).isFile) {
-                add(coverHash)
+            if (coverHash.isNullOrBlank()) continue
+            when {
+                pinnedCoverFile(coverHash).isFile -> fresh += coverHash
+                legacyPinnedCoverFile(coverHash).isFile -> legacy += coverHash
+            }
+        }
+        return fresh to legacy
+    }
+
+    internal fun schedulePinnedCoverUpgrade() {
+        if (coverUpgradeJob?.isActive == true) return
+        val targets = pins.mapNotNull { index[it] }
+            .filter { it.cover.isNotBlank() && it.cover !in pinnedCovers }
+            .distinctBy { it.cover }
+        if (targets.isEmpty()) return
+        coverUpgradeJob = scope.launch(io) {
+            for (song in targets) {
+                if (!networkAvailable || networkMetered) break
+                if (song.cover in pinnedCovers) continue
+                persistPinnedCover(song)
             }
         }
     }
@@ -740,6 +779,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
                             launch(io) {
                                 if (networkAvailable) {
                                     runCatching { flushNow() }
+                                    if (!networkMetered) schedulePinnedCoverUpgrade()
                                 }
                             }
                         }
@@ -767,6 +807,9 @@ class Library(val app: Grace, val api: Api, val user: String) {
                                         runCatching { flushNow() }
                                     }
                                 }
+                            }
+                            if (networkAvailable && !networkMetered) {
+                                schedulePinnedCoverUpgrade()
                             }
                         }
                     }
@@ -855,7 +898,11 @@ class Library(val app: Grace, val api: Api, val user: String) {
                 add("$key.lyrics")
                 val coverHash = index[id]?.cover
                 if (!coverHash.isNullOrBlank()) {
-                    add(digest(coverHash) + ".cover")
+                    val freshName = digest(coverHash) + ".cover1024"
+                    add(freshName)
+                    if (!File(folder, freshName).isFile) {
+                        add(digest(coverHash) + ".cover")
+                    }
                 }
             }
         }
@@ -889,11 +936,14 @@ class Library(val app: Grace, val api: Api, val user: String) {
         if (coverHash.isNullOrBlank()) return
         val stillUsed = remainingPins.any { index[it]?.cover == coverHash }
         if (!stillUsed) {
-            synchronized(coverLock) { pinnedCovers = pinnedCovers - coverHash }
+            synchronized(coverLock) {
+                pinnedCovers = pinnedCovers - coverHash
+                legacyPinnedCovers = legacyPinnedCovers - coverHash
+            }
             if (deleteOnIo) {
-                scope.launch(io) { pinnedCoverFile(coverHash).delete() }
+                scope.launch(io) { deletePinnedCoverFiles(coverHash) }
             } else {
-                pinnedCoverFile(coverHash).delete()
+                deletePinnedCoverFiles(coverHash)
             }
         }
     }
@@ -936,13 +986,17 @@ class Library(val app: Grace, val api: Api, val user: String) {
         if (song.cover.isBlank()) return
         val dest = pinnedCoverFile(song.cover)
         if (dest.isFile) {
-            synchronized(coverLock) { pinnedCovers = pinnedCovers + song.cover }
+            legacyPinnedCoverFile(song.cover).delete()
+            synchronized(coverLock) {
+                pinnedCovers = pinnedCovers + song.cover
+                legacyPinnedCovers = legacyPinnedCovers - song.cover
+            }
             return
         }
         val tmp = File(folder, dest.name + ".tmp")
         runCatching {
             val req = Request.Builder()
-                .url("${api.server}/api/covers/${Uri.encode(song.cover)}?w=512")
+                .url("${api.server}/api/covers/${Uri.encode(song.cover)}?w=1024")
                 .build()
             api.client.newCall(req).execute().use { res ->
                 check(res.isSuccessful)
@@ -952,7 +1006,11 @@ class Library(val app: Grace, val api: Api, val user: String) {
                 }
             }
             check(tmp.renameTo(dest))
-            synchronized(coverLock) { pinnedCovers = pinnedCovers + song.cover }
+            legacyPinnedCoverFile(song.cover).delete()
+            synchronized(coverLock) {
+                pinnedCovers = pinnedCovers + song.cover
+                legacyPinnedCovers = legacyPinnedCovers - song.cover
+            }
         }.onFailure { tmp.delete() }
     }
 
@@ -1152,7 +1210,10 @@ class Library(val app: Grace, val api: Api, val user: String) {
         val coverHash = song.cover.takeIf { it.isNotBlank() }
         val unusedCover = coverHash?.takeIf { hash -> nextPins.none { index[it]?.cover == hash } }
         if (unusedCover != null) {
-            synchronized(coverLock) { pinnedCovers = pinnedCovers - unusedCover }
+            synchronized(coverLock) {
+                pinnedCovers = pinnedCovers - unusedCover
+                legacyPinnedCovers = legacyPinnedCovers - unusedCover
+            }
         }
         savePins()
         val prevUnpin = unpinJobs[id]
@@ -1160,7 +1221,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
             prevUnpin?.join()
             file(id).delete()
             pinnedLyricsFile(id).delete()
-            if (unusedCover != null) pinnedCoverFile(unusedCover).delete()
+            if (unusedCover != null) deletePinnedCoverFiles(unusedCover)
         }
         unpinJobs[id] = job
         job.invokeOnCompletion { unpinJobs.remove(id, job) }
@@ -1959,9 +2020,12 @@ class Library(val app: Grace, val api: Api, val user: String) {
                 nextPins.none { nextIndex[it]?.cover == coverHash }
             }
             if (unused.isNotEmpty()) {
-                synchronized(coverLock) { pinnedCovers = pinnedCovers - unused.toSet() }
+                synchronized(coverLock) {
+                    pinnedCovers = pinnedCovers - unused.toSet()
+                    legacyPinnedCovers = legacyPinnedCovers - unused.toSet()
+                }
                 if (deleteCoversImmediately) {
-                    unused.forEach { pinnedCoverFile(it).delete() }
+                    unused.forEach { deletePinnedCoverFiles(it) }
                 }
             }
             savePins()
@@ -2343,7 +2407,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
                         val unusedCovers = publishCatalog(batch, deleteCoversImmediately = false)
                         if (unusedCovers.isNotEmpty()) {
                             withContext(io) {
-                                unusedCovers.forEach { pinnedCoverFile(it).delete() }
+                                unusedCovers.forEach { deletePinnedCoverFiles(it) }
                             }
                         }
                     } else {
@@ -2639,6 +2703,9 @@ class Library(val app: Grace, val api: Api, val user: String) {
         stopCloseJob = null
         policyReconcileJob?.cancel()
         policyReconcileJob = null
+        if (networkAvailable && !networkMetered) {
+            schedulePinnedCoverUpgrade()
+        }
         reconnectJob?.cancel()
         reconnectJob = null
         reconnectAttempt = 0
@@ -2659,6 +2726,8 @@ class Library(val app: Grace, val api: Api, val user: String) {
         stopCloseJob = null
         policyReconcileJob?.cancel()
         policyReconcileJob = null
+        coverUpgradeJob?.cancel()
+        coverUpgradeJob = null
         if (!isPlaying) {
             socket?.cancel()
             socket = null
@@ -2737,6 +2806,8 @@ class Library(val app: Grace, val api: Api, val user: String) {
         stopCloseJob = null
         policyReconcileJob?.cancel()
         policyReconcileJob = null
+        coverUpgradeJob?.cancel()
+        coverUpgradeJob = null
         connectJob?.cancel()
         connectJob = null
         reconnectJob?.cancel()

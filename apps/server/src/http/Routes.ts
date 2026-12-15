@@ -525,7 +525,7 @@ const apiRoutes = Effect.gen(function* () {
     const warmCover =
       coverHash !== undefined
         ? Effect.forEach(
-            [128, 512] as const,
+            [128, 1024] as const,
             (width) =>
               CoverVariants.getOrCreateVariant({
                 dbPath: config.dbPath,
@@ -607,7 +607,9 @@ const apiRoutes = Effect.gen(function* () {
       requestedWidth === undefined &&
       meta.value.mimeType === "image/avif" &&
       !CoverVariants.acceptsCoverFormat(acceptHeader, "image/avif");
-    const width: CoverVariants.CoverWidth | undefined = needsAvifFallback ? 512 : requestedWidth;
+    const width: CoverVariants.CoverWidth | undefined = needsAvifFallback
+      ? CoverVariants.CANONICAL_COVER_MAX_WIDTH
+      : requestedWidth;
     const variantFormat =
       width !== undefined ? CoverVariants.selectCoverFormat(acceptHeader) : undefined;
     const etag = CoverVariants.coverVariantEtag(meta.value.hash, width, variantFormat);
@@ -624,12 +626,18 @@ const apiRoutes = Effect.gen(function* () {
 
     if (request.method === "HEAD") {
       if (width !== undefined && variantFormat !== undefined) {
-        const cachedSize = yield* CoverVariants.statCachedVariant(
-          config.dbPath,
-          meta.value.hash,
-          width,
-          variantFormat,
-        );
+        const directCanonicalAvif =
+          width === CoverVariants.CANONICAL_COVER_MAX_WIDTH &&
+          variantFormat === "avif" &&
+          meta.value.mimeType === "image/avif";
+        const cachedSize = directCanonicalAvif
+          ? meta.value.sizeBytes
+          : yield* CoverVariants.statCachedVariant(
+              config.dbPath,
+              meta.value.hash,
+              width,
+              variantFormat,
+            );
         return HttpServerResponse.empty({
           status: 200,
           headers: {

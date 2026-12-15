@@ -770,7 +770,7 @@ private fun ShuffleRow(tab: LibraryFilter, songs: List<Song>, actions: Actions, 
 @Composable
 private fun AlbumHero(s: Song, songs: List<Song>, state: ScreenState, actions: Actions, expand: () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Cover(actions, s, Modifier.fillMaxWidth(.66f).aspectRatio(1f), 512, 18.dp)
+        Cover(actions, s, Modifier.fillMaxWidth(.66f).aspectRatio(1f), 1024, 18.dp)
         TextButton({ actions.open("Artist/${Uri.encode(s.id)}") }) { Text(s.artist) }
         BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             val compact = maxWidth < 320.dp || LocalDensity.current.fontScale > 1.15f

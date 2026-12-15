@@ -69,7 +69,8 @@ internal fun artworkHue(bitmap: Bitmap, fallback: Float): Float {
 internal fun normalizeCoverWidth(width: Int): Int = when {
     width <= 128 -> 128
     width <= 256 -> 256
-    else -> 512
+    width <= 512 -> 512
+    else -> 1024
 }
 
 private val ArtRetryExtraKey = Extras.Key(default = 0)

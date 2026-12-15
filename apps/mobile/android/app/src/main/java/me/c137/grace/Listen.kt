@@ -60,7 +60,7 @@ fun Cover(actions: Actions, s: Song, modifier: Modifier, width: Int = 128, radiu
 }
 
 @Composable
-fun CoverImage(lib: Library, s: Song, width: Int = 512) {
+fun CoverImage(lib: Library, s: Song, width: Int = 1024) {
     var loaded by remember(s.cover, width) { mutableStateOf(false) }
     var failed by remember(s.cover, width) { mutableStateOf(false) }
     var retryKey by remember(s.cover, width) { mutableIntStateOf(0) }
@@ -832,7 +832,7 @@ fun PlayerSheet(
                             clip = true
                         }
                 ) {
-                    Cover(actions, song, Modifier.fillMaxSize(), width = 512, radius = 0.dp)
+                    Cover(actions, song, Modifier.fillMaxSize(), width = 1024, radius = 0.dp)
                 }
             }
             if (showSecondary) {
@@ -974,7 +974,7 @@ private fun CoverCarousel(
                     alpha = .55f + .45f * reveal
                 }
             ) {
-                Cover(actions, prevSong, Modifier.fillMaxSize().then(artFrame), width = 512, radius = 22.dp)
+                Cover(actions, prevSong, Modifier.fillMaxSize().then(artFrame), width = 1024, radius = 22.dp)
             }
         }
         if (!hideCover && nextSong != null && px < -1f) {
@@ -988,7 +988,7 @@ private fun CoverCarousel(
                     alpha = .55f + .45f * reveal
                 }
             ) {
-                Cover(actions, nextSong, Modifier.fillMaxSize().then(artFrame), width = 512, radius = 22.dp)
+                Cover(actions, nextSong, Modifier.fillMaxSize().then(artFrame), width = 1024, radius = 22.dp)
             }
         }
 
@@ -1011,7 +1011,7 @@ private fun CoverCarousel(
                 }
                 .testTag("album-art")
         ) {
-            Cover(actions, song, Modifier.fillMaxSize().then(artFrame), width = 512, radius = 22.dp)
+            Cover(actions, song, Modifier.fillMaxSize().then(artFrame), width = 1024, radius = 22.dp)
         }
     }
 }

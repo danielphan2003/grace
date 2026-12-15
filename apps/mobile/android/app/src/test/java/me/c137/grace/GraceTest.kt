@@ -4277,6 +4277,42 @@ class GraceTest {
     }
 
     @Test
+    fun artRequestSupports1024TierAndLegacyPinnedCoverFallback() {
+        val lib = testLibrary()
+        try {
+            assertEquals(128, normalizeCoverWidth(64))
+            assertEquals(128, normalizeCoverWidth(128))
+            assertEquals(256, normalizeCoverWidth(200))
+            assertEquals(512, normalizeCoverWidth(512))
+            assertEquals(1024, normalizeCoverWidth(768))
+            assertEquals(1024, normalizeCoverWidth(1024))
+
+            val s = testSong("t1").copy(cover = "cov-hi")
+            val req = artRequest(lib, s, 1024)
+            assertTrue(req.data.toString().endsWith("/api/covers/cov-hi?w=1024"))
+            assertEquals("${lib.account}:cov-hi:1024", req.memoryCacheKey)
+            assertEquals("${lib.account}:cov-hi:1024", req.diskCacheKey)
+
+            // Legacy 512px .cover file is used only while offline; online requests crisp 1024px from server.
+            lib.legacyPinnedCoverFile("cov-hi").writeBytes("old512".toByteArray())
+            lib.legacyPinnedCovers = setOf("cov-hi")
+            lib.networkAvailable = true
+            assertTrue(lib.cover(s, 1024).endsWith("/api/covers/cov-hi?w=1024"))
+            lib.networkAvailable = false
+            assertTrue(lib.cover(s, 1024).startsWith("file://"))
+
+            // Once upgraded to .cover1024, file URI is preferred even while online.
+            lib.pinnedCoverFile("cov-hi").writeBytes("new1024".toByteArray())
+            lib.pinnedCovers = setOf("cov-hi")
+            lib.networkAvailable = true
+            assertTrue(lib.cover(s, 1024).startsWith("file://"))
+            assertTrue(lib.cover(s, 1024).endsWith(".cover1024"))
+        } finally {
+            lib.close()
+        }
+    }
+
+    @Test
     fun artRequestRetryKeyProducesDistinctCoilRequests() {
         val lib = testLibrary()
         try {

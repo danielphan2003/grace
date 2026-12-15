@@ -17,7 +17,7 @@ export function CoverArt({
 }) {
   const [failed, setFailed] = useState<string>();
   const hash = track?.coverHash;
-  const targetWidth = (size ?? (large ? 512 : 46)) <= 96 ? 128 : 512;
+  const targetWidth = (size ?? (large ? 1024 : 46)) <= 96 ? 128 : large ? 1024 : 512;
   const original = hash && hash !== failed;
   const src = original
     ? `/api/covers/${encodeURIComponent(hash)}?w=${targetWidth}`

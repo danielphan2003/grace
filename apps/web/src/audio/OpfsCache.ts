@@ -10,7 +10,7 @@ const pinMetaPrefix = "/.grace/pin-meta/";
 const pinKey = (id: TrackId) => `${pinPrefix}${encodeURIComponent(id)}`;
 const pinLyricsKey = (id: TrackId) => `/.grace/pin-lyrics/${encodeURIComponent(id)}`;
 const pinMetaKey = (id: TrackId) => `${pinMetaPrefix}${encodeURIComponent(id)}`;
-const pinCoverKey = (coverHash: string) => `/api/covers/${encodeURIComponent(coverHash)}?w=512`;
+const pinCoverKey = (coverHash: string) => `/api/covers/${encodeURIComponent(coverHash)}?w=1024`;
 const CACHE_DIR_NAME = "grace-audio-cache";
 const CACHE_INDEX_FILE = "cache-index.json";
 const OPUS_KEY_SUFFIX = ":opus160";

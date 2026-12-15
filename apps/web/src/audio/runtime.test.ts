@@ -168,7 +168,7 @@ describe("Offline pins", () => {
     vi.stubGlobal("fetch", fetchMock);
     const cache = new OpfsAudioCache(4);
     await cache.setPinned(pinnedTrack, true);
-    expect(fetchMock).toHaveBeenCalledWith("/api/covers/cover123?w=512");
+    expect(fetchMock).toHaveBeenCalledWith("/api/covers/cover123?w=1024");
     await cache.clear();
     vi.stubGlobal("fetch", async () => {
       throw new Error("Offline");
@@ -176,14 +176,14 @@ describe("Offline pins", () => {
     const restored = new OpfsAudioCache();
     expect(await restored.listPins()).toEqual(new Set([pinnedTrack.id]));
     expect(await restored.readPinnedLyrics(pinnedTrack.id)).toEqual(lyrics);
-    const cachedCover = await storage.match("/api/covers/cover123?w=512", {
+    const cachedCover = await storage.match("/api/covers/cover123?w=1024", {
       cacheName: "grace-pins-meta-v1",
     });
     expect((await cachedCover?.blob())?.size).toBe(3);
     await restored.setPinned(pinnedTrack, false);
     expect(await restored.readPinnedLyrics(pinnedTrack.id)).toBeNull();
     expect(
-      await storage.match("/api/covers/cover123?w=512", { cacheName: "grace-pins-meta-v1" }),
+      await storage.match("/api/covers/cover123?w=1024", { cacheName: "grace-pins-meta-v1" }),
     ).toBeUndefined();
   });
   it("does not save an incomplete download", async () => {

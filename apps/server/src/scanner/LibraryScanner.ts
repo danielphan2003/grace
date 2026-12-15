@@ -88,6 +88,7 @@ interface ProbedTrackMetadata {
   readonly bitrateKbps: number | undefined;
   readonly title: string | undefined;
   readonly artist: string | undefined;
+  readonly artists: ReadonlyArray<string>;
   readonly album: string | undefined;
   readonly trackNumber: number | undefined;
   readonly discNumber: number | undefined;
@@ -228,6 +229,16 @@ const parseFfprobeJson = (
       : undefined;
 
   const tags = collectNormalizedTags([format?.tags, audioStream?.tags]);
+  const rawArtistValues = [tags.get("ARTIST"), tags.get("ARTISTS")].filter(
+    (v): v is string => v !== undefined,
+  );
+  const artists = FlacParser.normalizeArtists(
+    rawArtistValues.length > 0
+      ? rawArtistValues
+      : [tags.get("ALBUMARTIST"), tags.get("ALBUM_ARTIST")].filter(
+          (v): v is string => v !== undefined,
+        ),
+  );
   const formatDurationMs = parseDurationMs(format?.duration);
   const durationMs =
     formatDurationMs > 0 ? formatDurationMs : parseDurationMs(audioStream?.duration);
@@ -241,7 +252,8 @@ const parseFfprobeJson = (
       durationMs,
       bitrateKbps: parseBitrateKbps(format?.bit_rate) ?? parseBitrateKbps(audioStream?.bit_rate),
       title: tags.get("TITLE"),
-      artist: tags.get("ARTIST") ?? tags.get("ALBUMARTIST") ?? tags.get("ALBUM_ARTIST"),
+      artist: artists.length > 0 ? artists.join(", ") : undefined,
+      artists,
       album: tags.get("ALBUM"),
       trackNumber: parsePositiveInt(tags.get("TRACK") ?? tags.get("TRACKNUMBER")),
       discNumber: parsePositiveInt(tags.get("DISC") ?? tags.get("DISCNUMBER")),
@@ -458,6 +470,20 @@ const probeWithMediabunny = async (
     const bitrateKbps =
       durationMs > 0 && sizeBytes > 0 ? Math.round((sizeBytes * 8) / durationMs) : undefined;
     const embeddedLyrics = asNonEmptyString(tags.lyrics) ?? findEmbeddedLyricsTag(rawTags);
+    const rawArtistValues = [
+      asNonEmptyString(tags.artist),
+      rawTags.get("ARTIST"),
+      rawTags.get("ARTISTS"),
+    ].filter((v): v is string => v !== undefined);
+    const artists = FlacParser.normalizeArtists(
+      rawArtistValues.length > 0
+        ? rawArtistValues
+        : [
+            asNonEmptyString(tags.albumArtist),
+            rawTags.get("ALBUMARTIST"),
+            rawTags.get("ALBUM_ARTIST"),
+          ].filter((v): v is string => v !== undefined),
+    );
 
     return {
       sampleRateHz,
@@ -465,12 +491,8 @@ const probeWithMediabunny = async (
       durationMs,
       bitrateKbps,
       title: asNonEmptyString(tags.title) ?? rawTags.get("TITLE"),
-      artist:
-        asNonEmptyString(tags.artist) ??
-        asNonEmptyString(tags.albumArtist) ??
-        rawTags.get("ARTIST") ??
-        rawTags.get("ALBUMARTIST") ??
-        rawTags.get("ALBUM_ARTIST"),
+      artist: artists.length > 0 ? artists.join(", ") : undefined,
+      artists,
       album: asNonEmptyString(tags.album) ?? rawTags.get("ALBUM"),
       trackNumber:
         parsePositiveInt(tags.trackNumber) ??
@@ -756,7 +778,6 @@ const make = Effect.gen(function* () {
       readonly sizeBytes: number;
     }>,
     hasEmbeddedPicture: boolean,
-    codec: AudioCodec,
   ): string => {
     const sidecarPart = Option.isSome(sidecarStat)
       ? `sidecar:${sidecarStat.value.format}:${sidecarStat.value.mtimeMs}:${sidecarStat.value.sizeBytes}`
@@ -767,7 +788,7 @@ const make = Effect.gen(function* () {
         : "folder:none";
     const embeddedPart = hasEmbeddedPicture ? "embedded:present" : "embedded:none";
     const digest = sha256Hex([sidecarPart, folderPart, embeddedPart].join("\0"));
-    const prefix = codec === "flac" ? "" : "v2:";
+    const prefix = "v3:";
     return `${prefix}${hasEmbeddedPicture ? "e1" : "e0"}:${digest}`;
   };
 
@@ -825,18 +846,13 @@ const make = Effect.gen(function* () {
         existing.sourceFingerprint !== undefined
       ) {
         let expectedFingerprint: string | undefined;
-        const embeddedPrefix = file.codec === "flac" ? "e1:" : "v2:e1:";
-        const noEmbeddedPrefix = file.codec === "flac" ? "e0:" : "v2:e0:";
+        const embeddedPrefix = "v3:e1:";
+        const noEmbeddedPrefix = "v3:e0:";
         if (existing.sourceFingerprint.startsWith(embeddedPrefix)) {
-          expectedFingerprint = buildSourceFingerprint(
-            sidecarStat,
-            Option.none(),
-            true,
-            file.codec,
-          );
+          expectedFingerprint = buildSourceFingerprint(sidecarStat, Option.none(), true);
         } else if (existing.sourceFingerprint.startsWith(noEmbeddedPrefix)) {
           const folderStat = getFolderCoverStat(dirPath);
-          expectedFingerprint = buildSourceFingerprint(sidecarStat, folderStat, false, file.codec);
+          expectedFingerprint = buildSourceFingerprint(sidecarStat, folderStat, false);
         }
 
         if (
@@ -874,6 +890,7 @@ const make = Effect.gen(function* () {
                     : undefined,
                 title: flacMeta.title,
                 artist: flacMeta.artist,
+                artists: flacMeta.artists,
                 album: flacMeta.album,
                 trackNumber: flacMeta.trackNumber,
                 discNumber: flacMeta.discNumber,
@@ -980,7 +997,6 @@ const make = Effect.gen(function* () {
           sidecarStat,
           folderStat,
           hasEmbeddedPicture,
-          file.codec,
         );
 
         const trackId = deterministicTrackId(file.relPath);
@@ -1026,10 +1042,17 @@ const make = Effect.gen(function* () {
           }
         }
 
+        const trackArtists =
+          meta?.artists !== undefined && meta.artists.length > 0
+            ? meta.artists
+            : FlacParser.normalizeArtists([meta?.artist ?? "Unknown Artist"]);
+        const displayArtist =
+          trackArtists.length > 0 ? trackArtists.join(", ") : (meta?.artist ?? "Unknown Artist");
         const track = Track.make({
           id: trackId,
           title: meta?.title ?? baseTitle,
-          artist: meta?.artist ?? "Unknown Artist",
+          artist: displayArtist,
+          ...(trackArtists.length > 0 ? { artists: [...trackArtists] } : {}),
           album: meta?.album ?? (parentDirName || "Unknown Album"),
           ...(meta?.trackNumber !== undefined ? { trackNumber: meta.trackNumber } : {}),
           ...(meta?.discNumber !== undefined ? { discNumber: meta.discNumber } : {}),

@@ -11,13 +11,29 @@ fun fold(text: String) = Normalizer.normalize(text.lowercase(Locale.ROOT).replac
 fun clock(ms: Long) = "%d:%02d".format(Locale.ROOT, ms / 60000, ms / 1000 % 60)
 fun durationLabel(ms: Long): String = if (ms > 0L) clock(ms) else "--:--"
 
+internal fun splitSemicolonArtists(raw: String): List<String> {
+    val seen = LinkedHashSet<String>()
+    val out = ArrayList<String>()
+    for (part in raw.split(';')) {
+        val trimmed = part.trim()
+        if (trimmed.isEmpty()) continue
+        if (seen.add(trimmed.lowercase(Locale.ROOT))) {
+            out.add(trimmed)
+        }
+    }
+    return out
+}
+
 data class Song(
     val id: String, val title: String, val artist: String, val album: String,
     val cover: String, val duration: Long, val bytes: Long, val quality: String,
     val trackGain: Double?, val albumGain: Double?, val trackPeak: Double?, val albumPeak: Double?,
     val disc: Int, val number: Int, val updated: Long, val hasLyrics: Boolean = false,
-    val audioUpdated: Long = updated
+    val audioUpdated: Long = updated, val artists: List<String> = emptyList()
 ) {
+    val artistList: List<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (artists.isNotEmpty()) artists else splitSemicolonArtists(artist).ifEmpty { listOf(artist) }
+    }
     val titleKey: String by lazy(LazyThreadSafetyMode.PUBLICATION) { fold(title) }
     val artistKey: String by lazy(LazyThreadSafetyMode.PUBLICATION) { fold(artist) }
     val albumKey: String by lazy(LazyThreadSafetyMode.PUBLICATION) { fold(album) }

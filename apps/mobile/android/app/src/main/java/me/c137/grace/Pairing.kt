@@ -176,6 +176,7 @@ fun Welcome(app: Grace) {
                 .align(Alignment.Center)
                 .widthIn(max = 440.dp)
                 .fillMaxWidth()
+                .windowInsetsPadding(graceInsets)
                 .imePadding()
                 .verticalScroll(scrollState)
                 .padding(horizontal = 24.dp, vertical = 28.dp),

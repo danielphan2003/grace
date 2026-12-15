@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.*
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -36,7 +37,16 @@ class MainActivity : ComponentActivity(), ServiceConnection {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT
+            ),
+            navigationBarStyle = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT
+            )
+        )
         if (savedInstanceState == null) incoming = intent.data
         bindService(Intent(this, Playback::class.java).setAction("me.c137.grace.LOCAL"), this, BIND_AUTO_CREATE)
         setContent {
@@ -49,6 +59,10 @@ class MainActivity : ComponentActivity(), ServiceConnection {
             val palette = if (lib == null) ArtworkPalette(232f) else trackPalette(lib, playback?.song)
             GraceTheme(dark, palette) {
                 SideEffect {
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        window.isStatusBarContrastEnforced = false
+                        window.isNavigationBarContrastEnforced = false
+                    }
                     WindowInsetsControllerCompat(window, window.decorView).apply {
                         isAppearanceLightStatusBars = !dark
                         isAppearanceLightNavigationBars = !dark
@@ -61,7 +75,7 @@ class MainActivity : ComponentActivity(), ServiceConnection {
                     }
                 }
                 Surface(Modifier.fillMaxSize()) {
-                    Box(Modifier.fillMaxSize().windowInsetsPadding(graceInsets), contentAlignment = Alignment.TopCenter) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                         val p = playback
                         when {
                             app.busy || p == null -> CircularProgressIndicator(
@@ -172,10 +186,14 @@ internal fun NavGraphBuilder.graceDestinations(content: @Composable (String, Nav
 @Composable
 fun Screens(lib: Library, p: Playback) {
     val nav = rememberNavController()
-    NavHost(nav, startDestination = "Library", modifier = Modifier.widthIn(max = 620.dp).fillMaxSize()) {
+    NavHost(nav, startDestination = "Library", modifier = Modifier.fillMaxSize()) {
         graceDestinations { route, entry ->
-            val detail = entry.arguments?.getString("id")?.let(lib.index::get)
-            Route(lib, p, nav, route, detail) {
+            val rawId = entry.arguments?.getString("id")
+            val detail = rawId?.let(lib.index::get)
+            val artistFilter = if (route.startsWith("Artist")) {
+                detail?.artistList?.firstOrNull() ?: rawId?.let(Uri::decode)
+            } else null
+            Route(lib, p, nav, route, detail, artistFilter) {
                 if (entry.lifecycle.currentState == Lifecycle.State.RESUMED) nav.popBackStack()
             }
         }

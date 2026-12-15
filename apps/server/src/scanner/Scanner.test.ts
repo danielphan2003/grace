@@ -644,4 +644,94 @@ describe("@grace/server/scanner", () => {
       NodeFS.rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it.effect(
+    "splits multi-artist collaborations without breaking literal commas and indexes each artist",
+    () =>
+      Effect.gen(function* () {
+        expect(FlacParser.normalizeArtists(["The Weeknd;Ariana Grande"])).toEqual([
+          "The Weeknd",
+          "Ariana Grande",
+        ]);
+        expect(FlacParser.normalizeArtists(["Tyler, The Creator"])).toEqual(["Tyler, The Creator"]);
+        expect(FlacParser.normalizeArtists(["The Weeknd", "Ariana Grande", "the weeknd"])).toEqual([
+          "The Weeknd",
+          "Ariana Grande",
+        ]);
+
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-scan-artists-" });
+        const collabPath = path.join(tempDir, "01-save-your-tears.mp3");
+        const commaPath = path.join(tempDir, "02-earfquake.flac");
+
+        yield* Effect.promise(() =>
+          Promise.all([
+            runFfmpeg([
+              "-v",
+              "error",
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              "sine=frequency=440:duration=1",
+              "-c:a",
+              "libmp3lame",
+              "-metadata",
+              "title=Save Your Tears (Remix)",
+              "-metadata",
+              "artist=The Weeknd;Ariana Grande",
+              "-metadata",
+              "album=After Hours",
+              collabPath,
+            ]),
+            runFfmpeg([
+              "-v",
+              "error",
+              "-y",
+              "-f",
+              "lavfi",
+              "-i",
+              "sine=frequency=520:duration=1",
+              "-c:a",
+              "flac",
+              "-metadata",
+              "title=EARFQUAKE",
+              "-metadata",
+              "artist=Tyler, The Creator",
+              "-metadata",
+              "album=IGOR",
+              commaPath,
+            ]),
+          ]),
+        );
+
+        const layer = makeTestServicesLayer({ musicDir: tempDir });
+        yield* Effect.gen(function* () {
+          const scanner = yield* LibraryScanner.LibraryScanner;
+          const store = yield* LibraryStore.LibraryStore;
+
+          const result = yield* scanner.scanNow();
+          expect(result.indexedTracks).toBe(2);
+
+          const [collab] = yield* store.searchTracks("Save Your Tears");
+          expect(collab?.artist).toBe("The Weeknd, Ariana Grande");
+          expect(collab?.artists).toEqual(["The Weeknd", "Ariana Grande"]);
+
+          const [comma] = yield* store.searchTracks("EARFQUAKE");
+          expect(comma?.artist).toBe("Tyler, The Creator");
+          expect(comma?.artists).toEqual(["Tyler, The Creator"]);
+
+          const artists = yield* store.listArtists();
+          expect(artists.map((entry) => entry.name)).toEqual([
+            "Ariana Grande",
+            "The Weeknd",
+            "Tyler, The Creator",
+          ]);
+
+          const arianaAlbums = yield* store.listAlbums("Ariana Grande");
+          expect(arianaAlbums.map((album) => album.name)).toEqual(["After Hours"]);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
 });

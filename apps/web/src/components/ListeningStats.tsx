@@ -112,6 +112,15 @@ export function ListeningStats({
             </div>
           </div>
 
+          <a
+            className="menu-item stats-export"
+            href="/api/history/export"
+            download={`grace-listens-${range}.json`}
+          >
+            <Download />
+            Export ListenBrainz JSON
+          </a>
+
           {stats.topTracks.length > 0 && (
             <div className="stats-section">
               <h2>Top songs</h2>
@@ -158,15 +167,6 @@ export function ListeningStats({
           {stats.totalPlays === 0 && (
             <p className="stats-note">No plays recorded in this window yet.</p>
           )}
-
-          <a
-            className="menu-item stats-export"
-            href="/api/history/export"
-            download={`grace-listens-${range}.json`}
-          >
-            <Download />
-            Export ListenBrainz JSON
-          </a>
         </>
       ) : null}
     </div>

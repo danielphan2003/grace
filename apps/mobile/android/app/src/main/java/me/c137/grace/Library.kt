@@ -53,12 +53,16 @@ internal fun JSONObject.song(): Song {
     ).joinToString(" · ")
     val updatedAtMs = getLong("updatedAtMs")
     val audioUpdatedAtMs = if (isNull("audioUpdatedAtMs")) updatedAtMs else optLong("audioUpdatedAtMs", updatedAtMs)
-    return Song(getString("id"), getString("title"), getString("artist"), getString("album"),
+    val rawArtist = getString("artist")
+    val parsedArtists = optJSONArray("artists")?.strings()?.flatMap(::splitSemicolonArtists)?.distinctBy { it.lowercase(Locale.ROOT) }.orEmpty()
+    val artists = parsedArtists.ifEmpty { splitSemicolonArtists(rawArtist) }
+    val displayArtist = if (artists.size > 1 && ';' in rawArtist) artists.joinToString(", ") else rawArtist
+    return Song(getString("id"), getString("title"), displayArtist, getString("album"),
         optString("coverHash"), getLong("durationMs"), getLong("sizeBytes"), quality,
         number("replayGainTrackDb"), number("replayGainAlbumDb"),
         number("replayGainTrackPeak"), number("replayGainAlbumPeak"),
         optInt("discNumber"), optInt("trackNumber"), updatedAtMs,
-        optBoolean("hasLyrics", false), audioUpdatedAtMs)
+        optBoolean("hasLyrics", false), audioUpdatedAtMs, artists)
 }
 
 internal fun JSONObject.memory(): Memory {
@@ -441,8 +445,11 @@ class Library(val app: Grace, val api: Api, val user: String) {
             offlineProgress = OfflineProgress()
             return
         }
-        policyReconcileJob?.cancel()
+        val previousJob = policyReconcileJob
+        previousJob?.cancel()
         policyReconcileJob = scope.launch {
+            previousJob?.join()
+            if (!isActive || offlinePolicy != policy) return@launch
             val desired = desiredPolicyPinIds(policy, index, favorites, history)
             val staleManaged = policyManagedPins.filter { it !in desired }
             for (id in staleManaged) {
@@ -469,77 +476,87 @@ class Library(val app: Grace, val api: Api, val user: String) {
                 currentTitle = index[pendingIds.first()]?.title.orEmpty(),
                 currentPercent = 0
             )
-            for (id in pendingIds) {
-                if (!isActive || offlinePolicy != policy) return@launch
-                if (id in pins) {
-                    completed = desired.count { it in pins }
-                    continue
-                }
-                if (transfers[id]?.startsWith("Saving") == true) continue
-                val song = index[id] ?: continue
-                transfers[id] = "Saving…"
-                offlineProgress = OfflineProgress(
-                    active = true,
-                    completed = completed,
-                    total = total,
-                    currentTitle = song.title,
-                    currentPercent = 0,
-                    failed = failed
-                )
-                val failure = performPinDownload(song) { pct ->
-                    scope.launch(Dispatchers.Main.immediate) {
-                        if (transfers[id]?.startsWith("Saving") == true) {
-                            transfers[id] = "Saving · $pct%"
-                        }
-                        if (offlineProgress.active && offlinePolicy == policy) {
-                            offlineProgress = offlineProgress.copy(
-                                currentTitle = song.title,
-                                currentPercent = pct
-                            )
-                        }
+            try {
+                for (id in pendingIds) {
+                    if (!isActive || offlinePolicy != policy) return@launch
+                    if (id in pins) {
+                        completed = desired.count { it in pins }
+                        continue
                     }
-                }
-                if (failure == null) {
-                    pins += id
-                    pinVersions[id] = song.audioRevision()
-                    policyManagedPins += id
-                    transfers.remove(id)
-                    completed = desired.count { it in pins }
-                    savePins()
-                    savePolicyManagedPins()
-                    launch(Dispatchers.IO) {
-                        runCatching { lyrics(song) }
-                        persistPinnedCover(song)
-                    }
+                    if (transfers[id]?.startsWith("Saving") == true) continue
+                    val song = index[id] ?: continue
+                    transfers[id] = "Saving…"
                     offlineProgress = OfflineProgress(
-                        active = completed + failed < total,
+                        active = true,
                         completed = completed,
                         total = total,
                         currentTitle = song.title,
-                        currentPercent = 100,
+                        currentPercent = 0,
                         failed = failed
                     )
-                } else {
-                    transfers[id] = failure
-                    failed += 1
+                    val failure = try {
+                        performPinDownload(song) { pct ->
+                            scope.launch(Dispatchers.Main.immediate) {
+                                if (transfers[id]?.startsWith("Saving") == true) {
+                                    transfers[id] = "Saving · $pct%"
+                                }
+                                if (offlineProgress.active && offlinePolicy == policy) {
+                                    offlineProgress = offlineProgress.copy(
+                                        currentTitle = song.title,
+                                        currentPercent = pct
+                                    )
+                                }
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        if (transfers[id]?.startsWith("Saving") == true) {
+                            transfers.remove(id)
+                        }
+                        throw e
+                    }
+                    if (failure == null) {
+                        pins += id
+                        pinVersions[id] = song.audioRevision()
+                        policyManagedPins += id
+                        transfers.remove(id)
+                        completed = desired.count { it in pins }
+                        savePins()
+                        savePolicyManagedPins()
+                        launch(Dispatchers.IO) {
+                            runCatching { lyrics(song) }
+                            persistPinnedCover(song)
+                        }
+                        offlineProgress = OfflineProgress(
+                            active = completed + failed < total,
+                            completed = completed,
+                            total = total,
+                            currentTitle = song.title,
+                            currentPercent = 100,
+                            failed = failed
+                        )
+                    } else {
+                        transfers[id] = failure
+                        failed += 1
+                        offlineProgress = OfflineProgress(
+                            active = false,
+                            completed = completed,
+                            total = total,
+                            currentTitle = song.title,
+                            currentPercent = -1,
+                            failed = failed
+                        )
+                        break
+                    }
+                }
+            } finally {
+                if (offlinePolicy == policy) {
                     offlineProgress = OfflineProgress(
                         active = false,
-                        completed = completed,
+                        completed = desired.count { it in pins },
                         total = total,
-                        currentTitle = song.title,
-                        currentPercent = -1,
                         failed = failed
                     )
-                    break
                 }
-            }
-            if (isActive && offlinePolicy == policy) {
-                offlineProgress = OfflineProgress(
-                    active = false,
-                    completed = desired.count { it in pins },
-                    total = total,
-                    failed = failed
-                )
             }
         }
     }
@@ -617,6 +634,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
     @Volatile private var pendingPrefsCursor: Long? = null
     @Volatile private var currentCursor: Long = 0L
     private val unpinJobs = ConcurrentHashMap<String, Job>()
+    private val pinJobs = mutableMapOf<String, Job>()
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == "cursor" && !writingCursorPref) {
             val value = prefs.getLong("cursor", 0L)
@@ -1014,7 +1032,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
         }.onFailure { tmp.delete() }
     }
 
-    private fun copyStreamWithProgress(
+    internal fun copyStreamWithProgress(
         input: java.io.InputStream,
         output: java.io.OutputStream,
         initialBytes: Long,
@@ -1032,9 +1050,10 @@ class Library(val app: Grace, val api: Api, val user: String) {
             output.write(buf, 0, read)
             copied += read
             if (onProgress != null && totalBytes > 0L) {
-                val pct = (((initialBytes + copied) * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                // Cap streaming progress at 99% until EOF, fsync, and atomic rename commit the pin.
+                val pct = (((initialBytes + copied) * 100L) / totalBytes).toInt().coerceIn(0, 99)
                 val now = SystemClock.elapsedRealtime()
-                if (pct != lastPct && (pct == 100 || pct - lastPct >= 2 || now - lastReportMs >= 120L)) {
+                if (pct != lastPct && (pct == 99 || pct - lastPct >= 2 || now - lastReportMs >= 120L)) {
                     lastPct = pct
                     lastReportMs = now
                     onProgress(pct)
@@ -1098,68 +1117,76 @@ class Library(val app: Grace, val api: Api, val user: String) {
                     reqBuilder.header("Range", "bytes=$existingLen-")
                     reqBuilder.header("If-Range", resumeEtag)
                 }
-                api.client.newCall(reqBuilder.build()).execute().use { res ->
-                    when (res.code) {
-                        206 -> {
-                            val respEtag = res.header("ETag")?.trim()
-                            val rangeValid = resuming && isValidPartialContentRange(
-                                header = res.header("Content-Range"),
-                                existingBytes = existingLen,
-                                expectedSongBytes = song.bytes,
-                                contentLengthHeader = res.header("Content-Length")
-                            )
-                            val etagValid = respEtag != null && isStrongEtag(respEtag) && respEtag == resumeEtag
-                            if (!rangeValid || !etagValid) {
-                                deleteTemp = true
-                                restartFromZero = resuming && attempt == 0
-                            } else {
+                val call = api.client.newCall(reqBuilder.build())
+                val cancelHook = coroutineContext.job.invokeOnCompletion { cause ->
+                    if (cause != null) call.cancel()
+                }
+                try {
+                    call.execute().use { res ->
+                        when (res.code) {
+                            206 -> {
+                                val respEtag = res.header("ETag")?.trim()
+                                val rangeValid = resuming && isValidPartialContentRange(
+                                    header = res.header("Content-Range"),
+                                    existingBytes = existingLen,
+                                    expectedSongBytes = song.bytes,
+                                    contentLengthHeader = res.header("Content-Length")
+                                )
+                                val etagValid = respEtag != null && isStrongEtag(respEtag) && respEtag == resumeEtag
+                                if (!rangeValid || !etagValid) {
+                                    deleteTemp = true
+                                    restartFromZero = resuming && attempt == 0
+                                } else {
+                                    revFile.writeText(expectedRev)
+                                    FileOutputStream(temp, true).use { out ->
+                                        val copied = copyStreamWithProgress(
+                                            res.body!!.byteStream(),
+                                            out,
+                                            existingLen,
+                                            song.bytes,
+                                            onProgress
+                                        )
+                                        out.fd.sync()
+                                        val total = existingLen + copied
+                                        if (total != song.bytes || total <= 0L) {
+                                            deleteTemp = true
+                                            error("Size mismatch")
+                                        }
+                                    }
+                                }
+                            }
+                            200 -> {
+                                val freshEtag = res.header("ETag")?.trim()?.takeIf(::isStrongEtag)
+                                if (freshEtag != null) {
+                                    etagFile.writeText(freshEtag)
+                                } else {
+                                    etagFile.delete()
+                                }
                                 revFile.writeText(expectedRev)
-                                FileOutputStream(temp, true).use { out ->
+                                FileOutputStream(temp, false).use { out ->
                                     val copied = copyStreamWithProgress(
                                         res.body!!.byteStream(),
                                         out,
-                                        existingLen,
+                                        0L,
                                         song.bytes,
                                         onProgress
                                     )
                                     out.fd.sync()
-                                    val total = existingLen + copied
-                                    if (total != song.bytes || total <= 0L) {
+                                    if (copied != song.bytes || copied <= 0L) {
                                         deleteTemp = true
                                         error("Size mismatch")
                                     }
                                 }
                             }
-                        }
-                        200 -> {
-                            val freshEtag = res.header("ETag")?.trim()?.takeIf(::isStrongEtag)
-                            if (freshEtag != null) {
-                                etagFile.writeText(freshEtag)
-                            } else {
-                                etagFile.delete()
+                            in 400..499 -> {
+                                deleteTemp = true
+                                throw HttpFailure(res.code)
                             }
-                            revFile.writeText(expectedRev)
-                            FileOutputStream(temp, false).use { out ->
-                                val copied = copyStreamWithProgress(
-                                    res.body!!.byteStream(),
-                                    out,
-                                    0L,
-                                    song.bytes,
-                                    onProgress
-                                )
-                                out.fd.sync()
-                                if (copied != song.bytes || copied <= 0L) {
-                                    deleteTemp = true
-                                    error("Size mismatch")
-                                }
-                            }
+                            else -> throw HttpFailure(res.code)
                         }
-                        in 400..499 -> {
-                            deleteTemp = true
-                            throw HttpFailure(res.code)
-                        }
-                        else -> throw HttpFailure(res.code)
                     }
+                } finally {
+                    cancelHook.dispose()
                 }
                 if (restartFromZero) {
                     temp.delete()
@@ -1182,14 +1209,16 @@ class Library(val app: Grace, val api: Api, val user: String) {
                 return@withContext null
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: IOException) {
+            } catch (e: IOException) {
+                if (!isActive) throw CancellationException("Pin download cancelled", e)
                 if (deleteTemp) {
                     temp.delete()
                     etagFile.delete()
                     revFile.delete()
                 }
                 return@withContext if (folder.usableSpace < neededSpace) "Storage full" else "Failed"
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                if (!isActive) throw CancellationException("Pin download cancelled", e)
                 if (deleteTemp) {
                     temp.delete()
                     etagFile.delete()
@@ -1234,31 +1263,51 @@ class Library(val app: Grace, val api: Api, val user: String) {
             unpinInternal(song)
             return
         }
+        val activePinJob = pinJobs.remove(id)
+        if (activePinJob?.isActive == true) {
+            activePinJob.cancel()
+            transfers.remove(id)
+            savePins()
+            return
+        }
         if (transfers[id]?.startsWith("Saving") == true) return
         val metered = app.isNetworkMetered()
         if (metered) status = "Downloading on metered network"
         transfers[id] = "Saving…"
         savePins()
-        scope.launch {
-            val failure = performPinDownload(song) { pct ->
-                scope.launch(Dispatchers.Main.immediate) {
-                    if (transfers[id]?.startsWith("Saving") == true) {
-                        transfers[id] = "Saving · $pct%"
+        val job = scope.launch {
+            try {
+                val failure = try {
+                    performPinDownload(song) { pct ->
+                        scope.launch(Dispatchers.Main.immediate) {
+                            if (transfers[id]?.startsWith("Saving") == true) {
+                                transfers[id] = "Saving · $pct%"
+                            }
+                        }
                     }
+                } catch (e: CancellationException) {
+                    if (transfers[id]?.startsWith("Saving") == true) {
+                        transfers.remove(id)
+                    }
+                    savePins()
+                    throw e
                 }
+                if (failure == null) {
+                    pins += id
+                    pinVersions[id] = song.audioRevision()
+                    transfers.remove(id)
+                    if (status == "Downloading on metered network") status = ""
+                    launch(Dispatchers.IO) {
+                        runCatching { lyrics(song) }
+                        persistPinnedCover(song)
+                    }
+                } else transfers[id] = failure
+                savePins()
+            } finally {
+                pinJobs.remove(id)
             }
-            if (failure == null) {
-                pins += id
-                pinVersions[id] = song.audioRevision()
-                transfers.remove(id)
-                if (status == "Downloading on metered network") status = ""
-                launch(Dispatchers.IO) {
-                    runCatching { lyrics(song) }
-                    persistPinnedCover(song)
-                }
-            } else transfers[id] = failure
-            savePins()
         }
+        pinJobs[id] = job
     }
 
     fun lyrics(song: Song): List<Verse> {
@@ -2701,8 +2750,9 @@ class Library(val app: Grace, val api: Api, val user: String) {
         visible = true
         stopCloseJob?.cancel()
         stopCloseJob = null
-        policyReconcileJob?.cancel()
-        policyReconcileJob = null
+        if (networkAvailable && offlinePolicy != OfflinePolicy.Custom && policyReconcileJob?.isActive != true) {
+            reconcileOfflinePolicy()
+        }
         if (networkAvailable && !networkMetered) {
             schedulePinnedCoverUpgrade()
         }

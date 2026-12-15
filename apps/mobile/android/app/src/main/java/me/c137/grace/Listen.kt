@@ -579,12 +579,16 @@ private fun MiniPlayerPill(
     val next = state.adjacent(1)
 
     Box(
-        Modifier.padding(horizontal = 12.dp)
-            .fillMaxWidth()
+        Modifier.fillMaxWidth()
+            .windowInsetsPadding(graceInsets.only(WindowInsetsSides.Horizontal))
             .height(mini)
             .graphicsLayer { alpha = (1f - level() / .24f).coerceIn(0f, 1f) },
         contentAlignment = Alignment.Center
     ) {
+        Box(
+            Modifier.widthIn(max = 620.dp).fillMaxWidth().padding(horizontal = 12.dp).fillMaxHeight(),
+            contentAlignment = Alignment.Center
+        ) {
         val px = offset.pixels
         if (abs(px) > 2f) {
             val reveal = (abs(px) / with(density) { 38.dp.toPx() }).coerceIn(0f, 1f)
@@ -674,6 +678,7 @@ private fun MiniPlayerPill(
                 CompactControls(state, actions)
             }
         }
+        }
     }
 }
 
@@ -698,10 +703,12 @@ fun PlayerSheet(
 ) {
     val song = state.song ?: return
     val mini = miniHeight()
+    val bottomInset = graceInsets.asPaddingValues().calculateBottomPadding()
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
         val density = LocalDensity.current
         val height = constraints.maxHeight.toFloat()
-        val travel = with(density) { height - (mini + 10.dp).toPx() }.coerceAtLeast(1f)
+        val columnLeft = ((maxWidth - minOf(maxWidth, 620.dp)) / 2f).coerceAtLeast(0.dp)
+        val travel = with(density) { height - (mini + 10.dp + bottomInset).toPx() }.coerceAtLeast(1f)
         val position = remember { Animatable(page.level(), visibilityThreshold = .0005f) }
         var drag by remember { mutableStateOf<Float?>(null) }
         var releaseVelocity by remember { mutableFloatStateOf(0f) }
@@ -817,7 +824,7 @@ fun PlayerSheet(
                     Modifier.size(artSizeDp)
                         .graphicsLayer {
                             val t = level.coerceIn(0f, 1f)
-                            val startX = ContentGutter.toPx()
+                            val startX = (columnLeft + ContentGutter).toPx()
                             val startY = (mini - 52.dp).toPx() / 2f
                             val startSizePx = 52.dp.toPx()
                             val destWidth = targetRect.width.coerceAtLeast(1f)
@@ -837,9 +844,9 @@ fun PlayerSheet(
             }
             if (showSecondary) {
                 Box(Modifier.fillMaxSize().offset { IntOffset(0, ((2f - level) * height).roundToInt()) }
-                    .nestedScroll(pull).testTag("player-page")) {
+                    .nestedScroll(pull).testTag("player-page"), contentAlignment = Alignment.TopCenter) {
                     Haze(strong = secondary == PlayerPage.Lyrics)
-                    Column(Modifier.fillMaxSize()) {
+                    Column(Modifier.widthIn(max = 620.dp).fillMaxSize().windowInsetsPadding(graceInsets)) {
                         SheetHandle()
                         Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = ControlGutter),
                             verticalAlignment = Alignment.CenterVertically) {
@@ -1033,28 +1040,29 @@ private fun CoverScreen(
     val haze = rememberBackdrop()
     val fade = Modifier.graphicsLayer { alpha = ((progress() - .18f) / .54f).coerceIn(0f, 1f) }
     var sheet by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    BoxWithConstraints(Modifier.fillMaxSize().onPlaced { sheet = it }.testTag("cover")) {
-        val compact = maxHeight < 690.dp || maxWidth < 355.dp
-        val scaled = LocalDensity.current.fontScale > 1.15f
-        val side = (maxWidth * .05f).coerceIn(16.dp, 28.dp)
-        val artSide = (maxWidth * .038f).coerceIn(12.dp, 20.dp)
-        val short = maxHeight < 490.dp
-        val controlsReserve = when {
-            scaled -> 440.dp
-            compact -> 372.dp
-            else -> 418.dp
-        }
-        val artSize = if (short) 160.dp else minOf(
-            maxWidth - artSide * 2,
-            (maxHeight - controlsReserve).coerceAtLeast(168.dp)
-        )
+    Box(Modifier.fillMaxSize().onPlaced { sheet = it }.testTag("cover"), contentAlignment = Alignment.TopCenter) {
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = (progress() / .24f).coerceAtMost(1f) }.backdrop(haze)) {
             Haze(strong = true)
         }
-        Column(
-            Modifier.fillMaxSize().then(if (short) Modifier.verticalScroll(rememberScrollState()) else Modifier),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
+        BoxWithConstraints(Modifier.widthIn(max = 620.dp).fillMaxSize().windowInsetsPadding(graceInsets)) {
+            val compact = maxHeight < 690.dp || maxWidth < 355.dp
+            val scaled = LocalDensity.current.fontScale > 1.15f
+            val side = (maxWidth * .05f).coerceIn(16.dp, 28.dp)
+            val artSide = (maxWidth * .038f).coerceIn(12.dp, 20.dp)
+            val short = maxHeight < 490.dp
+            val controlsReserve = when {
+                scaled -> 440.dp
+                compact -> 372.dp
+                else -> 418.dp
+            }
+            val artSize = if (short) 160.dp else minOf(
+                maxWidth - artSide * 2,
+                (maxHeight - controlsReserve).coerceAtLeast(168.dp)
+            )
+            Column(
+                Modifier.fillMaxSize().then(if (short) Modifier.verticalScroll(rememberScrollState()) else Modifier),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
             Box(fade) { SheetHandle() }
             Row(Modifier.fillMaxWidth().then(fade).heightIn(min = if (compact) ControlSize else 50.dp)
                 .padding(horizontal = side - 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1183,6 +1191,7 @@ private fun CoverScreen(
                 Text("Up next", Modifier.padding(start = 6.dp), color = colors.onSurfaceVariant,
                     fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             }
+        }
         }
     }
 }

@@ -849,7 +849,9 @@ class Playback : MediaSessionService(), Player.Listener {
         val at = saved.optInt("currentIndex", 0)
         val index = if (at < 0) 0 else ids.take(at).count { it in lib.index }.coerceIn(found.indices)
         val sameSelected = at in ids.indices && found[index].id == ids[at]
-        val pos = if (sameSelected) saved.optLong("positionMs", 0L).coerceAtLeast(0L) else 0L
+        val rawPos = if (sameSelected) saved.optLong("positionMs", 0L).coerceAtLeast(0L) else 0L
+        val dur = found[index].duration
+        val pos = if (dur > 0L && rawPos >= (dur - 500L).coerceAtLeast(1L)) 0L else rawPos
         load(found, index, pos, false)
     }
 
@@ -987,7 +989,14 @@ class Playback : MediaSessionService(), Player.Listener {
             }
             problem = ""
             if (recovering && ::lib.isInitialized) lib.retryArt()
-            if (player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
+            val trackDuration = song?.duration?.takeIf { it > 0L }
+                ?: player.duration.takeIf { it > 0L }
+                ?: 0L
+            if (player.playbackState == Player.STATE_ENDED ||
+                (trackDuration > 0L && player.currentPosition >= (trackDuration - 500L).coerceAtLeast(1L))
+            ) {
+                player.seekToDefaultPosition()
+            }
             player.prepare()
             player.play()
             prewarmNeighbors(current, warmAudio = true)

@@ -69,6 +69,10 @@ fun QueueContent(state: ScreenState, actions: Actions) {
                         Titles(song.title, song.artist, Modifier.weight(1f))
                         TrackDuration(song)
                     }
+                    Glyph(Icons.Rounded.Close, "Remove ${song.title} from queue", colors.onSurfaceVariant) {
+                        actions.remove(i)
+                        if (opened == key) opened = null
+                    }
                     val label = "Reorder ${song.title}, item ${index + 1} of ${upcoming.size}"
                     Box(Modifier.size(ControlSize).clip(RoundedCornerShape(10.dp))
                         .then(if (focused) Modifier.border(2.dp, colors.primary, RoundedCornerShape(10.dp)) else Modifier)
@@ -106,7 +110,6 @@ fun QueueContent(state: ScreenState, actions: Actions) {
                     Glyph(Icons.AutoMirrored.Rounded.PlaylistPlay, "Play next", enabled = i > start) { actions.move(i, start); opened = null }
                     Glyph(Icons.Rounded.KeyboardArrowUp, "Move up", enabled = i > start) { actions.move(i, i - 1) }
                     Glyph(Icons.Rounded.KeyboardArrowDown, "Move down", enabled = i < end) { actions.move(i, i + 1) }
-                    Glyph(Icons.Rounded.Close, "Remove ${song.title} from queue") { actions.remove(i); opened = null }
                 }
             }
         }

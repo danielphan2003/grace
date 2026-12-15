@@ -32,13 +32,25 @@ export const filters = ["Favorites", "Albums", "Songs", "Offline", "Memories"] a
 export const sorts = ["Newest", "Oldest", "Title", "Artist"] as const;
 export type Filter = (typeof filters)[number];
 export type Sort = (typeof sorts)[number];
+export function trackArtists(track: Pick<Track, "artist" | "artists">): readonly string[] {
+  if (track.artists && track.artists.length > 0) return track.artists;
+  const parts = track.artist
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  return parts.length > 0 ? parts : [track.artist];
+}
+export function formatTrackArtist(track: Pick<Track, "artist" | "artists">): string {
+  const list = trackArtists(track);
+  return list.length > 1 && track.artist.includes(";") ? list.join(", ") : track.artist;
+}
 interface Props {
   state: GracePlayerState;
   mobile: boolean;
   hidden: boolean;
   tab: Filter;
   sort: Sort;
-  group: { kind: "album" | "artist"; track: Track } | null;
+  group: { kind: "album" | "artist"; track: Track; artist?: string } | null;
   search: boolean;
   query: string;
   selection: readonly TrackId[];
@@ -79,11 +91,22 @@ function libraryRows({ state, tab, sort, group, query }: Props, searching: boole
   }
   const albums = !searching && !group && tab === "Albums";
   let rows: Track[];
-  if (group) rows = tracks.filter((t) => t.artist === group.track.artist);
-  else if (searching) {
+  if (group) {
+    const targetArtist = (
+      group.artist ??
+      trackArtists(group.track)[0] ??
+      group.track.artist
+    ).toLowerCase();
+    rows = tracks.filter((t) =>
+      trackArtists(t).some((artist) => artist.toLowerCase() === targetArtist),
+    );
+  } else if (searching) {
     const terms = query.trim().normalize("NFC").toLowerCase().split(/\s+/u);
     rows = tracks.filter((t) => {
-      const text = [t.title, t.album, t.artist].join(" ").normalize("NFC").toLowerCase();
+      const text = [t.title, t.album, formatTrackArtist(t), ...trackArtists(t)]
+        .join(" ")
+        .normalize("NFC")
+        .toLowerCase();
       const folded = searchIndex.get(t.id) || foldSearchText(text);
       return terms.every((term) => (foldSearchText(term) === term ? folded : text).includes(term));
     });
@@ -263,11 +286,17 @@ export function Library(props: Props) {
     if (memoriesTab) player.ensureMemoriesLoaded();
   }, [memoriesTab]);
   const selected = new Set(selection);
-  const view = group ? group.kind + group.track.id : searching ? "search" : tab;
+  const view = group
+    ? group.kind === "artist"
+      ? "artist:" + (group.artist ?? trackArtists(group.track)[0] ?? group.track.artist)
+      : group.kind + group.track.id
+    : searching
+      ? "search"
+      : tab;
   const name = group
     ? group.kind === "album"
       ? group.track.album
-      : group.track.artist
+      : (group.artist ?? trackArtists(group.track)[0] ?? group.track.artist)
     : searching
       ? "Search"
       : tab;
@@ -545,7 +574,7 @@ export function Library(props: Props) {
                   <CoverArt track={t} size={160} />
                   <span className="meta">
                     <strong>{t.album}</strong>
-                    <small>{t.artist}</small>
+                    <small>{formatTrackArtist(t)}</small>
                   </span>
                 </button>
               );
@@ -568,7 +597,7 @@ export function Library(props: Props) {
                   <CoverArt track={t} />
                   <span className="meta">
                     <strong>{t.title}</strong>
-                    <small>{pinning ? "Saving…" : t.artist}</small>
+                    <small>{pinning ? "Saving…" : formatTrackArtist(t)}</small>
                   </span>
                   <span className="end">
                     {pinned && <CheckCircle2 className="pinned" aria-label="Pinned offline" />}

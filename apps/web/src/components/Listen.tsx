@@ -20,6 +20,7 @@ import { gracePlayerStore as player, type GracePlayerState } from "../audio/Grac
 import { formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { KaraokeLyrics } from "./KaraokeLyrics.tsx";
+import { formatTrackArtist, trackArtists } from "./Library.tsx";
 import { Queue } from "./Queue.tsx";
 import { Scrubber } from "./ui/Scrubber.tsx";
 import { usePlayerMotion } from "./usePlayerMotion.ts";
@@ -35,7 +36,7 @@ interface Props {
   expand: () => void;
   clearQueue: () => void;
   onLayer: (layer: Layer) => void;
-  onGroup: (kind: "album" | "artist", track: Track) => void;
+  onGroup: (kind: "album" | "artist", track: Track, artist?: string) => void;
   onSong: (track: Track, anchor: HTMLElement) => void;
   onSettings: (anchor: HTMLElement) => void;
 }
@@ -358,7 +359,7 @@ function Sheet({ state, track, layer, back, onGroup, clearQueue }: Props) {
           <CoverArt track={track} />
           <span className="meta">
             <strong>{track.title}</strong>
-            <small>{track.artist}</small>
+            <small>{formatTrackArtist(track)}</small>
           </span>
         </button>
         <PlayButton state={state} />
@@ -432,7 +433,7 @@ export function Listen(props: Props) {
   const info = (
     <span className="meta">
       <strong>{track.title}</strong>
-      <small>{track.artist}</small>
+      <small>{formatTrackArtist(track)}</small>
     </span>
   );
   return (
@@ -499,8 +500,11 @@ export function Listen(props: Props) {
                 {track.title}
               </strong>
               <div className="byline">
-                <button className="artist" onClick={() => onGroup("artist", track)}>
-                  <span className="truncate">{track.artist}</span>
+                <button
+                  className="artist"
+                  onClick={() => onGroup("artist", track, trackArtists(track)[0])}
+                >
+                  <span className="truncate">{formatTrackArtist(track)}</span>
                 </button>
               </div>
             </div>

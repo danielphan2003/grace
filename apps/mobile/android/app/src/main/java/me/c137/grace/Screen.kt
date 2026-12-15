@@ -61,7 +61,15 @@ class Actions(
 )
 
 @Composable
-fun Route(lib: Library, p: Playback, nav: NavHostController, route: String, detail: Song?, back: () -> Unit) {
+fun Route(
+    lib: Library,
+    p: Playback,
+    nav: NavHostController,
+    route: String,
+    detail: Song?,
+    artistFilter: String? = null,
+    back: () -> Unit
+) {
     var repeatMode by remember(p) { mutableIntStateOf(p.player.repeatMode) }
     DisposableEffect(p) {
         val player = p.player
@@ -146,7 +154,7 @@ fun Route(lib: Library, p: Playback, nav: NavHostController, route: String, deta
         @Composable { rememberPositionState(p, 1000).value }
     }
     val prefs = remember(lib) { LibraryPreferences(lib.prefs) }
-    ScreenContent(route, detail, state, actions, timeProvider, prefs) { Lyrics(lib, p) }
+    ScreenContent(route, detail, state, actions, timeProvider, prefs, artistFilter = artistFilter) { Lyrics(lib, p) }
 }
 
 enum class PlayerPage { Mini, Cover, Queue, Lyrics }
@@ -165,6 +173,7 @@ fun ScreenContent(
     route: String, detail: Song?, state: ScreenState, actions: Actions,
     time: @Composable () -> Long, prefs: LibraryPreferences,
     initialPage: PlayerPage = PlayerPage.Mini, initialPanel: Panel? = null,
+    artistFilter: String? = null,
     lyrics: @Composable () -> Unit
 ) {
     var page by rememberSaveable { mutableStateOf(initialPage) }
@@ -191,7 +200,7 @@ fun ScreenContent(
             Box(Modifier.fillMaxSize().backdrop(miniSource)
                 .then(if (page != PlayerPage.Mini) Modifier.clearAndSetSemantics {} else Modifier)) {
                 Haze()
-                CollectionContent(state, actions, route, detail, prefs, show) {
+                CollectionContent(state, actions, route, detail, prefs, show, artistFilter = artistFilter) {
                     changePage(PlayerPage.Cover)
                 }
             }

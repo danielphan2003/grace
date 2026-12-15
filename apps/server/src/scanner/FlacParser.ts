@@ -9,6 +9,7 @@ export interface FlacMetadata {
   readonly durationMs: number;
   readonly title: string | undefined;
   readonly artist: string | undefined;
+  readonly artists: ReadonlyArray<string>;
   readonly album: string | undefined;
   readonly trackNumber: number | undefined;
   readonly discNumber: number | undefined;
@@ -78,12 +79,36 @@ const parseStreamInfo = (
   return { sampleRateHz, bitDepth, durationMs };
 };
 
-const parseVorbisComments = (block: Uint8Array): Map<string, string> => {
-  const tags = new Map<string, string>();
-  if (block.length < 8) return tags;
+/**
+ * Split semicolon-delimited multi-artist values (and repeated tag entries) into
+ * ordered, case-insensitively deduplicated artist names without splitting literal
+ * commas inside names like "Tyler, The Creator".
+ */
+export const normalizeArtists = (values: ReadonlyArray<string>): ReadonlyArray<string> => {
+  const out: Array<string> = [];
+  const seen = new Set<string>();
+  for (const raw of values) {
+    for (const part of raw.split(";")) {
+      const trimmed = part.trim();
+      if (trimmed.length === 0) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(trimmed);
+    }
+  }
+  return out;
+};
+
+const parseVorbisComments = (
+  block: Uint8Array,
+): { readonly first: Map<string, string>; readonly multi: Map<string, Array<string>> } => {
+  const first = new Map<string, string>();
+  const multi = new Map<string, Array<string>>();
+  if (block.length < 8) return { first, multi };
   const vendorLen = readUint32LE(block, 0);
   let pos = 4 + vendorLen;
-  if (pos + 4 > block.length) return tags;
+  if (pos + 4 > block.length) return { first, multi };
   const commentCount = readUint32LE(block, pos);
   pos += 4;
   for (let idx = 0; idx < commentCount && pos + 4 <= block.length; idx += 1) {
@@ -96,11 +121,14 @@ const parseVorbisComments = (block: Uint8Array): Map<string, string> => {
     if (eq <= 0) continue;
     const key = entry.slice(0, eq).toUpperCase();
     const value = entry.slice(eq + 1).trim();
-    if (value.length > 0 && !tags.has(key)) {
-      tags.set(key, value);
+    if (value.length > 0) {
+      if (!first.has(key)) first.set(key, value);
+      const list = multi.get(key);
+      if (list === undefined) multi.set(key, [value]);
+      else list.push(value);
     }
   }
-  return tags;
+  return { first, multi };
 };
 
 const parsePictureBlock = (block: Uint8Array): EmbeddedPicture | undefined => {
@@ -138,6 +166,7 @@ export const parseFlacMetadata = (bytes: Uint8Array): FlacMetadata | undefined =
   let bitDepth: number | undefined;
   let durationMs = 0;
   let tags = new Map<string, string>();
+  let multiTags = new Map<string, Array<string>>();
   let picture: EmbeddedPicture | undefined;
 
   let pos = 4;
@@ -157,7 +186,9 @@ export const parseFlacMetadata = (bytes: Uint8Array): FlacMetadata | undefined =
       bitDepth = info.bitDepth > 0 ? info.bitDepth : undefined;
       durationMs = info.durationMs;
     } else if (blockType === 4) {
-      tags = parseVorbisComments(block);
+      const parsed = parseVorbisComments(block);
+      tags = parsed.first;
+      multiTags = parsed.multi;
     } else if (blockType === 6 && picture === undefined) {
       picture = parsePictureBlock(block);
     }
@@ -165,12 +196,20 @@ export const parseFlacMetadata = (bytes: Uint8Array): FlacMetadata | undefined =
     if (isLast) break;
   }
 
+  const rawArtistValues = [...(multiTags.get("ARTIST") ?? []), ...(multiTags.get("ARTISTS") ?? [])];
+  const artists = normalizeArtists(
+    rawArtistValues.length > 0
+      ? rawArtistValues
+      : [...(multiTags.get("ALBUMARTIST") ?? []), ...(multiTags.get("ALBUM_ARTIST") ?? [])],
+  );
+
   return {
     sampleRateHz,
     bitDepth,
     durationMs,
     title: tags.get("TITLE"),
-    artist: tags.get("ARTIST") ?? tags.get("ALBUMARTIST"),
+    artist: artists.length > 0 ? artists.join(", ") : undefined,
+    artists,
     album: tags.get("ALBUM"),
     trackNumber: parsePositiveInt(tags.get("TRACKNUMBER")),
     discNumber: parsePositiveInt(tags.get("DISCNUMBER")),

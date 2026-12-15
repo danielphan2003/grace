@@ -4,6 +4,7 @@ import { useRef, useState } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
+import { formatTrackArtist } from "./Library.tsx";
 import { Menu } from "./Menu.tsx";
 import { WindowedList } from "./WindowedList.tsx";
 
@@ -84,7 +85,7 @@ export function Queue({
                 <CoverArt track={track} />
                 <span className="meta">
                   <strong>{track.title}</strong>
-                  <small>{track.artist}</small>
+                  <small>{formatTrackArtist(track)}</small>
                 </span>
                 <time>{formatDuration(track.durationMs)}</time>
               </button>
@@ -151,7 +152,7 @@ export function Queue({
             <CoverArt track={current} />
             <span className="meta">
               <strong>{current.title}</strong>
-              <small>{current.artist}</small>
+              <small>{formatTrackArtist(current)}</small>
             </span>
           </div>
           <button

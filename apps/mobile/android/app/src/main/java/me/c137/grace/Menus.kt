@@ -41,11 +41,15 @@ fun FabMenu(
         panel is Panel.Track || panel is Panel.Memory -> Alignment.CenterEnd
         else -> Alignment.TopEnd
     }
-    Box(Modifier.fillMaxSize().background(Color.Black.copy(.21f)).windowInsetsPadding(graceInsets)
-        .then(if (panel is Panel.Memory) Modifier.imePadding() else Modifier)
-        .padding(12.dp), contentAlignment = alignment) {
+    Box(Modifier.fillMaxSize().background(Color.Black.copy(.21f)), contentAlignment = Alignment.TopCenter) {
         Box(Modifier.matchParentSize().clickable(remember { MutableInteractionSource() }, null,
             onClickLabel = "Dismiss menu", onClick = dismiss))
+        Box(
+            Modifier.widthIn(max = 620.dp).fillMaxSize().windowInsetsPadding(graceInsets)
+                .then(if (panel is Panel.Memory) Modifier.imePadding() else Modifier)
+                .padding(12.dp),
+            contentAlignment = alignment
+        ) {
         val title = when (panel) {
             Panel.Playback -> "Playback"
             is Panel.Track -> "Track actions"
@@ -65,7 +69,7 @@ fun FabMenu(
             26.dp, source = source, opacity = .965f) {
             Column(Modifier.fillMaxWidth().padding(10.dp)) {
                 Row(
-                    Modifier.fillMaxWidth().padding(start = 10.dp, bottom = 4.dp),
+                    Modifier.fillMaxWidth().padding(start = 10.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -85,7 +89,10 @@ fun FabMenu(
                     color = colors.outlineVariant.copy(alpha = dividerAlpha)
                 )
                 key(panel) {
-                    Column(Modifier.weight(1f, fill = false).verticalScroll(scrollState).testTag("menu-scroll")) {
+                    Column(
+                        Modifier.weight(1f, fill = false).verticalScroll(scrollState)
+                            .padding(top = 4.dp).testTag("menu-scroll")
+                    ) {
                         when (panel) {
                             Panel.Sort -> LibrarySort.entries.forEach { sort ->
                                 if (sort == LibrarySort.Title) {
@@ -109,6 +116,7 @@ fun FabMenu(
                     }
                 }
             }
+        }
         }
     }
 }
@@ -187,7 +195,9 @@ private fun TrackOptions(
         state.transfers[s.id].orEmpty(), pinned) { actions.pin(s) }
     HorizontalDivider()
     Entry("View album", Icons.Rounded.Album, s.album) { browse("Album/${Uri.encode(s.id)}") }
-    Entry("View artist", Icons.Rounded.Person, s.artist) { browse("Artist/${Uri.encode(s.id)}") }
+    s.artistList.forEach { artist ->
+        Entry("View artist", Icons.Rounded.Person, artist) { browse("Artist/${Uri.encode(artist)}") }
+    }
 }
 
 @Composable

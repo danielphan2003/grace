@@ -240,7 +240,10 @@ private fun SearchHeader(actions: Actions, committed: String, publish: (String) 
     LaunchedEffect(Unit) { requester.requestFocus() }
     Row(Modifier.fillMaxWidth().padding(start = ControlGutter, end = ContentGutter, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Glyph(Icons.AutoMirrored.Rounded.ArrowBack, "Back") { focus.clearFocus(); actions.back() }
+        Glyph(Icons.AutoMirrored.Rounded.ArrowBack, "Back") {
+            actions.back()
+            focus.clearFocus(force = true)
+        }
         BasicTextField(field, { value ->
             field = value
             if (value.composition == null) publish(committedQuery(committed, value))
@@ -271,7 +274,7 @@ private fun SearchHeader(actions: Actions, committed: String, publish: (String) 
 @Composable
 fun CollectionContent(
     state: ScreenState, actions: Actions, route: String, detail: Song?,
-    prefs: LibraryPreferences, show: (Panel) -> Unit, expand: () -> Unit
+    prefs: LibraryPreferences, show: (Panel) -> Unit, artistFilter: String? = null, expand: () -> Unit
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     val tab = prefs.filter
@@ -279,6 +282,9 @@ fun CollectionContent(
     val search = route == "Search"
     val library = route == "Library"
     val album = route.startsWith("Album")
+    val activeArtist = remember(artistFilter, detail) {
+        artistFilter?.takeIf(String::isNotBlank) ?: detail?.artistList?.firstOrNull() ?: detail?.artist
+    }
     val albums = library && tab == LibraryFilter.Albums
     val offline = library && tab == LibraryFilter.Offline
     val memoriesTab = library && tab == LibraryFilter.Memories
@@ -299,14 +305,15 @@ fun CollectionContent(
     val relevantPins = if (offline) state.pins else null
     val relevantFavorites = if (library && tab == LibraryFilter.Favorites) state.favorites else null
     val relevantHistory = if (search && query.isBlank()) state.history else null
-    val songs = remember(state.songs, relevantPins, relevantFavorites, relevantHistory, query, tab, sort, detail, route) {
+    val songs = remember(state.songs, relevantPins, relevantFavorites, relevantHistory, query, tab, sort, detail, activeArtist, route) {
         when {
             search && query.isBlank() -> state.history.distinct().mapNotNull(songsById::get)
             search -> state.songs.matching(query).ordered(sort)
             album -> state.songs.filter { it.album == detail?.album && it.artist == detail.artist }
                 .sortedWith(compareBy(Song::disc, Song::number, Song::id))
-            !library -> state.songs.filter { it.artist == detail?.artist }
-                .sortedWith(compareBy(Song::album, Song::disc, Song::number))
+            !library -> state.songs.filter { song ->
+                activeArtist != null && song.artistList.any { it.equals(activeArtist, ignoreCase = true) }
+            }.sortedWith(compareBy(Song::album, Song::disc, Song::number))
             offline -> state.songs.filter { it.id in state.pins }.ordered(sort)
             memoriesTab -> emptyList()
             tab == LibraryFilter.Favorites -> state.songs.filter { it.id in state.favorites }.ordered(sort)
@@ -316,8 +323,9 @@ fun CollectionContent(
     val pending = remember(offline, state.transfers, state.songs, state.pins) {
         if (offline) state.songs.filter { it.id in state.transfers && it.id !in state.pins } else emptyList()
     }
-    val mini = if (state.song != null) miniHeight() + 22.dp else 0.dp
-    val ime = if (search) WindowInsets.ime.exclude(graceInsets).asPaddingValues().calculateBottomPadding() else 0.dp
+    val navBottom = graceInsets.asPaddingValues().calculateBottomPadding()
+    val mini = if (state.song != null) miniHeight() + 22.dp + navBottom else navBottom
+    val ime = if (search) WindowInsets.ime.asPaddingValues().calculateBottomPadding() else 0.dp
     val inset = resultsInset(mini, ime)
     LaunchedEffect(tab, sort, query) {
         if (albums) grid.scrollToItem(0) else list.scrollToItem(0)
@@ -326,14 +334,18 @@ fun CollectionContent(
         state.transfers.values.count { it.startsWith("Saving") }
     }
     val downloadingOffline = state.offlineProgress.active || activeDownloads > 0
-    Column(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        Column(
+            Modifier.widthIn(max = 620.dp).fillMaxSize()
+                .windowInsetsPadding(graceInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+        ) {
         when {
             search -> SearchHeader(actions, query) { query = it }
             library -> LibraryHeader(prefs, actions, downloadingOffline, show)
             else -> Row(Modifier.fillMaxWidth().padding(horizontal = ControlGutter, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Glyph(Icons.AutoMirrored.Rounded.ArrowBack, "Back", click = actions.back)
-                Heading(if (album) detail?.album ?: "Album" else detail?.artist ?: "Artist", Modifier.weight(1f))
+                Heading(if (album) detail?.album ?: "Album" else activeArtist ?: "Artist", Modifier.weight(1f))
                 if (detail != null) Glyph(Icons.Rounded.MoreHoriz, "Track actions") { show(Panel.Track(detail)) }
             }
         }
@@ -421,6 +433,7 @@ fun CollectionContent(
                         Modifier.padding(horizontal = 12.dp, vertical = 12.dp), color = colors.onSurfaceVariant)
                 }
             }
+        }
         }
     }
 }
@@ -774,7 +787,19 @@ private fun ShuffleRow(tab: LibraryFilter, songs: List<Song>, actions: Actions, 
 private fun AlbumHero(s: Song, songs: List<Song>, state: ScreenState, actions: Actions, expand: () -> Unit) {
     Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Cover(actions, s, Modifier.fillMaxWidth(.66f).aspectRatio(1f), 1024, 18.dp)
-        TextButton({ actions.open("Artist/${Uri.encode(s.id)}") }) { Text(s.artist) }
+        if (s.artistList.size > 1) {
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.Center
+            ) {
+                s.artistList.forEach { artist ->
+                    TextButton({ actions.open("Artist/${Uri.encode(artist)}") }) { Text(artist) }
+                }
+            }
+        } else {
+            TextButton({ actions.open("Artist/${Uri.encode(s.artistList.firstOrNull() ?: s.artist)}") }) { Text(s.artist) }
+        }
         BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             val compact = maxWidth < 320.dp || LocalDensity.current.fontScale > 1.15f
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -40,6 +40,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as SearchText from "./SearchText.ts";
+import { normalizeArtists } from "../scanner/FlacParser.ts";
 
 export class LibraryStoreError extends Schema.TaggedError<LibraryStoreError>()(
   "LibraryStoreError",
@@ -343,6 +344,7 @@ const TrackRow = Schema.Struct({
   id: Schema.String,
   title: Schema.String,
   artist: Schema.String,
+  artists_json: Schema.NullOr(Schema.String),
   album: Schema.String,
   track_number: Schema.NullOr(Schema.Int),
   disc_number: Schema.NullOr(Schema.Int),
@@ -393,6 +395,7 @@ const encodeLyricsJson = Schema.encodeEffect(Schema.fromJsonString(LyricsDocumen
 const TrackIdArrayJson = Schema.fromJsonString(Schema.Array(TrackId));
 const decodeTrackIdsJson = Schema.decodeUnknownEffect(TrackIdArrayJson);
 const encodeTrackIdsJson = Schema.encodeEffect(TrackIdArrayJson);
+const encodeStringArrayJson = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 const CoverRow = Schema.Struct({
   hash: Schema.String,
@@ -643,13 +646,38 @@ const decodeHistoryEntryJson = Schema.decodeUnknownEffect(
 
 const decodeMusicMemory = Schema.decodeUnknownEffect(MusicMemory);
 
+const TrackArtistNameRow = Schema.Struct({
+  artist: Schema.String,
+});
+const decodeTrackArtistNameRows = Schema.decodeUnknownEffect(Schema.Array(TrackArtistNameRow));
+
+const parseStoredArtists = (artistsJson: string | null, fallbackArtist: string): Array<string> => {
+  if (artistsJson !== null && artistsJson.length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(artistsJson);
+      if (Array.isArray(parsed)) {
+        const clean = parsed.filter(
+          (v): v is string => typeof v === "string" && v.trim().length > 0,
+        );
+        if (clean.length > 0) return clean;
+      }
+    } catch {
+      // Fall back to normalizing fallbackArtist below.
+    }
+  }
+  const normalized = normalizeArtists([fallbackArtist]);
+  return normalized.length > 0 ? [...normalized] : [fallbackArtist];
+};
+
 // TrackRow has already been validated by decodeTrackRows at the SQL boundary; construct Track
 // directly to avoid a second full Effect Schema decode pass per row.
-const rowToTrack = (row: TrackRow): Track =>
-  Track.make({
+const rowToTrack = (row: TrackRow): Track => {
+  const artists = parseStoredArtists(row.artists_json, row.artist);
+  return Track.make({
     id: TrackId.make(row.id),
     title: row.title,
     artist: row.artist,
+    ...(artists.length > 0 ? { artists } : {}),
     album: row.album,
     ...(row.track_number !== null ? { trackNumber: row.track_number } : {}),
     ...(row.disc_number !== null ? { discNumber: row.disc_number } : {}),
@@ -673,6 +701,7 @@ const rowToTrack = (row: TrackRow): Track =>
     updatedAtMs: row.updated_at_ms,
     ...(row.audio_updated_at_ms !== null ? { audioUpdatedAtMs: row.audio_updated_at_ms } : {}),
   });
+};
 
 const storeError =
   (operation: string) =>
@@ -680,7 +709,7 @@ const storeError =
     effect.pipe(Effect.mapError((cause) => new LibraryStoreError({ operation, cause })));
 
 const TRACK_COLUMNS = `
-  id, title, artist, album, track_number, disc_number, duration_ms, size_bytes,
+  id, title, artist, artists_json, album, track_number, disc_number, duration_ms, size_bytes,
   sample_rate_hz, bit_depth, bitrate_kbps, codec, replay_gain_track_db,
   replay_gain_album_db, replay_gain_track_peak, replay_gain_album_peak,
   has_lyrics, lyrics_format, cover_hash, updated_at_ms, audio_updated_at_ms
@@ -763,14 +792,15 @@ const make = Effect.gen(function* () {
   const refreshArtistSummary = Effect.fnUntraced(function* (artist: string) {
     const rows = yield* writer`
       SELECT
-        COUNT(*) AS album_count,
-        COALESCE(SUM(track_count), 0) AS track_count,
-        MIN(cover_hash) AS cover_hash
-      FROM album_summary
-      WHERE artist = ${artist}
+        COUNT(DISTINCT t.album) AS album_count,
+        COUNT(*) AS track_count,
+        MIN(t.cover_hash) AS cover_hash
+      FROM track_artists ta
+      INNER JOIN tracks t ON t.id = ta.track_id
+      WHERE ta.artist = ${artist}
     `.pipe(Effect.flatMap(decodeArtistSummaryAggRows));
     const agg = rows[0];
-    if (agg === undefined || agg.album_count === 0) {
+    if (agg === undefined || agg.track_count === 0) {
       yield* writer`DELETE FROM artist_summary WHERE artist = ${artist}`;
     } else {
       yield* writer`
@@ -817,15 +847,26 @@ const make = Effect.gen(function* () {
             SELECT artist, album FROM tracks WHERE id = ${track.id} LIMIT 1
           `.pipe(Effect.flatMap(decodeTrackGroupRows));
           const prev = prevRows[0];
+          const prevArtistRows = yield* writer`
+            SELECT artist FROM track_artists WHERE track_id = ${track.id}
+          `.pipe(Effect.flatMap(decodeTrackArtistNameRows));
+
+          const normalizedTrackArtists =
+            track.artists !== undefined && track.artists.length > 0
+              ? normalizeArtists(track.artists)
+              : normalizeArtists([track.artist]);
+          const trackArtistList =
+            normalizedTrackArtists.length > 0 ? normalizedTrackArtists : [track.artist];
+          const artistsJson = encodeStringArrayJson(trackArtistList);
 
           yield* writer`
               INSERT INTO tracks (
-                id, title, artist, album, track_number, disc_number, duration_ms, size_bytes,
+                id, title, artist, artists_json, album, track_number, disc_number, duration_ms, size_bytes,
                 sample_rate_hz, bit_depth, bitrate_kbps, codec, replay_gain_track_db,
                 replay_gain_album_db, replay_gain_track_peak, replay_gain_album_peak,
                 has_lyrics, lyrics_format, cover_hash, cover_inherited, file_path, mtime_ms, source_fingerprint, updated_at_ms, audio_updated_at_ms, search_text
               ) VALUES (
-                ${track.id}, ${track.title}, ${track.artist}, ${track.album},
+                ${track.id}, ${track.title}, ${track.artist}, ${artistsJson}, ${track.album},
                 ${track.trackNumber ?? null}, ${track.discNumber ?? null},
                 ${track.durationMs}, ${track.sizeBytes},
                 ${track.sampleRateHz ?? null}, ${track.bitDepth ?? null},
@@ -838,6 +879,7 @@ const make = Effect.gen(function* () {
               ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 artist = excluded.artist,
+                artists_json = excluded.artists_json,
                 album = excluded.album,
                 track_number = excluded.track_number,
                 disc_number = excluded.disc_number,
@@ -862,6 +904,13 @@ const make = Effect.gen(function* () {
                 audio_updated_at_ms = excluded.audio_updated_at_ms,
                 search_text = excluded.search_text
             `;
+          yield* writer`DELETE FROM track_artists WHERE track_id = ${track.id}`;
+          for (let i = 0; i < trackArtistList.length; i += 1) {
+            yield* writer`
+              INSERT OR IGNORE INTO track_artists (track_id, artist, position)
+              VALUES (${track.id}, ${trackArtistList[i]!}, ${i})
+            `;
+          }
           if (!track.hasLyrics) {
             yield* writer`DELETE FROM lyrics_cache WHERE track_id = ${track.id}`;
           } else if (entry.lyrics !== undefined && entry.lyricsJson !== undefined) {
@@ -878,9 +927,12 @@ const make = Effect.gen(function* () {
           }
 
           dirtyAlbums.set(`${track.artist}\0${track.album}`, [track.artist, track.album]);
-          dirtyArtists.add(track.artist);
+          for (const a of trackArtistList) dirtyArtists.add(a);
           if (prev !== undefined && (prev.artist !== track.artist || prev.album !== track.album)) {
             dirtyAlbums.set(`${prev.artist}\0${prev.album}`, [prev.artist, prev.album]);
+          }
+          for (const prevArtist of prevArtistRows) {
+            dirtyArtists.add(prevArtist.artist);
           }
           if (prev !== undefined && prev.artist !== track.artist) {
             dirtyArtists.add(prev.artist);
@@ -930,7 +982,7 @@ const make = Effect.gen(function* () {
             .pipe(Effect.flatMap(decodeTrackRows))
         : yield* reader`
               SELECT
-                t.id, t.title, t.artist, t.album, t.track_number, t.disc_number, t.duration_ms,
+                t.id, t.title, t.artist, t.artists_json, t.album, t.track_number, t.disc_number, t.duration_ms,
                 t.size_bytes, t.sample_rate_hz, t.bit_depth, t.bitrate_kbps, t.codec,
                 t.replay_gain_track_db, t.replay_gain_album_db, t.replay_gain_track_peak,
                 t.replay_gain_album_peak, t.has_lyrics, t.lyrics_format, t.cover_hash,
@@ -1028,10 +1080,16 @@ const make = Effect.gen(function* () {
             SELECT artist, album FROM tracks WHERE id = ${id} LIMIT 1
           `.pipe(Effect.flatMap(decodeTrackGroupRows));
           const prev = prevRows[0];
+          const prevArtistRows = yield* writer`
+            SELECT artist FROM track_artists WHERE track_id = ${id}
+          `.pipe(Effect.flatMap(decodeTrackArtistNameRows));
           yield* writer`DELETE FROM tracks WHERE id = ${id}`;
           if (prev !== undefined) {
             dirtyAlbums.set(`${prev.artist}\0${prev.album}`, [prev.artist, prev.album]);
             dirtyArtists.add(prev.artist);
+          }
+          for (const prevArtist of prevArtistRows) {
+            dirtyArtists.add(prevArtist.artist);
           }
           const cursorRows = yield* writer`
               INSERT INTO sync_events (event_tag, entity_id, created_at_ms)
@@ -1322,14 +1380,22 @@ const make = Effect.gen(function* () {
       artist !== undefined && artist.length > 0
         ? yield* reader`
               SELECT
-                album AS name,
-                artist,
-                track_count,
-                duration_ms,
-                cover_hash
-              FROM album_summary
-              WHERE artist = ${artist}
-              ORDER BY album ASC
+                a.album AS name,
+                a.artist,
+                a.track_count,
+                a.duration_ms,
+                a.cover_hash
+              FROM album_summary a
+              WHERE a.artist = ${artist}
+                OR EXISTS (
+                  SELECT 1
+                  FROM track_artists ta
+                  INNER JOIN tracks t ON t.id = ta.track_id
+                  WHERE ta.artist = ${artist}
+                    AND t.album = a.album
+                    AND t.artist = a.artist
+                )
+              ORDER BY a.album ASC
               LIMIT ${clampedLimit}
               OFFSET ${safeOffset}
             `.pipe(Effect.flatMap(decodeAlbumRows))

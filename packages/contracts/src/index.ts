@@ -28,6 +28,7 @@ export const Track = Schema.Struct({
   id: TrackId,
   title: Schema.NonEmptyString,
   artist: Schema.NonEmptyString,
+  artists: Schema.optionalKey(Schema.Array(Schema.NonEmptyString)),
   album: Schema.NonEmptyString,
   trackNumber: Schema.optionalKey(Schema.Int),
   discNumber: Schema.optionalKey(Schema.Int),

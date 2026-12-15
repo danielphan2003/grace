@@ -35,6 +35,7 @@ import {
 import { initialMode, setAppearance } from "../lib/appearance.ts";
 import { formatSampleRate } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
+import { formatTrackArtist, trackArtists } from "./Library.tsx";
 import { Scrubber } from "./ui/Scrubber.tsx";
 
 function Setting({
@@ -342,7 +343,7 @@ export function SongActions({
 }: {
   state: GracePlayerState;
   track: Track;
-  onGroup: (kind: "album" | "artist", track: Track) => void;
+  onGroup: (kind: "album" | "artist", track: Track, artist?: string) => void;
   onMemory: (track: Track) => void;
   close: () => void;
   select: (() => void) | undefined;
@@ -350,13 +351,15 @@ export function SongActions({
   const pinned = state.pinned.has(track.id);
   const pending = state.pinning.has(track.id);
   const favorite = state.favoriteIds.has(track.id);
+  const artists = trackArtists(track);
+  const artistDisplay = formatTrackArtist(track);
   return (
     <>
       <div className="device">
         <CoverArt track={track} />
         <span className="meta">
           <strong>{track.title}</strong>
-          <small>{track.artist}</small>
+          <small>{artistDisplay}</small>
         </span>
       </div>
       <button
@@ -418,10 +421,12 @@ export function SongActions({
         <Disc3 />
         View album<span className="value truncate">{track.album}</span>
       </button>
-      <button className="menu-item" onClick={() => onGroup("artist", track)}>
-        <UserRound />
-        View artist<span className="value truncate">{track.artist}</span>
-      </button>
+      {artists.map((artist) => (
+        <button key={artist} className="menu-item" onClick={() => onGroup("artist", track, artist)}>
+          <UserRound />
+          View artist<span className="value truncate">{artist}</span>
+        </button>
+      ))}
       <Sleep state={state} />
       {select && (
         <button className="menu-item" onClick={select}>

@@ -4440,4 +4440,92 @@ class GraceTest {
         assertEquals(-10f, unwrapHue(10f, 350f), 0.001f)
         assertEquals(200f, unwrapHue(180f, 200f), 0.001f)
     }
+
+    @Test
+    fun songParsesMultiArtistCollaborationsWithoutSplittingCommas() {
+        val collab = json(
+            "id" to "c1", "title" to "Save Your Tears", "artist" to "The Weeknd;Ariana Grande",
+            "album" to "After Hours", "coverHash" to "", "durationMs" to 2000L, "sizeBytes" to 10L,
+            "codec" to "flac", "updatedAtMs" to 1000L
+        ).song()
+        assertEquals("The Weeknd, Ariana Grande", collab.artist)
+        assertEquals(listOf("The Weeknd", "Ariana Grande"), collab.artistList)
+
+        val explicit = json(
+            "id" to "c2", "title" to "Die for You (Remix)", "artist" to "The Weeknd, Ariana Grande",
+            "artists" to JSONArray(listOf("The Weeknd", "Ariana Grande")),
+            "album" to "Starboy", "coverHash" to "", "durationMs" to 2000L, "sizeBytes" to 10L,
+            "codec" to "flac", "updatedAtMs" to 1000L
+        ).song()
+        assertEquals(listOf("The Weeknd", "Ariana Grande"), explicit.artistList)
+
+        val comma = json(
+            "id" to "c3", "title" to "EARFQUAKE", "artist" to "Tyler, The Creator",
+            "album" to "IGOR", "coverHash" to "", "durationMs" to 2000L, "sizeBytes" to 10L,
+            "codec" to "flac", "updatedAtMs" to 1000L
+        ).song()
+        assertEquals("Tyler, The Creator", comma.artist)
+        assertEquals(listOf("Tyler, The Creator"), comma.artistList)
+    }
+
+    @Test
+    fun copyStreamWithProgressCapsStreamingAt99UntilCommit() {
+        val lib = testLibrary("progress-cap")
+        val payload = ByteArray(1024) { 7 }
+        val out = ByteArrayOutputStream()
+        val reported = mutableListOf<Int>()
+        try {
+            java.io.ByteArrayInputStream(payload).use { input ->
+                val copied = lib.copyStreamWithProgress(input, out, 0L, payload.size.toLong()) { pct ->
+                    reported += pct
+                }
+                assertEquals(payload.size.toLong(), copied)
+            }
+            assertEquals(payload.size, out.size())
+            assertTrue("Expected progress updates", reported.isNotEmpty())
+            assertTrue("Streaming progress must stay below 100% until file commit", reported.all { it in 0..99 })
+        } finally {
+            lib.close()
+        }
+    }
+
+    @Test
+    fun cancellingOfflinePinCleansUpTransferStateInsteadOfHangingAt100() = runBlocking {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        server.createContext("/api/tracks/t-cancel/stream") { ex ->
+            val chunk = ByteArray(1024) { 1 }
+            ex.sendResponseHeaders(200, (chunk.size * 2).toLong())
+            ex.responseBody.use { body ->
+                body.write(chunk)
+                body.flush()
+                started.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+        }
+        val lib = testLibrary("pin-cancel")
+        try {
+            val song = testSong("t-cancel").copy(bytes = 2048L)
+            lib.pin(song)
+            val startDeadline = System.currentTimeMillis() + 3_000L
+            while (started.count > 0 && System.currentTimeMillis() < startDeadline) {
+                shadowOf(Looper.getMainLooper()).idle()
+                delay(20)
+            }
+            assertEquals("Expected stream download to start", 0L, started.count)
+            // Unpinning while downloading cancels the transfer and must clear transfers[id] cleanly.
+            lib.pin(song)
+            release.countDown()
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (lib.transfers.containsKey(song.id) && System.currentTimeMillis() < deadline) {
+                shadowOf(Looper.getMainLooper()).idle()
+                delay(20)
+            }
+            assertFalse("Cancelled pin must not remain stuck in transfers", lib.transfers.containsKey(song.id))
+            assertFalse(song.id in lib.pins)
+        } finally {
+            release.countDown()
+            lib.close()
+        }
+    }
 }

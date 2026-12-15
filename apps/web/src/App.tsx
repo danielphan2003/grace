@@ -19,7 +19,7 @@ import { getMobileViewportSnapshot, subscribeMobileViewport } from "./lib/viewpo
 interface Navigation {
   graceV2: true;
   tab: Filter;
-  group: { kind: "album" | "artist"; track: Track } | null;
+  group: { kind: "album" | "artist"; track: Track; artist?: string } | null;
   search: boolean;
   query: string;
   selection: readonly TrackId[];
@@ -76,8 +76,16 @@ export function App() {
     setPanel(null);
   };
   const back = () => history.back();
-  const openGroup = (kind: "artist" | "album", item: Track) => {
-    change({ group: { kind, track: item }, selection: [], full: false, layer: null }, true);
+  const openGroup = (kind: "artist" | "album", item: Track, artist?: string) => {
+    change(
+      {
+        group: artist !== undefined ? { kind, track: item, artist } : { kind, track: item },
+        selection: [],
+        full: false,
+        layer: null,
+      },
+      true,
+    );
   };
   const startSearch = () => {
     if (!group && !full && input.current) {

@@ -1,4 +1,4 @@
-import { useRef, type CSSProperties, type PointerEvent } from "react";
+import { useEffect, useRef, type CSSProperties, type PointerEvent } from "react";
 import { generateWaveformBars } from "./waveform.ts";
 
 const cx = (...parts: ReadonlyArray<string | false | null | undefined>): string =>
@@ -64,12 +64,37 @@ export function Scrubber({
   className,
 }: ScrubberProps) {
   const pointer = useRef<{ id: number; bounds: DOMRect } | null>(null);
+  const pending = useRef<{
+    slider: HTMLDivElement;
+    targetRatio: number;
+    seed: string | undefined;
+    timer: number;
+  } | null>(null);
   const tooltip = useRef<HTMLSpanElement>(null);
   const waveBars = waveformSeed ? buildWaveBars(waveformSeed) : null;
   const safeMax = max > min ? max : min + step;
   const span = safeMax - min;
   const clampedValue = clamp(value, min, safeMax);
   const ratio = (clampedValue - min) / span;
+
+  const clearPending = () => {
+    const active = pending.current;
+    if (!active) return;
+    clearTimeout(active.timer);
+    active.slider.style.removeProperty("--scrubbed");
+    pending.current = null;
+  };
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- clears imperative --scrubbed DOM style and fallback timer once ratio catches up or track changes
+  useEffect(() => {
+    const active = pending.current;
+    if (active && (active.seed !== waveformSeed || Math.abs(ratio - active.targetRatio) <= 0.02)) {
+      clearPending();
+    }
+  }, [ratio, waveformSeed]);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- cancels pending seek fallback timer on unmount
+  useEffect(() => () => clearPending(), []);
 
   // Keep the preview local to the slider so seeking never re-renders the
   // timeline on each pointer move. Volume still updates the audio engine live.
@@ -89,13 +114,28 @@ export function Scrubber({
     slider.style.setProperty("--scrubbed", percent);
     if (commit || max <= 1) {
       const snapped = min + Math.round((raw - min) / step) * step;
-      onChange(fraction === 1 ? safeMax : clamp(snapped, min, safeMax));
+      const committedValue = fraction === 1 ? safeMax : clamp(snapped, min, safeMax);
+      if (commit && max > 1) {
+        clearPending();
+        const targetRatio = (committedValue - min) / span;
+        slider.style.setProperty("--scrubbed", targetRatio * 100 + "%");
+        pending.current = {
+          slider,
+          targetRatio,
+          seed: waveformSeed,
+          timer: window.setTimeout(clearPending, 1200),
+        };
+      }
+      onChange(committedValue);
     }
   };
-  const release = (event: PointerEvent<HTMLDivElement>) => {
+  const release = (event: PointerEvent<HTMLDivElement>, keepPending = false) => {
     if (pointer.current?.id !== event.pointerId) return;
     pointer.current = null;
-    event.currentTarget.style.removeProperty("--scrubbed");
+    if (!keepPending) {
+      clearPending();
+      event.currentTarget.style.removeProperty("--scrubbed");
+    }
     delete event.currentTarget.dataset.scrubbing;
     if (tooltip.current) tooltip.current.hidden = true;
   };
@@ -114,6 +154,7 @@ export function Scrubber({
       style={{ "--elapsed": ratio * 100 + "%" } as CSSProperties}
       onPointerDown={(event) => {
         if (disabled || !event.isPrimary || event.button !== 0 || pointer.current) return;
+        clearPending();
         const slider = event.currentTarget;
         pointer.current = { id: event.pointerId, bounds: slider.getBoundingClientRect() };
         slider.setPointerCapture(event.pointerId);
@@ -130,10 +171,10 @@ export function Scrubber({
       onPointerUp={(event) => {
         if (pointer.current?.id !== event.pointerId) return;
         if (!disabled) preview(event, true);
-        release(event);
+        release(event, !disabled && max > 1);
       }}
-      onPointerCancel={release}
-      onLostPointerCapture={release}
+      onPointerCancel={(event) => release(event)}
+      onLostPointerCapture={(event) => release(event)}
       onPointerLeave={() => {
         if (!pointer.current && tooltip.current) tooltip.current.hidden = true;
       }}

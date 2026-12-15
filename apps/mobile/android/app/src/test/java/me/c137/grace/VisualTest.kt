@@ -393,6 +393,44 @@ class VisualTest {
         check(sought == 0L)
     }
 
+    @Test fun scrubberDoesNotBounceBackOnRelease() {
+        var currentMs by mutableLongStateOf(60_000L)
+        var committed: Long? = null
+        val song = songs.first() // 240_000L (4:00)
+        ui.setContent {
+            GraceTheme(true) {
+                Surface(Modifier.width(360.dp)) {
+                    GraceSeekBar(song, time = { currentMs }, seek = { committed = it })
+                }
+            }
+        }
+        val rail = ui.onNodeWithContentDescription("Playback position")
+        // Drag from 1:00 (25%) right to 3:00 (75%) and release while player clock still lags at 1:00.
+        rail.performTouchInput {
+            down(percentOffset(.25f, .5f))
+            moveTo(percentOffset(.75f, .5f))
+            up()
+        }
+        ui.waitForIdle()
+        val seekTarget = checkNotNull(committed) { "Expected seek commit near 180s, got null" }
+        check(seekTarget in 175_000L..185_000L) {
+            "Expected seek commit near 180s, got $seekTarget"
+        }
+        val progressAfterRelease = rail.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
+        check(progressAfterRelease >= 175_000f) {
+            "Scrubber bounced back to stale position ${progressAfterRelease.toLong()}ms after release (committed=${seekTarget}ms, current=${currentMs}ms)"
+        }
+        // Once player clock catches up and advances, scrubber follows live time again.
+        currentMs = 181_000L
+        ui.waitForIdle()
+        currentMs = 185_000L
+        ui.waitForIdle()
+        val progressAfterCatchup = rail.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
+        check(progressAfterCatchup in 184_000f..186_000f) {
+            "Expected scrubber to resume tracking live clock at 185s, got ${progressAfterCatchup.toLong()}ms"
+        }
+    }
+
     @Test
     fun queueReorderKeyboardNavigation() {
         androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(false)

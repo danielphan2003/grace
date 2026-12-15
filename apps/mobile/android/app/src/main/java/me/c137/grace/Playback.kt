@@ -952,6 +952,13 @@ class Playback : MediaSessionService(), Player.Listener {
         }
     }
 
+    fun seek(positionMs: Long) {
+        if (!ready) return
+        val clamped = positionMs.coerceAtLeast(0L)
+        player.seekTo(clamped)
+        seekEpoch++
+    }
+
     fun toggle() {
         cancelAutoRetry()
         if (playing) {

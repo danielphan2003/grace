@@ -88,7 +88,7 @@ fun Route(lib: Library, p: Playback, nav: NavHostController, route: String, deta
             toggle = p::toggle,
             previous = { p.player.seekToPrevious() },
             go = p::go,
-            seek = { p.player.seekTo(it) },
+            seek = p::seek,
             load = { songs, index -> p.load(songs, index) },
             move = p::move,
             remove = p::remove,

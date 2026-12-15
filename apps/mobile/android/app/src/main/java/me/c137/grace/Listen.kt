@@ -152,12 +152,26 @@ fun GraceSeekBar(s: Song, time: @Composable () -> Long, seek: (Long) -> Unit) {
     val knownDuration = s.duration > 0L
     val duration = s.duration.coerceAtLeast(1L)
     var drag by remember(s.id) { mutableStateOf<Long?>(null) }
+    var pendingSeek by remember(s.id) { mutableStateOf<Long?>(null) }
+    var needlePosMs by remember(s.id) { mutableLongStateOf(0L) }
     var focused by remember { mutableStateOf(false) }
     val current = time()
-    val shown = if (knownDuration) (drag ?: current.coerceIn(0, duration)) else current.coerceAtLeast(0L)
+    LaunchedEffect(pendingSeek, current) {
+        val target = pendingSeek ?: return@LaunchedEffect
+        if (abs(current - target) <= 2_000L) {
+            pendingSeek = null
+        }
+    }
+    LaunchedEffect(pendingSeek) {
+        if (pendingSeek != null) {
+            delay(1_500L)
+            pendingSeek = null
+        }
+    }
+    val shown = if (knownDuration) (drag ?: pendingSeek ?: current).coerceIn(0, duration) else current.coerceAtLeast(0L)
     val dragLift by animateFloatAsState(
         if (drag != null) 1f else 0f,
-        spring(dampingRatio = 0.75f, stiffness = 560f),
+        spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 700f),
         label = "Waveform scrub lift"
     )
     val accent = colors.primary
@@ -249,14 +263,22 @@ fun GraceSeekBar(s: Song, time: @Composable () -> Long, seek: (Long) -> Unit) {
                 fun at(x: Float) = (x / size.width * duration).toLong().coerceIn(0, duration)
                 awaitEachGesture {
                     val down = awaitFirstDown()
-                    drag = at(down.position.x)
+                    val startPos = at(down.position.x)
+                    pendingSeek = null
+                    drag = startPos
+                    needlePosMs = startPos
                     try {
                         do {
                             val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
                             if (change.isConsumed) break
-                            drag = at(change.position.x)
+                            val pos = at(change.position.x)
+                            drag = pos
+                            needlePosMs = pos
                             change.consume()
-                            if (!change.pressed) commit(at(change.position.x))
+                            if (!change.pressed) {
+                                pendingSeek = pos
+                                commit(pos)
+                            }
                         } while (change.pressed)
                     } finally {
                         drag = null
@@ -270,6 +292,9 @@ fun GraceSeekBar(s: Song, time: @Composable () -> Long, seek: (Long) -> Unit) {
         var cachedBars by remember(waveformSeed) { mutableStateOf(FloatArray(0)) }
         Canvas(railModifier) {
             val x = if (knownDuration) (shown.toFloat() / duration * size.width).coerceIn(0f, size.width) else 0f
+            val needleCenterX = if (knownDuration) {
+                (needlePosMs.toFloat() / duration * size.width).coerceIn(0f, size.width)
+            } else 0f
             val baselineY = 23.dp.toPx()
             val barWidth = 2.75.dp.toPx()
             val minGap = 2.0.dp.toPx()
@@ -303,7 +328,7 @@ fun GraceSeekBar(s: Song, time: @Composable () -> Long, seek: (Long) -> Unit) {
                     val left = i * step
                     val cx = left + barWidth / 2f
                     val boost = if (dragLift > 0.01f && knownDuration) {
-                        val dist = (cx - x) / (step * 3.6f).coerceAtLeast(1f)
+                        val dist = (cx - needleCenterX) / (step * 3.6f).coerceAtLeast(1f)
                         1f + dragLift * 0.24f * exp(-dist * dist)
                     } else 1f
                     val amp = bars[i]
@@ -334,7 +359,7 @@ fun GraceSeekBar(s: Song, time: @Composable () -> Long, seek: (Long) -> Unit) {
                 val needleW = (2.6.dp + 0.6.dp * dragLift).toPx()
                 val needleTop = baselineY - maxUp - 2.dp.toPx()
                 val needleHeight = maxUp + maxDown + 4.dp.toPx()
-                val needleX = (x - needleW / 2f).coerceIn(0f, (size.width - needleW).coerceAtLeast(0f))
+                val needleX = (needleCenterX - needleW / 2f).coerceIn(0f, (size.width - needleW).coerceAtLeast(0f))
                 drawRoundRect(
                     color = accent.copy(alpha = (0.95f * dragLift).coerceIn(0f, 1f)),
                     topLeft = Offset(needleX, needleTop),

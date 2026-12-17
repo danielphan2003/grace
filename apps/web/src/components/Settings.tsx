@@ -261,6 +261,12 @@ export function Settings({
           Center text
         </button>
         <button
+          aria-pressed={prefs.syllableSync}
+          onClick={() => player.updateLyricsPrefs({ syllableSync: !prefs.syllableSync })}
+        >
+          Syllable sync
+        </button>
+        <button
           aria-label="Smaller lyrics text"
           disabled={prefs.fontSizePx <= 20}
           onClick={() =>

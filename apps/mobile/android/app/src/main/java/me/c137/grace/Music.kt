@@ -47,7 +47,9 @@ data class Song(
     }
 }
 
-data class Word(val start: Long, val end: Long, val text: String, val roman: String)
+data class WordPart(val start: Long, val end: Long, val text: String)
+data class Word(val start: Long, val end: Long, val text: String, val roman: String,
+                val spaceBefore: Boolean? = null, val parts: List<WordPart> = emptyList())
 data class Verse(val start: Long, val text: String, val roman: String, val translation: String, val words: List<Word>, val voice: String = "lead")
 data class Memory(
     val id: String,
@@ -100,9 +102,20 @@ fun <T> List<T>.moved(from: Int, to: Int) = toMutableList().apply {
     if (from in indices && to in indices) add(to, removeAt(from))
 }
 
-fun nextCue(lines: List<Verse>, time: Long): Long? {
+fun nextCue(lines: List<Verse>, time: Long, includeParts: Boolean = false): Long? {
     val index = activeVerse(lines, time)
-    val word = lines.getOrNull(index)?.words?.firstOrNull { it.start > time }?.start
+    var word: Long? = null
+    val current = lines.getOrNull(index)
+    if (current != null) {
+        for (item in current.words) {
+            if (item.start > time && (word == null || item.start < word)) word = item.start
+            if (includeParts) {
+                for (part in item.parts) {
+                    if (part.start > time && (word == null || part.start < word)) word = part.start
+                }
+            }
+        }
+    }
     val next = lines.getOrNull(index + 1)?.start
     return if (word == null || (next != null && next < word)) next else word
 }

@@ -4,8 +4,23 @@ import {
   type LyricsFormat,
   type LyricVoice,
   type LyricWord,
+  type LyricWordPart,
   type TrackId,
 } from "@grace/contracts";
+
+export interface LyricsParseOptions {
+  readonly title?: string;
+  readonly artist?: string;
+  readonly artists?: ReadonlyArray<string>;
+}
+
+interface TimedToken {
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly text: string;
+  readonly spaceBefore: boolean;
+  readonly romanization?: string;
+}
 
 const decodeXmlEntities = (raw: string): string =>
   raw
@@ -82,7 +97,391 @@ const resolveVoice = (attrs: string): LyricVoice => {
   return "lead";
 };
 
-export const parseTtmlLyrics = (trackId: TrackId, xml: string): LyricsDocument => {
+const normalizeTokenText = (raw: string): string => raw.replace(/\s+/gu, " ").trim();
+const CJK_TOKEN = /^[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+$/u;
+const HAS_LETTER_OR_NUMBER = /[\p{L}\p{N}]/u;
+const isCjkToken = (text: string): boolean => CJK_TOKEN.test(text);
+const isPunctuationOnly = (text: string): boolean => !HAS_LETTER_OR_NUMBER.test(text);
+const isOpeningBracket = (text: string): boolean =>
+  [...text].every((char) => "([{'\"（［【〔〈《「『“‘".includes(char));
+const isJoinablePunctuation = (text: string): boolean => /^[.'’‘‐‑–\-_/&]+$/u.test(text);
+const isBreakAfterPunctuation = (text: string): boolean =>
+  isPunctuationOnly(text) && !isJoinablePunctuation(text);
+
+const tokensToText = (tokens: ReadonlyArray<TimedToken>): string =>
+  tokens.map((token, index) => (index > 0 && token.spaceBefore ? " " : "") + token.text).join("");
+
+const groupTokens = (input: ReadonlyArray<TimedToken>): Array<Array<TimedToken>> => {
+  const groups: Array<Array<TimedToken>> = [];
+  for (const raw of input) {
+    const text = normalizeTokenText(raw.text);
+    if (text.length === 0) continue;
+    let token: TimedToken = { ...raw, text };
+    const previousGroup = groups[groups.length - 1];
+    const previousToken = previousGroup?.[previousGroup.length - 1];
+    let joinPrevious = false;
+    if (previousGroup !== undefined && previousToken !== undefined && !token.spaceBefore) {
+      const previousCjk = isCjkToken(previousToken.text);
+      const currentCjk = isCjkToken(token.text);
+      const previousOpening = isOpeningBracket(previousToken.text);
+      const currentOpening = isOpeningBracket(token.text);
+      const previousBreak = isBreakAfterPunctuation(previousToken.text);
+      if (previousCjk && currentCjk) {
+        joinPrevious = false;
+      } else if (previousCjk) {
+        joinPrevious = isPunctuationOnly(token.text);
+      } else if (currentCjk) {
+        joinPrevious = previousGroup.every((item) => isPunctuationOnly(item.text));
+      } else if (previousOpening) {
+        joinPrevious = previousGroup.every((item) => isPunctuationOnly(item.text));
+      } else if (previousBreak) {
+        joinPrevious = false;
+        if (!currentCjk) token = { ...token, spaceBefore: true };
+      } else if (currentOpening) {
+        joinPrevious = previousGroup.every((item) => isPunctuationOnly(item.text));
+      } else {
+        joinPrevious = true;
+      }
+    }
+    if (joinPrevious) previousGroup!.push(token);
+    else groups.push([token]);
+  }
+
+  const merged: Array<Array<TimedToken>> = [];
+  for (let index = 0; index < groups.length; index += 1) {
+    const group = groups[index]!;
+    const groupText = group.map((token) => token.text).join("");
+    if (isPunctuationOnly(groupText)) {
+      const next = groups[index + 1];
+      if (isOpeningBracket(groupText) && next !== undefined) {
+        next.unshift(...group);
+        continue;
+      }
+      if (merged.length > 0) {
+        merged[merged.length - 1]!.push(...group);
+        continue;
+      }
+      if (next !== undefined) {
+        next.unshift(...group);
+        continue;
+      }
+    }
+    merged.push(group);
+  }
+  return merged;
+};
+
+const wordFromTokens = (
+  tokens: ReadonlyArray<TimedToken>,
+  lineStartMs: number,
+  lineEndMs: number,
+): LyricWord => {
+  const first = tokens[0]!;
+  const last = tokens[tokens.length - 1]!;
+  const startMs = first.startMs;
+  const endMs = last.endMs >= startMs ? last.endMs : Math.max(lineEndMs, startMs);
+  const text = tokensToText(tokens);
+  const romanizations = tokens
+    .map((token) => token.romanization)
+    .filter((value): value is string => value !== undefined && value.length > 0);
+  const canSplit = tokens.every(
+    (token) => !isCjkToken(token.text) && !isPunctuationOnly(token.text),
+  );
+  const parts: Array<LyricWordPart> | undefined =
+    tokens.length > 1 && canSplit
+      ? tokens.map((token) => ({
+          startMs: token.startMs,
+          endMs: Math.max(token.endMs, token.startMs),
+          text: token.text,
+        }))
+      : undefined;
+  const fallbackEnd = Math.max(startMs, endMs);
+  return {
+    startMs,
+    endMs: fallbackEnd,
+    text,
+    spaceBefore: first.spaceBefore,
+    ...(parts !== undefined ? { parts } : {}),
+    ...(romanizations.length > 0 ? { romanization: romanizations.join("") } : {}),
+  };
+};
+
+const buildLine = (
+  tokens: ReadonlyArray<TimedToken>,
+  lineStartMs: number,
+  lineEndMs: number,
+): { readonly text: string; readonly words: Array<LyricWord> } => {
+  const words = groupTokens(tokens).map((group) => wordFromTokens(group, lineStartMs, lineEndMs));
+  if (words.length > 0) {
+    const first = words[0]!;
+    if (first.spaceBefore) words[0] = { ...first, spaceBefore: false };
+    const text = words
+      .map((word, index) => (index > 0 && word.spaceBefore ? " " : "") + word.text)
+      .join("");
+    return { text, words };
+  }
+  return { text: "", words };
+};
+
+const CJK_CREDIT_TERMS: ReadonlyArray<string> = [
+  "音乐",
+  "音樂",
+  "制作",
+  "製作",
+  "混音",
+  "母带",
+  "母帶",
+  "后期",
+  "後期",
+  "编曲",
+  "編曲",
+  "作词",
+  "作詞",
+  "作曲",
+  "填詞",
+  "填词",
+  "谱曲",
+  "譜曲",
+  "词曲",
+  "曲词",
+  "演唱",
+  "原唱",
+  "翻唱",
+  "翻譯",
+  "翻译",
+  "和声",
+  "和聲",
+  "合声",
+  "合聲",
+  "监制",
+  "監製",
+  "出品",
+  "发行",
+  "發行",
+  "营销",
+  "營銷",
+  "推广",
+  "推廣",
+  "企划",
+  "企劃",
+  "策划",
+  "策劃",
+  "统筹",
+  "統籌",
+  "录音",
+  "錄音",
+  "笛子",
+  "二胡",
+  "琵琶",
+  "古筝",
+  "古箏",
+  "吉他",
+  "贝斯",
+  "貝斯",
+  "钢琴",
+  "鋼琴",
+  "键盘",
+  "鍵盤",
+  "弦乐",
+  "弦樂",
+  "版权",
+  "版權",
+  "声明",
+  "聲明",
+  "配音",
+  "配唱",
+  "童声",
+  "童聲",
+  "念白",
+  "旁白",
+  "工程师",
+  "工程師",
+  "工作室",
+  "混音师",
+  "混音師",
+  "母带师",
+  "母帶師",
+  "总监",
+  "總監",
+  "视觉",
+  "視覺",
+  "设计",
+  "設計",
+  "美术",
+  "美術",
+  "摄影",
+  "攝影",
+  "文案",
+  "宣发",
+  "宣發",
+  "艺人",
+  "藝人",
+  "经纪",
+  "經紀",
+  "唱片",
+  "厂牌",
+  "廠牌",
+  "赞助",
+  "贊助",
+  "鸣谢",
+  "鳴謝",
+  "声音",
+  "聲音",
+  "特别",
+  "特別",
+  "感谢",
+  "感謝",
+];
+
+const EN_CREDIT_ROLE =
+  /^(?:(?:executive\s+|co-?|associate\s+|assistant\s+)?producers?|(?:lead\s+|backing\s+|background\s+)?vocals?|(?:mixing|mastering|recording|audio|sound|production)?\s*engineers?|songwriters?|lyricists?|composers?|arrangers?|publishers?|labels?|studios?|music\s+video\s+.*|credits?)\s*[:：]/i;
+const EN_CREDIT_VERB =
+  /^(?:written|produced|recorded|mixed|mastered|composed|arranged|engineered|performed|translated|adapted|directed|managed|released|published)\s+(?:by|at)\b/i;
+const EN_COPYRIGHT =
+  /^(?:all rights reserved\b|used by permission\b|[©℗]|\(c\)\s*\d{4}\b|\(p\)\s*\d{4}\b)/iu;
+
+const collectArtistNames = (options: LyricsParseOptions | undefined): Array<string> => {
+  if (options === undefined) return [];
+  const names = new Set<string>();
+  for (const artist of options.artists ?? []) {
+    const trimmed = artist.trim();
+    if (trimmed.length > 0) names.add(trimmed);
+  }
+  if (options.artist !== undefined) {
+    for (const part of options.artist.split(/[;,]/u)) {
+      const trimmed = part.trim();
+      if (trimmed.length > 0) names.add(trimmed);
+    }
+  }
+  return [...names];
+};
+
+const normalizeName = (text: string): string =>
+  text
+    .normalize("NFKD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "");
+
+const editDistance = (left: string, right: string): number => {
+  const a = [...left];
+  const b = [...right];
+  const row = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    let previous = row[0]!;
+    row[0] = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const saved = row[j]!;
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      row[j] = Math.min(row[j]! + 1, row[j - 1]! + 1, previous + cost);
+      previous = saved;
+    }
+  }
+  return row[b.length]!;
+};
+
+const isCjkCopyright = (compact: string): boolean =>
+  /版权声明|版權聲明|未经著作权人|未經著作權人|权利人书面许可|權利人書面許可/u.test(compact);
+
+const isCjkCreditLine = (text: string): boolean => {
+  const compact = text.replace(/\s+/gu, "");
+  if (isCjkCopyright(compact)) return true;
+  const colonIndex = compact.search(/[:：]/u);
+  if (colonIndex <= 0) return false;
+  const prefix = compact.slice(0, colonIndex);
+  if (!/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u.test(prefix)) return false;
+  if (prefix.length > 18) return false;
+  if (/^(?:作?[詞词]|作?[曲曲]|唄|呗|鼓)$/u.test(prefix)) return true;
+  return CJK_CREDIT_TERMS.some((term) => prefix.includes(term));
+};
+
+const isEnglishCreditLine = (text: string): boolean => {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return false;
+  if (EN_COPYRIGHT.test(trimmed)) return true;
+  if (EN_CREDIT_ROLE.test(trimmed)) return true;
+  if (EN_CREDIT_VERB.test(trimmed)) return true;
+  if (/^credits$/iu.test(trimmed)) return true;
+  return /\ball rights reserved\b|\bused by permission\b/iu.test(trimmed);
+};
+
+const isStrongCreditStart = (text: string): boolean => {
+  const trimmed = text.trim();
+  if (isCjkCopyright(trimmed.replace(/\s+/gu, ""))) return true;
+  if (EN_COPYRIGHT.test(trimmed)) return true;
+  if (EN_CREDIT_ROLE.test(trimmed)) return true;
+  if (EN_CREDIT_VERB.test(trimmed)) return true;
+  return /^credits$/iu.test(trimmed);
+};
+
+const isTitleArtistHeader = (
+  text: string,
+  index: number,
+  options: LyricsParseOptions | undefined,
+): boolean => {
+  if (options === undefined || index > 2) return false;
+  const title = options.title;
+  if (title === undefined || title.trim().length === 0) return false;
+  const artistNames = collectArtistNames(options)
+    .map(normalizeName)
+    .filter((name) => name.length >= 2);
+  if (artistNames.length === 0) return false;
+  const lineNorm = normalizeName(text);
+  if (lineNorm.length === 0) return false;
+  const titleNorm = normalizeName(title);
+  if (titleNorm.length === 0) return false;
+  const artistHit = artistNames.some((name) => lineNorm.includes(name));
+  if (!artistHit) return false;
+  if (index === 0 && /、/u.test(text) && lineNorm.length <= 80) return true;
+  let remainder = lineNorm;
+  for (const name of artistNames) {
+    remainder = remainder.split(name).join("");
+  }
+  if (remainder.length === 0) return false;
+  if (remainder.includes(titleNorm)) return true;
+  if (titleNorm.includes(remainder) && remainder.length >= Math.max(2, titleNorm.length - 3)) {
+    return true;
+  }
+  const maxDistance = Math.max(2, Math.floor(titleNorm.length * 0.16));
+  return (
+    Math.abs(remainder.length - titleNorm.length) <= maxDistance &&
+    editDistance(remainder, titleNorm) <= maxDistance
+  );
+};
+
+const cleanLyricsDocument = (
+  doc: LyricsDocument,
+  options: LyricsParseOptions | undefined,
+): LyricsDocument => {
+  const lines = doc.lines;
+  if (lines.length === 0) return doc;
+  let end = lines.length;
+  const tailStart = Math.max(1, Math.floor(lines.length * 0.5));
+  for (let index = tailStart; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line !== undefined && (isStrongCreditStart(line.text) || isEnglishCreditLine(line.text))) {
+      end = index;
+      break;
+    }
+  }
+  const cleaned = lines.slice(0, end).filter((line, index) => {
+    if (isTitleArtistHeader(line.text, index, options)) return false;
+    if (isCjkCreditLine(line.text) || isEnglishCreditLine(line.text)) return false;
+    if (/^credits$/iu.test(line.text.trim())) return false;
+    return true;
+  });
+  if (cleaned.length === lines.length) return doc;
+  return LyricsDocument.make({
+    ...doc,
+    lines: cleaned,
+  });
+};
+
+export const parseTtmlLyrics = (
+  trackId: TrackId,
+  xml: string,
+  options?: LyricsParseOptions,
+): LyricsDocument => {
   const langMatch = /<tt\b[^>]*\bxml:lang="([^"]+)"/u.exec(xml);
   const language = langMatch?.[1]?.trim();
 
@@ -101,17 +500,25 @@ export const parseTtmlLyrics = (trackId: TrackId, xml: string): LyricsDocument =
     const itunesKey = readXmlAttr(attrs, "itunes:key");
     const voice = resolveVoice(attrs);
 
-    const words: Array<LyricWord> = [];
+    const leadTokens: Array<TimedToken> = [];
     const bgLines: Array<LyricLine> = [];
-    const leadFragments: Array<string> = [];
     let inlineRomanization: string | undefined;
     let inlineTranslation: string | undefined;
+    let lastSpanEnd = 0;
+    let sawSpan = false;
 
     for (const span of inner.matchAll(spanPattern)) {
+      const spanIndex = span.index ?? 0;
+      const matchStart = span.index ?? 0;
+      const matchEnd = matchStart + span[0].length;
+      const between = inner.slice(lastSpanEnd, spanIndex);
+      const spaceBefore = /\s/u.test(between);
+      lastSpanEnd = Math.max(lastSpanEnd, matchEnd);
       const spanAttrs = span[1] ?? "";
       const spanRole = readXmlAttr(spanAttrs, "ttm:role");
-      const spanText = stripTags(span[2] ?? "").trim();
+      const spanText = normalizeTokenText(stripTags(span[2] ?? ""));
       if (spanText.length === 0) continue;
+      sawSpan = true;
 
       if (spanRole === "x-roman") {
         inlineRomanization =
@@ -140,6 +547,7 @@ export const parseTtmlLyrics = (trackId: TrackId, xml: string): LyricsDocument =
                 startMs: spanStart,
                 endMs: spanEnd,
                 text: spanText,
+                spaceBefore: false,
                 ...(spanRomanization !== undefined ? { romanization: spanRomanization } : {}),
               },
             ],
@@ -148,19 +556,21 @@ export const parseTtmlLyrics = (trackId: TrackId, xml: string): LyricsDocument =
         continue;
       }
 
-      leadFragments.push(spanText);
-      words.push({
+      leadTokens.push({
         startMs: spanStart,
         endMs: spanEnd,
         text: spanText,
+        spaceBefore: leadTokens.length === 0 ? false : spaceBefore,
         ...(spanRomanization !== undefined ? { romanization: spanRomanization } : {}),
       });
     }
 
-    const lineText =
-      leadFragments.length > 0
-        ? leadFragments.join(" ")
-        : stripTags(inner).replace(/\s+/gu, " ").trim();
+    const built = buildLine(leadTokens, startMs, endMs);
+    const fallbackText =
+      leadTokens.length === 0 && bgLines.length === 0 && !sawSpan
+        ? normalizeTokenText(stripTags(inner))
+        : "";
+    const lineText = built.text.length > 0 ? built.text : fallbackText;
     if (lineText.length === 0 && bgLines.length === 0) continue;
 
     const romanization =
@@ -181,7 +591,7 @@ export const parseTtmlLyrics = (trackId: TrackId, xml: string): LyricsDocument =
           ...(romanization !== undefined && romanization.length > 0 ? { romanization } : {}),
           ...(translation !== undefined && translation.length > 0 ? { translation } : {}),
           voice,
-          words,
+          words: built.words,
         }),
       );
     }
@@ -192,12 +602,15 @@ export const parseTtmlLyrics = (trackId: TrackId, xml: string): LyricsDocument =
 
   lines.sort((left, right) => left.startMs - right.startMs);
 
-  return LyricsDocument.make({
-    trackId,
-    format: "ttml",
-    ...(language !== undefined && language.length > 0 ? { language } : {}),
-    lines,
-  });
+  return cleanLyricsDocument(
+    LyricsDocument.make({
+      trackId,
+      format: "ttml",
+      ...(language !== undefined && language.length > 0 ? { language } : {}),
+      lines,
+    }),
+    options,
+  );
 };
 
 const parseLrcTimestampMs = (minutes: string, seconds: string, frac: string): number => {
@@ -212,12 +625,13 @@ export const parseLrcLyrics = (
   trackId: TrackId,
   content: string,
   format: "elrc" | "lrc",
+  options?: LyricsParseOptions,
 ): LyricsDocument => {
   const rawLines = content.split(/\r?\n/u);
   const parsedEntries: Array<{
     readonly startMs: number;
-    readonly text: string;
-    readonly words: Array<{ readonly startMs: number; readonly text: string }>;
+    readonly plainText: string;
+    readonly tokens: Array<TimedToken>;
   }> = [];
 
   const lineTagPattern = /^\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)$/u;
@@ -232,22 +646,38 @@ export const parseLrcLyrics = (
       lineMatch[3] ?? "0",
     );
     const rest = lineMatch[4] ?? "";
+    const tokens: Array<TimedToken> = [];
+    let pendingSpace = false;
+    let sawWordTag = false;
 
-    const words: Array<{ readonly startMs: number; readonly text: string }> = [];
     for (const wordMatch of rest.matchAll(wordTagPattern)) {
-      const wordText = (wordMatch[4] ?? "").trim();
-      if (wordText.length === 0) continue;
+      if (!sawWordTag) {
+        pendingSpace = /\s/u.test(rest.slice(0, wordMatch.index ?? 0));
+        sawWordTag = true;
+      }
+      const rawText = wordMatch[4] ?? "";
+      const leadingSpace = /^\s/u.test(rawText);
+      const trailingSpace = /\s$/u.test(rawText);
+      const text = normalizeTokenText(rawText);
       const wordStart = parseLrcTimestampMs(
         wordMatch[1] ?? "0",
         wordMatch[2] ?? "0",
         wordMatch[3] ?? "0",
       );
-      words.push({ startMs: wordStart, text: wordText });
+      if (text.length > 0) {
+        tokens.push({
+          startMs: wordStart,
+          endMs: wordStart,
+          text,
+          spaceBefore: tokens.length === 0 ? pendingSpace : pendingSpace || leadingSpace,
+        });
+      }
+      pendingSpace = trailingSpace || (text.length === 0 && /\s/u.test(rawText));
     }
 
-    const plainText = words.length > 0 ? words.map((word) => word.text).join(" ") : rest.trim();
-    if (plainText.length === 0) continue;
-    parsedEntries.push({ startMs, text: plainText, words });
+    const plainText = normalizeTokenText(rest.replace(/<[^>]+>/gu, ""));
+    if (tokens.length === 0 && plainText.length === 0) continue;
+    parsedEntries.push({ startMs, plainText, tokens });
   }
 
   parsedEntries.sort((left, right) => left.startMs - right.startMs);
@@ -256,33 +686,38 @@ export const parseLrcLyrics = (
     const nextStart = parsedEntries[idx + 1]?.startMs;
     const lineEnd =
       nextStart !== undefined && nextStart > entry.startMs ? nextStart : entry.startMs + 3_000;
-    const words: Array<LyricWord> = entry.words.map((word, wordIdx) => {
-      const nextWordStart = entry.words[wordIdx + 1]?.startMs;
-      const wordEnd =
-        nextWordStart !== undefined && nextWordStart > word.startMs ? nextWordStart : lineEnd;
-      return {
-        startMs: word.startMs,
-        endMs: wordEnd,
-        text: word.text,
-      };
+    const timedTokens = entry.tokens.map((token, tokenIndex) => {
+      const nextToken = entry.tokens[tokenIndex + 1];
+      const tokenEnd =
+        nextToken !== undefined && nextToken.startMs >= token.startMs ? nextToken.startMs : lineEnd;
+      return { ...token, endMs: Math.max(tokenEnd, token.startMs) };
     });
+    const built = buildLine(timedTokens, entry.startMs, lineEnd);
+    const text = built.text.length > 0 ? built.text : entry.plainText;
     return LyricLine.make({
       startMs: entry.startMs,
       endMs: lineEnd,
-      text: entry.text,
+      text,
       voice: "lead",
-      words,
+      words: built.words,
     });
   });
 
-  return LyricsDocument.make({
-    trackId,
-    format,
-    lines,
-  });
+  return cleanLyricsDocument(
+    LyricsDocument.make({
+      trackId,
+      format,
+      lines,
+    }),
+    options,
+  );
 };
 
-const parsePlainLyrics = (trackId: TrackId, content: string): LyricsDocument => {
+const parsePlainLyrics = (
+  trackId: TrackId,
+  content: string,
+  options?: LyricsParseOptions,
+): LyricsDocument => {
   const lines = content
     .split(/\r?\n/u)
     .map((line) => line.trim())
@@ -297,25 +732,29 @@ const parsePlainLyrics = (trackId: TrackId, content: string): LyricsDocument => 
       }),
     );
 
-  return LyricsDocument.make({
-    trackId,
-    format: "plain",
-    lines,
-  });
+  return cleanLyricsDocument(
+    LyricsDocument.make({
+      trackId,
+      format: "plain",
+      lines,
+    }),
+    options,
+  );
 };
 
 export const parseLyricsByFormat = (
   trackId: TrackId,
   format: LyricsFormat,
   content: string,
+  options?: LyricsParseOptions,
 ): LyricsDocument => {
   switch (format) {
     case "ttml":
-      return parseTtmlLyrics(trackId, content);
+      return parseTtmlLyrics(trackId, content, options);
     case "elrc":
     case "lrc":
-      return parseLrcLyrics(trackId, content, format);
+      return parseLrcLyrics(trackId, content, format, options);
     case "plain":
-      return parsePlainLyrics(trackId, content);
+      return parsePlainLyrics(trackId, content, options);
   }
 };

@@ -251,7 +251,6 @@ export function App() {
           back={back}
           onLayer={(value) => change({ layer: value }, true)}
           onGroup={openGroup}
-          onSettings={settings}
           onSong={song}
         />
       ) : (

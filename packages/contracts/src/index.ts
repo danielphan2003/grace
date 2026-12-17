@@ -50,10 +50,19 @@ export const Track = Schema.Struct({
 });
 export interface Track extends Schema.Schema.Type<typeof Track> {}
 
+export const LyricWordPart = Schema.Struct({
+  startMs: Schema.Int,
+  endMs: Schema.Int,
+  text: Schema.String,
+});
+export interface LyricWordPart extends Schema.Schema.Type<typeof LyricWordPart> {}
+
 export const LyricWord = Schema.Struct({
   startMs: Schema.Int,
   endMs: Schema.Int,
   text: Schema.String,
+  spaceBefore: Schema.optionalKey(Schema.Boolean),
+  parts: Schema.optionalKey(Schema.Array(LyricWordPart)),
   romanization: Schema.optionalKey(Schema.String),
 });
 export interface LyricWord extends Schema.Schema.Type<typeof LyricWord> {}

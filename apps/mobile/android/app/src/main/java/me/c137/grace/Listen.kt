@@ -107,15 +107,15 @@ fun Titles(title: String, artist: String, modifier: Modifier = Modifier, active:
 }
 
 @Composable
-fun rememberPositionState(p: Playback, interval: Long = 1000L, verses: List<Verse> = emptyList(), offsetMs: Int = 0): State<Long> {
+fun rememberPositionState(p: Playback, interval: Long = 1000L, verses: List<Verse> = emptyList(), offsetMs: Int = 0, includeParts: Boolean = false): State<Long> {
     val owner = LocalLifecycleOwner.current
     val time = remember(p.song) { mutableLongStateOf(p.player.currentPosition.coerceAtLeast(0)) }
-    LaunchedEffect(p.song, p.playing, owner, p.seekEpoch, p.speed, verses, offsetMs) {
+    LaunchedEffect(p.song, p.playing, owner, p.seekEpoch, p.speed, verses, offsetMs, includeParts) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             do {
                 val t = p.player.currentPosition.coerceAtLeast(0)
                 time.longValue = t
-                val cue = nextCue(verses, t + offsetMs)?.let {
+                val cue = nextCue(verses, t + offsetMs, includeParts)?.let {
                     (((it - (t + offsetMs)) / p.speed).toLong()).coerceIn(100L, interval)
                 }
                 val second = (((1000L - (t % 1000L)).coerceAtLeast(100L) / p.speed).toLong()).coerceAtLeast(100L)
@@ -127,8 +127,8 @@ fun rememberPositionState(p: Playback, interval: Long = 1000L, verses: List<Vers
 }
 
 @Composable
-fun position(p: Playback, interval: Long = 1000L, verses: List<Verse> = emptyList(), offsetMs: Int = 0): Long =
-    rememberPositionState(p, interval, verses, offsetMs).value
+fun position(p: Playback, interval: Long = 1000L, verses: List<Verse> = emptyList(), offsetMs: Int = 0, includeParts: Boolean = false): Long =
+    rememberPositionState(p, interval, verses, offsetMs, includeParts).value
 
 internal fun generateWaveformBars(seed: String, count: Int): FloatArray {
     if (count <= 0) return FloatArray(0)

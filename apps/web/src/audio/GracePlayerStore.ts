@@ -374,6 +374,7 @@ export interface LyricsDisplayPrefs {
   readonly showBackgroundVoices: boolean;
   readonly centerText: boolean;
   readonly autoScroll: boolean;
+  readonly syllableSync: boolean;
 }
 
 export interface OfflineProgress {
@@ -438,6 +439,7 @@ const DEFAULT_LYRICS_PREFS: LyricsDisplayPrefs = {
   showBackgroundVoices: true,
   centerText: false,
   autoScroll: true,
+  syllableSync: false,
 };
 
 export class GracePlayerStore {

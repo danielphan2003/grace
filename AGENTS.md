@@ -13,8 +13,6 @@ Grace is Daniel's self-hosted music platform (`projects/grace/` inside `factory`
 
 ## Verify
 
-Run builds, installs, and heavy checks on `bridge` (32 GiB RAM) rather than `supercomputer` (16 GiB RAM):
-
 - `pnpm check` runs format check, lint, `knip`, typecheck across all workspaces, and unit tests.
 - `pnpm check:changed` runs format, lint, affected typechecks, and related tests for files changed against `rad/main` (or a ref passed as an argument).
 - `pnpm build:server` compiles the standalone Bun AOT binary to `apps/server/dist/grace-server`.

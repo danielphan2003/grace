@@ -1,9 +1,15 @@
-import type { LyricLine } from "@grace/contracts";
+import type { LyricLine, LyricWord } from "@grace/contracts";
 import { Languages } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 
 const cjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u;
+const legacyGap = (previous: LyricWord, next: LyricWord): string =>
+  !(cjk.test(previous.text) && cjk.test(next.text)) ? " " : "";
+const wordGap = (previous: LyricWord, next: LyricWord): string => {
+  if (next.spaceBefore !== undefined) return next.spaceBefore ? " " : "";
+  return legacyGap(previous, next);
+};
 function Line({
   line,
   prefs,
@@ -17,12 +23,29 @@ function Line({
     <>
       {line.words.length
         ? line.words.map((word, j) => {
-            const next = line.words[j + 1]?.text;
+            const previous = line.words[j - 1];
+            const gap = previous ? wordGap(previous, word) : "";
+            const parts =
+              prefs.syllableSync && word.parts && word.parts.length > 1 ? word.parts : null;
             return (
-              <span key={j} className={active ? "word" : undefined} data-word-start={word.startMs}>
-                {word.text}
-                {next && !(cjk.test(word.text) && cjk.test(next)) ? " " : ""}
-              </span>
+              <Fragment key={j}>
+                {gap}
+                {parts ? (
+                  parts.map((part, partIndex) => (
+                    <span
+                      key={partIndex}
+                      className={active ? "word" : undefined}
+                      data-word-start={part.startMs}
+                    >
+                      {part.text}
+                    </span>
+                  ))
+                ) : (
+                  <span className={active ? "word" : undefined} data-word-start={word.startMs}>
+                    {word.text}
+                  </span>
+                )}
+              </Fragment>
             );
           })
         : line.text}
@@ -32,14 +55,19 @@ function Line({
   );
 }
 export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
+  const lyricClock = useSyncExternalStore(player.lyricsClock, player.getClockSnapshot);
   const {
     activeLyric: { lineIndex, wordIndex, wordProgress },
-  } = useSyncExternalStore(player.lyricsClock, player.getClockSnapshot);
+    positionMs,
+  } = lyricClock;
   const { lyricsPrefs: prefs, lyrics, lyricsStatus, currentTrack: track, audio } = state;
   const [follow, setFollow] = useState(prefs.autoScroll);
   const ref = useRef<HTMLButtonElement>(null);
   const timed = !!lyrics && lyrics.format !== "plain";
   const words = lyrics?.lines[lineIndex]?.words;
+  const hasSyllableParts = !!lyrics?.lines.some((line) =>
+    line.words.some((word) => word.parts !== undefined && word.parts.length > 1),
+  );
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- request the current track's lyrics from the audio store on demand
   useEffect(() => {
     if (track) player.ensureLyricsLoaded();
@@ -51,29 +79,92 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
         block: "center",
         behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
       });
-  }, [timed, lineIndex, follow, lyrics, prefs.showRomanization, prefs.showTranslation]);
+  }, [
+    timed,
+    lineIndex,
+    follow,
+    lyrics,
+    prefs.showRomanization,
+    prefs.showTranslation,
+    prefs.syllableSync,
+  ]);
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- interpolate between audio clock word cues with the Web Animations API, including after pauses and seeks
   useEffect(() => {
     const nodes = ref.current?.querySelectorAll<HTMLElement>(".word");
     if (!nodes || !words) return;
-    nodes.forEach((node, i) => {
-      node.style.backgroundSize =
-        (i < wordIndex ? 100 : i === wordIndex ? wordProgress * 100 : 0) + "% 100%";
-    });
-    const word = words[wordIndex],
-      node = nodes[wordIndex];
-    if (!word || !node || !audio.isPlaying) return;
-    if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      node.style.backgroundSize = "100% 100%";
-      return;
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!prefs.syllableSync) {
+      nodes.forEach((node, i) => {
+        node.style.backgroundSize =
+          (i < wordIndex ? 100 : i === wordIndex ? wordProgress * 100 : 0) + "% 100%";
+      });
+      const word = words[wordIndex],
+        node = nodes[wordIndex];
+      if (!word || !node || !audio.isPlaying) return;
+      if (reduced) {
+        node.style.backgroundSize = "100% 100%";
+        return;
+      }
+      const remaining = ((word.endMs - word.startMs) * (1 - wordProgress)) / audio.playbackRate;
+      const animation = node.animate(
+        [{ backgroundSize: node.style.backgroundSize }, { backgroundSize: "100% 100%" }],
+        { duration: Math.max(0, remaining), fill: "forwards" },
+      );
+      return () => animation.cancel();
     }
-    const remaining = ((word.endMs - word.startMs) * (1 - wordProgress)) / audio.playbackRate;
-    const animation = node.animate(
-      [{ backgroundSize: node.style.backgroundSize }, { backgroundSize: "100% 100%" }],
-      { duration: Math.max(0, remaining), fill: "forwards" },
+    const units = words.flatMap((word, wordIdx) =>
+      word.parts && word.parts.length > 1
+        ? word.parts.map((part) => ({ ...part, wordIndex: wordIdx }))
+        : [{ startMs: word.startMs, endMs: word.endMs, text: word.text, wordIndex: wordIdx }],
     );
-    return () => animation.cancel();
-  }, [words, wordIndex, wordProgress, audio.isPlaying, audio.playbackRate]);
+    const effectiveNow = Math.max(0, positionMs + state.lyricsOffsetMs);
+    units.forEach((unit, i) => {
+      const node = nodes[i];
+      if (!node) return;
+      let size = 0;
+      if (unit.wordIndex < wordIndex) size = 100;
+      else if (unit.wordIndex > wordIndex) size = 0;
+      else if (effectiveNow >= unit.endMs) size = 100;
+      else if (effectiveNow > unit.startMs && unit.endMs > unit.startMs) {
+        size = ((effectiveNow - unit.startMs) / (unit.endMs - unit.startMs)) * 100;
+      }
+      node.style.backgroundSize = size + "% 100%";
+    });
+    if (!audio.isPlaying || reduced || wordIndex < 0) return;
+    const animations: Array<Animation> = [];
+    units.forEach((unit, i) => {
+      const node = nodes[i];
+      if (!node || unit.wordIndex !== wordIndex || effectiveNow >= unit.endMs) return;
+      const delay = Math.max(0, (unit.startMs - effectiveNow) / audio.playbackRate);
+      const startAt = Math.max(effectiveNow, unit.startMs);
+      const duration = Math.max(0, (unit.endMs - startAt) / audio.playbackRate);
+      if (duration <= 0) return;
+      const initial =
+        unit.endMs > unit.startMs && effectiveNow > unit.startMs
+          ? ((effectiveNow - unit.startMs) / (unit.endMs - unit.startMs)) * 100
+          : 0;
+      node.style.backgroundSize = initial + "% 100%";
+      animations.push(
+        node.animate([{ backgroundSize: initial + "% 100%" }, { backgroundSize: "100% 100%" }], {
+          delay,
+          duration,
+          fill: "forwards",
+        }),
+      );
+    });
+    return () => {
+      for (const animation of animations) animation.cancel();
+    };
+  }, [
+    words,
+    wordIndex,
+    wordProgress,
+    positionMs,
+    audio.isPlaying,
+    audio.playbackRate,
+    prefs.syllableSync,
+    state.lyricsOffsetMs,
+  ]);
   return (
     <>
       <div className="page-head">
@@ -98,6 +189,15 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
               }
             >
               Romanize
+            </button>
+          )}
+          {hasSyllableParts && (
+            <button
+              aria-label="Syllable sync"
+              aria-pressed={prefs.syllableSync}
+              onClick={() => player.updateLyricsPrefs({ syllableSync: !prefs.syllableSync })}
+            >
+              Syllables
             </button>
           )}
         </div>

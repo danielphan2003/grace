@@ -84,7 +84,16 @@ internal fun parseLyrics(doc: JSONObject): List<Verse> {
     val plain = doc.optString("format") == "plain"
     return doc.getJSONArray("lines").objects().map { line ->
         val rawWords = line.optJSONArray("words")?.objects().orEmpty().map {
-            Word(it.getLong("startMs"), it.getLong("endMs"), it.getString("text"), it.optString("romanization"))
+            val spaceBefore = if (it.has("spaceBefore") && !it.isNull("spaceBefore")) {
+                it.getBoolean("spaceBefore")
+            } else null
+            val parts = it.optJSONArray("parts")?.objects().orEmpty().map { part ->
+                WordPart(part.getLong("startMs"), part.getLong("endMs"), part.getString("text"))
+            }
+            Word(
+                it.getLong("startMs"), it.getLong("endMs"), it.getString("text"),
+                it.optString("romanization"), spaceBefore, parts
+            )
         }
         val rawVoice = if (line.isNull("voice")) "" else line.optString("voice")
         val voice = when (rawVoice) {

@@ -37,20 +37,37 @@ import kotlinx.coroutines.*
 
 private val cjk = Regex("[\\u3040-\\u30ff\\u3400-\\u9fff\\uac00-\\ud7af]")
 
-// The server joins timed syllables with spaces. Keep the same text and metrics
-// before, during and after the highlight so a cue never rewraps the verse.
+// Keep the same text and metrics before, during and after the highlight so a cue
+// never rewraps the verse.
 private const val WORD_START_TAG = "wordStart"
 
-internal fun Verse.lyricText(now: Long?, accent: Color) = buildAnnotatedString {
+internal fun Verse.lyricText(now: Long?, accent: Color, syllables: Boolean = false) = buildAnnotatedString {
     if (words.isEmpty()) append(text)
     words.forEachIndexed { i, word ->
-        val start = length
-        append(word.text)
-        val wordEnd = length
-        if (now != null && now >= word.start) addStyle(SpanStyle(color = accent), start, wordEnd)
-        val next = words.getOrNull(i + 1)?.text
-        if (next != null && !(cjk.containsMatchIn(word.text) && cjk.containsMatchIn(next))) append(" ")
-        addStringAnnotation(WORD_START_TAG, word.start.toString(), start, length)
+        if (i > 0) {
+            val previous = words[i - 1].text
+            val gap = when (word.spaceBefore) {
+                true -> " "
+                false -> ""
+                null -> if (!(cjk.containsMatchIn(previous) && cjk.containsMatchIn(word.text))) " " else ""
+            }
+            if (gap.isNotEmpty()) append(gap)
+        }
+        if (syllables && word.parts.size > 1) {
+            word.parts.forEach { part ->
+                val start = length
+                append(part.text)
+                val end = length
+                if (now != null && now >= part.start) addStyle(SpanStyle(color = accent), start, end)
+                addStringAnnotation(WORD_START_TAG, part.start.toString(), start, end)
+            }
+        } else {
+            val start = length
+            append(word.text)
+            val end = length
+            if (now != null && now >= word.start) addStyle(SpanStyle(color = accent), start, end)
+            addStringAnnotation(WORD_START_TAG, word.start.toString(), start, end)
+        }
     }
 }
 
@@ -67,6 +84,7 @@ fun Lyrics(lib: Library, p: Playback) {
     var roman by rememberSaveable { mutableStateOf(lib.prefs.getBoolean("roman", true)) }
     var translation by rememberSaveable { mutableStateOf(lib.prefs.getBoolean("translation", true)) }
     var background by rememberSaveable { mutableStateOf(lib.prefs.getBoolean("background", true)) }
+    var syllables by rememberSaveable { mutableStateOf(lib.prefs.getBoolean("syllables", false)) }
     var lines by remember(song) { mutableStateOf<List<Verse>?>(null) }
     var failed by remember(song) { mutableStateOf(false) }
     var attempt by remember { mutableIntStateOf(0) }
@@ -83,7 +101,7 @@ fun Lyrics(lib: Library, p: Playback) {
         }
     }
     val timed = remember(lines) { lines?.any { it.start > 0L || it.words.isNotEmpty() } == true }
-    val timeState = if (timed) rememberPositionState(p, 1000, lines.orEmpty(), p.lyricsOffsetMs) else null
+    val timeState = if (timed) rememberPositionState(p, 1000, lines.orEmpty(), p.lyricsOffsetMs, syllables) else null
     LyricsContent(
         song = song,
         verses = lines,
@@ -106,6 +124,11 @@ fun Lyrics(lib: Library, p: Playback) {
         toggleBackground = {
             background = !background
             lib.prefs.edit().putBoolean("background", background).apply()
+        },
+        syllables = syllables,
+        toggleSyllables = {
+            syllables = !syllables
+            lib.prefs.edit().putBoolean("syllables", syllables).apply()
         }
     )
 }
@@ -116,7 +139,7 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                   background: Boolean, timeProvider: () -> Long, offsetMs: Int = 0,
                   retry: () -> Unit, seek: (Long) -> Unit,
                   toggleRoman: () -> Unit, toggleTranslation: () -> Unit, toggleBackground: () -> Unit,
-                  failed: Boolean = false) {
+                  failed: Boolean = false, syllables: Boolean = false, toggleSyllables: (() -> Unit)? = null) {
     var follow by rememberSaveable(song.id) { mutableStateOf(true) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val narrow = maxWidth < 360.dp
@@ -168,6 +191,11 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                 if (verses.any { it.translation.isNotBlank() }) LyricsChip(translation, "Translation", compactChip, toggleTranslation)
                 if (verses.any { it.roman.isNotBlank() }) LyricsChip(roman, "Rōmaji", compactChip, toggleRoman)
                 if (verses.any { it.voice == "background" }) LyricsChip(background, "Background", compactChip, toggleBackground)
+                toggleSyllables?.let { toggle ->
+                    if (verses.any { line -> line.words.any { it.parts.size > 1 } }) {
+                        LyricsChip(syllables, "Syllables", compactChip, toggle)
+                    }
+                }
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 LazyColumn(
@@ -212,7 +240,7 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                             horizontalAlignment = if (duet) Alignment.End else Alignment.Start
                         ) {
                             val now = if (active && line.words.isNotEmpty()) timeProvider() + offsetMs else null
-                            val text = remember(line, now, accent) { line.lyricText(now, accent) }
+                            val text = remember(line, now, accent, syllables) { line.lyricText(now, accent, syllables) }
                             val lineColor = if (active && line.words.isEmpty()) accent else ink
                             var textLayout by remember(line) { mutableStateOf<TextLayoutResult?>(null) }
                             val textModifier = Modifier.fillMaxWidth().let { base ->

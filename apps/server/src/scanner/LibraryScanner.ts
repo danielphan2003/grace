@@ -786,7 +786,7 @@ const make = Effect.gen(function* () {
         : "folder:none";
     const embeddedPart = hasEmbeddedPicture ? "embedded:present" : "embedded:none";
     const digest = sha256Hex([sidecarPart, folderPart, embeddedPart].join("\0"));
-    const prefix = "v4:";
+    const prefix = "v5:";
     return `${prefix}${hasEmbeddedPicture ? "e1" : "e0"}:${digest}`;
   };
 
@@ -844,8 +844,8 @@ const make = Effect.gen(function* () {
         existing.sourceFingerprint !== undefined
       ) {
         let expectedFingerprint: string | undefined;
-        const embeddedPrefix = "v4:e1:";
-        const noEmbeddedPrefix = "v4:e0:";
+        const embeddedPrefix = "v5:e1:";
+        const noEmbeddedPrefix = "v5:e0:";
         if (existing.sourceFingerprint.startsWith(embeddedPrefix)) {
           expectedFingerprint = buildSourceFingerprint(sidecarStat, Option.none(), true);
         } else if (existing.sourceFingerprint.startsWith(noEmbeddedPrefix)) {
@@ -1001,6 +1001,18 @@ const make = Effect.gen(function* () {
         const baseTitle = path.basename(file.relPath, path.extname(file.relPath));
         const parentDirName = path.basename(dirPath);
         const coverHash = entryCoverHashes[i];
+        const trackArtists =
+          meta?.artists !== undefined && meta.artists.length > 0
+            ? meta.artists
+            : FlacParser.normalizeArtists([meta?.artist ?? "Unknown Artist"]);
+        const displayTitle = meta?.title ?? baseTitle;
+        const displayArtist =
+          trackArtists.length > 0 ? trackArtists.join(", ") : (meta?.artist ?? "Unknown Artist");
+        const lyricsOptions = {
+          title: displayTitle,
+          artist: meta?.artist ?? displayArtist,
+          artists: trackArtists,
+        };
 
         let parsedLyricsFormat: LyricsFormat | undefined;
         let parsedLyricsDoc: ReturnType<typeof LyricsParser.parseLyricsByFormat> | undefined;
@@ -1012,12 +1024,18 @@ const make = Effect.gen(function* () {
             trackId,
             sidecarStat.value.format,
             sidecarContent,
+            lyricsOptions,
           );
           lyricsMtimeMs = sidecarStat.value.mtimeMs;
         } else if (meta?.embeddedLyrics !== undefined) {
           const format: LyricsFormat = meta.embeddedLyrics.includes("[00:") ? "lrc" : "plain";
           parsedLyricsFormat = format;
-          parsedLyricsDoc = LyricsParser.parseLyricsByFormat(trackId, format, meta.embeddedLyrics);
+          parsedLyricsDoc = LyricsParser.parseLyricsByFormat(
+            trackId,
+            format,
+            meta.embeddedLyrics,
+            lyricsOptions,
+          );
         }
 
         const hasLyrics = parsedLyricsDoc !== undefined && parsedLyricsDoc.lines.length > 0;
@@ -1040,15 +1058,9 @@ const make = Effect.gen(function* () {
           }
         }
 
-        const trackArtists =
-          meta?.artists !== undefined && meta.artists.length > 0
-            ? meta.artists
-            : FlacParser.normalizeArtists([meta?.artist ?? "Unknown Artist"]);
-        const displayArtist =
-          trackArtists.length > 0 ? trackArtists.join(", ") : (meta?.artist ?? "Unknown Artist");
         const track = Track.make({
           id: trackId,
-          title: meta?.title ?? baseTitle,
+          title: displayTitle,
           artist: displayArtist,
           ...(trackArtists.length > 0 ? { artists: [...trackArtists] } : {}),
           album: meta?.album ?? (parentDirName || "Unknown Album"),

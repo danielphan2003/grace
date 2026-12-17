@@ -4,7 +4,6 @@ import {
   ChevronUp,
   Disc3,
   Ellipsis,
-  Headphones,
   Heart,
   MessageSquareText,
   Pause,
@@ -38,7 +37,6 @@ interface Props {
   onLayer: (layer: Layer) => void;
   onGroup: (kind: "album" | "artist", track: Track, artist?: string) => void;
   onSong: (track: Track, anchor: HTMLElement) => void;
-  onSettings: (anchor: HTMLElement) => void;
 }
 function PlayButton({ state, big = false }: { state: GracePlayerState; big?: boolean }) {
   const active = state.audio.isPlaying || state.audio.isLoading;
@@ -347,7 +345,7 @@ function useSwipe(
   };
 }
 
-function Sheet({ state, track, layer, back, onGroup, clearQueue }: Props) {
+function Sheet({ state, track, mobile, layer, back, onGroup, clearQueue }: Props) {
   const swipe = useSwipe({ mode: "sheet", dismiss: back });
   return (
     <section {...swipe} className="sheet" aria-label={layer ?? undefined}>
@@ -372,17 +370,31 @@ function Sheet({ state, track, layer, back, onGroup, clearQueue }: Props) {
           <SkipForward fill="currentColor" />
         </button>
       </div>
-      {layer === "Lyrics" ? (
-        <KaraokeLyrics key={track.id} state={state} />
-      ) : (
-        <Queue state={state} clearQueue={clearQueue} onAlbum={(t) => onGroup("album", t)} />
-      )}
+      <div className="sheet-body">
+        {!mobile && (
+          <div className="sheet-art" aria-hidden="true">
+            <div className="sheet-art-frame">
+              <CoverArt track={track} large />
+            </div>
+            <span className="meta">
+              <strong>{track.title}</strong>
+              <small>{formatTrackArtist(track)}</small>
+            </span>
+          </div>
+        )}
+        <div className="sheet-panel">
+          {layer === "Lyrics" ? (
+            <KaraokeLyrics key={track.id} state={state} />
+          ) : (
+            <Queue state={state} clearQueue={clearQueue} onAlbum={(t) => onGroup("album", t)} />
+          )}
+        </div>
+      </div>
     </section>
   );
 }
 export function Listen(props: Props) {
-  const { state, track, mobile, full, layer, back, expand, onGroup, onLayer, onSong, onSettings } =
-    props;
+  const { state, track, mobile, full, layer, back, expand, onGroup, onLayer, onSong } = props;
   const favorite = state.favoriteIds.has(track.id);
   const prevTrack = state.currentTrack
     ? state.queueIndex > 0
@@ -469,7 +481,7 @@ export function Listen(props: Props) {
               <ChevronDown />
             </button>
           ) : (
-            <span className="icon" />
+            <span className="icon" aria-hidden="true" />
           )}
           <button
             className="album-link"
@@ -480,14 +492,7 @@ export function Listen(props: Props) {
             <Disc3 />
             <span className="truncate">{track.album}</span>
           </button>
-          <button
-            className="icon"
-            aria-label="Audio and playback"
-            aria-haspopup="dialog"
-            onClick={(e) => onSettings(e.currentTarget)}
-          >
-            <Headphones />
-          </button>
+          <span className="icon" aria-hidden="true" />
         </div>
         <div className="main-part">
           <div className="spot">{!mobile && artwork}</div>

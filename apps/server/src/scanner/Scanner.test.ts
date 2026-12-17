@@ -87,9 +87,90 @@ describe("@grace/server/scanner", () => {
     const elrcDoc = LyricsParser.parseLrcLyrics(TrackId.make("trk_2"), elrc, "elrc");
     expect(elrcDoc.lines).toHaveLength(2);
     expect(elrcDoc.lines[0]?.words).toEqual([
-      { startMs: 100, endMs: 450, text: "First" },
-      { startMs: 450, endMs: 1_200, text: "chord" },
+      { startMs: 100, endMs: 450, text: "First", spaceBefore: false },
+      { startMs: 450, endMs: 1_200, text: "chord", spaceBefore: true },
     ]);
+  });
+
+  it("groups split syllables and punctuation into word cues while preserving source spacing", () => {
+    const ttml = `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xml:lang="en">
+  <body>
+    <div>
+      <p begin="00:00.000" end="00:02.000">
+        <span begin="00:00.000" end="00:00.500">Sa</span><span begin="00:00.500" end="00:01.000">te</span><span begin="00:01.000" end="00:02.000">llite</span>
+      </p>
+      <p begin="00:02.000" end="00:04.000">
+        <span begin="00:02.000" end="00:02.600">你</span><span begin="00:02.600" end="00:03.200">好</span><span begin="00:03.200" end="00:03.400">：</span> <span begin="00:03.400" end="00:04.000">Selena</span>
+      </p>
+      <p begin="00:04.000" end="00:05.000">
+        <span begin="00:04.000" end="00:04.400">Strung</span> <span begin="00:04.400" end="00:04.600">out</span><span begin="00:04.600" end="00:04.700">,</span><span begin="00:04.700" end="00:04.900">a</span> <span begin="00:04.900" end="00:05.000">little</span>
+      </p>
+    </div>
+  </body>
+</tt>`;
+    const doc = LyricsParser.parseTtmlLyrics(TrackId.make("trk_words"), ttml);
+    expect(doc.lines[0]?.text).toBe("Satellite");
+    expect(doc.lines[0]?.words).toHaveLength(1);
+    expect(doc.lines[0]?.words[0]?.text).toBe("Satellite");
+    expect(doc.lines[0]?.words[0]?.parts?.map((part) => part.text)).toEqual(["Sa", "te", "llite"]);
+    expect(doc.lines[1]?.text).toBe("你好： Selena");
+    expect(doc.lines[1]?.words.map((word) => word.text)).toEqual(["你", "好：", "Selena"]);
+    expect(doc.lines[2]?.text).toBe("Strung out, a little");
+    expect(doc.lines[2]?.words.map((word) => word.text)).toEqual([
+      "Strung",
+      "out,",
+      "a",
+      "little",
+    ]);
+    expect(doc.lines[2]?.words[2]?.spaceBefore).toBe(true);
+
+    const elrc = `[00:00.00]<00:00.00>（<00:02.25>Doja <00:04.50>Cat<00:06.76>）<00:09.01>
+[00:09.01]<00:09.01>We <00:09.67>hug <00:10.42>and <00:10.57>yes<00:11.14>, <00:11.14>we
+[00:12.55]<00:12.55>Uh <00:13.00>- <00:13.50>huh
+`;
+    const elrcDoc = LyricsParser.parseLrcLyrics(TrackId.make("trk_punct"), elrc, "elrc");
+    expect(elrcDoc.lines[0]?.text).toBe("（Doja Cat）");
+    expect(elrcDoc.lines[0]?.words.map((word) => word.text)).toEqual(["（Doja", "Cat）"]);
+    expect(elrcDoc.lines[1]?.text).toBe("We hug and yes, we");
+    expect(elrcDoc.lines[1]?.words.map((word) => word.text)).toEqual([
+      "We",
+      "hug",
+      "and",
+      "yes,",
+      "we",
+    ]);
+    expect(elrcDoc.lines[2]?.text).toBe("Uh - huh");
+    expect(elrcDoc.lines[2]?.words.map((word) => word.text)).toEqual(["Uh -", "huh"]);
+  });
+
+  it("removes lyric credit blocks and title/artist headers", () => {
+    const ttml = `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xml:lang="zh">
+  <body>
+    <div>
+      <p begin="00:00.000" end="00:01.000"><span begin="00:00.000" end="00:00.500">演</span><span begin="00:00.500" end="00:01.000">唱</span><span begin="00:00.800" end="00:00.900">：</span> <span begin="00:00.900" end="00:01.000">Selena</span></p>
+      <p begin="00:01.000" end="00:02.000"><span begin="00:01.000" end="00:02.000">You</span></p>
+      <p begin="00:02.000" end="00:03.000"><span begin="00:02.000" end="00:03.000">版</span><span begin="00:02.100" end="00:02.200">权</span><span begin="00:02.200" end="00:02.300">声</span><span begin="00:02.300" end="00:02.400">明</span><span begin="00:02.400" end="00:02.500">：</span><span begin="00:02.500" end="00:03.000">不许使用</span></p>
+    </div>
+  </body>
+</tt>`;
+    const doc = LyricsParser.parseTtmlLyrics(TrackId.make("trk_clean"), ttml, {
+      title: "The Heart Wants What It Wants",
+      artists: ["Selena Gomez"],
+    });
+    expect(doc.lines.map((line) => line.text)).toEqual(["You"]);
+
+    const elrc = `[00:00.21]<00:00.21>I <00:00.28>Wish <00:00.36>（<00:00.43>feat<00:00.50>. <00:00.57>T<00:00.65>.<00:00.72>I<00:00.79>.<00:00.87>） <00:00.94>- <00:01.01>Cher <00:01.09>Lloyd<00:01.17>
+[00:01.17]<00:01.17>Ey<00:01.20>, <00:01.20>ha <00:02.76>ha<00:03.90>
+[00:10.00]<00:10.00>Written by Taylor Swift
+[00:11.00]<00:11.00>All Rights Reserved. Used by Permission.
+`;
+    const elrcDoc = LyricsParser.parseLrcLyrics(TrackId.make("trk_header"), elrc, "elrc", {
+      title: "I Wish",
+      artists: ["Cher Lloyd", "T.I."],
+    });
+    expect(elrcDoc.lines.map((line) => line.text)).toEqual(["Ey, ha ha"]);
   });
 
   it.effect(

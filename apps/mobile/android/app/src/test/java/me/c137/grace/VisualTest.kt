@@ -709,6 +709,12 @@ class VisualTest {
             check(ratio(scheme.tertiary, scheme.background) >= 4.5) { "$mode pinned/ground" }
             val inactiveLyric = scheme.onSurface.copy(alpha = 0.72f).compositeOver(scheme.background)
             check(ratio(inactiveLyric, scheme.background) >= 4.5) { "$mode inactive lyric/ground" }
+            val activeLyricBg = scheme.primary.copy(alpha = 0.14f).compositeOver(scheme.background)
+            val activeLyricFill = scheme.onSurface.compositeOver(activeLyricBg)
+            val activeLyricUnsung = scheme.onSurface.copy(alpha = 0.5f).compositeOver(activeLyricBg)
+            check(ratio(activeLyricFill, activeLyricBg) >= 4.5) { "$mode active lyric fill/ground" }
+            check(ratio(activeLyricUnsung, activeLyricBg) >= 3.0) { "$mode upcoming lyric/ground" }
+            check(ratio(activeLyricFill, activeLyricUnsung) >= 2.5) { "$mode sung/upcoming separation" }
             val trackAlpha = if (dark) 0.5f else 0.58f
             val trackOverBg = scheme.onSurface.copy(alpha = trackAlpha).compositeOver(scheme.background)
             check(ratio(trackOverBg, scheme.background) >= 3.0) { "$mode scrubber/ground" }

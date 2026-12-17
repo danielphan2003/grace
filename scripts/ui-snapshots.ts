@@ -542,6 +542,32 @@ const assertLayoutInvariants = async (
         );
       }
     }
+    for (const word of document.querySelectorAll<HTMLElement>(".verses .word")) {
+      const button = word.closest<HTMLElement>(".verses button");
+      if (!button) continue;
+      const style = getComputedStyle(word);
+      const unsungParsed = parseRgb(style.backgroundColor);
+      const fillParsed = parseRgb(style.backgroundImage);
+      if (!unsungParsed || !fillParsed) {
+        issues.push("unparsed active lyric word colors");
+        continue;
+      }
+      const bg = effectiveBg(button);
+      const unsung = composite(unsungParsed, bg);
+      const fill = composite(fillParsed, bg);
+      const fillRatio = contrast(fill, bg);
+      const unsungRatio = contrast(unsung, bg);
+      const separation = contrast(fill, unsung);
+      if (fillRatio < 4.5) {
+        issues.push(`low active lyric fill contrast (${fillRatio.toFixed(2)} < 4.5)`);
+      }
+      if (unsungRatio < 3.0) {
+        issues.push(`low upcoming lyric contrast (${unsungRatio.toFixed(2)} < 3)`);
+      }
+      if (separation < 2.5) {
+        issues.push(`low sung/upcoming lyric separation (${separation.toFixed(2)} < 2.5)`);
+      }
+    }
     return issues;
   }, isMobile);
   return errors.length ? [`[${label}] ${errors.join("; ")}`] : [];

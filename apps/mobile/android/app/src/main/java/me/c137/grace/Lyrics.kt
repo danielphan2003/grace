@@ -223,7 +223,7 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                     itemsIndexed(shown) { i, line ->
                         val active = current == i
                         val ink by animateColorAsState(
-                            colors.onSurface.copy(alpha = if (!timed || active) 1f else .5f),
+                            if (!timed || active) colors.onSurface else colors.onSurfaceVariant,
                             spring(stiffness = 800f), label = "Lyric emphasis")
                         val accent = colors.primary
                         val duet = line.voice == "duet"

@@ -51,7 +51,6 @@ body {
   --edge: #ffffff96;
   --shade: #06161125;
   --faint: color-mix(in srgb, var(--ink) 9%, transparent);
-  --lyric-idle: color-mix(in srgb, var(--ink) 50%, transparent);
   --mist: color-mix(in srgb, var(--tint) 12%, var(--base));
   --float: color-mix(in srgb, var(--tint) 22%, var(--surface));
   --grace-scrubber-track: color-mix(in srgb, var(--tone) 70%, var(--base));
@@ -1493,7 +1492,7 @@ svg {
     opacity 160ms;
 }
 .verses button:not([aria-current="true"]) {
-  color: var(--lyric-idle);
+  color: var(--quiet);
 }
 .verses small {
   display: block;
@@ -1508,7 +1507,7 @@ svg {
   color: transparent;
   background-image: linear-gradient(var(--ink), var(--ink));
   background-repeat: no-repeat;
-  background-color: var(--lyric-idle);
+  background-color: color-mix(in srgb, var(--ink) 50%, transparent);
   background-clip: text;
   -webkit-background-clip: text;
 }

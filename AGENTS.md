@@ -19,7 +19,7 @@ Grace is Daniel's self-hosted music platform (`projects/grace/` inside `factory`
 - `pnpm test:bun-smoke` verifies the compiled Bun AOT binary boots, enables WAL + incremental auto_vacuum + FTS5, and answers `/api/health` and `/api/stats`.
 - `pnpm test:e2e` runs the real-app Playwright vertical slice against the compiled `grace-server` binary and built `apps/web/dist` PWA.
 - `pnpm --filter @grace/mobile fingerprint` computes the deterministic native fingerprint for `me.c137.grace`.
-- `pnpm --filter @grace/mobile android:apk` runs the checked-in Gradle wrapper for `arm64-v8a` by default. Pass `-- --release` for R8 and set `GRACE_ANDROID_ABI=x86_64` for emulator QA. The local debug signature is replaced by the patchbay signer for distribution.
+- `pnpm --filter @grace/mobile android:apk` builds a Bazel release APK for `arm64-v8a` with R8 and resource shrinking. Pass `-- --gradle` for the Gradle fallback; set `GRACE_ANDROID_ABI=x86_64` with that fallback for emulator QA. The local debug signature is replaced by the patchbay signer for distribution.
 - From `apps/mobile/android` use JDK 21 and `./gradlew testDebugUnitTest`. The optional loopback integration test is documented in [rewrite.md](docs/rewrite.md#verification).
 - `pnpm visual <android|web|all> [screen]` runs deterministic layout invariant tests and stitches Light/Dark/compact/large-text contact sheets under `.visual/` (gitignored) without booting an emulator. Run it after UI edits, open the resulting sheets, and fix clipping before emulator QA. For a quick pass use `pnpm visual android listen` or `pnpm visual web playback-settings`. Requires Python 3 with Pillow and DejaVu Sans, JDK 21 for Android, and Chromium plus ffmpeg for web.
 

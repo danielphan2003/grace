@@ -1,7 +1,6 @@
 package me.c137.grace
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -224,29 +223,23 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                     itemsIndexed(shown) { i, line ->
                         val active = current == i
                         val ink by animateColorAsState(
-                            colors.onSurface.copy(alpha = if (!timed || active) 1f else .72f),
+                            colors.onSurface.copy(alpha = if (!timed || active) 1f else .5f),
                             spring(stiffness = 800f), label = "Lyric emphasis")
-                        val highlight by animateFloatAsState(
-                            if (active) 1f else 0f, spring(stiffness = 800f), label = "Lyric highlight")
                         val accent = colors.primary
                         val duet = line.voice == "duet"
                         val bg = line.voice == "background"
                         val align = if (duet) TextAlign.End else TextAlign.Start
                         val style = if (bg) FontStyle.Italic else FontStyle.Normal
-                        val rowShape = RoundedCornerShape(12.dp)
-                        val rowModifier = Modifier.fillMaxWidth().clip(rowShape)
-                            .background(colors.primary.copy(alpha = .14f * highlight))
-                            .border(1.dp, colors.primary.copy(alpha = .38f * highlight), rowShape)
-                            .semantics {
-                                if (active) stateDescription = "Current line"
-                            }.let { base ->
-                                if (timed) {
-                                    base.clickable(role = Role.Button, onClickLabel = "Jump to line") {
-                                        seek((line.start - offsetMs).coerceAtLeast(0))
-                                        follow = true
-                                    }
-                                } else base
-                            }.heightIn(min = ControlSize).padding(horizontal = 4.dp, vertical = 12.dp)
+                        val rowModifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).semantics {
+                            if (active) stateDescription = "Current line"
+                        }.let { base ->
+                            if (timed) {
+                                base.clickable(role = Role.Button, onClickLabel = "Jump to line") {
+                                    seek((line.start - offsetMs).coerceAtLeast(0))
+                                    follow = true
+                                }
+                            } else base
+                        }.heightIn(min = ControlSize).padding(horizontal = 4.dp, vertical = 12.dp)
                         Column(
                             rowModifier,
                             verticalArrangement = Arrangement.spacedBy(4.dp),

@@ -51,6 +51,7 @@ body {
   --edge: #ffffff96;
   --shade: #06161125;
   --faint: color-mix(in srgb, var(--ink) 9%, transparent);
+  --lyric-idle: color-mix(in srgb, var(--ink) 50%, transparent);
   --mist: color-mix(in srgb, var(--tint) 12%, var(--base));
   --float: color-mix(in srgb, var(--tint) 22%, var(--surface));
   --grace-scrubber-track: color-mix(in srgb, var(--tone) 70%, var(--base));
@@ -1485,21 +1486,14 @@ svg {
   line-height: 1.4;
   overflow-wrap: anywhere;
   padding: 12px 0;
-  color: var(--quiet);
+  color: var(--ink);
   text-wrap: pretty;
   transition:
     color 200ms,
-    opacity 160ms,
-    background-color 200ms,
-    box-shadow 200ms;
+    opacity 160ms;
 }
-.verses button[aria-current="true"],
-.verses p {
-  color: var(--ink);
-}
-.verses button[aria-current="true"] {
-  background-color: color-mix(in srgb, var(--tone) 14%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone) 38%, transparent);
+.verses button:not([aria-current="true"]) {
+  color: var(--lyric-idle);
 }
 .verses small {
   display: block;
@@ -1514,7 +1508,7 @@ svg {
   color: transparent;
   background-image: linear-gradient(var(--ink), var(--ink));
   background-repeat: no-repeat;
-  background-color: color-mix(in srgb, var(--ink) 50%, transparent);
+  background-color: var(--lyric-idle);
   background-clip: text;
   -webkit-background-clip: text;
 }

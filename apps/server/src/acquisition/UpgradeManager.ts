@@ -37,8 +37,50 @@ interface SoulseekResult {
   readonly filename?: string;
   readonly size?: number;
   readonly bitrate?: number;
-  readonly length?: number;
+  readonly bitRate?: number | null;
+  readonly length?: number | null;
+  readonly hasFreeUploadSlot?: boolean;
 }
+
+interface SoulseekPeerResponse {
+  readonly username?: string;
+  readonly hasFreeUploadSlot?: boolean;
+  readonly files?: ReadonlyArray<SoulseekResult>;
+}
+
+export const flattenSoulseekPollPayload = (payload: {
+  readonly results?: ReadonlyArray<SoulseekResult>;
+  readonly responses?: ReadonlyArray<SoulseekPeerResponse>;
+}): ReadonlyArray<SoulseekResult> => {
+  const out: Array<SoulseekResult> = [];
+  if (Array.isArray(payload.results)) {
+    for (const item of payload.results) {
+      out.push(item);
+    }
+  }
+  if (Array.isArray(payload.responses)) {
+    for (const peer of payload.responses) {
+      if (!peer.username || !Array.isArray(peer.files)) continue;
+      for (const file of peer.files) {
+        const kbps =
+          typeof file.bitrate === "number"
+            ? file.bitrate
+            : typeof file.bitRate === "number"
+              ? file.bitRate
+              : undefined;
+        out.push({
+          ...file,
+          username: file.username ?? peer.username,
+          ...(kbps === undefined ? {} : { bitrate: kbps }),
+          ...(peer.hasFreeUploadSlot === undefined
+            ? {}
+            : { hasFreeUploadSlot: file.hasFreeUploadSlot ?? peer.hasFreeUploadSlot }),
+        });
+      }
+    }
+  }
+  return out;
+};
 
 const SUPPORTED_EXT_TIERS: Readonly<
   Record<string, { readonly tier: number; readonly codec: string }>
@@ -138,7 +180,9 @@ const scoreSoulseekCandidate = (
     qualityScore += Math.min(320, kbps);
   }
 
-  return { score: qualityScore + durationScore + artistScore, codec: info.codec };
+  const slotScore = result.hasFreeUploadSlot === true ? 50 : 0;
+
+  return { score: qualityScore + durationScore + artistScore + slotScore, codec: info.codec };
 };
 
 export const rankSoulseekCandidates = (
@@ -307,18 +351,18 @@ export class UpgradeManager {
         if (!pollResponse.ok) continue;
         const pollPayload = (await pollResponse.json()) as {
           results?: ReadonlyArray<SoulseekResult>;
+          responses?: ReadonlyArray<SoulseekPeerResponse>;
           isComplete?: boolean;
           status?: string;
+          state?: string;
         };
-        ranked = rankSoulseekCandidates(
-          pollPayload.results ?? [],
-          req.artist,
-          req.title,
-          req.durationMs,
-        );
+        const flattened = flattenSoulseekPollPayload(pollPayload);
+        ranked = rankSoulseekCandidates(flattened, req.artist, req.title, req.durationMs);
         const hasStrongLossless = ranked.some((c) => c.score >= 1080);
-        const complete = pollPayload.isComplete === true || pollPayload.status === "completed";
-        if (complete || (hasStrongLossless && attempt >= 2)) {
+        const stateText = (pollPayload.state ?? pollPayload.status ?? "").toLowerCase();
+        const complete =
+          pollPayload.isComplete === true || stateText === "completed" || stateText === "complete";
+        if (complete || (hasStrongLossless && attempt >= 1)) {
           break;
         }
       }

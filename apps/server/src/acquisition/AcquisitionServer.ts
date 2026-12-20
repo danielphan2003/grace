@@ -1,6 +1,7 @@
 // @effect-diagnostics globalTimers:off globalFetch:off globalDate:off nodeBuiltinImport:off -- Runs the isolated provider bridge and its bounded child processes outside the Effect server runtime.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeHttp from "node:http";
+import * as NodeStream from "node:stream";
 
 type YoutubeSearchResult = {
   readonly id: string;
@@ -88,9 +89,32 @@ type CachedCover = {
   readonly expiresAt: number;
 };
 
+type CachedDirectStream = {
+  readonly url: string;
+  readonly userAgent: string;
+  readonly contentType: string;
+  readonly codec: string;
+  readonly contentLength?: number;
+  readonly clientName: string;
+  readonly expiresAt: number;
+};
+
+const DIRECT_URL_CACHE_TTL_MS = 45 * 60_000;
+const VISITOR_DATA_TTL_MS = 30 * 60_000;
+const YT_SEARCH_CACHE_TTL_MS = 10 * 60_000;
+
 const youtubeAudioCache = new Map<string, CachedAudio>();
 const youtubeAudioInflight = new Map<string, Promise<CachedAudio>>();
 let youtubeAudioCacheBytes = 0;
+
+const youtubeDirectUrlCache = new Map<string, CachedDirectStream>();
+const youtubeDirectUrlInflight = new Map<string, Promise<CachedDirectStream | null>>();
+const youtubeSearchCache = new Map<
+  string,
+  { readonly results: ReadonlyArray<YoutubeSearchResult>; readonly expiresAt: number }
+>();
+let cachedVisitorData: { readonly value: string; readonly expiresAt: number } | null = null;
+let visitorDataInflight: Promise<string> | null = null;
 
 const coverCache = new Map<string, CachedCover>();
 let coverCacheBytes = 0;
@@ -284,11 +308,158 @@ const searchCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>>
   return songs;
 };
 
+const parseDurationTextMs = (raw: string | undefined): number => {
+  if (!raw) return 0;
+  const parts = raw
+    .trim()
+    .split(":")
+    .map((p) => Number.parseInt(p, 10));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
+  if (parts.length === 2) return (parts[0]! * 60 + parts[1]!) * 1000;
+  if (parts.length === 3) return (parts[0]! * 3600 + parts[1]! * 60 + parts[2]!) * 1000;
+  return 0;
+};
+
+const extractTextFromRuns = (node: unknown): string => {
+  if (typeof node !== "object" || node === null) return "";
+  const rec = node as { simpleText?: unknown; runs?: ReadonlyArray<{ text?: unknown }> };
+  if (typeof rec.simpleText === "string") return rec.simpleText;
+  if (Array.isArray(rec.runs)) {
+    return rec.runs
+      .map((r) => (typeof r?.text === "string" ? r.text : ""))
+      .join("")
+      .trim();
+  }
+  return "";
+};
+
+const collectVideoRenderers = (
+  node: unknown,
+  out: Array<Record<string, unknown>>,
+  limit: number,
+): void => {
+  if (out.length >= limit || node === null || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      if (out.length >= limit) break;
+      collectVideoRenderers(item, out, limit);
+    }
+    return;
+  }
+  const rec = node as Record<string, unknown>;
+  if (typeof rec.videoRenderer === "object" && rec.videoRenderer !== null) {
+    out.push(rec.videoRenderer as Record<string, unknown>);
+    return;
+  }
+  for (const value of Object.values(rec)) {
+    if (out.length >= limit) break;
+    if (typeof value === "object" && value !== null) {
+      collectVideoRenderers(value, out, limit);
+    }
+  }
+};
+
+const searchYoutubeInnerTube = async (
+  query: string,
+  limit: number,
+): Promise<ReadonlyArray<YoutubeSearchResult>> => {
+  const response = await fetch("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "user-agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
+      "x-youtube-client-name": "1",
+      "x-youtube-client-version": "2.20260707.00.00",
+    },
+    body: JSON.stringify({
+      context: {
+        client: {
+          clientName: "WEB",
+          clientVersion: "2.20260707.00.00",
+          hl: "en",
+          gl: "US",
+        },
+      },
+      query,
+      params: "EgIQAQ%3D%3D",
+    }),
+    signal: AbortSignal.timeout(6_000),
+    redirect: "error",
+  });
+  if (!response.ok) throw new Error("innertube search failed");
+  const payload = (await response.json()) as {
+    responseContext?: { visitorData?: unknown };
+  };
+  const searchVisitorData =
+    typeof payload.responseContext?.visitorData === "string"
+      ? payload.responseContext.visitorData
+      : "";
+  if (
+    searchVisitorData.length > 0 &&
+    (cachedVisitorData === null || cachedVisitorData.expiresAt <= Date.now())
+  ) {
+    cachedVisitorData = {
+      value: searchVisitorData,
+      expiresAt: Date.now() + VISITOR_DATA_TTL_MS,
+    };
+  }
+  const renderers: Array<Record<string, unknown>> = [];
+  collectVideoRenderers(payload, renderers, limit * 2);
+  const seen = new Set<string>();
+  const results: Array<YoutubeSearchResult> = [];
+  for (const r of renderers) {
+    const id = typeof r.videoId === "string" ? r.videoId : "";
+    if (!YOUTUBE_ID.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    const title = extractTextFromRuns(r.title) || "Untitled";
+    const channel =
+      extractTextFromRuns(r.ownerText) || extractTextFromRuns(r.longBylineText) || "YouTube";
+    const durationMs = parseDurationTextMs(extractTextFromRuns(r.lengthText));
+    const thumbObj = r.thumbnail as
+      | { thumbnails?: ReadonlyArray<Record<string, unknown>> }
+      | undefined;
+    const thumbnailUrl = pickThumbnailUrl({ thumbnails: thumbObj?.thumbnails });
+    results.push({
+      id,
+      title,
+      channel,
+      durationMs,
+      ...(thumbnailUrl === undefined ? {} : { thumbnailUrl }),
+      webpageUrl: `https://www.youtube.com/watch?v=${id}`,
+    });
+    if (results.length >= limit) break;
+  }
+  return results;
+};
+
 const searchYoutube = async (
   query: string,
   limit = 8,
 ): Promise<ReadonlyArray<YoutubeSearchResult>> => {
   const clamped = Math.max(1, Math.min(limit, 10));
+  const cacheKey = `${query.toLowerCase()}::${clamped}`;
+  const now = Date.now();
+  const cached = youtubeSearchCache.get(cacheKey);
+  if (cached !== undefined && cached.expiresAt > now) {
+    return cached.results;
+  }
+  try {
+    const fastResults = await searchYoutubeInnerTube(query, clamped);
+    if (fastResults.length > 0) {
+      if (youtubeSearchCache.size >= 128) {
+        const oldest = youtubeSearchCache.keys().next().value;
+        if (oldest !== undefined) youtubeSearchCache.delete(oldest);
+      }
+      youtubeSearchCache.set(cacheKey, {
+        results: fastResults,
+        expiresAt: now + YT_SEARCH_CACHE_TTL_MS,
+      });
+      return fastResults;
+    }
+  } catch {
+    // Fall back to yt-dlp below.
+  }
   const output = await runBounded(
     config.ytDlp,
     [
@@ -304,7 +475,7 @@ const searchYoutube = async (
     12_000,
   );
   const payload = JSON.parse(output) as { entries?: ReadonlyArray<Record<string, unknown>> };
-  return (payload.entries ?? [])
+  const results = (payload.entries ?? [])
     .filter((entry) => typeof entry.id === "string" && YOUTUBE_ID.test(entry.id))
     .map((entry) => {
       const result: {
@@ -335,6 +506,13 @@ const searchYoutube = async (
       }
       return result;
     });
+  if (results.length > 0) {
+    youtubeSearchCache.set(cacheKey, {
+      results,
+      expiresAt: Date.now() + YT_SEARCH_CACHE_TTL_MS,
+    });
+  }
+  return results;
 };
 
 const scoreYoutubeCandidate = (
@@ -402,7 +580,329 @@ const matchYoutubeForSong = async (
       scoreYoutubeCandidate(b, artist, title, durationMs) -
       scoreYoutubeCandidate(a, artist, title, durationMs),
   );
-  return { best: ranked[0] ?? null, candidates: ranked };
+  const best = ranked[0] ?? null;
+  if (best !== null) {
+    // Pre-resolve direct googlevideo.com URL so playback starts with near-zero TTFB.
+    void resolveDirectYoutubeStream(best.id).catch(() => {});
+  }
+  return { best, candidates: ranked };
+};
+
+type InnerTubeClientProfile = {
+  readonly name: string;
+  readonly clientName: string;
+  readonly clientVersion: string;
+  readonly clientId: string;
+  readonly userAgent: string;
+  readonly clientContext: Readonly<Record<string, unknown>>;
+};
+
+// Tokenless high-speed clients modeled after Metrolist / InnerTubeX.
+const INNERTUBE_PROFILES: ReadonlyArray<InnerTubeClientProfile> = [
+  {
+    name: "VISIONOS",
+    clientName: "VISIONOS",
+    clientVersion: "1.02",
+    clientId: "101",
+    userAgent:
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+    clientContext: {
+      clientName: "VISIONOS",
+      clientVersion: "1.02",
+      osName: "visionOS",
+      osVersion: "26.5.23O471",
+      deviceMake: "Apple",
+      deviceModel: "RealityDevice17,1",
+      hl: "en",
+      gl: "US",
+    },
+  },
+  {
+    name: "ANDROID_VR",
+    clientName: "ANDROID_VR",
+    clientVersion: "1.65.10",
+    clientId: "28",
+    userAgent:
+      "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    clientContext: {
+      clientName: "ANDROID_VR",
+      clientVersion: "1.65.10",
+      osName: "Android",
+      osVersion: "12L",
+      deviceMake: "Oculus",
+      deviceModel: "Quest 3",
+      androidSdkVersion: 32,
+      userAgent:
+        "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+      hl: "en",
+      gl: "US",
+    },
+  },
+  {
+    name: "IOS",
+    clientName: "IOS",
+    clientVersion: "20.10.4",
+    clientId: "5",
+    userAgent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+    clientContext: {
+      clientName: "IOS",
+      clientVersion: "20.10.4",
+      deviceMake: "Apple",
+      deviceModel: "iPhone16,2",
+      osName: "iPhone",
+      osVersion: "18.3.2.22D82",
+      hl: "en",
+      gl: "US",
+    },
+  },
+];
+
+const getVisitorData = async (): Promise<string> => {
+  const now = Date.now();
+  if (cachedVisitorData !== null && cachedVisitorData.expiresAt > now) {
+    return cachedVisitorData.value;
+  }
+  if (visitorDataInflight !== null) return visitorDataInflight;
+  visitorDataInflight = (async (): Promise<string> => {
+    try {
+      const response = await fetch(
+        "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "user-agent": INNERTUBE_PROFILES[1]!.userAgent,
+            "x-youtube-client-name": INNERTUBE_PROFILES[1]!.clientId,
+            "x-youtube-client-version": INNERTUBE_PROFILES[1]!.clientVersion,
+          },
+          body: JSON.stringify({
+            context: {
+              client: {
+                clientName: INNERTUBE_PROFILES[1]!.clientName,
+                clientVersion: INNERTUBE_PROFILES[1]!.clientVersion,
+                hl: "en",
+                gl: "US",
+              },
+            },
+          }),
+          signal: AbortSignal.timeout(5_000),
+          redirect: "error",
+        },
+      );
+      if (!response.ok) return "";
+      const payload = (await response.json()) as {
+        responseContext?: { visitorData?: unknown };
+      };
+      const value =
+        typeof payload.responseContext?.visitorData === "string"
+          ? payload.responseContext.visitorData
+          : "";
+      if (value.length > 0) {
+        cachedVisitorData = { value, expiresAt: Date.now() + VISITOR_DATA_TTL_MS };
+      }
+      return value;
+    } catch {
+      return "";
+    } finally {
+      visitorDataInflight = null;
+    }
+  })();
+  return visitorDataInflight;
+};
+
+const resolveDirectYoutubeStream = async (
+  id: string,
+  skipClients?: ReadonlySet<string>,
+): Promise<CachedDirectStream | null> => {
+  if (!YOUTUBE_ID.test(id)) return null;
+  const now = Date.now();
+  const cached = youtubeDirectUrlCache.get(id);
+  if (
+    cached !== undefined &&
+    cached.expiresAt > now &&
+    (skipClients === undefined || !skipClients.has(cached.clientName))
+  ) {
+    return cached;
+  }
+  if (skipClients === undefined) {
+    const inflight = youtubeDirectUrlInflight.get(id);
+    if (inflight !== undefined) return inflight;
+  }
+
+  const job = (async (): Promise<CachedDirectStream | null> => {
+    const visitorData = await getVisitorData();
+    for (const profile of INNERTUBE_PROFILES) {
+      if (skipClients?.has(profile.name)) continue;
+      try {
+        const response = await fetch(
+          "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "user-agent": profile.userAgent,
+              "x-youtube-client-name": profile.clientId,
+              "x-youtube-client-version": profile.clientVersion,
+            },
+            body: JSON.stringify({
+              context: {
+                client: {
+                  ...profile.clientContext,
+                  ...(visitorData.length > 0 ? { visitorData } : {}),
+                },
+              },
+              videoId: id,
+              contentCheckOk: true,
+              racyCheckOk: true,
+            }),
+            signal: AbortSignal.timeout(6_000),
+            redirect: "error",
+          },
+        );
+        if (!response.ok) continue;
+        const payload = (await response.json()) as {
+          playabilityStatus?: { status?: string };
+          streamingData?: {
+            adaptiveFormats?: ReadonlyArray<{
+              url?: unknown;
+              mimeType?: unknown;
+              bitrate?: unknown;
+              contentLength?: unknown;
+            }>;
+          };
+        };
+        if (payload.playabilityStatus?.status !== "OK") continue;
+        const formats = (payload.streamingData?.adaptiveFormats ?? [])
+          .filter(
+            (f) =>
+              typeof f.url === "string" &&
+              f.url.startsWith("https://") &&
+              typeof f.mimeType === "string" &&
+              f.mimeType.startsWith("audio/"),
+          )
+          .sort((a, b) => {
+            const aOpus = (a.mimeType as string).includes("opus") ? 1 : 0;
+            const bOpus = (b.mimeType as string).includes("opus") ? 1 : 0;
+            if (bOpus !== aOpus) return bOpus - aOpus;
+            const aRate = typeof a.bitrate === "number" ? a.bitrate : 0;
+            const bRate = typeof b.bitrate === "number" ? b.bitrate : 0;
+            return bRate - aRate;
+          });
+        const best = formats[0];
+        if (best === undefined) continue;
+        const rawMime = best.mimeType as string;
+        const isWebm = rawMime.includes("webm");
+        const contentType = isWebm
+          ? "audio/webm"
+          : rawMime.includes("mp4")
+            ? "audio/mp4"
+            : "audio/webm";
+        const codec = rawMime.includes("opus")
+          ? "opus"
+          : rawMime.includes("mp4a")
+            ? "aac"
+            : isWebm
+              ? "opus"
+              : "aac";
+        const parsedLen =
+          typeof best.contentLength === "string"
+            ? Number.parseInt(best.contentLength, 10)
+            : typeof best.contentLength === "number"
+              ? best.contentLength
+              : Number.NaN;
+        const entry: CachedDirectStream = {
+          url: best.url as string,
+          userAgent: profile.userAgent,
+          contentType,
+          codec,
+          ...(Number.isFinite(parsedLen) && parsedLen > 0 ? { contentLength: parsedLen } : {}),
+          clientName: profile.name,
+          expiresAt: Date.now() + DIRECT_URL_CACHE_TTL_MS,
+        };
+        if (youtubeDirectUrlCache.size >= 128) {
+          const oldest = youtubeDirectUrlCache.keys().next().value;
+          if (oldest !== undefined) youtubeDirectUrlCache.delete(oldest);
+        }
+        youtubeDirectUrlCache.set(id, entry);
+        return entry;
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  })();
+
+  if (skipClients === undefined) {
+    youtubeDirectUrlInflight.set(id, job);
+  }
+  try {
+    return await job;
+  } finally {
+    if (skipClients === undefined) {
+      youtubeDirectUrlInflight.delete(id);
+    }
+  }
+};
+
+const proxyDirectYoutubeStream = async (
+  id: string,
+  request: NodeHttp.IncomingMessage,
+  response: NodeHttp.ServerResponse,
+): Promise<boolean> => {
+  const skipped = new Set<string>();
+  for (let attempt = 0; attempt < INNERTUBE_PROFILES.length; attempt++) {
+    const resolved = await resolveDirectYoutubeStream(id, skipped.size > 0 ? skipped : undefined);
+    if (resolved === null) return false;
+    const headers: Record<string, string> = {
+      "user-agent": resolved.userAgent,
+      accept: "*/*",
+    };
+    if (typeof request.headers.range === "string") {
+      headers.range = request.headers.range;
+    }
+    try {
+      const upstream = await fetch(resolved.url, {
+        headers,
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (upstream.status === 403 || upstream.status === 410) {
+        youtubeDirectUrlCache.delete(id);
+        skipped.add(resolved.clientName);
+        continue;
+      }
+      if ((upstream.status !== 200 && upstream.status !== 206) || upstream.body === null) {
+        youtubeDirectUrlCache.delete(id);
+        skipped.add(resolved.clientName);
+        continue;
+      }
+      const outHeaders: Record<string, string> = {
+        "accept-ranges": "bytes",
+        "cache-control": "private, no-store",
+        "content-type": resolved.contentType,
+        "x-grace-audio-codec": resolved.codec,
+        "x-grace-audio-source": "youtube",
+        "x-grace-youtube-client": resolved.clientName,
+        "x-content-type-options": "nosniff",
+      };
+      const contentLength = upstream.headers.get("content-length");
+      if (contentLength !== null) outHeaders["content-length"] = contentLength;
+      const contentRange = upstream.headers.get("content-range");
+      if (contentRange !== null) outHeaders["content-range"] = contentRange;
+      response.writeHead(upstream.status, outHeaders);
+      const nodeReadable = NodeStream.Readable.fromWeb(
+        upstream.body as unknown as Parameters<typeof NodeStream.Readable.fromWeb>[0],
+      );
+      request.once("close", () => {
+        nodeReadable.destroy();
+      });
+      await NodeStream.promises.pipeline(nodeReadable, response).catch(() => {});
+      return true;
+    } catch {
+      youtubeDirectUrlCache.delete(id);
+      skipped.add(resolved.clientName);
+    }
+  }
+  return false;
 };
 
 const detectAudioFormat = (
@@ -798,7 +1298,13 @@ const server = NodeHttp.createServer(async (request, response) => {
 
     const youtubeStream = /^\/youtube\/([A-Za-z0-9_-]{11})\/stream$/u.exec(url.pathname);
     if (request.method === "GET" && youtubeStream !== null) {
-      const audio = await downloadYoutubeAudio(youtubeStream[1]!);
+      const videoId = youtubeStream[1]!;
+      const cachedFull = youtubeAudioCache.get(videoId);
+      if (cachedFull === undefined || cachedFull.expiresAt <= Date.now()) {
+        const streamed = await proxyDirectYoutubeStream(videoId, request, response);
+        if (streamed) return;
+      }
+      const audio = await downloadYoutubeAudio(videoId);
       const total = audio.data.byteLength;
       const baseHeaders: Record<string, string> = {
         "accept-ranges": "bytes",
@@ -916,7 +1422,9 @@ const server = NodeHttp.createServer(async (request, response) => {
   }
 });
 
-server.listen(config.port, config.host);
+server.listen(config.port, config.host, () => {
+  void getVisitorData().catch(() => {});
+});
 
 const shutdown = (): void => {
   server.close();

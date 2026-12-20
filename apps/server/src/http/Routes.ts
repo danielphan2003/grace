@@ -650,6 +650,7 @@ const apiRoutes = Effect.gen(function* () {
       "content-type",
       "x-grace-audio-codec",
       "x-grace-audio-source",
+      "x-grace-youtube-client",
     ]) {
       const value = upstream.value.headers.get(name);
       if (value !== null) headers[name] = value;

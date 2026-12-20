@@ -7,7 +7,7 @@ import {
   type PlaybackClockSnapshot,
 } from "@grace/client-runtime";
 import type { ClockSubscriberDemand } from "@grace/domain";
-import { ImageLoader } from "nitro-ui-renderer/hybrids";
+import type { ImageLoader } from "nitro-ui-renderer/hybrids";
 import { platformFetch } from "../platform/globals.ts";
 import {
   createNativeAudioHost,
@@ -17,6 +17,7 @@ import {
   graceAudio,
   gracePlatform,
 } from "../platform/native.ts";
+import { useBlurredCoverLoader } from "../ui/RemoteImage.tsx";
 import type { GraceAppearancePref } from "../ui/theme.ts";
 
 declare function setTimeout(callback: () => void, ms: number): unknown;
@@ -65,7 +66,6 @@ export const DEFAULT_SERVER_URL = "https://grace.c-137.me";
 
 let storeInstance: GraceClientStore | null = null;
 const hueCache = new Map<string, number>();
-const blurLoaderCache = new Map<string, ImageLoader>();
 
 // Match Jetpack Compose Collection.kt default tab: Favorites.
 export function readStoredFilter(): LibraryFilter {
@@ -454,24 +454,18 @@ export function useActiveBlurredCover(): ImageLoader | null {
   const store = getGraceStore();
   const state = useGraceState();
   const track = state.currentTrack;
-  if (!track) return null;
-  const coverUrl = store.getTrackCoverUrl(track, 128) ?? "";
+  const coverUrl = track ? (store.getTrackCoverUrl(track, 128) ?? "") : "";
   const auth = store.api.getAuthHeader() ?? "";
-  const key = `${coverUrl}|${track.album}|${track.artist}|${track.album ? "" : track.title}`;
-  const cached = blurLoaderCache.get(key);
-  if (cached !== undefined) return cached;
-  if (blurLoaderCache.size >= 32) {
-    const first = blurLoaderCache.keys().next().value;
-    if (first !== undefined) {
-      blurLoaderCache.get(first)?.dispose();
-      blurLoaderCache.delete(first);
-    }
-  }
-  const loader = new ImageLoader(
-    () =>
-      gracePlatform().renderBlurredCover(coverUrl, auth, track.album, track.artist, track.title),
-    { allowCaching: true },
+  const key = track
+    ? `${coverUrl}|${track.album}|${track.artist}|${track.album ? "" : track.title}`
+    : null;
+  return useBlurredCoverLoader(key, () =>
+    gracePlatform().renderBlurredCover(
+      coverUrl,
+      auth,
+      track?.album ?? "",
+      track?.artist ?? "",
+      track?.title ?? "",
+    ),
   );
-  blurLoaderCache.set(key, loader);
-  return loader;
 }

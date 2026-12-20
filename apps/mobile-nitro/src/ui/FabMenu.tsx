@@ -23,7 +23,7 @@ import {
 import { Glass, Hairline } from "./Glass.tsx";
 import { MaterialIcon, type MaterialIconName } from "./MaterialIcon.tsx";
 import { Pressable } from "./Pressable.tsx";
-import { getQrCodeLoader, RemoteImage } from "./RemoteImage.tsx";
+import { RemoteImage, useQrCodeLoader } from "./RemoteImage.tsx";
 import {
   CONTROL_SIZE,
   useScreenSize,
@@ -155,6 +155,8 @@ function PairDeviceContent({ palette }: { readonly palette: GracePalette }) {
     return () => clearInterval(handle);
   }, [issued]);
 
+  const qrLoader = useQrCodeLoader(issued?.pairUri ?? null);
+
   if (failure) {
     return (
       <View layout={{ alignItems: "center", gap: 12, paddingVertical: 14 }}>
@@ -185,7 +187,6 @@ function PairDeviceContent({ palette }: { readonly palette: GracePalette }) {
   }
 
   const remainingMs = Math.max(0, issued.expiresAtMs - nowMs);
-  const qrLoader = getQrCodeLoader(issued.pairUri);
 
   return (
     <View layout={{ alignItems: "center", gap: 12, paddingHorizontal: 8, paddingVertical: 6 }}>
@@ -197,7 +198,9 @@ function PairDeviceContent({ palette }: { readonly palette: GracePalette }) {
         layout={{ padding: 12, alignItems: "center", justifyContent: "center" }}
         style={{ background: "#FFFFFF", cornerRadius: 18, cornerCurve: "continuous" }}
       >
-        <Image image={qrLoader} resizeMode="contain" layout={{ width: 188, height: 188 }} />
+        {qrLoader ? (
+          <Image image={qrLoader} resizeMode="contain" layout={{ width: 188, height: 188 }} />
+        ) : null}
       </View>
       <View
         layout={{ paddingHorizontal: 18, paddingVertical: 8 }}

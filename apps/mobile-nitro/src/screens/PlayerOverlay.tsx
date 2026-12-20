@@ -1,6 +1,16 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Track } from "@grace/contracts";
-import { ScrollView, ScrollViewContent, Text, useSafeAreaInsets, View } from "nitro-ui-renderer";
+import {
+  List,
+  ListDataSource,
+  type ListItem,
+  type ListRenderers,
+  ScrollView,
+  ScrollViewContent,
+  Text,
+  useSafeAreaInsets,
+  View,
+} from "nitro-ui-renderer";
 import type { ImageLoader } from "nitro-ui-renderer/hybrids";
 import { getGraceStore, useGraceClock, useGraceState, useSleepTimer } from "../state/graceStore.ts";
 import {
@@ -68,6 +78,267 @@ function ModeButton({
  * Exact port of Jetpack Compose `CoverScreen`, `QueueContent`, and `LyricsContent`
  * (`Listen.kt`, `Queue.kt`, `Lyrics.kt`).
  */
+type QueueRowTypes = {
+  readonly header: { readonly count: number; readonly totalMs: number; readonly themeKey: string };
+  readonly empty: { readonly themeKey: string };
+  readonly item: {
+    readonly track: Track;
+    readonly offset: number;
+    readonly realIdx: number;
+    readonly expanded: boolean;
+    readonly queueLength: number;
+    readonly themeKey: string;
+  };
+};
+
+function VirtualizedQueueList({
+  upcoming,
+  upcomingMs,
+  queueIndex,
+  queueLength,
+  expandedQueueIdx,
+  palette,
+  authHeader,
+  onToggleExpand,
+  onJump,
+  onRemove,
+  onMove,
+}: {
+  readonly upcoming: ReadonlyArray<Track>;
+  readonly upcomingMs: number;
+  readonly queueIndex: number;
+  readonly queueLength: number;
+  readonly expandedQueueIdx: number | null;
+  readonly palette: GracePalette;
+  readonly authHeader: string | null;
+  readonly onToggleExpand: (idx: number | null) => void;
+  readonly onJump: (idx: number) => void;
+  readonly onRemove: (idx: number) => void;
+  readonly onMove: (from: number, to: number) => void;
+}) {
+  const store = getGraceStore();
+  const themeKey = `${palette.isDark ? "d" : "l"}:${palette.hue}:${palette.accent}:${authHeader ?? ""}`;
+
+  const items = useMemo((): ReadonlyArray<ListItem<QueueRowTypes>> => {
+    const out: Array<ListItem<QueueRowTypes>> = [
+      {
+        key: "header",
+        type: "header",
+        data: { count: upcoming.length, totalMs: upcomingMs, themeKey },
+      },
+    ];
+    if (upcoming.length === 0) {
+      out.push({ key: "empty", type: "empty", data: { themeKey } });
+      return out;
+    }
+    for (let offset = 0; offset < upcoming.length; offset++) {
+      const track = upcoming[offset]!;
+      const realIdx = queueIndex + 1 + offset;
+      out.push({
+        key: `${track.id}#${realIdx}`,
+        type: "item",
+        data: {
+          track,
+          offset,
+          realIdx,
+          expanded: expandedQueueIdx === realIdx,
+          queueLength,
+          themeKey,
+        },
+      });
+    }
+    return out;
+  }, [expandedQueueIdx, queueIndex, queueLength, themeKey, upcoming, upcomingMs]);
+
+  const [dataSource] = useState(() => {
+    const ds = new ListDataSource<QueueRowTypes>({
+      isContentEqualByType: {
+        header: (a, b) =>
+          a.data.count === b.data.count &&
+          a.data.totalMs === b.data.totalMs &&
+          a.data.themeKey === b.data.themeKey,
+        empty: (a, b) => a.data.themeKey === b.data.themeKey,
+        item: (a, b) =>
+          a.data.track === b.data.track &&
+          a.data.offset === b.data.offset &&
+          a.data.realIdx === b.data.realIdx &&
+          a.data.expanded === b.data.expanded &&
+          a.data.queueLength === b.data.queueLength &&
+          a.data.themeKey === b.data.themeKey,
+      },
+    });
+    ds.replaceData(items, false);
+    return ds;
+  });
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- updates virtualized Queue ListDataSource when upcoming tracks change
+  useEffect(() => {
+    dataSource.replaceData(items, false);
+  }, [dataSource, items]);
+
+  const renderers: ListRenderers<QueueRowTypes> = {
+    header: ({ item }) => (
+      <View
+        layout={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: CONTENT_GUTTER,
+          paddingBottom: 14,
+        }}
+      >
+        <Text fontSize={24} fontWeight="bold" color={palette.ink}>
+          Up next
+        </Text>
+        <Text fontSize={13} color={palette.quiet}>
+          {`${item.data.count} ${item.data.count === 1 ? "song" : "songs"} · ${formatClock(item.data.totalMs)}`}
+        </Text>
+      </View>
+    ),
+    empty: () => (
+      <Text
+        fontSize={16}
+        color={palette.quiet}
+        layout={{ paddingHorizontal: CONTENT_GUTTER, paddingTop: 14 }}
+      >
+        End of queue
+      </Text>
+    ),
+    item: ({ item }) => {
+      const { track, offset, realIdx, expanded } = item.data;
+      return (
+        <View layout={{ paddingHorizontal: CONTROL_GUTTER }}>
+          <View
+            layout={{
+              flexDirection: "row",
+              alignItems: "center",
+              paddingVertical: 6,
+              paddingHorizontal: 4,
+              gap: 8,
+            }}
+          >
+            <GlyphButton
+              icon="drag_handle"
+              color={expanded ? palette.accent : palette.quiet}
+              size={38}
+              iconSize={20}
+              onPress={() => onToggleExpand(expanded ? null : realIdx)}
+            />
+            <Pressable
+              onPress={() => onJump(realIdx)}
+              layout={{
+                flex: 1,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 12,
+              }}
+            >
+              <RemoteImage
+                url={store.getTrackCoverUrl(track, 128)}
+                authHeader={authHeader}
+                album={track.album}
+                artist={track.artist}
+                title={track.title}
+                size={44}
+                cornerRadius={10}
+              />
+              <View layout={{ flex: 1, gap: 1 }}>
+                <Text fontSize={15} fontWeight="semibold" color={palette.ink} numberOfLines={1}>
+                  {track.title}
+                </Text>
+                <Text fontSize={13} color={palette.quiet} numberOfLines={1}>
+                  {track.artist}
+                </Text>
+              </View>
+            </Pressable>
+            <GlyphButton
+              icon="close"
+              color={palette.quiet}
+              size={38}
+              iconSize={19}
+              onPress={() => {
+                onToggleExpand(null);
+                onRemove(realIdx);
+              }}
+            />
+          </View>
+
+          {expanded ? (
+            <View
+              layout={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                paddingLeft: 46,
+                paddingBottom: 8,
+              }}
+            >
+              {offset > 0 ? (
+                <Pressable
+                  onPress={() => {
+                    onMove(realIdx, queueIndex + 1);
+                    onToggleExpand(null);
+                  }}
+                  layout={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    paddingHorizontal: 12,
+                    paddingVertical: 6,
+                  }}
+                  style={{ background: palette.panelSoft, cornerRadius: 16 }}
+                >
+                  <MaterialIcon name="playlist_play" size={16} color={palette.ink} />
+                  <Text fontSize={12} fontWeight="semibold" color={palette.ink}>
+                    Play next
+                  </Text>
+                </Pressable>
+              ) : null}
+              {offset > 0 ? (
+                <GlyphButton
+                  icon="keyboard_arrow_up"
+                  color={palette.ink}
+                  size={36}
+                  iconSize={20}
+                  background={palette.panelSoft}
+                  onPress={() => {
+                    onMove(realIdx, realIdx - 1);
+                    onToggleExpand(realIdx - 1);
+                  }}
+                />
+              ) : null}
+              {realIdx + 1 < item.data.queueLength ? (
+                <GlyphButton
+                  icon="keyboard_arrow_down"
+                  color={palette.ink}
+                  size={36}
+                  iconSize={20}
+                  background={palette.panelSoft}
+                  onPress={() => {
+                    onMove(realIdx, realIdx + 1);
+                    onToggleExpand(realIdx + 1);
+                  }}
+                />
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+      );
+    },
+  };
+
+  return (
+    <List
+      dataSource={dataSource}
+      renderers={renderers}
+      estimatedItemSize={60}
+      contentPadding={{ top: 14, bottom: 24 }}
+      showsVerticalScrollIndicator={false}
+      layout={{ flex: 1 }}
+    />
+  );
+}
+
 export function PlayerOverlay({
   palette,
   blurredCover,
@@ -202,167 +473,19 @@ export function PlayerOverlay({
           <Hairline palette={palette} marginHorizontal={CONTENT_GUTTER} />
 
           {page === "queue" ? (
-            <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator={false}>
-              <ScrollViewContent layout={{ paddingTop: 14, paddingBottom: 24 }}>
-                <View
-                  layout={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    paddingHorizontal: CONTENT_GUTTER,
-                    paddingBottom: 14,
-                  }}
-                >
-                  <Text fontSize={24} fontWeight="bold" color={palette.ink}>
-                    Up next
-                  </Text>
-                  <Text fontSize={13} color={palette.quiet}>
-                    {`${upcoming.length} ${upcoming.length === 1 ? "song" : "songs"} · ${formatClock(upcomingMs)}`}
-                  </Text>
-                </View>
-
-                {upcoming.length === 0 ? (
-                  <Text
-                    fontSize={16}
-                    color={palette.quiet}
-                    layout={{ paddingHorizontal: CONTENT_GUTTER, paddingTop: 14 }}
-                  >
-                    End of queue
-                  </Text>
-                ) : (
-                  upcoming.map((item, offset) => {
-                    const realIdx = state.queueIndex + 1 + offset;
-                    const expanded = expandedQueueIdx === realIdx;
-                    return (
-                      <View
-                        key={`${item.id}-${realIdx}`}
-                        layout={{ paddingHorizontal: CONTROL_GUTTER }}
-                      >
-                        <View
-                          layout={{
-                            flexDirection: "row",
-                            alignItems: "center",
-                            paddingVertical: 6,
-                            paddingHorizontal: 4,
-                            gap: 8,
-                          }}
-                        >
-                          <GlyphButton
-                            icon="drag_handle"
-                            color={expanded ? palette.accent : palette.quiet}
-                            size={38}
-                            iconSize={20}
-                            onPress={() => setExpandedQueueIdx(expanded ? null : realIdx)}
-                          />
-                          <Pressable
-                            onPress={() => store.jumpToQueueIndex(realIdx)}
-                            layout={{
-                              flex: 1,
-                              flexDirection: "row",
-                              alignItems: "center",
-                              gap: 12,
-                            }}
-                          >
-                            <RemoteImage
-                              url={store.getTrackCoverUrl(item, 128)}
-                              authHeader={authHeader}
-                              album={item.album}
-                              artist={item.artist}
-                              title={item.title}
-                              size={44}
-                              cornerRadius={10}
-                            />
-                            <View layout={{ flex: 1, gap: 1 }}>
-                              <Text
-                                fontSize={15}
-                                fontWeight="semibold"
-                                color={palette.ink}
-                                numberOfLines={1}
-                              >
-                                {item.title}
-                              </Text>
-                              <Text fontSize={13} color={palette.quiet} numberOfLines={1}>
-                                {item.artist}
-                              </Text>
-                            </View>
-                          </Pressable>
-                          <GlyphButton
-                            icon="close"
-                            color={palette.quiet}
-                            size={38}
-                            iconSize={19}
-                            onPress={() => {
-                              setExpandedQueueIdx(null);
-                              store.removeFromQueue(realIdx);
-                            }}
-                          />
-                        </View>
-
-                        {expanded ? (
-                          <View
-                            layout={{
-                              flexDirection: "row",
-                              alignItems: "center",
-                              gap: 8,
-                              paddingLeft: 46,
-                              paddingBottom: 8,
-                            }}
-                          >
-                            {offset > 0 ? (
-                              <Pressable
-                                onPress={() => {
-                                  store.moveQueueItem(realIdx, state.queueIndex + 1);
-                                  setExpandedQueueIdx(null);
-                                }}
-                                layout={{
-                                  flexDirection: "row",
-                                  alignItems: "center",
-                                  gap: 5,
-                                  paddingHorizontal: 12,
-                                  paddingVertical: 6,
-                                }}
-                                style={{ background: palette.panelSoft, cornerRadius: 16 }}
-                              >
-                                <MaterialIcon name="playlist_play" size={16} color={palette.ink} />
-                                <Text fontSize={12} fontWeight="semibold" color={palette.ink}>
-                                  Play next
-                                </Text>
-                              </Pressable>
-                            ) : null}
-                            {offset > 0 ? (
-                              <GlyphButton
-                                icon="keyboard_arrow_up"
-                                color={palette.ink}
-                                size={36}
-                                iconSize={20}
-                                background={palette.panelSoft}
-                                onPress={() => {
-                                  store.moveQueueItem(realIdx, realIdx - 1);
-                                  setExpandedQueueIdx(realIdx - 1);
-                                }}
-                              />
-                            ) : null}
-                            {realIdx + 1 < state.queue.length ? (
-                              <GlyphButton
-                                icon="keyboard_arrow_down"
-                                color={palette.ink}
-                                size={36}
-                                iconSize={20}
-                                background={palette.panelSoft}
-                                onPress={() => {
-                                  store.moveQueueItem(realIdx, realIdx + 1);
-                                  setExpandedQueueIdx(realIdx + 1);
-                                }}
-                              />
-                            ) : null}
-                          </View>
-                        ) : null}
-                      </View>
-                    );
-                  })
-                )}
-              </ScrollViewContent>
-            </ScrollView>
+            <VirtualizedQueueList
+              upcoming={upcoming}
+              upcomingMs={upcomingMs}
+              queueIndex={state.queueIndex}
+              queueLength={state.queue.length}
+              expandedQueueIdx={expandedQueueIdx}
+              palette={palette}
+              authHeader={authHeader}
+              onToggleExpand={setExpandedQueueIdx}
+              onJump={(idx) => store.jumpToQueueIndex(idx)}
+              onRemove={(idx) => store.removeFromQueue(idx)}
+              onMove={(from, to) => store.moveQueueItem(from, to)}
+            />
           ) : (
             // LYRICS PAGE (matches 15-lyrics.png)
             <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator={false}>

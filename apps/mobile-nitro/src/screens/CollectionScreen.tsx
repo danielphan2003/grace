@@ -1,6 +1,10 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { MusicMemory, Track } from "@grace/contracts";
 import {
+  List,
+  ListDataSource,
+  type ListItem,
+  type ListRenderers,
   ScrollView,
   ScrollViewContent,
   Text,
@@ -465,6 +469,113 @@ function EmptyMessage({
   );
 }
 
+type LibraryRowTypes = {
+  readonly offlineBanner: {
+    readonly policyId: OfflinePolicyId;
+    readonly themeKey: string;
+    readonly progressKey: string;
+  };
+  readonly shuffle: {
+    readonly label: string;
+    readonly tracks: ReadonlyArray<Track>;
+    readonly themeKey: string;
+  };
+  readonly song: {
+    readonly track: Track;
+    readonly list: ReadonlyArray<Track>;
+    readonly index: number;
+    readonly active: boolean;
+    readonly playing: boolean;
+    readonly favorite: boolean;
+    readonly pinned: boolean;
+    readonly themeKey: string;
+  };
+  readonly albumPair: {
+    readonly left: AlbumGroup;
+    readonly right: AlbumGroup | null;
+    readonly isFirst: boolean;
+    readonly colWidth: number;
+    readonly themeKey: string;
+  };
+  readonly memory: {
+    readonly memory: MusicMemory;
+    readonly track: Track | undefined;
+    readonly isFirst: boolean;
+    readonly themeKey: string;
+  };
+  readonly empty: {
+    readonly text: string;
+    readonly actionLabel?: string | undefined;
+    readonly themeKey: string;
+  };
+};
+
+function VirtualizedLibraryList({
+  items,
+  renderers,
+  bottomSpacer,
+}: {
+  readonly items: ReadonlyArray<ListItem<LibraryRowTypes>>;
+  readonly renderers: ListRenderers<LibraryRowTypes>;
+  readonly bottomSpacer: number;
+}) {
+  const [dataSource] = useState(() => {
+    const ds = new ListDataSource<LibraryRowTypes>({
+      isContentEqualByType: {
+        offlineBanner: (a, b) =>
+          a.data.policyId === b.data.policyId &&
+          a.data.themeKey === b.data.themeKey &&
+          a.data.progressKey === b.data.progressKey,
+        shuffle: (a, b) =>
+          a.data.label === b.data.label &&
+          a.data.tracks === b.data.tracks &&
+          a.data.themeKey === b.data.themeKey,
+        song: (a, b) =>
+          a.data.track === b.data.track &&
+          a.data.index === b.data.index &&
+          a.data.active === b.data.active &&
+          a.data.playing === b.data.playing &&
+          a.data.favorite === b.data.favorite &&
+          a.data.pinned === b.data.pinned &&
+          a.data.themeKey === b.data.themeKey,
+        albumPair: (a, b) =>
+          a.data.left === b.data.left &&
+          a.data.right === b.data.right &&
+          a.data.isFirst === b.data.isFirst &&
+          a.data.colWidth === b.data.colWidth &&
+          a.data.themeKey === b.data.themeKey,
+        memory: (a, b) =>
+          a.data.memory === b.data.memory &&
+          a.data.track === b.data.track &&
+          a.data.isFirst === b.data.isFirst &&
+          a.data.themeKey === b.data.themeKey,
+        empty: (a, b) =>
+          a.data.text === b.data.text &&
+          a.data.actionLabel === b.data.actionLabel &&
+          a.data.themeKey === b.data.themeKey,
+      },
+    });
+    ds.replaceData(items, false);
+    return ds;
+  });
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- pushes reactive library rows into native Nitro ListDataSource
+  useEffect(() => {
+    dataSource.replaceData(items, false);
+  }, [dataSource, items]);
+
+  return (
+    <List
+      dataSource={dataSource}
+      renderers={renderers}
+      estimatedItemSize={68}
+      contentPadding={{ top: 6, bottom: bottomSpacer }}
+      showsVerticalScrollIndicator={false}
+      layout={{ flex: 1 }}
+    />
+  );
+}
+
 export function CollectionScreen({
   palette,
   blurredCover,
@@ -534,6 +645,325 @@ export function CollectionScreen({
       shuffled[j] = tmp;
     }
     store.playQueue(shuffled, 0);
+  };
+
+  const themeKey = `${palette.isDark ? "d" : "l"}:${palette.hue}:${palette.accent}:${authHeader ?? ""}`;
+  const offlineProgressKey = `${offlineProgress.active ? 1 : 0}:${offlineProgress.completed}:${offlineProgress.total}:${offlineProgress.failed}:${offlineProgress.currentTitle}`;
+
+  const libraryListItems = useMemo((): ReadonlyArray<ListItem<LibraryRowTypes>> => {
+    const out: Array<ListItem<LibraryRowTypes>> = [];
+    const appendSongs = (
+      list: ReadonlyArray<Track>,
+      forceFavorite: boolean,
+      forcePinned: boolean,
+    ) => {
+      const seenKeys = new Set<string>();
+      for (let idx = 0; idx < list.length; idx++) {
+        const track = list[idx]!;
+        let key: string = track.id;
+        if (seenKeys.has(key)) key = `${track.id}#${idx}`;
+        seenKeys.add(key);
+        out.push({
+          key,
+          type: "song",
+          data: {
+            track,
+            list,
+            index: idx,
+            active: state.currentTrack?.id === track.id,
+            playing: state.audio.isPlaying,
+            favorite: forceFavorite || state.favoriteIds.has(track.id),
+            pinned: forcePinned || state.pinnedTrackIds.has(track.id),
+            themeKey,
+          },
+        });
+      }
+    };
+
+    if (filter === "Favorites") {
+      if (favoriteTracks.length === 0) {
+        out.push({
+          key: "empty-favorites",
+          type: "empty",
+          data: {
+            text: "Tap the heart on any song to save it here.",
+            actionLabel: "Browse songs",
+            themeKey,
+          },
+        });
+      } else {
+        out.push({
+          key: "shuffle-favorites",
+          type: "shuffle",
+          data: { label: "Shuffle favorites", tracks: favoriteTracks, themeKey },
+        });
+        appendSongs(favoriteTracks, true, false);
+      }
+    } else if (filter === "Albums") {
+      if (albums.length === 0) {
+        out.push({
+          key: "empty-albums",
+          type: "empty",
+          data: { text: "Your albums will appear here after syncing.", themeKey },
+        });
+      } else {
+        for (let i = 0; i < albums.length; i += 2) {
+          const left = albums[i]!;
+          const right = albums[i + 1] ?? null;
+          out.push({
+            key: `pair-${i}-${left.key}`,
+            type: "albumPair",
+            data: { left, right, isFirst: i === 0, colWidth: albumColWidth, themeKey },
+          });
+        }
+      }
+    } else if (filter === "Songs") {
+      if (sortedTracks.length === 0) {
+        out.push({
+          key: "empty-songs",
+          type: "empty",
+          data: { text: "Your library is empty.", themeKey },
+        });
+      } else {
+        out.push({
+          key: "shuffle-songs",
+          type: "shuffle",
+          data: { label: "Shuffle songs", tracks: sortedTracks, themeKey },
+        });
+        appendSongs(sortedTracks, false, false);
+      }
+    } else if (filter === "Offline") {
+      out.push({
+        key: "offline-banner",
+        type: "offlineBanner",
+        data: { policyId: offlinePolicy, themeKey, progressKey: offlineProgressKey },
+      });
+      if (offlineTracks.length === 0) {
+        out.push({
+          key: "empty-offline",
+          type: "empty",
+          data: {
+            text: "Pin songs or pick an offline policy to listen without a connection.",
+            actionLabel: "Browse songs",
+            themeKey,
+          },
+        });
+      } else {
+        out.push({
+          key: "shuffle-offline",
+          type: "shuffle",
+          data: { label: "Shuffle offline", tracks: offlineTracks, themeKey },
+        });
+        appendSongs(offlineTracks, false, true);
+      }
+    } else if (state.memories.length === 0) {
+      out.push({
+        key: "empty-memories",
+        type: "empty",
+        data: {
+          text: "Choose Save memory in a song's menu to remember where and when it found you.",
+          themeKey,
+        },
+      });
+    } else {
+      const trackById = new Map(state.tracks.map((t) => [t.id, t]));
+      for (let idx = 0; idx < state.memories.length; idx++) {
+        const memory = state.memories[idx]!;
+        out.push({
+          key: memory.id,
+          type: "memory",
+          data: {
+            memory,
+            track: memory.trackId ? trackById.get(memory.trackId) : undefined,
+            isFirst: idx === 0,
+            themeKey,
+          },
+        });
+      }
+    }
+    return out;
+  }, [
+    albumColWidth,
+    albums,
+    favoriteTracks,
+    filter,
+    offlinePolicy,
+    offlineProgressKey,
+    offlineTracks,
+    sortedTracks,
+    state.audio.isPlaying,
+    state.currentTrack?.id,
+    state.favoriteIds,
+    state.memories,
+    state.pinnedTrackIds,
+    state.tracks,
+    themeKey,
+  ]);
+
+  const libraryRenderers: ListRenderers<LibraryRowTypes> = {
+    offlineBanner: ({ item }) => (
+      <OfflinePolicyBanner
+        policyId={item.data.policyId}
+        palette={palette}
+        onPress={() => onShowPanel({ kind: "offlinePolicy" })}
+      />
+    ),
+    shuffle: ({ item }) => (
+      <ShuffleRow
+        label={item.data.label}
+        tracks={item.data.tracks}
+        palette={palette}
+        authHeader={authHeader}
+        coverUrlFor={coverUrlFor}
+        onPress={() => shuffleList(item.data.tracks)}
+      />
+    ),
+    song: ({ item }) => (
+      <SongRow
+        track={item.data.track}
+        palette={palette}
+        active={item.data.active}
+        playing={item.data.playing}
+        favorite={item.data.favorite}
+        pinned={item.data.pinned}
+        coverUrl={coverUrlFor(item.data.track)}
+        authHeader={authHeader}
+        onPlay={() => playList(item.data.list, item.data.index)}
+        onToggleFavorite={() => void store.toggleFavorite(item.data.track.id)}
+        onOpenMenu={() => onShowPanel({ kind: "track", track: item.data.track })}
+      />
+    ),
+    albumPair: ({ item }) => {
+      const renderCard = (group: AlbumGroup) => (
+        <Pressable
+          key={group.key}
+          onPress={() =>
+            onNavigate({
+              kind: "album",
+              album: group.album,
+              artist: group.artist,
+              seed: group.seed,
+            })
+          }
+          layout={{ width: item.data.colWidth, gap: 7 }}
+        >
+          <RemoteImage
+            url={coverUrlFor(group.seed, 512)}
+            authHeader={authHeader}
+            album={group.album}
+            artist={group.artist}
+            title={group.seed.title}
+            size={item.data.colWidth}
+            cornerRadius={13}
+          />
+          <View layout={{ gap: 2 }}>
+            <Text fontSize={15} fontWeight="bold" color={palette.ink} numberOfLines={1}>
+              {group.album}
+            </Text>
+            <Text fontSize={13} color={palette.quiet} numberOfLines={1}>
+              {group.artist}
+            </Text>
+          </View>
+        </Pressable>
+      );
+      return (
+        <View
+          layout={{
+            flexDirection: "row",
+            paddingHorizontal: CONTENT_GUTTER,
+            paddingTop: item.data.isFirst ? 8 : 0,
+            paddingBottom: 20,
+            gap: 15,
+          }}
+        >
+          {renderCard(item.data.left)}
+          {item.data.right ? renderCard(item.data.right) : null}
+        </View>
+      );
+    },
+    memory: ({ item }) => {
+      const { memory, track } = item.data;
+      return (
+        <View
+          layout={{
+            paddingHorizontal: CONTENT_GUTTER,
+            paddingTop: item.data.isFirst ? 8 : 0,
+            paddingBottom: 12,
+          }}
+        >
+          <View
+            layout={{
+              padding: 16,
+              gap: 10,
+            }}
+            style={{
+              background: palette.panelSoft,
+              cornerRadius: 18,
+              cornerCurve: "continuous",
+            }}
+          >
+            <View layout={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+              <Pressable
+                onPress={() => {
+                  if (track) {
+                    const idx = sortedTracks.findIndex((t) => t.id === track.id);
+                    store.playQueue(sortedTracks, idx >= 0 ? idx : 0);
+                  }
+                }}
+                layout={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 12 }}
+              >
+                <RemoteImage
+                  url={track ? coverUrlFor(track) : null}
+                  authHeader={authHeader}
+                  album={track?.album ?? ""}
+                  artist={track?.artist ?? memory.recognizedArtist}
+                  title={track?.title ?? memory.recognizedTitle}
+                  size={46}
+                  cornerRadius={10}
+                />
+                <View layout={{ flex: 1, gap: 2 }}>
+                  <Text fontSize={15} fontWeight="bold" color={palette.ink} numberOfLines={1}>
+                    {track?.title ?? memory.recognizedTitle}
+                  </Text>
+                  <Text fontSize={13} color={palette.quiet} numberOfLines={1}>
+                    {track?.artist ?? memory.recognizedArtist} ·{" "}
+                    {formatMemoryDate(memory.heardAtMs)}
+                  </Text>
+                </View>
+              </Pressable>
+              <GlyphButton
+                icon="delete_outline"
+                color={palette.quiet}
+                size={38}
+                iconSize={19}
+                onPress={() => void store.deleteMemory(memory.id)}
+              />
+            </View>
+            {memory.note ? (
+              <Text fontSize={15} lineHeight={21} color={palette.ink}>
+                {memory.note}
+              </Text>
+            ) : null}
+            {memory.placeLabel ? (
+              <View layout={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                <MaterialIcon name="location_on" size={14} color={palette.accent} />
+                <Text fontSize={12} color={palette.quiet}>
+                  {memory.placeLabel}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+        </View>
+      );
+    },
+    empty: ({ item }) => (
+      <EmptyMessage
+        text={item.data.text}
+        actionLabel={item.data.actionLabel}
+        palette={palette}
+        onAction={item.data.actionLabel ? () => onSelectFilter("Songs") : undefined}
+      />
+    ),
   };
 
   if (route.kind === "search") {
@@ -1228,254 +1658,13 @@ export function CollectionScreen({
         </ScrollView>
       </View>
 
-      {/* Active Tab Content */}
-      <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator={false}>
-        <ScrollViewContent layout={{ paddingTop: 6, paddingBottom: bottomSpacer }}>
-          {filter === "Favorites" ? (
-            favoriteTracks.length === 0 ? (
-              <EmptyMessage
-                text="Tap the heart on any song to save it here."
-                actionLabel="Browse songs"
-                palette={palette}
-                onAction={() => onSelectFilter("Songs")}
-              />
-            ) : (
-              <View>
-                <ShuffleRow
-                  label="Shuffle favorites"
-                  tracks={favoriteTracks}
-                  palette={palette}
-                  authHeader={authHeader}
-                  coverUrlFor={coverUrlFor}
-                  onPress={() => shuffleList(favoriteTracks)}
-                />
-                {favoriteTracks.map((track, idx) => (
-                  <SongRow
-                    key={track.id}
-                    track={track}
-                    palette={palette}
-                    active={state.currentTrack?.id === track.id}
-                    playing={state.audio.isPlaying}
-                    favorite={true}
-                    pinned={state.pinnedTrackIds.has(track.id)}
-                    coverUrl={coverUrlFor(track)}
-                    authHeader={authHeader}
-                    onPlay={() => playList(favoriteTracks, idx)}
-                    onToggleFavorite={() => void store.toggleFavorite(track.id)}
-                    onOpenMenu={() => onShowPanel({ kind: "track", track })}
-                  />
-                ))}
-              </View>
-            )
-          ) : filter === "Albums" ? (
-            albums.length === 0 ? (
-              <EmptyMessage text="Your albums will appear here after syncing." palette={palette} />
-            ) : (
-              <View
-                layout={{
-                  flexDirection: "row",
-                  flexWrap: "wrap",
-                  paddingHorizontal: CONTENT_GUTTER,
-                  paddingTop: 8,
-                  columnGap: 15,
-                  rowGap: 20,
-                }}
-              >
-                {albums.map((group) => (
-                  <Pressable
-                    key={group.key}
-                    onPress={() =>
-                      onNavigate({
-                        kind: "album",
-                        album: group.album,
-                        artist: group.artist,
-                        seed: group.seed,
-                      })
-                    }
-                    layout={{ width: albumColWidth, gap: 7 }}
-                  >
-                    <RemoteImage
-                      url={coverUrlFor(group.seed, 512)}
-                      authHeader={authHeader}
-                      album={group.album}
-                      artist={group.artist}
-                      title={group.seed.title}
-                      size={albumColWidth}
-                      cornerRadius={13}
-                    />
-                    <View layout={{ gap: 2 }}>
-                      <Text fontSize={15} fontWeight="bold" color={palette.ink} numberOfLines={1}>
-                        {group.album}
-                      </Text>
-                      <Text fontSize={13} color={palette.quiet} numberOfLines={1}>
-                        {group.artist}
-                      </Text>
-                    </View>
-                  </Pressable>
-                ))}
-              </View>
-            )
-          ) : filter === "Songs" ? (
-            sortedTracks.length === 0 ? (
-              <EmptyMessage text="Your library is empty." palette={palette} />
-            ) : (
-              <View>
-                <ShuffleRow
-                  label="Shuffle songs"
-                  tracks={sortedTracks}
-                  palette={palette}
-                  authHeader={authHeader}
-                  coverUrlFor={coverUrlFor}
-                  onPress={() => shuffleList(sortedTracks)}
-                />
-                {sortedTracks.map((track, idx) => (
-                  <SongRow
-                    key={track.id}
-                    track={track}
-                    palette={palette}
-                    active={state.currentTrack?.id === track.id}
-                    playing={state.audio.isPlaying}
-                    favorite={state.favoriteIds.has(track.id)}
-                    pinned={state.pinnedTrackIds.has(track.id)}
-                    coverUrl={coverUrlFor(track)}
-                    authHeader={authHeader}
-                    onPlay={() => playList(sortedTracks, idx)}
-                    onToggleFavorite={() => void store.toggleFavorite(track.id)}
-                    onOpenMenu={() => onShowPanel({ kind: "track", track })}
-                  />
-                ))}
-              </View>
-            )
-          ) : filter === "Offline" ? (
-            <View>
-              <OfflinePolicyBanner
-                policyId={offlinePolicy}
-                palette={palette}
-                onPress={() => onShowPanel({ kind: "offlinePolicy" })}
-              />
-              {offlineTracks.length === 0 ? (
-                <EmptyMessage
-                  text="Pin songs or pick an offline policy to listen without a connection."
-                  actionLabel="Browse songs"
-                  palette={palette}
-                  onAction={() => onSelectFilter("Songs")}
-                />
-              ) : (
-                <View>
-                  <ShuffleRow
-                    label="Shuffle offline"
-                    tracks={offlineTracks}
-                    palette={palette}
-                    authHeader={authHeader}
-                    coverUrlFor={coverUrlFor}
-                    onPress={() => shuffleList(offlineTracks)}
-                  />
-                  {offlineTracks.map((track, idx) => (
-                    <SongRow
-                      key={track.id}
-                      track={track}
-                      palette={palette}
-                      active={state.currentTrack?.id === track.id}
-                      playing={state.audio.isPlaying}
-                      favorite={state.favoriteIds.has(track.id)}
-                      pinned={true}
-                      coverUrl={coverUrlFor(track)}
-                      authHeader={authHeader}
-                      onPlay={() => playList(offlineTracks, idx)}
-                      onToggleFavorite={() => void store.toggleFavorite(track.id)}
-                      onOpenMenu={() => onShowPanel({ kind: "track", track })}
-                    />
-                  ))}
-                </View>
-              )}
-            </View>
-          ) : // Memories tab (matches 09-library-memories.png)
-          state.memories.length === 0 ? (
-            <EmptyMessage
-              text="Choose Save memory in a song's menu to remember where and when it found you."
-              palette={palette}
-            />
-          ) : (
-            <View layout={{ paddingHorizontal: CONTENT_GUTTER, paddingTop: 8, gap: 12 }}>
-              {state.memories.map((memory: MusicMemory) => {
-                const track = memory.trackId
-                  ? state.tracks.find((t) => t.id === memory.trackId)
-                  : undefined;
-                return (
-                  <View
-                    key={memory.id}
-                    layout={{
-                      padding: 16,
-                      gap: 10,
-                    }}
-                    style={{
-                      background: palette.panelSoft,
-                      cornerRadius: 18,
-                      cornerCurve: "continuous",
-                    }}
-                  >
-                    <View layout={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-                      <Pressable
-                        onPress={() => {
-                          if (track) {
-                            const idx = sortedTracks.findIndex((t) => t.id === track.id);
-                            store.playQueue(sortedTracks, idx >= 0 ? idx : 0);
-                          }
-                        }}
-                        layout={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 12 }}
-                      >
-                        <RemoteImage
-                          url={track ? coverUrlFor(track) : null}
-                          authHeader={authHeader}
-                          album={track?.album ?? ""}
-                          artist={track?.artist ?? memory.recognizedArtist}
-                          title={track?.title ?? memory.recognizedTitle}
-                          size={46}
-                          cornerRadius={10}
-                        />
-                        <View layout={{ flex: 1, gap: 2 }}>
-                          <Text
-                            fontSize={15}
-                            fontWeight="bold"
-                            color={palette.ink}
-                            numberOfLines={1}
-                          >
-                            {track?.title ?? memory.recognizedTitle}
-                          </Text>
-                          <Text fontSize={13} color={palette.quiet} numberOfLines={1}>
-                            {track?.artist ?? memory.recognizedArtist} ·{" "}
-                            {formatMemoryDate(memory.heardAtMs)}
-                          </Text>
-                        </View>
-                      </Pressable>
-                      <GlyphButton
-                        icon="delete_outline"
-                        color={palette.quiet}
-                        size={38}
-                        iconSize={19}
-                        onPress={() => void store.deleteMemory(memory.id)}
-                      />
-                    </View>
-                    {memory.note ? (
-                      <Text fontSize={15} lineHeight={21} color={palette.ink}>
-                        {memory.note}
-                      </Text>
-                    ) : null}
-                    {memory.placeLabel ? (
-                      <View layout={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                        <MaterialIcon name="location_on" size={14} color={palette.accent} />
-                        <Text fontSize={12} color={palette.quiet}>
-                          {memory.placeLabel}
-                        </Text>
-                      </View>
-                    ) : null}
-                  </View>
-                );
-              })}
-            </View>
-          )}
-        </ScrollViewContent>
-      </ScrollView>
+      {/* Active Tab Content (virtualized native RecyclerView via Nitro List) */}
+      <VirtualizedLibraryList
+        key={filter}
+        items={libraryListItems}
+        renderers={libraryRenderers}
+        bottomSpacer={bottomSpacer}
+      />
     </View>
   );
 }

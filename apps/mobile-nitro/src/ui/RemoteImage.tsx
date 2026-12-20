@@ -1,61 +1,34 @@
 // @effect-diagnostics globalFetch:off -- loads authenticated Grace artwork bytes for native ImageLoader.
+import { useEffect } from "react";
 import { Image, View, type ViewProps } from "nitro-ui-renderer";
 import { ImageLoader } from "nitro-ui-renderer/hybrids";
 import { platformFetch } from "../platform/globals.ts";
 import { gracePlatform } from "../platform/native.ts";
+import { RefCountedLoaderPool } from "./imageLoaderPool.ts";
 
-const remoteLoaders = new Map<string, ImageLoader>();
-const generatedLoaders = new Map<string, ImageLoader>();
-const qrLoaders = new Map<string, ImageLoader>();
+const remoteLoaderPool = new RefCountedLoaderPool<ImageLoader>({ maxIdle: 120 });
+const generatedLoaderPool = new RefCountedLoaderPool<ImageLoader>({ maxIdle: 120 });
+const qrLoaderPool = new RefCountedLoaderPool<ImageLoader>({ maxIdle: 8 });
+const blurLoaderPool = new RefCountedLoaderPool<ImageLoader>({ maxIdle: 16 });
 let brandMarkLoader: ImageLoader | null = null;
-const MAX_LOADERS = 260;
 
-function evictOldest(cache: Map<string, ImageLoader>): void {
-  if (cache.size < MAX_LOADERS) return;
-  const first = cache.keys().next().value;
-  if (first !== undefined) {
-    cache.get(first)?.dispose();
-    cache.delete(first);
-  }
-}
+function useManagedImageLoader(
+  pool: RefCountedLoaderPool<ImageLoader>,
+  key: string | null,
+  factory: () => ImageLoader,
+): ImageLoader | null {
+  const entry = key !== null ? pool.getOrCreate(key, factory) : null;
 
-function remoteImageLoaderFor(url: string, authHeader: string | null): ImageLoader {
-  const key = `${authHeader ?? ""}|${url}`;
-  const cached = remoteLoaders.get(key);
-  if (cached !== undefined) return cached;
-  evictOldest(remoteLoaders);
-  const loader = new ImageLoader(
-    async () => {
-      const response = await platformFetch(
-        url,
-        authHeader ? { headers: { Authorization: authHeader } } : undefined,
-      );
-      if (!response.ok) throw new Error(`Image request failed (${response.status})`);
-      return response.arrayBuffer();
-    },
-    { allowCaching: true },
-  );
-  remoteLoaders.set(key, loader);
-  return loader;
-}
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- holds a native ImageLoader reference in the pool until unmount
+  useEffect(() => {
+    if (entry === null) return;
+    pool.acquire(entry);
+    return () => {
+      pool.release(entry);
+    };
+  }, [pool, entry]);
 
-function generatedCoverLoaderFor(
-  album: string,
-  artist: string,
-  title: string,
-  sizePx: number,
-): ImageLoader {
-  const bucket = sizePx > 256 ? 512 : 256;
-  const key = `${album}\0${artist}\0${album ? "" : title}\0${bucket}`;
-  const cached = generatedLoaders.get(key);
-  if (cached !== undefined) return cached;
-  evictOldest(generatedLoaders);
-  const loader = new ImageLoader(
-    async () => gracePlatform().renderGeneratedCover(album, artist, title, bucket),
-    { allowCaching: true },
-  );
-  generatedLoaders.set(key, loader);
-  return loader;
+  return entry?.value ?? null;
 }
 
 export function getBrandMarkLoader(): ImageLoader {
@@ -67,21 +40,26 @@ export function getBrandMarkLoader(): ImageLoader {
   return brandMarkLoader;
 }
 
-export function getQrCodeLoader(content: string): ImageLoader {
-  const cached = qrLoaders.get(content);
-  if (cached !== undefined) return cached;
-  if (qrLoaders.size > 16) {
-    const first = qrLoaders.keys().next().value;
-    if (first !== undefined) {
-      qrLoaders.get(first)?.dispose();
-      qrLoaders.delete(first);
-    }
-  }
-  const loader = new ImageLoader(async () => gracePlatform().renderQrCode(content, 440), {
-    allowCaching: true,
-  });
-  qrLoaders.set(content, loader);
-  return loader;
+export function useQrCodeLoader(content: string | null): ImageLoader | null {
+  return useManagedImageLoader(
+    qrLoaderPool,
+    content,
+    () =>
+      new ImageLoader(async () => gracePlatform().renderQrCode(content ?? "", 440), {
+        allowCaching: true,
+      }),
+  );
+}
+
+export function useBlurredCoverLoader(
+  key: string | null,
+  load: () => Promise<ArrayBuffer>,
+): ImageLoader | null {
+  return useManagedImageLoader(
+    blurLoaderPool,
+    key,
+    () => new ImageLoader(load, { allowCaching: true }),
+  );
 }
 
 /**
@@ -116,7 +94,37 @@ export function RemoteImage({
   readonly layout?: ViewProps["layout"];
   readonly style?: ViewProps["style"];
 }) {
-  const fallbackLoader = generatedCoverLoaderFor(album, artist, title, Math.round(size * 2.5));
+  const bucket = Math.round(size * 2.5) > 256 ? 384 : 160;
+  const fallbackKey = `${album}\0${artist}\0${album ? "" : title}\0${bucket}`;
+  const fallbackLoader = useManagedImageLoader(
+    generatedLoaderPool,
+    fallbackKey,
+    () =>
+      new ImageLoader(
+        async () => gracePlatform().renderGeneratedCover(album, artist, title, bucket),
+        {
+          allowCaching: true,
+        },
+      ),
+  );
+
+  const remoteKey = url ? `${authHeader ?? ""}|${url}` : null;
+  const remoteLoader = useManagedImageLoader(
+    remoteLoaderPool,
+    remoteKey,
+    () =>
+      new ImageLoader(
+        async () => {
+          const response = await platformFetch(
+            url ?? "",
+            authHeader ? { headers: { Authorization: authHeader } } : undefined,
+          );
+          if (!response.ok) throw new Error(`Image request failed (${response.status})`);
+          return response.arrayBuffer();
+        },
+        { allowCaching: true },
+      ),
+  );
 
   return (
     <View
@@ -147,14 +155,18 @@ export function RemoteImage({
         ...style,
       }}
     >
-      <Image
-        image={fallbackLoader}
-        resizeMode="cover"
-        layout={{ position: "absolute", top: 0, left: 0, width: size, height: size }}
-      />
-      {url ? (
+      {fallbackLoader ? (
         <Image
-          image={remoteImageLoaderFor(url, authHeader)}
+          image={fallbackLoader}
+          recyclingKey={fallbackKey}
+          resizeMode="cover"
+          layout={{ position: "absolute", top: 0, left: 0, width: size, height: size }}
+        />
+      ) : null}
+      {remoteLoader && url ? (
+        <Image
+          image={remoteLoader}
+          recyclingKey={url}
           resizeMode="cover"
           layout={{ position: "absolute", top: 0, left: 0, width: size, height: size }}
         />

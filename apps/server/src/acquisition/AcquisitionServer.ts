@@ -147,21 +147,40 @@ const resolveYoutubeStream = async (
       "--no-progress",
       "--format",
       "bestaudio",
-      "--get-url",
+      "--dump-single-json",
       `https://www.youtube.com/watch?v=${id}`,
     ],
     12_000,
   );
-  const url = output.trim().split(/\r?\n/u).at(-1) ?? "";
+  const info = JSON.parse(output) as { url?: unknown; http_headers?: unknown };
+  const url = typeof info.url === "string" ? info.url : "";
   const parsed = new URL(url);
   if (parsed.protocol !== "https:" || !/(^|\.)googlevideo\.com$/u.test(parsed.hostname)) {
     throw new Error("unexpected stream host");
   }
+  const allowedHeaders = new Set([
+    "accept",
+    "accept-language",
+    "origin",
+    "referer",
+    "sec-fetch-mode",
+    "user-agent",
+  ]);
+  const headers: Record<string, string> = {};
+  if (typeof info.http_headers === "object" && info.http_headers !== null) {
+    for (const [name, value] of Object.entries(info.http_headers)) {
+      const normalizedName = name.toLowerCase();
+      if (allowedHeaders.has(normalizedName) && typeof value === "string") {
+        headers[normalizedName] = value;
+      }
+    }
+  }
+  if (headers["user-agent"] === undefined) {
+    throw new Error("yt-dlp did not provide stream request headers");
+  }
   const stream = {
     url: parsed.href,
-    headers: {
-      "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
-    },
+    headers,
   };
   const providerExpirySeconds = Number.parseInt(parsed.searchParams.get("expire") ?? "", 10);
   const providerExpiry = Number.isFinite(providerExpirySeconds)

@@ -204,6 +204,70 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       }
     }
 
+  override fun renderGeneratedCover(
+    album: String,
+    artist: String,
+    title: String,
+    sizePx: Double,
+  ): ArrayBuffer {
+    val bytes = GraceArtworkRenderer.renderGeneratedCoverPng(album, artist, title, sizePx.toInt())
+    return ArrayBuffer.copy(ByteBuffer.wrap(bytes))
+  }
+
+  override fun renderBrandMark(sizePx: Double): ArrayBuffer {
+    val bytes = GraceArtworkRenderer.renderBrandMarkPng(sizePx.toInt())
+    return ArrayBuffer.copy(ByteBuffer.wrap(bytes))
+  }
+
+  override fun renderBlurredCover(
+    url: String,
+    authHeader: String,
+    album: String,
+    artist: String,
+    title: String,
+  ): Promise<ArrayBuffer> =
+    Promise.async {
+      var bmp: Bitmap? = null
+      try {
+        if (url.isNotBlank()) {
+          val reqBuilder = Request.Builder().url(url)
+          if (authHeader.isNotBlank()) reqBuilder.header("Authorization", authHeader)
+          val bytes = runCatching {
+            http.newCall(reqBuilder.build()).execute().use { res ->
+              if (res.isSuccessful) res.body?.bytes() else null
+            }
+          }.getOrNull()
+          if (bytes != null) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sampleSize = 1
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            while (maxDim / sampleSize > 128) sampleSize *= 2
+            bmp = BitmapFactory.decodeByteArray(
+              bytes,
+              0,
+              bytes.size,
+              BitmapFactory.Options().apply { inSampleSize = sampleSize },
+            )
+          }
+        }
+        val source = bmp ?: GraceArtworkRenderer.renderGeneratedCoverBitmap(album, artist, title, 128)
+        try {
+          val blurred = GraceArtworkRenderer.blurBitmapToPng(source)
+          ArrayBuffer.copy(ByteBuffer.wrap(blurred))
+        } finally {
+          if (source !== bmp) source.recycle()
+        }
+      } finally {
+        bmp?.recycle()
+      }
+    }
+
+  override fun renderQrCode(content: String, sizePx: Double): ArrayBuffer {
+    val bytes = GraceArtworkRenderer.renderQrCodePng(content, sizePx.toInt())
+    return ArrayBuffer.copy(ByteBuffer.wrap(bytes))
+  }
+
   override fun setOpenUrlListener(listener: Callback<(url: String) -> Unit>?) {
     urlListener = listener
     if (listener != null) {

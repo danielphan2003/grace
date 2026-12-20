@@ -115,6 +115,7 @@ object GraceAudioController {
   @Volatile private var authHeader: String = ""
   @Volatile private var replayGainMode: String = "track"
   @Volatile private var repeatMode: Int = Player.REPEAT_MODE_OFF
+  @Volatile private var playbackSpeed: Float = 1.0f
   @Volatile private var lastError: String = ""
   @Volatile private var latestState: GraceAudioState = EMPTY_STATE
   @Volatile private var stateListener: Callback<(state: GraceAudioState) -> Unit>? = null
@@ -173,6 +174,7 @@ object GraceAudioController {
       .setWakeMode(C.WAKE_MODE_LOCAL)
       .build()
     created.repeatMode = repeatMode
+    created.setPlaybackSpeed(playbackSpeed)
 
     created.addListener(object : Player.Listener {
       override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -373,6 +375,14 @@ object GraceAudioController {
     repeatMode = exoMode
     mainHandler.post {
       player?.repeatMode = exoMode
+    }
+  }
+
+  fun setPlaybackSpeed(speed: Float) {
+    val clamped = speed.coerceIn(0.5f, 2.0f)
+    playbackSpeed = clamped
+    mainHandler.post {
+      player?.setPlaybackSpeed(clamped)
     }
   }
 

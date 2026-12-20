@@ -1,6 +1,7 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- manages Quick Connect pairing countdown and polling intervals in React UI.
 import { useEffect, useRef, useState } from "react";
 import {
+  Image,
   ScrollView,
   ScrollViewContent,
   Text,
@@ -10,15 +11,14 @@ import {
 } from "nitro-ui-renderer";
 import { gracePlatform } from "../platform/native.ts";
 import { DEFAULT_SERVER_URL, getGraceStore, useGraceState } from "../state/graceStore.ts";
-import { Glass, Hairline } from "../ui/Glass.tsx";
-import { M3EButton, M3EConnectedButtonGroup } from "../ui/M3E.tsx";
+import { Hairline } from "../ui/Glass.tsx";
+import { MaterialIcon } from "../ui/MaterialIcon.tsx";
 import { Pressable } from "../ui/Pressable.tsx";
-import { CONTENT_GUTTER, type GracePalette } from "../ui/theme.ts";
+import { getBrandMarkLoader } from "../ui/RemoteImage.tsx";
+import { type GracePalette } from "../ui/theme.ts";
 
 declare function setInterval(callback: () => void, ms: number): unknown;
 declare function clearInterval(handle: unknown): void;
-
-type PairTab = "quick" | "enter";
 
 interface QuickConnectState {
   readonly code: string;
@@ -35,16 +35,19 @@ function formatCountdown(remainingMs: number): string {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
+/**
+ * Exact port of Jetpack Compose `Welcome` screen (`Pairing.kt`),
+ * with Jellyfin-style Quick Connect short-code pairing seamlessly integrated.
+ */
 export function PairingScreen({ palette }: { readonly palette: GracePalette }) {
   const store = getGraceStore();
   const state = useGraceState();
   const insets = useSafeAreaInsets();
 
   const [serverUrl, setServerUrl] = useState(state.serverUrl || DEFAULT_SERVER_URL);
-  const [pairTab, setPairTab] = useState<PairTab>("quick");
+  const [pairingCode, setPairingCode] = useState("");
   const [quickConnect, setQuickConnect] = useState<QuickConnectState | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [pairingCode, setPairingCode] = useState("");
   const [showOther, setShowOther] = useState(false);
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
@@ -52,8 +55,10 @@ export function PairingScreen({ palette }: { readonly palette: GracePalette }) {
   const pollingRef = useRef(false);
 
   const normalizedServer = serverUrl.trim().replace(/\/+$/u, "");
+  const canPair = normalizedServer.length > 0 && pairingCode.trim().length > 0 && !busy;
   const remainingMs = quickConnect ? Math.max(0, quickConnect.expiresAtMs - nowMs) : 0;
   const quickExpired = quickConnect !== null && remainingMs <= 0;
+  const brandMark = getBrandMarkLoader();
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- ticks Quick Connect countdown and polls server approval every 2 seconds
   useEffect(() => {
@@ -117,7 +122,7 @@ export function PairingScreen({ palette }: { readonly palette: GracePalette }) {
   const handleExchangeCode = async () => {
     const cleanCode = pairingCode.trim();
     if (!normalizedServer || !cleanCode) {
-      setError("Enter both the server URL and the 6-character pairing code.");
+      setError("Enter both the server URL and the pairing code.");
       return;
     }
     setBusy(true);
@@ -157,278 +162,433 @@ export function PairingScreen({ palette }: { readonly palette: GracePalette }) {
     }
   };
 
+  const welcomeBase = palette.isDark ? "#131520" : "#F6F7FC";
+  const cardBg = palette.isDark ? "#1C1F2EA6" : "#FFFFFFD6";
+  const fieldBg = palette.isDark ? "#151824CC" : "#F1F3FA";
+  const fieldBorder = palette.isDark ? "#FFFFFF22" : "#00000018";
+  const tonalBg = palette.isDark ? "#2A2E44" : "#E4E8F8";
+  const tonalFg = palette.isDark ? "#F2F4FF" : "#1C2556";
+
   return (
-    <View layout={{ flex: 1 }} style={{ background: palette.base }}>
+    <View layout={{ flex: 1 }} style={{ background: welcomeBase }}>
+      {/* Soft indigo-sky-coral horizon glow matching Pairing.kt Welcome */}
       <View
-        layout={{ position: "absolute", top: 0, left: 0, right: 0, height: 280 }}
+        isUserInteractionEnabled={false}
+        layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
         style={{
-          background: { type: "linear-gradient", colors: [palette.hazeTop, palette.base] },
+          background: {
+            type: "linear-gradient",
+            colors: palette.isDark
+              ? ["#272D4A99", "#1B1E3077", "#131520"]
+              : ["#DCE4FF99", "#FDECE477", "#F6F7FC"],
+            locations: [0, 0.45, 0.9],
+            start: { x: 0.5, y: 0 },
+            end: { x: 0.5, y: 1 },
+          },
         }}
       />
 
       <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator={false}>
         <ScrollViewContent
           layout={{
-            paddingTop: Math.max(48, insets.top + 28),
-            paddingBottom: Math.max(36, insets.bottom + 24),
-            paddingHorizontal: CONTENT_GUTTER,
-            gap: 20,
+            flexGrow: 1,
+            justifyContent: "center",
+            alignItems: "center",
+            paddingTop: Math.max(56, insets.top + 32),
+            paddingBottom: Math.max(40, insets.bottom + 24),
+            paddingHorizontal: 22,
           }}
         >
-          {/* Brand emblem and Welcome heading matching Pairing.kt */}
-          <View layout={{ alignItems: "center", gap: 12 }}>
+          <View layout={{ width: "100%", maxWidth: 440, alignItems: "center" }}>
+            {/* Exact 72dp GraceBrandMark matching Pairing.kt */}
             <View
               layout={{
                 width: 72,
                 height: 72,
                 alignItems: "center",
                 justifyContent: "center",
+                overflow: "hidden",
                 borderWidth: 1,
               }}
               style={{
                 background: palette.brandIndigo,
                 cornerRadius: 22,
                 cornerCurve: "continuous",
-                borderColor: palette.glassBorder,
+                borderColor: "#FFFFFF22",
+                boxShadow: [
+                  {
+                    offsetX: 0,
+                    offsetY: 8,
+                    blurRadius: 20,
+                    spreadDistance: 0,
+                    color: "#00000050",
+                  },
+                ],
               }}
             >
-              <Text fontSize={34} fontWeight="bold" color={palette.brandCoral}>
-                ♪
-              </Text>
+              <Image image={brandMark} resizeMode="cover" layout={{ width: 72, height: 72 }} />
             </View>
-            <View layout={{ alignItems: "center", gap: 6 }}>
-              <Text fontSize={30} fontWeight="bold" color={palette.ink} textAlign="center">
-                Sign in to Grace
-              </Text>
-              <Text fontSize={15} color={palette.quiet} textAlign="center">
-                Stream your music library anywhere.
-              </Text>
-            </View>
-          </View>
 
-          {/* Primary rounded-26dp welcome card matching Pairing.kt */}
-          <Glass palette={palette} radius={26} strong layout={{ padding: 20, gap: 16 }}>
-            <View layout={{ gap: 6 }}>
-              <Text fontSize={12} fontWeight="semibold" color={palette.quiet}>
-                Server URL
-              </Text>
+            <View layout={{ height: 22 }} />
+
+            <Text fontSize={30} fontWeight="bold" color={palette.ink} textAlign="center">
+              Sign in to Grace
+            </Text>
+
+            <View layout={{ height: 10 }} />
+
+            <Text
+              fontSize={14}
+              lineHeight={20}
+              color={palette.quiet}
+              textAlign="center"
+              layout={{ maxWidth: 310 }}
+            >
+              Scan a QR code from a signed-in device, or enter your pairing code below.
+            </Text>
+
+            <View layout={{ height: 28 }} />
+
+            {/* Centered rounded-26dp welcome card matching Pairing.kt */}
+            <View
+              layout={{
+                width: "100%",
+                padding: 20,
+                gap: 14,
+                borderWidth: 1,
+              }}
+              style={{
+                background: cardBg,
+                cornerRadius: 26,
+                cornerCurve: "continuous",
+                borderColor: fieldBorder,
+              }}
+            >
+              {/* Server URL field with leading Dns icon */}
               <View
-                layout={{ paddingHorizontal: 14, paddingVertical: 4, borderWidth: 1 }}
+                layout={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  gap: 12,
+                  borderWidth: 1,
+                  minHeight: 58,
+                }}
                 style={{
-                  background: palette.base,
+                  background: fieldBg,
                   cornerRadius: 16,
                   cornerCurve: "continuous",
-                  borderColor: palette.outline,
+                  borderColor: fieldBorder,
                 }}
               >
-                <TextInput
-                  defaultValue={serverUrl}
-                  onTextChanged={(e) => setServerUrl(e.text)}
-                  placeholder={DEFAULT_SERVER_URL}
-                  layout={{ width: "100%", height: 40 }}
-                  style={{ background: "#00000000" }}
-                />
-              </View>
-            </View>
-
-            {/* Primary M3E Expressive CTA: Sign in with browser */}
-            <M3EButton
-              palette={palette}
-              label="Sign in with browser"
-              variant="filled"
-              size="large"
-              disabled={busy}
-              onPress={handleBrowserLogin}
-            />
-
-            <Hairline palette={palette} />
-
-            {/* Jellyfin-style short-code pairing with M3E Connected Button Group */}
-            <View layout={{ gap: 12 }}>
-              <M3EConnectedButtonGroup<PairTab>
-                palette={palette}
-                selected={pairTab}
-                size="small"
-                options={[
-                  { id: "quick", label: "Quick Connect" },
-                  { id: "enter", label: "Enter code" },
-                ]}
-                onSelect={(tab) => {
-                  setPairTab(tab);
-                  setError(null);
-                }}
-              />
-
-              {pairTab === "quick" ? (
-                quickConnect && !quickExpired ? (
-                  <View
-                    layout={{
-                      alignItems: "center",
-                      gap: 8,
-                      paddingVertical: 14,
-                      paddingHorizontal: 12,
-                      borderWidth: 1,
-                    }}
-                    style={{
-                      background: palette.base,
-                      cornerRadius: 18,
-                      cornerCurve: "continuous",
-                      borderColor: palette.outline,
-                    }}
-                  >
-                    <Text fontSize={12} fontWeight="semibold" color={palette.quiet}>
-                      Enter this code in Grace on another device
-                    </Text>
-                    <Text fontSize={32} fontWeight="bold" color={palette.accent}>
-                      {quickConnect.code}
-                    </Text>
-                    <Text fontSize={13} color={palette.quiet}>
-                      Waiting for approval · Expires in {formatCountdown(remainingMs)}
-                    </Text>
-                    <Pressable
-                      onPress={() => setQuickConnect(null)}
-                      layout={{ paddingHorizontal: 14, paddingVertical: 8 }}
-                      style={{ background: palette.panel, cornerRadius: 14 }}
-                    >
-                      <Text fontSize={13} fontWeight="semibold" color={palette.ink}>
-                        Cancel
-                      </Text>
-                    </Pressable>
-                  </View>
-                ) : (
-                  <View layout={{ gap: 10 }}>
-                    <Text fontSize={13} color={palette.quiet}>
-                      Show a 6-character code here and approve it from Grace Web or another
-                      signed-in device.
-                    </Text>
-                    <M3EButton
-                      palette={palette}
-                      label={
-                        busy
-                          ? "Requesting code..."
-                          : quickExpired
-                            ? "Get a new code"
-                            : "Show pairing code"
-                      }
-                      variant="tonal"
-                      disabled={busy}
-                      onPress={() => void handleRequestQuickCode()}
-                    />
-                  </View>
-                )
-              ) : (
-                <View layout={{ gap: 10 }}>
-                  <Text fontSize={13} color={palette.quiet}>
-                    Enter the 6-character code from Settings → Pair a device.
+                <MaterialIcon name="dns" size={20} color={palette.quiet} />
+                <View layout={{ flex: 1 }}>
+                  <Text fontSize={11} fontWeight="medium" color={palette.quiet}>
+                    Server URL
                   </Text>
-                  <View
-                    layout={{ paddingHorizontal: 14, paddingVertical: 4, borderWidth: 1 }}
-                    style={{
-                      background: palette.base,
-                      cornerRadius: 16,
-                      cornerCurve: "continuous",
-                      borderColor: palette.outline,
-                    }}
-                  >
-                    <TextInput
-                      defaultValue={pairingCode}
-                      onTextChanged={(e) => setPairingCode(e.text.toUpperCase())}
-                      placeholder="A7K-92M"
-                      layout={{ width: "100%", height: 42 }}
-                      style={{ background: "#00000000" }}
-                    />
-                  </View>
-                  <M3EButton
-                    palette={palette}
-                    label={busy ? "Pairing..." : "Pair device"}
-                    variant="tonal"
-                    disabled={busy}
-                    onPress={() => void handleExchangeCode()}
+                  <TextInput
+                    defaultValue={serverUrl}
+                    onTextChanged={(e) => setServerUrl(e.text)}
+                    placeholder={DEFAULT_SERVER_URL}
+                    layout={{ width: "100%", height: 28 }}
+                    style={{ background: "#00000000" }}
                   />
                 </View>
-              )}
-            </View>
+              </View>
 
-            {error !== null ? (
+              {/* Pairing code field with leading Key icon */}
               <View
-                layout={{ padding: 12, borderWidth: 1 }}
+                layout={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  gap: 12,
+                  borderWidth: 1,
+                  minHeight: 58,
+                }}
                 style={{
-                  background: palette.base,
-                  cornerRadius: 14,
-                  borderColor: palette.danger,
+                  background: fieldBg,
+                  cornerRadius: 16,
+                  cornerCurve: "continuous",
+                  borderColor: fieldBorder,
                 }}
               >
-                <Text fontSize={13} color={palette.danger}>
-                  {error}
-                </Text>
+                <MaterialIcon name="key" size={20} color={palette.quiet} />
+                <View layout={{ flex: 1 }}>
+                  {pairingCode.length > 0 ? (
+                    <Text fontSize={11} fontWeight="medium" color={palette.quiet}>
+                      Pairing code
+                    </Text>
+                  ) : null}
+                  <TextInput
+                    defaultValue={pairingCode}
+                    onTextChanged={(e) => setPairingCode(e.text.toUpperCase())}
+                    placeholder="Pairing code"
+                    layout={{ width: "100%", height: 34 }}
+                    style={{ background: "#00000000" }}
+                  />
+                </View>
               </View>
-            ) : null}
 
-            <Hairline palette={palette} />
+              <View layout={{ height: 4 }} />
 
-            {/* Collapsible Other connection options matching Pairing.kt */}
+              {/* Primary CTA: Pair this device (matches 01-welcome.png) */}
+              <Pressable
+                disabled={!canPair}
+                onPress={() => void handleExchangeCode()}
+                layout={{
+                  width: "100%",
+                  height: 52,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+                style={{
+                  background: canPair ? palette.brandSky : tonalBg,
+                  cornerRadius: 16,
+                  cornerCurve: "continuous",
+                  opacity: canPair ? 1 : 0.65,
+                }}
+              >
+                <Text
+                  fontSize={15}
+                  fontWeight="semibold"
+                  color={canPair ? "#13172C" : palette.quiet}
+                >
+                  {busy ? "Pairing..." : "Pair this device"}
+                </Text>
+              </Pressable>
+
+              {/* Divider with centered "or" */}
+              <View
+                layout={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 14,
+                  paddingVertical: 2,
+                }}
+              >
+                <View layout={{ flex: 1 }}>
+                  <Hairline palette={palette} />
+                </View>
+                <Text fontSize={12} color={palette.quiet}>
+                  or
+                </Text>
+                <View layout={{ flex: 1 }}>
+                  <Hairline palette={palette} />
+                </View>
+              </View>
+
+              {/* Sign in with browser tonal button */}
+              <Pressable
+                disabled={busy}
+                onPress={handleBrowserLogin}
+                layout={{
+                  width: "100%",
+                  height: 48,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 8,
+                }}
+                style={{
+                  background: tonalBg,
+                  cornerRadius: 16,
+                  cornerCurve: "continuous",
+                }}
+              >
+                <MaterialIcon name="open_in_browser" size={18} color={tonalFg} />
+                <Text fontSize={14} fontWeight="semibold" color={tonalFg}>
+                  Sign in with browser
+                </Text>
+              </Pressable>
+
+              {/* Jellyfin-style Quick Connect short-code card/trigger */}
+              {quickConnect && !quickExpired ? (
+                <View
+                  layout={{
+                    alignItems: "center",
+                    gap: 8,
+                    paddingVertical: 14,
+                    paddingHorizontal: 14,
+                    borderWidth: 1,
+                  }}
+                  style={{
+                    background: fieldBg,
+                    cornerRadius: 16,
+                    cornerCurve: "continuous",
+                    borderColor: fieldBorder,
+                  }}
+                >
+                  <Text fontSize={12} fontWeight="medium" color={palette.quiet} textAlign="center">
+                    Approve this code on Grace Web or another signed-in device
+                  </Text>
+                  <Text fontSize={30} fontWeight="bold" color={palette.brandSky}>
+                    {quickConnect.code}
+                  </Text>
+                  <Text fontSize={12} color={palette.quiet}>
+                    Waiting for approval · {formatCountdown(remainingMs)}
+                  </Text>
+                  <Pressable
+                    onPress={() => setQuickConnect(null)}
+                    layout={{ paddingHorizontal: 14, paddingVertical: 6 }}
+                    style={{ background: tonalBg, cornerRadius: 12 }}
+                  >
+                    <Text fontSize={13} fontWeight="semibold" color={tonalFg}>
+                      Cancel
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : (
+                <Pressable
+                  disabled={busy}
+                  onPress={() => void handleRequestQuickCode()}
+                  layout={{
+                    width: "100%",
+                    height: 46,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 8,
+                    borderWidth: 1,
+                  }}
+                  style={{
+                    background: "#00000000",
+                    cornerRadius: 16,
+                    cornerCurve: "continuous",
+                    borderColor: fieldBorder,
+                  }}
+                >
+                  <MaterialIcon name="qr_code_2" size={18} color={palette.quiet} />
+                  <Text fontSize={14} fontWeight="medium" color={palette.ink}>
+                    {quickExpired ? "Get a new Quick Connect code" : "Quick Connect code"}
+                  </Text>
+                </Pressable>
+              )}
+
+              {error !== null ? (
+                <View
+                  layout={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 10,
+                    paddingHorizontal: 14,
+                    paddingVertical: 12,
+                    borderWidth: 1,
+                  }}
+                  style={{
+                    background: palette.errorContainer,
+                    cornerRadius: 16,
+                    cornerCurve: "continuous",
+                    borderColor: `${palette.danger}44`,
+                  }}
+                >
+                  <MaterialIcon name="error_outline" size={18} color={palette.danger} />
+                  <Text
+                    fontSize={13}
+                    lineHeight={18}
+                    color={palette.onErrorContainer}
+                    layout={{ flex: 1 }}
+                  >
+                    {error}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+
+            <View layout={{ height: 18 }} />
+
+            {/* Centered "Other connection options" below the card matching 01-welcome.png */}
             <Pressable
               onPress={() => setShowOther((v) => !v)}
               layout={{
                 flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "space-between",
-                paddingVertical: 6,
+                justifyContent: "center",
+                gap: 6,
+                paddingHorizontal: 14,
+                paddingVertical: 10,
               }}
             >
-              <Text fontSize={14} fontWeight="semibold" color={palette.quiet}>
+              <Text fontSize={14} fontWeight="medium" color={palette.quiet}>
                 Other connection options
               </Text>
-              <Text fontSize={14} color={palette.quiet}>
-                {showOther ? "▴" : "▾"}
-              </Text>
+              <MaterialIcon
+                name={showOther ? "keyboard_arrow_up" : "keyboard_arrow_down"}
+                size={18}
+                color={palette.quiet}
+              />
             </Pressable>
 
             {showOther ? (
-              <View layout={{ gap: 10 }}>
-                <Text fontSize={12} color={palette.quiet}>
-                  API Bearer token (Settings → Pair a device → Manual setup)
-                </Text>
+              <View
+                layout={{
+                  width: "100%",
+                  marginTop: 8,
+                  padding: 18,
+                  gap: 12,
+                  borderWidth: 1,
+                }}
+                style={{
+                  background: cardBg,
+                  cornerRadius: 22,
+                  cornerCurve: "continuous",
+                  borderColor: fieldBorder,
+                }}
+              >
                 <View
-                  layout={{ paddingHorizontal: 14, paddingVertical: 4, borderWidth: 1 }}
+                  layout={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    paddingHorizontal: 14,
+                    paddingVertical: 8,
+                    gap: 12,
+                    borderWidth: 1,
+                    minHeight: 54,
+                  }}
                   style={{
-                    background: palette.base,
+                    background: fieldBg,
                     cornerRadius: 16,
                     cornerCurve: "continuous",
-                    borderColor: palette.outline,
+                    borderColor: fieldBorder,
                   }}
                 >
-                  <TextInput
-                    defaultValue={token}
-                    onTextChanged={(e) => setToken(e.text)}
-                    placeholder="grc_..."
-                    layout={{ width: "100%", height: 40 }}
-                    style={{ background: "#00000000" }}
-                  />
+                  <MaterialIcon name="vpn_key" size={20} color={palette.quiet} />
+                  <View layout={{ flex: 1 }}>
+                    <TextInput
+                      defaultValue={token}
+                      onTextChanged={(e) => setToken(e.text)}
+                      placeholder="API token (grc_...)"
+                      layout={{ width: "100%", height: 34 }}
+                      style={{ background: "#00000000" }}
+                    />
+                  </View>
                 </View>
+
                 <Pressable
-                  disabled={busy}
+                  disabled={busy || !token.trim()}
                   onPress={() => void handleTokenConnect()}
                   layout={{
+                    width: "100%",
                     height: 46,
                     alignItems: "center",
                     justifyContent: "center",
-                    borderWidth: 1,
                   }}
                   style={{
-                    background: palette.panel,
+                    background: tonalBg,
                     cornerRadius: 14,
                     cornerCurve: "continuous",
-                    borderColor: palette.outline,
+                    opacity: busy || !token.trim() ? 0.55 : 1,
                   }}
                 >
-                  <Text fontSize={14} fontWeight="semibold" color={palette.ink}>
+                  <Text fontSize={14} fontWeight="semibold" color={tonalFg}>
                     Connect with token
                   </Text>
                 </Pressable>
               </View>
             ) : null}
-          </Glass>
+          </View>
         </ScrollViewContent>
       </ScrollView>
     </View>

@@ -1,0 +1,89 @@
+import { Text, type FontAsset } from "nitro-ui-renderer";
+
+const MATERIAL_ROUND_FONT = "material_icons_round" as FontAsset;
+
+const MATERIAL_ICONS = {
+  add: "\ue145",
+  album: "\ue019",
+  arrow_back: "\ue5c4",
+  auto_awesome: "\ue65f",
+  bar_chart: "\ue26b",
+  bedtime: "\uef44",
+  bookmark_add: "\ue598",
+  check: "\ue5ca",
+  chevron_right: "\ue5cc",
+  cleaning_services: "\uf0ff",
+  clear_all: "\ue0b8",
+  close: "\ue5cd",
+  contrast: "\ueb37",
+  delete_outline: "\ue92e",
+  dns: "\ue875",
+  download: "\uf090",
+  downloading: "\uf001",
+  drag_handle: "\ue25d",
+  error_outline: "\ue001",
+  favorite: "\ue87d",
+  favorite_border: "\ue87e",
+  graphic_eq: "\ue1b8",
+  headphones: "\uf01f",
+  key: "\ue73c",
+  keyboard_arrow_down: "\ue313",
+  keyboard_arrow_up: "\ue316",
+  location_on: "\ue0c8",
+  logout: "\ue9ba",
+  lyrics: "\uec0b",
+  more_horiz: "\ueae1",
+  music_note: "\ue405",
+  offline_pin: "\ue90a",
+  open_in_browser: "\ue89d",
+  pause: "\ue034",
+  person: "\ue7fd",
+  play_arrow: "\ue037",
+  playlist_add: "\ue03b",
+  playlist_play: "\ue05f",
+  public: "\ue80b",
+  qr_code_2: "\ue00a",
+  radio: "\ue03e",
+  refresh: "\ue5d5",
+  remove: "\ue15b",
+  repeat: "\ue040",
+  repeat_one: "\ue041",
+  search: "\ue8b6",
+  settings: "\ue8b8",
+  shuffle: "\ue043",
+  signal_cellular_alt: "\ue202",
+  skip_next: "\ue044",
+  skip_previous: "\ue045",
+  sort: "\ue164",
+  speed: "\ue9e4",
+  sync: "\ue627",
+  tune: "\ue429",
+  vpn_key: "\ue0da",
+} as const;
+
+export type MaterialIconName = keyof typeof MATERIAL_ICONS;
+
+export function MaterialIcon({
+  name,
+  size = 22,
+  color,
+  opacity = 1,
+}: {
+  readonly name: MaterialIconName;
+  readonly size?: number;
+  readonly color: string;
+  readonly opacity?: number;
+}) {
+  return (
+    <Text
+      font={MATERIAL_ROUND_FONT}
+      fontSize={size}
+      lineHeight={size}
+      color={color}
+      textAlign="center"
+      style={opacity < 1 ? { opacity } : undefined}
+    >
+      {MATERIAL_ICONS[name]}
+    </Text>
+  );
+}

@@ -44,6 +44,7 @@ export declare class GraceAudio extends HybridObject {
   previous(): void;
   setReplayGainMode(mode: string): void;
   setRepeatMode(mode: string): void;
+  setPlaybackSpeed(speed: number): void;
   updateTrackFavorite(trackId: string, favorite: boolean): void;
   clearAuth(): void;
   getState(): GraceAudioState;

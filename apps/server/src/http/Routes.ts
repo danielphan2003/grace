@@ -1132,10 +1132,7 @@ const apiRoutes = Effect.gen(function* () {
       return json({ error: "track not found" }, 404);
     }
     if (found.value.filePath.startsWith("youtube://")) {
-      return yield* proxyYoutubeStreamById(
-        request,
-        found.value.filePath.slice("youtube://".length),
-      );
+      return json({ accepted: true, trackId: found.value.track.id }, 202);
     }
     const url = new URL(request.url, "http://grace.local");
     const transcode = MediaFiles.parseOpusTranscodeOptions(

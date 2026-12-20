@@ -34,6 +34,8 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
 
   override fun setRepeatMode(mode: String) = GraceAudioController.setRepeatMode(mode)
 
+  override fun setPlaybackSpeed(speed: Double) = GraceAudioController.setPlaybackSpeed(speed.toFloat())
+
   override fun updateTrackFavorite(trackId: String, favorite: Boolean) =
     GraceAudioController.updateTrackFavorite(trackId, favorite)
 

@@ -18,6 +18,16 @@ export declare class GracePlatform extends HybridObject {
   clearOfflineFiles(): Promise<void>;
 
   extractImageHue(url: string, authHeader: string): Promise<number>;
+  renderGeneratedCover(album: string, artist: string, title: string, sizePx: number): ArrayBuffer;
+  renderBrandMark(sizePx: number): ArrayBuffer;
+  renderBlurredCover(
+    url: string,
+    authHeader: string,
+    album: string,
+    artist: string,
+    title: string,
+  ): Promise<ArrayBuffer>;
+  renderQrCode(content: string, sizePx: number): ArrayBuffer;
   setOpenUrlListener(listener?: (url: string) => void): void;
   setBackPressListener(listener?: () => void): void;
   exitApp(): void;

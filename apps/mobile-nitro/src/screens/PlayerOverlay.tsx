@@ -1,53 +1,85 @@
-import { useMemo } from "react";
-import {
-  findActiveLyricPosition,
-  formatDuration,
-  formatSampleRate,
-  generateWaveformHeights,
-} from "@grace/client-runtime";
+import { useEffect, useState } from "react";
 import type { Track } from "@grace/contracts";
 import { ScrollView, ScrollViewContent, Text, useSafeAreaInsets, View } from "nitro-ui-renderer";
-import { getGraceStore, useGraceClock, useGraceState } from "../state/graceStore.ts";
-import { FavoriteHeartButton, Glass, GlyphButton, Hairline, SheetHandle } from "../ui/Glass.tsx";
-import { M3EButton, M3EToggleIconButton } from "../ui/M3E.tsx";
+import type { ImageLoader } from "nitro-ui-renderer/hybrids";
+import { getGraceStore, useGraceClock, useGraceState, useSleepTimer } from "../state/graceStore.ts";
+import {
+  FavoriteHeartButton,
+  Glass,
+  GlyphButton,
+  Hairline,
+  Haze,
+  SheetHandle,
+} from "../ui/Glass.tsx";
+import { MaterialIcon, type MaterialIconName } from "../ui/MaterialIcon.tsx";
 import { Pressable } from "../ui/Pressable.tsx";
 import { RemoteImage } from "../ui/RemoteImage.tsx";
-import { CONTENT_GUTTER, CONTROL_GUTTER, type GracePalette } from "../ui/theme.ts";
+import {
+  CONTENT_GUTTER,
+  CONTROL_GUTTER,
+  CONTROL_SIZE,
+  useScreenSize,
+  type GracePalette,
+} from "../ui/theme.ts";
+import { formatClock, WaveformSeekBar } from "../ui/WaveformSeekBar.tsx";
 import type { MenuPanel } from "./CollectionScreen.tsx";
 
 export type PlayerPage = "mini" | "cover" | "queue" | "lyrics";
 
-function trackQualityBadge(track: Track): string {
-  const parts: Array<string> = [track.codec.toUpperCase()];
-  if (track.bitDepth) parts.push(`${track.bitDepth}-bit`);
-  const sr = formatSampleRate(track.sampleRateHz);
-  if (sr) parts.push(sr);
-  return parts.join(" · ");
+function ModeButton({
+  icon,
+  active,
+  palette,
+  onPress,
+}: {
+  readonly icon: MaterialIconName;
+  readonly active: boolean;
+  readonly palette: GracePalette;
+  readonly onPress: () => void;
+}) {
+  return (
+    <View
+      layout={{
+        width: CONTROL_SIZE,
+        height: CONTROL_SIZE,
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      <GlyphButton
+        icon={icon}
+        color={active ? palette.accent : palette.quiet}
+        size={CONTROL_SIZE}
+        iconSize={22}
+        onPress={onPress}
+      />
+      {active ? (
+        <View
+          isUserInteractionEnabled={false}
+          layout={{ position: "absolute", bottom: 4, width: 4, height: 4 }}
+          style={{ background: palette.accent, cornerRadius: 2 }}
+        />
+      ) : null}
+    </View>
+  );
 }
 
-function upcomingSummary(songs: ReadonlyArray<Track>): string {
-  const totalMs = songs.reduce((sum, s) => sum + Math.max(0, s.durationMs), 0);
-  const minutes = Math.round(totalMs / 60_000);
-  const duration =
-    minutes === 0
-      ? formatDuration(totalMs)
-      : minutes < 60
-        ? `${minutes} min`
-        : `${Math.floor(minutes / 60)} hr ${minutes % 60} min`;
-  return `${songs.length} ${songs.length === 1 ? "song" : "songs"} · ${duration}`;
-}
-
+/**
+ * Exact port of Jetpack Compose `CoverScreen`, `QueueContent`, and `LyricsContent`
+ * (`Listen.kt`, `Queue.kt`, `Lyrics.kt`).
+ */
 export function PlayerOverlay({
   palette,
+  blurredCover,
   page,
   onChangePage,
   onOpenAlbum,
-  onOpenArtist,
   onShowPanel,
 }: {
   readonly palette: GracePalette;
+  readonly blurredCover: ImageLoader | null;
   readonly page: Exclude<PlayerPage, "mini">;
-  readonly onChangePage: (page: PlayerPage) => void;
+  readonly onChangePage: (next: PlayerPage) => void;
   readonly onOpenAlbum: (album: string, artist: string, seed: Track) => void;
   readonly onOpenArtist: (artist: string) => void;
   readonly onShowPanel: (panel: MenuPanel) => void;
@@ -55,421 +87,397 @@ export function PlayerOverlay({
   const store = getGraceStore();
   const state = useGraceState();
   const clock = useGraceClock(page === "lyrics" ? "lyrics" : "timeline");
+  const sleepMinutes = useSleepTimer();
   const insets = useSafeAreaInsets();
+  const screen = useScreenSize();
+  const [expandedQueueIdx, setExpandedQueueIdx] = useState<number | null>(null);
 
   const track = state.currentTrack;
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- loads lyrics document when opening the Lyrics page or switching tracks
+  useEffect(() => {
+    if (page === "lyrics" && track) {
+      void store.loadLyricsForTrack(track);
+    }
+  }, [page, store, track]);
+
   if (!track) return null;
 
-  const duration = state.audio.durationMs > 0 ? state.audio.durationMs : track.durationMs;
-  const position = Math.min(clock.positionMs, duration || clock.positionMs);
-  const fraction = duration > 0 ? Math.max(0, Math.min(1, position / duration)) : 0;
-  const favorite = state.favoriteIds.has(track.id);
-  const hasNext = state.queueIndex + 1 < state.queue.length || state.repeatMode === "all";
-  const coverUrl = store.getTrackCoverUrl(track, 512);
-  const smallCoverUrl = store.getTrackCoverUrl(track, 128);
   const authHeader = store.api.getAuthHeader();
-  const onDemandEntry = state.onDemand[track.id];
+  const coverUrl = store.getTrackCoverUrl(track, 512);
+  const thumbUrl = store.getTrackCoverUrl(track, 128);
+  const favorite = state.favoriteIds.has(track.id);
+  const duration = state.audio.durationMs > 0 ? state.audio.durationMs : track.durationMs;
+  const hasNext = state.queueIndex + 1 < state.queue.length || state.repeatMode === "all";
+  const topInset = Math.max(insets.top + 4, 24);
+  const bottomInset = Math.max(insets.bottom + 10, 20);
 
-  const bars = useMemo(() => generateWaveformHeights(track.id, 44), [track.id]);
-
-  // Secondary sheet (Queue or Lyrics) matching Listen.kt + Queue.kt + Lyrics.kt
   if (page === "queue" || page === "lyrics") {
-    const startIdx = Math.max(0, state.queueIndex + 1);
-    const upcoming = state.queue.slice(startIdx);
-    const doc = state.lyrics;
-    const activeLyric =
-      page === "lyrics" && doc && doc.lines.length > 0
-        ? findActiveLyricPosition(doc, position + state.lyricsOffsetMs)
-        : null;
-    const isTimed =
-      doc?.lines.some((line) => line.startMs > 0 || (line.words && line.words.length > 0)) ?? false;
-
-    const hasRoman = doc?.lines.some((l) => Boolean(l.romanization)) ?? false;
-    const hasTranslation = doc?.lines.some((l) => Boolean(l.translation)) ?? false;
-    const hasBackground = doc?.lines.some((l) => l.voice === "background") ?? false;
+    const upcoming = state.queue.slice(state.queueIndex + 1);
+    const upcomingMs = upcoming.reduce((sum, t) => sum + Math.max(0, t.durationMs), 0);
+    const lyrics = state.lyrics;
+    const activeLineIndex = lyrics ? clock.activeLyric.lineIndex : -1;
+    const hasTranslation = lyrics?.lines.some((l) => Boolean(l.translation)) ?? false;
+    const hasRomanization = lyrics?.lines.some((l) => Boolean(l.romanization)) ?? false;
 
     return (
-      <View
-        layout={{
-          position: "absolute",
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          paddingTop: Math.max(8, insets.top),
-          paddingBottom: Math.max(12, insets.bottom),
-        }}
-        style={{ background: palette.base }}
-      >
-        <View
-          layout={{ position: "absolute", top: 0, left: 0, right: 0, height: 260 }}
-          style={{
-            background: { type: "linear-gradient", colors: [palette.hazeTop, palette.base] },
-          }}
-        />
+      <View layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}>
+        <Haze palette={palette} blurredCover={blurredCover} strong={page === "lyrics"} />
 
-        <SheetHandle palette={palette} />
-
-        {/* Compact Now Playing Header matching Listen.kt secondary sheet */}
         <View
           layout={{
-            flexDirection: "row",
-            alignItems: "center",
-            minHeight: 62,
-            paddingHorizontal: CONTROL_GUTTER,
-            gap: 4,
+            flex: 1,
+            paddingTop: topInset,
+            paddingBottom: bottomInset,
+            width: "100%",
+            maxWidth: 620,
+            alignSelf: "center",
           }}
         >
-          <GlyphButton
-            icon="⌄"
-            color={palette.ink}
-            iconSize={22}
-            onPress={() => onChangePage("cover")}
-          />
-          <Pressable
-            onPress={() => onChangePage("cover")}
+          <SheetHandle palette={palette} />
+
+          {/* Compact header matching Listen.kt showSecondary */}
+          <View
             layout={{
-              flex: 1,
               flexDirection: "row",
               alignItems: "center",
-              gap: 12,
-              paddingVertical: 6,
+              minHeight: 64,
+              paddingHorizontal: CONTROL_GUTTER,
             }}
           >
-            <RemoteImage
-              url={smallCoverUrl}
-              authHeader={authHeader}
-              seed={`${track.artist}:${track.album}`}
-              label={track.album || track.title}
-              size={44}
-              cornerRadius={10}
+            <GlyphButton
+              icon="keyboard_arrow_down"
+              color={palette.ink}
+              size={CONTROL_SIZE}
+              iconSize={26}
+              onPress={() => onChangePage("cover")}
             />
-            <View layout={{ flex: 1, gap: 2 }}>
-              <Text fontSize={15} fontWeight="bold" color={palette.ink} numberOfLines={1}>
-                {track.title}
-              </Text>
-              <Text fontSize={13} color={palette.quiet} numberOfLines={1}>
-                {track.artist}
-              </Text>
-            </View>
-          </Pressable>
-          <GlyphButton
-            icon={state.audio.isPlaying ? "❚❚" : "▶"}
-            color={palette.ink}
-            size={44}
-            iconSize={17}
-            onPress={() => store.togglePlayPause()}
-          />
-          <GlyphButton
-            icon="⏭"
-            color={palette.ink}
-            size={44}
-            iconSize={18}
-            disabled={!hasNext}
-            onPress={() => store.next()}
-          />
-        </View>
-
-        <Hairline palette={palette} marginHorizontal={CONTENT_GUTTER} />
-
-        {page === "queue" ? (
-          <View layout={{ flex: 1 }}>
-            <View
+            <Pressable
+              onPress={() => onChangePage("cover")}
               layout={{
+                flex: 1,
                 flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "space-between",
-                paddingHorizontal: CONTENT_GUTTER,
-                paddingVertical: 14,
+                gap: 12,
+                paddingVertical: 6,
+                paddingRight: 6,
               }}
             >
-              <Text fontSize={24} fontWeight="bold" color={palette.ink}>
-                Up next
-              </Text>
-              <View layout={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-                <Text fontSize={13} color={palette.quiet}>
-                  {upcomingSummary(upcoming)}
+              <RemoteImage
+                url={thumbUrl}
+                authHeader={authHeader}
+                album={track.album}
+                artist={track.artist}
+                title={track.title}
+                size={44}
+                cornerRadius={10}
+              />
+              <View layout={{ flex: 1, gap: 1 }}>
+                <Text fontSize={15} fontWeight="bold" color={palette.ink} numberOfLines={1}>
+                  {track.title}
                 </Text>
-                {upcoming.length > 0 ? (
-                  <Pressable
-                    onPress={() => store.clearQueue()}
-                    layout={{ paddingHorizontal: 10, paddingVertical: 5 }}
-                    style={{ background: palette.panel, cornerRadius: 12 }}
-                  >
-                    <Text fontSize={12} fontWeight="semibold" color={palette.danger}>
-                      Clear
-                    </Text>
-                  </Pressable>
-                ) : null}
+                <Text fontSize={13} color={palette.quiet} numberOfLines={1}>
+                  {track.artist}
+                </Text>
               </View>
-            </View>
+            </Pressable>
 
+            <GlyphButton
+              icon={state.audio.isPlaying ? "pause" : "play_arrow"}
+              color={palette.ink}
+              size={44}
+              iconSize={24}
+              onPress={() => store.togglePlayPause()}
+            />
+            <GlyphButton
+              icon="skip_next"
+              color={palette.ink}
+              size={44}
+              iconSize={24}
+              disabled={!hasNext}
+              onPress={() => store.next()}
+            />
+          </View>
+
+          <Hairline palette={palette} marginHorizontal={CONTENT_GUTTER} />
+
+          {page === "queue" ? (
             <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator={false}>
-              <ScrollViewContent
-                layout={{ paddingHorizontal: CONTENT_GUTTER, paddingBottom: 24, gap: 6 }}
-              >
+              <ScrollViewContent layout={{ paddingTop: 14, paddingBottom: 24 }}>
+                <View
+                  layout={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    paddingHorizontal: CONTENT_GUTTER,
+                    paddingBottom: 14,
+                  }}
+                >
+                  <Text fontSize={24} fontWeight="bold" color={palette.ink}>
+                    Up next
+                  </Text>
+                  <Text fontSize={13} color={palette.quiet}>
+                    {`${upcoming.length} ${upcoming.length === 1 ? "song" : "songs"} · ${formatClock(upcomingMs)}`}
+                  </Text>
+                </View>
+
                 {upcoming.length === 0 ? (
-                  <Text fontSize={14} color={palette.quiet} layout={{ paddingVertical: 14 }}>
+                  <Text
+                    fontSize={16}
+                    color={palette.quiet}
+                    layout={{ paddingHorizontal: CONTENT_GUTTER, paddingTop: 14 }}
+                  >
                     End of queue
                   </Text>
                 ) : (
-                  upcoming.map((item, idx) => {
-                    const realIndex = startIdx + idx;
+                  upcoming.map((item, offset) => {
+                    const realIdx = state.queueIndex + 1 + offset;
+                    const expanded = expandedQueueIdx === realIdx;
                     return (
                       <View
-                        key={`${item.id}_${realIndex}`}
-                        layout={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          minHeight: 60,
-                          gap: 8,
-                        }}
+                        key={`${item.id}-${realIdx}`}
+                        layout={{ paddingHorizontal: CONTROL_GUTTER }}
                       >
-                        <Pressable
-                          onPress={() => store.jumpToQueueIndex(realIndex)}
+                        <View
                           layout={{
-                            flex: 1,
                             flexDirection: "row",
                             alignItems: "center",
-                            gap: 12,
                             paddingVertical: 6,
+                            paddingHorizontal: 4,
+                            gap: 8,
                           }}
                         >
-                          <RemoteImage
-                            url={store.getTrackCoverUrl(item, 128)}
-                            authHeader={authHeader}
-                            seed={`${item.artist}:${item.album}`}
-                            label={item.album || item.title}
-                            size={44}
-                            cornerRadius={10}
+                          <GlyphButton
+                            icon="drag_handle"
+                            color={expanded ? palette.accent : palette.quiet}
+                            size={38}
+                            iconSize={20}
+                            onPress={() => setExpandedQueueIdx(expanded ? null : realIdx)}
                           />
-                          <View layout={{ flex: 1, gap: 2 }}>
-                            <Text
-                              fontSize={15}
-                              fontWeight="semibold"
-                              color={palette.ink}
-                              numberOfLines={1}
-                            >
-                              {item.title}
-                            </Text>
-                            <Text fontSize={13} color={palette.quiet} numberOfLines={1}>
-                              {item.artist}
-                            </Text>
-                          </View>
-                          <Text fontSize={12} color={palette.quiet}>
-                            {formatDuration(item.durationMs)}
-                          </Text>
-                        </Pressable>
+                          <Pressable
+                            onPress={() => store.jumpToQueueIndex(realIdx)}
+                            layout={{
+                              flex: 1,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 12,
+                            }}
+                          >
+                            <RemoteImage
+                              url={store.getTrackCoverUrl(item, 128)}
+                              authHeader={authHeader}
+                              album={item.album}
+                              artist={item.artist}
+                              title={item.title}
+                              size={44}
+                              cornerRadius={10}
+                            />
+                            <View layout={{ flex: 1, gap: 1 }}>
+                              <Text
+                                fontSize={15}
+                                fontWeight="semibold"
+                                color={palette.ink}
+                                numberOfLines={1}
+                              >
+                                {item.title}
+                              </Text>
+                              <Text fontSize={13} color={palette.quiet} numberOfLines={1}>
+                                {item.artist}
+                              </Text>
+                            </View>
+                          </Pressable>
+                          <GlyphButton
+                            icon="close"
+                            color={palette.quiet}
+                            size={38}
+                            iconSize={19}
+                            onPress={() => {
+                              setExpandedQueueIdx(null);
+                              store.removeFromQueue(realIdx);
+                            }}
+                          />
+                        </View>
 
-                        <GlyphButton
-                          icon="↑"
-                          color={palette.quiet}
-                          size={34}
-                          iconSize={15}
-                          disabled={realIndex <= startIdx}
-                          onPress={() => store.moveQueueItem(realIndex, realIndex - 1)}
-                        />
-                        <GlyphButton
-                          icon="↓"
-                          color={palette.quiet}
-                          size={34}
-                          iconSize={15}
-                          disabled={realIndex >= state.queue.length - 1}
-                          onPress={() => store.moveQueueItem(realIndex, realIndex + 1)}
-                        />
-                        <GlyphButton
-                          icon="✕"
-                          color={palette.quiet}
-                          size={36}
-                          iconSize={14}
-                          onPress={() => store.removeFromQueue(realIndex)}
-                        />
+                        {expanded ? (
+                          <View
+                            layout={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 8,
+                              paddingLeft: 46,
+                              paddingBottom: 8,
+                            }}
+                          >
+                            {offset > 0 ? (
+                              <Pressable
+                                onPress={() => {
+                                  store.moveQueueItem(realIdx, state.queueIndex + 1);
+                                  setExpandedQueueIdx(null);
+                                }}
+                                layout={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  gap: 5,
+                                  paddingHorizontal: 12,
+                                  paddingVertical: 6,
+                                }}
+                                style={{ background: palette.panelSoft, cornerRadius: 16 }}
+                              >
+                                <MaterialIcon name="playlist_play" size={16} color={palette.ink} />
+                                <Text fontSize={12} fontWeight="semibold" color={palette.ink}>
+                                  Play next
+                                </Text>
+                              </Pressable>
+                            ) : null}
+                            {offset > 0 ? (
+                              <GlyphButton
+                                icon="keyboard_arrow_up"
+                                color={palette.ink}
+                                size={36}
+                                iconSize={20}
+                                background={palette.panelSoft}
+                                onPress={() => {
+                                  store.moveQueueItem(realIdx, realIdx - 1);
+                                  setExpandedQueueIdx(realIdx - 1);
+                                }}
+                              />
+                            ) : null}
+                            {realIdx + 1 < state.queue.length ? (
+                              <GlyphButton
+                                icon="keyboard_arrow_down"
+                                color={palette.ink}
+                                size={36}
+                                iconSize={20}
+                                background={palette.panelSoft}
+                                onPress={() => {
+                                  store.moveQueueItem(realIdx, realIdx + 1);
+                                  setExpandedQueueIdx(realIdx + 1);
+                                }}
+                              />
+                            ) : null}
+                          </View>
+                        ) : null}
                       </View>
                     );
                   })
                 )}
               </ScrollViewContent>
             </ScrollView>
-          </View>
-        ) : (
-          /* Lyrics Sheet matching Lyrics.kt */
-          <View layout={{ flex: 1 }}>
-            <View
-              layout={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                paddingHorizontal: CONTENT_GUTTER,
-                paddingVertical: 14,
-                gap: 8,
-              }}
-            >
-              <Text fontSize={24} fontWeight="bold" color={palette.ink}>
-                Lyrics
-              </Text>
-              <View layout={{ flexDirection: "row", gap: 6 }}>
-                {hasTranslation ? (
-                  <Pressable
-                    onPress={() =>
-                      store.updateLyricsPrefs({
-                        showTranslation: !state.lyricsPrefs.showTranslation,
-                      })
-                    }
-                    layout={{
-                      paddingHorizontal: 10,
-                      paddingVertical: 6,
-                      borderWidth: state.lyricsPrefs.showTranslation ? 0 : 1,
-                    }}
-                    style={{
-                      background: state.lyricsPrefs.showTranslation ? palette.tint : undefined,
-                      cornerRadius: 18,
-                      cornerCurve: "continuous",
-                      borderColor: palette.outline,
-                    }}
-                  >
-                    <Text
-                      fontSize={12}
-                      fontWeight="semibold"
-                      color={state.lyricsPrefs.showTranslation ? palette.onPrimary : palette.quiet}
-                    >
-                      Translation
-                    </Text>
-                  </Pressable>
-                ) : null}
-                {hasRoman ? (
-                  <Pressable
-                    onPress={() =>
-                      store.updateLyricsPrefs({
-                        showRomanization: !state.lyricsPrefs.showRomanization,
-                      })
-                    }
-                    layout={{
-                      paddingHorizontal: 10,
-                      paddingVertical: 6,
-                      borderWidth: state.lyricsPrefs.showRomanization ? 0 : 1,
-                    }}
-                    style={{
-                      background: state.lyricsPrefs.showRomanization ? palette.tint : undefined,
-                      cornerRadius: 18,
-                      cornerCurve: "continuous",
-                      borderColor: palette.outline,
-                    }}
-                  >
-                    <Text
-                      fontSize={12}
-                      fontWeight="semibold"
-                      color={state.lyricsPrefs.showRomanization ? palette.onPrimary : palette.quiet}
-                    >
-                      Rōmaji
-                    </Text>
-                  </Pressable>
-                ) : null}
-                {hasBackground ? (
-                  <Pressable
-                    onPress={() =>
-                      store.updateLyricsPrefs({
-                        showBackgroundVoices: !state.lyricsPrefs.showBackgroundVoices,
-                      })
-                    }
-                    layout={{
-                      paddingHorizontal: 10,
-                      paddingVertical: 6,
-                      borderWidth: state.lyricsPrefs.showBackgroundVoices ? 0 : 1,
-                    }}
-                    style={{
-                      background: state.lyricsPrefs.showBackgroundVoices ? palette.tint : undefined,
-                      cornerRadius: 18,
-                      cornerCurve: "continuous",
-                      borderColor: palette.outline,
-                    }}
-                  >
-                    <Text
-                      fontSize={12}
-                      fontWeight="semibold"
-                      color={
-                        state.lyricsPrefs.showBackgroundVoices ? palette.onPrimary : palette.quiet
-                      }
-                    >
-                      Background
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
-            </View>
-
+          ) : (
+            // LYRICS PAGE (matches 15-lyrics.png)
             <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator={false}>
               <ScrollViewContent
-                layout={{ paddingHorizontal: CONTENT_GUTTER, paddingBottom: 96, gap: 18 }}
+                layout={{
+                  paddingHorizontal: CONTENT_GUTTER,
+                  paddingTop: 14,
+                  paddingBottom: 36,
+                  gap: 18,
+                }}
               >
+                <View layout={{ gap: 10 }}>
+                  <Text fontSize={24} fontWeight="bold" color={palette.ink}>
+                    Lyrics
+                  </Text>
+                  {hasTranslation || hasRomanization ? (
+                    <View layout={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                      {hasTranslation ? (
+                        <Pressable
+                          onPress={() =>
+                            store.updateLyricsPrefs({
+                              showTranslation: !state.lyricsPrefs.showTranslation,
+                            })
+                          }
+                          layout={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 5,
+                            paddingHorizontal: 14,
+                            paddingVertical: 7,
+                          }}
+                          style={{
+                            background: state.lyricsPrefs.showTranslation
+                              ? palette.secondaryContainer
+                              : palette.panelSoft,
+                            cornerRadius: 20,
+                          }}
+                        >
+                          {state.lyricsPrefs.showTranslation ? (
+                            <MaterialIcon name="check" size={15} color={palette.accent} />
+                          ) : null}
+                          <Text fontSize={13} fontWeight="semibold" color={palette.ink}>
+                            Translation
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      {hasRomanization ? (
+                        <Pressable
+                          onPress={() =>
+                            store.updateLyricsPrefs({
+                              showRomanization: !state.lyricsPrefs.showRomanization,
+                            })
+                          }
+                          layout={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 5,
+                            paddingHorizontal: 14,
+                            paddingVertical: 7,
+                          }}
+                          style={{
+                            background: state.lyricsPrefs.showRomanization
+                              ? palette.secondaryContainer
+                              : palette.panelSoft,
+                            cornerRadius: 20,
+                          }}
+                        >
+                          {state.lyricsPrefs.showRomanization ? (
+                            <MaterialIcon name="check" size={15} color={palette.accent} />
+                          ) : null}
+                          <Text fontSize={13} fontWeight="semibold" color={palette.ink}>
+                            Romanization
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  ) : null}
+                </View>
+
                 {state.lyricsStatus === "loading" ? (
-                  <Text fontSize={15} color={palette.quiet} layout={{ paddingVertical: 32 }}>
+                  <Text fontSize={16} color={palette.quiet}>
                     Loading lyrics...
                   </Text>
-                ) : !doc || doc.lines.length === 0 ? (
-                  <View layout={{ paddingVertical: 32, gap: 12 }}>
-                    <Text fontSize={15} color={palette.quiet}>
-                      {state.lyricsStatus === "error"
-                        ? "Lyrics unavailable right now."
-                        : "No lyrics for this song."}
-                    </Text>
-                    {state.lyricsStatus === "error" ? (
-                      <Pressable
-                        onPress={() => void store.loadLyricsForTrack(track)}
-                        layout={{
-                          alignSelf: "flex-start",
-                          paddingHorizontal: 14,
-                          paddingVertical: 8,
-                        }}
-                        style={{ background: palette.secondaryContainer, cornerRadius: 14 }}
-                      >
-                        <Text
-                          fontSize={13}
-                          fontWeight="semibold"
-                          color={palette.onSecondaryContainer}
-                        >
-                          Retry
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
+                ) : !lyrics || lyrics.lines.length === 0 ? (
+                  <Text fontSize={16} color={palette.quiet}>
+                    No lyrics found for this song.
+                  </Text>
                 ) : (
-                  doc.lines
-                    .filter(
-                      (line) =>
-                        state.lyricsPrefs.showBackgroundVoices || line.voice !== "background",
-                    )
-                    .map((line, idx) => {
-                      const isActive = activeLyric?.lineIndex === idx;
-                      const isBackground = line.voice === "background";
-                      const isDuet = line.voice === "duet";
-                      const align = isDuet ? "end" : "start";
-                      const lineColor = !isTimed
-                        ? palette.ink
-                        : isActive
-                          ? palette.accent
-                          : palette.softer;
+                  <View layout={{ gap: 28, paddingTop: 14 }}>
+                    {lyrics.lines.map((line, idx) => {
+                      const isActive = idx === activeLineIndex;
+                      const isSynced = line.startMs !== undefined;
                       return (
                         <Pressable
-                          key={`${line.startMs}_${idx}`}
+                          key={idx}
                           onPress={() => {
-                            if (isTimed)
-                              store.seek(Math.max(0, line.startMs - state.lyricsOffsetMs));
+                            if (line.startMs !== undefined) store.seek(line.startMs);
                           }}
-                          layout={{ gap: 4, paddingVertical: 4 }}
+                          layout={{ gap: 4 }}
                         >
                           <Text
-                            fontSize={isBackground ? 17 : 22}
+                            fontSize={23}
+                            lineHeight={31}
                             fontWeight="bold"
-                            color={isBackground ? palette.quiet : lineColor}
-                            textAlign={align}
+                            color={palette.ink}
+                            style={{ opacity: !isSynced || isActive ? 1 : 0.36 }}
                           >
-                            {isBackground ? `(${line.text})` : line.text}
+                            {line.text}
                           </Text>
                           {state.lyricsPrefs.showRomanization && line.romanization ? (
                             <Text
-                              fontSize={14}
-                              color={isActive ? palette.quiet : palette.softer}
-                              textAlign={align}
+                              fontSize={15}
+                              lineHeight={21}
+                              color={palette.quiet}
+                              style={{ opacity: !isSynced || isActive ? 0.9 : 0.34 }}
                             >
                               {line.romanization}
                             </Text>
@@ -477,330 +485,341 @@ export function PlayerOverlay({
                           {state.lyricsPrefs.showTranslation && line.translation ? (
                             <Text
                               fontSize={15}
-                              color={isActive ? palette.ink : palette.softer}
-                              textAlign={align}
+                              lineHeight={21}
+                              color={palette.quiet}
+                              style={{ opacity: !isSynced || isActive ? 0.85 : 0.34 }}
                             >
                               {line.translation}
                             </Text>
                           ) : null}
                         </Pressable>
                       );
-                    })
+                    })}
+                  </View>
                 )}
               </ScrollViewContent>
             </ScrollView>
-          </View>
-        )}
+          )}
+        </View>
       </View>
     );
   }
 
-  // Full-Screen Cover Player matching Listen.kt CoverScreen
+  const maxWidth = Math.min(screen.width, 620);
+  const compact = screen.height < 690 || maxWidth < 355;
+  const side = Math.max(16, Math.min(28, Math.round(maxWidth * 0.05)));
+  const artSide = Math.max(12, Math.min(20, Math.round(maxWidth * 0.038)));
+  const controlsReserve = compact ? 378 : 424;
+  const artSize = Math.round(
+    Math.min(
+      maxWidth - artSide * 2,
+      Math.max(180, screen.height - topInset - bottomInset - controlsReserve),
+    ),
+  );
+  const titleSize = compact || track.title.length > 12 ? 21 : 30;
+  const transportWidth = maxWidth - (side - 12) * 2;
+  const transportHeight = Math.max(68, Math.min(84, Math.round(transportWidth * 0.2)));
+  const transportGap = Math.max(5, Math.min(9, Math.round(transportWidth * 0.018)));
+  const skipWidth = Math.max(
+    CONTROL_SIZE,
+    Math.round((transportWidth - CONTROL_SIZE * 2 - transportGap * 2) / 4),
+  );
+  const seekWidth = Math.max(200, maxWidth - side * 2);
+
+  const onDemand = state.onDemand[track.id];
+  const codecBadge = onDemand
+    ? onDemand.upgradeStatus === "ready"
+      ? "FLAC"
+      : `YouTube · ${track.codec.toUpperCase()}`
+    : track.codec.toUpperCase();
+
   return (
-    <View
-      layout={{
-        position: "absolute",
-        top: 0,
-        left: 0,
-        right: 0,
-        bottom: 0,
-        paddingTop: Math.max(8, insets.top),
-        paddingBottom: Math.max(12, insets.bottom),
-      }}
-      style={{ background: palette.base }}
-    >
-      {/* Strong ambient artwork Haze matching Theme.kt */}
-      <View
-        layout={{ position: "absolute", top: 0, left: 0, right: 0, height: 480 }}
-        style={{
-          background: { type: "linear-gradient", colors: [palette.hazeTop, palette.base] },
-        }}
-      />
+    <View layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}>
+      <Haze palette={palette} blurredCover={blurredCover} strong />
 
-      <SheetHandle palette={palette} />
-
-      {/* Header bar: Minimize | Album pill | Playback settings */}
       <View
         layout={{
-          flexDirection: "row",
+          flex: 1,
+          width: "100%",
+          maxWidth: 620,
+          alignSelf: "center",
+          paddingTop: topInset,
+          paddingBottom: bottomInset,
           alignItems: "center",
-          height: 50,
-          paddingHorizontal: CONTROL_GUTTER,
         }}
       >
-        <GlyphButton
-          icon="⌄"
-          color={palette.ink}
-          iconSize={22}
-          onPress={() => onChangePage("mini")}
-        />
-        <Pressable
-          onPress={() => {
-            onChangePage("mini");
-            onOpenAlbum(track.album, track.artist, track);
-          }}
+        <SheetHandle palette={palette} />
+
+        {/* Top bar: Minimize | Album Icon + Album Name | Headphones (Playback settings) */}
+        <View
           layout={{
-            flex: 1,
+            width: "100%",
+            height: 50,
             flexDirection: "row",
             alignItems: "center",
-            justifyContent: "center",
-            height: 44,
-            gap: 6,
-            paddingHorizontal: 8,
+            paddingHorizontal: side - 12,
           }}
         >
-          <Text fontSize={14} color={palette.quiet}>
-            ◎
-          </Text>
-          <Text fontSize={14} fontWeight="semibold" color={palette.ink} numberOfLines={1}>
-            {track.album || "Album"}
-          </Text>
-        </Pressable>
-        <GlyphButton
-          icon="⚙"
-          color={palette.ink}
-          iconSize={20}
-          onPress={() => onShowPanel({ kind: "playback" })}
-        />
-      </View>
+          <GlyphButton
+            icon="keyboard_arrow_down"
+            color={palette.ink}
+            size={CONTROL_SIZE}
+            iconSize={26}
+            onPress={() => onChangePage("mini")}
+          />
 
-      {/* Main vertical layout */}
-      <View layout={{ flex: 1, justifyContent: "space-between", paddingBottom: 4 }}>
-        {/* Centered Cover Art (22dp radius, subtle border) */}
-        <View layout={{ alignItems: "center", justifyContent: "center", paddingVertical: 10 }}>
+          <Pressable
+            onPress={() => onOpenAlbum(track.album || "Singles", track.artist, track)}
+            layout={{
+              flex: 1,
+              height: 48,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 7,
+              paddingHorizontal: 8,
+            }}
+          >
+            <MaterialIcon name="album" size={18} color={palette.quiet} />
+            <Text fontSize={14} fontWeight="semibold" color={palette.ink} numberOfLines={1}>
+              {track.album || "Singles"}
+            </Text>
+          </Pressable>
+
+          <View layout={{ width: CONTROL_SIZE, height: CONTROL_SIZE }}>
+            <GlyphButton
+              icon="headphones"
+              color={palette.ink}
+              size={CONTROL_SIZE}
+              iconSize={22}
+              onPress={() => onShowPanel({ kind: "playback" })}
+            />
+            {sleepMinutes !== 0 ? (
+              <View
+                isUserInteractionEnabled={false}
+                layout={{ position: "absolute", top: 10, right: 10, width: 6, height: 6 }}
+                style={{ background: palette.accent, cornerRadius: 3 }}
+              />
+            ) : null}
+          </View>
+        </View>
+
+        {/* Hero Cover Art (22dp radius, drop shadow + subtle rim border) */}
+        <View
+          layout={{
+            width: "100%",
+            height: artSize + 18,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
           <RemoteImage
             url={coverUrl}
             authHeader={authHeader}
-            seed={`${track.artist}:${track.album}`}
-            label={track.album || track.title}
-            size={292}
+            album={track.album}
+            artist={track.artist}
+            title={track.title}
+            size={artSize}
             cornerRadius={22}
-            borderColor={palette.glassBorder}
+            borderColor={palette.isDark ? "#FFFFFF1A" : "#00000024"}
+            shadowColor={palette.isDark ? "#00000080" : "#00000038"}
           />
         </View>
 
-        {/* Title + Artist + Favorite + Lyrics + Menu matching Listen.kt */}
+        <View layout={{ flex: 0.28, minHeight: compact ? 6 : 14 }} />
+
+        {/* Track title + artist + Heart + Lyrics + MoreHoriz */}
         <View
           layout={{
+            width: "100%",
             flexDirection: "row",
             alignItems: "center",
-            paddingHorizontal: 22,
+            paddingHorizontal: side,
             gap: 2,
           }}
         >
-          <Pressable
-            onPress={() => {
-              onChangePage("mini");
-              onOpenArtist(track.artist);
-            }}
-            layout={{ flex: 1, paddingRight: 4, gap: 2 }}
-          >
-            <Text fontSize={24} fontWeight="bold" color={palette.ink} numberOfLines={2}>
+          <View layout={{ flex: 1, paddingRight: 4, gap: 2 }}>
+            <Text
+              fontSize={titleSize}
+              lineHeight={titleSize + 6}
+              fontWeight="bold"
+              color={palette.ink}
+              numberOfLines={2}
+            >
               {track.title}
             </Text>
-            <Text fontSize={16} color={palette.quiet} numberOfLines={1}>
+            <Text fontSize={16} lineHeight={22} color={palette.quiet} numberOfLines={1}>
               {track.artist}
             </Text>
-          </Pressable>
+          </View>
+
           <FavoriteHeartButton
             favorite={favorite}
             palette={palette}
+            prominent={false}
             onPress={() => void store.toggleFavorite(track.id)}
           />
           <GlyphButton
-            icon="≡"
+            icon="lyrics"
             color={palette.quiet}
             size={44}
             iconSize={22}
             onPress={() => onChangePage("lyrics")}
           />
           <GlyphButton
-            icon="···"
+            icon="more_horiz"
             color={palette.quiet}
             size={44}
-            iconSize={20}
+            iconSize={22}
             onPress={() => onShowPanel({ kind: "track", track })}
           />
         </View>
 
-        {/* Error banner if playback failed */}
-        {state.audio.error ? (
-          <Pressable
-            onPress={() => store.togglePlayPause()}
-            layout={{
-              alignSelf: "center",
-              paddingHorizontal: 14,
-              paddingVertical: 6,
-            }}
-            style={{ background: palette.panel, cornerRadius: 16 }}
-          >
-            <Text fontSize={12} fontWeight="semibold" color={palette.accent}>
-              {`${state.audio.error} · Retry`}
-            </Text>
-          </Pressable>
-        ) : null}
+        <View layout={{ flex: 0.32, minHeight: compact ? 8 : 16 }} />
 
-        {/* Waveform Seek Bar & Quality Pill matching Listen.kt GraceSeekBar */}
-        <View layout={{ paddingHorizontal: 22, gap: 8 }}>
-          <View
-            layout={{
-              flexDirection: "row",
-              alignItems: "center",
-              height: 40,
-              gap: 2,
-            }}
-          >
-            {bars.map((height, idx) => {
-              const barFraction = (idx + 0.5) / bars.length;
-              const played = barFraction <= fraction;
-              const barHeight = Math.max(6, Math.round(height * 34));
-              return (
-                <Pressable
-                  key={idx}
-                  onPress={() => {
-                    if (duration > 0) {
-                      store.seek(Math.round((idx / Math.max(1, bars.length - 1)) * duration));
-                    }
-                  }}
-                  layout={{
-                    flex: 1,
-                    height: 40,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <View
-                    layout={{ width: 3, height: barHeight }}
-                    style={{
-                      background: played ? palette.accent : palette.outline,
-                      cornerRadius: 2,
-                    }}
-                  />
-                </Pressable>
-              );
-            })}
-          </View>
-
-          <View
-            layout={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-            }}
-          >
-            <Text fontSize={12} fontWeight="medium" color={palette.quiet}>
-              {formatDuration(position)}
-            </Text>
+        {/* Mirrored-reflection Waveform Scrubber + FLAC badge */}
+        <View layout={{ width: "100%", paddingHorizontal: side }}>
+          {state.audio.error ? (
             <Pressable
-              disabled={!onDemandEntry}
-              onPress={() => {
-                if (onDemandEntry) onShowPanel({ kind: "audioSource", track });
-              }}
-              layout={{ paddingHorizontal: 10, paddingVertical: 4 }}
-              style={{
-                background: palette.panelSoft,
-                cornerRadius: 12,
+              onPress={() => store.togglePlayPause()}
+              layout={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 6,
+                paddingBottom: 6,
               }}
             >
-              <Text fontSize={11} fontWeight="semibold" color={palette.quiet}>
-                {onDemandEntry
-                  ? onDemandEntry.upgradeStatus === "ready"
-                    ? "FLAC ready · Switch"
-                    : "On Demand"
-                  : trackQualityBadge(track)}
+              <MaterialIcon name="refresh" size={15} color={palette.accent} />
+              <Text fontSize={12} fontWeight="semibold" color={palette.accent} numberOfLines={1}>
+                {state.audio.error} · Retry
               </Text>
             </Pressable>
-            <Text fontSize={12} fontWeight="medium" color={palette.quiet}>
-              {`-${formatDuration(Math.max(0, duration - position))}`}
-            </Text>
-          </View>
+          ) : null}
+
+          <WaveformSeekBar
+            songId={`${track.id}:${duration}`}
+            positionMs={clock.positionMs}
+            durationMs={duration}
+            width={seekWidth}
+            codecBadge={codecBadge}
+            isUpgradeable={Boolean(onDemand && onDemand.upgradeStatus !== "ready")}
+            palette={palette}
+            onSeek={(ms) => store.seek(ms)}
+          />
         </View>
 
-        {/* M3E Expressive Glass Transport Bar matching Listen.kt Transport */}
+        <View layout={{ flex: 0.35, minHeight: compact ? 10 : 18 }} />
+
+        {/* Exact Transport cluster matching 12-cover-player.png */}
         <View
           layout={{
+            width: "100%",
+            height: transportHeight,
             flexDirection: "row",
             alignItems: "center",
-            height: 74,
-            paddingHorizontal: 14,
-            gap: 6,
+            paddingHorizontal: side - 12,
           }}
         >
-          {/* M3E Expressive Toggle Shuffle Button */}
-          <M3EToggleIconButton
+          <ModeButton
+            icon="shuffle"
+            active={state.shuffle}
             palette={palette}
-            icon="⇄"
-            selected={state.shuffle}
-            size={46}
-            iconSize={20}
             onPress={() => store.toggleShuffle()}
           />
 
-          {/* Center M3E Expressive Pill Cluster: Prev | Morphing Play/Pause | Next */}
-          <View layout={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Glass palette={palette} radius={34} layout={{ width: 62, height: 68 }}>
+          <View
+            layout={{
+              flex: 1,
+              height: transportHeight,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: transportGap,
+            }}
+          >
+            {/* Circular Glass Previous */}
+            <Glass
+              palette={palette}
+              radius={transportHeight / 2}
+              layout={{ width: skipWidth, height: transportHeight }}
+            >
               <Pressable
                 onPress={() => store.previous()}
                 layout={{ flex: 1, alignItems: "center", justifyContent: "center" }}
               >
-                <Text fontSize={22} color={palette.ink}>
-                  ⏮
-                </Text>
+                <MaterialIcon name="skip_previous" size={28} color={palette.ink} />
               </Pressable>
             </Glass>
 
+            {/* Wide 22dp Primary Glass Play/Pause */}
             <Glass
               palette={palette}
-              radius={state.audio.isPlaying ? 22 : 34}
+              radius={22}
               primary
-              layout={{ flex: 1, height: 68 }}
+              layout={{ flex: 1, height: transportHeight }}
             >
               <Pressable
                 onPress={() => store.togglePlayPause()}
                 layout={{ flex: 1, alignItems: "center", justifyContent: "center" }}
               >
-                <Text fontSize={28} fontWeight="bold" color={palette.onPrimary}>
-                  {state.audio.isPlaying ? "❚❚" : "▶"}
-                </Text>
+                <MaterialIcon
+                  name={state.audio.isPlaying ? "pause" : "play_arrow"}
+                  size={36}
+                  color={palette.onPrimary}
+                />
               </Pressable>
             </Glass>
 
-            <Glass palette={palette} radius={34} layout={{ width: 62, height: 68 }}>
+            {/* Circular Glass Next */}
+            <Glass
+              palette={palette}
+              radius={transportHeight / 2}
+              layout={{ width: skipWidth, height: transportHeight }}
+            >
               <Pressable
                 disabled={!hasNext}
                 onPress={() => store.next()}
                 layout={{ flex: 1, alignItems: "center", justifyContent: "center" }}
-                style={{ opacity: hasNext ? 1 : 0.4 }}
               >
-                <Text fontSize={22} color={palette.ink}>
-                  ⏭
-                </Text>
+                <MaterialIcon
+                  name="skip_next"
+                  size={28}
+                  color={palette.ink}
+                  opacity={hasNext ? 1 : 0.4}
+                />
               </Pressable>
             </Glass>
           </View>
 
-          {/* M3E Expressive Toggle Repeat Button */}
-          <M3EToggleIconButton
+          <ModeButton
+            icon={state.repeatMode === "one" ? "repeat_one" : "repeat"}
+            active={state.repeatMode !== "off"}
             palette={palette}
-            icon={state.repeatMode === "one" ? "↻1" : "↻"}
-            selected={state.repeatMode !== "off"}
-            size={46}
-            iconSize={state.repeatMode === "one" ? 16 : 20}
             onPress={() => store.cycleRepeatMode()}
           />
         </View>
 
-        {/* Bottom M3E Tonal Pill "Up next" trigger */}
-        <View layout={{ alignItems: "center" }}>
-          <M3EButton
-            palette={palette}
-            icon="⌃"
-            label="Up next"
-            variant="text"
-            size="small"
-            onPress={() => onChangePage("queue")}
-          />
-        </View>
+        <View layout={{ flex: 0.45, minHeight: compact ? 6 : 16 }} />
+
+        {/* Bottom Up next button */}
+        <Pressable
+          onPress={() => onChangePage("queue")}
+          layout={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "center",
+            height: 48,
+            paddingHorizontal: 24,
+            gap: 6,
+          }}
+          style={{ cornerRadius: 24 }}
+        >
+          <MaterialIcon name="keyboard_arrow_up" size={20} color={palette.quiet} />
+          <Text fontSize={14} fontWeight="semibold" color={palette.quiet}>
+            Up next
+          </Text>
+        </Pressable>
       </View>
     </View>
   );

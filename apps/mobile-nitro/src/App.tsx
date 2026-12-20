@@ -11,15 +11,24 @@ import { PairingScreen } from "./screens/PairingScreen.tsx";
 import { PlayerOverlay, type PlayerPage } from "./screens/PlayerOverlay.tsx";
 import {
   readStoredAppearance,
+  readStoredCellularLossless,
   readStoredFilter,
+  readStoredOfflinePolicy,
   readStoredSort,
+  readStoredSpeed,
+  reconcileOfflinePolicy,
   useActiveArtworkHue,
+  useActiveBlurredCover,
   useGraceState,
   writeStoredAppearance,
+  writeStoredCellularLossless,
   writeStoredFilter,
+  writeStoredOfflinePolicy,
   writeStoredSort,
+  writeStoredSpeed,
   type LibraryFilter,
   type LibrarySort,
+  type OfflinePolicyId,
 } from "./state/graceStore.ts";
 import { FabMenu } from "./ui/FabMenu.tsx";
 import { MiniPlayerPill } from "./ui/MiniPlayerPill.tsx";
@@ -28,11 +37,15 @@ import { useGracePalette, type GraceAppearancePref } from "./ui/theme.ts";
 export function App() {
   const state = useGraceState();
   const hue = useActiveArtworkHue();
+  const blurredCover = useActiveBlurredCover();
   const [appearance, setAppearance] = useState<GraceAppearancePref>(readStoredAppearance);
   const palette = useGracePalette(hue, appearance);
 
   const [filter, setFilter] = useState<LibraryFilter>(readStoredFilter);
   const [sort, setSort] = useState<LibrarySort>(readStoredSort);
+  const [offlinePolicy, setOfflinePolicy] = useState<OfflinePolicyId>(readStoredOfflinePolicy);
+  const [speed, setSpeed] = useState<number>(readStoredSpeed);
+  const [cellularLossless, setCellularLossless] = useState<boolean>(readStoredCellularLossless);
   const [routeStack, setRouteStack] = useState<ReadonlyArray<CollectionRoute>>([
     { kind: "library" },
   ]);
@@ -74,6 +87,38 @@ export function App() {
     writeStoredAppearance(next);
   };
 
+  const handleSelectOfflinePolicy = (next: OfflinePolicyId) => {
+    setOfflinePolicy(next);
+    writeStoredOfflinePolicy(next);
+    void reconcileOfflinePolicy(next);
+  };
+
+  const handleChangeSpeed = (next: number) => {
+    setSpeed(next);
+    writeStoredSpeed(next);
+  };
+
+  const handleToggleCellularLossless = () => {
+    setCellularLossless((prev) => {
+      const next = !prev;
+      writeStoredCellularLossless(next);
+      return next;
+    });
+  };
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- auto-reconciles offline policy whenever favorites, recent plays, or tracks update
+  useEffect(() => {
+    if (state.connected && offlinePolicy !== "custom") {
+      void reconcileOfflinePolicy(offlinePolicy);
+    }
+  }, [
+    state.connected,
+    offlinePolicy,
+    state.tracks.length,
+    state.favoriteIds.size,
+    state.recentTrackIds.length,
+  ]);
+
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- routes Android hardware Back button through Grace overlay/player/route layers
   useEffect(() => {
     const platform = gracePlatform();
@@ -107,12 +152,14 @@ export function App() {
 
   return (
     <View layout={{ flex: 1 }} style={{ background: palette.base }}>
-      {/* Single-surface Collection matching Screen.kt + Collection.kt (NO bottom tab bar) */}
+      {/* Single-surface Collection matching Screen.kt + Collection.kt */}
       <CollectionScreen
         palette={palette}
+        blurredCover={blurredCover}
         route={currentRoute}
         filter={filter}
         sort={sort}
+        offlinePolicy={offlinePolicy}
         onSelectFilter={handleSelectFilter}
         onNavigate={pushRoute}
         onBack={popRoute}
@@ -129,6 +176,7 @@ export function App() {
       {state.currentTrack !== null && playerPage !== "mini" ? (
         <PlayerOverlay
           palette={palette}
+          blurredCover={blurredCover}
           page={playerPage}
           onChangePage={setPlayerPage}
           onOpenAlbum={openAlbum}
@@ -144,8 +192,14 @@ export function App() {
           palette={palette}
           sort={sort}
           appearance={appearance}
+          offlinePolicy={offlinePolicy}
+          speed={speed}
+          cellularLossless={cellularLossless}
           onSelectSort={handleSelectSort}
           onSelectAppearance={handleSelectAppearance}
+          onSelectOfflinePolicy={handleSelectOfflinePolicy}
+          onChangeSpeed={handleChangeSpeed}
+          onToggleCellularLossless={handleToggleCellularLossless}
           onShowPanel={setPanel}
           onOpenAlbum={openAlbum}
           onOpenArtist={openArtist}

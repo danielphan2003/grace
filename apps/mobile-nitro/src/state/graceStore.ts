@@ -1,25 +1,47 @@
-// @effect-diagnostics globalFetch:off -- binds Nitro runtime fetch into GraceClientStore.
+// @effect-diagnostics globalFetch:off globalTimers:off globalDate:off -- binds Nitro runtime fetch, offline policy reconciliation, and sleep timer into GraceClientStore.
 import { useEffect, useState, useSyncExternalStore } from "react";
 import {
   GraceClientStore,
-  hashCoverHue,
   type GraceClientSnapshot,
   type GraceHttpResponse,
   type PlaybackClockSnapshot,
 } from "@grace/client-runtime";
 import type { ClockSubscriberDemand } from "@grace/domain";
+import { ImageLoader } from "nitro-ui-renderer/hybrids";
 import { platformFetch } from "../platform/globals.ts";
 import {
   createNativeAudioHost,
   createNativeOfflineHost,
   createNativeStorageHost,
   createNitroWebSocket,
+  graceAudio,
   gracePlatform,
 } from "../platform/native.ts";
 import type { GraceAppearancePref } from "../ui/theme.ts";
 
+declare function setTimeout(callback: () => void, ms: number): unknown;
+declare function clearTimeout(handle: unknown): void;
+
 export type LibraryFilter = "Favorites" | "Albums" | "Songs" | "Offline" | "Memories";
 export type LibrarySort = "Newest" | "Oldest" | "Title" | "Artist";
+export type OfflinePolicyId = "custom" | "favorites" | "recent" | "favorites_and_recent";
+
+export interface OfflinePolicyOption {
+  readonly id: OfflinePolicyId;
+  readonly label: string;
+  readonly summary: string;
+}
+
+export const OFFLINE_POLICIES: ReadonlyArray<OfflinePolicyOption> = [
+  { id: "custom", label: "Custom", summary: "Only songs you pin manually" },
+  { id: "favorites", label: "Favorites", summary: "Keep every favorite saved offline" },
+  { id: "recent", label: "Recent", summary: "Keep your 25 most recent plays offline" },
+  {
+    id: "favorites_and_recent",
+    label: "Favorites & recent",
+    summary: "Keep favorites and recent plays offline",
+  },
+];
 
 export const LIBRARY_FILTERS: ReadonlyArray<LibraryFilter> = [
   "Favorites",
@@ -29,20 +51,26 @@ export const LIBRARY_FILTERS: ReadonlyArray<LibraryFilter> = [
   "Memories",
 ];
 
-export const LIBRARY_SORTS: ReadonlyArray<LibrarySort> = ["Newest", "Oldest", "Title", "Artist"];
+const LIBRARY_SORTS: ReadonlyArray<LibrarySort> = ["Newest", "Oldest", "Title", "Artist"];
 
 const PREF_FILTER_KEY = "grace.library.filter.v1";
 const PREF_SORT_KEY = "grace.library.sort.v1";
 const PREF_APPEARANCE_KEY = "grace.appearance.v1";
+const PREF_OFFLINE_POLICY_KEY = "grace.offline.policy.v1";
+const PREF_POLICY_PINS_KEY = "grace.offline.policy_pins.v1";
+const PREF_SPEED_KEY = "grace.playback.speed.v1";
+const PREF_CELLULAR_LOSSLESS_KEY = "grace.cellular.lossless.v1";
 
 export const DEFAULT_SERVER_URL = "https://grace.c-137.me";
 
 let storeInstance: GraceClientStore | null = null;
 const hueCache = new Map<string, number>();
+const blurLoaderCache = new Map<string, ImageLoader>();
 
+// Match Jetpack Compose Collection.kt default tab: Favorites.
 export function readStoredFilter(): LibraryFilter {
   const saved = gracePlatform().getItem(PREF_FILTER_KEY);
-  return LIBRARY_FILTERS.find((f) => f === saved) ?? "Songs";
+  return LIBRARY_FILTERS.find((f) => f === saved) ?? "Favorites";
 }
 
 export function writeStoredFilter(filter: LibraryFilter): void {
@@ -67,6 +95,216 @@ export function writeStoredAppearance(appearance: GraceAppearancePref): void {
   gracePlatform().setItem(PREF_APPEARANCE_KEY, appearance);
 }
 
+export function readStoredOfflinePolicy(): OfflinePolicyId {
+  const saved = gracePlatform().getItem(PREF_OFFLINE_POLICY_KEY);
+  return OFFLINE_POLICIES.find((p) => p.id === saved)?.id ?? "custom";
+}
+
+export function writeStoredOfflinePolicy(policy: OfflinePolicyId): void {
+  gracePlatform().setItem(PREF_OFFLINE_POLICY_KEY, policy);
+}
+
+export function readStoredSpeed(): number {
+  const raw = gracePlatform().getItem(PREF_SPEED_KEY);
+  const parsed = raw ? Number.parseFloat(raw) : 1;
+  return Number.isFinite(parsed) ? Math.max(0.5, Math.min(2, parsed)) : 1;
+}
+
+export function writeStoredSpeed(speed: number): void {
+  const clamped = Math.round(Math.max(0.5, Math.min(2, speed)) * 20) / 20;
+  gracePlatform().setItem(PREF_SPEED_KEY, String(clamped));
+  graceAudio().setPlaybackSpeed(clamped);
+}
+
+export function readStoredCellularLossless(): boolean {
+  return gracePlatform().getItem(PREF_CELLULAR_LOSSLESS_KEY) === "1";
+}
+
+export function writeStoredCellularLossless(enabled: boolean): void {
+  gracePlatform().setItem(PREF_CELLULAR_LOSSLESS_KEY, enabled ? "1" : "0");
+}
+
+function readPolicyManagedPins(): Set<string> {
+  const raw = gracePlatform().getItem(PREF_POLICY_PINS_KEY);
+  if (!raw) return new Set();
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((item): item is string => typeof item === "string"))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function writePolicyManagedPins(ids: ReadonlySet<string>): void {
+  gracePlatform().setItem(PREF_POLICY_PINS_KEY, JSON.stringify([...ids]));
+}
+
+export interface OfflineReconcileProgress {
+  readonly active: boolean;
+  readonly completed: number;
+  readonly total: number;
+  readonly failed: number;
+  readonly currentTitle: string;
+}
+
+let offlineProgressState: OfflineReconcileProgress = {
+  active: false,
+  completed: 0,
+  total: 0,
+  failed: 0,
+  currentTitle: "",
+};
+const offlineProgressListeners = new Set<() => void>();
+let reconcileEpoch = 0;
+
+function setOfflineProgress(next: OfflineReconcileProgress): void {
+  offlineProgressState = next;
+  for (const listener of offlineProgressListeners) listener();
+}
+
+export function useOfflineReconcileProgress(): OfflineReconcileProgress {
+  return useSyncExternalStore(
+    (cb) => {
+      offlineProgressListeners.add(cb);
+      return () => offlineProgressListeners.delete(cb);
+    },
+    () => offlineProgressState,
+  );
+}
+
+/**
+ * Reconciles automatic offline downloads for the active OfflinePolicy
+ * (Favorites, Recent, Favorites & recent). Supports both local library tracks
+ * and saved YouTube on-demand (`od_*`) tracks without rejecting sizeBytes === 0,
+ * and continues past single-track failures instead of aborting the batch.
+ */
+export async function reconcileOfflinePolicy(policy: OfflinePolicyId): Promise<void> {
+  const epoch = ++reconcileEpoch;
+  if (policy === "custom") {
+    setOfflineProgress({ active: false, completed: 0, total: 0, failed: 0, currentTitle: "" });
+    return;
+  }
+
+  const store = getGraceStore();
+  const snap = store.getSnapshot();
+  if (!snap.connected) return;
+
+  const byId = new Map(snap.tracks.map((t) => [t.id, t]));
+  const desired = new Set<string>();
+  if (policy === "favorites" || policy === "favorites_and_recent") {
+    for (const id of snap.favoriteIds) {
+      if (byId.has(id)) desired.add(id);
+    }
+  }
+  if (policy === "recent" || policy === "favorites_and_recent") {
+    let added = 0;
+    for (const trackId of snap.recentTrackIds) {
+      if (added >= 25) break;
+      if (byId.has(trackId)) {
+        desired.add(trackId);
+        added++;
+      }
+    }
+  }
+
+  const managed = readPolicyManagedPins();
+  let managedChanged = false;
+  for (const id of managed) {
+    if (!desired.has(id)) {
+      managed.delete(id);
+      managedChanged = true;
+      const track = byId.get(id as never);
+      if (track && store.getSnapshot().pinnedTrackIds.has(track.id)) {
+        await store.togglePinTrack(track).catch(() => {});
+      }
+    }
+  }
+  if (managedChanged) writePolicyManagedPins(managed);
+
+  const total = desired.size;
+  const pending = [...desired].filter((id) => !store.getSnapshot().pinnedTrackIds.has(id as never));
+  let completed = total - pending.length;
+  let failed = 0;
+
+  if (pending.length === 0) {
+    setOfflineProgress({ active: false, completed, total, failed: 0, currentTitle: "" });
+    return;
+  }
+
+  for (const id of pending) {
+    if (epoch !== reconcileEpoch) return;
+    const track = byId.get(id as never);
+    if (!track) continue;
+    setOfflineProgress({
+      active: true,
+      completed,
+      total,
+      failed,
+      currentTitle: track.title,
+    });
+    try {
+      await store.togglePinTrack(track);
+      if (epoch !== reconcileEpoch) return;
+      if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
+        managed.add(id);
+        writePolicyManagedPins(managed);
+        completed++;
+      } else {
+        failed++;
+      }
+    } catch {
+      failed++;
+    }
+  }
+
+  if (epoch === reconcileEpoch) {
+    setOfflineProgress({ active: false, completed, total, failed, currentTitle: "" });
+  }
+}
+
+// Sleep timer controller (0 = off, >0 = minutes, -1 = end of current song).
+let sleepMinutesState = 0;
+let sleepTimeoutHandle: unknown = null;
+let sleepEndOfTrackId: string | null = null;
+const sleepListeners = new Set<() => void>();
+
+function notifySleep(): void {
+  for (const l of sleepListeners) l();
+}
+
+export function setSleepTimer(minutes: number): void {
+  if (sleepTimeoutHandle !== null) {
+    clearTimeout(sleepTimeoutHandle);
+    sleepTimeoutHandle = null;
+  }
+  sleepEndOfTrackId = null;
+  sleepMinutesState = minutes;
+  if (minutes > 0) {
+    sleepTimeoutHandle = setTimeout(() => {
+      sleepTimeoutHandle = null;
+      sleepMinutesState = 0;
+      const store = getGraceStore();
+      if (store.getSnapshot().audio.isPlaying) store.togglePlayPause();
+      notifySleep();
+    }, minutes * 60_000);
+  } else if (minutes < 0) {
+    sleepEndOfTrackId = getGraceStore().getSnapshot().currentTrack?.id ?? null;
+  }
+  notifySleep();
+}
+
+export function useSleepTimer(): number {
+  return useSyncExternalStore(
+    (cb) => {
+      sleepListeners.add(cb);
+      return () => sleepListeners.delete(cb);
+    },
+    () => sleepMinutesState,
+  );
+}
+
 export function getGraceStore(): GraceClientStore {
   if (storeInstance !== null) return storeInstance;
 
@@ -89,6 +327,22 @@ export function getGraceStore(): GraceClientStore {
       };
     },
     createWebSocket: createNitroWebSocket,
+  });
+
+  // Apply saved playback speed on startup.
+  graceAudio().setPlaybackSpeed(readStoredSpeed());
+
+  // Watch for end-of-song sleep timer trigger.
+  store.subscribe(() => {
+    if (sleepMinutesState < 0 && sleepEndOfTrackId !== null) {
+      const activeId = store.getSnapshot().currentTrack?.id ?? null;
+      if (activeId !== null && activeId !== sleepEndOfTrackId) {
+        sleepEndOfTrackId = null;
+        sleepMinutesState = 0;
+        if (store.getSnapshot().audio.isPlaying) store.togglePlayPause();
+        notifySleep();
+      }
+    }
   });
 
   // Handle grace://pair and grace://auth/callback deep links from Android intents.
@@ -120,7 +374,10 @@ export function getGraceStore(): GraceClientStore {
   });
 
   if (store.getSnapshot().connected) {
-    void store.syncAll();
+    void store.syncAll().then(() => {
+      const policy = readStoredOfflinePolicy();
+      if (policy !== "custom") void reconcileOfflinePolicy(policy);
+    });
     void store.connectLive();
   }
 
@@ -138,12 +395,24 @@ export function useGraceClock(demand: ClockSubscriberDemand): PlaybackClockSnaps
   return useSyncExternalStore(store.clock.subscribeClock(demand), store.getClockSnapshot);
 }
 
+const EDITION_HUES = [173, 232, 347, 222, 13, 6] as const;
+
+function generatedCoverHue(album: string, artist: string, title: string): number {
+  const input = `${album}\u0000${artist}\u0000${album.length === 0 ? title : ""}`;
+  let seed = 2166136261 | 0;
+  for (let i = 0; i < input.length; i++) {
+    seed = Math.imul(seed ^ input.charCodeAt(i), 16777619);
+  }
+  const idx = ((seed ^ (seed >>> 3)) >>> 0) % EDITION_HUES.length;
+  return EDITION_HUES[idx]!;
+}
+
 export function useActiveArtworkHue(): number | null {
   const store = getGraceStore();
   const state = useGraceState();
   const track = state.currentTrack;
   const coverUrl = store.getTrackCoverUrl(track, 128);
-  const fallbackHue = track ? hashCoverHue(`${track.artist}:${track.album}`) : null;
+  const fallbackHue = track ? generatedCoverHue(track.album, track.artist, track.title) : null;
   const [hue, setHue] = useState<number | null>(() => {
     if (coverUrl && hueCache.has(coverUrl)) return hueCache.get(coverUrl)!;
     return fallbackHue;
@@ -179,4 +448,30 @@ export function useActiveArtworkHue(): number | null {
   }, [coverUrl, fallbackHue, store]);
 
   return hue;
+}
+
+export function useActiveBlurredCover(): ImageLoader | null {
+  const store = getGraceStore();
+  const state = useGraceState();
+  const track = state.currentTrack;
+  if (!track) return null;
+  const coverUrl = store.getTrackCoverUrl(track, 128) ?? "";
+  const auth = store.api.getAuthHeader() ?? "";
+  const key = `${coverUrl}|${track.album}|${track.artist}|${track.album ? "" : track.title}`;
+  const cached = blurLoaderCache.get(key);
+  if (cached !== undefined) return cached;
+  if (blurLoaderCache.size >= 32) {
+    const first = blurLoaderCache.keys().next().value;
+    if (first !== undefined) {
+      blurLoaderCache.get(first)?.dispose();
+      blurLoaderCache.delete(first);
+    }
+  }
+  const loader = new ImageLoader(
+    () =>
+      gracePlatform().renderBlurredCover(coverUrl, auth, track.album, track.artist, track.title),
+    { allowCaching: true },
+  );
+  blurLoaderCache.set(key, loader);
+  return loader;
 }

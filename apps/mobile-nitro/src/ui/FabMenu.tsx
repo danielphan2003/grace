@@ -1,8 +1,8 @@
-// @effect-diagnostics globalTimers:off globalDate:off -- ticks short-code pairing countdown inside the Pair a device menu panel.
-import { useEffect, useState } from "react";
-import { formatDuration, type ReplayGainMode } from "@grace/client-runtime";
+// @effect-diagnostics globalTimers:off globalDate:off -- manages PairDevice countdown timer inside FabMenu.
+import { useEffect, useState, type ReactNode } from "react";
 import type { Track } from "@grace/contracts";
 import {
+  Image,
   ScrollView,
   ScrollViewContent,
   Text,
@@ -10,138 +10,295 @@ import {
   useSafeAreaInsets,
   View,
 } from "nitro-ui-renderer";
+import type { MenuPanel } from "../screens/CollectionScreen.tsx";
 import {
   getGraceStore,
-  LIBRARY_SORTS,
-  type LibrarySort,
+  OFFLINE_POLICIES,
+  setSleepTimer,
   useGraceState,
+  useSleepTimer,
+  type LibrarySort,
+  type OfflinePolicyId,
 } from "../state/graceStore.ts";
 import { Glass, Hairline } from "./Glass.tsx";
-import { M3EConnectedButtonGroup, M3EFab, M3EGroupedCard } from "./M3E.tsx";
+import { MaterialIcon, type MaterialIconName } from "./MaterialIcon.tsx";
 import { Pressable } from "./Pressable.tsx";
-import { RemoteImage } from "./RemoteImage.tsx";
-import type { GraceAppearancePref, GracePalette } from "./theme.ts";
-import type { MenuPanel } from "../screens/CollectionScreen.tsx";
+import { getQrCodeLoader, RemoteImage } from "./RemoteImage.tsx";
+import {
+  CONTROL_SIZE,
+  useScreenSize,
+  type GraceAppearancePref,
+  type GracePalette,
+} from "./theme.ts";
+import { formatClock } from "./WaveformSeekBar.tsx";
 
 declare function setInterval(callback: () => void, ms: number): unknown;
 declare function clearInterval(handle: unknown): void;
 
-function formatCountdown(remainingMs: number): string {
-  if (remainingMs <= 0) return "Expired";
-  const totalSec = Math.ceil(remainingMs / 1_000);
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${mins}:${String(secs).padStart(2, "0")}`;
-}
+const SPEED_STEPS = [0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2] as const;
+const SLEEP_OPTIONS: ReadonlyArray<{ readonly minutes: number; readonly label: string }> = [
+  { minutes: 0, label: "Off" },
+  { minutes: 15, label: "15m" },
+  { minutes: 30, label: "30m" },
+  { minutes: 45, label: "45m" },
+  { minutes: 60, label: "60m" },
+  { minutes: -1, label: "End" },
+];
 
 function MenuEntry({
-  palette,
-  icon,
   label,
-  value,
-  selected,
-  expandable,
-  expanded,
-  danger,
+  icon,
+  detail,
+  selected = false,
+  trailingChevron = false,
+  danger = false,
+  palette,
   onPress,
 }: {
-  readonly palette: GracePalette;
-  readonly icon?: string;
   readonly label: string;
-  readonly value?: string;
+  readonly icon?: MaterialIconName;
+  readonly detail?: string;
   readonly selected?: boolean;
-  readonly expandable?: boolean;
-  readonly expanded?: boolean;
+  readonly trailingChevron?: boolean;
   readonly danger?: boolean;
+  readonly palette: GracePalette;
   readonly onPress: () => void;
 }) {
+  const tint = danger ? palette.danger : selected ? palette.accent : palette.ink;
   return (
     <Pressable
       onPress={onPress}
       layout={{
         flexDirection: "row",
         alignItems: "center",
-        minHeight: 48,
+        minHeight: 46,
         paddingHorizontal: 10,
         paddingVertical: 8,
-        gap: 10,
+        gap: 13,
       }}
       style={{
-        background: selected ? palette.secondaryContainerSoft : undefined,
+        background: selected ? palette.primarySoft : undefined,
         cornerRadius: 14,
+        cornerCurve: "continuous",
       }}
     >
-      <View layout={{ width: 22, alignItems: "center" }}>
-        {icon ? (
-          <Text
-            fontSize={16}
-            color={danger ? palette.danger : selected ? palette.accent : palette.ink}
-          >
-            {icon}
-          </Text>
-        ) : null}
-      </View>
-      <Text
-        fontSize={15}
-        fontWeight="semibold"
-        color={danger ? palette.danger : palette.ink}
-        layout={{ flex: 1 }}
-        numberOfLines={1}
-      >
+      {icon ? (
+        <View layout={{ width: 24, alignItems: "center", justifyContent: "center" }}>
+          <MaterialIcon name={icon} size={20} color={tint} />
+        </View>
+      ) : (
+        <View layout={{ width: 24, alignItems: "center", justifyContent: "center" }}>
+          {selected ? <MaterialIcon name="check" size={18} color={palette.accent} /> : null}
+        </View>
+      )}
+      <Text fontSize={15} fontWeight="semibold" color={tint} numberOfLines={1} layout={{ flex: 1 }}>
         {label}
       </Text>
-      {value ? (
+      {detail ? (
         <Text fontSize={13} color={palette.quiet} numberOfLines={1}>
-          {value}
+          {detail}
         </Text>
       ) : null}
-      {expandable ? (
-        <Text fontSize={13} color={palette.quiet}>
-          {expanded ? "▴" : "▾"}
-        </Text>
+      {trailingChevron ? (
+        <MaterialIcon name="keyboard_arrow_down" size={18} color={palette.quiet} />
       ) : null}
     </Pressable>
   );
 }
 
-function ChoiceChips<T extends string>({
-  palette,
-  options,
-  selected,
-  onSelect,
-}: {
-  readonly palette: GracePalette;
-  readonly options: ReadonlyArray<{ readonly id: T; readonly label: string }>;
-  readonly selected: T;
-  readonly onSelect: (value: T) => void;
-}) {
+function PairDeviceContent({ palette }: { readonly palette: GracePalette }) {
+  const store = getGraceStore();
+  const [attempt, setAttempt] = useState(0);
+  const [issued, setIssued] = useState<{
+    readonly code: string;
+    readonly pairUri: string;
+    readonly expiresAtMs: number;
+  } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [failure, setFailure] = useState<string | null>(null);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- requests a fresh server pairing code and ticks countdown
+  useEffect(() => {
+    let cancelled = false;
+    setFailure(null);
+    setIssued(null);
+    void store.api
+      .createPairingCode()
+      .then((res) => {
+        if (cancelled) return;
+        setNowMs(Date.now());
+        setIssued({
+          code: res.code,
+          pairUri: res.pairUri,
+          expiresAtMs: res.expiresAtMs,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setFailure("Could not create a code. Check your connection.");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [attempt, store]);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- ticks 1-second expiration countdown for active pairing code
+  useEffect(() => {
+    if (!issued) return;
+    const handle = setInterval(() => {
+      const t = Date.now();
+      setNowMs(t);
+      if (t >= issued.expiresAtMs) {
+        setIssued(null);
+        setFailure("Code expired");
+      }
+    }, 1000);
+    return () => clearInterval(handle);
+  }, [issued]);
+
+  if (failure) {
+    return (
+      <View layout={{ alignItems: "center", gap: 12, paddingVertical: 14 }}>
+        <Text fontSize={14} color={palette.quiet} textAlign="center">
+          {failure}
+        </Text>
+        <Pressable
+          onPress={() => setAttempt((n) => n + 1)}
+          layout={{ paddingHorizontal: 18, paddingVertical: 10 }}
+          style={{ background: palette.tint, cornerRadius: 14 }}
+        >
+          <Text fontSize={14} fontWeight="bold" color={palette.onPrimary}>
+            Get a new code
+          </Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  if (!issued) {
+    return (
+      <View layout={{ alignItems: "center", paddingVertical: 20 }}>
+        <Text fontSize={14} color={palette.quiet}>
+          Creating pairing code...
+        </Text>
+      </View>
+    );
+  }
+
+  const remainingMs = Math.max(0, issued.expiresAtMs - nowMs);
+  const qrLoader = getQrCodeLoader(issued.pairUri);
+
   return (
-    <View
-      layout={{
-        paddingLeft: 32,
-        paddingRight: 10,
-        paddingTop: 4,
-        paddingBottom: 8,
-      }}
-    >
-      <M3EConnectedButtonGroup
-        palette={palette}
-        options={options}
-        selected={selected}
-        size="small"
-        onSelect={onSelect}
-      />
+    <View layout={{ alignItems: "center", gap: 12, paddingHorizontal: 8, paddingVertical: 6 }}>
+      <Text fontSize={13} lineHeight={19} color={palette.quiet} textAlign="center">
+        Scan with your new device or enter this code in Grace. Only share it with a device you
+        trust.
+      </Text>
+      <View
+        layout={{ padding: 12, alignItems: "center", justifyContent: "center" }}
+        style={{ background: "#FFFFFF", cornerRadius: 18, cornerCurve: "continuous" }}
+      >
+        <Image image={qrLoader} resizeMode="contain" layout={{ width: 188, height: 188 }} />
+      </View>
+      <View
+        layout={{ paddingHorizontal: 18, paddingVertical: 8 }}
+        style={{ background: palette.panelSoft, cornerRadius: 12 }}
+      >
+        <Text fontSize={18} fontWeight="bold" color={palette.ink} textAlign="center">
+          {issued.code}
+        </Text>
+      </View>
+      <Text fontSize={12} color={palette.quiet}>
+        Expires in {formatClock(remainingMs + 999)}
+      </Text>
     </View>
   );
 }
 
+function ListeningStatsContent({ palette }: { readonly palette: GracePalette }) {
+  const state = useGraceState();
+  const totalSongs = state.stats?.trackCount ?? state.tracks.length;
+  const totalAlbums = state.stats?.albumCount ?? new Set(state.tracks.map((t) => t.album)).size;
+  const totalArtists = state.stats?.artistCount ?? new Set(state.tracks.map((t) => t.artist)).size;
+  const totalHours = Math.round(
+    state.tracks.reduce((sum, t) => sum + Math.max(0, t.durationMs), 0) / 3_600_000,
+  );
+
+  const cards = [
+    { label: "Songs", value: String(totalSongs) },
+    { label: "Albums", value: String(totalAlbums) },
+    { label: "Artists", value: String(totalArtists) },
+    { label: "Favorites", value: String(state.favoriteIds.size) },
+  ];
+
+  return (
+    <View layout={{ gap: 12, paddingTop: 4 }}>
+      <View layout={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        {cards.map((c) => (
+          <View
+            key={c.label}
+            layout={{ width: "47%", padding: 12, gap: 3 }}
+            style={{ background: palette.panelSoft, cornerRadius: 14, cornerCurve: "continuous" }}
+          >
+            <Text fontSize={20} fontWeight="bold" color={palette.ink}>
+              {c.value}
+            </Text>
+            <Text fontSize={12} color={palette.quiet}>
+              {c.label}
+            </Text>
+          </View>
+        ))}
+      </View>
+      <Text fontSize={12} color={palette.quiet} textAlign="center">
+        {totalHours > 0
+          ? `${totalHours} hours in library`
+          : `${state.pinnedTrackIds.size} saved offline`}
+      </Text>
+    </View>
+  );
+}
+
+function MenuBodyContainer({
+  scrollable,
+  maxHeight,
+  children,
+}: {
+  readonly scrollable: boolean;
+  readonly maxHeight: number;
+  readonly children: ReactNode;
+}) {
+  if (scrollable) {
+    return (
+      <ScrollView
+        layout={{ flex: 0, flexGrow: 0, width: "100%", height: maxHeight, overflow: "scroll" }}
+        showsVerticalScrollIndicator={false}
+      >
+        <ScrollViewContent layout={{ width: "100%", gap: 2, paddingBottom: 4 }}>
+          {children}
+        </ScrollViewContent>
+      </ScrollView>
+    );
+  }
+  return <View layout={{ width: "100%", gap: 2, paddingBottom: 4 }}>{children}</View>;
+}
+
+/**
+ * Exact floating Glass popover menu matching Jetpack Compose `FabMenu` (`Menus.kt`):
+ * 05-menu-sort.png (210dp TopEnd), 10-menu-playback.png (308dp TopEnd),
+ * 13-menu-track.png (308dp CenterEnd), plus OfflinePolicy, Stats, Pair, Memory.
+ */
 export function FabMenu({
   panel,
   palette,
   sort,
   appearance,
+  offlinePolicy,
+  speed,
+  cellularLossless,
   onSelectSort,
   onSelectAppearance,
+  onSelectOfflinePolicy,
+  onChangeSpeed,
+  onToggleCellularLossless,
   onShowPanel,
   onOpenAlbum,
   onOpenArtist,
@@ -151,103 +308,95 @@ export function FabMenu({
   readonly palette: GracePalette;
   readonly sort: LibrarySort;
   readonly appearance: GraceAppearancePref;
-  readonly onSelectSort: (sort: LibrarySort) => void;
-  readonly onSelectAppearance: (appearance: GraceAppearancePref) => void;
-  readonly onShowPanel: (panel: MenuPanel) => void;
+  readonly offlinePolicy: OfflinePolicyId;
+  readonly speed: number;
+  readonly cellularLossless: boolean;
+  readonly onSelectSort: (next: LibrarySort) => void;
+  readonly onSelectAppearance: (next: GraceAppearancePref) => void;
+  readonly onSelectOfflinePolicy: (next: OfflinePolicyId) => void;
+  readonly onChangeSpeed: (next: number) => void;
+  readonly onToggleCellularLossless: () => void;
+  readonly onShowPanel: (next: MenuPanel) => void;
   readonly onOpenAlbum: (album: string, artist: string, seed: Track) => void;
   readonly onOpenArtist: (artist: string) => void;
   readonly onDismiss: () => void;
 }) {
   const store = getGraceStore();
   const state = useGraceState();
+  const sleepMinutes = useSleepTimer();
   const insets = useSafeAreaInsets();
-
-  const [expandedSection, setExpandedSection] = useState<string>("");
-  const [rescanning, setRescanning] = useState(false);
-  const [cacheCleared, setCacheCleared] = useState(false);
-
-  // Pair panel state (both Jellyfin Quick Connect approval and short pairing code generation)
-  const [approveInput, setApproveInput] = useState("");
-  const [pairBusy, setPairBusy] = useState(false);
-  const [pairError, setPairError] = useState<string | null>(null);
-  const [pairNotice, setPairNotice] = useState<string | null>(null);
-  const [issuedCode, setIssuedCode] = useState<{
-    readonly code: string;
-    readonly expiresAtMs: number;
-  } | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  // Memory panel state
+  const screen = useScreenSize();
+  const [showMore, setShowMore] = useState(false);
+  const [showReplayGain, setShowReplayGain] = useState(false);
+  const [showSleep, setShowSleep] = useState(false);
+  const [showAppearance, setShowAppearance] = useState(false);
   const [memoryPlace, setMemoryPlace] = useState("");
   const [memoryNote, setMemoryNote] = useState("");
   const [savingMemory, setSavingMemory] = useState(false);
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- ticks countdown for issued short pairing code
-  useEffect(() => {
-    if (!issuedCode) return;
-    const timer = setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => clearInterval(timer);
-  }, [issuedCode]);
+  const authHeader = store.api.getAuthHeader();
+  const topPad = Math.max(insets.top + 10, 32);
+  const bottomPad = Math.max(insets.bottom + 14, 24);
 
   const title =
     panel.kind === "sort"
       ? "Sort library"
       : panel.kind === "playback"
         ? "Playback"
-        : panel.kind === "pair"
-          ? "Pair a device"
-          : panel.kind === "track"
-            ? "Track actions"
-            : panel.kind === "memory"
-              ? "Save memory"
-              : "Audio source";
+        : panel.kind === "offlinePolicy"
+          ? "Offline downloads"
+          : panel.kind === "stats"
+            ? "Listening stats"
+            : panel.kind === "pair"
+              ? "Pair a device"
+              : panel.kind === "track"
+                ? "Track actions"
+                : "Save memory";
 
-  const panelHeight =
-    panel.kind === "sort"
-      ? 380
-      : panel.kind === "pair"
-        ? 410
-        : panel.kind === "memory"
-          ? 390
-          : panel.kind === "audioSource"
-            ? 380
-            : 520;
+  const width =
+    panel.kind === "sort" ? 216 : panel.kind === "pair" || panel.kind === "stats" ? 344 : 308;
 
-  const authHeader = store.api.getAuthHeader();
-  const issuedRemaining = issuedCode ? Math.max(0, issuedCode.expiresAtMs - nowMs) : 0;
-  const issuedExpired = issuedCode !== null && issuedRemaining <= 0;
+  const isCentered = panel.kind === "pair" || panel.kind === "stats";
+  const isVerticalCenter = panel.kind === "track" || panel.kind === "memory";
+  const maxBodyHeight = Math.max(280, screen.height - topPad - bottomPad - 120);
+  const needsScroll =
+    (panel.kind === "playback" &&
+      (showMore || showReplayGain || showSleep || showAppearance || maxBodyHeight < 520)) ||
+    (panel.kind === "track" && maxBodyHeight < 480);
 
-  const handleApproveCode = async () => {
-    const trimmed = approveInput.trim();
-    if (!trimmed) return;
-    setPairBusy(true);
-    setPairError(null);
-    setPairNotice(null);
-    try {
-      const res = await store.api.approveDeviceCode(trimmed);
-      setApproveInput("");
-      setPairNotice(`Approved ${res.label}.`);
-    } catch (err) {
-      setPairError(err instanceof Error ? err.message : "Could not approve code.");
-    } finally {
-      setPairBusy(false);
+  let speedIdx = 2;
+  for (let i = 0; i < SPEED_STEPS.length; i++) {
+    if (Math.abs(SPEED_STEPS[i]! - speed) < Math.abs(SPEED_STEPS[speedIdx]! - speed)) {
+      speedIdx = i;
     }
-  };
+  }
+  const speedLabel = `${Number(speed.toFixed(2))}×`;
+  const policyLabel = OFFLINE_POLICIES.find((p) => p.id === offlinePolicy)?.label ?? "Custom";
+  const sleepLabel = SLEEP_OPTIONS.find((s) => s.minutes === sleepMinutes)?.label ?? "Off";
+  const appearanceLabel =
+    appearance === "dark" ? "Dark" : appearance === "light" ? "Light" : "System";
 
-  const handleIssueShortCode = async () => {
-    setPairBusy(true);
-    setPairError(null);
-    setPairNotice(null);
-    try {
-      const created = await store.api.createPairingCode();
-      setNowMs(Date.now());
-      setIssuedCode({ code: created.code, expiresAtMs: created.expiresAtMs });
-    } catch (err) {
-      setPairError(err instanceof Error ? err.message : "Could not create pairing code.");
-    } finally {
-      setPairBusy(false);
-    }
-  };
+  const activeTrack = state.currentTrack;
+  const rgDetail =
+    state.replayGainMode === "off"
+      ? "Off"
+      : state.replayGainMode === "album"
+        ? activeTrack?.replayGainAlbumDb !== undefined
+          ? `Album ${activeTrack.replayGainAlbumDb.toFixed(1)} dB`
+          : "Album"
+        : activeTrack?.replayGainTrackDb !== undefined
+          ? `Track ${activeTrack.replayGainTrackDb.toFixed(1)} dB`
+          : "Track";
+
+  const audioMeta = activeTrack
+    ? [
+        activeTrack.codec.toUpperCase(),
+        activeTrack.bitDepth ? `${activeTrack.bitDepth} bit` : null,
+        activeTrack.sampleRateHz ? `${(activeTrack.sampleRateHz / 1000).toFixed(1)} kHz` : null,
+      ]
+        .filter((x): x is string => x !== null)
+        .join(" · ")
+    : "FLAC lossless";
 
   return (
     <View
@@ -257,726 +406,637 @@ export function FabMenu({
         left: 0,
         right: 0,
         bottom: 0,
+        justifyContent: isVerticalCenter ? "center" : "flex-start",
+        alignItems: isCentered ? "center" : "flex-end",
+        paddingTop: topPad,
+        paddingBottom: bottomPad,
+        paddingHorizontal: 14,
       }}
     >
-      {/* Dimming scrim matching Menus.kt */}
+      {/* Dimmed scrim tapping outside dismisses */}
       <Pressable
         onPress={onDismiss}
         layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
         style={{ background: palette.scrim }}
       />
 
-      {/* Floating Glass Panel matching Menus.kt FabMenu */}
-      <View
+      <Glass
+        palette={palette}
+        radius={28}
+        strong
         layout={{
-          position: "absolute",
-          top: Math.max(20, insets.top + 14),
-          left: panel.kind === "sort" ? 80 : 16,
-          right: 16,
-          height: panelHeight,
+          width,
+          padding: 16,
         }}
       >
-        <Glass palette={palette} radius={26} strong layout={{ flex: 1, padding: 12 }}>
-          {/* Header with bold title + primary circular Close button */}
-          <View
-            layout={{
-              flexDirection: "row",
-              alignItems: "center",
-              paddingLeft: 10,
-              paddingBottom: 10,
-              gap: 8,
-            }}
+        {/* Popover header with exact 48dp circular primary Glass Close button */}
+        <View
+          layout={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingLeft: 8,
+            paddingBottom: 10,
+          }}
+        >
+          <Text fontSize={21} fontWeight="bold" color={palette.ink} numberOfLines={1}>
+            {title}
+          </Text>
+          <Glass
+            palette={palette}
+            radius={24}
+            primary
+            elevated={false}
+            layout={{ width: CONTROL_SIZE, height: CONTROL_SIZE }}
           >
-            <Text fontSize={22} fontWeight="bold" color={palette.ink} layout={{ flex: 1 }}>
-              {title}
-            </Text>
-            <M3EFab
-              palette={palette}
-              icon="✕"
-              size={44}
-              iconSize={16}
-              radius={16}
+            <Pressable
               onPress={onDismiss}
-            />
-          </View>
+              layout={{ flex: 1, alignItems: "center", justifyContent: "center" }}
+            >
+              <MaterialIcon name="close" size={22} color={palette.onPrimary} />
+            </Pressable>
+          </Glass>
+        </View>
 
-          <Hairline palette={palette} marginHorizontal={4} />
-
-          <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator={false}>
-            <ScrollViewContent layout={{ paddingTop: 6, paddingBottom: 12, gap: 2 }}>
-              {/* Sort Panel with M3E Grouped Cards */}
-              {panel.kind === "sort" ? (
-                <View layout={{ gap: 3 }}>
-                  <Text
-                    fontSize={12}
-                    fontWeight="semibold"
-                    color={palette.quiet}
-                    layout={{ paddingHorizontal: 10, paddingTop: 6, paddingBottom: 4 }}
-                  >
-                    Date added
+        <MenuBodyContainer scrollable={needsScroll} maxHeight={maxBodyHeight}>
+          {panel.kind === "sort" ? (
+            <View layout={{ gap: 2 }}>
+              <Text
+                fontSize={12}
+                fontWeight="semibold"
+                color={palette.quiet}
+                layout={{ paddingHorizontal: 10, paddingTop: 4, paddingBottom: 4 }}
+              >
+                Date added
+              </Text>
+              {(["Newest", "Oldest"] as ReadonlyArray<LibrarySort>).map((option) => (
+                <MenuEntry
+                  key={option}
+                  label={option}
+                  selected={sort === option}
+                  palette={palette}
+                  onPress={() => {
+                    onSelectSort(option);
+                    onDismiss();
+                  }}
+                />
+              ))}
+              <Hairline palette={palette} marginHorizontal={10} marginVertical={6} />
+              <Text
+                fontSize={12}
+                fontWeight="semibold"
+                color={palette.quiet}
+                layout={{ paddingHorizontal: 10, paddingTop: 2, paddingBottom: 4 }}
+              >
+                A to Z
+              </Text>
+              {(["Title", "Artist"] as ReadonlyArray<LibrarySort>).map((option) => (
+                <MenuEntry
+                  key={option}
+                  label={option}
+                  selected={sort === option}
+                  palette={palette}
+                  onPress={() => {
+                    onSelectSort(option);
+                    onDismiss();
+                  }}
+                />
+              ))}
+            </View>
+          ) : panel.kind === "playback" ? (
+            <View layout={{ gap: 2 }}>
+              {/* System audio header row */}
+              <View
+                layout={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 13,
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                }}
+              >
+                <MaterialIcon name="headphones" size={20} color={palette.ink} />
+                <View layout={{ flex: 1, gap: 2 }}>
+                  <Text fontSize={15} fontWeight="semibold" color={palette.ink}>
+                    System audio
                   </Text>
-                  {LIBRARY_SORTS.slice(0, 2).map((item, idx) => (
-                    <M3EGroupedCard
-                      key={item}
-                      palette={palette}
-                      position={idx === 0 ? "first" : "last"}
-                      selected={sort === item}
-                    >
-                      <MenuEntry
-                        palette={palette}
-                        icon={sort === item ? "✓" : undefined}
-                        label={item}
-                        selected={sort === item}
-                        onPress={() => {
-                          onSelectSort(item);
-                          onDismiss();
-                        }}
-                      />
-                    </M3EGroupedCard>
-                  ))}
-                  <Text
-                    fontSize={12}
-                    fontWeight="semibold"
-                    color={palette.quiet}
-                    layout={{ paddingHorizontal: 10, paddingTop: 10, paddingBottom: 4 }}
-                  >
-                    A to Z
+                  <Text fontSize={12} color={palette.quiet} numberOfLines={1}>
+                    {audioMeta}
                   </Text>
-                  {LIBRARY_SORTS.slice(2).map((item, idx) => (
-                    <M3EGroupedCard
-                      key={item}
-                      palette={palette}
-                      position={idx === 0 ? "first" : "last"}
-                      selected={sort === item}
-                    >
-                      <MenuEntry
-                        palette={palette}
-                        icon={sort === item ? "✓" : undefined}
-                        label={item}
-                        selected={sort === item}
-                        onPress={() => {
-                          onSelectSort(item);
-                          onDismiss();
-                        }}
-                      />
-                    </M3EGroupedCard>
-                  ))}
                 </View>
-              ) : panel.kind === "playback" ? (
-                /* Playback Settings Panel matching Menus.kt PlaybackOptions */
-                <>
-                  <View
+              </View>
+
+              <Hairline palette={palette} marginHorizontal={10} marginVertical={4} />
+
+              {/* Speed row (- 1x +) */}
+              <View
+                layout={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  minHeight: 46,
+                  paddingHorizontal: 10,
+                  gap: 13,
+                }}
+              >
+                <MaterialIcon name="speed" size={20} color={palette.ink} />
+                <Text fontSize={15} fontWeight="semibold" color={palette.ink} layout={{ flex: 1 }}>
+                  Speed
+                </Text>
+                <View layout={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Pressable
+                    disabled={speedIdx <= 0}
+                    onPress={() => onChangeSpeed(SPEED_STEPS[Math.max(0, speedIdx - 1)]!)}
                     layout={{
-                      flexDirection: "row",
+                      width: 32,
+                      height: 32,
                       alignItems: "center",
-                      padding: 10,
-                      gap: 10,
+                      justifyContent: "center",
                     }}
+                    style={{ opacity: speedIdx <= 0 ? 0.35 : 1 }}
                   >
-                    <Text fontSize={18} color={palette.ink}>
-                      ♫
-                    </Text>
-                    <View layout={{ flex: 1, gap: 2 }}>
-                      <Text fontSize={15} fontWeight="semibold" color={palette.ink}>
-                        System audio
-                      </Text>
-                      <Text fontSize={12} color={palette.quiet} numberOfLines={1}>
-                        {state.currentTrack
-                          ? `${state.currentTrack.codec.toUpperCase()} · ${state.currentTrack.title}`
-                          : "No track selected"}
-                      </Text>
-                    </View>
-                  </View>
-
-                  <Hairline palette={palette} marginVertical={4} />
-
-                  <MenuEntry
-                    palette={palette}
-                    icon="≋"
-                    label="ReplayGain"
-                    value={
-                      state.replayGainMode.charAt(0).toUpperCase() + state.replayGainMode.slice(1)
-                    }
-                    expandable
-                    expanded={expandedSection === "gain"}
-                    onPress={() => setExpandedSection((prev) => (prev === "gain" ? "" : "gain"))}
-                  />
-                  {expandedSection === "gain" ? (
-                    <ChoiceChips<ReplayGainMode>
-                      palette={palette}
-                      selected={state.replayGainMode}
-                      options={[
-                        { id: "off", label: "Off" },
-                        { id: "track", label: "Track" },
-                        { id: "album", label: "Album" },
-                      ]}
-                      onSelect={(mode) => {
-                        store.setReplayGainMode(mode);
-                        setExpandedSection("");
-                      }}
-                    />
-                  ) : null}
-
-                  <MenuEntry
-                    palette={palette}
-                    icon="◐"
-                    label="Appearance"
-                    value={appearance.charAt(0).toUpperCase() + appearance.slice(1)}
-                    expandable
-                    expanded={expandedSection === "appearance"}
+                    <MaterialIcon name="remove" size={18} color={palette.ink} />
+                  </Pressable>
+                  <Text fontSize={14} fontWeight="semibold" color={palette.ink}>
+                    {speedLabel}
+                  </Text>
+                  <Pressable
+                    disabled={speedIdx >= SPEED_STEPS.length - 1}
                     onPress={() =>
-                      setExpandedSection((prev) => (prev === "appearance" ? "" : "appearance"))
+                      onChangeSpeed(SPEED_STEPS[Math.min(SPEED_STEPS.length - 1, speedIdx + 1)]!)
                     }
-                  />
-                  {expandedSection === "appearance" ? (
-                    <ChoiceChips<GraceAppearancePref>
-                      palette={palette}
-                      selected={appearance}
-                      options={[
-                        { id: "system", label: "System" },
-                        { id: "light", label: "Light" },
-                        { id: "dark", label: "Dark" },
-                      ]}
-                      onSelect={(pref) => {
-                        onSelectAppearance(pref);
-                        setExpandedSection("");
+                    layout={{
+                      width: 32,
+                      height: 32,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                    style={{ opacity: speedIdx >= SPEED_STEPS.length - 1 ? 0.35 : 1 }}
+                  >
+                    <MaterialIcon name="add" size={18} color={palette.ink} />
+                  </Pressable>
+                </View>
+              </View>
+
+              {/* ReplayGain */}
+              <MenuEntry
+                label="ReplayGain"
+                icon="graphic_eq"
+                detail={rgDetail}
+                trailingChevron
+                palette={palette}
+                onPress={() => setShowReplayGain((v) => !v)}
+              />
+              {showReplayGain ? (
+                <View
+                  layout={{
+                    flexDirection: "row",
+                    gap: 6,
+                    paddingHorizontal: 10,
+                    paddingBottom: 6,
+                  }}
+                >
+                  {(["off", "track", "album"] as const).map((mode) => (
+                    <Pressable
+                      key={mode}
+                      onPress={() => {
+                        store.setReplayGainMode(mode);
+                        setShowReplayGain(false);
                       }}
-                    />
-                  ) : null}
-
-                  <MenuEntry
-                    palette={palette}
-                    icon="⊞"
-                    label="Pair a device"
-                    onPress={() => onShowPanel({ kind: "pair" })}
-                  />
-
-                  <Hairline palette={palette} marginVertical={4} />
-
-                  <MenuEntry
-                    palette={palette}
-                    icon="≡"
-                    label="More settings"
-                    expandable
-                    expanded={expandedSection === "more"}
-                    onPress={() => setExpandedSection((prev) => (prev === "more" ? "" : "more"))}
-                  />
-                  {expandedSection === "more" ? (
-                    <View layout={{ gap: 2 }}>
-                      <MenuEntry
-                        palette={palette}
-                        icon="♪"
-                        label="Lyrics timing"
-                        value={`${state.lyricsOffsetMs} ms`}
-                        onPress={() => store.setLyricsOffsetMs(0)}
-                      />
-                      <View
-                        layout={{
-                          flexDirection: "row",
-                          justifyContent: "center",
-                          gap: 12,
-                          paddingBottom: 6,
-                        }}
-                      >
-                        <Pressable
-                          onPress={() => store.setLyricsOffsetMs(state.lyricsOffsetMs - 100)}
-                          layout={{ paddingHorizontal: 14, paddingVertical: 8 }}
-                          style={{ background: palette.base, cornerRadius: 12 }}
-                        >
-                          <Text fontSize={13} fontWeight="semibold" color={palette.ink}>
-                            -100 ms
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          onPress={() => store.setLyricsOffsetMs(state.lyricsOffsetMs + 100)}
-                          layout={{ paddingHorizontal: 14, paddingVertical: 8 }}
-                          style={{ background: palette.base, cornerRadius: 12 }}
-                        >
-                          <Text fontSize={13} fontWeight="semibold" color={palette.ink}>
-                            +100 ms
-                          </Text>
-                        </Pressable>
-                      </View>
-
-                      <MenuEntry
-                        palette={palette}
-                        icon="↓"
-                        label={cacheCleared ? "Offline pins cleared" : "Clear offline pins"}
-                        value={`${state.pinnedTrackIds.size} pinned`}
-                        onPress={() => {
-                          void store.clearOfflinePins();
-                          setCacheCleared(true);
-                        }}
-                      />
-
-                      {state.queue.length > 0 ? (
-                        <MenuEntry
-                          palette={palette}
-                          icon="✕"
-                          label="Clear queue"
-                          value={`${state.queue.length} queued`}
-                          onPress={() => store.clearQueue()}
-                        />
-                      ) : null}
-
+                      layout={{
+                        flex: 1,
+                        height: 34,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                      style={{
+                        background:
+                          state.replayGainMode === mode ? palette.tint : palette.panelSoft,
+                        cornerRadius: 12,
+                      }}
+                    >
                       <Text
                         fontSize={12}
-                        color={palette.quiet}
-                        layout={{ paddingHorizontal: 12, paddingTop: 6 }}
+                        fontWeight="semibold"
+                        color={state.replayGainMode === mode ? palette.onPrimary : palette.ink}
                       >
-                        {state.serverUrl}
+                        {mode === "off" ? "Off" : mode === "track" ? "Track" : "Album"}
                       </Text>
-
-                      <MenuEntry
-                        palette={palette}
-                        icon="↻"
-                        label={state.syncStatus === "syncing" ? "Syncing..." : "Sync now"}
-                        value={`${state.tracks.length} songs`}
-                        onPress={() => {
-                          if (state.syncStatus !== "syncing") void store.syncAll();
-                        }}
-                      />
-
-                      <MenuEntry
-                        palette={palette}
-                        icon="◎"
-                        label={rescanning ? "Scanning server..." : "Rescan library"}
-                        onPress={() => {
-                          if (rescanning) return;
-                          setRescanning(true);
-                          void store.api
-                            .triggerScan()
-                            .then(() => store.syncAll())
-                            .finally(() => setRescanning(false));
-                        }}
-                      />
-
-                      <MenuEntry
-                        palette={palette}
-                        icon="⎋"
-                        label="Sign out"
-                        danger
-                        onPress={() => {
-                          onDismiss();
-                          store.disconnect();
-                        }}
-                      />
-                    </View>
-                  ) : null}
-                </>
-              ) : panel.kind === "pair" ? (
-                /* Pair a device Panel: Approve Jellyfin Quick Connect code OR create short code */
-                <View layout={{ paddingHorizontal: 8, paddingVertical: 6, gap: 14 }}>
-                  <View layout={{ gap: 8 }}>
-                    <Text fontSize={14} fontWeight="bold" color={palette.ink}>
-                      Approve a device code
-                    </Text>
-                    <Text fontSize={13} color={palette.quiet}>
-                      Enter the 6-character code shown on a new Grace device.
-                    </Text>
-                    <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                      <View
-                        layout={{
-                          flex: 1,
-                          paddingHorizontal: 12,
-                          paddingVertical: 2,
-                          borderWidth: 1,
-                        }}
-                        style={{
-                          background: palette.base,
-                          cornerRadius: 14,
-                          cornerCurve: "continuous",
-                          borderColor: palette.outline,
-                        }}
-                      >
-                        <TextInput
-                          defaultValue={approveInput}
-                          onTextChanged={(e) => setApproveInput(e.text.toUpperCase())}
-                          placeholder="A7K-92M"
-                          layout={{ width: "100%", height: 40 }}
-                          style={{ background: "#00000000" }}
-                        />
-                      </View>
-                      <Pressable
-                        disabled={pairBusy || approveInput.trim().length < 6}
-                        onPress={() => void handleApproveCode()}
-                        layout={{
-                          height: 44,
-                          paddingHorizontal: 16,
-                          alignItems: "center",
-                          justifyContent: "center",
-                        }}
-                        style={{
-                          background: palette.tint,
-                          cornerRadius: 14,
-                          opacity: pairBusy || approveInput.trim().length < 6 ? 0.5 : 1,
-                        }}
-                      >
-                        <Text fontSize={14} fontWeight="bold" color={palette.onPrimary}>
-                          Approve
-                        </Text>
-                      </Pressable>
-                    </View>
-                    {pairNotice ? (
-                      <Text fontSize={13} fontWeight="semibold" color={palette.accent}>
-                        {pairNotice}
-                      </Text>
-                    ) : null}
-                  </View>
-
-                  <Hairline palette={palette} />
-
-                  <View layout={{ gap: 8 }}>
-                    <Text fontSize={14} fontWeight="bold" color={palette.ink}>
-                      Create a short pairing code
-                    </Text>
-                    {issuedCode && !issuedExpired ? (
-                      <View
-                        layout={{ alignItems: "center", gap: 6, padding: 14, borderWidth: 1 }}
-                        style={{
-                          background: palette.base,
-                          cornerRadius: 16,
-                          cornerCurve: "continuous",
-                          borderColor: palette.outline,
-                        }}
-                      >
-                        <Text fontSize={30} fontWeight="bold" color={palette.accent}>
-                          {issuedCode.code}
-                        </Text>
-                        <Text fontSize={12} color={palette.quiet}>
-                          {`Expires in ${formatCountdown(issuedRemaining)}`}
-                        </Text>
-                      </View>
-                    ) : (
-                      <Pressable
-                        disabled={pairBusy}
-                        onPress={() => void handleIssueShortCode()}
-                        layout={{
-                          height: 46,
-                          alignItems: "center",
-                          justifyContent: "center",
-                        }}
-                        style={{
-                          background: palette.secondaryContainer,
-                          cornerRadius: 16,
-                        }}
-                      >
-                        <Text
-                          fontSize={14}
-                          fontWeight="semibold"
-                          color={palette.onSecondaryContainer}
-                        >
-                          {pairBusy
-                            ? "Creating code..."
-                            : issuedExpired
-                              ? "Get a new code"
-                              : "Generate 6-character code"}
-                        </Text>
-                      </Pressable>
-                    )}
-                  </View>
-
-                  {pairError ? (
-                    <Text fontSize={13} color={palette.danger}>
-                      {pairError}
-                    </Text>
-                  ) : null}
+                    </Pressable>
+                  ))}
                 </View>
-              ) : panel.kind === "track" ? (
-                /* Track Options Panel matching Menus.kt TrackOptions */
-                <>
-                  <View
+              ) : null}
+
+              {/* Sleep timer */}
+              <MenuEntry
+                label="Sleep timer"
+                icon="bedtime"
+                detail={sleepLabel}
+                trailingChevron
+                palette={palette}
+                onPress={() => setShowSleep((v) => !v)}
+              />
+              {showSleep ? (
+                <View
+                  layout={{
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    gap: 6,
+                    paddingHorizontal: 10,
+                    paddingBottom: 6,
+                  }}
+                >
+                  {SLEEP_OPTIONS.map((opt) => (
+                    <Pressable
+                      key={opt.label}
+                      onPress={() => {
+                        setSleepTimer(opt.minutes);
+                        setShowSleep(false);
+                      }}
+                      layout={{
+                        paddingHorizontal: 11,
+                        height: 32,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                      style={{
+                        background: sleepMinutes === opt.minutes ? palette.tint : palette.panelSoft,
+                        cornerRadius: 12,
+                      }}
+                    >
+                      <Text
+                        fontSize={12}
+                        fontWeight="semibold"
+                        color={sleepMinutes === opt.minutes ? palette.onPrimary : palette.ink}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              ) : null}
+
+              {/* Cellular lossless */}
+              <MenuEntry
+                label="Cellular lossless"
+                icon="signal_cellular_alt"
+                detail={cellularLossless ? "On" : "Off"}
+                selected={cellularLossless}
+                palette={palette}
+                onPress={onToggleCellularLossless}
+              />
+
+              {/* Offline downloads */}
+              <MenuEntry
+                label="Offline downloads"
+                icon="offline_pin"
+                detail={policyLabel}
+                palette={palette}
+                onPress={() => onShowPanel({ kind: "offlinePolicy" })}
+              />
+
+              {/* Appearance */}
+              <MenuEntry
+                label="Appearance"
+                icon="contrast"
+                detail={appearanceLabel}
+                trailingChevron
+                palette={palette}
+                onPress={() => setShowAppearance((v) => !v)}
+              />
+              {showAppearance ? (
+                <View
+                  layout={{
+                    flexDirection: "row",
+                    gap: 6,
+                    paddingHorizontal: 10,
+                    paddingBottom: 6,
+                  }}
+                >
+                  {(["system", "dark", "light"] as const).map((pref) => (
+                    <Pressable
+                      key={pref}
+                      onPress={() => {
+                        onSelectAppearance(pref);
+                        setShowAppearance(false);
+                      }}
+                      layout={{
+                        flex: 1,
+                        height: 34,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                      style={{
+                        background: appearance === pref ? palette.tint : palette.panelSoft,
+                        cornerRadius: 12,
+                      }}
+                    >
+                      <Text
+                        fontSize={12}
+                        fontWeight="semibold"
+                        color={appearance === pref ? palette.onPrimary : palette.ink}
+                      >
+                        {pref === "system" ? "System" : pref === "dark" ? "Dark" : "Light"}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              ) : null}
+
+              {/* Listening stats */}
+              <MenuEntry
+                label="Listening stats"
+                icon="bar_chart"
+                palette={palette}
+                onPress={() => onShowPanel({ kind: "stats" })}
+              />
+
+              {/* Pair a device */}
+              <MenuEntry
+                label="Pair a device"
+                icon="qr_code_2"
+                palette={palette}
+                onPress={() => onShowPanel({ kind: "pair" })}
+              />
+
+              <Hairline palette={palette} marginHorizontal={10} marginVertical={4} />
+
+              {/* More settings */}
+              <MenuEntry
+                label="More settings"
+                icon="tune"
+                trailingChevron
+                palette={palette}
+                onPress={() => setShowMore((v) => !v)}
+              />
+
+              {showMore ? (
+                <View layout={{ gap: 2 }}>
+                  <MenuEntry
+                    label="Refresh library"
+                    icon="sync"
+                    palette={palette}
+                    onPress={() => {
+                      onDismiss();
+                      void store.api
+                        .triggerScan()
+                        .then(() => store.syncAll())
+                        .catch(() => store.syncAll());
+                    }}
+                  />
+                  <MenuEntry
+                    label="Clear offline downloads"
+                    icon="cleaning_services"
+                    detail={`${state.pinnedTrackIds.size}`}
+                    palette={palette}
+                    onPress={() => {
+                      onDismiss();
+                      void store.clearOfflinePins();
+                    }}
+                  />
+                  <MenuEntry
+                    label="Sign out"
+                    icon="logout"
+                    danger
+                    palette={palette}
+                    onPress={() => {
+                      onDismiss();
+                      store.disconnect();
+                    }}
+                  />
+                </View>
+              ) : null}
+            </View>
+          ) : panel.kind === "offlinePolicy" ? (
+            <View layout={{ gap: 4 }}>
+              <Text
+                fontSize={13}
+                lineHeight={18}
+                color={palette.quiet}
+                layout={{ paddingHorizontal: 10, paddingBottom: 6 }}
+              >
+                Choose which songs Grace automatically keeps downloaded for offline listening.
+              </Text>
+              {OFFLINE_POLICIES.map((opt) => {
+                const selected = offlinePolicy === opt.id;
+                return (
+                  <Pressable
+                    key={opt.id}
+                    onPress={() => {
+                      onSelectOfflinePolicy(opt.id);
+                      onDismiss();
+                    }}
                     layout={{
                       flexDirection: "row",
                       alignItems: "center",
-                      padding: 10,
+                      paddingHorizontal: 10,
+                      paddingVertical: 10,
                       gap: 12,
                     }}
-                  >
-                    <RemoteImage
-                      url={store.getTrackCoverUrl(panel.track, 128)}
-                      authHeader={authHeader}
-                      seed={`${panel.track.artist}:${panel.track.album}`}
-                      label={panel.track.album || panel.track.title}
-                      size={48}
-                      cornerRadius={10}
-                    />
-                    <View layout={{ flex: 1, gap: 2 }}>
-                      <Text fontSize={15} fontWeight="bold" color={palette.ink} numberOfLines={2}>
-                        {panel.track.title}
-                      </Text>
-                      <Text fontSize={13} color={palette.quiet} numberOfLines={1}>
-                        {panel.track.artist}
-                      </Text>
-                    </View>
-                  </View>
-
-                  <Hairline palette={palette} marginVertical={4} />
-
-                  <MenuEntry
-                    palette={palette}
-                    icon="◎"
-                    label="Start sonic radio"
-                    onPress={() => {
-                      void store.startSonicRadio(panel.track);
-                      onDismiss();
-                    }}
-                  />
-                  <MenuEntry
-                    palette={palette}
-                    icon="⏭"
-                    label="Play next"
-                    onPress={() => {
-                      store.playNext(panel.track);
-                      onDismiss();
-                    }}
-                  />
-                  <MenuEntry
-                    palette={palette}
-                    icon="+"
-                    label="Add to queue"
-                    onPress={() => {
-                      store.addToQueue(panel.track);
-                      onDismiss();
-                    }}
-                  />
-                  <MenuEntry
-                    palette={palette}
-                    icon="✦"
-                    label="Save memory"
-                    onPress={() => onShowPanel({ kind: "memory", track: panel.track })}
-                  />
-                  <MenuEntry
-                    palette={palette}
-                    icon={state.favoriteIds.has(panel.track.id) ? "♥" : "♡"}
-                    label={
-                      state.favoriteIds.has(panel.track.id)
-                        ? "Remove from favorites"
-                        : "Add to favorites"
-                    }
-                    selected={state.favoriteIds.has(panel.track.id)}
-                    onPress={() => void store.toggleFavorite(panel.track.id)}
-                  />
-                  <MenuEntry
-                    palette={palette}
-                    icon={state.pinnedTrackIds.has(panel.track.id) ? "✓" : "↓"}
-                    label={
-                      state.pinnedTrackIds.has(panel.track.id) ? "Unpin offline" : "Pin offline"
-                    }
-                    value={state.pinningTrackIds.has(panel.track.id) ? "Saving..." : undefined}
-                    selected={state.pinnedTrackIds.has(panel.track.id)}
-                    onPress={() => void store.togglePinTrack(panel.track)}
-                  />
-
-                  <Hairline palette={palette} marginVertical={4} />
-
-                  <MenuEntry
-                    palette={palette}
-                    icon="◉"
-                    label="View album"
-                    value={panel.track.album}
-                    onPress={() => {
-                      onDismiss();
-                      onOpenAlbum(panel.track.album, panel.track.artist, panel.track);
-                    }}
-                  />
-                  <MenuEntry
-                    palette={palette}
-                    icon="●"
-                    label="View artist"
-                    value={panel.track.artist}
-                    onPress={() => {
-                      onDismiss();
-                      onOpenArtist(panel.track.artist);
-                    }}
-                  />
-                </>
-              ) : panel.kind === "memory" ? (
-                /* Save Memory Form matching Menus.kt MemoryForm */
-                <View layout={{ paddingHorizontal: 10, paddingVertical: 6, gap: 12 }}>
-                  <View layout={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-                    <RemoteImage
-                      url={store.getTrackCoverUrl(panel.track, 128)}
-                      authHeader={authHeader}
-                      seed={`${panel.track.artist}:${panel.track.album}`}
-                      label={panel.track.album || panel.track.title}
-                      size={48}
-                      cornerRadius={10}
-                    />
-                    <View layout={{ flex: 1, gap: 2 }}>
-                      <Text fontSize={15} fontWeight="bold" color={palette.ink} numberOfLines={1}>
-                        {panel.track.title}
-                      </Text>
-                      <Text fontSize={13} color={palette.quiet} numberOfLines={1}>
-                        {panel.track.artist}
-                      </Text>
-                    </View>
-                  </View>
-
-                  <View
-                    layout={{ paddingHorizontal: 12, paddingVertical: 2, borderWidth: 1 }}
                     style={{
-                      background: palette.base,
+                      background: selected ? palette.primarySoft : undefined,
                       cornerRadius: 14,
                       cornerCurve: "continuous",
-                      borderColor: palette.outline,
                     }}
                   >
-                    <TextInput
-                      defaultValue={memoryPlace}
-                      onTextChanged={(e) => setMemoryPlace(e.text)}
-                      placeholder="Place (optional)"
-                      layout={{ width: "100%", height: 40 }}
-                      style={{ background: "#00000000" }}
-                    />
-                  </View>
-
-                  <View
-                    layout={{ paddingHorizontal: 12, paddingVertical: 2, borderWidth: 1 }}
-                    style={{
-                      background: palette.base,
-                      cornerRadius: 14,
-                      cornerCurve: "continuous",
-                      borderColor: palette.outline,
-                    }}
-                  >
-                    <TextInput
-                      defaultValue={memoryNote}
-                      onTextChanged={(e) => setMemoryNote(e.text)}
-                      placeholder="Note (optional)"
-                      multiline
-                      layout={{ width: "100%", height: 56 }}
-                      style={{ background: "#00000000" }}
-                    />
-                  </View>
-
-                  <View layout={{ flexDirection: "row", justifyContent: "flex-end", gap: 10 }}>
-                    <Pressable
-                      disabled={savingMemory}
-                      onPress={onDismiss}
-                      layout={{ paddingHorizontal: 14, paddingVertical: 10 }}
-                    >
-                      <Text fontSize={14} fontWeight="semibold" color={palette.quiet}>
-                        Cancel
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      disabled={savingMemory}
-                      onPress={() => {
-                        setSavingMemory(true);
-                        void store
-                          .saveMemory(panel.track, memoryPlace, memoryNote)
-                          .then((ok) => {
-                            if (ok) onDismiss();
-                          })
-                          .finally(() => setSavingMemory(false));
-                      }}
-                      layout={{ paddingHorizontal: 18, paddingVertical: 10 }}
-                      style={{ background: palette.tint, cornerRadius: 16 }}
-                    >
-                      <Text fontSize={14} fontWeight="bold" color={palette.onPrimary}>
-                        {savingMemory ? "Saving..." : "Save memory"}
-                      </Text>
-                    </Pressable>
-                  </View>
-                </View>
-              ) : (
-                /* Audio Source Panel for On Demand tracks matching Menus.kt AudioSourceOptions */
-                (() => {
-                  const entry = state.onDemand[panel.track.id];
-                  if (!entry) return null;
-                  const readyTrack =
-                    entry.upgradeStatus === "ready" ? entry.upgradedTrack : undefined;
-                  return (
-                    <View layout={{ paddingHorizontal: 8, paddingVertical: 6, gap: 10 }}>
-                      {readyTrack ? (
-                        <Pressable
-                          onPress={() => {
-                            store.playQueue([readyTrack], 0, "Library", true);
-                            onDismiss();
-                          }}
-                          layout={{
-                            height: 46,
-                            alignItems: "center",
-                            justifyContent: "center",
-                          }}
-                          style={{ background: palette.tint, cornerRadius: 14 }}
-                        >
-                          <Text fontSize={14} fontWeight="bold" color={palette.onPrimary}>
-                            {`Switch to ${readyTrack.codec.toUpperCase()} in library`}
-                          </Text>
-                        </Pressable>
-                      ) : (
-                        <Text fontSize={13} color={palette.quiet} layout={{ paddingHorizontal: 6 }}>
-                          {entry.upgradeStatus === "searching"
-                            ? "Searching Soulseek for highest-quality match..."
-                            : entry.upgradeStatus === "downloading"
-                              ? `Downloading ${entry.upgradeCodec?.toUpperCase() ?? "audio"}...`
-                              : entry.upgradeStatus === "importing"
-                                ? "Applying ReplayGain and importing to library..."
-                                : (entry.upgradeError ?? "No library upgrade available yet.")}
-                        </Text>
-                      )}
-                      {entry.youtubeCandidates.length > 0 ? (
-                        <>
-                          <Hairline palette={palette} />
-                          <Text
-                            fontSize={12}
-                            fontWeight="semibold"
-                            color={palette.quiet}
-                            layout={{ paddingHorizontal: 6 }}
-                          >
-                            YouTube matches
-                          </Text>
-                          {entry.youtubeCandidates.map((candidate) => (
-                            <View
-                              key={candidate.id}
-                              layout={{
-                                flexDirection: "row",
-                                alignItems: "center",
-                                padding: 8,
-                                gap: 10,
-                              }}
-                              style={{
-                                background:
-                                  candidate.id === entry.youtubeVideoId
-                                    ? palette.secondaryContainerSoft
-                                    : undefined,
-                                cornerRadius: 12,
-                              }}
-                            >
-                              <View layout={{ flex: 1, gap: 2 }}>
-                                <Text
-                                  fontSize={13}
-                                  fontWeight="semibold"
-                                  color={palette.ink}
-                                  numberOfLines={1}
-                                >
-                                  {candidate.title}
-                                </Text>
-                                <Text fontSize={12} color={palette.quiet} numberOfLines={1}>
-                                  {candidate.durationMs > 0
-                                    ? `${candidate.channel} · ${formatDuration(candidate.durationMs)}`
-                                    : candidate.channel}
-                                </Text>
-                              </View>
-                              {candidate.id === entry.youtubeVideoId ? (
-                                <Text fontSize={14} fontWeight="bold" color={palette.accent}>
-                                  ✓
-                                </Text>
-                              ) : null}
-                            </View>
-                          ))}
-                        </>
+                    <View layout={{ width: 22, alignItems: "center" }}>
+                      {selected ? (
+                        <MaterialIcon name="check" size={18} color={palette.accent} />
                       ) : null}
                     </View>
-                  );
-                })()
-              )}
-            </ScrollViewContent>
-          </ScrollView>
-        </Glass>
-      </View>
+                    <View layout={{ flex: 1, gap: 2 }}>
+                      <Text
+                        fontSize={15}
+                        fontWeight="semibold"
+                        color={selected ? palette.accent : palette.ink}
+                      >
+                        {opt.label}
+                      </Text>
+                      <Text fontSize={12} color={palette.quiet}>
+                        {opt.summary}
+                      </Text>
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : panel.kind === "stats" ? (
+            <ListeningStatsContent palette={palette} />
+          ) : panel.kind === "pair" ? (
+            <PairDeviceContent palette={palette} />
+          ) : panel.kind === "track" ? (
+            <View layout={{ gap: 2 }}>
+              {/* Track header matching 13-menu-track.png */}
+              <View
+                layout={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 12,
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                }}
+              >
+                <RemoteImage
+                  url={store.getTrackCoverUrl(panel.track, 128)}
+                  authHeader={authHeader}
+                  album={panel.track.album}
+                  artist={panel.track.artist}
+                  title={panel.track.title}
+                  size={46}
+                  cornerRadius={10}
+                />
+                <View layout={{ flex: 1, gap: 2 }}>
+                  <Text fontSize={15} fontWeight="bold" color={palette.ink} numberOfLines={1}>
+                    {panel.track.title}
+                  </Text>
+                  <Text fontSize={13} color={palette.quiet} numberOfLines={1}>
+                    {panel.track.artist}
+                  </Text>
+                </View>
+              </View>
+
+              <Hairline palette={palette} marginHorizontal={10} marginVertical={4} />
+
+              <MenuEntry
+                label="Start sonic radio"
+                icon="radio"
+                palette={palette}
+                onPress={() => {
+                  onDismiss();
+                  void store.startSonicRadio(panel.track);
+                }}
+              />
+              <MenuEntry
+                label="Play next"
+                icon="playlist_play"
+                palette={palette}
+                onPress={() => {
+                  onDismiss();
+                  store.playNext(panel.track);
+                }}
+              />
+              <MenuEntry
+                label="Add to queue"
+                icon="playlist_add"
+                palette={palette}
+                onPress={() => {
+                  onDismiss();
+                  store.addToQueue(panel.track);
+                }}
+              />
+              <MenuEntry
+                label="Save memory"
+                icon="bookmark_add"
+                palette={palette}
+                onPress={() => onShowPanel({ kind: "memory", track: panel.track })}
+              />
+              <MenuEntry
+                label={
+                  state.favoriteIds.has(panel.track.id)
+                    ? "Remove from favorites"
+                    : "Add to favorites"
+                }
+                icon={state.favoriteIds.has(panel.track.id) ? "favorite" : "favorite_border"}
+                selected={state.favoriteIds.has(panel.track.id)}
+                palette={palette}
+                onPress={() => {
+                  onDismiss();
+                  void store.toggleFavorite(panel.track.id);
+                }}
+              />
+              <MenuEntry
+                label={state.pinnedTrackIds.has(panel.track.id) ? "Pinned offline" : "Pin offline"}
+                icon={state.pinnedTrackIds.has(panel.track.id) ? "offline_pin" : "download"}
+                selected={state.pinnedTrackIds.has(panel.track.id)}
+                palette={palette}
+                onPress={() => {
+                  onDismiss();
+                  void store.togglePinTrack(panel.track);
+                }}
+              />
+
+              <Hairline palette={palette} marginHorizontal={10} marginVertical={4} />
+
+              <MenuEntry
+                label="View album"
+                icon="album"
+                detail={panel.track.album || "Singles"}
+                palette={palette}
+                onPress={() => {
+                  onDismiss();
+                  onOpenAlbum(panel.track.album || "Singles", panel.track.artist, panel.track);
+                }}
+              />
+              <MenuEntry
+                label="View artist"
+                icon="person"
+                detail={panel.track.artist}
+                palette={palette}
+                onPress={() => {
+                  onDismiss();
+                  onOpenArtist(panel.track.artist);
+                }}
+              />
+            </View>
+          ) : (
+            // SAVE MEMORY FORM
+            <View layout={{ gap: 12, paddingHorizontal: 8, paddingTop: 4 }}>
+              <Text fontSize={14} color={palette.quiet}>
+                {panel.track.title} · {panel.track.artist}
+              </Text>
+              <View
+                layout={{ paddingHorizontal: 12, paddingVertical: 4, borderWidth: 1 }}
+                style={{
+                  background: palette.panelSoft,
+                  cornerRadius: 14,
+                  borderColor: palette.outlineVariant,
+                }}
+              >
+                <TextInput
+                  defaultValue={memoryPlace}
+                  onTextChanged={(e) => setMemoryPlace(e.text)}
+                  placeholder="Where were you? (optional)"
+                  layout={{ width: "100%", height: 38 }}
+                  style={{ background: "#00000000" }}
+                />
+              </View>
+              <View
+                layout={{ paddingHorizontal: 12, paddingVertical: 6, borderWidth: 1 }}
+                style={{
+                  background: palette.panelSoft,
+                  cornerRadius: 14,
+                  borderColor: palette.outlineVariant,
+                }}
+              >
+                <TextInput
+                  defaultValue={memoryNote}
+                  onTextChanged={(e) => setMemoryNote(e.text)}
+                  placeholder="Add a short note..."
+                  layout={{ width: "100%", height: 64 }}
+                  style={{ background: "#00000000" }}
+                />
+              </View>
+              <Pressable
+                disabled={savingMemory}
+                onPress={() => {
+                  setSavingMemory(true);
+                  void store
+                    .saveMemory(panel.track, memoryPlace.trim(), memoryNote.trim())
+                    .finally(() => {
+                      setSavingMemory(false);
+                      onDismiss();
+                    });
+                }}
+                layout={{ height: 46, alignItems: "center", justifyContent: "center" }}
+                style={{ background: palette.tint, cornerRadius: 16 }}
+              >
+                <Text fontSize={15} fontWeight="bold" color={palette.onPrimary}>
+                  {savingMemory ? "Saving..." : "Save memory"}
+                </Text>
+              </Pressable>
+            </View>
+          )}
+        </MenuBodyContainer>
+      </Glass>
     </View>
   );
 }

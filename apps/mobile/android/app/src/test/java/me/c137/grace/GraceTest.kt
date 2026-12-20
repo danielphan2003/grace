@@ -1235,6 +1235,25 @@ class GraceTest {
     }
 
     @Test
+    fun pinDownloadAllowsZeroByteOnDemandTrackWithUnknownLength() = runBlocking {
+        val payload = "YT_AUDIO_STREAM_BYTES".toByteArray()
+        server.createContext("/api/tracks/od_yt1/stream") { ex ->
+            ex.sendResponseHeaders(200, 0L)
+            ex.responseBody.use { it.write(payload) }
+        }
+        val lib = testLibrary()
+        try {
+            val song = testSong("od_yt1", bytes = 0L)
+            assertNull(lib.performPinDownload(song))
+            val target = lib.file("od_yt1")
+            assertTrue(target.isFile)
+            assertArrayEquals(payload, target.readBytes())
+        } finally {
+            lib.close()
+        }
+    }
+
+    @Test
     fun missingHasLyricsSkipsNetworkAnd404ReturnsEmptyWhile5xxThrows() {
         val hits = AtomicInteger(0)
         var status = 404

@@ -19,7 +19,7 @@ export function gracePlatform(): GracePlatform {
   return platformInstance;
 }
 
-function graceAudio(): GraceAudio {
+export function graceAudio(): GraceAudio {
   if (audioInstance === null) {
     audioInstance = new GraceAudio();
   }

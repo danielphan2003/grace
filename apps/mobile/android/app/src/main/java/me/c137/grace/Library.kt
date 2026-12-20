@@ -625,14 +625,14 @@ class Library(val app: Grace, val api: Api, val user: String) {
                         transfers[id] = failure
                         failed += 1
                         offlineProgress = OfflineProgress(
-                            active = false,
+                            active = completed + failed < total,
                             completed = completed,
                             total = total,
                             currentTitle = song.title,
                             currentPercent = -1,
                             failed = failed
                         )
-                        break
+                        if (failure == "Storage full" || !networkAvailable) break
                     }
                 }
             } finally {
@@ -1160,7 +1160,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
         val temp = File(folder, target.name + ".part")
         val etagFile = File(folder, temp.name + ".etag")
         val revFile = File(folder, temp.name + ".rev")
-        if (copyCachedLossless?.invoke(song, temp) == true) {
+        if (song.bytes > 0L && copyCachedLossless?.invoke(song, temp) == true) {
             if (temp.isFile && temp.length() == song.bytes && temp.renameTo(target)) {
                 etagFile.delete()
                 revFile.delete()
@@ -1173,7 +1173,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
         val expectedRev = song.audioRevision()
         val savedEtag = if (etagFile.isFile) etagFile.readText().trim().takeIf(::isStrongEtag) else null
         val savedRev = if (revFile.isFile) revFile.readText().trim().takeIf { it.isNotEmpty() } else null
-        val partValid = temp.isFile && savedEtag != null && savedRev == expectedRev
+        val partValid = song.bytes > 0L && temp.isFile && savedEtag != null && savedRev == expectedRev
         var existingLen = if (partValid) temp.length() else 0L
         if (!partValid || existingLen > song.bytes) {
             temp.delete()
@@ -1189,7 +1189,7 @@ class Library(val app: Grace, val api: Api, val user: String) {
         val initialNeededSpace = (song.bytes - existingLen).coerceAtLeast(0L)
         if (folder.usableSpace < initialNeededSpace) return@withContext "Storage full"
 
-        var resuming = partValid && existingLen in 1 until song.bytes
+        var resuming = partValid && song.bytes > 0L && existingLen in 1 until song.bytes
         for (attempt in 0..1) {
             var deleteTemp = false
             var restartFromZero = false
@@ -1250,16 +1250,21 @@ class Library(val app: Grace, val api: Api, val user: String) {
                                     etagFile.delete()
                                 }
                                 revFile.writeText(expectedRev)
+                                val expectedBytes = if (song.bytes > 0L) {
+                                    song.bytes
+                                } else {
+                                    res.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L } ?: 0L
+                                }
                                 FileOutputStream(temp, false).use { out ->
                                     val copied = copyStreamWithProgress(
                                         res.body!!.byteStream(),
                                         out,
                                         0L,
-                                        song.bytes,
+                                        expectedBytes,
                                         onProgress
                                     )
                                     out.fd.sync()
-                                    if (copied != song.bytes || copied <= 0L) {
+                                    if (copied <= 0L || (expectedBytes > 0L && copied != expectedBytes)) {
                                         deleteTemp = true
                                         error("Size mismatch")
                                     }

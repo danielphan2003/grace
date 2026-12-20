@@ -927,9 +927,10 @@ const proxyDirectYoutubeStream = async (
   const skipped = new Set<string>();
   const clientAbort = new AbortController();
   const onClientClose = (): void => {
-    clientAbort.abort();
+    if (!response.writableEnded) {
+      clientAbort.abort();
+    }
   };
-  request.once("close", onClientClose);
   response.once("close", onClientClose);
 
   try {
@@ -1094,7 +1095,6 @@ const proxyDirectYoutubeStream = async (
     }
     return false;
   } finally {
-    request.off("close", onClientClose);
     response.off("close", onClientClose);
   }
 };

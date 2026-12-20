@@ -115,19 +115,34 @@ const sampleTrack: Track = {
   durationMs: 210_000,
   codec: "flac",
   sizeBytes: 30_000_000,
+  replayGainTrackDb: -6.5,
+  replayGainAlbumDb: -4.2,
   hasLyrics: true,
   updatedAtMs: 1_700_000_000_000,
 };
 
 describe("GraceClientStore", () => {
-  it("syncs library, toggles favorites, and plays On Demand songs through GraceAudioHost", async () => {
+  it("syncs library, pairs with code/label, toggles favorites via PUT/DELETE, and plays On Demand songs", async () => {
     const storage = makeMemoryStorage();
     const audio = makeFakeAudio();
+    const favoriteMethods: Array<string> = [];
+    let exchangeBody: Record<string, unknown> | null = null;
+    let lastRepeatMode = "off";
+    const hostWithExtras: GraceAudioHost = {
+      ...audio.host,
+      setRepeatMode: (mode) => {
+        lastRepeatMode = mode;
+      },
+    };
 
     const store = new GraceClientStore({
       storage,
-      audio: audio.host,
-      fetch: async (url) => {
+      audio: hostWithExtras,
+      fetch: async (url, init) => {
+        if (url.includes("/api/auth/mobile-exchange")) {
+          exchangeBody = JSON.parse(init?.body ?? "{}") as Record<string, unknown>;
+          return jsonResponse({ token: "tok_test", user: { id: "danie" } });
+        }
         if (url.includes("/api/sync?")) {
           return jsonResponse({
             fromCursor: 0,
@@ -139,6 +154,10 @@ describe("GraceClientStore", () => {
         }
         if (url.includes("/api/favorites")) {
           return jsonResponse({ trackIds: ["trk_1"] });
+        }
+        if (url.includes("/favorite")) {
+          favoriteMethods.push(init?.method ?? "GET");
+          return jsonResponse({ ok: true });
         }
         if (url.includes("/api/history")) {
           return jsonResponse({ entries: [] });
@@ -152,11 +171,11 @@ describe("GraceClientStore", () => {
             syncCursor: 1,
           });
         }
-        if (url.includes("/api/discovery/youtube/search")) {
+        if (url.includes("/api/discovery/catalog/search")) {
           return jsonResponse({
-            songs: [
+            results: [
               {
-                id: "od_test1",
+                id: "6795697687",
                 title: "Training Season",
                 artist: "Dua Lipa",
                 album: "Radical Optimism",
@@ -178,7 +197,12 @@ describe("GraceClientStore", () => {
           });
         }
         if (url.includes("/api/discovery/upgrade")) {
-          return jsonResponse({ status: "no_match" });
+          return jsonResponse({
+            status: "ready",
+            selectedCodec: "flac",
+            selectedFilename: "01 - Training Season.flac",
+            upgradedTrack: sampleTrack,
+          });
         }
         if (url.includes("/api/discovery/lyrics")) {
           return jsonResponse("", 404);
@@ -187,19 +211,35 @@ describe("GraceClientStore", () => {
       },
     });
 
-    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
+    await store.pairWithCode("https://music.c-137.me", "PAIR123", "Pixel 9");
+    expect(exchangeBody).toEqual({ code: "PAIR123", label: "Pixel 9" });
     await store.syncAll();
 
     expect(store.getSnapshot().tracks).toHaveLength(1);
     expect(store.getSnapshot().favoriteIds.has("trk_1" as TrackId)).toBe(true);
 
+    // Unfavorite sends DELETE, re-favorite sends PUT
+    await store.toggleFavorite("trk_1" as TrackId);
+    await store.toggleFavorite("trk_1" as TrackId);
+    expect(favoriteMethods).toEqual(["DELETE", "PUT"]);
+
+    // ReplayGain respects mode
+    store.setReplayGainMode("album");
+    store.playQueue([sampleTrack], 0, "Songs", true);
+    expect(audio.getQueue()[0]?.replayGainDb).toBe(-4.2);
+
+    // Repeat mode propagates to audio host
+    store.cycleRepeatMode();
+    expect(lastRepeatMode).toBe("all");
+
+    // On Demand search hits /api/discovery/catalog/search and prefixes od_
     await store.searchOnDemand("Training Season");
     expect(store.getSnapshot().onDemandResults).toHaveLength(1);
 
     await store.playOnDemand(store.getSnapshot().onDemandResults[0]!);
-    expect(store.getSnapshot().currentTrack?.id).toBe("od_test1");
+    expect(store.getSnapshot().currentTrack?.id).toBe("od_6795697687");
     expect(audio.getQueue()[0]?.streamUrl).toBe(
-      "https://grace.c-137.me/api/discovery/youtube/LuxizOvIbog/stream",
+      "https://music.c-137.me/api/discovery/youtube/LuxizOvIbog/stream",
     );
     expect(audio.getQueue()[0]?.coverUrl).toContain("/api/discovery/cover?url=");
 

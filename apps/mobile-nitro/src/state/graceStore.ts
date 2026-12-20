@@ -13,6 +13,7 @@ import {
   createNativeAudioHost,
   createNativeOfflineHost,
   createNativeStorageHost,
+  createNitroWebSocket,
   gracePlatform,
 } from "../platform/native.ts";
 
@@ -26,7 +27,7 @@ export function getGraceStore(): GraceClientStore {
     storage: createNativeStorageHost(),
     audio: createNativeAudioHost(),
     offline: createNativeOfflineHost(),
-    defaultServerUrl: "https://grace.c-137.me",
+    defaultServerUrl: "https://music.c-137.me",
     fetch: async (input, init): Promise<GraceHttpResponse> => {
       const response = await platformFetch(input, {
         ...(init?.method ? { method: init.method } : {}),
@@ -40,30 +41,34 @@ export function getGraceStore(): GraceClientStore {
         text: () => response.text(),
       };
     },
-    createWebSocket:
-      typeof globalThis.WebSocket === "function"
-        ? (url) => {
-            const ws = new globalThis.WebSocket(url);
-            return {
-              addEventListener: (type, listener) => {
-                ws.addEventListener(type, listener as EventListener);
-              },
-              close: () => ws.close(),
-            };
-          }
-        : undefined,
+    createWebSocket: createNitroWebSocket,
   });
 
-  // Handle grace://pair?server=...&code=... deep links from Android intents.
+  // Handle grace://pair and grace://auth/callback deep links from Android intents.
   gracePlatform().setOpenUrlListener((url) => {
-    const match = /[?&]code=([^&]+)/u.exec(url);
+    const codeMatch = /[?&]code=([^&]+)/u.exec(url);
+    const tokenMatch = /[?&]token=([^&]+)/u.exec(url);
     const serverMatch = /[?&]server=([^&]+)/u.exec(url);
-    if (match?.[1]) {
-      const code = decodeURIComponent(match[1]);
-      const server = serverMatch?.[1]
-        ? decodeURIComponent(serverMatch[1])
-        : store.getSnapshot().serverUrl;
-      void store.pairWithCode(server, code, gracePlatform().getDeviceName() || "Android");
+    const stateMatch = /[?&]state=([^&]+)/u.exec(url);
+    const server = serverMatch?.[1]
+      ? decodeURIComponent(serverMatch[1])
+      : store.getSnapshot().serverUrl;
+    if (tokenMatch?.[1]) {
+      const token = decodeURIComponent(tokenMatch[1]);
+      void store.connectWithToken(server, token).catch(() => {});
+      return;
+    }
+    if (codeMatch?.[1]) {
+      const code = decodeURIComponent(codeMatch[1]);
+      const state = stateMatch?.[1] ? decodeURIComponent(stateMatch[1]) : undefined;
+      void store
+        .pairWithCode(
+          server,
+          code,
+          gracePlatform().getDeviceName() || "Android",
+          state ? { state } : undefined,
+        )
+        .catch(() => {});
     }
   });
 

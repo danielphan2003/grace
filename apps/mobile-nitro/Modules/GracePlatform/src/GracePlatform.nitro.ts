@@ -15,8 +15,12 @@ export declare class GracePlatform extends HybridObject {
   getLocalAudioUri(trackId: string): string | undefined;
   pinTrack(trackId: string, url: string, authHeader: string): Promise<string>;
   unpinTrack(trackId: string): Promise<void>;
+  clearOfflineFiles(): Promise<void>;
 
   extractImageHue(url: string, authHeader: string): Promise<number>;
   setOpenUrlListener(listener?: (url: string) => void): void;
+  setBackPressListener(listener?: () => void): void;
+  exitApp(): void;
+  openBrowser(url: string): void;
   getDeviceName(): string;
 }

@@ -1,5 +1,5 @@
 // @effect-diagnostics globalTimers:off -- debounces On Demand catalog search queries in Nitro UI.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { foldSearchText, formatDuration, type OnDemandCatalogSong } from "@grace/client-runtime";
 import type { Track, TrackId } from "@grace/contracts";
 import {
@@ -8,6 +8,7 @@ import {
   type ListRenderers,
   Text,
   TextInput,
+  type TextInputRef,
   useSafeAreaInsets,
   View,
 } from "nitro-ui-renderer";
@@ -59,11 +60,20 @@ interface HeaderRowData {
   readonly palette: GracePalette;
 }
 
+interface EmptyRowData {
+  readonly title: string;
+  readonly subtitle: string;
+  readonly actionLabel?: string;
+  readonly onAction?: () => void;
+  readonly palette: GracePalette;
+}
+
 type LibraryListTypes = {
   header: HeaderRowData;
   song: LibraryRowData;
   ondemand: OnDemandRowData;
   group: GroupRowData;
+  empty: EmptyRowData;
 };
 
 const listRenderers: ListRenderers<LibraryListTypes> = {
@@ -279,15 +289,59 @@ const listRenderers: ListRenderers<LibraryListTypes> = {
       </Pressable>
     );
   },
+  empty: ({ item }) => {
+    const d = item.data;
+    const p = d.palette;
+    return (
+      <View
+        layout={{
+          paddingHorizontal: 28,
+          paddingVertical: 40,
+          alignItems: "center",
+          gap: 10,
+        }}
+      >
+        <Text fontSize={16} fontWeight="semibold" color={p.ink} textAlign="center">
+          {d.title}
+        </Text>
+        <Text fontSize={13} color={p.inkMuted} textAlign="center">
+          {d.subtitle}
+        </Text>
+        {d.actionLabel && d.onAction ? (
+          <Pressable
+            onPress={d.onAction}
+            layout={{ marginTop: 6, paddingHorizontal: 16, paddingVertical: 10 }}
+            style={{ background: p.surfaceElevated, cornerRadius: 12, borderColor: p.border }}
+          >
+            <Text fontSize={13} fontWeight="semibold" color={p.accent}>
+              {d.actionLabel}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+    );
+  },
 };
+
+function trackArtists(track: Track): ReadonlyArray<string> {
+  if (track.artists && track.artists.length > 0) return track.artists;
+  if (!track.artist) return ["Unknown Artist"];
+  const split = track.artist
+    .split(/;\s*/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return split.length > 0 ? split : [track.artist];
+}
 
 export function LibraryScreen(props: {
   readonly palette: GracePalette;
   readonly filterAlbum: string | null;
+  readonly filterAlbumArtist: string | null;
   readonly filterArtist: string | null;
   readonly onClearFilter: () => void;
-  readonly onSelectAlbum: (album: string) => void;
+  readonly onSelectAlbum: (album: string, artist: string) => void;
   readonly onSelectArtist: (artist: string) => void;
+  readonly onOpenQueue: () => void;
   readonly onOpenMenu: (track: Track) => void;
 }) {
   const store = getGraceStore();
@@ -297,6 +351,7 @@ export function LibraryScreen(props: {
 
   const [tab, setTab] = useState<LibraryTab>("songs");
   const [query, setQuery] = useState("");
+  const searchInputRef = useRef<TextInputRef | null>(null);
   const [dataSource] = useState(
     () =>
       new ListDataSource<LibraryListTypes>({
@@ -305,6 +360,7 @@ export function LibraryScreen(props: {
           song: () => false,
           ondemand: () => false,
           group: () => false,
+          empty: () => false,
         },
       }),
   );
@@ -325,9 +381,21 @@ export function LibraryScreen(props: {
   const filteredTracks = useMemo(() => {
     let base = state.tracks;
     if (props.filterAlbum) {
-      base = base.filter((t) => t.album === props.filterAlbum);
+      base = base
+        .filter((t) => {
+          if ((t.album || "Unknown Album") !== props.filterAlbum) return false;
+          if (props.filterAlbumArtist && t.artist !== props.filterAlbumArtist) return false;
+          return true;
+        })
+        .toSorted(
+          (a, b) =>
+            (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
+            (a.trackNumber ?? 0) - (b.trackNumber ?? 0) ||
+            a.title.localeCompare(b.title),
+        );
     } else if (props.filterArtist) {
-      base = base.filter((t) => t.artist === props.filterArtist);
+      const target = props.filterArtist;
+      base = base.filter((t) => t.artist === target || trackArtists(t).includes(target));
     } else if (tab === "favorites") {
       base = base.filter((t) => state.favoriteIds.has(t.id));
     } else if (tab === "recent") {
@@ -347,6 +415,7 @@ export function LibraryScreen(props: {
     });
   }, [
     props.filterAlbum,
+    props.filterAlbumArtist,
     props.filterArtist,
     query,
     state.favoriteIds,
@@ -357,32 +426,42 @@ export function LibraryScreen(props: {
   ]);
 
   const albums = useMemo(() => {
-    const map = new Map<string, { artist: string; count: number; coverUrl: string | null }>();
+    const map = new Map<
+      string,
+      { album: string; artist: string; count: number; coverUrl: string | null }
+    >();
     for (const t of state.tracks) {
-      const key = t.album || "Unknown Album";
+      const album = t.album || "Unknown Album";
+      const artist = t.artist || "Unknown Artist";
+      const key = `${artist}\u0000${album}`;
       const existing = map.get(key);
       if (existing) {
         existing.count += 1;
       } else {
         map.set(key, {
-          artist: t.artist,
+          album,
+          artist,
           count: 1,
           coverUrl: store.getTrackCoverUrl(t, 128),
         });
       }
     }
-    return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+    return [...map.entries()].sort(
+      (a, b) => a[1].album.localeCompare(b[1].album) || a[1].artist.localeCompare(b[1].artist),
+    );
   }, [state.tracks, store]);
 
   const artists = useMemo(() => {
     const map = new Map<string, { count: number; coverUrl: string | null }>();
     for (const t of state.tracks) {
-      const key = t.artist || "Unknown Artist";
-      const existing = map.get(key);
-      if (existing) {
-        existing.count += 1;
-      } else {
-        map.set(key, { count: 1, coverUrl: store.getTrackCoverUrl(t, 128) });
+      const names = new Set(trackArtists(t));
+      for (const key of names) {
+        const existing = map.get(key);
+        if (existing) {
+          existing.count += 1;
+        } else {
+          map.set(key, { count: 1, coverUrl: store.getTrackCoverUrl(t, 128) });
+        }
       }
     }
     return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]));
@@ -395,6 +474,7 @@ export function LibraryScreen(props: {
       | { type: "song"; key: string; data: LibraryRowData }
       | { type: "ondemand"; key: string; data: OnDemandRowData }
       | { type: "group"; key: string; data: GroupRowData }
+      | { type: "empty"; key: string; data: EmptyRowData }
     > = [];
 
     const hasDrilldown = props.filterAlbum !== null || props.filterArtist !== null;
@@ -406,16 +486,29 @@ export function LibraryScreen(props: {
         key: "hdr-albums",
         data: { title: "ALBUMS", subtitle: `${albums.length}`, palette: p },
       });
-      for (const [album, meta] of albums) {
+      if (albums.length === 0) {
+        items.push({
+          type: "empty",
+          key: "empty-albums",
+          data: {
+            title: "No albums yet",
+            subtitle: "Sync your server to load your music library.",
+            actionLabel: "Sync Now",
+            onAction: () => void store.syncAll(),
+            palette: p,
+          },
+        });
+      }
+      for (const [key, meta] of albums) {
         items.push({
           type: "group",
-          key: `alb:${album}`,
+          key: `alb:${key}`,
           data: {
-            title: album,
-            subtitle: `${meta.artist} · ${meta.count} songs`,
+            title: meta.album,
+            subtitle: `${meta.artist} · ${meta.count} ${meta.count === 1 ? "song" : "songs"}`,
             coverUrl: meta.coverUrl,
             palette: p,
-            onPress: () => props.onSelectAlbum(album),
+            onPress: () => props.onSelectAlbum(meta.album, meta.artist),
           },
         });
       }
@@ -425,13 +518,26 @@ export function LibraryScreen(props: {
         key: "hdr-artists",
         data: { title: "ARTISTS", subtitle: `${artists.length}`, palette: p },
       });
+      if (artists.length === 0) {
+        items.push({
+          type: "empty",
+          key: "empty-artists",
+          data: {
+            title: "No artists yet",
+            subtitle: "Sync your server to load your music library.",
+            actionLabel: "Sync Now",
+            onAction: () => void store.syncAll(),
+            palette: p,
+          },
+        });
+      }
       for (const [artist, meta] of artists) {
         items.push({
           type: "group",
           key: `art:${artist}`,
           data: {
             title: artist,
-            subtitle: `${meta.count} songs`,
+            subtitle: `${meta.count} ${meta.count === 1 ? "song" : "songs"}`,
             coverUrl: meta.coverUrl,
             palette: p,
             onPress: () => props.onSelectArtist(artist),
@@ -448,10 +554,36 @@ export function LibraryScreen(props: {
         key: "hdr-library",
         data: {
           title: isSearching ? "IN YOUR LIBRARY" : label.toUpperCase(),
-          subtitle: `${filteredTracks.length} songs`,
+          subtitle: `${filteredTracks.length} ${filteredTracks.length === 1 ? "song" : "songs"}`,
           palette: p,
         },
       });
+      if (filteredTracks.length === 0 && !isSearching) {
+        items.push({
+          type: "empty",
+          key: `empty-${tab}`,
+          data:
+            tab === "favorites"
+              ? {
+                  title: "No favorites yet",
+                  subtitle: "Tap the heart on any song to save it here.",
+                  palette: p,
+                }
+              : tab === "recent"
+                ? {
+                    title: "Nothing played recently",
+                    subtitle: "Songs you listen to will appear here.",
+                    palette: p,
+                  }
+                : {
+                    title: "Library is empty",
+                    subtitle: "Sync with your Grace server to fetch tracks.",
+                    actionLabel: "Sync Now",
+                    onAction: () => void store.syncAll(),
+                    palette: p,
+                  },
+        });
+      }
       filteredTracks.forEach((track, idx) => {
         items.push({
           type: "song",
@@ -506,6 +638,16 @@ export function LibraryScreen(props: {
             },
           });
         }
+      } else if (isSearching && filteredTracks.length === 0 && !state.onDemandSearching) {
+        items.push({
+          type: "empty",
+          key: "empty-search",
+          data: {
+            title: "No matches found",
+            subtitle: "Try a different title, artist, or album.",
+            palette: p,
+          },
+        });
       }
     }
 
@@ -571,15 +713,28 @@ export function LibraryScreen(props: {
             {props.filterAlbum ?? props.filterArtist ?? "Grace"}
           </Text>
         </View>
-        <Pressable
-          onPress={() => void store.syncAll()}
-          layout={{ paddingHorizontal: 12, paddingVertical: 8 }}
-          style={{ background: p.surfaceElevated, cornerRadius: 10 }}
-        >
-          <Text fontSize={12} fontWeight="semibold" color={p.inkMuted}>
-            {state.syncStatus === "syncing" ? "Syncing..." : "Sync"}
-          </Text>
-        </Pressable>
+        <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          {state.queue.length > 0 ? (
+            <Pressable
+              onPress={props.onOpenQueue}
+              layout={{ paddingHorizontal: 10, paddingVertical: 8 }}
+              style={{ background: p.surfaceElevated, cornerRadius: 10 }}
+            >
+              <Text fontSize={12} fontWeight="semibold" color={p.inkMuted}>
+                {`Queue (${state.queue.length})`}
+              </Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            onPress={() => void store.syncAll()}
+            layout={{ paddingHorizontal: 12, paddingVertical: 8 }}
+            style={{ background: p.surfaceElevated, cornerRadius: 10 }}
+          >
+            <Text fontSize={12} fontWeight="semibold" color={p.inkMuted}>
+              {state.syncStatus === "syncing" ? "Syncing..." : "Sync"}
+            </Text>
+          </Pressable>
+        </View>
       </View>
 
       <View
@@ -587,22 +742,28 @@ export function LibraryScreen(props: {
           marginHorizontal: 14,
           marginBottom: 10,
           paddingHorizontal: 14,
-          paddingVertical: 10,
+          paddingVertical: 2,
           flexDirection: "row",
           alignItems: "center",
           gap: 8,
+          borderWidth: 1,
         }}
         style={{ background: p.surfaceElevated, cornerRadius: 12, borderColor: p.border }}
       >
         <TextInput
+          ref={searchInputRef}
           defaultValue={query}
           placeholder="Search library & On Demand..."
           onTextChanged={(e) => setQuery(e.text)}
-          layout={{ flex: 1, height: 22 }}
+          layout={{ flex: 1, height: 40 }}
+          style={{ background: "#00000000" }}
         />
         {query.length > 0 ? (
           <Pressable
-            onPress={() => setQuery("")}
+            onPress={() => {
+              searchInputRef.current?.setText("");
+              setQuery("");
+            }}
             layout={{ paddingHorizontal: 6, paddingVertical: 2 }}
           >
             <Text fontSize={13} color={p.inkMuted}>
@@ -654,12 +815,24 @@ export function LibraryScreen(props: {
             marginBottom: 6,
             paddingHorizontal: 12,
             paddingVertical: 8,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
           }}
           style={{ background: p.surfaceElevated, cornerRadius: 10 }}
         >
-          <Text fontSize={12} color={p.inkMuted}>
+          <Text fontSize={12} color={p.inkMuted} layout={{ flex: 1 }}>
             {state.statusMessage}
           </Text>
+          <Pressable
+            onPress={() => store.clearStatusMessage()}
+            layout={{ paddingHorizontal: 6, paddingVertical: 2 }}
+          >
+            <Text fontSize={13} color={p.inkDim}>
+              ✕
+            </Text>
+          </Pressable>
         </View>
       ) : null}
 

@@ -65,13 +65,19 @@ export interface GraceAudioHost {
     startPositionMs: number,
     autoPlay: boolean,
   ) => void;
+  readonly updateUpcomingQueue?: (
+    tracks: ReadonlyArray<GraceAudioTrackRef>,
+    currentIndex: number,
+  ) => void;
   readonly play: () => void;
   readonly pause: () => void;
   readonly seek: (positionMs: number) => void;
   readonly next: () => void;
   readonly previous: () => void;
   readonly setReplayGainMode: (mode: ReplayGainMode) => void;
+  readonly setRepeatMode?: (mode: "off" | "all" | "one") => void;
   readonly updateTrackFavorite?: (trackId: string, favorite: boolean) => void;
+  readonly clearAuth?: () => void;
   readonly getSnapshot: () => GraceAudioSnapshot;
   readonly subscribe: (listener: (snapshot: GraceAudioSnapshot) => void) => () => void;
   readonly subscribeRemoteCommand?: (
@@ -84,5 +90,6 @@ export interface GraceOfflineHost {
   readonly getLocalAudioUri: (trackId: string) => string | null;
   readonly pinTrack: (track: GraceAudioTrackRef) => Promise<void>;
   readonly unpinTrack: (trackId: string) => Promise<void>;
+  readonly clearAllPins?: () => Promise<void>;
   readonly listPinnedTrackIds: () => ReadonlyArray<string>;
 }

@@ -69,6 +69,27 @@ export interface SimilarTracksResponse {
   readonly tracks: ReadonlyArray<Track>;
 }
 
+const extractErrorMessage = (body: string, fallback: string): string => {
+  const trimmed = body.trim();
+  if (!trimmed) return fallback;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (isRecord(parsed)) {
+      const msg = isNonEmptyString(parsed.error)
+        ? parsed.error
+        : isNonEmptyString(parsed.message)
+          ? parsed.message
+          : null;
+      if (msg) {
+        return msg.charAt(0).toUpperCase() + msg.slice(1);
+      }
+    }
+  } catch {
+    // Non-JSON response body.
+  }
+  return trimmed;
+};
+
 const trimTrailingSlashes = (url: string): string => {
   let end = url.length;
   while (end > 0 && url.charCodeAt(end - 1) === 47) end -= 1;
@@ -182,7 +203,7 @@ export class GraceApiClient {
     const res = await this.request(path, init);
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw new Error(text.length > 0 ? `HTTP ${res.status}: ${text}` : `HTTP ${res.status}`);
+      throw new Error(extractErrorMessage(text, `HTTP ${res.status}`));
     }
     return res.json();
   }
@@ -222,25 +243,40 @@ export class GraceApiClient {
     serverUrl: string,
     pairingCode: string,
     deviceName: string,
+    pkce?: { readonly codeVerifier?: string; readonly state?: string },
   ): Promise<{ readonly token: string; readonly userId?: string }> {
     const clean = trimTrailingSlashes(serverUrl);
     const res = await this.host.fetch(`${clean}/api/auth/mobile-exchange`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pairingCode, deviceName }),
+      body: JSON.stringify({
+        code: pairingCode,
+        label: deviceName,
+        ...(pkce?.codeVerifier ? { codeVerifier: pkce.codeVerifier } : {}),
+        ...(pkce?.state ? { state: pkce.state } : {}),
+      }),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw new Error(text.length > 0 ? text : `Pairing failed (${res.status})`);
+      throw new Error(extractErrorMessage(text, `Pairing failed (${res.status})`));
     }
     const raw = (await res.json()) as unknown;
     if (!isRecord(raw) || !isNonEmptyString(raw.token)) {
       throw new Error("Server returned an invalid pairing token");
     }
+    const userId = isNonEmptyString(raw.userId)
+      ? raw.userId
+      : isRecord(raw.user) && isNonEmptyString(raw.user.id)
+        ? raw.user.id
+        : undefined;
     return {
       token: raw.token,
-      ...(isNonEmptyString(raw.userId) ? { userId: raw.userId } : {}),
+      ...(userId !== undefined ? { userId } : {}),
     };
+  }
+
+  async logout(): Promise<void> {
+    await this.request("/api/auth/logout", { method: "POST" }).catch(() => {});
   }
 
   async requestWsTicket(): Promise<string> {
@@ -297,9 +333,7 @@ export class GraceApiClient {
 
   async setFavorite(trackId: TrackId, favorite: boolean): Promise<void> {
     const res = await this.request(`/api/tracks/${encodeURIComponent(trackId)}/favorite`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ favorite }),
+      method: favorite ? "PUT" : "DELETE",
     });
     if (!res.ok) throw new Error(`Favorite update failed (${res.status})`);
   }
@@ -347,11 +381,16 @@ export class GraceApiClient {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const raw = await this.requestJson(
-      `/api/discovery/youtube/search?q=${encodeURIComponent(trimmed)}`,
+      `/api/discovery/catalog/search?q=${encodeURIComponent(trimmed)}`,
     );
-    if (!isRecord(raw) || !Array.isArray(raw.songs)) return [];
+    if (!isRecord(raw)) return [];
+    const list = Array.isArray(raw.results)
+      ? raw.results
+      : Array.isArray(raw.songs)
+        ? raw.songs
+        : [];
     const songs: Array<OnDemandCatalogSong> = [];
-    for (const item of raw.songs) {
+    for (const item of list) {
       const parsed = parseCatalogSong(item);
       if (parsed) songs.push(parsed);
     }
@@ -408,17 +447,28 @@ export class GraceApiClient {
   private parseUpgradeJob(raw: unknown): OnDemandUpgradeJobResponse {
     if (!isRecord(raw)) return { status: "failed", error: "Invalid upgrade response" };
     let track: Track | undefined;
-    if (raw.track !== undefined) {
+    const rawTrack = raw.upgradedTrack ?? raw.track;
+    if (rawTrack !== undefined) {
       try {
-        track = parseTrack(raw.track);
+        track = parseTrack(rawTrack);
       } catch {
         track = undefined;
       }
     }
+    const codec = isNonEmptyString(raw.selectedCodec)
+      ? raw.selectedCodec
+      : isNonEmptyString(raw.codec)
+        ? raw.codec
+        : undefined;
+    const filename = isNonEmptyString(raw.selectedFilename)
+      ? raw.selectedFilename
+      : isNonEmptyString(raw.filename)
+        ? raw.filename
+        : undefined;
     return {
       status: parseUpgradeStatus(raw.status),
-      ...(isNonEmptyString(raw.codec) ? { codec: raw.codec } : {}),
-      ...(isNonEmptyString(raw.filename) ? { filename: raw.filename } : {}),
+      ...(codec !== undefined ? { codec } : {}),
+      ...(filename !== undefined ? { filename } : {}),
       ...(track ? { track } : {}),
       ...(isNonEmptyString(raw.error) ? { error: raw.error } : {}),
     };

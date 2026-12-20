@@ -15,7 +15,11 @@ function imageLoaderFor(url: string, authHeader: string | null): ImageLoader {
   if (cached !== undefined) return cached;
   if (loaders.size >= MAX_LOADERS) {
     const first = loaders.keys().next().value;
-    if (first !== undefined) loaders.delete(first);
+    if (first !== undefined) {
+      const evicted = loaders.get(first);
+      evicted?.dispose();
+      loaders.delete(first);
+    }
   }
   const loader = new ImageLoader(
     async () => {

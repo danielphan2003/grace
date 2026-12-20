@@ -8,8 +8,10 @@ import type { GracePalette } from "../ui/theme.ts";
 
 export function NowPlayingScreen(props: {
   readonly palette: GracePalette;
-  readonly onOpenAlbum: (album: string) => void;
+  readonly onOpenAlbum: (album: string, artist: string) => void;
+  readonly onOpenArtist: (artist: string) => void;
   readonly onOpenLyrics: () => void;
+  readonly onOpenQueue: () => void;
   readonly onOpenMenu: (track: Track) => void;
 }) {
   const store = getGraceStore();
@@ -52,8 +54,12 @@ export function NowPlayingScreen(props: {
   const progress = position / duration;
   const isFav = state.favoriteIds.has(track.id);
   const isPinned = state.pinnedTrackIds.has(track.id);
+  const isPinning = state.pinningTrackIds.has(track.id);
   const isOnDemand = isOnDemandTrackId(track.id);
   const odEntry = state.onDemand[track.id];
+  const primaryArtist = track.artists?.[0] ?? track.artist.split(/;\s*/u)[0] ?? track.artist;
+  const canPrev = state.queueIndex > 0 || state.repeatMode === "all" || position > 3_000;
+  const canNext = state.queueIndex < state.queue.length - 1 || state.repeatMode === "all";
 
   const seekStep = (deltaMs: number) => {
     store.seek(Math.max(0, Math.min(duration, position + deltaMs)));
@@ -81,7 +87,7 @@ export function NowPlayingScreen(props: {
         >
           {track.album ? (
             <Pressable
-              onPress={() => props.onOpenAlbum(track.album)}
+              onPress={() => props.onOpenAlbum(track.album, track.artist)}
               layout={{
                 minHeight: 44,
                 paddingHorizontal: 16,
@@ -114,6 +120,41 @@ export function NowPlayingScreen(props: {
             />
           </View>
 
+          {state.audio.error ? (
+            <View
+              layout={{
+                width: "100%",
+                paddingHorizontal: 14,
+                paddingVertical: 10,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+              }}
+              style={{ background: p.surfaceElevated, cornerRadius: 12, borderColor: p.danger }}
+            >
+              <Text fontSize={12} color={p.danger} numberOfLines={2} layout={{ flex: 1 }}>
+                {state.audio.error}
+              </Text>
+              <Pressable
+                onPress={() =>
+                  store.playQueue(
+                    state.queue,
+                    Math.max(0, state.queueIndex),
+                    state.queueSourceLabel,
+                    true,
+                  )
+                }
+                layout={{ paddingHorizontal: 10, paddingVertical: 6 }}
+                style={{ background: p.surface, cornerRadius: 8 }}
+              >
+                <Text fontSize={12} fontWeight="semibold" color={p.ink}>
+                  Retry
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+
           <View
             layout={{
               width: "100%",
@@ -127,9 +168,16 @@ export function NowPlayingScreen(props: {
               <Text fontSize={22} fontWeight="bold" color={p.ink} numberOfLines={2}>
                 {track.title}
               </Text>
-              <Text fontSize={15} color={p.inkMuted} numberOfLines={1}>
-                {track.artist}
-              </Text>
+              <Pressable
+                onPress={() => {
+                  if (primaryArtist) props.onOpenArtist(primaryArtist);
+                }}
+                layout={{ alignSelf: "flex-start", paddingVertical: 2 }}
+              >
+                <Text fontSize={15} color={p.inkMuted} numberOfLines={1}>
+                  {track.artist}
+                </Text>
+              </Pressable>
             </View>
 
             <View layout={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -155,15 +203,35 @@ export function NowPlayingScreen(props: {
           </View>
 
           <View layout={{ width: "100%", gap: 8 }}>
-            <View
-              layout={{ height: 6, flexDirection: "row", overflow: "hidden" }}
-              style={{ background: p.surfaceElevated, cornerRadius: 3 }}
-            >
+            <View layout={{ width: "100%", height: 26, justifyContent: "center" }}>
               <View
-                layout={{ flex: Math.max(0.001, progress) }}
-                style={{ background: p.accent, cornerRadius: 3 }}
-              />
-              <View layout={{ flex: Math.max(0.001, 1 - progress) }} />
+                layout={{ height: 6, flexDirection: "row", overflow: "hidden" }}
+                style={{ background: p.surfaceElevated, cornerRadius: 3 }}
+              >
+                <View
+                  layout={{ flex: Math.max(0.001, progress) }}
+                  style={{ background: p.accent, cornerRadius: 3 }}
+                />
+                <View layout={{ flex: Math.max(0.001, 1 - progress) }} />
+              </View>
+              <View
+                layout={{
+                  position: "absolute",
+                  top: 0,
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  flexDirection: "row",
+                }}
+              >
+                {Array.from({ length: 16 }, (_, idx) => (
+                  <Pressable
+                    key={idx}
+                    onPress={() => store.seek(Math.round(((idx + 0.5) / 16) * duration))}
+                    layout={{ flex: 1, height: "100%" }}
+                  />
+                ))}
+              </View>
             </View>
 
             <View
@@ -222,8 +290,10 @@ export function NowPlayingScreen(props: {
             </Pressable>
 
             <Pressable
+              disabled={!canPrev}
               onPress={() => store.previous()}
               layout={{ width: 52, height: 52, alignItems: "center", justifyContent: "center" }}
+              style={{ opacity: canPrev ? 1 : 0.35 }}
             >
               <Text fontSize={24} color={p.ink}>
                 ⏮
@@ -241,8 +311,10 @@ export function NowPlayingScreen(props: {
             </Pressable>
 
             <Pressable
+              disabled={!canNext}
               onPress={() => store.next()}
               layout={{ width: 52, height: 52, alignItems: "center", justifyContent: "center" }}
+              style={{ opacity: canNext ? 1 : 0.35 }}
             >
               <Text fontSize={24} color={p.ink}>
                 ⏭
@@ -280,18 +352,30 @@ export function NowPlayingScreen(props: {
               </Text>
             </Pressable>
 
+            <Pressable
+              onPress={props.onOpenQueue}
+              layout={{ paddingHorizontal: 16, paddingVertical: 10 }}
+              style={{ background: p.surfaceElevated, cornerRadius: 18, borderColor: p.border }}
+            >
+              <Text fontSize={13} fontWeight="semibold" color={p.ink}>
+                {`Queue (${state.queue.length})`}
+              </Text>
+            </Pressable>
+
             {!isOnDemand ? (
               <Pressable
+                disabled={isPinning}
                 onPress={() => void store.togglePinTrack(track)}
                 layout={{ paddingHorizontal: 16, paddingVertical: 10 }}
                 style={{
                   background: isPinned ? p.accentSoft : p.surfaceElevated,
                   cornerRadius: 18,
                   borderColor: p.border,
+                  opacity: isPinning ? 0.6 : 1,
                 }}
               >
                 <Text fontSize={13} fontWeight="semibold" color={isPinned ? p.accent : p.ink}>
-                  {isPinned ? "✓ Offline" : "Download"}
+                  {isPinned ? "✓ Offline" : isPinning ? "Downloading..." : "Download"}
                 </Text>
               </Pressable>
             ) : (

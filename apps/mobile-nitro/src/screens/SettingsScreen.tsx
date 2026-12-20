@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { ReplayGainMode } from "@grace/client-runtime";
 import { ScrollView, ScrollViewContent, Text, useSafeAreaInsets, View } from "nitro-ui-renderer";
 import { getGraceStore, useGraceState } from "../state/graceStore.ts";
@@ -10,11 +11,46 @@ export function SettingsScreen(props: { readonly palette: GracePalette }) {
   const insets = useSafeAreaInsets();
   const p = props.palette;
 
+  const [scanning, setScanning] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [localNotice, setLocalNotice] = useState<string | null>(null);
+
   const rgModes: ReadonlyArray<{ readonly id: ReplayGainMode; readonly label: string }> = [
     { id: "track", label: "Track" },
     { id: "album", label: "Album" },
     { id: "off", label: "Off" },
   ];
+
+  const handleSync = async () => {
+    setLocalError(null);
+    setLocalNotice(null);
+    try {
+      await store.syncAll();
+      setLocalNotice(`Library synced (${store.getSnapshot().tracks.length} tracks).`);
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : "Could not sync library.");
+    }
+  };
+
+  const handleRescan = async () => {
+    if (scanning) return;
+    setScanning(true);
+    setLocalError(null);
+    setLocalNotice(null);
+    try {
+      const summary = await store.api.triggerScan();
+      await store.syncAll();
+      setLocalNotice(
+        `Server rescan complete (${store.getSnapshot().tracks.length} tracks, ${summary.indexedTracks} updated).`,
+      );
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : "Could not trigger library scan.");
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const bannerMessage = localError ?? localNotice ?? state.statusMessage;
 
   return (
     <View
@@ -39,6 +75,41 @@ export function SettingsScreen(props: { readonly palette: GracePalette }) {
             Settings
           </Text>
 
+          {bannerMessage ? (
+            <View
+              layout={{
+                paddingHorizontal: 14,
+                paddingVertical: 10,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                borderWidth: 1,
+              }}
+              style={{
+                background: p.surfaceElevated,
+                cornerRadius: 12,
+                borderColor: localError ? p.danger : p.border,
+              }}
+            >
+              <Text fontSize={13} color={localError ? p.danger : p.inkMuted} layout={{ flex: 1 }}>
+                {bannerMessage}
+              </Text>
+              <Pressable
+                onPress={() => {
+                  setLocalError(null);
+                  setLocalNotice(null);
+                  store.clearStatusMessage();
+                }}
+                layout={{ paddingHorizontal: 8, paddingVertical: 4 }}
+              >
+                <Text fontSize={12} fontWeight="semibold" color={p.inkMuted}>
+                  Dismiss
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+
           <View
             layout={{ padding: 16, gap: 8 }}
             style={{ background: p.surfaceElevated, cornerRadius: 16, borderColor: p.border }}
@@ -54,21 +125,22 @@ export function SettingsScreen(props: { readonly palette: GracePalette }) {
             </Text>
             <View layout={{ flexDirection: "row", gap: 10, marginTop: 6 }}>
               <Pressable
-                onPress={() => void store.syncAll()}
+                onPress={() => void handleSync()}
                 layout={{ paddingHorizontal: 14, paddingVertical: 10 }}
                 style={{ background: p.accent, cornerRadius: 10 }}
               >
                 <Text fontSize={13} fontWeight="semibold" color={p.onAccent}>
-                  Sync Library
+                  {state.syncStatus === "syncing" ? "Syncing..." : "Sync Library"}
                 </Text>
               </Pressable>
               <Pressable
-                onPress={() => void store.api.triggerScan().then(() => store.syncAll())}
+                disabled={scanning}
+                onPress={() => void handleRescan()}
                 layout={{ paddingHorizontal: 14, paddingVertical: 10 }}
-                style={{ background: p.surface, cornerRadius: 10 }}
+                style={{ background: p.surface, cornerRadius: 10, opacity: scanning ? 0.6 : 1 }}
               >
                 <Text fontSize={13} fontWeight="semibold" color={p.ink}>
-                  Rescan Server
+                  {scanning ? "Scanning..." : "Rescan Server"}
                 </Text>
               </Pressable>
             </View>
@@ -115,71 +187,55 @@ export function SettingsScreen(props: { readonly palette: GracePalette }) {
               LYRICS DEFAULTS
             </Text>
             <View layout={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
-              <Pressable
-                onPress={() =>
-                  store.updateLyricsPrefs({ showRomanization: !state.lyricsPrefs.showRomanization })
-                }
-                layout={{ paddingHorizontal: 14, paddingVertical: 9, borderWidth: 1 }}
-                style={{
-                  background: state.lyricsPrefs.showRomanization ? p.accent : undefined,
-                  borderColor: state.lyricsPrefs.showRomanization ? p.accent : p.border,
-                  cornerRadius: 16,
-                }}
-              >
-                <Text
-                  fontSize={13}
-                  fontWeight="semibold"
-                  color={state.lyricsPrefs.showRomanization ? p.onAccent : p.inkMuted}
+              {(
+                [
+                  {
+                    key: "showBackgroundVoices",
+                    label: "Background",
+                    active: state.lyricsPrefs.showBackgroundVoices,
+                  },
+                  {
+                    key: "syllableSync",
+                    label: "Syllables",
+                    active: state.lyricsPrefs.syllableSync,
+                  },
+                  {
+                    key: "showRomanization",
+                    label: "Romanize",
+                    active: state.lyricsPrefs.showRomanization,
+                  },
+                  {
+                    key: "showTranslation",
+                    label: "Translation",
+                    active: state.lyricsPrefs.showTranslation,
+                  },
+                ] as const
+              ).map((item) => (
+                <Pressable
+                  key={item.key}
+                  onPress={() => store.updateLyricsPrefs({ [item.key]: !item.active })}
+                  layout={{ paddingHorizontal: 14, paddingVertical: 9, borderWidth: 1 }}
+                  style={{
+                    background: item.active ? p.accent : undefined,
+                    borderColor: item.active ? p.accent : p.border,
+                    cornerRadius: 16,
+                  }}
                 >
-                  {`${state.lyricsPrefs.showRomanization ? "✓ " : ""}Romanize`}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() =>
-                  store.updateLyricsPrefs({ showTranslation: !state.lyricsPrefs.showTranslation })
-                }
-                layout={{ paddingHorizontal: 14, paddingVertical: 9, borderWidth: 1 }}
-                style={{
-                  background: state.lyricsPrefs.showTranslation ? p.accent : undefined,
-                  borderColor: state.lyricsPrefs.showTranslation ? p.accent : p.border,
-                  cornerRadius: 16,
-                }}
-              >
-                <Text
-                  fontSize={13}
-                  fontWeight="semibold"
-                  color={state.lyricsPrefs.showTranslation ? p.onAccent : p.inkMuted}
-                >
-                  {`${state.lyricsPrefs.showTranslation ? "✓ " : ""}Translation`}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() =>
-                  store.updateLyricsPrefs({ syllableSync: !state.lyricsPrefs.syllableSync })
-                }
-                layout={{ paddingHorizontal: 14, paddingVertical: 9, borderWidth: 1 }}
-                style={{
-                  background: state.lyricsPrefs.syllableSync ? p.accent : undefined,
-                  borderColor: state.lyricsPrefs.syllableSync ? p.accent : p.border,
-                  cornerRadius: 16,
-                }}
-              >
-                <Text
-                  fontSize={13}
-                  fontWeight="semibold"
-                  color={state.lyricsPrefs.syllableSync ? p.onAccent : p.inkMuted}
-                >
-                  {`${state.lyricsPrefs.syllableSync ? "✓ " : ""}Syllables`}
-                </Text>
-              </Pressable>
+                  <Text
+                    fontSize={13}
+                    fontWeight="semibold"
+                    color={item.active ? p.onAccent : p.inkMuted}
+                  >
+                    {`${item.active ? "✓ " : ""}${item.label}`}
+                  </Text>
+                </Pressable>
+              ))}
             </View>
           </View>
 
           <Pressable
             onPress={() => store.disconnect()}
-            layout={{ paddingVertical: 14, alignItems: "center" }}
+            layout={{ paddingVertical: 14, alignItems: "center", borderWidth: 1 }}
             style={{ background: p.surfaceElevated, cornerRadius: 14, borderColor: p.danger }}
           >
             <Text fontSize={15} fontWeight="semibold" color={p.danger}>

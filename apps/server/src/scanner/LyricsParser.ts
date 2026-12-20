@@ -477,6 +477,91 @@ const cleanLyricsDocument = (
   });
 };
 
+interface XmlSpanNode {
+  readonly attrs: string;
+  readonly inner: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+const extractTopLevelSpans = (xml: string): ReadonlyArray<XmlSpanNode> => {
+  const tokenPattern = /<(\/?)span\b([^>]*)>/gu;
+  const spans: Array<XmlSpanNode> = [];
+  let depth = 0;
+  let openStart = 0;
+  let openAttrs = "";
+  let innerStart = 0;
+
+  for (const match of xml.matchAll(tokenPattern)) {
+    const idx = match.index ?? 0;
+    const isClose = match[1] === "/";
+    const attrs = match[2] ?? "";
+    const full = match[0];
+    const isSelfClosing = !isClose && /\/\s*$/u.test(attrs);
+
+    if (isSelfClosing) {
+      if (depth === 0) {
+        spans.push({
+          attrs: attrs.replace(/\/\s*$/u, ""),
+          inner: "",
+          start: idx,
+          end: idx + full.length,
+        });
+      }
+      continue;
+    }
+
+    if (!isClose) {
+      if (depth === 0) {
+        openStart = idx;
+        openAttrs = attrs;
+        innerStart = idx + full.length;
+      }
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      if (depth === 0) {
+        spans.push({
+          attrs: openAttrs,
+          inner: xml.slice(innerStart, idx),
+          start: openStart,
+          end: idx + full.length,
+        });
+      }
+    }
+  }
+  return spans;
+};
+
+const extractTimedTokens = (
+  xml: string,
+  fallbackStartMs: number,
+  fallbackEndMs: number,
+): Array<TimedToken> => {
+  const tokens: Array<TimedToken> = [];
+  let lastSpanEnd = 0;
+  for (const span of extractTopLevelSpans(xml)) {
+    const between = xml.slice(lastSpanEnd, span.start);
+    const spaceBefore = /\s/u.test(between);
+    lastSpanEnd = Math.max(lastSpanEnd, span.end);
+    const spanRole = readXmlAttr(span.attrs, "ttm:role");
+    if (spanRole === "x-roman" || spanRole === "x-translation") continue;
+    const spanText = normalizeTokenText(stripTags(span.inner));
+    if (spanText.length === 0) continue;
+    const spanStart = parseTimestampMs(readXmlAttr(span.attrs, "begin") ?? "") ?? fallbackStartMs;
+    const spanEnd = parseTimestampMs(readXmlAttr(span.attrs, "end") ?? "") ?? fallbackEndMs;
+    const spanRomanization = readXmlAttr(span.attrs, "grace:romanization");
+    tokens.push({
+      startMs: spanStart,
+      endMs: spanEnd,
+      text: spanText,
+      spaceBefore: tokens.length === 0 ? false : spaceBefore,
+      ...(spanRomanization !== undefined ? { romanization: spanRomanization } : {}),
+    });
+  }
+  return tokens;
+};
+
 export const parseTtmlLyrics = (
   trackId: TrackId,
   xml: string,
@@ -490,7 +575,6 @@ export const parseTtmlLyrics = (
 
   const lines: Array<LyricLine> = [];
   const pPattern = /<p\b([^>]*)>([\s\S]*?)<\/p>/gu;
-  const spanPattern = /<span\b([^>]*)>([\s\S]*?)<\/span>/gu;
 
   for (const match of xml.matchAll(pPattern)) {
     const attrs = match[1] ?? "";
@@ -507,16 +591,13 @@ export const parseTtmlLyrics = (
     let lastSpanEnd = 0;
     let sawSpan = false;
 
-    for (const span of inner.matchAll(spanPattern)) {
-      const spanIndex = span.index ?? 0;
-      const matchStart = span.index ?? 0;
-      const matchEnd = matchStart + span[0].length;
-      const between = inner.slice(lastSpanEnd, spanIndex);
+    for (const span of extractTopLevelSpans(inner)) {
+      const between = inner.slice(lastSpanEnd, span.start);
       const spaceBefore = /\s/u.test(between);
-      lastSpanEnd = Math.max(lastSpanEnd, matchEnd);
-      const spanAttrs = span[1] ?? "";
+      lastSpanEnd = Math.max(lastSpanEnd, span.end);
+      const spanAttrs = span.attrs;
       const spanRole = readXmlAttr(spanAttrs, "ttm:role");
-      const spanText = normalizeTokenText(stripTags(span[2] ?? ""));
+      const spanText = normalizeTokenText(stripTags(span.inner));
       if (spanText.length === 0) continue;
       sawSpan = true;
 
@@ -531,31 +612,57 @@ export const parseTtmlLyrics = (
         continue;
       }
 
-      const spanStart = parseTimestampMs(readXmlAttr(spanAttrs, "begin") ?? "") ?? startMs;
-      const spanEnd = parseTimestampMs(readXmlAttr(spanAttrs, "end") ?? "") ?? endMs;
+      const explicitStart = parseTimestampMs(readXmlAttr(spanAttrs, "begin") ?? "");
+      const explicitEnd = parseTimestampMs(readXmlAttr(spanAttrs, "end") ?? "");
       const spanRomanization = readXmlAttr(spanAttrs, "grace:romanization");
 
       if (spanRole === "x-bg") {
-        bgLines.push(
-          LyricLine.make({
-            startMs: spanStart,
-            endMs: spanEnd,
-            text: spanText,
-            voice: "background",
-            words: [
-              {
-                startMs: spanStart,
-                endMs: spanEnd,
-                text: spanText,
-                spaceBefore: false,
-                ...(spanRomanization !== undefined ? { romanization: spanRomanization } : {}),
-              },
-            ],
-          }),
+        const nestedTokens = extractTimedTokens(
+          span.inner,
+          explicitStart ?? startMs,
+          explicitEnd ?? endMs,
         );
+        if (nestedTokens.length > 0) {
+          const bgStart = explicitStart ?? nestedTokens[0]!.startMs;
+          const bgEnd = explicitEnd ?? nestedTokens[nestedTokens.length - 1]!.endMs;
+          const builtBg = buildLine(nestedTokens, bgStart, bgEnd);
+          if (builtBg.text.length > 0) {
+            bgLines.push(
+              LyricLine.make({
+                startMs: bgStart,
+                endMs: bgEnd,
+                text: builtBg.text,
+                voice: "background",
+                words: builtBg.words,
+              }),
+            );
+          }
+        } else {
+          const spanStart = explicitStart ?? startMs;
+          const spanEnd = explicitEnd ?? endMs;
+          bgLines.push(
+            LyricLine.make({
+              startMs: spanStart,
+              endMs: spanEnd,
+              text: spanText,
+              voice: "background",
+              words: [
+                {
+                  startMs: spanStart,
+                  endMs: spanEnd,
+                  text: spanText,
+                  spaceBefore: false,
+                  ...(spanRomanization !== undefined ? { romanization: spanRomanization } : {}),
+                },
+              ],
+            }),
+          );
+        }
         continue;
       }
 
+      const spanStart = explicitStart ?? startMs;
+      const spanEnd = explicitEnd ?? endMs;
       leadTokens.push({
         startMs: spanStart,
         endMs: spanEnd,
@@ -565,7 +672,11 @@ export const parseTtmlLyrics = (
       });
     }
 
-    const built = buildLine(leadTokens, startMs, endMs);
+    const leadEndMs =
+      leadTokens.length > 0 && bgLines.length > 0
+        ? Math.max(startMs, leadTokens[leadTokens.length - 1]!.endMs)
+        : endMs;
+    const built = buildLine(leadTokens, startMs, leadEndMs);
     const fallbackText =
       leadTokens.length === 0 && bgLines.length === 0 && !sawSpan
         ? normalizeTokenText(stripTags(inner))
@@ -586,7 +697,7 @@ export const parseTtmlLyrics = (
       lines.push(
         LyricLine.make({
           startMs,
-          endMs,
+          endMs: leadEndMs,
           text: lineText,
           ...(romanization !== undefined && romanization.length > 0 ? { romanization } : {}),
           ...(translation !== undefined && translation.length > 0 ? { translation } : {}),

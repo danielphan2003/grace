@@ -17,6 +17,9 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     )
   }
 
+  override fun updateUpcomingQueue(tracks: Array<GraceAudioTrack>, currentIndex: Double) =
+    GraceAudioController.updateUpcomingQueue(tracks, currentIndex.toInt())
+
   override fun play() = GraceAudioController.play()
 
   override fun pause() = GraceAudioController.pause()
@@ -29,8 +32,12 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
 
   override fun setReplayGainMode(mode: String) = GraceAudioController.setReplayGainMode(mode)
 
+  override fun setRepeatMode(mode: String) = GraceAudioController.setRepeatMode(mode)
+
   override fun updateTrackFavorite(trackId: String, favorite: Boolean) =
     GraceAudioController.updateTrackFavorite(trackId, favorite)
+
+  override fun clearAuth() = GraceAudioController.clearAuth()
 
   override fun getState(): GraceAudioState = GraceAudioController.currentState()
 

@@ -22,7 +22,7 @@
     },
     "apps/mobile-nitro": {
       "entry": ["src/index.tsx", "bundler/stripImportMetaEnv.ts"],
-      "ignoreDependencies": ["nitro-networking", "nitro-ui-glass", "nitro-ui-navigation"],
+      "ignoreDependencies": ["nitro-ui-glass", "nitro-ui-navigation"],
     },
   },
 }

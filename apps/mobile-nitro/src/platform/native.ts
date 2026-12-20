@@ -7,6 +7,7 @@ import type {
 } from "@grace/client-runtime";
 import { GraceAudio, type GraceAudioState, type GraceAudioTrack } from "app-graceaudio";
 import { GracePlatform } from "app-graceplatform";
+import { WebSocket as NitroWebSocket } from "nitro-networking";
 
 let platformInstance: GracePlatform | null = null;
 let audioInstance: GraceAudio | null = null;
@@ -45,7 +46,46 @@ export function createNativeOfflineHost(): GraceOfflineHost {
     unpinTrack: async (trackId) => {
       await p.unpinTrack(trackId);
     },
+    clearAllPins: async () => {
+      await p.clearOfflineFiles();
+    },
     listPinnedTrackIds: () => p.listPinnedTrackIds(),
+  };
+}
+
+export function createNitroWebSocket(url: string) {
+  const socket = new NitroWebSocket(url);
+  const subscriptions: Array<{ remove: () => void }> = [];
+  return {
+    addEventListener: (
+      type: "message" | "close" | "error",
+      listener: (event: { readonly data?: unknown }) => void,
+    ) => {
+      if (type === "message") {
+        subscriptions.push(
+          socket.addOnMessageReceivedListener((data) => {
+            listener({ data });
+          }),
+        );
+      } else if (type === "close") {
+        subscriptions.push(
+          socket.addOnClosedListener(() => {
+            listener({});
+          }),
+        );
+      } else {
+        subscriptions.push(
+          socket.addOnErrorListener(() => {
+            listener({});
+          }),
+        );
+      }
+    },
+    close: () => {
+      for (const sub of subscriptions) sub.remove();
+      subscriptions.length = 0;
+      socket.close();
+    },
   };
 }
 
@@ -97,13 +137,18 @@ export function createNativeAudioHost(): GraceAudioHost {
     setQueue: (tracks, startIndex, startPositionMs, autoPlay) => {
       native.setQueue(tracks.map(toNativeTrack), startIndex, startPositionMs, autoPlay);
     },
+    updateUpcomingQueue: (tracks, currentIndex) => {
+      native.updateUpcomingQueue(tracks.map(toNativeTrack), currentIndex);
+    },
     play: () => native.play(),
     pause: () => native.pause(),
     seek: (positionMs) => native.seek(positionMs),
     next: () => native.next(),
     previous: () => native.previous(),
     setReplayGainMode: (mode) => native.setReplayGainMode(mode),
+    setRepeatMode: (mode) => native.setRepeatMode(mode),
     updateTrackFavorite: (trackId, favorite) => native.updateTrackFavorite(trackId, favorite),
+    clearAuth: () => native.clearAuth(),
     getSnapshot: () => toAudioSnapshot(native.getState()),
     subscribe: (listener) => {
       stateListeners.add(listener);

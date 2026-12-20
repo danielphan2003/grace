@@ -1,9 +1,12 @@
 package com.margelo.nitro.app.graceplatform
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import com.margelo.nitro.core.ArrayBuffer
 import com.margelo.nitro.core.Callback
@@ -11,23 +14,63 @@ import com.margelo.nitro.core.Promise
 import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.renderer.AndroidHost
 import java.io.File
+import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.TimeUnit
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 
 class HybridGracePlatform : HybridGracePlatformSpec() {
   private val random = SecureRandom()
-  private val http = OkHttpClient()
+  private val http = OkHttpClient.Builder()
+    .connectTimeout(15, TimeUnit.SECONDS)
+    .readTimeout(20, TimeUnit.SECONDS)
+    .build()
+  private val downloadHttp = OkHttpClient.Builder()
+    .connectTimeout(15, TimeUnit.SECONDS)
+    .readTimeout(120, TimeUnit.SECONDS)
+    .build()
+
+  private fun context(): Context =
+    appContext ?: AndroidHost.context.applicationContext.also { appContext = it }
 
   private fun prefs() =
-    AndroidHost.context.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
+    context().getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
 
   private fun offlineDir(): File =
-    File(AndroidHost.context.filesDir, "offline_audio").apply { mkdirs() }
+    File(context().filesDir, "offline_audio").apply { mkdirs() }
 
-  private fun safeFileName(trackId: String): String =
-    trackId.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".audio"
+  private fun hashedFileName(trackId: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(trackId.toByteArray(Charsets.UTF_8))
+    val hex = digest.joinToString("") { "%02x".format(it) }.take(32)
+    return "$hex.audio"
+  }
+
+  @Synchronized
+  private fun readPinIndex(): MutableMap<String, String> {
+    val raw = prefs().getString(KEY_PIN_INDEX, null) ?: return mutableMapOf()
+    val out = mutableMapOf<String, String>()
+    runCatching {
+      val obj = JSONObject(raw)
+      val keys = obj.keys()
+      while (keys.hasNext()) {
+        val k = keys.next()
+        val v = obj.optString(k, "")
+        if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+      }
+    }
+    return out
+  }
+
+  @Synchronized
+  private fun writePinIndex(map: Map<String, String>) {
+    val obj = JSONObject()
+    for ((k, v) in map) obj.put(k, v)
+    prefs().edit().putString(KEY_PIN_INDEX, obj.toString()).apply()
+  }
 
   override fun randomBytes(length: Double): ArrayBuffer {
     val bytes = ByteArray(length.toInt().coerceAtLeast(0))
@@ -47,82 +90,118 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
 
   override fun listPinnedTrackIds(): Array<String> {
     val dir = offlineDir()
-    val files = dir.listFiles() ?: return emptyArray()
-    return files
-      .asSequence()
-      .filter { it.isFile && it.name.endsWith(".audio") && it.length() > 0 }
-      .map { it.name.removeSuffix(".audio") }
-      .toList()
-      .toTypedArray()
+    val index = readPinIndex()
+    val valid = mutableListOf<String>()
+    var dirty = false
+    for ((trackId, fileName) in index.entries.toList()) {
+      val f = File(dir, fileName)
+      if (f.isFile && f.length() > 0L) {
+        valid.add(trackId)
+      } else {
+        index.remove(trackId)
+        dirty = true
+      }
+    }
+    if (dirty) writePinIndex(index)
+    return valid.toTypedArray()
   }
 
   override fun getLocalAudioUri(trackId: String): String? {
-    val file = File(offlineDir(), safeFileName(trackId))
-    return if (file.isFile && file.length() > 0) file.toURI().toString() else null
+    val index = readPinIndex()
+    val fileName = index[trackId] ?: hashedFileName(trackId)
+    val file = File(offlineDir(), fileName)
+    return if (file.isFile && file.length() > 0L) "file://${file.absolutePath}" else null
   }
 
   override fun pinTrack(trackId: String, url: String, authHeader: String): Promise<String> =
     Promise.async {
-      val target = File(offlineDir(), safeFileName(trackId))
-      val tmp = File(offlineDir(), "${safeFileName(trackId)}.part")
-      val req = Request.Builder().url(url).apply {
-        if (authHeader.isNotBlank()) header("Authorization", authHeader)
-      }.build()
-      http.newCall(req).execute().use { res ->
-        if (!res.isSuccessful) throw RuntimeException("Download failed: HTTP ${res.code}")
-        val body = res.body ?: throw RuntimeException("Empty audio response")
-        tmp.outputStream().use { out -> body.byteStream().copyTo(out) }
+      val dir = offlineDir()
+      val fileName = hashedFileName(trackId)
+      val target = File(dir, fileName)
+      val tmp = File(dir, "$fileName.part")
+      try {
+        val reqBuilder = Request.Builder().url(url)
+        if (authHeader.isNotBlank()) reqBuilder.header("Authorization", authHeader)
+        downloadHttp.newCall(reqBuilder.build()).execute().use { res ->
+          if (!res.isSuccessful) throw RuntimeException("Download failed (${res.code})")
+          val body = res.body ?: throw RuntimeException("Empty download body")
+          body.byteStream().use { input ->
+            tmp.outputStream().use { output -> input.copyTo(output) }
+          }
+        }
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) throw RuntimeException("Could not save offline track")
+        val index = readPinIndex()
+        index[trackId] = fileName
+        writePinIndex(index)
+        "file://${target.absolutePath}"
+      } finally {
+        if (tmp.exists()) tmp.delete()
       }
-      if (!tmp.renameTo(target)) {
-        tmp.copyTo(target, overwrite = true)
-        tmp.delete()
-      }
-      target.toURI().toString()
     }
 
   override fun unpinTrack(trackId: String): Promise<Unit> =
     Promise.async {
-      val target = File(offlineDir(), safeFileName(trackId))
-      if (target.exists()) target.delete()
+      val index = readPinIndex()
+      val fileName = index.remove(trackId) ?: hashedFileName(trackId)
+      writePinIndex(index)
+      val file = File(offlineDir(), fileName)
+      if (file.exists()) file.delete()
+    }
+
+  override fun clearOfflineFiles(): Promise<Unit> =
+    Promise.async {
+      writePinIndex(emptyMap())
+      offlineDir().listFiles()?.forEach { it.delete() }
     }
 
   override fun extractImageHue(url: String, authHeader: String): Promise<Double> =
     Promise.async {
-      val req = Request.Builder().url(url).apply {
-        if (authHeader.isNotBlank()) header("Authorization", authHeader)
-      }.build()
-      val bytes = http.newCall(req).execute().use { res ->
-        if (!res.isSuccessful) throw RuntimeException("Cover HTTP ${res.code}")
-        res.body?.bytes() ?: throw RuntimeException("Empty cover body")
+      val reqBuilder = Request.Builder().url(url)
+      if (authHeader.isNotBlank()) reqBuilder.header("Authorization", authHeader)
+      val bytes = http.newCall(reqBuilder.build()).execute().use { res ->
+        if (!res.isSuccessful) return@async -1.0
+        res.body?.bytes() ?: return@async -1.0
       }
-      val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-      val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-        ?: return@async -1.0
-      val scaled = Bitmap.createScaledBitmap(bmp, 24, 24, true)
-      if (scaled !== bmp) bmp.recycle()
-      val hsv = FloatArray(3)
-      var sinSum = 0.0
-      var cosSum = 0.0
-      var weightSum = 0.0
-      for (y in 0 until scaled.height) {
-        for (x in 0 until scaled.width) {
-          val pixel = scaled.getPixel(x, y)
-          Color.colorToHSV(pixel, hsv)
-          val sat = hsv[1].toDouble()
-          val value = hsv[2].toDouble()
-          if (sat < 0.12 || value < 0.12 || value > 0.96) continue
-          val weight = sat * sat * value
-          val rad = Math.toRadians(hsv[0].toDouble())
-          sinSum += kotlin.math.sin(rad) * weight
-          cosSum += kotlin.math.cos(rad) * weight
-          weightSum += weight
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+      var sampleSize = 1
+      val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+      while (maxDim / sampleSize > 128) sampleSize *= 2
+      val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+
+      var bmp: Bitmap? = null
+      var scaled: Bitmap? = null
+      try {
+        bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return@async -1.0
+        scaled = Bitmap.createScaledBitmap(bmp, 32, 32, true)
+        val hsv = FloatArray(3)
+        var sinSum = 0.0
+        var cosSum = 0.0
+        var weightSum = 0.0
+        for (y in 0 until scaled.height) {
+          for (x in 0 until scaled.width) {
+            val pixel = scaled.getPixel(x, y)
+            if (Color.alpha(pixel) < 128) continue
+            Color.colorToHSV(pixel, hsv)
+            val sat = hsv[1].toDouble()
+            val value = hsv[2].toDouble()
+            if (sat < 0.18 || value < 0.15 || value > 0.96) continue
+            val weight = sat * sat * (0.4 + 0.6 * value)
+            val rad = Math.toRadians(hsv[0].toDouble())
+            sinSum += kotlin.math.sin(rad) * weight
+            cosSum += kotlin.math.cos(rad) * weight
+            weightSum += weight
+          }
         }
+        if (weightSum <= 0.0) return@async -1.0
+        var deg = Math.toDegrees(kotlin.math.atan2(sinSum, cosSum))
+        if (deg < 0) deg += 360.0
+        deg
+      } finally {
+        if (scaled != null && scaled !== bmp) scaled.recycle()
+        bmp?.recycle()
       }
-      scaled.recycle()
-      if (weightSum <= 0.0) return@async -1.0
-      var deg = Math.toDegrees(kotlin.math.atan2(sinSum, cosSum))
-      if (deg < 0) deg += 360.0
-      deg
     }
 
   override fun setOpenUrlListener(listener: Callback<(url: String) -> Unit>?) {
@@ -136,6 +215,25 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     }
   }
 
+  override fun setBackPressListener(listener: Callback<() -> Unit>?) {
+    backPressListener = listener
+  }
+
+  override fun exitApp() {
+    currentActivityRef?.get()?.runOnUiThread {
+      currentActivityRef?.get()?.moveTaskToBack(true)
+    }
+  }
+
+  override fun openBrowser(url: String) {
+    runCatching {
+      val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      context().startActivity(intent)
+    }
+  }
+
   override fun getDeviceName(): String {
     val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
     val model = Build.MODEL?.trim().orEmpty()
@@ -143,10 +241,20 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   }
 
   companion object : HybridGracePlatformSpec.Companion {
+    private const val KEY_PIN_INDEX = "__grace_pin_index_v1"
+
+    @Volatile private var appContext: Context? = null
+    @Volatile private var currentActivityRef: WeakReference<Activity>? = null
     @Volatile private var pendingUrl: String? = null
     @Volatile private var urlListener: Callback<(url: String) -> Unit>? = null
+    @Volatile private var backPressListener: Callback<() -> Unit>? = null
 
     override fun constructor(): HybridGracePlatform = HybridGracePlatform()
+
+    fun initContext(activity: Activity) {
+      appContext = activity.applicationContext
+      currentActivityRef = WeakReference(activity)
+    }
 
     fun handleOpenUrl(url: String) {
       val listener = urlListener
@@ -155,6 +263,12 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       } else {
         listener.callAndForget(url)
       }
+    }
+
+    fun handleBackPress(): Boolean {
+      val listener = backPressListener ?: return false
+      listener.callAndForget()
+      return true
     }
   }
 }

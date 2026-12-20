@@ -83,6 +83,30 @@ describe("@grace/server/scanner", () => {
     expect(doc.lines[0]?.words).toHaveLength(2);
     expect(doc.lines[1]?.voice).toBe("background");
 
+    const nestedBgTtml = `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xml:lang="en">
+  <body>
+    <div>
+      <p begin="00:00:45.464" end="00:00:48.898" ttm:agent="v1"><span begin="00:00:45.464" end="00:00:45.771">Stop</span> <span begin="00:00:45.771" end="00:00:46.051">the</span> <span begin="00:00:46.051" end="00:00:46.698">wed</span><span begin="00:00:46.698" end="00:00:47.023">ding</span><span ttm:role="x-bg"><span begin="00:00:47.458" end="00:00:47.732">Ah-</span><span begin="00:00:47.732" end="00:00:47.933">Ah-</span><span begin="00:00:47.933" end="00:00:48.898">Ah</span></span></p>
+    </div>
+  </body>
+</tt>`;
+    const nestedDoc = LyricsParser.parseTtmlLyrics(TrackId.make("trk_nested_bg"), nestedBgTtml);
+    expect(nestedDoc.lines).toHaveLength(2);
+    expect(nestedDoc.lines[0]?.voice).toBe("lead");
+    expect(nestedDoc.lines[0]?.text).toBe("Stop the wedding");
+    expect(nestedDoc.lines[0]?.startMs).toBe(45_464);
+    expect(nestedDoc.lines[0]?.endMs).toBe(47_023);
+    expect(nestedDoc.lines[1]?.voice).toBe("background");
+    expect(nestedDoc.lines[1]?.text).toBe("Ah-Ah-Ah");
+    expect(nestedDoc.lines[1]?.startMs).toBe(47_458);
+    expect(nestedDoc.lines[1]?.endMs).toBe(48_898);
+    expect(nestedDoc.lines[1]?.words[0]?.parts?.map((part) => part.text)).toEqual([
+      "Ah-",
+      "Ah-",
+      "Ah",
+    ]);
+
     const elrc = `[00:00.10]<00:00.10>First <00:00.45>chord\n[00:01.20]<00:01.20>Second\n`;
     const elrcDoc = LyricsParser.parseLrcLyrics(TrackId.make("trk_2"), elrc, "elrc");
     expect(elrcDoc.lines).toHaveLength(2);

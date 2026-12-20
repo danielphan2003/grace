@@ -28,16 +28,28 @@ export function SongMenuSheet(props: {
   const odEntry = state.onDemand[track.id];
   const coverUrl = store.getTrackCoverUrl(track, 160);
   const p = props.palette;
+  const artistNames =
+    track.artists && track.artists.length > 0
+      ? track.artists
+      : track.artist
+        ? track.artist
+            .split(/;\s*/u)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
 
   const actionRow = (
+    key: string,
     label: string,
     subtitle: string | undefined,
     onPress: () => void,
-    tone?: string,
+    options?: { readonly tone?: string; readonly disabled?: boolean },
   ) => (
     <Pressable
-      key={label}
+      key={key}
+      disabled={options?.disabled === true}
       onPress={() => {
+        if (options?.disabled) return;
         onPress();
         props.onClose();
       }}
@@ -48,13 +60,13 @@ export function SongMenuSheet(props: {
         alignItems: "center",
         justifyContent: "space-between",
       }}
-      style={{ cornerRadius: 12 }}
+      style={{ cornerRadius: 12, opacity: options?.disabled ? 0.55 : 1 }}
     >
-      <Text fontSize={16} fontWeight="medium" color={tone ?? p.ink}>
+      <Text fontSize={16} fontWeight="medium" color={options?.tone ?? p.ink}>
         {label}
       </Text>
       {subtitle ? (
-        <Text fontSize={13} color={p.inkMuted}>
+        <Text fontSize={13} color={p.inkMuted} numberOfLines={1}>
           {subtitle}
         </Text>
       ) : null}
@@ -114,9 +126,10 @@ export function SongMenuSheet(props: {
 
         <View layout={{ height: 1, marginBottom: 4 }} style={{ background: p.border }} />
 
-        {actionRow("Play Next", undefined, () => store.playNext(track))}
-        {actionRow("Add to Queue", undefined, () => store.addToQueue(track))}
+        {actionRow("play-next", "Play Next", undefined, () => store.playNext(track))}
+        {actionRow("add-queue", "Add to Queue", undefined, () => store.addToQueue(track))}
         {actionRow(
+          "favorite",
           isFav ? "Remove from Favorites" : "Add to Favorites",
           isFav ? "♥" : "♡",
           () => {
@@ -133,11 +146,12 @@ export function SongMenuSheet(props: {
               void store.toggleFavorite(track.id);
             }
           },
-          isFav ? p.heart : p.ink,
+          { tone: isFav ? p.heart : p.ink },
         )}
 
         {!isOnDemand
           ? actionRow(
+              "offline",
               isPinned
                 ? "Remove Offline Download"
                 : isPinning
@@ -147,26 +161,39 @@ export function SongMenuSheet(props: {
               () => {
                 void store.togglePinTrack(track);
               },
+              { disabled: isPinning },
             )
           : null}
 
         {track.album && props.onOpenAlbum
-          ? actionRow("Go to Album", track.album, () =>
+          ? actionRow("album", "Go to Album", track.album, () =>
               props.onOpenAlbum?.(track.album, track.artist),
             )
           : null}
 
-        {track.artist && props.onOpenArtist
-          ? actionRow("Go to Artist", track.artist, () => props.onOpenArtist?.(track.artist))
+        {props.onOpenArtist
+          ? artistNames.map((artistName, i) =>
+              actionRow(
+                `artist-${i}`,
+                artistNames.length > 1 ? `Go to ${artistName}` : "Go to Artist",
+                artistNames.length > 1 ? undefined : artistName,
+                () => props.onOpenArtist?.(artistName),
+              ),
+            )
           : null}
 
         {props.onOpenLyrics
-          ? actionRow("View Lyrics", undefined, () => {
-              if (state.currentTrack?.id !== track.id) {
-                store.playQueue([track], 0, "Lyrics", true);
-              }
-              props.onOpenLyrics?.();
-            })
+          ? actionRow(
+              "lyrics",
+              state.currentTrack?.id === track.id ? "View Lyrics" : "Play & View Lyrics",
+              undefined,
+              () => {
+                if (state.currentTrack?.id !== track.id) {
+                  store.playQueue([track], 0, "Lyrics", true);
+                }
+                props.onOpenLyrics?.();
+              },
+            )
           : null}
 
         <Pressable

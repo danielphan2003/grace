@@ -1337,7 +1337,14 @@ const apiRoutes = Effect.gen(function* () {
       if (rawId === undefined || rawId.length === 0) {
         return json({ error: "missing track id" }, 400);
       }
-      const trackIds = yield* store.setFavorite(user.id, TrackId.make(rawId), favorite);
+      const trackId = TrackId.make(rawId);
+      if (favorite) {
+        const existing = yield* store.getTrack(trackId);
+        if (Option.isNone(existing)) {
+          return json({ error: "track not found" }, 404);
+        }
+      }
+      const trackIds = yield* store.setFavorite(user.id, trackId, favorite);
       yield* hub.publishFavorites(user.id, trackIds);
       return yield* HttpConditional.jsonResponse(request, { trackIds });
     },

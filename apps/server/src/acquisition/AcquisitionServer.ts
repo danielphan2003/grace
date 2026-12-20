@@ -1,7 +1,6 @@
 // @effect-diagnostics globalTimers:off globalFetch:off globalDate:off nodeBuiltinImport:off -- Runs the isolated provider bridge and its bounded child processes outside the Effect server runtime.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeHttp from "node:http";
-import * as NodeStream from "node:stream";
 
 type YoutubeSearchResult = {
   readonly id: string;
@@ -844,65 +843,260 @@ const resolveDirectYoutubeStream = async (
   }
 };
 
+const YT_FIRST_CHUNK_BYTES = 512 * 1024;
+const YT_STREAM_CHUNK_BYTES = 1024 * 1024;
+
+const parseByteRangeHeader = (
+  header: string | undefined,
+  total: number,
+):
+  | { readonly kind: "full"; readonly start: number; readonly end: number }
+  | { readonly kind: "partial"; readonly start: number; readonly end: number }
+  | { readonly kind: "unsatisfiable" } => {
+  if (header === undefined || header.trim().length === 0) {
+    return { kind: "full", start: 0, end: total - 1 };
+  }
+  const match = /^bytes=(\d*)-(\d*)$/iu.exec(header.trim());
+  if (match === null) {
+    return { kind: "full", start: 0, end: total - 1 };
+  }
+  const rawStart = match[1] ?? "";
+  const rawEnd = match[2] ?? "";
+  if (rawStart.length === 0 && rawEnd.length > 0) {
+    const suffix = Number.parseInt(rawEnd, 10);
+    if (!Number.isFinite(suffix) || suffix <= 0) return { kind: "unsatisfiable" };
+    return { kind: "partial", start: Math.max(0, total - suffix), end: total - 1 };
+  }
+  const start = Number.parseInt(rawStart, 10);
+  const end = rawEnd.length > 0 ? Math.min(Number.parseInt(rawEnd, 10), total - 1) : total - 1;
+  if (
+    !Number.isFinite(start) ||
+    !Number.isFinite(end) ||
+    start < 0 ||
+    start >= total ||
+    start > end
+  ) {
+    return { kind: "unsatisfiable" };
+  }
+  return { kind: "partial", start, end };
+};
+
+const pipeWebBodyToResponse = async (
+  body: ReadableStream<Uint8Array>,
+  response: NodeHttp.ServerResponse,
+  signal: AbortSignal,
+): Promise<boolean> => {
+  const reader = body.getReader();
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => {});
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    while (!signal.aborted && !response.writableEnded) {
+      const { done, value } = await reader.read();
+      if (done) return true;
+      if (value === undefined || value.byteLength === 0) continue;
+      if (!response.write(value)) {
+        await new Promise<void>((resolve) => {
+          const onDone = (): void => {
+            response.off("drain", onDone);
+            response.off("close", onDone);
+            signal.removeEventListener("abort", onDone);
+            resolve();
+          };
+          response.once("drain", onDone);
+          response.once("close", onDone);
+          signal.addEventListener("abort", onDone, { once: true });
+        });
+      }
+    }
+    return !signal.aborted;
+  } catch {
+    return false;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    reader.releaseLock();
+  }
+};
+
 const proxyDirectYoutubeStream = async (
   id: string,
   request: NodeHttp.IncomingMessage,
   response: NodeHttp.ServerResponse,
 ): Promise<boolean> => {
   const skipped = new Set<string>();
-  for (let attempt = 0; attempt < INNERTUBE_PROFILES.length; attempt++) {
-    const resolved = await resolveDirectYoutubeStream(id, skipped.size > 0 ? skipped : undefined);
-    if (resolved === null) return false;
-    const headers: Record<string, string> = {
-      "user-agent": resolved.userAgent,
-      accept: "*/*",
-    };
-    if (typeof request.headers.range === "string") {
-      headers.range = request.headers.range;
-    }
-    try {
-      const upstream = await fetch(resolved.url, {
-        headers,
-        signal: AbortSignal.timeout(30_000),
-      });
-      if (upstream.status === 403 || upstream.status === 410) {
-        youtubeDirectUrlCache.delete(id);
-        skipped.add(resolved.clientName);
-        continue;
+  const clientAbort = new AbortController();
+  const onClientClose = (): void => {
+    clientAbort.abort();
+  };
+  request.once("close", onClientClose);
+  response.once("close", onClientClose);
+
+  try {
+    for (let attempt = 0; attempt < INNERTUBE_PROFILES.length; attempt++) {
+      if (clientAbort.signal.aborted) return true;
+      const resolved = await resolveDirectYoutubeStream(id, skipped.size > 0 ? skipped : undefined);
+      if (resolved === null) return false;
+
+      const total = resolved.contentLength;
+      if (total !== undefined && total > 0) {
+        const range = parseByteRangeHeader(
+          typeof request.headers.range === "string" ? request.headers.range : undefined,
+          total,
+        );
+        if (range.kind === "unsatisfiable") {
+          response.writeHead(416, {
+            "content-range": `bytes */${total}`,
+            "cache-control": "private, no-store",
+            "x-content-type-options": "nosniff",
+          });
+          response.end();
+          return true;
+        }
+
+        const firstSliceEnd = Math.min(range.end, range.start + YT_FIRST_CHUNK_BYTES - 1);
+        let firstUpstream: Response;
+        try {
+          firstUpstream = await fetch(resolved.url, {
+            headers: {
+              "user-agent": resolved.userAgent,
+              accept: "*/*",
+              range: `bytes=${range.start}-${firstSliceEnd}`,
+            },
+            signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(15_000)]),
+          });
+        } catch {
+          if (clientAbort.signal.aborted) return true;
+          youtubeDirectUrlCache.delete(id);
+          skipped.add(resolved.clientName);
+          continue;
+        }
+
+        if (
+          firstUpstream.status === 403 ||
+          firstUpstream.status === 410 ||
+          (firstUpstream.status !== 200 && firstUpstream.status !== 206) ||
+          firstUpstream.body === null
+        ) {
+          void firstUpstream.body?.cancel().catch(() => {});
+          youtubeDirectUrlCache.delete(id);
+          skipped.add(resolved.clientName);
+          continue;
+        }
+
+        const outHeaders: Record<string, string> = {
+          "accept-ranges": "bytes",
+          "cache-control": "private, no-store",
+          "content-type": resolved.contentType,
+          "content-length": String(range.end - range.start + 1),
+          "x-grace-audio-codec": resolved.codec,
+          "x-grace-audio-source": "youtube",
+          "x-grace-youtube-client": resolved.clientName,
+          "x-content-type-options": "nosniff",
+        };
+        if (range.kind === "partial") {
+          outHeaders["content-range"] = `bytes ${range.start}-${range.end}/${total}`;
+        }
+        response.writeHead(range.kind === "partial" ? 206 : 200, outHeaders);
+
+        const firstOk = await pipeWebBodyToResponse(
+          firstUpstream.body,
+          response,
+          clientAbort.signal,
+        );
+        if (!firstOk) {
+          if (!response.writableEnded) response.destroy();
+          return true;
+        }
+
+        // Stream remaining bytes in bounded 1 MiB slices so googlevideo never throttles.
+        let offset = firstSliceEnd + 1;
+        while (offset <= range.end && !clientAbort.signal.aborted && !response.writableEnded) {
+          const sliceEnd = Math.min(range.end, offset + YT_STREAM_CHUNK_BYTES - 1);
+          try {
+            const nextUpstream = await fetch(resolved.url, {
+              headers: {
+                "user-agent": resolved.userAgent,
+                accept: "*/*",
+                range: `bytes=${offset}-${sliceEnd}`,
+              },
+              signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(15_000)]),
+            });
+            if (
+              (nextUpstream.status !== 200 && nextUpstream.status !== 206) ||
+              nextUpstream.body === null
+            ) {
+              void nextUpstream.body?.cancel().catch(() => {});
+              response.destroy();
+              return true;
+            }
+            const ok = await pipeWebBodyToResponse(nextUpstream.body, response, clientAbort.signal);
+            if (!ok) {
+              if (!response.writableEnded) response.destroy();
+              return true;
+            }
+            offset = sliceEnd + 1;
+          } catch {
+            if (!response.writableEnded) response.destroy();
+            return true;
+          }
+        }
+        if (!response.writableEnded) response.end();
+        return true;
       }
-      if ((upstream.status !== 200 && upstream.status !== 206) || upstream.body === null) {
-        youtubeDirectUrlCache.delete(id);
-        skipped.add(resolved.clientName);
-        continue;
-      }
-      const outHeaders: Record<string, string> = {
-        "accept-ranges": "bytes",
-        "cache-control": "private, no-store",
-        "content-type": resolved.contentType,
-        "x-grace-audio-codec": resolved.codec,
-        "x-grace-audio-source": "youtube",
-        "x-grace-youtube-client": resolved.clientName,
-        "x-content-type-options": "nosniff",
+
+      // Fallback when InnerTube omitted contentLength: single request with forwarded Range.
+      const headers: Record<string, string> = {
+        "user-agent": resolved.userAgent,
+        accept: "*/*",
       };
-      const contentLength = upstream.headers.get("content-length");
-      if (contentLength !== null) outHeaders["content-length"] = contentLength;
-      const contentRange = upstream.headers.get("content-range");
-      if (contentRange !== null) outHeaders["content-range"] = contentRange;
-      response.writeHead(upstream.status, outHeaders);
-      const nodeReadable = NodeStream.Readable.fromWeb(
-        upstream.body as unknown as Parameters<typeof NodeStream.Readable.fromWeb>[0],
-      );
-      request.once("close", () => {
-        nodeReadable.destroy();
-      });
-      await NodeStream.promises.pipeline(nodeReadable, response).catch(() => {});
-      return true;
-    } catch {
-      youtubeDirectUrlCache.delete(id);
-      skipped.add(resolved.clientName);
+      if (typeof request.headers.range === "string") {
+        headers.range = request.headers.range;
+      }
+      try {
+        const upstream = await fetch(resolved.url, {
+          headers,
+          signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(30_000)]),
+        });
+        if (
+          upstream.status === 403 ||
+          upstream.status === 410 ||
+          (upstream.status !== 200 && upstream.status !== 206) ||
+          upstream.body === null
+        ) {
+          void upstream.body?.cancel().catch(() => {});
+          youtubeDirectUrlCache.delete(id);
+          skipped.add(resolved.clientName);
+          continue;
+        }
+        const outHeaders: Record<string, string> = {
+          "accept-ranges": "bytes",
+          "cache-control": "private, no-store",
+          "content-type": resolved.contentType,
+          "x-grace-audio-codec": resolved.codec,
+          "x-grace-audio-source": "youtube",
+          "x-grace-youtube-client": resolved.clientName,
+          "x-content-type-options": "nosniff",
+        };
+        const contentLength = upstream.headers.get("content-length");
+        if (contentLength !== null) outHeaders["content-length"] = contentLength;
+        const contentRange = upstream.headers.get("content-range");
+        if (contentRange !== null) outHeaders["content-range"] = contentRange;
+        response.writeHead(upstream.status, outHeaders);
+        await pipeWebBodyToResponse(upstream.body, response, clientAbort.signal);
+        if (!response.writableEnded) response.end();
+        return true;
+      } catch {
+        if (clientAbort.signal.aborted) return true;
+        youtubeDirectUrlCache.delete(id);
+        skipped.add(resolved.clientName);
+      }
     }
+    return false;
+  } finally {
+    request.off("close", onClientClose);
+    response.off("close", onClientClose);
   }
-  return false;
 };
 
 const detectAudioFormat = (

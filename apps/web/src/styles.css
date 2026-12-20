@@ -1673,7 +1673,10 @@ svg {
     opacity 160ms;
 }
 .verses button:not([aria-current="true"]) {
-  color: var(--quiet);
+  color: color-mix(in srgb, var(--ink) 34%, transparent);
+}
+.verses button:not([aria-current="true"]):hover {
+  color: color-mix(in srgb, var(--ink) 62%, transparent);
 }
 .verses small {
   display: block;

@@ -1609,6 +1609,11 @@ export class GracePlayerStore {
             return;
           }
           try {
+            if (isOnDemandTrackId(trackId)) {
+              this.pendingFavorites.delete(trackId);
+              this.persistPendingFavorites();
+              return;
+            }
             const res = await fetch(`/api/tracks/${encodeURIComponent(trackId)}/favorite`, {
               method: mutation.favorited ? "PUT" : "DELETE",
             });
@@ -1616,6 +1621,10 @@ export class GracePlayerStore {
               return;
             }
             if (!res.ok) {
+              if (res.status === 400 || res.status === 404) {
+                this.pendingFavorites.delete(trackId);
+                this.persistPendingFavorites();
+              }
               return;
             }
             const latest = this.pendingFavorites.get(trackId);
@@ -1719,6 +1728,23 @@ export class GracePlayerStore {
   }
 
   async toggleFavorite(trackId: TrackId): Promise<void> {
+    if (isOnDemandTrackId(trackId)) {
+      const upgraded = this.state.onDemand[trackId]?.upgradedTrack;
+      if (upgraded !== undefined) {
+        await this.toggleFavorite(upgraded.id);
+        return;
+      }
+      const next = new Set(this.state.favoriteIds);
+      if (next.has(trackId)) {
+        next.delete(trackId);
+      } else {
+        next.add(trackId);
+      }
+      this.pendingFavorites.delete(trackId);
+      this.persistPendingFavorites();
+      this.setState({ favoriteIds: next });
+      return;
+    }
     const next = new Set(this.state.favoriteIds);
     const shouldFavorite = !next.has(trackId);
     if (shouldFavorite) {
@@ -1763,6 +1789,9 @@ export class GracePlayerStore {
           } catch {
             // Empty 2xx body; optimistic state already matches.
           }
+        } else if (res.status === 400 || res.status === 404) {
+          this.pendingFavorites.delete(trackId);
+          this.persistPendingFavorites();
         }
       } catch {
         // Optimistic state and pending mutation stay intact offline.
@@ -2380,6 +2409,14 @@ export class GracePlayerStore {
     });
     if (becameReady && job.upgradedTrack !== undefined) {
       const codecLabel = job.upgradedTrack.codec.trim().toUpperCase();
+      if (this.state.favoriteIds.has(trackId)) {
+        const nextFavs = new Set(this.state.favoriteIds);
+        nextFavs.delete(trackId);
+        this.setState({ favoriteIds: nextFavs });
+        if (!nextFavs.has(job.upgradedTrack.id)) {
+          void this.toggleFavorite(job.upgradedTrack.id);
+        }
+      }
       this.setState({
         statusMessage: `${job.upgradedTrack.title} (${codecLabel}) is now in your library`,
       });

@@ -222,8 +222,9 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                 ) {
                     itemsIndexed(shown) { i, line ->
                         val active = current == i
+                        val unfocusedInk = colors.onSurfaceVariant.copy(alpha = 0.42f)
                         val ink by animateColorAsState(
-                            if (!timed || active) colors.onSurface else colors.onSurfaceVariant,
+                            if (!timed || active) colors.onSurface else unfocusedInk,
                             spring(stiffness = 800f), label = "Lyric emphasis")
                         val accent = colors.primary
                         val duet = line.voice == "duet"
@@ -266,7 +267,8 @@ fun LyricsContent(song: Song, verses: List<Verse>?, roman: Boolean, translation:
                                 letterSpacing = 0.sp, style = LocalTextStyle.current.copy(lineBreak = LineBreak.Heading),
                                 fontStyle = style, textAlign = align, onTextLayout = { textLayout = it })
                             if (roman && line.roman.isNotBlank()) {
-                                Text(line.roman, Modifier.fillMaxWidth(), color = colors.onSurfaceVariant,
+                                Text(line.roman, Modifier.fillMaxWidth(),
+                                    color = if (!timed || active) colors.onSurfaceVariant else unfocusedInk,
                                     fontSize = 15.sp, lineHeight = 22.sp, fontStyle = style, textAlign = align)
                             }
                             if (translation && line.translation.isNotBlank()) {

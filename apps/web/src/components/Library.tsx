@@ -512,7 +512,7 @@ export function Library(props: Props) {
           view={view}
           before={
             <div>
-              {searching && <h2>{recent ? "Recently played" : "Songs"}</h2>}
+              {searching && <h2>{recent ? "Recently played" : "In Library"}</h2>}
               {offline && (
                 <button
                   className="policy-banner"
@@ -665,15 +665,7 @@ export function Library(props: Props) {
                   <p>Saved songs stay on this device when the cache clears.</p>
                 </div>
               )}
-              {searching && (
-                <ExternalDiscovery
-                  query={query}
-                  onPlay={(track) => void player.playFromList([track], 0, "YouTube")}
-                  onUpgrade={(youtubeTrackId, track) =>
-                    player.replaceQueuedTrack(youtubeTrackId, track)
-                  }
-                />
-              )}
+              {searching && <ExternalDiscovery query={query} />}
             </>
           }
         />

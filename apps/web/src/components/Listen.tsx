@@ -1,5 +1,6 @@
 import type { Track } from "@grace/contracts";
 import {
+  Check,
   ChevronDown,
   ChevronUp,
   Disc3,
@@ -13,8 +14,16 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
+  Sparkles,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useSyncExternalStore, type PointerEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type PointerEvent,
+} from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
@@ -120,9 +129,18 @@ function MiniProgress({ state, track }: { state: GracePlayerState; track: Track 
 }
 function Timeline({ state, track }: { state: GracePlayerState; track: Track }) {
   const clock = useSyncExternalStore(player.timeline, player.getClockSnapshot);
+  const [sourceOpen, setSourceOpen] = useState(false);
   const duration = (state.currentTrack && state.audio.durationMs) || track.durationMs;
   const position = state.currentTrack ? clock.positionMs : 0;
+  const onDemand = state.onDemand[track.id];
   const codec = track.codec.trim().toUpperCase();
+  const readyTrack = onDemand?.upgradeStatus === "ready" ? onDemand.upgradedTrack : undefined;
+  const formatLabel = onDemand
+    ? readyTrack
+      ? `Switch to ${readyTrack.codec.trim().toUpperCase()}`
+      : `YouTube · ${onDemand.streamCodec.trim().toUpperCase()}`
+    : codec;
+
   return (
     <div className={state.audio.isPlaying ? "timeline playing" : "timeline"}>
       <Scrubber
@@ -138,9 +156,92 @@ function Timeline({ state, track }: { state: GracePlayerState; track: Track }) {
       />
       <div className="times">
         <time>{formatDuration(position)}</time>
-        {codec && <span className="format">{codec}</span>}
+        {onDemand ? (
+          <button
+            type="button"
+            className={"format format-button" + (readyTrack ? " ready" : "")}
+            aria-expanded={sourceOpen}
+            onClick={() => setSourceOpen((open) => !open)}
+          >
+            {readyTrack && <Sparkles size={12} />}
+            <span>{formatLabel}</span>
+          </button>
+        ) : (
+          codec && <span className="format">{codec}</span>
+        )}
         <time>{duration ? formatDuration(duration) : "--:--"}</time>
       </div>
+      {onDemand && sourceOpen && (
+        <div className="source-sheet" role="dialog" aria-label="Audio source and quality">
+          <div className="source-sheet-head">
+            <strong>Audio source</strong>
+            <button type="button" className="source-close" onClick={() => setSourceOpen(false)}>
+              Done
+            </button>
+          </div>
+          <div className="source-upgrade">
+            {readyTrack ? (
+              <button
+                type="button"
+                className="source-switch"
+                onClick={() => {
+                  setSourceOpen(false);
+                  void player.switchOnDemandToLibrary(track.id);
+                }}
+              >
+                <Sparkles size={14} />
+                <span>Switch to {readyTrack.codec.trim().toUpperCase()} in library</span>
+              </button>
+            ) : (
+              <p className="source-status">
+                {onDemand.upgradeStatus === "searching"
+                  ? "Searching Soulseek for highest-quality match…"
+                  : onDemand.upgradeStatus === "downloading"
+                    ? `Downloading ${onDemand.upgradeCodec?.toUpperCase() ?? "audio"} from Soulseek…`
+                    : onDemand.upgradeStatus === "importing"
+                      ? "Applying ReplayGain and importing to library…"
+                      : (onDemand.upgradeError ?? "No library upgrade available yet.")}
+              </p>
+            )}
+          </div>
+          {onDemand.youtubeCandidates.length > 0 && (
+            <div className="source-candidates">
+              <small className="source-label">YouTube match</small>
+              {onDemand.youtubeCandidates.map((candidate) => {
+                const active = candidate.id === onDemand.youtubeVideoId;
+                return (
+                  <button
+                    type="button"
+                    key={candidate.id}
+                    className={"source-candidate" + (active ? " active" : "")}
+                    aria-pressed={active}
+                    onClick={() => {
+                      setSourceOpen(false);
+                      void player.selectOnDemandYoutubeMatch(track.id, candidate.id);
+                    }}
+                  >
+                    {candidate.thumbnailUrl && (
+                      <img
+                        src={`/api/discovery/cover?url=${encodeURIComponent(candidate.thumbnailUrl)}`}
+                        alt=""
+                        loading="lazy"
+                      />
+                    )}
+                    <span className="source-candidate-meta">
+                      <strong>{candidate.title}</strong>
+                      <small>
+                        {candidate.channel}
+                        {candidate.durationMs ? ` · ${formatDuration(candidate.durationMs)}` : ""}
+                      </small>
+                    </span>
+                    {active && <Check size={15} />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

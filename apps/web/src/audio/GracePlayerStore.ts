@@ -393,8 +393,53 @@ const IDLE_OFFLINE_PROGRESS: OfflineProgress = {
   failed: 0,
 };
 
+export interface OnDemandYoutubeCandidate {
+  readonly id: string;
+  readonly title: string;
+  readonly channel: string;
+  readonly durationMs: number;
+  readonly thumbnailUrl?: string;
+}
+
+export interface OnDemandCatalogSong {
+  readonly id: string;
+  readonly title: string;
+  readonly artist: string;
+  readonly album: string;
+  readonly durationMs: number;
+  readonly artworkUrl?: string;
+  readonly artworkThumbUrl?: string;
+}
+
+export interface OnDemandEntry {
+  readonly trackId: TrackId;
+  readonly artist: string;
+  readonly title: string;
+  readonly album: string;
+  readonly durationMs: number;
+  readonly artworkUrl?: string;
+  readonly youtubeVideoId?: string;
+  readonly youtubeCandidates: ReadonlyArray<OnDemandYoutubeCandidate>;
+  readonly streamCodec: string;
+  readonly upgradeStatus:
+    | "searching"
+    | "downloading"
+    | "importing"
+    | "ready"
+    | "no_match"
+    | "failed";
+  readonly upgradeCodec?: string;
+  readonly upgradeFilename?: string;
+  readonly upgradedTrack?: Track;
+  readonly upgradeError?: string;
+}
+
+export const isOnDemandTrackId = (id: string): boolean =>
+  id.startsWith("od_") || id.startsWith("yt_");
+
 export interface GracePlayerState {
   readonly tracks: ReadonlyArray<Track>;
+  readonly onDemand: Readonly<Record<string, OnDemandEntry>>;
 
   readonly stats: LibraryStats | null;
   readonly isScanning: boolean;
@@ -446,6 +491,7 @@ export class GracePlayerStore {
   private readonly listeners = new Set<() => void>();
   private readonly cache = new OpfsAudioCache(WEB_TRANSIENT_CACHE_DEFAULT_BYTES);
   private readonly engine: WebAudioEngine;
+  private readonly upgradePolls = new Map<string, number>();
   private readonly lyricsCache = new Map<
     TrackId,
     { readonly updatedAtMs: number; readonly doc: LyricsDocument | null }
@@ -544,6 +590,7 @@ export class GracePlayerStore {
 
     this.state = {
       tracks: [],
+      onDemand: {},
 
       stats: null,
       isScanning: false,
@@ -611,6 +658,13 @@ export class GracePlayerStore {
 
   resolveStreamUrl(track: Track): string {
     this.cache.rememberTrackRevision(track.id, audioRevisionOf(track));
+    if (track.id.startsWith("od_")) {
+      const videoId = this.state.onDemand[track.id]?.youtubeVideoId;
+      if (videoId) {
+        return `/api/discovery/youtube/${encodeURIComponent(videoId)}/stream`;
+      }
+      return `/api/discovery/youtube/invalid/stream`;
+    }
     if (track.id.startsWith("yt_")) {
       return `/api/discovery/youtube/${encodeURIComponent(track.id.slice(3))}/stream`;
     }
@@ -1362,7 +1416,7 @@ export class GracePlayerStore {
   }
 
   private syncQueueToServer(index: number, isPlaying: boolean) {
-    if (this.state.queue.some((track) => track.id.startsWith("yt_"))) return;
+    if (this.state.queue.some((track) => isOnDemandTrackId(track.id))) return;
     const positionMs = this.engine.getPositionMs();
     if (this.isQueueMembershipSynced()) {
       this.sync.publish({
@@ -1948,7 +2002,12 @@ export class GracePlayerStore {
         }
       };
       try {
-        const res = await fetch(`/api/tracks/${encodeURIComponent(track.id)}/lyrics`);
+        const onDemandEntry = this.state.onDemand[track.id];
+        const lyricsUrl =
+          onDemandEntry !== undefined
+            ? `/api/discovery/lyrics?trackId=${encodeURIComponent(track.id)}&artist=${encodeURIComponent(onDemandEntry.artist)}&title=${encodeURIComponent(onDemandEntry.title)}&album=${encodeURIComponent(onDemandEntry.album)}&durationMs=${encodeURIComponent(String(onDemandEntry.durationMs))}`
+            : `/api/tracks/${encodeURIComponent(track.id)}/lyrics`;
+        const res = await fetch(lyricsUrl);
         if (res.status === 404) {
           storeInCache(null);
           if (isCurrentRevision()) {
@@ -2124,8 +2183,234 @@ export class GracePlayerStore {
     await this.playQueueAt(clampedIndex, positionMs);
   }
 
+  getOnDemandCoverUrl(trackId: string | undefined): string | undefined {
+    if (trackId === undefined) return undefined;
+    const raw = this.state.onDemand[trackId]?.artworkUrl;
+    return raw ? `/api/discovery/cover?url=${encodeURIComponent(raw)}` : undefined;
+  }
+
+  private updateOnDemand(trackId: TrackId, patch: Partial<OnDemandEntry>): void {
+    const existing = this.state.onDemand[trackId];
+    if (existing === undefined) return;
+    this.setState({
+      onDemand: {
+        ...this.state.onDemand,
+        [trackId]: { ...existing, ...patch },
+      },
+    });
+  }
+
+  async playOnDemand(song: OnDemandCatalogSong): Promise<void> {
+    const trackId = `od_${song.id}` as TrackId;
+    const track: Track = {
+      id: trackId,
+      title: song.title,
+      artist: song.artist,
+      artists: [song.artist],
+      album: song.album,
+      durationMs: song.durationMs,
+      sizeBytes: 0,
+      sampleRateHz: 48_000,
+      bitrateKbps: 160,
+      codec: "opus",
+      hasLyrics: true,
+      updatedAtMs: 0,
+    };
+
+    const existing = this.state.onDemand[trackId];
+    const entry: OnDemandEntry = {
+      trackId,
+      artist: song.artist,
+      title: song.title,
+      album: song.album,
+      durationMs: song.durationMs,
+      ...(song.artworkUrl === undefined ? {} : { artworkUrl: song.artworkUrl }),
+      ...(existing?.youtubeVideoId === undefined
+        ? {}
+        : { youtubeVideoId: existing.youtubeVideoId }),
+      youtubeCandidates: existing?.youtubeCandidates ?? [],
+      streamCodec: existing?.streamCodec ?? "opus",
+      upgradeStatus: existing?.upgradeStatus ?? "searching",
+      ...(existing?.upgradeCodec === undefined ? {} : { upgradeCodec: existing.upgradeCodec }),
+      ...(existing?.upgradeFilename === undefined
+        ? {}
+        : { upgradeFilename: existing.upgradeFilename }),
+      ...(existing?.upgradedTrack === undefined ? {} : { upgradedTrack: existing.upgradedTrack }),
+    };
+
+    this.setState({
+      onDemand: { ...this.state.onDemand, [trackId]: entry },
+      statusMessage: `Matching ${song.title}...`,
+    });
+
+    // Prefetch synced lyrics from the existing lyrics pipeline in parallel.
+    void this.loadLyricsFor(track, false, true);
+
+    // Kick off automatic Soulseek search + highest-quality download on the server.
+    void this.startOnDemandUpgrade(entry);
+
+    // Match best YouTube audio stream if we don't already have one.
+    let videoId = entry.youtubeVideoId;
+    if (!videoId) {
+      try {
+        const res = await fetch(
+          `/api/discovery/youtube/match?artist=${encodeURIComponent(song.artist)}&title=${encodeURIComponent(song.title)}&durationMs=${encodeURIComponent(String(song.durationMs))}`,
+        );
+        if (!res.ok) throw new Error("YouTube match unavailable");
+        const payload = (await res.json()) as {
+          best?: OnDemandYoutubeCandidate | null;
+          candidates?: ReadonlyArray<OnDemandYoutubeCandidate>;
+        };
+        const candidates = payload.candidates ?? [];
+        videoId = payload.best?.id ?? candidates[0]?.id;
+        this.updateOnDemand(trackId, {
+          ...(videoId === undefined ? {} : { youtubeVideoId: videoId }),
+          youtubeCandidates: candidates,
+        });
+      } catch {
+        this.setState({ statusMessage: `Could not find audio for ${song.title}` });
+        return;
+      }
+    }
+
+    if (!videoId) {
+      this.setState({ statusMessage: `No YouTube audio match found for ${song.title}` });
+      return;
+    }
+
+    this.setState({ statusMessage: null });
+    await this.playFromList([track], 0, "On Demand");
+  }
+
+  private async startOnDemandUpgrade(entry: OnDemandEntry): Promise<void> {
+    if (entry.upgradeStatus === "ready" && entry.upgradedTrack !== undefined) return;
+    try {
+      const res = await fetch("/api/discovery/upgrade", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          trackId: entry.trackId,
+          artist: entry.artist,
+          title: entry.title,
+          album: entry.album,
+          durationMs: entry.durationMs,
+        }),
+      });
+      if (!res.ok) return;
+      const job = (await res.json()) as {
+        status?: OnDemandEntry["upgradeStatus"];
+        selectedCodec?: string;
+        selectedFilename?: string;
+        upgradedTrack?: Track;
+        error?: string;
+      };
+      this.applyUpgradeJob(entry.trackId, job);
+      if (
+        job.status === "searching" ||
+        job.status === "downloading" ||
+        job.status === "importing"
+      ) {
+        this.scheduleUpgradePoll(entry.trackId);
+      }
+    } catch {
+      // Background upgrade is best-effort.
+    }
+  }
+
+  private scheduleUpgradePoll(trackId: TrackId): void {
+    if (typeof window === "undefined" || this.upgradePolls.has(trackId)) return;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const res = await fetch(`/api/discovery/upgrade/${encodeURIComponent(trackId)}`);
+          if (!res.ok) {
+            this.stopUpgradePoll(trackId);
+            return;
+          }
+          const job = (await res.json()) as {
+            status?: OnDemandEntry["upgradeStatus"];
+            selectedCodec?: string;
+            selectedFilename?: string;
+            upgradedTrack?: Track;
+            error?: string;
+          };
+          this.applyUpgradeJob(trackId, job);
+          if (
+            job.status !== "searching" &&
+            job.status !== "downloading" &&
+            job.status !== "importing"
+          ) {
+            this.stopUpgradePoll(trackId);
+          }
+        } catch {
+          this.stopUpgradePoll(trackId);
+        }
+      })();
+    }, 3_000);
+    this.upgradePolls.set(trackId, timer);
+  }
+
+  private stopUpgradePoll(trackId: TrackId): void {
+    const timer = this.upgradePolls.get(trackId);
+    if (timer !== undefined && typeof window !== "undefined") {
+      window.clearInterval(timer);
+      this.upgradePolls.delete(trackId);
+    }
+  }
+
+  private applyUpgradeJob(
+    trackId: TrackId,
+    job: {
+      status?: OnDemandEntry["upgradeStatus"];
+      selectedCodec?: string;
+      selectedFilename?: string;
+      upgradedTrack?: Track;
+      error?: string;
+    },
+  ): void {
+    const prev = this.state.onDemand[trackId];
+    if (prev === undefined || job.status === undefined) return;
+    const becameReady = prev.upgradeStatus !== "ready" && job.status === "ready";
+    this.updateOnDemand(trackId, {
+      upgradeStatus: job.status,
+      ...(job.selectedCodec === undefined ? {} : { upgradeCodec: job.selectedCodec }),
+      ...(job.selectedFilename === undefined ? {} : { upgradeFilename: job.selectedFilename }),
+      ...(job.upgradedTrack === undefined ? {} : { upgradedTrack: job.upgradedTrack }),
+      ...(job.error === undefined ? {} : { upgradeError: job.error }),
+    });
+    if (becameReady && job.upgradedTrack !== undefined) {
+      const codecLabel = job.upgradedTrack.codec.trim().toUpperCase();
+      this.setState({
+        statusMessage: `${job.upgradedTrack.title} (${codecLabel}) is now in your library`,
+      });
+    }
+  }
+
+  async selectOnDemandYoutubeMatch(trackId: TrackId, videoId: string): Promise<void> {
+    const entry = this.state.onDemand[trackId];
+    if (entry === undefined || entry.youtubeVideoId === videoId) return;
+    this.updateOnDemand(trackId, { youtubeVideoId: videoId });
+    await this.cache.evict([trackId]).catch(() => undefined);
+    const isCurrent = this.state.currentTrack?.id === trackId;
+    if (isCurrent && this.state.queueIndex >= 0) {
+      const positionMs = this.engine.getPositionMs();
+      await this.playQueueAt(this.state.queueIndex, positionMs);
+    }
+  }
+
+  async switchOnDemandToLibrary(trackId: TrackId): Promise<boolean> {
+    const entry = this.state.onDemand[trackId];
+    if (entry?.upgradedTrack === undefined) return false;
+    const replaced = await this.replaceQueuedTrack(trackId, entry.upgradedTrack);
+    if (replaced) {
+      const codecLabel = entry.upgradedTrack.codec.trim().toUpperCase();
+      this.setState({ statusMessage: `Switched to ${codecLabel} from your library` });
+    }
+    return replaced;
+  }
+
   async replaceQueuedTrack(previousId: TrackId, replacement: Track): Promise<boolean> {
-    if (!previousId.startsWith("yt_")) return false;
+    if (!isOnDemandTrackId(previousId)) return false;
     const matchingIndexes = this.state.queue.flatMap((track, index) =>
       track.id === previousId ? [index] : [],
     );

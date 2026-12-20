@@ -2447,11 +2447,18 @@ export class GracePlayerStore {
     if (becameReady && job.upgradedTrack !== undefined) {
       const codecLabel = job.upgradedTrack.codec.trim().toUpperCase();
       if (this.state.favoriteIds.has(trackId)) {
-        const nextFavs = new Set(this.state.favoriteIds);
-        nextFavs.delete(trackId);
-        this.setState({ favoriteIds: nextFavs });
-        if (!nextFavs.has(job.upgradedTrack.id)) {
-          void this.toggleFavorite(job.upgradedTrack.id);
+        const wasSavedVirtual = this.state.tracks.some((t) => t.id === trackId);
+        if (wasSavedVirtual) {
+          // Server already transferred favorite_tracks with the original created_at_ms;
+          // avoid PUT /favorite here so chronological order is preserved.
+          void this.refreshFavorites();
+        } else {
+          const nextFavs = new Set(this.state.favoriteIds);
+          nextFavs.delete(trackId);
+          this.setState({ favoriteIds: nextFavs });
+          if (!nextFavs.has(job.upgradedTrack.id)) {
+            void this.toggleFavorite(job.upgradedTrack.id);
+          }
         }
       }
       this.setState({

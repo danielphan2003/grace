@@ -1,0 +1,12 @@
+{
+  "environment": "bare",
+  "cxxNamespace": ["app", "graceplatform"],
+  "apple": {
+    "moduleName": "GracePlatform"
+  },
+  "android": {
+    "namespace": ["app", "graceplatform"],
+    "cxxLibName": "GracePlatform"
+  },
+  "ignorePaths": ["**/node_modules", "**/.build", "**/.swiftpm"]
+}

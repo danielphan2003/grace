@@ -117,12 +117,7 @@ describe("@grace/server/scanner", () => {
     expect(doc.lines[1]?.text).toBe("你好： Selena");
     expect(doc.lines[1]?.words.map((word) => word.text)).toEqual(["你", "好：", "Selena"]);
     expect(doc.lines[2]?.text).toBe("Strung out, a little");
-    expect(doc.lines[2]?.words.map((word) => word.text)).toEqual([
-      "Strung",
-      "out,",
-      "a",
-      "little",
-    ]);
+    expect(doc.lines[2]?.words.map((word) => word.text)).toEqual(["Strung", "out,", "a", "little"]);
     expect(doc.lines[2]?.words[2]?.spaceBefore).toBe(true);
 
     const elrc = `[00:00.00]<00:00.00>（<00:02.25>Doja <00:04.50>Cat<00:06.76>）<00:09.01>

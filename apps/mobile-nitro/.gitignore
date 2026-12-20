@@ -1,0 +1,6 @@
+.nitro/
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+Modules/*/nitrogen/

@@ -1,0 +1,88 @@
+export type ReplayGainMode = "track" | "album" | "off";
+
+export interface GraceConnectionConfig {
+  readonly serverUrl: string;
+  readonly token: string;
+}
+
+export interface GraceHttpRequestInit {
+  readonly method?: string;
+  readonly headers?: Record<string, string>;
+  readonly body?: string;
+}
+
+export interface GraceHttpResponse {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly json: () => Promise<unknown>;
+  readonly text: () => Promise<string>;
+}
+
+export type GraceFetchFn = (
+  input: string,
+  init?: GraceHttpRequestInit,
+) => Promise<GraceHttpResponse>;
+
+export interface GraceHttpHost {
+  readonly getConnection: () => GraceConnectionConfig | null;
+  readonly fetch: GraceFetchFn;
+}
+
+export interface GraceStorageHost {
+  readonly getItem: (key: string) => string | null;
+  readonly setItem: (key: string, value: string) => void;
+  readonly removeItem: (key: string) => void;
+}
+
+export interface GraceAudioTrackRef {
+  readonly id: string;
+  readonly title: string;
+  readonly artist: string;
+  readonly album: string;
+  readonly durationMs: number;
+  readonly streamUrl: string;
+  readonly coverUrl: string | null;
+  readonly authHeader: string | null;
+  readonly replayGainDb: number | null;
+  readonly replayGainPeak: number | null;
+  readonly isFavorite: boolean;
+}
+
+export interface GraceAudioSnapshot {
+  readonly isPlaying: boolean;
+  readonly isBuffering: boolean;
+  readonly positionMs: number;
+  readonly durationMs: number;
+  readonly currentIndex: number;
+  readonly activeTrackId: string | null;
+  readonly error: string | null;
+}
+
+export interface GraceAudioHost {
+  readonly setQueue: (
+    tracks: ReadonlyArray<GraceAudioTrackRef>,
+    startIndex: number,
+    startPositionMs: number,
+    autoPlay: boolean,
+  ) => void;
+  readonly play: () => void;
+  readonly pause: () => void;
+  readonly seek: (positionMs: number) => void;
+  readonly next: () => void;
+  readonly previous: () => void;
+  readonly setReplayGainMode: (mode: ReplayGainMode) => void;
+  readonly updateTrackFavorite?: (trackId: string, favorite: boolean) => void;
+  readonly getSnapshot: () => GraceAudioSnapshot;
+  readonly subscribe: (listener: (snapshot: GraceAudioSnapshot) => void) => () => void;
+  readonly subscribeRemoteCommand?: (
+    listener: (command: "next" | "previous" | "toggleFavorite") => void,
+  ) => () => void;
+}
+
+export interface GraceOfflineHost {
+  readonly isTrackPinned: (trackId: string) => boolean;
+  readonly getLocalAudioUri: (trackId: string) => string | null;
+  readonly pinTrack: (track: GraceAudioTrackRef) => Promise<void>;
+  readonly unpinTrack: (trackId: string) => Promise<void>;
+  readonly listPinnedTrackIds: () => ReadonlyArray<string>;
+}

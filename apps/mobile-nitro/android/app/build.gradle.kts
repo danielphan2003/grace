@@ -1,0 +1,45 @@
+plugins {
+  id("com.android.application")
+  id("org.jetbrains.kotlin.android")
+  id("com.margelo.nitroui")
+}
+
+android {
+  val abiFiltersEnv =
+    System.getenv("GRACE_ANDROID_ABI")
+      ?.split(',')
+      ?.map { it.trim() }
+      ?.filter { it.isNotEmpty() }
+      ?.ifEmpty { null }
+      ?: listOf("arm64-v8a")
+
+  namespace = "me.c137.grace.nitro"
+  compileSdk = 36
+  ndkVersion = "29.0.14206865"
+
+  defaultConfig {
+    applicationId = "me.c137.grace.nitro"
+    minSdk = 28
+    targetSdk = 36
+    versionCode = providers.gradleProperty("graceVersionCode").orNull?.toInt() ?: 26122003
+    versionName = providers.gradleProperty("graceVersionName").orNull ?: "0.4.0-nitro"
+    ndk {
+      abiFilters.addAll(abiFiltersEnv)
+    }
+  }
+
+  buildTypes {
+    getByName("debug") {
+      signingConfig = signingConfigs.getByName("debug")
+    }
+    getByName("release") {
+      signingConfig = signingConfigs.getByName("debug")
+    }
+  }
+}
+
+dependencies {
+  val runtime = project(":runtime")
+  implementation(runtime)
+  implementation("androidx.core:core-ktx:1.17.0")
+}

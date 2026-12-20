@@ -9,12 +9,20 @@
   "ignoreBinaries": ["ffmpeg"],
   "workspaces": {
     "apps/server": {
-      // Server tests run under bun test rather than Vitest.
-      "entry": ["src/**/*.test.ts"],
+      // Server tests run under bun test and acquisition daemons are standalone entrypoints.
+      "entry": [
+        "src/**/*.test.ts",
+        "src/acquisition/AcquisitionServer.ts",
+        "src/acquisition/LibraryImporter.ts",
+      ],
     },
     "apps/web": {
       // Registered by URL string in navigator.serviceWorker.register("/sw.js").
       "entry": ["public/sw.js"],
+    },
+    "apps/mobile-nitro": {
+      "entry": ["src/index.tsx", "bundler/stripImportMetaEnv.ts"],
+      "ignoreDependencies": ["nitro-networking", "nitro-ui-glass", "nitro-ui-navigation"],
     },
   },
 }

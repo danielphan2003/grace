@@ -9,7 +9,29 @@ import {
 } from "./Catalog.ts";
 import { PlaybackClock } from "./PlaybackClock.ts";
 import { LiveSync, parseListeningHistoryResponse, parsePlaybackQueueState } from "./LiveSync.ts";
-import { foldSearchText } from "@grace/client-runtime";
+import {
+  DEFAULT_LYRICS_PREFS,
+  foldSearchText,
+  IDLE_OFFLINE_PROGRESS,
+  isOnDemandTrackId,
+  OFFLINE_POLICIES,
+  type LyricsDisplayPrefs,
+  type OfflinePolicy,
+  type OfflineProgress,
+  type OnDemandCatalogSong,
+  type OnDemandEntry,
+  type OnDemandYoutubeCandidate,
+} from "@grace/client-runtime";
+
+export {
+  OFFLINE_POLICIES,
+  type LyricsDisplayPrefs,
+  type OfflinePolicy,
+  type OfflineProgress,
+  type OnDemandCatalogSong,
+  type OnDemandEntry,
+  type OnDemandYoutubeCandidate,
+};
 import type {
   CreateMusicMemoryInput,
   LibraryStats,
@@ -37,34 +59,6 @@ import { getNetworkProfile, OpfsAudioCache } from "./OpfsCache.ts";
 import { type AudioEngineSnapshot, type ReplayGainMode, WebAudioEngine } from "./WebAudioEngine.ts";
 
 type SleepTimerMode = "off" | "end-of-track" | "countdown";
-export type OfflinePolicy = "favorites" | "favorites_recent" | "recent" | "custom";
-
-export const OFFLINE_POLICIES: ReadonlyArray<{
-  readonly id: OfflinePolicy;
-  readonly label: string;
-  readonly summary: string;
-}> = [
-  {
-    id: "favorites",
-    label: "Only favorites",
-    summary: "Keep all favorite songs downloaded",
-  },
-  {
-    id: "favorites_recent",
-    label: "Favorites & recent",
-    summary: "Keep favorites and recent plays offline",
-  },
-  {
-    id: "recent",
-    label: "Only recent",
-    summary: "Keep your 25 most recent plays offline",
-  },
-  {
-    id: "custom",
-    label: "Custom",
-    summary: "Only songs you pin manually",
-  },
-];
 
 const SLEEP_TIMER_STORAGE_KEY = "grace.sleepTimer.v1";
 const CELLULAR_LOSSLESS_STORAGE_KEY = "grace.cellularLossless.v1";
@@ -367,76 +361,6 @@ const writePersistedSleepTimer = (value: PersistedSleepTimer | null): void => {
   }
 };
 
-export interface LyricsDisplayPrefs {
-  readonly fontSizePx: number;
-  readonly showRomanization: boolean;
-  readonly showTranslation: boolean;
-  readonly showBackgroundVoices: boolean;
-  readonly centerText: boolean;
-  readonly autoScroll: boolean;
-  readonly syllableSync: boolean;
-}
-
-export interface OfflineProgress {
-  readonly active: boolean;
-  readonly completed: number;
-  readonly total: number;
-  readonly currentTitle: string;
-  readonly failed: number;
-}
-
-const IDLE_OFFLINE_PROGRESS: OfflineProgress = {
-  active: false,
-  completed: 0,
-  total: 0,
-  currentTitle: "",
-  failed: 0,
-};
-
-export interface OnDemandYoutubeCandidate {
-  readonly id: string;
-  readonly title: string;
-  readonly channel: string;
-  readonly durationMs: number;
-  readonly thumbnailUrl?: string;
-}
-
-export interface OnDemandCatalogSong {
-  readonly id: string;
-  readonly title: string;
-  readonly artist: string;
-  readonly album: string;
-  readonly durationMs: number;
-  readonly artworkUrl?: string;
-  readonly artworkThumbUrl?: string;
-}
-
-export interface OnDemandEntry {
-  readonly trackId: TrackId;
-  readonly artist: string;
-  readonly title: string;
-  readonly album: string;
-  readonly durationMs: number;
-  readonly artworkUrl?: string;
-  readonly youtubeVideoId?: string;
-  readonly youtubeCandidates: ReadonlyArray<OnDemandYoutubeCandidate>;
-  readonly streamCodec: string;
-  readonly upgradeStatus:
-    | "searching"
-    | "downloading"
-    | "importing"
-    | "ready"
-    | "no_match"
-    | "failed";
-  readonly upgradeCodec?: string;
-  readonly upgradeFilename?: string;
-  readonly upgradedTrack?: Track;
-  readonly upgradeError?: string;
-}
-
-export const isOnDemandTrackId = (id: string): boolean =>
-  id.startsWith("od_") || id.startsWith("yt_");
-
 export interface GracePlayerState {
   readonly tracks: ReadonlyArray<Track>;
   readonly onDemand: Readonly<Record<string, OnDemandEntry>>;
@@ -476,16 +400,6 @@ export interface GracePlayerState {
   readonly offlineProgress: OfflineProgress;
   readonly searchIndex: ReadonlyMap<TrackId, string>;
 }
-
-const DEFAULT_LYRICS_PREFS: LyricsDisplayPrefs = {
-  fontSizePx: 26,
-  showRomanization: true,
-  showTranslation: true,
-  showBackgroundVoices: true,
-  centerText: false,
-  autoScroll: true,
-  syllableSync: false,
-};
 
 export class GracePlayerStore {
   private readonly listeners = new Set<() => void>();

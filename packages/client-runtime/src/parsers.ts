@@ -1,0 +1,351 @@
+import type {
+  LibraryStats,
+  ListeningHistoryEntry,
+  ListeningHistoryResponse,
+  PlaybackQueueState,
+  PlaybackQueueStatePatch,
+  SyncDeltaResponse,
+  SyncEventsResponse,
+  Track,
+  TrackId,
+  WsServerMessage,
+} from "@grace/contracts";
+
+const AUDIO_CODECS = new Set(["flac", "opus", "aac", "mp3", "alac", "wav"]);
+
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+export const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0;
+
+export const isInt = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value);
+
+export const isSyncCursor = (value: unknown): value is number => isInt(value) && value >= 0;
+
+export const audioRevisionOf = (track: Track): string =>
+  `${track.audioUpdatedAtMs ?? track.updatedAtMs}:${track.sizeBytes}`;
+
+export const isOnDemandTrackId = (id: string): boolean =>
+  id.startsWith("od_") || id.startsWith("yt_");
+
+export type OfflinePolicy = "favorites" | "favorites_recent" | "recent" | "custom";
+
+export const OFFLINE_POLICIES: ReadonlyArray<{
+  readonly id: OfflinePolicy;
+  readonly label: string;
+  readonly summary: string;
+}> = [
+  {
+    id: "favorites",
+    label: "Only favorites",
+    summary: "Keep all favorite songs downloaded",
+  },
+  {
+    id: "favorites_recent",
+    label: "Favorites & recent",
+    summary: "Keep favorites and recent plays offline",
+  },
+  {
+    id: "recent",
+    label: "Only recent",
+    summary: "Keep your 25 most recent plays offline",
+  },
+  {
+    id: "custom",
+    label: "Custom",
+    summary: "Only songs you pin manually",
+  },
+];
+
+export interface LyricsDisplayPrefs {
+  readonly fontSizePx: number;
+  readonly showRomanization: boolean;
+  readonly showTranslation: boolean;
+  readonly showBackgroundVoices: boolean;
+  readonly centerText: boolean;
+  readonly autoScroll: boolean;
+  readonly syllableSync: boolean;
+}
+
+export const DEFAULT_LYRICS_PREFS: LyricsDisplayPrefs = {
+  fontSizePx: 26,
+  showRomanization: true,
+  showTranslation: true,
+  showBackgroundVoices: true,
+  centerText: false,
+  autoScroll: true,
+  syllableSync: false,
+};
+
+export interface OfflineProgress {
+  readonly active: boolean;
+  readonly completed: number;
+  readonly total: number;
+  readonly currentTitle: string;
+  readonly failed: number;
+}
+
+export const IDLE_OFFLINE_PROGRESS: OfflineProgress = {
+  active: false,
+  completed: 0,
+  total: 0,
+  currentTitle: "",
+  failed: 0,
+};
+
+export interface OnDemandYoutubeCandidate {
+  readonly id: string;
+  readonly title: string;
+  readonly channel: string;
+  readonly durationMs: number;
+  readonly thumbnailUrl?: string;
+}
+
+export interface OnDemandCatalogSong {
+  readonly id: string;
+  readonly title: string;
+  readonly artist: string;
+  readonly album: string;
+  readonly durationMs: number;
+  readonly artworkUrl?: string;
+  readonly artworkThumbUrl?: string;
+}
+
+export type OnDemandUpgradeStatus =
+  | "searching"
+  | "downloading"
+  | "importing"
+  | "ready"
+  | "no_match"
+  | "failed";
+
+export interface OnDemandEntry {
+  readonly trackId: TrackId;
+  readonly artist: string;
+  readonly title: string;
+  readonly album: string;
+  readonly durationMs: number;
+  readonly artworkUrl?: string;
+  readonly youtubeVideoId?: string;
+  readonly youtubeCandidates: ReadonlyArray<OnDemandYoutubeCandidate>;
+  readonly streamCodec: string;
+  readonly upgradeStatus: OnDemandUpgradeStatus;
+  readonly upgradeCodec?: string;
+  readonly upgradeFilename?: string;
+  readonly upgradedTrack?: Track;
+  readonly upgradeError?: string;
+}
+
+export const parseTrack = (raw: unknown): Track => {
+  if (
+    !isRecord(raw) ||
+    !isNonEmptyString(raw.id) ||
+    !isNonEmptyString(raw.title) ||
+    !isNonEmptyString(raw.artist) ||
+    !isNonEmptyString(raw.album) ||
+    !isSyncCursor(raw.durationMs) ||
+    !isSyncCursor(raw.sizeBytes) ||
+    typeof raw.codec !== "string" ||
+    !AUDIO_CODECS.has(raw.codec) ||
+    typeof raw.hasLyrics !== "boolean" ||
+    !isInt(raw.updatedAtMs) ||
+    (raw.audioUpdatedAtMs !== undefined && !isInt(raw.audioUpdatedAtMs))
+  ) {
+    throw new Error("Invalid track payload");
+  }
+  return raw as unknown as Track;
+};
+
+export const parseLibraryStats = (raw: unknown): LibraryStats => {
+  if (
+    !isRecord(raw) ||
+    !isInt(raw.trackCount) ||
+    !isInt(raw.albumCount) ||
+    !isInt(raw.artistCount) ||
+    !isInt(raw.memoryCount) ||
+    !isSyncCursor(raw.syncCursor)
+  ) {
+    throw new Error("Invalid library stats payload");
+  }
+  return raw as unknown as LibraryStats;
+};
+
+export const parseSyncDeltaResponse = (raw: unknown): SyncDeltaResponse => {
+  if (
+    !isRecord(raw) ||
+    !isSyncCursor(raw.fromCursor) ||
+    !isSyncCursor(raw.cursor) ||
+    typeof raw.hasMore !== "boolean" ||
+    !Array.isArray(raw.upsertedTracks) ||
+    !Array.isArray(raw.removedTrackIds) ||
+    !raw.removedTrackIds.every(isNonEmptyString) ||
+    (raw.serverMaxCursor !== undefined && !isSyncCursor(raw.serverMaxCursor))
+  ) {
+    throw new Error("Invalid sync delta payload");
+  }
+  for (const track of raw.upsertedTracks) {
+    parseTrack(track);
+  }
+  return raw as unknown as SyncDeltaResponse;
+};
+
+export const parsePlaybackQueueState = (raw: unknown): PlaybackQueueState => {
+  if (
+    !isRecord(raw) ||
+    !isNonEmptyString(raw.userId) ||
+    !Array.isArray(raw.trackIds) ||
+    !raw.trackIds.every(isNonEmptyString) ||
+    !isInt(raw.currentIndex) ||
+    raw.currentIndex < -1 ||
+    !isInt(raw.positionMs) ||
+    raw.positionMs < 0 ||
+    typeof raw.isPlaying !== "boolean" ||
+    !isSyncCursor(raw.revision) ||
+    (raw.membershipRevision !== undefined && !isSyncCursor(raw.membershipRevision)) ||
+    !isInt(raw.updatedAtMs)
+  ) {
+    throw new Error("Invalid queue state");
+  }
+  return raw as unknown as PlaybackQueueState;
+};
+
+export const parsePlaybackQueueStatePatch = (raw: unknown): PlaybackQueueStatePatch => {
+  if (
+    !isRecord(raw) ||
+    !isNonEmptyString(raw.userId) ||
+    !isInt(raw.currentIndex) ||
+    raw.currentIndex < -1 ||
+    !isInt(raw.positionMs) ||
+    raw.positionMs < 0 ||
+    typeof raw.isPlaying !== "boolean" ||
+    !isSyncCursor(raw.revision) ||
+    !isSyncCursor(raw.membershipRevision) ||
+    !isInt(raw.updatedAtMs)
+  ) {
+    throw new Error("Invalid queue state patch");
+  }
+  return raw as unknown as PlaybackQueueStatePatch;
+};
+
+export const parseListeningHistoryEntry = (raw: unknown): ListeningHistoryEntry => {
+  if (
+    !isRecord(raw) ||
+    !isNonEmptyString(raw.trackId) ||
+    !isInt(raw.lastPlayedAtMs) ||
+    !isInt(raw.lastPositionMs) ||
+    raw.lastPositionMs < 0 ||
+    !isInt(raw.playCount) ||
+    raw.playCount < 1
+  ) {
+    throw new Error("Invalid history entry");
+  }
+  return raw as unknown as ListeningHistoryEntry;
+};
+
+export const parseListeningHistoryResponse = (raw: unknown): ListeningHistoryResponse => {
+  if (!isRecord(raw) || !Array.isArray(raw.entries)) {
+    throw new Error("Invalid listening history response");
+  }
+  for (const entry of raw.entries) {
+    parseListeningHistoryEntry(entry);
+  }
+  return raw as unknown as ListeningHistoryResponse;
+};
+
+export const parseFavoritesResponse = (raw: unknown): ReadonlyArray<TrackId> => {
+  if (!isRecord(raw) || !Array.isArray(raw.trackIds) || !raw.trackIds.every(isNonEmptyString)) {
+    throw new Error("Invalid favorites response");
+  }
+  return raw.trackIds as unknown as ReadonlyArray<TrackId>;
+};
+
+export const parseWsServerMessage = (raw: unknown): WsServerMessage => {
+  if (!isRecord(raw) || typeof raw._tag !== "string") {
+    throw new Error("Invalid WS message");
+  }
+  switch (raw._tag) {
+    case "Hello":
+      if (!isRecord(raw.user) || !isNonEmptyString(raw.user.id) || !isSyncCursor(raw.syncCursor)) {
+        throw new Error("Invalid Hello frame");
+      }
+      parsePlaybackQueueState(raw.queue);
+      return raw as unknown as WsServerMessage;
+    case "QueueUpdated":
+      parsePlaybackQueueState(raw.queue);
+      return raw as unknown as WsServerMessage;
+    case "QueueStateUpdated":
+      parsePlaybackQueueStatePatch(raw.state);
+      return raw as unknown as WsServerMessage;
+    case "LibraryUpdated":
+      if (!isSyncCursor(raw.syncCursor)) throw new Error("Invalid LibraryUpdated frame");
+      return raw as unknown as WsServerMessage;
+    case "FavoritesUpdated":
+      if (!Array.isArray(raw.trackIds) || !raw.trackIds.every(isNonEmptyString)) {
+        throw new Error("Invalid FavoritesUpdated frame");
+      }
+      return raw as unknown as WsServerMessage;
+    case "HistoryUpdated":
+      parseListeningHistoryEntry(raw.entry);
+      return raw as unknown as WsServerMessage;
+    case "Pong":
+      if (!isInt(raw.serverTimeMs)) throw new Error("Invalid Pong frame");
+      return raw as unknown as WsServerMessage;
+    default:
+      throw new Error("Unknown WS message tag");
+  }
+};
+
+export const parseSyncEventsResponse = (raw: unknown): SyncEventsResponse => {
+  if (
+    !isRecord(raw) ||
+    !isSyncCursor(raw.fromCursor) ||
+    !isSyncCursor(raw.cursor) ||
+    !isSyncCursor(raw.serverMaxCursor) ||
+    typeof raw.hasMore !== "boolean" ||
+    !Array.isArray(raw.events)
+  ) {
+    throw new Error("Invalid sync events response");
+  }
+  for (const event of raw.events) {
+    if (!isRecord(event) || !isSyncCursor(event.cursor) || typeof event._tag !== "string") {
+      throw new Error("Invalid sync event");
+    }
+    switch (event._tag) {
+      case "TrackUpserted":
+        parseTrack(event.track);
+        break;
+      case "TrackRemoved":
+        if (!isNonEmptyString(event.trackId)) throw new Error("Invalid TrackRemoved");
+        break;
+      case "MemoryRecorded":
+        if (!isRecord(event.memory) || !isNonEmptyString(event.memory.id)) {
+          throw new Error("Invalid MemoryRecorded");
+        }
+        break;
+      case "FavoritesChanged":
+        if (
+          !isNonEmptyString(event.userId) ||
+          !Array.isArray(event.trackIds) ||
+          !event.trackIds.every(isNonEmptyString)
+        ) {
+          throw new Error("Invalid FavoritesChanged");
+        }
+        break;
+      case "QueueChanged":
+        parsePlaybackQueueState(event.queue);
+        break;
+      case "QueueStateChanged":
+        parsePlaybackQueueStatePatch(event.state);
+        break;
+      case "HistoryChanged":
+        if (!isNonEmptyString(event.userId)) throw new Error("Invalid HistoryChanged");
+        parseListeningHistoryEntry(event.entry);
+        break;
+      default:
+        throw new Error("Unknown sync event tag");
+    }
+  }
+  return raw as unknown as SyncEventsResponse;
+};

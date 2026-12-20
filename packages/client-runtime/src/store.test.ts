@@ -1,0 +1,210 @@
+import type { Track, TrackId } from "@grace/contracts";
+import { describe, expect, it } from "vite-plus/test";
+import type {
+  GraceAudioHost,
+  GraceAudioSnapshot,
+  GraceAudioTrackRef,
+  GraceHttpResponse,
+  GraceStorageHost,
+} from "./host.ts";
+import { GraceClientStore } from "./store.ts";
+
+const jsonResponse = (body: unknown, status = 200): GraceHttpResponse => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => body,
+  text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
+});
+
+const makeMemoryStorage = (): GraceStorageHost => {
+  const data = new Map<string, string>();
+  return {
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => {
+      data.set(key, value);
+    },
+    removeItem: (key) => {
+      data.delete(key);
+    },
+  };
+};
+
+const makeFakeAudio = () => {
+  let snapshot: GraceAudioSnapshot = {
+    isPlaying: false,
+    isBuffering: false,
+    positionMs: 0,
+    durationMs: 0,
+    currentIndex: -1,
+    activeTrackId: null,
+    error: null,
+  };
+  let queue: ReadonlyArray<GraceAudioTrackRef> = [];
+  const listeners = new Set<(s: GraceAudioSnapshot) => void>();
+  const emit = () => {
+    for (const l of listeners) l(snapshot);
+  };
+  const host: GraceAudioHost = {
+    setQueue: (tracks, startIndex, startPositionMs, autoPlay) => {
+      queue = tracks;
+      const active = tracks[startIndex];
+      snapshot = {
+        isPlaying: autoPlay,
+        isBuffering: false,
+        positionMs: startPositionMs,
+        durationMs: active?.durationMs ?? 0,
+        currentIndex: startIndex,
+        activeTrackId: active?.id ?? null,
+        error: null,
+      };
+      emit();
+    },
+    play: () => {
+      snapshot = { ...snapshot, isPlaying: true };
+      emit();
+    },
+    pause: () => {
+      snapshot = { ...snapshot, isPlaying: false };
+      emit();
+    },
+    seek: (positionMs) => {
+      snapshot = { ...snapshot, positionMs };
+      emit();
+    },
+    next: () => {
+      const nextIdx = Math.min(queue.length - 1, snapshot.currentIndex + 1);
+      const active = queue[nextIdx];
+      snapshot = {
+        ...snapshot,
+        currentIndex: nextIdx,
+        activeTrackId: active?.id ?? null,
+        durationMs: active?.durationMs ?? 0,
+        positionMs: 0,
+      };
+      emit();
+    },
+    previous: () => {
+      const prevIdx = Math.max(0, snapshot.currentIndex - 1);
+      const active = queue[prevIdx];
+      snapshot = {
+        ...snapshot,
+        currentIndex: prevIdx,
+        activeTrackId: active?.id ?? null,
+        durationMs: active?.durationMs ?? 0,
+        positionMs: 0,
+      };
+      emit();
+    },
+    setReplayGainMode: () => {},
+    getSnapshot: () => snapshot,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+  return { host, getQueue: () => queue };
+};
+
+const sampleTrack: Track = {
+  id: "trk_1" as TrackId,
+  title: "Go Easy",
+  artist: "Dua Lipa",
+  album: "Radical Optimism",
+  durationMs: 210_000,
+  codec: "flac",
+  sizeBytes: 30_000_000,
+  hasLyrics: true,
+  updatedAtMs: 1_700_000_000_000,
+};
+
+describe("GraceClientStore", () => {
+  it("syncs library, toggles favorites, and plays On Demand songs through GraceAudioHost", async () => {
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      fetch: async (url) => {
+        if (url.includes("/api/sync?")) {
+          return jsonResponse({
+            fromCursor: 0,
+            cursor: 1,
+            hasMore: false,
+            upsertedTracks: [sampleTrack],
+            removedTrackIds: [],
+          });
+        }
+        if (url.includes("/api/favorites")) {
+          return jsonResponse({ trackIds: ["trk_1"] });
+        }
+        if (url.includes("/api/history")) {
+          return jsonResponse({ entries: [] });
+        }
+        if (url.includes("/api/stats")) {
+          return jsonResponse({
+            trackCount: 1,
+            albumCount: 1,
+            artistCount: 1,
+            memoryCount: 0,
+            syncCursor: 1,
+          });
+        }
+        if (url.includes("/api/discovery/youtube/search")) {
+          return jsonResponse({
+            songs: [
+              {
+                id: "od_test1",
+                title: "Training Season",
+                artist: "Dua Lipa",
+                album: "Radical Optimism",
+                durationMs: 209_000,
+                artworkUrl: "https://is1-ssl.mzstatic.com/art.jpg",
+              },
+            ],
+          });
+        }
+        if (url.includes("/api/discovery/youtube/match")) {
+          return jsonResponse({
+            best: {
+              id: "LuxizOvIbog",
+              title: "Dua Lipa - Training Season",
+              channel: "Dua Lipa",
+              durationMs: 209_000,
+            },
+            candidates: [],
+          });
+        }
+        if (url.includes("/api/discovery/upgrade")) {
+          return jsonResponse({ status: "no_match" });
+        }
+        if (url.includes("/api/discovery/lyrics")) {
+          return jsonResponse("", 404);
+        }
+        return jsonResponse({});
+      },
+    });
+
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
+    await store.syncAll();
+
+    expect(store.getSnapshot().tracks).toHaveLength(1);
+    expect(store.getSnapshot().favoriteIds.has("trk_1" as TrackId)).toBe(true);
+
+    await store.searchOnDemand("Training Season");
+    expect(store.getSnapshot().onDemandResults).toHaveLength(1);
+
+    await store.playOnDemand(store.getSnapshot().onDemandResults[0]!);
+    expect(store.getSnapshot().currentTrack?.id).toBe("od_test1");
+    expect(audio.getQueue()[0]?.streamUrl).toBe(
+      "https://grace.c-137.me/api/discovery/youtube/LuxizOvIbog/stream",
+    );
+    expect(audio.getQueue()[0]?.coverUrl).toContain("/api/discovery/cover?url=");
+
+    store.updateLyricsPrefs({ syllableSync: false });
+    expect(store.getSnapshot().lyricsPrefs.syllableSync).toBe(false);
+    store.dispose();
+  });
+});

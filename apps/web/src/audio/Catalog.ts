@@ -1,5 +1,17 @@
 // @effect-diagnostics globalFetch:off globalTimers:off cryptoRandomUUID:off globalDate:off globalRandom:off -- Cache Storage holds the shared catalog and cursor together, never user data.
+import {
+  audioRevisionOf,
+  isInt,
+  isNonEmptyString,
+  isRecord,
+  isSyncCursor,
+  parseLibraryStats,
+  parseSyncDeltaResponse,
+  parseTrack,
+} from "@grace/client-runtime";
 import type { LibraryStats, SyncDeltaResponse, Track, TrackId } from "@grace/contracts";
+
+export { audioRevisionOf, isInt, isNonEmptyString, isRecord, parseTrack };
 
 const storage = "grace-catalog-v1";
 const key = "/.grace/catalog";
@@ -25,75 +37,6 @@ const createSnapshotGeneration = (): string => {
     return crypto.randomUUID();
   }
   return `${Date.now()}-${generationCounter}-${Math.random().toString(36).slice(2)}`;
-};
-
-const AUDIO_CODECS = new Set(["flac", "opus", "aac", "mp3", "alac", "wav"]);
-
-export const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-export const isNonEmptyString = (value: unknown): value is string =>
-  typeof value === "string" && value.length > 0;
-
-export const isInt = (value: unknown): value is number =>
-  typeof value === "number" && Number.isInteger(value);
-
-export const isSyncCursor = (value: unknown): value is number => isInt(value) && value >= 0;
-
-export const audioRevisionOf = (track: Track): string =>
-  `${track.audioUpdatedAtMs ?? track.updatedAtMs}:${track.sizeBytes}`;
-
-export const parseTrack = (raw: unknown): Track => {
-  if (
-    !isRecord(raw) ||
-    !isNonEmptyString(raw.id) ||
-    !isNonEmptyString(raw.title) ||
-    !isNonEmptyString(raw.artist) ||
-    !isNonEmptyString(raw.album) ||
-    !isSyncCursor(raw.durationMs) ||
-    !isSyncCursor(raw.sizeBytes) ||
-    typeof raw.codec !== "string" ||
-    !AUDIO_CODECS.has(raw.codec) ||
-    typeof raw.hasLyrics !== "boolean" ||
-    !isInt(raw.updatedAtMs) ||
-    (raw.audioUpdatedAtMs !== undefined && !isInt(raw.audioUpdatedAtMs))
-  ) {
-    throw new Error("Invalid track payload");
-  }
-  return raw as unknown as Track;
-};
-
-const parseLibraryStats = (raw: unknown): LibraryStats => {
-  if (
-    !isRecord(raw) ||
-    !isInt(raw.trackCount) ||
-    !isInt(raw.albumCount) ||
-    !isInt(raw.artistCount) ||
-    !isInt(raw.memoryCount) ||
-    !isSyncCursor(raw.syncCursor)
-  ) {
-    throw new Error("Invalid library stats payload");
-  }
-  return raw as unknown as LibraryStats;
-};
-
-export const parseSyncDeltaResponse = (raw: unknown): SyncDeltaResponse => {
-  if (
-    !isRecord(raw) ||
-    !isSyncCursor(raw.fromCursor) ||
-    !isSyncCursor(raw.cursor) ||
-    typeof raw.hasMore !== "boolean" ||
-    !Array.isArray(raw.upsertedTracks) ||
-    !Array.isArray(raw.removedTrackIds) ||
-    !raw.removedTrackIds.every(isNonEmptyString) ||
-    (raw.serverMaxCursor !== undefined && !isSyncCursor(raw.serverMaxCursor))
-  ) {
-    throw new Error("Invalid sync delta payload");
-  }
-  for (const track of raw.upsertedTracks) {
-    parseTrack(track);
-  }
-  return raw as unknown as SyncDeltaResponse;
 };
 
 const parsePersistedCursorRecord = (raw: unknown): PersistedCursorRecord | null => {

@@ -1,10 +1,18 @@
 // @effect-diagnostics globalFetch:off globalTimers:off globalRandom:off -- visibility controls browser sockets, catch-up requests, jittered retry timers.
+import {
+  isRecord,
+  parseFavoritesResponse,
+  parseListeningHistoryResponse,
+  parsePlaybackQueueState,
+  parsePlaybackQueueStatePatch,
+  parseSyncDeltaResponse,
+  parseSyncEventsResponse,
+  parseWsServerMessage,
+} from "@grace/client-runtime";
 import type {
   ListeningHistoryEntry,
-  ListeningHistoryResponse,
   PlaybackQueueState,
   PlaybackQueueStatePatch,
-  SyncEventsResponse,
   Track,
   TrackId,
   UpdatePlaybackQueueInput,
@@ -12,14 +20,8 @@ import type {
   WsServerMessage,
 } from "@grace/contracts";
 import { shouldKeepLiveConnection } from "@grace/domain";
-import {
-  isInt,
-  isNonEmptyString,
-  isRecord,
-  isSyncCursor,
-  parseSyncDeltaResponse,
-  parseTrack,
-} from "./Catalog.ts";
+
+export { parseListeningHistoryResponse, parsePlaybackQueueState };
 
 const HIDDEN_GRACE_MS = 5_000;
 
@@ -31,165 +33,6 @@ export const jitteredReconnectDelayMs = (attempt: number, randomUnit = Math.rand
 
 const isNavigatorOnline = (): boolean =>
   typeof navigator === "undefined" || navigator.onLine !== false;
-
-export const parsePlaybackQueueState = (raw: unknown): PlaybackQueueState => {
-  if (
-    !isRecord(raw) ||
-    !isNonEmptyString(raw.userId) ||
-    !Array.isArray(raw.trackIds) ||
-    !raw.trackIds.every(isNonEmptyString) ||
-    !isInt(raw.currentIndex) ||
-    raw.currentIndex < -1 ||
-    !isInt(raw.positionMs) ||
-    raw.positionMs < 0 ||
-    typeof raw.isPlaying !== "boolean" ||
-    !isSyncCursor(raw.revision) ||
-    (raw.membershipRevision !== undefined && !isSyncCursor(raw.membershipRevision)) ||
-    !isInt(raw.updatedAtMs)
-  ) {
-    throw new Error("Invalid queue state");
-  }
-  return raw as unknown as PlaybackQueueState;
-};
-
-const parsePlaybackQueueStatePatch = (raw: unknown): PlaybackQueueStatePatch => {
-  if (
-    !isRecord(raw) ||
-    !isNonEmptyString(raw.userId) ||
-    !isInt(raw.currentIndex) ||
-    raw.currentIndex < -1 ||
-    !isInt(raw.positionMs) ||
-    raw.positionMs < 0 ||
-    typeof raw.isPlaying !== "boolean" ||
-    !isSyncCursor(raw.revision) ||
-    !isSyncCursor(raw.membershipRevision) ||
-    !isInt(raw.updatedAtMs)
-  ) {
-    throw new Error("Invalid queue state patch");
-  }
-  return raw as unknown as PlaybackQueueStatePatch;
-};
-
-const parseListeningHistoryEntry = (raw: unknown): ListeningHistoryEntry => {
-  if (
-    !isRecord(raw) ||
-    !isNonEmptyString(raw.trackId) ||
-    !isInt(raw.lastPlayedAtMs) ||
-    !isInt(raw.lastPositionMs) ||
-    raw.lastPositionMs < 0 ||
-    !isInt(raw.playCount) ||
-    raw.playCount < 1
-  ) {
-    throw new Error("Invalid history entry");
-  }
-  return raw as unknown as ListeningHistoryEntry;
-};
-
-export const parseListeningHistoryResponse = (raw: unknown): ListeningHistoryResponse => {
-  if (!isRecord(raw) || !Array.isArray(raw.entries)) {
-    throw new Error("Invalid listening history response");
-  }
-  for (const entry of raw.entries) {
-    parseListeningHistoryEntry(entry);
-  }
-  return raw as unknown as ListeningHistoryResponse;
-};
-
-const parseFavoritesResponse = (raw: unknown): ReadonlyArray<TrackId> => {
-  if (!isRecord(raw) || !Array.isArray(raw.trackIds) || !raw.trackIds.every(isNonEmptyString)) {
-    throw new Error("Invalid favorites response");
-  }
-  return raw.trackIds as unknown as ReadonlyArray<TrackId>;
-};
-
-const parseWsServerMessage = (raw: unknown): WsServerMessage => {
-  if (!isRecord(raw) || typeof raw._tag !== "string") {
-    throw new Error("Invalid WS message");
-  }
-  switch (raw._tag) {
-    case "Hello":
-      if (!isRecord(raw.user) || !isNonEmptyString(raw.user.id) || !isSyncCursor(raw.syncCursor)) {
-        throw new Error("Invalid Hello frame");
-      }
-      parsePlaybackQueueState(raw.queue);
-      return raw as unknown as WsServerMessage;
-    case "QueueUpdated":
-      parsePlaybackQueueState(raw.queue);
-      return raw as unknown as WsServerMessage;
-    case "QueueStateUpdated":
-      parsePlaybackQueueStatePatch(raw.state);
-      return raw as unknown as WsServerMessage;
-    case "LibraryUpdated":
-      if (!isSyncCursor(raw.syncCursor)) throw new Error("Invalid LibraryUpdated frame");
-      return raw as unknown as WsServerMessage;
-    case "FavoritesUpdated":
-      if (!Array.isArray(raw.trackIds) || !raw.trackIds.every(isNonEmptyString)) {
-        throw new Error("Invalid FavoritesUpdated frame");
-      }
-      return raw as unknown as WsServerMessage;
-    case "HistoryUpdated":
-      parseListeningHistoryEntry(raw.entry);
-      return raw as unknown as WsServerMessage;
-    case "Pong":
-      if (!isInt(raw.serverTimeMs)) throw new Error("Invalid Pong frame");
-      return raw as unknown as WsServerMessage;
-    default:
-      throw new Error("Unknown WS message tag");
-  }
-};
-
-const parseSyncEventsResponse = (raw: unknown): SyncEventsResponse => {
-  if (
-    !isRecord(raw) ||
-    !isSyncCursor(raw.fromCursor) ||
-    !isSyncCursor(raw.cursor) ||
-    !isSyncCursor(raw.serverMaxCursor) ||
-    typeof raw.hasMore !== "boolean" ||
-    !Array.isArray(raw.events)
-  ) {
-    throw new Error("Invalid sync events response");
-  }
-  for (const event of raw.events) {
-    if (!isRecord(event) || !isSyncCursor(event.cursor) || typeof event._tag !== "string") {
-      throw new Error("Invalid sync event");
-    }
-    switch (event._tag) {
-      case "TrackUpserted":
-        parseTrack(event.track);
-        break;
-      case "TrackRemoved":
-        if (!isNonEmptyString(event.trackId)) throw new Error("Invalid TrackRemoved");
-        break;
-      case "MemoryRecorded":
-        if (!isRecord(event.memory) || !isNonEmptyString(event.memory.id)) {
-          throw new Error("Invalid MemoryRecorded");
-        }
-        break;
-      case "FavoritesChanged":
-        if (
-          !isNonEmptyString(event.userId) ||
-          !Array.isArray(event.trackIds) ||
-          !event.trackIds.every(isNonEmptyString)
-        ) {
-          throw new Error("Invalid FavoritesChanged");
-        }
-        break;
-      case "QueueChanged":
-        parsePlaybackQueueState(event.queue);
-        break;
-      case "QueueStateChanged":
-        parsePlaybackQueueStatePatch(event.state);
-        break;
-      case "HistoryChanged":
-        if (!isNonEmptyString(event.userId)) throw new Error("Invalid HistoryChanged");
-        parseListeningHistoryEntry(event.entry);
-        break;
-      default:
-        throw new Error("Unknown sync event tag");
-    }
-  }
-  return raw as unknown as SyncEventsResponse;
-};
 
 export interface LiveSyncReceivers {
   status: (value: "live" | "offline") => void;

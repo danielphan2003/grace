@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@grace/contracts": "workspace:*"
+    "@grace/contracts": "workspace:*",
+    "@grace/domain": "workspace:*"
   }
 }

@@ -1,0 +1,12 @@
+{
+  "environment": "bare",
+  "cxxNamespace": ["app", "graceaudio"],
+  "apple": {
+    "moduleName": "GraceAudio"
+  },
+  "android": {
+    "namespace": ["app", "graceaudio"],
+    "cxxLibName": "GraceAudio"
+  },
+  "ignorePaths": ["**/node_modules", "**/.build", "**/.swiftpm"]
+}

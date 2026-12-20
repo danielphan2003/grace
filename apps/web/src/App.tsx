@@ -65,7 +65,7 @@ export function App() {
   const [positions] = useState(() => new Map<string, number>());
   const { tab, group, search, query, selection, layer } = nav;
   const track = state.currentTrack ?? (!mobile ? state.tracks[0] : undefined);
-  const style = usePalette(track);
+  const style = usePalette(track, player.getOnDemandCoverUrl(track?.id));
   const full = mobile && !!track && nav.full;
   const activeLayer = !mobile || full ? layer : null;
   const change = (patch: Partial<Navigation>, push = false) => {

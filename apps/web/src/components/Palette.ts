@@ -28,18 +28,19 @@ function swatch(cover: HTMLImageElement) {
   return peak ? bins.indexOf(peak) * 10 : undefined;
 }
 
-export function usePalette(track: Track | undefined) {
+export function usePalette(track: Track | undefined, fallbackSrc?: string) {
   const hash = track?.coverHash;
-  const [sample, setSample] = useState<{ hash: string; hue: number }>();
-  const src = hash ? "/api/covers/" + encodeURIComponent(hash) + "?w=128" : undefined;
+  const src = hash ? "/api/covers/" + encodeURIComponent(hash) + "?w=128" : fallbackSrc;
+  const key = hash ?? fallbackSrc;
+  const [sample, setSample] = useState<{ key: string; hue: number }>();
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- sample the same-origin cover after browser decoding and discard stale loads on track changes
   useEffect(() => {
-    if (!src || !hash) return;
+    if (!src || !key) return;
     const image = new Image();
     const sampleCover = () => {
       try {
         const hue = swatch(image);
-        if (hue !== undefined) setSample({ hash, hue });
+        if (hue !== undefined) setSample({ key, hue });
       } catch {
         // Restricted canvas access and missing artwork use the album gradient.
       }
@@ -49,9 +50,9 @@ export function usePalette(track: Track | undefined) {
     return () => {
       image.removeEventListener("load", sampleCover);
     };
-  }, [hash, src]);
+  }, [key, src]);
   const hue =
-    sample && sample.hash === hash
+    sample && sample.key === key
       ? sample.hue
       : track
         ? sky(track.album, track.artist, track.title)

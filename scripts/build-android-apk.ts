@@ -9,9 +9,10 @@ import * as NodeProcess from "node:process";
 import { computeMobileNativeFingerprint } from "./mobile-fingerprint.ts";
 
 const graceDir = NodePath.resolve(import.meta.dirname, "..");
-const mobileDir = NodePath.join(graceDir, "apps/mobile");
+const isNitro = NodeProcess.argv.includes("--nitro");
+const mobileDir = NodePath.join(graceDir, isNitro ? "apps/mobile-nitro" : "apps/mobile");
 const repositoryDir = NodePath.resolve(graceDir, "../..");
-const useGradle = NodeProcess.argv.includes("--gradle");
+const useGradle = isNitro || NodeProcess.argv.includes("--gradle");
 const variant = "release";
 const abi = NodeProcess.env.GRACE_ANDROID_ABI ?? "arm64-v8a";
 
@@ -47,6 +48,7 @@ if (useGradle) {
   const androidHome = resolveAndroidSdk();
   env.ANDROID_HOME = androidHome;
   env.ANDROID_SDK_ROOT = androidHome;
+  env.GRACE_ANDROID_ABI = abi;
   if (javaHome.length > 0) {
     env.JAVA_HOME = javaHome;
     env.PATH = `${NodePath.join(javaHome, "bin")}:${NodeProcess.env.PATH ?? ""}`;
@@ -65,8 +67,10 @@ const run = (cmd: string, args: ReadonlyArray<string>, cwd: string) => {
   }
 };
 
-const fingerprint = computeMobileNativeFingerprint(mobileDir);
-console.log(`Grace mobile native fingerprint: ${fingerprint.slice(0, 16)}`);
+const fingerprint = isNitro ? "nitro-ui" : computeMobileNativeFingerprint(mobileDir);
+if (!isNitro) {
+  console.log(`Grace mobile native fingerprint: ${fingerprint.slice(0, 16)}`);
+}
 
 const apkPath = NodePath.join(
   mobileDir,
@@ -75,7 +79,10 @@ const apkPath = NodePath.join(
   `app-${variant}.apk`,
 );
 
-if (useGradle) {
+if (isNitro) {
+  run("pnpm", ["prepare:native"], mobileDir);
+  run("./gradlew", ["assembleRelease", "--no-daemon"], NodePath.join(mobileDir, "android"));
+} else if (useGradle) {
   run("./gradlew", ["assembleRelease", `-PgraceAbi=${abi}`], NodePath.join(mobileDir, "android"));
 } else {
   run(

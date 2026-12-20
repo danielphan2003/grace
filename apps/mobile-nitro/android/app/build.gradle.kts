@@ -24,7 +24,19 @@ android {
     versionCode = providers.gradleProperty("graceVersionCode").orNull?.toInt() ?: 26122003
     versionName = providers.gradleProperty("graceVersionName").orNull ?: "0.4.0-nitro"
     ndk {
+      abiFilters.clear()
       abiFilters.addAll(abiFiltersEnv)
+    }
+  }
+
+  packaging {
+    jniLibs {
+      val allAbis = listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+      for (abi in allAbis) {
+        if (abi !in abiFiltersEnv) {
+          excludes += "lib/$abi/**"
+        }
+      }
     }
   }
 

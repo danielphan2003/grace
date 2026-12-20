@@ -1502,6 +1502,64 @@ class Library(val app: Grace, val api: Api, val user: String) {
         reconcileOfflinePolicy()
     }
 
+    fun ensureOnDemandEntry(item: CatalogTrack): Song {
+        val virtual = item.toVirtualSong()
+        if (onDemand[virtual.id] == null) {
+            setOnDemandState(virtual.id, OnDemandTrackState(catalog = item))
+        }
+        return onDemand[virtual.id]?.upgradedTrack ?: virtual
+    }
+
+    fun starOnDemand(item: CatalogTrack) {
+        val song = ensureOnDemandEntry(item)
+        val id = song.id
+        if (!id.startsWith("od_")) {
+            star(id)
+            return
+        }
+        if (id in favorites) {
+            star(id)
+            return
+        }
+        replaceFavorites(favorites + id)
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                var videoId = onDemand[id]?.youtubeVideoId ?: onDemandVideos[id]
+                if (videoId.isNullOrBlank()) {
+                    val (best, candidates) = api.matchYoutube(item.artist, item.title, item.durationMs)
+                    videoId = best?.id ?: candidates.firstOrNull()?.id
+                    if (!videoId.isNullOrBlank()) {
+                        setOnDemandState(
+                            id,
+                            (onDemand[id] ?: OnDemandTrackState(catalog = item)).copy(
+                                youtubeVideoId = videoId,
+                                youtubeCandidates = candidates
+                            )
+                        )
+                    }
+                }
+                if (!videoId.isNullOrBlank()) {
+                    val payload = json(
+                        "trackId" to id,
+                        "title" to item.title,
+                        "artist" to item.artist,
+                        "album" to item.album,
+                        "durationMs" to item.durationMs,
+                        "youtubeVideoId" to videoId,
+                        "favorite" to true
+                    )
+                    val art = item.artworkUrl ?: item.artworkThumbUrl
+                    if (!art.isNullOrBlank()) payload.put("artworkUrl", art)
+                    api.call("discovery/save", payload, "POST")
+                    refresh(automatic = true)
+                }
+                runCatching {
+                    api.startUpgrade(id, item)
+                }
+            }
+        }
+    }
+
     fun star(id: String) {
         val add = id !in favorites
         replaceFavorites(if (add) favorites + id else favorites - id)

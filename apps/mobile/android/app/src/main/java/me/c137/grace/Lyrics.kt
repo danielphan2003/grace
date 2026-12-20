@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -295,25 +297,34 @@ private fun LyricsChip(selected: Boolean, label: String, compact: Boolean, onTog
             .toggleable(value = selected, role = Role.Checkbox, onValueChange = { onToggle() }),
         contentAlignment = Alignment.Center
     ) {
-        Box(
+        Row(
             Modifier.testTag("lyrics-chip-pill")
                 .heightIn(min = 36.dp)
                 .clip(RoundedCornerShape(22.dp))
-                .background(if (selected) colors.secondaryContainer else colors.surfaceVariant)
+                .background(if (selected) colors.primaryContainer else Color.Transparent)
                 .border(
                     width = 1.dp,
-                    color = if (selected) Color.Transparent else colors.onSurface.copy(alpha = 0.14f),
+                    color = if (selected) Color.Transparent else colors.onSurface.copy(alpha = 0.22f),
                     shape = RoundedCornerShape(22.dp)
                 )
-                .padding(horizontal = if (compact) 9.dp else 11.dp, vertical = 6.dp),
-            contentAlignment = Alignment.Center
+                .padding(horizontal = if (compact) 10.dp else 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
+            if (selected) {
+                Icon(
+                    Icons.Rounded.Check,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                    tint = colors.onPrimaryContainer
+                )
+            }
             Text(
                 label,
-                color = if (selected) colors.onSecondaryContainer else colors.onSurface,
+                color = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant,
                 fontSize = if (compact) 12.sp else 13.sp,
                 lineHeight = if (compact) 17.sp else 18.sp,
-                fontWeight = FontWeight.Medium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
                 softWrap = false
             )

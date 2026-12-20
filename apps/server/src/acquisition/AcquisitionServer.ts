@@ -1,6 +1,8 @@
 // @effect-diagnostics globalTimers:off globalFetch:off globalDate:off nodeBuiltinImport:off -- Runs the isolated provider bridge and its bounded child processes outside the Effect server runtime.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
+import * as NodePath from "node:path";
 
 type YoutubeSearchResult = {
   readonly id: string;
@@ -131,6 +133,33 @@ const config = {
   lyricsDir: process.env.GRACE_LYRICS_DIR ?? "",
   soulseekUrl: process.env.GRACE_SLSKR_URL ?? "http://127.0.0.1:5030",
   soulseekToken: process.env.GRACE_SLSKR_TOKEN ?? "",
+  downloadsDir: process.env.GRACE_SLSKR_DOWNLOADS_DIR ?? "/downloads/complete",
+};
+
+const makePeerDownloadsReadable = async (peerUsername: string): Promise<void> => {
+  if (
+    !peerUsername ||
+    peerUsername.includes("/") ||
+    peerUsername.includes("\\") ||
+    peerUsername.includes("..")
+  ) {
+    return;
+  }
+  const root = NodePath.join(config.downloadsDir, peerUsername);
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (depth > 4) return;
+    await NodeFSP.chmod(dir, 0o755).catch(() => {});
+    const entries = await NodeFSP.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const full = NodePath.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full, depth + 1);
+      } else if (entry.isFile()) {
+        await NodeFSP.chmod(full, 0o644).catch(() => {});
+      }
+    }
+  };
+  await walk(root, 0);
 };
 
 const json = (response: NodeHttp.ServerResponse, body: unknown, status = 200): void => {
@@ -1593,6 +1622,16 @@ const server = NodeHttp.createServer(async (request, response) => {
     if (request.method === "GET" && transferId !== null) {
       const upstream = await soulseek(`/api/v0/transfers/${encodeURIComponent(transferId[1]!)}`);
       const payload: unknown = await upstream.json();
+      if (typeof payload === "object" && payload !== null) {
+        const record = payload as { status?: unknown; peer_username?: unknown };
+        const status = typeof record.status === "string" ? record.status.toLowerCase() : "";
+        if (
+          (status === "succeeded" || status === "completed" || status === "complete") &&
+          typeof record.peer_username === "string"
+        ) {
+          await makePeerDownloadsReadable(record.peer_username);
+        }
+      }
       json(response, payload, upstream.status);
       return;
     }

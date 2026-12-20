@@ -60,6 +60,8 @@ class Actions(
     val loadStats: suspend (String) -> ListeningStats? = { null },
     val searchCatalog: suspend (String) -> List<CatalogTrack> = { emptyList() },
     val playOnDemand: (CatalogTrack) -> Unit = {},
+    val ensureOnDemand: (CatalogTrack) -> Song = { it.toVirtualSong() },
+    val starOnDemand: (CatalogTrack) -> Unit = {},
     val selectOnDemandYoutubeMatch: (String, String) -> Unit = { _, _ -> },
     val switchOnDemandToLibrary: (String) -> Unit = {},
     val image: @Composable (Song, Int) -> Unit
@@ -154,6 +156,8 @@ fun Route(
             },
             searchCatalog = { query -> runCatching { lib.api.searchCatalog(query) }.getOrDefault(emptyList()) },
             playOnDemand = p::playOnDemand,
+            ensureOnDemand = lib::ensureOnDemandEntry,
+            starOnDemand = lib::starOnDemand,
             selectOnDemandYoutubeMatch = p::selectOnDemandYoutubeMatch,
             switchOnDemandToLibrary = p::switchOnDemandToLibrary,
             image = { song, width -> CoverImage(lib, song, width) }

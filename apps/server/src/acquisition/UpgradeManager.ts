@@ -378,6 +378,7 @@ export class UpgradeManager {
         return;
       }
 
+      let downloadedAny = false;
       for (const candidate of ranked.slice(0, 3)) {
         const peer = candidate.result.username!;
         const filename = candidate.result.filename!;
@@ -401,15 +402,18 @@ export class UpgradeManager {
           },
         );
         if (!transferResponse.ok) continue;
-        const transferPayload = (await transferResponse.json()) as { id?: string; status?: string };
-        if (!transferPayload.id) continue;
+        const transferPayload = (await transferResponse.json()) as {
+          id?: string | number;
+          status?: string;
+        };
+        if (transferPayload.id === undefined || transferPayload.id === null) continue;
 
         let completed = isTransferCompleted(transferPayload.status);
         for (let tick = 0; tick < 45 && !completed; tick++) {
           await sleep(2_000);
           const statusResponse = await fetch(
             new URL(
-              `/soulseek/transfers/${encodeURIComponent(transferPayload.id)}`,
+              `/soulseek/transfers/${encodeURIComponent(String(transferPayload.id))}`,
               this.acquisitionBaseUrl,
             ),
             { signal: AbortSignal.timeout(8_000), redirect: "error" },
@@ -426,6 +430,7 @@ export class UpgradeManager {
         }
 
         if (!completed) continue;
+        downloadedAny = true;
 
         this.update(req.trackId, { status: "importing" });
         const importResponse = await fetch(new URL("/import", this.importerBaseUrl), {
@@ -462,7 +467,9 @@ export class UpgradeManager {
 
       this.update(req.trackId, {
         status: "failed",
-        error: "Could not complete download from Soulseek peers",
+        error: downloadedAny
+          ? "Downloaded from Soulseek, but library import failed"
+          : "Could not complete download from Soulseek peers",
       });
     } catch {
       this.update(req.trackId, { status: "failed", error: "Auto-upgrade failed" });

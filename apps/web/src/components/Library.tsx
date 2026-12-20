@@ -25,6 +25,7 @@ import {
   type GracePlayerState,
 } from "../audio/GracePlayerStore.ts";
 import { ExternalDiscovery } from "./ExternalDiscovery.tsx";
+import { createLongPressHandlers } from "../lib/longPress.ts";
 import { formatBytes, formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { WindowedList } from "./WindowedList.tsx";
@@ -583,12 +584,16 @@ export function Library(props: Props) {
             const pinned = state.pinned.has(t.id);
             const pinning = state.pinning.has(t.id);
             const favorite = state.favoriteIds.has(t.id);
+            const longPress = selection.length
+              ? undefined
+              : createLongPressHandlers((el) => onSong(t, el));
             return (
               <div className={"row" + (current ? " active" : "")} key={t.id} data-index={i}>
                 <button
                   className="entry"
                   aria-current={current || undefined}
                   aria-pressed={selection.length ? selected.has(t.id) : undefined}
+                  {...longPress}
                   onClick={() => {
                     if (selection.length) toggle(t.id);
                     else if (recent) player.resumeRecent(list, i);
@@ -665,7 +670,7 @@ export function Library(props: Props) {
                   <p>Saved songs stay on this device when the cache clears.</p>
                 </div>
               )}
-              {searching && <ExternalDiscovery query={query} />}
+              {searching && <ExternalDiscovery query={query} state={state} onSong={onSong} />}
             </>
           }
         />

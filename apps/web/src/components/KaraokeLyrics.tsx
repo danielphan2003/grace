@@ -1,5 +1,5 @@
 import type { LyricLine, LyricWord } from "@grace/contracts";
-import { Languages } from "lucide-react";
+import { Check, Languages } from "lucide-react";
 import { Fragment, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 
@@ -176,7 +176,7 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
               aria-pressed={prefs.showTranslation}
               onClick={() => player.updateLyricsPrefs({ showTranslation: !prefs.showTranslation })}
             >
-              <Languages />
+              {prefs.showTranslation ? <Check size={14} /> : <Languages />}
               Translation
             </button>
           )}
@@ -188,6 +188,7 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
                 player.updateLyricsPrefs({ showRomanization: !prefs.showRomanization })
               }
             >
+              {prefs.showRomanization && <Check size={14} />}
               Romanize
             </button>
           )}
@@ -197,6 +198,7 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
               aria-pressed={prefs.syllableSync}
               onClick={() => player.updateLyricsPrefs({ syllableSync: !prefs.syllableSync })}
             >
+              {prefs.syllableSync && <Check size={14} />}
               Syllables
             </button>
           )}

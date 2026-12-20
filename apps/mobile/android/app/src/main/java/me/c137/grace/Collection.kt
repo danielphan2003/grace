@@ -466,24 +466,48 @@ fun CollectionContent(
                     }
                     items(onDemandResults, key = { "od_${it.id}" }) { item ->
                         val virtual = remember(item) { item.toVirtualSong() }
-                        val active = state.song?.id == virtual.id
+                        val upgradedId = state.onDemand[virtual.id]?.upgradedTrack?.id
+                        val active = state.song?.id == virtual.id || (upgradedId != null && state.song?.id == upgradedId)
+                        val favorite = virtual.id in state.favorites || (upgradedId != null && upgradedId in state.favorites)
                         val subtitle = if (item.album.isNotBlank()) "${item.artist} · ${item.album}" else item.artist
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(if (active) colors.surfaceVariant.copy(alpha = 0.65f) else Color.Transparent)
-                                .clickable(role = Role.Button) {
-                                    actions.playOnDemand(item)
-                                    expand()
-                                }
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                .heightIn(min = 68.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (active) colors.secondaryContainer.copy(alpha = .32f) else Color.Transparent),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Cover(actions, virtual, Modifier.size(48.dp), 128, 10.dp)
-                            Titles(item.title, subtitle, Modifier.weight(1f), active = active)
-                            TrackDuration(virtual)
+                            Row(
+                                Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 68.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .combinedClickable(
+                                        role = Role.Button,
+                                        onClickLabel = "Play ${item.title}",
+                                        onLongClickLabel = "Song actions for ${item.title}",
+                                        onClick = {
+                                            actions.playOnDemand(item)
+                                            expand()
+                                        },
+                                        onLongClick = { show(Panel.Track(actions.ensureOnDemand(item))) }
+                                    )
+                                    .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Cover(actions, virtual, Modifier.size(48.dp), 128, 10.dp)
+                                Titles(item.title, subtitle, Modifier.weight(1f), active = active)
+                                TrackDuration(virtual)
+                            }
+                            FavoriteHeartButton(
+                                favorite = favorite,
+                                label = if (favorite) "Remove ${item.title} from favorites" else "Add ${item.title} to favorites"
+                            ) { actions.starOnDemand(item) }
+                            Glyph(Icons.Rounded.MoreHoriz, "Song actions for ${item.title}, ${item.artist}", colors.onSurfaceVariant) {
+                                show(Panel.Track(actions.ensureOnDemand(item)))
+                            }
                         }
                     }
                 }
@@ -764,11 +788,18 @@ private fun SongRow(s: Song, state: ScreenState, actions: Actions, show: (Panel)
                 .clip(RoundedCornerShape(14.dp))
                 .semantics { if (active) stateDescription = "Now playing" }
                 .then(
-                    if (play != null) Modifier.clickable(
+                    if (play != null) Modifier.combinedClickable(
                         role = Role.Button,
                         onClickLabel = "Play ${s.title}",
-                        onClick = play
-                    ) else Modifier
+                        onLongClickLabel = "Song actions for ${s.title}",
+                        onClick = play,
+                        onLongClick = { show(Panel.Track(s)) }
+                    ) else Modifier.combinedClickable(
+                        role = Role.Button,
+                        onLongClickLabel = "Song actions for ${s.title}",
+                        onClick = {},
+                        onLongClick = { show(Panel.Track(s)) }
+                    )
                 )
                 .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,

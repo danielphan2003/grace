@@ -1,14 +1,22 @@
 // @effect-diagnostics globalFetch:off globalTimers:off -- debounced UI integration with the same-origin Grace On Demand catalog API
-import { Globe, Music2 } from "lucide-react";
+import type { Track, TrackId } from "@grace/contracts";
+import { Ellipsis, Globe, Heart, Music2 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { gracePlayerStore as player, type OnDemandCatalogSong } from "../audio/GracePlayerStore.ts";
+import {
+  gracePlayerStore as player,
+  type GracePlayerState,
+  type OnDemandCatalogSong,
+} from "../audio/GracePlayerStore.ts";
 import { formatDuration } from "../lib/format.ts";
+import { createLongPressHandlers } from "../lib/longPress.ts";
 
 interface Props {
   readonly query: string;
+  readonly state: GracePlayerState;
+  readonly onSong: (track: Track, trigger: HTMLElement) => void;
 }
 
-export function ExternalDiscovery({ query }: Props) {
+export function ExternalDiscovery({ query, state, onSong }: Props) {
   const [songs, setSongs] = useState<ReadonlyArray<OnDemandCatalogSong>>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -67,12 +75,23 @@ export function ExternalDiscovery({ query }: Props) {
       )}
       {songs.map((song) => {
         const thumbUrl = song.artworkThumbUrl ?? song.artworkUrl;
+        const trackId = `od_${song.id}` as TrackId;
+        const upgradedId = state.onDemand[trackId]?.upgradedTrack?.id;
+        const favorite =
+          state.favoriteIds.has(trackId) ||
+          (upgradedId !== undefined && state.favoriteIds.has(upgradedId));
+        const openMenu = (trigger: HTMLElement) => {
+          const track = state.onDemand[trackId]?.upgradedTrack ?? player.ensureOnDemandEntry(song);
+          onSong(track, trigger);
+        };
+        const longPress = createLongPressHandlers(openMenu);
         return (
           <article className="external-result" key={song.id}>
             <div className="row external-row">
               <button
                 className="entry"
                 aria-label={`Play ${song.title} by ${song.artist} On Demand`}
+                {...longPress}
                 onClick={() => void player.playOnDemand(song)}
               >
                 <span className="external-thumb" aria-hidden="true">
@@ -98,6 +117,26 @@ export function ExternalDiscovery({ query }: Props) {
                     <time>{song.durationMs ? formatDuration(song.durationMs) : "--:--"}</time>
                   </span>
                 </span>
+              </button>
+              <button
+                className="icon row-heart"
+                aria-label={
+                  favorite
+                    ? "Remove " + song.title + " from favorites"
+                    : "Add " + song.title + " to favorites"
+                }
+                aria-pressed={favorite}
+                onClick={() => void player.toggleOnDemandFavorite(song)}
+              >
+                <Heart fill={favorite ? "currentColor" : "none"} />
+              </button>
+              <button
+                className="icon"
+                aria-label={"More actions for " + song.title + " by " + song.artist}
+                aria-haspopup="dialog"
+                onClick={(e) => openMenu(e.currentTarget)}
+              >
+                <Ellipsis />
               </button>
             </div>
           </article>

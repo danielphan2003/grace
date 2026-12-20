@@ -2266,6 +2266,118 @@ export class GracePlayerStore {
     });
   }
 
+  ensureOnDemandEntry(song: OnDemandCatalogSong): Track {
+    const trackId = `od_${song.id}` as TrackId;
+    const track: Track = {
+      id: trackId,
+      title: song.title,
+      artist: song.artist,
+      artists: [song.artist],
+      album: song.album,
+      durationMs: song.durationMs,
+      sizeBytes: 0,
+      sampleRateHz: 48_000,
+      bitrateKbps: 160,
+      codec: "opus",
+      hasLyrics: true,
+      updatedAtMs: 0,
+    };
+    const existing = this.state.onDemand[trackId];
+    if (existing === undefined) {
+      const entry: OnDemandEntry = {
+        trackId,
+        artist: song.artist,
+        title: song.title,
+        album: song.album,
+        durationMs: song.durationMs,
+        ...(song.artworkUrl === undefined ? {} : { artworkUrl: song.artworkUrl }),
+        youtubeCandidates: [],
+        streamCodec: "opus",
+        upgradeStatus: "searching",
+      };
+      this.setState({
+        onDemand: { ...this.state.onDemand, [trackId]: entry },
+      });
+    }
+    return track;
+  }
+
+  async toggleOnDemandFavorite(song: OnDemandCatalogSong): Promise<void> {
+    const track = this.ensureOnDemandEntry(song);
+    const trackId = track.id;
+    const entry = this.state.onDemand[trackId];
+    if (entry?.upgradedTrack !== undefined) {
+      await this.toggleFavorite(entry.upgradedTrack.id);
+      return;
+    }
+    if (this.state.favoriteIds.has(trackId)) {
+      await this.toggleFavorite(trackId);
+      return;
+    }
+    // Optimistically show favorited immediately while resolving YouTube match if needed.
+    const next = new Set(this.state.favoriteIds);
+    next.add(trackId);
+    this.setState({ favoriteIds: next });
+
+    let videoId = entry?.youtubeVideoId;
+    if (!videoId) {
+      try {
+        const res = await fetch(
+          `/api/discovery/youtube/match?artist=${encodeURIComponent(song.artist)}&title=${encodeURIComponent(song.title)}&durationMs=${encodeURIComponent(String(song.durationMs))}`,
+        );
+        if (res.ok) {
+          const payload = (await res.json()) as {
+            best?: OnDemandYoutubeCandidate | null;
+            candidates?: ReadonlyArray<OnDemandYoutubeCandidate>;
+          };
+          const candidates = payload.candidates ?? [];
+          videoId = payload.best?.id ?? candidates[0]?.id;
+          this.updateOnDemand(trackId, {
+            ...(videoId === undefined ? {} : { youtubeVideoId: videoId }),
+            youtubeCandidates: candidates,
+          });
+        }
+      } catch {
+        // Best-effort match.
+      }
+    }
+
+    if (videoId) {
+      try {
+        const res = await fetch("/api/discovery/save", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            trackId,
+            title: song.title,
+            artist: song.artist,
+            album: song.album,
+            durationMs: song.durationMs,
+            youtubeVideoId: videoId,
+            ...(song.artworkUrl === undefined ? {} : { artworkUrl: song.artworkUrl }),
+            favorite: true,
+          }),
+        });
+        if (res.ok) {
+          const payload = (await res.json()) as {
+            readonly trackIds?: ReadonlyArray<TrackId>;
+          };
+          if (payload.trackIds !== undefined) {
+            this.applyFavorites(payload.trackIds);
+          }
+          void this.refreshLibrary();
+        }
+      } catch {
+        // Optimistic favorite remains.
+      }
+    }
+
+    const latestEntry = this.state.onDemand[trackId];
+    if (latestEntry !== undefined) {
+      void this.startOnDemandUpgrade(latestEntry);
+    }
+  }
+
   async playOnDemand(song: OnDemandCatalogSong): Promise<void> {
     const trackId = `od_${song.id}` as TrackId;
     const track: Track = {

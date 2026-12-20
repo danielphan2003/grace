@@ -109,10 +109,14 @@ const resolveSource = async (
 const applyReplayGain = async (filePath: string): Promise<boolean> => {
   if (!config.rsgainPath) return false;
   return new Promise((resolve) => {
-    const child = NodeChildProcess.spawn(config.rsgainPath, ["custom", "-s", "i", filePath], {
-      stdio: "ignore",
-      env: { PATH: process.env.PATH ?? "" },
-    });
+    const child = NodeChildProcess.spawn(
+      config.rsgainPath,
+      ["custom", "-q", "-a", "-s", "i", "-c", "p", "-t", "-I", "4", filePath],
+      {
+        stdio: "ignore",
+        env: { PATH: process.env.PATH ?? "" },
+      },
+    );
     const timeout = setTimeout(() => {
       child.kill("SIGKILL");
       resolve(false);

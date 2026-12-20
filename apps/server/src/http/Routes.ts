@@ -1393,9 +1393,25 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const oidcConfig = Effect.sync(() => {
+    const issuer = Option.getOrUndefined(config.oidcIssuer ?? Option.none())?.trim();
+    const clientId = Option.getOrUndefined(config.oidcClientId ?? Option.none())?.trim();
+    if (!issuer || !clientId) {
+      return json({ enabled: false });
+    }
+    return json({
+      enabled: true,
+      issuer,
+      clientId,
+      redirectUri: config.oidcRedirectUri ?? "grace://auth/callback",
+      scope: config.oidcScope ?? "openid profile email groups_name",
+    });
+  });
+
   const routes = [
     HttpRouter.route("GET", "/api/health", health),
     HttpRouter.route("GET", "/api/me", me),
+    HttpRouter.route("GET", "/api/auth/oidc-config", oidcConfig),
     HttpRouter.route("GET", "/api/auth/mobile-login", mobileLogin),
     HttpRouter.route("POST", "/api/auth/mobile-exchange", mobileExchange),
     HttpRouter.route("POST", "/api/auth/logout", logout),

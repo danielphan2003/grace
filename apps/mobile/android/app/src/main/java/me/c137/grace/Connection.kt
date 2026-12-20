@@ -50,7 +50,59 @@ internal fun coverAcceptHeader(sdkInt: Int = Build.VERSION.SDK_INT): String =
 
 class HttpFailure(val status: Int) : java.io.IOException("HTTP $status")
 
-class Api(val server: String, private val token: String, cacheDir: File? = null) {
+class Api(
+    val server: String,
+    token: String,
+    cacheDir: File? = null,
+    refreshToken: String? = null,
+    private val tokenEndpoint: String? = null,
+    private val clientId: String? = null,
+    private val onTokenRefreshed: ((String, String?) -> Unit)? = null,
+) {
+    @Volatile private var accessToken: String = token
+    @Volatile private var currentRefreshToken: String? = refreshToken
+    private val refreshLock = Any()
+
+    private val authClient by lazy {
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun refreshAccessToken(failedToken: String): Boolean {
+        val endpoint = tokenEndpoint?.takeIf { it.isNotBlank() } ?: return false
+        val cid = clientId?.takeIf { it.isNotBlank() } ?: return false
+        synchronized(refreshLock) {
+            if (accessToken != failedToken && accessToken.isNotEmpty()) return true
+            val rt = currentRefreshToken?.takeIf { it.isNotBlank() } ?: return false
+            val form = FormBody.Builder()
+                .add("grant_type", "refresh_token")
+                .add("refresh_token", rt)
+                .add("client_id", cid)
+                .build()
+            val req = Request.Builder()
+                .url(endpoint)
+                .header("Accept", "application/json")
+                .post(form)
+                .build()
+            return runCatching {
+                authClient.newCall(req).execute().use { res ->
+                    if (!res.isSuccessful) return@use false
+                    val payload = JSONObject(res.body!!.string())
+                    val newAccess = payload.optString("access_token", "").trim()
+                    if (newAccess.isEmpty()) return@use false
+                    val newRefresh = payload.optString("refresh_token", "").trim().ifEmpty { rt }
+                    accessToken = newAccess
+                    currentRefreshToken = newRefresh
+                    onTokenRefreshed?.invoke(newAccess, newRefresh)
+                    true
+                }
+            }.getOrDefault(false)
+        }
+    }
+
     val client = OkHttpClient.Builder()
         .followRedirects(false)
         .dispatcher(Dispatcher().apply {
@@ -63,12 +115,24 @@ class Api(val server: String, private val token: String, cacheDir: File? = null)
             val req = chain.request()
             val origin = server.toHttpUrl()
             require(req.url.host == origin.host && req.url.port == origin.port && req.url.scheme == origin.scheme)
+            val usedToken = accessToken
             val builder = req.newBuilder()
-            if (token.isNotEmpty()) builder.header("Authorization", "Bearer $token")
+            if (usedToken.isNotEmpty()) builder.header("Authorization", "Bearer $usedToken")
             if (req.url.encodedPath.contains("/api/covers/") && req.header("Accept") == null) {
                 builder.header("Accept", coverAcceptHeader())
             }
-            chain.proceed(builder.build())
+            val response = chain.proceed(builder.build())
+            if (response.code == 401 && usedToken.isNotEmpty() && refreshAccessToken(usedToken)) {
+                response.close()
+                val retryBuilder = req.newBuilder()
+                retryBuilder.header("Authorization", "Bearer $accessToken")
+                if (req.url.encodedPath.contains("/api/covers/") && req.header("Accept") == null) {
+                    retryBuilder.header("Accept", coverAcceptHeader())
+                }
+                chain.proceed(retryBuilder.build())
+            } else {
+                response
+            }
         }.build()
 
     // Prefer replay-safe writes. Only fall back if the server lacks the mutation route.
@@ -242,6 +306,33 @@ class Grace : Application() {
         }
     }
 
+    private fun makeApi(
+        url: String,
+        token: String,
+        id: String?,
+        refreshToken: String? = null,
+        tokenEndpoint: String? = null,
+        clientId: String? = null,
+    ): Api = Api(
+        server = url,
+        token = token,
+        cacheDir = File(cacheDir, "http"),
+        refreshToken = refreshToken,
+        tokenEndpoint = tokenEndpoint,
+        clientId = clientId,
+        onTokenRefreshed = if (id != null && tokenEndpoint != null && clientId != null) {
+            { newAccess, newRefresh ->
+                runCatching {
+                    val obj = json("token" to newAccess, "id" to id)
+                    if (!newRefresh.isNullOrBlank()) obj.put("refreshToken", newRefresh)
+                    obj.put("tokenEndpoint", tokenEndpoint)
+                    obj.put("clientId", clientId)
+                    prefs.edit().putString("session", crypt(obj.toString(), true)).apply()
+                }
+            }
+        } else null,
+    )
+
     internal fun ensureSessionDeferred(): Deferred<Library?> = synchronized(sessionLock) {
         sessionJob?.let { return it }
         val job = CompletableDeferred<Library?>()
@@ -250,8 +341,16 @@ class Grace : Application() {
             val lib = runCatching {
                 val saved = prefs.getString("session", null) ?: return@runCatching null
                 val data = JSONObject(crypt(saved, false))
-                val api = Api(address, data.getString("token"), File(cacheDir, "http"))
-                Library(this@Grace, api, data.getString("id"))
+                val id = data.getString("id")
+                val api = makeApi(
+                    url = address,
+                    token = data.getString("token"),
+                    id = id,
+                    refreshToken = data.optString("refreshToken", "").ifBlank { null },
+                    tokenEndpoint = data.optString("tokenEndpoint", "").ifBlank { null },
+                    clientId = data.optString("clientId", "").ifBlank { null },
+                )
+                Library(this@Grace, api, id)
             }.getOrNull()
             job.complete(lib)
         }
@@ -265,14 +364,65 @@ class Grace : Application() {
     }
 
     fun login(input: String) {
-        runCatching {
-            val url = serverUrl(input)
-            val state = randomString()
-            val verifier = randomString()
-            prefs.edit().putString("pending", url).putString("state", state).putString("verifier", verifier).apply()
-            val path = "auth/mobile-login?code_challenge=${digest(verifier)}&code_challenge_method=S256&state=$state"
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$url/api/$path")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        }.onFailure { message = "Check the server address and browser." }
+        scope.launch {
+            runCatching {
+                val url = serverUrl(input)
+                val state = randomString()
+                val verifier = randomString()
+                val challenge = digest(verifier)
+                val launchUri = withContext(Dispatchers.IO) {
+                    val oidc = runCatching {
+                        Api(url, "", File(cacheDir, "http")).call("auth/oidc-config")
+                    }.getOrNull()
+                    if (oidc != null && oidc.optBoolean("enabled", false)) {
+                        val issuer = oidc.optString("issuer", "").trim().trimEnd('/')
+                        val clientId = oidc.optString("clientId", "").trim()
+                        val redirectUri = oidc.optString("redirectUri", "grace://auth/callback").trim()
+                        val scopeStr = oidc.optString("scope", "openid profile email groups_name").trim()
+                        val metaClient = OkHttpClient.Builder().followRedirects(false).build()
+                        val metaReq = Request.Builder()
+                            .url("$issuer/.well-known/openid-configuration")
+                            .header("Accept", "application/json")
+                            .build()
+                        val meta = metaClient.newCall(metaReq).execute().use { res ->
+                            if (!res.isSuccessful) throw HttpFailure(res.code)
+                            JSONObject(res.body!!.string())
+                        }
+                        val authEndpoint = meta.getString("authorization_endpoint")
+                        val tokenEndpoint = meta.getString("token_endpoint")
+                        prefs.edit()
+                            .putString("pending", url)
+                            .putString("state", state)
+                            .putString("verifier", verifier)
+                            .putString("oidcTokenEndpoint", tokenEndpoint)
+                            .putString("oidcClientId", clientId)
+                            .putString("oidcRedirectUri", redirectUri)
+                            .apply()
+                        Uri.parse(authEndpoint).buildUpon()
+                            .appendQueryParameter("response_type", "code")
+                            .appendQueryParameter("client_id", clientId)
+                            .appendQueryParameter("redirect_uri", redirectUri)
+                            .appendQueryParameter("scope", scopeStr)
+                            .appendQueryParameter("code_challenge", challenge)
+                            .appendQueryParameter("code_challenge_method", "S256")
+                            .appendQueryParameter("state", state)
+                            .build()
+                    } else {
+                        prefs.edit()
+                            .putString("pending", url)
+                            .putString("state", state)
+                            .putString("verifier", verifier)
+                            .remove("oidcTokenEndpoint")
+                            .remove("oidcClientId")
+                            .remove("oidcRedirectUri")
+                            .apply()
+                        val path = "auth/mobile-login?code_challenge=$challenge&code_challenge_method=S256&state=$state"
+                        Uri.parse("$url/api/$path")
+                    }
+                }
+                startActivity(Intent(Intent.ACTION_VIEW, launchUri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }.onFailure { message = "Check the server address and browser." }
+        }
     }
 
     fun handle(uri: Uri?) {
@@ -288,8 +438,32 @@ class Grace : Application() {
             }
             val url = prefs.getString("pending", null) ?: return
             val verifier = prefs.getString("verifier", null) ?: return
-            prefs.edit().remove("state").remove("pending").remove("verifier").apply()
-            connect(url, "", json("code" to code, "state" to state, "codeVerifier" to verifier))
+            val oidcTokenEndpoint = prefs.getString("oidcTokenEndpoint", null)
+            val oidcClientId = prefs.getString("oidcClientId", null)
+            val oidcRedirectUri = prefs.getString("oidcRedirectUri", null)
+            prefs.edit()
+                .remove("state")
+                .remove("pending")
+                .remove("verifier")
+                .remove("oidcTokenEndpoint")
+                .remove("oidcClientId")
+                .remove("oidcRedirectUri")
+                .apply()
+            if (!oidcTokenEndpoint.isNullOrBlank() && !oidcClientId.isNullOrBlank() && !oidcRedirectUri.isNullOrBlank()) {
+                connect(
+                    url,
+                    "",
+                    oidc = json(
+                        "code" to code,
+                        "verifier" to verifier,
+                        "tokenEndpoint" to oidcTokenEndpoint,
+                        "clientId" to oidcClientId,
+                        "redirectUri" to oidcRedirectUri,
+                    ),
+                )
+            } else {
+                connect(url, "", json("code" to code, "state" to state, "codeVerifier" to verifier))
+            }
         }
     }
 
@@ -298,7 +472,7 @@ class Grace : Application() {
         connect(input, "", json("code" to code.trim(), "label" to android.os.Build.MODEL))
     }
 
-    fun connect(input: String, token: String, exchange: JSONObject? = null) {
+    fun connect(input: String, token: String, exchange: JSONObject? = null, oidc: JSONObject? = null) {
         if (busy || library != null) return
         busy = true
         message = ""
@@ -307,14 +481,45 @@ class Grace : Application() {
                 val (api, id) = withContext(Dispatchers.IO) {
                     val url = serverUrl(input)
                     val httpCache = File(cacheDir, "http")
-                    val bearer = if (exchange == null) token.trim()
-                        else Api(url, "", httpCache).call("auth/mobile-exchange", exchange).getString("token")
-                    val api = Api(url, bearer, httpCache)
-                    api.call("health")
-                    val id = api.call("me").getString("id")
-                    val data = crypt(json("token" to bearer, "id" to id).toString(), true)
+                    var refreshToken: String? = null
+                    var tokenEndpoint: String? = null
+                    var clientId: String? = null
+                    val bearer = when {
+                        oidc != null -> {
+                            tokenEndpoint = oidc.getString("tokenEndpoint")
+                            clientId = oidc.getString("clientId")
+                            val form = FormBody.Builder()
+                                .add("grant_type", "authorization_code")
+                                .add("code", oidc.getString("code"))
+                                .add("redirect_uri", oidc.getString("redirectUri"))
+                                .add("client_id", clientId)
+                                .add("code_verifier", oidc.getString("verifier"))
+                                .build()
+                            val req = Request.Builder()
+                                .url(tokenEndpoint)
+                                .header("Accept", "application/json")
+                                .post(form)
+                                .build()
+                            val tokenRes = OkHttpClient.Builder().followRedirects(false).build().newCall(req).execute().use { res ->
+                                if (!res.isSuccessful) throw HttpFailure(res.code)
+                                JSONObject(res.body!!.string())
+                            }
+                            refreshToken = tokenRes.optString("refresh_token", "").ifBlank { null }
+                            tokenRes.getString("access_token")
+                        }
+                        exchange != null -> Api(url, "", httpCache).call("auth/mobile-exchange", exchange).getString("token")
+                        else -> token.trim()
+                    }
+                    val probeApi = makeApi(url, bearer, null, refreshToken, tokenEndpoint, clientId)
+                    probeApi.call("health")
+                    val id = probeApi.call("me").getString("id")
+                    val sessionObj = json("token" to bearer, "id" to id)
+                    if (refreshToken != null) sessionObj.put("refreshToken", refreshToken)
+                    if (tokenEndpoint != null) sessionObj.put("tokenEndpoint", tokenEndpoint)
+                    if (clientId != null) sessionObj.put("clientId", clientId)
+                    val data = crypt(sessionObj.toString(), true)
                     prefs.edit().putString("server", url).putString("session", data).commit()
-                    api to id
+                    makeApi(url, bearer, id, refreshToken, tokenEndpoint, clientId) to id
                 }
                 pairing = null
                 open(api, id)

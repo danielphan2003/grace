@@ -27,6 +27,10 @@ export class ServerConfig extends Context.Service<
     readonly audioMuseApiToken: Option.Option<string>;
     readonly subsonicServiceUser: Option.Option<string>;
     readonly subsonicServicePassword: Option.Option<string>;
+    readonly oidcIssuer?: Option.Option<string>;
+    readonly oidcClientId?: Option.Option<string>;
+    readonly oidcRedirectUri?: string;
+    readonly oidcScope?: string;
   }
 >()("@grace/server/config/ServerConfig") {}
 
@@ -67,6 +71,14 @@ const make = Effect.gen(function* () {
   const subsonicServicePassword = yield* Config.String("GRACE_SUBSONIC_SERVICE_PASSWORD").pipe(
     Config.option,
   );
+  const oidcIssuer = yield* Config.String("GRACE_OIDC_ISSUER").pipe(Config.option);
+  const oidcClientId = yield* Config.String("GRACE_OIDC_CLIENT_ID").pipe(Config.option);
+  const oidcRedirectUri = yield* Config.String("GRACE_OIDC_REDIRECT_URI").pipe(
+    Config.withDefault("grace://auth/callback"),
+  );
+  const oidcScope = yield* Config.String("GRACE_OIDC_SCOPE").pipe(
+    Config.withDefault("openid profile email groups_name"),
+  );
 
   return ServerConfig.of({
     host,
@@ -89,6 +101,10 @@ const make = Effect.gen(function* () {
     audioMuseApiToken,
     subsonicServiceUser,
     subsonicServicePassword,
+    oidcIssuer,
+    oidcClientId,
+    oidcRedirectUri,
+    oidcScope,
   });
 });
 

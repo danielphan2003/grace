@@ -262,38 +262,52 @@ export function ExternalDiscovery({ query, onPlay, onUpgrade }: Props) {
       {youtube.map((result) => {
         const state = searches[result.id];
         const flacResults = (state?.results ?? []).filter(isFlac).slice(0, 4);
+        const startPlay = () => {
+          onPlay(youtubeTrack(result));
+          void searchForUpgrade(result);
+        };
         return (
           <article className="external-result" key={result.id}>
-            {result.thumbnailUrl && (
-              <img src={result.thumbnailUrl} alt="" loading="lazy" referrerPolicy="no-referrer" />
-            )}
-            <span className="external-meta">
-              <strong>{result.title}</strong>
-              <small>
-                {result.channel} · {formatDuration(result.durationMs)}
-              </small>
-            </span>
-            <button
-              className="icon"
-              aria-label={`Play ${result.title} from YouTube`}
-              onClick={() => {
-                onPlay(youtubeTrack(result));
-                void searchForUpgrade(result);
-              }}
-            >
-              <Play size={18} />
-            </button>
-            <button
-              className="icon"
-              aria-label={`Find a lossless version of ${result.title}`}
-              disabled={state?.busy === true}
-              onClick={() => void searchForUpgrade(result)}
-            >
-              <Search size={18} />
-            </button>
-            {state?.busy && <p className="external-hint">Searching Soulseek…</p>}
+            <div className="row external-row">
+              <button
+                className="entry"
+                aria-label={`Play ${result.title} from YouTube`}
+                onClick={startPlay}
+              >
+                <span className="external-thumb" aria-hidden="true">
+                  {result.thumbnailUrl ? (
+                    <img
+                      src={result.thumbnailUrl}
+                      alt=""
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <Play size={18} />
+                  )}
+                </span>
+                <span className="meta">
+                  <strong>{result.title}</strong>
+                  <small>{result.channel}</small>
+                </span>
+                <span className="end">
+                  <span className="duration">
+                    <time>{result.durationMs ? formatDuration(result.durationMs) : "--:--"}</time>
+                  </span>
+                </span>
+              </button>
+              <button
+                className="icon"
+                aria-label={`Find a lossless version of ${result.title}`}
+                disabled={state?.busy === true}
+                onClick={() => void searchForUpgrade(result)}
+              >
+                <Search size={18} />
+              </button>
+            </div>
+            {state?.busy && <p className="external-hint external-detail">Searching Soulseek…</p>}
             {state?.id && !state.busy && (
-              <div className="external-upgrades">
+              <div className="external-upgrades external-detail">
                 {flacResults.length === 0 ? (
                   <span className="external-hint">No FLAC matches yet.</span>
                 ) : (
@@ -322,7 +336,7 @@ export function ExternalDiscovery({ query, onPlay, onUpgrade }: Props) {
               </div>
             )}
             {state?.transferId && (
-              <div className="external-transfer">
+              <div className="external-transfer external-detail">
                 <span>Lossless download · {state.transferStatus}</span>
                 {state.transferStatus === "active" && (
                   <button onClick={() => void refreshTransfer(result.id, state.transferId!)}>
@@ -348,7 +362,7 @@ export function ExternalDiscovery({ query, onPlay, onUpgrade }: Props) {
               </div>
             )}
             {state?.error && (
-              <p className="external-hint" role="status">
+              <p className="external-hint external-detail" role="status">
                 {state.error}
               </p>
             )}

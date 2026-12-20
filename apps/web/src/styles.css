@@ -652,32 +652,26 @@ svg {
   gap: 8px;
 }
 .external-result {
-  display: grid;
-  grid-template-columns: 48px minmax(0, 1fr) 42px 42px;
-  align-items: center;
-  gap: 8px;
-  min-height: 62px;
-  padding-block: 5px;
+  display: flex;
+  flex-direction: column;
 }
-.external-result > img {
-  width: 48px;
-  height: 48px;
-  object-fit: cover;
+.external-thumb {
+  width: 47px;
+  height: 47px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
   border-radius: 8px;
   background: var(--surface);
+  color: var(--quiet);
 }
-.external-meta {
-  display: grid;
-  min-width: 0;
-  gap: 3px;
+.external-thumb > img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
-.external-meta strong,
-.external-meta small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.external-meta small,
 .external-hint,
 .external-transfer small {
   color: var(--quiet);
@@ -686,9 +680,11 @@ svg {
 .external-hint {
   margin: 5px 0;
 }
+.external-detail {
+  padding-left: 59px;
+}
 .external-upgrades,
 .external-transfer {
-  grid-column: 2 / -1;
   display: grid;
   gap: 4px;
   padding-block: 5px 10px;
@@ -725,18 +721,9 @@ svg {
 .external-transfer span {
   color: var(--quiet);
 }
-@media (max-width: 360px) {
-  .external-result {
-    grid-template-columns: 40px minmax(0, 1fr) 38px 38px;
-    gap: 5px;
-  }
-  .external-result > img {
-    width: 40px;
-    height: 40px;
-  }
-  .external-upgrades,
-  .external-transfer {
-    grid-column: 1 / -1;
+@media (max-width: 420px) {
+  .external-detail {
+    padding-left: 0;
   }
 }
 @container browser (min-width:438px) {

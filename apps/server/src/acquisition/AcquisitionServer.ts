@@ -86,6 +86,42 @@ const runBounded = async (
     });
   });
 
+const safeHttpsUrl = (value: unknown): string | undefined => {
+  if (typeof value !== "string" || value.length === 0) return undefined;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" ? parsed.href : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const pickThumbnailUrl = (entry: Record<string, unknown>): string | undefined => {
+  const direct = safeHttpsUrl(entry.thumbnail);
+  if (direct !== undefined) return direct;
+  if (!Array.isArray(entry.thumbnails)) return undefined;
+  let fallback: string | undefined;
+  let bestUrl: string | undefined;
+  let bestWidth = Number.POSITIVE_INFINITY;
+  for (const item of entry.thumbnails) {
+    if (typeof item !== "object" || item === null) continue;
+    const candidate = item as { url?: unknown; width?: unknown };
+    const url = safeHttpsUrl(candidate.url);
+    if (url === undefined) continue;
+    fallback = url;
+    if (
+      typeof candidate.width === "number" &&
+      Number.isFinite(candidate.width) &&
+      candidate.width >= 180 &&
+      candidate.width < bestWidth
+    ) {
+      bestWidth = candidate.width;
+      bestUrl = url;
+    }
+  }
+  return bestUrl ?? fallback;
+};
+
 const searchYoutube = async (query: string): Promise<ReadonlyArray<YoutubeSearchResult>> => {
   const output = await runBounded(
     config.ytDlp,
@@ -127,8 +163,9 @@ const searchYoutube = async (query: string): Promise<ReadonlyArray<YoutubeSearch
             : 0,
         webpageUrl: `https://www.youtube.com/watch?v=${entry.id as string}`,
       };
-      if (typeof entry.thumbnail === "string" && new URL(entry.thumbnail).protocol === "https:") {
-        result.thumbnailUrl = entry.thumbnail;
+      const thumbnailUrl = pickThumbnailUrl(entry);
+      if (thumbnailUrl !== undefined) {
+        result.thumbnailUrl = thumbnailUrl;
       }
       return result;
     });

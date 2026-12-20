@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- computes SHA-256 content ETags for conditional responses and static assets.
+// @effect-diagnostics nodeBuiltinImport:off globalFetchInEffect:off preferSchemaOverJson:off effectFnOpportunity:off anyUnknownInErrorContext:off -- This transport adapter proxies provider HTTP and preserves arbitrary provider JSON without duplicating its schema.
 import * as NodeCrypto from "node:crypto";
 
 import {
@@ -83,6 +83,15 @@ const COVER_FALLBACK_CACHE_CONTROL = "private, max-age=60";
 const STATIC_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const STATIC_CACHE_MAX_ENTRIES = 64;
 const STATIC_IN_MEMORY_MAX_FILE_BYTES = 2 * 1024 * 1024;
+
+class AcquisitionStreamError extends Schema.TaggedError<AcquisitionStreamError>()(
+  "AcquisitionStreamError",
+  { cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return "Acquisition audio stream could not be read.";
+  }
+}
 
 interface StaticAssetCacheEntry {
   readonly mtimeMs: number;
@@ -176,6 +185,230 @@ const apiRoutes = Effect.gen(function* () {
   const hub = yield* SyncHub.SyncHub;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const acquisitionBaseUrl = Option.getOrUndefined(config.acquisitionUrl ?? Option.none());
+  const importBaseUrl = Option.getOrUndefined(config.importUrl ?? Option.none());
+
+  const acquisitionJson = Effect.fn("Routes.acquisitionJson")(function* (
+    request: HttpServerRequest.HttpServerRequest,
+    pathAndQuery: string,
+    init?: RequestInit,
+  ) {
+    yield* auth.authenticateRequest(request);
+    if (acquisitionBaseUrl === undefined) {
+      return json({ error: "acquisition unavailable" }, 503);
+    }
+    const response = yield* Effect.tryPromise({
+      try: () =>
+        fetch(new URL(pathAndQuery, acquisitionBaseUrl), {
+          ...init,
+          redirect: "error",
+          signal: AbortSignal.timeout(15_000),
+        }),
+      catch: () => "acquisition_unreachable" as const,
+    }).pipe(Effect.option);
+    if (Option.isNone(response)) return json({ error: "acquisition unavailable" }, 503);
+    const payload = yield* Effect.tryPromise({
+      try: () => response.value.json() as Promise<unknown>,
+      catch: () => "acquisition_invalid_response" as const,
+    }).pipe(Effect.orElseSucceed(() => ({ error: "invalid provider response" })));
+    return json(payload, response.value.status);
+  });
+
+  const acquisitionSearch = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const query = new URL(request.url, "http://grace.local").searchParams.get("q")?.trim() ?? "";
+    if (query.length === 0 || query.length > 200) return json({ error: "invalid query" }, 400);
+    return yield* acquisitionJson(request, `/youtube/search?q=${encodeURIComponent(query)}`);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+    }),
+  );
+
+  const acquisitionSoulseekSearch = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const rawBody = yield* request.json;
+    const body = rawBody as { query?: unknown };
+    const query = typeof body.query === "string" ? body.query.trim() : "";
+    if (query.length === 0 || query.length > 200) return json({ error: "invalid query" }, 400);
+    return yield* acquisitionJson(request, "/soulseek/searches", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query }),
+    });
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
+    }),
+  );
+
+  const acquisitionSoulseekPoll = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const params = yield* HttpRouter.params;
+    const id = params.id ?? "";
+    if (!/^[A-Za-z0-9._-]{1,160}$/u.test(id)) return json({ error: "invalid search id" }, 400);
+    return yield* acquisitionJson(request, `/soulseek/searches/${encodeURIComponent(id)}`);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+    }),
+  );
+
+  const acquisitionSoulseekTransfer = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const rawBody = yield* request.json;
+    const body = rawBody as { peerUsername?: unknown; filename?: unknown };
+    if (typeof body.peerUsername !== "string" || typeof body.filename !== "string") {
+      return json({ error: "invalid transfer target" }, 400);
+    }
+    return yield* acquisitionJson(request, "/soulseek/transfers", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
+    }),
+  );
+
+  const acquisitionSoulseekTransferPoll = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const params = yield* HttpRouter.params;
+    const id = params.id ?? "";
+    if (!/^[A-Za-z0-9._-]{1,160}$/u.test(id)) return json({ error: "invalid transfer id" }, 400);
+    return yield* acquisitionJson(request, `/soulseek/transfers/${encodeURIComponent(id)}`);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+    }),
+  );
+
+  const acquisitionSoulseekImport = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
+    const rawBody = yield* request.json;
+    const body = rawBody as {
+      peerUsername?: unknown;
+      filename?: unknown;
+      title?: unknown;
+      artist?: unknown;
+    };
+    if (
+      typeof body.peerUsername !== "string" ||
+      typeof body.filename !== "string" ||
+      typeof body.title !== "string" ||
+      typeof body.artist !== "string"
+    ) {
+      return json({ error: "invalid import request" }, 400);
+    }
+    if (importBaseUrl === undefined) return json({ error: "import unavailable" }, 503);
+    const upstream = yield* Effect.tryPromise({
+      try: () =>
+        fetch(new URL("/import", importBaseUrl), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+          redirect: "error",
+          signal: AbortSignal.timeout(30_000),
+        }),
+      catch: () => "import_unreachable" as const,
+    }).pipe(Effect.option);
+    if (Option.isNone(upstream)) return json({ error: "import unavailable" }, 503);
+    const payload = yield* Effect.tryPromise({
+      try: () => upstream.value.json() as Promise<unknown>,
+      catch: () => "import_invalid_response" as const,
+    }).pipe(Effect.orElseSucceed(() => ({ error: "invalid import response" })));
+    if (!upstream.value.ok) return json(payload, upstream.value.status);
+    const summary = yield* scanner.scanNow();
+    if (summary.indexedTracks > 0 || summary.removedTracks > 0) {
+      yield* hub.publishLibrary(summary.syncCursor);
+    }
+    const relativePath = (payload as { relativePath?: unknown }).relativePath;
+    if (typeof relativePath !== "string") {
+      return json({ error: "imported track path is unavailable" }, 502);
+    }
+    const musicRoot = path.resolve(config.musicDir);
+    const importedPath = path.resolve(musicRoot, relativePath);
+    const fromMusicRoot = path.relative(musicRoot, importedPath);
+    if (
+      fromMusicRoot.length === 0 ||
+      fromMusicRoot === ".." ||
+      fromMusicRoot.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(fromMusicRoot)
+    ) {
+      return json({ error: "invalid imported track path" }, 502);
+    }
+    const libraryRelativePath = fromMusicRoot.replaceAll("\\", "/");
+    const importedIndex = (yield* store.listTrackIndex()).find(
+      (entry) => entry.filePath === libraryRelativePath,
+    );
+    if (importedIndex === undefined) {
+      return json({ error: "imported track was not indexed" }, 502);
+    }
+    const upgradedTrack = yield* store.getTrack(importedIndex.id);
+    if (Option.isNone(upgradedTrack)) {
+      return json({ error: "imported track is unavailable" }, 502);
+    }
+    return json({
+      ...(payload as Record<string, unknown>),
+      indexedTracks: summary.indexedTracks,
+      upgradedTrack: upgradedTrack.value,
+    });
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
+      LibraryScanError: () =>
+        Effect.succeed(json({ error: "library scan failed after import" }, 500)),
+      LibraryStoreError: () =>
+        Effect.succeed(json({ error: "library unavailable after import" }, 500)),
+    }),
+  );
+
+  const acquisitionYoutubeStream = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
+    const params = yield* HttpRouter.params;
+    const id = params.id ?? "";
+    if (!/^[A-Za-z0-9_-]{11}$/u.test(id)) return json({ error: "invalid video id" }, 400);
+    if (acquisitionBaseUrl === undefined) {
+      return json({ error: "acquisition unavailable" }, 503);
+    }
+    const range = HttpConditional.readHeaderValue(request.headers, "range");
+    const upstream = yield* Effect.tryPromise({
+      try: () =>
+        fetch(new URL(`/youtube/${encodeURIComponent(id)}/stream`, acquisitionBaseUrl), {
+          method: "GET",
+          ...(range === undefined ? {} : { headers: { range } }),
+          redirect: "error",
+          signal: AbortSignal.timeout(30_000),
+        }),
+      catch: () => "acquisition_unreachable" as const,
+    }).pipe(Effect.option);
+    if (Option.isNone(upstream)) return json({ error: "audio unavailable" }, 502);
+    const headers: Record<string, string> = { "cache-control": "private, no-store" };
+    for (const name of ["accept-ranges", "content-length", "content-range", "content-type"]) {
+      const value = upstream.value.headers.get(name);
+      if (value !== null) headers[name] = value;
+    }
+    if (upstream.value.body === null) {
+      return HttpServerResponse.empty({ status: upstream.value.status, headers });
+    }
+    return HttpServerResponse.stream(
+      Stream.fromReadableStream({
+        evaluate: () => upstream.value.body!,
+        onError: (cause) => new AcquisitionStreamError({ cause }),
+      }),
+      { status: upstream.value.status, headers },
+    );
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+    }),
+  );
 
   const health = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
@@ -1173,6 +1406,17 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("DELETE", "/api/tokens/:id", deleteToken),
     HttpRouter.route("GET", "/api/stats", stats),
     HttpRouter.route("GET", "/api/tracks", searchTracks),
+    HttpRouter.route("GET", "/api/discovery/youtube/search", acquisitionSearch),
+    HttpRouter.route("GET", "/api/discovery/youtube/:id/stream", acquisitionYoutubeStream),
+    HttpRouter.route("POST", "/api/discovery/soulseek/searches", acquisitionSoulseekSearch),
+    HttpRouter.route("GET", "/api/discovery/soulseek/searches/:id", acquisitionSoulseekPoll),
+    HttpRouter.route("POST", "/api/discovery/soulseek/transfers", acquisitionSoulseekTransfer),
+    HttpRouter.route(
+      "GET",
+      "/api/discovery/soulseek/transfers/:id",
+      acquisitionSoulseekTransferPoll,
+    ),
+    HttpRouter.route("POST", "/api/discovery/soulseek/import", acquisitionSoulseekImport),
     HttpRouter.route("GET", "/api/tracks/:id/stream", streamTrack),
     HttpRouter.route("POST", "/api/tracks/:id/prewarm", prewarmTrack),
     HttpRouter.route("GET", "/api/tracks/:id/lyrics", trackLyrics),

@@ -603,6 +603,41 @@ describe("GracePlayerStore sleep timer and paused queue edits", () => {
     unsub();
   });
 
+  it("replaces every queued YouTube copy with the imported FLAC and keeps the active slot", async () => {
+    setupStoreEnv();
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    const youtubeTrack: Track = {
+      ...track,
+      id: tid("yt_dQw4w9WgXcQ"),
+      title: "YouTube version",
+      durationMs: 120_000,
+    };
+    const nextTrack: Track = { ...track, id: tid("next"), title: "Next" };
+    const importedTrack: Track = {
+      ...track,
+      id: tid("trk_imported"),
+      title: "Lossless version",
+      durationMs: 120_000,
+      codec: "flac",
+    };
+
+    await store.playFromList([youtubeTrack, nextTrack, youtubeTrack], 2, "YouTube");
+    expect(store.getSnapshot().audio.isPlaying).toBe(true);
+    const replaced = await store.replaceQueuedTrack(youtubeTrack.id, importedTrack);
+
+    expect(replaced).toBe(true);
+    expect(store.getSnapshot().queue.map((item) => item.id)).toEqual([
+      importedTrack.id,
+      nextTrack.id,
+      importedTrack.id,
+    ]);
+    expect(store.getSnapshot().queueIndex).toBe(2);
+    expect(store.getSnapshot().currentTrack?.id).toBe(importedTrack.id);
+    expect(store.getSnapshot().audio.isPlaying).toBe(true);
+    unsub();
+  });
+
   it("maintains sleepTimerMinutes, persists deadline, and pauses on visibility wakeup after expiry", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000_000);

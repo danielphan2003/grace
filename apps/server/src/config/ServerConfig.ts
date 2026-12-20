@@ -22,6 +22,8 @@ export class ServerConfig extends Context.Service<
     readonly watchMusicDir?: boolean;
     readonly watchDebounceMs?: number;
     readonly audioMuseUrl: Option.Option<string>;
+    readonly acquisitionUrl?: Option.Option<string>;
+    readonly importUrl?: Option.Option<string>;
     readonly audioMuseApiToken: Option.Option<string>;
     readonly subsonicServiceUser: Option.Option<string>;
     readonly subsonicServicePassword: Option.Option<string>;
@@ -56,6 +58,8 @@ const make = Effect.gen(function* () {
     Config.withDefault(2_500),
   );
   const audioMuseUrl = yield* Config.String("GRACE_AUDIOMUSE_URL").pipe(Config.option);
+  const acquisitionUrl = yield* Config.String("GRACE_ACQUISITION_URL").pipe(Config.option);
+  const importUrl = yield* Config.String("GRACE_IMPORT_URL").pipe(Config.option);
   const audioMuseApiToken = yield* Config.String("GRACE_AUDIOMUSE_API_TOKEN").pipe(Config.option);
   const subsonicServiceUser = yield* Config.String("GRACE_SUBSONIC_SERVICE_USER").pipe(
     Config.option,
@@ -80,6 +84,8 @@ const make = Effect.gen(function* () {
     watchMusicDir,
     watchDebounceMs,
     audioMuseUrl,
+    acquisitionUrl,
+    importUrl,
     audioMuseApiToken,
     subsonicServiceUser,
     subsonicServicePassword,

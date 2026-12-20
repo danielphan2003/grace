@@ -24,6 +24,7 @@ import {
   OFFLINE_POLICIES,
   type GracePlayerState,
 } from "../audio/GracePlayerStore.ts";
+import { ExternalDiscovery } from "./ExternalDiscovery.tsx";
 import { formatBytes, formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { WindowedList } from "./WindowedList.tsx";
@@ -646,22 +647,34 @@ export function Library(props: Props) {
             );
           }}
           after={
-            offline && (
-              <div className="storage">
-                <h2>Streaming cache</h2>
-                <p>
-                  {state.cachedTrackCount} cached ({formatBytes(state.cachedBytes)}) · 64 MiB limit
-                </p>
-                <button
-                  className="button"
-                  disabled={!state.cachedTrackCount}
-                  onClick={() => void player.clearOfflineCache()}
-                >
-                  Clear streaming cache
-                </button>
-                <p>Saved songs stay on this device when the cache clears.</p>
-              </div>
-            )
+            <>
+              {offline && (
+                <div className="storage">
+                  <h2>Streaming cache</h2>
+                  <p>
+                    {state.cachedTrackCount} cached ({formatBytes(state.cachedBytes)}) · 64 MiB
+                    limit
+                  </p>
+                  <button
+                    className="button"
+                    disabled={!state.cachedTrackCount}
+                    onClick={() => void player.clearOfflineCache()}
+                  >
+                    Clear streaming cache
+                  </button>
+                  <p>Saved songs stay on this device when the cache clears.</p>
+                </div>
+              )}
+              {searching && (
+                <ExternalDiscovery
+                  query={query}
+                  onPlay={(track) => void player.playFromList([track], 0, "YouTube")}
+                  onUpgrade={(youtubeTrackId, track) =>
+                    player.replaceQueuedTrack(youtubeTrackId, track)
+                  }
+                />
+              )}
+            </>
           }
         />
       )}

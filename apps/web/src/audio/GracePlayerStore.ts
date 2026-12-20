@@ -611,6 +611,9 @@ export class GracePlayerStore {
 
   resolveStreamUrl(track: Track): string {
     this.cache.rememberTrackRevision(track.id, audioRevisionOf(track));
+    if (track.id.startsWith("yt_")) {
+      return `/api/discovery/youtube/${encodeURIComponent(track.id.slice(3))}/stream`;
+    }
     const base = `/api/tracks/${encodeURIComponent(track.id)}/stream`;
     if (
       getNetworkProfile() === "cellular" &&
@@ -1359,6 +1362,7 @@ export class GracePlayerStore {
   }
 
   private syncQueueToServer(index: number, isPlaying: boolean) {
+    if (this.state.queue.some((track) => track.id.startsWith("yt_"))) return;
     const positionMs = this.engine.getPositionMs();
     if (this.isQueueMembershipSynced()) {
       this.sync.publish({
@@ -2118,6 +2122,45 @@ export class GracePlayerStore {
       queueSourceLabel: sourceLabel,
     });
     await this.playQueueAt(clampedIndex, positionMs);
+  }
+
+  async replaceQueuedTrack(previousId: TrackId, replacement: Track): Promise<boolean> {
+    if (!previousId.startsWith("yt_")) return false;
+    const matchingIndexes = this.state.queue.flatMap((track, index) =>
+      track.id === previousId ? [index] : [],
+    );
+    const isCurrent = this.state.currentTrack?.id === previousId;
+    if (matchingIndexes.length === 0 && !isCurrent) return false;
+
+    const queue = this.state.queue.map((track) => (track.id === previousId ? replacement : track));
+    this.unshuffledQueue =
+      this.unshuffledQueue?.map((track) => (track.id === previousId ? replacement : track)) ?? null;
+    const currentQueueIndex = isCurrent
+      ? Math.max(0, matchingIndexes.includes(this.state.queueIndex) ? this.state.queueIndex : 0)
+      : -1;
+    const currentTrack = isCurrent ? replacement : this.state.currentTrack;
+    this.setState({ queue, currentTrack });
+
+    if (isCurrent) {
+      const positionMs = Math.min(
+        this.engine.getPositionMs(),
+        Math.max(0, replacement.durationMs - 500),
+      );
+      if (this.state.audio.isPlaying || this.state.audio.isLoading) {
+        await this.playQueueAt(currentQueueIndex, positionMs);
+      } else {
+        this.remotePosition = positionMs;
+        this.engine.reset(replacement, positionMs);
+        this.syncQueueToServer(currentQueueIndex, false);
+      }
+    } else {
+      this.engine.reconcileTracks(
+        this.state.currentTrack ?? undefined,
+        this.getNextUpcomingTrack(queue, this.state.queueIndex),
+      );
+      this.syncQueueToServer(this.state.queueIndex, this.state.audio.isPlaying);
+    }
+    return true;
   }
 
   playShuffleAll(): void {

@@ -642,6 +642,103 @@ svg {
 .empty .button {
   margin-block: 12px;
 }
+.external-discovery {
+  padding: 18px 0 26px;
+  color: var(--ink);
+}
+.external-discovery h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.external-result {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) 42px 42px;
+  align-items: center;
+  gap: 8px;
+  min-height: 62px;
+  padding-block: 5px;
+}
+.external-result > img {
+  width: 48px;
+  height: 48px;
+  object-fit: cover;
+  border-radius: 8px;
+  background: var(--surface);
+}
+.external-meta {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+.external-meta strong,
+.external-meta small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.external-meta small,
+.external-hint,
+.external-transfer small {
+  color: var(--quiet);
+  font-size: 0.82rem;
+}
+.external-hint {
+  margin: 5px 0;
+}
+.external-upgrades,
+.external-transfer {
+  grid-column: 2 / -1;
+  display: grid;
+  gap: 4px;
+  padding-block: 5px 10px;
+}
+.external-upgrade,
+.external-refresh,
+.external-transfer button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--ink);
+  background: var(--surface);
+  text-align: left;
+}
+.external-upgrade span {
+  overflow: hidden;
+  flex: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.external-upgrade small {
+  color: var(--quiet);
+  white-space: nowrap;
+}
+.external-refresh {
+  justify-content: center;
+  color: var(--quiet);
+  background: transparent;
+}
+.external-transfer span {
+  color: var(--quiet);
+}
+@media (max-width: 360px) {
+  .external-result {
+    grid-template-columns: 40px minmax(0, 1fr) 38px 38px;
+    gap: 5px;
+  }
+  .external-result > img {
+    width: 40px;
+    height: 40px;
+  }
+  .external-upgrades,
+  .external-transfer {
+    grid-column: 1 / -1;
+  }
+}
 @container browser (min-width:438px) {
   .albums .items {
     grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));

@@ -1505,6 +1505,36 @@ class Library(val app: Grace, val api: Api, val user: String) {
     fun star(id: String) {
         val add = id !in favorites
         replaceFavorites(if (add) favorites + id else favorites - id)
+        if (add && id.startsWith("od_") && songs.none { it.id == id }) {
+            val entry = onDemand[id]
+            val videoId = entry?.youtubeVideoId ?: onDemandVideos[id]
+            if (entry?.upgradedTrack != null) {
+                val upgradedId = entry.upgradedTrack.id
+                replaceFavorites((favorites - id) + upgradedId)
+                submit("Favorite", json("_tag" to "SetFavorite", "trackId" to upgradedId, "favorite" to true))
+                return
+            }
+            if (entry != null && !videoId.isNullOrBlank()) {
+                scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val payload = json(
+                            "trackId" to id,
+                            "title" to entry.catalog.title,
+                            "artist" to entry.catalog.artist,
+                            "album" to entry.catalog.album,
+                            "durationMs" to entry.catalog.durationMs,
+                            "youtubeVideoId" to videoId,
+                            "favorite" to true
+                        )
+                        val art = entry.catalog.artworkUrl ?: entry.catalog.artworkThumbUrl
+                        if (!art.isNullOrBlank()) payload.put("artworkUrl", art)
+                        api.call("discovery/save", payload, "POST")
+                        refresh(automatic = true)
+                    }
+                }
+                return
+            }
+        }
         submit("Favorite", json("_tag" to "SetFavorite", "trackId" to id, "favorite" to add))
     }
 

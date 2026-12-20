@@ -234,7 +234,10 @@ export class UpgradeManager {
   private readonly jobs = new Map<string, UpgradeJob>();
   private readonly acquisitionBaseUrl: string;
   private readonly importerBaseUrl: string;
-  private readonly onImported: (relativePath: string) => Promise<Track | null>;
+  private readonly onImported: (
+    relativePath: string,
+    virtualTrackId: string,
+  ) => Promise<Track | null>;
   private readonly findExistingLibraryMatch: (
     artist: string,
     title: string,
@@ -244,7 +247,7 @@ export class UpgradeManager {
   constructor(
     acquisitionBaseUrl: string,
     importerBaseUrl: string,
-    onImported: (relativePath: string) => Promise<Track | null>,
+    onImported: (relativePath: string, virtualTrackId: string) => Promise<Track | null>,
     findExistingLibraryMatch: (
       artist: string,
       title: string,
@@ -445,7 +448,7 @@ export class UpgradeManager {
         ) {
           continue;
         }
-        const track = await this.onImported(importPayload.relativePath);
+        const track = await this.onImported(importPayload.relativePath, req.trackId);
         if (track !== null) {
           this.update(req.trackId, {
             status: "ready",

@@ -562,11 +562,13 @@ class Playback : MediaSessionService(), Player.Listener {
             spec.uri.pathSegments.getOrNull(spec.uri.pathSegments.size - 2)
         } ?: return spec
         if (id.startsWith("od_")) {
-            val videoId = lib.onDemandVideos[id] ?: return spec
-            return spec.buildUpon()
-                .setUri(Uri.parse(lib.youtubeStreamUrl(videoId)))
-                .setKey("${lib.account}/ondemand/$videoId")
-                .build()
+            val videoId = lib.onDemandVideos[id]
+            if (videoId != null) {
+                return spec.buildUpon()
+                    .setUri(Uri.parse(lib.youtubeStreamUrl(videoId)))
+                    .setKey("${lib.account}/ondemand/$videoId")
+                    .build()
+            }
         }
         val track = lib.index[id]
         val pin = lib.file(id)

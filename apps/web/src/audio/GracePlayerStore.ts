@@ -663,7 +663,7 @@ export class GracePlayerStore {
       if (videoId) {
         return `/api/discovery/youtube/${encodeURIComponent(videoId)}/stream`;
       }
-      return `/api/discovery/youtube/invalid/stream`;
+      return `/api/tracks/${encodeURIComponent(track.id)}/stream`;
     }
     if (track.id.startsWith("yt_")) {
       return `/api/discovery/youtube/${encodeURIComponent(track.id.slice(3))}/stream`;
@@ -1609,7 +1609,7 @@ export class GracePlayerStore {
             return;
           }
           try {
-            if (isOnDemandTrackId(trackId)) {
+            if (isOnDemandTrackId(trackId) && !this.state.tracks.some((t) => t.id === trackId)) {
               this.pendingFavorites.delete(trackId);
               this.persistPendingFavorites();
               return;
@@ -1729,21 +1729,58 @@ export class GracePlayerStore {
 
   async toggleFavorite(trackId: TrackId): Promise<void> {
     if (isOnDemandTrackId(trackId)) {
-      const upgraded = this.state.onDemand[trackId]?.upgradedTrack;
-      if (upgraded !== undefined) {
-        await this.toggleFavorite(upgraded.id);
+      const entry = this.state.onDemand[trackId];
+      if (entry?.upgradedTrack !== undefined) {
+        await this.toggleFavorite(entry.upgradedTrack.id);
         return;
       }
-      const next = new Set(this.state.favoriteIds);
-      if (next.has(trackId)) {
-        next.delete(trackId);
-      } else {
+      const inLibrary = this.state.tracks.some((t) => t.id === trackId);
+      const shouldFavorite = !this.state.favoriteIds.has(trackId);
+      if (!inLibrary) {
+        if (!shouldFavorite) {
+          const next = new Set(this.state.favoriteIds);
+          next.delete(trackId);
+          this.pendingFavorites.delete(trackId);
+          this.persistPendingFavorites();
+          this.setState({ favoriteIds: next });
+          return;
+        }
+        const next = new Set(this.state.favoriteIds);
         next.add(trackId);
+        this.pendingFavorites.delete(trackId);
+        this.persistPendingFavorites();
+        this.setState({ favoriteIds: next });
+        if (entry?.youtubeVideoId !== undefined) {
+          try {
+            const res = await fetch("/api/discovery/save", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                trackId,
+                title: entry.title,
+                artist: entry.artist,
+                album: entry.album,
+                durationMs: entry.durationMs,
+                youtubeVideoId: entry.youtubeVideoId,
+                ...(entry.artworkUrl === undefined ? {} : { artworkUrl: entry.artworkUrl }),
+                favorite: true,
+              }),
+            });
+            if (res.ok) {
+              const payload = (await res.json()) as {
+                readonly trackIds?: ReadonlyArray<TrackId>;
+              };
+              if (payload.trackIds !== undefined) {
+                this.applyFavorites(payload.trackIds);
+              }
+              void this.refreshLibrary();
+            }
+          } catch {
+            // Keep optimistic favorite until network recovers or upgrade finishes.
+          }
+        }
+        return;
       }
-      this.pendingFavorites.delete(trackId);
-      this.persistPendingFavorites();
-      this.setState({ favoriteIds: next });
-      return;
     }
     const next = new Set(this.state.favoriteIds);
     const shouldFavorite = !next.has(trackId);

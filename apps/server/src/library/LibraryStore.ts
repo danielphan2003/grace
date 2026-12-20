@@ -183,6 +183,19 @@ export class LibraryStore extends Context.Service<
     readonly removeTrackBatch: (
       ids: ReadonlyArray<TrackId>,
     ) => Effect.Effect<SyncCursor, LibraryStoreError>;
+    readonly transferFavoritesAndRemoveTrack: (
+      fromTrackId: TrackId,
+      toTrackId: TrackId,
+    ) => Effect.Effect<
+      {
+        readonly cursor: SyncCursor;
+        readonly updatedFavorites: ReadonlyArray<{
+          readonly userId: UserId;
+          readonly trackIds: ReadonlyArray<TrackId>;
+        }>;
+      },
+      LibraryStoreError
+    >;
     readonly upsertLyrics: (
       doc: LyricsDocument,
       sourceMtimeMs: number,
@@ -1838,6 +1851,60 @@ const make = Effect.gen(function* () {
     return trackIds;
   }, storeError("LibraryStore.setFavorite"));
 
+  const transferFavoritesAndRemoveTrack = Effect.fn("LibraryStore.transferFavoritesAndRemoveTrack")(
+    function* (fromTrackId: TrackId, toTrackId: TrackId) {
+      const now = yield* Clock.currentTimeMillis;
+      const affectedUsers = yield* writer.withTransaction(
+        Effect.gen(function* () {
+          const userRows = yield* writer<{ readonly user_id: string }>`
+          SELECT user_id
+          FROM favorite_tracks
+          WHERE track_id = ${fromTrackId}
+        `;
+          if (userRows.length > 0) {
+            yield* writer`
+            INSERT INTO favorite_tracks (user_id, track_id, created_at_ms)
+            SELECT user_id, ${toTrackId}, created_at_ms
+            FROM favorite_tracks
+            WHERE track_id = ${fromTrackId}
+            ON CONFLICT(user_id, track_id) DO NOTHING
+          `;
+          }
+          return userRows.map((row) => UserId.make(row.user_id));
+        }),
+      );
+
+      const cursor = yield* removeTrackBatch([fromTrackId]);
+      const updatedFavorites: Array<{
+        readonly userId: UserId;
+        readonly trackIds: ReadonlyArray<TrackId>;
+      }> = [];
+      for (const userId of affectedUsers) {
+        const ids = yield* writer.withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* writer<{ readonly track_id: string }>`
+            SELECT track_id
+            FROM favorite_tracks
+            WHERE user_id = ${userId}
+            ORDER BY created_at_ms DESC
+          `;
+            const list = rows.map((row) => TrackId.make(row.track_id));
+            const payload = yield* encodeTrackIdsJson(list);
+            yield* writer`
+            INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
+            VALUES ('FavoritesChanged', ${userId}, ${userId}, ${payload}, ${now})
+          `;
+            return list;
+          }),
+        );
+        updatedFavorites.push({ userId, trackIds: ids });
+      }
+      invalidateStats();
+      return { cursor, updatedFavorites };
+    },
+    storeError("LibraryStore.transferFavoritesAndRemoveTrack"),
+  );
+
   const createApiToken = Effect.fn("LibraryStore.createApiToken")(function* (input: {
     readonly id: string;
     readonly userId: UserId;
@@ -2853,6 +2920,7 @@ const make = Effect.gen(function* () {
     listTrackIndex,
     removeTrackById,
     removeTrackBatch,
+    transferFavoritesAndRemoveTrack,
     upsertLyrics,
     getLyrics,
     upsertCover,

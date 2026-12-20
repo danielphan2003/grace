@@ -17,6 +17,7 @@ import {
   MusicMemoriesResponse,
   MusicMemory,
   SimilarTracksResponse,
+  Track,
   TrackId,
   TrackSearchResponse,
   WsClientMessage,
@@ -203,14 +204,35 @@ const apiRoutes = Effect.gen(function* () {
       ? new UpgradeManager(
           acquisitionBaseUrl,
           importBaseUrl,
-          async (relativePath) =>
+          async (relativePath, virtualTrackId) =>
             Effect.runPromise(
               Effect.gen(function* () {
                 const summary = yield* scanner.scanNow();
-                yield* hub.publishLibrary(summary.syncCursor);
+                let latestCursor = summary.syncCursor;
                 const index = yield* store.listTrackIndex();
                 const imported = index.find((entry) => entry.filePath === relativePath);
-                if (imported === undefined) return null;
+                if (imported === undefined) {
+                  yield* hub.publishLibrary(latestCursor);
+                  return null;
+                }
+                if (virtualTrackId.startsWith("od_")) {
+                  const virtualId = TrackId.make(virtualTrackId);
+                  const virtualFile = yield* store.getTrackFile(virtualId);
+                  if (
+                    Option.isSome(virtualFile) &&
+                    virtualFile.value.filePath.startsWith("youtube://")
+                  ) {
+                    const swapped = yield* store.transferFavoritesAndRemoveTrack(
+                      virtualId,
+                      imported.id,
+                    );
+                    latestCursor = swapped.cursor;
+                    for (const updated of swapped.updatedFavorites) {
+                      yield* hub.publishFavorites(updated.userId, updated.trackIds);
+                    }
+                  }
+                }
+                yield* hub.publishLibrary(latestCursor);
                 const track = yield* store.getTrack(imported.id);
                 return Option.isSome(track) ? track.value : null;
               }).pipe(Effect.orElseSucceed(() => null)),
@@ -222,6 +244,7 @@ const apiRoutes = Effect.gen(function* () {
                 const normTitle = normalizeText(title);
                 const normArtist = normalizeText(artist);
                 for (const candidate of matches) {
+                  if (candidate.id.startsWith("od_")) continue;
                   if (normalizeText(candidate.title) !== normTitle) continue;
                   const candArtist = normalizeText(candidate.artist);
                   if (
@@ -621,11 +644,10 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
-  const acquisitionYoutubeStream = Effect.gen(function* () {
-    const request = yield* HttpServerRequest.HttpServerRequest;
-    yield* auth.authenticateRequest(request);
-    const params = yield* HttpRouter.params;
-    const id = params.id ?? "";
+  const proxyYoutubeStreamById = Effect.fn("Routes.proxyYoutubeStreamById")(function* (
+    request: HttpServerRequest.HttpServerRequest,
+    id: string,
+  ) {
     if (!/^[A-Za-z0-9_-]{11}$/u.test(id)) return json({ error: "invalid video id" }, 400);
     if (acquisitionBaseUrl === undefined) {
       return json({ error: "acquisition unavailable" }, 503);
@@ -655,7 +677,8 @@ const apiRoutes = Effect.gen(function* () {
       const value = upstream.value.headers.get(name);
       if (value !== null) headers[name] = value;
     }
-    if (upstream.value.body === null) {
+    if (request.method === "HEAD" || upstream.value.body === null) {
+      void upstream.value.body?.cancel().catch(() => {});
       return HttpServerResponse.empty({ status: upstream.value.status, headers });
     }
     return HttpServerResponse.stream(
@@ -665,9 +688,112 @@ const apiRoutes = Effect.gen(function* () {
       }),
       { status: upstream.value.status, headers },
     );
+  });
+
+  const acquisitionYoutubeStream = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
+    const params = yield* HttpRouter.params;
+    return yield* proxyYoutubeStreamById(request, params.id ?? "");
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+    }),
+  );
+
+  const acquisitionDiscoverySave = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const rawBody = yield* request.json.pipe(Effect.orElseSucceed(() => ({})));
+    const body =
+      typeof rawBody === "object" && rawBody !== null ? (rawBody as Record<string, unknown>) : {};
+    const rawTrackId = typeof body.trackId === "string" ? body.trackId.trim() : "";
+    const title = typeof body.title === "string" ? body.title.trim() : "";
+    const artist = typeof body.artist === "string" ? body.artist.trim() : "";
+    const album =
+      typeof body.album === "string" && body.album.trim().length > 0
+        ? body.album.trim()
+        : "On Demand";
+    const youtubeVideoId =
+      typeof body.youtubeVideoId === "string" ? body.youtubeVideoId.trim() : "";
+    const durationMs =
+      typeof body.durationMs === "number" && Number.isFinite(body.durationMs)
+        ? Math.max(0, Math.round(body.durationMs))
+        : 0;
+    const artworkUrl = typeof body.artworkUrl === "string" ? body.artworkUrl.trim() : "";
+    const favorite = body.favorite === true;
+
+    if (!/^od_[A-Za-z0-9_-]{1,80}$/u.test(rawTrackId)) {
+      return json({ error: "invalid track id" }, 400);
+    }
+    if (!/^[A-Za-z0-9_-]{11}$/u.test(youtubeVideoId)) {
+      return json({ error: "invalid youtube video id" }, 400);
+    }
+    if (title.length === 0 || artist.length === 0) {
+      return json({ error: "missing title or artist" }, 400);
+    }
+
+    const trackId = TrackId.make(rawTrackId);
+    const now = yield* Clock.currentTimeMillis;
+
+    let coverHash: string | undefined;
+    const existing = yield* store.getTrack(trackId);
+    if (Option.isSome(existing) && existing.value.coverHash !== undefined) {
+      coverHash = existing.value.coverHash;
+    } else if (artworkUrl.length > 0 && acquisitionBaseUrl !== undefined) {
+      const coverRes = yield* Effect.tryPromise({
+        try: async () => {
+          const res = await fetch(
+            new URL(`/cover?url=${encodeURIComponent(artworkUrl)}`, acquisitionBaseUrl),
+            { method: "GET", redirect: "error", signal: AbortSignal.timeout(8_000) },
+          );
+          if (!res.ok) return null;
+          const mimeType = res.headers.get("content-type") ?? "image/jpeg";
+          const data = new Uint8Array(await res.arrayBuffer());
+          if (data.byteLength === 0) return null;
+          const hash = NodeCrypto.createHash("sha256").update(data).digest("hex").slice(0, 24);
+          return { hash, mimeType, data, sizeBytes: data.byteLength };
+        },
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null));
+      if (coverRes !== null) {
+        yield* store.upsertCover(coverRes).pipe(Effect.ignore);
+        coverHash = coverRes.hash;
+      }
+    }
+
+    const track = Track.make({
+      id: trackId,
+      title,
+      artist,
+      artists: [artist],
+      album,
+      durationMs,
+      sizeBytes: 0,
+      bitrateKbps: 160,
+      codec: "opus",
+      hasLyrics: true,
+      ...(coverHash === undefined ? {} : { coverHash }),
+      updatedAtMs: now,
+    });
+
+    const cursor = yield* store.upsertTrack({
+      track,
+      filePath: `youtube://${youtubeVideoId}`,
+      mtimeMs: now,
+    });
+    yield* hub.publishLibrary(cursor);
+
+    if (favorite) {
+      const trackIds = yield* store.setFavorite(user.id, trackId, true);
+      yield* hub.publishFavorites(user.id, trackIds);
+      return json({ track, trackIds }, 200);
+    }
+    return json({ track }, 200);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "library unavailable" }, 503)),
     }),
   );
 
@@ -943,6 +1069,12 @@ const apiRoutes = Effect.gen(function* () {
     if (Option.isNone(found)) {
       return json({ error: "track not found" }, 404);
     }
+    if (found.value.filePath.startsWith("youtube://")) {
+      return yield* proxyYoutubeStreamById(
+        request,
+        found.value.filePath.slice("youtube://".length),
+      );
+    }
     const url = new URL(request.url, "http://grace.local");
     const transcode = MediaFiles.parseOpusTranscodeOptions(
       url.searchParams.get("format"),
@@ -992,6 +1124,12 @@ const apiRoutes = Effect.gen(function* () {
     const found = yield* store.getTrackFile(TrackId.make(rawId));
     if (Option.isNone(found)) {
       return json({ error: "track not found" }, 404);
+    }
+    if (found.value.filePath.startsWith("youtube://")) {
+      return yield* proxyYoutubeStreamById(
+        request,
+        found.value.filePath.slice("youtube://".length),
+      );
     }
     const url = new URL(request.url, "http://grace.local");
     const transcode = MediaFiles.parseOpusTranscodeOptions(
@@ -1051,11 +1189,55 @@ const apiRoutes = Effect.gen(function* () {
     if (rawId === undefined || rawId.length === 0) {
       return json({ error: "missing track id" }, 400);
     }
-    const doc = yield* store.getLyrics(TrackId.make(rawId));
-    if (Option.isNone(doc)) {
-      return json({ error: "lyrics not found" }, 404);
+    const trackId = TrackId.make(rawId);
+    const doc = yield* store.getLyrics(trackId);
+    if (Option.isSome(doc)) {
+      return yield* conditionalJson(request, doc.value, `lyrics-${rawId}`);
     }
-    return yield* conditionalJson(request, doc.value, `lyrics-${rawId}`);
+    const foundFile = yield* store.getTrackFile(trackId);
+    if (
+      Option.isSome(foundFile) &&
+      foundFile.value.filePath.startsWith("youtube://") &&
+      acquisitionBaseUrl !== undefined
+    ) {
+      const t = foundFile.value.track;
+      const upstream = yield* Effect.tryPromise({
+        try: async () => {
+          const endpoint = new URL("/lyrics", acquisitionBaseUrl);
+          endpoint.searchParams.set("artist", t.artist);
+          endpoint.searchParams.set("title", t.title);
+          endpoint.searchParams.set("album", t.album);
+          if (t.durationMs > 0) endpoint.searchParams.set("durationMs", String(t.durationMs));
+          const res = await fetch(endpoint, {
+            method: "GET",
+            redirect: "error",
+            signal: AbortSignal.timeout(12_000),
+          });
+          if (!res.ok) return null;
+          return (await res.json()) as {
+            readonly format?: string;
+            readonly content?: string;
+          };
+        },
+        catch: () => null,
+      }).pipe(Effect.orElseSucceed(() => null));
+      if (
+        upstream !== null &&
+        typeof upstream.content === "string" &&
+        upstream.content.length > 0
+      ) {
+        const format =
+          upstream.format === "ttml" || upstream.format === "elrc" || upstream.format === "lrc"
+            ? upstream.format
+            : "plain";
+        const parsed = parseLyricsByFormat(trackId, format, upstream.content);
+        if (parsed.lines.length > 0) {
+          yield* store.upsertLyrics(parsed, foundFile.value.mtimeMs).pipe(Effect.ignore);
+          return yield* conditionalJson(request, parsed, `lyrics-${rawId}`);
+        }
+      }
+    }
+    return json({ error: "lyrics not found" }, 404);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -1696,6 +1878,7 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("GET", "/api/discovery/youtube/:id/stream", acquisitionYoutubeStream),
     HttpRouter.route("GET", "/api/discovery/cover", acquisitionCover),
     HttpRouter.route("GET", "/api/discovery/lyrics", acquisitionLyrics),
+    HttpRouter.route("POST", "/api/discovery/save", acquisitionDiscoverySave),
     HttpRouter.route("POST", "/api/discovery/upgrade", acquisitionUpgradeStart),
     HttpRouter.route("GET", "/api/discovery/upgrade/:trackId", acquisitionUpgradeStatus),
     HttpRouter.route("POST", "/api/discovery/soulseek/searches", acquisitionSoulseekSearch),

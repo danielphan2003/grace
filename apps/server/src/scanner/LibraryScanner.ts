@@ -1117,7 +1117,7 @@ const make = Effect.gen(function* () {
 
     const removedIds: Array<TrackId> = [];
     for (const existing of existingIndex) {
-      if (!seenPaths.has(existing.filePath)) {
+      if (!existing.filePath.startsWith("youtube://") && !seenPaths.has(existing.filePath)) {
         removedIds.push(existing.id);
       }
     }

@@ -48,6 +48,7 @@ import java.text.DateFormat
 import java.text.Normalizer
 import java.util.Date
 import kotlin.math.roundToLong
+import kotlinx.coroutines.delay
 
 enum class LibraryFilter { Favorites, Albums, Songs, Offline, Memories }
 enum class LibrarySort { Newest, Oldest, Title, Artist }
@@ -334,6 +335,20 @@ fun CollectionContent(
         state.transfers.values.count { it.startsWith("Saving") }
     }
     val downloadingOffline = state.offlineProgress.active || activeDownloads > 0
+    var onDemandResults by remember { mutableStateOf<List<CatalogTrack>>(emptyList()) }
+    var onDemandLoading by remember { mutableStateOf(false) }
+    LaunchedEffect(search, query) {
+        val trimmed = query.trim()
+        if (!search || trimmed.length < 2) {
+            onDemandResults = emptyList()
+            onDemandLoading = false
+            return@LaunchedEffect
+        }
+        onDemandLoading = true
+        delay(250L)
+        onDemandResults = actions.searchCatalog(trimmed)
+        onDemandLoading = false
+    }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(
             Modifier.widthIn(max = 620.dp).fillMaxSize()
@@ -391,7 +406,7 @@ fun CollectionContent(
             LazyColumn(Modifier.testTag("results"), state = list,
                 contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = inset)) {
                 if (search) item {
-                    Heading(if (query.isBlank()) "Recently played" else "Songs",
+                    Heading(if (query.isBlank()) "Recently played" else "In Library",
                         Modifier.padding(horizontal = 12.dp, vertical = 10.dp), 19)
                 }
                 if (offline) item {
@@ -425,6 +440,52 @@ fun CollectionContent(
                 }
                 itemsIndexed(songs, key = { _, s -> s.id }) { index, s ->
                     SongRow(s, state, actions, show) { actions.load(songs, index); expand() }
+                }
+                if (search && query.trim().length >= 2) {
+                    item(key = "on-demand-heading") {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.Public, null, Modifier.size(18.dp), tint = colors.onSurface)
+                            Heading("On Demand", Modifier.weight(1f), 19)
+                            if (onDemandLoading) {
+                                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            }
+                        }
+                    }
+                    if (!onDemandLoading && onDemandResults.isEmpty()) {
+                        item(key = "on-demand-empty") {
+                            Text(
+                                "No On Demand matches found.",
+                                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                color = colors.onSurfaceVariant
+                            )
+                        }
+                    }
+                    items(onDemandResults, key = { "od_${it.id}" }) { item ->
+                        val virtual = remember(item) { item.toVirtualSong() }
+                        val active = state.song?.id == virtual.id
+                        val subtitle = if (item.album.isNotBlank()) "${item.artist} · ${item.album}" else item.artist
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (active) colors.surfaceVariant.copy(alpha = 0.65f) else Color.Transparent)
+                                .clickable(role = Role.Button) {
+                                    actions.playOnDemand(item)
+                                    expand()
+                                }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Cover(actions, virtual, Modifier.size(48.dp), 128, 10.dp)
+                            Titles(item.title, subtitle, Modifier.weight(1f), active = active)
+                            TrackDuration(virtual)
+                        }
+                    }
                 }
                 items(pending, key = Song::id) { s -> SongRow(s, state, actions, show, null) }
                 if (offline && songs.isNotEmpty()) item {

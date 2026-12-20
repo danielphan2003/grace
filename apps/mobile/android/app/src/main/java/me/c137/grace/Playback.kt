@@ -561,6 +561,13 @@ class Playback : MediaSessionService(), Player.Listener {
         } else {
             spec.uri.pathSegments.getOrNull(spec.uri.pathSegments.size - 2)
         } ?: return spec
+        if (id.startsWith("od_")) {
+            val videoId = lib.onDemandVideos[id] ?: return spec
+            return spec.buildUpon()
+                .setUri(Uri.parse(lib.youtubeStreamUrl(videoId)))
+                .setKey("${lib.account}/ondemand/$videoId")
+                .build()
+        }
         val track = lib.index[id]
         val pin = lib.file(id)
         if (pin.exists()) {
@@ -1097,10 +1104,81 @@ class Playback : MediaSessionService(), Player.Listener {
         lib.saveQueue(snapshot, true)
     }
 
+    private var onDemandLoadJob: Job? = null
+
+    fun playOnDemand(item: CatalogTrack) {
+        val virtual = item.toVirtualSong()
+        val trackId = virtual.id
+        onDemandLoadJob?.cancel()
+        problem = ""
+        lib.setOnDemandState(
+            trackId,
+            OnDemandTrackState(
+                catalog = item,
+                youtubeVideoId = lib.onDemand[trackId]?.youtubeVideoId,
+                youtubeCandidates = lib.onDemand[trackId]?.youtubeCandidates.orEmpty(),
+                streamCodec = lib.onDemand[trackId]?.streamCodec ?: "OPUS",
+                upgradeStatus = "searching",
+                upgradeCodec = lib.onDemand[trackId]?.upgradeCodec,
+                upgradedTrack = lib.onDemand[trackId]?.upgradedTrack,
+                upgradeError = null
+            )
+        )
+        lib.prefetchOnDemandLyrics(virtual)
+        lib.startOnDemandUpgrade(trackId, item)
+        onDemandLoadJob = scope.launch {
+            val existingVideoId = lib.onDemandVideos[trackId]
+            val existingCandidates = lib.onDemand[trackId]?.youtubeCandidates.orEmpty()
+            if (existingVideoId != null && existingCandidates.isNotEmpty()) {
+                load(listOf(virtual), 0, 0L, true)
+                return@launch
+            }
+            val matched = runCatching {
+                lib.api.matchYoutube(item.artist, item.title, item.durationMs)
+            }.getOrNull()
+            val best = matched?.first ?: matched?.second?.firstOrNull()
+            if (best == null) {
+                problem = "No YouTube audio found"
+                return@launch
+            }
+            val duration = if (virtual.duration > 0L) virtual.duration else best.durationMs
+            val resolvedSong = virtual.copy(duration = duration)
+            lib.updateOnDemandState(trackId) {
+                it.copy(youtubeVideoId = best.id, youtubeCandidates = matched?.second.orEmpty())
+            }
+            load(listOf(resolvedSong), 0, 0L, true)
+        }
+    }
+
+    fun selectOnDemandYoutubeMatch(trackId: String, videoId: String) {
+        if (lib.onDemand[trackId]?.youtubeVideoId == videoId) return
+        lib.updateOnDemandState(trackId) { it.copy(youtubeVideoId = videoId) }
+        val idx = queue.indexOfFirst { it.id == trackId }
+        if (idx !in queue.indices) return
+        val wasCurrent = idx == current
+        val pos = if (wasCurrent) player.currentPosition.coerceAtLeast(0L) else 0L
+        val wasPlaying = playing || player.isPlaying
+        load(queue, current.coerceIn(queue.indices), pos, wasPlaying)
+    }
+
+    fun switchOnDemandToLibrary(trackId: String) {
+        val readyTrack = lib.onDemand[trackId]?.upgradedTrack ?: return
+        val idx = queue.indexOfFirst { it.id == trackId }
+        if (idx !in queue.indices) {
+            load(listOf(readyTrack), 0, 0L, true)
+            return
+        }
+        val pos = if (idx == current) player.currentPosition.coerceAtLeast(0L) else 0L
+        val wasPlaying = playing || player.isPlaying
+        val updated = queue.toMutableList().apply { this[idx] = readyTrack }
+        load(updated, current.coerceIn(updated.indices), pos, wasPlaying)
+    }
+
     fun checkpoint(publish: Boolean = true) = checkpoint(publish, immediate = false)
 
     private fun checkpoint(publish: Boolean, immediate: Boolean, positionChanged: Boolean = false) {
         if (queue.isEmpty() || !ready || current !in queue.indices) return
+        if (queue.any(Song::isOnDemand)) return
         val snapshot = queueSnapshot()
         lib.saveQueue(snapshot, false)
         if (!publish) return

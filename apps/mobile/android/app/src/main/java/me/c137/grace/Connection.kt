@@ -254,6 +254,100 @@ suspend fun Api.listeningStats(range: String = "30d", tzOffsetMin: Int = 0): Lis
     )
 }
 
+private fun JSONObject.optionalNonBlank(name: String): String? =
+    if (isNull(name)) null else optString(name).trim().takeIf(String::isNotEmpty)
+
+private fun JSONObject.toYoutubeCandidate(): YoutubeCandidate = YoutubeCandidate(
+    id = getString("id"),
+    title = optString("title"),
+    channel = optString("channel"),
+    durationMs = optLong("durationMs", 0L).coerceAtLeast(0L),
+    thumbnailUrl = optionalNonBlank("thumbnailUrl")
+)
+
+private fun JSONObject.toUpgradeJobState(): UpgradeJobState = UpgradeJobState(
+    trackId = getString("trackId"),
+    status = optString("status", "searching"),
+    codec = optionalNonBlank("codec"),
+    importedTrackId = optionalNonBlank("importedTrackId"),
+    importedTrack = optJSONObject("importedTrack")?.song(),
+    error = optionalNonBlank("error")
+)
+
+suspend fun Api.searchCatalog(query: String): List<CatalogTrack> = withContext(Dispatchers.IO) {
+    val trimmed = query.trim()
+    if (trimmed.isEmpty()) return@withContext emptyList()
+    val res = call("discovery/catalog/search?q=${Uri.encode(trimmed)}")
+    res.optJSONArray("results")?.objects().orEmpty().map { obj ->
+        CatalogTrack(
+            id = obj.getString("id"),
+            title = obj.getString("title"),
+            artist = obj.getString("artist"),
+            album = obj.optString("album"),
+            durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L),
+            artworkUrl = obj.optionalNonBlank("artworkUrl"),
+            artworkThumbUrl = obj.optionalNonBlank("artworkThumbUrl"),
+            releaseYear = obj.optInt("releaseYear", 0).takeIf { it > 0 }
+        )
+    }
+}
+
+suspend fun Api.matchYoutube(
+    artist: String,
+    title: String,
+    durationMs: Long
+): Pair<YoutubeCandidate?, List<YoutubeCandidate>> = withContext(Dispatchers.IO) {
+    val query = buildString {
+        append("discovery/youtube/match?artist=").append(Uri.encode(artist))
+        append("&title=").append(Uri.encode(title))
+        if (durationMs > 0L) append("&durationMs=").append(durationMs)
+    }
+    val res = call(query)
+    val best = res.optJSONObject("best")?.toYoutubeCandidate()
+    val candidates = res.optJSONArray("candidates")?.objects().orEmpty().map(JSONObject::toYoutubeCandidate)
+    best to candidates
+}
+
+suspend fun Api.startUpgrade(trackId: String, item: CatalogTrack): UpgradeJobState = withContext(Dispatchers.IO) {
+    val body = JSONObject().apply {
+        put("trackId", trackId)
+        put("artist", item.artist)
+        put("title", item.title)
+        if (item.album.isNotBlank()) put("album", item.album)
+        if (item.durationMs > 0L) put("durationMs", item.durationMs)
+    }
+    call("discovery/upgrade", body).toUpgradeJobState()
+}
+
+suspend fun Api.upgradeStatus(trackId: String): UpgradeJobState? = withContext(Dispatchers.IO) {
+    try {
+        call("discovery/upgrade/${Uri.encode(trackId)}").toUpgradeJobState()
+    } catch (e: HttpFailure) {
+        if (e.status == 404) null else throw e
+    }
+}
+
+suspend fun Api.discoveryLyrics(
+    trackId: String,
+    artist: String,
+    title: String,
+    album: String,
+    durationMs: Long
+): JSONObject? = withContext(Dispatchers.IO) {
+    val query = buildString {
+        append("discovery/lyrics?trackId=").append(Uri.encode(trackId))
+        append("&artist=").append(Uri.encode(artist))
+        append("&title=").append(Uri.encode(title))
+        if (album.isNotBlank()) append("&album=").append(Uri.encode(album))
+        if (durationMs > 0L) append("&durationMs=").append(durationMs)
+    }
+    val req = request(query).build()
+    client.newCall(req).execute().use { res ->
+        if (res.code == 404 || !res.isSuccessful) return@use null
+        JSONObject(res.body!!.string())
+    }
+}
+
 // Only ciphertext lives in preferences. A restore without the device key requires sign-in.
 private fun crypt(value: String, encrypt: Boolean): String {
     val alias = "grace-session"

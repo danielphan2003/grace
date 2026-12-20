@@ -35,8 +35,9 @@ fun FabMenu(
 ) {
     // Inline overlays inherit the activity's consumed insets, including asymmetric cutouts.
     // Reapplying the union also protects standalone previews and alternate hosts.
-    val centered = panel == Panel.Stats || panel == Panel.Pair
+    val centered = panel == Panel.Stats || panel == Panel.Pair || panel is Panel.AudioSource
     val alignment = when {
+        panel is Panel.AudioSource -> Alignment.Center
         centered -> Alignment.TopCenter
         panel is Panel.Track || panel is Panel.Memory -> Alignment.CenterEnd
         else -> Alignment.TopEnd
@@ -58,11 +59,12 @@ fun FabMenu(
             Panel.OfflinePolicy -> "Offline downloads"
             Panel.Stats -> "Listening stats"
             Panel.Pair -> "Pair a device"
+            is Panel.AudioSource -> "Audio source"
         }
         val scaled = LocalDensity.current.fontScale > 1.15f
         val width = when {
             panel == Panel.Sort -> if (scaled) 246.dp else 210.dp
-            scaled || panel == Panel.Pair || panel == Panel.Stats || panel is Panel.Memory -> 356.dp
+            scaled || panel == Panel.Pair || panel == Panel.Stats || panel is Panel.Memory || panel is Panel.AudioSource -> 356.dp
             else -> 308.dp
         }
         Glass(surface.widthIn(max = width).fillMaxWidth().testTag("fab-menu").semantics { paneTitle = title },
@@ -112,6 +114,7 @@ fun FabMenu(
                             Panel.Pair -> PairDevice(actions)
                             is Panel.Track -> TrackOptions(panel.song, state, actions, show, browse, dismiss)
                             is Panel.Memory -> MemoryForm(panel.song, actions, dismiss)
+                            is Panel.AudioSource -> AudioSourceOptions(panel.song, state, actions, dismiss)
                         }
                     }
                 }
@@ -545,5 +548,102 @@ private fun StatCard(value: String, label: String, modifier: Modifier = Modifier
     ) {
         Text(value, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = colors.onSurface)
         Text(label, fontSize = 12.sp, color = colors.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun AudioSourceOptions(
+    song: Song,
+    state: ScreenState,
+    actions: Actions,
+    dismiss: () -> Unit
+) {
+    val onDemand = state.onDemand[song.id] ?: return
+    val readyTrack = onDemand.takeIf { it.upgradeStatus == "ready" }?.upgradedTrack
+    val readyCodec = readyTrack?.quality?.substringBefore(" · ")?.trim().orEmpty().ifEmpty { "FLAC" }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (readyTrack != null) {
+            Button(
+                onClick = {
+                    dismiss()
+                    actions.switchOnDemandToLibrary(song.id)
+                },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Switch to $readyCodec in library", fontWeight = FontWeight.SemiBold)
+            }
+        } else {
+            val statusText = when (onDemand.upgradeStatus) {
+                "searching" -> "Searching Soulseek for highest-quality match…"
+                "downloading" -> "Downloading ${onDemand.upgradeCodec?.uppercase(Locale.ROOT) ?: "audio"} from Soulseek…"
+                "importing" -> "Applying ReplayGain and importing to library…"
+                else -> onDemand.upgradeError ?: "No library upgrade available yet."
+            }
+            Text(
+                statusText,
+                Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                fontSize = 13.sp,
+                color = colors.onSurfaceVariant
+            )
+        }
+        if (onDemand.youtubeCandidates.isNotEmpty()) {
+            HorizontalDivider(Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+            Text(
+                "YouTube match",
+                Modifier.padding(start = 10.dp, end = 10.dp, top = 4.dp, bottom = 2.dp),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.onSurfaceVariant
+            )
+            onDemand.youtubeCandidates.forEach { candidate ->
+                val active = candidate.id == onDemand.youtubeVideoId
+                val thumbSong = remember(candidate) {
+                    song.copy(id = "yt_${candidate.id}", cover = candidate.thumbnailUrl.orEmpty())
+                }
+                val meta = if (candidate.durationMs > 0L) {
+                    "${candidate.channel} · ${clock(candidate.durationMs)}"
+                } else {
+                    candidate.channel
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (active) colors.surfaceVariant.copy(alpha = 0.72f) else Color.Transparent)
+                        .clickable(role = Role.Button) {
+                            dismiss()
+                            actions.selectOnDemandYoutubeMatch(song.id, candidate.id)
+                        }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Cover(actions, thumbSong, Modifier.size(38.dp), 128, 8.dp)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            candidate.title,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            meta,
+                            fontSize = 12.sp,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (active) {
+                        Icon(Icons.Rounded.Check, "Selected", Modifier.size(18.dp), tint = colors.primary)
+                    }
+                }
+            }
+        }
     }
 }

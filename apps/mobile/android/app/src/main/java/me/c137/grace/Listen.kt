@@ -208,7 +208,13 @@ internal class ScrubFilter(
 }
 
 @Composable
-fun GraceSeekBar(s: Song, time: @Composable () -> Long, seek: (Long) -> Unit) {
+fun GraceSeekBar(
+    s: Song,
+    time: @Composable () -> Long,
+    seek: (Long) -> Unit,
+    onDemand: OnDemandTrackState? = null,
+    onOpenSource: (() -> Unit)? = null
+) {
     val knownDuration = s.duration > 0L
     val duration = s.duration.coerceAtLeast(1L)
     var drag by remember(s.id) { mutableStateOf<Long?>(null) }
@@ -240,7 +246,13 @@ fun GraceSeekBar(s: Song, time: @Composable () -> Long, seek: (Long) -> Unit) {
     val unplayedReflection = colors.onSurface.copy(alpha = if (dark) 0.12f else 0.13f)
     val playedReflection = accent.copy(alpha = if (dark) 0.38f else 0.36f)
     val commit by rememberUpdatedState(seek)
-    val codec = s.quality.substringBefore(" · ").trim()
+    val readyTrack = onDemand?.takeIf { it.upgradeStatus == "ready" }?.upgradedTrack
+    val readyCodec = readyTrack?.quality?.substringBefore(" · ")?.trim().orEmpty().ifEmpty { "FLAC" }
+    val codec = when {
+        readyTrack != null -> "Switch to $readyCodec"
+        onDemand != null -> "YouTube · ${onDemand.streamCodec.trim().uppercase()}"
+        else -> s.quality.substringBefore(" · ").trim()
+    }
     val waveformSeed = "${s.id}:${s.duration}"
     Box(Modifier.fillMaxWidth()) {
         Box(
@@ -265,17 +277,30 @@ fun GraceSeekBar(s: Song, time: @Composable () -> Long, seek: (Long) -> Unit) {
                 style = style
             )
             if (codec.isNotEmpty()) {
-                Box(
+                val badgeBg = when {
+                    readyTrack != null -> colors.primary.copy(alpha = 0.18f)
+                    dark -> Color.Black.copy(alpha = 0.22f)
+                    else -> colors.onSurface.copy(alpha = 0.06f)
+                }
+                val badgeFg = if (readyTrack != null) colors.primary else colors.onSurfaceVariant
+                val interactive = onDemand != null && onOpenSource != null
+                Row(
                     Modifier
                         .align(Alignment.Center)
-                        .background(
-                            if (dark) Color.Black.copy(alpha = 0.22f)
-                            else colors.onSurface.copy(alpha = 0.06f),
-                            RoundedCornerShape(8.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(badgeBg)
+                        .then(
+                            if (interactive) Modifier.clickable(role = Role.Button, onClickLabel = "Audio source") {
+                                onOpenSource.invoke()
+                            } else Modifier
                         )
                         .padding(horizontal = 12.dp, vertical = 4.dp),
-                    contentAlignment = Alignment.Center
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    if (readyTrack != null) {
+                        Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(12.dp), tint = badgeFg)
+                    }
                     Text(
                         codec,
                         maxLines = 1,
@@ -285,7 +310,7 @@ fun GraceSeekBar(s: Song, time: @Composable () -> Long, seek: (Long) -> Unit) {
                             lineHeight = 14.sp,
                             fontWeight = FontWeight.Medium,
                             letterSpacing = 0.25.sp,
-                            color = colors.onSurfaceVariant,
+                            color = badgeFg,
                             platformStyle = PlatformTextStyle(includeFontPadding = false),
                             lineHeightStyle = LineHeightStyle(
                                 alignment = LineHeightStyle.Alignment.Center,
@@ -1171,7 +1196,16 @@ private fun CoverScreen(
                         }
                     }
                 }
-                Box(Modifier.padding(horizontal = side)) { GraceSeekBar(song, time, actions.seek) }
+                Box(Modifier.padding(horizontal = side)) {
+                    val onDemand = state.onDemand[song.id]
+                    GraceSeekBar(
+                        song,
+                        time,
+                        actions.seek,
+                        onDemand = onDemand,
+                        onOpenSource = if (onDemand != null) { { show(Panel.AudioSource(song)) } } else null
+                    )
+                }
             }
             if (short) {
                 Spacer(Modifier.height(10.dp))

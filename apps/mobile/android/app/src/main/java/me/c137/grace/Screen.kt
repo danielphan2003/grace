@@ -27,7 +27,8 @@ data class ScreenState(
     val offlineProgress: OfflineProgress = OfflineProgress(),
     val activeGainDb: Double? = null, val lyricsOffsetMs: Int = 0, val resolvedDurationMs: Long = 0L,
     val shuffled: Boolean = false, val repeatMode: Int = Player.REPEAT_MODE_OFF,
-    val memories: List<Memory> = emptyList(), val reconnecting: Boolean = false
+    val memories: List<Memory> = emptyList(), val reconnecting: Boolean = false,
+    val onDemand: Map<String, OnDemandTrackState> = emptyMap()
 ) {
     val song get() = queue.getOrNull(current)?.let {
         if (it.duration > 0L || resolvedDurationMs <= 0L) it else it.copy(duration = resolvedDurationMs)
@@ -57,6 +58,10 @@ class Actions(
     val saveMemory: suspend (Song, String, String) -> Boolean = { _, _, _ -> false },
     val deleteMemory: (String) -> Unit = {},
     val loadStats: suspend (String) -> ListeningStats? = { null },
+    val searchCatalog: suspend (String) -> List<CatalogTrack> = { emptyList() },
+    val playOnDemand: (CatalogTrack) -> Unit = {},
+    val selectOnDemandYoutubeMatch: (String, String) -> Unit = { _, _ -> },
+    val switchOnDemandToLibrary: (String) -> Unit = {},
     val image: @Composable (Song, Int) -> Unit
 )
 
@@ -88,7 +93,7 @@ fun Route(
         offlinePolicy = lib.offlinePolicy, offlineProgress = lib.offlineProgress,
         activeGainDb = p.activeGainDb(), lyricsOffsetMs = p.lyricsOffsetMs,
         resolvedDurationMs = p.resolvedDurationMs, shuffled = p.shuffled, repeatMode = repeatMode,
-        memories = lib.memories, reconnecting = p.reconnecting
+        memories = lib.memories, reconnecting = p.reconnecting, onDemand = lib.onDemand
     )
     val actions = remember(lib, p, nav, back) {
         Actions(
@@ -147,6 +152,10 @@ fun Route(
                 val tzMin = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000
                 runCatching { lib.api.listeningStats(range, tzMin) }.getOrNull()
             },
+            searchCatalog = { query -> runCatching { lib.api.searchCatalog(query) }.getOrDefault(emptyList()) },
+            playOnDemand = p::playOnDemand,
+            selectOnDemandYoutubeMatch = p::selectOnDemandYoutubeMatch,
+            switchOnDemandToLibrary = p::switchOnDemandToLibrary,
             image = { song, width -> CoverImage(lib, song, width) }
         )
     }
@@ -166,6 +175,7 @@ sealed interface Panel {
     data object Pair : Panel
     data class Track(val song: Song) : Panel
     data class Memory(val song: Song) : Panel
+    data class AudioSource(val song: Song) : Panel
 }
 
 @Composable
@@ -214,8 +224,8 @@ fun ScreenContent(
             if (visible != null) {
                 val scale by transition.animateFloat(transitionSpec = { spring(stiffness = 900f) },
                     label = "Menu surface") { if (it == EnterExitState.Visible) 1f else .96f }
-                val originX = if (visible == Panel.Stats || visible == Panel.Pair) .5f else 1f
-                val originY = if (visible is Panel.Track || visible is Panel.Memory) .5f else 0f
+                val originX = if (visible == Panel.Stats || visible == Panel.Pair || visible is Panel.AudioSource) .5f else 1f
+                val originY = if (visible is Panel.Track || visible is Panel.Memory || visible is Panel.AudioSource) .5f else 0f
                 FabMenu(visible, state, actions, prefs, menuSource, show, browse, Modifier.graphicsLayer {
                     transformOrigin = TransformOrigin(originX, originY)
                     scaleX = scale

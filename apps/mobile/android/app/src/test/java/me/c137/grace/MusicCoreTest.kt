@@ -44,4 +44,22 @@ class MusicCoreTest {
         assertEquals(.8f, s.volume("Album"), .001f)
         assertEquals(s.volume("Track"), s.copy(albumGain = null).volume("Album"), 0f)
     }
+
+    @Test fun onDemandCatalogTrackCreatesVirtualSong() {
+        val catalog = CatalogTrack(
+            id = "903770033",
+            title = "Love Options",
+            artist = "BESTie",
+            album = "Hot Baby",
+            durationMs = 192070L,
+            artworkUrl = "https://is1-ssl.mzstatic.com/image/thumb/600x600bb.jpg",
+            artworkThumbUrl = "https://is1-ssl.mzstatic.com/image/thumb/120x120bb.jpg"
+        )
+        val song = catalog.toVirtualSong()
+        assertEquals("od_903770033", song.id)
+        assertEquals(true, song.isOnDemand())
+        assertEquals("OPUS", song.quality)
+        assertEquals("https://is1-ssl.mzstatic.com/image/thumb/600x600bb.jpg", song.cover)
+        assertEquals(true, song.hasLyrics)
+    }
 }

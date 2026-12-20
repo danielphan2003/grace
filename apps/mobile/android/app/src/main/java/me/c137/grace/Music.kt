@@ -88,6 +88,63 @@ data class ListeningStats(
     val topTracks: List<TopTrackStat>,
     val topArtists: List<TopArtistStat>
 )
+data class CatalogTrack(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val durationMs: Long,
+    val artworkUrl: String? = null,
+    val artworkThumbUrl: String? = null,
+    val releaseYear: Int? = null
+) {
+    fun toVirtualSong(): Song = Song(
+        id = "od_$id",
+        title = title,
+        artist = artist,
+        album = album,
+        cover = artworkUrl ?: artworkThumbUrl ?: "",
+        duration = durationMs,
+        bytes = 0L,
+        quality = "OPUS",
+        trackGain = null,
+        albumGain = null,
+        trackPeak = null,
+        albumPeak = null,
+        disc = 0,
+        number = 0,
+        updated = 0L,
+        hasLyrics = true,
+        audioUpdated = 0L,
+        artists = splitSemicolonArtists(artist)
+    )
+}
+data class YoutubeCandidate(
+    val id: String,
+    val title: String,
+    val channel: String,
+    val durationMs: Long = 0L,
+    val thumbnailUrl: String? = null
+)
+data class UpgradeJobState(
+    val trackId: String,
+    val status: String,
+    val codec: String? = null,
+    val importedTrackId: String? = null,
+    val importedTrack: Song? = null,
+    val error: String? = null
+)
+data class OnDemandTrackState(
+    val catalog: CatalogTrack,
+    val youtubeVideoId: String? = null,
+    val youtubeCandidates: List<YoutubeCandidate> = emptyList(),
+    val streamCodec: String = "OPUS",
+    val upgradeStatus: String = "searching",
+    val upgradeCodec: String? = null,
+    val upgradedTrack: Song? = null,
+    val upgradeError: String? = null
+)
+fun Song.isOnDemand(): Boolean = id.startsWith("od_")
 fun activeVerse(lines: List<Verse>, time: Long): Int {
     var low = 0
     var high = lines.size

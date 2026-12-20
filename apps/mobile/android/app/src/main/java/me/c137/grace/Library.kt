@@ -389,14 +389,92 @@ class Library(val app: Grace, val api: Api, val user: String) {
         val base = "${api.server}/api/tracks/${Uri.encode(id)}/stream"
         return if (metered) "$base?format=${cellularProfile.format}&bitrate=${cellularProfile.bitrateKbps}" else base
     }
+    fun youtubeStreamUrl(videoId: String): String =
+        "${api.server}/api/discovery/youtube/${Uri.encode(videoId)}/stream"
+    fun discoveryCoverUrl(url: String): String =
+        "${api.server}/api/discovery/cover?url=${Uri.encode(url)}"
     fun cover(song: Song, width: Int = 1024): String {
         if (song.cover.isBlank()) return ""
+        if (song.cover.startsWith("http://") || song.cover.startsWith("https://")) {
+            return discoveryCoverUrl(song.cover)
+        }
         if (song.cover in pinnedCovers) return Uri.fromFile(pinnedCoverFile(song.cover)).toString()
         if (!networkAvailable && song.cover in legacyPinnedCovers) {
             return Uri.fromFile(legacyPinnedCoverFile(song.cover)).toString()
         }
         val effective = normalizeCoverWidth(width)
         return "${api.server}/api/covers/${Uri.encode(song.cover)}?w=$effective"
+    }
+    var onDemand by mutableStateOf<Map<String, OnDemandTrackState>>(emptyMap())
+        private set
+    internal val onDemandVideos = ConcurrentHashMap<String, String>()
+    private val upgradeJobs = ConcurrentHashMap<String, Job>()
+
+    internal fun setOnDemandState(trackId: String, state: OnDemandTrackState) {
+        state.youtubeVideoId?.let { onDemandVideos[trackId] = it }
+        onDemand = onDemand + (trackId to state)
+    }
+
+    internal fun updateOnDemandState(trackId: String, transform: (OnDemandTrackState) -> OnDemandTrackState) {
+        val existing = onDemand[trackId] ?: return
+        setOnDemandState(trackId, transform(existing))
+    }
+
+    fun prefetchOnDemandLyrics(song: Song) {
+        if (!song.isOnDemand()) return
+        val cached = cachedLyricsFile(song.id)
+        if (cached.isFile) return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val doc = api.discoveryLyrics(song.id, song.artist, song.title, song.album, song.duration)
+                if (doc != null) {
+                    cached.parentFile?.mkdirs()
+                    cached.writeText(doc.toString())
+                }
+            }
+        }
+    }
+
+    fun startOnDemandUpgrade(trackId: String, item: CatalogTrack) {
+        upgradeJobs.remove(trackId)?.cancel()
+        val job = scope.launch {
+            try {
+                var state = api.startUpgrade(trackId, item)
+                applyUpgradeJobState(trackId, state)
+                var attempts = 0
+                while (state.status in setOf("searching", "downloading", "importing") && attempts < 60) {
+                    delay(2_500L)
+                    attempts++
+                    val polled = api.upgradeStatus(trackId) ?: break
+                    state = polled
+                    applyUpgradeJobState(trackId, state)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                updateOnDemandState(trackId) {
+                    it.copy(upgradeStatus = "failed", upgradeError = "Library upgrade unavailable")
+                }
+            } finally {
+                upgradeJobs.remove(trackId)
+            }
+        }
+        upgradeJobs[trackId] = job
+    }
+
+    private fun applyUpgradeJobState(trackId: String, job: UpgradeJobState) {
+        val readyTrack = job.importedTrack ?: job.importedTrackId?.let { index[it] }
+        updateOnDemandState(trackId) { current ->
+            current.copy(
+                upgradeStatus = job.status,
+                upgradeCodec = job.codec ?: current.upgradeCodec,
+                upgradedTrack = readyTrack ?: current.upgradedTrack,
+                upgradeError = job.error
+            )
+        }
+        if (job.status == "ready") {
+            refresh()
+        }
     }
     fun prefetchCovers(targets: List<Song>) {
         val seen = HashSet<String>()
@@ -1323,6 +1401,30 @@ class Library(val app: Grace, val api: Api, val user: String) {
         val pinned = pinnedLyricsFile(song.id)
         val cached = cachedLyricsFile(song.id)
         val etagFile = cachedLyricsEtagFile(song.id)
+        if (song.isOnDemand()) {
+            if (cached.isFile) {
+                return runCatching { parseLyrics(JSONObject(cached.readText())) }.getOrDefault(emptyList())
+            }
+            val query = buildString {
+                append("discovery/lyrics?trackId=").append(Uri.encode(song.id))
+                append("&artist=").append(Uri.encode(song.artist))
+                append("&title=").append(Uri.encode(song.title))
+                if (song.album.isNotBlank()) append("&album=").append(Uri.encode(song.album))
+                if (song.duration > 0L) append("&durationMs=").append(song.duration)
+            }
+            val doc = runCatching {
+                api.client.newCall(api.request(query).build()).execute().use { res ->
+                    if (res.code == 404 || !res.isSuccessful) return@use null
+                    val body = res.body?.string().orEmpty()
+                    if (body.isBlank()) return@use null
+                    JSONObject(body).also {
+                        cached.parentFile?.mkdirs()
+                        cached.writeText(it.toString())
+                    }
+                }
+            }.getOrNull()
+            return if (doc != null) parseLyrics(doc) else emptyList()
+        }
         if (song.id in pins && pinned.isFile) {
             return parseLyrics(JSONObject(pinned.readText()))
         }

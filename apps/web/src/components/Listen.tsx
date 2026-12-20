@@ -29,6 +29,7 @@ import { formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { KaraokeLyrics } from "./KaraokeLyrics.tsx";
 import { formatTrackArtist, trackArtists } from "./Library.tsx";
+import { Menu } from "./Menu.tsx";
 import { Queue } from "./Queue.tsx";
 import { Scrubber } from "./ui/Scrubber.tsx";
 import { usePlayerMotion } from "./usePlayerMotion.ts";
@@ -129,7 +130,7 @@ function MiniProgress({ state, track }: { state: GracePlayerState; track: Track 
 }
 function Timeline({ state, track }: { state: GracePlayerState; track: Track }) {
   const clock = useSyncExternalStore(player.timeline, player.getClockSnapshot);
-  const [sourceOpen, setSourceOpen] = useState(false);
+  const [sourceAnchor, setSourceAnchor] = useState<HTMLElement | null>(null);
   const duration = (state.currentTrack && state.audio.durationMs) || track.durationMs;
   const position = state.currentTrack ? clock.positionMs : 0;
   const onDemand = state.onDemand[track.id];
@@ -160,8 +161,11 @@ function Timeline({ state, track }: { state: GracePlayerState; track: Track }) {
           <button
             type="button"
             className={"format format-button" + (readyTrack ? " ready" : "")}
-            aria-expanded={sourceOpen}
-            onClick={() => setSourceOpen((open) => !open)}
+            aria-expanded={sourceAnchor !== null}
+            onClick={(event) => {
+              const target = event.currentTarget;
+              setSourceAnchor((current) => (current ? null : target));
+            }}
           >
             {readyTrack && <Sparkles size={12} />}
             <span>{formatLabel}</span>
@@ -171,25 +175,20 @@ function Timeline({ state, track }: { state: GracePlayerState; track: Track }) {
         )}
         <time>{duration ? formatDuration(duration) : "--:--"}</time>
       </div>
-      {onDemand && sourceOpen && (
-        <div className="source-sheet" role="dialog" aria-label="Audio source and quality">
-          <div className="source-sheet-head">
-            <strong>Audio source</strong>
-            <button type="button" className="source-close" onClick={() => setSourceOpen(false)}>
-              Done
-            </button>
-          </div>
-          <div className="source-upgrade">
+      {onDemand && sourceAnchor && (
+        <Menu title="Audio source" anchor={sourceAnchor} close={() => setSourceAnchor(null)} center>
+          <div className="source-menu">
+            <h2 className="source-heading">Audio source</h2>
             {readyTrack ? (
               <button
                 type="button"
                 className="source-switch"
                 onClick={() => {
-                  setSourceOpen(false);
+                  setSourceAnchor(null);
                   void player.switchOnDemandToLibrary(track.id);
                 }}
               >
-                <Sparkles size={14} />
+                <Sparkles size={15} />
                 <span>Switch to {readyTrack.codec.trim().toUpperCase()} in library</span>
               </button>
             ) : (
@@ -203,44 +202,44 @@ function Timeline({ state, track }: { state: GracePlayerState; track: Track }) {
                       : (onDemand.upgradeError ?? "No library upgrade available yet.")}
               </p>
             )}
+            {onDemand.youtubeCandidates.length > 0 && (
+              <div className="source-candidates">
+                <h2 className="source-heading">YouTube match</h2>
+                {onDemand.youtubeCandidates.map((candidate) => {
+                  const active = candidate.id === onDemand.youtubeVideoId;
+                  return (
+                    <button
+                      type="button"
+                      key={candidate.id}
+                      className={"menu-item source-candidate" + (active ? " active" : "")}
+                      aria-pressed={active}
+                      onClick={() => {
+                        setSourceAnchor(null);
+                        void player.selectOnDemandYoutubeMatch(track.id, candidate.id);
+                      }}
+                    >
+                      {candidate.thumbnailUrl && (
+                        <img
+                          src={`/api/discovery/cover?url=${encodeURIComponent(candidate.thumbnailUrl)}`}
+                          alt=""
+                          loading="lazy"
+                        />
+                      )}
+                      <span className="source-candidate-meta">
+                        <strong>{candidate.title}</strong>
+                        <small>
+                          {candidate.channel}
+                          {candidate.durationMs ? ` · ${formatDuration(candidate.durationMs)}` : ""}
+                        </small>
+                      </span>
+                      {active && <Check size={16} className="source-check" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
-          {onDemand.youtubeCandidates.length > 0 && (
-            <div className="source-candidates">
-              <small className="source-label">YouTube match</small>
-              {onDemand.youtubeCandidates.map((candidate) => {
-                const active = candidate.id === onDemand.youtubeVideoId;
-                return (
-                  <button
-                    type="button"
-                    key={candidate.id}
-                    className={"source-candidate" + (active ? " active" : "")}
-                    aria-pressed={active}
-                    onClick={() => {
-                      setSourceOpen(false);
-                      void player.selectOnDemandYoutubeMatch(track.id, candidate.id);
-                    }}
-                  >
-                    {candidate.thumbnailUrl && (
-                      <img
-                        src={`/api/discovery/cover?url=${encodeURIComponent(candidate.thumbnailUrl)}`}
-                        alt=""
-                        loading="lazy"
-                      />
-                    )}
-                    <span className="source-candidate-meta">
-                      <strong>{candidate.title}</strong>
-                      <small>
-                        {candidate.channel}
-                        {candidate.durationMs ? ` · ${formatDuration(candidate.durationMs)}` : ""}
-                      </small>
-                    </span>
-                    {active && <Check size={15} />}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
+        </Menu>
       )}
     </div>
   );

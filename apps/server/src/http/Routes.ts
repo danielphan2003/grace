@@ -384,7 +384,7 @@ const apiRoutes = Effect.gen(function* () {
           method: "GET",
           ...(range === undefined ? {} : { headers: { range } }),
           redirect: "error",
-          signal: AbortSignal.timeout(30_000),
+          signal: AbortSignal.timeout(90_000),
         }),
       catch: () => "acquisition_unreachable" as const,
     }).pipe(Effect.option);

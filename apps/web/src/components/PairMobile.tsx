@@ -56,6 +56,9 @@ export function PairMobile() {
   const [pairState, setPairState] = useState<PairCodeState | null>(null);
   const [pairNowMs, setPairNowMs] = useState(() => Date.now());
   const [pairingBusy, setPairingBusy] = useState(false);
+  const [deviceCodeInput, setDeviceCodeInput] = useState("");
+  const [approveBusy, setApproveBusy] = useState(false);
+  const [approvedNotice, setApprovedNotice] = useState<string | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -144,6 +147,33 @@ export function PairMobile() {
     }
   };
 
+  const handleApproveDeviceCode = async () => {
+    const trimmed = deviceCodeInput.trim();
+    if (!trimmed) return;
+    setApproveBusy(true);
+    setError(null);
+    setApprovedNotice(null);
+    try {
+      const res = await fetch("/api/auth/device-code/approve", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: trimmed }),
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as { readonly error?: string } | null;
+        setError(body?.error ?? `Could not approve code (${res.status})`);
+        return;
+      }
+      const approved = (await res.json()) as { readonly label?: string };
+      setDeviceCodeInput("");
+      setApprovedNotice(`Approved ${approved.label || "device"}.`);
+    } catch {
+      setError("Server unreachable.");
+    } finally {
+      setApproveBusy(false);
+    }
+  };
+
   const handleGenerate = async () => {
     setBusy(true);
     setError(null);
@@ -209,10 +239,33 @@ export function PairMobile() {
       <p>
         {pairState && !pairExpired
           ? pairState.qr
-            ? "Scan with your new device or enter this code in Grace."
-            : "Enter this code on your new device or copy the link."
-          : "Only create a sign-in link for a device you trust."}
+            ? "Scan with your new device or enter this short code in Grace."
+            : "Enter this short code on your new device or copy the link."
+          : "Enter a 6-character code shown on a new device, or create a pairing code below."}
       </p>
+      <div className="pair-block">
+        <div className="pair-inline">
+          <input
+            type="text"
+            aria-label="Device pairing code"
+            value={deviceCodeInput}
+            onChange={(event) => setDeviceCodeInput(event.target.value.toUpperCase())}
+            placeholder="Code from device (e.g. A7K-92M)"
+            className="pair-input"
+            maxLength={10}
+          />
+          <button
+            type="button"
+            className="pair-pill"
+            disabled={approveBusy || deviceCodeInput.trim().length < 6}
+            onClick={() => void handleApproveDeviceCode()}
+          >
+            <Check />
+            <span>{approveBusy ? "Approving..." : "Approve"}</span>
+          </button>
+        </div>
+        {approvedNotice !== null ? <small role="status">{approvedNotice}</small> : null}
+      </div>
       {pairState && !pairExpired ? (
         <div className="pair-block">
           {pairState.qr && (

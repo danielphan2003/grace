@@ -3,7 +3,6 @@ import { coverMonogram, hashCoverHue } from "@grace/client-runtime";
 import { Image, Text, View } from "nitro-ui-renderer";
 import { ImageLoader } from "nitro-ui-renderer/hybrids";
 import { platformFetch } from "../platform/globals.ts";
-import { getGraceStore } from "../state/graceStore.ts";
 import { hslToHex } from "./theme.ts";
 
 const loaders = new Map<string, ImageLoader>();
@@ -36,45 +35,77 @@ function imageLoaderFor(url: string, authHeader: string | null): ImageLoader {
   return loader;
 }
 
-export function CoverArt(props: {
+export function RemoteImage({
+  url,
+  authHeader,
+  seed,
+  label,
+  size,
+  cornerRadius = 10,
+  borderColor,
+}: {
   readonly url: string | null;
-  readonly label: string;
+  readonly authHeader: string | null;
+  readonly seed: string;
+  readonly label?: string;
   readonly size: number;
   readonly cornerRadius?: number;
+  readonly borderColor?: string | undefined;
 }) {
-  const radius = props.cornerRadius ?? 8;
-  const store = getGraceStore();
-  const auth = store.api.getAuthHeader();
+  const hue = hashCoverHue(seed);
+  const bg = hslToHex(hue, 0.32, 0.24);
+  const fg = hslToHex(hue, 0.52, 0.84);
+  const monogram = coverMonogram(label ?? seed);
 
-  if (props.url) {
+  if (url) {
     return (
-      <Image
-        image={imageLoaderFor(props.url, auth)}
-        resizeMode="cover"
-        layout={{ width: props.size, height: props.size, overflow: "hidden" }}
-        style={{ cornerRadius: radius, background: "#27272A" }}
-      />
+      <View
+        layout={{
+          width: size,
+          height: size,
+          overflow: "hidden",
+          ...(borderColor ? { borderWidth: 1 } : {}),
+        }}
+        style={{
+          background: bg,
+          cornerRadius,
+          cornerCurve: "continuous",
+          ...(borderColor ? { borderColor } : {}),
+        }}
+      >
+        <Image
+          image={imageLoaderFor(url, authHeader)}
+          resizeMode="cover"
+          layout={{ width: size, height: size }}
+        />
+      </View>
     );
   }
 
-  const hue = hashCoverHue(props.label);
-  const bg = hslToHex(hue, 0.3, 0.24);
   return (
     <View
       layout={{
-        width: props.size,
-        height: props.size,
+        width: size,
+        height: size,
         alignItems: "center",
         justifyContent: "center",
+        overflow: "hidden",
+        ...(borderColor ? { borderWidth: 1 } : {}),
       }}
-      style={{ cornerRadius: radius, background: bg }}
+      style={{
+        background: bg,
+        cornerRadius,
+        cornerCurve: "continuous",
+        ...(borderColor ? { borderColor } : {}),
+      }}
     >
       <Text
-        fontSize={Math.max(12, Math.round(props.size * 0.36))}
-        fontWeight="semibold"
-        color="#F4F4F5"
+        fontSize={Math.max(13, Math.round(size * 0.34))}
+        fontWeight="bold"
+        color={fg}
+        textAlign="center"
       >
-        {coverMonogram(props.label)}
+        {monogram}
       </Text>
     </View>
   );

@@ -30,6 +30,15 @@ import {
 import { nextReconnectDelayMs } from "./reconnect.ts";
 import { foldSearchText } from "./search.ts";
 
+const DEFAULT_GRACE_SERVER_URL = "https://grace.c-137.me";
+
+const normalizeGraceServerUrl = (url: string): string => {
+  const trimmed = url.trim().replace(/\/+$/u, "");
+  if (trimmed.toLowerCase() === "https://music.c-137.me") {
+    return DEFAULT_GRACE_SERVER_URL;
+  }
+  return trimmed;
+};
 const STORAGE_CONNECTION = "grace.connection.v1";
 const STORAGE_CATALOG = "grace.catalog.v1";
 const STORAGE_CURSOR = "grace.cursor.v1";
@@ -150,7 +159,11 @@ export class GraceClientStore {
 
     const savedConnection = readJson<GraceConnectionConfig>(this.storage, STORAGE_CONNECTION);
     if (savedConnection && savedConnection.serverUrl && savedConnection.token) {
-      this.connection = savedConnection;
+      const normalizedServer = normalizeGraceServerUrl(savedConnection.serverUrl);
+      this.connection = { ...savedConnection, serverUrl: normalizedServer };
+      if (normalizedServer !== savedConnection.serverUrl) {
+        this.storage.setItem(STORAGE_CONNECTION, JSON.stringify(this.connection));
+      }
     }
 
     const httpHost: GraceHttpHost = {
@@ -229,7 +242,11 @@ export class GraceClientStore {
 
     this.state = {
       connected: this.connection !== null,
-      serverUrl: this.connection?.serverUrl ?? options.defaultServerUrl ?? "https://music.c-137.me",
+      serverUrl:
+        this.connection?.serverUrl ??
+        (options.defaultServerUrl
+          ? normalizeGraceServerUrl(options.defaultServerUrl)
+          : DEFAULT_GRACE_SERVER_URL),
       syncStatus: "idle",
       statusMessage: null,
       tracks: savedTracks,
@@ -386,9 +403,13 @@ export class GraceClientStore {
   }
 
   setConnection(config: GraceConnectionConfig): void {
-    this.connection = config;
-    this.storage.setItem(STORAGE_CONNECTION, JSON.stringify(config));
-    this.emit({ connected: true, serverUrl: config.serverUrl, statusMessage: null });
+    const normalized: GraceConnectionConfig = {
+      ...config,
+      serverUrl: normalizeGraceServerUrl(config.serverUrl),
+    };
+    this.connection = normalized;
+    this.storage.setItem(STORAGE_CONNECTION, JSON.stringify(normalized));
+    this.emit({ connected: true, serverUrl: normalized.serverUrl, statusMessage: null });
     void this.syncAll();
     void this.connectLive();
   }
@@ -400,7 +421,7 @@ export class GraceClientStore {
     pkce?: { readonly codeVerifier?: string; readonly state?: string },
   ): Promise<void> {
     this.emit({ statusMessage: "Pairing with Grace..." });
-    const cleanUrl = serverUrl.trim();
+    const cleanUrl = normalizeGraceServerUrl(serverUrl);
     try {
       const res = await this.api.exchangePairingCode(
         cleanUrl,
@@ -417,7 +438,7 @@ export class GraceClientStore {
   }
 
   async connectWithToken(serverUrl: string, token: string): Promise<void> {
-    const cleanUrl = serverUrl.trim();
+    const cleanUrl = normalizeGraceServerUrl(serverUrl);
     const cleanToken = token.trim();
     if (!cleanUrl || !cleanToken) {
       throw new Error("Enter both server URL and API token.");
@@ -749,6 +770,97 @@ export class GraceClientStore {
       this.syncUpcomingAudioQueue(nextQueue, nextIndex);
     }
     this.persistPlayback();
+  }
+
+  moveQueueItem(fromIndex: number, toIndex: number): void {
+    const len = this.state.queue.length;
+    if (
+      fromIndex === toIndex ||
+      fromIndex < 0 ||
+      fromIndex >= len ||
+      toIndex < 0 ||
+      toIndex >= len
+    ) {
+      return;
+    }
+    const nextQueue = [...this.state.queue];
+    const [moved] = nextQueue.splice(fromIndex, 1);
+    if (!moved) return;
+    nextQueue.splice(toIndex, 0, moved);
+    let nextCurrentIndex = this.state.queueIndex;
+    if (fromIndex === nextCurrentIndex) {
+      nextCurrentIndex = toIndex;
+    } else if (fromIndex < nextCurrentIndex && toIndex >= nextCurrentIndex) {
+      nextCurrentIndex -= 1;
+    } else if (fromIndex > nextCurrentIndex && toIndex <= nextCurrentIndex) {
+      nextCurrentIndex += 1;
+    }
+    this.emit({ queue: nextQueue, queueIndex: nextCurrentIndex });
+    this.syncUpcomingAudioQueue(nextQueue, nextCurrentIndex);
+    this.persistPlayback();
+  }
+
+  async loadMemories(): Promise<void> {
+    if (!this.connection) return;
+    try {
+      const memories = await this.api.getMemories();
+      this.emit({ memories });
+    } catch {
+      // Keep cached memories when offline.
+    }
+  }
+
+  async saveMemory(track: Track, placeLabel: string, note: string): Promise<boolean> {
+    if (!this.connection) return false;
+    try {
+      const place = placeLabel.trim();
+      const trimmedNote = note.trim();
+      const created = await this.api.createMemory({
+        ...(isOnDemandTrackId(track.id) ? {} : { trackId: track.id }),
+        recognizedTitle: track.title,
+        recognizedArtist: track.artist,
+        ...(place.length > 0 ? { placeLabel: place } : {}),
+        ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
+        source: "playback",
+      });
+      this.emit({ memories: [created, ...this.state.memories] });
+      return true;
+    } catch (error) {
+      this.emit({
+        statusMessage: error instanceof Error ? error.message : "Could not save memory",
+      });
+      return false;
+    }
+  }
+
+  async deleteMemory(id: MusicMemory["id"]): Promise<void> {
+    if (!this.connection) return;
+    const prev = this.state.memories;
+    this.emit({ memories: prev.filter((m) => m.id !== id) });
+    try {
+      await this.api.deleteMemory(id);
+    } catch {
+      this.emit({ memories: prev });
+    }
+  }
+
+  async startSonicRadio(seed: Track): Promise<void> {
+    if (!this.connection || isOnDemandTrackId(seed.id)) {
+      this.playQueue([seed], 0, "Radio", true);
+      return;
+    }
+    try {
+      const res = await this.api.getSimilarTracks(seed.id, 25);
+      const unique = [seed, ...res.tracks.filter((t) => t.id !== seed.id)];
+      this.playQueue(unique, 0, `Radio · ${seed.title}`, true);
+    } catch {
+      this.playQueue([seed], 0, `Radio · ${seed.title}`, true);
+    }
+  }
+
+  async clearOfflinePins(): Promise<void> {
+    await this.offline?.clearAllPins?.();
+    this.emit({ pinnedTrackIds: new Set(), pinningTrackIds: new Set() });
   }
 
   clearQueue(): void {

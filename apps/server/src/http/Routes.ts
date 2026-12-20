@@ -3,11 +3,17 @@ import * as NodeCrypto from "node:crypto";
 
 import {
   decodeCreateMusicMemoryInput,
+  decodeDeviceCodeApproveRequest,
+  decodeDeviceCodePollRequest,
+  decodeDeviceCodeRequest,
   decodeMobileExchangeRequest,
   decodeMutationEnvelope,
   decodeRecordPlayInput,
   decodeUpdatePlaybackQueueInput,
   decodeUpdatePlaybackStateInput,
+  DeviceCodeApproveResponse,
+  DeviceCodePollResponse,
+  DeviceCodeResponse,
   HealthResponse,
   LibraryStats,
   ListeningHistoryResponse,
@@ -1668,8 +1674,43 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const pairRateWindow = new Map<string, Array<number>>();
+  const PAIR_RATE_WINDOW_MS = 5 * 60_000;
+  const checkPairRateLimit = Effect.fn("Routes.checkPairRateLimit")(function* (
+    request: HttpServerRequest.HttpServerRequest,
+    bucket: string,
+    maxHits: number,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const clientIp =
+      HttpConditional.readHeaderValue(request.headers, "x-real-ip") ??
+      HttpConditional.readHeaderValue(request.headers, "x-forwarded-for")?.split(",")[0]?.trim() ??
+      "local";
+    const key = `${bucket}:${clientIp}`;
+    const existing = pairRateWindow.get(key) ?? [];
+    const recent = existing.filter((ts) => now - ts < PAIR_RATE_WINDOW_MS);
+    if (recent.length >= maxHits) {
+      pairRateWindow.set(key, recent);
+      return false;
+    }
+    recent.push(now);
+    pairRateWindow.set(key, recent);
+    if (pairRateWindow.size > 512) {
+      for (const [entryKey, hits] of pairRateWindow) {
+        if (hits.every((ts) => now - ts >= PAIR_RATE_WINDOW_MS)) {
+          pairRateWindow.delete(entryKey);
+        }
+      }
+    }
+    return true;
+  });
+
   const mobileExchange = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
+    const allowed = yield* checkPairRateLimit(request, "exchange", 20);
+    if (!allowed) {
+      return json({ error: "too many pairing attempts, wait a few minutes" }, 429);
+    }
     const rawBody = yield* request.json;
     const parsed = yield* decodeMobileExchangeRequest(rawBody);
     const result = yield* auth.exchangeMobileLoginCode(
@@ -1728,7 +1769,7 @@ const apiRoutes = Effect.gen(function* () {
   const mobilePair = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
-    const issued = yield* auth.issueMobileLoginCode(user);
+    const issued = yield* auth.issueMobileLoginCode(user, { short: true });
     const origin = resolveRequestOrigin(request);
     const pairUri = `grace://pair?server=${encodeURIComponent(origin)}&code=${encodeURIComponent(issued.code)}`;
     return yield* HttpConditional.jsonResponse(
@@ -1742,6 +1783,91 @@ const apiRoutes = Effect.gen(function* () {
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "auth unavailable" }, 503)),
+    }),
+  );
+
+  const deviceCodeCreate = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const allowed = yield* checkPairRateLimit(request, "device-code", 20);
+    if (!allowed) {
+      return json({ error: "too many device code requests, wait a few minutes" }, 429);
+    }
+    const rawBody = yield* request.json.pipe(Effect.orElseSucceed(() => ({})));
+    const parsed = yield* decodeDeviceCodeRequest(rawBody);
+    const issued = yield* auth.issueDevicePairCode(parsed.label);
+    return yield* HttpConditional.jsonResponse(
+      request,
+      DeviceCodeResponse.make({
+        code: issued.code,
+        secret: issued.secret,
+        expiresAtMs: issued.expiresAtMs,
+      }),
+    );
+  }).pipe(
+    Effect.catchTags({
+      SchemaError: () => Effect.succeed(json({ error: "invalid device code payload" }, 400)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "auth unavailable" }, 503)),
+    }),
+  );
+
+  const deviceCodeApprove = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const allowed = yield* checkPairRateLimit(request, "device-approve", 20);
+    if (!allowed) {
+      return json({ error: "too many approval attempts, wait a few minutes" }, 429);
+    }
+    const rawBody = yield* request.json;
+    const parsed = yield* decodeDeviceCodeApproveRequest(rawBody);
+    const approved = yield* auth.approveDevicePairCode(user, parsed.code);
+    return yield* HttpConditional.jsonResponse(
+      request,
+      DeviceCodeApproveResponse.make({
+        ok: true,
+        label: approved.label,
+      }),
+    );
+  }).pipe(
+    Effect.catchTags({
+      HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
+      SchemaError: () => Effect.succeed(json({ error: "invalid device approval payload" }, 400)),
+      UnauthorizedError: () => Effect.succeed(json({ error: "invalid or expired code" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "auth unavailable" }, 503)),
+    }),
+  );
+
+  const deviceCodePoll = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const rawBody = yield* request.json;
+    const parsed = yield* decodeDeviceCodePollRequest(rawBody);
+    const result = yield* auth.pollDevicePairCode(parsed.secret);
+    if (result.status === "expired") {
+      return json(DeviceCodePollResponse.make({ status: "expired" }), 410);
+    }
+    if (result.status === "pending") {
+      return yield* HttpConditional.jsonResponse(
+        request,
+        DeviceCodePollResponse.make({
+          status: "pending",
+          expiresAtMs: result.expiresAtMs,
+        }),
+      );
+    }
+    return yield* HttpConditional.jsonResponse(
+      request,
+      DeviceCodePollResponse.make({
+        status: "approved",
+        token: result.token,
+        id: result.record.id,
+        label: result.record.label,
+        user: result.user,
+      }),
+    );
+  }).pipe(
+    Effect.catchTags({
+      HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
+      SchemaError: () => Effect.succeed(json({ error: "invalid poll payload" }, 400)),
       LibraryStoreError: () => Effect.succeed(json({ error: "auth unavailable" }, 503)),
     }),
   );
@@ -1867,6 +1993,9 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("POST", "/api/auth/logout", logout),
     HttpRouter.route("POST", "/api/auth/ws-ticket", wsTicket),
     HttpRouter.route("POST", "/api/auth/pair", mobilePair),
+    HttpRouter.route("POST", "/api/auth/device-code", deviceCodeCreate),
+    HttpRouter.route("POST", "/api/auth/device-code/approve", deviceCodeApprove),
+    HttpRouter.route("POST", "/api/auth/device-code/poll", deviceCodePoll),
     HttpRouter.route("GET", "/api/tokens", listTokens),
     HttpRouter.route("POST", "/api/tokens", createToken),
     HttpRouter.route("DELETE", "/api/tokens/:id", deleteToken),

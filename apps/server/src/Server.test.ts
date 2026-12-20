@@ -8,6 +8,9 @@ import * as BunServices from "@effect/platform-bun/BunServices";
 import * as SqliteClient from "@effect/sql-sqlite-bun/SqliteClient";
 import { describe, expect, it } from "./testing/effectTest.ts";
 import {
+  decodeDeviceCodeApproveResponse,
+  decodeDeviceCodePollResponse,
+  decodeDeviceCodeResponse,
   decodeHealthResponse,
   decodeLibraryStats,
   decodeListeningHistoryResponse,
@@ -684,7 +687,7 @@ describe("@grace/server", () => {
           );
           expect(afterLogout.status).toBe(401);
 
-          // POST /api/auth/pair issues a single-use pairing code and pairUri.
+          // POST /api/auth/pair issues a short 6-character single-use pairing code and pairUri.
           const pairRes = yield* Effect.promise(() =>
             webHandler.handler(
               new Request("http://grace.local/api/auth/pair", {
@@ -695,19 +698,107 @@ describe("@grace/server", () => {
           );
           expect(pairRes.status).toBe(200);
           const pair = yield* decodeMobilePairResponse(yield* Effect.promise(() => pairRes.json()));
+          expect(pair.code).toMatch(
+            /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{3}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{3}$/u,
+          );
           expect(pair.pairUri).toContain("grace://pair?server=");
           expect(pair.pairUri).toContain(`code=${encodeURIComponent(pair.code)}`);
 
+          // Exchange accepts lowercase without dash.
           const pairExchangeRes = yield* Effect.promise(() =>
             webHandler.handler(
               new Request("http://grace.local/api/auth/mobile-exchange", {
                 method: "POST",
                 headers: { "content-type": "application/json" },
-                body: JSON.stringify({ code: pair.code, label: "Paired Device" }),
+                body: JSON.stringify({
+                  code: pair.code.replace("-", "").toLowerCase(),
+                  label: "Paired Device",
+                }),
               }),
             ),
           );
           expect(pairExchangeRes.status).toBe(200);
+
+          // Jellyfin-style Quick Connect flow: initiate -> poll (pending) -> approve -> poll (approved) -> replay expired.
+          const deviceStartRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/auth/device-code", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ label: "Pixel 9" }),
+              }),
+            ),
+          );
+          expect(deviceStartRes.status).toBe(200);
+          const deviceCode = yield* decodeDeviceCodeResponse(
+            yield* Effect.promise(() => deviceStartRes.json()),
+          );
+          expect(deviceCode.code).toMatch(
+            /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{3}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{3}$/u,
+          );
+
+          const pendingPollRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/auth/device-code/poll", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ secret: deviceCode.secret }),
+              }),
+            ),
+          );
+          expect(pendingPollRes.status).toBe(200);
+          const pendingPoll = yield* decodeDeviceCodePollResponse(
+            yield* Effect.promise(() => pendingPollRes.json()),
+          );
+          expect(pendingPoll.status).toBe("pending");
+
+          const approveRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/auth/device-code/approve", {
+                method: "POST",
+                headers: {
+                  authorization: `Bearer ${exchanged.token}`,
+                  "content-type": "application/json",
+                },
+                body: JSON.stringify({
+                  code: deviceCode.code.replace("-", "").toLowerCase(),
+                }),
+              }),
+            ),
+          );
+          expect(approveRes.status).toBe(200);
+          const approvedBody = yield* decodeDeviceCodeApproveResponse(
+            yield* Effect.promise(() => approveRes.json()),
+          );
+          expect(approvedBody.ok).toBe(true);
+          expect(approvedBody.label).toBe("Pixel 9");
+
+          const approvedPollRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/auth/device-code/poll", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ secret: deviceCode.secret }),
+              }),
+            ),
+          );
+          expect(approvedPollRes.status).toBe(200);
+          const approvedPoll = yield* decodeDeviceCodePollResponse(
+            yield* Effect.promise(() => approvedPollRes.json()),
+          );
+          expect(approvedPoll.status).toBe("approved");
+          expect(approvedPoll.token?.startsWith("grc_")).toBe(true);
+
+          const replayPollRes = yield* Effect.promise(() =>
+            webHandler.handler(
+              new Request("http://grace.local/api/auth/device-code/poll", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ secret: deviceCode.secret }),
+              }),
+            ),
+          );
+          expect(replayPollRes.status).toBe(410);
 
           // POST /api/auth/ws-ticket + single-use /api/ws?ticket=...
           const ticketRes = yield* Effect.promise(() =>

@@ -129,6 +129,11 @@ export interface MobileAuthCodeRecord {
   readonly expiresAtMs: number;
 }
 
+export type DevicePairPollResult =
+  | { readonly status: "pending"; readonly expiresAtMs: number }
+  | { readonly status: "approved"; readonly user: UserIdentity; readonly label: string }
+  | { readonly status: "expired" };
+
 export interface RecordPlayOptions {
   readonly preservePosition?: boolean | undefined;
   readonly source?: PlayEventSource | undefined;
@@ -296,6 +301,22 @@ export class LibraryStore extends Context.Service<
       codeHash: string,
       nowMs: number,
     ) => Effect.Effect<Option.Option<MobileAuthCodeRecord>, LibraryStoreError>;
+    readonly createDevicePairCode: (input: {
+      readonly secretHash: string;
+      readonly codeHash: string;
+      readonly label: string;
+      readonly expiresAtMs: number;
+      readonly createdAtMs: number;
+    }) => Effect.Effect<void, LibraryStoreError>;
+    readonly approveDevicePairCode: (input: {
+      readonly codeHash: string;
+      readonly user: UserIdentity;
+      readonly nowMs: number;
+    }) => Effect.Effect<Option.Option<{ readonly label: string }>, LibraryStoreError>;
+    readonly pollDevicePairCode: (
+      secretHash: string,
+      nowMs: number,
+    ) => Effect.Effect<DevicePairPollResult, LibraryStoreError>;
     readonly createWsTicket: (input: {
       readonly ticketHash: string;
       readonly user: UserIdentity;
@@ -556,6 +577,22 @@ const MobileAuthCodeRow = Schema.Struct({
   expires_at_ms: Schema.Int,
 });
 const decodeMobileAuthCodeRows = Schema.decodeUnknownEffect(Schema.Array(MobileAuthCodeRow));
+
+const DevicePairLabelRow = Schema.Struct({
+  label: Schema.String,
+});
+const decodeDevicePairLabelRows = Schema.decodeUnknownEffect(Schema.Array(DevicePairLabelRow));
+
+const DevicePairPollRow = Schema.Struct({
+  status: Schema.String,
+  label: Schema.String,
+  user_id: Schema.NullOr(Schema.String),
+  username: Schema.NullOr(Schema.String),
+  display_name: Schema.NullOr(Schema.String),
+  role: Schema.NullOr(UserRole),
+  expires_at_ms: Schema.Int,
+});
+const decodeDevicePairPollRows = Schema.decodeUnknownEffect(Schema.Array(DevicePairPollRow));
 
 const WsTicketRow = Schema.Struct({
   user_id: Schema.String,
@@ -2070,6 +2107,118 @@ const make = Effect.gen(function* () {
     );
   }, storeError("LibraryStore.consumeMobileAuthCode"));
 
+  const createDevicePairCode = Effect.fn("LibraryStore.createDevicePairCode")(function* (input: {
+    readonly secretHash: string;
+    readonly codeHash: string;
+    readonly label: string;
+    readonly expiresAtMs: number;
+    readonly createdAtMs: number;
+  }) {
+    yield* writer.withTransaction(
+      Effect.gen(function* () {
+        yield* writer`DELETE FROM device_pair_codes WHERE expires_at_ms <= ${input.createdAtMs}`;
+        yield* writer`
+          INSERT INTO device_pair_codes (
+            secret_hash, code_hash, label, status, expires_at_ms, created_at_ms
+          ) VALUES (
+            ${input.secretHash},
+            ${input.codeHash},
+            ${input.label},
+            'pending',
+            ${input.expiresAtMs},
+            ${input.createdAtMs}
+          )
+        `;
+      }),
+    );
+  }, storeError("LibraryStore.createDevicePairCode"));
+
+  const approveDevicePairCode = Effect.fn("LibraryStore.approveDevicePairCode")(function* (input: {
+    readonly codeHash: string;
+    readonly user: UserIdentity;
+    readonly nowMs: number;
+  }) {
+    return yield* writer.withTransaction(
+      Effect.gen(function* () {
+        yield* writer`DELETE FROM device_pair_codes WHERE expires_at_ms <= ${input.nowMs}`;
+        const rows = yield* writer`
+          SELECT label
+          FROM device_pair_codes
+          WHERE code_hash = ${input.codeHash}
+            AND status = 'pending'
+            AND expires_at_ms > ${input.nowMs}
+          LIMIT 1
+        `.pipe(Effect.flatMap(decodeDevicePairLabelRows));
+        const row = rows[0];
+        if (row === undefined) {
+          return Option.none<{ readonly label: string }>();
+        }
+        yield* writer`
+          UPDATE device_pair_codes
+          SET status = 'approved',
+              user_id = ${input.user.id},
+              display_name = ${input.user.displayName},
+              role = ${input.user.role}
+          WHERE code_hash = ${input.codeHash}
+            AND status = 'pending'
+        `;
+        return Option.some({ label: row.label });
+      }),
+    );
+  }, storeError("LibraryStore.approveDevicePairCode"));
+
+  const pollDevicePairCode = Effect.fn("LibraryStore.pollDevicePairCode")(function* (
+    secretHash: string,
+    nowMs: number,
+  ) {
+    return yield* writer.withTransaction(
+      Effect.gen(function* () {
+        yield* writer`DELETE FROM device_pair_codes WHERE expires_at_ms <= ${nowMs}`;
+        const rows = yield* writer`
+          SELECT
+            d.status,
+            d.label,
+            d.user_id,
+            u.username,
+            d.display_name,
+            d.role,
+            d.expires_at_ms
+          FROM device_pair_codes d
+          LEFT JOIN users u ON u.id = d.user_id
+          WHERE d.secret_hash = ${secretHash}
+          LIMIT 1
+        `.pipe(Effect.flatMap(decodeDevicePairPollRows));
+        const row = rows[0];
+        if (row === undefined || row.expires_at_ms <= nowMs) {
+          return { status: "expired" } as const;
+        }
+        if (
+          row.status === "approved" &&
+          row.user_id !== null &&
+          row.display_name !== null &&
+          row.role !== null
+        ) {
+          yield* writer`DELETE FROM device_pair_codes WHERE secret_hash = ${secretHash}`;
+          const fallbackUsername = row.user_id.replace(/^usr_/u, "") || row.user_id;
+          return {
+            status: "approved",
+            label: row.label,
+            user: UserIdentity.make({
+              id: UserId.make(row.user_id),
+              username: row.username ?? fallbackUsername,
+              displayName: row.display_name,
+              role: row.role,
+            }),
+          } as const;
+        }
+        return {
+          status: "pending",
+          expiresAtMs: row.expires_at_ms,
+        } as const;
+      }),
+    );
+  }, storeError("LibraryStore.pollDevicePairCode"));
+
   const createWsTicket = Effect.fn("LibraryStore.createWsTicket")(function* (input: {
     readonly ticketHash: string;
     readonly user: UserIdentity;
@@ -2951,6 +3100,9 @@ const make = Effect.gen(function* () {
     revokeApiTokenByHash,
     createMobileAuthCode,
     consumeMobileAuthCode,
+    createDevicePairCode,
+    approveDevicePairCode,
+    pollDevicePairCode,
     createWsTicket,
     consumeWsTicket,
     recordMemory,

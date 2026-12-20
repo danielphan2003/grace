@@ -211,8 +211,9 @@ describe("GraceClientStore", () => {
       },
     });
 
-    await store.pairWithCode("https://music.c-137.me", "PAIR123", "Pixel 9");
-    expect(exchangeBody).toEqual({ code: "PAIR123", label: "Pixel 9" });
+    await store.pairWithCode("https://music.c-137.me", "A7K-92M", "Pixel 9");
+    expect(exchangeBody).toEqual({ code: "A7K-92M", label: "Pixel 9" });
+    expect(store.getSnapshot().serverUrl).toBe("https://grace.c-137.me");
     await store.syncAll();
 
     expect(store.getSnapshot().tracks).toHaveLength(1);
@@ -239,12 +240,34 @@ describe("GraceClientStore", () => {
     await store.playOnDemand(store.getSnapshot().onDemandResults[0]!);
     expect(store.getSnapshot().currentTrack?.id).toBe("od_6795697687");
     expect(audio.getQueue()[0]?.streamUrl).toBe(
-      "https://music.c-137.me/api/discovery/youtube/LuxizOvIbog/stream",
+      "https://grace.c-137.me/api/discovery/youtube/LuxizOvIbog/stream",
     );
     expect(audio.getQueue()[0]?.coverUrl).toContain("/api/discovery/cover?url=");
 
     store.updateLyricsPrefs({ syllableSync: false });
     expect(store.getSnapshot().lyricsPrefs.syllableSync).toBe(false);
+    store.dispose();
+  });
+
+  it("replaces HTML sign-in pages with an actionable error instead of raw JSON parse failure", async () => {
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError("JSON Parse error: Unexpected character: <");
+        },
+        text: async () => "<!doctype html><html><body>Sign in</body></html>",
+      }),
+    });
+
+    await expect(store.connectWithToken("https://grace.c-137.me", "grc_test")).rejects.toThrow(
+      "Server returned an HTML sign-in page",
+    );
     store.dispose();
   });
 });

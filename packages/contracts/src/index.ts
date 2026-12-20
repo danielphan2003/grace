@@ -258,6 +258,48 @@ export const MobilePairResponse = Schema.Struct({
 });
 export interface MobilePairResponse extends Schema.Schema.Type<typeof MobilePairResponse> {}
 
+export const DeviceCodeRequest = Schema.Struct({
+  label: Schema.optional(Schema.String),
+});
+export interface DeviceCodeRequest extends Schema.Schema.Type<typeof DeviceCodeRequest> {}
+
+export const DeviceCodeResponse = Schema.Struct({
+  code: Schema.NonEmptyString,
+  secret: Schema.NonEmptyString,
+  expiresAtMs: Schema.Int,
+});
+export interface DeviceCodeResponse extends Schema.Schema.Type<typeof DeviceCodeResponse> {}
+
+export const DeviceCodeApproveRequest = Schema.Struct({
+  code: Schema.String,
+});
+export interface DeviceCodeApproveRequest extends Schema.Schema.Type<
+  typeof DeviceCodeApproveRequest
+> {}
+
+export const DeviceCodeApproveResponse = Schema.Struct({
+  ok: Schema.Boolean,
+  label: Schema.NonEmptyString,
+});
+export interface DeviceCodeApproveResponse extends Schema.Schema.Type<
+  typeof DeviceCodeApproveResponse
+> {}
+
+export const DeviceCodePollRequest = Schema.Struct({
+  secret: Schema.String,
+});
+export interface DeviceCodePollRequest extends Schema.Schema.Type<typeof DeviceCodePollRequest> {}
+
+export const DeviceCodePollResponse = Schema.Struct({
+  status: Schema.Literals(["pending", "approved", "expired"]),
+  expiresAtMs: Schema.optional(Schema.Int),
+  token: Schema.optional(Schema.NonEmptyString),
+  id: Schema.optional(Schema.NonEmptyString),
+  label: Schema.optional(Schema.NonEmptyString),
+  user: Schema.optional(UserIdentity),
+});
+export interface DeviceCodePollResponse extends Schema.Schema.Type<typeof DeviceCodePollResponse> {}
+
 export const ListeningHistoryEntry = Schema.Struct({
   trackId: TrackId,
   lastPlayedAtMs: Schema.Int,
@@ -513,6 +555,13 @@ export const decodeTrackSearchResponse = Schema.decodeUnknownEffect(TrackSearchR
 export const decodeUserIdentity = Schema.decodeUnknownEffect(UserIdentity);
 export const decodeMobileExchangeRequest = Schema.decodeUnknownEffect(MobileExchangeRequest);
 export const decodeMobilePairResponse = Schema.decodeUnknownEffect(MobilePairResponse);
+export const decodeDeviceCodeRequest = Schema.decodeUnknownEffect(DeviceCodeRequest);
+export const decodeDeviceCodeResponse = Schema.decodeUnknownEffect(DeviceCodeResponse);
+export const decodeDeviceCodeApproveRequest = Schema.decodeUnknownEffect(DeviceCodeApproveRequest);
+export const decodeDeviceCodeApproveResponse =
+  Schema.decodeUnknownEffect(DeviceCodeApproveResponse);
+export const decodeDeviceCodePollRequest = Schema.decodeUnknownEffect(DeviceCodePollRequest);
+export const decodeDeviceCodePollResponse = Schema.decodeUnknownEffect(DeviceCodePollResponse);
 export const decodeWsTicketResponse = Schema.decodeUnknownEffect(WsTicketResponse);
 export const decodeWsClientMessage = Schema.decodeUnknownEffect(WsClientMessage);
 export const decodeWsServerMessage = Schema.decodeUnknownEffect(WsServerMessage);

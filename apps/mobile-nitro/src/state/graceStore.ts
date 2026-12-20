@@ -16,9 +16,56 @@ import {
   createNitroWebSocket,
   gracePlatform,
 } from "../platform/native.ts";
+import type { GraceAppearancePref } from "../ui/theme.ts";
+
+export type LibraryFilter = "Favorites" | "Albums" | "Songs" | "Offline" | "Memories";
+export type LibrarySort = "Newest" | "Oldest" | "Title" | "Artist";
+
+export const LIBRARY_FILTERS: ReadonlyArray<LibraryFilter> = [
+  "Favorites",
+  "Albums",
+  "Songs",
+  "Offline",
+  "Memories",
+];
+
+export const LIBRARY_SORTS: ReadonlyArray<LibrarySort> = ["Newest", "Oldest", "Title", "Artist"];
+
+const PREF_FILTER_KEY = "grace.library.filter.v1";
+const PREF_SORT_KEY = "grace.library.sort.v1";
+const PREF_APPEARANCE_KEY = "grace.appearance.v1";
+
+export const DEFAULT_SERVER_URL = "https://grace.c-137.me";
 
 let storeInstance: GraceClientStore | null = null;
 const hueCache = new Map<string, number>();
+
+export function readStoredFilter(): LibraryFilter {
+  const saved = gracePlatform().getItem(PREF_FILTER_KEY);
+  return LIBRARY_FILTERS.find((f) => f === saved) ?? "Songs";
+}
+
+export function writeStoredFilter(filter: LibraryFilter): void {
+  gracePlatform().setItem(PREF_FILTER_KEY, filter);
+}
+
+export function readStoredSort(): LibrarySort {
+  const saved = gracePlatform().getItem(PREF_SORT_KEY);
+  return LIBRARY_SORTS.find((s) => s === saved) ?? "Newest";
+}
+
+export function writeStoredSort(sort: LibrarySort): void {
+  gracePlatform().setItem(PREF_SORT_KEY, sort);
+}
+
+export function readStoredAppearance(): GraceAppearancePref {
+  const saved = gracePlatform().getItem(PREF_APPEARANCE_KEY);
+  return saved === "light" || saved === "dark" || saved === "system" ? saved : "system";
+}
+
+export function writeStoredAppearance(appearance: GraceAppearancePref): void {
+  gracePlatform().setItem(PREF_APPEARANCE_KEY, appearance);
+}
 
 export function getGraceStore(): GraceClientStore {
   if (storeInstance !== null) return storeInstance;
@@ -27,7 +74,7 @@ export function getGraceStore(): GraceClientStore {
     storage: createNativeStorageHost(),
     audio: createNativeAudioHost(),
     offline: createNativeOfflineHost(),
-    defaultServerUrl: "https://music.c-137.me",
+    defaultServerUrl: DEFAULT_SERVER_URL,
     fetch: async (input, init): Promise<GraceHttpResponse> => {
       const response = await platformFetch(input, {
         ...(init?.method ? { method: init.method } : {}),

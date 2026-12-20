@@ -13,6 +13,7 @@ import Migration0008 from "./Migrations/008_FtsExternalContentAndSummaries.ts";
 import Migration0009 from "./Migrations/009_InheritedCoverFlag.ts";
 import Migration0010 from "./Migrations/010_PlayEvents.ts";
 import Migration0011 from "./Migrations/011_TrackArtists.ts";
+import Migration0012 from "./Migrations/012_DevicePairCodes.ts";
 
 const migrationEntries = [
   [1, "InitialLibrary", Migration0001],
@@ -26,6 +27,7 @@ const migrationEntries = [
   [9, "InheritedCoverFlag", Migration0009],
   [10, "PlayEvents", Migration0010],
   [11, "TrackArtists", Migration0011],
+  [12, "DevicePairCodes", Migration0012],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

@@ -69,9 +69,23 @@ export interface SimilarTracksResponse {
   readonly tracks: ReadonlyArray<Track>;
 }
 
+const looksLikeHtml = (body: string): boolean => {
+  const trimmed = body.trimStart().toLowerCase();
+  return (
+    trimmed.startsWith("<!doctype") ||
+    trimmed.startsWith("<html") ||
+    trimmed.startsWith("<head") ||
+    trimmed.startsWith("<body") ||
+    trimmed.startsWith("<")
+  );
+};
+
 const extractErrorMessage = (body: string, fallback: string): string => {
   const trimmed = body.trim();
   if (!trimmed) return fallback;
+  if (looksLikeHtml(trimmed)) {
+    return `Server returned a sign-in page instead of JSON (${fallback}). Check that the server URL is https://grace.c-137.me and sign in again.`;
+  }
   try {
     const parsed = JSON.parse(trimmed) as unknown;
     if (isRecord(parsed)) {
@@ -88,6 +102,26 @@ const extractErrorMessage = (body: string, fallback: string): string => {
     // Non-JSON response body.
   }
   return trimmed;
+};
+
+const parseJsonBody = async (res: GraceHttpResponse, contextLabel: string): Promise<unknown> => {
+  const text = await res.text().catch(() => "");
+  if (!res.ok) {
+    throw new Error(extractErrorMessage(text, `${contextLabel} (${res.status})`));
+  }
+  if (!text.trim()) {
+    throw new Error(`${contextLabel}: empty response from server.`);
+  }
+  if (looksLikeHtml(text)) {
+    throw new Error(
+      "Server returned an HTML sign-in page instead of Grace API data. Check that the server URL is https://grace.c-137.me and sign in again.",
+    );
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new Error(`${contextLabel}: server returned invalid JSON.`);
+  }
 };
 
 const trimTrailingSlashes = (url: string): string => {
@@ -201,11 +235,7 @@ export class GraceApiClient {
 
   private async requestJson(path: string, init?: GraceHttpRequestInit): Promise<unknown> {
     const res = await this.request(path, init);
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(extractErrorMessage(text, `HTTP ${res.status}`));
-    }
-    return res.json();
+    return parseJsonBody(res, `HTTP ${res.status}`);
   }
 
   coverUrl(coverId: string | undefined, width = 512): string | null {
@@ -256,11 +286,7 @@ export class GraceApiClient {
         ...(pkce?.state ? { state: pkce.state } : {}),
       }),
     });
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(extractErrorMessage(text, `Pairing failed (${res.status})`));
-    }
-    const raw = (await res.json()) as unknown;
+    const raw = await parseJsonBody(res, "Pairing failed");
     if (!isRecord(raw) || !isNonEmptyString(raw.token)) {
       throw new Error("Server returned an invalid pairing token");
     }
@@ -272,6 +298,104 @@ export class GraceApiClient {
     return {
       token: raw.token,
       ...(userId !== undefined ? { userId } : {}),
+    };
+  }
+
+  async createPairingCode(): Promise<{
+    readonly code: string;
+    readonly expiresAtMs: number;
+    readonly pairUri: string;
+  }> {
+    const raw = await this.requestJson("/api/auth/pair", { method: "POST" });
+    if (
+      !isRecord(raw) ||
+      !isNonEmptyString(raw.code) ||
+      typeof raw.expiresAtMs !== "number" ||
+      !isNonEmptyString(raw.pairUri)
+    ) {
+      throw new Error("Server returned an invalid pairing code");
+    }
+    return {
+      code: raw.code,
+      expiresAtMs: raw.expiresAtMs,
+      pairUri: raw.pairUri,
+    };
+  }
+
+  async startDeviceCode(
+    serverUrl: string,
+    deviceName: string,
+  ): Promise<{
+    readonly code: string;
+    readonly secret: string;
+    readonly expiresAtMs: number;
+  }> {
+    const clean = trimTrailingSlashes(serverUrl);
+    const res = await this.host.fetch(`${clean}/api/auth/device-code`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label: deviceName }),
+    });
+    const raw = await parseJsonBody(res, "Could not request pairing code");
+    if (
+      !isRecord(raw) ||
+      !isNonEmptyString(raw.code) ||
+      !isNonEmptyString(raw.secret) ||
+      typeof raw.expiresAtMs !== "number"
+    ) {
+      throw new Error("Server returned an invalid device code response");
+    }
+    return {
+      code: raw.code,
+      secret: raw.secret,
+      expiresAtMs: raw.expiresAtMs,
+    };
+  }
+
+  async pollDeviceCode(
+    serverUrl: string,
+    secret: string,
+  ): Promise<
+    | { readonly status: "pending"; readonly expiresAtMs?: number }
+    | { readonly status: "expired" }
+    | { readonly status: "approved"; readonly token: string; readonly userId?: string }
+  > {
+    const clean = trimTrailingSlashes(serverUrl);
+    const res = await this.host.fetch(`${clean}/api/auth/device-code/poll`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ secret }),
+    });
+    if (res.status === 410 || res.status === 404) {
+      return { status: "expired" };
+    }
+    const raw = await parseJsonBody(res, "Pairing poll failed");
+    if (!isRecord(raw)) return { status: "expired" };
+    if (raw.status === "approved" && isNonEmptyString(raw.token)) {
+      const userId = isRecord(raw.user) && isNonEmptyString(raw.user.id) ? raw.user.id : undefined;
+      return {
+        status: "approved",
+        token: raw.token,
+        ...(userId !== undefined ? { userId } : {}),
+      };
+    }
+    if (raw.status === "expired") {
+      return { status: "expired" };
+    }
+    return {
+      status: "pending",
+      ...(typeof raw.expiresAtMs === "number" ? { expiresAtMs: raw.expiresAtMs } : {}),
+    };
+  }
+
+  async approveDeviceCode(code: string): Promise<{ readonly label: string }> {
+    const raw = await this.requestJson("/api/auth/device-code/approve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: code.trim() }),
+    });
+    return {
+      label: isRecord(raw) && isNonEmptyString(raw.label) ? raw.label : "Device",
     };
   }
 
@@ -353,8 +477,7 @@ export class GraceApiClient {
   async getLyrics(trackId: TrackId): Promise<LyricsDocument | null> {
     const res = await this.request(`/api/tracks/${encodeURIComponent(trackId)}/lyrics`);
     if (res.status === 404) return null;
-    if (!res.ok) throw new Error(`Lyrics fetch failed (${res.status})`);
-    return (await res.json()) as LyricsDocument;
+    return (await parseJsonBody(res, "Lyrics fetch failed")) as LyricsDocument;
   }
 
   async getOnDemandLyrics(params: {
@@ -373,8 +496,7 @@ export class GraceApiClient {
     ]);
     const res = await this.request(`/api/discovery/lyrics${query}`);
     if (res.status === 404) return null;
-    if (!res.ok) throw new Error(`On Demand lyrics fetch failed (${res.status})`);
-    return (await res.json()) as LyricsDocument;
+    return (await parseJsonBody(res, "On Demand lyrics fetch failed")) as LyricsDocument;
   }
 
   async searchOnDemand(query: string): Promise<ReadonlyArray<OnDemandCatalogSong>> {

@@ -65,7 +65,30 @@ export interface IssueMobileLoginCodeOptions {
   readonly codeChallenge?: string | undefined;
   readonly codeChallengeMethod?: string | undefined;
   readonly state?: string | undefined;
+  readonly short?: boolean | undefined;
 }
+
+const SHORT_PAIR_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+const generateShortPairCode = (): string => {
+  const bytes = NodeCrypto.randomBytes(6);
+  let raw = "";
+  for (let i = 0; i < 6; i += 1) {
+    raw += SHORT_PAIR_ALPHABET[bytes[i]! & 31]!;
+  }
+  return `${raw.slice(0, 3)}-${raw.slice(3)}`;
+};
+
+const normalizeShortPairCode = (input: string): string | null => {
+  const compact = input
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/gu, "");
+  if (!/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/u.test(compact)) {
+    return null;
+  }
+  return `${compact.slice(0, 3)}-${compact.slice(3)}`;
+};
 
 export interface ExchangeMobileLoginCodeOptions {
   readonly codeVerifier?: string | undefined;
@@ -110,6 +133,30 @@ export class AuthService extends Context.Service<
       },
       UnauthorizedError | LibraryStore.LibraryStoreError
     >;
+    readonly issueDevicePairCode: (
+      label?: string,
+    ) => Effect.Effect<
+      { readonly code: string; readonly secret: string; readonly expiresAtMs: number },
+      LibraryStore.LibraryStoreError
+    >;
+    readonly approveDevicePairCode: (
+      user: UserIdentity,
+      code: string,
+    ) => Effect.Effect<
+      { readonly label: string },
+      UnauthorizedError | LibraryStore.LibraryStoreError
+    >;
+    readonly pollDevicePairCode: (secret: string) => Effect.Effect<
+      | { readonly status: "pending"; readonly expiresAtMs: number }
+      | { readonly status: "expired" }
+      | {
+          readonly status: "approved";
+          readonly token: string;
+          readonly user: UserIdentity;
+          readonly record: LibraryStore.ApiTokenSummary;
+        },
+      LibraryStore.LibraryStoreError
+    >;
     readonly issueWsTicket: (
       user: UserIdentity,
     ) => Effect.Effect<
@@ -128,6 +175,7 @@ const make = Effect.gen(function* () {
   const store = yield* LibraryStore.LibraryStore;
   const adminGroups = new Set(config.adminGroups.map((group) => group.toLowerCase()));
   const MOBILE_CODE_TTL_MS = 120_000;
+  const SHORT_PAIR_CODE_TTL_MS = 300_000;
   const WS_TICKET_TTL_MS = 60_000;
   const VERIFIED_USERS_CACHE_TTL_MS = 60_000;
   const MAX_VERIFIED_USERS_CACHE = 256;
@@ -382,8 +430,11 @@ const make = Effect.gen(function* () {
     }
 
     const now = yield* Clock.currentTimeMillis;
-    const code = NodeCrypto.randomBytes(24).toString("base64url");
-    const expiresAtMs = now + MOBILE_CODE_TTL_MS;
+    const useShort = options?.short === true && codeChallenge === undefined && state === undefined;
+    const code = useShort
+      ? generateShortPairCode()
+      : NodeCrypto.randomBytes(24).toString("base64url");
+    const expiresAtMs = now + (useShort ? SHORT_PAIR_CODE_TTL_MS : MOBILE_CODE_TTL_MS);
     yield* store.createMobileAuthCode({
       codeHash: hashApiToken(code),
       user,
@@ -404,8 +455,13 @@ const make = Effect.gen(function* () {
     if (trimmed.length === 0) {
       return yield* new UnauthorizedError({ reason: "invalid_or_expired_mobile_code" });
     }
+    const normalizedShort =
+      options?.codeVerifier === undefined && options?.state === undefined
+        ? normalizeShortPairCode(trimmed)
+        : null;
+    const lookupCode = normalizedShort ?? trimmed;
     const now = yield* Clock.currentTimeMillis;
-    const consumed = yield* store.consumeMobileAuthCode(hashApiToken(trimmed), now);
+    const consumed = yield* store.consumeMobileAuthCode(hashApiToken(lookupCode), now);
     if (Option.isNone(consumed)) {
       return yield* new UnauthorizedError({ reason: "invalid_or_expired_mobile_code" });
     }
@@ -437,6 +493,65 @@ const make = Effect.gen(function* () {
       user: entry.user,
       record: created.record,
     };
+  });
+
+  const issueDevicePairCode = Effect.fn("AuthService.issueDevicePairCode")(function* (
+    label?: string,
+  ) {
+    const normalizedLabel = label?.trim().slice(0, 64) || "Android phone";
+    const now = yield* Clock.currentTimeMillis;
+    const expiresAtMs = now + SHORT_PAIR_CODE_TTL_MS;
+    const secret = NodeCrypto.randomBytes(32).toString("base64url");
+    const code = generateShortPairCode();
+    yield* store.createDevicePairCode({
+      secretHash: hashApiToken(secret),
+      codeHash: hashApiToken(code),
+      label: normalizedLabel,
+      expiresAtMs,
+      createdAtMs: now,
+    });
+    return { code, secret, expiresAtMs };
+  });
+
+  const approveDevicePairCode = Effect.fn("AuthService.approveDevicePairCode")(function* (
+    user: UserIdentity,
+    code: string,
+  ) {
+    const normalized = normalizeShortPairCode(code);
+    if (normalized === null) {
+      return yield* new UnauthorizedError({ reason: "invalid_or_expired_device_code" });
+    }
+    const now = yield* Clock.currentTimeMillis;
+    const approved = yield* store.approveDevicePairCode({
+      codeHash: hashApiToken(normalized),
+      user,
+      nowMs: now,
+    });
+    if (Option.isNone(approved)) {
+      return yield* new UnauthorizedError({ reason: "invalid_or_expired_device_code" });
+    }
+    return approved.value;
+  });
+
+  const pollDevicePairCode = Effect.fn("AuthService.pollDevicePairCode")(function* (
+    secret: string,
+  ) {
+    const trimmed = secret.trim();
+    if (trimmed.length === 0) {
+      return { status: "expired" } as const;
+    }
+    const now = yield* Clock.currentTimeMillis;
+    const result = yield* store.pollDevicePairCode(hashApiToken(trimmed), now);
+    if (result.status !== "approved") {
+      return result;
+    }
+    const created = yield* createApiToken(result.user, result.label);
+    return {
+      status: "approved",
+      token: created.token,
+      user: result.user,
+      record: created.record,
+    } as const;
   });
 
   const issueWsTicket = Effect.fn("AuthService.issueWsTicket")(function* (user: UserIdentity) {
@@ -479,6 +594,9 @@ const make = Effect.gen(function* () {
     revokePresentingToken,
     issueMobileLoginCode,
     exchangeMobileLoginCode,
+    issueDevicePairCode,
+    approveDevicePairCode,
+    pollDevicePairCode,
     issueWsTicket,
     consumeWsTicket,
     requireAdmin,

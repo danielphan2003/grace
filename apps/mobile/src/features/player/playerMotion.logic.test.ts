@@ -3,7 +3,6 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   clampMiniSwipeOffset,
   computeCoverSize,
-  computeHeroTransform,
   computeMiniExpandProgress,
   computeProgressFraction,
   computeSheetMorphFrame,
@@ -155,6 +154,7 @@ describe("playerMotion.logic", () => {
     const mid = computeSheetMorphFrame(0.5, 800);
     expect(mid.sheetTop).toBe(400);
     expect(mid.sheetCornerRadius).toBe(11);
+    expect(mid.sheetAlpha).toBe(1);
     expect(mid.miniAlpha).toBe(0);
     expect(mid.contentAlpha).toBeCloseTo(0.5, 4);
     expect(mid.contentSlideY).toBeCloseTo(12, 4);
@@ -193,23 +193,6 @@ describe("playerMotion.logic", () => {
     // Samples older than the window are pruned
     tracker.push(0, -60, 300);
     expect(tracker.velocity(300).vy).toBe(0);
-  });
-
-  it("interpolates hero artwork transform accurately between mini thumb and Symfonium slot", () => {
-    const miniSlot = { left: 20, top: 800, size: 50 };
-    const largeSlot = { left: 16, top: 96, size: 380 };
-
-    const collapsed = computeHeroTransform(0, miniSlot, largeSlot);
-    expect(collapsed.scale).toBeCloseTo(50 / 380, 5);
-    expect(collapsed.translateX).toBeCloseTo(45 - 206, 5);
-    expect(collapsed.translateY).toBeCloseTo(825 - 286, 5);
-    expect(collapsed.cornerRadius * collapsed.scale).toBeCloseTo(13, 3);
-
-    const expanded = computeHeroTransform(1, miniSlot, largeSlot);
-    expect(expanded.scale).toBe(1);
-    expect(expanded.translateX).toBe(0);
-    expect(expanded.translateY).toBe(0);
-    expect(expanded.cornerRadius).toBe(22);
   });
 
   it("resolves adjacent queue tracks including repeat-all wraparound", () => {

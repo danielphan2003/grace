@@ -47,14 +47,12 @@ import { buildTrackMenuActions } from "../library/libraryList.logic.ts";
 import {
   clampUnit,
   computeCoverSize,
-  computeHeroTransform,
   computeMiniExpandProgress,
   computeSheetMorphFrame,
   createGestureVelocityTracker,
   describeRepeatMode,
   formatClock,
   formatCodecBadge,
-  type HeroSlotRect,
   resolveAdjacentQueueTracks,
   resolveCoverHorizontalCommit,
   resolveCoverHorizontalOffset,
@@ -127,8 +125,6 @@ interface PlayerGeometry {
   readonly miniWidth: number;
   readonly miniBottom: number;
   readonly coverSize: number;
-  readonly miniSlot: HeroSlotRect;
-  readonly largeSlot: HeroSlotRect;
   readonly isCompact: boolean;
   readonly isUltraShort: boolean;
 }
@@ -156,8 +152,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const immersiveArtRef = useRef<NativeViewHandle | null>(null);
   const expandedChromeRef = useRef<NativeViewHandle | null>(null);
   const miniPillRef = useRef<NativeViewHandle | null>(null);
-  const heroArtStageRef = useRef<NativeViewHandle | null>(null);
-  const heroCoverFrameRef = useRef<NativeViewHandle | null>(null);
+  const coverArtStageRef = useRef<NativeViewHandle | null>(null);
   const prevPeekRef = useRef<NativeViewHandle | null>(null);
   const nextPeekRef = useRef<NativeViewHandle | null>(null);
   const tabBodyRef = useRef<NativeViewHandle | null>(null);
@@ -201,8 +196,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     const coverSize = computeCoverSize(winW, winH);
     const isCompact = winH < 720;
     const isUltraShort = winH < 520;
-    const largeLeft = Math.round((winW - coverSize) / 2);
-    const largeTop = Math.max(insets.top, 0) + 14 + 48 + (isCompact ? 4 : 8);
     return {
       winW,
       winH,
@@ -210,20 +203,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       miniWidth,
       miniBottom,
       coverSize,
-      miniSlot: {
-        left: MINI_INSET + MINI_THUMB_PAD_LEFT,
-        top: miniTop + MINI_THUMB_PAD_TOP,
-        size: MINI_THUMB_SIZE,
-      },
-      largeSlot: {
-        left: largeLeft,
-        top: largeTop,
-        size: coverSize,
-      },
       isCompact,
       isUltraShort,
     };
-  }, [windowSize.width, windowSize.height, insets.top, insets.bottom]);
+  }, [windowSize.width, windowSize.height, insets.bottom]);
 
   const effectiveArtworkStyle = resolveEffectiveArtworkStyle(
     artworkStyle,
@@ -325,17 +308,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       mini.setScale(1, 1, 1);
       mini.opacity = frame.miniAlpha;
     }
-    const hero = computeHeroTransform(p, g.miniSlot, g.largeSlot);
-    const stage = heroArtStageRef.current;
-    if (stage) {
-      stage.setTranslation(hero.translateX, hero.translateY, 0);
-      stage.setScale(hero.scale, hero.scale, 1);
-    }
-    const frameView = heroCoverFrameRef.current;
-    if (frameView) {
-      frameView.cornerRadius = hero.cornerRadius;
-      frameView.opacity = isImmersiveRef.current ? clampUnit(1 - (p - 0.1) / 0.45) : 1;
-    }
   }, []);
 
   const syncRestingVisibility = useCallback(
@@ -344,10 +316,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       expandedBgRef.current?.setHidden(!isOpen);
       expandedChromeRef.current?.setHidden(!isOpen);
       miniPillRef.current?.setHidden(miniShouldHide);
-      const hideHero =
-        (!isOpen && props.miniHidden) ||
-        (isOpen && (tabRef.current !== "cover" || geomRef.current.isUltraShort));
-      heroArtStageRef.current?.setHidden(hideHero);
       if (!isOpen) hidePeekCovers();
       opaqueCallbackRef.current?.(isOpen);
     },
@@ -371,9 +339,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       expandedChromeRef.current?.setHidden(false);
       if (!props.miniHidden || !open) {
         miniPillRef.current?.setHidden(false);
-      }
-      if (!geomRef.current.isUltraShort) {
-        heroArtStageRef.current?.setHidden(false);
       }
 
       if (!open) {
@@ -490,10 +455,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       return;
     }
     if (draggingAxisRef.current !== null || stopSpringRef.current !== null) {
-      // Only update hero visibility if tab switched while expanded.
-      if (targetOpenRef.current) {
-        heroArtStageRef.current?.setHidden(tab !== "cover" || geom.isUltraShort);
-      }
       return;
     }
     const isOpen = targetOpenRef.current;
@@ -605,7 +566,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         if (nextAxis === "vertical") {
           expandedBgRef.current?.setHidden(false);
           expandedChromeRef.current?.setHidden(false);
-          heroArtStageRef.current?.setHidden(false);
         }
       } else if (recognizer.state === GestureRecognizerState.Changed) {
         velocityTracker.push(t.x, t.y, nowMs);
@@ -624,12 +584,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           const { canNext: allowNext, canMiniPrevious: allowPrev } = queueNavRef.current;
           const offset = resolveMiniHorizontalOffset(t.x, allowNext, allowPrev);
           miniPillRef.current?.setTranslation(offset, 0, 0);
-          const heroZero = computeHeroTransform(0, g.miniSlot, g.largeSlot);
-          heroArtStageRef.current?.setTranslation(
-            heroZero.translateX + offset,
-            heroZero.translateY,
-            0,
-          );
         }
         return;
       }
@@ -664,18 +618,12 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           if (action !== "none") {
             switchTrackDirection(action);
           }
-          const heroZero = computeHeroTransform(0, g.miniSlot, g.largeSlot);
           const mini = miniPillRef.current;
           if (mini) {
             coverAnimatorRef.current = runSpring(
               mini,
               () => {
                 mini.setTranslation(0, 0, 0);
-                heroArtStageRef.current?.setTranslation(
-                  heroZero.translateX,
-                  heroZero.translateY,
-                  0,
-                );
               },
               SWIPE_SNAP_SPRING,
             );
@@ -732,11 +680,17 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     return [tap];
   }, [triggerTapSideSeek]);
 
-  // Expanded artwork gestures: horizontal cover carousel with peeking prev/next covers, OR vertical minimize / swipe-up to queue.
+  // Expanded artwork horizontal gesture: carousel with peeking prev/next covers (vertical dismiss lives on expandedChromeRef).
   const coverPanRecognizers = useMemo(() => {
     const pan = new PanGestureRecognizer();
     const velocityTracker = createGestureVelocityTracker();
-    pan.gestureRecognizerShouldBegin = () => expandedRef.current && tabRef.current === "cover";
+    pan.gestureRecognizerShouldBegin = (recognizer, view) => {
+      if (!expandedRef.current || tabRef.current !== "cover") return false;
+      if (draggingAxisRef.current !== null) return false;
+      const refView = overlayRootRef.current ?? view;
+      const t = recognizer.translation(refView);
+      return Math.abs(t.x) > Math.abs(t.y) * 1.05;
+    };
     pan.onPan = (recognizer, view) => {
       const refView = overlayRootRef.current ?? view;
       const t = recognizer.translation(refView);
@@ -744,60 +698,42 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       const g = geomRef.current;
 
       if (recognizer.state === GestureRecognizerState.Began) {
+        if (draggingAxisRef.current !== null) return;
         velocityTracker.reset(t.x, t.y, nowMs);
         stopExpansionAnimator();
         stopCoverAnimator();
-        if (Math.abs(t.x) > Math.abs(t.y)) {
-          draggingAxisRef.current = "horizontal";
-        } else {
-          draggingAxisRef.current = "vertical";
-          hidePeekCovers();
-        }
+        draggingAxisRef.current = "horizontal";
       } else if (recognizer.state === GestureRecognizerState.Changed) {
+        if (draggingAxisRef.current !== "horizontal") return;
         velocityTracker.push(t.x, t.y, nowMs);
       }
 
-      const axis = draggingAxisRef.current;
       if (
         recognizer.state === GestureRecognizerState.Began ||
         recognizer.state === GestureRecognizerState.Changed
       ) {
-        if (axis === "horizontal") {
-          const { canNext: allowNext, canPrevious: allowPrev } = queueNavRef.current;
-          const swipe = resolveCoverHorizontalOffset(t.x, g.coverSize, allowNext, allowPrev);
-          if (isImmersiveRef.current) {
-            immersiveArtRef.current?.setTranslation(swipe.offset * 0.38, 0, 0);
+        if (draggingAxisRef.current !== "horizontal") return;
+        const { canNext: allowNext, canPrevious: allowPrev } = queueNavRef.current;
+        const swipe = resolveCoverHorizontalOffset(t.x, g.coverSize, allowNext, allowPrev);
+        if (isImmersiveRef.current) {
+          immersiveArtRef.current?.setTranslation(swipe.offset * 0.38, 0, 0);
+          hidePeekCovers();
+        } else {
+          coverArtStageRef.current?.setTranslation(swipe.offset, 0, 0);
+          const peekScale = 0.9 + 0.1 * swipe.reveal;
+          const peekOpacity = 0.55 + 0.45 * swipe.reveal;
+          if (swipe.dir === "prev" && prevPeekRef.current) {
+            prevPeekRef.current.setHidden(false);
+            prevPeekRef.current.opacity = peekOpacity;
+            prevPeekRef.current.setScale(peekScale, peekScale, 1);
+            nextPeekRef.current?.setHidden(true);
+          } else if (swipe.dir === "next" && nextPeekRef.current) {
+            nextPeekRef.current.setHidden(false);
+            nextPeekRef.current.opacity = peekOpacity;
+            nextPeekRef.current.setScale(peekScale, peekScale, 1);
+            prevPeekRef.current?.setHidden(true);
+          } else {
             hidePeekCovers();
-          } else {
-            heroArtStageRef.current?.setTranslation(swipe.offset, 0, 0);
-            const peekScale = 0.9 + 0.1 * swipe.reveal;
-            const peekOpacity = 0.55 + 0.45 * swipe.reveal;
-            if (swipe.dir === "prev" && prevPeekRef.current) {
-              prevPeekRef.current.setHidden(false);
-              prevPeekRef.current.opacity = peekOpacity;
-              prevPeekRef.current.setScale(peekScale, peekScale, 1);
-              nextPeekRef.current?.setHidden(true);
-            } else if (swipe.dir === "next" && nextPeekRef.current) {
-              nextPeekRef.current.setHidden(false);
-              nextPeekRef.current.opacity = peekOpacity;
-              nextPeekRef.current.setScale(peekScale, peekScale, 1);
-              prevPeekRef.current?.setHidden(true);
-            } else {
-              hidePeekCovers();
-            }
-          }
-        } else if (axis === "vertical") {
-          if (t.y >= 0) {
-            opaqueCallbackRef.current?.(false);
-            miniPillRef.current?.setHidden(false);
-            const nextP = clampUnit(1 - t.y / g.miniTop);
-            progressRef.current = nextP;
-            applyProgress(nextP);
-          } else {
-            progressRef.current = 1;
-            const tug = rubberBand(t.y, 26);
-            expandedChromeRef.current?.setTranslation(0, tug, 0);
-            heroArtStageRef.current?.setTranslation(0, tug, 0);
           }
         }
         return;
@@ -808,6 +744,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         recognizer.state === GestureRecognizerState.Cancelled ||
         recognizer.state === GestureRecognizerState.Failed
       ) {
+        if (draggingAxisRef.current !== "horizontal") return;
         suppressCoverTapRef.current = true;
         if (suppressCoverTapTimerRef.current !== null) {
           clearTimeout(suppressCoverTapTimerRef.current);
@@ -821,90 +758,69 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         velocityTracker.push(t.x, t.y, nowMs);
         const v = velocityTracker.velocity(nowMs);
 
-        if (axis === "horizontal") {
-          const { canNext: allowNext, canPrevious: allowPrev } = queueNavRef.current;
-          const result = cancelled
-            ? { action: "none" as const, settleStart: 0 }
-            : resolveCoverHorizontalCommit(t.x, v.vx, g.coverSize, allowNext, allowPrev);
+        const { canNext: allowNext, canPrevious: allowPrev } = queueNavRef.current;
+        const result = cancelled
+          ? { action: "none" as const, settleStart: 0 }
+          : resolveCoverHorizontalCommit(t.x, v.vx, g.coverSize, allowNext, allowPrev);
 
-          if (isImmersiveRef.current) {
-            const art = immersiveArtRef.current;
-            if (result.action !== "none") {
-              switchTrackDirection(result.action);
-            }
-            if (art) {
-              coverAnimatorRef.current = runSpring(
-                art,
-                () => {
-                  art.setTranslation(0, 0, 0);
-                },
-                SWIPE_SNAP_SPRING,
-              );
-            }
-            return;
-          }
-
-          const stage = heroArtStageRef.current;
-          if (result.action !== "none" && stage) {
-            hidePeekCovers();
-            // Position the newly-active center cover at the exact spot the peeking cover occupied,
-            // then spring continuously to center with zero jump.
-            stage.setTranslation(result.settleStart, 0, 0);
+        if (isImmersiveRef.current) {
+          const art = immersiveArtRef.current;
+          if (result.action !== "none") {
             switchTrackDirection(result.action);
+          }
+          if (art) {
             coverAnimatorRef.current = runSpring(
-              stage,
+              art,
               () => {
-                stage.setTranslation(0, 0, 0);
-              },
-              SWIPE_COMMIT_SPRING,
-            );
-          } else if (stage) {
-            coverAnimatorRef.current = runSpring(
-              stage,
-              () => {
-                stage.setTranslation(0, 0, 0);
-                if (prevPeekRef.current) {
-                  prevPeekRef.current.opacity = 0;
-                  prevPeekRef.current.setScale(0.9, 0.9, 1);
-                }
-                if (nextPeekRef.current) {
-                  nextPeekRef.current.opacity = 0;
-                  nextPeekRef.current.setScale(0.9, 0.9, 1);
-                }
+                art.setTranslation(0, 0, 0);
               },
               SWIPE_SNAP_SPRING,
             );
-            peekHideTimerRef.current = setTimeout(() => {
-              peekHideTimerRef.current = null;
-              if (draggingAxisRef.current === null) hidePeekCovers();
-            }, 300);
           }
-        } else if (axis === "vertical") {
-          const { open, openQueue } = cancelled
-            ? { open: true, openQueue: false }
-            : resolveExpansionSettle(progressRef.current, v.vy, true, t.y, g.miniTop);
-          if (openQueue) {
-            triggerHaptic("selection");
-            animateToExpanded(true, 0);
-            setTab("queue");
-          } else {
-            if (!open) triggerHaptic("selection");
-            animateToExpanded(open, cancelled ? 0 : v.vy);
-          }
+          return;
+        }
+
+        const stage = coverArtStageRef.current;
+        if (result.action !== "none" && stage) {
+          hidePeekCovers();
+          // Position the newly-active center cover at the exact spot the peeking cover occupied,
+          // then spring continuously to center with zero jump.
+          stage.setTranslation(result.settleStart, 0, 0);
+          switchTrackDirection(result.action);
+          coverAnimatorRef.current = runSpring(
+            stage,
+            () => {
+              stage.setTranslation(0, 0, 0);
+            },
+            SWIPE_COMMIT_SPRING,
+          );
+        } else if (stage) {
+          coverAnimatorRef.current = runSpring(
+            stage,
+            () => {
+              stage.setTranslation(0, 0, 0);
+              if (prevPeekRef.current) {
+                prevPeekRef.current.opacity = 0;
+                prevPeekRef.current.setScale(0.9, 0.9, 1);
+              }
+              if (nextPeekRef.current) {
+                nextPeekRef.current.opacity = 0;
+                nextPeekRef.current.setScale(0.9, 0.9, 1);
+              }
+            },
+            SWIPE_SNAP_SPRING,
+          );
+          peekHideTimerRef.current = setTimeout(() => {
+            peekHideTimerRef.current = null;
+            if (draggingAxisRef.current === null) hidePeekCovers();
+          }, 300);
         }
       }
     };
     return [pan];
-  }, [
-    stopExpansionAnimator,
-    stopCoverAnimator,
-    hidePeekCovers,
-    applyProgress,
-    animateToExpanded,
-    switchTrackDirection,
-  ]);
+  }, [stopExpansionAnimator, stopCoverAnimator, hidePeekCovers, switchTrackDirection]);
 
-  // Vertical minimize / swipe-up-to-queue anywhere on the expanded Cover chrome (skipped while scrubbing the waveform).
+  // Vertical minimize / swipe-up-to-queue anywhere on the expanded Cover chrome (skipped while scrubbing the seekbar).
   const expandedVerticalPanRecognizers = useMemo(() => {
     const pan = new PanGestureRecognizer();
     const velocityTracker = createGestureVelocityTracker();
@@ -913,7 +829,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       if (scrubActiveRef.current || draggingAxisRef.current !== null) return false;
       const refView = overlayRootRef.current ?? view;
       const t = recognizer.translation(refView);
-      return Math.abs(t.y) > Math.abs(t.x) * 1.15;
+      return Math.abs(t.y) >= Math.abs(t.x) * 1.05;
     };
     pan.onPan = (recognizer, view) => {
       const refView = overlayRootRef.current ?? view;
@@ -922,12 +838,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       const g = geomRef.current;
 
       if (recognizer.state === GestureRecognizerState.Began) {
+        if (draggingAxisRef.current !== null) return;
         velocityTracker.reset(t.x, t.y, nowMs);
         stopExpansionAnimator();
         stopCoverAnimator();
         hidePeekCovers();
         draggingAxisRef.current = "vertical";
       } else if (recognizer.state === GestureRecognizerState.Changed) {
+        if (draggingAxisRef.current !== "vertical") return;
         velocityTracker.push(t.x, t.y, nowMs);
       }
 
@@ -946,7 +864,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           progressRef.current = 1;
           const tug = rubberBand(t.y, 26);
           expandedChromeRef.current?.setTranslation(0, tug, 0);
-          heroArtStageRef.current?.setTranslation(0, tug, 0);
         }
         return;
       }
@@ -957,6 +874,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         recognizer.state === GestureRecognizerState.Failed
       ) {
         if (draggingAxisRef.current !== "vertical") return;
+        suppressCoverTapRef.current = true;
+        if (suppressCoverTapTimerRef.current !== null) {
+          clearTimeout(suppressCoverTapTimerRef.current);
+        }
+        suppressCoverTapTimerRef.current = setTimeout(() => {
+          suppressCoverTapRef.current = false;
+          suppressCoverTapTimerRef.current = null;
+        }, 140);
         draggingAxisRef.current = null;
         const cancelled = recognizer.state !== GestureRecognizerState.Ended;
         velocityTracker.push(t.x, t.y, nowMs);
@@ -1069,10 +994,47 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       : "rgba(17,17,17,0.78)"
     : theme.muted;
 
+  const peekStride = geom.coverSize + PEEK_GAP;
+
   const coverBody = (
     <>
-      {geom.isUltraShort ? (
-        <View layout={{ alignItems: "center", width: "100%" }}>
+      <View
+        ref={coverArtStageRef}
+        gestureRecognizers={expanded && tab === "cover" ? coverPanRecognizers : undefined}
+        layout={{
+          width: geom.coverSize,
+          height: geom.coverSize,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        {!isImmersive && adjacent.prevTrack ? (
+          <View
+            ref={prevPeekRef}
+            isUserInteractionEnabled={false}
+            layout={{
+              position: "absolute",
+              top: 0,
+              left: -peekStride,
+              width: geom.coverSize,
+              height: geom.coverSize,
+            }}
+            style={{ opacity: 0 }}
+          >
+            <RemoteImage
+              url={prevCoverUrl}
+              authHeader={authHeader}
+              album={adjacent.prevTrack.album}
+              artist={adjacent.prevTrack.artist}
+              title={adjacent.prevTrack.title}
+              size={geom.coverSize}
+              cornerRadius={22}
+              borderColor={coverBorderColor}
+            />
+          </View>
+        ) : null}
+
+        {!isImmersive ? (
           <RemoteImage
             url={coverUrl}
             authHeader={authHeader}
@@ -1083,13 +1045,99 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             cornerRadius={22}
             borderColor={coverBorderColor}
           />
-        </View>
-      ) : (
-        <View
-          isUserInteractionEnabled={false}
-          layout={{ width: geom.coverSize, height: geom.coverSize }}
-        />
-      )}
+        ) : null}
+
+        {!isImmersive && adjacent.nextTrack ? (
+          <View
+            ref={nextPeekRef}
+            isUserInteractionEnabled={false}
+            layout={{
+              position: "absolute",
+              top: 0,
+              left: peekStride,
+              width: geom.coverSize,
+              height: geom.coverSize,
+            }}
+            style={{ opacity: 0 }}
+          >
+            <RemoteImage
+              url={nextCoverUrl}
+              authHeader={authHeader}
+              album={adjacent.nextTrack.album}
+              artist={adjacent.nextTrack.artist}
+              title={adjacent.nextTrack.title}
+              size={geom.coverSize}
+              cornerRadius={22}
+              borderColor={coverBorderColor}
+            />
+          </View>
+        ) : null}
+
+        {expanded && tab === "cover" && tapArtworkSideToSeek ? (
+          <>
+            <View
+              gestureRecognizers={leftSeekTapRecognizers}
+              layout={{
+                position: "absolute",
+                top: 0,
+                bottom: 0,
+                left: 0,
+                width: "35%",
+                overflow: "hidden",
+              }}
+              style={{ cornerRadius: isImmersive ? 0 : 22 }}
+            />
+            <View
+              gestureRecognizers={rightSeekTapRecognizers}
+              layout={{
+                position: "absolute",
+                top: 0,
+                bottom: 0,
+                right: 0,
+                width: "35%",
+                overflow: "hidden",
+              }}
+              style={{ cornerRadius: isImmersive ? 0 : 22 }}
+            />
+          </>
+        ) : null}
+
+        {tapSeekFeedback !== null ? (
+          <View
+            isUserInteractionEnabled={false}
+            layout={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              bottom: 18,
+              alignItems: "center",
+            }}
+          >
+            <View
+              layout={{
+                flexDirection: "row",
+                alignItems: "center",
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                gap: 6,
+              }}
+              style={{
+                background: colorWithAlpha("#000000", 0.72),
+                cornerRadius: 20,
+              }}
+            >
+              <MaterialIcon
+                name={tapSeekFeedback.deltaSec < 0 ? "replay_10" : "forward_10"}
+                size={18}
+                color="#FFFFFF"
+              />
+              <Text fontSize={14} fontWeight="bold" color="#FFFFFF">
+                {`${formatClock(tapSeekFeedback.targetMs)} (${tapSeekFeedback.deltaSec > 0 ? "+" : ""}${tapSeekFeedback.deltaSec}s)`}
+              </Text>
+            </View>
+          </View>
+        ) : null}
+      </View>
 
       <View
         layout={{
@@ -1268,8 +1316,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       </Pressable>
     </>
   );
-
-  const peekStride = geom.coverSize + PEEK_GAP;
 
   return (
     <View
@@ -1754,10 +1800,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               minHeight: MINI_THUMB_SIZE,
             }}
           >
-            {/* Empty 50x50 placeholder occupied by the shared hero artwork at progress = 0 */}
-            <View
-              isUserInteractionEnabled={false}
-              layout={{ width: MINI_THUMB_SIZE, height: MINI_THUMB_SIZE }}
+            <RemoteImage
+              url={store.getTrackCoverUrl(track, 128)}
+              authHeader={authHeader}
+              album={track.album}
+              artist={track.artist}
+              title={track.title}
+              size={MINI_THUMB_SIZE}
+              cornerRadius={13}
             />
             <View layout={{ flex: 1, gap: 2 }}>
               <Text
@@ -1811,163 +1861,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             />
           </View>
         </View>
-      </View>
-
-      {/* Layer 4: Shared Hero Artwork Stage (morphs 1:1 from 50x50 mini thumb to Symfonium cover + OG horizontal peek carousel) */}
-      <View
-        ref={heroArtStageRef}
-        isUserInteractionEnabled={expanded && tab === "cover" && !geom.isUltraShort}
-        gestureRecognizers={
-          expanded && tab === "cover" && !geom.isUltraShort ? coverPanRecognizers : undefined
-        }
-        layout={{
-          position: "absolute",
-          left: geom.largeSlot.left,
-          top: geom.largeSlot.top,
-          width: geom.coverSize,
-          height: geom.coverSize,
-        }}
-      >
-        {adjacent.prevTrack ? (
-          <View
-            ref={prevPeekRef}
-            isUserInteractionEnabled={false}
-            layout={{
-              position: "absolute",
-              top: 0,
-              left: -peekStride,
-              width: geom.coverSize,
-              height: geom.coverSize,
-            }}
-            style={{ opacity: 0 }}
-          >
-            <RemoteImage
-              url={prevCoverUrl}
-              authHeader={authHeader}
-              album={adjacent.prevTrack.album}
-              artist={adjacent.prevTrack.artist}
-              title={adjacent.prevTrack.title}
-              size={geom.coverSize}
-              cornerRadius={22}
-              borderColor={coverBorderColor}
-            />
-          </View>
-        ) : null}
-
-        <View
-          ref={heroCoverFrameRef}
-          layout={{
-            width: geom.coverSize,
-            height: geom.coverSize,
-            overflow: "hidden",
-            borderWidth: 1,
-          }}
-          style={{
-            cornerRadius: 22,
-            borderColor: coverBorderColor,
-          }}
-        >
-          <RemoteImage
-            url={coverUrl}
-            authHeader={authHeader}
-            album={track.album}
-            artist={track.artist}
-            title={track.title}
-            size={geom.coverSize}
-            cornerRadius={0}
-          />
-        </View>
-
-        {adjacent.nextTrack ? (
-          <View
-            ref={nextPeekRef}
-            isUserInteractionEnabled={false}
-            layout={{
-              position: "absolute",
-              top: 0,
-              left: peekStride,
-              width: geom.coverSize,
-              height: geom.coverSize,
-            }}
-            style={{ opacity: 0 }}
-          >
-            <RemoteImage
-              url={nextCoverUrl}
-              authHeader={authHeader}
-              album={adjacent.nextTrack.album}
-              artist={adjacent.nextTrack.artist}
-              title={adjacent.nextTrack.title}
-              size={geom.coverSize}
-              cornerRadius={22}
-              borderColor={coverBorderColor}
-            />
-          </View>
-        ) : null}
-
-        {expanded && tab === "cover" && !geom.isUltraShort && tapArtworkSideToSeek ? (
-          <>
-            <View
-              gestureRecognizers={leftSeekTapRecognizers}
-              layout={{
-                position: "absolute",
-                top: 0,
-                bottom: 0,
-                left: 0,
-                width: "35%",
-                overflow: "hidden",
-              }}
-              style={{ cornerRadius: isImmersive ? 0 : 22 }}
-            />
-            <View
-              gestureRecognizers={rightSeekTapRecognizers}
-              layout={{
-                position: "absolute",
-                top: 0,
-                bottom: 0,
-                right: 0,
-                width: "35%",
-                overflow: "hidden",
-              }}
-              style={{ cornerRadius: isImmersive ? 0 : 22 }}
-            />
-          </>
-        ) : null}
-
-        {tapSeekFeedback !== null ? (
-          <View
-            isUserInteractionEnabled={false}
-            layout={{
-              position: "absolute",
-              left: 0,
-              right: 0,
-              bottom: 18,
-              alignItems: "center",
-            }}
-          >
-            <View
-              layout={{
-                flexDirection: "row",
-                alignItems: "center",
-                paddingHorizontal: 14,
-                paddingVertical: 8,
-                gap: 6,
-              }}
-              style={{
-                background: colorWithAlpha("#000000", 0.72),
-                cornerRadius: 20,
-              }}
-            >
-              <MaterialIcon
-                name={tapSeekFeedback.deltaSec < 0 ? "replay_10" : "forward_10"}
-                size={18}
-                color="#FFFFFF"
-              />
-              <Text fontSize={14} fontWeight="bold" color="#FFFFFF">
-                {`${formatClock(tapSeekFeedback.targetMs)} (${tapSeekFeedback.deltaSec > 0 ? "+" : ""}${tapSeekFeedback.deltaSec}s)`}
-              </Text>
-            </View>
-          </View>
-        ) : null}
       </View>
     </View>
   );

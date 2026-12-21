@@ -230,8 +230,8 @@ export function computeSheetMorphFrame(progress: number, miniTop: number): Sheet
   const q = 1 - p;
   const sheetTop = miniTop * q;
   const sheetCornerRadius = 22 * q;
-  const sheetAlpha = clampUnit(p * 6);
-  const miniAlpha = clampUnit(1 - p * 2);
+  const sheetAlpha = clampUnit(p * 4);
+  const miniAlpha = clampUnit(1 - p * 2.5);
   const contentAlpha = clampUnit((p - 0.2) / 0.6);
   const contentSlideY = 24 * (1 - contentAlpha);
   return {
@@ -242,39 +242,6 @@ export function computeSheetMorphFrame(progress: number, miniTop: number): Sheet
     contentAlpha,
     contentSlideY,
   };
-}
-
-export interface HeroSlotRect {
-  readonly left: number;
-  readonly top: number;
-  readonly size: number;
-}
-
-export interface HeroTransform {
-  readonly translateX: number;
-  readonly translateY: number;
-  readonly scale: number;
-  readonly cornerRadius: number;
-}
-
-export function computeHeroTransform(
-  progress: number,
-  miniSlot: HeroSlotRect,
-  largeSlot: HeroSlotRect,
-): HeroTransform {
-  const p = clampUnit(progress);
-  const q = 1 - p;
-  const largeSize = Math.max(1, largeSlot.size);
-  const miniScale = Math.max(0.05, miniSlot.size / largeSize);
-  const scale = miniScale + (1 - miniScale) * p;
-  const smallCenterX = miniSlot.left + miniSlot.size / 2;
-  const smallCenterY = miniSlot.top + miniSlot.size / 2;
-  const largeCenterX = largeSlot.left + largeSize / 2;
-  const largeCenterY = largeSlot.top + largeSize / 2;
-  const translateX = (smallCenterX - largeCenterX) * q || 0;
-  const translateY = (smallCenterY - largeCenterY) * q || 0;
-  const cornerRadius = (13 / miniScale) * q + 22 * p;
-  return { translateX, translateY, scale, cornerRadius };
 }
 
 export function resolveAdjacentQueueTracks(

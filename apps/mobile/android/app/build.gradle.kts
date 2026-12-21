@@ -21,8 +21,8 @@ android {
     applicationId = "me.c137.grace"
     minSdk = 28
     targetSdk = 36
-    versionCode = providers.gradleProperty("graceVersionCode").orNull?.toInt() ?: 26122109
-    versionName = providers.gradleProperty("graceVersionName").orNull ?: "0.5.3"
+    versionCode = providers.gradleProperty("graceVersionCode").orNull?.toInt() ?: 26122110
+    versionName = providers.gradleProperty("graceVersionName").orNull ?: "0.5.4"
     ndk {
       abiFilters.clear()
       abiFilters.addAll(abiFiltersEnv)

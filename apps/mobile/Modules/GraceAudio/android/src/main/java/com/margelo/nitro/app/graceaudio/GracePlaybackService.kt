@@ -25,6 +25,7 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
@@ -172,8 +173,9 @@ object GraceAudioController {
     error = "",
   )
 
-  private val RETRY_DELAYS_MS = longArrayOf(500L, 1_500L, 3_000L, 5_000L)
+  private val RETRY_DELAYS_MS = longArrayOf(400L, 1_200L, 2_500L)
   private const val BUFFER_STALL_TIMEOUT_MS = 10_000L
+  private const val MAX_CONSECUTIVE_ERROR_SKIPS = 5
   private const val PREWARM_BYTES = 256L * 1024L
 
   private val mainHandler = Handler(Looper.getMainLooper())
@@ -196,10 +198,15 @@ object GraceAudioController {
   @Volatile private var currentTracks: List<GraceAudioTrack> = emptyList()
 
   private var retryAttempt: Int = 0
+  private var retryGeneration: Long = 0L
   private var retryRunnable: Runnable? = null
   private var retryNetworkCallback: ConnectivityManager.NetworkCallback? = null
   private var retryResumeIndex: Int = -1
   private var retryResumePosMs: Long = 0L
+  private var retryPendingPlay: Boolean = false
+  private var hadPlaybackError: Boolean = false
+  private var consecutiveErrorSkips: Int = 0
+  private var autoSkippingAfterError: Boolean = false
 
   private var stallWatchdogRunnable: Runnable? = null
   private var stallRecoveryCount: Int = 0
@@ -383,12 +390,76 @@ object GraceAudioController {
   }
 
   private fun cancelAutoRetry() {
+    retryGeneration += 1L
     retryRunnable?.let { mainHandler.removeCallbacks(it) }
     retryRunnable = null
     retryAttempt = 0
     retryResumeIndex = -1
     retryResumePosMs = 0L
+    retryPendingPlay = false
     unregisterRetryNetworkCallback()
+  }
+
+  private fun extractHttpStatusCode(error: Throwable?): Int? {
+    var cur: Throwable? = error
+    var depth = 0
+    while (cur != null && depth < 8) {
+      if (cur is HttpDataSource.InvalidResponseCodeException) {
+        return cur.responseCode
+      }
+      cur = cur.cause
+      depth += 1
+    }
+    return null
+  }
+
+  private fun evictStreamCacheAndRun(url: String, gen: Long, onDone: () -> Unit) {
+    val ctx = requireAppContext()
+    if (ctx == null || url.isBlank() || url.startsWith("file://")) {
+      mainHandler.post {
+        if (retryGeneration == gen) onDone()
+      }
+      return
+    }
+    cacheIoExecutor.execute {
+      runCatching {
+        ensureStreamCache(ctx)?.removeResource(url)
+      }
+      mainHandler.post {
+        if (retryGeneration == gen) onDone()
+      }
+    }
+  }
+
+  private fun skipToNextAfterFailure(p: ExoPlayer, keepPlaying: Boolean): Boolean {
+    val nextIdx = p.nextMediaItemIndex
+    if (
+      nextIdx == C.INDEX_UNSET ||
+      nextIdx == p.currentMediaItemIndex ||
+      consecutiveErrorSkips >= MAX_CONSECUTIVE_ERROR_SKIPS
+    ) {
+      return false
+    }
+    consecutiveErrorSkips += 1
+    cancelAutoRetry()
+    cancelStallWatchdog()
+    stallRecoveryCount = 0
+    lastError = ""
+    hadPlaybackError = false
+    autoSkippingAfterError = true
+    try {
+      p.seekToNextMediaItem()
+    } finally {
+      autoSkippingAfterError = false
+    }
+    p.prepare()
+    if (keepPlaying) {
+      ensureServiceStarted(true)
+      p.playWhenReady = true
+      p.play()
+    }
+    publishState()
+    return true
   }
 
   private fun cancelStallWatchdog() {
@@ -412,16 +483,38 @@ object GraceAudioController {
       if (!current.playWhenReady || current.playbackState != Player.STATE_BUFFERING) return@Runnable
       if (current.currentMediaItemIndex != trackedIndex) return@Runnable
       if (current.currentPosition > trackedPos + 500L) return@Runnable
-      if (stallRecoveryCount >= 2) return@Runnable
+      if (stallRecoveryCount >= 2) {
+        skipToNextAfterFailure(current, keepPlaying = true)
+        return@Runnable
+      }
       stallRecoveryCount += 1
-      // If a track transition or stream stalled in buffering, fall back out of DSP offload and re-prepare cleanly.
+      // If a track transition or stream stalled in buffering, fall back out of DSP offload,
+      // evict any poisoned partial stream cache span, and re-prepare cleanly.
       offloadDisabledAfterStall = true
       applyOffloadPreference(current)
-      current.seekTo(trackedIndex, trackedPos)
-      current.prepare()
-      current.playWhenReady = true
-      current.play()
-      publishState()
+      val activeUri = currentTracks.getOrNull(trackedIndex)?.streamUrl.orEmpty()
+      if (activeUri.isNotBlank() && !activeUri.startsWith("file://")) {
+        val gen = retryGeneration
+        current.stop()
+        current.playWhenReady = true
+        evictStreamCacheAndRun(activeUri, gen) {
+          val live = player ?: return@evictStreamCacheAndRun
+          if (!live.playWhenReady || live.currentMediaItemIndex != trackedIndex) {
+            return@evictStreamCacheAndRun
+          }
+          live.seekTo(trackedIndex, trackedPos)
+          live.prepare()
+          live.playWhenReady = true
+          live.play()
+          publishState()
+        }
+      } else {
+        current.seekTo(trackedIndex, trackedPos)
+        current.prepare()
+        current.playWhenReady = true
+        current.play()
+        publishState()
+      }
     }
     stallWatchdogRunnable = runnable
     mainHandler.postDelayed(runnable, BUFFER_STALL_TIMEOUT_MS)
@@ -522,6 +615,8 @@ object GraceAudioController {
           cancelAutoRetry()
           cancelStallWatchdog()
           stallRecoveryCount = 0
+          consecutiveErrorSkips = 0
+          hadPlaybackError = false
           lastError = ""
           if (uiActive) mainHandler.postDelayed(positionTicker, 250L)
         }
@@ -534,6 +629,8 @@ object GraceAudioController {
             cancelAutoRetry()
             cancelStallWatchdog()
             stallRecoveryCount = 0
+            consecutiveErrorSkips = 0
+            hadPlaybackError = false
             lastError = ""
           }
           Player.STATE_BUFFERING -> {
@@ -555,6 +652,7 @@ object GraceAudioController {
       }
 
       override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        val resumeAfterError = hadPlaybackError || retryPendingPlay
         lastError = ""
         cancelAutoRetry()
         cancelStallWatchdog()
@@ -562,6 +660,18 @@ object GraceAudioController {
         applyReplayGain()
         applyOffloadPreference(created)
         syncWakeMode(created)
+        if (
+          !autoSkippingAfterError &&
+          created.playbackState == Player.STATE_IDLE &&
+          created.mediaItemCount > 0 &&
+          (created.playWhenReady || resumeAfterError)
+        ) {
+          hadPlaybackError = false
+          ensureServiceStarted(true)
+          created.prepare()
+          created.playWhenReady = true
+          created.play()
+        }
         refreshNotificationLayout()
         publishState()
       }
@@ -570,20 +680,36 @@ object GraceAudioController {
         cancelStallWatchdog()
         val idx = created.currentMediaItemIndex
         val pos = created.currentPosition.coerceAtLeast(0L).let { if (it > 0L) it else retryResumePosMs }
-        val code = error.errorCode
-        val isAuthOrFatal = code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
-          error.message?.contains("401") == true
-        val isAudioRendererError = code in 5000..5999
+        val wasTryingToPlay = created.playWhenReady || retryPendingPlay || retryRunnable != null
+        hadPlaybackError = true
+        retryPendingPlay = wasTryingToPlay
 
-        if (isAudioRendererError && !offloadDisabledAfterStall) {
+        val code = error.errorCode
+        val httpStatus = extractHttpStatusCode(error)
+        val isAuthError =
+          httpStatus == 401 ||
+          (code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS && error.message?.contains("401") == true)
+        val isPermanentHttpStatus = httpStatus == 403 || httpStatus == 404 || httpStatus == 410
+        val isDecoderOrAudioError = code in 4000..5999
+        val isCacheOrMediaError =
+          code in 3000..4999 ||
+          code == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+          code == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
+
+        if (isDecoderOrAudioError && !offloadDisabledAfterStall) {
           // Vendor DSP offload can reject heterogeneous codec/sample-rate transitions; disable offload and retry immediately.
           offloadDisabledAfterStall = true
           applyOffloadPreference(created)
         }
 
-        if (!isAuthOrFatal && idx in 0 until created.mediaItemCount) {
-          val activeUri = currentTracks.getOrNull(idx)?.streamUrl.orEmpty()
-          val isLocal = activeUri.startsWith("file://")
+        val activeUri = currentTracks.getOrNull(idx)?.streamUrl.orEmpty()
+        val isLocal = activeUri.startsWith("file://")
+        val isMissingLocalFile = isLocal && runCatching {
+          val path = Uri.parse(activeUri).path
+          path.isNullOrBlank() || !File(path).exists()
+        }.getOrDefault(false)
+
+        if (!isAuthError && !isPermanentHttpStatus && !isMissingLocalFile && idx in 0 until created.mediaItemCount) {
           if (!isLocal && !hasInternetConnection()) {
             lastError = "Waiting for connection..."
             retryResumeIndex = idx
@@ -593,21 +719,35 @@ object GraceAudioController {
             return
           }
           if (retryAttempt < RETRY_DELAYS_MS.size) {
-            val delayMs = RETRY_DELAYS_MS[retryAttempt++]
+            val attempt = retryAttempt++
+            val delayMs = RETRY_DELAYS_MS[attempt]
             retryResumeIndex = idx
             retryResumePosMs = pos
             // Keep first retry silent so transient HTTP/2 or handoff blips recover seamlessly.
-            lastError = if (retryAttempt <= 1) "" else "Reconnecting..."
+            lastError = if (attempt == 0) "" else "Reconnecting..."
+            val shouldEvictCache = !isLocal && (isCacheOrMediaError || attempt >= 1)
+            val gen = retryGeneration
             retryRunnable?.let { mainHandler.removeCallbacks(it) }
             val task = Runnable {
               retryRunnable = null
-              executeAutoRetry(idx, pos)
+              if (retryGeneration != gen) return@Runnable
+              if (shouldEvictCache) {
+                evictStreamCacheAndRun(activeUri, gen) {
+                  executeAutoRetry(idx, pos)
+                }
+              } else {
+                executeAutoRetry(idx, pos)
+              }
             }
             retryRunnable = task
             mainHandler.postDelayed(task, delayMs)
             publishState()
             return
           }
+        }
+
+        if (!isAuthError && wasTryingToPlay && skipToNextAfterFailure(created, keepPlaying = true)) {
+          return
         }
 
         lastError = error.localizedMessage ?: "Audio playback error"
@@ -692,6 +832,8 @@ object GraceAudioController {
       cancelAutoRetry()
       cancelStallWatchdog()
       stallRecoveryCount = 0
+      consecutiveErrorSkips = 0
+      hadPlaybackError = false
       if (tracks.isNotEmpty()) {
         ensureServiceStarted(autoPlay)
       }
@@ -790,6 +932,8 @@ object GraceAudioController {
       cancelAutoRetry()
       cancelStallWatchdog()
       stallRecoveryCount = 0
+      consecutiveErrorSkips = 0
+      hadPlaybackError = false
       lastError = ""
       if (autoPlay) {
         ensureServiceStarted(true)
@@ -815,6 +959,8 @@ object GraceAudioController {
       val ctx = requireAppContext() ?: return@post
       cancelAutoRetry()
       stallRecoveryCount = 0
+      consecutiveErrorSkips = 0
+      hadPlaybackError = false
       val p = ensurePlayer(ctx)
       if (!ensurePlayerMediaItems(p)) {
         publishState()
@@ -837,6 +983,8 @@ object GraceAudioController {
     mainHandler.post {
       cancelAutoRetry()
       cancelStallWatchdog()
+      consecutiveErrorSkips = 0
+      hadPlaybackError = false
       player?.pause()
       publishState()
     }
@@ -859,10 +1007,19 @@ object GraceAudioController {
       val ctx = requireAppContext() ?: return@post
       val p = ensurePlayer(ctx)
       if (!ensurePlayerMediaItems(p)) return@post
-      val hadError = lastError.isNotEmpty() || p.playbackState == Player.STATE_IDLE
+      val hadError =
+        hadPlaybackError ||
+        retryPendingPlay ||
+        retryRunnable != null ||
+        retryNetworkCallback != null ||
+        lastError.isNotEmpty() ||
+        p.playbackState == Player.STATE_IDLE ||
+        p.playerError != null
       cancelAutoRetry()
       cancelStallWatchdog()
       stallRecoveryCount = 0
+      consecutiveErrorSkips = 0
+      hadPlaybackError = false
       lastError = ""
       if (p.hasNextMediaItem()) {
         p.seekToNextMediaItem()
@@ -884,10 +1041,19 @@ object GraceAudioController {
       val ctx = requireAppContext() ?: return@post
       val p = ensurePlayer(ctx)
       if (!ensurePlayerMediaItems(p)) return@post
-      val hadError = lastError.isNotEmpty() || p.playbackState == Player.STATE_IDLE
+      val hadError =
+        hadPlaybackError ||
+        retryPendingPlay ||
+        retryRunnable != null ||
+        retryNetworkCallback != null ||
+        lastError.isNotEmpty() ||
+        p.playbackState == Player.STATE_IDLE ||
+        p.playerError != null
       cancelAutoRetry()
       cancelStallWatchdog()
       stallRecoveryCount = 0
+      consecutiveErrorSkips = 0
+      hadPlaybackError = false
       lastError = ""
       if (p.hasPreviousMediaItem()) {
         p.seekToPreviousMediaItem()

@@ -1288,4 +1288,242 @@ describe("GraceClientStore", () => {
     expect(store.getSnapshot().pinnedTrackIds.has(odTrack.id)).toBe(false);
     store.dispose();
   });
+
+  it("ignores WS QueueStateUpdated echoes while buffering or during an in-flight PATCH", async () => {
+    vi.useFakeTimers();
+    const storage = makeMemoryStorage();
+    const audioListeners = new Set<(s: GraceAudioSnapshot) => void>();
+    const seekCalls: Array<{ index: number; pos: number; autoPlay: boolean }> = [];
+    const fake = makeFakeAudio();
+    const audio: GraceAudioHost = {
+      ...fake.host,
+      seekToIndex: (index, pos, autoPlay) => {
+        seekCalls.push({ index, pos, autoPlay });
+      },
+      subscribe: (l) => {
+        audioListeners.add(l);
+        return () => audioListeners.delete(l);
+      },
+    };
+    const emitAudio = (s: GraceAudioSnapshot) => {
+      for (const l of audioListeners) l(s);
+    };
+
+    const trackA: Track = { ...sampleTrack, id: "trk_a" as TrackId, title: "Die for you" };
+    const trackB: Track = { ...sampleTrack, id: "trk_b" as TrackId, title: "Moral of the Story" };
+    const wsMessageHandlers: Array<(event: { readonly data?: unknown }) => void> = [];
+    let resolvePatch!: () => void;
+    const patchGate = new Promise<void>((resolve) => {
+      resolvePatch = resolve;
+    });
+
+    try {
+      const store = new GraceClientStore({
+        storage,
+        audio,
+        createWebSocket: () => ({
+          addEventListener: (type, listener) => {
+            if (type === "message") wsMessageHandlers.push(listener);
+          },
+          close: () => {},
+        }),
+        fetch: async (url, init) => {
+          if (url.includes("/api/auth/ws-ticket")) return jsonResponse({ ticket: "tkt_echo" });
+          if (url.includes("/api/sync?")) {
+            return jsonResponse({
+              fromCursor: 0,
+              cursor: 1,
+              hasMore: false,
+              upsertedTracks: [trackA, trackB],
+              removedTrackIds: [],
+            });
+          }
+          if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+          if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+          if (url.includes("/api/stats")) {
+            return jsonResponse({
+              trackCount: 2,
+              albumCount: 1,
+              artistCount: 1,
+              memoryCount: 0,
+              syncCursor: 1,
+            });
+          }
+          if (url.endsWith("/api/queue") && init?.method === "PUT") {
+            return jsonResponse({
+              userId: "usr_1",
+              trackIds: [trackA.id, trackB.id],
+              currentIndex: 0,
+              positionMs: 0,
+              isPlaying: false,
+              revision: 1,
+              membershipRevision: 1,
+              updatedAtMs: 1000,
+            });
+          }
+          if (url.endsWith("/api/queue")) {
+            return jsonResponse({
+              userId: "usr_1",
+              trackIds: [trackA.id, trackB.id],
+              currentIndex: 0,
+              positionMs: 0,
+              isPlaying: false,
+              revision: 1,
+              membershipRevision: 1,
+              updatedAtMs: 1000,
+            });
+          }
+          if (url.endsWith("/api/queue/state") && init?.method === "PATCH") {
+            await patchGate;
+            return jsonResponse({
+              userId: "usr_1",
+              currentIndex: 1,
+              positionMs: 0,
+              isPlaying: false,
+              revision: 2,
+              membershipRevision: 1,
+              updatedAtMs: 2000,
+            });
+          }
+          return jsonResponse({});
+        },
+      });
+
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_echo" });
+      await vi.advanceTimersByTimeAsync(20);
+      seekCalls.length = 0;
+
+      // Transition to trackA in buffering state (isPlaying=false, isBuffering=true).
+      emitAudio({
+        isPlaying: false,
+        isBuffering: true,
+        positionMs: 0,
+        durationMs: trackA.durationMs,
+        currentIndex: 0,
+        activeTrackId: trackA.id,
+        error: null,
+      });
+
+      // Incoming WS QueueStateUpdated pointing to trackB while buffering must NOT yank or pause.
+      for (const h of wsMessageHandlers) {
+        h({
+          data: JSON.stringify({
+            _tag: "QueueStateUpdated",
+            state: {
+              userId: "usr_1",
+              currentIndex: 1,
+              positionMs: 0,
+              isPlaying: false,
+              revision: 2,
+              membershipRevision: 1,
+              updatedAtMs: 1500,
+            },
+          }),
+        });
+      }
+      expect(seekCalls).toHaveLength(0);
+      expect(store.getSnapshot().currentTrack?.id).toBe(trackA.id);
+
+      // Even when not buffering, a WS echo arriving while our own PATCH is in flight must not yank.
+      emitAudio({
+        isPlaying: false,
+        isBuffering: false,
+        positionMs: 0,
+        durationMs: trackB.durationMs,
+        currentIndex: 1,
+        activeTrackId: trackB.id,
+        error: null,
+      });
+      await vi.advanceTimersByTimeAsync(1_050);
+      for (const h of wsMessageHandlers) {
+        h({
+          data: JSON.stringify({
+            _tag: "QueueStateUpdated",
+            state: {
+              userId: "usr_1",
+              currentIndex: 0,
+              positionMs: 0,
+              isPlaying: false,
+              revision: 3,
+              membershipRevision: 1,
+              updatedAtMs: 2500,
+            },
+          }),
+        });
+      }
+      expect(seekCalls).toHaveLength(0);
+      expect(store.getSnapshot().currentTrack?.id).toBe(trackB.id);
+
+      resolvePatch();
+      await vi.advanceTimersByTimeAsync(10);
+      store.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("next() ignores stale ticks from the previous track while accepting an immediate auto-skip forward", () => {
+    const storage = makeMemoryStorage();
+    const audioListeners = new Set<(s: GraceAudioSnapshot) => void>();
+    const fake = makeFakeAudio();
+    const audio: GraceAudioHost = {
+      ...fake.host,
+      subscribe: (l) => {
+        audioListeners.add(l);
+        return () => audioListeners.delete(l);
+      },
+    };
+    const emitAudio = (s: GraceAudioSnapshot) => {
+      for (const l of audioListeners) l(s);
+    };
+
+    const trackA: Track = { ...sampleTrack, id: "trk_a" as TrackId, title: "A" };
+    const trackB: Track = { ...sampleTrack, id: "trk_b" as TrackId, title: "B" };
+    const trackC: Track = { ...sampleTrack, id: "trk_c" as TrackId, title: "C" };
+
+    const store = new GraceClientStore({
+      storage,
+      audio,
+      fetch: async () => jsonResponse({}, 404),
+    });
+
+    store.playQueue([trackA, trackB, trackC], 0, "Favorites", true);
+    emitAudio({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 2_000,
+      durationMs: trackA.durationMs,
+      currentIndex: 0,
+      activeTrackId: trackA.id,
+      error: null,
+    });
+
+    store.next();
+    // Stale tick from trackA is suppressed while transitioning to trackB.
+    emitAudio({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 2_100,
+      durationMs: trackA.durationMs,
+      currentIndex: 0,
+      activeTrackId: trackA.id,
+      error: null,
+    });
+    expect(store.getSnapshot().audio.activeTrackId).toBe(trackB.id);
+
+    // If native auto-skips straight past broken trackB to trackC, accept trackC immediately.
+    emitAudio({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 0,
+      durationMs: trackC.durationMs,
+      currentIndex: 2,
+      activeTrackId: trackC.id,
+      error: null,
+    });
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackC.id);
+    expect(store.getSnapshot().queueIndex).toBe(2);
+    expect(store.getSnapshot().audio.isPlaying).toBe(true);
+    store.dispose();
+  });
 });

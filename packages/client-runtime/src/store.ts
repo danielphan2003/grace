@@ -172,7 +172,11 @@ export class GraceClientStore {
   private wsAttempt = 0;
   private disposed = false;
   private lastRecordedTrackId: string | null = null;
-  private pendingTrackGuard: { readonly trackId: string; readonly untilMs: number } | null = null;
+  private pendingTrackGuard: {
+    readonly trackId: string;
+    readonly previousTrackId: string | null;
+    readonly untilMs: number;
+  } | null = null;
   private shuffleSeed = 1;
   private unshuffledQueue: ReadonlyArray<Track> = [];
   private prewarmedUrls = new Set<string>();
@@ -184,6 +188,8 @@ export class GraceClientStore {
   private queueMembershipRevision = 0;
   private pushQueueTimer: unknown = undefined;
   private pushQueueStateTimer: unknown = undefined;
+  private inFlightQueuePushCount = 0;
+  private inFlightQueueStatePushCount = 0;
   private applyingRemoteQueue = false;
   private upgradeRequestGen = new Map<string, number>();
 
@@ -524,7 +530,12 @@ export class GraceClientStore {
     let nextTrack = this.state.currentTrack;
 
     if (this.pendingTrackGuard) {
-      if (snapshot.activeTrackId === this.pendingTrackGuard.trackId) {
+      if (
+        snapshot.activeTrackId === this.pendingTrackGuard.trackId ||
+        (snapshot.activeTrackId !== null &&
+          this.pendingTrackGuard.previousTrackId !== null &&
+          snapshot.activeTrackId !== this.pendingTrackGuard.previousTrackId)
+      ) {
         this.pendingTrackGuard = null;
       } else if (Date.now() < this.pendingTrackGuard.untilMs) {
         // Ignore stale in-flight ticks from the previous track while native ExoPlayer switches queues.
@@ -992,6 +1003,7 @@ export class GraceClientStore {
         }
         trackIds.push(track.id);
       }
+      this.inFlightQueuePushCount += 1;
       void this.api
         .putQueue({
           trackIds,
@@ -1006,7 +1018,10 @@ export class GraceClientStore {
             saved.membershipRevision ?? saved.revision,
           );
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          this.inFlightQueuePushCount = Math.max(0, this.inFlightQueuePushCount - 1);
+        });
     }, 300);
   }
 
@@ -1031,6 +1046,7 @@ export class GraceClientStore {
       ) {
         return;
       }
+      this.inFlightQueueStatePushCount += 1;
       void this.api
         .patchQueueState({
           baseRevision: this.queueRevision,
@@ -1045,7 +1061,10 @@ export class GraceClientStore {
             saved.membershipRevision,
           );
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          this.inFlightQueueStatePushCount = Math.max(0, this.inFlightQueueStatePushCount - 1);
+        });
     }, 1_000);
   }
 
@@ -1057,6 +1076,10 @@ export class GraceClientStore {
     this.queueRevision = remote.revision;
     this.queueMembershipRevision = remote.membershipRevision ?? remote.revision;
 
+    if (this.inFlightQueuePushCount > 0 || this.pushQueueTimer !== undefined) {
+      return;
+    }
+
     const lookup = trackLookup ?? new Map(this.state.tracks.map((t) => [t.id, t]));
     const resolved: Array<Track> = [];
     for (const id of remote.trackIds) {
@@ -1067,7 +1090,10 @@ export class GraceClientStore {
     this.applyingRemoteQueue = true;
     try {
       const current = this.state.currentTrack;
-      const isActivelyPlaying = this.state.audio.isPlaying || this.state.audio.isBuffering;
+      const hasActiveGuard =
+        this.pendingTrackGuard !== null && Date.now() < this.pendingTrackGuard.untilMs;
+      const isActivelyPlaying =
+        this.state.audio.isPlaying || this.state.audio.isBuffering || hasActiveGuard;
       if (isActivelyPlaying && current) {
         const activeIdx = resolved.findIndex((t) => t.id === current.id);
         if (activeIdx >= 0) {
@@ -1136,6 +1162,9 @@ export class GraceClientStore {
   private applyRemoteQueueState(patch: PlaybackQueueStatePatch): void {
     if (patch.revision <= this.queueRevision) return;
     if (patch.membershipRevision !== this.queueMembershipRevision) {
+      if (this.inFlightQueuePushCount > 0 || this.pushQueueTimer !== undefined) {
+        return;
+      }
       void this.api
         .getQueue()
         .then((remote) => this.applyRemoteQueue(remote))
@@ -1143,7 +1172,19 @@ export class GraceClientStore {
       return;
     }
     this.queueRevision = patch.revision;
-    if (this.state.audio.isPlaying) return;
+    const hasActiveGuard =
+      this.pendingTrackGuard !== null && Date.now() < this.pendingTrackGuard.untilMs;
+    if (
+      this.state.audio.isPlaying ||
+      this.state.audio.isBuffering ||
+      hasActiveGuard ||
+      this.inFlightQueueStatePushCount > 0 ||
+      this.inFlightQueuePushCount > 0 ||
+      this.pushQueueStateTimer !== undefined ||
+      this.pushQueueTimer !== undefined
+    ) {
+      return;
+    }
     if (patch.currentIndex < 0 || patch.currentIndex >= this.state.queue.length) return;
 
     this.applyingRemoteQueue = true;
@@ -1339,7 +1380,11 @@ export class GraceClientStore {
     const currentTrack = effectiveQueue[effectiveIndex] ?? null;
     this.lastRecordedTrackId = null;
     this.pendingTrackGuard = currentTrack
-      ? { trackId: currentTrack.id, untilMs: Date.now() + 1_500 }
+      ? {
+          trackId: currentTrack.id,
+          previousTrackId: this.state.currentTrack?.id ?? null,
+          untilMs: Date.now() + 1_500,
+        }
       : null;
     this.emit({
       queue: effectiveQueue,
@@ -1412,7 +1457,11 @@ export class GraceClientStore {
     if (index < 0 || index >= this.state.queue.length) return;
     const currentTrack = this.state.queue[index] ?? null;
     this.pendingTrackGuard = currentTrack
-      ? { trackId: currentTrack.id, untilMs: Date.now() + 1_500 }
+      ? {
+          trackId: currentTrack.id,
+          previousTrackId: this.state.currentTrack?.id ?? null,
+          untilMs: Date.now() + 1_500,
+        }
       : null;
     this.emit({ queueIndex: index, currentTrack });
     if (this.audio.seekToIndex && this.nativeQueueLoaded) {
@@ -1601,6 +1650,14 @@ export class GraceClientStore {
   next(): void {
     if (this.state.queue.length === 0) return;
     if (this.state.queueIndex + 1 < this.state.queue.length) {
+      const target = this.state.queue[this.state.queueIndex + 1];
+      if (target) {
+        this.pendingTrackGuard = {
+          trackId: target.id,
+          previousTrackId: this.state.currentTrack?.id ?? null,
+          untilMs: Date.now() + 1_500,
+        };
+      }
       this.audio.next();
     } else if (this.state.repeatMode === "all" && this.state.queue.length > 0) {
       this.jumpToQueueIndex(0);
@@ -1611,6 +1668,14 @@ export class GraceClientStore {
     if (this.state.audio.positionMs > 3_000) {
       this.audio.seek(0);
     } else if (this.state.queueIndex > 0) {
+      const target = this.state.queue[this.state.queueIndex - 1];
+      if (target) {
+        this.pendingTrackGuard = {
+          trackId: target.id,
+          previousTrackId: this.state.currentTrack?.id ?? null,
+          untilMs: Date.now() + 1_500,
+        };
+      }
       this.audio.previous();
     } else if (this.state.repeatMode === "all" && this.state.queue.length > 1) {
       this.jumpToQueueIndex(this.state.queue.length - 1);

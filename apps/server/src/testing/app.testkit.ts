@@ -29,6 +29,8 @@ export interface TestAppOptions {
   readonly audioMuseApiToken?: Option.Option<string> | undefined;
   readonly subsonicServiceUser?: Option.Option<string> | undefined;
   readonly subsonicServicePassword?: Option.Option<string> | undefined;
+  readonly acquisitionUrl?: Option.Option<string> | undefined;
+  readonly importUrl?: Option.Option<string> | undefined;
 }
 
 const makeTestConfigLayer = (options: TestAppOptions = {}) =>
@@ -49,6 +51,8 @@ const makeTestConfigLayer = (options: TestAppOptions = {}) =>
     audioMuseApiToken: options.audioMuseApiToken ?? Option.none(),
     subsonicServiceUser: options.subsonicServiceUser ?? Option.none(),
     subsonicServicePassword: options.subsonicServicePassword ?? Option.none(),
+    acquisitionUrl: options.acquisitionUrl ?? Option.none(),
+    importUrl: options.importUrl ?? Option.none(),
   });
 
 const makeMemorySqliteLayer = () =>

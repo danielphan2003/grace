@@ -2,12 +2,13 @@ import type { Track, TrackId } from "@grace/contracts";
 import { Check, X } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player } from "./audio/GracePlayerStore.ts";
+import { scheduleOnDemandSearch } from "./components/ExternalDiscovery.tsx";
 import { Library, filters, sorts, type Filter, type Sort } from "./components/Library.tsx";
 import { Listen, type Layer } from "./components/Listen.tsx";
-import { ListeningStats } from "./components/ListeningStats.tsx";
+import { ListeningStats, loadListeningStats } from "./components/ListeningStats.tsx";
 import { Menu, type MenuAnchor } from "./components/Menu.tsx";
 import { usePalette } from "./components/Palette.ts";
-import { PairMobile } from "./components/PairMobile.tsx";
+import { PairMobile, loadMobileTokens } from "./components/PairMobile.tsx";
 import {
   MemoryComposer,
   OfflinePolicyPicker,
@@ -41,6 +42,21 @@ function readPreference<T extends string>(key: string, values: readonly T[]) {
     return values[0]!;
   }
 }
+function writePreference(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* Private browsing can disable storage. */
+  }
+}
+function syncNavigationSideEffects(next: Navigation): void {
+  const isMobile = getMobileViewportSnapshot();
+  player.setLyricsVisible((!isMobile || next.full) && next.layer === "Lyrics");
+  if (next.tab === "Memories" && !next.group && !next.search && !next.query.trim()) {
+    player.ensureMemoriesLoaded();
+  }
+  scheduleOnDemandSearch(next.query);
+}
 function initialNav(): Navigation {
   return {
     graceV2: true,
@@ -70,9 +86,17 @@ export function App() {
   const activeLayer = !mobile || full ? layer : null;
   const change = (patch: Partial<Navigation>, push = false) => {
     const next = { ...nav, ...patch };
+    if (patch.tab !== undefined) writePreference(filterKey, next.tab);
     if (push) history.pushState(next, "");
     else history.replaceState(next, "");
     setNav(next);
+    setPanel(null);
+    syncNavigationSideEffects(next);
+  };
+  const selectSort = (value: Sort) => {
+    writePreference(sortKey, value);
+    setSort(value);
+    positions.clear();
     setPanel(null);
   };
   const back = () => history.back();
@@ -104,34 +128,27 @@ export function App() {
   const settings = (anchor: MenuAnchor) => setPanel({ kind: "settings", anchor });
   const song = (item: Track, anchor: MenuAnchor, selectable = false) =>
     setPanel({ kind: "song", track: item, anchor, selectable });
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- mirror the active library preferences in localStorage between visits
-  useEffect(() => {
-    try {
-      localStorage.setItem(filterKey, tab);
-      localStorage.setItem(sortKey, sort);
-    } catch {
-      /* Private browsing can disable storage. */
-    }
-  }, [tab, sort]);
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronize layers with the browser's Back and Forward history
   useEffect(() => {
-    history.replaceState(initialNav(), "");
+    const initial = initialNav();
+    history.replaceState(initial, "");
+    syncNavigationSideEffects(initial);
     const pop = (e: PopStateEvent) => {
+      const next = e.state?.graceV2 ? (e.state as Navigation) : initialNav();
       setPanel(null);
-      setNav(e.state?.graceV2 ? e.state : initialNav());
+      setNav(next);
+      syncNavigationSideEffects(next);
     };
     window.addEventListener("popstate", pop);
-    return () => window.removeEventListener("popstate", pop);
+    return () => {
+      window.removeEventListener("popstate", pop);
+      player.setLyricsVisible(false);
+    };
   }, []);
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- give the browser's search field focus when its mobile route opens
   useEffect(() => {
     if (search && !group && !full) input.current?.focus();
   }, [search, group, full]);
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- notify the audio store when remote lyrics and timed cues are needed
-  useEffect(() => {
-    player.setLyricsVisible(activeLayer === "Lyrics");
-    return () => player.setLyricsVisible(false);
-  }, [activeLayer]);
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- route browser keyboard shortcuts around editable controls, modal focus and IME composition sessions
   useEffect(() => {
     const start = () => {
@@ -193,15 +210,6 @@ export function App() {
       window.removeEventListener("keydown", keys);
     };
   }, [nav, panel, activeLayer, full]);
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- auto-dismiss transient status toasts so they do not stay pinned over controls
-  useEffect(() => {
-    const message = state.statusMessage;
-    if (!message || message.endsWith("...")) return;
-    const timer = window.setTimeout(() => {
-      player.dismissStatusMessage();
-    }, 4500);
-    return () => window.clearTimeout(timer);
-  }, [state.statusMessage]);
   const close = () => setPanel(null);
   const status = state.audio.errorMessage || state.statusMessage;
   return (
@@ -300,9 +308,15 @@ export function App() {
           {panel.kind === "settings" ? (
             <Settings
               state={state}
-              pair={() => setPanel({ kind: "pair", anchor: panel.anchor })}
+              pair={() => {
+                loadMobileTokens();
+                setPanel({ kind: "pair", anchor: panel.anchor });
+              }}
               onOfflinePolicy={() => setPanel({ kind: "offline", anchor: panel.anchor })}
-              onStats={() => setPanel({ kind: "stats", anchor: panel.anchor })}
+              onStats={() => {
+                loadListeningStats();
+                setPanel({ kind: "stats", anchor: panel.anchor });
+              }}
             />
           ) : panel.kind === "offline" ? (
             <OfflinePolicyPicker state={state} close={close} />
@@ -333,11 +347,7 @@ export function App() {
                 <button
                   className="menu-item"
                   aria-pressed={sort === value}
-                  onClick={() => {
-                    setSort(value);
-                    positions.clear();
-                    close();
-                  }}
+                  onClick={() => selectSort(value)}
                 >
                   {value}
                   {value === "Newest" || value === "Oldest" ? " first" : ""}

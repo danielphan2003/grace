@@ -1,5 +1,5 @@
 // @effect-diagnostics globalTimers:off -- uses short UI timers for post-seek thumb hold.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { LyricLine, LyricWord, Track } from "@grace/contracts";
 import {
   List,
@@ -41,18 +41,6 @@ export function PlayerSeekBar(props: {
   const [pendingSeekMs, setPendingSeekMs] = useState<number | null>(null);
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- resets scrub/hold state on track change and clears timer on unmount
-  useEffect(() => {
-    setScrubMs(null);
-    setPendingSeekMs(null);
-    return () => {
-      if (holdTimerRef.current !== null) {
-        clearTimeout(holdTimerRef.current);
-        holdTimerRef.current = null;
-      }
-    };
-  }, [props.trackId]);
-
   const settledSeek = pendingSeekMs !== null && Math.abs(clock.positionMs - pendingSeekMs) <= 1_500;
   const effectivePosMs =
     scrubMs ?? (pendingSeekMs !== null && !settledSeek ? pendingSeekMs : clock.positionMs);
@@ -77,7 +65,13 @@ export function PlayerSeekBar(props: {
         enabled={knownDuration}
         valueFormat={`waveform:${props.trackId}:${props.durationMs}`}
         contentDescription="Playback position"
-        onChangeStart={() => props.onScrubActiveChange?.(true)}
+        onChangeStart={() => {
+          if (holdTimerRef.current !== null) {
+            clearTimeout(holdTimerRef.current);
+            holdTimerRef.current = null;
+          }
+          props.onScrubActiveChange?.(true);
+        }}
         onValueChange={(val) => setScrubMs(val)}
         onChangeFinished={(val) => {
           props.onScrubActiveChange?.(false);

@@ -1,0 +1,1793 @@
+// @effect-diagnostics globalTimers:off globalFetch:off globalDate:off nodeBuiltinImport:off -- Pure TypeScript multi-source word- and line-synced lyrics fetcher for grace-acquisition.
+import * as NodeCrypto from "node:crypto";
+import * as NodeZlib from "node:zlib";
+
+export interface LyricsLookupResult {
+  readonly level: "word" | "line" | "plain" | "none";
+  readonly extension: ".ttml" | ".elrc" | ".lrc" | ".txt" | null;
+  readonly content: string | null;
+  readonly source: string | null;
+}
+
+interface ParsedCue {
+  readonly start: number;
+  readonly end: number;
+  word: string;
+}
+
+interface ParsedLine {
+  readonly start: number;
+  end: number;
+  text: string;
+  readonly cues: Array<ParsedCue>;
+}
+
+const UA = "Mozilla/5.0 (X11; Linux x86_64)";
+const AMLL_URL = "https://raw.githubusercontent.com/Steve-xmh/amll-ttml-db/main/ncm-lyrics/";
+const HTTP_TIMEOUT_MS = 8_000;
+
+const VERSIONS = [
+  "live",
+  "remix",
+  "instrumental",
+  "acoustic",
+  "cover",
+  "karaoke",
+  "sped",
+  "slowed",
+  "demo",
+  "inst",
+  "dj",
+  "ver",
+  "japanese",
+  "english",
+  "korean",
+  "chinese",
+  "spanish",
+  "thai",
+  "nightcore",
+  "edit",
+  "mashup",
+] as const;
+
+const CJK_VERSIONS = [
+  "伴奏",
+  "现场",
+  "翻唱",
+  "纯音乐",
+  "片段",
+  "试听",
+  "日语",
+  "英文",
+  "韩语",
+  "中文",
+  "版",
+] as const;
+
+const CJK_RE = /[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/u;
+const HAN_RE = /[\u4e00-\u9fff]/u;
+const TIMESTAMP_LINE_RE = /^\[\d+:\d+(?:[.:]\d+)?\]/mu;
+const CREDIT_RE =
+  /^\s*(作?词|作?曲|词曲|编曲|制作人?|监制|混音|缩混|母带|和声|合声|和音|合唱|吉他|贝斯|鼓|键盘|钢琴|弦乐|录音|人声|配唱|出品|发行|企划|统筹|音乐总监|原唱|bài hát|ca sĩ|sáng tác|nhạc sĩ|lời bài hát|lời|trình bày|thể hiện|hòa âm|phối khí|op|sp|lyrics?|lyricist|written|composed?r?|produced?r?|arranged?r?|mix(?:ed|ing)?|master(?:ed|ing)?|vocals?|recorded|publisher)[\u4e00-\u9fff]{0,3}(?: by)?\s*[:：]/iu;
+const NOTICE_RE =
+  /著作权|未经.*许可|版权|QQ音乐|酷狗|Kugou|\bby\s*[:：]|^[^：]*[A-Za-z][^：]*：|：[^：]*\S\/\S|^[\u4e00-\u9fff]{2,6}[A-Za-z][A-Za-z ]{2,30}[:：]/iu;
+const VOICE_TAG_RE = /^[(（]\s*(?:男|女|合|合唱|男女|男女合)\s*[)）]$/u;
+const SECTION_RE =
+  /^\[(?:intro|verse|pre-?chorus|chorus|post-?chorus|bridge|outro|hook|refrain|interlude|break|instrumental)\b[^\]]*\]$/iu;
+const CUES_RE = /\[\d+:\d+(?:[.:]\d+)?\]|<\d+:\d+(?:[.:]\d+)?>/gu;
+
+// Zero-dependency Mandarin pinyin lookup via ICU zh-CN-u-co-pinyin collation.
+// Each pair is "<first-boundary-hanzi><pinyin>" sorted in ICU pinyin order.
+const PINYIN_COLLATOR = new Intl.Collator("zh-CN-u-co-pinyin", { sensitivity: "base" });
+const PINYIN_ANCHORS: ReadonlyArray<readonly [string, string]> = (
+  "阿a,哎ai,安an,肮ang,凹ao,丷ba,挀bai,扳ban,邦bang,勹bao,卑bei,奔ben,伻beng,屄bi,边bian,灬biao,憋bie,汃bin,冫bing,癶bo,峬bu," +
+  "嚓ca,偲cai,参can,仓cang,撡cao,冊ce,嵾cen,曽ceng,叉cha,芆chai,辿chan,伥chang,抄chao,车che,抻chen,阷cheng,吃chi,充chong,抽chou,出chu,歘chua,揣chuai,巛chuan,刅chuang,吹chui,旾chun,逴chuo,呲ci,匆cong,凑cou,粗cu,汆cuan,崔cui,邨cun,搓cuo," +
+  "咑da,呆dai,丹dan,当dang,刀dao,嘚de,扥den,灯deng,氐di,敁dian,刁diao,爹die,丁ding,丟diu,东dong,吺dou,厾du,耑duan,垖dui,吨dun,多duo," +
+  "妸e,诶ei,奀en,鞥eng,儿er,发fa,帆fan,匚fang,飞fei,分fen,丰feng,覅fiao,仏fo,紑fou,夫fu," +
+  "旮ga,侅gai,甘gan,冈gang,皋gao,戈ge,给gei,根gen,刯geng,工gong,勾gou,估gu,瓜gua,乖guai,关guan,欟guang,归gui,丨gun,呙guo," +
+  "哈ha,咍hai,佄han,夯hang,茠hao,诃he,黒hei,拫hen,亨heng,叿hong,齁hou,乎hu,花hua,怀huai,欢huan,巟huang,灰hui,昏hun,吙huo," +
+  "丌ji,加jia,戋jian,江jiang,艽jiao,阶jie,巾jin,坕jing,冂jiong,丩jiu,凥ju,姢juan,噘jue,军jun," +
+  "咔ka,开kai,刊kan,忼kang,尻kao,匼ke,肎ken,劥keng,空kong,抠kou,扝ku,夸kua,蒯kuai,宽kuan,匡kuang,亏kui,坤kun,扩kuo," +
+  "垃la,来lai,兰lan,啷lang,捞lao,仂le,勒lei,崚leng,哩li,俩lia,奁lian,良liang,撩liao,毟lie,拎lin,伶ling,溜liu,龙long,瞜lou,噜lu,驴lv,娈luan,掠lve,抡lun,啰luo,囖lo," +
+  "呣m,妈ma,埋mai,嫚man,牤mang,猫mao,嚒me,呅mei,椚men,掹meng,咪mi,宀mian,喵miao,乜mie,民min,名ming,谬miu,摸mo,哞mou,毪mu," +
+  "拏na,腉nai,囡nan,囔nang,孬nao,疒ne,娞nei,恁nen,能neng,嗯n,妮ni,拈nian,娘niang,鸟niao,捏nie,囜nin,宁ning,妞niu,农nong,羺nou,奴nu,女nv,奻nuan,疟nve,黁nun,郍nuo," +
+  "喔o,讴ou,妑pa,拍pai,眅pan,乓pang,抛pao,呸pei,喷pen,匉peng,丕pi,囨pian,剽piao,氕pie,姘pin,乒ping,钋po,剖pou,仆pu," +
+  "七qi,掐qia,千qian,呛qiang,悄qiao,苆qie,亲qin,靑qing,卭qiong,丘qiu,区qu,奍quan,缺que,夋qun," +
+  "呥ran,穣rang,娆rao,惹re,人ren,扔reng,日ri,戎rong,厹rou,嶿ru,挼rua,堧ruan,婑rui,瞤run,捼ruo," +
+  "仨sa,毢sai,三san,桒sang,掻sao,閪se,森sen,僧seng,杀sha,筛shai,山shan,伤shang,弰shao,奢she,申shen,升sheng,尸shi,収shou,书shu,刷shua,衰shuai,闩shuan,双shuang,脽shui,吮shun,说shuo,厶si,忪song,凁sou,苏su,狻suan,夊sui,孙sun,唆suo," +
+  "他ta,囼tai,坍tan,汤tang,夲tao,忑te,熥teng,剔ti,天tian,旫tiao,帖tie,厅ting,囲tong,偷tou,凸tu,湍tuan,推tui,吞tun,乇tuo," +
+  "屲wa,歪wai,弯wan,尣wang,危wei,昷wen,翁weng,挝wo,乌wu," +
+  "夕xi,虲xia,仙xian,乡xiang,灱xiao,些xie,忄xin,噷hm,星xing,凶xiong,休xiu,吁xu,吅xuan,削xue,坃xun," +
+  "丫ya,恹yan,央yang,幺yao,倻ye,一yi,囙yin,应ying,哟yo,佣yong,蒏you,込yu,囦yuan,曰yue,晕yun," +
+  "帀za,災zai,兂zan,匨zang,傮zao,则ze,贼zei,怎zen,増zeng,扎zha,夈zhai,枬zhan,张zhang,佋zhao,蜇zhe,贞zhen,凧zheng,之zhi,中zhong,州zhou,朱zhu,抓zhua,跩zhuai,专zhuan,妆zhuang,隹zhui,宒zhun,拙zhuo,乲zi,宗zong,邹zou,租zu,钻zuan,厜zui,尊zun,昨zuo"
+)
+  .split(",")
+  .map((entry) => [entry.slice(0, 1), entry.slice(1)] as const);
+
+const charToPinyin = (ch: string): string => {
+  if (!HAN_RE.test(ch)) return "";
+  let lo = 0;
+  let hi = PINYIN_ANCHORS.length - 1;
+  let ans = "";
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const anchor = PINYIN_ANCHORS[mid]!;
+    if (PINYIN_COLLATOR.compare(anchor[0], ch) <= 0) {
+      ans = anchor[1];
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return ans;
+};
+
+export const pinyinVariants = (text: string): ReadonlySet<string> => {
+  if (!text || !HAN_RE.test(text)) return new Set();
+  const syllables: Array<string> = [];
+  for (const ch of text) {
+    if (HAN_RE.test(ch)) {
+      const py = charToPinyin(ch);
+      if (py.length > 0) syllables.push(py);
+    } else if (/[A-Za-z0-9]/u.test(ch)) {
+      syllables.push(ch.toLowerCase());
+    }
+  }
+  if (syllables.length === 0) return new Set();
+  const variants = new Set<string>([syllables.join("")]);
+  if (syllables.length >= 2 && syllables.length <= 4) {
+    variants.add(syllables.slice(1).join("") + syllables[0]!);
+  }
+  return variants;
+};
+
+const norm = (text: string): string =>
+  (text || "")
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "");
+
+const words = (text: string): Array<string> =>
+  (text || "")
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .match(/[\p{L}\p{N}]+/gu) ?? [];
+
+export const cleanTitle = (rawTitle: string): string => {
+  let title = rawTitle.replace(
+    /\s*[([](?:feat|ft|with|prod|official|explicit|clean|lyric|audio|video|mv|m\/v)[^)\]]*[)\]]/giu,
+    "",
+  );
+  if (CJK_RE.test(title)) {
+    const stripped = title
+      .replace(/\s*[([][^)\]\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]*[)\]]/gu, "")
+      .trim();
+    if (stripped.length > 0) title = stripped;
+  }
+  const beforeFeat = title.split(/\s+(?:feat\.?|ft\.?|featuring)\s+/iu)[0]?.trim() ?? "";
+  return beforeFeat.length > 0 ? beforeFeat : title.trim() || rawTitle;
+};
+
+export const stripCjkSubtitle = (title: string): string => {
+  if (!CJK_RE.test(title)) return title;
+  const match = /\s*[(（[]([^)）\]]+)[)）\]]\s*$/u.exec(title);
+  if (!match) return title;
+  const inner = match[1] ?? "";
+  const lower = inner.toLowerCase();
+  if (CJK_VERSIONS.some((v) => inner.includes(v)) || VERSIONS.some((v) => lower.includes(v))) {
+    return title;
+  }
+  const bare = title.slice(0, match.index).trim();
+  return bare.length > 0 ? bare : title;
+};
+
+const artistMatches = (wantArtist: string, candidate: string): boolean => {
+  const haveArtist = norm(candidate);
+  if (!wantArtist || !haveArtist) return false;
+  if (
+    haveArtist === wantArtist ||
+    (haveArtist.length >= 3 &&
+      wantArtist.length >= 3 &&
+      (wantArtist.includes(haveArtist) || haveArtist.includes(wantArtist)))
+  ) {
+    return true;
+  }
+  if (pinyinVariants(candidate).has(wantArtist)) return true;
+  if (pinyinVariants(wantArtist).has(haveArtist)) return true;
+  return false;
+};
+
+export const sameSong = (
+  name: string,
+  artists: ReadonlyArray<string>,
+  lengthSec: number | null | undefined,
+  title: string,
+  artist: string,
+  seconds: number,
+): 0 | 1 | 2 => {
+  const want = words(title);
+  const have = words(name);
+  if (want.length === 0 || have.length < want.length) return 0;
+  for (let i = 0; i < want.length; i++) {
+    if (have[i] !== want[i]) return 0;
+  }
+  const extra = have.slice(want.length);
+  const extraJoined = extra.join("");
+  for (const w of extra) {
+    if (VERSIONS.some((v) => w.startsWith(v) && !want.includes(v))) return 0;
+  }
+  if (CJK_VERSIONS.some((v) => extraJoined.includes(v) && !title.includes(v))) return 0;
+
+  const off =
+    seconds > 0 && typeof lengthSec === "number" && lengthSec > 0
+      ? Math.abs(lengthSec - seconds)
+      : seconds <= 0
+        ? 0
+        : 99;
+  if (off > 3) return 0;
+
+  const wantArtist = norm(artist);
+  if (wantArtist.length > 0 && artists.some((a) => artistMatches(wantArtist, a))) {
+    return 2;
+  }
+  const bare = words((name || "").replace(/\s*[(（[][^)）\]]*[)）\]]/gu, ""));
+  const exactBare =
+    bare.length === want.length && bare.every((token, index) => token === want[index]);
+  return seconds > 0 && off <= 2 && exactBare ? 1 : 0;
+};
+
+const stamp = (ms: number): string => {
+  const safe = Math.max(0, Math.round(ms));
+  const mins = Math.floor(safe / 60_000);
+  const secs = (safe % 60_000) / 1_000;
+  return `${String(mins).padStart(2, "0")}:${secs.toFixed(2).padStart(5, "0")}`;
+};
+
+const parseStampMs = (mins: string, secs: string): number =>
+  Number.parseInt(mins, 10) * 60_000 +
+  Math.round(Number.parseFloat(secs.replace(":", ".")) * 1_000);
+
+const parseTtmlClockMs = (raw: string | undefined): number => {
+  if (!raw) return 0;
+  const trimmed = raw.trim();
+  if (trimmed.endsWith("ms")) return Math.round(Number.parseFloat(trimmed.slice(0, -2)) || 0);
+  if (trimmed.endsWith("s"))
+    return Math.round((Number.parseFloat(trimmed.slice(0, -1)) || 0) * 1_000);
+  const parts = trimmed.split(":");
+  if (parts.length === 3) {
+    return Math.round(
+      (Number.parseInt(parts[0]!, 10) * 3600 +
+        Number.parseInt(parts[1]!, 10) * 60 +
+        Number.parseFloat(parts[2]!)) *
+        1_000,
+    );
+  }
+  if (parts.length === 2) {
+    return Math.round((Number.parseInt(parts[0]!, 10) * 60 + Number.parseFloat(parts[1]!)) * 1_000);
+  }
+  const numeric = Number.parseFloat(trimmed);
+  return Number.isFinite(numeric) ? Math.round(numeric * 1_000) : 0;
+};
+
+const formatTtmlClock = (ms: number): string => {
+  const safe = Math.max(0, Math.round(ms));
+  const hours = Math.floor(safe / 3_600_000);
+  const mins = Math.floor((safe % 3_600_000) / 60_000);
+  const secs = (safe % 60_000) / 1_000;
+  return `${String(hours).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${secs.toFixed(3).padStart(6, "0")}`;
+};
+
+const decodeXmlEntities = (value: string): string =>
+  value
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'")
+    .replace(/&#(\d+);/gu, (_, n: string) => String.fromCodePoint(Number.parseInt(n, 10)))
+    .replace(/&#x([0-9a-fA-F]+);/gu, (_, h: string) => String.fromCodePoint(Number.parseInt(h, 16)))
+    .replaceAll("&amp;", "&");
+
+const parseSimpleLrc = (text: string): Array<ParsedLine> => {
+  const out: Array<ParsedLine> = [];
+  for (const rawLine of text.split(/\r?\n/u)) {
+    const tagMatches = [...rawLine.matchAll(/\[(\d+):(\d+(?:[.:]\d+)?)\]/gu)];
+    if (tagMatches.length === 0) continue;
+    const body = rawLine.replace(/\[(\d+):(\d+(?:[.:]\d+)?)\]/gu, "").trim();
+    if (!body) continue;
+    for (const tag of tagMatches) {
+      const start = parseStampMs(tag[1]!, tag[2]!);
+      const cues: Array<ParsedCue> = [];
+      const cueMatches = [...body.matchAll(/<(\d+):(\d+(?:[.:]\d+)?)>([^<]*)/gu)];
+      if (cueMatches.length > 0) {
+        for (let i = 0; i < cueMatches.length; i++) {
+          const cur = cueMatches[i]!;
+          const next = cueMatches[i + 1];
+          const wordText = cur[3] ?? "";
+          if (!wordText) continue;
+          const cueStart = parseStampMs(cur[1]!, cur[2]!);
+          const cueEnd = next ? parseStampMs(next[1]!, next[2]!) : cueStart + 400;
+          cues.push({ start: cueStart, end: Math.max(cueStart, cueEnd), word: wordText });
+        }
+      }
+      const plainText = body.replace(/<\d+:\d+(?:[.:]\d+)?>/gu, "").trim();
+      if (plainText.length > 0) {
+        out.push({ start, end: start + 5_000, text: plainText, cues });
+      }
+    }
+  }
+  out.sort((a, b) => a.start - b.start);
+  for (let i = 0; i < out.length; i++) {
+    const line = out[i]!;
+    if (line.cues.length > 0) {
+      line.end = Math.max(...line.cues.map((c) => c.end));
+    } else if (i + 1 < out.length) {
+      line.end = Math.max(line.start + 500, out[i + 1]!.start);
+    }
+  }
+  return out;
+};
+
+const realLines = (text: string | null | undefined): Array<string> =>
+  (text ?? "")
+    .split(/\r?\n/u)
+    .filter(
+      (line) =>
+        line.replace(TIMESTAMP_LINE_RE, "").trim().length > 0 &&
+        !/^\s*(?:\[[^\]]*\])?\s*(?:作词|作曲|编曲|制作|词|曲)\s*[:：]/u.test(line),
+    );
+
+const extractTtmlLines = (xml: string): Array<ParsedLine> => {
+  const out: Array<ParsedLine> = [];
+  const pRe = /<p\b([^>]*)>([\s\S]*?)<\/p>/giu;
+  for (const match of xml.matchAll(pRe)) {
+    const attrs = match[1] ?? "";
+    const beginMatch = /\bbegin="([^"]+)"/iu.exec(attrs);
+    if (!beginMatch) continue;
+    const endMatch = /\bend="([^"]+)"/iu.exec(attrs);
+    const start = parseTtmlClockMs(beginMatch[1]);
+    const end = endMatch ? parseTtmlClockMs(endMatch[1]) : start + 5_000;
+    const inner = (match[2] ?? "")
+      .replace(/<span\b[^>]*ttm:role="x-(?:roman|translation)"[^>]*>[\s\S]*?<\/span>/giu, "")
+      .replace(/<[^>]+>/gu, "");
+    const text = decodeXmlEntities(inner).replace(/\s+/gu, " ").trim();
+    if (text.length > 0) {
+      out.push({ start, end, text, cues: [] });
+    }
+  }
+  return out;
+};
+
+const ttmlHasWordTiming = (xml: string): boolean => {
+  const spanRe = /<span\b([^>]*)>([\s\S]*?)<\/span>/giu;
+  for (const match of xml.matchAll(spanRe)) {
+    const attrs = match[1] ?? "";
+    if (!/\bbegin="[^"]+"/iu.test(attrs) || !/\bend="[^"]+"/iu.test(attrs)) continue;
+    const body = (match[2] ?? "").replace(/<[^>]+>/gu, "").trim();
+    if (body.length > 0) return true;
+  }
+  return false;
+};
+
+const normalizeTtmlClockTimes = (xml: string): string =>
+  xml.replace(/\b(begin|end|dur)="([^"]+)"/giu, (_, attr: string, value: string) => {
+    const ms = parseTtmlClockMs(value);
+    return `${attr}="${formatTtmlClock(ms)}"`;
+  });
+
+// Longest common substring / matching character ratio (difflib-style) for reference agreement.
+const matchingCharRatio = (a: string, b: string, mode: "contained" | "ratio"): number => {
+  if (!a || !b) return 0;
+  const short = a.length <= b.length ? a : b;
+  const long = a.length <= b.length ? b : a;
+  if (mode === "contained" && long.includes(short)) return 1;
+  // Cap length to avoid O(n*m) blowup on full-song plain text comparisons.
+  const maxLen = 1200;
+  const s1 = short.slice(0, maxLen);
+  const s2 = long.slice(0, maxLen);
+  const bGrams = new Map<string, number>();
+  const step = s1.length >= 6 ? 2 : 1;
+  const total = Math.max(1, s1.length - step + 1);
+  for (let i = 0; i <= s2.length - step; i++) {
+    const g = s2.slice(i, i + step);
+    bGrams.set(g, (bGrams.get(g) ?? 0) + 1);
+  }
+  let hits = 0;
+  for (let i = 0; i <= s1.length - step; i++) {
+    const g = s1.slice(i, i + step);
+    const count = bGrams.get(g) ?? 0;
+    if (count > 0) {
+      hits += 1;
+      bGrams.set(g, count - 1);
+    }
+  }
+  if (mode === "contained") return hits / total;
+  return (2 * hits) / (total + Math.max(1, s2.length - step + 1));
+};
+
+type ReferenceLyrics = ReadonlyArray<ParsedLine> | string | null;
+
+const isTimedReference = (ref: ReferenceLyrics): boolean =>
+  Array.isArray(ref) && ref.some((line) => line.start > 0);
+
+const agrees = (lines: ReadonlyArray<ParsedLine>, reference: ReferenceLyrics): boolean | null => {
+  const ours = lines
+    .map((line) => [line.start, norm(line.text)] as const)
+    .filter(([, text]) => text.length > 0);
+  if (!reference || ours.length === 0) return null;
+  if (!Array.isArray(reference) || !isTimedReference(reference)) {
+    const plainRef =
+      typeof reference === "string" ? reference : reference.map((l) => l.text).join("\n");
+    return matchingCharRatio(ours.map(([, t]) => t).join(""), norm(plainRef), "ratio") >= 0.55;
+  }
+  const theirs = reference
+    .map((line) => [line.start, line.end, norm(line.text)] as const)
+    .filter(([, , text]) => text.length > 0);
+  let counted = 0;
+  let hits = 0;
+  const offsets: Array<number> = [];
+  for (const [start, text] of ours) {
+    if (text.length < 4) continue;
+    counted += 1;
+    const found = theirs.filter(
+      ([s, e, t]) =>
+        s - 2_000 <= start && start <= e + 2_000 && matchingCharRatio(text, t, "contained") >= 0.72,
+    );
+    if (found.length > 0) {
+      hits += 1;
+      for (const [s, , t] of found) {
+        if (t.slice(0, 4) === text.slice(0, 4)) offsets.push(start - s);
+      }
+    }
+  }
+  if (counted === 0 || hits < 0.6 * counted) return false;
+  offsets.sort((a, b) => a - b);
+  return offsets.length === 0 || Math.abs(offsets[Math.floor(offsets.length / 2)]!) <= 1_500;
+};
+
+const accept = (
+  lines: ReadonlyArray<ParsedLine> | null,
+  match: 0 | 1 | 2,
+  reference: ReferenceLyrics,
+): ReadonlyArray<ParsedLine> | null => {
+  if (!lines || lines.length === 0 || match === 0) return null;
+  if (match === 1 && !isTimedReference(reference)) return null;
+  const verdict = agrees(lines, reference);
+  return verdict === true || (verdict === null && match === 2) ? lines : null;
+};
+
+const lyricLines = (lines: Array<ParsedLine>, title?: string): Array<ParsedLine> | null => {
+  const out: Array<ParsedLine> = [];
+  const name = norm(title ?? "");
+  for (const line of lines) {
+    const text = line.text.trim();
+    if (
+      norm(text).length === 0 ||
+      CREDIT_RE.test(text) ||
+      NOTICE_RE.test(text) ||
+      VOICE_TAG_RE.test(text) ||
+      line.end - line.start < 100
+    ) {
+      continue;
+    }
+    if (
+      out.length === 0 &&
+      line.start < 15_000 &&
+      (text.includes(" - ") ||
+        (name.length > 0 && text.includes("-") && norm(text.split("-")[0]!).startsWith(name)))
+    ) {
+      continue;
+    }
+    if (out.length === 0 && line.start < 5_000 && name.length > 0 && norm(text) === name) {
+      continue;
+    }
+    out.push(line);
+  }
+  return out.length >= 5 && out.some((l) => l.cues.length > 0) ? out : null;
+};
+
+const finishLines = (lines: Array<ParsedLine>, title?: string): Array<ParsedLine> | null => {
+  lines.sort((a, b) => a.start - b.start);
+  for (const line of lines) {
+    line.end = line.cues.length > 0 ? Math.max(...line.cues.map((c) => c.end)) : line.start + 5_000;
+    line.text = line.text.replace(/\s+/gu, " ").trim();
+  }
+  return lyricLines(lines, title);
+};
+
+const toElrc = (lines: ReadonlyArray<ParsedLine>): string =>
+  `${lines
+    .map((line) => {
+      const body = line.cues.map((c) => `<${stamp(c.start)}>${c.word}`).join("");
+      return `[${stamp(line.start)}]${body}<${stamp(line.end)}>`;
+    })
+    .join("\n")}\n`;
+
+const HOMOGLYPHS: Readonly<Record<string, string>> = {
+  а: "a",
+  е: "e",
+  о: "o",
+  р: "p",
+  с: "c",
+  у: "y",
+  х: "x",
+  і: "i",
+  ѕ: "s",
+  ј: "j",
+  А: "A",
+  В: "B",
+  Е: "E",
+  К: "K",
+  М: "M",
+  Н: "H",
+  О: "O",
+  Р: "P",
+  С: "C",
+  Т: "T",
+  Х: "X",
+};
+
+const replaceHomoglyphs = (value: string): string =>
+  value.replace(/[аеорсухіѕјАВЕКМНОРСТХ]/gu, (ch) => HOMOGLYPHS[ch] ?? ch);
+
+export const unwatermark = (input: string): string => {
+  let text = input.replace(
+    /([A-Za-z])(?:<[\d:.]+>)? ?<[\d:.]+>([аеорсухіѕј])(?=[\s<,.!?]|$)/gmu,
+    "$1$2",
+  );
+  text = text.replace(/[A-Za-z\u0400-\u04ff']+/gu, (token) =>
+    /[A-Za-z]/u.test(token) ? replaceHomoglyphs(token) : token,
+  );
+  text = text.replace(
+    /(?<=[A-Za-z]<\/span>)(<span[^>]*>)([аеорсухіѕјА-Я])(?=<\/span>)|(<span[^>]*>)([аеорсухіѕј])(?=<\/span><span[^>]*>[A-Za-z])/gu,
+    (_, openA?: string, chA?: string, openB?: string, chB?: string) =>
+      `${openA ?? openB ?? ""}${replaceHomoglyphs(chA ?? chB ?? "")}`,
+  );
+  return text
+    .split(/(?<=\n)/u)
+    .filter((line) => !SECTION_RE.test(line.replace(CUES_RE, "").trim()))
+    .join("");
+};
+
+const SWEARS = [
+  "fuck",
+  "fucks",
+  "fucked",
+  "fucker",
+  "fuckers",
+  "fucking",
+  "fuckin'",
+  "motherfucker",
+  "motherfuckers",
+  "motherfucking",
+  "motherfuckin'",
+  "shit",
+  "shits",
+  "shitty",
+  "bullshit",
+  "bitch",
+  "bitches",
+  "bitchin'",
+  "damn",
+  "goddamn",
+  "dick",
+  "dicks",
+  "cock",
+  "pussy",
+  "ass",
+  "asshole",
+  "bastard",
+  "hell",
+  "nigga",
+  "niggas",
+  "hoe",
+  "hoes",
+  "whore",
+  "slut",
+  "piss",
+  "pissed",
+  "crap",
+  "cunt",
+] as const;
+
+const IN_WORD_SRC = String.raw`(?:<\d+:\d+(?:[.:]\d+)?>|<\/span><span\b[^>]*>)`;
+const HIDDEN_RE = new RegExp(
+  String.raw`[\p{L}\p{N}'’*](?:[\p{L}\p{N}'’*]|${IN_WORD_SRC}(?=[\p{L}\p{N}'’*]))*`,
+  "gu",
+);
+const IN_WORD_RE = new RegExp(IN_WORD_SRC, "gu");
+const IN_WORD_SPLIT_RE = new RegExp(`(${IN_WORD_SRC})`, "u");
+const STAMP_RE = /[[<](\d+):(\d+(?:[.:]\d+)?)[\]>]|\bbegin="([^"]+)"/gu;
+const JOIN_RE = new RegExp(
+  String.raw`(?<=[A-Za-z\u00c0-\u024f'])(<\d+:\d+[.:]\d+>|<\/span><span\b[^>]*>)(?=[A-Za-z\u00c0-\u024f])`,
+  "gu",
+);
+
+const collectStamps = (text: string): Array<readonly [number, number]> => {
+  const out: Array<readonly [number, number]> = [];
+  for (const m of text.matchAll(STAMP_RE)) {
+    const ms = m[3] ? parseTtmlClockMs(m[3]) : parseStampMs(m[1]!, m[2]!);
+    out.push([m.index ?? 0, ms]);
+  }
+  return out;
+};
+
+const escapeRegex = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+
+const fillHiddenSpan = (span: string, fit: string): string => {
+  const pieces = span.split(IN_WORD_SPLIT_RE);
+  const chars = pieces.filter((_, i) => i % 2 === 0).join("");
+  if (chars.length === fit.length) {
+    let idx = 0;
+    return pieces
+      .map((piece, i) => {
+        if (i % 2 === 1) return piece;
+        let rebuilt = "";
+        for (const ch of piece) {
+          rebuilt += ch === "*" ? (fit[idx] ?? ch) : ch;
+          idx += 1;
+        }
+        return rebuilt;
+      })
+      .join("");
+  }
+  const firstTextIdx = pieces.findIndex((p, i) => i % 2 === 0 && p.length > 0);
+  return pieces.map((piece, i) => (i === firstTextIdx ? fit : i % 2 === 1 ? piece : "")).join("");
+};
+
+const uncensor = (text: string, reference: ReferenceLyrics): string => {
+  const matches = [...text.matchAll(HIDDEN_RE)].filter((m) => {
+    const raw = m[0];
+    if (!raw.includes("*")) return false;
+    const plain = raw.replace(IN_WORD_RE, "");
+    return /\p{L}/u.test(plain) || (plain.match(/\*/gu)?.length ?? 0) >= 2;
+  });
+  if (matches.length === 0) return text;
+  const stamps = collectStamps(text);
+  const timed = isTimedReference(reference);
+  const tokens = (chunk: string): Array<string> =>
+    chunk
+      .replace(/<[^>]*>|\[[^\]]*\]/gu, " ")
+      .replaceAll("’", "'")
+      .match(/[\p{L}\p{N}']+/gu) ?? [];
+
+  let out = "";
+  let last = 0;
+  for (const m of matches) {
+    const startPos = m.index ?? 0;
+    const word = m[0].replace(IN_WORD_RE, "").replaceAll("’", "'");
+    if (!/\p{L}/u.test(word) && !reference) continue;
+    let ms: number | null = null;
+    for (const [pos, t] of stamps) {
+      if (pos < startPos) ms = t;
+      else break;
+    }
+    let near = "";
+    let chunk = "";
+    if (reference) {
+      if (timed && Array.isArray(reference) && ms !== null) {
+        near = reference
+          .filter((l) => l.start - 2_000 <= ms! && ms! <= l.end + 2_000)
+          .map((l) => l.text)
+          .join(" ");
+        const shown = stamps.filter(([, t]) => Math.abs(t - ms!) <= 3_000).map(([p]) => p);
+        if (shown.length > 0) {
+          chunk = text.slice(shown[0]!, Math.max(shown.at(-1)!, startPos + m[0].length) + 80);
+        }
+      } else {
+        near = typeof reference === "string" ? reference : reference.map((l) => l.text).join("\n");
+      }
+    }
+    const seen = new Set(tokens(chunk).map((t) => t.toLowerCase()));
+    const parts = word.split(/(\*+)/u).filter((p) => p.length > 0);
+    const exactSrc = parts
+      .map((p) => (p.startsWith("*") ? `[\\p{L}]{${p.length}}` : escapeRegex(p)))
+      .join("");
+    const looseSrc = parts.map((p) => (p.startsWith("*") ? "[\\p{L}]+" : escapeRegex(p))).join("");
+    const droppedGSrc = exactSrc.replace(/in(?:g|')$/u, "in['g]");
+    let fits = new Map<string, string>();
+    for (const src of [exactSrc, looseSrc, droppedGSrc]) {
+      const re = new RegExp(`^${src}$`, "iu");
+      fits = new Map();
+      for (const tok of tokens(near)) {
+        const key = tok.toLowerCase();
+        if (!seen.has(key) && re.test(tok)) fits.set(key, tok);
+      }
+      if (fits.size > 0) break;
+    }
+    if (fits.size !== 1 && /\p{L}/u.test(word)) {
+      for (const src of [exactSrc, droppedGSrc]) {
+        const re = new RegExp(`^${src}$`, "iu");
+        const swear = SWEARS.find((w) => re.test(w));
+        if (swear !== undefined) {
+          fits = new Map([[swear, swear]]);
+          break;
+        }
+      }
+    }
+    if (fits.size !== 1) continue;
+    let fit = [...fits.values()][0]!;
+    if (fit.length !== word.length && /^[A-Z]/u.test(word)) {
+      fit = fit[0]!.toUpperCase() + fit.slice(1);
+    }
+    out += text.slice(last, startPos) + fillHiddenSpan(m[0], fit);
+    last = startPos + m[0].length;
+  }
+  return out + text.slice(last);
+};
+
+const fixSpaces = (text: string, reference: ReferenceLyrics): string => {
+  const joins = [...text.matchAll(JOIN_RE)];
+  if (joins.length === 0 || !reference) return text;
+  const stamps = collectStamps(text);
+  const timed = isTimedReference(reference);
+  let out = "";
+  let last = 0;
+  for (const m of joins) {
+    const pos = m.index ?? 0;
+    const left = /[A-Za-z\u00c0-\u024f']+$/u.exec(text.slice(0, pos));
+    const right = /^[A-Za-z\u00c0-\u024f']+/u.exec(text.slice(pos + m[0].length));
+    if (!left || !right) continue;
+    let ms: number | null = null;
+    for (const [p, t] of stamps) {
+      if (p < pos) ms = t;
+      else break;
+    }
+    const near =
+      timed && Array.isArray(reference) && ms !== null
+        ? reference
+            .filter((l) => l.start - 2_000 <= ms! && ms! <= l.end + 2_000)
+            .map((l) => l.text)
+            .join(" ")
+        : typeof reference === "string"
+          ? reference
+          : reference.map((l) => l.text).join("\n");
+    const seen = (near.replaceAll("’", "'").match(/[A-Za-z\u00c0-\u024f']+/gu) ?? []).map((w) =>
+      w.toLowerCase(),
+    );
+    const a = left[0].toLowerCase();
+    const b = right[0].toLowerCase();
+    if (seen.includes(a + b)) continue;
+    let adjacent = false;
+    for (let i = 0; i + 1 < seen.length; i++) {
+      if (seen[i] === a && seen[i + 1] === b) {
+        adjacent = true;
+        break;
+      }
+    }
+    if (!adjacent) continue;
+    const at = pos + (m[1]!.startsWith("</span>") ? "</span>".length : 0);
+    out += `${text.slice(last, at)} `;
+    last = at;
+  }
+  return out + text.slice(last);
+};
+
+const repair = (text: string, reference: ReferenceLyrics): string =>
+  unwatermark(fixSpaces(uncensor(text, reference), reference));
+
+const fetchBuffer = async (
+  url: string,
+  options?: {
+    readonly method?: string;
+    readonly headers?: Readonly<Record<string, string>>;
+    readonly body?: string | Uint8Array;
+    readonly timeoutMs?: number;
+  },
+): Promise<{ readonly status: number; readonly data: Buffer; readonly headers: Headers }> => {
+  const response = await fetch(url, {
+    method: options?.method ?? "GET",
+    headers: { "user-agent": UA, ...options?.headers },
+    ...(options?.body === undefined ? {} : { body: options.body }),
+    signal: AbortSignal.timeout(options?.timeoutMs ?? HTTP_TIMEOUT_MS),
+  });
+  const data = Buffer.from(await response.arrayBuffer());
+  return { status: response.status, data, headers: response.headers };
+};
+
+const fetchJson = async <T>(
+  url: string,
+  options?: {
+    readonly method?: string;
+    readonly headers?: Readonly<Record<string, string>>;
+    readonly body?: string;
+    readonly timeoutMs?: number;
+  },
+): Promise<T | null> => {
+  const res = await fetchBuffer(url, options);
+  if (res.status < 200 || res.status >= 300) return null;
+  const raw =
+    res.data[0] === 0x1f && res.data[1] === 0x8b ? NodeZlib.gunzipSync(res.data) : res.data;
+  return JSON.parse(raw.toString("utf8")) as T;
+};
+
+// NetEase + AMLL TTML DB
+
+interface NeteasePayload {
+  readonly pureMusic?: boolean;
+  readonly lrc?: { readonly lyric?: string };
+  readonly yrc?: { readonly lyric?: string };
+}
+
+const findNeteaseSongId = async (
+  artist: string,
+  title: string,
+  seconds: number,
+): Promise<number | null> => {
+  const body = new URLSearchParams({ s: `${artist} ${title}`, type: "1", limit: "10" }).toString();
+  const payload = await fetchJson<{
+    readonly result?: {
+      readonly songs?: ReadonlyArray<{
+        readonly id?: number;
+        readonly name?: string;
+        readonly duration?: number;
+        readonly artists?: ReadonlyArray<{ readonly name?: string }>;
+      }>;
+    };
+  }>("https://music.163.com/api/search/get", {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      referer: "https://music.163.com/",
+    },
+    body,
+  });
+  const songs = payload?.result?.songs ?? [];
+  const want = words(title);
+  const who = new Set(words(artist));
+  let best: { readonly extraLen: number; readonly off: number; readonly id: number } | null = null;
+  for (const song of songs) {
+    if (typeof song.id !== "number") continue;
+    const name = words(song.name ?? "");
+    if (want.length === 0 || name.length < want.length) continue;
+    let prefixMatch = true;
+    for (let i = 0; i < want.length; i++) {
+      if (name[i] !== want[i]) {
+        prefixMatch = false;
+        break;
+      }
+    }
+    if (!prefixMatch) continue;
+    const extra = name.slice(want.length);
+    if (extra.some((w) => VERSIONS.some((v) => w === v && !want.includes(v)))) continue;
+    const off = seconds > 0 ? Math.abs((song.duration ?? 0) / 1000 - seconds) : 0;
+    if (off > 4) continue;
+    const artistNames = (song.artists ?? []).map((a) => a.name ?? "");
+    const named =
+      words(artistNames.join(" ")).some((w) => who.has(w)) ||
+      artistNames.some((a) => artistMatches(norm(artist), a));
+    if (!named && !(seconds > 0 && off <= 2 && extra.length === 0)) continue;
+    if (
+      best === null ||
+      extra.length < best.extraLen ||
+      (extra.length === best.extraLen && off < best.off)
+    ) {
+      best = { extraLen: extra.length, off, id: song.id };
+    }
+  }
+  return best?.id ?? null;
+};
+
+const yrcToElrc = (yrc: string): string | null => {
+  const out: Array<string> = [];
+  for (const line of yrc.split(/\r?\n/u)) {
+    const head = /^\[(\d+),(\d+)\]/u.exec(line);
+    if (!head) continue;
+    const cues = [...line.slice(head[0].length).matchAll(/\((\d+),(\d+),\d+\)([^(]*)/gu)];
+    if (cues.length === 0) continue;
+    const text = cues.map((c) => `<${stamp(Number.parseInt(c[1]!, 10))}>${c[3] ?? ""}`).join("");
+    const last = cues.at(-1)!;
+    const end = Number.parseInt(last[1]!, 10) + Number.parseInt(last[2]!, 10);
+    out.push(`[${stamp(Number.parseInt(head[1]!, 10))}]${text}<${stamp(end)}>`);
+  }
+  return out.length >= 5 ? `${out.join("\n")}\n` : null;
+};
+
+// LRCLIB
+
+const fetchLrclib = async (
+  artist: string,
+  title: string,
+  album: string,
+  seconds: number,
+): Promise<{ readonly synced: string | null; readonly plain: string | null }> => {
+  if (seconds > 0) {
+    const exactUrl = `https://lrclib.net/api/get?${new URLSearchParams({
+      artist_name: artist,
+      track_name: title,
+      album_name: album,
+      duration: String(Math.round(seconds)),
+    }).toString()}`;
+    const exact = await fetchJson<{
+      readonly syncedLyrics?: string | null;
+      readonly plainLyrics?: string | null;
+    }>(exactUrl);
+    if (exact && (exact.syncedLyrics || exact.plainLyrics)) {
+      return { synced: exact.syncedLyrics ?? null, plain: exact.plainLyrics ?? null };
+    }
+  }
+  const searchUrl = `https://lrclib.net/api/search?${new URLSearchParams({
+    artist_name: artist,
+    track_name: title,
+  }).toString()}`;
+  const hits =
+    (await fetchJson<
+      ReadonlyArray<{
+        readonly trackName?: string;
+        readonly artistName?: string;
+        readonly duration?: number;
+        readonly instrumental?: boolean;
+        readonly syncedLyrics?: string | null;
+        readonly plainLyrics?: string | null;
+      }>
+    >(searchUrl)) ?? [];
+  const want = words(title);
+  const who = new Set(words(artist));
+  const good = hits.filter((h) => {
+    const name = words(h.trackName ?? "");
+    if (want.length === 0 || name.length < want.length) return false;
+    for (let i = 0; i < want.length; i++) if (name[i] !== want[i]) return false;
+    const hasArtist =
+      words(h.artistName ?? "").some((w) => who.has(w)) ||
+      artistMatches(norm(artist), h.artistName ?? "");
+    if (!hasArtist || h.instrumental) return false;
+    return seconds <= 0 || Math.abs((h.duration ?? 0) - seconds) <= 3;
+  });
+  good.sort((a, b) => {
+    const aSync = a.syncedLyrics ? 0 : 1;
+    const bSync = b.syncedLyrics ? 0 : 1;
+    if (aSync !== bSync) return aSync - bSync;
+    return Math.abs((a.duration ?? 0) - seconds) - Math.abs((b.duration ?? 0) - seconds);
+  });
+  const top = good[0];
+  return { synced: top?.syncedLyrics ?? null, plain: top?.plainLyrics ?? null };
+};
+
+// Unison & Better Lyrics (Word/Syllable TTML)
+
+const fetchUnison = async (
+  artist: string,
+  title: string,
+  seconds: number,
+  reference: ReferenceLyrics,
+  isrc?: string,
+): Promise<string | null> => {
+  const queries: Array<Record<string, string>> = [];
+  if (isrc) queries.push({ isrc });
+  queries.push({ song: title, artist });
+  for (const query of queries) {
+    const answer = await fetchJson<{
+      readonly success?: boolean;
+      readonly data?: {
+        readonly format?: string;
+        readonly syncType?: string;
+        readonly lyrics?: string;
+        readonly song?: string;
+        readonly artist?: string;
+      };
+    }>(`https://unison.betterlyrics.org/lyrics?${new URLSearchParams(query).toString()}`);
+    const data = answer?.success ? answer.data : undefined;
+    if (!data || data.format !== "ttml" || data.syncType !== "richsync" || !data.lyrics) continue;
+    const text = data.lyrics;
+    if (!/\bitunes:timing="Word"/iu.test(text) && !ttmlHasWordTiming(text)) continue;
+    const durMatch = /<body\b[^>]*\bdur="([^"]+)"/iu.exec(text);
+    const lengthSec = durMatch ? parseTtmlClockMs(durMatch[1]) / 1_000 : null;
+    if (seconds > 0 && lengthSec !== null && Math.abs(lengthSec - seconds) > 3) continue;
+    const match: 0 | 1 | 2 =
+      "isrc" in query
+        ? 2
+        : sameSong(data.song ?? "", [data.artist ?? ""], lengthSec, title, artist, seconds);
+    if (accept(extractTtmlLines(text), match, reference)) {
+      return normalizeTtmlClockTimes(text);
+    }
+  }
+  return null;
+};
+
+let lastBetterLyricsAtMs = 0;
+
+const fetchBetterLyrics = async (
+  artist: string,
+  title: string,
+  album: string,
+  seconds: number,
+  reference: ReferenceLyrics,
+): Promise<string | null> => {
+  if (!isTimedReference(reference) || seconds <= 0) return null;
+  const now = Date.now();
+  const wait = lastBetterLyricsAtMs + 4_000 - now;
+  if (wait > 0 && wait <= 4_000) {
+    await new Promise((resolve) => setTimeout(resolve, wait));
+  }
+  lastBetterLyricsAtMs = Date.now();
+  const answer = await fetchJson<{ readonly ttml?: string }>(
+    `https://api.betterlyrics.org/getLyrics?${new URLSearchParams({
+      s: title,
+      a: artist,
+      al: album,
+      d: String(Math.round(seconds)),
+    }).toString()}`,
+  );
+  const text = answer?.ttml ?? "";
+  if (!text) return null;
+  if (!/\bitunes:timing="(?:Word|Syllable)"/iu.test(text)) return null;
+  const durMatch = /<body\b[^>]*\bdur="([^"]+)"/iu.exec(text);
+  const lengthSec = durMatch ? parseTtmlClockMs(durMatch[1]) / 1_000 : null;
+  if (lengthSec === null || Math.abs(lengthSec - seconds) > 3) return null;
+  if (accept(extractTtmlLines(text), 1, reference)) {
+    return normalizeTtmlClockTimes(
+      text.replace(/itunes:timing="Syllable"/iu, 'itunes:timing="Word"'),
+    );
+  }
+  return null;
+};
+
+// Kugou KRC (XOR + zlib, word-timed)
+
+const KRC_KEY = Buffer.from([
+  0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69,
+]);
+
+export const decryptKrc = (raw: Buffer): string => {
+  const xored = Buffer.allocUnsafe(Math.max(0, raw.length - 4));
+  for (let i = 4; i < raw.length; i++) {
+    xored[i - 4] = raw[i]! ^ KRC_KEY[(i - 4) % 16]!;
+  }
+  return NodeZlib.inflateSync(xored).toString("utf8");
+};
+
+const parseKrc = (text: string): Array<ParsedLine> => {
+  const lines: Array<ParsedLine> = [];
+  for (const raw of text.split(/\r?\n/u)) {
+    const head = /^\[(\d+),(\d+)\]/u.exec(raw);
+    if (!head) continue;
+    const start = Number.parseInt(head[1]!, 10);
+    const cues: Array<ParsedCue> = [];
+    for (const m of raw.slice(head[0].length).matchAll(/<(\d+),(\d+),\d+>([^<]*)/gu)) {
+      const word = m[3] ?? "";
+      if (!word) continue;
+      const offset = Number.parseInt(m[1]!, 10);
+      const dur = Number.parseInt(m[2]!, 10);
+      cues.push({ start: start + offset, end: start + offset + dur, word });
+    }
+    if (cues.length > 0) {
+      lines.push({ start, end: 0, text: cues.map((c) => c.word).join(""), cues });
+    }
+  }
+  return lines;
+};
+
+const fetchKugou = async (
+  artist: string,
+  title: string,
+  seconds: number,
+  reference: ReferenceLyrics,
+): Promise<ReadonlyArray<ParsedLine> | null> => {
+  const found = await fetchJson<{
+    readonly data?: {
+      readonly info?: ReadonlyArray<{
+        readonly songname?: string;
+        readonly singername?: string;
+        readonly duration?: number;
+        readonly hash?: string;
+      }>;
+    };
+  }>(
+    `http://mobilecdn.kugou.com/api/v3/search/song?${new URLSearchParams({
+      format: "json",
+      keyword: `${artist} ${title}`,
+      page: "1",
+      pagesize: "10",
+      showtype: "1",
+    }).toString()}`,
+  );
+  for (const song of (found?.data?.info ?? []).slice(0, 10)) {
+    if (!song.hash || !song.duration) continue;
+    const match = sameSong(
+      song.songname ?? "",
+      (song.singername ?? "").split(/、|, /u),
+      song.duration,
+      title,
+      artist,
+      seconds,
+    );
+    if (match === 0) continue;
+    const candResp = await fetchJson<{
+      readonly candidates?: ReadonlyArray<{
+        readonly id?: string;
+        readonly accesskey?: string;
+        readonly song?: string;
+        readonly singer?: string;
+        readonly duration?: number;
+      }>;
+    }>(
+      `https://krcs.kugou.com/search?${new URLSearchParams({
+        ver: "1",
+        man: "yes",
+        client: "mobi",
+        keyword: "",
+        duration: String(song.duration * 1000),
+        hash: song.hash,
+        album_audio_id: "",
+      }).toString()}`,
+    );
+    for (const cand of (candResp?.candidates ?? []).slice(0, 2)) {
+      if (!cand.id || !cand.accesskey) continue;
+      const cmatch = sameSong(
+        cand.song || song.songname || "",
+        [cand.singer ?? ""],
+        (cand.duration ?? 0) / 1000,
+        title,
+        artist,
+        seconds,
+      );
+      if (cmatch === 0) continue;
+      const body = await fetchJson<{ readonly content?: string }>(
+        `https://lyrics.kugou.com/download?${new URLSearchParams({
+          ver: "1",
+          client: "pc",
+          id: cand.id,
+          accesskey: cand.accesskey,
+          fmt: "krc",
+          charset: "utf8",
+        }).toString()}`,
+      );
+      if (!body?.content) continue;
+      const decrypted = decryptKrc(Buffer.from(body.content, "base64"));
+      const lines = accept(
+        finishLines(parseKrc(decrypted), title),
+        Math.min(match, cmatch) as 0 | 1 | 2,
+        reference,
+      );
+      if (lines) return lines;
+    }
+  }
+  return null;
+};
+
+// QQ Music QRC (custom Triple DES + zlib, word-timed)
+
+const QRC_KEY = Buffer.from("!@#)(*$%123ZXC!@!@#)(NHL", "ascii");
+const IP = [
+  58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6, 64,
+  56, 48, 40, 32, 24, 16, 8, 57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61, 53,
+  45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
+];
+const FP = [
+  40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31, 38, 6, 46, 14, 54, 22, 62, 30, 37,
+  5, 45, 13, 53, 21, 61, 29, 36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27, 34, 2,
+  42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
+];
+const E_TBL = [
+  32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17, 16, 17, 18, 19,
+  20, 21, 20, 21, 22, 23, 24, 25, 24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
+];
+const P_TBL = [
+  16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10, 2, 8, 24, 14, 32, 27, 3, 9, 19, 13,
+  30, 6, 22, 11, 4, 25,
+];
+const PC1 = [
+  57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60,
+  52, 44, 36, 63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29, 21,
+  13, 5, 28, 20, 12, 4,
+];
+const PC2 = [
+  14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2, 41, 52,
+  31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
+];
+const SHIFTS = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1];
+const S_BOXES = [
+  "14 4 13 1 2 15 11 8 3 10 6 12 5 9 0 7 0 15 7 4 14 2 13 1 10 6 12 11 9 5 3 8 4 1 14 8 13 6 2 11 15 12 9 7 3 10 5 0 15 12 8 2 4 9 1 7 5 11 3 14 10 0 6 13",
+  "15 1 8 14 6 11 3 4 9 7 2 13 12 0 5 10 3 13 4 7 15 2 8 15 12 0 1 10 6 9 11 5 0 14 7 11 10 4 13 1 5 8 12 6 9 3 2 15 13 8 10 1 3 15 4 2 11 6 7 12 0 5 14 9",
+  "10 0 9 14 6 3 15 5 1 13 12 7 11 4 2 8 13 7 0 9 3 4 6 10 2 8 5 14 12 11 15 1 13 6 4 9 8 15 3 0 11 1 2 12 5 10 14 7 1 10 13 0 6 9 8 7 4 15 14 3 11 5 2 12",
+  "7 13 14 3 0 6 9 10 1 2 8 5 11 12 4 15 13 8 11 5 6 15 0 3 4 7 2 12 1 10 14 9 10 6 9 0 12 11 7 13 15 1 3 14 5 2 8 4 3 15 0 6 10 10 13 8 9 4 5 11 12 7 2 14",
+  "2 12 4 1 7 10 11 6 8 5 3 15 13 0 14 9 14 11 2 12 4 7 13 1 5 0 15 10 3 9 8 6 4 2 1 11 10 13 7 8 15 9 12 5 6 3 0 14 11 8 12 7 1 14 2 13 6 15 0 9 10 4 5 3",
+  "12 1 10 15 9 2 6 8 0 13 3 4 14 7 5 11 10 15 4 2 7 12 9 5 6 1 13 14 0 11 3 8 9 14 15 5 2 8 12 3 7 0 4 10 1 13 11 6 4 3 2 12 9 5 15 10 11 14 1 7 6 0 8 13",
+  "4 11 2 14 15 0 8 13 3 12 9 7 5 10 6 1 13 0 11 7 4 9 1 10 14 3 5 12 2 15 8 6 1 4 11 13 12 3 7 14 10 15 6 8 0 5 9 2 6 11 13 8 1 4 10 7 9 5 0 15 14 2 3 12",
+  "13 2 8 4 6 15 11 1 10 9 3 14 5 0 12 7 1 15 13 8 10 3 7 4 12 5 6 11 0 14 9 2 7 11 4 1 9 12 14 2 0 6 10 13 15 3 5 8 2 1 14 7 4 10 8 13 15 12 9 0 3 5 6 11",
+].map((row) => row.split(" ").map((n) => Number.parseInt(n, 10)));
+
+const permuteBig = (value: bigint, table: ReadonlyArray<number>, width: number): bigint => {
+  let out = 0n;
+  for (const pos of table) {
+    out = (out << 1n) | ((value >> BigInt(width - pos)) & 1n);
+  }
+  return out;
+};
+
+const readQrcBlock = (buf: Buffer, offset: number): bigint => {
+  const hi = buf.readUInt32LE(offset);
+  const lo = buf.readUInt32LE(offset + 4);
+  return (BigInt(hi) << 32n) | BigInt(lo);
+};
+
+const writeQrcBlock = (value: bigint, out: Buffer, offset: number): void => {
+  out.writeUInt32LE(Number((value >> 32n) & 0xffffffffn), offset);
+  out.writeUInt32LE(Number(value & 0xffffffffn), offset + 4);
+};
+
+const buildQrcSubkeys = (keyBuf: Buffer, offset: number): Array<bigint> => {
+  const cd = permuteBig(readQrcBlock(keyBuf, offset), PC1, 64);
+  let c = cd >> 28n;
+  let d = cd & 0xfffffffn;
+  const keys: Array<bigint> = [];
+  for (const shift of SHIFTS) {
+    const s = BigInt(shift);
+    c = ((c << s) | (c >> (28n - s))) & 0xfffffffn;
+    d = ((d << s) | (d >> (28n - s))) & 0xfffffffn;
+    let key = permuteBig(c, PC2.slice(0, 24), 28);
+    for (const pos of PC2.slice(24)) {
+      key = (key << 1n) | (((d << 4n) >> BigInt(59 - pos)) & 1n);
+    }
+    keys.push(key);
+  }
+  return keys;
+};
+
+let cachedQrcKeys: readonly [Array<bigint>, Array<bigint>, Array<bigint>] | null = null;
+const getQrcKeys = (): readonly [Array<bigint>, Array<bigint>, Array<bigint>] => {
+  if (cachedQrcKeys === null) {
+    const k1 = buildQrcSubkeys(QRC_KEY, 0);
+    const k2 = buildQrcSubkeys(QRC_KEY, 8);
+    const k3 = buildQrcSubkeys(QRC_KEY, 16);
+    cachedQrcKeys = [[...k3].reverse(), k2, [...k1].reverse()];
+  }
+  return cachedQrcKeys;
+};
+
+const desBlock = (block: bigint, keys: ReadonlyArray<bigint>): bigint => {
+  const value = permuteBig(block, IP, 64);
+  let left = value >> 32n;
+  let right = value & 0xffffffffn;
+  for (const key of keys) {
+    const x = permuteBig(right, E_TBL, 32) ^ key;
+    let s = 0n;
+    for (let i = 0; i < 8; i++) {
+      const six = Number((x >> BigInt(42 - 6 * i)) & 0x3fn);
+      const idx = (six & 0x20) | ((six & 1) << 4) | ((six >> 1) & 0xf);
+      s = (s << 4n) | BigInt(S_BOXES[i]![idx]!);
+    }
+    const nextRight = left ^ permuteBig(s, P_TBL, 32);
+    left = right;
+    right = nextRight;
+  }
+  return permuteBig((right << 32n) | left, FP, 64);
+};
+
+const decryptQrc = (hexText: string): string => {
+  const data = Buffer.from(hexText, "hex");
+  const usable = data.length - (data.length % 8);
+  const out = Buffer.allocUnsafe(usable);
+  const [k3, k2, k1] = getQrcKeys();
+  for (let i = 0; i < usable; i += 8) {
+    let val = readQrcBlock(data, i);
+    val = desBlock(val, k3);
+    val = desBlock(val, k2);
+    val = desBlock(val, k1);
+    writeQrcBlock(val, out, i);
+  }
+  return NodeZlib.inflateSync(out).toString("utf8");
+};
+
+const parseQrc = (text: string): Array<ParsedLine> => {
+  const lines: Array<ParsedLine> = [];
+  for (const raw of text.split(/\r?\n/u)) {
+    const head = /^\s*\[(\d+),(\d+)\]/u.exec(raw);
+    if (!head) continue;
+    const cues: Array<ParsedCue> = [];
+    for (const m of raw
+      .slice(head[0].length)
+      .matchAll(/((?:(?!\(\d+,\d+\)).)*)\((\d+),(\d+)\)/gu)) {
+      const word = m[1] ?? "";
+      if (!word) continue;
+      const start = Number.parseInt(m[2]!, 10);
+      const dur = Number.parseInt(m[3]!, 10);
+      cues.push({ start, end: start + dur, word });
+    }
+    if (cues.length > 0) {
+      lines.push({
+        start: Number.parseInt(head[1]!, 10),
+        end: 0,
+        text: cues.map((c) => c.word).join(""),
+        cues,
+      });
+    }
+  }
+  return lines;
+};
+
+const fetchQq = async (
+  artist: string,
+  title: string,
+  seconds: number,
+  reference: ReferenceLyrics,
+): Promise<ReadonlyArray<ParsedLine> | null> => {
+  const found = await fetchJson<{
+    readonly data?: {
+      readonly song?: {
+        readonly list?: ReadonlyArray<{
+          readonly songid?: number;
+          readonly songname?: string;
+          readonly interval?: number;
+          readonly singer?: ReadonlyArray<{ readonly name?: string }>;
+        }>;
+      };
+    };
+  }>(
+    `https://c.y.qq.com/soso/fcgi-bin/client_search_cp?${new URLSearchParams({
+      format: "json",
+      p: "1",
+      n: "10",
+      w: `${artist} ${title}`,
+    }).toString()}`,
+    { headers: { referer: "https://y.qq.com/" } },
+  );
+  let tried = 0;
+  for (const song of found?.data?.song?.list ?? []) {
+    if (typeof song.songid !== "number") continue;
+    const match = sameSong(
+      song.songname ?? "",
+      (song.singer ?? []).map((s) => s.name ?? ""),
+      song.interval,
+      title,
+      artist,
+      seconds,
+    );
+    if (match === 0 || tried >= 2) continue;
+    tried += 1;
+    const answer = await fetchJson<{
+      readonly req?: { readonly data?: { readonly qrc?: number; readonly lyric?: string } };
+    }>("https://u.y.qq.com/cgi-bin/musicu.fcg", {
+      method: "POST",
+      headers: { referer: "https://y.qq.com/", "content-type": "application/json" },
+      body: JSON.stringify({
+        comm: { ct: "19", cv: "1859", uin: "0" },
+        req: {
+          module: "music.musichallSong.PlayLyricInfo",
+          method: "GetPlayLyricInfo",
+          param: {
+            songID: song.songid,
+            qrc: 1,
+            trans: 0,
+            roma: 0,
+            crypt: 1,
+            type: 0,
+            ct: 19,
+            cv: 1859,
+          },
+        },
+      }),
+    });
+    const data = answer?.req?.data;
+    if (data?.qrc !== 1 || !data.lyric) continue;
+    const content = decryptQrc(data.lyric);
+    const lyricAttr = /LyricContent="([\s\S]*?)"\s*\/>/u.exec(content);
+    const rawQrc = lyricAttr ? decodeXmlEntities(lyricAttr[1]!) : content;
+    const lines = accept(finishLines(parseQrc(rawQrc), title), match, reference);
+    if (lines) return lines;
+  }
+  return null;
+};
+
+// Zing MP3 (Vietnamese word-timed)
+
+const ZING_KEY = "X5BM3w8N7MKozC0B85o4KMlzLZKhV00y";
+const ZING_SECRET = "acOrvUS15XRW2o9JksiK1KgQ6Vbds8ZW";
+const ZING_VERSION = "1.22.4";
+const ZING_SIGNED = new Set(["ctime", "id", "type", "page", "count", "version"]);
+let zingCookieHeader: string | null = null;
+
+const zingApi = async <T>(path: string, params: Record<string, string>): Promise<T | null> => {
+  if (zingCookieHeader === null) {
+    const landing = await fetchBuffer("https://zingmp3.vn/");
+    const setCookies = landing.headers.getSetCookie?.() ?? [];
+    const pairs = setCookies
+      .map((entry) => entry.split(";")[0]?.trim() ?? "")
+      .filter((p) => p.length > 0);
+    zingCookieHeader = pairs.join("; ");
+  }
+  const allParams: Record<string, string> = {
+    ...params,
+    ctime: String(Math.floor(Date.now() / 1_000)),
+    version: ZING_VERSION,
+  };
+  const signedPayload = Object.keys(allParams)
+    .filter((k) => ZING_SIGNED.has(k) && allParams[k] !== "")
+    .sort()
+    .map((k) => `${k}=${allParams[k]!}`)
+    .join("");
+  const sha = NodeCrypto.createHash("sha256").update(signedPayload).digest("hex");
+  allParams.sig = NodeCrypto.createHmac("sha512", ZING_SECRET)
+    .update(path + sha)
+    .digest("hex");
+  allParams.apiKey = ZING_KEY;
+  const answer = await fetchJson<{
+    readonly err?: number;
+    readonly data?: T;
+  }>(`https://zingmp3.vn${path}?${new URLSearchParams(allParams).toString()}`, {
+    headers: zingCookieHeader ? { cookie: zingCookieHeader } : {},
+  });
+  if (!answer || answer.err !== 0) return null;
+  return answer.data ?? null;
+};
+
+const fetchZing = async (
+  artist: string,
+  title: string,
+  seconds: number,
+  reference: ReferenceLyrics,
+): Promise<ReadonlyArray<ParsedLine> | null> => {
+  const found = await zingApi<{
+    readonly items?: ReadonlyArray<{
+      readonly encodeId?: string;
+      readonly title?: string;
+      readonly artistsNames?: string;
+      readonly duration?: number;
+    }>;
+  }>("/api/v2/search", { q: `${artist} ${title}`, type: "song", page: "1", count: "10" });
+  let tried = 0;
+  for (const song of (found?.items ?? []).slice(0, 10)) {
+    if (!song.encodeId) continue;
+    const match = sameSong(
+      song.title ?? "",
+      (song.artistsNames ?? "").split(/,\s*/u),
+      song.duration,
+      title,
+      artist,
+      seconds,
+    );
+    if (match === 0 || tried >= 2) continue;
+    tried += 1;
+    const lyricData = await zingApi<{
+      readonly sentences?: ReadonlyArray<{
+        readonly words?: ReadonlyArray<{
+          readonly startTime?: number;
+          readonly endTime?: number;
+          readonly data?: string;
+        }>;
+      }>;
+    }>("/api/v2/lyric/get/lyric", { id: song.encodeId });
+    const lines: Array<ParsedLine> = [];
+    for (const sentence of lyricData?.sentences ?? []) {
+      const cues: Array<ParsedCue> = (sentence.words ?? [])
+        .filter((w) => typeof w.data === "string" && w.data.trim().length > 0)
+        .map((w) => ({
+          start: w.startTime ?? 0,
+          end: w.endTime ?? 0,
+          word: w.data!,
+        }));
+      for (let i = 0; i + 1 < cues.length; i++) {
+        cues[i]!.word = `${cues[i]!.word.trimEnd()} `;
+      }
+      if (cues.length > 0) {
+        lines.push({
+          start: cues[0]!.start,
+          end: 0,
+          text: cues.map((c) => c.word).join(""),
+          cues,
+        });
+      }
+    }
+    const accepted = accept(finishLines(lines, title), match, reference);
+    if (accepted) return accepted;
+  }
+  return null;
+};
+
+// NhacCuaTui (Vietnamese line-synced LRC, Nuxt + RC4)
+
+const NCT_KEY = Buffer.from("Lyr1cjust4nct", "ascii");
+
+const rc4 = (key: Buffer, data: Buffer): Buffer => {
+  const box = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) box[i] = i;
+  let j = 0;
+  for (let i = 0; i < 256; i++) {
+    j = (j + box[i]! + key[i % key.length]!) & 0xff;
+    const tmp = box[i]!;
+    box[i] = box[j]!;
+    box[j] = tmp;
+  }
+  const out = Buffer.allocUnsafe(data.length);
+  let i = 0;
+  j = 0;
+  for (let k = 0; k < data.length; k++) {
+    i = (i + 1) & 0xff;
+    j = (j + box[i]!) & 0xff;
+    const tmp = box[i]!;
+    box[i] = box[j]!;
+    box[j] = tmp;
+    out[k] = data[k]! ^ box[(box[i]! + box[j]!) & 0xff]!;
+  }
+  return out;
+};
+
+const decodeNuxtData = (html: string): unknown => {
+  const match = /<script[^>]*id="__NUXT_DATA__"[^>]*>([\s\S]*?)<\/script>/u.exec(html);
+  if (!match) return {};
+  const data = JSON.parse(match[1]!) as ReadonlyArray<unknown>;
+  const resolve = (index: unknown, depth = 0): unknown => {
+    if (
+      typeof index !== "number" ||
+      !Number.isInteger(index) ||
+      depth > 14 ||
+      index >= data.length
+    ) {
+      return index;
+    }
+    const item = data[index];
+    if (Array.isArray(item)) {
+      if (item.length > 0 && typeof item[0] === "string") {
+        return item.length > 1 ? resolve(item[1], depth + 1) : null;
+      }
+      return item.map((v) => resolve(v, depth + 1));
+    }
+    if (item !== null && typeof item === "object") {
+      const obj: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(item)) {
+        obj[k] = resolve(v, depth + 1);
+      }
+      return obj;
+    }
+    return item;
+  };
+  return resolve(0);
+};
+
+const walkRecords = (node: unknown, out: Array<Record<string, unknown>>): void => {
+  if (Array.isArray(node)) {
+    for (const item of node) walkRecords(item, out);
+  } else if (node !== null && typeof node === "object") {
+    const rec = node as Record<string, unknown>;
+    out.push(rec);
+    for (const v of Object.values(rec)) walkRecords(v, out);
+  }
+};
+
+const fetchNhacCuaTui = async (
+  artist: string,
+  title: string,
+  seconds: number,
+): Promise<string | null> => {
+  const searchPage = await fetchBuffer(
+    `https://www.nhaccuatui.com/search?${new URLSearchParams({ key: `${artist} ${title}` }).toString()}`,
+  );
+  if (searchPage.status !== 200) return null;
+  const records: Array<Record<string, unknown>> = [];
+  walkRecords(decodeNuxtData(searchPage.data.toString("utf8")), records);
+  const seen = new Set<string>();
+  for (const song of records) {
+    if (
+      typeof song.key !== "string" ||
+      typeof song.name !== "string" ||
+      typeof song.duration !== "number" ||
+      typeof song.artistName !== "string" ||
+      seen.has(song.key)
+    ) {
+      continue;
+    }
+    seen.add(song.key);
+    const match = sameSong(
+      song.name,
+      song.artistName.split(/,\s*/u),
+      song.duration,
+      title,
+      artist,
+      seconds,
+    );
+    if (match !== 2) continue;
+    const detailPage = await fetchBuffer(
+      `https://www.nhaccuatui.com/song/${encodeURIComponent(song.key)}`,
+    );
+    if (detailPage.status !== 200) return null;
+    const detail = decodeNuxtData(detailPage.data.toString("utf8")) as {
+      readonly data?: Record<string, { readonly LyricDetail?: { readonly timedLyric?: unknown } }>;
+    };
+    const timedUrl = detail?.data?.[`dataDetail:${song.key}`]?.LyricDetail?.timedLyric;
+    if (typeof timedUrl !== "string" || !timedUrl.startsWith("https://")) return null;
+    const hexBuf = await fetchBuffer(timedUrl);
+    if (hexBuf.status !== 200) return null;
+    const text = rc4(NCT_KEY, Buffer.from(hexBuf.data.toString("utf8").trim(), "hex")).toString(
+      "utf8",
+    );
+    const cleaned = text
+      .split(/\r?\n/u)
+      .filter((line) => !CREDIT_RE.test(line.replace(/^(?:\[\d+:[\d.:]+\])+/u, "")))
+      .join("\n");
+    return TIMESTAMP_LINE_RE.test(cleaned) ? cleaned : null;
+  }
+  return null;
+};
+
+// Orchestrator
+
+const safeRun = async <T>(fn: () => Promise<T>): Promise<T | null> => {
+  try {
+    return await fn();
+  } catch {
+    return null;
+  }
+};
+
+const lookupBestLyricsOnce = async (
+  artist: string,
+  title: string,
+  album: string,
+  seconds: number,
+  isrc?: string,
+): Promise<LyricsLookupResult> => {
+  const songId = await safeRun(() => findNeteaseSongId(artist, title, seconds));
+  let netease: NeteasePayload = {};
+  if (songId !== null) {
+    netease =
+      (await safeRun(() =>
+        fetchJson<NeteasePayload>(
+          `https://music.163.com/api/song/lyric/v1?id=${songId}&lv=1&yv=1&tv=-1&rv=-1`,
+          { headers: { referer: "https://music.163.com/" } },
+        ),
+      )) ?? {};
+    const amll = await safeRun(async () => {
+      const res = await fetchBuffer(`${AMLL_URL}${songId}.ttml`);
+      if (res.status !== 200) return null;
+      const xml = res.data.toString("utf8");
+      return ttmlHasWordTiming(xml) ? normalizeTtmlClockTimes(xml) : null;
+    });
+    if (amll) {
+      return { level: "word", extension: ".ttml", content: unwatermark(amll), source: "amll" };
+    }
+  }
+
+  const lrcRes = (await safeRun(() => fetchLrclib(artist, title, album, seconds))) ?? {
+    synced: null,
+    plain: null,
+  };
+  const neteaseLrc = netease.pureMusic ? "" : (netease.lrc?.lyric ?? "");
+  let reference: ReferenceLyrics = null;
+  for (const candidate of [lrcRes.synced, neteaseLrc]) {
+    if (candidate && realLines(candidate).length >= 5 && TIMESTAMP_LINE_RE.test(candidate)) {
+      reference = parseSimpleLrc(realLines(candidate).join("\n"));
+      break;
+    }
+  }
+
+  let nctLrc: string | null = null;
+  if (reference === null) {
+    const foundNct = await safeRun(() => fetchNhacCuaTui(artist, title, seconds));
+    if (foundNct && realLines(foundNct).length >= 5) {
+      nctLrc = `${realLines(foundNct).join("\n")}\n`;
+      reference = parseSimpleLrc(nctLrc);
+    }
+  }
+  if (reference === null && lrcRes.plain && realLines(lrcRes.plain).length >= 5) {
+    reference = lrcRes.plain;
+  }
+
+  // Word-timed TTML sources (Unison, Better Lyrics)
+  const unisonXml = await safeRun(() => fetchUnison(artist, title, seconds, reference, isrc));
+  if (unisonXml) {
+    return {
+      level: "word",
+      extension: ".ttml",
+      content: repair(unisonXml, reference),
+      source: "unison",
+    };
+  }
+  const betterXml = await safeRun(() =>
+    fetchBetterLyrics(artist, title, album, seconds, reference),
+  );
+  if (betterXml) {
+    return {
+      level: "word",
+      extension: ".ttml",
+      content: repair(betterXml, reference),
+      source: "betterlyrics",
+    };
+  }
+
+  // NetEase YRC
+  const elrc = yrcToElrc(netease.yrc?.lyric ?? "");
+  if (elrc !== null && agrees(parseSimpleLrc(elrc), reference) !== false) {
+    return {
+      level: "word",
+      extension: ".elrc",
+      content: repair(elrc, reference),
+      source: "netease",
+    };
+  }
+
+  // Word-timed ELRC sources (QQ, Kugou, Zing)
+  const qqLines = await safeRun(() => fetchQq(artist, title, seconds, reference));
+  if (qqLines) {
+    return {
+      level: "word",
+      extension: ".elrc",
+      content: repair(toElrc(qqLines), reference),
+      source: "qq",
+    };
+  }
+  const kugouLines = await safeRun(() => fetchKugou(artist, title, seconds, reference));
+  if (kugouLines) {
+    return {
+      level: "word",
+      extension: ".elrc",
+      content: repair(toElrc(kugouLines), reference),
+      source: "kugou",
+    };
+  }
+  const zingLines = await safeRun(() => fetchZing(artist, title, seconds, reference));
+  if (zingLines) {
+    return {
+      level: "word",
+      extension: ".elrc",
+      content: repair(toElrc(zingLines), reference),
+      source: "zing",
+    };
+  }
+
+  // Line-synced fallbacks
+  if (lrcRes.synced && realLines(lrcRes.synced).length >= 5) {
+    return {
+      level: "line",
+      extension: ".lrc",
+      content: unwatermark(lrcRes.synced),
+      source: "lrclib",
+    };
+  }
+  if (realLines(neteaseLrc).length >= 5 && TIMESTAMP_LINE_RE.test(neteaseLrc)) {
+    return {
+      level: "line",
+      extension: ".lrc",
+      content: unwatermark(`${realLines(neteaseLrc).join("\n")}\n`),
+      source: "netease",
+    };
+  }
+  if (nctLrc) {
+    return {
+      level: "line",
+      extension: ".lrc",
+      content: unwatermark(nctLrc),
+      source: "nhaccuatui",
+    };
+  }
+
+  // Plain fallbacks
+  if (lrcRes.plain && realLines(lrcRes.plain).length >= 5) {
+    return {
+      level: "plain",
+      extension: ".txt",
+      content: unwatermark(lrcRes.plain),
+      source: "lrclib",
+    };
+  }
+  if (realLines(neteaseLrc).length >= 5) {
+    const stripped = realLines(neteaseLrc)
+      .map((line) => line.replace(TIMESTAMP_LINE_RE, "").trim())
+      .join("\n");
+    return {
+      level: "plain",
+      extension: ".txt",
+      content: unwatermark(`${stripped}\n`),
+      source: "netease",
+    };
+  }
+
+  return { level: "none", extension: null, content: null, source: null };
+};
+
+export const lookupBestLyrics = async (
+  artist: string,
+  title: string,
+  album: string,
+  seconds: number,
+  isrc?: string,
+): Promise<LyricsLookupResult> => {
+  const cleaned = cleanTitle(title);
+  const first = await lookupBestLyricsOnce(artist, cleaned, album, seconds, isrc);
+  if (first.level !== "none") return first;
+  const bare = stripCjkSubtitle(cleaned);
+  if (bare !== cleaned) {
+    return lookupBestLyricsOnce(artist, bare, album, seconds, isrc);
+  }
+  return first;
+};

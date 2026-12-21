@@ -4,6 +4,8 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 
+import { type LyricsLookupResult, lookupBestLyrics } from "./LyricsFetcher.ts";
+
 type YoutubeSearchResult = {
   readonly id: string;
   readonly title: string;
@@ -22,13 +24,6 @@ type CatalogSong = {
   readonly artworkUrl?: string;
   readonly artworkThumbUrl?: string;
   readonly releaseYear?: number;
-};
-
-type LyricsLookupResult = {
-  readonly level: string;
-  readonly extension: string | null;
-  readonly content: string | null;
-  readonly source: string | null;
 };
 
 const MAX_QUERY_LENGTH = 200;
@@ -129,8 +124,6 @@ const config = {
   host: process.env.GRACE_ACQUISITION_HOST ?? "127.0.0.1",
   port: Number.parseInt(process.env.GRACE_ACQUISITION_PORT ?? "5031", 10),
   ytDlp: process.env.GRACE_YTDLP_PATH ?? "yt-dlp",
-  pythonPath: process.env.GRACE_PYTHON_PATH ?? "python3",
-  lyricsDir: process.env.GRACE_LYRICS_DIR ?? "",
   soulseekUrl: process.env.GRACE_SLSKR_URL ?? "http://127.0.0.1:5030",
   soulseekToken: process.env.GRACE_SLSKR_TOKEN ?? "",
   downloadsDir: process.env.GRACE_SLSKR_DOWNLOADS_DIR ?? "/downloads/complete",
@@ -1287,33 +1280,6 @@ const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
   return entry;
 };
 
-const lookupLyricsViaLrclib = async (
-  artist: string,
-  title: string,
-  album: string,
-  durationSec: number,
-): Promise<LyricsLookupResult> => {
-  const endpoint = new URL("https://lrclib.net/api/get");
-  endpoint.searchParams.set("artist_name", artist);
-  endpoint.searchParams.set("track_name", title);
-  if (album.length > 0) endpoint.searchParams.set("album_name", album);
-  if (durationSec > 0) endpoint.searchParams.set("duration", String(Math.round(durationSec)));
-  const response = await fetch(endpoint, {
-    headers: { accept: "application/json", "user-agent": "Grace/1.0" },
-    signal: AbortSignal.timeout(6_000),
-    redirect: "error",
-  });
-  if (!response.ok) return { level: "none", extension: null, content: null, source: null };
-  const payload = (await response.json()) as { syncedLyrics?: unknown; plainLyrics?: unknown };
-  if (typeof payload.syncedLyrics === "string" && payload.syncedLyrics.trim().length > 0) {
-    return { level: "line", extension: ".lrc", content: payload.syncedLyrics, source: "lrclib" };
-  }
-  if (typeof payload.plainLyrics === "string" && payload.plainLyrics.trim().length > 0) {
-    return { level: "plain", extension: ".txt", content: payload.plainLyrics, source: "lrclib" };
-  }
-  return { level: "none", extension: null, content: null, source: null };
-};
-
 const lookupLyrics = async (
   artist: string,
   title: string,
@@ -1327,51 +1293,17 @@ const lookupLyrics = async (
     return cached.result;
   }
 
-  let result: LyricsLookupResult;
-  let usedFallback = false;
-  if (config.lyricsDir.length > 0) {
-    try {
-      const output = await runBounded(
-        config.pythonPath,
-        [
-          "-c",
-          "import fetch_lyrics, json, sys; lvl, ext, txt, _, src = fetch_lyrics.best_text(sys.argv[1], fetch_lyrics.clean_title(sys.argv[2]), sys.argv[3], float(sys.argv[4])); print(json.dumps({'level': lvl, 'extension': ext, 'content': txt, 'source': src}))",
-          artist,
-          title,
-          album,
-          String(durationSec),
-        ],
-        20_000,
-        { PYTHONPATH: config.lyricsDir },
-      );
-      const parsed = JSON.parse(output) as Partial<LyricsLookupResult>;
-      result = {
-        level: typeof parsed.level === "string" ? parsed.level : "none",
-        extension: typeof parsed.extension === "string" ? parsed.extension : null,
-        content: typeof parsed.content === "string" ? parsed.content : null,
-        source: typeof parsed.source === "string" ? parsed.source : null,
-      };
-    } catch {
-      usedFallback = true;
-      result = await lookupLyricsViaLrclib(artist, title, album, durationSec).catch(() => ({
-        level: "none",
-        extension: null,
-        content: null,
-        source: null,
-      }));
-    }
-  } else {
-    usedFallback = true;
-    result = await lookupLyricsViaLrclib(artist, title, album, durationSec).catch(() => ({
+  const result = await lookupBestLyrics(artist, title, album, durationSec).catch(
+    (): LyricsLookupResult => ({
       level: "none",
       extension: null,
       content: null,
       source: null,
-    }));
-  }
+    }),
+  );
 
-  // Keep fallback or empty results on a short TTL so transient failures recover quickly.
-  const cacheTtlMs = usedFallback || result.level === "none" ? 60_000 : LYRICS_CACHE_TTL_MS;
+  // Keep empty results on a short TTL so transient failures recover quickly.
+  const cacheTtlMs = result.level === "none" ? 60_000 : LYRICS_CACHE_TTL_MS;
   lyricsCache.set(cacheKey, { result, expiresAt: Date.now() + cacheTtlMs });
   if (lyricsCache.size > 128) {
     const oldest = lyricsCache.keys().next().value;

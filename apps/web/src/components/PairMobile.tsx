@@ -1,6 +1,6 @@
 // @effect-diagnostics globalFetch:off globalDate:off -- Pair mobile calls same-origin /api/tokens and /api/auth/pair endpoints and ticks pairing countdown in browser UI.
 import { Check, Copy, KeyRound, Smartphone, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { pairingQr } from "./pairingQr.ts";
 
 interface SettingRowProps {
@@ -48,8 +48,46 @@ const formatCountdown = (remainingMs: number): string => {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 };
 
+let mobileTokensSnapshot: ReadonlyArray<ApiTokenRecord> = [];
+let tokensController: AbortController | null = null;
+const tokenListeners = new Set<() => void>();
+
+function setMobileTokens(next: ReadonlyArray<ApiTokenRecord>): void {
+  mobileTokensSnapshot = next;
+  for (const listener of tokenListeners) {
+    listener();
+  }
+}
+
+function subscribeMobileTokens(listener: () => void): () => void {
+  tokenListeners.add(listener);
+  return () => {
+    tokenListeners.delete(listener);
+  };
+}
+
+function getMobileTokensSnapshot(): ReadonlyArray<ApiTokenRecord> {
+  return mobileTokensSnapshot;
+}
+
+export function loadMobileTokens(): void {
+  tokensController?.abort();
+  const controller = new AbortController();
+  tokensController = controller;
+  void fetch("/api/tokens", { signal: controller.signal })
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data: { readonly tokens?: ReadonlyArray<ApiTokenRecord> } | null) => {
+      if (!controller.signal.aborted && data !== null && Array.isArray(data.tokens)) {
+        setMobileTokens(data.tokens);
+      }
+    })
+    .catch(() => {
+      // Non-fatal offline.
+    });
+}
+
 export function PairMobile() {
-  const [tokens, setTokens] = useState<ReadonlyArray<ApiTokenRecord>>([]);
+  const tokens = useSyncExternalStore(subscribeMobileTokens, getMobileTokensSnapshot);
   const [label, setLabel] = useState("Android phone");
   const [freshToken, setFreshToken] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<"server" | "pair" | "token" | null>(null);
@@ -64,24 +102,6 @@ export function PairMobile() {
   const [error, setError] = useState<string | null>(null);
 
   const serverUrl = typeof window !== "undefined" ? window.location.origin : "";
-
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- loads revocable mobile API tokens from the Grace server when the Pair mobile section mounts
-  useEffect(() => {
-    let active = true;
-    void fetch("/api/tokens")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { readonly tokens?: ReadonlyArray<ApiTokenRecord> } | null) => {
-        if (active && data !== null && Array.isArray(data.tokens)) {
-          setTokens(data.tokens);
-        }
-      })
-      .catch(() => {
-        // Non-fatal offline.
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronize the pairing deadline with browser visibility.
   useEffect(() => {
@@ -195,14 +215,14 @@ export function PairMobile() {
         readonly createdAtMs: number;
       };
       setFreshToken(created.token);
-      setTokens((prev) => [
+      setMobileTokens([
         {
           id: created.id,
           label: created.label,
           createdAtMs: created.createdAtMs,
           lastUsedAtMs: null,
         },
-        ...prev,
+        ...mobileTokensSnapshot,
       ]);
     } catch {
       setError("Server unreachable.");
@@ -215,7 +235,7 @@ export function PairMobile() {
     try {
       const res = await fetch(`/api/tokens/${encodeURIComponent(id)}`, { method: "DELETE" });
       if (res.ok) {
-        setTokens((prev) => prev.filter((item) => item.id !== id));
+        setMobileTokens(mobileTokensSnapshot.filter((item) => item.id !== id));
         setConfirmRevokeId(null);
       } else {
         setError(`Could not revoke token (${res.status})`);

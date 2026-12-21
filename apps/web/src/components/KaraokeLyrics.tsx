@@ -68,10 +68,6 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
   const hasSyllableParts = !!lyrics?.lines.some((line) =>
     line.words.some((word) => word.parts !== undefined && word.parts.length > 1),
   );
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- request the current track's lyrics from the audio store on demand
-  useEffect(() => {
-    if (track) player.ensureLyricsLoaded();
-  }, [track]);
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- align the active cue with the browser's lyrics viewport until the listener scrolls
   useEffect(() => {
     if (timed && follow)

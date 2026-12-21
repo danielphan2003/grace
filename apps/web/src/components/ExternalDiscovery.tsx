@@ -1,7 +1,7 @@
 // @effect-diagnostics globalFetch:off globalTimers:off -- debounced UI integration with the same-origin Grace On Demand catalog API
 import type { Track, TrackId } from "@grace/contracts";
 import { Ellipsis, Globe, Heart, Music2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import {
   gracePlayerStore as player,
   type GracePlayerState,
@@ -17,47 +17,102 @@ interface Props {
   readonly onSong: (track: Track, trigger: MenuAnchor) => void;
 }
 
-export function ExternalDiscovery({ query, state, onSong }: Props) {
-  const [songs, setSongs] = useState<ReadonlyArray<OnDemandCatalogSong>>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+interface OnDemandSearchSnapshot {
+  readonly query: string;
+  readonly songs: ReadonlyArray<OnDemandCatalogSong>;
+  readonly loading: boolean;
+  readonly error: string | null;
+}
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- Debounce and cancel the remote catalog search while this query is active.
-  useEffect(() => {
-    const trimmed = query.trim();
-    if (trimmed.length < 2) {
-      setSongs([]);
-      setLoading(false);
-      setError(null);
-      return;
+const IDLE_SEARCH_SNAPSHOT: OnDemandSearchSnapshot = {
+  query: "",
+  songs: [],
+  loading: false,
+  error: null,
+};
+
+let searchSnapshot: OnDemandSearchSnapshot = IDLE_SEARCH_SNAPSHOT;
+let searchTimer: ReturnType<typeof setTimeout> | null = null;
+let searchController: AbortController | null = null;
+let searchSeq = 0;
+const searchListeners = new Set<() => void>();
+
+function emitSearch(next: OnDemandSearchSnapshot): void {
+  searchSnapshot = next;
+  for (const listener of searchListeners) {
+    listener();
+  }
+}
+
+function subscribeOnDemandSearch(listener: () => void): () => void {
+  searchListeners.add(listener);
+  return () => {
+    searchListeners.delete(listener);
+  };
+}
+
+function getOnDemandSearchSnapshot(): OnDemandSearchSnapshot {
+  return searchSnapshot;
+}
+
+export function scheduleOnDemandSearch(query: string): void {
+  const trimmed = query.trim();
+  if (searchTimer !== null) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+  searchController?.abort();
+  searchController = null;
+  const seq = ++searchSeq;
+  if (trimmed.length < 2) {
+    if (searchSnapshot !== IDLE_SEARCH_SNAPSHOT) {
+      emitSearch(IDLE_SEARCH_SNAPSHOT);
     }
-    let active = true;
-    setLoading(true);
-    setError(null);
-    const timer = setTimeout(() => {
-      void fetch(`/api/discovery/catalog/search?q=${encodeURIComponent(trimmed)}`)
-        .then(async (response) => {
-          if (!response.ok) throw new Error("On Demand search unavailable");
-          return (await response.json()) as { results?: ReadonlyArray<OnDemandCatalogSong> };
-        })
-        .then((payload) => {
-          if (active) setSongs(payload.results ?? []);
-        })
-        .catch(() => {
-          if (active) {
-            setSongs([]);
-            setError("On Demand search is unavailable right now.");
-          }
-        })
-        .finally(() => {
-          if (active) setLoading(false);
+    return;
+  }
+  emitSearch({
+    query: trimmed,
+    songs: searchSnapshot.query === trimmed ? searchSnapshot.songs : [],
+    loading: true,
+    error: null,
+  });
+  searchTimer = setTimeout(() => {
+    searchTimer = null;
+    const controller = new AbortController();
+    searchController = controller;
+    void fetch(`/api/discovery/catalog/search?q=${encodeURIComponent(trimmed)}`, {
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("On Demand search unavailable");
+        return (await response.json()) as { results?: ReadonlyArray<OnDemandCatalogSong> };
+      })
+      .then((payload) => {
+        if (seq !== searchSeq || controller.signal.aborted) return;
+        emitSearch({
+          query: trimmed,
+          songs: payload.results ?? [],
+          loading: false,
+          error: null,
         });
-    }, 250);
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [query]);
+      })
+      .catch(() => {
+        if (seq !== searchSeq || controller.signal.aborted) return;
+        emitSearch({
+          query: trimmed,
+          songs: [],
+          loading: false,
+          error: "On Demand search is unavailable right now.",
+        });
+      });
+  }, 250);
+}
+
+export function ExternalDiscovery({ query, state, onSong }: Props) {
+  const { songs, loading, error } = useSyncExternalStore(
+    subscribeOnDemandSearch,
+    getOnDemandSearchSnapshot,
+  );
 
   if (query.trim().length < 2) return null;
   return (

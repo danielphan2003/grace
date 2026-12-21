@@ -205,6 +205,18 @@ export class LibraryStore extends Context.Service<
       doc: LyricsDocument,
       sourceMtimeMs: number,
     ) => Effect.Effect<void, LibraryStoreError>;
+    readonly upsertLyricsAndMarkTrack: (
+      doc: LyricsDocument,
+      sourceMtimeMs: number,
+    ) => Effect.Effect<SyncCursor, LibraryStoreError>;
+    readonly listTracksMissingLyrics: (limit: number) => Effect.Effect<
+      ReadonlyArray<{
+        readonly track: Track;
+        readonly filePath: string;
+        readonly mtimeMs: number;
+      }>,
+      LibraryStoreError
+    >;
     readonly getLyrics: (
       trackId: TrackId,
     ) => Effect.Effect<Option.Option<LyricsDocument>, LibraryStoreError>;
@@ -1188,6 +1200,60 @@ const make = Effect.gen(function* () {
           source_mtime_ms = excluded.source_mtime_ms
       `;
   }, storeError("LibraryStore.upsertLyrics"));
+
+  const upsertLyricsAndMarkTrack = Effect.fn("LibraryStore.upsertLyricsAndMarkTrack")(function* (
+    doc: LyricsDocument,
+    sourceMtimeMs: number,
+  ) {
+    const encoded = yield* encodeLyricsJson(doc);
+    const now = yield* Clock.currentTimeMillis;
+    const cursor = yield* writer.withTransaction(
+      Effect.gen(function* () {
+        yield* writer`
+          INSERT INTO lyrics_cache (track_id, format, language, document_json, source_mtime_ms)
+          VALUES (${doc.trackId}, ${doc.format}, ${doc.language ?? null}, ${encoded}, ${sourceMtimeMs})
+          ON CONFLICT(track_id) DO UPDATE SET
+            format = excluded.format,
+            language = excluded.language,
+            document_json = excluded.document_json,
+            source_mtime_ms = excluded.source_mtime_ms
+        `;
+        yield* writer`
+          UPDATE tracks
+          SET has_lyrics = 1, lyrics_format = ${doc.format}, updated_at_ms = ${now}
+          WHERE id = ${doc.trackId}
+        `;
+        const cursorRows = yield* writer`
+          INSERT INTO sync_events (event_tag, entity_id, created_at_ms)
+          VALUES ('TrackUpserted', ${doc.trackId}, ${now})
+          RETURNING cursor
+        `.pipe(Effect.flatMap(decodeCursorRows));
+        return cursorRows[0]?.cursor ?? 0;
+      }),
+    );
+    return SyncCursor.make(cursor);
+  }, storeError("LibraryStore.upsertLyricsAndMarkTrack"));
+
+  const listTracksMissingLyrics = Effect.fn("LibraryStore.listTracksMissingLyrics")(function* (
+    limit: number,
+  ) {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = yield* reader
+      .unsafe(
+        `SELECT ${TRACK_COLUMNS}, file_path, mtime_ms
+         FROM tracks
+         WHERE has_lyrics = 0 AND file_path NOT LIKE 'youtube://%'
+         ORDER BY updated_at_ms DESC
+         LIMIT ?`,
+        [safeLimit],
+      )
+      .pipe(Effect.flatMap(decodeTrackFileRows));
+    return rows.map((row) => ({
+      track: rowToTrack(row),
+      filePath: row.file_path,
+      mtimeMs: row.mtime_ms,
+    }));
+  }, storeError("LibraryStore.listTracksMissingLyrics"));
 
   const getLyrics = Effect.fn("LibraryStore.getLyrics")(function* (trackId: TrackId) {
     const rows = yield* reader`
@@ -3090,6 +3156,8 @@ const make = Effect.gen(function* () {
     removeTrackBatch,
     transferFavoritesAndRemoveTrack,
     upsertLyrics,
+    upsertLyricsAndMarkTrack,
+    listTracksMissingLyrics,
     getLyrics,
     getLyricsEntry,
     upsertCover,

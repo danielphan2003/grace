@@ -18,7 +18,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useRef, useState, type RefObject } from "react";
 import {
   gracePlayerStore as player,
   OFFLINE_POLICIES,
@@ -284,10 +284,6 @@ export function Library(props: Props) {
   const list = libraryRows(props, searching);
   const sortedMemories = memoriesTab ? sortMemories(state.memories, sort) : [];
   const tracksById = memoriesTab ? new Map(state.tracks.map((t) => [t.id, t])) : null;
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- fetch saved music memories from Grace only when the Memories tab is viewed
-  useEffect(() => {
-    if (memoriesTab) player.ensureMemoriesLoaded();
-  }, [memoriesTab]);
   const selected = new Set(selection);
   const view = group
     ? group.kind === "artist"

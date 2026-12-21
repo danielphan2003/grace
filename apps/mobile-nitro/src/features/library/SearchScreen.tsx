@@ -77,25 +77,37 @@ export function SearchScreen(props: { readonly navigation: RootNavigationProp })
 
   const [query, setQuery] = useState("");
   const inputRef = useRef<TextInputRef | null>(null);
+  const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- focuses search pill once screen transitions in
+  const updateQuery = (nextText: string) => {
+    setQuery(nextText);
+    if (searchDebounceRef.current !== null) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    const nextTrimmed = nextText.trim();
+    if (nextTrimmed.length < 2) return;
+    searchDebounceRef.current = setTimeout(() => {
+      searchDebounceRef.current = null;
+      void store.searchOnDemand(nextTrimmed);
+    }, 240);
+  };
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- focuses search pill once screen transitions in and clears pending debounce timer on unmount
   useEffect(() => {
     const timer = setTimeout(() => {
       inputRef.current?.focus();
     }, 80);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      if (searchDebounceRef.current !== null) {
+        clearTimeout(searchDebounceRef.current);
+        searchDebounceRef.current = null;
+      }
+    };
   }, []);
 
   const trimmed = query.trim();
-
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- debounces On-Demand catalog search as user types
-  useEffect(() => {
-    if (trimmed.length < 2) return;
-    const timer = setTimeout(() => {
-      void store.searchOnDemand(trimmed);
-    }, 240);
-    return () => clearTimeout(timer);
-  }, [trimmed, store]);
 
   const authHeader = store.api.getAuthHeader();
   const activeTrackId = state.currentTrack?.id ?? null;
@@ -551,7 +563,7 @@ export function SearchScreen(props: { readonly navigation: RootNavigationProp })
             <TextInput
               ref={inputRef}
               defaultValue={query}
-              onTextChanged={(change) => setQuery(change.text)}
+              onTextChanged={(change) => updateQuery(change.text)}
               placeholder="Songs, albums or artists"
               layout={{ flex: 1, height: 48 }}
               style={{ background: "transparent" }}
@@ -564,7 +576,7 @@ export function SearchScreen(props: { readonly navigation: RootNavigationProp })
                 contentDescription="Clear search"
                 onPress={() => {
                   triggerHaptic("selection");
-                  setQuery("");
+                  updateQuery("");
                   inputRef.current?.setText("");
                 }}
               />

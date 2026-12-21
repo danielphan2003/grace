@@ -1,5 +1,5 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- ticks 1-second expiration countdown for active server pairing code.
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import { Image, Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { getGraceStore } from "../../state/graceStore.ts";
@@ -15,55 +15,112 @@ import { formatClock } from "../player/playerMotion.logic.ts";
 declare function setInterval(callback: () => void, ms: number): unknown;
 declare function clearInterval(handle: unknown): void;
 
-export function PairDeviceSheet(props: { readonly navigation: RootNavigationProp }) {
-  const store = getGraceStore();
-  const theme = useTheme();
-  const [attempt, setAttempt] = useState(0);
-  const [issued, setIssued] = useState<{
-    readonly code: string;
-    readonly pairUri: string;
-    readonly expiresAtMs: number;
-  } | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  const [failure, setFailure] = useState<string | null>(null);
+interface IssuedPairCode {
+  readonly code: string;
+  readonly pairUri: string;
+  readonly expiresAtMs: number;
+}
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- fetches a fresh pairing code whenever sheet opens or user retries
-  useEffect(() => {
-    let cancelled = false;
-    setFailure(null);
-    setIssued(null);
-    void store.api
-      .createPairingCode()
-      .then((res) => {
-        if (cancelled) return;
-        setNowMs(Date.now());
-        setIssued({
+interface PairSheetSnapshot {
+  readonly issued: IssuedPairCode | null;
+  readonly nowMs: number;
+  readonly failure: string | null;
+}
+
+let pairSheetSnapshot: PairSheetSnapshot = {
+  issued: null,
+  nowMs: Date.now(),
+  failure: null,
+};
+let pairRequestSeq = 0;
+let countdownHandle: unknown = null;
+const pairSheetListeners = new Set<() => void>();
+
+function emitPairSheet(next: PairSheetSnapshot): void {
+  pairSheetSnapshot = next;
+  for (const listener of pairSheetListeners) {
+    listener();
+  }
+}
+
+function stopCountdown(): void {
+  if (countdownHandle !== null) {
+    clearInterval(countdownHandle);
+    countdownHandle = null;
+  }
+}
+
+function syncCountdown(): void {
+  stopCountdown();
+  const active = pairSheetSnapshot.issued;
+  if (!active || pairSheetListeners.size === 0) return;
+  countdownHandle = setInterval(() => {
+    const t = Date.now();
+    const current = pairSheetSnapshot.issued;
+    if (!current) {
+      stopCountdown();
+      return;
+    }
+    if (t >= current.expiresAtMs) {
+      stopCountdown();
+      emitPairSheet({ issued: null, nowMs: t, failure: "Code expired." });
+    } else {
+      emitPairSheet({ ...pairSheetSnapshot, nowMs: t });
+    }
+  }, 1000);
+}
+
+export function requestPairingCode(): void {
+  const store = getGraceStore();
+  const seq = ++pairRequestSeq;
+  stopCountdown();
+  emitPairSheet({ issued: null, nowMs: Date.now(), failure: null });
+  void store.api
+    .createPairingCode()
+    .then((res) => {
+      if (seq !== pairRequestSeq) return;
+      emitPairSheet({
+        issued: {
           code: res.code,
           pairUri: res.pairUri,
           expiresAtMs: res.expiresAtMs,
-        });
-      })
-      .catch(() => {
-        if (!cancelled) setFailure("Could not create a pairing code. Check your connection.");
+        },
+        nowMs: Date.now(),
+        failure: null,
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [attempt, store]);
+      syncCountdown();
+    })
+    .catch(() => {
+      if (seq !== pairRequestSeq) return;
+      emitPairSheet({
+        issued: null,
+        nowMs: Date.now(),
+        failure: "Could not create a pairing code. Check your connection.",
+      });
+    });
+}
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- ticks 1-second countdown until issued pairing code expires
-  useEffect(() => {
-    if (!issued) return;
-    const handle = setInterval(() => {
-      const t = Date.now();
-      setNowMs(t);
-      if (t >= issued.expiresAtMs) {
-        setIssued(null);
-        setFailure("Code expired.");
-      }
-    }, 1000);
-    return () => clearInterval(handle);
-  }, [issued]);
+function subscribePairSheet(listener: () => void): () => void {
+  pairSheetListeners.add(listener);
+  if (pairSheetListeners.size === 1) {
+    syncCountdown();
+  }
+  return () => {
+    pairSheetListeners.delete(listener);
+    if (pairSheetListeners.size === 0) {
+      pairRequestSeq += 1;
+      stopCountdown();
+    }
+  };
+}
+
+function getPairSheetSnapshot(): PairSheetSnapshot {
+  return pairSheetSnapshot;
+}
+
+export function PairDeviceSheet(props: { readonly navigation: RootNavigationProp }) {
+  const theme = useTheme();
+  const { issued, nowMs, failure } = useSyncExternalStore(subscribePairSheet, getPairSheetSnapshot);
 
   const qrLoader = useQrCodeLoader(issued?.pairUri ?? null);
 
@@ -86,7 +143,7 @@ export function PairDeviceSheet(props: { readonly navigation: RootNavigationProp
                 variant="filled"
                 label="Get a new code"
                 icon="refresh"
-                onPress={() => setAttempt((n) => n + 1)}
+                onPress={requestPairingCode}
               />
             </>
           ) : !issued ? (

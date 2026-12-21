@@ -16,6 +16,7 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { showNativeMenu, triggerHaptic } from "../../ui/uikit.ts";
+import { requestPairingCode } from "./PairDeviceSheet.tsx";
 import {
   APPEARANCE_OPTIONS,
   formatSleepSummary,
@@ -226,7 +227,10 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
           icon="qr_code_2"
           title="Pair another device"
           chevron
-          onPress={() => props.navigation.navigate("PairDevice")}
+          onPress={() => {
+            requestPairingCode();
+            props.navigation.navigate("PairDevice");
+          }}
         />
         <GroupedRow
           icon="sync"

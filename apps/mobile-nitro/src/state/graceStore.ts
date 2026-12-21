@@ -1,5 +1,5 @@
 // @effect-diagnostics globalFetch:off globalTimers:off globalDate:off -- binds Nitro runtime fetch, offline policy reconciliation, and sleep timer into GraceClientStore.
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 import {
   GraceClientStore,
   type GraceClientSnapshot,
@@ -20,6 +20,7 @@ import {
 import { coverArtHue, DEFAULT_GRACE_HUE } from "../ui/materialYou.logic.ts";
 import { useBlurredCoverLoader } from "../ui/RemoteImage.tsx";
 import type { GraceAppearancePref } from "../ui/theme.ts";
+import { applyAppearanceMode } from "../ui/uikit.ts";
 
 declare function setTimeout(callback: () => void, ms: number): unknown;
 declare function clearTimeout(handle: unknown): void;
@@ -329,20 +330,52 @@ export function getGraceStore(): GraceClientStore {
     createWebSocket: createNitroWebSocket,
   });
 
-  // Apply saved playback speed on startup.
+  // Apply saved playback speed and native appearance mode on startup.
   graceAudio().setPlaybackSpeed(readStoredSpeed());
+  applyAppearanceMode(readStoredAppearance());
 
-  // Watch for end-of-song sleep timer trigger.
+  // Watch for end-of-song sleep timer, offline policy updates, and active artwork hue.
+  let lastOfflinePolicySig = "";
+  let lastArtworkKey = "";
+  let lastArtworkSeed = DEFAULT_GRACE_HUE;
+  const syncArtworkHueFromSnapshot = () => {
+    const snap = store.getSnapshot();
+    const track = snap.currentTrack;
+    const seed = track
+      ? coverArtHue(track.album || track.id, track.artist, track.title)
+      : DEFAULT_GRACE_HUE;
+    const coverUrl = track ? (store.getTrackCoverUrl(track, 128) ?? "") : "";
+    const auth = store.api.getAuthHeader() ?? "";
+    const cacheKey = coverUrl ? `${coverUrl}|${auth}` : "";
+    if (cacheKey === lastArtworkKey && seed === lastArtworkSeed) return;
+    lastArtworkKey = cacheKey;
+    lastArtworkSeed = seed;
+    syncActiveArtworkHue(cacheKey, coverUrl, auth, seed);
+  };
+  syncArtworkHueFromSnapshot();
+
   store.subscribe(() => {
+    const snap = store.getSnapshot();
     if (sleepMinutesState < 0 && sleepEndOfTrackId !== null) {
-      const activeId = store.getSnapshot().currentTrack?.id ?? null;
+      const activeId = snap.currentTrack?.id ?? null;
       if (activeId !== null && activeId !== sleepEndOfTrackId) {
         sleepEndOfTrackId = null;
         sleepMinutesState = 0;
-        if (store.getSnapshot().audio.isPlaying) store.togglePlayPause();
+        if (snap.audio.isPlaying) store.togglePlayPause();
         notifySleep();
       }
     }
+    const policy = readStoredOfflinePolicy();
+    if (snap.connected && policy !== "custom") {
+      const sig = `${policy}|${snap.tracks.length}|${snap.favoriteIds.size}|${snap.recentTrackIds.length}`;
+      if (sig !== lastOfflinePolicySig) {
+        lastOfflinePolicySig = sig;
+        void reconcileOfflinePolicy(policy);
+      }
+    } else {
+      lastOfflinePolicySig = "";
+    }
+    syncArtworkHueFromSnapshot();
   });
 
   // Handle grace://pair and grace://auth/callback deep links from Android intents.
@@ -396,52 +429,62 @@ export function useGraceClock(demand: ClockSubscriberDemand): PlaybackClockSnaps
 }
 
 const hueCache = new Map<string, number>();
+let activeArtworkHue = DEFAULT_GRACE_HUE;
+let artworkHueReqSeq = 0;
+const artworkHueListeners = new Set<() => void>();
+
+function setActiveArtworkHue(next: number): void {
+  if (next === activeArtworkHue) return;
+  activeArtworkHue = next;
+  for (const listener of artworkHueListeners) {
+    listener();
+  }
+}
+
+function syncActiveArtworkHue(
+  cacheKey: string,
+  coverUrl: string,
+  auth: string,
+  seed: number,
+): void {
+  const seq = ++artworkHueReqSeq;
+  if (!cacheKey) {
+    setActiveArtworkHue(seed);
+    return;
+  }
+  const cached = hueCache.get(cacheKey);
+  if (cached !== undefined) {
+    setActiveArtworkHue(cached);
+    return;
+  }
+  setActiveArtworkHue(seed);
+  void gracePlatform()
+    .extractImageHue(coverUrl, auth)
+    .then((hue) => {
+      if (seq !== artworkHueReqSeq) return;
+      const resolved = Number.isFinite(hue) && hue >= 0 ? hue : seed;
+      hueCache.set(cacheKey, resolved);
+      setActiveArtworkHue(resolved);
+    })
+    .catch(() => {
+      if (seq === artworkHueReqSeq) setActiveArtworkHue(seed);
+    });
+}
+
+function subscribeArtworkHue(listener: () => void): () => void {
+  getGraceStore();
+  artworkHueListeners.add(listener);
+  return () => {
+    artworkHueListeners.delete(listener);
+  };
+}
+
+function getArtworkHueSnapshot(): number {
+  return activeArtworkHue;
+}
 
 export function useActiveArtworkHue(): number {
-  const store = getGraceStore();
-  const state = useGraceState();
-  const track = state.currentTrack;
-  const seed = track
-    ? coverArtHue(track.album || track.id, track.artist, track.title)
-    : DEFAULT_GRACE_HUE;
-  const coverUrl = track ? (store.getTrackCoverUrl(track, 128) ?? "") : "";
-  const auth = store.api.getAuthHeader() ?? "";
-  const cacheKey = coverUrl ? `${coverUrl}|${auth}` : "";
-
-  const [extractedHue, setExtractedHue] = useState<number | null>(() =>
-    cacheKey ? (hueCache.get(cacheKey) ?? null) : null,
-  );
-
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- extracts artwork hue asynchronously from the playing track's cover thumbnail with in-memory caching
-  useEffect(() => {
-    if (!cacheKey) {
-      setExtractedHue(null);
-      return;
-    }
-    const cached = hueCache.get(cacheKey);
-    if (cached !== undefined) {
-      setExtractedHue(cached);
-      return;
-    }
-    setExtractedHue(null);
-    let cancelled = false;
-    void gracePlatform()
-      .extractImageHue(coverUrl, auth)
-      .then((hue) => {
-        if (cancelled) return;
-        const resolved = Number.isFinite(hue) && hue >= 0 ? hue : seed;
-        hueCache.set(cacheKey, resolved);
-        setExtractedHue(resolved);
-      })
-      .catch(() => {
-        if (!cancelled) setExtractedHue(seed);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [cacheKey, coverUrl, auth, seed]);
-
-  return extractedHue ?? seed;
+  return useSyncExternalStore(subscribeArtworkHue, getArtworkHueSnapshot);
 }
 
 export function useActiveBlurredCover(): ImageLoader | null {

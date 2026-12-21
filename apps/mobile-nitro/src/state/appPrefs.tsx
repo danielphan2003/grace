@@ -1,12 +1,4 @@
-import {
-  createContext,
-  type ReactNode,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useState,
-} from "react";
+import { createContext, type ReactNode, useCallback, useContext, useMemo, useState } from "react";
 import {
   readStoredAppearance,
   readStoredCellularLossless,
@@ -15,7 +7,6 @@ import {
   readStoredSort,
   readStoredSpeed,
   reconcileOfflinePolicy,
-  useGraceState,
   writeStoredAppearance,
   writeStoredCellularLossless,
   writeStoredFilter,
@@ -27,6 +18,7 @@ import {
   type OfflinePolicyId,
 } from "./graceStore.ts";
 import type { GraceAppearancePref } from "../ui/theme.ts";
+import { applyAppearanceMode } from "../ui/uikit.ts";
 
 export interface AppPrefsValue {
   readonly filter: LibraryFilter;
@@ -46,7 +38,6 @@ export interface AppPrefsValue {
 const AppPrefsContext = createContext<AppPrefsValue | null>(null);
 
 export function AppPrefsProvider(props: { readonly children: ReactNode }) {
-  const state = useGraceState();
   const [filter, setFilterState] = useState<LibraryFilter>(readStoredFilter);
   const [sort, setSortState] = useState<LibrarySort>(readStoredSort);
   const [appearance, setAppearanceState] = useState<GraceAppearancePref>(readStoredAppearance);
@@ -69,6 +60,7 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
   const setAppearance = useCallback((next: GraceAppearancePref) => {
     setAppearanceState(next);
     writeStoredAppearance(next);
+    applyAppearanceMode(next);
   }, []);
 
   const setOfflinePolicy = useCallback((next: OfflinePolicyId) => {
@@ -86,19 +78,6 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
     setCellularLosslessState(next);
     writeStoredCellularLossless(next);
   }, []);
-
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- auto-reconciles offline policy whenever favorites, recent plays, or tracks update
-  useEffect(() => {
-    if (state.connected && offlinePolicy !== "custom") {
-      void reconcileOfflinePolicy(offlinePolicy);
-    }
-  }, [
-    state.connected,
-    offlinePolicy,
-    state.tracks.length,
-    state.favoriteIds.size,
-    state.recentTrackIds.length,
-  ]);
 
   const value = useMemo<AppPrefsValue>(
     () => ({

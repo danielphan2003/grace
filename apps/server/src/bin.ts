@@ -11,6 +11,7 @@ import * as Schedule from "effect/Schedule";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Reactivity from "effect/reactivity/Reactivity";
 
+import * as LyricsEnricher from "./acquisition/LyricsEnricher.ts";
 import * as ServerConfig from "./config/ServerConfig.ts";
 import * as Main from "./Main.ts";
 import * as Sqlite from "./persistence/Sqlite.ts";
@@ -47,7 +48,27 @@ const backgroundScanLayer = Layer.effectDiscard(
       return;
     }
     const scanner = yield* LibraryScanner.LibraryScanner;
+    const lyricsEnricher = yield* LyricsEnricher.LyricsEnricher;
     const hub = yield* SyncHub.SyncHub;
+    const enrichTriggers = yield* Queue.sliding<void>(1);
+
+    if (Option.isSome(config.acquisitionUrl ?? Option.none())) {
+      yield* Effect.forkScoped(
+        Queue.take(enrichTriggers).pipe(
+          Effect.andThen(
+            lyricsEnricher.enrichMissingBatch().pipe(Effect.catchCause(() => Effect.void)),
+          ),
+          Effect.forever,
+        ),
+      );
+      yield* Effect.forkScoped(
+        lyricsEnricher.enrichMissingBatch().pipe(
+          Effect.catchCause(() => Effect.void),
+          Effect.delay(Duration.minutes(5)),
+          Effect.repeat(Schedule.spaced(Duration.minutes(30))),
+        ),
+      );
+    }
 
     const runScanOnce = scanner.scanNow().pipe(
       Effect.flatMap((summary) =>
@@ -62,6 +83,9 @@ const backgroundScanLayer = Layer.effectDiscard(
           );
           if (summary.indexedTracks > 0 || summary.removedTracks > 0) {
             yield* hub.publishLibrary(summary.syncCursor);
+          }
+          if (summary.indexedTracks > 0) {
+            Queue.offerUnsafe(enrichTriggers, undefined);
           }
         }),
       ),

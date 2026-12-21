@@ -1,7 +1,7 @@
 // @effect-diagnostics globalFetch:off globalDate:off -- ListeningStats fetches same-origin /api/history/stats and reads local browser timezone offset for day streaks.
 import type { ListeningStatsRange, ListeningStatsResponse } from "@grace/contracts";
 import { ArrowLeft, Download } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { CoverArt } from "./CoverArt.tsx";
 
@@ -11,6 +11,73 @@ const RANGES: ReadonlyArray<{ readonly id: ListeningStatsRange; readonly label: 
   { id: "90d", label: "90d" },
   { id: "all", label: "All" },
 ];
+
+interface ListeningStatsSnapshot {
+  readonly range: ListeningStatsRange;
+  readonly stats: ListeningStatsResponse | null;
+  readonly loading: boolean;
+  readonly error: string | null;
+}
+
+let statsSnapshot: ListeningStatsSnapshot = {
+  range: "30d",
+  stats: null,
+  loading: false,
+  error: null,
+};
+let statsController: AbortController | null = null;
+const statsListeners = new Set<() => void>();
+
+function emitStats(next: ListeningStatsSnapshot): void {
+  statsSnapshot = next;
+  for (const listener of statsListeners) {
+    listener();
+  }
+}
+
+function subscribeListeningStats(listener: () => void): () => void {
+  statsListeners.add(listener);
+  return () => {
+    statsListeners.delete(listener);
+  };
+}
+
+function getListeningStatsSnapshot(): ListeningStatsSnapshot {
+  return statsSnapshot;
+}
+
+export function loadListeningStats(range: ListeningStatsRange = statsSnapshot.range): void {
+  statsController?.abort();
+  const controller = new AbortController();
+  statsController = controller;
+  emitStats({
+    range,
+    stats: statsSnapshot.stats,
+    loading: true,
+    error: null,
+  });
+  const tzOffsetMin = -new Date().getTimezoneOffset();
+  void fetch(`/api/history/stats?range=${range}&tzOffsetMin=${tzOffsetMin}`, {
+    signal: controller.signal,
+  })
+    .then(async (res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return (await res.json()) as ListeningStatsResponse;
+    })
+    .then((data) => {
+      if (controller.signal.aborted) return;
+      emitStats({ range, stats: data, loading: false, error: null });
+    })
+    .catch((err: unknown) => {
+      if (controller.signal.aborted) return;
+      emitStats({
+        range,
+        stats: statsSnapshot.stats,
+        loading: false,
+        error: err instanceof Error ? err.message : "Could not load stats",
+      });
+    });
+}
 
 function formatListenDuration(ms: number): string {
   const totalMin = Math.max(0, Math.round(ms / 60_000));
@@ -29,38 +96,10 @@ export function ListeningStats({
   close: () => void;
   onBack?: () => void;
 }) {
-  const [range, setRange] = useState<ListeningStatsRange>("30d");
-  const [stats, setStats] = useState<ListeningStatsResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- fetch per-user listening stats when the stats panel opens or range changes
-  useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
-    setError(null);
-    const tzOffsetMin = -new Date().getTimezoneOffset();
-    void fetch(`/api/history/stats?range=${range}&tzOffsetMin=${tzOffsetMin}`, {
-      signal: controller.signal,
-    })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return (await res.json()) as ListeningStatsResponse;
-      })
-      .then((data) => {
-        if (!controller.signal.aborted) {
-          setStats(data);
-          setLoading(false);
-        }
-      })
-      .catch((err: unknown) => {
-        if (!controller.signal.aborted) {
-          setError(err instanceof Error ? err.message : "Could not load stats");
-          setLoading(false);
-        }
-      });
-    return () => controller.abort();
-  }, [range]);
+  const { range, stats, loading, error } = useSyncExternalStore(
+    subscribeListeningStats,
+    getListeningStatsSnapshot,
+  );
 
   const tracksById = new Map(state.tracks.map((t) => [t.id, t]));
 
@@ -81,7 +120,11 @@ export function ListeningStats({
       )}
       <div className="choices stats-ranges" role="group" aria-label="Time range">
         {RANGES.map((item) => (
-          <button key={item.id} aria-pressed={range === item.id} onClick={() => setRange(item.id)}>
+          <button
+            key={item.id}
+            aria-pressed={range === item.id}
+            onClick={() => loadListeningStats(item.id)}
+          >
             {item.label}
           </button>
         ))}

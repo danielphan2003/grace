@@ -844,13 +844,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     return [pan];
   }, []);
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- loads lyrics document when switching to Lyrics view or changing tracks
-  useEffect(() => {
-    if (expanded && tab === "lyrics" && track) {
-      void store.loadLyricsForTrack(track);
-    }
-  }, [expanded, tab, store, track]);
-
   if (!track) return null;
 
   const authHeader = store.api.getAuthHeader();
@@ -969,6 +962,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           onPress={() => {
             triggerHaptic("selection");
             setTab("lyrics");
+            void store.loadLyricsForTrack(track);
           }}
         />
         <M3Button
@@ -981,6 +975,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
       <View layout={{ width: "100%", paddingHorizontal: 6 }}>
         <PlayerSeekBar
+          key={track.id}
           trackId={track.id}
           durationMs={durationMs}
           codecBadge={codecBadge}
@@ -1352,7 +1347,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                 contentDescription={tab === "lyrics" ? "Open queue" : "Open lyrics"}
                 onPress={() => {
                   triggerHaptic("selection");
-                  setTab(tab === "lyrics" ? "queue" : "lyrics");
+                  const nextTab = tab === "lyrics" ? "queue" : "lyrics";
+                  setTab(nextTab);
+                  if (nextTab === "lyrics") void store.loadLyricsForTrack(track);
                 }}
               />
               <M3Button

@@ -458,6 +458,7 @@ export class GracePlayerStore {
     queueState: (patch) => this.applyRemoteQueueStatePatch(patch),
   });
   private sleepTimeout: ReturnType<typeof setTimeout> | null = null;
+  private statusMessageTimer: ReturnType<typeof setTimeout> | null = null;
   private unshuffledQueue: ReadonlyArray<Track> | null = null;
   private pendingRemoteQueue: PlaybackQueueState | null = null;
   private pendingFavorites = new Map<TrackId, PendingFavoriteMutation>();
@@ -778,6 +779,19 @@ export class GracePlayerStore {
 
   private setState(patch: Partial<GracePlayerState>): void {
     this.state = { ...this.state, ...patch };
+    if ("statusMessage" in patch) {
+      if (this.statusMessageTimer !== null) {
+        clearTimeout(this.statusMessageTimer);
+        this.statusMessageTimer = null;
+      }
+      const message = this.state.statusMessage;
+      if (message !== null && !message.endsWith("...")) {
+        this.statusMessageTimer = setTimeout(() => {
+          this.statusMessageTimer = null;
+          this.setState({ statusMessage: null });
+        }, 4500);
+      }
+    }
     if ("lyrics" in patch || "lyricsOffsetMs" in patch) this.clock.refresh();
     for (const listener of this.listeners) {
       listener();

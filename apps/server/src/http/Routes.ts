@@ -18,7 +18,6 @@ import {
   LibraryStats,
   ListeningHistoryResponse,
   type ListeningStatsRange,
-  type LyricsDocument,
   MemoryId,
   MobilePairResponse,
   MusicMemoriesResponse,
@@ -43,6 +42,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import { renderCoverArtSvg } from "../../../../packages/client-runtime/src/coverArt.ts";
+import * as LyricsEnricher from "../acquisition/LyricsEnricher.ts";
 import { UpgradeManager } from "../acquisition/UpgradeManager.ts";
 import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
@@ -54,7 +54,6 @@ import * as Sqlite from "../persistence/Sqlite.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import {
   detectLyricsFormat,
-  hasWordTiming,
   isPoisonedPlainLyricsDocument,
   parseLyricsByFormat,
 } from "../scanner/LyricsParser.ts";
@@ -195,6 +194,7 @@ const apiRoutes = Effect.gen(function* () {
   const store = yield* LibraryStore.LibraryStore;
   const audioMuse = yield* AudioMuseClient.AudioMuseClient;
   const scanner = yield* LibraryScanner.LibraryScanner;
+  const lyricsEnricher = yield* LyricsEnricher.LyricsEnricher;
   const media = yield* MediaFiles.MediaFiles;
   const auth = yield* AuthService.AuthService;
   const hub = yield* SyncHub.SyncHub;
@@ -245,6 +245,7 @@ const apiRoutes = Effect.gen(function* () {
                   }
                 }
                 yield* hub.publishLibrary(latestCursor);
+                yield* lyricsEnricher.enqueueTrack(imported.id);
                 const track = yield* store.getTrack(imported.id);
                 return Option.isSome(track) ? track.value : null;
               }).pipe(Effect.orElseSucceed(() => null)),
@@ -793,6 +794,7 @@ const apiRoutes = Effect.gen(function* () {
       mtimeMs: now,
     });
     yield* hub.publishLibrary(cursor);
+    yield* lyricsEnricher.enqueueTrack(track.id);
 
     if (favorite) {
       const trackIds = yield* store.setFavorite(user.id, trackId, true);
@@ -1188,13 +1190,6 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
-  const LYRICS_UPGRADE_RETRY_MS = 6 * 60 * 60 * 1000;
-  const lyricsQualityRank = (doc: LyricsDocument): number => {
-    if (hasWordTiming(doc)) return 3;
-    if (doc.format === "lrc" || doc.format === "elrc" || doc.format === "ttml") return 2;
-    return 1;
-  };
-
   const trackLyrics = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     yield* auth.authenticateRequest(request);
@@ -1204,79 +1199,19 @@ const apiRoutes = Effect.gen(function* () {
       return json({ error: "missing track id" }, 400);
     }
     const trackId = TrackId.make(rawId);
-    const entry = yield* store.getLyricsEntry(trackId);
     const foundFile = yield* store.getTrackFile(trackId);
-    const isOnDemand =
-      Option.isSome(foundFile) && foundFile.value.filePath.startsWith("youtube://");
-    const cachedEntry = Option.isSome(entry) ? entry.value : null;
-    const cachedDoc = cachedEntry?.doc ?? null;
-    const poisonedDoc =
-      cachedDoc !== null && isPoisonedPlainLyricsDocument(cachedDoc) ? cachedDoc : null;
-    const now = yield* Clock.currentTimeMillis;
-    const shouldTryUpgrade =
-      cachedEntry !== null &&
-      cachedDoc !== null &&
-      poisonedDoc === null &&
-      isOnDemand &&
-      Option.isSome(foundFile) &&
-      !hasWordTiming(cachedDoc) &&
-      (cachedEntry.sourceMtimeMs === foundFile.value.mtimeMs ||
-        now - cachedEntry.sourceMtimeMs >= LYRICS_UPGRADE_RETRY_MS);
-
-    if (cachedDoc !== null && poisonedDoc === null && !shouldTryUpgrade) {
+    const enriched = yield* lyricsEnricher.enrichTrack(trackId);
+    if (Option.isSome(enriched)) {
+      return yield* conditionalJson(request, enriched.value, `lyrics-${rawId}`);
+    }
+    const entry = yield* store.getLyricsEntry(trackId);
+    const cachedDoc = Option.isSome(entry) ? entry.value.doc : null;
+    if (cachedDoc !== null && !isPoisonedPlainLyricsDocument(cachedDoc)) {
       return yield* conditionalJson(request, cachedDoc, `lyrics-${rawId}`);
     }
-    if (isOnDemand && Option.isSome(foundFile) && acquisitionBaseUrl !== undefined) {
-      const t = foundFile.value.track;
-      const upstream = yield* Effect.tryPromise({
-        try: async () => {
-          const endpoint = new URL("/lyrics", acquisitionBaseUrl);
-          endpoint.searchParams.set("artist", t.artist);
-          endpoint.searchParams.set("title", t.title);
-          endpoint.searchParams.set("album", t.album);
-          if (t.durationMs > 0) endpoint.searchParams.set("durationMs", String(t.durationMs));
-          const res = await fetch(endpoint, {
-            method: "GET",
-            redirect: "error",
-            signal: AbortSignal.timeout(22_000),
-          });
-          if (!res.ok) return null;
-          return (await res.json()) as {
-            readonly format?: string;
-            readonly extension?: string;
-            readonly content?: string;
-          };
-        },
-        catch: () => null,
-      }).pipe(Effect.orElseSucceed(() => null));
-      if (
-        upstream !== null &&
-        typeof upstream.content === "string" &&
-        upstream.content.length > 0
-      ) {
-        const format = detectLyricsFormat(upstream.content, upstream.format ?? upstream.extension);
-        const parsed = parseLyricsByFormat(trackId, format, upstream.content, {
-          title: t.title,
-          artist: t.artist,
-        });
-        if (parsed.lines.length > 0) {
-          const shouldSave =
-            cachedDoc === null ||
-            poisonedDoc !== null ||
-            lyricsQualityRank(parsed) > lyricsQualityRank(cachedDoc);
-          if (shouldSave) {
-            yield* store.upsertLyrics(parsed, now).pipe(Effect.ignore);
-            return yield* conditionalJson(request, parsed, `lyrics-${rawId}`);
-          }
-        }
-      }
-      if (shouldTryUpgrade && cachedDoc !== null) {
-        yield* store.upsertLyrics(cachedDoc, now).pipe(Effect.ignore);
-        return yield* conditionalJson(request, cachedDoc, `lyrics-${rawId}`);
-      }
-    }
-    if (poisonedDoc !== null) {
-      const rawText = poisonedDoc.lines.map((line) => line.text).join("\n");
+    if (cachedDoc !== null) {
+      const now = yield* Clock.currentTimeMillis;
+      const rawText = cachedDoc.lines.map((line) => line.text).join("\n");
       const detectedFormat = detectLyricsFormat(rawText);
       const options = Option.isSome(foundFile)
         ? {

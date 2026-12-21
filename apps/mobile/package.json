@@ -1,9 +1,32 @@
 {
   "name": "@grace/mobile",
-  "version": "0.3.1",
+  "version": "0.5.0",
   "private": true,
+  "type": "module",
   "scripts": {
+    "android": "nitro-ui android",
     "android:apk": "node ../../scripts/build-android-apk.ts",
-    "fingerprint": "node ../../scripts/mobile-fingerprint.ts"
+    "bundle:check": "nitro-ui bundle --platform android --output .nitro/bundle-check.js",
+    "prepare:native": "nitro-ui prepare",
+    "start": "nitro-ui start",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@grace/client-runtime": "workspace:*",
+    "@grace/contracts": "workspace:*",
+    "@grace/domain": "workspace:*",
+    "app-graceaudio": "workspace:*",
+    "app-graceplatform": "workspace:*",
+    "app-graceuikit": "workspace:*",
+    "nitro-networking": "0.6.1",
+    "nitro-ui-cli": "0.6.1",
+    "nitro-ui-core": "0.6.1",
+    "nitro-ui-navigation": "0.6.1",
+    "nitro-ui-renderer": "0.6.1",
+    "nitro-ui-runtime": "0.6.1",
+    "react": "catalog:"
+  },
+  "devDependencies": {
+    "@types/react": "catalog:"
   }
 }

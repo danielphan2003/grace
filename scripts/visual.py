@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw, ImageFont
 root = Path(__file__).resolve().parents[1]
 out = root / ".visual"
 parser = argparse.ArgumentParser()
-parser.add_argument("platform", choices=("android", "web", "all"))
+parser.add_argument("platform", choices=("web",))
 parser.add_argument("screen", nargs="?", default="")
 args = parser.parse_args()
 screen = args.screen.lower().replace(" ", "-")
@@ -50,16 +50,7 @@ def stitch(platform, labels):
         print(path, flush=True)
 
 
-if args.platform in ("android", "all"):
-    env = os.environ.copy()
-    if Path("/usr/lib/jvm/java-21-openjdk").exists():
-        env["JAVA_HOME"] = "/usr/lib/jvm/java-21-openjdk"
-    subprocess.run(["./gradlew", "testDebugUnitTest", "--tests", "*VisualTest",
-                    f"-Pvisual={out / 'android'}", f"-Pscreen={screen}"],
-                   env=env, cwd=root / "apps/mobile/android", check=True)
-    stitch("android", ["412 dp dark", "412 dp light", "320 dp dark", "320 dp light · 150%"])
-
-if args.platform in ("web", "all"):
+if args.platform == "web":
     if not (root / "apps/server/dist/grace-server").exists():
         subprocess.run(["pnpm", "build:server"], cwd=root, check=True)
     subprocess.run(["pnpm", "build:web"], cwd=root, check=True)

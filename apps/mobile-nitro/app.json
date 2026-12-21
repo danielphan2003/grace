@@ -1,7 +1,0 @@
-{
-  "name": "GraceNitro",
-  "modules": ["Modules/*"],
-  "bundler": {
-    "plugins": ["./bundler/stripImportMetaEnv.ts"]
-  }
-}

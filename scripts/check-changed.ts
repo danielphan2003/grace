@@ -23,13 +23,14 @@ const PACKAGE_PREFIXES: ReadonlyArray<{ readonly prefix: string; readonly name: 
 ];
 
 const REVERSE_DEPENDENTS: Readonly<Record<string, ReadonlyArray<string>>> = {
-  "@grace/contracts": ["@grace/client-runtime", "@grace/server", "@grace/web"],
-  "@grace/client-runtime": ["@grace/web"],
+  "@grace/contracts": ["@grace/client-runtime", "@grace/mobile", "@grace/server", "@grace/web"],
+  "@grace/client-runtime": ["@grace/mobile", "@grace/web"],
 };
 
 const PACKAGE_TEST_ROOTS: Readonly<Record<string, string>> = {
   "@grace/contracts": "packages/contracts/src",
   "@grace/client-runtime": "packages/client-runtime/src",
+  "@grace/mobile": "apps/mobile/src",
   "@grace/server": "apps/server/src",
 };
 

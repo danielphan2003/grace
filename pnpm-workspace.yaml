@@ -1,7 +1,7 @@
 packages:
   - "packages/*"
   - "apps/*"
-  - "apps/mobile-nitro/Modules/*"
+  - "apps/mobile/Modules/*"
   - "oxlint-plugin-grace"
 
 catalog:

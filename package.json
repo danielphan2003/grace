@@ -7,7 +7,7 @@
   "author": "Daniel Phan",
   "type": "module",
   "scripts": {
-    "build:android:nitro": "node scripts/build-android-apk.ts --nitro",
+    "build:android": "node scripts/build-android-apk.ts",
     "build:server": "pnpm --filter @grace/server build:aot",
     "build:web": "pnpm --filter @grace/web build",
     "check": "pnpm fmt:check && pnpm lint && pnpm knip && pnpm typecheck && pnpm test",

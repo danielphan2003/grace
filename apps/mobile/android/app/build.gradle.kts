@@ -1,56 +1,57 @@
 plugins {
-    id("com.android.application") version "9.2.1"
-    id("org.jetbrains.kotlin.plugin.compose") version "2.3.21"
+  id("com.android.application")
+  id("org.jetbrains.kotlin.android")
+  id("com.margelo.nitroui")
 }
 
 android {
-    namespace = "me.c137.grace"
-    compileSdk = 37
-    defaultConfig {
-        applicationId = "me.c137.grace"
-        minSdk = 28
-        targetSdk = 37
-        versionCode = 26122003
-        versionName = "0.3.18"
-        ndk { abiFilters += providers.gradleProperty("graceAbi").getOrElse("arm64-v8a") }
+  val abiFiltersEnv =
+    System.getenv("GRACE_ANDROID_ABI")
+      ?.split(',')
+      ?.map { it.trim() }
+      ?.filter { it.isNotEmpty() }
+      ?.ifEmpty { null }
+      ?: listOf("arm64-v8a")
+
+  namespace = "me.c137.grace"
+  compileSdk = 36
+  ndkVersion = "29.0.14206865"
+
+  defaultConfig {
+    applicationId = "me.c137.grace"
+    minSdk = 28
+    targetSdk = 36
+    versionCode = providers.gradleProperty("graceVersionCode").orNull?.toInt() ?: 26122106
+    versionName = providers.gradleProperty("graceVersionName").orNull ?: "0.5.0"
+    ndk {
+      abiFilters.clear()
+      abiFilters.addAll(abiFiltersEnv)
     }
-    buildFeatures { compose = true }
-    testOptions.unitTests.isIncludeAndroidResources = true
-    buildTypes {
-        release {
-            isMinifyEnabled = true
-            isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+  }
+
+  packaging {
+    jniLibs {
+      val allAbis = listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+      for (abi in allAbis) {
+        if (abi !in abiFiltersEnv) {
+          excludes += "lib/$abi/**"
         }
+      }
     }
-}
-dependencies {
-    implementation(platform("androidx.compose:compose-bom:2026.06.01"))
-    implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended:1.7.8")
-    implementation("androidx.activity:activity-compose:1.13.0")
-    implementation("androidx.navigation:navigation-compose:2.9.7")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.10.0")
-    implementation("androidx.media3:media3-exoplayer:1.9.1")
-    implementation("androidx.media3:media3-session:1.9.1")
-    implementation("androidx.media3:media3-datasource-okhttp:1.9.1")
-    implementation("io.coil-kt.coil3:coil-compose:3.3.0")
-    implementation("io.coil-kt.coil3:coil-network-okhttp:3.3.0")
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("com.google.zxing:core:3.5.4")
-    testImplementation("org.json:json:20250517")
-    testImplementation("org.robolectric:robolectric:4.18.1")
-    testImplementation("androidx.compose.ui:ui-test-junit4")
-    debugImplementation("androidx.compose.ui:ui-test-manifest")
-    testImplementation("junit:junit:4.13.2")
+  }
+
+  buildTypes {
+    getByName("debug") {
+      signingConfig = signingConfigs.getByName("debug")
+    }
+    getByName("release") {
+      signingConfig = signingConfigs.getByName("debug")
+    }
+  }
 }
 
-tasks.withType<Test>().configureEach {
-    systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
-    providers.gradleProperty("visual").orNull?.let {
-        systemProperty("visual", it)
-        systemProperty("screen", providers.gradleProperty("screen").getOrElse(""))
-        outputs.upToDateWhen { false }
-    }
+dependencies {
+  val runtime = project(":runtime")
+  implementation(runtime)
+  implementation("androidx.core:core-ktx:1.17.0")
 }

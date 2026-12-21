@@ -6,10 +6,10 @@ Grace is Daniel's self-hosted music platform (`projects/grace/` inside `factory`
 
 - **Server (`apps/server`, `@grace/server`):** TypeScript on Bun with Effect v4, SQLite WAL + FTS5 (`@effect/sql-sqlite-bun`), zero-copy `Bun.file()` streaming, `Bun.Image` cover resizing, compiled to a standalone Bun AOT binary (`bun build --compile --bytecode --format=esm --minify --target=bun`).
 - **Web & Desktop (`apps/web`, `@grace/web`):** First-class installable PWA (Vite + React 19, Web Audio API gapless playback and ReplayGain, OPFS cache, Media Session API). No Tauri, no platform webviews, no Electron.
-- **Android (`apps/mobile/android`, `@grace/mobile`):** Kotlin, Jetpack Compose and a single Navigation Compose host. A Media3 session service owns ExoPlayer. Android SQLite stores the library and pending mutations. The package scripts are build entry points. See [the Android decision](docs/rewrite.md#android-decision).
+- **Android (`apps/mobile`, `@grace/mobile`):** Nitro UI + Hermes + Media3 + shared `@grace/client-runtime` Android app (`me.c137.grace`). Native Nitro modules (`GraceAudio`, `GracePlatform`, `GraceUIKit`) own ExoPlayer/MediaSessionService, offline pins/covers/lyrics, and Material 3 Expressive widgets.
 - **Shared packages:**
   - `packages/contracts` (`@grace/contracts`): Effect Schema wire contracts, branded IDs, sync cursors, lyrics cues, and Music Memories models.
-  - `packages/client-runtime` (`@grace/client-runtime`): TypeScript client logic used by web. Android consumes the server wire format directly.
+  - `packages/client-runtime` (`@grace/client-runtime`): Hermes-safe TypeScript client store, sync engine, offline replay outbox, and playback state shared across web and Android.
 
 ## Verify
 
@@ -18,10 +18,8 @@ Grace is Daniel's self-hosted music platform (`projects/grace/` inside `factory`
 - `pnpm build:server` compiles the standalone Bun AOT binary to `apps/server/dist/grace-server`.
 - `pnpm test:bun-smoke` verifies the compiled Bun AOT binary boots, enables WAL + incremental auto_vacuum + FTS5, and answers `/api/health` and `/api/stats`.
 - `pnpm test:e2e` runs the real-app Playwright vertical slice against the compiled `grace-server` binary and built `apps/web/dist` PWA.
-- `pnpm --filter @grace/mobile fingerprint` computes the deterministic native fingerprint for `me.c137.grace`.
-- `pnpm --filter @grace/mobile android:apk` builds a Bazel release APK for `arm64-v8a` with R8 and resource shrinking. Pass `-- --gradle` for the Gradle fallback; set `GRACE_ANDROID_ABI=x86_64` with that fallback for emulator QA. The local debug signature is replaced by the patchbay signer for distribution.
-- From `apps/mobile/android` use JDK 21 and `./gradlew testDebugUnitTest`. The optional loopback integration test is documented in [rewrite.md](docs/rewrite.md#verification).
-- `pnpm visual <android|web|all> [screen]` runs deterministic layout invariant tests and stitches Light/Dark/compact/large-text contact sheets under `.visual/` (gitignored) without booting an emulator. Run it after UI edits, open the resulting sheets, and fix clipping before emulator QA. For a quick pass use `pnpm visual android listen` or `pnpm visual web playback-settings`. Requires Python 3 with Pillow and DejaVu Sans, JDK 21 for Android, and Chromium plus ffmpeg for web.
+- `pnpm build:android` (or `pnpm --filter @grace/mobile android:apk`) runs `nitro-ui prepare` and builds the `arm64-v8a` release APK with Gradle (JDK 21); set `GRACE_ANDROID_ABI=x86_64` for emulator QA. The local debug signature is replaced by the patchbay signer for distribution.
+- `pnpm visual web [screen]` runs deterministic web layout snapshot tests and stitches Light/Dark desktop/mobile contact sheets under `.visual/` (gitignored). Requires Python 3 with Pillow and DejaVu Sans, plus Chromium and ffmpeg.
 
 ## Engineering conventions (aligned with T3 Code)
 

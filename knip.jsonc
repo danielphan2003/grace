@@ -20,7 +20,7 @@
       // Registered by URL string in navigator.serviceWorker.register("/sw.js").
       "entry": ["public/sw.js"],
     },
-    "apps/mobile-nitro": {
+    "apps/mobile": {
       "entry": ["src/index.tsx", "bundler/stripImportMetaEnv.ts"],
     },
   },

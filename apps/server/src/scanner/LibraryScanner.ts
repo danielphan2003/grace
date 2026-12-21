@@ -1028,7 +1028,7 @@ const make = Effect.gen(function* () {
           );
           lyricsMtimeMs = sidecarStat.value.mtimeMs;
         } else if (meta?.embeddedLyrics !== undefined) {
-          const format: LyricsFormat = meta.embeddedLyrics.includes("[00:") ? "lrc" : "plain";
+          const format = LyricsParser.detectLyricsFormat(meta.embeddedLyrics);
           parsedLyricsFormat = format;
           parsedLyricsDoc = LyricsParser.parseLyricsByFormat(
             trackId,

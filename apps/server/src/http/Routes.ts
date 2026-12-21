@@ -51,7 +51,11 @@ import * as LibraryStore from "../library/LibraryStore.ts";
 import * as MediaFiles from "../library/MediaFiles.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
-import { parseLyricsByFormat } from "../scanner/LyricsParser.ts";
+import {
+  detectLyricsFormat,
+  isRawTtmlPlainDocument,
+  parseLyricsByFormat,
+} from "../scanner/LyricsParser.ts";
 import * as SyncHub from "../sync/SyncHub.ts";
 import * as HttpConditional from "./HttpConditional.ts";
 
@@ -432,10 +436,8 @@ const apiRoutes = Effect.gen(function* () {
     ) {
       return json({ error: "lyrics not found" }, 404);
     }
-    const ext =
-      typeof payload.value.extension === "string" ? payload.value.extension.toLowerCase() : "";
-    const format =
-      ext === ".ttml" ? "ttml" : ext === ".elrc" ? "elrc" : ext === ".lrc" ? "lrc" : "plain";
+    const ext = typeof payload.value.extension === "string" ? payload.value.extension : undefined;
+    const format = detectLyricsFormat(payload.value.content, ext);
     const parsed = parseLyricsByFormat(TrackId.make(trackIdRaw), format, payload.value.content, {
       title,
       artist,
@@ -1194,7 +1196,8 @@ const apiRoutes = Effect.gen(function* () {
     }
     const trackId = TrackId.make(rawId);
     const doc = yield* store.getLyrics(trackId);
-    if (Option.isSome(doc)) {
+    const poisonedDoc = Option.isSome(doc) && isRawTtmlPlainDocument(doc.value) ? doc.value : null;
+    if (Option.isSome(doc) && poisonedDoc === null) {
       return yield* conditionalJson(request, doc.value, `lyrics-${rawId}`);
     }
     const foundFile = yield* store.getTrackFile(trackId);
@@ -1219,6 +1222,7 @@ const apiRoutes = Effect.gen(function* () {
           if (!res.ok) return null;
           return (await res.json()) as {
             readonly format?: string;
+            readonly extension?: string;
             readonly content?: string;
           };
         },
@@ -1229,15 +1233,30 @@ const apiRoutes = Effect.gen(function* () {
         typeof upstream.content === "string" &&
         upstream.content.length > 0
       ) {
-        const format =
-          upstream.format === "ttml" || upstream.format === "elrc" || upstream.format === "lrc"
-            ? upstream.format
-            : "plain";
-        const parsed = parseLyricsByFormat(trackId, format, upstream.content);
+        const format = detectLyricsFormat(upstream.content, upstream.format ?? upstream.extension);
+        const parsed = parseLyricsByFormat(trackId, format, upstream.content, {
+          title: t.title,
+          artist: t.artist,
+        });
         if (parsed.lines.length > 0) {
           yield* store.upsertLyrics(parsed, foundFile.value.mtimeMs).pipe(Effect.ignore);
           return yield* conditionalJson(request, parsed, `lyrics-${rawId}`);
         }
+      }
+    }
+    if (poisonedDoc !== null) {
+      const rawXml = poisonedDoc.lines.map((line) => line.text).join("\n");
+      const options = Option.isSome(foundFile)
+        ? {
+            title: foundFile.value.track.title,
+            artist: foundFile.value.track.artist,
+          }
+        : undefined;
+      const repaired = parseLyricsByFormat(trackId, "ttml", rawXml, options);
+      if (repaired.lines.length > 0) {
+        const mtimeMs = Option.isSome(foundFile) ? foundFile.value.mtimeMs : 0;
+        yield* store.upsertLyrics(repaired, mtimeMs).pipe(Effect.ignore);
+        return yield* conditionalJson(request, repaired, `lyrics-${rawId}`);
       }
     }
     return json({ error: "lyrics not found" }, 404);

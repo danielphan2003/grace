@@ -853,18 +853,45 @@ const parsePlainLyrics = (
   );
 };
 
+const looksLikeTtml = (content: string): boolean => {
+  const trimmed = content.trimStart();
+  return /^(?:<\?xml\b[^>]*>\s*)?<tt\b/iu.test(trimmed);
+};
+
+export const detectLyricsFormat = (content: string, hint?: string | null): LyricsFormat => {
+  const normalizedHint = hint?.trim().toLowerCase().replace(/^\./u, "");
+  if (normalizedHint === "ttml" || looksLikeTtml(content)) {
+    return "ttml";
+  }
+  if (normalizedHint === "elrc") return "elrc";
+  if (normalizedHint === "lrc") return "lrc";
+  if (/<\d{1,2}:\d{2}(?:\.\d{1,3})?>/u.test(content)) return "elrc";
+  if (/^\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]/mu.test(content)) return "lrc";
+  return "plain";
+};
+
+export const isRawTtmlPlainDocument = (doc: LyricsDocument): boolean => {
+  if (doc.format !== "plain" || doc.lines.length === 0) return false;
+  const head = doc.lines
+    .slice(0, 3)
+    .map((line) => line.text)
+    .join("\n");
+  return looksLikeTtml(head);
+};
+
 export const parseLyricsByFormat = (
   trackId: TrackId,
   format: LyricsFormat,
   content: string,
   options?: LyricsParseOptions,
 ): LyricsDocument => {
-  switch (format) {
+  const effectiveFormat = format === "plain" && looksLikeTtml(content) ? "ttml" : format;
+  switch (effectiveFormat) {
     case "ttml":
       return parseTtmlLyrics(trackId, content, options);
     case "elrc":
     case "lrc":
-      return parseLrcLyrics(trackId, content, format, options);
+      return parseLrcLyrics(trackId, content, effectiveFormat, options);
     case "plain":
       return parsePlainLyrics(trackId, content, options);
   }

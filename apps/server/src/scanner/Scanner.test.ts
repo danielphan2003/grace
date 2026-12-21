@@ -3,7 +3,7 @@ import * as BunServices from "@effect/platform-bun/BunServices";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import { describe, expect, it } from "../testing/effectTest.ts";
-import { TrackId } from "@grace/contracts";
+import { LyricLine, LyricsDocument, TrackId } from "@grace/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -190,6 +190,57 @@ describe("@grace/server/scanner", () => {
       artists: ["Cher Lloyd", "T.I."],
     });
     expect(elrcDoc.lines.map((line) => line.text)).toEqual(["Ey, ha ha"]);
+  });
+
+  it("detects TTML from extensions or raw XML and flags poisoned plain TTML docs", () => {
+    const betterLyricsTtml = `<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:ns1="http://www.w3.org/ns/ttml#parameter" xmlns:ns3="https://composer.betterlyrics.org/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" ns1:timeBase="media" xml:lang="en" itunes:timing="Word" ns3:timing="Word">
+  <head>
+    <metadata>
+      <ttm:title>the cure</ttm:title>
+      <ns3:meta key="artists" value="Olivia Rodrigo" />
+    </metadata>
+  </head>
+  <body>
+    <div>
+      <p begin="00:05.000" end="00:08.000"><span begin="00:05.000" end="00:06.000">first</span> <span begin="00:06.200" end="00:08.000">line</span></p>
+    </div>
+  </body>
+</tt>`;
+    expect(LyricsParser.detectLyricsFormat(betterLyricsTtml, ".ttml")).toBe("ttml");
+    expect(LyricsParser.detectLyricsFormat(betterLyricsTtml, undefined)).toBe("ttml");
+    expect(LyricsParser.detectLyricsFormat(betterLyricsTtml, "plain")).toBe("ttml");
+    expect(LyricsParser.detectLyricsFormat("[01:12.50]Later verse", undefined)).toBe("lrc");
+    expect(LyricsParser.detectLyricsFormat("[00:01.00]<00:01.00>Word", undefined)).toBe("elrc");
+    expect(LyricsParser.detectLyricsFormat("Just plain lyrics", undefined)).toBe("plain");
+
+    const parsed = LyricsParser.parseLyricsByFormat(
+      TrackId.make("trk_bl"),
+      "plain",
+      betterLyricsTtml,
+    );
+    expect(parsed.format).toBe("ttml");
+    expect(parsed.lines.map((line) => line.text)).toEqual(["first line"]);
+    expect(parsed.lines[0]?.words.map((word) => word.text)).toEqual(["first", "line"]);
+
+    const poisoned = LyricsDocument.make({
+      trackId: TrackId.make("trk_poison"),
+      format: "plain",
+      lines: betterLyricsTtml
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+        .map((text) =>
+          LyricLine.make({
+            startMs: 0,
+            endMs: 0,
+            text,
+            voice: "lead",
+            words: [],
+          }),
+        ),
+    });
+    expect(LyricsParser.isRawTtmlPlainDocument(poisoned)).toBe(true);
+    expect(LyricsParser.isRawTtmlPlainDocument(parsed)).toBe(false);
   });
 
   it.effect(

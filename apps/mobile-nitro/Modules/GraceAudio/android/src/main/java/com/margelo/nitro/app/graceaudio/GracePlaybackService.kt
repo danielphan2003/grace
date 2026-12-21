@@ -15,10 +15,12 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
@@ -116,6 +118,7 @@ object GraceAudioController {
   @Volatile private var replayGainMode: String = "track"
   @Volatile private var repeatMode: Int = Player.REPEAT_MODE_OFF
   @Volatile private var playbackSpeed: Float = 1.0f
+  @Volatile private var uiActive: Boolean = true
   @Volatile private var lastError: String = ""
   @Volatile private var latestState: GraceAudioState = EMPTY_STATE
   @Volatile private var stateListener: Callback<(state: GraceAudioState) -> Unit>? = null
@@ -148,11 +151,44 @@ object GraceAudioController {
   private val positionTicker = object : Runnable {
     override fun run() {
       val p = player
-      if (p != null && p.isPlaying) {
+      if (uiActive && p != null && p.isPlaying) {
         publishState()
         mainHandler.postDelayed(this, 250L)
       }
     }
+  }
+
+  fun setUiActive(active: Boolean) {
+    uiActive = active
+    mainHandler.post {
+      mainHandler.removeCallbacks(positionTicker)
+      val p = player
+      if (active && p != null) {
+        publishState()
+        if (p.isPlaying) {
+          mainHandler.postDelayed(positionTicker, 250L)
+        }
+      }
+    }
+  }
+
+  private fun applyOffloadPreference(p: ExoPlayer) {
+    // Hardware DSP audio offload lets the AP CPU sleep with the screen off when playing at 1x speed.
+    val allowOffload = kotlin.math.abs(playbackSpeed - 1.0f) < 0.001f
+    val offloadPrefs = TrackSelectionParameters.AudioOffloadPreferences.Builder()
+      .setAudioOffloadMode(
+        if (allowOffload) {
+          TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
+        } else {
+          TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
+        },
+      )
+      .setIsGaplessSupportRequired(true)
+      .build()
+    p.trackSelectionParameters = p.trackSelectionParameters
+      .buildUpon()
+      .setAudioOffloadPreferences(offloadPrefs)
+      .build()
   }
 
   fun ensurePlayer(context: Context): ExoPlayer {
@@ -162,6 +198,11 @@ object GraceAudioController {
     val okFactory = OkHttpDataSource.Factory(httpClient)
     val dsFactory = DefaultDataSource.Factory(ctx, okFactory)
     val mediaSourceFactory = DefaultMediaSourceFactory(dsFactory)
+    // Burst-buffer 45s-120s of audio so Wi-Fi/cellular radios sleep longer between fetches.
+    val loadControl = DefaultLoadControl.Builder()
+      .setBufferDurationsMs(45_000, 120_000, 1_500, 3_000)
+      .setPrioritizeTimeOverSizeThresholds(true)
+      .build()
     val attrs = AudioAttributes.Builder()
       .setUsage(C.USAGE_MEDIA)
       .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -169,17 +210,19 @@ object GraceAudioController {
 
     val created = ExoPlayer.Builder(ctx)
       .setMediaSourceFactory(mediaSourceFactory)
+      .setLoadControl(loadControl)
       .setAudioAttributes(attrs, true)
       .setHandleAudioBecomingNoisy(true)
-      .setWakeMode(C.WAKE_MODE_LOCAL)
+      .setWakeMode(C.WAKE_MODE_NETWORK)
       .build()
     created.repeatMode = repeatMode
     created.setPlaybackSpeed(playbackSpeed)
+    applyOffloadPreference(created)
 
     created.addListener(object : Player.Listener {
       override fun onIsPlayingChanged(isPlaying: Boolean) {
         mainHandler.removeCallbacks(positionTicker)
-        if (isPlaying) mainHandler.postDelayed(positionTicker, 250L)
+        if (uiActive && isPlaying) mainHandler.postDelayed(positionTicker, 250L)
         publishState()
       }
 
@@ -382,7 +425,10 @@ object GraceAudioController {
     val clamped = speed.coerceIn(0.5f, 2.0f)
     playbackSpeed = clamped
     mainHandler.post {
-      player?.setPlaybackSpeed(clamped)
+      player?.let { p ->
+        p.setPlaybackSpeed(clamped)
+        applyOffloadPreference(p)
+      }
     }
   }
 

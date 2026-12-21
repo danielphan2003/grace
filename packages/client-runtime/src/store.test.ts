@@ -244,6 +244,16 @@ describe("GraceClientStore", () => {
     );
     expect(audio.getQueue()[0]?.coverUrl).toContain("/api/discovery/cover?url=");
 
+    // Saved on-demand tracks store a server cover hash and must resolve via /api/covers/:hash
+    const savedOnDemandTrack: Track = {
+      ...sampleTrack,
+      id: "od_99887766" as TrackId,
+      coverHash: "deadbeef0123456789abcdef",
+    };
+    expect(store.getTrackCoverUrl(savedOnDemandTrack, 128)).toBe(
+      "https://grace.c-137.me/api/covers/deadbeef0123456789abcdef?w=128",
+    );
+
     store.updateLyricsPrefs({ syllableSync: false });
     expect(store.getSnapshot().lyricsPrefs.syllableSync).toBe(false);
     store.dispose();

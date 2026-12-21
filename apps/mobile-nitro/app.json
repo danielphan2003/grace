@@ -1,6 +1,6 @@
 {
   "name": "GraceNitro",
-  "modules": ["Modules/*", "node_modules/nitro-ui-glass"],
+  "modules": ["Modules/*"],
   "bundler": {
     "plugins": ["./bundler/stripImportMetaEnv.ts"]
   }

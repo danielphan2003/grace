@@ -1,0 +1,112 @@
+import { useMemo } from "react";
+import { Text, View } from "nitro-ui-renderer";
+import type { RootNavigationProp } from "../../navigation/routes.ts";
+import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
+import { GroupedSection } from "../../ui/Grouped.tsx";
+import { M3Button } from "../../ui/M3Button.tsx";
+import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
+import { RemoteImage } from "../../ui/RemoteImage.tsx";
+import { ScrollPage } from "../../ui/ScrollPage.tsx";
+import { useTheme } from "../../ui/theme.ts";
+import { triggerHaptic } from "../../ui/uikit.ts";
+
+export function MemoryDetailScreen(props: {
+  readonly navigation: RootNavigationProp;
+  readonly memoryId: string;
+}) {
+  const store = getGraceStore();
+  const state = useGraceState();
+  const theme = useTheme();
+  const authHeader = store.api.getAuthHeader();
+
+  const memory = useMemo(
+    () => state.memories.find((m) => m.id === props.memoryId) ?? null,
+    [state.memories, props.memoryId],
+  );
+  const track = useMemo(
+    () => (memory ? (state.tracks.find((t) => t.id === memory.trackId) ?? null) : null),
+    [memory, state.tracks],
+  );
+
+  if (!memory) {
+    return (
+      <ScrollPage>
+        <Text fontSize={15} color={theme.muted}>
+          Memory not found.
+        </Text>
+      </ScrollPage>
+    );
+  }
+
+  return (
+    <ScrollPage gap={18}>
+      <GroupedSection>
+        <View layout={{ padding: 18, gap: 14, alignItems: "center" }}>
+          <RemoteImage
+            url={track ? store.getTrackCoverUrl(track, 256) : null}
+            authHeader={authHeader}
+            album={track?.album ?? ""}
+            artist={memory.recognizedArtist}
+            title={memory.recognizedTitle}
+            size={156}
+            cornerRadius={20}
+          />
+          <View layout={{ alignItems: "center", gap: 4 }}>
+            <Text fontSize={20} fontWeight="bold" color={theme.foreground} textAlign="center">
+              {memory.recognizedTitle}
+            </Text>
+            <Text fontSize={14} color={theme.muted} textAlign="center">
+              {memory.recognizedArtist}
+            </Text>
+          </View>
+
+          {memory.placeLabel ? (
+            <View layout={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <MaterialIcon name="location_on" size={18} color={theme.primary} />
+              <Text fontSize={14} fontWeight="semibold" color={theme.primary}>
+                {memory.placeLabel}
+              </Text>
+            </View>
+          ) : null}
+
+          {memory.note ? (
+            <Text
+              fontSize={15}
+              lineHeight={22}
+              color={theme.foreground}
+              textAlign="center"
+              numberOfLines={0}
+            >
+              {memory.note}
+            </Text>
+          ) : null}
+        </View>
+      </GroupedSection>
+
+      <View layout={{ gap: 10 }}>
+        {track ? (
+          <M3Button
+            variant="filled"
+            label="Play song"
+            icon="play_arrow"
+            onPress={() => {
+              triggerHaptic("impact");
+              void store.playQueue([track], 0);
+            }}
+          />
+        ) : null}
+        <M3Button
+          variant="outlined"
+          label="Delete memory"
+          icon="delete_outline"
+          onPress={() => {
+            triggerHaptic("impact");
+            void store.deleteMemory(memory.id).finally(() => {
+              props.navigation.goBack();
+            });
+          }}
+        />
+      </View>
+    </ScrollPage>
+  );
+}

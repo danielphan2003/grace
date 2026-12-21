@@ -1,5 +1,5 @@
 // @effect-diagnostics globalFetch:off globalTimers:off globalDate:off -- binds Nitro runtime fetch, offline policy reconciliation, and sleep timer into GraceClientStore.
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 import {
   GraceClientStore,
   type GraceClientSnapshot,
@@ -52,7 +52,7 @@ export const LIBRARY_FILTERS: ReadonlyArray<LibraryFilter> = [
   "Memories",
 ];
 
-const LIBRARY_SORTS: ReadonlyArray<LibrarySort> = ["Newest", "Oldest", "Title", "Artist"];
+export const LIBRARY_SORTS: ReadonlyArray<LibrarySort> = ["Newest", "Oldest", "Title", "Artist"];
 
 const PREF_FILTER_KEY = "grace.library.filter.v1";
 const PREF_SORT_KEY = "grace.library.sort.v1";
@@ -65,7 +65,6 @@ const PREF_CELLULAR_LOSSLESS_KEY = "grace.cellular.lossless.v1";
 export const DEFAULT_SERVER_URL = "https://grace.c-137.me";
 
 let storeInstance: GraceClientStore | null = null;
-const hueCache = new Map<string, number>();
 
 // Match Jetpack Compose Collection.kt default tab: Favorites.
 export function readStoredFilter(): LibraryFilter {
@@ -393,61 +392,6 @@ export function useGraceState(): GraceClientSnapshot {
 export function useGraceClock(demand: ClockSubscriberDemand): PlaybackClockSnapshot {
   const store = getGraceStore();
   return useSyncExternalStore(store.clock.subscribeClock(demand), store.getClockSnapshot);
-}
-
-const EDITION_HUES = [173, 232, 347, 222, 13, 6] as const;
-
-function generatedCoverHue(album: string, artist: string, title: string): number {
-  const input = `${album}\u0000${artist}\u0000${album.length === 0 ? title : ""}`;
-  let seed = 2166136261 | 0;
-  for (let i = 0; i < input.length; i++) {
-    seed = Math.imul(seed ^ input.charCodeAt(i), 16777619);
-  }
-  const idx = ((seed ^ (seed >>> 3)) >>> 0) % EDITION_HUES.length;
-  return EDITION_HUES[idx]!;
-}
-
-export function useActiveArtworkHue(): number | null {
-  const store = getGraceStore();
-  const state = useGraceState();
-  const track = state.currentTrack;
-  const coverUrl = store.getTrackCoverUrl(track, 128);
-  const fallbackHue = track ? generatedCoverHue(track.album, track.artist, track.title) : null;
-  const [hue, setHue] = useState<number | null>(() => {
-    if (coverUrl && hueCache.has(coverUrl)) return hueCache.get(coverUrl)!;
-    return fallbackHue;
-  });
-
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- queries native BitmapFactory artwork hue extraction for the active cover URL
-  useEffect(() => {
-    if (!coverUrl) {
-      setHue(fallbackHue);
-      return;
-    }
-    const cached = hueCache.get(coverUrl);
-    if (cached !== undefined) {
-      setHue(cached);
-      return;
-    }
-    setHue(fallbackHue);
-    let cancelled = false;
-    const auth = store.api.getAuthHeader() ?? "";
-    void gracePlatform()
-      .extractImageHue(coverUrl, auth)
-      .then((extracted) => {
-        if (cancelled) return;
-        if (Number.isFinite(extracted) && extracted >= 0) {
-          hueCache.set(coverUrl, extracted);
-          setHue(extracted);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [coverUrl, fallbackHue, store]);
-
-  return hue;
 }
 
 export function useActiveBlurredCover(): ImageLoader | null {

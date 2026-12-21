@@ -498,8 +498,12 @@ export class GraceClientStore {
   getTrackCoverUrl(track: Track | null, width = 512): string | null {
     if (!track) return null;
     if (isOnDemandTrackId(track.id)) {
+      const hash = track.coverHash;
+      if (hash && !/^(https?:\/\/|\/)/iu.test(hash)) {
+        return this.api.coverUrl(hash, width);
+      }
       const entry = this.state.onDemand[track.id];
-      const rawUrl = entry?.artworkUrl ?? track.coverHash;
+      const rawUrl = entry?.artworkUrl ?? hash;
       return this.api.onDemandCoverUrl(rawUrl);
     }
     return this.api.coverUrl(track.coverHash, width);

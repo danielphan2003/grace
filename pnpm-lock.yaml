@@ -305,6 +305,9 @@ importers:
       app-graceplatform:
         specifier: workspace:*
         version: link:Modules/GracePlatform
+      app-graceuikit:
+        specifier: workspace:*
+        version: link:Modules/GraceUIKit
       nitro-networking:
         specifier: 0.6.1
         version: 0.6.1
@@ -314,9 +317,6 @@ importers:
       nitro-ui-core:
         specifier: 0.6.1
         version: 0.6.1
-      nitro-ui-glass:
-        specifier: 0.6.1
-        version: 0.6.1(@types/react@19.3.3)
       nitro-ui-navigation:
         specifier: 0.6.1
         version: 0.6.1(patch_hash=9be3636ee2b9bc15ae81d3965f7bca35f0374ddc8b91ec989eac595a6d14f177)(@types/react@19.3.3)
@@ -345,6 +345,15 @@ importers:
       nitro-core:
         specifier: 1.0.0-alpha.nightly.137.gd4793c40b8b8
         version: 1.0.0-alpha.nightly.137.gd4793c40b8b8
+
+  apps/mobile-nitro/Modules/GraceUIKit:
+    dependencies:
+      nitro-core:
+        specifier: 1.0.0-alpha.nightly.137.gd4793c40b8b8
+        version: 1.0.0-alpha.nightly.137.gd4793c40b8b8
+      nitro-ui-renderer:
+        specifier: 0.6.1
+        version: 0.6.1(patch_hash=2e91cba9e49ae2ceede8c5fc6bd923f32de11eb468e160b814dee850aa83ccd8)(@types/react@19.3.3)
 
   apps/server:
     dependencies:
@@ -2342,9 +2351,6 @@ packages:
   nitro-ui-dev@0.6.1:
     resolution: {integrity: sha512-zO1BpdO2Ypz6jIHeIxKX6ZQu99ucbEjvxmyaLE/5Llcxd2rIDpLldQaEiziQd0zLVHrMwwGEYSY6v6VghjCjyg==}
 
-  nitro-ui-glass@0.6.1:
-    resolution: {integrity: sha512-jq2Yb9yNQj/vklCKl5e/n/5A7l8EYTv1uSa1yVnJ6Pg7Hx6zP8KdaobU5aicP7XIQV1/WxlZ2SLj4VjEa0kT5Q==}
-
   nitro-ui-harness@0.6.1:
     resolution: {integrity: sha512-GonbSvF8X3dSuJQp6+GmMHp07CveGOuRC8/QV7Gm+34qLzi0O5wejSY1qDJr3RYIapdwJ5LXRmXXkOOqcRvvsQ==}
 
@@ -4222,14 +4228,6 @@ snapshots:
   nitro-ui-dev@0.6.1(patch_hash=3181fd30580eb6d844ddde83bbbea197c33dd4dcbfe9d8b369403834dc1860de):
     dependencies:
       nitro-core: 1.0.0-alpha.nightly.137.gd4793c40b8b8
-
-  nitro-ui-glass@0.6.1(@types/react@19.3.3):
-    dependencies:
-      nitro-core: 1.0.0-alpha.nightly.137.gd4793c40b8b8
-      nitro-ui-renderer: 0.6.1(patch_hash=2e91cba9e49ae2ceede8c5fc6bd923f32de11eb468e160b814dee850aa83ccd8)(@types/react@19.3.3)
-      react: 19.3.0
-    transitivePeerDependencies:
-      - '@types/react'
 
   nitro-ui-harness@0.6.1(@oxc-project/types@0.162.0)(@types/react@19.3.3)(oxc-parser@0.161.0):
     dependencies:

@@ -6,7 +6,6 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.View
-import androidx.activity.OnBackPressedCallback
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -32,20 +31,19 @@ class MainActivity : NitroActivity() {
     AndroidNavigationChrome.applyWindowChrome(this)
     requestNotificationsPermissionIfNeeded()
 
-    onBackPressedDispatcher.addCallback(
-      this,
-      object : OnBackPressedCallback(true) {
-        override fun handleOnBackPressed() {
-          if (!HybridGracePlatform.handleBackPress()) {
-            moveTaskToBack(true)
-          }
-        }
-      },
-    )
-
     if (savedInstanceState == null && !launchedFromHistory) {
       forwardIntent(intent)
     }
+  }
+
+  override fun onStart() {
+    super.onStart()
+    GraceAudioController.setUiActive(true)
+  }
+
+  override fun onStop() {
+    GraceAudioController.setUiActive(false)
+    super.onStop()
   }
 
   override fun onNewIntent(intent: Intent) {

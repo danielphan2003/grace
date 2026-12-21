@@ -63,6 +63,10 @@ const MATERIAL_ICONS = {
 
 export type MaterialIconName = keyof typeof MATERIAL_ICONS;
 
+export function materialIconGlyph(name: MaterialIconName | undefined): string {
+  return name ? MATERIAL_ICONS[name] : "";
+}
+
 export function MaterialIcon({
   name,
   size = 22,

@@ -113,6 +113,7 @@ export function M3Button(props: {
       onPress={props.onPress}
       layout={{
         minHeight: defaultHeight,
+        flexShrink: 0,
         ...(isIconOnly ? { width: defaultHeight, height: defaultHeight } : {}),
         ...props.layout,
       }}

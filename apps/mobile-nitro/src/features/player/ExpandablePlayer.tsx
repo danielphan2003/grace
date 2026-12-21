@@ -864,7 +864,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           onDemandEntry?.upgradeStatus === "importing"
         ? "YouTube · Upgrading"
         : "YouTube · Source"
-    : formatCodecBadge(track);
+    : store.isTrackStreamingOpus(track)
+      ? "OPUS · 128 kbps · Cellular"
+      : formatCodecBadge(track);
   const upcoming = state.queue.slice(state.queueIndex + 1);
   const bottomPadding = Math.max(insets.bottom + 10, 16);
 

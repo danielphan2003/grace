@@ -3,15 +3,18 @@ package com.margelo.nitro.app.graceuikit
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import com.google.android.material.R as MaterialR
 import com.google.android.material.button.MaterialButton
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.callAndForget
+import com.margelo.nitro.renderer.LayoutNode
 import com.margelo.nitro.renderer.NativeView
 import com.margelo.nitro.renderer.ViewOperations
 import com.margelo.nitro.renderer.ViewState
+import kotlin.math.ceil
 
 /**
  * Wraps stock Material 3 Expressive MaterialButton with artwork-harmonized ColorStateLists.
@@ -97,6 +100,7 @@ private constructor(
   override fun refreshTheme() {
     dirty = true
     applyNow()
+    nativeState.invalidateLayout()
   }
 
   override fun setOnPress(listener: Callback<() -> Unit>?) {
@@ -144,6 +148,7 @@ private constructor(
       btn.icon = null
     }
     btn.contentDescription = contentDescription.ifEmpty { label.ifEmpty { null } }
+    nativeState.layoutNode.markDirty()
   }
 
   private fun applyPaletteColors(btn: MaterialButton, v: String) {
@@ -255,9 +260,42 @@ private constructor(
   }
 
   companion object : HybridM3ButtonViewSpec.Companion {
+    private fun toMeasureSpec(value: Float, mode: Int, density: Float): Int {
+      val pixels =
+        if (mode == LayoutNode.MEASURE_UNDEFINED || !value.isFinite()) 0
+        else ceil((value * density).toDouble()).toInt().coerceAtLeast(0)
+      val androidMode = when (mode) {
+        LayoutNode.MEASURE_UNDEFINED -> View.MeasureSpec.UNSPECIFIED
+        LayoutNode.MEASURE_EXACTLY -> View.MeasureSpec.EXACTLY
+        else -> View.MeasureSpec.AT_MOST
+      }
+      return View.MeasureSpec.makeMeasureSpec(pixels, androidMode)
+    }
+
     override fun constructor(): HybridM3ButtonView {
       val host = FrameLayout(GraceUIKitHelpers.themedContext())
-      return HybridM3ButtonView(ViewState(host), host)
+      val measure = LayoutNode.Measure { width, widthMode, height, heightMode ->
+        val child = if (host.childCount > 0) host.getChildAt(0) else null
+        if (child == null) {
+          return@Measure LayoutNode.measuredSize(0f, 0f)
+        }
+        val density = host.resources.displayMetrics.density
+        child.measure(
+          toMeasureSpec(width, widthMode, density),
+          toMeasureSpec(height, heightMode, density),
+        )
+        val rawWidth = child.measuredWidth
+        val paddedWidth =
+          if (widthMode != LayoutNode.MEASURE_EXACTLY && rawWidth > 0) rawWidth + 2
+          else rawWidth
+        var measuredWidth = paddedWidth / density
+        if (widthMode == LayoutNode.MEASURE_AT_MOST && measuredWidth > width) {
+          measuredWidth = width
+        }
+        val measuredHeight = child.measuredHeight / density
+        LayoutNode.measuredSize(measuredWidth, measuredHeight)
+      }
+      return HybridM3ButtonView(ViewState(host, measure), host)
     }
   }
 }

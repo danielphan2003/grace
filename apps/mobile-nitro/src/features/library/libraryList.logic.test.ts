@@ -34,6 +34,8 @@ describe("libraryList.logic", () => {
     const favorites = new Set<string>(["t1", "t3"]);
     const pinned = new Set<string>(["t2"]);
 
+    // Favorites Newest/Oldest follows favoriteIds recency (index 0 = most recently favorited),
+    // even when t1 was scanned into the library earlier than t3.
     expect(
       filterAndSortTracks({
         tracks,
@@ -41,6 +43,17 @@ describe("libraryList.logic", () => {
         pinnedTrackIds: pinned,
         filter: "Favorites",
         sort: "Newest",
+        query: "",
+      }).map((t) => t.id),
+    ).toEqual(["t1", "t3"]);
+
+    expect(
+      filterAndSortTracks({
+        tracks,
+        favoriteIds: favorites,
+        pinnedTrackIds: pinned,
+        filter: "Favorites",
+        sort: "Oldest",
         query: "",
       }).map((t) => t.id),
     ).toEqual(["t3", "t1"]);
@@ -113,5 +126,57 @@ describe("libraryList.logic", () => {
       "album",
     ]);
     expect(actions.find((a) => a.id === "favorite")?.title).toBe("Remove from favorites");
+  });
+
+  it("matches diacritics and accents across tracks, albums, and memories", () => {
+    const accented = makeTrack({
+      id: "t_fr",
+      title: "L'Étoile du Café d'Orléans",
+      artist: "Céline",
+      album: "Nocturne Électrique",
+    });
+    expect(
+      filterAndSortTracks({
+        tracks: [...tracks, accented],
+        favoriteIds: new Set(),
+        pinnedTrackIds: new Set(),
+        filter: "Songs",
+        sort: "Newest",
+        query: "etoile",
+      }).map((t) => t.id),
+    ).toEqual(["t_fr"]);
+    expect(groupAlbums([accented], "electrique", "Title")).toHaveLength(1);
+    expect(
+      filterMemories(
+        [
+          {
+            id: "m2" as MemoryId,
+            userId: "u1" as UserId,
+            recognizedTitle: "L'Étoile",
+            recognizedArtist: "Céline",
+            heardAtMs: 1_000,
+            placeLabel: "Café d'Orléans",
+            source: "playback",
+          },
+        ],
+        "cafe dorleans",
+      ),
+    ).toHaveLength(0);
+    expect(
+      filterMemories(
+        [
+          {
+            id: "m2" as MemoryId,
+            userId: "u1" as UserId,
+            recognizedTitle: "L'Étoile",
+            recognizedArtist: "Céline",
+            heardAtMs: 1_000,
+            placeLabel: "Café d'Orléans",
+            source: "playback",
+          },
+        ],
+        "cafe d'orleans",
+      ),
+    ).toHaveLength(1);
   });
 });

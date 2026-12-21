@@ -1,3 +1,4 @@
+import { foldSearchText } from "@grace/client-runtime";
 import type { MusicMemory, Track } from "@grace/contracts";
 import type { LibraryFilter, LibrarySort } from "../../state/graceStore.ts";
 import type { NativeMenuAction } from "../../ui/uikit.ts";
@@ -11,25 +12,36 @@ export interface AlbumSummary {
 }
 
 function normalizeQuery(raw: string): string {
-  return raw.trim().toLowerCase();
+  return foldSearchText(raw);
 }
 
 function matchesTrackQuery(track: Track, query: string): boolean {
   if (!query) return true;
   return (
-    track.title.toLowerCase().includes(query) ||
-    track.artist.toLowerCase().includes(query) ||
-    track.album.toLowerCase().includes(query)
+    foldSearchText(track.title).includes(query) ||
+    foldSearchText(track.artist).includes(query) ||
+    foldSearchText(track.album).includes(query)
   );
 }
 
-function sortTracks(tracks: ReadonlyArray<Track>, sort: LibrarySort): ReadonlyArray<Track> {
+function sortTracks(
+  tracks: ReadonlyArray<Track>,
+  sort: LibrarySort,
+  favoriteOrder?: ReadonlyMap<string, number>,
+): ReadonlyArray<Track> {
   const copy = [...tracks];
   copy.sort((a, b) => {
     if (sort === "Title") return a.title.localeCompare(b.title);
     if (sort === "Artist") {
       const byArtist = a.artist.localeCompare(b.artist);
       return byArtist !== 0 ? byArtist : a.title.localeCompare(b.title);
+    }
+    if (favoriteOrder) {
+      const orderA = favoriteOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+      const orderB = favoriteOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+      if (orderA !== orderB) {
+        return sort === "Oldest" ? orderB - orderA : orderA - orderB;
+      }
     }
     if (sort === "Oldest") return a.updatedAtMs - b.updatedAtMs;
     return b.updatedAtMs - a.updatedAtMs;
@@ -51,7 +63,11 @@ export function filterAndSortTracks(params: {
     if (params.filter === "Offline" && !params.pinnedTrackIds.has(track.id)) return false;
     return matchesTrackQuery(track, q);
   });
-  return sortTracks(filtered, params.sort);
+  const favoriteOrder =
+    params.filter === "Favorites"
+      ? new Map([...params.favoriteIds].map((id, idx) => [id, idx]))
+      : undefined;
+  return sortTracks(filtered, params.sort, favoriteOrder);
 }
 
 export function groupAlbums(
@@ -66,9 +82,9 @@ export function groupAlbums(
     const artistName = track.artist.trim() || "Unknown artist";
     if (
       q &&
-      !albumName.toLowerCase().includes(q) &&
-      !artistName.toLowerCase().includes(q) &&
-      !track.title.toLowerCase().includes(q)
+      !foldSearchText(albumName).includes(q) &&
+      !foldSearchText(artistName).includes(q) &&
+      !foldSearchText(track.title).includes(q)
     ) {
       continue;
     }
@@ -115,10 +131,10 @@ export function filterMemories(
   if (!q) return memories;
   return memories.filter(
     (m) =>
-      m.recognizedTitle.toLowerCase().includes(q) ||
-      m.recognizedArtist.toLowerCase().includes(q) ||
-      (m.placeLabel ?? "").toLowerCase().includes(q) ||
-      (m.note ?? "").toLowerCase().includes(q),
+      foldSearchText(m.recognizedTitle).includes(q) ||
+      foldSearchText(m.recognizedArtist).includes(q) ||
+      foldSearchText(m.placeLabel ?? "").includes(q) ||
+      foldSearchText(m.note ?? "").includes(q),
   );
 }
 

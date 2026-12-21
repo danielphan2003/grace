@@ -126,10 +126,28 @@ function libraryRows({ state, tab, sort, group, query }: Props, searching: boole
   else if (tab === "Offline") {
     rows = tracks.filter((t) => pinned.has(t.id) || state.pinning.has(t.id));
   } else rows = tracks.filter((t) => favoriteIds.has(t.id));
+  const isFavoritesTab = !searching && !group && tab === "Favorites";
+  const favoriteOrder = isFavoritesTab
+    ? new Map([...favoriteIds].map((id, idx) => [id, idx]))
+    : null;
   const title = albums ? "album" : "title";
   return rows.sort((a, b) => {
-    if (sort === "Newest") return newest(a, b);
-    if (sort === "Oldest") return a.updatedAtMs - b.updatedAtMs || tie(a, b);
+    if (sort === "Newest") {
+      if (favoriteOrder) {
+        const orderA = favoriteOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+        const orderB = favoriteOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+        if (orderA !== orderB) return orderA - orderB;
+      }
+      return newest(a, b);
+    }
+    if (sort === "Oldest") {
+      if (favoriteOrder) {
+        const orderA = favoriteOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+        const orderB = favoriteOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+        if (orderA !== orderB) return orderB - orderA;
+      }
+      return a.updatedAtMs - b.updatedAtMs || tie(a, b);
+    }
     const artist = sort === "Artist" ? collator.compare(a.artist, b.artist) : 0;
     return artist || collator.compare(a[title], b[title]) || tie(a, b);
   });

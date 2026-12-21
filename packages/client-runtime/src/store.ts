@@ -630,6 +630,11 @@ export class GraceClientStore {
     return this.getRemoteCoverUrl(track, width);
   }
 
+  isTrackStreamingOpus(track: Track): boolean {
+    if (this.offline?.isTrackPinned(track.id)) return false;
+    return this.shouldUseMeteredOpus(track);
+  }
+
   private shouldUseMeteredOpus(track: Track): boolean {
     if (this.state.cellularLossless) return false;
     if (!(this.isNetworkMetered?.() ?? false)) return false;
@@ -751,10 +756,15 @@ export class GraceClientStore {
   }
 
   private mergePendingFavorites(serverFavs: ReadonlyArray<TrackId>): Set<TrackId> {
-    const merged = new Set<TrackId>(serverFavs);
+    const added: Array<TrackId> = [];
+    const removed = new Set<TrackId>();
     for (const [trackId, favorite] of Object.entries(this.pendingFavorites)) {
-      if (favorite) merged.add(trackId as TrackId);
-      else merged.delete(trackId as TrackId);
+      if (favorite) added.push(trackId as TrackId);
+      else removed.add(trackId as TrackId);
+    }
+    const merged = new Set<TrackId>(added);
+    for (const id of serverFavs) {
+      if (!removed.has(id)) merged.add(id);
     }
     return merged;
   }
@@ -1521,10 +1531,11 @@ export class GraceClientStore {
         return;
       }
     }
-    const next = new Set(this.state.favoriteIds);
-    const shouldFavorite = !next.has(trackId);
-    if (shouldFavorite) next.add(trackId);
-    else next.delete(trackId);
+    const shouldFavorite = !this.state.favoriteIds.has(trackId);
+    const next = shouldFavorite
+      ? new Set<TrackId>([trackId, ...this.state.favoriteIds])
+      : new Set<TrackId>(this.state.favoriteIds);
+    if (!shouldFavorite) next.delete(trackId);
 
     this.storage.setItem(STORAGE_FAVORITES, JSON.stringify([...next]));
     this.audio.updateTrackFavorite?.(trackId, shouldFavorite);
@@ -1638,8 +1649,7 @@ export class GraceClientStore {
       await this.toggleFavorite(odId);
       return;
     }
-    const nextFavs = new Set(this.state.favoriteIds);
-    nextFavs.add(odId);
+    const nextFavs = new Set<TrackId>([odId, ...this.state.favoriteIds]);
     this.storage.setItem(STORAGE_FAVORITES, JSON.stringify([...nextFavs]));
     this.emit({ favoriteIds: nextFavs });
 

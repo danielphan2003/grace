@@ -494,6 +494,7 @@ describe("GraceClientStore", () => {
     expect(audio.getQueue()[0]?.streamUrl).toBe(
       "https://grace.c-137.me/api/tracks/trk_1/stream?format=opus&bitrate=128",
     );
+    expect(store.isTrackStreamingOpus(sampleTrack)).toBe(true);
     expect(prewarmRequests).toContain(
       "https://grace.c-137.me/api/tracks/trk_2/prewarm?format=opus&bitrate=128",
     );
@@ -504,10 +505,12 @@ describe("GraceClientStore", () => {
     // Offline pin ALWAYS downloads lossless even while metered and cellularLossless is false.
     await store.togglePinTrack(sampleTrack);
     expect(pinnedRefs[0]?.streamUrl).toBe("https://grace.c-137.me/api/tracks/trk_1/stream");
+    expect(store.isTrackStreamingOpus(sampleTrack)).toBe(false);
 
     // Enabling cellularLossless switches unpinned upcoming tracks to lossless and re-prewarms lossless.
     store.setCellularLossless(true);
     expect(store.getSnapshot().cellularLossless).toBe(true);
+    expect(store.isTrackStreamingOpus(trackB)).toBe(false);
     expect(audio.getQueue()[1]?.streamUrl).toBe("https://grace.c-137.me/api/tracks/trk_2/stream");
     expect(prewarmedUrls).toContain("https://grace.c-137.me/api/tracks/trk_2/stream");
 

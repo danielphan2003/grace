@@ -1457,13 +1457,17 @@ export class GracePlayerStore {
   }
 
   private overlayPendingFavorites(serverIds: Iterable<TrackId>): Set<TrackId> {
-    const merged = new Set<TrackId>(serverIds);
+    const added = [...this.pendingFavorites.entries()]
+      .filter(([, mutation]) => mutation.favorited)
+      .sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs)
+      .map(([trackId]) => trackId);
+    const removed = new Set<TrackId>();
     for (const [trackId, mutation] of this.pendingFavorites) {
-      if (mutation.favorited) {
-        merged.add(trackId);
-      } else {
-        merged.delete(trackId);
-      }
+      if (!mutation.favorited) removed.add(trackId);
+    }
+    const merged = new Set<TrackId>(added);
+    for (const id of serverIds) {
+      if (!removed.has(id)) merged.add(id);
     }
     return merged;
   }
@@ -1673,8 +1677,7 @@ export class GracePlayerStore {
           this.setState({ favoriteIds: next });
           return;
         }
-        const next = new Set(this.state.favoriteIds);
-        next.add(trackId);
+        const next = new Set<TrackId>([trackId, ...this.state.favoriteIds]);
         this.pendingFavorites.delete(trackId);
         this.persistPendingFavorites();
         this.setState({ favoriteIds: next });
@@ -1710,11 +1713,11 @@ export class GracePlayerStore {
         return;
       }
     }
-    const next = new Set(this.state.favoriteIds);
-    const shouldFavorite = !next.has(trackId);
-    if (shouldFavorite) {
-      next.add(trackId);
-    } else {
+    const shouldFavorite = !this.state.favoriteIds.has(trackId);
+    const next = shouldFavorite
+      ? new Set<TrackId>([trackId, ...this.state.favoriteIds])
+      : new Set<TrackId>(this.state.favoriteIds);
+    if (!shouldFavorite) {
       next.delete(trackId);
     }
     const seq = (this.favoriteSeqByTrack.get(trackId) ?? 0) + 1;

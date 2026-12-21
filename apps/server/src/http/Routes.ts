@@ -42,8 +42,8 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import { renderCoverArtSvg } from "../../../../packages/client-runtime/src/coverArt.ts";
+import * as LosslessUpgrader from "../acquisition/LosslessUpgrader.ts";
 import * as LyricsEnricher from "../acquisition/LyricsEnricher.ts";
-import { UpgradeManager } from "../acquisition/UpgradeManager.ts";
 import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as AudioMuseClient from "../library/AudioMuseClient.ts";
@@ -195,6 +195,7 @@ const apiRoutes = Effect.gen(function* () {
   const audioMuse = yield* AudioMuseClient.AudioMuseClient;
   const scanner = yield* LibraryScanner.LibraryScanner;
   const lyricsEnricher = yield* LyricsEnricher.LyricsEnricher;
+  const losslessUpgrader = yield* LosslessUpgrader.LosslessUpgrader;
   const media = yield* MediaFiles.MediaFiles;
   const auth = yield* AuthService.AuthService;
   const hub = yield* SyncHub.SyncHub;
@@ -202,85 +203,6 @@ const apiRoutes = Effect.gen(function* () {
   const path = yield* Path.Path;
   const acquisitionBaseUrl = Option.getOrUndefined(config.acquisitionUrl ?? Option.none());
   const importBaseUrl = Option.getOrUndefined(config.importUrl ?? Option.none());
-
-  const normalizeText = (value: string): string =>
-    value
-      .normalize("NFKD")
-      .replace(/\p{M}/gu, "")
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}]+/gu, " ")
-      .trim();
-
-  const upgradeManager =
-    acquisitionBaseUrl !== undefined && importBaseUrl !== undefined
-      ? new UpgradeManager(
-          acquisitionBaseUrl,
-          importBaseUrl,
-          async (relativePath, virtualTrackId) =>
-            Effect.runPromise(
-              Effect.gen(function* () {
-                const summary = yield* scanner.scanNow();
-                let latestCursor = summary.syncCursor;
-                const index = yield* store.listTrackIndex();
-                const imported = index.find((entry) => entry.filePath === relativePath);
-                if (imported === undefined) {
-                  yield* hub.publishLibrary(latestCursor);
-                  return null;
-                }
-                if (virtualTrackId.startsWith("od_")) {
-                  const virtualId = TrackId.make(virtualTrackId);
-                  const virtualFile = yield* store.getTrackFile(virtualId);
-                  if (
-                    Option.isSome(virtualFile) &&
-                    virtualFile.value.filePath.startsWith("youtube://")
-                  ) {
-                    const swapped = yield* store.transferFavoritesAndRemoveTrack(
-                      virtualId,
-                      imported.id,
-                    );
-                    latestCursor = swapped.cursor;
-                    for (const updated of swapped.updatedFavorites) {
-                      yield* hub.publishFavorites(updated.userId, updated.trackIds);
-                    }
-                  }
-                }
-                yield* hub.publishLibrary(latestCursor);
-                yield* lyricsEnricher.enqueueTrack(imported.id);
-                const track = yield* store.getTrack(imported.id);
-                return Option.isSome(track) ? track.value : null;
-              }).pipe(Effect.orElseSucceed(() => null)),
-            ),
-          async (artist, title, durationMs) =>
-            Effect.runPromise(
-              Effect.gen(function* () {
-                const matches = yield* store.searchTracks(title, 20);
-                const normTitle = normalizeText(title);
-                const normArtist = normalizeText(artist);
-                for (const candidate of matches) {
-                  if (candidate.id.startsWith("od_")) continue;
-                  if (normalizeText(candidate.title) !== normTitle) continue;
-                  const candArtist = normalizeText(candidate.artist);
-                  if (
-                    normArtist.length > 0 &&
-                    !candArtist.includes(normArtist) &&
-                    !normArtist.includes(candArtist)
-                  ) {
-                    continue;
-                  }
-                  if (
-                    durationMs > 0 &&
-                    candidate.durationMs > 0 &&
-                    Math.abs(candidate.durationMs - durationMs) > 8_000
-                  ) {
-                    continue;
-                  }
-                  return candidate;
-                }
-                return null;
-              }).pipe(Effect.orElseSucceed(() => null)),
-            ),
-        )
-      : undefined;
 
   const acquisitionJson = Effect.fn("Routes.acquisitionJson")(function* (
     request: HttpServerRequest.HttpServerRequest,
@@ -455,7 +377,7 @@ const apiRoutes = Effect.gen(function* () {
   const acquisitionUpgradeStart = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     yield* auth.authenticateRequest(request);
-    if (upgradeManager === undefined) {
+    if (!losslessUpgrader.available) {
       return json({ error: "upgrade unavailable" }, 503);
     }
     const rawBody = yield* request.json;
@@ -477,7 +399,7 @@ const apiRoutes = Effect.gen(function* () {
     ) {
       return json({ error: "invalid upgrade request" }, 400);
     }
-    const job = upgradeManager.start({
+    const job = losslessUpgrader.start({
       trackId: body.trackId,
       artist: body.artist.trim(),
       title: body.title.trim(),
@@ -487,6 +409,7 @@ const apiRoutes = Effect.gen(function* () {
           ? Math.max(0, Math.round(body.durationMs))
           : 0,
     });
+    if (job === undefined) return json({ error: "upgrade unavailable" }, 503);
     return json(job, 200);
   }).pipe(
     Effect.catchTags({
@@ -498,12 +421,12 @@ const apiRoutes = Effect.gen(function* () {
   const acquisitionUpgradeStatus = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     yield* auth.authenticateRequest(request);
-    if (upgradeManager === undefined) {
+    if (!losslessUpgrader.available) {
       return json({ error: "upgrade unavailable" }, 503);
     }
     const params = yield* HttpRouter.params;
     const trackId = params.trackId ?? "";
-    const job = upgradeManager.get(trackId);
+    const job = losslessUpgrader.get(trackId);
     if (job === undefined) return json({ error: "upgrade not found" }, 404);
     return json(job, 200);
   }).pipe(
@@ -795,6 +718,7 @@ const apiRoutes = Effect.gen(function* () {
     });
     yield* hub.publishLibrary(cursor);
     yield* lyricsEnricher.enqueueTrack(track.id);
+    yield* losslessUpgrader.enqueueSavedTrack(track);
 
     if (favorite) {
       const trackIds = yield* store.setFavorite(user.id, trackId, true);

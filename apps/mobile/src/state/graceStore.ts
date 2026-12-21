@@ -6,6 +6,7 @@ import {
   type GraceHttpResponse,
   type PlaybackClockSnapshot,
 } from "@grace/client-runtime";
+import type { Track, TrackId } from "@grace/contracts";
 import type { ClockSubscriberDemand } from "@grace/domain";
 import type { ImageLoader } from "nitro-ui-renderer/hybrids";
 import { platformFetch } from "../platform/globals.ts";
@@ -21,13 +22,20 @@ import { coverArtHue, DEFAULT_GRACE_HUE } from "../ui/materialYou.logic.ts";
 import { useBlurredCoverLoader } from "../ui/RemoteImage.tsx";
 import type { GraceAppearancePref } from "../ui/theme.ts";
 import { applyAppearanceMode } from "../ui/uikit.ts";
+import {
+  computeDesiredOfflineTrackIds,
+  computeOfflinePolicySignature,
+  type OfflinePolicyId,
+  planOfflinePolicyReconcile,
+} from "./offlinePolicy.logic.ts";
+
+export type { OfflinePolicyId };
 
 declare function setTimeout(callback: () => void, ms: number): unknown;
 declare function clearTimeout(handle: unknown): void;
 
 export type LibraryFilter = "Favorites" | "Albums" | "Songs" | "Offline" | "Memories";
 export type LibrarySort = "Newest" | "Oldest" | "Title" | "Artist";
-export type OfflinePolicyId = "custom" | "favorites" | "recent" | "favorites_and_recent";
 
 export interface OfflinePolicyOption {
   readonly id: OfflinePolicyId;
@@ -150,6 +158,9 @@ let offlineProgressState: OfflineReconcileProgress = {
 };
 const offlineProgressListeners = new Set<() => void>();
 let reconcileEpoch = 0;
+let reconcileInFlight = false;
+let activeReconcilePolicy: OfflinePolicyId | null = null;
+let reconcileRerunRequested = false;
 
 function setOfflineProgress(next: OfflineReconcileProgress): void {
   offlineProgressState = next;
@@ -176,94 +187,105 @@ export async function reconcileOfflinePolicy(
   policy: OfflinePolicyId,
   storeOverride?: GraceClientStore,
 ): Promise<void> {
+  if (reconcileInFlight && policy === activeReconcilePolicy && policy !== "custom") {
+    reconcileRerunRequested = true;
+    return;
+  }
+
   const epoch = ++reconcileEpoch;
+  activeReconcilePolicy = policy;
+  reconcileRerunRequested = false;
+
   if (policy === "custom") {
+    reconcileInFlight = false;
     setOfflineProgress({ active: false, completed: 0, total: 0, failed: 0, currentTitle: "" });
     return;
   }
 
   const store = storeOverride ?? getGraceStore();
-  const snap = store.getSnapshot();
-  if (!snap.connected) return;
+  reconcileInFlight = true;
+  try {
+    do {
+      reconcileRerunRequested = false;
+      const snap = store.getSnapshot();
+      if (!snap.connected) return;
 
-  const byId = new Map(snap.tracks.map((t) => [t.id, t]));
-  const desired = new Set<string>();
-  if (policy === "favorites" || policy === "favorites_and_recent") {
-    for (const id of snap.favoriteIds) {
-      if (byId.has(id)) desired.add(id);
-    }
-  }
-  if (policy === "recent" || policy === "favorites_and_recent") {
-    let added = 0;
-    for (const trackId of snap.recentTrackIds) {
-      if (added >= 25) break;
-      if (byId.has(trackId)) {
-        desired.add(trackId);
-        added++;
+      const byId = new Map<TrackId, Track>(snap.tracks.map((t) => [t.id, t]));
+      const desiredIds = computeDesiredOfflineTrackIds(
+        policy,
+        snap.tracks,
+        snap.favoriteIds,
+        snap.recentTrackIds,
+      );
+      const managed = readPolicyManagedPins();
+      const plan = planOfflinePolicyReconcile({
+        desiredIds,
+        pinnedTrackIds: snap.pinnedTrackIds,
+        pinningTrackIds: snap.pinningTrackIds,
+        managedPins: managed,
+      });
+
+      let managedChanged = false;
+      for (const staleId of plan.staleManagedIds) {
+        managed.delete(staleId);
+        managedChanged = true;
       }
-    }
-  }
+      if (managedChanged) writePolicyManagedPins(managed);
 
-  const managed = readPolicyManagedPins();
-  let managedChanged = false;
-  for (const id of managed) {
-    if (!desired.has(id)) {
-      managed.delete(id);
-      managedChanged = true;
-      const track = byId.get(id as never);
-      if (track && store.getSnapshot().pinnedTrackIds.has(track.id)) {
-        await store.unpinTrack(track.id).catch(() => {});
+      for (const unpinId of plan.unpinIds) {
+        if (epoch !== reconcileEpoch) return;
+        await store.unpinTrack(unpinId).catch(() => {});
       }
-    }
-  }
-  if (managedChanged) writePolicyManagedPins(managed);
 
-  const total = desired.size;
-  const currentSnap = store.getSnapshot();
-  const pending = [...desired].filter(
-    (id) =>
-      !currentSnap.pinnedTrackIds.has(id as never) && !currentSnap.pinningTrackIds.has(id as never),
-  );
-  let completed = [...desired].filter((id) => currentSnap.pinnedTrackIds.has(id as never)).length;
-  let failed = 0;
+      const total = plan.total;
+      let completed = plan.completedCount;
+      let failed = 0;
 
-  if (pending.length === 0) {
-    setOfflineProgress({ active: false, completed, total, failed: 0, currentTitle: "" });
-    return;
-  }
+      if (plan.pendingPinIds.length === 0) {
+        setOfflineProgress({ active: false, completed, total, failed: 0, currentTitle: "" });
+        continue;
+      }
 
-  for (const id of pending) {
-    if (epoch !== reconcileEpoch) return;
-    const track = byId.get(id as never);
-    if (!track) continue;
-    if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
-      completed++;
-      continue;
-    }
-    setOfflineProgress({
-      active: true,
-      completed,
-      total,
-      failed,
-      currentTitle: track.title,
-    });
-    try {
-      await store.pinTrack(track);
+      for (const id of plan.pendingPinIds) {
+        if (epoch !== reconcileEpoch) return;
+        const track = byId.get(id);
+        if (!track) continue;
+        if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
+          managed.add(id);
+          writePolicyManagedPins(managed);
+          completed += 1;
+          continue;
+        }
+        setOfflineProgress({
+          active: true,
+          completed,
+          total,
+          failed,
+          currentTitle: track.title,
+        });
+        try {
+          await store.pinTrack(track);
+          if (epoch !== reconcileEpoch) return;
+          if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
+            managed.add(id);
+            writePolicyManagedPins(managed);
+            completed += 1;
+          } else {
+            failed += 1;
+          }
+        } catch {
+          failed += 1;
+        }
+      }
+
       if (epoch !== reconcileEpoch) return;
-      if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
-        managed.add(id);
-        writePolicyManagedPins(managed);
-        completed++;
-      } else {
-        failed++;
-      }
-    } catch {
-      failed++;
+      setOfflineProgress({ active: false, completed, total, failed, currentTitle: "" });
+    } while (reconcileRerunRequested);
+  } finally {
+    if (epoch === reconcileEpoch) {
+      reconcileInFlight = false;
+      activeReconcilePolicy = null;
     }
-  }
-
-  if (epoch === reconcileEpoch) {
-    setOfflineProgress({ active: false, completed, total, failed, currentTitle: "" });
   }
 }
 
@@ -343,6 +365,12 @@ export function getGraceStore(): GraceClientStore {
 
   // Watch for end-of-song sleep timer, offline policy updates, and active artwork hue.
   let lastOfflinePolicySig = "";
+  let prevConnected = false;
+  let prevPolicy: OfflinePolicyId = "custom";
+  let prevTracks: ReadonlyArray<Track> | null = null;
+  let prevFavoriteIds: ReadonlySet<TrackId> | null = null;
+  let prevRecentTrackIds: ReadonlyArray<TrackId> | null = null;
+  let prevSyncCursor: number | undefined;
   let lastArtworkKey = "";
   let lastArtworkSeed = DEFAULT_GRACE_HUE;
   const syncArtworkHueFromSnapshot = () => {
@@ -373,14 +401,46 @@ export function getGraceStore(): GraceClientStore {
       }
     }
     const policy = readStoredOfflinePolicy();
+    const syncCursor = snap.stats?.syncCursor;
     if (snap.connected && policy !== "custom") {
-      const sig = `${policy}|${snap.tracks.length}|${snap.favoriteIds.size}|${snap.recentTrackIds.length}`;
-      if (sig !== lastOfflinePolicySig) {
-        lastOfflinePolicySig = sig;
-        void Promise.resolve().then(() => reconcileOfflinePolicy(policy, store));
+      const inputsChanged =
+        snap.connected !== prevConnected ||
+        policy !== prevPolicy ||
+        snap.tracks !== prevTracks ||
+        snap.favoriteIds !== prevFavoriteIds ||
+        snap.recentTrackIds !== prevRecentTrackIds ||
+        syncCursor !== prevSyncCursor;
+      if (inputsChanged) {
+        const cursorAdvanced = syncCursor !== undefined && syncCursor !== prevSyncCursor;
+        prevConnected = snap.connected;
+        prevPolicy = policy;
+        prevTracks = snap.tracks;
+        prevFavoriteIds = snap.favoriteIds;
+        prevRecentTrackIds = snap.recentTrackIds;
+        prevSyncCursor = syncCursor;
+        const desiredIds = computeDesiredOfflineTrackIds(
+          policy,
+          snap.tracks,
+          snap.favoriteIds,
+          snap.recentTrackIds,
+        );
+        const sig = computeOfflinePolicySignature(policy, desiredIds);
+        const hasMissingDesired =
+          cursorAdvanced &&
+          desiredIds.some((id) => !snap.pinnedTrackIds.has(id) && !snap.pinningTrackIds.has(id));
+        if (sig !== lastOfflinePolicySig || hasMissingDesired) {
+          lastOfflinePolicySig = sig;
+          void Promise.resolve().then(() => reconcileOfflinePolicy(policy, store));
+        }
       }
     } else {
       lastOfflinePolicySig = "";
+      prevConnected = snap.connected;
+      prevPolicy = policy;
+      prevTracks = null;
+      prevFavoriteIds = null;
+      prevRecentTrackIds = null;
+      prevSyncCursor = syncCursor;
     }
     syncArtworkHueFromSnapshot();
   });

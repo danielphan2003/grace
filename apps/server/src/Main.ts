@@ -1,5 +1,6 @@
 import * as Layer from "effect/Layer";
 
+import * as LosslessUpgrader from "./acquisition/LosslessUpgrader.ts";
 import * as LyricsEnricher from "./acquisition/LyricsEnricher.ts";
 import * as AuthService from "./auth/AuthService.ts";
 import * as Routes from "./http/Routes.ts";
@@ -17,9 +18,11 @@ const coreServices = Layer.mergeAll(
   SyncHub.layer,
 ).pipe(Layer.provideMerge(LibraryStore.layer));
 
-export const services = Layer.mergeAll(LibraryScanner.layer, LyricsEnricher.layer).pipe(
+const enrichmentServices = Layer.mergeAll(LibraryScanner.layer, LyricsEnricher.layer).pipe(
   Layer.provideMerge(coreServices),
 );
+
+export const services = LosslessUpgrader.layer.pipe(Layer.provideMerge(enrichmentServices));
 
 export const router = Layer.mergeAll(Routes.layer, SubsonicRoutes.layer).pipe(
   Layer.provideMerge(services),

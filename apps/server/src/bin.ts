@@ -11,6 +11,7 @@ import * as Schedule from "effect/Schedule";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Reactivity from "effect/reactivity/Reactivity";
 
+import * as LosslessUpgrader from "./acquisition/LosslessUpgrader.ts";
 import * as LyricsEnricher from "./acquisition/LyricsEnricher.ts";
 import * as ServerConfig from "./config/ServerConfig.ts";
 import * as Main from "./Main.ts";
@@ -49,6 +50,7 @@ const backgroundScanLayer = Layer.effectDiscard(
     }
     const scanner = yield* LibraryScanner.LibraryScanner;
     const lyricsEnricher = yield* LyricsEnricher.LyricsEnricher;
+    const losslessUpgrader = yield* LosslessUpgrader.LosslessUpgrader;
     const hub = yield* SyncHub.SyncHub;
     const enrichTriggers = yield* Queue.sliding<void>(1);
 
@@ -66,6 +68,16 @@ const backgroundScanLayer = Layer.effectDiscard(
           Effect.catchCause(() => Effect.void),
           Effect.delay(Duration.minutes(5)),
           Effect.repeat(Schedule.spaced(Duration.minutes(30))),
+        ),
+      );
+    }
+
+    if (losslessUpgrader.available) {
+      yield* Effect.forkScoped(
+        losslessUpgrader.sweepSavedOnDemand().pipe(
+          Effect.catchCause(() => Effect.void),
+          Effect.delay(Duration.seconds(15)),
+          Effect.repeat(Schedule.spaced(Duration.hours(3))),
         ),
       );
     }

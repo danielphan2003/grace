@@ -1980,6 +1980,18 @@ export class GraceClientStore {
     };
     this.emit({ onDemand: { ...this.state.onDemand, [trackId]: updated } });
     if (job.status === "ready" && job.track) {
+      const upgradedTrack = job.track;
+      const oldId = trackId as TrackId;
+      if (this.offline && this.state.pinnedTrackIds.has(oldId) && upgradedTrack.id !== oldId) {
+        void this.pinTrack(upgradedTrack)
+          .then(() => {
+            if (this.state.pinnedTrackIds.has(upgradedTrack.id)) {
+              return this.unpinTrack(oldId);
+            }
+            return undefined;
+          })
+          .catch(() => {});
+      }
       void this.syncAll();
     }
   }

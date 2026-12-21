@@ -1196,4 +1196,96 @@ describe("GraceClientStore", () => {
     expect(store.getSnapshot().onDemand["od_retry"]?.upgradeError).toBeUndefined();
     store.dispose();
   });
+
+  it("re-pins the upgraded FLAC track and unpins the replaced od_* track when a pinned on-demand song finishes upgrading", async () => {
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    const pinnedIds = new Set<string>(["od_pinned_upgrade"]);
+    const pinned: Array<string> = [];
+    const unpinned: Array<string> = [];
+    let resolveUnpinned!: () => void;
+    const unpinnedDone = new Promise<void>((resolve) => {
+      resolveUnpinned = resolve;
+    });
+    const upgradedTrack: Track = {
+      ...sampleTrack,
+      id: "trk_upgraded_flac" as TrackId,
+      codec: "flac",
+      sizeBytes: 38_000_000,
+    };
+    const odTrack: Track = {
+      ...sampleTrack,
+      id: "od_pinned_upgrade" as TrackId,
+      codec: "opus",
+      sizeBytes: 0,
+    };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      offline: {
+        isTrackPinned: (id) => pinnedIds.has(id),
+        getLocalAudioUri: (id) => (pinnedIds.has(id) ? `file:///offline/${id}.audio` : null),
+        listPinnedTrackIds: () => [...pinnedIds],
+        pinTrack: async (ref) => {
+          pinnedIds.add(ref.id);
+          pinned.push(ref.id);
+        },
+        unpinTrack: async (id) => {
+          pinnedIds.delete(id);
+          unpinned.push(id);
+        },
+      },
+      fetch: async (url) => {
+        if (url.includes("/api/discovery/upgrade")) {
+          return jsonResponse({
+            trackId: odTrack.id,
+            status: "ready",
+            selectedCodec: "flac",
+            upgradedTrack,
+          });
+        }
+        if (url.includes("/api/sync?")) {
+          return jsonResponse({
+            fromCursor: 0,
+            cursor: 2,
+            upsertedTracks: [upgradedTrack],
+            removedTrackIds: [odTrack.id],
+            hasMore: false,
+          });
+        }
+        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [upgradedTrack.id] });
+        if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+        if (url.includes("/api/stats")) {
+          return jsonResponse({
+            trackCount: 1,
+            albumCount: 1,
+            artistCount: 1,
+            totalDurationMs: upgradedTrack.durationMs,
+            totalBytes: upgradedTrack.sizeBytes,
+            syncCursor: 2,
+          });
+        }
+        if (url.includes("/api/queue")) return jsonResponse(null, 404);
+        return jsonResponse({}, 404);
+      },
+    });
+
+    const unsub = store.subscribe(() => {
+      const snap = store.getSnapshot();
+      if (snap.pinnedTrackIds.has(upgradedTrack.id) && !snap.pinnedTrackIds.has(odTrack.id)) {
+        resolveUnpinned();
+      }
+    });
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_swap" });
+    await store.retryOnDemandUpgrade(odTrack);
+    await unpinnedDone;
+    unsub();
+
+    expect(pinned).toContain(upgradedTrack.id);
+    expect(unpinned).toContain(odTrack.id);
+    expect(store.getSnapshot().pinnedTrackIds.has(upgradedTrack.id)).toBe(true);
+    expect(store.getSnapshot().pinnedTrackIds.has(odTrack.id)).toBe(false);
+    store.dispose();
+  });
 });

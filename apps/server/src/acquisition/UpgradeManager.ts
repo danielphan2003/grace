@@ -402,6 +402,7 @@ const baseFilenameOf = (filename: string): string =>
 
 export class UpgradeManager {
   private readonly jobs = new Map<string, UpgradeJob>();
+  private readonly inflight = new Map<string, Promise<UpgradeJob>>();
   private readonly acquisitionBaseUrl: string;
   private readonly importerBaseUrl: string;
   private readonly onImported: (
@@ -465,8 +466,22 @@ export class UpgradeManager {
       updatedAtMs: Date.now(),
     };
     this.setJob(initial);
-    void this.run(req);
+    const promise = this.run(req)
+      .then(() => this.jobs.get(req.trackId) ?? initial)
+      .finally(() => {
+        if (this.inflight.get(req.trackId) === promise) {
+          this.inflight.delete(req.trackId);
+        }
+      });
+    this.inflight.set(req.trackId, promise);
     return initial;
+  }
+
+  startAndWait(req: UpgradeRequest): Promise<UpgradeJob> {
+    const running = this.inflight.get(req.trackId);
+    if (running !== undefined) return running;
+    const job = this.start(req);
+    return this.inflight.get(req.trackId) ?? Promise.resolve(job);
   }
 
   private setJob(job: UpgradeJob): void {

@@ -1,0 +1,100 @@
+import type { Track, TrackId } from "@grace/contracts";
+
+export type OfflinePolicyId = "custom" | "favorites" | "recent" | "favorites_and_recent";
+
+const RECENT_OFFLINE_LIMIT = 25;
+
+export function computeDesiredOfflineTrackIds(
+  policy: OfflinePolicyId,
+  tracks: ReadonlyArray<Track>,
+  favoriteIds: ReadonlySet<TrackId>,
+  recentTrackIds: ReadonlyArray<TrackId>,
+): ReadonlyArray<TrackId> {
+  if (policy === "custom") return [];
+  const trackIds = new Set<TrackId>(tracks.map((t) => t.id));
+  const desired = new Set<TrackId>();
+  if (policy === "favorites" || policy === "favorites_and_recent") {
+    for (const id of favoriteIds) {
+      if (trackIds.has(id)) desired.add(id);
+    }
+  }
+  if (policy === "recent" || policy === "favorites_and_recent") {
+    let added = 0;
+    for (const trackId of recentTrackIds) {
+      if (added >= RECENT_OFFLINE_LIMIT) break;
+      if (trackIds.has(trackId)) {
+        desired.add(trackId);
+        added += 1;
+      }
+    }
+  }
+  return [...desired];
+}
+
+/**
+ * Deterministic signature over the exact desired track IDs (not just counts),
+ * so in-place ID replacements (such as an on-demand `od_*` track upgrading to
+ * a library FLAC `trk_*` track with the same total favorite count) always
+ * trigger offline policy reconciliation.
+ */
+export function computeOfflinePolicySignature(
+  policy: OfflinePolicyId,
+  desiredIds: ReadonlyArray<TrackId>,
+): string {
+  let hash = 2_166_136_261;
+  for (const id of desiredIds) {
+    for (let i = 0; i < id.length; i += 1) {
+      hash ^= id.charCodeAt(i);
+      hash = Math.imul(hash, 16_777_619);
+    }
+    hash ^= 0x1f;
+    hash = Math.imul(hash, 16_777_619);
+  }
+  return `${policy}|${desiredIds.length}|${(hash >>> 0).toString(16)}`;
+}
+
+export interface OfflinePolicyReconcilePlan {
+  readonly staleManagedIds: ReadonlyArray<string>;
+  readonly unpinIds: ReadonlyArray<TrackId>;
+  readonly pendingPinIds: ReadonlyArray<TrackId>;
+  readonly completedCount: number;
+  readonly total: number;
+}
+
+export function planOfflinePolicyReconcile(input: {
+  readonly desiredIds: ReadonlyArray<TrackId>;
+  readonly pinnedTrackIds: ReadonlySet<TrackId>;
+  readonly pinningTrackIds: ReadonlySet<TrackId>;
+  readonly managedPins: ReadonlySet<string>;
+}): OfflinePolicyReconcilePlan {
+  const desiredSet = new Set<string>(input.desiredIds);
+  const staleManagedIds: Array<string> = [];
+  const unpinIds: Array<TrackId> = [];
+
+  for (const id of input.managedPins) {
+    if (!desiredSet.has(id)) {
+      staleManagedIds.push(id);
+      if (input.pinnedTrackIds.has(id as TrackId)) {
+        unpinIds.push(id as TrackId);
+      }
+    }
+  }
+
+  const pendingPinIds: Array<TrackId> = [];
+  let completedCount = 0;
+  for (const id of input.desiredIds) {
+    if (input.pinnedTrackIds.has(id)) {
+      completedCount += 1;
+    } else if (!input.pinningTrackIds.has(id)) {
+      pendingPinIds.push(id);
+    }
+  }
+
+  return {
+    staleManagedIds,
+    unpinIds,
+    pendingPinIds,
+    completedCount,
+    total: input.desiredIds.length,
+  };
+}

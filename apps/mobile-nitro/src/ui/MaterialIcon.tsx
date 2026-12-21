@@ -1,6 +1,34 @@
-import { Text, type FontAsset } from "nitro-ui-renderer";
+import { M3IconView } from "app-graceuikit";
+import { registerView, type SharedViewProps, viewPropsSetters } from "nitro-ui-renderer";
 
-const MATERIAL_ROUND_FONT = "material_icons_round" as FontAsset;
+interface NativeM3IconProps extends SharedViewProps {
+  readonly glyph: string;
+  readonly iconSize: number;
+  readonly color: string;
+  readonly contentDescription: string;
+}
+
+declare module "nitro-ui-renderer" {
+  interface ViewDefinitionMap {
+    M3IconView: { view: M3IconView; props: NativeM3IconProps };
+  }
+}
+
+const NativeM3Icon = registerView("M3IconView", () => new M3IconView(), {
+  ...viewPropsSetters,
+  glyph: (view, glyph) => {
+    view.glyph = glyph;
+  },
+  iconSize: (view, iconSize) => {
+    view.iconSize = iconSize;
+  },
+  color: (view, color) => {
+    view.color = color;
+  },
+  contentDescription: (view, contentDescription) => {
+    view.contentDescription = contentDescription;
+  },
+});
 
 const MATERIAL_ICONS = {
   add: "\ue145",
@@ -67,6 +95,11 @@ export function materialIconGlyph(name: MaterialIconName | undefined): string {
   return name ? MATERIAL_ICONS[name] : "";
 }
 
+/**
+ * Decorative Material Symbols Rounded icon rendered via a native ImageView
+ * with IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS so raw PUA glyphs never
+ * leak into Android TalkBack trees.
+ */
 export function MaterialIcon({
   name,
   size = 22,
@@ -79,15 +112,13 @@ export function MaterialIcon({
   readonly opacity?: number;
 }) {
   return (
-    <Text
-      font={MATERIAL_ROUND_FONT}
-      fontSize={size}
-      lineHeight={size}
+    <NativeM3Icon
+      glyph={MATERIAL_ICONS[name]}
+      iconSize={size}
       color={color}
-      textAlign="center"
+      contentDescription=""
+      layout={{ width: size, height: size }}
       style={opacity < 1 ? { opacity } : undefined}
-    >
-      {MATERIAL_ICONS[name]}
-    </Text>
+    />
   );
 }

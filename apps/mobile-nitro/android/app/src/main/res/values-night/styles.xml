@@ -1,5 +1,11 @@
 <resources>
   <style name="NitroUITheme" parent="Theme.Material3Expressive.DynamicColors.DayNight.NoActionBar">
+    <item name="colorPrimary">#80D5C8</item>
+    <item name="colorOnPrimary">#003731</item>
+    <item name="colorPrimaryContainer">#005048</item>
+    <item name="colorOnPrimaryContainer">#9CF2E4</item>
+    <item name="colorSurface">#0F1413</item>
+    <item name="colorOnSurface">#DFE4E2</item>
     <item name="android:windowLightStatusBar">false</item>
     <item name="android:windowLightNavigationBar">false</item>
     <item name="android:statusBarColor">@android:color/transparent</item>

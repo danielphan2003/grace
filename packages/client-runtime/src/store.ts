@@ -148,6 +148,7 @@ export class GraceClientStore {
   private wsAttempt = 0;
   private disposed = false;
   private lastRecordedTrackId: string | null = null;
+  private pendingTrackGuard: { readonly trackId: string; readonly untilMs: number } | null = null;
   private shuffleSeed = 1;
   private unshuffledQueue: ReadonlyArray<Track> = [];
 
@@ -340,6 +341,24 @@ export class GraceClientStore {
     const prevTrackId = this.state.currentTrack?.id ?? null;
     let nextIndex = this.state.queueIndex;
     let nextTrack = this.state.currentTrack;
+
+    if (this.pendingTrackGuard) {
+      if (snapshot.activeTrackId === this.pendingTrackGuard.trackId) {
+        this.pendingTrackGuard = null;
+      } else if (Date.now() < this.pendingTrackGuard.untilMs) {
+        // Ignore stale in-flight ticks from the previous track while native ExoPlayer switches queues.
+        this.emit({
+          audio: {
+            ...snapshot,
+            activeTrackId: this.pendingTrackGuard.trackId,
+            currentIndex: this.state.queueIndex,
+          },
+        });
+        return;
+      } else {
+        this.pendingTrackGuard = null;
+      }
+    }
 
     if (snapshot.activeTrackId && snapshot.activeTrackId !== prevTrackId) {
       const idx = this.state.queue.findIndex((t) => t.id === snapshot.activeTrackId);
@@ -673,6 +692,9 @@ export class GraceClientStore {
 
     const currentTrack = effectiveQueue[effectiveIndex] ?? null;
     this.lastRecordedTrackId = null;
+    this.pendingTrackGuard = currentTrack
+      ? { trackId: currentTrack.id, untilMs: Date.now() + 1_500 }
+      : null;
     this.emit({
       queue: effectiveQueue,
       queueIndex: effectiveIndex,
@@ -734,6 +756,9 @@ export class GraceClientStore {
   jumpToQueueIndex(index: number): void {
     if (index < 0 || index >= this.state.queue.length) return;
     const currentTrack = this.state.queue[index] ?? null;
+    this.pendingTrackGuard = currentTrack
+      ? { trackId: currentTrack.id, untilMs: Date.now() + 1_500 }
+      : null;
     this.emit({ queueIndex: index, currentTrack });
     this.audio.setQueue(
       this.state.queue.map((t) => this.toAudioTrackRef(t)),

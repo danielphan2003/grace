@@ -13,8 +13,9 @@ import { M3Button } from "../../ui/M3Button.tsx";
 import { M3ButtonGroup } from "../../ui/M3ButtonGroup.tsx";
 import { M3Switch } from "../../ui/M3Switch.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
+import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { triggerHaptic } from "../../ui/uikit.ts";
+import { showNativeMenu, triggerHaptic } from "../../ui/uikit.ts";
 import {
   APPEARANCE_OPTIONS,
   formatSleepSummary,
@@ -54,7 +55,13 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
   const activePolicyLabel = OFFLINE_POLICIES.find((p) => p.id === offlinePolicy)?.label ?? "Custom";
 
   return (
-    <ScrollPage gap={18} paddingTop={6} paddingBottom={28}>
+    <ScrollPage
+      sheet
+      gap={14}
+      paddingTop={4}
+      paddingBottom={20}
+      header={<SheetHeader title="Settings" onClose={() => props.navigation.goBack()} />}
+    >
       <GroupedSection title="Playback">
         <View layout={{ padding: 16, gap: 14 }}>
           <View
@@ -62,27 +69,27 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
+              gap: 10,
             }}
           >
-            <View layout={{ gap: 2 }}>
+            <View layout={{ flex: 1, gap: 2 }}>
               <Text fontSize={15} fontWeight="medium" color={theme.foreground}>
                 Playback speed
               </Text>
-              <Text fontSize={13} color={theme.muted}>
-                {speed === 1 ? "Hardware offload active at 1x" : "Pitch-preserved tempo"}
+              <Text fontSize={13} color={theme.muted} numberOfLines={2}>
+                {speed === 1 ? "Audio offload preferred at 1x" : "Pitch-preserved tempo"}
               </Text>
             </View>
-            <View layout={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <View layout={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
               <M3Button
                 variant="iconTonal"
                 icon="remove"
                 enabled={speed > 0.75}
-                contentDescription="Decrease speed"
+                contentDescription="Decrease playback speed"
                 onPress={() => {
                   triggerHaptic("selection");
                   setSpeed(stepPlaybackSpeed(speed, -1));
                 }}
-                layout={{ width: 40, height: 40 }}
               />
               <Text
                 fontSize={15}
@@ -97,12 +104,11 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
                 variant="iconTonal"
                 icon="add"
                 enabled={speed < 2}
-                contentDescription="Increase speed"
+                contentDescription="Increase playback speed"
                 onPress={() => {
                   triggerHaptic("selection");
                   setSpeed(stepPlaybackSpeed(speed, 1));
                 }}
-                layout={{ width: 40, height: 40 }}
               />
             </View>
           </View>
@@ -112,8 +118,12 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
               ReplayGain
             </Text>
             <M3ButtonGroup
-              items={REPLAYGAIN_OPTIONS.map((o) => ({ label: o.label }))}
+              items={REPLAYGAIN_OPTIONS.map((o) => ({
+                label: o.label,
+                contentDescription: `ReplayGain: ${o.label}`,
+              }))}
               selectedIndex={replayGainIdx}
+              scrollable
               onSelect={(idx) => {
                 const picked = REPLAYGAIN_OPTIONS[idx];
                 if (picked) {
@@ -140,7 +150,10 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
               </Text>
             </View>
             <M3ButtonGroup
-              items={SLEEP_OPTIONS.map((o) => ({ label: o.label }))}
+              items={SLEEP_OPTIONS.map((o) => ({
+                label: o.label,
+                contentDescription: `Sleep timer: ${o.label === "End" ? "End of song" : o.label}`,
+              }))}
               selectedIndex={sleepIdx}
               scrollable
               onSelect={(idx) => {
@@ -158,9 +171,14 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
           icon="signal_cellular_alt"
           title="Lossless over cellular"
           subtitle="Stream full FLAC on mobile data"
+          onPress={() => {
+            triggerHaptic("selection");
+            setCellularLossless(!cellularLossless);
+          }}
           accessory={
             <M3Switch
               checked={cellularLossless}
+              contentDescription="Lossless over cellular"
               onCheckedChange={(checked) => {
                 triggerHaptic("selection");
                 setCellularLossless(checked);
@@ -173,7 +191,10 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
       <GroupedSection title="Appearance">
         <View layout={{ padding: 16 }}>
           <M3ButtonGroup
-            items={APPEARANCE_OPTIONS.map((o) => ({ label: o.label }))}
+            items={APPEARANCE_OPTIONS.map((o) => ({
+              label: o.label,
+              contentDescription: `Appearance: ${o.label}`,
+            }))}
             selectedIndex={appearanceIdx}
             onSelect={(idx) => {
               const picked = APPEARANCE_OPTIONS[idx];
@@ -197,7 +218,7 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
         <GroupedRow
           icon="bar_chart"
           title="Listening stats"
-          detail={`${state.tracks.length} songs`}
+          detail={`${state.tracks.length} ${state.tracks.length === 1 ? "song" : "songs"}`}
           chevron
           onPress={() => props.navigation.navigate("ListeningStats")}
         />
@@ -225,9 +246,25 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
           subtitle={state.serverUrl || undefined}
           tint={theme.danger}
           onPress={() => {
-            triggerHaptic("impact");
-            props.navigation.goBack();
-            store.disconnect();
+            showNativeMenu(
+              "Disconnect server?",
+              [
+                {
+                  id: "disconnect",
+                  title: "Disconnect",
+                  subtitle: "You will need to pair again to reconnect",
+                  icon: "logout",
+                  destructive: true,
+                },
+              ],
+              (actionId) => {
+                if (actionId === "disconnect") {
+                  triggerHaptic("impact");
+                  props.navigation.goBack();
+                  store.disconnect();
+                }
+              },
+            );
           }}
         />
       </GroupedSection>

@@ -10,6 +10,8 @@ export declare class M3ButtonGroupView extends View {
   labels: string[];
   /** Optional Material Rounded glyph codepoints parallel to labels. */
   icons: string[];
+  /** Optional accessible content descriptions parallel to labels. */
+  contentDescriptions: string[];
   selectedIndex: number;
   scrollable: boolean;
   setOnSelectionChange(listener?: (index: number) => void): void;

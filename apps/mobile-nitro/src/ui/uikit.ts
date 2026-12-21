@@ -3,7 +3,7 @@ import { materialIconGlyph, type MaterialIconName } from "./MaterialIcon.tsx";
 
 let instance: GraceUIKit | null = null;
 
-export function graceUIKit(): GraceUIKit {
+function graceUIKit(): GraceUIKit {
   if (instance === null) {
     instance = new GraceUIKit();
   }
@@ -39,6 +39,37 @@ export function applyAndroidNavigationStyle(configJson: string): void {
 export function applyAppearanceMode(mode: "system" | "light" | "dark"): void {
   try {
     graceUIKit().setAppearanceMode(mode);
+  } catch {
+    // Non-fatal in headless or test environments.
+  }
+}
+
+export function isSystemDark(): boolean | null {
+  try {
+    return graceUIKit().isSystemDark();
+  } catch {
+    return null;
+  }
+}
+
+export function onAppearanceChange(listener: (isDark: boolean) => void): () => void {
+  try {
+    graceUIKit().setOnAppearanceChange(listener);
+  } catch {
+    // Non-fatal in headless or test environments.
+  }
+  return () => {
+    try {
+      graceUIKit().setOnAppearanceChange(undefined);
+    } catch {
+      // Non-fatal in headless or test environments.
+    }
+  };
+}
+
+export function dismissKeyboard(): void {
+  try {
+    graceUIKit().dismissKeyboard();
   } catch {
     // Non-fatal in headless or test environments.
   }

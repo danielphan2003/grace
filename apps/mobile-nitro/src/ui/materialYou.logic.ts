@@ -175,6 +175,109 @@ export function colorWithAlpha(hex: string, alpha: number): string {
   return `#${rgb}${a}`;
 }
 
+export const DEFAULT_GRACE_HUE = 165;
+
+const EDITION_HUES = [173, 232, 347, 222, 13, 6] as const;
+
+/** Deterministic fallback hue matching GraceArtworkRenderer.kt sleeve editions. */
+export function coverArtHue(album: string, artist = "", title = ""): number {
+  const input = `${album}\u0000${artist}\u0000${album.length === 0 ? title : ""}`;
+  let seed = 2166136261 | 0;
+  for (let i = 0; i < input.length; i++) {
+    seed = Math.imul(seed ^ input.charCodeAt(i), 16777619);
+  }
+  const index = ((seed ^ (seed >>> 3)) >>> 0) % EDITION_HUES.length;
+  return EDITION_HUES[index] ?? DEFAULT_GRACE_HUE;
+}
+
+function toHexByte(v: number): string {
+  return Math.round(Math.max(0, Math.min(255, v)))
+    .toString(16)
+    .padStart(2, "0")
+    .toUpperCase();
+}
+
+export function hslToHex(hue: number, saturation: number, lightness: number): string {
+  const h = ((hue % 360) + 360) % 360;
+  const s = Math.max(0, Math.min(1, saturation));
+  const l = Math.max(0, Math.min(1, lightness));
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (h < 60) [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  return `#${toHexByte((r + m) * 255)}${toHexByte((g + m) * 255)}${toHexByte((b + m) * 255)}`;
+}
+
+function parseRgb(hex: string): readonly [number, number, number] {
+  const clean = hex.trim().replace(/^#/, "");
+  const rgb = clean.length >= 6 ? clean.slice(0, 6) : "000000";
+  return [
+    Number.parseInt(rgb.slice(0, 2), 16) || 0,
+    Number.parseInt(rgb.slice(2, 4), 16) || 0,
+    Number.parseInt(rgb.slice(4, 6), 16) || 0,
+  ];
+}
+
+export function lerpHex(fromHex: string, toHex: string, fraction: number): string {
+  const t = Math.max(0, Math.min(1, fraction));
+  const [r1, g1, b1] = parseRgb(fromHex);
+  const [r2, g2, b2] = parseRgb(toHex);
+  return `#${toHexByte(r1 + (r2 - r1) * t)}${toHexByte(g1 + (g2 - g1) * t)}${toHexByte(b1 + (b2 - b1) * t)}`;
+}
+
+/**
+ * Artwork-driven Grace palette matching OG Theme.kt trackColors(dark, hue).
+ * Produces rich velvet dark surfaces or soft paper light surfaces harmonized
+ * with the active track's artwork hue while preserving M3E tonal hierarchy.
+ */
+export function buildArtworkPalette(dark: boolean, hue: number): MaterialYouPalette {
+  const h = ((hue % 360) + 360) % 360;
+  const tone = (s: number, l: number) => hslToHex(h, s, l);
+
+  const base = dark ? tone(0.25, 0.084) : tone(0.19, 0.97);
+  const quiet = dark ? tone(0.18, 0.78) : tone(0.14, 0.265);
+  const ink = dark ? tone(0.32, 0.975) : tone(0.27, 0.089);
+  const panel = dark ? tone(0.22, 0.14) : tone(0.2, 0.918);
+  const accent = dark ? tone(0.63, 0.792) : tone(0.66, 0.22);
+  const tint = tone(0.65, dark ? 0.76 : 0.735);
+  const secondaryContainer = lerpHex(panel, tint, dark ? 0.19 : 0.37);
+
+  return {
+    primary: accent,
+    onPrimary: dark ? base : "#FFFFFF",
+    primaryContainer: tint,
+    onPrimaryContainer: tone(0.58, 0.095),
+    secondary: accent,
+    onSecondary: dark ? base : "#FFFFFF",
+    secondaryContainer,
+    onSecondaryContainer: ink,
+    tertiary: accent,
+    tertiaryContainer: secondaryContainer,
+    onTertiaryContainer: ink,
+    surface: base,
+    onSurface: ink,
+    onSurfaceVariant: quiet,
+    surfaceContainerLowest: dark ? tone(0.25, 0.062) : "#FFFFFF",
+    surfaceContainerLow: dark ? tone(0.23, 0.112) : tone(0.19, 0.946),
+    surfaceContainer: panel,
+    surfaceContainerHigh: dark ? tone(0.22, 0.172) : tone(0.2, 0.892),
+    surfaceContainerHighest: dark ? tone(0.21, 0.21) : tone(0.2, 0.86),
+    outline: quiet,
+    outlineVariant: dark ? tone(0.18, 0.26) : tone(0.16, 0.78),
+    error: dark ? "#FFB4AB" : "#BA1A1A",
+    errorContainer: dark ? "#93000A" : "#FFDAD6",
+    onErrorContainer: dark ? "#FFDAD6" : "#410002",
+  };
+}
+
 export function buildGraceTheme(palette: MaterialYouPalette, dark: boolean): GraceTheme {
   return {
     dark,
@@ -201,7 +304,7 @@ export function buildGraceTheme(palette: MaterialYouPalette, dark: boolean): Gra
     tertiaryText: colorWithAlpha(palette.onSurfaceVariant, 0.62),
     outline: palette.outline,
     outlineVariant: palette.outlineVariant,
-    separator: colorWithAlpha(palette.outlineVariant, dark ? 0.3 : 0.42),
+    separator: colorWithAlpha(palette.outlineVariant, dark ? 0.34 : 0.45),
     subtle: colorWithAlpha(palette.onSurface, dark ? 0.08 : 0.05),
     danger: palette.error,
     errorContainer: palette.errorContainer,
@@ -225,6 +328,20 @@ export function buildAndroidNavigationConfigJson(theme: GraceTheme): string {
     dockedUnselected: theme.muted,
     actionBg: theme.primary,
     actionFg: theme.onPrimary,
+    primary: theme.primary,
+    onPrimary: theme.onPrimary,
+    primaryContainer: theme.primaryContainer,
+    onPrimaryContainer: theme.onPrimaryContainer,
+    secondaryContainer: theme.secondaryContainer,
+    onSecondaryContainer: theme.onSecondaryContainer,
+    surface: theme.screen,
+    surfaceContainerLow: theme.surfaceContainerLow,
+    surfaceContainerHigh: theme.surfaceContainerHigh,
+    onSurface: theme.foreground,
+    onSurfaceVariant: theme.muted,
+    outline: theme.outline,
+    outlineVariant: theme.outlineVariant,
+    error: theme.danger,
     hasConnections: true,
   });
 }

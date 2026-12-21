@@ -1,5 +1,7 @@
 package com.margelo.nitro.app.graceuikit
 
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -25,10 +27,12 @@ class HybridM3ButtonGroupView
 private constructor(
   override val nativeState: ViewState,
   private val host: FrameLayout,
-) : HybridM3ButtonGroupViewSpec(), NativeView, ViewOperations by nativeState {
+) : HybridM3ButtonGroupViewSpec(), NativeView, ViewOperations by nativeState, ThemeRefreshable {
 
   private var group: MaterialButtonToggleGroup? = null
   private var buttonIds: List<Int> = emptyList()
+  private var builtThemeGen: Int = -1
+  private var appliedPaletteGen: Int = -1
   private var structureDirty = true
   private var selectionDirty = true
   private var suppressCallback = false
@@ -42,6 +46,13 @@ private constructor(
     }
 
   override var icons: Array<String> = emptyArray()
+    set(value) {
+      if (field.contentEquals(value)) return
+      field = value
+      structureDirty = true
+    }
+
+  override var contentDescriptions: Array<String> = emptyArray()
     set(value) {
       if (field.contentEquals(value)) return
       field = value
@@ -64,6 +75,11 @@ private constructor(
 
   init {
     nativeState.bind(this)
+    GraceUIKitHelpers.registerThemeListener(this)
+  }
+
+  override fun refreshTheme() {
+    applyNow()
   }
 
   override fun setOnSelectionChange(listener: Callback<(index: Double) -> Unit>?) {
@@ -72,11 +88,21 @@ private constructor(
 
   override fun afterUpdate() {
     nativeState.afterUpdate()
-    if (structureDirty) {
+    applyNow()
+  }
+
+  private fun applyNow() {
+    val currentGen = GraceUIKitHelpers.themeGeneration
+    val currentPaletteGen = GraceUIKitHelpers.paletteGeneration
+    if (structureDirty || builtThemeGen != currentGen || group == null) {
       structureDirty = false
       selectionDirty = false
-      rebuild()
+      rebuild(currentGen)
+      applyPaletteColors(currentPaletteGen)
       return
+    }
+    if (appliedPaletteGen != currentPaletteGen) {
+      applyPaletteColors(currentPaletteGen)
     }
     if (selectionDirty) {
       selectionDirty = false
@@ -84,7 +110,33 @@ private constructor(
     }
   }
 
-  private fun rebuild() {
+  private fun applyPaletteColors(paletteGen: Int) {
+    appliedPaletteGen = paletteGen
+    val p = GraceUIKitHelpers.activePalette ?: return
+    val toggleGroup = group ?: return
+    val stateChecked = intArrayOf(android.R.attr.state_checked)
+    val stateDefault = intArrayOf()
+    val bgList = ColorStateList(
+      arrayOf(stateChecked, stateDefault),
+      intArrayOf(p.secondaryContainer, Color.TRANSPARENT),
+    )
+    val fgList = ColorStateList(
+      arrayOf(stateChecked, stateDefault),
+      intArrayOf(p.onSecondaryContainer, p.onSurfaceVariant),
+    )
+    val strokeList = ColorStateList.valueOf(p.outlineVariant)
+    val rippleList = ColorStateList.valueOf(GraceUIKitHelpers.withAlpha(p.onSurface, 0.14f))
+    for (i in 0 until toggleGroup.childCount) {
+      val btn = toggleGroup.getChildAt(i) as? MaterialButton ?: continue
+      btn.backgroundTintList = bgList
+      btn.setTextColor(fgList)
+      btn.iconTint = fgList
+      btn.strokeColor = strokeList
+      btn.rippleColor = rippleList
+    }
+  }
+
+  private fun rebuild(themeGen: Int) {
     host.removeAllViews()
     val ctx = GraceUIKitHelpers.themedContext()
     val toggleGroup = MaterialButtonToggleGroup(ctx).apply {
@@ -102,6 +154,11 @@ private constructor(
         ellipsize = TextUtils.TruncateAt.END
         insetTop = 0
         insetBottom = 0
+        minWidth = GraceUIKitHelpers.dp(ctx, 48f)
+        val desc = contentDescriptions.getOrNull(index).orEmpty()
+        if (desc.isNotEmpty()) {
+          contentDescription = desc
+        }
         val glyph = icons.getOrNull(index).orEmpty()
         if (glyph.isNotEmpty()) {
           icon = GraceUIKitHelpers.glyphDrawable(ctx, glyph, 18f)
@@ -161,6 +218,7 @@ private constructor(
 
     group = toggleGroup
     buttonIds = ids
+    builtThemeGen = themeGen
     syncSelection()
   }
 

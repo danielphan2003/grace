@@ -73,7 +73,7 @@ export function ArtistDetailScreen(props: {
             Albums
           </Text>
           {albumPairs.map(([left, right]) => (
-            <View key={left.key} layout={{ flexDirection: "row", gap: 12 }}>
+            <View key={left.key} layout={{ flexDirection: "row", gap: 16 }}>
               <AlbumCard
                 album={left}
                 authHeader={authHeader}
@@ -114,27 +114,37 @@ export function ArtistDetailScreen(props: {
         >
           Songs
         </Text>
-        {artistTracks.map((track, idx) => (
-          <TrackRow
-            key={track.id}
-            track={track}
-            authHeader={authHeader}
-            isActive={state.currentTrack?.id === track.id}
-            isFavorite={state.favoriteIds.has(track.id)}
-            isPinned={state.pinnedTrackIds.has(track.id)}
-            onPress={() => {
-              void store.playQueue(artistTracks, idx);
-            }}
-            onOpenAlbum={() =>
-              props.navigation.navigate("AlbumDetail", {
-                album: track.album,
-                artist: track.artist,
-                seedTrackId: track.id,
-              })
-            }
-            onSaveMemory={() => props.navigation.navigate("SaveMemory", { trackId: track.id })}
-          />
-        ))}
+        {artistTracks.length === 0 ? (
+          <View layout={{ paddingHorizontal: CONTENT_GUTTER, paddingVertical: 24 }}>
+            <Text fontSize={15} color={theme.muted}>
+              No songs by this artist are in your library.
+            </Text>
+          </View>
+        ) : (
+          artistTracks.map((track, idx) => (
+            <TrackRow
+              key={track.id}
+              track={track}
+              authHeader={authHeader}
+              isActive={state.currentTrack?.id === track.id}
+              isPlaying={state.audio.isPlaying}
+              isFavorite={state.favoriteIds.has(track.id)}
+              isPinned={state.pinnedTrackIds.has(track.id)}
+              isPinning={state.pinningTrackIds.has(track.id)}
+              onPress={() => {
+                void store.playQueue(artistTracks, idx);
+              }}
+              onOpenAlbum={() =>
+                props.navigation.navigate("AlbumDetail", {
+                  album: track.album,
+                  artist: track.artist,
+                  seedTrackId: track.id,
+                })
+              }
+              onSaveMemory={() => props.navigation.navigate("SaveMemory", { trackId: track.id })}
+            />
+          ))
+        )}
       </View>
     </ScrollPage>
   );

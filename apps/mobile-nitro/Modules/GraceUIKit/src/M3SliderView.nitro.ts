@@ -13,6 +13,9 @@ export declare class M3SliderView extends View {
   stepSize: number;
   enabled: boolean;
   showLabel: boolean;
+  contentDescription: string;
+  /** "clock" formats millisecond values as m:ss for TalkBack & thumb labels; otherwise numeric. */
+  valueFormat: string;
   setOnValueChange(listener?: (value: number) => void): void;
   setOnSlidingStart(listener?: () => void): void;
   setOnSlidingEnd(listener?: (value: number) => void): void;

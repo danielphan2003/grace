@@ -9,5 +9,6 @@ export declare class M3SwitchView extends View {
 
   checked: boolean;
   enabled: boolean;
+  contentDescription: string;
   setOnCheckedChange(listener?: (checked: boolean) => void): void;
 }

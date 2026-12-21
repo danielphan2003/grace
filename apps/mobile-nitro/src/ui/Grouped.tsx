@@ -44,8 +44,8 @@ export function GroupedSection(props: {
       <View
         layout={{ overflow: "hidden" }}
         style={{
-          background: theme.groupedCard,
-          cornerRadius: 28,
+          background: theme.surfaceContainer,
+          cornerRadius: 24,
         }}
       >
         {rows}
@@ -90,7 +90,7 @@ export const GroupedRow = memo(function GroupedRow(props: {
         ? theme.tertiaryText
         : (props.iconColor ?? tint ?? theme.muted);
 
-  const content = (
+  const labelContent = (
     <>
       {props.icon === undefined ? null : (
         <MaterialIcon name={props.icon} size={22} color={iconColor} />
@@ -123,17 +123,52 @@ export const GroupedRow = memo(function GroupedRow(props: {
           {props.detail}
         </Text>
       )}
-      {props.accessory ?? null}
-      {props.chevron === true ? (
-        <MaterialIcon name="chevron_right" size={20} color={theme.muted} />
-      ) : null}
     </>
   );
 
   if (props.onPress === undefined) {
     return (
       <View layout={GROUPED_ROW_LAYOUT} style={rowStyle}>
-        {content}
+        {labelContent}
+        {props.accessory ?? null}
+        {props.chevron === true ? (
+          <MaterialIcon name="chevron_right" size={20} color={theme.muted} />
+        ) : null}
+      </View>
+    );
+  }
+  if (props.accessory !== undefined) {
+    return (
+      <View
+        layout={{
+          flexDirection: "row",
+          alignItems: "center",
+          paddingRight: 16,
+          minHeight: 56,
+        }}
+        style={rowStyle}
+      >
+        <Pressable
+          onPress={props.onPress}
+          disabled={disabled}
+          layout={{
+            flex: 1,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 14,
+            minHeight: 56,
+            paddingLeft: 16,
+            paddingRight: 12,
+            paddingTop: 12,
+            paddingBottom: 12,
+          }}
+        >
+          {labelContent}
+        </Pressable>
+        {props.accessory}
+        {props.chevron === true ? (
+          <MaterialIcon name="chevron_right" size={20} color={theme.muted} />
+        ) : null}
       </View>
     );
   }
@@ -144,7 +179,10 @@ export const GroupedRow = memo(function GroupedRow(props: {
       layout={GROUPED_ROW_LAYOUT}
       style={rowStyle}
     >
-      {content}
+      {labelContent}
+      {props.chevron === true ? (
+        <MaterialIcon name="chevron_right" size={20} color={theme.muted} />
+      ) : null}
     </Pressable>
   );
 });

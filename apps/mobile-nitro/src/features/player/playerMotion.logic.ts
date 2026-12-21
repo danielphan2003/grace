@@ -54,3 +54,36 @@ export function clampMiniSwipeOffset(dx: number): number {
   const maxOffset = 48;
   return Math.max(-maxOffset, Math.min(maxOffset, dx * 0.45));
 }
+
+export function computeCoverSize(windowWidth: number, windowHeight: number): number {
+  const safeWidth = Number.isFinite(windowWidth) && windowWidth > 0 ? windowWidth : 412;
+  const safeHeight = Number.isFinite(windowHeight) && windowHeight > 0 ? windowHeight : 892;
+  const maxByWidth = Math.floor(safeWidth - 28);
+  const reserve = safeHeight < 700 ? 412 : 452;
+  const maxByHeight = Math.floor(safeHeight - reserve);
+  return Math.max(168, Math.min(420, maxByWidth, maxByHeight));
+}
+
+export function resolveLyricScrollIndex(
+  lines: ReadonlyArray<{ readonly startMs?: number }>,
+  activeLineIndex: number,
+  positionMs: number,
+): number {
+  if (activeLineIndex >= 0 && activeLineIndex < lines.length) {
+    return activeLineIndex;
+  }
+  let lastStarted = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const startMs = lines[i]?.startMs;
+    if (startMs !== undefined && startMs <= positionMs) {
+      lastStarted = i;
+    }
+  }
+  return lastStarted;
+}
+
+export function describeRepeatMode(mode: "off" | "all" | "one"): string {
+  if (mode === "one") return "Repeat one";
+  if (mode === "all") return "Repeat all";
+  return "Repeat off";
+}

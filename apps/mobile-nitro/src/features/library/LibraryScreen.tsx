@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { OnDemandCatalogSong } from "@grace/client-runtime";
+import { useEffect, useMemo, useState } from "react";
 import type { MusicMemory, Track } from "@grace/contracts";
 import {
   Image,
@@ -7,28 +6,37 @@ import {
   ListDataSource,
   type ListItem,
   type ListRenderers,
+  ScrollView,
+  ScrollViewContent,
   Text,
-  TextInput,
   View,
 } from "nitro-ui-renderer";
-import { M3E_MOTION, type NativeViewHandle, useEntranceSpring } from "../../ui/Motion.ts";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
+import { gracePlatform } from "../../platform/native.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
 import {
   getGraceStore,
   LIBRARY_FILTERS,
   LIBRARY_SORTS,
+  type LibraryFilter,
+  useActiveBlurredCover,
   useGraceState,
   useOfflineReconcileProgress,
 } from "../../state/graceStore.ts";
 import { M3Button } from "../../ui/M3Button.tsx";
-import { M3ButtonGroup, type M3ButtonGroupItem } from "../../ui/M3ButtonGroup.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
 import { M3WavyProgress } from "../../ui/M3WavyProgress.tsx";
+import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
-import { getBrandMarkLoader, RemoteImage } from "../../ui/RemoteImage.tsx";
-import { CONTENT_GUTTER, MINI_PLAYER_HEIGHT, useSafeAreaInsets, useTheme } from "../../ui/theme.ts";
+import { RemoteImage } from "../../ui/RemoteImage.tsx";
+import {
+  CONTENT_GUTTER,
+  MINI_PLAYER_HEIGHT,
+  useSafeAreaInsets,
+  useTheme,
+  useWindowSize,
+} from "../../ui/theme.ts";
 import { showNativeMenu, triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
 import { AlbumCard } from "./AlbumCard.tsx";
@@ -36,26 +44,38 @@ import {
   type AlbumSummary,
   chunkPairs,
   filterAndSortTracks,
-  filterMemories,
   groupAlbums,
 } from "./libraryList.logic.ts";
 import { TrackRow } from "./TrackRow.tsx";
 
-const FILTER_ITEMS: ReadonlyArray<M3ButtonGroupItem> = [
-  { label: "Favorites" },
-  { label: "Albums" },
-  { label: "Songs" },
-  { label: "Offline" },
-  { label: "Memories" },
-];
+function formatSongSummary(tracks: ReadonlyArray<Track>): string {
+  const totalMs = tracks.reduce((sum, t) => sum + Math.max(0, t.durationMs), 0);
+  const minutes = Math.round(totalMs / 60_000);
+  let duration: string;
+  if (minutes === 0) duration = formatClock(totalMs);
+  else if (minutes < 60) duration = `${minutes} min`;
+  else if (minutes % 60 === 0) duration = `${minutes / 60} hr`;
+  else duration = `${Math.floor(minutes / 60)} hr ${minutes % 60} min`;
+  return `${tracks.length} ${tracks.length === 1 ? "song" : "songs"} · ${duration}`;
+}
 
 type LibraryListTypes = {
+  readonly shuffle: {
+    readonly filter: LibraryFilter;
+    readonly count: number;
+    readonly summary: string;
+    readonly first: Track;
+    readonly second: Track;
+    readonly themeKey: string;
+  };
   readonly track: {
     readonly track: Track;
     readonly index: number;
     readonly isActive: boolean;
+    readonly isPlaying: boolean;
     readonly isFavorite: boolean;
     readonly isPinned: boolean;
+    readonly isPinning: boolean;
     readonly themeKey: string;
   };
   readonly albumPair: {
@@ -65,14 +85,6 @@ type LibraryListTypes = {
   };
   readonly memory: {
     readonly memory: MusicMemory;
-    readonly themeKey: string;
-  };
-  readonly sectionHeader: {
-    readonly title: string;
-    readonly themeKey: string;
-  };
-  readonly onDemand: {
-    readonly result: OnDemandCatalogSong;
     readonly themeKey: string;
   };
   readonly empty: {
@@ -92,29 +104,13 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
   const { filter, sort, setFilter, setSort } = useAppPrefs();
   const theme = useTheme();
   const insets = useSafeAreaInsets();
-
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const searchBarRef = useRef<NativeViewHandle | null>(null);
-
-  useEntranceSpring(searchBarRef, {
-    triggerKey: searchOpen ? 1 : 0,
-    fromY: -10,
-    fromScale: 0.98,
-    duration: M3E_MOTION.fastSpatial.duration,
-    dampingRatio: M3E_MOTION.fastSpatial.dampingRatio,
-  });
-
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- triggers debounced on-demand search when query changes
-  useEffect(() => {
-    const trimmed = query.trim();
-    if (!searchOpen || trimmed.length < 2) return;
-    void store.searchOnDemand(trimmed);
-  }, [query, searchOpen, store]);
+  const windowSize = useWindowSize();
+  const blurredCover = useActiveBlurredCover();
 
   const authHeader = store.api.getAuthHeader();
   const activeTrackId = state.currentTrack?.id ?? null;
-  const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${authHeader ?? ""}`;
+  const narrow = windowSize.width < 385;
+  const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${theme.secondaryContainer}:${authHeader ?? ""}`;
 
   const visibleTracks = useMemo(
     () =>
@@ -124,24 +120,24 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         pinnedTrackIds: state.pinnedTrackIds,
         filter,
         sort,
-        query: searchOpen ? query : "",
+        query: "",
       }),
-    [state.tracks, state.favoriteIds, state.pinnedTrackIds, filter, sort, searchOpen, query],
+    [state.tracks, state.favoriteIds, state.pinnedTrackIds, filter, sort],
   );
 
   const visibleAlbums = useMemo(
-    () => (filter === "Albums" ? groupAlbums(state.tracks, searchOpen ? query : "", sort) : []),
-    [filter, state.tracks, searchOpen, query, sort],
+    () => (filter === "Albums" ? groupAlbums(state.tracks, "", sort) : []),
+    [filter, state.tracks, sort],
   );
 
   const visibleMemories = useMemo(
-    () => (filter === "Memories" ? filterMemories(state.memories, searchOpen ? query : "") : []),
-    [filter, state.memories, searchOpen, query],
+    () => (filter === "Memories" ? state.memories : []),
+    [filter, state.memories],
   );
 
   const bottomSpacerHeight = state.currentTrack
-    ? MINI_PLAYER_HEIGHT + Math.max(insets.bottom, 16) + 24
-    : Math.max(insets.bottom, 16) + 16;
+    ? MINI_PLAYER_HEIGHT + Math.max(insets.bottom, 16) + 28
+    : Math.max(insets.bottom, 16) + 20;
 
   const listItems = useMemo((): ReadonlyArray<ListItem<LibraryListTypes>> => {
     const rows: Array<ListItem<LibraryListTypes>> = [];
@@ -153,7 +149,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           type: "empty",
           data: {
             title: "No albums found",
-            subtitle: query.trim() ? "Try another search." : "Sync your library to browse albums.",
+            subtitle: "Pull down to refresh your library.",
             themeKey,
           },
         });
@@ -203,11 +199,25 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
                 ? "Tap the heart on any song to keep it here."
                 : filter === "Offline"
                   ? "Save songs offline or pick an offline policy in Settings."
-                  : "Pull or tap sync to refresh your library.",
+                  : "Pull down to refresh your library.",
             themeKey,
           },
         });
       } else {
+        if (visibleTracks.length > 1) {
+          rows.push({
+            key: `shuffle:${filter}`,
+            type: "shuffle",
+            data: {
+              filter,
+              count: visibleTracks.length,
+              summary: formatSongSummary(visibleTracks),
+              first: visibleTracks[0]!,
+              second: visibleTracks[1] ?? visibleTracks[0]!,
+              themeKey,
+            },
+          });
+        }
         for (let index = 0; index < visibleTracks.length; index++) {
           const track = visibleTracks[index]!;
           rows.push({
@@ -217,27 +227,14 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
               track,
               index,
               isActive: track.id === activeTrackId,
+              isPlaying: state.audio.isPlaying,
               isFavorite: state.favoriteIds.has(track.id),
               isPinned: state.pinnedTrackIds.has(track.id),
+              isPinning: state.pinningTrackIds.has(track.id),
               themeKey,
             },
           });
         }
-      }
-    }
-
-    if (searchOpen && query.trim().length >= 2 && state.onDemandResults.length > 0) {
-      rows.push({
-        key: "ondemand-hdr",
-        type: "sectionHeader",
-        data: { title: "YouTube & On-Demand", themeKey },
-      });
-      for (const result of state.onDemandResults) {
-        rows.push({
-          key: `od:${result.id}`,
-          type: "onDemand",
-          data: { result, themeKey },
-        });
       }
     }
 
@@ -254,11 +251,10 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     visibleMemories,
     visibleTracks,
     activeTrackId,
+    state.audio.isPlaying,
     state.favoriteIds,
     state.pinnedTrackIds,
-    state.onDemandResults,
-    searchOpen,
-    query,
+    state.pinningTrackIds,
     bottomSpacerHeight,
     themeKey,
   ]);
@@ -266,21 +262,27 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
   const [dataSource] = useState(() => {
     const ds = new ListDataSource<LibraryListTypes>({
       isContentEqualByType: {
+        shuffle: (a, b) =>
+          a.data.filter === b.data.filter &&
+          a.data.count === b.data.count &&
+          a.data.summary === b.data.summary &&
+          a.data.first.id === b.data.first.id &&
+          a.data.second.id === b.data.second.id &&
+          a.data.themeKey === b.data.themeKey,
         track: (a, b) =>
           a.data.track === b.data.track &&
           a.data.index === b.data.index &&
           a.data.isActive === b.data.isActive &&
+          a.data.isPlaying === b.data.isPlaying &&
           a.data.isFavorite === b.data.isFavorite &&
           a.data.isPinned === b.data.isPinned &&
+          a.data.isPinning === b.data.isPinning &&
           a.data.themeKey === b.data.themeKey,
         albumPair: (a, b) =>
           a.data.left === b.data.left &&
           a.data.right === b.data.right &&
           a.data.themeKey === b.data.themeKey,
         memory: (a, b) => a.data.memory === b.data.memory && a.data.themeKey === b.data.themeKey,
-        sectionHeader: (a, b) =>
-          a.data.title === b.data.title && a.data.themeKey === b.data.themeKey,
-        onDemand: (a, b) => a.data.result === b.data.result && a.data.themeKey === b.data.themeKey,
         empty: (a, b) =>
           a.data.title === b.data.title &&
           a.data.subtitle === b.data.subtitle &&
@@ -298,30 +300,110 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
   }, [dataSource, listItems]);
 
   const renderers: ListRenderers<LibraryListTypes> = {
+    shuffle: ({ item }) => {
+      const { filter: tabName, summary, first, second } = item.data;
+      return (
+        <View layout={{ marginHorizontal: 10, marginBottom: 4 }}>
+          <Pressable
+            onPress={() => {
+              triggerHaptic("impact");
+              if (!state.shuffle) store.toggleShuffle();
+              const bytes = new Uint8Array(gracePlatform().randomBytes(2));
+              const rand = ((bytes[0] ?? 0) << 8) | (bytes[1] ?? 0);
+              const startIdx = visibleTracks.length > 0 ? rand % visibleTracks.length : 0;
+              void store.playQueue(visibleTracks, startIdx);
+            }}
+            layout={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 12,
+              paddingHorizontal: 10,
+              paddingVertical: 8,
+              minHeight: 68,
+            }}
+            style={{ cornerRadius: 16 }}
+          >
+            <View layout={{ width: 48, height: 48 }}>
+              <View layout={{ position: "absolute", top: 0, left: 0 }}>
+                <RemoteImage
+                  url={store.getTrackCoverUrl(first, 128)}
+                  authHeader={authHeader}
+                  album={first.album}
+                  artist={first.artist}
+                  title={first.title}
+                  size={34}
+                  cornerRadius={8}
+                />
+              </View>
+              <View layout={{ position: "absolute", top: 3, left: 7 }}>
+                <RemoteImage
+                  url={store.getTrackCoverUrl(second, 128)}
+                  authHeader={authHeader}
+                  album={second.album}
+                  artist={second.artist}
+                  title={second.title}
+                  size={34}
+                  cornerRadius={8}
+                />
+              </View>
+              <View
+                layout={{
+                  position: "absolute",
+                  bottom: 0,
+                  right: 0,
+                  width: 34,
+                  height: 34,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  borderWidth: 1,
+                }}
+                style={{
+                  background: theme.primaryContainer,
+                  cornerRadius: 10,
+                  borderColor: colorWithAlpha("#FFFFFF", theme.dark ? 0.25 : 0.65),
+                }}
+              >
+                <MaterialIcon name="shuffle" size={18} color={theme.onPrimaryContainer} />
+              </View>
+            </View>
+            <View layout={{ flex: 1, gap: 2 }}>
+              <Text fontSize={15} fontWeight="bold" color={theme.primary} numberOfLines={1}>
+                {`Shuffle ${tabName.toLowerCase()}`}
+              </Text>
+              <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                {summary}
+              </Text>
+            </View>
+          </Pressable>
+        </View>
+      );
+    },
     track: ({ item }) => {
-      const { track, index, isActive, isFavorite, isPinned } = item.data;
+      const { track, index, isActive, isPlaying, isFavorite, isPinned, isPinning } = item.data;
       return (
         <TrackRow
           track={track}
           authHeader={authHeader}
           isActive={isActive}
+          isPlaying={isPlaying}
           isFavorite={isFavorite}
           isPinned={isPinned}
+          isPinning={isPinning}
           onPress={() => {
             void store.playQueue(visibleTracks, index);
           }}
-          onOpenAlbum={() =>
+          onOpenAlbum={() => {
             props.navigation.navigate("AlbumDetail", {
               album: track.album,
               artist: track.artist,
               seedTrackId: track.id,
-            })
-          }
-          onOpenArtist={() =>
+            });
+          }}
+          onOpenArtist={() => {
             props.navigation.navigate("ArtistDetail", {
               artist: track.artist,
-            })
-          }
+            });
+          }}
           onSaveMemory={() =>
             props.navigation.navigate("SaveMemory", {
               trackId: track.id,
@@ -334,33 +416,33 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       <View
         layout={{
           flexDirection: "row",
-          gap: 12,
+          gap: 16,
           paddingHorizontal: CONTENT_GUTTER,
-          paddingBottom: 12,
+          paddingBottom: 20,
         }}
       >
         <AlbumCard
           album={item.data.left}
           authHeader={authHeader}
-          onPress={() =>
+          onPress={() => {
             props.navigation.navigate("AlbumDetail", {
               album: item.data.left.album,
               artist: item.data.left.artist,
               seedTrackId: item.data.left.seed.id,
-            })
-          }
+            });
+          }}
         />
         {item.data.right ? (
           <AlbumCard
             album={item.data.right}
             authHeader={authHeader}
-            onPress={() =>
+            onPress={() => {
               props.navigation.navigate("AlbumDetail", {
                 album: item.data.right!.album,
                 artist: item.data.right!.artist,
                 seedTrackId: item.data.right!.seed.id,
-              })
-            }
+              });
+            }}
           />
         ) : (
           <View layout={{ flex: 1 }} />
@@ -377,7 +459,10 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
               props.navigation.navigate("MemoryDetail", { memoryId: memory.id });
             }}
             layout={{ padding: 16, gap: 6 }}
-            style={{ background: theme.surfaceContainer, cornerRadius: 24 }}
+            style={{
+              background: colorWithAlpha(theme.surfaceContainer, theme.dark ? 0.65 : 0.78),
+              cornerRadius: 18,
+            }}
           >
             <View layout={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               <MaterialIcon name="location_on" size={16} color={theme.primary} />
@@ -397,71 +482,6 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
               </Text>
             ) : null}
           </Pressable>
-        </View>
-      );
-    },
-    sectionHeader: ({ item }) => (
-      <View layout={{ paddingHorizontal: CONTENT_GUTTER, paddingTop: 18, paddingBottom: 8 }}>
-        <Text fontSize={14} fontWeight="semibold" color={theme.primary}>
-          {item.data.title}
-        </Text>
-      </View>
-    ),
-    onDemand: ({ item }) => {
-      const { result } = item.data;
-      return (
-        <View
-          layout={{
-            flexDirection: "row",
-            alignItems: "center",
-            paddingLeft: 12,
-            paddingRight: 4,
-            paddingVertical: 3,
-          }}
-        >
-          <Pressable
-            onPress={() => {
-              triggerHaptic("selection");
-              void store.playOnDemand(result);
-            }}
-            layout={{
-              flex: 1,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 12,
-              paddingHorizontal: 6,
-              paddingVertical: 6,
-            }}
-            style={{ cornerRadius: 18 }}
-          >
-            <RemoteImage
-              url={store.api.onDemandCoverUrl(result.artworkThumbUrl ?? result.artworkUrl)}
-              authHeader={authHeader}
-              album={result.album ?? ""}
-              artist={result.artist}
-              title={result.title}
-              size={50}
-              cornerRadius={12}
-            />
-            <View layout={{ flex: 1, gap: 2 }}>
-              <Text fontSize={15} fontWeight="semibold" color={theme.foreground} numberOfLines={1}>
-                {result.title}
-              </Text>
-              <Text fontSize={13} color={theme.muted} numberOfLines={1}>
-                {`${result.artist} · ${formatClock(result.durationMs)}`}
-              </Text>
-            </View>
-          </Pressable>
-          <M3Button
-            variant="icon"
-            icon="favorite_border"
-            iconSize={20}
-            contentDescription="Save to favorites"
-            onPress={() => {
-              triggerHaptic("impact");
-              void store.toggleOnDemandFavorite(result);
-            }}
-          />
         </View>
       );
     },
@@ -485,9 +505,6 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     spacer: ({ item }) => <View layout={{ height: item.data.height }} />,
   };
 
-  const selectedFilterIndex = Math.max(0, LIBRARY_FILTERS.indexOf(filter));
-  const brandMark = getBrandMarkLoader();
-
   const openSortMenu = () => {
     showNativeMenu(
       "Sort library",
@@ -507,138 +524,256 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
   };
 
   return (
-    <View
-      layout={{
-        flex: 1,
-        paddingTop: Math.max(insets.top + 4, 12),
-      }}
-      style={{ background: theme.screen }}
-    >
+    <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
+      {blurredCover ? (
+        <Image
+          image={blurredCover}
+          resizeMode="cover"
+          isUserInteractionEnabled={false}
+          layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+          style={{ opacity: theme.dark ? 0.09 : 0.06 }}
+        />
+      ) : null}
+
       <View
         layout={{
-          flexDirection: "row",
-          alignItems: "center",
-          paddingLeft: CONTENT_GUTTER,
-          paddingRight: 8,
-          paddingVertical: 6,
-          gap: 10,
+          flex: 1,
+          paddingTop: Math.max(insets.top + 6, 14),
         }}
       >
-        <Image image={brandMark} resizeMode="contain" layout={{ width: 28, height: 28 }} />
-        <Text
-          fontSize={24}
-          fontWeight="bold"
-          color={theme.foreground}
-          numberOfLines={1}
-          layout={{ flex: 1 }}
-        >
-          Grace
-        </Text>
-
-        <M3Button
-          variant="icon"
-          icon={searchOpen ? "close" : "search"}
-          checked={searchOpen}
-          checkable
-          contentDescription={searchOpen ? "Close search" : "Search"}
-          onPress={() => {
-            triggerHaptic("selection");
-            setSearchOpen((prev) => {
-              if (prev) setQuery("");
-              return !prev;
-            });
+        <View
+          layout={{
+            flexDirection: "row",
+            alignItems: "center",
+            paddingLeft: CONTENT_GUTTER,
+            paddingRight: 8,
+            minHeight: 62,
           }}
-        />
-        <M3Button
-          variant="icon"
-          icon="sort"
-          contentDescription="Sort library"
-          onPress={openSortMenu}
-        />
-        {state.syncStatus === "syncing" ? (
-          <View layout={{ width: 48, height: 48, alignItems: "center", justifyContent: "center" }}>
-            <M3LoadingIndicator size={26} />
+        >
+          <Text
+            fontSize={narrow ? 28 : 32}
+            fontWeight="bold"
+            color={theme.foreground}
+            numberOfLines={1}
+            layout={{ flex: 1 }}
+          >
+            Library
+          </Text>
+
+          <View layout={{ flexDirection: "row", alignItems: "center", gap: 0 }}>
+            {narrow ? (
+              <M3Button
+                variant="icon"
+                icon="sort"
+                contentDescription={`Sort library (${sort})`}
+                onPress={openSortMenu}
+              />
+            ) : (
+              <Pressable
+                onPress={() => {
+                  triggerHaptic("selection");
+                  openSortMenu();
+                }}
+                layout={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  minHeight: 48,
+                  paddingHorizontal: 10,
+                  gap: 6,
+                }}
+                style={{ cornerRadius: 24 }}
+              >
+                <MaterialIcon name="sort" size={22} color={theme.foreground} />
+                <Text
+                  fontSize={14}
+                  fontWeight="semibold"
+                  color={theme.foreground}
+                  numberOfLines={1}
+                >
+                  {sort}
+                </Text>
+              </Pressable>
+            )}
+            <M3Button
+              variant="icon"
+              icon="search"
+              contentDescription="Search"
+              onPress={() => {
+                triggerHaptic("selection");
+                props.navigation.navigate("Search");
+              }}
+            />
+            {state.syncStatus === "syncing" ? (
+              <View
+                layout={{ width: 40, height: 48, alignItems: "center", justifyContent: "center" }}
+              >
+                <M3LoadingIndicator size={22} contentDescription="Syncing library" />
+              </View>
+            ) : null}
+            <M3Button
+              variant="icon"
+              icon="settings"
+              contentDescription="Settings"
+              onPress={() => {
+                triggerHaptic("selection");
+                props.navigation.navigate("PlaybackSettings");
+              }}
+            />
           </View>
-        ) : (
-          <M3Button
-            variant="icon"
-            icon="sync"
-            contentDescription="Sync library"
-            onPress={() => {
+        </View>
+
+        <ScrollView
+          showsHorizontalScrollIndicator={false}
+          showsVerticalScrollIndicator={false}
+          layout={{ flex: 0, width: "100%", height: 58, marginBottom: 4 }}
+        >
+          <ScrollViewContent
+            layout={{
+              flexDirection: "row",
+              alignItems: "flex-start",
+              paddingHorizontal: CONTENT_GUTTER,
+              paddingTop: 2,
+              gap: 6,
+            }}
+          >
+            {LIBRARY_FILTERS.map((item) => {
+              const active = item === filter;
+              const showOfflineDot = item === "Offline" && offlineProgress.active;
+              return (
+                <View key={item} layout={{ alignItems: "center", gap: 5 }}>
+                  <Pressable
+                    onPress={() => {
+                      triggerHaptic("selection");
+                      setFilter(item);
+                    }}
+                    layout={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      minWidth: 48,
+                      minHeight: 48,
+                      paddingHorizontal: narrow ? 12 : 14,
+                      gap: 6,
+                    }}
+                    style={{
+                      background: active
+                        ? theme.secondaryContainer
+                        : colorWithAlpha(theme.surfaceContainer, theme.dark ? 0.6 : 0.72),
+                      cornerRadius: 24,
+                    }}
+                  >
+                    <Text
+                      fontSize={narrow ? 13 : 14}
+                      fontWeight={active ? "bold" : "semibold"}
+                      color={active ? theme.onSecondaryContainer : theme.muted}
+                      numberOfLines={1}
+                    >
+                      {item}
+                    </Text>
+                    {showOfflineDot ? (
+                      <View
+                        layout={{ width: 7, height: 7 }}
+                        style={{ background: theme.primary, cornerRadius: 4 }}
+                      />
+                    ) : null}
+                  </Pressable>
+                  <View
+                    isUserInteractionEnabled={false}
+                    layout={{ width: 22, height: 2.5 }}
+                    style={{
+                      background: active ? theme.primary : undefined,
+                      cornerRadius: 2,
+                      opacity: active ? 0.9 : 0,
+                    }}
+                  />
+                </View>
+              );
+            })}
+          </ScrollViewContent>
+        </ScrollView>
+
+        {state.syncStatus === "offline" || state.syncStatus === "error" ? (
+          <View
+            layout={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              marginHorizontal: CONTENT_GUTTER,
+              marginBottom: 8,
+              paddingLeft: 14,
+              paddingRight: 8,
+              paddingVertical: 6,
+              gap: 8,
+            }}
+            style={{
+              background:
+                state.syncStatus === "error" ? theme.errorContainer : theme.surfaceContainerHigh,
+              cornerRadius: 16,
+            }}
+          >
+            <Text
+              fontSize={13}
+              color={state.syncStatus === "error" ? theme.onErrorContainer : theme.foreground}
+              numberOfLines={2}
+              layout={{ flex: 1 }}
+            >
+              {state.syncStatus === "offline"
+                ? "Offline mode · showing saved library"
+                : "Could not sync with server"}
+            </Text>
+            <M3Button
+              variant="text"
+              label="Retry"
+              contentDescription="Retry library sync"
+              onPress={() => {
+                triggerHaptic("selection");
+                void store.syncAll();
+              }}
+            />
+          </View>
+        ) : null}
+
+        {offlineProgress.active && offlineProgress.total > 0 ? (
+          <View
+            layout={{
+              marginHorizontal: CONTENT_GUTTER,
+              marginBottom: 8,
+              paddingHorizontal: 14,
+              paddingVertical: 10,
+              gap: 6,
+            }}
+            style={{
+              background: colorWithAlpha(theme.surfaceContainer, theme.dark ? 0.78 : 0.88),
+              cornerRadius: 16,
+            }}
+          >
+            <Text fontSize={12} fontWeight="medium" color={theme.foreground} numberOfLines={1}>
+              {`Downloading ${offlineProgress.completed}/${offlineProgress.total}${offlineProgress.currentTitle ? ` · ${offlineProgress.currentTitle}` : ""}`}
+            </Text>
+            <M3WavyProgress
+              progress={offlineProgress.completed / Math.max(1, offlineProgress.total)}
+              wavy
+            />
+          </View>
+        ) : null}
+
+        <List
+          key={filter}
+          dataSource={dataSource}
+          renderers={renderers}
+          contentPadding={{ top: 4 }}
+          refreshControl={{
+            refreshing: state.syncStatus === "syncing",
+            onRefresh: () => {
               triggerHaptic("selection");
               void store.syncAll();
-            }}
-          />
-        )}
-        <M3Button
-          variant="icon"
-          icon="settings"
-          contentDescription="Settings"
-          onPress={() => {
-            triggerHaptic("selection");
-            props.navigation.navigate("PlaybackSettings");
+            },
+            tintColor: theme.primary,
           }}
+          layout={{ flex: 1 }}
         />
       </View>
-
-      {searchOpen ? (
-        <View
-          ref={searchBarRef}
-          layout={{
-            paddingHorizontal: CONTENT_GUTTER,
-            paddingBottom: 10,
-          }}
-        >
-          <TextInput
-            defaultValue={query}
-            onTextChanged={(change) => setQuery(change.text)}
-            placeholder="Search songs, albums, artists, YouTube..."
-            layout={{ height: 46, paddingHorizontal: 16 }}
-            style={{
-              background: theme.surfaceContainerHigh,
-              cornerRadius: 23,
-            }}
-          />
-        </View>
-      ) : null}
-
-      <View layout={{ paddingHorizontal: CONTENT_GUTTER, paddingBottom: 10 }}>
-        <M3ButtonGroup
-          items={FILTER_ITEMS}
-          selectedIndex={selectedFilterIndex}
-          scrollable
-          onSelect={(idx) => {
-            const next = LIBRARY_FILTERS[idx];
-            if (next) {
-              triggerHaptic("selection");
-              setFilter(next);
-            }
-          }}
-        />
-      </View>
-
-      {offlineProgress.active && offlineProgress.total > 0 ? (
-        <View
-          layout={{
-            marginHorizontal: CONTENT_GUTTER,
-            marginBottom: 10,
-            paddingHorizontal: 14,
-            paddingVertical: 10,
-            gap: 6,
-          }}
-          style={{ background: theme.surfaceContainer, cornerRadius: 18 }}
-        >
-          <Text fontSize={12} fontWeight="medium" color={theme.foreground} numberOfLines={1}>
-            {`Downloading ${offlineProgress.completed}/${offlineProgress.total}${offlineProgress.currentTitle ? ` · ${offlineProgress.currentTitle}` : ""}`}
-          </Text>
-          <M3WavyProgress
-            progress={offlineProgress.completed / Math.max(1, offlineProgress.total)}
-            wavy
-          />
-        </View>
-      ) : null}
-
-      <List dataSource={dataSource} renderers={renderers} layout={{ flex: 1 }} />
     </View>
   );
 }

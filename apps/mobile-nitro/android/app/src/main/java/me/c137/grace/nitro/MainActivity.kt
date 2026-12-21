@@ -3,6 +3,7 @@ package me.c137.grace.nitro
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -11,6 +12,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import com.margelo.nitro.app.graceaudio.GraceAudioController
 import com.margelo.nitro.app.graceplatform.HybridGracePlatform
+import com.margelo.nitro.app.graceuikit.GraceUIKitHelpers
 import com.margelo.nitro.navigation.AndroidNavigationChrome
 import com.margelo.nitroui.runtime.NitroActivity
 
@@ -21,6 +23,7 @@ class MainActivity : NitroActivity() {
       clearNavigationIntent()
     }
     super.onCreate(savedInstanceState)
+    GraceUIKitHelpers.syncSystemConfiguration(resources.configuration)
     GraceAudioController.initContext(applicationContext)
     HybridGracePlatform.initContext(this)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -34,6 +37,12 @@ class MainActivity : NitroActivity() {
     if (savedInstanceState == null && !launchedFromHistory) {
       forwardIntent(intent)
     }
+  }
+
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    GraceUIKitHelpers.syncSystemConfiguration(newConfig)
+    AndroidNavigationChrome.applyWindowChrome(this)
   }
 
   override fun onStart() {

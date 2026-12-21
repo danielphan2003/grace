@@ -3,8 +3,10 @@ import { NavigationContainer } from "nitro-ui-navigation";
 import { View } from "nitro-ui-renderer";
 import { AlbumDetailScreen } from "./features/library/AlbumDetailScreen.tsx";
 import { ArtistDetailScreen } from "./features/library/ArtistDetailScreen.tsx";
+import { buildAlbumSharedKey } from "./features/library/libraryList.logic.ts";
 import { LibraryScreen } from "./features/library/LibraryScreen.tsx";
 import { MemoryDetailScreen } from "./features/library/MemoryDetailScreen.tsx";
+import { SearchScreen } from "./features/library/SearchScreen.tsx";
 import { PairingScreen } from "./features/pairing/PairingScreen.tsx";
 import { MiniPlayerBar } from "./features/player/MiniPlayerBar.tsx";
 import { PlayerSheet } from "./features/player/PlayerSheet.tsx";
@@ -15,19 +17,33 @@ import { PlaybackSheet } from "./features/settings/PlaybackSheet.tsx";
 import { SaveMemorySheet } from "./features/settings/SaveMemorySheet.tsx";
 import { RootStack } from "./navigation/routes.ts";
 import { AppPrefsProvider, useAppPrefs } from "./state/appPrefs.tsx";
-import { useGraceState } from "./state/graceStore.ts";
-import { ThemeProvider, useTheme } from "./ui/theme.ts";
+import { useActiveArtworkHue, useGraceState } from "./state/graceStore.ts";
+import { ThemeProvider, useTheme, useWindowSize } from "./ui/theme.ts";
+
+function sheetDetentFor(targetDp: number, windowHeight: number, maxFraction = 0.9): number {
+  const usable = Math.max(540, windowHeight - 36);
+  const fraction = targetDp / usable;
+  return Math.round(Math.min(maxFraction, Math.max(0.42, fraction)) * 100) / 100;
+}
 
 function ConnectedNavigator() {
   const theme = useTheme();
+  const windowSize = useWindowSize();
   const navRef = useRef<ComponentRef<typeof NavigationContainer> | null>(null);
   const [activeRouteName, setActiveRouteName] = useState<string>("Library");
 
   const showMiniPlayer =
     activeRouteName === "Library" ||
+    activeRouteName === "Search" ||
     activeRouteName === "AlbumDetail" ||
     activeRouteName === "ArtistDetail" ||
     activeRouteName === "MemoryDetail";
+
+  const playbackDetent = sheetDetentFor(740, windowSize.height, 0.9);
+  const offlineDetent = sheetDetentFor(470, windowSize.height, 0.82);
+  const statsDetent = sheetDetentFor(490, windowSize.height, 0.84);
+  const pairDetent = sheetDetentFor(500, windowSize.height, 0.84);
+  const memoryDetent = sheetDetentFor(470, windowSize.height, 0.84);
 
   return (
     <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
@@ -48,11 +64,16 @@ function ConnectedNavigator() {
             {({ navigation }) => <LibraryScreen navigation={navigation} />}
           </RootStack.Screen>
 
+          <RootStack.Screen name="Search" options={{ headerShown: false, title: "Search" }}>
+            {({ navigation }) => <SearchScreen navigation={navigation} />}
+          </RootStack.Screen>
+
           <RootStack.Screen
             name="AlbumDetail"
             options={({ route }) => ({
               headerShown: true,
               title: route.params.album,
+              sharedElementId: buildAlbumSharedKey(route.params.album, route.params.artist),
             })}
           >
             {({ navigation, route }) => (
@@ -101,8 +122,8 @@ function ConnectedNavigator() {
             name="PlaybackSettings"
             options={{
               presentation: "formSheet",
-              sheetDetents: [0.88],
-              headerShown: true,
+              sheetDetents: [playbackDetent, 1],
+              headerShown: false,
               title: "Settings",
             }}
           >
@@ -113,44 +134,44 @@ function ConnectedNavigator() {
             name="OfflinePolicy"
             options={{
               presentation: "formSheet",
-              sheetDetents: [0.75],
-              headerShown: true,
+              sheetDetents: [offlineDetent],
+              headerShown: false,
               title: "Offline downloads",
             }}
           >
-            {() => <OfflinePolicySheet />}
+            {({ navigation }) => <OfflinePolicySheet navigation={navigation} />}
           </RootStack.Screen>
 
           <RootStack.Screen
             name="ListeningStats"
             options={{
               presentation: "formSheet",
-              sheetDetents: [0.8],
-              headerShown: true,
+              sheetDetents: [statsDetent],
+              headerShown: false,
               title: "Listening stats",
             }}
           >
-            {() => <ListeningStatsSheet />}
+            {({ navigation }) => <ListeningStatsSheet navigation={navigation} />}
           </RootStack.Screen>
 
           <RootStack.Screen
             name="PairDevice"
             options={{
               presentation: "formSheet",
-              sheetDetents: [0.85],
-              headerShown: true,
+              sheetDetents: [pairDetent],
+              headerShown: false,
               title: "Pair device",
             }}
           >
-            {() => <PairDeviceSheet />}
+            {({ navigation }) => <PairDeviceSheet navigation={navigation} />}
           </RootStack.Screen>
 
           <RootStack.Screen
             name="SaveMemory"
             options={{
               presentation: "formSheet",
-              sheetDetents: [0.72],
-              headerShown: true,
+              sheetDetents: [memoryDetent],
+              headerShown: false,
               title: "Save memory",
             }}
           >
@@ -161,13 +182,12 @@ function ConnectedNavigator() {
         </RootStack.Navigator>
       </NavigationContainer>
 
-      {showMiniPlayer ? (
-        <MiniPlayerBar
-          onOpenPlayer={() => {
-            navRef.current?.navigate("Player" as never);
-          }}
-        />
-      ) : null}
+      <MiniPlayerBar
+        hidden={!showMiniPlayer}
+        onOpenPlayer={() => {
+          navRef.current?.navigate("Player" as never);
+        }}
+      />
     </View>
   );
 }
@@ -175,9 +195,10 @@ function ConnectedNavigator() {
 function AppShell() {
   const state = useGraceState();
   const { appearance } = useAppPrefs();
+  const artworkHue = useActiveArtworkHue();
 
   return (
-    <ThemeProvider appearance={appearance}>
+    <ThemeProvider appearance={appearance} artworkHue={artworkHue}>
       {state.connected ? <ConnectedNavigator /> : <PairingScreen />}
     </ThemeProvider>
   );

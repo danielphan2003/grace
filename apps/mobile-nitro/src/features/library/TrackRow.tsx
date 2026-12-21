@@ -2,7 +2,9 @@ import { memo } from "react";
 import type { Track } from "@grace/contracts";
 import { Text, View } from "nitro-ui-renderer";
 import { getGraceStore } from "../../state/graceStore.ts";
+import { FavoriteHeartButton } from "../../ui/FavoriteHeartButton.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
+import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
@@ -15,8 +17,10 @@ export const TrackRow = memo(function TrackRow(props: {
   readonly track: Track;
   readonly authHeader: string | null;
   readonly isActive: boolean;
+  readonly isPlaying?: boolean;
   readonly isFavorite: boolean;
   readonly isPinned: boolean;
+  readonly isPinning?: boolean;
   readonly showTrackNumber?: number;
   readonly onPress: () => void;
   readonly onOpenAlbum?: () => void;
@@ -25,7 +29,7 @@ export const TrackRow = memo(function TrackRow(props: {
 }) {
   const store = getGraceStore();
   const theme = useTheme();
-  const { track, isActive, isFavorite, isPinned } = props;
+  const { track, isActive, isPlaying = false, isFavorite, isPinned, isPinning = false } = props;
   const coverUrl = store.getTrackCoverUrl(track, 128);
 
   const openMenu = () => {
@@ -53,15 +57,17 @@ export const TrackRow = memo(function TrackRow(props: {
       layout={{
         flexDirection: "row",
         alignItems: "center",
-        marginHorizontal: 8,
+        marginHorizontal: 10,
         marginVertical: 2,
-        paddingLeft: 8,
-        paddingRight: 4,
-        paddingVertical: 3,
+        paddingLeft: 10,
+        paddingRight: 2,
+        minHeight: 68,
       }}
       style={{
-        background: isActive ? theme.secondaryContainer : undefined,
-        cornerRadius: 18,
+        background: isActive
+          ? colorWithAlpha(theme.secondaryContainer, theme.dark ? 0.44 : 0.56)
+          : undefined,
+        cornerRadius: 16,
       }}
     >
       <Pressable
@@ -78,8 +84,9 @@ export const TrackRow = memo(function TrackRow(props: {
           flexDirection: "row",
           alignItems: "center",
           gap: 12,
-          paddingHorizontal: 4,
-          paddingVertical: 4,
+          paddingRight: 6,
+          paddingVertical: 8,
+          minHeight: 60,
         }}
         style={{
           cornerRadius: 14,
@@ -88,7 +95,7 @@ export const TrackRow = memo(function TrackRow(props: {
         {props.showTrackNumber !== undefined ? (
           <View layout={{ width: 28, alignItems: "center", justifyContent: "center" }}>
             {isActive ? (
-              <MaterialIcon name="graphic_eq" size={18} color={theme.onSecondaryContainer} />
+              <MaterialIcon name="graphic_eq" size={18} color={theme.primary} />
             ) : (
               <Text fontSize={14} fontWeight="medium" color={theme.muted}>
                 {String(props.showTrackNumber)}
@@ -102,47 +109,43 @@ export const TrackRow = memo(function TrackRow(props: {
             album={track.album}
             artist={track.artist}
             title={track.title}
-            size={50}
-            cornerRadius={12}
+            size={48}
+            cornerRadius={10}
           />
         )}
 
         <View layout={{ flex: 1, gap: 2 }}>
           <Text
             fontSize={15}
-            fontWeight={isActive ? "bold" : "semibold"}
-            color={isActive ? theme.onSecondaryContainer : theme.foreground}
+            fontWeight="bold"
+            color={isActive ? theme.primary : theme.foreground}
             numberOfLines={1}
           >
             {track.title}
           </Text>
-          <View layout={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            {isPinned ? (
-              <MaterialIcon
-                name="offline_pin"
-                size={13}
-                color={isActive ? theme.onSecondaryContainer : theme.primary}
-              />
+          <View layout={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+            {isActive && isPlaying && props.showTrackNumber === undefined ? (
+              <MaterialIcon name="graphic_eq" size={15} color={theme.primary} />
             ) : null}
-            <Text
-              fontSize={13}
-              color={isActive ? theme.onSecondaryContainer : theme.muted}
-              numberOfLines={1}
-              layout={{ flex: 1 }}
-            >
-              {`${track.artist} · ${formatClock(track.durationMs)}`}
+            {isPinning ? (
+              <MaterialIcon name="downloading" size={14} color={theme.primary} />
+            ) : isPinned ? (
+              <MaterialIcon name="offline_pin" size={14} color={theme.primary} />
+            ) : null}
+            <Text fontSize={13} color={theme.muted} numberOfLines={1} layout={{ flex: 1 }}>
+              {track.artist}
             </Text>
           </View>
         </View>
+
+        <Text fontSize={12} color={theme.muted} numberOfLines={1}>
+          {formatClock(track.durationMs)}
+        </Text>
       </Pressable>
 
-      <M3Button
-        variant="icon"
-        icon={isFavorite ? "favorite" : "favorite_border"}
-        checked={isFavorite}
-        checkable
-        iconSize={20}
-        contentDescription={isFavorite ? "Unfavorite" : "Favorite"}
+      <FavoriteHeartButton
+        favorite={isFavorite}
+        label={isFavorite ? `Remove ${track.title} from favorites` : `Favorite ${track.title}`}
         onPress={() => {
           triggerHaptic("selection");
           void store.toggleFavorite(track.id);
@@ -152,7 +155,7 @@ export const TrackRow = memo(function TrackRow(props: {
         variant="icon"
         icon="more_horiz"
         iconSize={20}
-        contentDescription="Track options"
+        contentDescription={`Options for ${track.title}`}
         onPress={openMenu}
       />
     </View>

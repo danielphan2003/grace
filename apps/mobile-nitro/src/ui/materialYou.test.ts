@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   buildAndroidNavigationConfigJson,
+  buildArtworkPalette,
   buildGraceTheme,
   colorWithAlpha,
+  coverArtHue,
   FALLBACK_M3E_PALETTES,
+  hslToHex,
+  lerpHex,
   parseMaterialYouPalettes,
 } from "./materialYou.logic.ts";
 
@@ -26,6 +30,18 @@ describe("materialYou", () => {
     expect(colorWithAlpha("#112233", 2)).toBe("#112233ff");
   });
 
+  it("builds artwork-driven palettes with warm dark and light surface steps", () => {
+    expect(hslToHex(0, 1, 0.5)).toBe("#FF0000");
+    expect(lerpHex("#000000", "#FFFFFF", 0.5)).toBe("#808080");
+    const darkPalette = buildArtworkPalette(true, 347);
+    const lightPalette = buildArtworkPalette(false, 347);
+    expect(darkPalette.surface).toMatch(/^#[0-9A-F]{6}$/);
+    expect(darkPalette.primary).toMatch(/^#[0-9A-F]{6}$/);
+    expect(lightPalette.onPrimary).toBe("#FFFFFF");
+    expect(darkPalette.surface).not.toBe(lightPalette.surface);
+    expect(coverArtHue("Hot Baby", "BESTie", "Love Options")).toBeGreaterThanOrEqual(0);
+  });
+
   it("builds theme tokens and Android navigation chrome config JSON", () => {
     const theme = buildGraceTheme(FALLBACK_M3E_PALETTES.dark, true);
     expect(theme.dark).toBe(true);
@@ -34,5 +50,7 @@ describe("materialYou", () => {
     expect(chrome.dark).toBe(true);
     expect(chrome.screenBg).toBe(theme.screen);
     expect(chrome.actionBg).toBe(theme.primary);
+    expect(chrome.primary).toBe(theme.primary);
+    expect(chrome.secondaryContainer).toBe(theme.secondaryContainer);
   });
 });

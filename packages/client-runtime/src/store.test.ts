@@ -280,4 +280,91 @@ describe("GraceClientStore", () => {
     );
     store.dispose();
   });
+
+  it("ignores stale audio ticks from the previous track during an async queue switch", () => {
+    const storage = makeMemoryStorage();
+    const listeners = new Set<(s: GraceAudioSnapshot) => void>();
+    let snapshot: GraceAudioSnapshot = {
+      isPlaying: false,
+      isBuffering: false,
+      positionMs: 0,
+      durationMs: 0,
+      currentIndex: -1,
+      activeTrackId: null,
+      error: null,
+    };
+    const emit = (next: GraceAudioSnapshot) => {
+      snapshot = next;
+      for (const l of listeners) l(snapshot);
+    };
+    const audio: GraceAudioHost = {
+      setQueue: () => {
+        // Native audio queue transitions happen asynchronously on Android's MediaController thread.
+      },
+      play: () => {},
+      pause: () => {},
+      seek: () => {},
+      next: () => {},
+      previous: () => {},
+      setReplayGainMode: () => {},
+      getSnapshot: () => snapshot,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    };
+    const trackB: Track = {
+      ...sampleTrack,
+      id: "trk_2" as TrackId,
+      title: "Love Options",
+      artist: "BESTie",
+    };
+    const store = new GraceClientStore({
+      storage,
+      audio,
+      fetch: async () => jsonResponse({}),
+    });
+
+    store.playQueue([sampleTrack, trackB], 0, "Favorites", true);
+    emit({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 12_000,
+      durationMs: sampleTrack.durationMs,
+      currentIndex: 0,
+      activeTrackId: sampleTrack.id,
+      error: null,
+    });
+    expect(store.getSnapshot().currentTrack?.id).toBe(sampleTrack.id);
+
+    // User switches to trackB while a stale tick for sampleTrack arrives from the native thread.
+    store.jumpToQueueIndex(1);
+    emit({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 12_500,
+      durationMs: sampleTrack.durationMs,
+      currentIndex: 0,
+      activeTrackId: sampleTrack.id,
+      error: null,
+    });
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackB.id);
+    expect(store.getSnapshot().queueIndex).toBe(1);
+
+    // Once native confirms trackB, normal audio state updates flow through.
+    emit({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 300,
+      durationMs: trackB.durationMs,
+      currentIndex: 1,
+      activeTrackId: trackB.id,
+      error: null,
+    });
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackB.id);
+    expect(store.getSnapshot().audio.positionMs).toBe(300);
+    store.dispose();
+  });
 });

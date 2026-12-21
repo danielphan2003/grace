@@ -70,7 +70,7 @@ const DEFAULT_HEIGHT_BY_VARIANT: Record<M3ButtonVariant, number> = {
   filled: 48,
   tonal: 48,
   outlined: 48,
-  text: 44,
+  text: 48,
   icon: 48,
   iconFilled: 48,
   iconTonal: 48,
@@ -109,7 +109,7 @@ export function M3Button(props: {
       checked={props.checked ?? false}
       checkable={props.checkable ?? props.checked !== undefined}
       disabled={props.enabled === false}
-      contentDescription={props.contentDescription ?? props.label ?? props.icon ?? ""}
+      contentDescription={props.contentDescription ?? props.label ?? ""}
       onPress={props.onPress}
       layout={{
         minHeight: defaultHeight,

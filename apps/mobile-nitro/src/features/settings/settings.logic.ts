@@ -4,7 +4,7 @@ import type { GraceAppearancePref } from "../../ui/theme.ts";
 const SPEED_STEPS = [0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2] as const;
 
 export const SLEEP_OPTIONS: ReadonlyArray<{ readonly minutes: number; readonly label: string }> = [
-  { minutes: 0, label: "Off" },
+  { minutes: 0, label: "None" },
   { minutes: 15, label: "15m" },
   { minutes: 30, label: "30m" },
   { minutes: 45, label: "45m" },

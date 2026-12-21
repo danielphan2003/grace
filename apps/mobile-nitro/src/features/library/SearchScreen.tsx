@@ -1,0 +1,578 @@
+// @effect-diagnostics globalTimers:off -- uses short debounce timer for On-Demand catalog search and mount focus.
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { OnDemandCatalogSong } from "@grace/client-runtime";
+import type { Track } from "@grace/contracts";
+import {
+  Image,
+  List,
+  ListDataSource,
+  type ListItem,
+  type ListRenderers,
+  ScrollView,
+  ScrollViewContent,
+  Text,
+  TextInput,
+  type TextInputRef,
+  useKeyboardInset,
+  View,
+} from "nitro-ui-renderer";
+import type { RootNavigationProp } from "../../navigation/routes.ts";
+import { useAppPrefs } from "../../state/appPrefs.tsx";
+import { getGraceStore, useActiveBlurredCover, useGraceState } from "../../state/graceStore.ts";
+import { FavoriteHeartButton } from "../../ui/FavoriteHeartButton.tsx";
+import { M3Button } from "../../ui/M3Button.tsx";
+import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
+import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
+import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
+import { Pressable } from "../../ui/Pressable.tsx";
+import { RemoteImage } from "../../ui/RemoteImage.tsx";
+import { CONTENT_GUTTER, MINI_PLAYER_HEIGHT, useSafeAreaInsets, useTheme } from "../../ui/theme.ts";
+import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
+import { formatClock } from "../player/playerMotion.logic.ts";
+import { type AlbumSummary, filterAndSortTracks, groupAlbums } from "./libraryList.logic.ts";
+import { TrackRow } from "./TrackRow.tsx";
+
+type SearchRowTypes = {
+  readonly heading: {
+    readonly title: string;
+    readonly icon?: "public";
+    readonly loading?: boolean;
+    readonly themeKey: string;
+  };
+  readonly albumsStrip: {
+    readonly albums: ReadonlyArray<AlbumSummary>;
+    readonly themeKey: string;
+  };
+  readonly track: {
+    readonly track: Track;
+    readonly index: number;
+    readonly isActive: boolean;
+    readonly isPlaying: boolean;
+    readonly isFavorite: boolean;
+    readonly isPinned: boolean;
+    readonly isPinning: boolean;
+    readonly themeKey: string;
+  };
+  readonly onDemand: {
+    readonly result: OnDemandCatalogSong;
+    readonly themeKey: string;
+  };
+  readonly empty: {
+    readonly message: string;
+    readonly themeKey: string;
+  };
+  readonly spacer: {
+    readonly height: number;
+  };
+};
+
+export function SearchScreen(props: { readonly navigation: RootNavigationProp }) {
+  const store = getGraceStore();
+  const state = useGraceState();
+  const { sort } = useAppPrefs();
+  const theme = useTheme();
+  const insets = useSafeAreaInsets();
+  const keyboardInset = useKeyboardInset();
+  const blurredCover = useActiveBlurredCover();
+
+  const [query, setQuery] = useState("");
+  const inputRef = useRef<TextInputRef | null>(null);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- focuses search pill once screen transitions in
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      inputRef.current?.focus();
+    }, 80);
+    return () => clearTimeout(timer);
+  }, []);
+
+  const trimmed = query.trim();
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- debounces On-Demand catalog search as user types
+  useEffect(() => {
+    if (trimmed.length < 2) return;
+    const timer = setTimeout(() => {
+      void store.searchOnDemand(trimmed);
+    }, 240);
+    return () => clearTimeout(timer);
+  }, [trimmed, store]);
+
+  const authHeader = store.api.getAuthHeader();
+  const activeTrackId = state.currentTrack?.id ?? null;
+  const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${theme.secondaryContainer}:${authHeader ?? ""}`;
+
+  const recentTracks = useMemo(() => {
+    if (trimmed.length > 0) return [];
+    const byId = new Map<string, Track>();
+    for (const track of state.tracks) {
+      byId.set(track.id, track);
+    }
+    const seen = new Set<string>();
+    const out: Track[] = [];
+    for (const id of state.recentTrackIds) {
+      if (seen.has(id)) continue;
+      const found = byId.get(id);
+      if (found) {
+        seen.add(id);
+        out.push(found);
+      }
+    }
+    return out;
+  }, [trimmed, state.tracks, state.recentTrackIds]);
+
+  const matchingTracks = useMemo(() => {
+    if (trimmed.length === 0) return recentTracks;
+    return filterAndSortTracks({
+      tracks: state.tracks,
+      favoriteIds: state.favoriteIds,
+      pinnedTrackIds: state.pinnedTrackIds,
+      filter: "Songs",
+      sort,
+      query: trimmed,
+    });
+  }, [trimmed, recentTracks, state.tracks, state.favoriteIds, state.pinnedTrackIds, sort]);
+
+  const matchingAlbums = useMemo(() => {
+    if (trimmed.length === 0) return [];
+    return groupAlbums(state.tracks, trimmed, sort).slice(0, 10);
+  }, [trimmed, state.tracks, sort]);
+
+  const miniReserve = state.currentTrack
+    ? MINI_PLAYER_HEIGHT + Math.max(insets.bottom, 16) + 28
+    : Math.max(insets.bottom, 16) + 20;
+  const bottomSpacerHeight = Math.max(miniReserve, keyboardInset + 20);
+
+  const items = useMemo((): ReadonlyArray<ListItem<SearchRowTypes>> => {
+    const rows: Array<ListItem<SearchRowTypes>> = [];
+
+    if (trimmed.length === 0) {
+      rows.push({
+        key: "hdr-recent",
+        type: "heading",
+        data: { title: "Recently played", themeKey },
+      });
+      if (matchingTracks.length === 0) {
+        rows.push({
+          key: "empty-recent",
+          type: "empty",
+          data: { message: "Recently played songs will appear here.", themeKey },
+        });
+      } else {
+        for (let idx = 0; idx < matchingTracks.length; idx++) {
+          const track = matchingTracks[idx]!;
+          rows.push({
+            key: `rec:${track.id}`,
+            type: "track",
+            data: {
+              track,
+              index: idx,
+              isActive: track.id === activeTrackId,
+              isPlaying: state.audio.isPlaying,
+              isFavorite: state.favoriteIds.has(track.id),
+              isPinned: state.pinnedTrackIds.has(track.id),
+              isPinning: state.pinningTrackIds.has(track.id),
+              themeKey,
+            },
+          });
+        }
+      }
+    } else {
+      if (matchingAlbums.length > 0) {
+        rows.push({
+          key: "hdr-albums",
+          type: "heading",
+          data: { title: "Albums", themeKey },
+        });
+        rows.push({
+          key: `albums-strip:${trimmed}`,
+          type: "albumsStrip",
+          data: { albums: matchingAlbums, themeKey },
+        });
+      }
+
+      rows.push({
+        key: "hdr-library",
+        type: "heading",
+        data: { title: "In Library", themeKey },
+      });
+
+      if (matchingTracks.length === 0) {
+        rows.push({
+          key: "empty-library",
+          type: "empty",
+          data: { message: "No library matches. Try another title, album, or artist.", themeKey },
+        });
+      } else {
+        for (let idx = 0; idx < matchingTracks.length; idx++) {
+          const track = matchingTracks[idx]!;
+          rows.push({
+            key: `lib:${track.id}`,
+            type: "track",
+            data: {
+              track,
+              index: idx,
+              isActive: track.id === activeTrackId,
+              isPlaying: state.audio.isPlaying,
+              isFavorite: state.favoriteIds.has(track.id),
+              isPinned: state.pinnedTrackIds.has(track.id),
+              isPinning: state.pinningTrackIds.has(track.id),
+              themeKey,
+            },
+          });
+        }
+      }
+
+      if (trimmed.length >= 2) {
+        const isCurrentQuery = state.onDemandQuery.trim().toLowerCase() === trimmed.toLowerCase();
+        const odLoading = state.onDemandSearching;
+        const odResults = isCurrentQuery ? state.onDemandResults : [];
+        rows.push({
+          key: "hdr-ondemand",
+          type: "heading",
+          data: {
+            title: "On Demand",
+            icon: "public",
+            loading: odLoading,
+            themeKey,
+          },
+        });
+        if (!odLoading && odResults.length === 0) {
+          rows.push({
+            key: "empty-ondemand",
+            type: "empty",
+            data: { message: "No On Demand matches found.", themeKey },
+          });
+        } else {
+          for (const result of odResults) {
+            rows.push({
+              key: `od:${result.id}`,
+              type: "onDemand",
+              data: { result, themeKey },
+            });
+          }
+        }
+      }
+    }
+
+    rows.push({
+      key: "spacer",
+      type: "spacer",
+      data: { height: bottomSpacerHeight },
+    });
+
+    return rows;
+  }, [
+    trimmed,
+    matchingTracks,
+    matchingAlbums,
+    activeTrackId,
+    state.audio.isPlaying,
+    state.favoriteIds,
+    state.pinnedTrackIds,
+    state.pinningTrackIds,
+    state.onDemandQuery,
+    state.onDemandSearching,
+    state.onDemandResults,
+    bottomSpacerHeight,
+    themeKey,
+  ]);
+
+  const [dataSource] = useState(() => {
+    const ds = new ListDataSource<SearchRowTypes>({
+      isContentEqualByType: {
+        heading: (a, b) =>
+          a.data.title === b.data.title &&
+          a.data.icon === b.data.icon &&
+          a.data.loading === b.data.loading &&
+          a.data.themeKey === b.data.themeKey,
+        albumsStrip: (a, b) =>
+          a.data.albums === b.data.albums && a.data.themeKey === b.data.themeKey,
+        track: (a, b) =>
+          a.data.track === b.data.track &&
+          a.data.index === b.data.index &&
+          a.data.isActive === b.data.isActive &&
+          a.data.isPlaying === b.data.isPlaying &&
+          a.data.isFavorite === b.data.isFavorite &&
+          a.data.isPinned === b.data.isPinned &&
+          a.data.isPinning === b.data.isPinning &&
+          a.data.themeKey === b.data.themeKey,
+        onDemand: (a, b) => a.data.result === b.data.result && a.data.themeKey === b.data.themeKey,
+        empty: (a, b) => a.data.message === b.data.message && a.data.themeKey === b.data.themeKey,
+        spacer: (a, b) => a.data.height === b.data.height,
+      },
+    });
+    ds.replaceData(items, false);
+    return ds;
+  });
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- updates virtualized Search results list when query or results change
+  useEffect(() => {
+    dataSource.replaceData(items, false);
+  }, [dataSource, items]);
+
+  const renderers: ListRenderers<SearchRowTypes> = {
+    heading: ({ item }) => (
+      <View
+        layout={{
+          flexDirection: "row",
+          alignItems: "center",
+          paddingHorizontal: CONTENT_GUTTER,
+          paddingTop: 14,
+          paddingBottom: 6,
+          gap: 8,
+        }}
+      >
+        {item.data.icon ? (
+          <MaterialIcon name={item.data.icon} size={18} color={theme.foreground} />
+        ) : null}
+        <Text fontSize={18} fontWeight="bold" color={theme.foreground} layout={{ flex: 1 }}>
+          {item.data.title}
+        </Text>
+        {item.data.loading ? (
+          <M3LoadingIndicator size={18} contentDescription="Searching On Demand" />
+        ) : null}
+      </View>
+    ),
+    albumsStrip: ({ item }) => (
+      <ScrollView
+        showsHorizontalScrollIndicator={false}
+        showsVerticalScrollIndicator={false}
+        layout={{ flex: 0, width: "100%", height: 158, marginBottom: 4 }}
+      >
+        <ScrollViewContent
+          layout={{
+            flexDirection: "row",
+            paddingHorizontal: CONTENT_GUTTER,
+            paddingTop: 4,
+            gap: 12,
+          }}
+        >
+          {item.data.albums.map((album) => (
+            <Pressable
+              key={album.key}
+              onPress={() => {
+                triggerHaptic("selection");
+                dismissKeyboard();
+                props.navigation.navigate("AlbumDetail", {
+                  album: album.album,
+                  artist: album.artist,
+                  seedTrackId: album.seed.id,
+                });
+              }}
+              layout={{ width: 108, gap: 6 }}
+              style={{ cornerRadius: 12 }}
+            >
+              <RemoteImage
+                url={store.getTrackCoverUrl(album.seed, 256)}
+                authHeader={authHeader}
+                album={album.album}
+                artist={album.artist}
+                title={album.seed.title}
+                size={108}
+                cornerRadius={12}
+              />
+              <View layout={{ gap: 1 }}>
+                <Text fontSize={13} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
+                  {album.album}
+                </Text>
+                <Text fontSize={12} color={theme.muted} numberOfLines={1}>
+                  {album.artist}
+                </Text>
+              </View>
+            </Pressable>
+          ))}
+        </ScrollViewContent>
+      </ScrollView>
+    ),
+    track: ({ item }) => {
+      const { track, index, isActive, isPlaying, isFavorite, isPinned, isPinning } = item.data;
+      return (
+        <TrackRow
+          track={track}
+          authHeader={authHeader}
+          isActive={isActive}
+          isPlaying={isPlaying}
+          isFavorite={isFavorite}
+          isPinned={isPinned}
+          isPinning={isPinning}
+          onPress={() => {
+            dismissKeyboard();
+            void store.playQueue(matchingTracks, index);
+          }}
+          onOpenAlbum={() => {
+            dismissKeyboard();
+            props.navigation.navigate("AlbumDetail", {
+              album: track.album,
+              artist: track.artist,
+              seedTrackId: track.id,
+            });
+          }}
+          onOpenArtist={() => {
+            dismissKeyboard();
+            props.navigation.navigate("ArtistDetail", {
+              artist: track.artist,
+            });
+          }}
+          onSaveMemory={() =>
+            props.navigation.navigate("SaveMemory", {
+              trackId: track.id,
+            })
+          }
+        />
+      );
+    },
+    onDemand: ({ item }) => {
+      const { result } = item.data;
+      return (
+        <View
+          layout={{
+            flexDirection: "row",
+            alignItems: "center",
+            marginHorizontal: 10,
+            paddingLeft: 10,
+            paddingRight: 2,
+            minHeight: 68,
+          }}
+        >
+          <Pressable
+            onPress={() => {
+              triggerHaptic("selection");
+              dismissKeyboard();
+              void store.playOnDemand(result);
+            }}
+            layout={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 12,
+              paddingRight: 6,
+              paddingVertical: 8,
+              minHeight: 60,
+            }}
+            style={{ cornerRadius: 14 }}
+          >
+            <RemoteImage
+              url={store.api.onDemandCoverUrl(result.artworkThumbUrl ?? result.artworkUrl)}
+              authHeader={authHeader}
+              album={result.album ?? ""}
+              artist={result.artist}
+              title={result.title}
+              size={48}
+              cornerRadius={10}
+            />
+            <View layout={{ flex: 1, gap: 2 }}>
+              <Text fontSize={15} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
+                {result.title}
+              </Text>
+              <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                {result.album ? `${result.artist} · ${result.album}` : result.artist}
+              </Text>
+            </View>
+            <Text fontSize={12} color={theme.muted} numberOfLines={1}>
+              {formatClock(result.durationMs)}
+            </Text>
+          </Pressable>
+          <FavoriteHeartButton
+            favorite={false}
+            label={`Save ${result.title} to favorites`}
+            onPress={() => {
+              triggerHaptic("impact");
+              void store.toggleOnDemandFavorite(result);
+            }}
+          />
+        </View>
+      );
+    },
+    empty: ({ item }) => (
+      <View layout={{ paddingHorizontal: CONTENT_GUTTER, paddingVertical: 14 }}>
+        <Text fontSize={14} color={theme.muted} numberOfLines={0}>
+          {item.data.message}
+        </Text>
+      </View>
+    ),
+    spacer: ({ item }) => <View layout={{ height: item.data.height }} />,
+  };
+
+  return (
+    <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
+      {blurredCover ? (
+        <Image
+          image={blurredCover}
+          resizeMode="cover"
+          isUserInteractionEnabled={false}
+          layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+          style={{ opacity: theme.dark ? 0.09 : 0.06 }}
+        />
+      ) : null}
+
+      <View
+        layout={{
+          flex: 1,
+          paddingTop: Math.max(insets.top + 6, 14),
+        }}
+      >
+        {/* OG Grace borderless search header: Back + single rounded pill input + inline Clear */}
+        <View
+          layout={{
+            flexDirection: "row",
+            alignItems: "center",
+            paddingLeft: 8,
+            paddingRight: CONTENT_GUTTER,
+            paddingTop: 4,
+            paddingBottom: 8,
+            gap: 4,
+          }}
+        >
+          <M3Button
+            variant="icon"
+            icon="arrow_back"
+            contentDescription="Back"
+            onPress={() => {
+              triggerHaptic("selection");
+              dismissKeyboard();
+              props.navigation.goBack();
+            }}
+          />
+          <View
+            layout={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
+              paddingLeft: 16,
+              paddingRight: 4,
+              minHeight: 50,
+            }}
+            style={{
+              background: colorWithAlpha(theme.surfaceContainerHigh, theme.dark ? 0.9 : 0.96),
+              cornerRadius: 25,
+            }}
+          >
+            <TextInput
+              ref={inputRef}
+              defaultValue={query}
+              onTextChanged={(change) => setQuery(change.text)}
+              placeholder="Songs, albums or artists"
+              layout={{ flex: 1, height: 48 }}
+              style={{ background: "transparent" }}
+            />
+            {query.length > 0 ? (
+              <M3Button
+                variant="icon"
+                icon="close"
+                iconSize={18}
+                contentDescription="Clear search"
+                onPress={() => {
+                  triggerHaptic("selection");
+                  setQuery("");
+                  inputRef.current?.setText("");
+                }}
+              />
+            ) : null}
+          </View>
+        </View>
+
+        <List dataSource={dataSource} renderers={renderers} layout={{ flex: 1 }} />
+      </View>
+    </View>
+  );
+}

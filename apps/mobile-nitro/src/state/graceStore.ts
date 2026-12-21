@@ -1,5 +1,5 @@
 // @effect-diagnostics globalFetch:off globalTimers:off globalDate:off -- binds Nitro runtime fetch, offline policy reconciliation, and sleep timer into GraceClientStore.
-import { useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import {
   GraceClientStore,
   type GraceClientSnapshot,
@@ -17,6 +17,7 @@ import {
   graceAudio,
   gracePlatform,
 } from "../platform/native.ts";
+import { coverArtHue, DEFAULT_GRACE_HUE } from "../ui/materialYou.logic.ts";
 import { useBlurredCoverLoader } from "../ui/RemoteImage.tsx";
 import type { GraceAppearancePref } from "../ui/theme.ts";
 
@@ -392,6 +393,55 @@ export function useGraceState(): GraceClientSnapshot {
 export function useGraceClock(demand: ClockSubscriberDemand): PlaybackClockSnapshot {
   const store = getGraceStore();
   return useSyncExternalStore(store.clock.subscribeClock(demand), store.getClockSnapshot);
+}
+
+const hueCache = new Map<string, number>();
+
+export function useActiveArtworkHue(): number {
+  const store = getGraceStore();
+  const state = useGraceState();
+  const track = state.currentTrack;
+  const seed = track
+    ? coverArtHue(track.album || track.id, track.artist, track.title)
+    : DEFAULT_GRACE_HUE;
+  const coverUrl = track ? (store.getTrackCoverUrl(track, 128) ?? "") : "";
+  const auth = store.api.getAuthHeader() ?? "";
+  const cacheKey = coverUrl ? `${coverUrl}|${auth}` : "";
+
+  const [extractedHue, setExtractedHue] = useState<number | null>(() =>
+    cacheKey ? (hueCache.get(cacheKey) ?? null) : null,
+  );
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- extracts artwork hue asynchronously from the playing track's cover thumbnail with in-memory caching
+  useEffect(() => {
+    if (!cacheKey) {
+      setExtractedHue(null);
+      return;
+    }
+    const cached = hueCache.get(cacheKey);
+    if (cached !== undefined) {
+      setExtractedHue(cached);
+      return;
+    }
+    setExtractedHue(null);
+    let cancelled = false;
+    void gracePlatform()
+      .extractImageHue(coverUrl, auth)
+      .then((hue) => {
+        if (cancelled) return;
+        const resolved = Number.isFinite(hue) && hue >= 0 ? hue : seed;
+        hueCache.set(cacheKey, resolved);
+        setExtractedHue(resolved);
+      })
+      .catch(() => {
+        if (!cancelled) setExtractedHue(seed);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [cacheKey, coverUrl, auth, seed]);
+
+  return extractedHue ?? seed;
 }
 
 export function useActiveBlurredCover(): ImageLoader | null {

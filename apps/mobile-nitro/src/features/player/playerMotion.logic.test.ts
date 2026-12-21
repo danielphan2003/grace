@@ -2,9 +2,12 @@ import type { Track, TrackId } from "@grace/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   clampMiniSwipeOffset,
+  computeCoverSize,
   computeProgressFraction,
+  describeRepeatMode,
   formatClock,
   formatCodecBadge,
+  resolveLyricScrollIndex,
   resolveMiniSwipeAction,
 } from "./playerMotion.logic.ts";
 
@@ -51,5 +54,25 @@ describe("playerMotion.logic", () => {
       updatedAtMs: 1_000,
     };
     expect(formatCodecBadge(track)).toBe("FLAC · 24-bit · 96 kHz");
+  });
+
+  it("computes responsive cover sizes for compact and full-height screens", () => {
+    expect(computeCoverSize(360, 640)).toBe(228);
+    expect(computeCoverSize(412, 915)).toBe(384);
+    expect(computeCoverSize(448, 998)).toBe(420);
+    expect(computeCoverSize(320, 568)).toBe(168);
+  });
+
+  it("retains last started lyric line during inter-line gaps", () => {
+    const lines = [{ startMs: 1_000 }, { startMs: 5_000 }, { startMs: 10_000 }];
+    expect(resolveLyricScrollIndex(lines, 1, 6_000)).toBe(1);
+    expect(resolveLyricScrollIndex(lines, -1, 4_200)).toBe(0);
+    expect(resolveLyricScrollIndex(lines, -1, 500)).toBe(-1);
+  });
+
+  it("describes repeat modes clearly for accessibility", () => {
+    expect(describeRepeatMode("off")).toBe("Repeat off");
+    expect(describeRepeatMode("all")).toBe("Repeat all");
+    expect(describeRepeatMode("one")).toBe("Repeat one");
   });
 });

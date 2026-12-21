@@ -8,6 +8,7 @@ import {
 
 interface NativeM3LoadingIndicatorProps extends SharedViewProps {
   readonly indicatorSize: number;
+  readonly contentDescription: string;
 }
 
 declare module "nitro-ui-renderer" {
@@ -24,6 +25,9 @@ const NativeM3LoadingIndicator = registerView(
     indicatorSize: (view, indicatorSize) => {
       view.indicatorSize = indicatorSize;
     },
+    contentDescription: (view, contentDescription) => {
+      view.contentDescription = contentDescription;
+    },
   },
 );
 
@@ -32,12 +36,14 @@ const NativeM3LoadingIndicator = registerView(
  */
 export function M3LoadingIndicator(props: {
   readonly size?: number;
+  readonly contentDescription?: string;
   readonly layout?: ViewProps["layout"];
 }) {
   const size = props.size ?? 40;
   return (
     <NativeM3LoadingIndicator
       indicatorSize={size}
+      contentDescription={props.contentDescription ?? ""}
       layout={{
         width: size,
         height: size,

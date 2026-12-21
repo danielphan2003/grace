@@ -9,6 +9,7 @@ import {
 interface NativeM3SwitchProps extends SharedViewProps {
   readonly checked: boolean;
   readonly enabled: boolean;
+  readonly contentDescription: string;
   readonly onCheckedChange?: (checked: boolean) => void;
 }
 
@@ -26,6 +27,9 @@ const NativeM3Switch = registerView("M3SwitchView", () => new M3SwitchView(), {
   enabled: (view, enabled) => {
     view.enabled = enabled;
   },
+  contentDescription: (view, contentDescription) => {
+    view.contentDescription = contentDescription;
+  },
   onCheckedChange: (view, onCheckedChange) => {
     view.setOnCheckedChange(onCheckedChange);
   },
@@ -37,6 +41,7 @@ const NativeM3Switch = registerView("M3SwitchView", () => new M3SwitchView(), {
 export function M3Switch(props: {
   readonly checked: boolean;
   readonly enabled?: boolean;
+  readonly contentDescription?: string;
   readonly onCheckedChange: (checked: boolean) => void;
   readonly layout?: ViewProps["layout"];
 }) {
@@ -44,10 +49,11 @@ export function M3Switch(props: {
     <NativeM3Switch
       checked={props.checked}
       enabled={props.enabled ?? true}
+      contentDescription={props.contentDescription ?? ""}
       onCheckedChange={props.onCheckedChange}
       layout={{
         width: 56,
-        height: 36,
+        height: 48,
         ...props.layout,
       }}
     />

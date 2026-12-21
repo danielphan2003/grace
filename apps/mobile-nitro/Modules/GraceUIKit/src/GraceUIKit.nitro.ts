@@ -19,9 +19,12 @@ export declare class GraceUIKit extends HybridObject {
 
   setAndroidNavigationStyle(configJson: string): void;
   setAppearanceMode(mode: string): void;
+  isSystemDark(): boolean;
+  setOnAppearanceChange(listener?: (dark: boolean) => void): void;
   isSystemColorsAvailable(): boolean;
   getSystemColorPalettesJson(): string;
   areAnimatorsEnabled(): boolean;
+  dismissKeyboard(): void;
   haptic(kind: string): void;
   showMenu(title: string, items: GraceMenuItem[], onSelect: (id: string) => void): void;
 }

@@ -1,5 +1,7 @@
 package com.margelo.nitro.app.graceuikit
 
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -13,9 +15,12 @@ import com.margelo.nitro.renderer.ViewState
 class HybridM3SwitchView
 private constructor(
   override val nativeState: ViewState,
-  private val toggle: MaterialSwitch,
-) : HybridM3SwitchViewSpec(), NativeView, ViewOperations by nativeState {
+  private val host: FrameLayout,
+) : HybridM3SwitchViewSpec(), NativeView, ViewOperations by nativeState, ThemeRefreshable {
 
+  private var toggle: MaterialSwitch? = null
+  private var builtThemeGen: Int = -1
+  private var appliedPaletteGen: Int = -1
   private var suppress = false
   private var dirty = true
   private var onCheckedChange: Callback<(checked: Boolean) -> Unit>? = null
@@ -34,13 +39,21 @@ private constructor(
       dirty = true
     }
 
+  override var contentDescription: String = ""
+    set(value) {
+      if (field == value) return
+      field = value
+      dirty = true
+    }
+
   init {
     nativeState.bind(this)
-    toggle.setOnCheckedChangeListener { _, isChecked ->
-      if (suppress) return@setOnCheckedChangeListener
-      checked = isChecked
-      onCheckedChange?.callAndForget(isChecked)
-    }
+    GraceUIKitHelpers.registerThemeListener(this)
+  }
+
+  override fun refreshTheme() {
+    dirty = true
+    applyNow()
   }
 
   override fun setOnCheckedChange(listener: Callback<(checked: Boolean) -> Unit>?) {
@@ -49,30 +62,66 @@ private constructor(
 
   override fun afterUpdate() {
     nativeState.afterUpdate()
-    if (!dirty) return
+    applyNow()
+  }
+
+  private fun applyNow() {
+    val currentGen = GraceUIKitHelpers.themeGeneration
+    val currentPaletteGen = GraceUIKitHelpers.paletteGeneration
+    if (!dirty && toggle != null && builtThemeGen == currentGen && appliedPaletteGen == currentPaletteGen) return
     dirty = false
-    toggle.isEnabled = enabled
-    if (toggle.isChecked != checked) {
+    val sw = ensureSwitch(currentGen)
+    if (appliedPaletteGen != currentPaletteGen) {
+      applyPaletteColors(sw)
+      appliedPaletteGen = currentPaletteGen
+    }
+    sw.isEnabled = enabled
+    sw.contentDescription = contentDescription.ifEmpty { null }
+    if (sw.isChecked != checked) {
       suppress = true
-      toggle.isChecked = checked
+      sw.isChecked = checked
       suppress = false
     }
   }
 
+  private fun applyPaletteColors(sw: MaterialSwitch) {
+    val p = GraceUIKitHelpers.activePalette ?: return
+    val stateChecked = intArrayOf(android.R.attr.state_checked)
+    val stateDefault = intArrayOf()
+    sw.thumbTintList = ColorStateList(arrayOf(stateChecked, stateDefault), intArrayOf(p.onPrimary, p.outline))
+    sw.trackTintList = ColorStateList(arrayOf(stateChecked, stateDefault), intArrayOf(p.primary, p.surfaceContainerHigh))
+    sw.trackDecorationTintList = ColorStateList(arrayOf(stateChecked, stateDefault), intArrayOf(Color.TRANSPARENT, p.outline))
+  }
+
+  private fun ensureSwitch(themeGen: Int): MaterialSwitch {
+    toggle?.let { if (builtThemeGen == themeGen) return it }
+    host.removeAllViews()
+    val ctx = GraceUIKitHelpers.themedContext()
+    val created = MaterialSwitch(ctx).apply {
+      setOnCheckedChangeListener { _, isChecked ->
+        if (suppress) return@setOnCheckedChangeListener
+        checked = isChecked
+        onCheckedChange?.callAndForget(isChecked)
+      }
+    }
+    host.addView(
+      created,
+      FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+        Gravity.CENTER,
+      ),
+    )
+    toggle = created
+    builtThemeGen = themeGen
+    appliedPaletteGen = -1
+    return created
+  }
+
   companion object : HybridM3SwitchViewSpec.Companion {
     override fun constructor(): HybridM3SwitchView {
-      val ctx = GraceUIKitHelpers.themedContext()
-      val host = FrameLayout(ctx)
-      val toggle = MaterialSwitch(ctx)
-      host.addView(
-        toggle,
-        FrameLayout.LayoutParams(
-          ViewGroup.LayoutParams.WRAP_CONTENT,
-          ViewGroup.LayoutParams.WRAP_CONTENT,
-          Gravity.CENTER,
-        ),
-      )
-      return HybridM3SwitchView(ViewState(host), toggle)
+      val host = FrameLayout(GraceUIKitHelpers.themedContext())
+      return HybridM3SwitchView(ViewState(host), host)
     }
   }
 }

@@ -3,10 +3,14 @@ package com.margelo.nitro.app.graceaudio
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
@@ -17,12 +21,18 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
@@ -32,8 +42,11 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.renderer.AndroidHost
+import java.io.File
+import java.util.concurrent.TimeUnit
 import kotlin.math.min
 import kotlin.math.pow
+import okhttp3.CacheControl
 import okhttp3.OkHttpClient
 
 @OptIn(UnstableApi::class)
@@ -44,15 +57,38 @@ class GracePlaybackService : MediaSessionService() {
     super.onCreate()
     GraceAudioController.initContext(applicationContext)
     val player = GraceAudioController.ensurePlayer(applicationContext)
+    val notifIcon = resources.getIdentifier("ic_notification", "drawable", packageName)
+    if (notifIcon != 0) {
+      val provider = DefaultMediaNotificationProvider.Builder(this).build().apply {
+        setSmallIcon(notifIcon)
+      }
+      setMediaNotificationProvider(provider)
+    }
+
     val bitmapLoader = DataSourceBitmapLoader.Builder(this)
       .setDataSourceFactory(
         DefaultDataSource.Factory(this, OkHttpDataSource.Factory(GraceAudioController.httpClient)),
       )
       .build()
 
+    val favoriteCommand = SessionCommand(ACTION_TOGGLE_FAVORITE, Bundle.EMPTY)
     val builder = MediaSession.Builder(this, player)
       .setBitmapLoader(bitmapLoader)
       .setCallback(object : MediaSession.Callback {
+        override fun onConnect(
+          session: MediaSession,
+          controller: MediaSession.ControllerInfo,
+        ): MediaSession.ConnectionResult {
+          val base = super.onConnect(session, controller)
+          val commands = base.availableSessionCommands.buildUpon()
+            .add(favoriteCommand)
+            .build()
+          return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+            .setAvailableSessionCommands(commands)
+            .setAvailablePlayerCommands(base.availablePlayerCommands)
+            .build()
+        }
+
         override fun onCustomCommand(
           session: MediaSession,
           controller: MediaSession.ControllerInfo,
@@ -79,17 +115,28 @@ class GracePlaybackService : MediaSessionService() {
 
     val created = builder.build()
     session = created
+    GraceAudioController.attachSession(this, created)
     addSession(created)
   }
 
   override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    val p = session?.player
+    if (p == null || !p.playWhenReady || p.mediaItemCount == 0 || p.playbackState == Player.STATE_ENDED) {
+      stopSelf()
+    }
+    super.onTaskRemoved(rootIntent)
+  }
+
   override fun onDestroy() {
+    GraceAudioController.detachSession(session)
     session?.let {
       removeSession(it)
       it.release()
     }
     session = null
+    GraceAudioController.releasePlayerIfIdle()
     super.onDestroy()
   }
 
@@ -110,10 +157,31 @@ object GraceAudioController {
     error = "",
   )
 
+  private val RETRY_DELAYS_MS = longArrayOf(500L, 1_500L, 3_000L, 5_000L)
+  private const val BUFFER_STALL_TIMEOUT_MS = 10_000L
+
   private val mainHandler = Handler(Looper.getMainLooper())
   @Volatile private var appContext: Context? = null
   private var player: ExoPlayer? = null
+  private var streamCache: SimpleCache? = null
+  private var activeSession: MediaSession? = null
+  private var lastOffloadAllowed: Boolean? = null
+  private var offloadDisabledAfterStall: Boolean = false
+  private var offloadedPlayback: Boolean = false
+  private var sleepingForOffload: Boolean = false
+  private var lastWakeMode: Int = C.WAKE_MODE_NONE
   private var currentTracks: List<GraceAudioTrack> = emptyList()
+
+  private var retryAttempt: Int = 0
+  private var retryRunnable: Runnable? = null
+  private var retryNetworkCallback: ConnectivityManager.NetworkCallback? = null
+  private var retryResumeIndex: Int = -1
+  private var retryResumePosMs: Long = 0L
+
+  private var stallWatchdogRunnable: Runnable? = null
+  private var stallRecoveryCount: Int = 0
+  private var bufferingSinceUptimeMs: Long = 0L
+
   @Volatile private var authHeader: String = ""
   @Volatile private var replayGainMode: String = "track"
   @Volatile private var repeatMode: Int = Player.REPEAT_MODE_OFF
@@ -125,6 +193,10 @@ object GraceAudioController {
   @Volatile private var remoteCommandListener: Callback<(command: String) -> Unit>? = null
 
   internal val httpClient: OkHttpClient = OkHttpClient.Builder()
+    .connectTimeout(12, TimeUnit.SECONDS)
+    .readTimeout(25, TimeUnit.SECONDS)
+    .pingInterval(20, TimeUnit.SECONDS)
+    .retryOnConnectionFailure(true)
     .addInterceptor { chain ->
       val header = authHeader
       val original = chain.request()
@@ -141,11 +213,70 @@ object GraceAudioController {
     appContext = context.applicationContext
   }
 
+  internal fun attachSession(context: Context, session: MediaSession) {
+    appContext = context.applicationContext
+    activeSession = session
+    refreshNotificationLayout()
+  }
+
+  internal fun detachSession(session: MediaSession?) {
+    if (activeSession === session) {
+      activeSession = null
+    }
+  }
+
+  internal fun releasePlayerIfIdle() {
+    mainHandler.post {
+      val p = player ?: return@post
+      if (!p.isPlaying && activeSession == null) {
+        cancelAutoRetry()
+        cancelStallWatchdog()
+        mainHandler.removeCallbacks(positionTicker)
+        p.release()
+        player = null
+        lastOffloadAllowed = null
+        offloadedPlayback = false
+        sleepingForOffload = false
+        lastWakeMode = C.WAKE_MODE_NONE
+      }
+    }
+  }
+
   private fun requireAppContext(): Context? {
     appContext?.let { return it }
     val resolved = runCatching { AndroidHost.context.applicationContext }.getOrNull()
     if (resolved != null) appContext = resolved
     return resolved
+  }
+
+  private fun ensureStreamCache(ctx: Context): SimpleCache? {
+    streamCache?.let { return it }
+    return runCatching {
+      val dir = File(ctx.cacheDir, "streams")
+      SimpleCache(
+        dir,
+        LeastRecentlyUsedCacheEvictor(128L shl 20),
+        StandaloneDatabaseProvider(ctx),
+      ).also { streamCache = it }
+    }.getOrNull()
+  }
+
+  private fun refreshNotificationLayout() {
+    val session = activeSession ?: return
+    val ctx = requireAppContext() ?: return
+    val p = player ?: return
+    val track = currentTracks.getOrNull(p.currentMediaItemIndex)
+    val isFav = track?.isFavorite == true
+    val iconName = if (isFav) "ic_favorite_filled" else "ic_favorite_border"
+    val iconRes = ctx.resources.getIdentifier(iconName, "drawable", ctx.packageName)
+    if (iconRes == 0) return
+    val cmd = SessionCommand(GracePlaybackService.ACTION_TOGGLE_FAVORITE, Bundle.EMPTY)
+    val btn = CommandButton.Builder(CommandButton.ICON_UNDEFINED)
+      .setDisplayName(if (isFav) "Unfavorite" else "Favorite")
+      .setCustomIconResId(iconRes)
+      .setSessionCommand(cmd)
+      .build()
+    session.setMediaButtonPreferences(listOf(btn))
   }
 
   private val positionTicker = object : Runnable {
@@ -173,8 +304,9 @@ object GraceAudioController {
   }
 
   private fun applyOffloadPreference(p: ExoPlayer) {
-    // Hardware DSP audio offload lets the AP CPU sleep with the screen off when playing at 1x speed.
-    val allowOffload = kotlin.math.abs(playbackSpeed - 1.0f) < 0.001f
+    val allowOffload = !offloadDisabledAfterStall && kotlin.math.abs(playbackSpeed - 1.0f) < 0.001f
+    if (lastOffloadAllowed == allowOffload) return
+    lastOffloadAllowed = allowOffload
     val offloadPrefs = TrackSelectionParameters.AudioOffloadPreferences.Builder()
       .setAudioOffloadMode(
         if (allowOffload) {
@@ -183,12 +315,126 @@ object GraceAudioController {
           TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
         },
       )
-      .setIsGaplessSupportRequired(true)
+      .setIsGaplessSupportRequired(allowOffload)
       .build()
     p.trackSelectionParameters = p.trackSelectionParameters
       .buildUpon()
       .setAudioOffloadPreferences(offloadPrefs)
       .build()
+    if (!allowOffload) {
+      offloadedPlayback = false
+      sleepingForOffload = false
+      syncWakeMode(p)
+    }
+  }
+
+  private fun syncWakeMode(p: ExoPlayer) {
+    val activeUri = currentTracks.getOrNull(p.currentMediaItemIndex)?.streamUrl.orEmpty()
+    val desired = when {
+      sleepingForOffload -> C.WAKE_MODE_NONE
+      activeUri.startsWith("file://") -> C.WAKE_MODE_LOCAL
+      else -> C.WAKE_MODE_NETWORK
+    }
+    if (lastWakeMode != desired) {
+      lastWakeMode = desired
+      p.setWakeMode(desired)
+    }
+  }
+
+  private fun hasInternetConnection(): Boolean {
+    val ctx = requireAppContext() ?: return true
+    val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return true
+    val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+    return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+  }
+
+  private fun unregisterRetryNetworkCallback() {
+    val cb = retryNetworkCallback ?: return
+    retryNetworkCallback = null
+    val ctx = requireAppContext() ?: return
+    runCatching { ctx.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+  }
+
+  private fun cancelAutoRetry() {
+    retryRunnable?.let { mainHandler.removeCallbacks(it) }
+    retryRunnable = null
+    retryAttempt = 0
+    retryResumeIndex = -1
+    retryResumePosMs = 0L
+    unregisterRetryNetworkCallback()
+  }
+
+  private fun cancelStallWatchdog() {
+    stallWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+    stallWatchdogRunnable = null
+    bufferingSinceUptimeMs = 0L
+  }
+
+  private fun armStallWatchdog(p: ExoPlayer) {
+    if (!p.playWhenReady || p.playbackState != Player.STATE_BUFFERING || p.mediaItemCount == 0) {
+      cancelStallWatchdog()
+      return
+    }
+    if (stallWatchdogRunnable != null) return
+    bufferingSinceUptimeMs = SystemClock.uptimeMillis()
+    val trackedIndex = p.currentMediaItemIndex
+    val trackedPos = p.currentPosition.coerceAtLeast(0L)
+    val runnable = Runnable {
+      stallWatchdogRunnable = null
+      val current = player ?: return@Runnable
+      if (!current.playWhenReady || current.playbackState != Player.STATE_BUFFERING) return@Runnable
+      if (current.currentMediaItemIndex != trackedIndex) return@Runnable
+      if (current.currentPosition > trackedPos + 500L) return@Runnable
+      if (stallRecoveryCount >= 2) return@Runnable
+      stallRecoveryCount += 1
+      // If a track transition or stream stalled in buffering, fall back out of DSP offload and re-prepare cleanly.
+      offloadDisabledAfterStall = true
+      applyOffloadPreference(current)
+      current.seekTo(trackedIndex, trackedPos)
+      current.prepare()
+      current.playWhenReady = true
+      current.play()
+      publishState()
+    }
+    stallWatchdogRunnable = runnable
+    mainHandler.postDelayed(runnable, BUFFER_STALL_TIMEOUT_MS)
+  }
+
+  private fun waitForNetworkAndRetry(resumeIndex: Int, resumePosMs: Long) {
+    if (retryNetworkCallback != null) return
+    val ctx = requireAppContext() ?: return
+    val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return
+    val cb = object : ConnectivityManager.NetworkCallback() {
+      override fun onAvailable(network: Network) {
+        val self = this
+        mainHandler.post {
+          if (retryNetworkCallback !== self) return@post
+          unregisterRetryNetworkCallback()
+          retryAttempt = 0
+          executeAutoRetry(resumeIndex, resumePosMs)
+        }
+      }
+    }
+    retryNetworkCallback = cb
+    runCatching { cm.registerDefaultNetworkCallback(cb) }.onFailure {
+      retryNetworkCallback = null
+    }
+  }
+
+  private fun executeAutoRetry(resumeIndex: Int, resumePosMs: Long) {
+    val p = player ?: return
+    if (p.mediaItemCount == 0 || resumeIndex !in 0 until p.mediaItemCount) {
+      cancelAutoRetry()
+      return
+    }
+    lastError = ""
+    if (resumeIndex != p.currentMediaItemIndex || resumePosMs > 0L) {
+      p.seekTo(resumeIndex, resumePosMs.coerceAtLeast(0L))
+    }
+    p.prepare()
+    p.playWhenReady = true
+    p.play()
+    publishState()
   }
 
   fun ensurePlayer(context: Context): ExoPlayer {
@@ -196,12 +442,19 @@ object GraceAudioController {
     val ctx = context.applicationContext
     appContext = ctx
     val okFactory = OkHttpDataSource.Factory(httpClient)
-    val dsFactory = DefaultDataSource.Factory(ctx, okFactory)
+      .setCacheControl(CacheControl.Builder().noStore().build())
+    val upstreamOrCached = ensureStreamCache(ctx)?.let { cache ->
+      CacheDataSource.Factory()
+        .setCache(cache)
+        .setUpstreamDataSourceFactory(okFactory)
+        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    } ?: okFactory
+    val dsFactory = DefaultDataSource.Factory(ctx, upstreamOrCached)
     val mediaSourceFactory = DefaultMediaSourceFactory(dsFactory)
-    // Burst-buffer 45s-120s of audio so Wi-Fi/cellular radios sleep longer between fetches.
+    // Match OG Grace's proven LoadControl: fast start (250ms/500ms) and safe memory envelope for lossless FLAC.
     val loadControl = DefaultLoadControl.Builder()
-      .setBufferDurationsMs(45_000, 120_000, 1_500, 3_000)
-      .setPrioritizeTimeOverSizeThresholds(true)
+      .setBufferDurationsMs(30_000, 90_000, 250, 500)
+      .setBackBuffer(15_000, true)
       .build()
     val attrs = AudioAttributes.Builder()
       .setUsage(C.USAGE_MEDIA)
@@ -213,32 +466,123 @@ object GraceAudioController {
       .setLoadControl(loadControl)
       .setAudioAttributes(attrs, true)
       .setHandleAudioBecomingNoisy(true)
-      .setWakeMode(C.WAKE_MODE_NETWORK)
+      .setWakeMode(C.WAKE_MODE_LOCAL)
+      .experimentalSetDynamicSchedulingEnabled(true)
       .build()
+    lastWakeMode = C.WAKE_MODE_LOCAL
     created.repeatMode = repeatMode
     created.setPlaybackSpeed(playbackSpeed)
+    lastOffloadAllowed = null
     applyOffloadPreference(created)
+
+    created.addAudioOffloadListener(object : ExoPlayer.AudioOffloadListener {
+      override fun onOffloadedPlayback(isOffloadedPlayback: Boolean) {
+        offloadedPlayback = isOffloadedPlayback
+        if (!isOffloadedPlayback) sleepingForOffload = false
+        syncWakeMode(created)
+      }
+
+      override fun onSleepingForOffloadChanged(isSleepingForOffload: Boolean) {
+        sleepingForOffload = isSleepingForOffload
+        syncWakeMode(created)
+      }
+    })
 
     created.addListener(object : Player.Listener {
       override fun onIsPlayingChanged(isPlaying: Boolean) {
         mainHandler.removeCallbacks(positionTicker)
-        if (uiActive && isPlaying) mainHandler.postDelayed(positionTicker, 250L)
+        if (isPlaying) {
+          cancelAutoRetry()
+          cancelStallWatchdog()
+          stallRecoveryCount = 0
+          lastError = ""
+          if (uiActive) mainHandler.postDelayed(positionTicker, 250L)
+        }
         publishState()
       }
 
       override fun onPlaybackStateChanged(playbackState: Int) {
-        if (playbackState == Player.STATE_READY) lastError = ""
-        applyReplayGain()
+        when (playbackState) {
+          Player.STATE_READY -> {
+            cancelAutoRetry()
+            cancelStallWatchdog()
+            stallRecoveryCount = 0
+            lastError = ""
+          }
+          Player.STATE_BUFFERING -> {
+            armStallWatchdog(created)
+          }
+          else -> {
+            cancelStallWatchdog()
+          }
+        }
+        publishState()
+      }
+
+      override fun onPositionDiscontinuity(
+        oldPosition: Player.PositionInfo,
+        newPosition: Player.PositionInfo,
+        reason: Int,
+      ) {
         publishState()
       }
 
       override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
         lastError = ""
+        cancelAutoRetry()
+        cancelStallWatchdog()
+        stallRecoveryCount = 0
         applyReplayGain()
+        applyOffloadPreference(created)
+        syncWakeMode(created)
+        refreshNotificationLayout()
         publishState()
       }
 
       override fun onPlayerError(error: PlaybackException) {
+        cancelStallWatchdog()
+        val idx = created.currentMediaItemIndex
+        val pos = created.currentPosition.coerceAtLeast(0L).let { if (it > 0L) it else retryResumePosMs }
+        val code = error.errorCode
+        val isAuthOrFatal = code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
+          error.message?.contains("401") == true
+        val isAudioRendererError = code in 5000..5999
+
+        if (isAudioRendererError && !offloadDisabledAfterStall) {
+          // Vendor DSP offload can reject heterogeneous codec/sample-rate transitions; disable offload and retry immediately.
+          offloadDisabledAfterStall = true
+          applyOffloadPreference(created)
+        }
+
+        if (!isAuthOrFatal && idx in 0 until created.mediaItemCount) {
+          val activeUri = currentTracks.getOrNull(idx)?.streamUrl.orEmpty()
+          val isLocal = activeUri.startsWith("file://")
+          if (!isLocal && !hasInternetConnection()) {
+            lastError = "Waiting for connection..."
+            retryResumeIndex = idx
+            retryResumePosMs = pos
+            waitForNetworkAndRetry(idx, pos)
+            publishState()
+            return
+          }
+          if (retryAttempt < RETRY_DELAYS_MS.size) {
+            val delayMs = RETRY_DELAYS_MS[retryAttempt++]
+            retryResumeIndex = idx
+            retryResumePosMs = pos
+            // Keep first retry silent so transient HTTP/2 or handoff blips recover seamlessly.
+            lastError = if (retryAttempt <= 1) "" else "Reconnecting..."
+            retryRunnable?.let { mainHandler.removeCallbacks(it) }
+            val task = Runnable {
+              retryRunnable = null
+              executeAutoRetry(idx, pos)
+            }
+            retryRunnable = task
+            mainHandler.postDelayed(task, delayMs)
+            publishState()
+            return
+          }
+        }
+
         lastError = error.localizedMessage ?: "Audio playback error"
         publishState()
       }
@@ -295,6 +639,16 @@ object GraceAudioController {
     p.volume = min(1.0, gain.coerceAtLeast(0.05)).toFloat()
   }
 
+  private fun isSamePlaylist(next: List<GraceAudioTrack>, p: ExoPlayer): Boolean {
+    if (next.size != currentTracks.size || p.mediaItemCount != next.size) return false
+    for (i in next.indices) {
+      if (next[i].id != currentTracks[i].id || next[i].streamUrl != currentTracks[i].streamUrl) {
+        return false
+      }
+    }
+    return true
+  }
+
   fun setQueue(
     tracks: Array<GraceAudioTrack>,
     startIndex: Int,
@@ -303,24 +657,47 @@ object GraceAudioController {
   ) {
     mainHandler.post {
       val ctx = requireAppContext() ?: return@post
+      mainHandler.removeCallbacks(positionTicker)
+      cancelAutoRetry()
+      cancelStallWatchdog()
+      stallRecoveryCount = 0
       if (tracks.isNotEmpty()) {
         ensureServiceStarted(autoPlay)
       }
       val p = ensurePlayer(ctx)
-      currentTracks = tracks.toList()
-      val nextAuth = tracks.firstOrNull { it.authHeader.isNotBlank() }?.authHeader
+      val nextTracks = tracks.toList()
+      val nextAuth = nextTracks.firstOrNull { it.authHeader.isNotBlank() }?.authHeader
       if (nextAuth != null) authHeader = nextAuth
       lastError = ""
-      val items = tracks.map(::buildMediaItem)
-      if (items.isEmpty()) {
+
+      if (nextTracks.isEmpty()) {
+        currentTracks = emptyList()
         p.clearMediaItems()
         p.playWhenReady = false
       } else {
-        val clamped = startIndex.coerceIn(0, items.lastIndex)
-        p.setMediaItems(items, clamped, startPositionMs.coerceAtLeast(0L))
-        p.prepare()
+        val clamped = startIndex.coerceIn(0, nextTracks.lastIndex)
+        val safePos = startPositionMs.coerceAtLeast(0L)
+        if (isSamePlaylist(nextTracks, p)) {
+          // Fast-path: jump cleanly inside the live playlist without tearing down buffered MediaSources.
+          currentTracks = nextTracks
+          p.seekTo(clamped, safePos)
+          if (p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED) {
+            p.prepare()
+          }
+        } else {
+          currentTracks = nextTracks
+          val items = nextTracks.map(::buildMediaItem)
+          p.setMediaItems(items, clamped, safePos)
+          p.prepare()
+        }
+        syncWakeMode(p)
         applyReplayGain()
+        applyOffloadPreference(p)
+        refreshNotificationLayout()
         p.playWhenReady = autoPlay
+        if (autoPlay) {
+          p.play()
+        }
       }
       publishState()
     }
@@ -354,10 +731,11 @@ object GraceAudioController {
         if (after.isNotEmpty()) p.addMediaItems(after)
         currentTracks = nextTracks
         applyReplayGain()
+        refreshNotificationLayout()
         publishState()
       } else {
         val pos = p.currentPosition.coerceAtLeast(0L)
-        val playing = p.isPlaying
+        val playing = p.isPlaying || p.playWhenReady
         setQueue(tracks, currentIndex, pos, playing)
       }
     }
@@ -366,8 +744,18 @@ object GraceAudioController {
   fun play() {
     mainHandler.post {
       val ctx = requireAppContext() ?: return@post
+      cancelAutoRetry()
+      stallRecoveryCount = 0
       ensureServiceStarted(true)
       val p = ensurePlayer(ctx)
+      if (p.playbackState == Player.STATE_ENDED) {
+        if (p.mediaItemCount > 0) {
+          p.seekTo(0, 0L)
+        }
+      } else if (p.playbackState == Player.STATE_IDLE && p.mediaItemCount > 0) {
+        lastError = ""
+        p.prepare()
+      }
       p.playWhenReady = true
       p.play()
       publishState()
@@ -376,6 +764,8 @@ object GraceAudioController {
 
   fun pause() {
     mainHandler.post {
+      cancelAutoRetry()
+      cancelStallWatchdog()
       player?.pause()
       publishState()
     }
@@ -383,7 +773,12 @@ object GraceAudioController {
 
   fun seek(positionMs: Long) {
     mainHandler.post {
-      player?.seekTo(positionMs.coerceAtLeast(0L))
+      val p = player ?: return@post
+      cancelAutoRetry()
+      p.seekTo(positionMs.coerceAtLeast(0L))
+      if (p.playbackState == Player.STATE_IDLE && p.mediaItemCount > 0) {
+        p.prepare()
+      }
       publishState()
     }
   }
@@ -391,7 +786,21 @@ object GraceAudioController {
   fun next() {
     mainHandler.post {
       val p = player ?: return@post
-      if (p.hasNextMediaItem()) p.seekToNextMediaItem()
+      val hadError = lastError.isNotEmpty() || p.playbackState == Player.STATE_IDLE
+      cancelAutoRetry()
+      cancelStallWatchdog()
+      stallRecoveryCount = 0
+      lastError = ""
+      if (p.hasNextMediaItem()) {
+        p.seekToNextMediaItem()
+        if (p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED) {
+          p.prepare()
+        }
+        if (hadError || p.playWhenReady) {
+          p.playWhenReady = true
+          p.play()
+        }
+      }
       publishState()
     }
   }
@@ -399,7 +808,23 @@ object GraceAudioController {
   fun previous() {
     mainHandler.post {
       val p = player ?: return@post
-      if (p.hasPreviousMediaItem()) p.seekToPreviousMediaItem() else p.seekTo(0L)
+      val hadError = lastError.isNotEmpty() || p.playbackState == Player.STATE_IDLE
+      cancelAutoRetry()
+      cancelStallWatchdog()
+      stallRecoveryCount = 0
+      lastError = ""
+      if (p.hasPreviousMediaItem()) {
+        p.seekToPreviousMediaItem()
+      } else {
+        p.seekTo(0L)
+      }
+      if (p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED) {
+        p.prepare()
+      }
+      if (hadError || p.playWhenReady) {
+        p.playWhenReady = true
+        p.play()
+      }
       publishState()
     }
   }
@@ -437,6 +862,7 @@ object GraceAudioController {
       currentTracks = currentTracks.map {
         if (it.id == trackId) it.copy(isFavorite = favorite) else it
       }
+      refreshNotificationLayout()
     }
   }
 
@@ -475,15 +901,15 @@ object GraceAudioController {
       isBuffering = p.playbackState == Player.STATE_BUFFERING,
       positionMs = p.currentPosition.coerceAtLeast(0L).toDouble(),
       durationMs = dur,
-      currentIndex = if (currentTracks.isEmpty()) -1.0 else idx.toDouble(),
+      currentIndex = idx.toDouble(),
       activeTrackId = activeTrack?.id ?: "",
       error = lastError,
     )
   }
 
   private fun publishState() {
-    val state = computeMainThreadState()
-    latestState = state
-    stateListener?.callAndForget(state)
+    val snapshot = computeMainThreadState()
+    latestState = snapshot
+    stateListener?.callAndForget(snapshot)
   }
 }

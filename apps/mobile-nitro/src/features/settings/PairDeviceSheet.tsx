@@ -1,19 +1,21 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- ticks 1-second expiration countdown for active server pairing code.
 import { useEffect, useState } from "react";
 import { Image, Text, View } from "nitro-ui-renderer";
+import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { getGraceStore } from "../../state/graceStore.ts";
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
 import { useQrCodeLoader } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
+import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
 
 declare function setInterval(callback: () => void, ms: number): unknown;
 declare function clearInterval(handle: unknown): void;
 
-export function PairDeviceSheet() {
+export function PairDeviceSheet(props: { readonly navigation: RootNavigationProp }) {
   const store = getGraceStore();
   const theme = useTheme();
   const [attempt, setAttempt] = useState(0);
@@ -66,7 +68,13 @@ export function PairDeviceSheet() {
   const qrLoader = useQrCodeLoader(issued?.pairUri ?? null);
 
   return (
-    <ScrollPage gap={18} paddingTop={6} paddingBottom={28}>
+    <ScrollPage
+      sheet
+      gap={14}
+      paddingTop={4}
+      paddingBottom={18}
+      header={<SheetHeader title="Pair device" onClose={() => props.navigation.goBack()} />}
+    >
       <GroupedSection>
         <View layout={{ padding: 20, alignItems: "center", gap: 14 }}>
           {failure ? (
@@ -83,7 +91,7 @@ export function PairDeviceSheet() {
             </>
           ) : !issued ? (
             <View layout={{ alignItems: "center", gap: 12, paddingVertical: 24 }}>
-              <M3LoadingIndicator size={40} />
+              <M3LoadingIndicator size={40} contentDescription="Creating pairing code" />
               <Text fontSize={14} color={theme.muted}>
                 Creating pairing code...
               </Text>
@@ -105,7 +113,7 @@ export function PairDeviceSheet() {
                     layout={{ width: 200, height: 200 }}
                   />
                 ) : (
-                  <M3LoadingIndicator size={36} />
+                  <M3LoadingIndicator size={36} contentDescription="Loading QR code" />
                 )}
               </View>
               <View

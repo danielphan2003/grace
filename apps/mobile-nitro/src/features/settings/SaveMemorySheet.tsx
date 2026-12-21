@@ -6,8 +6,9 @@ import { GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
+import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { triggerHaptic } from "../../ui/uikit.ts";
+import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
 
 export function SaveMemorySheet(props: {
   readonly navigation: RootNavigationProp;
@@ -28,10 +29,14 @@ export function SaveMemorySheet(props: {
   const [place, setPlace] = useState("");
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   if (!track) {
     return (
-      <ScrollPage>
+      <ScrollPage
+        sheet
+        header={<SheetHeader title="Save memory" onClose={() => props.navigation.goBack()} />}
+      >
         <Text fontSize={15} color={theme.muted}>
           Track not found.
         </Text>
@@ -39,8 +44,35 @@ export function SaveMemorySheet(props: {
     );
   }
 
+  const handleSave = async () => {
+    setSaving(true);
+    setError(null);
+    dismissKeyboard();
+    try {
+      const ok = await store.saveMemory(track, place.trim(), note.trim());
+      if (ok) {
+        triggerHaptic("confirm");
+        props.navigation.goBack();
+      } else {
+        triggerHaptic("reject");
+        setError("Could not save memory. Check your connection and try again.");
+      }
+    } catch {
+      triggerHaptic("reject");
+      setError("Could not save memory. Check your connection and try again.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
-    <ScrollPage gap={18} paddingTop={6} paddingBottom={28}>
+    <ScrollPage
+      sheet
+      gap={14}
+      paddingTop={4}
+      paddingBottom={20}
+      header={<SheetHeader title="Save memory" onClose={() => props.navigation.goBack()} />}
+    >
       <GroupedSection>
         <View layout={{ flexDirection: "row", alignItems: "center", padding: 14, gap: 12 }}>
           <RemoteImage
@@ -67,14 +99,20 @@ export function SaveMemorySheet(props: {
         <View layout={{ padding: 16, gap: 12 }}>
           <TextInput
             defaultValue={place}
-            onTextChanged={(change) => setPlace(change.text)}
+            onTextChanged={(change) => {
+              setPlace(change.text);
+              if (error) setError(null);
+            }}
             placeholder="Where are you listening?"
             layout={{ height: 48, paddingHorizontal: 14 }}
             style={{ background: theme.surfaceContainerLowest, cornerRadius: 16 }}
           />
           <TextInput
             defaultValue={note}
-            onTextChanged={(change) => setNote(change.text)}
+            onTextChanged={(change) => {
+              setNote(change.text);
+              if (error) setError(null);
+            }}
             placeholder="Add a note about this moment..."
             multiline
             layout={{ height: 84, paddingHorizontal: 14, paddingVertical: 10 }}
@@ -83,19 +121,23 @@ export function SaveMemorySheet(props: {
         </View>
       </GroupedSection>
 
+      {error ? (
+        <View
+          layout={{ padding: 14 }}
+          style={{ background: theme.errorContainer, cornerRadius: 20 }}
+        >
+          <Text fontSize={14} color={theme.onErrorContainer} numberOfLines={0}>
+            {error}
+          </Text>
+        </View>
+      ) : null}
+
       <M3Button
         variant="filled"
         label={saving ? "Saving..." : "Save listening memory"}
         icon="bookmark_add"
         enabled={!saving}
-        onPress={() => {
-          setSaving(true);
-          triggerHaptic("confirm");
-          void store.saveMemory(track, place.trim(), note.trim()).finally(() => {
-            setSaving(false);
-            props.navigation.goBack();
-          });
-        }}
+        onPress={() => void handleSave()}
       />
     </ScrollPage>
   );

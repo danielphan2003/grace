@@ -160,7 +160,7 @@ export function RemoteImage({
           image={fallbackLoader}
           recyclingKey={fallbackKey}
           resizeMode="cover"
-          layout={{ position: "absolute", top: 0, left: 0, width: size, height: size }}
+          layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
         />
       ) : null}
       {remoteLoader && url ? (
@@ -168,7 +168,7 @@ export function RemoteImage({
           image={remoteLoader}
           recyclingKey={url}
           resizeMode="cover"
-          layout={{ position: "absolute", top: 0, left: 0, width: size, height: size }}
+          layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
         />
       ) : null}
     </View>

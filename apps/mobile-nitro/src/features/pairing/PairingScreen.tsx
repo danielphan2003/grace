@@ -9,14 +9,16 @@ import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
 import { getBrandMarkLoader } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
-import { useSafeAreaInsets, useTheme } from "../../ui/theme.ts";
-import { triggerHaptic } from "../../ui/uikit.ts";
+import { useTheme } from "../../ui/theme.ts";
+import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
 import {
   buildMobileLoginUrl,
   canSubmitPairingCode,
   canSubmitToken,
   formatPairingCountdown,
+  formatPairingError,
   normalizeServerUrl,
+  validateServerUrl,
 } from "./pairing.logic.ts";
 
 declare function setInterval(callback: () => void, ms: number): unknown;
@@ -33,7 +35,6 @@ export function PairingScreen() {
   const store = getGraceStore();
   const state = useGraceState();
   const theme = useTheme();
-  const insets = useSafeAreaInsets();
   const heroRef = useRef<NativeViewHandle | null>(null);
   useEntranceSpring(heroRef, { fromY: 18, fromScale: 0.96 });
 
@@ -90,8 +91,11 @@ export function PairingScreen() {
   }, [quickConnect, store]);
 
   const handleRequestQuickCode = async () => {
-    if (!normalizedServer) {
-      setError("Enter your Grace server URL first.");
+    dismissKeyboard();
+    const urlError = validateServerUrl(serverUrl);
+    if (urlError) {
+      triggerHaptic("reject");
+      setError(urlError);
       return;
     }
     setBusy(true);
@@ -107,16 +111,25 @@ export function PairingScreen() {
         serverUrl: normalizedServer,
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not generate a pairing code.");
+      triggerHaptic("reject");
+      setError(formatPairingError(err, "Could not generate a pairing code."));
     } finally {
       setBusy(false);
     }
   };
 
   const handleExchangeCode = async () => {
+    dismissKeyboard();
+    const urlError = validateServerUrl(serverUrl);
     const cleanCode = pairingCode.trim();
-    if (!normalizedServer || !cleanCode) {
-      setError("Enter both the server URL and the pairing code.");
+    if (urlError) {
+      triggerHaptic("reject");
+      setError(urlError);
+      return;
+    }
+    if (!cleanCode) {
+      triggerHaptic("reject");
+      setError("Enter the pairing code shown on your other device.");
       return;
     }
     setBusy(true);
@@ -127,13 +140,20 @@ export function PairingScreen() {
       triggerHaptic("confirm");
     } catch (err) {
       triggerHaptic("reject");
-      setError(err instanceof Error ? err.message : "Pairing failed.");
+      setError(formatPairingError(err, "Pairing failed. Check the code and try again."));
     } finally {
       setBusy(false);
     }
   };
 
   const handleBrowserLogin = () => {
+    dismissKeyboard();
+    const urlError = validateServerUrl(serverUrl);
+    if (urlError) {
+      triggerHaptic("reject");
+      setError(urlError);
+      return;
+    }
     const url = buildMobileLoginUrl(serverUrl);
     if (!url) {
       setError("Enter your Grace server URL first.");
@@ -144,8 +164,16 @@ export function PairingScreen() {
   };
 
   const handleTokenConnect = async () => {
-    if (!canConnectToken) {
-      setError("Enter both the server URL and an API token.");
+    dismissKeyboard();
+    const urlError = validateServerUrl(serverUrl);
+    if (urlError) {
+      triggerHaptic("reject");
+      setError(urlError);
+      return;
+    }
+    if (!token.trim()) {
+      triggerHaptic("reject");
+      setError("Paste an API token to connect.");
       return;
     }
     setBusy(true);
@@ -155,14 +183,14 @@ export function PairingScreen() {
       triggerHaptic("confirm");
     } catch (err) {
       triggerHaptic("reject");
-      setError(err instanceof Error ? err.message : "Could not connect with token.");
+      setError(formatPairingError(err, "Could not connect with that API token."));
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <ScrollPage paddingTop={Math.max(insets.top + 28, 48)} paddingBottom={32} gap={20}>
+    <ScrollPage includeTopSafeArea paddingTop={20} paddingBottom={40} gap={20}>
       <View ref={heroRef} layout={{ alignItems: "center", gap: 12, paddingVertical: 8 }}>
         <Image image={brandMark} resizeMode="contain" layout={{ width: 72, height: 72 }} />
         <Text fontSize={30} fontWeight="bold" color={theme.foreground}>
@@ -180,7 +208,10 @@ export function PairingScreen() {
           </Text>
           <TextInput
             defaultValue={serverUrl}
-            onTextChanged={(change) => setServerUrl(change.text)}
+            onTextChanged={(change) => {
+              setServerUrl(change.text);
+              if (error) setError(null);
+            }}
             placeholder={DEFAULT_SERVER_URL}
             layout={{ height: 48, paddingHorizontal: 14 }}
             style={{
@@ -207,7 +238,9 @@ export function PairingScreen() {
                 </Text>
               </View>
               <View layout={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-                {!quickExpired ? <M3LoadingIndicator size={24} /> : null}
+                {!quickExpired ? (
+                  <M3LoadingIndicator size={24} contentDescription="Waiting for approval" />
+                ) : null}
                 <Text fontSize={13} color={theme.muted}>
                   {quickExpired
                     ? "Code expired"
@@ -243,7 +276,10 @@ export function PairingScreen() {
         <View layout={{ padding: 16, gap: 12 }}>
           <TextInput
             defaultValue={pairingCode}
-            onTextChanged={(change) => setPairingCode(change.text)}
+            onTextChanged={(change) => {
+              setPairingCode(change.text);
+              if (error) setError(null);
+            }}
             placeholder="ABCD-1234"
             layout={{ height: 48, paddingHorizontal: 14 }}
             style={{
@@ -290,7 +326,10 @@ export function PairingScreen() {
               />
               <TextInput
                 defaultValue={token}
-                onTextChanged={(change) => setToken(change.text)}
+                onTextChanged={(change) => {
+                  setToken(change.text);
+                  if (error) setError(null);
+                }}
                 placeholder="Paste API token"
                 layout={{ height: 48, paddingHorizontal: 14 }}
                 style={{
@@ -312,7 +351,7 @@ export function PairingScreen() {
 
       {busy ? (
         <View layout={{ alignItems: "center", paddingVertical: 8 }}>
-          <M3LoadingIndicator size={36} />
+          <M3LoadingIndicator size={36} contentDescription="Connecting to server" />
         </View>
       ) : null}
     </ScrollPage>

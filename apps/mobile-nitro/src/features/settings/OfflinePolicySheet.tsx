@@ -1,4 +1,5 @@
 import { Text, View } from "nitro-ui-renderer";
+import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
 import {
   getGraceStore,
@@ -11,10 +12,11 @@ import { M3Button } from "../../ui/M3Button.tsx";
 import { M3WavyProgress } from "../../ui/M3WavyProgress.tsx";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
+import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { triggerHaptic } from "../../ui/uikit.ts";
+import { showNativeMenu, triggerHaptic } from "../../ui/uikit.ts";
 
-export function OfflinePolicySheet() {
+export function OfflinePolicySheet(props: { readonly navigation: RootNavigationProp }) {
   const store = getGraceStore();
   const state = useGraceState();
   const theme = useTheme();
@@ -22,7 +24,13 @@ export function OfflinePolicySheet() {
   const { offlinePolicy, setOfflinePolicy } = useAppPrefs();
 
   return (
-    <ScrollPage gap={18} paddingTop={6} paddingBottom={28}>
+    <ScrollPage
+      sheet
+      gap={14}
+      paddingTop={4}
+      paddingBottom={18}
+      header={<SheetHeader title="Offline downloads" onClose={() => props.navigation.goBack()} />}
+    >
       <GroupedSection
         title="Auto-download policy"
         footer={`${state.pinnedTrackIds.size} ${state.pinnedTrackIds.size === 1 ? "song" : "songs"} currently saved offline on this device.`}
@@ -66,9 +74,25 @@ export function OfflinePolicySheet() {
         icon="cleaning_services"
         enabled={state.pinnedTrackIds.size > 0}
         onPress={() => {
-          triggerHaptic("impact");
-          setOfflinePolicy("custom");
-          void store.clearOfflinePins();
+          showNativeMenu(
+            "Clear all offline downloads?",
+            [
+              {
+                id: "clear",
+                title: "Remove all downloaded songs",
+                subtitle: "Songs remain available when online",
+                icon: "cleaning_services",
+                destructive: true,
+              },
+            ],
+            (actionId) => {
+              if (actionId === "clear") {
+                triggerHaptic("impact");
+                setOfflinePolicy("custom");
+                void store.clearOfflinePins();
+              }
+            },
+          );
         }}
       />
     </ScrollPage>

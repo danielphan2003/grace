@@ -11,11 +11,13 @@ import { materialIconGlyph, type MaterialIconName } from "./MaterialIcon.tsx";
 export interface M3ButtonGroupItem {
   readonly label?: string;
   readonly icon?: MaterialIconName;
+  readonly contentDescription?: string;
 }
 
 interface NativeM3ButtonGroupProps extends SharedViewProps {
   readonly labels: string[];
   readonly icons: string[];
+  readonly contentDescriptions: string[];
   readonly selectedIndex: number;
   readonly scrollable: boolean;
   readonly onSelectionChange?: (index: number) => void;
@@ -34,6 +36,9 @@ const NativeM3ButtonGroup = registerView("M3ButtonGroupView", () => new M3Button
   },
   icons: (view, icons) => {
     view.icons = icons;
+  },
+  contentDescriptions: (view, contentDescriptions) => {
+    view.contentDescriptions = contentDescriptions;
   },
   selectedIndex: (view, selectedIndex) => {
     view.selectedIndex = selectedIndex;
@@ -61,11 +66,16 @@ export function M3ButtonGroup(props: {
     () => props.items.map((item) => materialIconGlyph(item.icon)),
     [props.items],
   );
+  const contentDescriptions = useMemo(
+    () => props.items.map((item) => item.contentDescription ?? ""),
+    [props.items],
+  );
 
   return (
     <NativeM3ButtonGroup
       labels={labels}
       icons={icons}
+      contentDescriptions={contentDescriptions}
       selectedIndex={props.selectedIndex}
       scrollable={props.scrollable ?? false}
       onSelectionChange={props.onSelect}

@@ -289,18 +289,18 @@ internal object GraceArtworkRenderer {
       when (style) {
         Style.HARBOR -> {
           harbor()
-          lettering(name, 40, 96, 67, 635)
-          lettering(artist.uppercase(), 46, 142, 18, 610, byline = true)
+          lettering(name, 44, 96, 67, 588)
+          lettering(artist.uppercase(), 48, 142, 18, 576, byline = true)
         }
         Style.PALM -> {
           palm()
           val split = name.indexOf(' ')
-          if (split > 0) lettering(name.take(split), 34, 511, 124, 584)
-          lettering(name.substring(split + 1), 54, 631, 125, 600)
+          if (split > 0) lettering(name.take(split), 40, 511, 120, 560)
+          lettering(name.substring(split + 1), 54, 631, 120, 556)
         }
         Style.TIDE -> {
           tide()
-          lettering(name, 46, 100, 79, 620)
+          lettering(name, 48, 100, 76, 580)
         }
       }
       color(0).shader = grain

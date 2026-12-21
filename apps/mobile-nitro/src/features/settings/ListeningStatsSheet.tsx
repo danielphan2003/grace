@@ -1,10 +1,12 @@
 import { Text, View } from "nitro-ui-renderer";
+import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { useGraceState } from "../../state/graceStore.ts";
 import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
+import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
 
-export function ListeningStatsSheet() {
+export function ListeningStatsSheet(props: { readonly navigation: RootNavigationProp }) {
   const state = useGraceState();
   const theme = useTheme();
 
@@ -23,7 +25,13 @@ export function ListeningStatsSheet() {
   ];
 
   return (
-    <ScrollPage gap={18} paddingTop={6} paddingBottom={28}>
+    <ScrollPage
+      sheet
+      gap={14}
+      paddingTop={4}
+      paddingBottom={18}
+      header={<SheetHeader title="Listening stats" onClose={() => props.navigation.goBack()} />}
+    >
       <View layout={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
         {cards.map((card) => (
           <View
@@ -45,12 +53,14 @@ export function ListeningStatsSheet() {
         <GroupedRow
           icon="headphones"
           title="Library duration"
-          detail={totalHours > 0 ? `${totalHours} hours` : "Under 1 hour"}
+          detail={
+            totalHours > 0 ? `${totalHours} ${totalHours === 1 ? "hour" : "hours"}` : "Under 1 hour"
+          }
         />
         <GroupedRow
           icon="offline_pin"
           title="Saved offline"
-          detail={`${state.pinnedTrackIds.size} songs`}
+          detail={`${state.pinnedTrackIds.size} ${state.pinnedTrackIds.size === 1 ? "song" : "songs"}`}
         />
         <GroupedRow
           icon="location_on"

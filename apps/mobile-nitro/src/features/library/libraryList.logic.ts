@@ -122,6 +122,12 @@ export function filterMemories(
   );
 }
 
+export function buildAlbumSharedKey(album: string, artist: string): string {
+  const albumKey = (album.trim() || "Singles").toLowerCase();
+  const artistKey = (artist.trim() || "Unknown artist").toLowerCase();
+  return `album-cover:${albumKey}\0${artistKey}`;
+}
+
 export function buildTrackMenuActions(options: {
   readonly isFavorite: boolean;
   readonly isPinned: boolean;
@@ -132,21 +138,29 @@ export function buildTrackMenuActions(options: {
   const actions: NativeMenuAction[] = [];
   if (options.includeQueueActions) {
     actions.push(
-      { id: "play_next", title: "Play next" },
-      { id: "add_queue", title: "Add to queue" },
+      { id: "play_next", title: "Play next", icon: "playlist_play" },
+      { id: "add_queue", title: "Add to queue", icon: "playlist_add" },
     );
   }
   actions.push(
-    { id: "favorite", title: options.isFavorite ? "Remove from favorites" : "Add to favorites" },
-    { id: "pin", title: options.isPinned ? "Remove offline download" : "Save offline" },
-    { id: "radio", title: "Start sonic radio" },
-    { id: "memory", title: "Save listening memory" },
+    {
+      id: "favorite",
+      title: options.isFavorite ? "Remove from favorites" : "Add to favorites",
+      icon: options.isFavorite ? "favorite" : "favorite_border",
+    },
+    {
+      id: "pin",
+      title: options.isPinned ? "Remove offline download" : "Save offline",
+      icon: options.isPinned ? "offline_pin" : "download",
+    },
+    { id: "radio", title: "Start sonic radio", icon: "radio" },
+    { id: "memory", title: "Save listening memory", icon: "bookmark_add" },
   );
   if (options.hasAlbum) {
-    actions.push({ id: "album", title: "Go to album" });
+    actions.push({ id: "album", title: "Go to album", icon: "album" });
   }
   if (options.hasArtist) {
-    actions.push({ id: "artist", title: "Go to artist" });
+    actions.push({ id: "artist", title: "Go to artist", icon: "person" });
   }
   return actions;
 }

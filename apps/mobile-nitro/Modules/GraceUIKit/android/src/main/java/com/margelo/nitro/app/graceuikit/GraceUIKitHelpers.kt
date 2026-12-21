@@ -2,6 +2,7 @@ package com.margelo.nitro.app.graceuikit
 
 import android.content.Context
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -9,25 +10,207 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import android.os.Handler
+import android.os.Looper
 import android.util.TypedValue
 import android.view.ContextThemeWrapper
 import androidx.core.content.res.ResourcesCompat
+import com.margelo.nitro.core.Callback
+import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.renderer.AndroidHost
+import java.lang.ref.WeakReference
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.roundToInt
+import org.json.JSONObject
 
-internal object GraceUIKitHelpers {
+interface ThemeRefreshable {
+  fun refreshTheme()
+}
+
+data class ActivePalette(
+  val dark: Boolean,
+  val primary: Int,
+  val onPrimary: Int,
+  val primaryContainer: Int,
+  val onPrimaryContainer: Int,
+  val secondaryContainer: Int,
+  val onSecondaryContainer: Int,
+  val surface: Int,
+  val surfaceContainerLow: Int,
+  val surfaceContainerHigh: Int,
+  val onSurface: Int,
+  val onSurfaceVariant: Int,
+  val outline: Int,
+  val outlineVariant: Int,
+  val error: Int,
+)
+
+object GraceUIKitHelpers {
+  private val mainHandler = Handler(Looper.getMainLooper())
   @Volatile private var cachedIconFont: Typeface? = null
+  @Volatile private var appearanceOverride: String = "system"
+  @Volatile private var systemNight: Boolean = false
+  @Volatile private var systemNightInitialized: Boolean = false
+  @Volatile var themeGeneration: Int = 1
+    private set
+  @Volatile var paletteGeneration: Int = 1
+    private set
+  @Volatile var activePalette: ActivePalette? = null
+    private set
+
+  private val listeners = CopyOnWriteArrayList<WeakReference<ThemeRefreshable>>()
+  @Volatile private var jsAppearanceListener: Callback<(dark: Boolean) -> Unit>? = null
+
+  fun withAlpha(color: Int, fraction: Float): Int {
+    val a = (fraction.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
+    return (color and 0x00FFFFFF) or (a shl 24)
+  }
+
+  private fun parseColorOrNull(obj: JSONObject, key: String): Int? {
+    val raw = obj.optString(key, "").trim()
+    if (raw.isEmpty()) return null
+    return runCatching { Color.parseColor(raw) }.getOrNull()
+  }
+
+  fun applyPaletteFromConfigJson(configJson: String) {
+    val parsed = runCatching {
+      val obj = JSONObject(configJson)
+      val primary = parseColorOrNull(obj, "primary") ?: return
+      val onPrimary = parseColorOrNull(obj, "onPrimary") ?: return
+      val primaryContainer = parseColorOrNull(obj, "primaryContainer") ?: primary
+      val onPrimaryContainer = parseColorOrNull(obj, "onPrimaryContainer") ?: onPrimary
+      val secondaryContainer = parseColorOrNull(obj, "secondaryContainer") ?: primaryContainer
+      val onSecondaryContainer = parseColorOrNull(obj, "onSecondaryContainer") ?: onPrimaryContainer
+      val surface = parseColorOrNull(obj, "surface") ?: return
+      val surfaceContainerLow = parseColorOrNull(obj, "surfaceContainerLow") ?: surface
+      val surfaceContainerHigh = parseColorOrNull(obj, "surfaceContainerHigh") ?: surfaceContainerLow
+      val onSurface = parseColorOrNull(obj, "onSurface") ?: return
+      val onSurfaceVariant = parseColorOrNull(obj, "onSurfaceVariant") ?: onSurface
+      val outline = parseColorOrNull(obj, "outline") ?: onSurfaceVariant
+      val outlineVariant = parseColorOrNull(obj, "outlineVariant") ?: outline
+      val error = parseColorOrNull(obj, "error") ?: Color.RED
+      ActivePalette(
+        dark = obj.optBoolean("dark", resolvedDark()),
+        primary = primary,
+        onPrimary = onPrimary,
+        primaryContainer = primaryContainer,
+        onPrimaryContainer = onPrimaryContainer,
+        secondaryContainer = secondaryContainer,
+        onSecondaryContainer = onSecondaryContainer,
+        surface = surface,
+        surfaceContainerLow = surfaceContainerLow,
+        surfaceContainerHigh = surfaceContainerHigh,
+        onSurface = onSurface,
+        onSurfaceVariant = onSurfaceVariant,
+        outline = outline,
+        outlineVariant = outlineVariant,
+        error = error,
+      )
+    }.getOrNull() ?: return
+
+    if (activePalette == parsed) return
+    activePalette = parsed
+    paletteGeneration += 1
+    mainHandler.post {
+      listeners.removeAll { it.get() == null }
+      listeners.forEach { it.get()?.refreshTheme() }
+    }
+  }
+
+  fun registerThemeListener(target: ThemeRefreshable) {
+    listeners.removeAll { it.get() == null || it.get() === target }
+    listeners.add(WeakReference(target))
+  }
+
+  fun setJsAppearanceListener(listener: Callback<(dark: Boolean) -> Unit>?) {
+    jsAppearanceListener = listener
+  }
+
+  fun isSystemDark(): Boolean {
+    if (!systemNightInitialized) {
+      val cfg = runCatching { AndroidHost.activity.resources.configuration }.getOrNull()
+        ?: runCatching { AndroidHost.context.resources.configuration }.getOrNull()
+      if (cfg != null) {
+        systemNight = (cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        systemNightInitialized = true
+      }
+    }
+    return systemNight
+  }
+
+  fun resolvedDark(): Boolean = when (appearanceOverride) {
+    "dark" -> true
+    "light" -> false
+    else -> isSystemDark()
+  }
+
+  fun syncSystemConfiguration(config: Configuration) {
+    val nextSystemNight =
+      (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    val prevResolved = resolvedDark()
+    systemNight = nextSystemNight
+    systemNightInitialized = true
+    val nextResolved = resolvedDark()
+    if (prevResolved != nextResolved) {
+      notifyThemeChanged()
+    } else {
+      // Even if dark/light didn't flip, wallpaper/dynamic colors or font scale may have changed.
+      themeGeneration += 1
+      mainHandler.post {
+        listeners.forEach { it.get()?.refreshTheme() }
+      }
+    }
+  }
+
+  fun setAppearanceOverride(mode: String) {
+    val normalized = when (mode) {
+      "dark", "light" -> mode
+      else -> "system"
+    }
+    val prev = resolvedDark()
+    appearanceOverride = normalized
+    val next = resolvedDark()
+    if (prev != next) {
+      notifyThemeChanged()
+    }
+  }
+
+  private fun notifyThemeChanged() {
+    themeGeneration += 1
+    val dark = resolvedDark()
+    mainHandler.post {
+      listeners.removeAll { it.get() == null }
+      listeners.forEach { it.get()?.refreshTheme() }
+      jsAppearanceListener?.callAndForget(dark)
+    }
+  }
 
   fun themedContext(): Context {
-    runCatching { AndroidHost.activity }.getOrNull()?.let { return it }
-    val app = AndroidHost.context
-    val themeId = app.resources.getIdentifier("NitroUITheme", "style", app.packageName)
-    return if (themeId != 0) ContextThemeWrapper(app, themeId) else app
+    val base = runCatching { AndroidHost.activity as Context }.getOrNull() ?: AndroidHost.context
+    val dark = resolvedDark()
+    val desiredNight = if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+    val currentNight = base.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+    val themeId = base.resources.getIdentifier("NitroUITheme", "style", base.packageName)
+    if (currentNight == desiredNight && base !is android.app.Application) {
+      return if (themeId != 0) ContextThemeWrapper(base, themeId) else base
+    }
+    val cfg = Configuration(base.resources.configuration).apply {
+      uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or desiredNight
+    }
+    val themedBase = base.createConfigurationContext(cfg)
+    return if (themeId != 0) ContextThemeWrapper(themedBase, themeId) else themedBase
   }
 
   fun dp(context: Context, value: Float): Int =
     TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics)
       .roundToInt()
+
+  fun formatClockMs(ms: Float): String {
+    val totalSec = (ms / 1000f).roundToInt().coerceAtLeast(0)
+    val mins = totalSec / 60
+    val secs = totalSec % 60
+    return "$mins:${secs.toString().padStart(2, '0')}"
+  }
 
   fun iconTypeface(context: Context): Typeface? {
     cachedIconFont?.let { return it }
@@ -41,16 +224,16 @@ internal object GraceUIKitHelpers {
   fun glyphDrawable(context: Context, glyph: String, sizeDp: Float = 24f): Drawable? {
     if (glyph.isEmpty()) return null
     val tf = iconTypeface(context) ?: return null
-    return MaterialGlyphDrawable(context, glyph, tf, dp(context, sizeDp))
+    return MaterialGlyphDrawable(glyph, tf, dp(context, sizeDp))
   }
 }
 
 /**
  * Draws a single Material Icons Rounded glyph and responds to standard Drawable tinting so stock
- * MaterialButton / MaterialButtonToggleGroup color state lists tint icons natively across all states.
+ * MaterialButton / MaterialButtonToggleGroup color state lists tint icons natively across all
+ * states (including disabled alpha).
  */
 internal class MaterialGlyphDrawable(
-  context: Context,
   private val glyph: String,
   typeface: Typeface,
   private val sizePx: Int,
@@ -61,11 +244,17 @@ internal class MaterialGlyphDrawable(
     textAlign = Paint.Align.CENTER
     color = Color.WHITE
   }
+  private var baseColor: Int = Color.WHITE
   private var tintList: ColorStateList? = null
   private var currentAlpha = 255
 
   init {
     setBounds(0, 0, sizePx, sizePx)
+  }
+
+  private fun applyColorAndAlpha() {
+    val combinedAlpha = (Color.alpha(baseColor) * currentAlpha) / 255
+    paint.color = (baseColor and 0x00FFFFFF) or (combinedAlpha shl 24)
   }
 
   override fun getIntrinsicWidth(): Int = sizePx
@@ -76,8 +265,9 @@ internal class MaterialGlyphDrawable(
   override fun onStateChange(state: IntArray): Boolean {
     val list = tintList ?: return false
     val next = list.getColorForState(state, list.defaultColor)
-    if (paint.color != next) {
-      paint.color = next
+    if (baseColor != next) {
+      baseColor = next
+      applyColorAndAlpha()
       invalidateSelf()
       return true
     }
@@ -86,21 +276,23 @@ internal class MaterialGlyphDrawable(
 
   override fun setTint(tintColor: Int) {
     tintList = ColorStateList.valueOf(tintColor)
-    paint.color = tintColor
+    baseColor = tintColor
+    applyColorAndAlpha()
     invalidateSelf()
   }
 
   override fun setTintList(tint: ColorStateList?) {
     tintList = tint
     if (tint != null) {
-      paint.color = tint.getColorForState(state, tint.defaultColor)
+      baseColor = tint.getColorForState(state, tint.defaultColor)
+      applyColorAndAlpha()
     }
     invalidateSelf()
   }
 
   override fun setAlpha(alpha: Int) {
-    currentAlpha = alpha
-    paint.alpha = alpha
+    currentAlpha = alpha.coerceIn(0, 255)
+    applyColorAndAlpha()
     invalidateSelf()
   }
 
@@ -117,7 +309,7 @@ internal class MaterialGlyphDrawable(
     if (b.isEmpty) return
     val targetSize = minOf(b.width(), b.height()).toFloat()
     if (paint.textSize != targetSize) paint.textSize = targetSize
-    paint.alpha = currentAlpha
+    applyColorAndAlpha()
     val fm = paint.fontMetrics
     val cx = b.exactCenterX()
     val cy = b.exactCenterY() - (fm.ascent + fm.descent) / 2f

@@ -7,8 +7,8 @@ import { M3Button } from "../../ui/M3Button.tsx";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
-import { useTheme } from "../../ui/theme.ts";
-import { triggerHaptic } from "../../ui/uikit.ts";
+import { MINI_PLAYER_HEIGHT, useTheme } from "../../ui/theme.ts";
+import { showNativeMenu, triggerHaptic } from "../../ui/uikit.ts";
 
 export function MemoryDetailScreen(props: {
   readonly navigation: RootNavigationProp;
@@ -18,6 +18,7 @@ export function MemoryDetailScreen(props: {
   const state = useGraceState();
   const theme = useTheme();
   const authHeader = store.api.getAuthHeader();
+  const bottomPadding = state.currentTrack ? MINI_PLAYER_HEIGHT + 36 : 28;
 
   const memory = useMemo(
     () => state.memories.find((m) => m.id === props.memoryId) ?? null,
@@ -30,7 +31,7 @@ export function MemoryDetailScreen(props: {
 
   if (!memory) {
     return (
-      <ScrollPage>
+      <ScrollPage paddingBottom={bottomPadding}>
         <Text fontSize={15} color={theme.muted}>
           Memory not found.
         </Text>
@@ -39,7 +40,7 @@ export function MemoryDetailScreen(props: {
   }
 
   return (
-    <ScrollPage gap={18}>
+    <ScrollPage gap={18} paddingBottom={bottomPadding}>
       <GroupedSection>
         <View layout={{ padding: 18, gap: 14, alignItems: "center" }}>
           <RemoteImage
@@ -100,10 +101,26 @@ export function MemoryDetailScreen(props: {
           label="Delete memory"
           icon="delete_outline"
           onPress={() => {
-            triggerHaptic("impact");
-            void store.deleteMemory(memory.id).finally(() => {
-              props.navigation.goBack();
-            });
+            showNativeMenu(
+              "Delete this memory?",
+              [
+                {
+                  id: "delete",
+                  title: "Delete memory",
+                  subtitle: "This cannot be undone",
+                  icon: "delete_outline",
+                  destructive: true,
+                },
+              ],
+              (actionId) => {
+                if (actionId === "delete") {
+                  triggerHaptic("impact");
+                  void store.deleteMemory(memory.id).finally(() => {
+                    props.navigation.goBack();
+                  });
+                }
+              },
+            );
           }}
         />
       </View>

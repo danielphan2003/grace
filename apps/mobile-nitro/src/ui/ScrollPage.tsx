@@ -1,39 +1,76 @@
 import type { ReactNode } from "react";
-import { ScrollView, ScrollViewContent } from "nitro-ui-renderer";
+import { KeyboardInsetView } from "app-graceuikit";
+import {
+  registerView,
+  ScrollView,
+  ScrollViewContent,
+  type SharedViewProps,
+  useKeyboardInset,
+  viewPropsSetters,
+} from "nitro-ui-renderer";
 import { useSafeAreaInsets, useTheme } from "./theme.ts";
 
+interface NativeKeyboardInsetProps extends SharedViewProps {
+  readonly children?: ReactNode;
+}
+
+declare module "nitro-ui-renderer" {
+  interface ViewDefinitionMap {
+    KeyboardInsetView: { view: KeyboardInsetView; props: NativeKeyboardInsetProps };
+  }
+}
+
+const NativeKeyboardInset = registerView("KeyboardInsetView", () => new KeyboardInsetView(), {
+  ...viewPropsSetters,
+});
+
 /**
- * T3-style vertically scrolling page with consistent M3E surface background and safe-area gutters.
+ * Vertically scrolling page with consistent artwork-tinted surface background,
+ * optional sticky sheet header, safe-area gutters, and live IME avoidance.
  */
 export function ScrollPage(props: {
   readonly children: ReactNode;
+  readonly header?: ReactNode;
+  readonly sheet?: boolean;
   readonly gap?: number;
   readonly paddingTop?: number;
   readonly paddingBottom?: number;
   readonly paddingHorizontal?: number;
   readonly background?: string;
   readonly safeArea?: boolean;
+  readonly includeTopSafeArea?: boolean;
 }) {
   const theme = useTheme();
   const safeInsets = useSafeAreaInsets();
+  const keyboardInset = useKeyboardInset();
   const horizontalInset = props.paddingHorizontal ?? 16;
+  const top =
+    (props.includeTopSafeArea === true ? safeInsets.top : 0) +
+    (props.paddingTop ?? (props.sheet ? 4 : 12));
   const left = (props.safeArea === false ? 0 : safeInsets.left) + horizontalInset;
   const right = (props.safeArea === false ? 0 : safeInsets.right) + horizontalInset;
-  const bottom = (props.safeArea === false ? 0 : safeInsets.bottom) + (props.paddingBottom ?? 24);
+  const bottom =
+    (props.safeArea === false ? 0 : safeInsets.bottom) +
+    keyboardInset +
+    (props.paddingBottom ?? (props.sheet ? 18 : 28));
+  const background = props.background ?? (props.sheet ? theme.surfaceContainerLow : theme.screen);
 
   return (
-    <ScrollView layout={{ flex: 1 }} style={{ background: props.background ?? theme.screen }}>
-      <ScrollViewContent
-        layout={{
-          gap: props.gap ?? 16,
-          paddingTop: props.paddingTop ?? 12,
-          paddingBottom: bottom,
-          paddingLeft: left,
-          paddingRight: right,
-        }}
-      >
-        {props.children}
-      </ScrollViewContent>
-    </ScrollView>
+    <NativeKeyboardInset layout={{ flex: 1 }} style={{ background }}>
+      {props.header ?? null}
+      <ScrollView layout={{ flex: 1 }} style={{ background }} showsVerticalScrollIndicator={false}>
+        <ScrollViewContent
+          layout={{
+            gap: props.gap ?? 14,
+            paddingTop: top,
+            paddingBottom: bottom,
+            paddingLeft: left,
+            paddingRight: right,
+          }}
+        >
+          {props.children}
+        </ScrollViewContent>
+      </ScrollView>
+    </NativeKeyboardInset>
   );
 }

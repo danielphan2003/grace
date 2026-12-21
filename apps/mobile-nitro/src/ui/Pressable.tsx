@@ -86,5 +86,5 @@ export function Pressable(
     return [tap, hold];
   }, [observesStart, observesLongPress, recognizersEnabled]);
 
-  return <View {...viewProps} gestureRecognizers={gestureRecognizers} />;
+  return <View {...viewProps} gestureRecognizers={enabled ? gestureRecognizers : undefined} />;
 }

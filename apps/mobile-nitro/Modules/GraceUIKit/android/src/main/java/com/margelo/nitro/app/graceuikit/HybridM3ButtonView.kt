@@ -1,5 +1,7 @@
 package com.margelo.nitro.app.graceuikit
 
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -12,17 +14,20 @@ import com.margelo.nitro.renderer.ViewOperations
 import com.margelo.nitro.renderer.ViewState
 
 /**
- * Wraps stock Material 3 Expressive MaterialButton with zero custom ripple/touch/color hacks.
- * Touch targets (48dp), ripples, theme colors, and M3E spring corner morphing are owned by Material.
+ * Wraps stock Material 3 Expressive MaterialButton with artwork-harmonized ColorStateLists.
+ * Touch targets (48dp), ripples, and M3E spring corner morphing are owned by Material.
  */
 class HybridM3ButtonView
 private constructor(
   override val nativeState: ViewState,
   private val host: FrameLayout,
-) : HybridM3ButtonViewSpec(), NativeView, ViewOperations by nativeState {
+) : HybridM3ButtonViewSpec(), NativeView, ViewOperations by nativeState, ThemeRefreshable {
 
   private var button: MaterialButton? = null
   private var builtVariant: String = ""
+  private var builtThemeGen: Int = -1
+  private var appliedPaletteGen: Int = -1
+  private var defaultIconPaddingPx: Int = 0
   private var dirty = true
   private var onPressListener: Callback<() -> Unit>? = null
 
@@ -86,6 +91,12 @@ private constructor(
     nativeState.bind(this)
     host.clipChildren = false
     host.clipToPadding = false
+    GraceUIKitHelpers.registerThemeListener(this)
+  }
+
+  override fun refreshTheme() {
+    dirty = true
+    applyNow()
   }
 
   override fun setOnPress(listener: Callback<() -> Unit>?) {
@@ -94,9 +105,27 @@ private constructor(
 
   override fun afterUpdate() {
     nativeState.afterUpdate()
-    if (!dirty && button != null && builtVariant == variant) return
+    applyNow()
+  }
+
+  private fun applyNow() {
+    val currentGen = GraceUIKitHelpers.themeGeneration
+    val currentPaletteGen = GraceUIKitHelpers.paletteGeneration
+    if (
+      !dirty &&
+      button != null &&
+      builtVariant == variant &&
+      builtThemeGen == currentGen &&
+      appliedPaletteGen == currentPaletteGen
+    ) {
+      return
+    }
     dirty = false
-    val btn = ensureButton()
+    val btn = ensureButton(currentGen)
+    if (appliedPaletteGen != currentPaletteGen) {
+      applyPaletteColors(btn, variant)
+      appliedPaletteGen = currentPaletteGen
+    }
     btn.isEnabled = !disabled
     btn.isCheckable = checkable
     if (checkable && btn.isChecked != checked) {
@@ -109,12 +138,84 @@ private constructor(
       val drawable = GraceUIKitHelpers.glyphDrawable(btn.context, icon, sizeDp)
       btn.icon = drawable
       btn.iconSize = GraceUIKitHelpers.dp(btn.context, sizeDp)
-      btn.iconGravity = if (isIconOnly) MaterialButton.ICON_GRAVITY_TEXT_START else MaterialButton.ICON_GRAVITY_TEXT_START
-      if (isIconOnly) btn.iconPadding = 0
+      btn.iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
+      btn.iconPadding = if (isIconOnly) 0 else defaultIconPaddingPx
     } else {
       btn.icon = null
     }
-    btn.contentDescription = contentDescription.ifEmpty { label }
+    btn.contentDescription = contentDescription.ifEmpty { label.ifEmpty { null } }
+  }
+
+  private fun applyPaletteColors(btn: MaterialButton, v: String) {
+    val p = GraceUIKitHelpers.activePalette ?: return
+    val disabledBg = GraceUIKitHelpers.withAlpha(p.onSurface, 0.12f)
+    val disabledFg = GraceUIKitHelpers.withAlpha(p.onSurface, 0.38f)
+    val stateDisabled = intArrayOf(-android.R.attr.state_enabled)
+    val stateChecked = intArrayOf(android.R.attr.state_checked)
+    val stateDefault = intArrayOf()
+
+    when (v) {
+      "filled", "iconFilled" -> {
+        btn.backgroundTintList = ColorStateList(
+          arrayOf(stateDisabled, stateDefault),
+          intArrayOf(disabledBg, p.primary),
+        )
+        val fg = ColorStateList(
+          arrayOf(stateDisabled, stateDefault),
+          intArrayOf(disabledFg, p.onPrimary),
+        )
+        btn.setTextColor(fg)
+        btn.iconTint = fg
+        btn.rippleColor = ColorStateList.valueOf(GraceUIKitHelpers.withAlpha(p.onPrimary, 0.18f))
+      }
+      "tonal", "iconTonal" -> {
+        btn.backgroundTintList = ColorStateList(
+          arrayOf(stateDisabled, stateChecked, stateDefault),
+          intArrayOf(disabledBg, p.primaryContainer, p.secondaryContainer),
+        )
+        val fg = ColorStateList(
+          arrayOf(stateDisabled, stateChecked, stateDefault),
+          intArrayOf(disabledFg, p.onPrimaryContainer, p.onSecondaryContainer),
+        )
+        btn.setTextColor(fg)
+        btn.iconTint = fg
+        btn.rippleColor = ColorStateList.valueOf(GraceUIKitHelpers.withAlpha(p.onSecondaryContainer, 0.16f))
+      }
+      "outlined", "iconOutlined" -> {
+        btn.backgroundTintList = ColorStateList(
+          arrayOf(stateChecked, stateDefault),
+          intArrayOf(p.secondaryContainer, Color.TRANSPARENT),
+        )
+        val fg = ColorStateList(
+          arrayOf(stateDisabled, stateChecked, stateDefault),
+          intArrayOf(disabledFg, p.onSecondaryContainer, p.onSurface),
+        )
+        btn.setTextColor(fg)
+        btn.iconTint = fg
+        btn.strokeColor = ColorStateList.valueOf(p.outlineVariant)
+        btn.rippleColor = ColorStateList.valueOf(GraceUIKitHelpers.withAlpha(p.onSurface, 0.14f))
+      }
+      "text" -> {
+        btn.backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+        val fg = ColorStateList(
+          arrayOf(stateDisabled, stateDefault),
+          intArrayOf(disabledFg, p.primary),
+        )
+        btn.setTextColor(fg)
+        btn.iconTint = fg
+        btn.rippleColor = ColorStateList.valueOf(GraceUIKitHelpers.withAlpha(p.primary, 0.14f))
+      }
+      "icon" -> {
+        btn.backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+        val fg = ColorStateList(
+          arrayOf(stateDisabled, stateChecked, stateDefault),
+          intArrayOf(disabledFg, p.primary, p.onSurface),
+        )
+        btn.setTextColor(fg)
+        btn.iconTint = fg
+        btn.rippleColor = ColorStateList.valueOf(GraceUIKitHelpers.withAlpha(p.onSurface, 0.16f))
+      }
+    }
   }
 
   private fun defStyleAttrFor(v: String): Int = when (v) {
@@ -128,21 +229,18 @@ private constructor(
     else -> MaterialR.attr.materialButtonStyle
   }
 
-  private fun ensureButton(): MaterialButton {
-    button?.let { if (builtVariant == variant) return it }
+  private fun ensureButton(themeGen: Int): MaterialButton {
+    button?.let { if (builtVariant == variant && builtThemeGen == themeGen) return it }
     host.removeAllViews()
     val ctx = GraceUIKitHelpers.themedContext()
     val created = MaterialButton(ctx, null, defStyleAttrFor(variant)).apply {
       insetTop = 0
       insetBottom = 0
       setOnClickListener {
-        if (isCheckable) {
-          // Keep visual checked state driven by React props while preserving press morph.
-          isChecked = checked
-        }
         onPressListener?.callAndForget()
       }
     }
+    defaultIconPaddingPx = created.iconPadding.takeIf { it > 0 } ?: GraceUIKitHelpers.dp(ctx, 8f)
     val params = FrameLayout.LayoutParams(
       ViewGroup.LayoutParams.MATCH_PARENT,
       ViewGroup.LayoutParams.MATCH_PARENT,
@@ -151,6 +249,8 @@ private constructor(
     host.addView(created, params)
     button = created
     builtVariant = variant
+    builtThemeGen = themeGen
+    appliedPaletteGen = -1
     return created
   }
 

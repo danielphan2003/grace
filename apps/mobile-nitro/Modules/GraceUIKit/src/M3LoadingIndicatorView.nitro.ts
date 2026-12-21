@@ -8,4 +8,5 @@ export declare class M3LoadingIndicatorView extends View {
   public constructor();
 
   indicatorSize: number;
+  contentDescription: string;
 }

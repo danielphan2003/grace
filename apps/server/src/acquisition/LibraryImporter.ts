@@ -5,7 +5,12 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 
-const SUPPORTED_EXTENSIONS = new Set([".flac", ".m4a", ".opus", ".ogg", ".mp3", ".wav"]);
+import {
+  resolveIncomingAudioSource,
+  SUPPORTED_AUDIO_EXTENSIONS,
+} from "./LibraryImporterResolve.ts";
+
+const SUPPORTED_EXTENSIONS = SUPPORTED_AUDIO_EXTENSIONS;
 const SIDECAR_EXTENSIONS = new Set([".ttml", ".elrc", ".lrc", ".txt"]);
 const SIDECAR_TIER: Readonly<Record<string, number>> = {
   ".ttml": 4,
@@ -116,67 +121,11 @@ const safeName = (value: string): string =>
     .trim()
     .slice(0, 100) || "Unknown";
 
-const matchesAudioMagic = (ext: string, magic: Buffer, bytesRead: number): boolean => {
-  if (bytesRead < 4) return false;
-  switch (ext) {
-    case ".flac":
-      return magic.subarray(0, 4).toString("ascii") === "fLaC";
-    case ".m4a":
-      return bytesRead >= 8 && magic.subarray(4, 8).toString("ascii") === "ftyp";
-    case ".opus":
-    case ".ogg":
-      return magic.subarray(0, 4).toString("ascii") === "OggS";
-    case ".wav":
-      return (
-        bytesRead >= 12 &&
-        magic.subarray(0, 4).toString("ascii") === "RIFF" &&
-        magic.subarray(8, 12).toString("ascii") === "WAVE"
-      );
-    case ".mp3":
-      return (
-        magic.subarray(0, 3).toString("ascii") === "ID3" ||
-        (magic[0] === 0xff && ((magic[1] ?? 0) & 0xe0) === 0xe0)
-      );
-    default:
-      return false;
-  }
-};
-
-const resolveSource = async (
+const resolveSource = (
   peer: string,
   filename: string,
-): Promise<{ readonly path: string; readonly ext: string } | null> => {
-  if (!/^[A-Za-z0-9._-]{1,160}$/u.test(peer)) return null;
-  const normalized = filename.replaceAll("\\", "/");
-  if (
-    normalized.length === 0 ||
-    normalized.length > 4096 ||
-    normalized.startsWith("/") ||
-    normalized.includes("\0")
-  ) {
-    return null;
-  }
-  const ext = NodePath.extname(normalized).toLowerCase();
-  if (!SUPPORTED_EXTENSIONS.has(ext)) return null;
-  const parts = normalized.split("/");
-  if (parts.some((part) => part === "" || part === "." || part === "..")) return null;
-  const incomingRoot = await NodeFSP.realpath(config.incomingDir);
-  const source = await NodeFSP.realpath(NodePath.join(incomingRoot, peer, ...parts)).catch(
-    () => null,
-  );
-  if (source === null || !source.startsWith(incomingRoot + NodePath.sep)) return null;
-  const stat = await NodeFSP.stat(source);
-  if (!stat.isFile() || stat.size < 4096 || stat.size > 1024 * 1024 * 1024) return null;
-  const file = await NodeFSP.open(source, "r");
-  try {
-    const magic = Buffer.alloc(12);
-    const read = await file.read(magic, 0, magic.length, 0);
-    if (!matchesAudioMagic(ext, magic, read.bytesRead)) return null;
-  } finally {
-    await file.close();
-  }
-  return { path: source, ext };
-};
+): Promise<{ readonly path: string; readonly ext: string } | null> =>
+  resolveIncomingAudioSource(config.incomingDir, peer, filename);
 
 const applyReplayGain = async (filePath: string): Promise<boolean> => {
   if (!config.rsgainPath) return false;

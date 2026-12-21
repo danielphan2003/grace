@@ -2,6 +2,7 @@ import type { Track, TrackId } from "@grace/contracts";
 import { describe, expect, it } from "bun:test";
 
 import {
+  extractTransfersList,
   flattenSoulseekPollPayload,
   rankSoulseekCandidates,
   UpgradeManager,
@@ -109,6 +110,9 @@ describe("@grace/server/acquisition/UpgradeManager", () => {
         });
       }
       if (req.method === "GET" && path === "/soulseek/transfers") {
+        if (transferPolls < 2) {
+          return Response.json([]);
+        }
         return Response.json([
           {
             id: 261,
@@ -297,6 +301,343 @@ describe("@grace/server/acquisition/UpgradeManager", () => {
 
       await done;
       expect(manager.get("od_guard")?.status).toBe("failed");
+    } finally {
+      acq.close();
+      importer.close();
+    }
+  });
+
+  it("flattens nested slskR GET /api/v0/transfers payloads and ignores uploads", () => {
+    const list = extractTransfersList([
+      {
+        username: "Korveck",
+        directories: [
+          {
+            directory: "library\\Ashe\\Stop The Wedding!",
+            files: [
+              {
+                id: "299",
+                direction: "Download",
+                username: "Korveck",
+                filename: "library\\Ashe\\Stop The Wedding!\\01 - Stop The Wedding!.flac",
+                state: "Completed",
+                size: 44_045_944,
+                bytesTransferred: 44_045_944,
+                bitRate: 1779,
+                length: 198,
+                enqueuedAt: "1797848396",
+                startedAt: "1797848557",
+                endedAt: "1797848588",
+              },
+              {
+                id: "300",
+                direction: "Upload",
+                username: "Korveck",
+                filename: "library\\Ashe\\Stop The Wedding!\\01 - Stop The Wedding!.flac",
+                state: "Completed",
+                size: 44_045_944,
+                bytesTransferred: 44_045_944,
+              },
+            ],
+          },
+        ],
+      },
+    ]);
+
+    expect(list).toHaveLength(1);
+    expect(list[0]?.id).toBe("299");
+    expect(list[0]?.peer_username).toBe("Korveck");
+    expect(list[0]?.status).toBe("Completed");
+    expect(list[0]?.bytes_transferred).toBe(44_045_944);
+    expect(list[0]?.bitrate).toBe(1779);
+    expect(list[0]?.updated_at).toBe("1797848588");
+  });
+
+  it("reuses an already-completed lossless transfer without starting a new Soulseek search", async () => {
+    let searchesStarted = 0;
+    let transferDetailChecked = false;
+    let importedPeer = "";
+    let importedFilename = "";
+    const filename = "library\\Ashe\\Stop The Wedding!\\01 - Stop The Wedding!.flac";
+
+    const acq = startStubServer((req) => {
+      const path = new URL(req.url).pathname;
+      if (req.method === "POST" && path === "/soulseek/searches") {
+        searchesStarted += 1;
+        return Response.json({ id: "srch_unexpected" });
+      }
+      if (req.method === "GET" && path === "/soulseek/transfers") {
+        return Response.json([
+          {
+            username: "Korveck",
+            directories: [
+              {
+                directory: "library\\Ashe\\Stop The Wedding!",
+                files: [
+                  {
+                    id: "299",
+                    direction: "Download",
+                    username: "Korveck",
+                    filename,
+                    state: "Completed",
+                    size: 44_045_944,
+                    bytesTransferred: 44_045_944,
+                    bitRate: 1779,
+                    length: 198,
+                    endedAt: "1797848588",
+                  },
+                ],
+              },
+            ],
+          },
+        ]);
+      }
+      if (req.method === "GET" && path === "/soulseek/transfers/299") {
+        transferDetailChecked = true;
+        return Response.json({
+          id: 299,
+          peer_username: "Korveck",
+          filename,
+          status: "succeeded",
+          size: 44_045_944,
+          bytes_transferred: 44_045_944,
+        });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    });
+
+    const importer = startStubServer(async (req) => {
+      const path = new URL(req.url).pathname;
+      if (req.method === "POST" && path === "/import") {
+        const body = (await req.json()) as { peerUsername: string; filename: string };
+        importedPeer = body.peerUsername;
+        importedFilename = body.filename;
+        return Response.json({
+          relativePath: "Grace Inbox/Ashe/Stop The Wedding! [deadbeef01].flac",
+        });
+      }
+      return Response.json({}, { status: 404 });
+    });
+
+    const importedTrack: Track = {
+      id: "trk_ashe_24bit" as TrackId,
+      title: "Stop The Wedding!",
+      artist: "Ashe",
+      album: "Stop The Wedding! - Single",
+      durationMs: 198_000,
+      codec: "flac",
+      bitrateKbps: 1779,
+      sizeBytes: 44_045_944,
+      hasLyrics: false,
+      updatedAtMs: 1_700_000_000_000,
+    };
+
+    try {
+      let resolveDone!: () => void;
+      const done = new Promise<void>((resolve) => {
+        resolveDone = resolve;
+      });
+      const manager = new UpgradeManager(
+        acq.url,
+        importer.url,
+        async () => importedTrack,
+        async () => null,
+        {
+          searchPollMs: 1,
+          transferPollMs: 1,
+          stallZeroBytesTimeoutMs: 25,
+          stallActiveTimeoutMs: 100,
+          maxTransferDurationMs: 1_000,
+          onJobUpdated: (job) => {
+            if (job.status === "ready" || job.status === "failed" || job.status === "no_match") {
+              resolveDone();
+            }
+          },
+        },
+      );
+
+      manager.start({
+        trackId: "od_6795697687",
+        artist: "Ashe",
+        title: "Stop The Wedding!",
+        album: "Stop The Wedding! - Single",
+        durationMs: 198_000,
+      });
+
+      await done;
+
+      expect(searchesStarted).toBe(0);
+      expect(transferDetailChecked).toBe(true);
+      expect(importedPeer).toBe("Korveck");
+      expect(importedFilename).toBe(filename);
+      expect(manager.get("od_6795697687")?.status).toBe("ready");
+      expect(manager.get("od_6795697687")?.upgradedTrack?.id).toBe(importedTrack.id);
+    } finally {
+      acq.close();
+      importer.close();
+    }
+  });
+
+  it("keeps watching queued peer #1 after staggering peer #2 and imports #1 when it completes", async () => {
+    const startedPeers: Array<string> = [];
+    let peer1PollsAfterPeer2 = 0;
+    let importedPeer = "";
+
+    const file1 = "Music\\Non-Album\\Ashe\\Stop the Wedding!.flac";
+    const file2 = "library\\Ashe\\Stop The Wedding!\\01 - Stop The Wedding!.flac";
+
+    const acq = startStubServer(async (req) => {
+      const path = new URL(req.url).pathname;
+      if (req.method === "GET" && path === "/soulseek/transfers") {
+        return Response.json([]);
+      }
+      if (req.method === "POST" && path === "/soulseek/searches") {
+        return Response.json({ id: "srch_pool" });
+      }
+      if (req.method === "GET" && path === "/soulseek/searches/srch_pool") {
+        return Response.json({
+          isComplete: true,
+          responses: [
+            {
+              username: "Jaydunn",
+              hasFreeUploadSlot: true,
+              files: [{ filename: file1, size: 25_348_784, bitRate: 1024, length: 198 }],
+            },
+            {
+              username: "Korveck",
+              hasFreeUploadSlot: false,
+              files: [{ filename: file2, size: 44_045_944, bitRate: 1779, length: 198 }],
+            },
+          ],
+        });
+      }
+      if (req.method === "POST" && path === "/soulseek/transfers") {
+        const body = (await req.json()) as { peerUsername: string; filename: string };
+        startedPeers.push(body.peerUsername);
+        if (body.peerUsername === "Jaydunn") {
+          return Response.json({
+            id: 298,
+            peer_username: "Jaydunn",
+            filename: file1,
+            status: "queued",
+          });
+        }
+        return Response.json({
+          id: 299,
+          peer_username: "Korveck",
+          filename: file2,
+          status: "queued",
+        });
+      }
+      if (req.method === "GET" && path === "/soulseek/transfers/298") {
+        if (startedPeers.includes("Korveck")) {
+          peer1PollsAfterPeer2 += 1;
+          if (peer1PollsAfterPeer2 === 1) {
+            return Response.json({
+              id: 298,
+              peer_username: "Jaydunn",
+              filename: file1,
+              status: "transferring",
+              size: 25_348_784,
+              bytes_transferred: 12_674_392,
+            });
+          }
+          if (peer1PollsAfterPeer2 >= 2) {
+            return Response.json({
+              id: 298,
+              peer_username: "Jaydunn",
+              filename: file1,
+              status: "succeeded",
+              size: 25_348_784,
+              bytes_transferred: 25_348_784,
+            });
+          }
+        }
+        return Response.json({
+          id: 298,
+          peer_username: "Jaydunn",
+          filename: file1,
+          status: "queued",
+          size: 25_348_784,
+          bytes_transferred: 0,
+        });
+      }
+      if (req.method === "GET" && path === "/soulseek/transfers/299") {
+        return Response.json({
+          id: 299,
+          peer_username: "Korveck",
+          filename: file2,
+          status: "queued",
+          size: 44_045_944,
+          bytes_transferred: 0,
+        });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    });
+
+    const importer = startStubServer(async (req) => {
+      const path = new URL(req.url).pathname;
+      if (req.method === "POST" && path === "/import") {
+        const body = (await req.json()) as { peerUsername: string };
+        importedPeer = body.peerUsername;
+        return Response.json({
+          relativePath: "Grace Inbox/Ashe/Stop The Wedding! [abc1234567].flac",
+        });
+      }
+      return Response.json({}, { status: 404 });
+    });
+
+    const importedTrack: Track = {
+      id: "trk_jaydunn" as TrackId,
+      title: "Stop The Wedding!",
+      artist: "Ashe",
+      album: "Stop The Wedding! - Single",
+      durationMs: 198_000,
+      codec: "flac",
+      bitrateKbps: 1024,
+      sizeBytes: 25_348_784,
+      hasLyrics: false,
+      updatedAtMs: 1_700_000_000_000,
+    };
+
+    try {
+      let resolveDone!: () => void;
+      const done = new Promise<void>((resolve) => {
+        resolveDone = resolve;
+      });
+      const manager = new UpgradeManager(
+        acq.url,
+        importer.url,
+        async () => importedTrack,
+        async () => null,
+        {
+          searchPollMs: 1,
+          transferPollMs: 2,
+          stallZeroBytesTimeoutMs: 15,
+          stallActiveTimeoutMs: 100,
+          maxTransferDurationMs: 2_000,
+          onJobUpdated: (job) => {
+            if (job.status === "ready" || job.status === "failed" || job.status === "no_match") {
+              resolveDone();
+            }
+          },
+        },
+      );
+
+      manager.start({
+        trackId: "od_pool_test",
+        artist: "Ashe",
+        title: "Stop The Wedding!",
+        album: "Stop The Wedding! - Single",
+        durationMs: 198_000,
+      });
+
+      await done;
+
+      expect(startedPeers).toEqual(["Jaydunn", "Korveck"]);
+      expect(importedPeer).toBe("Jaydunn");
+      expect(manager.get("od_pool_test")?.status).toBe("ready");
+      expect(manager.get("od_pool_test")?.upgradedTrack?.id).toBe(importedTrack.id);
     } finally {
       acq.close();
       importer.close();

@@ -4,6 +4,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 
+import { isSafePeerUsername } from "./LibraryImporterResolve.ts";
 import { type LyricsLookupResult, lookupBestLyrics } from "./LyricsFetcher.ts";
 
 type YoutubeSearchResult = {
@@ -36,7 +37,6 @@ const MAX_COVER_CACHE_BYTES = 32 * 1024 * 1024;
 const COVER_CACHE_TTL_MS = 60 * 60_000;
 const LYRICS_CACHE_TTL_MS = 30 * 60_000;
 const YOUTUBE_ID = /^[A-Za-z0-9_-]{11}$/u;
-const SLUG = /^[A-Za-z0-9._-]{1,160}$/u;
 
 const ALLOWED_COVER_HOSTS = [
   /^is\d+-ssl\.mzstatic\.com$/u,
@@ -130,20 +130,16 @@ const config = {
 };
 
 const makePeerDownloadsReadable = async (peerUsername: string): Promise<void> => {
-  if (
-    !peerUsername ||
-    peerUsername.includes("/") ||
-    peerUsername.includes("\\") ||
-    peerUsername.includes("..")
-  ) {
+  if (!isSafePeerUsername(peerUsername)) {
     return;
   }
   const root = NodePath.join(config.downloadsDir, peerUsername);
   const walk = async (dir: string, depth: number): Promise<void> => {
-    if (depth > 4) return;
+    if (depth > 8) return;
     await NodeFSP.chmod(dir, 0o755).catch(() => {});
     const entries = await NodeFSP.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
       const full = NodePath.join(dir, entry.name);
       if (entry.isDirectory()) {
         await walk(full, depth + 1);
@@ -153,6 +149,71 @@ const makePeerDownloadsReadable = async (peerUsername: string): Promise<void> =>
     }
   };
   await walk(root, 0);
+};
+
+const isCompletedTransferState = (value: unknown): boolean => {
+  if (typeof value !== "string") return false;
+  const s = value.toLowerCase();
+  return s === "succeeded" || s === "completed" || s === "complete";
+};
+
+const extractCompletedDownloadPeers = (payload: unknown): ReadonlySet<string> => {
+  const peers = new Set<string>();
+  const recordIfCompleted = (entry: unknown, fallbackPeer?: string): void => {
+    if (typeof entry !== "object" || entry === null) return;
+    const record = entry as {
+      status?: unknown;
+      state?: unknown;
+      direction?: unknown;
+      peer_username?: unknown;
+      peerUsername?: unknown;
+      username?: unknown;
+    };
+    if (typeof record.direction === "string" && record.direction.toLowerCase() !== "download") {
+      return;
+    }
+    if (!isCompletedTransferState(record.status ?? record.state)) {
+      return;
+    }
+    const peer =
+      typeof record.peer_username === "string" && record.peer_username.length > 0
+        ? record.peer_username
+        : typeof record.peerUsername === "string" && record.peerUsername.length > 0
+          ? record.peerUsername
+          : typeof record.username === "string" && record.username.length > 0
+            ? record.username
+            : fallbackPeer;
+    if (typeof peer === "string" && isSafePeerUsername(peer)) {
+      peers.add(peer);
+    }
+  };
+
+  const items = Array.isArray(payload)
+    ? payload
+    : typeof payload === "object" &&
+        payload !== null &&
+        Array.isArray((payload as { transfers?: unknown }).transfers)
+      ? (payload as { transfers: ReadonlyArray<unknown> }).transfers
+      : [];
+
+  for (const entry of items) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const group = entry as { username?: unknown; directories?: unknown };
+    if (Array.isArray(group.directories)) {
+      const groupUser = typeof group.username === "string" ? group.username : undefined;
+      for (const dir of group.directories) {
+        if (typeof dir !== "object" || dir === null) continue;
+        const files = (dir as { files?: unknown }).files;
+        if (!Array.isArray(files)) continue;
+        for (const file of files) {
+          recordIfCompleted(file, groupUser);
+        }
+      }
+    } else {
+      recordIfCompleted(entry);
+    }
+  }
+  return peers;
 };
 
 const json = (response: NodeHttp.ServerResponse, body: unknown, status = 200): void => {
@@ -1529,26 +1590,8 @@ const server = NodeHttp.createServer(async (request, response) => {
     if (request.method === "GET" && url.pathname === "/soulseek/transfers") {
       const upstream = await soulseek("/api/v0/transfers");
       const payload: unknown = await upstream.json();
-      const items = Array.isArray(payload)
-        ? payload
-        : typeof payload === "object" &&
-            payload !== null &&
-            Array.isArray((payload as { transfers?: unknown }).transfers)
-          ? (payload as { transfers: ReadonlyArray<unknown> }).transfers
-          : [];
-      const readablePeers = new Set<string>();
-      for (const entry of items) {
-        if (typeof entry !== "object" || entry === null) continue;
-        const record = entry as { status?: unknown; peer_username?: unknown };
-        const status = typeof record.status === "string" ? record.status.toLowerCase() : "";
-        if (
-          (status === "succeeded" || status === "completed" || status === "complete") &&
-          typeof record.peer_username === "string" &&
-          !readablePeers.has(record.peer_username)
-        ) {
-          readablePeers.add(record.peer_username);
-          await makePeerDownloadsReadable(record.peer_username);
-        }
+      for (const peer of extractCompletedDownloadPeers(payload)) {
+        await makePeerDownloadsReadable(peer);
       }
       json(response, payload, upstream.status);
       return;
@@ -1561,7 +1604,7 @@ const server = NodeHttp.createServer(async (request, response) => {
       };
       if (
         typeof body.peerUsername !== "string" ||
-        !SLUG.test(body.peerUsername) ||
+        !isSafePeerUsername(body.peerUsername) ||
         typeof body.filename !== "string" ||
         body.filename.length === 0 ||
         body.filename.length > 4096 ||
@@ -1580,11 +1623,22 @@ const server = NodeHttp.createServer(async (request, response) => {
       });
       const payload: unknown = await upstream.json();
       if (typeof payload === "object" && payload !== null) {
-        const record = payload as { status?: unknown; peer_username?: unknown };
-        const status = typeof record.status === "string" ? record.status.toLowerCase() : "";
+        const record = payload as {
+          status?: unknown;
+          state?: unknown;
+          peer_username?: unknown;
+          peerUsername?: unknown;
+          username?: unknown;
+        };
         const peerName =
-          typeof record.peer_username === "string" ? record.peer_username : body.peerUsername;
-        if (status === "succeeded" || status === "completed" || status === "complete") {
+          typeof record.peer_username === "string"
+            ? record.peer_username
+            : typeof record.peerUsername === "string"
+              ? record.peerUsername
+              : typeof record.username === "string"
+                ? record.username
+                : body.peerUsername;
+        if (isCompletedTransferState(record.status ?? record.state)) {
           await makePeerDownloadsReadable(peerName);
         }
       }
@@ -1597,13 +1651,26 @@ const server = NodeHttp.createServer(async (request, response) => {
       const upstream = await soulseek(`/api/v0/transfers/${encodeURIComponent(transferId[1]!)}`);
       const payload: unknown = await upstream.json();
       if (typeof payload === "object" && payload !== null) {
-        const record = payload as { status?: unknown; peer_username?: unknown };
-        const status = typeof record.status === "string" ? record.status.toLowerCase() : "";
-        if (
-          (status === "succeeded" || status === "completed" || status === "complete") &&
+        const record = payload as {
+          status?: unknown;
+          state?: unknown;
+          peer_username?: unknown;
+          peerUsername?: unknown;
+          username?: unknown;
+        };
+        const peerName =
           typeof record.peer_username === "string"
+            ? record.peer_username
+            : typeof record.peerUsername === "string"
+              ? record.peerUsername
+              : typeof record.username === "string"
+                ? record.username
+                : undefined;
+        if (
+          isCompletedTransferState(record.status ?? record.state) &&
+          typeof peerName === "string"
         ) {
-          await makePeerDownloadsReadable(record.peer_username);
+          await makePeerDownloadsReadable(peerName);
         }
       }
       json(response, payload, upstream.status);

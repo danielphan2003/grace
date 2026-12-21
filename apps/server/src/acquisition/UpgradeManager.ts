@@ -51,16 +51,26 @@ export interface UpgradeManagerTiming {
 interface SoulseekTransferPayload {
   readonly id?: string | number;
   readonly status?: string;
+  readonly state?: string;
+  readonly direction?: string;
   readonly peer_username?: string;
   readonly peerUsername?: string;
+  readonly username?: string;
   readonly filename?: string;
   readonly size?: number | null;
   readonly bytes_transferred?: number | null;
   readonly bytesTransferred?: number | null;
+  readonly bitrate?: number | null;
+  readonly bitRate?: number | null;
+  readonly length?: number | null;
   readonly reason?: string | null;
   readonly created_at?: string | number | null;
+  readonly requestedAt?: string | number | null;
+  readonly enqueuedAt?: string | number | null;
   readonly started_at?: string | number | null;
+  readonly startedAt?: string | number | null;
   readonly updated_at?: string | number | null;
+  readonly endedAt?: string | number | null;
 }
 
 const normalizeSlskPath = (raw: string): string => raw.replace(/\\/gu, "/").trim().toLowerCase();
@@ -69,8 +79,17 @@ const parseOptionalTimestampMs = (raw: string | number | null | undefined): numb
   if (typeof raw === "number" && Number.isFinite(raw)) {
     return raw > 1_000_000_000_000 ? raw : raw * 1000;
   }
-  if (typeof raw === "string" && raw.trim().length > 0) {
-    const parsed = Date.parse(raw);
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return null;
+    if (/^\d+(?:\.\d+)?$/u.test(trimmed)) {
+      const numeric = Number(trimmed);
+      if (Number.isFinite(numeric) && numeric > 0) {
+        return numeric > 1_000_000_000_000 ? numeric : numeric * 1000;
+      }
+      return null;
+    }
+    const parsed = Date.parse(trimmed);
     if (Number.isFinite(parsed)) return parsed;
   }
   return null;
@@ -307,21 +326,75 @@ const extractTransferBytes = (
   };
 };
 
-const extractTransfersList = (payload: unknown): ReadonlyArray<SoulseekTransferPayload> => {
-  if (Array.isArray(payload)) return payload as ReadonlyArray<SoulseekTransferPayload>;
-  if (typeof payload === "object" && payload !== null) {
-    const rec = payload as {
-      transfers?: unknown;
-      items?: unknown;
-      downloads?: unknown;
-    };
-    if (Array.isArray(rec.transfers))
-      return rec.transfers as ReadonlyArray<SoulseekTransferPayload>;
-    if (Array.isArray(rec.items)) return rec.items as ReadonlyArray<SoulseekTransferPayload>;
-    if (Array.isArray(rec.downloads))
-      return rec.downloads as ReadonlyArray<SoulseekTransferPayload>;
+const normalizeTransferEntry = (
+  raw: SoulseekTransferPayload,
+  fallbackPeer?: string,
+): SoulseekTransferPayload | null => {
+  if (typeof raw.direction === "string" && raw.direction.toLowerCase() !== "download") {
+    return null;
   }
-  return [];
+  const status = raw.status ?? raw.state;
+  const peerUsername = raw.peer_username ?? raw.peerUsername ?? raw.username ?? fallbackPeer;
+  const bytesTransferred = raw.bytes_transferred ?? raw.bytesTransferred;
+  const createdAt = raw.created_at ?? raw.enqueuedAt ?? raw.requestedAt;
+  const startedAt = raw.started_at ?? raw.startedAt;
+  const updatedAt = raw.updated_at ?? raw.endedAt;
+  const bitrate =
+    typeof raw.bitrate === "number"
+      ? raw.bitrate
+      : typeof raw.bitRate === "number"
+        ? raw.bitRate
+        : undefined;
+  return {
+    ...raw,
+    ...(status === undefined ? {} : { status }),
+    ...(peerUsername === undefined ? {} : { peer_username: peerUsername }),
+    ...(bytesTransferred === undefined ? {} : { bytes_transferred: bytesTransferred }),
+    ...(createdAt === undefined ? {} : { created_at: createdAt }),
+    ...(startedAt === undefined ? {} : { started_at: startedAt }),
+    ...(updatedAt === undefined ? {} : { updated_at: updatedAt }),
+    ...(bitrate === undefined ? {} : { bitrate }),
+  };
+};
+
+export const extractTransfersList = (payload: unknown): ReadonlyArray<SoulseekTransferPayload> => {
+  const rawItems: ReadonlyArray<unknown> = Array.isArray(payload)
+    ? payload
+    : typeof payload === "object" && payload !== null
+      ? Array.isArray((payload as { transfers?: unknown }).transfers)
+        ? (payload as { transfers: ReadonlyArray<unknown> }).transfers
+        : Array.isArray((payload as { items?: unknown }).items)
+          ? (payload as { items: ReadonlyArray<unknown> }).items
+          : Array.isArray((payload as { downloads?: unknown }).downloads)
+            ? (payload as { downloads: ReadonlyArray<unknown> }).downloads
+            : []
+      : [];
+
+  const out: Array<SoulseekTransferPayload> = [];
+  for (const item of rawItems) {
+    if (typeof item !== "object" || item === null) continue;
+    const group = item as { username?: unknown; directories?: unknown };
+    if (Array.isArray(group.directories)) {
+      const groupUser =
+        typeof group.username === "string" && group.username.length > 0
+          ? group.username
+          : undefined;
+      for (const dir of group.directories) {
+        if (typeof dir !== "object" || dir === null) continue;
+        const files = (dir as { files?: unknown }).files;
+        if (!Array.isArray(files)) continue;
+        for (const file of files) {
+          if (typeof file !== "object" || file === null) continue;
+          const normalized = normalizeTransferEntry(file as SoulseekTransferPayload, groupUser);
+          if (normalized !== null) out.push(normalized);
+        }
+      }
+      continue;
+    }
+    const normalized = normalizeTransferEntry(item as SoulseekTransferPayload);
+    if (normalized !== null) out.push(normalized);
+  }
+  return out;
 };
 
 const baseFilenameOf = (filename: string): string =>
@@ -364,9 +437,9 @@ export class UpgradeManager {
     this.findExistingLibraryMatch = findExistingLibraryMatch;
     this.searchPollMs = timing.searchPollMs ?? 1_500;
     this.transferPollMs = timing.transferPollMs ?? 2_000;
-    this.stallZeroBytesTimeoutMs = timing.stallZeroBytesTimeoutMs ?? 36_000;
+    this.stallZeroBytesTimeoutMs = timing.stallZeroBytesTimeoutMs ?? 30_000;
     this.stallActiveTimeoutMs = timing.stallActiveTimeoutMs ?? 45_000;
-    this.maxTransferDurationMs = timing.maxTransferDurationMs ?? 300_000;
+    this.maxTransferDurationMs = timing.maxTransferDurationMs ?? 360_000;
     this.onJobUpdated = timing.onJobUpdated;
   }
 
@@ -442,6 +515,14 @@ export class UpgradeManager {
         return;
       }
 
+      const reusedTrack = await this.tryImportExistingTransfer(req);
+      if (reusedTrack !== null) {
+        return;
+      }
+      if (this.jobs.get(req.trackId)?.status !== "searching") {
+        this.update(req.trackId, { status: "searching" });
+      }
+
       const searchResponse = await fetch(new URL("/soulseek/searches", this.acquisitionBaseUrl), {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -502,179 +583,301 @@ export class UpgradeManager {
       }
 
       const candidates = ranked.slice(0, 5);
+      type WatchedTransfer = {
+        readonly candidateIndex: number;
+        readonly codec: string;
+        readonly bitrate?: number;
+        transferId: string;
+        readonly triedTransferIds: Set<string>;
+        peer: string;
+        filename: string;
+        readonly expectedSize?: number;
+        status: string;
+        bytesTransferred: number;
+        totalBytes?: number;
+        progress?: number;
+        readonly startedAtMs: number;
+        lastByteIncreaseAtMs: number;
+        maxBytesSeen: number;
+        consecutivePollFailures: number;
+        completed: boolean;
+        terminal: boolean;
+      };
+
+      const watched: Array<WatchedTransfer> = [];
+      const activeTransferIds = new Set<string>();
+      let nextCandidateIdx = 0;
+      const poolStartedAtMs = Date.now();
+      let lastCandidateEnqueuedAtMs = poolStartedAtMs;
       let downloadedAny = false;
-      for (let candidateIdx = 0; candidateIdx < candidates.length; candidateIdx++) {
-        const candidate = candidates[candidateIdx]!;
-        let peer = candidate.result.username!;
-        let filename = candidate.result.filename!;
-        const expectedSize =
-          typeof candidate.result.size === "number" && candidate.result.size > 0
-            ? candidate.result.size
-            : undefined;
+
+      const enqueueNextCandidate = async (): Promise<WatchedTransfer | null> => {
+        while (nextCandidateIdx < candidates.length) {
+          const candidateIdx = nextCandidateIdx;
+          nextCandidateIdx += 1;
+          const candidate = candidates[candidateIdx]!;
+          const peer = candidate.result.username!;
+          const filename = candidate.result.filename!;
+          const expectedSize =
+            typeof candidate.result.size === "number" && candidate.result.size > 0
+              ? candidate.result.size
+              : undefined;
+
+          if (watched.length === 0) {
+            this.update(req.trackId, {
+              status: "downloading",
+              selectedCodec: candidate.codec,
+              ...(candidate.result.bitrate === undefined
+                ? {}
+                : { selectedBitrateKbps: candidate.result.bitrate }),
+              selectedFilename: filename.split(/[\\/]/u).at(-1) ?? filename,
+              peerUsername: peer,
+              transferStatus: "queued",
+              bytesTransferred: 0,
+              ...(expectedSize === undefined ? {} : { totalBytes: Math.round(expectedSize) }),
+              progress: 0,
+              candidateIndex: candidateIdx + 1,
+              candidateCount: candidates.length,
+            });
+          }
+
+          let transferResponse: Response;
+          try {
+            transferResponse = await fetch(
+              new URL("/soulseek/transfers", this.acquisitionBaseUrl),
+              {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ peerUsername: peer, filename }),
+                signal: AbortSignal.timeout(10_000),
+                redirect: "error",
+              },
+            );
+          } catch {
+            continue;
+          }
+          if (!transferResponse.ok) continue;
+          const transferPayload = (await transferResponse.json()) as SoulseekTransferPayload;
+          if (transferPayload.id === undefined || transferPayload.id === null) continue;
+          const transferId = String(transferPayload.id);
+          if (activeTransferIds.has(transferId)) continue;
+          activeTransferIds.add(transferId);
+
+          const initialStatus = transferPayload.status ?? transferPayload.state ?? "queued";
+          const metrics = extractTransferBytes(transferPayload, expectedSize);
+          const now = Date.now();
+          const entry: WatchedTransfer = {
+            candidateIndex: candidateIdx + 1,
+            codec: candidate.codec,
+            ...(candidate.result.bitrate === undefined
+              ? {}
+              : { bitrate: candidate.result.bitrate }),
+            transferId,
+            triedTransferIds: new Set<string>([transferId]),
+            peer: transferPayload.peer_username ?? transferPayload.peerUsername ?? peer,
+            filename: transferPayload.filename ?? filename,
+            ...(expectedSize === undefined ? {} : { expectedSize }),
+            status: initialStatus,
+            bytesTransferred: metrics.bytesTransferred,
+            ...(metrics.totalBytes === undefined ? {} : { totalBytes: metrics.totalBytes }),
+            ...(metrics.progress === undefined ? {} : { progress: metrics.progress }),
+            startedAtMs: now,
+            lastByteIncreaseAtMs: now,
+            maxBytesSeen: metrics.bytesTransferred,
+            consecutivePollFailures: 0,
+            completed: isTransferCompleted(initialStatus),
+            terminal: false,
+          };
+          watched.push(entry);
+          lastCandidateEnqueuedAtMs = now;
+          return entry;
+        }
+        return null;
+      };
+
+      const reportLeadTransfer = (): void => {
+        const active = watched.filter((w) => !w.terminal);
+        if (active.length === 0) return;
+        let lead = active[0]!;
+        for (let i = 1; i < active.length; i++) {
+          const item = active[i]!;
+          const itemProgress = item.progress ?? 0;
+          const leadProgress = lead.progress ?? 0;
+          if (itemProgress > leadProgress) {
+            lead = item;
+          } else if (itemProgress === leadProgress) {
+            if (item.bytesTransferred > lead.bytesTransferred) {
+              lead = item;
+            } else if (
+              item.bytesTransferred === lead.bytesTransferred &&
+              item.candidateIndex > lead.candidateIndex
+            ) {
+              lead = item;
+            }
+          }
+        }
         this.update(req.trackId, {
           status: "downloading",
-          selectedCodec: candidate.codec,
-          ...(candidate.result.bitrate === undefined
-            ? {}
-            : { selectedBitrateKbps: candidate.result.bitrate }),
-          selectedFilename: filename.split(/[\\/]/u).at(-1) ?? filename,
-          peerUsername: peer,
-          transferStatus: "queued",
-          bytesTransferred: 0,
-          ...(expectedSize === undefined ? {} : { totalBytes: Math.round(expectedSize) }),
-          progress: 0,
-          candidateIndex: candidateIdx + 1,
+          selectedCodec: lead.codec,
+          ...(lead.bitrate === undefined ? {} : { selectedBitrateKbps: lead.bitrate }),
+          selectedFilename: lead.filename.split(/[\\/]/u).at(-1) ?? lead.filename,
+          peerUsername: lead.peer,
+          transferStatus: lead.status,
+          bytesTransferred: lead.bytesTransferred,
+          ...(lead.totalBytes === undefined ? {} : { totalBytes: lead.totalBytes }),
+          ...(lead.progress === undefined ? {} : { progress: lead.progress }),
+          candidateIndex: lead.candidateIndex,
           candidateCount: candidates.length,
         });
+      };
 
-        const transferResponse = await fetch(
-          new URL("/soulseek/transfers", this.acquisitionBaseUrl),
-          {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ peerUsername: peer, filename }),
-            signal: AbortSignal.timeout(10_000),
-            redirect: "error",
-          },
-        );
-        if (!transferResponse.ok) continue;
-        const transferPayload = (await transferResponse.json()) as SoulseekTransferPayload;
-        if (transferPayload.id === undefined || transferPayload.id === null) continue;
+      await enqueueNextCandidate();
 
-        let activeTransferId = String(transferPayload.id);
-        const triedTransferIds = new Set<string>([activeTransferId]);
-        let completed = isTransferCompleted(transferPayload.status);
-        const startedAtMs = Date.now();
-        let lastByteIncreaseAtMs = startedAtMs;
-        let maxBytesSeen = 0;
-        let consecutivePollFailures = 0;
-
-        while (!completed) {
-          const now = Date.now();
-          if (now - startedAtMs >= this.maxTransferDurationMs) {
-            break;
-          }
-          await sleep(this.transferPollMs);
-          const statusResponse = await fetch(
-            new URL(
-              `/soulseek/transfers/${encodeURIComponent(activeTransferId)}`,
-              this.acquisitionBaseUrl,
-            ),
-            { signal: AbortSignal.timeout(8_000), redirect: "error" },
+      while (true) {
+        const readyToImport = watched.find((w) => w.completed && !w.terminal);
+        if (readyToImport !== undefined) {
+          downloadedAny = true;
+          const imported = await this.importCompletedTransfer(
+            req,
+            readyToImport.transferId,
+            readyToImport.peer,
+            readyToImport.filename,
+            readyToImport.codec,
+            readyToImport.bitrate,
           );
-          let terminalOrFailed = false;
-          if (!statusResponse.ok) {
-            consecutivePollFailures += 1;
-            if (consecutivePollFailures < 3) {
-              const elapsedSinceProgress = Date.now() - lastByteIncreaseAtMs;
-              const pollStalled =
-                maxBytesSeen === 0
-                  ? elapsedSinceProgress >= this.stallZeroBytesTimeoutMs
-                  : elapsedSinceProgress >= this.stallActiveTimeoutMs;
-              if (!pollStalled) continue;
-            }
-            terminalOrFailed = true;
-          } else {
-            consecutivePollFailures = 0;
-            const statusPayload = (await statusResponse.json()) as SoulseekTransferPayload;
-            const metrics = extractTransferBytes(statusPayload, expectedSize);
-            if (metrics.bytesTransferred > maxBytesSeen) {
-              maxBytesSeen = metrics.bytesTransferred;
-              lastByteIncreaseAtMs = Date.now();
-            }
-            this.update(req.trackId, {
-              transferStatus: statusPayload.status ?? "downloading",
-              bytesTransferred: metrics.bytesTransferred,
-              ...(metrics.totalBytes === undefined ? {} : { totalBytes: metrics.totalBytes }),
-              ...(metrics.progress === undefined ? {} : { progress: metrics.progress }),
-            });
-
-            if (isTransferCompleted(statusPayload.status)) {
-              completed = true;
-              break;
-            }
-            terminalOrFailed = isTransferTerminalFailure(statusPayload.status);
+          if (imported !== null) {
+            return;
           }
-
-          const elapsedSinceProgress = Date.now() - lastByteIncreaseAtMs;
-          const stalled =
-            maxBytesSeen === 0
-              ? elapsedSinceProgress >= this.stallZeroBytesTimeoutMs
-              : elapsedSinceProgress >= this.stallActiveTimeoutMs;
-
-          if (terminalOrFailed || stalled) {
-            // Check whether slskr auto-retried or already completed a matching transfer under a newer ID.
-            const replacement = await this.findReplacementTransfer(
-              activeTransferId,
-              triedTransferIds,
-              startedAtMs,
-              peer,
-              filename,
-            );
-            if (replacement !== null) {
-              activeTransferId = String(replacement.id);
-              triedTransferIds.add(activeTransferId);
-              consecutivePollFailures = 0;
-              peer = replacement.peer_username ?? replacement.peerUsername ?? peer;
-              filename = replacement.filename ?? filename;
-              const repMetrics = extractTransferBytes(replacement, expectedSize);
-              if (repMetrics.bytesTransferred > maxBytesSeen) {
-                maxBytesSeen = repMetrics.bytesTransferred;
-              }
-              lastByteIncreaseAtMs = Date.now();
-              this.update(req.trackId, {
-                peerUsername: peer,
-                selectedFilename: filename.split(/[\\/]/u).at(-1) ?? filename,
-                transferStatus: replacement.status ?? "downloading",
-                bytesTransferred: repMetrics.bytesTransferred,
-                ...(repMetrics.totalBytes === undefined
-                  ? {}
-                  : { totalBytes: repMetrics.totalBytes }),
-                ...(repMetrics.progress === undefined ? {} : { progress: repMetrics.progress }),
-              });
-              if (isTransferCompleted(replacement.status)) {
-                completed = true;
-                break;
-              }
-              continue;
-            }
-            break;
-          }
-        }
-
-        if (!completed) continue;
-        downloadedAny = true;
-
-        this.update(req.trackId, { status: "importing", progress: 1, transferStatus: "completed" });
-        const importResponse = await fetch(new URL("/import", this.importerBaseUrl), {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            peerUsername: peer,
-            filename,
-            title: req.title,
-            artist: req.artist,
-          }),
-          signal: AbortSignal.timeout(30_000),
-          redirect: "error",
-        });
-        if (!importResponse.ok) continue;
-        const importPayload = (await importResponse.json()) as { relativePath?: unknown };
-        if (
-          typeof importPayload.relativePath !== "string" ||
-          importPayload.relativePath.length === 0
-        ) {
+          readyToImport.terminal = true;
           continue;
         }
-        const track = await this.onImported(importPayload.relativePath, req.trackId);
-        if (track !== null) {
-          this.update(req.trackId, {
-            status: "ready",
-            selectedCodec: track.codec,
-            ...(track.bitrateKbps === undefined ? {} : { selectedBitrateKbps: track.bitrateKbps }),
-            upgradedTrack: track,
-          });
-          return;
+
+        let active = watched.filter((w) => !w.terminal);
+        const anyBytesMoving = active.some((w) => w.maxBytesSeen > 0);
+        const shouldAddBackup =
+          nextCandidateIdx < candidates.length &&
+          (active.length === 0 ||
+            (!anyBytesMoving &&
+              Date.now() - lastCandidateEnqueuedAtMs >= this.stallZeroBytesTimeoutMs));
+
+        if (shouldAddBackup) {
+          const added = await enqueueNextCandidate();
+          if (added !== null) {
+            reportLeadTransfer();
+            if (added.completed) continue;
+          }
+          active = watched.filter((w) => !w.terminal);
+        }
+
+        if (active.length === 0 && nextCandidateIdx >= candidates.length) {
+          break;
+        }
+        if (Date.now() - poolStartedAtMs >= this.maxTransferDurationMs) {
+          break;
+        }
+
+        await sleep(this.transferPollMs);
+
+        let cachedTransfersList: ReadonlyArray<SoulseekTransferPayload> | null | undefined;
+        const getTransfersList =
+          async (): Promise<ReadonlyArray<SoulseekTransferPayload> | null> => {
+            if (cachedTransfersList !== undefined) return cachedTransfersList;
+            cachedTransfersList = await this.fetchTransfersList();
+            return cachedTransfersList;
+          };
+
+        let foundCompletion = false;
+        for (const item of active) {
+          let statusResponse: Response | null = null;
+          try {
+            statusResponse = await fetch(
+              new URL(
+                `/soulseek/transfers/${encodeURIComponent(item.transferId)}`,
+                this.acquisitionBaseUrl,
+              ),
+              { signal: AbortSignal.timeout(8_000), redirect: "error" },
+            );
+          } catch {
+            statusResponse = null;
+          }
+
+          let terminalOrFailed = false;
+          if (statusResponse === null || !statusResponse.ok) {
+            item.consecutivePollFailures += 1;
+            const activeStalled =
+              item.maxBytesSeen > 0 &&
+              Date.now() - item.lastByteIncreaseAtMs >= this.stallActiveTimeoutMs;
+            if (item.consecutivePollFailures >= 3 || activeStalled) {
+              terminalOrFailed = true;
+            }
+          } else {
+            item.consecutivePollFailures = 0;
+            const statusPayload = (await statusResponse.json()) as SoulseekTransferPayload;
+            const statusText = statusPayload.status ?? statusPayload.state ?? "downloading";
+            const metrics = extractTransferBytes(statusPayload, item.expectedSize);
+            if (metrics.bytesTransferred > item.maxBytesSeen) {
+              item.maxBytesSeen = metrics.bytesTransferred;
+              item.lastByteIncreaseAtMs = Date.now();
+            }
+            item.status = statusText;
+            item.bytesTransferred = metrics.bytesTransferred;
+            if (metrics.totalBytes !== undefined) item.totalBytes = metrics.totalBytes;
+            if (metrics.progress !== undefined) item.progress = metrics.progress;
+
+            if (isTransferCompleted(statusText)) {
+              item.completed = true;
+              foundCompletion = true;
+              break;
+            }
+            const activeStalled =
+              item.maxBytesSeen > 0 &&
+              Date.now() - item.lastByteIncreaseAtMs >= this.stallActiveTimeoutMs;
+            terminalOrFailed = isTransferTerminalFailure(statusText) || activeStalled;
+          }
+
+          if (terminalOrFailed) {
+            const list = await getTransfersList();
+            const replacement =
+              list === null
+                ? null
+                : this.selectReplacementTransfer(
+                    list,
+                    item.transferId,
+                    item.triedTransferIds,
+                    item.startedAtMs,
+                    item.peer,
+                    item.filename,
+                  );
+            if (replacement !== null) {
+              item.transferId = String(replacement.id);
+              item.triedTransferIds.add(item.transferId);
+              activeTransferIds.add(item.transferId);
+              item.consecutivePollFailures = 0;
+              item.peer = replacement.peer_username ?? replacement.peerUsername ?? item.peer;
+              item.filename = replacement.filename ?? item.filename;
+              const repStatus = replacement.status ?? replacement.state ?? "downloading";
+              const repMetrics = extractTransferBytes(replacement, item.expectedSize);
+              if (repMetrics.bytesTransferred > item.maxBytesSeen) {
+                item.maxBytesSeen = repMetrics.bytesTransferred;
+              }
+              item.lastByteIncreaseAtMs = Date.now();
+              item.status = repStatus;
+              item.bytesTransferred = repMetrics.bytesTransferred;
+              if (repMetrics.totalBytes !== undefined) item.totalBytes = repMetrics.totalBytes;
+              if (repMetrics.progress !== undefined) item.progress = repMetrics.progress;
+              if (isTransferCompleted(repStatus)) {
+                item.completed = true;
+                foundCompletion = true;
+                break;
+              }
+            } else {
+              item.terminal = true;
+            }
+          }
+        }
+
+        if (!foundCompletion) {
+          reportLeadTransfer();
         }
       }
 
@@ -689,70 +892,237 @@ export class UpgradeManager {
     }
   }
 
-  private async findReplacementTransfer(
-    currentId: string,
-    triedTransferIds: ReadonlySet<string>,
-    startedAtMs: number,
-    peer: string,
-    filename: string,
-  ): Promise<SoulseekTransferPayload | null> {
+  private async fetchTransfersList(): Promise<ReadonlyArray<SoulseekTransferPayload> | null> {
     try {
       const response = await fetch(new URL("/soulseek/transfers", this.acquisitionBaseUrl), {
         signal: AbortSignal.timeout(6_000),
         redirect: "error",
       });
       if (!response.ok) return null;
-      const list = extractTransfersList(await response.json());
-      const targetPath = normalizeSlskPath(filename);
-      const targetBase = baseFilenameOf(filename);
-      const targetPeer = peer.toLowerCase();
-      const currentNumericId = /^\d+$/u.test(currentId) ? Number(currentId) : null;
-      let bestActive: SoulseekTransferPayload | null = null;
-      for (const item of list) {
-        if (item.id === undefined || item.id === null) continue;
-        const itemId = String(item.id);
-        if (itemId === currentId || triedTransferIds.has(itemId)) continue;
-        if (typeof item.filename !== "string") continue;
-
-        const itemPeer = (item.peer_username ?? item.peerUsername ?? "").toLowerCase();
-        // Require the same peer AND either exact normalized path or exact basename match so
-        // generic filenames (e.g. 01.flac) from unrelated peers are never adopted.
-        if (itemPeer !== targetPeer) continue;
-        const pathMatches =
-          normalizeSlskPath(item.filename) === targetPath ||
-          baseFilenameOf(item.filename) === targetBase;
-        if (!pathMatches) continue;
-
-        // Ignore older historical transfers created before this candidate started.
-        if (
-          currentNumericId !== null &&
-          /^\d+$/u.test(itemId) &&
-          Number(itemId) <= currentNumericId
-        ) {
-          continue;
-        }
-        const itemTs =
-          parseOptionalTimestampMs(item.updated_at) ??
-          parseOptionalTimestampMs(item.started_at) ??
-          parseOptionalTimestampMs(item.created_at);
-        if (itemTs !== null && itemTs < startedAtMs - 10_000) {
-          continue;
-        }
-
-        if (isTransferCompleted(item.status)) {
-          return item;
-        }
-        if (!isTransferTerminalFailure(item.status)) {
-          const itemBytes = item.bytes_transferred ?? item.bytesTransferred ?? 0;
-          const bestBytes = bestActive?.bytes_transferred ?? bestActive?.bytesTransferred ?? -1;
-          if (bestActive === null || itemBytes > bestBytes) {
-            bestActive = item;
-          }
-        }
-      }
-      return bestActive;
+      return extractTransfersList(await response.json());
     } catch {
       return null;
     }
+  }
+
+  private async importCompletedTransfer(
+    req: UpgradeRequest,
+    transferId: string | undefined,
+    peer: string,
+    filename: string,
+    codec: string,
+    bitrate: number | undefined,
+  ): Promise<Track | null> {
+    // Ensure AcquisitionServer has marked this peer's completed files readable before importing.
+    if (transferId !== undefined) {
+      await fetch(
+        new URL(`/soulseek/transfers/${encodeURIComponent(transferId)}`, this.acquisitionBaseUrl),
+        { signal: AbortSignal.timeout(6_000), redirect: "error" },
+      ).catch(() => {});
+    }
+
+    this.update(req.trackId, {
+      status: "importing",
+      selectedCodec: codec,
+      ...(bitrate === undefined ? {} : { selectedBitrateKbps: bitrate }),
+      selectedFilename: filename.split(/[\\/]/u).at(-1) ?? filename,
+      peerUsername: peer,
+      progress: 1,
+      transferStatus: "completed",
+    });
+
+    const importResponse = await fetch(new URL("/import", this.importerBaseUrl), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        peerUsername: peer,
+        filename,
+        title: req.title,
+        artist: req.artist,
+      }),
+      signal: AbortSignal.timeout(30_000),
+      redirect: "error",
+    }).catch(() => null);
+    if (importResponse === null || !importResponse.ok) return null;
+
+    const importPayload = (await importResponse.json().catch(() => null)) as {
+      relativePath?: unknown;
+    } | null;
+    if (
+      importPayload === null ||
+      typeof importPayload.relativePath !== "string" ||
+      importPayload.relativePath.length === 0
+    ) {
+      return null;
+    }
+
+    const track = await this.onImported(importPayload.relativePath, req.trackId);
+    if (track === null) return null;
+
+    this.update(req.trackId, {
+      status: "ready",
+      selectedCodec: track.codec,
+      ...(track.bitrateKbps === undefined ? {} : { selectedBitrateKbps: track.bitrateKbps }),
+      upgradedTrack: track,
+    });
+    return track;
+  }
+
+  private async tryImportExistingTransfer(req: UpgradeRequest): Promise<Track | null> {
+    const titleTokens = tokensOf(req.title);
+    const artistTokens = tokensOf(req.artist);
+    const hasDistinctiveTitle =
+      titleTokens.length >= 2 || titleTokens.some((token) => !/^\d+$/u.test(token));
+    if (!hasDistinctiveTitle || artistTokens.length === 0) {
+      return null;
+    }
+
+    const list = await this.fetchTransfersList();
+    if (list === null || list.length === 0) return null;
+
+    const candidates: Array<{
+      readonly item: SoulseekTransferPayload;
+      readonly peer: string;
+      readonly filename: string;
+      readonly score: number;
+      readonly codec: string;
+      readonly bitrate?: number;
+      readonly timestampMs: number;
+    }> = [];
+    const seen = new Set<string>();
+
+    for (const item of list) {
+      if (!isTransferCompleted(item.status)) continue;
+      const peer = item.peer_username ?? item.peerUsername;
+      const filename = item.filename;
+      if (!peer || !filename) continue;
+      const bytes = item.bytes_transferred ?? item.bytesTransferred ?? 0;
+      const size = typeof item.size === "number" && item.size > 0 ? item.size : undefined;
+      if (bytes <= 0 || (size !== undefined && bytes < size)) continue;
+
+      const normalizedPath = normalize(filename);
+      const artistMatches = artistTokens.filter((token) => normalizedPath.includes(token)).length;
+      if (artistMatches < Math.ceil(artistTokens.length * 0.6)) continue;
+
+      const bitrate =
+        typeof item.bitrate === "number"
+          ? item.bitrate
+          : typeof item.bitRate === "number"
+            ? item.bitRate
+            : undefined;
+      const verdict = scoreSoulseekCandidate(
+        {
+          username: peer,
+          filename,
+          ...(size === undefined ? {} : { size }),
+          ...(bitrate === undefined ? {} : { bitrate }),
+          ...(typeof item.length === "number" ? { length: item.length } : {}),
+        },
+        req.artist,
+        req.title,
+        req.durationMs,
+      );
+      if (verdict === null || (verdict.codec !== "flac" && verdict.codec !== "wav")) {
+        continue;
+      }
+
+      const key = `${peer.toLowerCase()}\0${normalizeSlskPath(filename)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const timestampMs =
+        parseOptionalTimestampMs(item.updated_at) ??
+        parseOptionalTimestampMs(item.started_at) ??
+        parseOptionalTimestampMs(item.created_at) ??
+        0;
+      candidates.push({
+        item,
+        peer,
+        filename,
+        score: verdict.score,
+        codec: verdict.codec,
+        ...(bitrate === undefined ? {} : { bitrate }),
+        timestampMs,
+      });
+    }
+
+    candidates.sort((a, b) => b.score - a.score || b.timestampMs - a.timestampMs);
+
+    for (const candidate of candidates.slice(0, 2)) {
+      const transferId =
+        candidate.item.id !== undefined && candidate.item.id !== null
+          ? String(candidate.item.id)
+          : undefined;
+      const track = await this.importCompletedTransfer(
+        req,
+        transferId,
+        candidate.peer,
+        candidate.filename,
+        candidate.codec,
+        candidate.bitrate,
+      );
+      if (track !== null) {
+        return track;
+      }
+    }
+    return null;
+  }
+
+  private selectReplacementTransfer(
+    list: ReadonlyArray<SoulseekTransferPayload>,
+    currentId: string,
+    triedTransferIds: ReadonlySet<string>,
+    startedAtMs: number,
+    peer: string,
+    filename: string,
+  ): SoulseekTransferPayload | null {
+    const targetPath = normalizeSlskPath(filename);
+    const targetBase = baseFilenameOf(filename);
+    const targetPeer = peer.toLowerCase();
+    const currentNumericId = /^\d+$/u.test(currentId) ? Number(currentId) : null;
+    let bestActive: SoulseekTransferPayload | null = null;
+    for (const item of list) {
+      if (item.id === undefined || item.id === null) continue;
+      const itemId = String(item.id);
+      if (itemId === currentId || triedTransferIds.has(itemId)) continue;
+      if (typeof item.filename !== "string") continue;
+
+      const itemPeer = (item.peer_username ?? item.peerUsername ?? "").toLowerCase();
+      // Require the same peer AND either exact normalized path or exact basename match so
+      // generic filenames (e.g. 01.flac) from unrelated peers are never adopted.
+      if (itemPeer !== targetPeer) continue;
+      const pathMatches =
+        normalizeSlskPath(item.filename) === targetPath ||
+        baseFilenameOf(item.filename) === targetBase;
+      if (!pathMatches) continue;
+
+      // Ignore older historical transfers created before this candidate started.
+      if (
+        currentNumericId !== null &&
+        /^\d+$/u.test(itemId) &&
+        Number(itemId) <= currentNumericId
+      ) {
+        continue;
+      }
+      const itemTs =
+        parseOptionalTimestampMs(item.updated_at) ??
+        parseOptionalTimestampMs(item.started_at) ??
+        parseOptionalTimestampMs(item.created_at);
+      if (itemTs !== null && itemTs < startedAtMs - 10_000) {
+        continue;
+      }
+
+      if (isTransferCompleted(item.status)) {
+        return item;
+      }
+      if (!isTransferTerminalFailure(item.status)) {
+        const itemBytes = item.bytes_transferred ?? item.bytesTransferred ?? 0;
+        const bestBytes = bestActive?.bytes_transferred ?? bestActive?.bytesTransferred ?? -1;
+        if (bestActive === null || itemBytes > bestBytes) {
+          bestActive = item;
+        }
+      }
+    }
+    return bestActive;
   }
 }

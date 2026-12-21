@@ -1,0 +1,1597 @@
+// @effect-diagnostics globalTimers:off -- coordinates post-spring visibility settling and gesture tap deduplication.
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type Animator,
+  GestureRecognizerState,
+  Image,
+  PanGestureRecognizer,
+  ScrollView,
+  ScrollViewContent,
+  TapGestureRecognizer,
+  Text,
+  View,
+} from "nitro-ui-renderer";
+import type { PlayerTab } from "../../navigation/routes.ts";
+import {
+  getGraceStore,
+  useActiveBlurredCover,
+  useGraceClock,
+  useGraceState,
+  useSleepTimer,
+} from "../../state/graceStore.ts";
+import { FavoriteHeartButton } from "../../ui/FavoriteHeartButton.tsx";
+import { M3Button } from "../../ui/M3Button.tsx";
+import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
+import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
+import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
+import {
+  M3E_MOTION,
+  type NativeViewHandle,
+  runSpring,
+  useEntranceSpring,
+} from "../../ui/Motion.ts";
+import { Pressable } from "../../ui/Pressable.tsx";
+import { RemoteImage } from "../../ui/RemoteImage.tsx";
+import { CONTENT_GUTTER, useSafeAreaInsets, useTheme, useWindowSize } from "../../ui/theme.ts";
+import {
+  areAnimatorsEnabled,
+  setBackGestureHandler,
+  showNativeMenu,
+  triggerHaptic,
+} from "../../ui/uikit.ts";
+import { buildTrackMenuActions } from "../library/libraryList.logic.ts";
+import {
+  clampUnit,
+  computeCoverSize,
+  computeHeroTransform,
+  computeProgressFraction,
+  describeRepeatMode,
+  formatCodecBadge,
+  type HeroSlotRect,
+  resolveAdjacentQueueTracks,
+  resolveCoverHorizontalCommit,
+  resolveCoverHorizontalOffset,
+  resolveExpansionSettle,
+  resolveMiniHorizontalCommit,
+  resolveMiniHorizontalOffset,
+  rubberBand,
+} from "./playerMotion.logic.ts";
+import { PlayerLyricsView, PlayerQueueList, PlayerSeekBar } from "./PlayerPanels.tsx";
+
+const MINI_INSET = 12;
+const MINI_HEIGHT = 64;
+const MINI_THUMB_SIZE = 50;
+const MINI_THUMB_PAD_LEFT = 8;
+const MINI_THUMB_PAD_TOP = 7;
+const PEEK_GAP = 20;
+
+const HERO_SPRING = { duration: 0.4, dampingRatio: 0.9 } as const;
+const SWIPE_COMMIT_SPRING = { duration: 0.32, dampingRatio: 0.92 } as const;
+const SWIPE_SNAP_SPRING = { duration: 0.28, dampingRatio: 0.86 } as const;
+
+function MiniProgressOverlay(props: { readonly durationMs: number }) {
+  const theme = useTheme();
+  const clock = useGraceClock("timeline");
+  const progress = computeProgressFraction(clock.positionMs, props.durationMs);
+  if (progress <= 0) return null;
+  const progressPercent = `${Math.round(progress * 1000) / 10}%` as `${number}%`;
+  return (
+    <>
+      <View
+        isUserInteractionEnabled={false}
+        layout={{
+          position: "absolute",
+          top: 0,
+          bottom: 0,
+          left: 0,
+          width: progressPercent,
+        }}
+        style={{
+          background: colorWithAlpha(theme.primary, theme.dark ? 0.19 : 0.15),
+        }}
+      />
+      <View
+        isUserInteractionEnabled={false}
+        layout={{
+          position: "absolute",
+          bottom: 0,
+          left: 0,
+          height: 2,
+          width: progressPercent,
+        }}
+        style={{
+          background: colorWithAlpha(theme.primary, theme.dark ? 0.78 : 0.72),
+        }}
+      />
+    </>
+  );
+}
+
+interface ExpandablePlayerProps {
+  readonly miniHidden: boolean;
+  readonly onOpaqueCoverChange?: (opaque: boolean) => void;
+  readonly onNavigateAlbum: (album: string, artist: string, seedTrackId: string) => void;
+  readonly onNavigateArtist: (artist: string) => void;
+  readonly onOpenPlaybackSettings: () => void;
+  readonly onOpenSaveMemory: (trackId: string) => void;
+}
+
+interface PlayerGeometry {
+  readonly winW: number;
+  readonly winH: number;
+  readonly miniTop: number;
+  readonly miniWidth: number;
+  readonly miniBottom: number;
+  readonly coverSize: number;
+  readonly miniSlot: HeroSlotRect;
+  readonly largeSlot: HeroSlotRect;
+  readonly isCompact: boolean;
+  readonly isUltraShort: boolean;
+}
+
+export function ExpandablePlayer(props: ExpandablePlayerProps) {
+  const store = getGraceStore();
+  const state = useGraceState();
+  const sleepMinutes = useSleepTimer();
+  const theme = useTheme();
+  const insets = useSafeAreaInsets();
+  const windowSize = useWindowSize();
+  const blurredCover = useActiveBlurredCover();
+
+  const [expanded, setExpanded] = useState(false);
+  const [tab, setTab] = useState<PlayerTab>("cover");
+
+  const overlayRootRef = useRef<NativeViewHandle | null>(null);
+  const expandedBgRef = useRef<NativeViewHandle | null>(null);
+  const expandedChromeRef = useRef<NativeViewHandle | null>(null);
+  const miniPillRef = useRef<NativeViewHandle | null>(null);
+  const heroArtStageRef = useRef<NativeViewHandle | null>(null);
+  const heroCoverFrameRef = useRef<NativeViewHandle | null>(null);
+  const prevPeekRef = useRef<NativeViewHandle | null>(null);
+  const nextPeekRef = useRef<NativeViewHandle | null>(null);
+  const tabBodyRef = useRef<NativeViewHandle | null>(null);
+
+  const progressRef = useRef(0);
+  const targetOpenRef = useRef(false);
+  const expandedRef = useRef(false);
+  const tabRef = useRef<PlayerTab>("cover");
+  const draggingAxisRef = useRef<"vertical" | "horizontal" | null>(null);
+  const scrubActiveRef = useRef(false);
+  const suppressMiniTapRef = useRef(false);
+  const suppressTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeAnimatorRef = useRef<Animator | null>(null);
+  const coverAnimatorRef = useRef<Animator | null>(null);
+  const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const peekHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const track = state.currentTrack;
+  const adjacent = useMemo(
+    () => resolveAdjacentQueueTracks(state.queue, state.queueIndex, state.repeatMode),
+    [state.queue, state.queueIndex, state.repeatMode],
+  );
+  const canNext = adjacent.nextTrack !== null;
+  const canPrevious = adjacent.prevTrack !== null;
+  const canMiniPrevious = canPrevious || track !== null;
+
+  const geom = useMemo((): PlayerGeometry => {
+    const winW = Math.max(320, windowSize.width);
+    const winH = Math.max(480, windowSize.height);
+    const miniBottom = Math.max(insets.bottom + 8, 12);
+    const miniTop = Math.max(1, winH - miniBottom - MINI_HEIGHT);
+    const miniWidth = Math.max(1, winW - MINI_INSET * 2);
+    const coverSize = computeCoverSize(winW, winH);
+    const isCompact = winH < 720;
+    const isUltraShort = winH < 520;
+    const largeLeft = Math.round((winW - coverSize) / 2);
+    const largeTop = Math.max(insets.top, 0) + 14 + 48 + (isCompact ? 4 : 8);
+    return {
+      winW,
+      winH,
+      miniTop,
+      miniWidth,
+      miniBottom,
+      coverSize,
+      miniSlot: {
+        left: MINI_INSET + MINI_THUMB_PAD_LEFT,
+        top: miniTop + MINI_THUMB_PAD_TOP,
+        size: MINI_THUMB_SIZE,
+      },
+      largeSlot: {
+        left: largeLeft,
+        top: largeTop,
+        size: coverSize,
+      },
+      isCompact,
+      isUltraShort,
+    };
+  }, [windowSize.width, windowSize.height, insets.top, insets.bottom]);
+
+  const opaqueCallbackRef = useRef(props.onOpaqueCoverChange);
+  const geomRef = useRef(geom);
+  const queueNavRef = useRef({
+    canNext,
+    canPrevious,
+    canMiniPrevious,
+    prevIndex: adjacent.prevIndex,
+  });
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- keeps native gesture recognizer closures synchronized with latest geometry and queue state
+  useLayoutEffect(() => {
+    opaqueCallbackRef.current = props.onOpaqueCoverChange;
+    geomRef.current = geom;
+    expandedRef.current = expanded;
+    tabRef.current = tab;
+    queueNavRef.current = {
+      canNext,
+      canPrevious,
+      canMiniPrevious,
+      prevIndex: adjacent.prevIndex,
+    };
+  });
+
+  const stopExpansionAnimator = useCallback(() => {
+    if (settleTimerRef.current !== null) {
+      clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+    if (activeAnimatorRef.current !== null) {
+      activeAnimatorRef.current.stopAnimation(true);
+      activeAnimatorRef.current = null;
+    }
+  }, []);
+
+  const stopCoverAnimator = useCallback(() => {
+    if (peekHideTimerRef.current !== null) {
+      clearTimeout(peekHideTimerRef.current);
+      peekHideTimerRef.current = null;
+    }
+    if (coverAnimatorRef.current !== null) {
+      coverAnimatorRef.current.stopAnimation(true);
+      coverAnimatorRef.current = null;
+    }
+  }, []);
+
+  const hidePeekCovers = useCallback(() => {
+    const prev = prevPeekRef.current;
+    if (prev) {
+      prev.opacity = 0;
+      prev.setScale(0.9, 0.9, 1);
+      prev.setHidden(true);
+    }
+    const next = nextPeekRef.current;
+    if (next) {
+      next.opacity = 0;
+      next.setScale(0.9, 0.9, 1);
+      next.setHidden(true);
+    }
+  }, []);
+
+  const applyProgress = useCallback((rawProgress: number) => {
+    const p = clampUnit(rawProgress);
+    const q = 1 - p;
+    const g = geomRef.current;
+    const y = g.miniTop * q;
+    const bg = expandedBgRef.current;
+    if (bg) {
+      bg.setTranslation(0, y, 0);
+      bg.cornerRadius = 22 * q;
+      bg.opacity = clampUnit(p * 2.5);
+    }
+    const chrome = expandedChromeRef.current;
+    if (chrome) {
+      chrome.setTranslation(0, y, 0);
+      chrome.opacity = clampUnit((p - 0.12) / 0.65);
+    }
+    const mini = miniPillRef.current;
+    if (mini) {
+      mini.setTranslation(0, -g.miniTop * p, 0);
+      mini.setScale(1 + ((MINI_INSET * 2) / g.miniWidth) * p, 1, 1);
+      mini.opacity = clampUnit(1 - p * 3.5);
+    }
+    const hero = computeHeroTransform(p, g.miniSlot, g.largeSlot);
+    const stage = heroArtStageRef.current;
+    if (stage) {
+      stage.setTranslation(hero.translateX, hero.translateY, 0);
+      stage.setScale(hero.scale, hero.scale, 1);
+    }
+    const frame = heroCoverFrameRef.current;
+    if (frame) {
+      frame.cornerRadius = hero.cornerRadius;
+    }
+  }, []);
+
+  const syncRestingVisibility = useCallback(
+    (isOpen: boolean) => {
+      const miniShouldHide = isOpen || props.miniHidden;
+      expandedBgRef.current?.setHidden(!isOpen);
+      expandedChromeRef.current?.setHidden(!isOpen);
+      miniPillRef.current?.setHidden(miniShouldHide);
+      const hideHero =
+        (!isOpen && props.miniHidden) ||
+        (isOpen && (tabRef.current !== "cover" || geomRef.current.isUltraShort));
+      heroArtStageRef.current?.setHidden(hideHero);
+      if (!isOpen) hidePeekCovers();
+      opaqueCallbackRef.current?.(isOpen);
+    },
+    [props.miniHidden, hidePeekCovers],
+  );
+
+  const animateToExpanded = useCallback(
+    (open: boolean) => {
+      stopExpansionAnimator();
+      stopCoverAnimator();
+      hidePeekCovers();
+      targetOpenRef.current = open;
+      progressRef.current = open ? 1 : 0;
+
+      // Reveal underlying screen before starting a collapse morph.
+      if (!open) {
+        opaqueCallbackRef.current?.(false);
+      }
+
+      // Ensure both participating surfaces are visible throughout the morph.
+      expandedBgRef.current?.setHidden(false);
+      expandedChromeRef.current?.setHidden(false);
+      if (!props.miniHidden || !open) {
+        miniPillRef.current?.setHidden(false);
+      }
+      if (!geomRef.current.isUltraShort) {
+        heroArtStageRef.current?.setHidden(false);
+      }
+
+      if (!open) {
+        setTab("cover");
+      }
+      setExpanded(open);
+
+      const anchorView = expandedBgRef.current ?? heroArtStageRef.current ?? miniPillRef.current;
+      if (!anchorView || !areAnimatorsEnabled()) {
+        applyProgress(open ? 1 : 0);
+        syncRestingVisibility(open);
+        return;
+      }
+
+      activeAnimatorRef.current = runSpring(
+        anchorView,
+        () => {
+          applyProgress(open ? 1 : 0);
+        },
+        HERO_SPRING,
+      );
+      settleTimerRef.current = setTimeout(() => {
+        settleTimerRef.current = null;
+        activeAnimatorRef.current = null;
+        if (draggingAxisRef.current === null && targetOpenRef.current === open) {
+          syncRestingVisibility(open);
+        }
+      }, 420);
+    },
+    [
+      stopExpansionAnimator,
+      stopCoverAnimator,
+      hidePeekCovers,
+      props.miniHidden,
+      applyProgress,
+      syncRestingVisibility,
+    ],
+  );
+
+  const switchTrackDirection = useCallback(
+    (direction: "next" | "previous") => {
+      triggerHaptic("selection");
+      if (direction === "next") {
+        store.next();
+      } else {
+        const { prevIndex } = queueNavRef.current;
+        if (prevIndex !== null) {
+          store.jumpToQueueIndex(prevIndex);
+        } else {
+          store.previous();
+        }
+      }
+    },
+    [store],
+  );
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- snaps native hero transforms and resting visibility on geometry, tab, or track presence changes
+  useLayoutEffect(() => {
+    if (!track) {
+      stopExpansionAnimator();
+      stopCoverAnimator();
+      targetOpenRef.current = false;
+      progressRef.current = 0;
+      if (expandedRef.current) setExpanded(false);
+      if (tabRef.current !== "cover") setTab("cover");
+      return;
+    }
+    if (draggingAxisRef.current !== null || activeAnimatorRef.current !== null) {
+      // Only update hero visibility if tab switched while expanded.
+      if (targetOpenRef.current) {
+        heroArtStageRef.current?.setHidden(tab !== "cover" || geom.isUltraShort);
+      }
+      return;
+    }
+    const isOpen = targetOpenRef.current;
+    applyProgress(isOpen ? 1 : 0);
+    syncRestingVisibility(isOpen);
+  }, [
+    track?.id,
+    geom,
+    tab,
+    props.miniHidden,
+    applyProgress,
+    syncRestingVisibility,
+    stopExpansionAnimator,
+    stopCoverAnimator,
+  ]);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- keeps adjacent peek covers hidden and pre-scaled until horizontal cover swipe starts
+  useLayoutEffect(() => {
+    if (draggingAxisRef.current !== "horizontal") {
+      hidePeekCovers();
+    }
+  }, [adjacent.prevTrack?.id, adjacent.nextTrack?.id, expanded, tab, hidePeekCovers]);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- integrates Android predictive back and system back presses with expanded player collapse
+  useEffect(() => {
+    if (!track || !expanded) {
+      setBackGestureHandler(false);
+      return;
+    }
+    setBackGestureHandler(true, (phase, backProgress) => {
+      if (tabRef.current !== "cover") {
+        if (phase === "commit") {
+          triggerHaptic("selection");
+          setTab("cover");
+        }
+        return;
+      }
+      if (phase === "progress") {
+        stopExpansionAnimator();
+        opaqueCallbackRef.current?.(false);
+        miniPillRef.current?.setHidden(false);
+        const previewProgress = clampUnit(1 - backProgress * 0.25);
+        progressRef.current = previewProgress;
+        applyProgress(previewProgress);
+      } else if (phase === "commit") {
+        animateToExpanded(false);
+      } else if (phase === "cancel") {
+        animateToExpanded(true);
+      }
+    });
+    return () => {
+      setBackGestureHandler(false);
+    };
+  }, [track, expanded, stopExpansionAnimator, applyProgress, animateToExpanded]);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- clears pending native timers and animators on unmount
+  useEffect(() => {
+    return () => {
+      stopExpansionAnimator();
+      stopCoverAnimator();
+      if (suppressTapTimerRef.current !== null) {
+        clearTimeout(suppressTapTimerRef.current);
+        suppressTapTimerRef.current = null;
+      }
+      setBackGestureHandler(false);
+    };
+  }, [stopExpansionAnimator, stopCoverAnimator]);
+
+  useEntranceSpring(tabBodyRef, {
+    triggerKey: tab,
+    fromY: 14,
+    fromScale: 0.985,
+    duration: M3E_MOTION.fastSpatial.duration,
+    dampingRatio: M3E_MOTION.fastSpatial.dampingRatio,
+  });
+
+  // Mini player gestures: vertical swipe up morphs 1:1 into Now Playing; horizontal swipe switches track with OG rubber-band.
+  const miniPanRecognizers = useMemo(() => {
+    const pan = new PanGestureRecognizer();
+    pan.gestureRecognizerShouldBegin = () => !expandedRef.current;
+    pan.onPan = (recognizer, view) => {
+      const refView = overlayRootRef.current ?? view;
+      const t = recognizer.translation(refView);
+      const g = geomRef.current;
+
+      if (recognizer.state === GestureRecognizerState.Began) {
+        stopExpansionAnimator();
+        stopCoverAnimator();
+        if (Math.abs(t.y) >= Math.abs(t.x)) {
+          draggingAxisRef.current = "vertical";
+          expandedBgRef.current?.setHidden(false);
+          expandedChromeRef.current?.setHidden(false);
+          heroArtStageRef.current?.setHidden(false);
+        } else {
+          draggingAxisRef.current = "horizontal";
+        }
+      }
+
+      const axis = draggingAxisRef.current;
+      if (
+        recognizer.state === GestureRecognizerState.Began ||
+        recognizer.state === GestureRecognizerState.Changed
+      ) {
+        if (axis === "vertical") {
+          const nextP = clampUnit(-t.y / g.miniTop);
+          progressRef.current = nextP;
+          applyProgress(nextP);
+        } else if (axis === "horizontal") {
+          const { canNext: allowNext, canMiniPrevious: allowPrev } = queueNavRef.current;
+          const offset = resolveMiniHorizontalOffset(t.x, allowNext, allowPrev);
+          miniPillRef.current?.setTranslation(offset, 0, 0);
+          const heroZero = computeHeroTransform(0, g.miniSlot, g.largeSlot);
+          heroArtStageRef.current?.setTranslation(
+            heroZero.translateX + offset,
+            heroZero.translateY,
+            0,
+          );
+        }
+        return;
+      }
+
+      if (
+        recognizer.state === GestureRecognizerState.Ended ||
+        recognizer.state === GestureRecognizerState.Cancelled ||
+        recognizer.state === GestureRecognizerState.Failed
+      ) {
+        suppressMiniTapRef.current = true;
+        if (suppressTapTimerRef.current !== null) clearTimeout(suppressTapTimerRef.current);
+        suppressTapTimerRef.current = setTimeout(() => {
+          suppressMiniTapRef.current = false;
+          suppressTapTimerRef.current = null;
+        }, 140);
+        draggingAxisRef.current = null;
+        const cancelled = recognizer.state !== GestureRecognizerState.Ended;
+        const v = recognizer.velocity(refView);
+
+        if (axis === "vertical") {
+          const { open } = cancelled
+            ? { open: false }
+            : resolveExpansionSettle(progressRef.current, v.y, false, t.y);
+          if (open) triggerHaptic("selection");
+          animateToExpanded(open);
+        } else if (axis === "horizontal") {
+          const { canNext: allowNext, canMiniPrevious: allowPrev } = queueNavRef.current;
+          const action = cancelled
+            ? "none"
+            : resolveMiniHorizontalCommit(t.x, v.x, allowNext, allowPrev);
+          if (action !== "none") {
+            switchTrackDirection(action);
+          }
+          const heroZero = computeHeroTransform(0, g.miniSlot, g.largeSlot);
+          const mini = miniPillRef.current;
+          if (mini) {
+            coverAnimatorRef.current = runSpring(
+              mini,
+              () => {
+                mini.setTranslation(0, 0, 0);
+                heroArtStageRef.current?.setTranslation(
+                  heroZero.translateX,
+                  heroZero.translateY,
+                  0,
+                );
+              },
+              SWIPE_SNAP_SPRING,
+            );
+          }
+        }
+      }
+    };
+    return [pan];
+  }, [
+    stopExpansionAnimator,
+    stopCoverAnimator,
+    applyProgress,
+    animateToExpanded,
+    switchTrackDirection,
+  ]);
+
+  const miniTapRecognizers = useMemo(() => {
+    const tap = new TapGestureRecognizer();
+    tap.onTap = () => {
+      if (suppressMiniTapRef.current) return;
+      if (!expandedRef.current) {
+        triggerHaptic("selection");
+        animateToExpanded(true);
+      }
+    };
+    return [tap];
+  }, [animateToExpanded]);
+
+  // Expanded artwork gestures: horizontal cover carousel with peeking prev/next covers, OR vertical minimize / swipe-up to queue.
+  const coverPanRecognizers = useMemo(() => {
+    const pan = new PanGestureRecognizer();
+    pan.gestureRecognizerShouldBegin = () => expandedRef.current && tabRef.current === "cover";
+    pan.onPan = (recognizer, view) => {
+      const refView = overlayRootRef.current ?? view;
+      const t = recognizer.translation(refView);
+      const g = geomRef.current;
+
+      if (recognizer.state === GestureRecognizerState.Began) {
+        stopExpansionAnimator();
+        stopCoverAnimator();
+        if (Math.abs(t.x) > Math.abs(t.y)) {
+          draggingAxisRef.current = "horizontal";
+        } else {
+          draggingAxisRef.current = "vertical";
+          hidePeekCovers();
+        }
+      }
+
+      const axis = draggingAxisRef.current;
+      if (
+        recognizer.state === GestureRecognizerState.Began ||
+        recognizer.state === GestureRecognizerState.Changed
+      ) {
+        if (axis === "horizontal") {
+          const { canNext: allowNext, canPrevious: allowPrev } = queueNavRef.current;
+          const swipe = resolveCoverHorizontalOffset(t.x, g.coverSize, allowNext, allowPrev);
+          heroArtStageRef.current?.setTranslation(swipe.offset, 0, 0);
+          const peekScale = 0.9 + 0.1 * swipe.reveal;
+          const peekOpacity = 0.55 + 0.45 * swipe.reveal;
+          if (swipe.dir === "prev" && prevPeekRef.current) {
+            prevPeekRef.current.setHidden(false);
+            prevPeekRef.current.opacity = peekOpacity;
+            prevPeekRef.current.setScale(peekScale, peekScale, 1);
+            nextPeekRef.current?.setHidden(true);
+          } else if (swipe.dir === "next" && nextPeekRef.current) {
+            nextPeekRef.current.setHidden(false);
+            nextPeekRef.current.opacity = peekOpacity;
+            nextPeekRef.current.setScale(peekScale, peekScale, 1);
+            prevPeekRef.current?.setHidden(true);
+          } else {
+            hidePeekCovers();
+          }
+        } else if (axis === "vertical") {
+          if (t.y >= 0) {
+            opaqueCallbackRef.current?.(false);
+            miniPillRef.current?.setHidden(false);
+            const nextP = clampUnit(1 - t.y / g.miniTop);
+            progressRef.current = nextP;
+            applyProgress(nextP);
+          } else {
+            progressRef.current = 1;
+            const tug = rubberBand(t.y, 26);
+            expandedChromeRef.current?.setTranslation(0, tug, 0);
+            heroArtStageRef.current?.setTranslation(0, tug, 0);
+          }
+        }
+        return;
+      }
+
+      if (
+        recognizer.state === GestureRecognizerState.Ended ||
+        recognizer.state === GestureRecognizerState.Cancelled ||
+        recognizer.state === GestureRecognizerState.Failed
+      ) {
+        draggingAxisRef.current = null;
+        const cancelled = recognizer.state !== GestureRecognizerState.Ended;
+        const v = recognizer.velocity(refView);
+
+        if (axis === "horizontal") {
+          const { canNext: allowNext, canPrevious: allowPrev } = queueNavRef.current;
+          const result = cancelled
+            ? { action: "none" as const, settleStart: 0 }
+            : resolveCoverHorizontalCommit(t.x, v.x, g.coverSize, allowNext, allowPrev);
+
+          const stage = heroArtStageRef.current;
+          if (result.action !== "none" && stage) {
+            hidePeekCovers();
+            // Position the newly-active center cover at the exact spot the peeking cover occupied,
+            // then spring continuously to center with zero jump.
+            stage.setTranslation(result.settleStart, 0, 0);
+            switchTrackDirection(result.action);
+            coverAnimatorRef.current = runSpring(
+              stage,
+              () => {
+                stage.setTranslation(0, 0, 0);
+              },
+              SWIPE_COMMIT_SPRING,
+            );
+          } else if (stage) {
+            coverAnimatorRef.current = runSpring(
+              stage,
+              () => {
+                stage.setTranslation(0, 0, 0);
+                if (prevPeekRef.current) {
+                  prevPeekRef.current.opacity = 0;
+                  prevPeekRef.current.setScale(0.9, 0.9, 1);
+                }
+                if (nextPeekRef.current) {
+                  nextPeekRef.current.opacity = 0;
+                  nextPeekRef.current.setScale(0.9, 0.9, 1);
+                }
+              },
+              SWIPE_SNAP_SPRING,
+            );
+            peekHideTimerRef.current = setTimeout(() => {
+              peekHideTimerRef.current = null;
+              if (draggingAxisRef.current === null) hidePeekCovers();
+            }, 300);
+          }
+        } else if (axis === "vertical") {
+          const { open, openQueue } = cancelled
+            ? { open: true, openQueue: false }
+            : resolveExpansionSettle(progressRef.current, v.y, true, t.y);
+          if (openQueue) {
+            triggerHaptic("selection");
+            animateToExpanded(true);
+            setTab("queue");
+          } else {
+            if (!open) triggerHaptic("selection");
+            animateToExpanded(open);
+          }
+        }
+      }
+    };
+    return [pan];
+  }, [
+    stopExpansionAnimator,
+    stopCoverAnimator,
+    hidePeekCovers,
+    applyProgress,
+    animateToExpanded,
+    switchTrackDirection,
+  ]);
+
+  // Vertical minimize / swipe-up-to-queue anywhere on the expanded Cover chrome (skipped while scrubbing the waveform).
+  const expandedVerticalPanRecognizers = useMemo(() => {
+    const pan = new PanGestureRecognizer();
+    pan.gestureRecognizerShouldBegin = (recognizer, view) => {
+      if (!expandedRef.current || tabRef.current !== "cover") return false;
+      if (scrubActiveRef.current || draggingAxisRef.current !== null) return false;
+      const refView = overlayRootRef.current ?? view;
+      const t = recognizer.translation(refView);
+      return Math.abs(t.y) > Math.abs(t.x) * 1.15;
+    };
+    pan.onPan = (recognizer, view) => {
+      const refView = overlayRootRef.current ?? view;
+      const t = recognizer.translation(refView);
+      const g = geomRef.current;
+
+      if (recognizer.state === GestureRecognizerState.Began) {
+        stopExpansionAnimator();
+        stopCoverAnimator();
+        hidePeekCovers();
+        draggingAxisRef.current = "vertical";
+      }
+
+      if (
+        recognizer.state === GestureRecognizerState.Began ||
+        recognizer.state === GestureRecognizerState.Changed
+      ) {
+        if (draggingAxisRef.current !== "vertical") return;
+        if (t.y >= 0) {
+          opaqueCallbackRef.current?.(false);
+          miniPillRef.current?.setHidden(false);
+          const nextP = clampUnit(1 - t.y / g.miniTop);
+          progressRef.current = nextP;
+          applyProgress(nextP);
+        } else {
+          progressRef.current = 1;
+          const tug = rubberBand(t.y, 26);
+          expandedChromeRef.current?.setTranslation(0, tug, 0);
+          heroArtStageRef.current?.setTranslation(0, tug, 0);
+        }
+        return;
+      }
+
+      if (
+        recognizer.state === GestureRecognizerState.Ended ||
+        recognizer.state === GestureRecognizerState.Cancelled ||
+        recognizer.state === GestureRecognizerState.Failed
+      ) {
+        if (draggingAxisRef.current !== "vertical") return;
+        draggingAxisRef.current = null;
+        const cancelled = recognizer.state !== GestureRecognizerState.Ended;
+        const v = recognizer.velocity(refView);
+        const { open, openQueue } = cancelled
+          ? { open: true, openQueue: false }
+          : resolveExpansionSettle(progressRef.current, v.y, true, t.y);
+        if (openQueue) {
+          triggerHaptic("selection");
+          animateToExpanded(true);
+          setTab("queue");
+        } else {
+          if (!open) triggerHaptic("selection");
+          animateToExpanded(open);
+        }
+      }
+    };
+    return [pan];
+  }, [stopExpansionAnimator, stopCoverAnimator, hidePeekCovers, applyProgress, animateToExpanded]);
+
+  // Swipe down on the Queue/Lyrics mini header returns to the Cover view.
+  const subHeaderPanRecognizers = useMemo(() => {
+    const pan = new PanGestureRecognizer();
+    pan.gestureRecognizerShouldBegin = (recognizer, view) => {
+      if (!expandedRef.current || tabRef.current === "cover") return false;
+      const refView = overlayRootRef.current ?? view;
+      const t = recognizer.translation(refView);
+      return t.y > 0 && Math.abs(t.y) > Math.abs(t.x);
+    };
+    pan.onPan = (recognizer, view) => {
+      const refView = overlayRootRef.current ?? view;
+      const t = recognizer.translation(refView);
+      if (recognizer.state === GestureRecognizerState.Ended) {
+        const v = recognizer.velocity(refView);
+        if (t.y > 44 || v.y > 500) {
+          triggerHaptic("selection");
+          setTab("cover");
+        }
+      }
+    };
+    return [pan];
+  }, []);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- loads lyrics document when switching to Lyrics view or changing tracks
+  useEffect(() => {
+    if (expanded && tab === "lyrics" && track) {
+      void store.loadLyricsForTrack(track);
+    }
+  }, [expanded, tab, store, track]);
+
+  if (!track) return null;
+
+  const authHeader = store.api.getAuthHeader();
+  const coverUrl = store.getTrackCoverUrl(track, 1024);
+  const prevCoverUrl = adjacent.prevTrack ? store.getTrackCoverUrl(adjacent.prevTrack, 1024) : null;
+  const nextCoverUrl = adjacent.nextTrack ? store.getTrackCoverUrl(adjacent.nextTrack, 1024) : null;
+  const durationMs = state.audio.durationMs > 0 ? state.audio.durationMs : track.durationMs;
+  const isFavorite = state.favoriteIds.has(track.id);
+  const isPinned = state.pinnedTrackIds.has(track.id);
+  const codecBadge = formatCodecBadge(track);
+  const upcoming = state.queue.slice(state.queueIndex + 1);
+  const bottomPadding = Math.max(insets.bottom + 10, 16);
+
+  const navigateAfterCollapse = (fn: () => void) => {
+    animateToExpanded(false);
+    setTimeout(fn, 60);
+  };
+
+  const openTrackMenu = () => {
+    const actions = buildTrackMenuActions({
+      isFavorite,
+      isPinned,
+      hasAlbum: track.album.trim().length > 0,
+      hasArtist: track.artist.trim().length > 0,
+    });
+    showNativeMenu(track.title, actions, (actionId) => {
+      if (actionId === "favorite") void store.toggleFavorite(track.id);
+      else if (actionId === "pin") void store.togglePinTrack(track);
+      else if (actionId === "radio") void store.startSonicRadio(track);
+      else if (actionId === "memory") props.onOpenSaveMemory(track.id);
+      else if (actionId === "album") {
+        navigateAfterCollapse(() => props.onNavigateAlbum(track.album, track.artist, track.id));
+      } else if (actionId === "artist") {
+        navigateAfterCollapse(() => props.onNavigateArtist(track.artist));
+      }
+    });
+  };
+
+  const titleFontSize = geom.isCompact || track.title.length > 16 ? 21 : 28;
+  const transportHeight = geom.isCompact ? 62 : 74;
+  const skipWidth = geom.isCompact ? 56 : 68;
+  const glassBorder = colorWithAlpha("#FFFFFF", theme.dark ? 0.16 : 0.68);
+  const primaryGlassBorder = colorWithAlpha("#FFFFFF", theme.dark ? 0.24 : 0.78);
+  const coverBorderColor = colorWithAlpha(theme.foreground, theme.dark ? 0.12 : 0.14);
+
+  const coverBody = (
+    <>
+      {geom.isUltraShort ? (
+        <View layout={{ alignItems: "center", width: "100%" }}>
+          <RemoteImage
+            url={coverUrl}
+            authHeader={authHeader}
+            album={track.album}
+            artist={track.artist}
+            title={track.title}
+            size={geom.coverSize}
+            cornerRadius={22}
+            borderColor={coverBorderColor}
+          />
+        </View>
+      ) : (
+        <View
+          isUserInteractionEnabled={false}
+          layout={{ width: geom.coverSize, height: geom.coverSize }}
+        />
+      )}
+
+      <View
+        layout={{
+          width: "100%",
+          flexDirection: "row",
+          alignItems: "center",
+          paddingHorizontal: 6,
+          gap: 0,
+        }}
+      >
+        <Pressable
+          disabled={!track.artist.trim()}
+          onPress={() => {
+            triggerHaptic("selection");
+            navigateAfterCollapse(() => props.onNavigateArtist(track.artist));
+          }}
+          layout={{
+            flex: 1,
+            minHeight: 52,
+            justifyContent: "center",
+            gap: 2,
+            paddingRight: 4,
+          }}
+          style={{ cornerRadius: 12 }}
+        >
+          <Text
+            fontSize={titleFontSize}
+            fontWeight="bold"
+            color={theme.foreground}
+            numberOfLines={2}
+          >
+            {track.title}
+          </Text>
+          <Text fontSize={15} color={theme.muted} numberOfLines={1}>
+            {track.artist}
+          </Text>
+        </Pressable>
+        <FavoriteHeartButton
+          favorite={isFavorite}
+          label={isFavorite ? "Remove from favorites" : "Add to favorites"}
+          onPress={() => {
+            triggerHaptic("impact");
+            void store.toggleFavorite(track.id);
+          }}
+        />
+        <M3Button
+          variant="icon"
+          icon="lyrics"
+          contentDescription="Lyrics"
+          onPress={() => {
+            triggerHaptic("selection");
+            setTab("lyrics");
+          }}
+        />
+        <M3Button
+          variant="icon"
+          icon="more_horiz"
+          contentDescription="Track options"
+          onPress={openTrackMenu}
+        />
+      </View>
+
+      <View layout={{ width: "100%", paddingHorizontal: 6 }}>
+        <PlayerSeekBar
+          trackId={track.id}
+          durationMs={durationMs}
+          codecBadge={codecBadge}
+          error={state.audio.error}
+          onScrubActiveChange={(active) => {
+            scrubActiveRef.current = active;
+          }}
+        />
+      </View>
+
+      <View
+        layout={{
+          width: "100%",
+          flexDirection: "row",
+          alignItems: "center",
+          paddingHorizontal: 6,
+          height: transportHeight,
+          gap: geom.isCompact ? 4 : 6,
+        }}
+      >
+        <View layout={{ alignItems: "center" }}>
+          <M3Button
+            variant="icon"
+            icon="shuffle"
+            checked={state.shuffle}
+            checkable
+            contentDescription={state.shuffle ? "Shuffle on" : "Shuffle off"}
+            onPress={() => {
+              triggerHaptic("selection");
+              store.toggleShuffle();
+            }}
+          />
+          <View
+            isUserInteractionEnabled={false}
+            layout={{ width: 5, height: 5 }}
+            style={{
+              background: state.shuffle ? theme.primary : undefined,
+              cornerRadius: 3,
+              opacity: state.shuffle ? 1 : 0,
+            }}
+          />
+        </View>
+
+        <View
+          layout={{
+            flex: 1,
+            flexDirection: "row",
+            alignItems: "center",
+            height: transportHeight,
+            gap: geom.isCompact ? 6 : 8,
+          }}
+        >
+          <View
+            layout={{
+              width: skipWidth,
+              height: transportHeight,
+              overflow: "hidden",
+              borderWidth: 1,
+            }}
+            style={{
+              background: colorWithAlpha(theme.secondaryContainer, theme.dark ? 0.68 : 0.84),
+              cornerRadius: Math.round(transportHeight / 2),
+              borderColor: glassBorder,
+            }}
+          >
+            <M3Button
+              variant="icon"
+              icon="skip_previous"
+              iconSize={geom.isCompact ? 26 : 28}
+              contentDescription="Previous track"
+              onPress={() => {
+                triggerHaptic("selection");
+                store.previous();
+              }}
+              layout={{ width: "100%", height: "100%" }}
+            />
+          </View>
+
+          <View
+            layout={{
+              flex: 1,
+              height: transportHeight,
+              overflow: "hidden",
+              alignItems: "center",
+              justifyContent: "center",
+              borderWidth: 1,
+            }}
+            style={{
+              background: colorWithAlpha(theme.primaryContainer, theme.dark ? 0.84 : 0.94),
+              cornerRadius: 22,
+              borderColor: primaryGlassBorder,
+            }}
+          >
+            {state.audio.isBuffering ? (
+              <Pressable
+                onPress={() => {
+                  triggerHaptic("impact");
+                  store.togglePlayPause();
+                }}
+                layout={{
+                  width: "100%",
+                  height: "100%",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <M3LoadingIndicator size={34} contentDescription="Buffering, tap to pause" />
+              </Pressable>
+            ) : (
+              <M3Button
+                variant="icon"
+                icon={state.audio.isPlaying ? "pause" : "play_arrow"}
+                iconSize={geom.isCompact ? 32 : 36}
+                contentDescription={state.audio.isPlaying ? "Pause" : "Play"}
+                onPress={() => {
+                  triggerHaptic("impact");
+                  store.togglePlayPause();
+                }}
+                layout={{ width: "100%", height: "100%" }}
+              />
+            )}
+          </View>
+
+          <View
+            layout={{
+              width: skipWidth,
+              height: transportHeight,
+              overflow: "hidden",
+              borderWidth: 1,
+            }}
+            style={{
+              background: colorWithAlpha(theme.secondaryContainer, theme.dark ? 0.68 : 0.84),
+              cornerRadius: Math.round(transportHeight / 2),
+              borderColor: glassBorder,
+            }}
+          >
+            <M3Button
+              variant="icon"
+              icon="skip_next"
+              iconSize={geom.isCompact ? 26 : 28}
+              enabled={canNext}
+              contentDescription="Next track"
+              onPress={() => {
+                triggerHaptic("selection");
+                store.next();
+              }}
+              layout={{ width: "100%", height: "100%" }}
+            />
+          </View>
+        </View>
+
+        <View layout={{ alignItems: "center" }}>
+          <M3Button
+            variant="icon"
+            icon={state.repeatMode === "one" ? "repeat_one" : "repeat"}
+            checked={state.repeatMode !== "off"}
+            checkable
+            contentDescription={describeRepeatMode(state.repeatMode)}
+            onPress={() => {
+              triggerHaptic("selection");
+              store.cycleRepeatMode();
+            }}
+          />
+          <View
+            isUserInteractionEnabled={false}
+            layout={{ width: 5, height: 5 }}
+            style={{
+              background: state.repeatMode !== "off" ? theme.primary : undefined,
+              cornerRadius: 3,
+              opacity: state.repeatMode !== "off" ? 1 : 0,
+            }}
+          />
+        </View>
+      </View>
+
+      <Pressable
+        onPress={() => {
+          triggerHaptic("selection");
+          setTab("queue");
+        }}
+        layout={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          minHeight: 48,
+          paddingHorizontal: 22,
+          gap: 6,
+          maxWidth: "100%",
+        }}
+        style={{ cornerRadius: 24 }}
+      >
+        <MaterialIcon name="keyboard_arrow_up" size={20} color={theme.muted} />
+        <Text fontSize={14} fontWeight="semibold" color={theme.muted} numberOfLines={1}>
+          {upcoming.length > 0 ? `Up next · ${upcoming[0]!.title}` : "Up next"}
+        </Text>
+      </Pressable>
+    </>
+  );
+
+  const peekStride = geom.coverSize + PEEK_GAP;
+
+  return (
+    <View
+      ref={overlayRootRef}
+      layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+    >
+      {/* Layer 1: Full-bleed edge-to-edge Now Playing backdrop + blurred artwork haze */}
+      <View
+        ref={expandedBgRef}
+        isUserInteractionEnabled={expanded}
+        layout={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          overflow: "hidden",
+        }}
+        style={{ background: theme.screen }}
+      >
+        {blurredCover ? (
+          <Image
+            image={blurredCover}
+            resizeMode="cover"
+            isUserInteractionEnabled={false}
+            layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+            style={{ opacity: theme.dark ? 0.26 : 0.16 }}
+          />
+        ) : null}
+      </View>
+
+      {/* Layer 2: Expanded Now Playing chrome (top bar, title, waveform, transport, Up next / Lyrics) */}
+      <View
+        ref={expandedChromeRef}
+        isUserInteractionEnabled={expanded}
+        gestureRecognizers={
+          expanded && tab === "cover" ? expandedVerticalPanRecognizers : undefined
+        }
+        layout={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          paddingTop: Math.max(insets.top, 0) + 14,
+          paddingBottom: bottomPadding,
+        }}
+      >
+        {tab === "cover" ? (
+          <View
+            layout={{
+              flexDirection: "row",
+              alignItems: "center",
+              paddingHorizontal: 8,
+              height: 48,
+              gap: 4,
+            }}
+          >
+            <M3Button
+              variant="icon"
+              icon="keyboard_arrow_down"
+              contentDescription="Minimize player"
+              onPress={() => {
+                triggerHaptic("selection");
+                animateToExpanded(false);
+              }}
+            />
+            <Pressable
+              disabled={!track.album.trim()}
+              onPress={() => {
+                triggerHaptic("selection");
+                navigateAfterCollapse(() =>
+                  props.onNavigateAlbum(track.album, track.artist, track.id),
+                );
+              }}
+              layout={{
+                flex: 1,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                minHeight: 48,
+                paddingHorizontal: 8,
+                gap: 7,
+              }}
+              style={{ cornerRadius: 16 }}
+            >
+              <MaterialIcon name="album" size={17} color={theme.muted} />
+              <Text fontSize={14} fontWeight="semibold" color={theme.foreground} numberOfLines={1}>
+                {track.album || "Now playing"}
+              </Text>
+            </Pressable>
+            <View
+              layout={{ width: 48, height: 48, alignItems: "center", justifyContent: "center" }}
+            >
+              <M3Button
+                variant="icon"
+                icon="headphones"
+                contentDescription="Playback settings"
+                onPress={() => {
+                  triggerHaptic("selection");
+                  props.onOpenPlaybackSettings();
+                }}
+              />
+              {sleepMinutes !== 0 ? (
+                <View
+                  isUserInteractionEnabled={false}
+                  layout={{ position: "absolute", top: 10, right: 10, width: 6, height: 6 }}
+                  style={{ background: theme.primary, cornerRadius: 3 }}
+                />
+              ) : null}
+            </View>
+          </View>
+        ) : (
+          <View gestureRecognizers={subHeaderPanRecognizers}>
+            <View
+              layout={{
+                flexDirection: "row",
+                alignItems: "center",
+                paddingHorizontal: 8,
+                paddingBottom: 6,
+                minHeight: 56,
+                gap: 4,
+              }}
+            >
+              <M3Button
+                variant="icon"
+                icon="keyboard_arrow_down"
+                contentDescription="Back to cover"
+                onPress={() => {
+                  triggerHaptic("selection");
+                  setTab("cover");
+                }}
+              />
+              <Pressable
+                onPress={() => {
+                  triggerHaptic("selection");
+                  setTab("cover");
+                }}
+                layout={{
+                  flex: 1,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 10,
+                  minHeight: 48,
+                  paddingRight: 4,
+                }}
+                style={{ cornerRadius: 14 }}
+              >
+                <RemoteImage
+                  url={store.getTrackCoverUrl(track, 128)}
+                  authHeader={authHeader}
+                  album={track.album}
+                  artist={track.artist}
+                  title={track.title}
+                  size={42}
+                  cornerRadius={9}
+                />
+                <View layout={{ flex: 1, gap: 1 }}>
+                  <Text fontSize={15} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
+                    {track.title}
+                  </Text>
+                  <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                    {track.artist}
+                  </Text>
+                </View>
+              </Pressable>
+              <M3Button
+                variant="icon"
+                icon={tab === "lyrics" ? "playlist_play" : "lyrics"}
+                contentDescription={tab === "lyrics" ? "Open queue" : "Open lyrics"}
+                onPress={() => {
+                  triggerHaptic("selection");
+                  setTab(tab === "lyrics" ? "queue" : "lyrics");
+                }}
+              />
+              <M3Button
+                variant="icon"
+                icon={state.audio.isPlaying ? "pause" : "play_arrow"}
+                iconSize={26}
+                contentDescription={state.audio.isPlaying ? "Pause" : "Play"}
+                onPress={() => {
+                  triggerHaptic("impact");
+                  store.togglePlayPause();
+                }}
+              />
+            </View>
+            <View
+              layout={{ height: 1, marginHorizontal: CONTENT_GUTTER }}
+              style={{ background: theme.separator }}
+            />
+          </View>
+        )}
+
+        <View ref={tabBodyRef} layout={{ flex: 1 }}>
+          {tab === "cover" ? (
+            geom.isUltraShort ? (
+              <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator={false}>
+                <ScrollViewContent
+                  layout={{
+                    paddingHorizontal: 14,
+                    paddingTop: 6,
+                    paddingBottom: 6,
+                    gap: 10,
+                    alignItems: "center",
+                  }}
+                >
+                  {coverBody}
+                </ScrollViewContent>
+              </ScrollView>
+            ) : (
+              <View
+                layout={{
+                  flex: 1,
+                  paddingHorizontal: 14,
+                  paddingTop: geom.isCompact ? 4 : 8,
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                }}
+              >
+                {coverBody}
+              </View>
+            )
+          ) : tab === "queue" ? (
+            <PlayerQueueList
+              upcoming={upcoming}
+              queueIndex={state.queueIndex}
+              queueLength={state.queue.length}
+              authHeader={authHeader}
+              bottomPadding={bottomPadding}
+            />
+          ) : (
+            <PlayerLyricsView track={track} bottomPadding={bottomPadding} />
+          )}
+        </View>
+      </View>
+
+      {/* Layer 3: Floating glass Mini Player pill (uses a 50x50 slot where the shared hero artwork sits) */}
+      <View
+        ref={miniPillRef}
+        isUserInteractionEnabled={!expanded && !props.miniHidden}
+        gestureRecognizers={!expanded && !props.miniHidden ? miniPanRecognizers : undefined}
+        layout={{
+          position: "absolute",
+          left: MINI_INSET,
+          right: MINI_INSET,
+          top: geom.miniTop,
+          height: MINI_HEIGHT,
+          overflow: "hidden",
+          borderWidth: 1,
+        }}
+        style={{
+          background: colorWithAlpha(theme.secondaryContainer, theme.dark ? 0.94 : 0.96),
+          cornerRadius: 22,
+          borderColor: colorWithAlpha("#FFFFFF", theme.dark ? 0.22 : 0.72),
+        }}
+      >
+        <MiniProgressOverlay durationMs={durationMs} />
+
+        <View
+          layout={{
+            flex: 1,
+            flexDirection: "row",
+            alignItems: "center",
+            paddingLeft: MINI_THUMB_PAD_LEFT,
+            paddingRight: 4,
+            paddingTop: MINI_THUMB_PAD_TOP,
+            paddingBottom: MINI_THUMB_PAD_TOP,
+            gap: 6,
+          }}
+        >
+          <View
+            gestureRecognizers={!expanded && !props.miniHidden ? miniTapRecognizers : undefined}
+            layout={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 12,
+              minHeight: MINI_THUMB_SIZE,
+            }}
+          >
+            {/* Empty 50x50 placeholder occupied by the shared hero artwork at progress = 0 */}
+            <View
+              isUserInteractionEnabled={false}
+              layout={{ width: MINI_THUMB_SIZE, height: MINI_THUMB_SIZE }}
+            />
+            <View layout={{ flex: 1, gap: 2 }}>
+              <Text
+                fontSize={16}
+                fontWeight="bold"
+                color={theme.onSecondaryContainer}
+                numberOfLines={1}
+              >
+                {track.title}
+              </Text>
+              <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                {track.artist}
+              </Text>
+            </View>
+          </View>
+
+          <View layout={{ flexDirection: "row", alignItems: "center", gap: 0 }}>
+            {state.audio.isBuffering ? (
+              <Pressable
+                onPress={() => {
+                  triggerHaptic("impact");
+                  store.togglePlayPause();
+                }}
+                layout={{ width: 48, height: 48, alignItems: "center", justifyContent: "center" }}
+                style={{ cornerRadius: 24 }}
+              >
+                <M3LoadingIndicator size={26} contentDescription="Buffering, tap to pause" />
+              </Pressable>
+            ) : (
+              <M3Button
+                variant="icon"
+                icon={state.audio.isPlaying ? "pause" : "play_arrow"}
+                iconSize={26}
+                contentDescription={state.audio.isPlaying ? "Pause" : "Play"}
+                onPress={() => {
+                  triggerHaptic("impact");
+                  store.togglePlayPause();
+                }}
+              />
+            )}
+            <M3Button
+              variant="icon"
+              icon="skip_next"
+              iconSize={26}
+              enabled={canNext}
+              contentDescription="Next track"
+              onPress={() => {
+                triggerHaptic("selection");
+                store.next();
+              }}
+            />
+          </View>
+        </View>
+      </View>
+
+      {/* Layer 4: Shared Hero Artwork Stage (morphs 1:1 from 50x50 mini thumb to Symfonium cover + OG horizontal peek carousel) */}
+      <View
+        ref={heroArtStageRef}
+        isUserInteractionEnabled={expanded && tab === "cover" && !geom.isUltraShort}
+        gestureRecognizers={
+          expanded && tab === "cover" && !geom.isUltraShort ? coverPanRecognizers : undefined
+        }
+        layout={{
+          position: "absolute",
+          left: geom.largeSlot.left,
+          top: geom.largeSlot.top,
+          width: geom.coverSize,
+          height: geom.coverSize,
+        }}
+      >
+        {adjacent.prevTrack ? (
+          <View
+            ref={prevPeekRef}
+            isUserInteractionEnabled={false}
+            layout={{
+              position: "absolute",
+              top: 0,
+              left: -peekStride,
+              width: geom.coverSize,
+              height: geom.coverSize,
+            }}
+            style={{ opacity: 0 }}
+          >
+            <RemoteImage
+              url={prevCoverUrl}
+              authHeader={authHeader}
+              album={adjacent.prevTrack.album}
+              artist={adjacent.prevTrack.artist}
+              title={adjacent.prevTrack.title}
+              size={geom.coverSize}
+              cornerRadius={22}
+              borderColor={coverBorderColor}
+            />
+          </View>
+        ) : null}
+
+        <View
+          ref={heroCoverFrameRef}
+          layout={{
+            width: geom.coverSize,
+            height: geom.coverSize,
+            overflow: "hidden",
+            borderWidth: 1,
+          }}
+          style={{
+            cornerRadius: 22,
+            borderColor: coverBorderColor,
+          }}
+        >
+          <RemoteImage
+            url={coverUrl}
+            authHeader={authHeader}
+            album={track.album}
+            artist={track.artist}
+            title={track.title}
+            size={geom.coverSize}
+            cornerRadius={0}
+          />
+        </View>
+
+        {adjacent.nextTrack ? (
+          <View
+            ref={nextPeekRef}
+            isUserInteractionEnabled={false}
+            layout={{
+              position: "absolute",
+              top: 0,
+              left: peekStride,
+              width: geom.coverSize,
+              height: geom.coverSize,
+            }}
+            style={{ opacity: 0 }}
+          >
+            <RemoteImage
+              url={nextCoverUrl}
+              authHeader={authHeader}
+              album={adjacent.nextTrack.album}
+              artist={adjacent.nextTrack.artist}
+              title={adjacent.nextTrack.title}
+              size={geom.coverSize}
+              cornerRadius={22}
+              borderColor={coverBorderColor}
+            />
+          </View>
+        ) : null}
+      </View>
+    </View>
+  );
+}

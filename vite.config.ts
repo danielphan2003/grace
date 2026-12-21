@@ -7,6 +7,7 @@ export default defineConfig({
     include: [
       "packages/*/src/**/*.test.ts",
       "apps/mobile-nitro/src/**/*.test.ts",
+      "apps/web/src/lib/**/*.test.ts",
       "scripts/**/*.test.ts",
     ],
     // Flaky tests are fixed, not retried.

@@ -4,6 +4,7 @@ import android.animation.ValueAnimator
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
@@ -15,11 +16,15 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.inputmethod.InputMethodManager
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.BackEventCompat
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.core.view.AccessibilityDelegateCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -30,6 +35,9 @@ import com.google.android.material.R as MaterialR
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.color.MaterialColors
+import com.google.android.material.shape.CornerFamily
+import com.google.android.material.shape.MaterialShapeDrawable
+import com.google.android.material.shape.ShapeAppearanceModel
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.navigation.AndroidNavigationChrome
@@ -38,6 +46,22 @@ import org.json.JSONObject
 
 class HybridGraceUIKit : HybridGraceUIKitSpec() {
   private val mainHandler = Handler(Looper.getMainLooper())
+  private var backGestureEnabled = false
+  private var backGestureListener: Callback<(phase: String, progress: Double) -> Unit>? = null
+  private var registeredBackActivityHash: Int = 0
+  private val backCallback = object : OnBackPressedCallback(false) {
+    override fun handleOnBackProgressed(backEvent: BackEventCompat) {
+      backGestureListener?.callAndForget("progress", backEvent.progress.toDouble())
+    }
+
+    override fun handleOnBackPressed() {
+      backGestureListener?.callAndForget("commit", 1.0)
+    }
+
+    override fun handleOnBackCancelled() {
+      backGestureListener?.callAndForget("cancel", 0.0)
+    }
+  }
 
   override fun setAndroidNavigationStyle(configJson: String) {
     GraceUIKitHelpers.applyPaletteFromConfigJson(configJson)
@@ -142,6 +166,24 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
     }
   }
 
+  override fun setBackGestureHandler(
+    enabled: Boolean,
+    onEvent: Callback<(phase: String, progress: Double) -> Unit>?,
+  ) {
+    backGestureEnabled = enabled
+    backGestureListener = onEvent
+    mainHandler.post {
+      val activity = runCatching { AndroidHost.activity as? ComponentActivity }.getOrNull() ?: return@post
+      val hash = System.identityHashCode(activity)
+      if (registeredBackActivityHash != hash) {
+        backCallback.remove()
+        activity.onBackPressedDispatcher.addCallback(activity, backCallback)
+        registeredBackActivityHash = hash
+      }
+      backCallback.isEnabled = backGestureEnabled && backGestureListener != null
+    }
+  }
+
   override fun showMenu(
     title: String,
     items: Array<GraceMenuItem>,
@@ -175,15 +217,23 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
       val rippleColor = (onSurface and 0x00FFFFFF) or (0x1F shl 24)
 
       val sheetCorner = GraceUIKitHelpers.dp(ctx, 28f).toFloat()
-      val sheetBg = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadii = floatArrayOf(sheetCorner, sheetCorner, sheetCorner, sheetCorner, 0f, 0f, 0f, 0f)
-        setColor(surfaceContainerLow)
+      val sheetBg = MaterialShapeDrawable(
+        ShapeAppearanceModel.builder()
+          .setTopLeftCorner(CornerFamily.ROUNDED, sheetCorner)
+          .setTopRightCorner(CornerFamily.ROUNDED, sheetCorner)
+          .setBottomLeftCorner(CornerFamily.ROUNDED, 0f)
+          .setBottomRightCorner(CornerFamily.ROUNDED, 0f)
+          .build(),
+      ).apply {
+        fillColor = ColorStateList.valueOf(surfaceContainerLow)
+        elevation = 0f
       }
       val baseBottomPad = GraceUIKitHelpers.dp(ctx, 14f)
+      // Keep root transparent so design_bottom_sheet owns the MaterialShapeDrawable surface;
+      // this prevents a transparent gap below the scroll content during M3 predictive back.
       val root = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
-        background = sheetBg
+        background = null
         setPadding(
           GraceUIKitHelpers.dp(ctx, 16f),
           GraceUIKitHelpers.dp(ctx, 10f),
@@ -415,8 +465,17 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
             }
           }
         }
-        sheet?.setBackgroundColor(Color.TRANSPARENT)
-        sheet?.elevation = 0f
+        sheet?.let { sheetView ->
+          sheetView.background = sheetBg
+          sheetView.elevation = 0f
+          sheetView.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+              outline.setRoundRect(0, 0, view.width, view.height + sheetCorner.toInt(), sheetCorner)
+            }
+          }
+          sheetView.clipToOutline = true
+          sheetView.invalidateOutline()
+        }
         dialog.window?.let { window ->
           val isDark = palette?.dark ?: true
           val controller = WindowCompat.getInsetsController(window, window.decorView)

@@ -29,7 +29,7 @@ import { formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { KaraokeLyrics } from "./KaraokeLyrics.tsx";
 import { formatTrackArtist, trackArtists } from "./Library.tsx";
-import { Menu } from "./Menu.tsx";
+import { Menu, type MenuAnchor } from "./Menu.tsx";
 import { Queue } from "./Queue.tsx";
 import { Scrubber } from "./ui/Scrubber.tsx";
 import { usePlayerMotion } from "./usePlayerMotion.ts";
@@ -46,7 +46,7 @@ interface Props {
   clearQueue: () => void;
   onLayer: (layer: Layer) => void;
   onGroup: (kind: "album" | "artist", track: Track, artist?: string) => void;
-  onSong: (track: Track, anchor: HTMLElement) => void;
+  onSong: (track: Track, anchor: MenuAnchor) => void;
 }
 function PlayButton({ state, big = false }: { state: GracePlayerState; big?: boolean }) {
   const active = state.audio.isPlaying || state.audio.isLoading;

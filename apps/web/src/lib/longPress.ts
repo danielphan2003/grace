@@ -1,10 +1,11 @@
 // @effect-diagnostics globalTimers:off -- UI pointer hold timer for song context menus
 import type { MouseEvent, PointerEvent } from "react";
+import type { MenuAnchor } from "../components/Menu.tsx";
 
 const HOLD_MS = 450;
 const MOVE_TOLERANCE_PX = 10;
 
-export function createLongPressHandlers(onLongPress: (target: HTMLElement) => void) {
+export function createLongPressHandlers(onLongPress: (anchor: MenuAnchor) => void) {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let startX = 0;
   let startY = 0;
@@ -23,12 +24,11 @@ export function createLongPressHandlers(onLongPress: (target: HTMLElement) => vo
       fired = false;
       startX = e.clientX;
       startY = e.clientY;
-      const el = e.currentTarget;
       cancel();
       timer = setTimeout(() => {
         timer = null;
         fired = true;
-        onLongPress(el);
+        onLongPress({ x: startX, y: startY });
       }, HOLD_MS);
     },
     onPointerMove: (e: PointerEvent<HTMLElement>) => {
@@ -53,7 +53,8 @@ export function createLongPressHandlers(onLongPress: (target: HTMLElement) => vo
       e.preventDefault();
       cancel();
       fired = false;
-      onLongPress(e.currentTarget);
+      const hasPoint = e.clientX !== 0 || e.clientY !== 0;
+      onLongPress(hasPoint ? { x: e.clientX, y: e.clientY } : e.currentTarget);
     },
   };
 }

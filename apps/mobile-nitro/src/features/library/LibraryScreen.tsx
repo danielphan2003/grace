@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 import type { MusicMemory, Track } from "@grace/contracts";
 import {
   Image,
@@ -60,6 +60,9 @@ function formatSongSummary(tracks: ReadonlyArray<Track>): string {
 }
 
 type LibraryListTypes = {
+  readonly top: {
+    readonly filter: LibraryFilter;
+  };
   readonly shuffle: {
     readonly filter: LibraryFilter;
     readonly count: number;
@@ -140,7 +143,13 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     : Math.max(insets.bottom, 16) + 20;
 
   const listItems = useMemo((): ReadonlyArray<ListItem<LibraryListTypes>> => {
-    const rows: Array<ListItem<LibraryListTypes>> = [];
+    const rows: Array<ListItem<LibraryListTypes>> = [
+      {
+        key: `top:${filter}`,
+        type: "top",
+        data: { filter },
+      },
+    ];
 
     if (filter === "Albums") {
       if (visibleAlbums.length === 0) {
@@ -262,6 +271,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
   const [dataSource] = useState(() => {
     const ds = new ListDataSource<LibraryListTypes>({
       isContentEqualByType: {
+        top: (a, b) => a.data.filter === b.data.filter,
         shuffle: (a, b) =>
           a.data.filter === b.data.filter &&
           a.data.count === b.data.count &&
@@ -294,12 +304,13 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     return ds;
   });
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- updates virtualized Library ListDataSource when filtered items change
-  useEffect(() => {
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronously updates virtualized Library ListDataSource before native paint to avoid tab-switch flicker
+  useLayoutEffect(() => {
     dataSource.replaceData(listItems, false);
   }, [dataSource, listItems]);
 
   const renderers: ListRenderers<LibraryListTypes> = {
+    top: () => <View layout={{ height: 4 }} />,
     shuffle: ({ item }) => {
       const { filter: tabName, summary, first, second } = item.data;
       return (
@@ -759,9 +770,9 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         ) : null}
 
         <List
-          key={filter}
           dataSource={dataSource}
           renderers={renderers}
+          anchorItem={{ type: "top", key: `top:${filter}`, alignment: 0 }}
           contentPadding={{ top: 4 }}
           refreshControl={{
             refreshing: state.syncStatus === "syncing",

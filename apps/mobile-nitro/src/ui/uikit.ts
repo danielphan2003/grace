@@ -75,6 +75,28 @@ export function dismissKeyboard(): void {
   }
 }
 
+export type BackGesturePhase = "progress" | "commit" | "cancel";
+
+export function setBackGestureHandler(
+  enabled: boolean,
+  onEvent?: (phase: BackGesturePhase, progress: number) => void,
+): void {
+  try {
+    graceUIKit().setBackGestureHandler(
+      enabled,
+      onEvent
+        ? (phase, progress) => {
+            if (phase === "progress" || phase === "commit" || phase === "cancel") {
+              onEvent(phase, progress);
+            }
+          }
+        : undefined,
+    );
+  } catch {
+    // Non-fatal in headless or test environments.
+  }
+}
+
 export interface NativeMenuAction {
   readonly id: string;
   readonly title: string;

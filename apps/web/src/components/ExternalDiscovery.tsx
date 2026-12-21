@@ -9,11 +9,12 @@ import {
 } from "../audio/GracePlayerStore.ts";
 import { formatDuration } from "../lib/format.ts";
 import { createLongPressHandlers } from "../lib/longPress.ts";
+import type { MenuAnchor } from "./Menu.tsx";
 
 interface Props {
   readonly query: string;
   readonly state: GracePlayerState;
-  readonly onSong: (track: Track, trigger: HTMLElement) => void;
+  readonly onSong: (track: Track, trigger: MenuAnchor) => void;
 }
 
 export function ExternalDiscovery({ query, state, onSong }: Props) {
@@ -80,7 +81,7 @@ export function ExternalDiscovery({ query, state, onSong }: Props) {
         const favorite =
           state.favoriteIds.has(trackId) ||
           (upgradedId !== undefined && state.favoriteIds.has(upgradedId));
-        const openMenu = (trigger: HTMLElement) => {
+        const openMenu = (trigger: MenuAnchor) => {
           const track = state.onDemand[trackId]?.upgradedTrack ?? player.ensureOnDemandEntry(song);
           onSong(track, trigger);
         };

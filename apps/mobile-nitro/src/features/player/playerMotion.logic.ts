@@ -1,5 +1,10 @@
 import type { Track } from "@grace/contracts";
 
+export function clampUnit(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(1, value));
+}
+
 export function formatClock(ms: number): string {
   const safeMs = Number.isFinite(ms) ? Math.max(0, ms) : 0;
   const totalSec = Math.floor(safeMs / 1000);
@@ -14,6 +19,16 @@ export function computeProgressFraction(positionMs: number, durationMs: number):
   return Math.max(0, Math.min(1, positionMs / durationMs));
 }
 
+/**
+ * OG Grace exponential rubber-band curve (`Listen.tsx`).
+ */
+export function rubberBand(distance: number, maxTravel: number): number {
+  if (!Number.isFinite(distance) || distance === 0 || maxTravel <= 0) return 0;
+  const sign = distance >= 0 ? 1 : -1;
+  return sign * maxTravel * (1 - Math.exp(-Math.abs(distance) / (maxTravel * 1.15)));
+}
+
+export type HorizontalTrackAction = "none" | "next" | "previous";
 export type MiniSwipeAction = "none" | "next" | "previous" | "expand";
 
 export function resolveMiniSwipeAction(
@@ -28,10 +43,157 @@ export function resolveMiniSwipeAction(
     return "expand";
   }
   if (absX >= absY) {
-    if (dx < -54 || vx < -500) return "next";
-    if (dx > 54 || vx > 500) return "previous";
+    if (dx < -44 || vx < -600) return "next";
+    if (dx > 44 || vx > 600) return "previous";
   }
   return "none";
+}
+
+export function resolveMiniHorizontalOffset(
+  dx: number,
+  canNext: boolean,
+  canPrevious: boolean,
+): number {
+  const blocked = dx < 0 ? !canNext : !canPrevious;
+  return rubberBand(dx, blocked ? 18 : 52);
+}
+
+export function resolveMiniHorizontalCommit(
+  dx: number,
+  vx: number,
+  canNext: boolean,
+  canPrevious: boolean,
+): HorizontalTrackAction {
+  if (dx === 0) return "none";
+  const allowed = dx < 0 ? canNext : canPrevious;
+  if (!allowed) return "none";
+  const distance = Math.abs(dx);
+  const flick = distance > 24 && Math.abs(vx) > 600 && vx * dx > 0;
+  if (flick || distance >= 44) {
+    return dx < 0 ? "next" : "previous";
+  }
+  return "none";
+}
+
+export interface CoverSwipeOffsetState {
+  readonly offset: number;
+  readonly stride: number;
+  readonly reveal: number;
+  readonly dir: "prev" | "next" | "none";
+}
+
+export function resolveCoverHorizontalOffset(
+  dx: number,
+  coverSize: number,
+  canNext: boolean,
+  canPrevious: boolean,
+): CoverSwipeOffsetState {
+  const stride = Math.max(1, coverSize + 20);
+  const blocked = dx < 0 ? !canNext : !canPrevious;
+  const offset = blocked ? rubberBand(dx, 42) : Math.max(-stride, Math.min(stride, dx));
+  const reveal = Math.min(1, Math.abs(offset) / stride);
+  const dir: "prev" | "next" | "none" = offset > 1 ? "prev" : offset < -1 ? "next" : "none";
+  return { offset, stride, reveal, dir };
+}
+
+export function resolveCoverHorizontalCommit(
+  dx: number,
+  vx: number,
+  coverSize: number,
+  canNext: boolean,
+  canPrevious: boolean,
+): { readonly action: HorizontalTrackAction; readonly settleStart: number } {
+  if (dx === 0) return { action: "none", settleStart: 0 };
+  const { offset, stride } = resolveCoverHorizontalOffset(dx, coverSize, canNext, canPrevious);
+  const allowed = dx < 0 ? canNext : canPrevious;
+  if (!allowed) return { action: "none", settleStart: 0 };
+  const distance = Math.abs(dx);
+  const threshold = Math.min(96, coverSize * 0.24);
+  const flick = distance > 24 && Math.abs(vx) > 750 && vx * dx > 0;
+  if (flick || distance >= threshold) {
+    const settleStart = dx < 0 ? offset + stride : offset - stride;
+    return { action: dx < 0 ? "next" : "previous", settleStart };
+  }
+  return { action: "none", settleStart: 0 };
+}
+
+export function resolveExpansionSettle(
+  progress: number,
+  vy: number,
+  wasExpanded: boolean,
+  dy: number,
+): { readonly open: boolean; readonly openQueue: boolean } {
+  const p = clampUnit(progress);
+  const speedUp = -vy;
+  const open = Math.abs(speedUp) > 500 ? speedUp > 0 : p >= 0.5;
+  const openQueue = wasExpanded && open && (dy < -66 || (dy < -24 && vy < -600));
+  return { open, openQueue };
+}
+
+export interface HeroSlotRect {
+  readonly left: number;
+  readonly top: number;
+  readonly size: number;
+}
+
+export interface HeroTransform {
+  readonly translateX: number;
+  readonly translateY: number;
+  readonly scale: number;
+  readonly cornerRadius: number;
+}
+
+export function computeHeroTransform(
+  progress: number,
+  miniSlot: HeroSlotRect,
+  largeSlot: HeroSlotRect,
+): HeroTransform {
+  const p = clampUnit(progress);
+  const q = 1 - p;
+  const largeSize = Math.max(1, largeSlot.size);
+  const miniScale = Math.max(0.05, miniSlot.size / largeSize);
+  const scale = miniScale + (1 - miniScale) * p;
+  const smallCenterX = miniSlot.left + miniSlot.size / 2;
+  const smallCenterY = miniSlot.top + miniSlot.size / 2;
+  const largeCenterX = largeSlot.left + largeSize / 2;
+  const largeCenterY = largeSlot.top + largeSize / 2;
+  const translateX = (smallCenterX - largeCenterX) * q || 0;
+  const translateY = (smallCenterY - largeCenterY) * q || 0;
+  const cornerRadius = (13 / miniScale) * q + 22 * p;
+  return { translateX, translateY, scale, cornerRadius };
+}
+
+export function resolveAdjacentQueueTracks(
+  queue: ReadonlyArray<Track>,
+  queueIndex: number,
+  repeatMode: "off" | "all" | "one",
+): {
+  readonly prevTrack: Track | null;
+  readonly prevIndex: number | null;
+  readonly nextTrack: Track | null;
+  readonly nextIndex: number | null;
+} {
+  if (queue.length === 0 || queueIndex < 0 || queueIndex >= queue.length) {
+    return { prevTrack: null, prevIndex: null, nextTrack: null, nextIndex: null };
+  }
+  let prevIndex: number | null = null;
+  if (queueIndex > 0) {
+    prevIndex = queueIndex - 1;
+  } else if (repeatMode === "all" && queue.length > 1) {
+    prevIndex = queue.length - 1;
+  }
+  let nextIndex: number | null = null;
+  if (queueIndex + 1 < queue.length) {
+    nextIndex = queueIndex + 1;
+  } else if (repeatMode === "all" && queue.length > 1) {
+    nextIndex = 0;
+  }
+  return {
+    prevTrack: prevIndex !== null ? (queue[prevIndex] ?? null) : null,
+    prevIndex,
+    nextTrack: nextIndex !== null ? (queue[nextIndex] ?? null) : null,
+    nextIndex,
+  };
 }
 
 export function formatCodecBadge(track: Track): string {
@@ -51,8 +213,7 @@ export function formatCodecBadge(track: Track): string {
 }
 
 export function clampMiniSwipeOffset(dx: number): number {
-  const maxOffset = 48;
-  return Math.max(-maxOffset, Math.min(maxOffset, dx * 0.45));
+  return rubberBand(dx, 52);
 }
 
 export function computeCoverSize(windowWidth: number, windowHeight: number): number {

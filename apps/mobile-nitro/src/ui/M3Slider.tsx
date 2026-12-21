@@ -16,6 +16,7 @@ interface NativeM3SliderProps extends SharedViewProps {
   readonly contentDescription: string;
   readonly valueFormat: string;
   readonly onValueChange?: (value: number) => void;
+  readonly onSlidingStart?: () => void;
   readonly onSlidingEnd?: (value: number) => void;
 }
 
@@ -54,6 +55,9 @@ const NativeM3Slider = registerView("M3SliderView", () => new M3SliderView(), {
   onValueChange: (view, onValueChange) => {
     view.setOnValueChange(onValueChange);
   },
+  onSlidingStart: (view, onSlidingStart) => {
+    view.setOnSlidingStart(onSlidingStart);
+  },
   onSlidingEnd: (view, onSlidingEnd) => {
     view.setOnSlidingEnd(onSlidingEnd);
   },
@@ -72,6 +76,7 @@ export function M3Slider(props: {
   readonly contentDescription?: string;
   readonly valueFormat?: "clock" | "number" | `waveform:${string}`;
   readonly onValueChange?: (value: number) => void;
+  readonly onChangeStart?: () => void;
   readonly onChangeFinished?: (value: number) => void;
   readonly layout?: ViewProps["layout"];
 }) {
@@ -86,6 +91,7 @@ export function M3Slider(props: {
       contentDescription={props.contentDescription ?? ""}
       valueFormat={props.valueFormat ?? "number"}
       onValueChange={props.onValueChange}
+      onSlidingStart={props.onChangeStart}
       onSlidingEnd={props.onChangeFinished}
       layout={{
         height: 48,

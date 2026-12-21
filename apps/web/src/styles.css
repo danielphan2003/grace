@@ -482,6 +482,8 @@ svg {
   gap: 12px;
   border-radius: 14px;
   min-width: 0;
+}
+.entry {
   flex: 1;
   height: 100%;
 }

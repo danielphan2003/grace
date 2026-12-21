@@ -1,4 +1,4 @@
-import { type ComponentRef, useRef, useState } from "react";
+import { useCallback, type ComponentRef, useRef, useState } from "react";
 import { NavigationContainer } from "nitro-ui-navigation";
 import { View } from "nitro-ui-renderer";
 import { AlbumDetailScreen } from "./features/library/AlbumDetailScreen.tsx";
@@ -8,8 +8,7 @@ import { LibraryScreen } from "./features/library/LibraryScreen.tsx";
 import { MemoryDetailScreen } from "./features/library/MemoryDetailScreen.tsx";
 import { SearchScreen } from "./features/library/SearchScreen.tsx";
 import { PairingScreen } from "./features/pairing/PairingScreen.tsx";
-import { MiniPlayerBar } from "./features/player/MiniPlayerBar.tsx";
-import { PlayerSheet } from "./features/player/PlayerSheet.tsx";
+import { ExpandablePlayer } from "./features/player/ExpandablePlayer.tsx";
 import { ListeningStatsSheet } from "./features/settings/ListeningStatsSheet.tsx";
 import { OfflinePolicySheet } from "./features/settings/OfflinePolicySheet.tsx";
 import { PairDeviceSheet } from "./features/settings/PairDeviceSheet.tsx";
@@ -18,6 +17,7 @@ import { SaveMemorySheet } from "./features/settings/SaveMemorySheet.tsx";
 import { RootStack } from "./navigation/routes.ts";
 import { AppPrefsProvider, useAppPrefs } from "./state/appPrefs.tsx";
 import { useActiveArtworkHue, useGraceState } from "./state/graceStore.ts";
+import { type NativeViewHandle } from "./ui/Motion.ts";
 import { ThemeProvider, useTheme, useWindowSize } from "./ui/theme.ts";
 
 function sheetDetentFor(targetDp: number, windowHeight: number, maxFraction = 0.9): number {
@@ -30,6 +30,16 @@ function ConnectedNavigator() {
   const theme = useTheme();
   const windowSize = useWindowSize();
   const navRef = useRef<ComponentRef<typeof NavigationContainer> | null>(null);
+  const navHostRef = useRef<NativeViewHandle | null>(null);
+  const handlePlayerOpaqueChange = useCallback((opaque: boolean) => {
+    navHostRef.current?.setHidden(opaque);
+  }, []);
+  const navigateTo = (name: string, params?: Record<string, unknown>) => {
+    const nav = navRef.current as unknown as {
+      navigate?: (routeName: string, routeParams?: Record<string, unknown>) => void;
+    } | null;
+    nav?.navigate?.(name, params);
+  };
   const [activeRouteName, setActiveRouteName] = useState<string>("Library");
 
   const showMiniPlayer =
@@ -47,145 +57,143 @@ function ConnectedNavigator() {
 
   return (
     <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
-      <NavigationContainer
-        ref={navRef}
-        onStateChange={() => {
-          const current = navRef.current?.getCurrentRoute()?.name;
-          if (current) setActiveRouteName(current);
-        }}
-      >
-        <RootStack.Navigator
-          initialRouteName="Library"
-          screenOptions={{
-            headerTintColor: theme.foreground,
+      <View ref={navHostRef} layout={{ flex: 1 }}>
+        <NavigationContainer
+          ref={navRef}
+          onStateChange={() => {
+            const current = navRef.current?.getCurrentRoute()?.name;
+            if (current) setActiveRouteName(current);
           }}
         >
-          <RootStack.Screen name="Library" options={{ headerShown: false, title: "Grace" }}>
-            {({ navigation }) => <LibraryScreen navigation={navigation} />}
-          </RootStack.Screen>
-
-          <RootStack.Screen name="Search" options={{ headerShown: false, title: "Search" }}>
-            {({ navigation }) => <SearchScreen navigation={navigation} />}
-          </RootStack.Screen>
-
-          <RootStack.Screen
-            name="AlbumDetail"
-            options={({ route }) => ({
-              headerShown: true,
-              title: route.params.album,
-              sharedElementId: buildAlbumSharedKey(route.params.album, route.params.artist),
-            })}
-          >
-            {({ navigation, route }) => (
-              <AlbumDetailScreen
-                navigation={navigation}
-                album={route.params.album}
-                artist={route.params.artist}
-                seedTrackId={route.params.seedTrackId}
-              />
-            )}
-          </RootStack.Screen>
-
-          <RootStack.Screen
-            name="ArtistDetail"
-            options={({ route }) => ({
-              headerShown: true,
-              title: route.params.artist,
-            })}
-          >
-            {({ navigation, route }) => (
-              <ArtistDetailScreen navigation={navigation} artist={route.params.artist} />
-            )}
-          </RootStack.Screen>
-
-          <RootStack.Screen name="MemoryDetail" options={{ headerShown: true, title: "Memory" }}>
-            {({ navigation, route }) => (
-              <MemoryDetailScreen navigation={navigation} memoryId={route.params.memoryId} />
-            )}
-          </RootStack.Screen>
-
-          <RootStack.Screen
-            name="Player"
-            options={{
-              presentation: "pageSheet",
-              sheetDetents: [1],
-              headerShown: false,
-              title: "Now playing",
+          <RootStack.Navigator
+            initialRouteName="Library"
+            screenOptions={{
+              headerTintColor: theme.foreground,
             }}
           >
-            {({ navigation, route }) => (
-              <PlayerSheet navigation={navigation} initialTab={route.params?.initialTab} />
-            )}
-          </RootStack.Screen>
+            <RootStack.Screen name="Library" options={{ headerShown: false, title: "Grace" }}>
+              {({ navigation }) => <LibraryScreen navigation={navigation} />}
+            </RootStack.Screen>
 
-          <RootStack.Screen
-            name="PlaybackSettings"
-            options={{
-              presentation: "formSheet",
-              sheetDetents: [playbackDetent, 1],
-              headerShown: false,
-              title: "Settings",
-            }}
-          >
-            {({ navigation }) => <PlaybackSheet navigation={navigation} />}
-          </RootStack.Screen>
+            <RootStack.Screen name="Search" options={{ headerShown: false, title: "Search" }}>
+              {({ navigation }) => <SearchScreen navigation={navigation} />}
+            </RootStack.Screen>
 
-          <RootStack.Screen
-            name="OfflinePolicy"
-            options={{
-              presentation: "formSheet",
-              sheetDetents: [offlineDetent],
-              headerShown: false,
-              title: "Offline downloads",
-            }}
-          >
-            {({ navigation }) => <OfflinePolicySheet navigation={navigation} />}
-          </RootStack.Screen>
+            <RootStack.Screen
+              name="AlbumDetail"
+              options={({ route }) => ({
+                headerShown: true,
+                title: route.params.album,
+                sharedElementId: buildAlbumSharedKey(route.params.album, route.params.artist),
+              })}
+            >
+              {({ navigation, route }) => (
+                <AlbumDetailScreen
+                  navigation={navigation}
+                  album={route.params.album}
+                  artist={route.params.artist}
+                  seedTrackId={route.params.seedTrackId}
+                />
+              )}
+            </RootStack.Screen>
 
-          <RootStack.Screen
-            name="ListeningStats"
-            options={{
-              presentation: "formSheet",
-              sheetDetents: [statsDetent],
-              headerShown: false,
-              title: "Listening stats",
-            }}
-          >
-            {({ navigation }) => <ListeningStatsSheet navigation={navigation} />}
-          </RootStack.Screen>
+            <RootStack.Screen
+              name="ArtistDetail"
+              options={({ route }) => ({
+                headerShown: true,
+                title: route.params.artist,
+              })}
+            >
+              {({ navigation, route }) => (
+                <ArtistDetailScreen navigation={navigation} artist={route.params.artist} />
+              )}
+            </RootStack.Screen>
 
-          <RootStack.Screen
-            name="PairDevice"
-            options={{
-              presentation: "formSheet",
-              sheetDetents: [pairDetent],
-              headerShown: false,
-              title: "Pair device",
-            }}
-          >
-            {({ navigation }) => <PairDeviceSheet navigation={navigation} />}
-          </RootStack.Screen>
+            <RootStack.Screen name="MemoryDetail" options={{ headerShown: true, title: "Memory" }}>
+              {({ navigation, route }) => (
+                <MemoryDetailScreen navigation={navigation} memoryId={route.params.memoryId} />
+              )}
+            </RootStack.Screen>
 
-          <RootStack.Screen
-            name="SaveMemory"
-            options={{
-              presentation: "formSheet",
-              sheetDetents: [memoryDetent],
-              headerShown: false,
-              title: "Save memory",
-            }}
-          >
-            {({ navigation, route }) => (
-              <SaveMemorySheet navigation={navigation} trackId={route.params.trackId} />
-            )}
-          </RootStack.Screen>
-        </RootStack.Navigator>
-      </NavigationContainer>
+            <RootStack.Screen
+              name="PlaybackSettings"
+              options={{
+                presentation: "formSheet",
+                sheetDetents: [playbackDetent, 1],
+                headerShown: false,
+                title: "Settings",
+              }}
+            >
+              {({ navigation }) => <PlaybackSheet navigation={navigation} />}
+            </RootStack.Screen>
 
-      <MiniPlayerBar
-        hidden={!showMiniPlayer}
-        onOpenPlayer={() => {
-          navRef.current?.navigate("Player" as never);
+            <RootStack.Screen
+              name="OfflinePolicy"
+              options={{
+                presentation: "formSheet",
+                sheetDetents: [offlineDetent],
+                headerShown: false,
+                title: "Offline downloads",
+              }}
+            >
+              {({ navigation }) => <OfflinePolicySheet navigation={navigation} />}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="ListeningStats"
+              options={{
+                presentation: "formSheet",
+                sheetDetents: [statsDetent],
+                headerShown: false,
+                title: "Listening stats",
+              }}
+            >
+              {({ navigation }) => <ListeningStatsSheet navigation={navigation} />}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="PairDevice"
+              options={{
+                presentation: "formSheet",
+                sheetDetents: [pairDetent],
+                headerShown: false,
+                title: "Pair device",
+              }}
+            >
+              {({ navigation }) => <PairDeviceSheet navigation={navigation} />}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="SaveMemory"
+              options={{
+                presentation: "formSheet",
+                sheetDetents: [memoryDetent],
+                headerShown: false,
+                title: "Save memory",
+              }}
+            >
+              {({ navigation, route }) => (
+                <SaveMemorySheet navigation={navigation} trackId={route.params.trackId} />
+              )}
+            </RootStack.Screen>
+          </RootStack.Navigator>
+        </NavigationContainer>
+      </View>
+
+      <ExpandablePlayer
+        miniHidden={!showMiniPlayer}
+        onOpaqueCoverChange={handlePlayerOpaqueChange}
+        onNavigateAlbum={(album, artist, seedTrackId) => {
+          navigateTo("AlbumDetail", { album, artist, seedTrackId });
+        }}
+        onNavigateArtist={(artist) => {
+          navigateTo("ArtistDetail", { artist });
+        }}
+        onOpenPlaybackSettings={() => {
+          navigateTo("PlaybackSettings");
+        }}
+        onOpenSaveMemory={(trackId) => {
+          navigateTo("SaveMemory", { trackId });
         }}
       />
     </View>

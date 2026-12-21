@@ -26,6 +26,7 @@ import {
 } from "../audio/GracePlayerStore.ts";
 import { ExternalDiscovery } from "./ExternalDiscovery.tsx";
 import { createLongPressHandlers } from "../lib/longPress.ts";
+import type { MenuAnchor } from "./Menu.tsx";
 import { formatBytes, formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { WindowedList } from "./WindowedList.tsx";
@@ -68,7 +69,7 @@ interface Props {
   onSettings: (anchor: HTMLElement) => void;
   onOfflinePolicy: (anchor: HTMLElement) => void;
   onSort: (anchor: HTMLElement) => void;
-  onSong: (track: Track, anchor: HTMLElement) => void;
+  onSong: (track: Track, anchor: MenuAnchor) => void;
 }
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const albumKey = (track: Track) => track.artist + "\0" + track.album;

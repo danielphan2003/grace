@@ -2,6 +2,7 @@ package com.margelo.nitro.app.graceuikit
 
 import android.app.Dialog
 import android.content.DialogInterface
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.drawable.GradientDrawable
@@ -27,6 +28,9 @@ import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.android.material.color.MaterialColors
+import com.google.android.material.shape.CornerFamily
+import com.google.android.material.shape.MaterialShapeDrawable
+import com.google.android.material.shape.ShapeAppearanceModel
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.navigation.AndroidNavigationChrome
@@ -147,6 +151,8 @@ private constructor(
 
 class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
   private var rootView: FrameLayout? = null
+  private var sheetView: View? = null
+  private var sheetBackground: MaterialShapeDrawable? = null
   private var handlePill: View? = null
   private var currentCornerRadiusPx: Float = 0f
   private var isPageSheet: Boolean = false
@@ -182,11 +188,19 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     return GraceUIKitHelpers.withAlpha(base, if (p?.dark != false) 0.42f else 0.34f)
   }
 
-  private fun buildSheetBackground(ctx: android.content.Context, radiusPx: Float): GradientDrawable {
-    return GradientDrawable().apply {
-      shape = GradientDrawable.RECTANGLE
-      cornerRadii = floatArrayOf(radiusPx, radiusPx, radiusPx, radiusPx, 0f, 0f, 0f, 0f)
-      setColor(resolveSheetBackgroundColor(ctx))
+  private fun buildSheetShapeModel(radiusPx: Float): ShapeAppearanceModel {
+    return ShapeAppearanceModel.builder()
+      .setTopLeftCorner(CornerFamily.ROUNDED, radiusPx)
+      .setTopRightCorner(CornerFamily.ROUNDED, radiusPx)
+      .setBottomLeftCorner(CornerFamily.ROUNDED, 0f)
+      .setBottomRightCorner(CornerFamily.ROUNDED, 0f)
+      .build()
+  }
+
+  private fun buildSheetBackground(ctx: android.content.Context, radiusPx: Float): MaterialShapeDrawable {
+    return MaterialShapeDrawable(buildSheetShapeModel(radiusPx)).apply {
+      fillColor = ColorStateList.valueOf(resolveSheetBackgroundColor(ctx))
+      elevation = 0f
     }
   }
 
@@ -198,19 +212,46 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     }
   }
 
+  private fun installSheetBackground(sheet: View, ctx: android.content.Context, radiusPx: Float) {
+    val bg = sheetBackground ?: buildSheetBackground(ctx, radiusPx).also { sheetBackground = it }
+    bg.shapeAppearanceModel = buildSheetShapeModel(radiusPx)
+    bg.fillColor = ColorStateList.valueOf(resolveSheetBackgroundColor(ctx))
+    bg.elevation = 0f
+    if (sheet.background !== bg) {
+      sheet.background = bg
+    }
+    sheet.outlineProvider = object : ViewOutlineProvider() {
+      override fun getOutline(view: View, outline: Outline) {
+        val r = currentCornerRadiusPx
+        if (r <= 0.5f) {
+          outline.setRect(0, 0, view.width, view.height)
+        } else {
+          outline.setRoundRect(
+            0,
+            0,
+            view.width,
+            view.height + r.toInt(),
+            r,
+          )
+        }
+      }
+    }
+    sheet.clipToOutline = radiusPx > 0.5f
+    sheet.invalidateOutline()
+  }
+
   private fun applyCornerRadius(radiusPx: Float) {
     val clamped = radiusPx.coerceAtLeast(0f)
     if (kotlin.math.abs(clamped - currentCornerRadiusPx) < 0.5f) return
     currentCornerRadiusPx = clamped
-    val root = rootView ?: return
-    val bg = root.background as? GradientDrawable
-    if (bg != null) {
-      bg.cornerRadii = floatArrayOf(clamped, clamped, clamped, clamped, 0f, 0f, 0f, 0f)
-    } else {
-      root.background = buildSheetBackground(GraceUIKitHelpers.themedContext(), clamped)
+    val sheet = sheetView ?: return
+    val bg = sheetBackground ?: buildSheetBackground(GraceUIKitHelpers.themedContext(), clamped).also {
+      sheetBackground = it
+      sheet.background = it
     }
-    root.clipToOutline = clamped > 0.5f
-    root.invalidateOutline()
+    bg.shapeAppearanceModel = buildSheetShapeModel(clamped)
+    sheet.clipToOutline = clamped > 0.5f
+    sheet.invalidateOutline()
   }
 
   private fun applyDynamicTopClearance(sheetTopPx: Int) {
@@ -290,25 +331,14 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     // consistent 28dp top curvature whenever pulled below the top edge.
     currentCornerRadiusPx = if (startsAtTop) 0f else maxCornerRadiusPx
 
+    // Keep rootView transparent so Material's design_bottom_sheet container owns the sheet
+    // background and corners. During M3 predictive back, MaterialBottomContainerBackHelper
+    // scales design_bottom_sheet from the bottom and counter-scales its direct children from
+    // the top; putting the MaterialShapeDrawable directly on design_bottom_sheet ensures the
+    // full sheet surface stays painted beneath counter-scaled content with zero gap.
     val root = FrameLayout(context).apply {
-      background = buildSheetBackground(context, currentCornerRadiusPx)
-      clipToOutline = currentCornerRadiusPx > 0.5f
-      outlineProvider = object : ViewOutlineProvider() {
-        override fun getOutline(view: View, outline: Outline) {
-          val r = currentCornerRadiusPx
-          if (r <= 0.5f) {
-            outline.setRect(0, 0, view.width, view.height)
-          } else {
-            outline.setRoundRect(
-              0,
-              0,
-              view.width,
-              view.height + r.toInt(),
-              r,
-            )
-          }
-        }
-      }
+      background = null
+      clipToOutline = false
       layoutParams = ViewGroup.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT,
         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -373,7 +403,8 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
 
   override fun refreshTheme() {
     val ctx = GraceUIKitHelpers.themedContext()
-    rootView?.background = buildSheetBackground(ctx, currentCornerRadiusPx)
+    sheetBackground?.fillColor = ColorStateList.valueOf(resolveSheetBackgroundColor(ctx))
+    sheetView?.invalidate()
     handlePill?.background = buildHandleDrawable(ctx)
     if (reachesTopEdge) syncSystemBarsAppearance()
   }
@@ -398,8 +429,9 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     sheetDialog.dismissWithAnimation = true
     sheetDialog.findViewById<View>(MaterialR.id.touch_outside)?.contentDescription = "Dismiss sheet"
     val sheet = sheetDialog.findViewById<View>(MaterialR.id.design_bottom_sheet) ?: return
-    sheet.setBackgroundColor(Color.TRANSPARENT)
+    sheetView = sheet
     sheet.elevation = 0f
+    installSheetBackground(sheet, GraceUIKitHelpers.themedContext(), currentCornerRadiusPx)
 
     val decor = requireActivity().window.decorView
     val rootInsets = ViewCompat.getRootWindowInsets(decor)

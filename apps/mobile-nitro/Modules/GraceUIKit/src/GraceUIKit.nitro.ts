@@ -26,5 +26,9 @@ export declare class GraceUIKit extends HybridObject {
   areAnimatorsEnabled(): boolean;
   dismissKeyboard(): void;
   haptic(kind: string): void;
+  setBackGestureHandler(
+    enabled: boolean,
+    onEvent?: (phase: string, progress: number) => void,
+  ): void;
   showMenu(title: string, items: GraceMenuItem[], onSelect: (id: string) => void): void;
 }

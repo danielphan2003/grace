@@ -1,0 +1,86 @@
+import type { MouseEvent, PointerEvent } from "react";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { computePointMenuPlacement, type MenuAnchor } from "../components/Menu.tsx";
+import { createLongPressHandlers } from "./longPress.ts";
+
+describe("web context menu positioning and long-press", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("opens point-anchored menus down-and-right from cursor when space allows", () => {
+    const placed = computePointMenuPlacement({
+      point: { x: 180, y: 200 },
+      area: { left: 0, top: 0, width: 1200, height: 800 },
+      panel: { width: 260, height: 300 },
+      compact: false,
+    });
+    expect(placed.below).toBe(true);
+    expect(placed.left).toBe(true);
+    expect(placed.panelX).toBe(158);
+    expect(placed.panelY).toBe(178);
+  });
+
+  it("flips point-anchored menus cleanly near bottom-right viewport edges", () => {
+    const placed = computePointMenuPlacement({
+      point: { x: 1120, y: 720 },
+      area: { left: 0, top: 0, width: 1200, height: 800 },
+      panel: { width: 260, height: 300 },
+      compact: false,
+    });
+    expect(placed.below).toBe(false);
+    expect(placed.left).toBe(false);
+    expect(placed.panelX).toBeLessThanOrEqual(1200 - 260);
+    expect(placed.panelY).toBeLessThanOrEqual(800 - 300);
+  });
+
+  it("passes cursor coordinates on mouse right-click and falls back to element on keyboard trigger", () => {
+    const received: MenuAnchor[] = [];
+    const handlers = createLongPressHandlers((anchor) => received.push(anchor));
+    const fakeElement = {} as HTMLElement;
+
+    handlers.onContextMenu({
+      clientX: 420,
+      clientY: 260,
+      currentTarget: fakeElement,
+      preventDefault: vi.fn(),
+    } as unknown as MouseEvent<HTMLElement>);
+
+    handlers.onContextMenu({
+      clientX: 0,
+      clientY: 0,
+      currentTarget: fakeElement,
+      preventDefault: vi.fn(),
+    } as unknown as MouseEvent<HTMLElement>);
+
+    expect(received).toEqual([{ x: 420, y: 260 }, fakeElement]);
+  });
+
+  it("passes pointer hold coordinates on long-press and cancels when pointer drifts", () => {
+    vi.useFakeTimers();
+    const received: MenuAnchor[] = [];
+    const handlers = createLongPressHandlers((anchor) => received.push(anchor));
+
+    handlers.onPointerDown({
+      pointerType: "touch",
+      button: 0,
+      clientX: 120,
+      clientY: 340,
+    } as unknown as PointerEvent<HTMLElement>);
+    vi.advanceTimersByTime(450);
+    expect(received).toEqual([{ x: 120, y: 340 }]);
+
+    handlers.onPointerDown({
+      pointerType: "touch",
+      button: 0,
+      clientX: 120,
+      clientY: 340,
+    } as unknown as PointerEvent<HTMLElement>);
+    handlers.onPointerMove({
+      clientX: 145,
+      clientY: 340,
+    } as unknown as PointerEvent<HTMLElement>);
+    vi.advanceTimersByTime(500);
+    expect(received).toHaveLength(1);
+  });
+});

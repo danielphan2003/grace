@@ -3,9 +3,10 @@ import { ArrowDown, ArrowUp, Disc3, GripHorizontal, ListStart, X } from "lucide-
 import { useRef, useState } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { formatDuration } from "../lib/format.ts";
+import { createLongPressHandlers } from "../lib/longPress.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { formatTrackArtist } from "./Library.tsx";
-import { Menu } from "./Menu.tsx";
+import { Menu, type MenuAnchor } from "./Menu.tsx";
 import { WindowedList } from "./WindowedList.tsx";
 
 export function Queue({
@@ -23,7 +24,7 @@ export function Queue({
   const minutes = Math.floor(duration / 60_000);
   const [action, setAction] = useState<{
     index: number;
-    anchor: HTMLElement;
+    anchor: MenuAnchor;
     queue: readonly Track[];
   } | null>(null);
   const [announcement, say] = useState("");
@@ -79,9 +80,15 @@ export function Queue({
         }
         renderRow={(track, i) => {
           const index = i + first;
+          const openMenu = (anchor: MenuAnchor) => setAction({ index, anchor, queue: state.queue });
+          const longPress = createLongPressHandlers(openMenu);
           return (
             <div key={index} data-index={index} className="row queue-row">
-              <button className="entry" onClick={() => void player.playQueueAt(index)}>
+              <button
+                className="entry"
+                {...longPress}
+                onClick={() => void player.playQueueAt(index)}
+              >
                 <CoverArt track={track} />
                 <span className="meta">
                   <strong>{track.title}</strong>
@@ -95,7 +102,12 @@ export function Queue({
                 aria-label={"Move " + track.title + " or open queue options"}
                 onClick={(e) => {
                   if (e.detail && moved.current) return;
-                  setAction({ index, anchor: e.currentTarget, queue: state.queue });
+                  openMenu(e.currentTarget);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  const hasPoint = e.clientX !== 0 || e.clientY !== 0;
+                  openMenu(hasPoint ? { x: e.clientX, y: e.clientY } : e.currentTarget);
                 }}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing) return;

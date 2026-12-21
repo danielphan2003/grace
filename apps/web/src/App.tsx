@@ -5,7 +5,7 @@ import { gracePlayerStore as player } from "./audio/GracePlayerStore.ts";
 import { Library, filters, sorts, type Filter, type Sort } from "./components/Library.tsx";
 import { Listen, type Layer } from "./components/Listen.tsx";
 import { ListeningStats } from "./components/ListeningStats.tsx";
-import { Menu } from "./components/Menu.tsx";
+import { Menu, type MenuAnchor } from "./components/Menu.tsx";
 import { usePalette } from "./components/Palette.ts";
 import { PairMobile } from "./components/PairMobile.tsx";
 import {
@@ -26,7 +26,7 @@ interface Navigation {
   full: boolean;
   layer: Layer;
 }
-type Panel = { anchor: HTMLElement } & (
+type Panel = { anchor: MenuAnchor } & (
   | { kind: "sort" | "settings" | "pair" | "offline" | "stats" }
   | { kind: "song"; track: Track; selectable: boolean }
   | { kind: "memory"; track: Track }
@@ -101,8 +101,8 @@ export function App() {
     if (!next.length) back();
     else change({ selection: next }, !selection.length);
   };
-  const settings = (anchor: HTMLElement) => setPanel({ kind: "settings", anchor });
-  const song = (item: Track, anchor: HTMLElement, selectable = false) =>
+  const settings = (anchor: MenuAnchor) => setPanel({ kind: "settings", anchor });
+  const song = (item: Track, anchor: MenuAnchor, selectable = false) =>
     setPanel({ kind: "song", track: item, anchor, selectable });
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- mirror the active library preferences in localStorage between visits
   useEffect(() => {

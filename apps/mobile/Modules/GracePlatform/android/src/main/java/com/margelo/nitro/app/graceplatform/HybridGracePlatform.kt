@@ -21,6 +21,7 @@ import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
@@ -35,9 +36,13 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     .connectTimeout(15, TimeUnit.SECONDS)
     .readTimeout(20, TimeUnit.SECONDS)
     .build()
+  private val downloadExecutor = Executors.newFixedThreadPool(4) { runnable ->
+    Thread(runnable, "grace-offline-dl").apply { isDaemon = true }
+  }
   private val downloadHttp = OkHttpClient.Builder()
     .connectTimeout(15, TimeUnit.SECONDS)
-    .readTimeout(120, TimeUnit.SECONDS)
+    .readTimeout(30, TimeUnit.SECONDS)
+    .callTimeout(180, TimeUnit.SECONDS)
     .build()
 
   private fun context(): Context =
@@ -85,6 +90,14 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     prefs().edit().putString(KEY_PIN_INDEX, obj.toString()).apply()
   }
 
+  @Synchronized
+  private fun <T> updatePinIndex(mutate: (MutableMap<String, String>) -> T): T {
+    val index = readPinIndex()
+    val result = mutate(index)
+    writePinIndex(index)
+    return result
+  }
+
   override fun randomBytes(length: Double): ArrayBuffer {
     val bytes = ByteArray(length.toInt().coerceAtLeast(0))
     random.nextBytes(bytes)
@@ -118,19 +131,21 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   override fun listPinnedTrackIds(): Array<String> {
     migrateLegacyComposeOfflineIfNeeded(context())
     val dir = offlineDir()
-    val index = readPinIndex()
     val valid = mutableListOf<String>()
-    var dirty = false
-    for ((trackId, fileName) in index.entries.toList()) {
-      val f = File(dir, fileName)
-      if (f.isFile && f.length() > 0L) {
-        valid.add(trackId)
-      } else {
-        index.remove(trackId)
-        dirty = true
+    synchronized(this) {
+      val index = readPinIndex()
+      var dirty = false
+      for ((trackId, fileName) in index.entries.toList()) {
+        val f = File(dir, fileName)
+        if (f.isFile && f.length() > 0L) {
+          valid.add(trackId)
+        } else {
+          index.remove(trackId)
+          dirty = true
+        }
       }
+      if (dirty) writePinIndex(index)
     }
-    if (dirty) writePinIndex(index)
     return valid.toTypedArray()
   }
 
@@ -142,26 +157,31 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   }
 
   override fun pinTrack(trackId: String, url: String, authHeader: String): Promise<String> =
-    Promise.async {
+    Promise.parallel(downloadExecutor) {
       val dir = offlineDir()
       val fileName = hashedFileName(trackId)
       val target = File(dir, fileName)
-      val tmp = File(dir, "$fileName.part")
+      val tmp = File(dir, "$fileName.${random.nextLong().toULong().toString(16)}.part")
       try {
         val reqBuilder = Request.Builder().url(url)
         if (authHeader.isNotBlank()) reqBuilder.header("Authorization", authHeader)
         downloadHttp.newCall(reqBuilder.build()).execute().use { res ->
           if (!res.isSuccessful) throw RuntimeException("Download failed (${res.code})")
           val body = res.body ?: throw RuntimeException("Empty download body")
-          body.byteStream().use { input ->
+          val expectedLength = res.header("Content-Length")?.toLongOrNull()
+          val written = body.byteStream().use { input ->
             tmp.outputStream().use { output -> input.copyTo(output) }
+          }
+          if (written <= 0L) throw RuntimeException("Empty download body")
+          if (expectedLength != null && expectedLength > 0L && written != expectedLength) {
+            throw RuntimeException("Incomplete download ($written/$expectedLength bytes)")
           }
         }
         if (target.exists()) target.delete()
         if (!tmp.renameTo(target)) throw RuntimeException("Could not save offline track")
-        val index = readPinIndex()
-        index[trackId] = fileName
-        writePinIndex(index)
+        updatePinIndex { index ->
+          index[trackId] = fileName
+        }
         "file://${target.absolutePath}"
       } finally {
         if (tmp.exists()) tmp.delete()
@@ -169,10 +189,10 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     }
 
   override fun unpinTrack(trackId: String): Promise<Unit> =
-    Promise.async {
-      val index = readPinIndex()
-      val fileName = index.remove(trackId) ?: hashedFileName(trackId)
-      writePinIndex(index)
+    Promise.parallel {
+      val fileName = updatePinIndex { index ->
+        index.remove(trackId) ?: hashedFileName(trackId)
+      }
       val file = File(offlineDir(), fileName)
       if (file.exists()) file.delete()
       val base = hashedBaseName(trackId)
@@ -181,7 +201,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     }
 
   override fun clearOfflineFiles(): Promise<Unit> =
-    Promise.async {
+    Promise.parallel {
       writePinIndex(emptyMap())
       offlineDir().listFiles()?.forEach { it.delete() }
       offlineCoversDir().listFiles()?.forEach { it.delete() }
@@ -194,24 +214,25 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   }
 
   override fun pinCover(trackId: String, url: String, authHeader: String): Promise<String> =
-    Promise.async {
-      if (url.isBlank()) return@async ""
+    Promise.parallel(downloadExecutor) {
+      if (url.isBlank()) return@parallel ""
       val dir = offlineCoversDir()
       val target = File(dir, "${hashedBaseName(trackId)}.cover")
-      if (target.isFile && target.length() > 0L) return@async "file://${target.absolutePath}"
-      val tmp = File(dir, "${hashedBaseName(trackId)}.cover.part")
+      if (target.isFile && target.length() > 0L) return@parallel "file://${target.absolutePath}"
+      val tmp = File(dir, "${hashedBaseName(trackId)}.${random.nextLong().toULong().toString(16)}.cover.part")
       try {
         val reqBuilder = Request.Builder().url(url)
         if (authHeader.isNotBlank()) reqBuilder.header("Authorization", authHeader)
         http.newCall(reqBuilder.build()).execute().use { res ->
-          if (!res.isSuccessful) return@async ""
-          val body = res.body ?: return@async ""
-          body.byteStream().use { input ->
+          if (!res.isSuccessful) return@parallel ""
+          val body = res.body ?: return@parallel ""
+          val written = body.byteStream().use { input ->
             tmp.outputStream().use { output -> input.copyTo(output) }
           }
+          if (written <= 0L) return@parallel ""
         }
         if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) return@async ""
+        if (!tmp.renameTo(target)) return@parallel ""
         "file://${target.absolutePath}"
       } finally {
         if (tmp.exists()) tmp.delete()
@@ -219,7 +240,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     }
 
   override fun readLocalCover(uri: String): Promise<ArrayBuffer> =
-    Promise.async {
+    Promise.parallel {
       val path = if (uri.startsWith("file://")) Uri.parse(uri).path else uri
       val file = if (path != null) File(path).canonicalFile else throw RuntimeException("Invalid cover path")
       val allowedDir = offlineCoversDir().canonicalFile

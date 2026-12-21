@@ -919,28 +919,37 @@ export class GraceClientStore {
     if (!this.offline) return;
     await this.offline.pinTrack(this.toAudioTrackRef(track, { forceLossless: true }));
     const remoteCover = this.getRemoteCoverUrl(track, 512);
+    const sidecars: Array<Promise<unknown>> = [];
     if (remoteCover && this.offline.pinCover) {
-      await this.offline
-        .pinCover(track.id, remoteCover, this.api.getAuthHeader() ?? "")
-        .catch(() => {});
+      sidecars.push(
+        this.offline
+          .pinCover(track.id, remoteCover, this.api.getAuthHeader() ?? "")
+          .catch(() => {}),
+      );
     }
     if (this.offline.saveLocalLyrics) {
-      try {
-        const doc = isOnDemandTrackId(track.id)
-          ? await this.api.getOnDemandLyrics({
+      const saveLocalLyrics = this.offline.saveLocalLyrics;
+      sidecars.push(
+        (isOnDemandTrackId(track.id)
+          ? this.api.getOnDemandLyrics({
               trackId: track.id,
               artist: track.artist,
               title: track.title,
               album: track.album,
               durationMs: track.durationMs,
             })
-          : await this.api.getLyrics(track.id);
-        if (doc) {
-          this.offline.saveLocalLyrics(track.id, JSON.stringify(doc));
-        }
-      } catch {
-        // Best-effort offline lyrics cache.
-      }
+          : this.api.getLyrics(track.id)
+        )
+          .then((doc) => {
+            if (doc) saveLocalLyrics(track.id, JSON.stringify(doc));
+          })
+          .catch(() => {
+            // Best-effort offline lyrics cache.
+          }),
+      );
+    }
+    if (sidecars.length > 0) {
+      await Promise.allSettled(sidecars);
     }
     this.pinRevisions[track.id] = audioRevisionOf(track);
     this.persistPinRevisions();
@@ -949,8 +958,7 @@ export class GraceClientStore {
   private async reconcilePinRevisions(byId: ReadonlyMap<TrackId, Track>): Promise<void> {
     if (!this.offline || this.state.pinnedTrackIds.size === 0) return;
     const pinnedSnapshot = [...this.state.pinnedTrackIds];
-    let pinsChanged = false;
-    const nextPinned = new Set(this.state.pinnedTrackIds);
+    const removedIds: Array<TrackId> = [];
     let revChanged = false;
 
     for (const id of pinnedSnapshot) {
@@ -958,9 +966,8 @@ export class GraceClientStore {
       if (!track) {
         if (!isOnDemandTrackId(id)) {
           await this.offline.unpinTrack(id).catch(() => {});
-          nextPinned.delete(id);
+          removedIds.push(id);
           delete this.pinRevisions[id];
-          pinsChanged = true;
           revChanged = true;
         }
         continue;
@@ -980,7 +987,11 @@ export class GraceClientStore {
     }
 
     if (revChanged) this.persistPinRevisions();
-    if (pinsChanged) this.emit({ pinnedTrackIds: nextPinned });
+    if (removedIds.length > 0) {
+      const nextPinned = new Set(this.state.pinnedTrackIds);
+      for (const id of removedIds) nextPinned.delete(id);
+      this.emit({ pinnedTrackIds: nextPinned });
+    }
   }
 
   private schedulePushQueue(): void {

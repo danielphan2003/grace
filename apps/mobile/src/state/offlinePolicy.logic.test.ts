@@ -4,7 +4,9 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   computeDesiredOfflineTrackIds,
   computeOfflinePolicySignature,
+  filterPendingPinsByCooldown,
   planOfflinePolicyReconcile,
+  runBoundedPool,
 } from "./offlinePolicy.logic.ts";
 
 const makeTrack = (id: string, title: string): Track => ({
@@ -82,5 +84,64 @@ describe("mobile offlinePolicy.logic", () => {
     expect(plan.pendingPinIds).toHaveLength(23);
     expect(plan.pendingPinIds).not.toContain(tracks[0]!.id);
     expect(plan.pendingPinIds).not.toContain(tracks[1]!.id);
+  });
+
+  it("downloads in parallel up to concurrency so a slow or failing track never blocks others", async () => {
+    const items = ["slow_fail", "fast_1", "fast_2", "fast_3", "fast_4"];
+    const completed: Array<string> = [];
+    let active = 0;
+    let maxActive = 0;
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let resolveFastDone!: () => void;
+    const fastDone = new Promise<void>((resolve) => {
+      resolveFastDone = resolve;
+    });
+
+    const poolPromise = runBoundedPool(
+      items,
+      3,
+      () => true,
+      async (item) => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        try {
+          if (item === "slow_fail") {
+            await slowGate;
+            throw new Error("Download failed (500)");
+          }
+          await Promise.resolve();
+          completed.push(item);
+          if (completed.length === 4) resolveFastDone();
+        } finally {
+          active -= 1;
+        }
+      },
+    );
+
+    // All 4 remaining tracks must finish while slow_fail is still stalled in worker 1.
+    await fastDone;
+    expect(completed).toEqual(["fast_1", "fast_2", "fast_3", "fast_4"]);
+    expect(maxActive).toBe(3);
+
+    releaseSlow();
+    await poolPromise;
+    expect(active).toBe(0);
+  });
+
+  it("defers recently failed pins during cooldown and retries them once expired", () => {
+    const t1 = "trk_fail" as TrackId;
+    const t2 = "trk_ok" as TrackId;
+    const t3 = "trk_expired" as TrackId;
+    const cooldowns = new Map<string, number>([
+      [t1, 10_000],
+      [t3, 4_000],
+    ]);
+
+    const filtered = filterPendingPinsByCooldown([t1, t2, t3], cooldowns, 5_000);
+    expect(filtered.runnableIds).toEqual([t2, t3]);
+    expect(filtered.deferredFailedCount).toBe(1);
   });
 });

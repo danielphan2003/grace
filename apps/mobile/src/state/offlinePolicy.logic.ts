@@ -98,3 +98,54 @@ export function planOfflinePolicyReconcile(input: {
     total: input.desiredIds.length,
   };
 }
+
+export const OFFLINE_DOWNLOAD_CONCURRENCY = 3;
+export const FAILED_PIN_COOLDOWN_MS = 5 * 60_000;
+
+export function filterPendingPinsByCooldown(
+  pendingPinIds: ReadonlyArray<TrackId>,
+  failedCooldownUntil: ReadonlyMap<string, number>,
+  nowMs: number,
+): { readonly runnableIds: ReadonlyArray<TrackId>; readonly deferredFailedCount: number } {
+  const runnableIds: Array<TrackId> = [];
+  let deferredFailedCount = 0;
+  for (const id of pendingPinIds) {
+    const until = failedCooldownUntil.get(id);
+    if (until !== undefined && until > nowMs) {
+      deferredFailedCount += 1;
+    } else {
+      runnableIds.push(id);
+    }
+  }
+  return { runnableIds, deferredFailedCount };
+}
+
+/**
+ * Runs up to `concurrency` workers in parallel over `items` without letting a
+ * single slow or rejected item block remaining items from downloading.
+ */
+export async function runBoundedPool<T>(
+  items: ReadonlyArray<T>,
+  concurrency: number,
+  shouldContinue: () => boolean,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const limit = Math.max(1, Math.min(Math.floor(concurrency), items.length));
+  let cursor = 0;
+
+  const runWorker = async (): Promise<void> => {
+    while (shouldContinue()) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= items.length) return;
+      try {
+        await worker(items[idx]!);
+      } catch {
+        // Individual item failures never abort or block sibling workers.
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+}

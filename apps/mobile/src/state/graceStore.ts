@@ -25,8 +25,12 @@ import { applyAppearanceMode } from "../ui/uikit.ts";
 import {
   computeDesiredOfflineTrackIds,
   computeOfflinePolicySignature,
+  FAILED_PIN_COOLDOWN_MS,
+  filterPendingPinsByCooldown,
+  OFFLINE_DOWNLOAD_CONCURRENCY,
   type OfflinePolicyId,
   planOfflinePolicyReconcile,
+  runBoundedPool,
 } from "./offlinePolicy.logic.ts";
 
 export type { OfflinePolicyId };
@@ -161,6 +165,15 @@ let reconcileEpoch = 0;
 let reconcileInFlight = false;
 let activeReconcilePolicy: OfflinePolicyId | null = null;
 let reconcileRerunRequested = false;
+const failedPinCooldownUntil = new Map<string, number>();
+
+function formatActiveDownloadTitle(activeDownloads: ReadonlyMap<TrackId, string>): string {
+  const iter = activeDownloads.values();
+  const first = iter.next().value;
+  if (!first) return "";
+  const extra = activeDownloads.size - 1;
+  return extra > 0 ? `${first} (+${extra})` : first;
+}
 
 function setOfflineProgress(next: OfflineReconcileProgress): void {
   offlineProgressState = next;
@@ -192,12 +205,17 @@ export async function reconcileOfflinePolicy(
     return;
   }
 
+  if (policy !== activeReconcilePolicy) {
+    failedPinCooldownUntil.clear();
+  }
+
   const epoch = ++reconcileEpoch;
   activeReconcilePolicy = policy;
   reconcileRerunRequested = false;
 
   if (policy === "custom") {
     reconcileInFlight = false;
+    failedPinCooldownUntil.clear();
     setOfflineProgress({ active: false, completed: 0, total: 0, failed: 0, currentTitle: "" });
     return;
   }
@@ -228,6 +246,7 @@ export async function reconcileOfflinePolicy(
       let managedChanged = false;
       for (const staleId of plan.staleManagedIds) {
         managed.delete(staleId);
+        failedPinCooldownUntil.delete(staleId);
         managedChanged = true;
       }
       if (managedChanged) writePolicyManagedPins(managed);
@@ -237,46 +256,78 @@ export async function reconcileOfflinePolicy(
         await store.unpinTrack(unpinId).catch(() => {});
       }
 
+      const nowMs = Date.now();
+      for (const [id, until] of failedPinCooldownUntil) {
+        if (until <= nowMs || snap.pinnedTrackIds.has(id as TrackId)) {
+          failedPinCooldownUntil.delete(id);
+        }
+      }
+      const { runnableIds, deferredFailedCount } = filterPendingPinsByCooldown(
+        plan.pendingPinIds,
+        failedPinCooldownUntil,
+        nowMs,
+      );
+
       const total = plan.total;
       let completed = plan.completedCount;
-      let failed = 0;
+      let failed = deferredFailedCount;
 
-      if (plan.pendingPinIds.length === 0) {
-        setOfflineProgress({ active: false, completed, total, failed: 0, currentTitle: "" });
+      if (runnableIds.length === 0) {
+        setOfflineProgress({ active: false, completed, total, failed, currentTitle: "" });
         continue;
       }
 
-      for (const id of plan.pendingPinIds) {
+      const activeDownloads = new Map<TrackId, string>();
+      const emitActiveProgress = () => {
         if (epoch !== reconcileEpoch) return;
-        const track = byId.get(id);
-        if (!track) continue;
-        if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
-          managed.add(id);
-          writePolicyManagedPins(managed);
-          completed += 1;
-          continue;
-        }
         setOfflineProgress({
-          active: true,
+          active: activeDownloads.size > 0,
           completed,
           total,
           failed,
-          currentTitle: track.title,
+          currentTitle: formatActiveDownloadTitle(activeDownloads),
         });
-        try {
-          await store.pinTrack(track);
-          if (epoch !== reconcileEpoch) return;
+      };
+
+      await runBoundedPool(
+        runnableIds,
+        OFFLINE_DOWNLOAD_CONCURRENCY,
+        () => epoch === reconcileEpoch,
+        async (id) => {
+          const track = byId.get(id);
+          if (!track) return;
           if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
+            failedPinCooldownUntil.delete(id);
             managed.add(id);
             writePolicyManagedPins(managed);
             completed += 1;
-          } else {
-            failed += 1;
+            emitActiveProgress();
+            return;
           }
-        } catch {
-          failed += 1;
-        }
-      }
+          activeDownloads.set(id, track.title);
+          emitActiveProgress();
+          try {
+            await store.pinTrack(track);
+            if (epoch !== reconcileEpoch) return;
+            if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
+              failedPinCooldownUntil.delete(id);
+              managed.add(id);
+              writePolicyManagedPins(managed);
+              completed += 1;
+            } else {
+              failedPinCooldownUntil.set(id, Date.now() + FAILED_PIN_COOLDOWN_MS);
+              failed += 1;
+            }
+          } catch {
+            if (epoch !== reconcileEpoch) return;
+            failedPinCooldownUntil.set(id, Date.now() + FAILED_PIN_COOLDOWN_MS);
+            failed += 1;
+          } finally {
+            activeDownloads.delete(id);
+            emitActiveProgress();
+          }
+        },
+      );
 
       if (epoch !== reconcileEpoch) return;
       setOfflineProgress({ active: false, completed, total, failed, currentTitle: "" });

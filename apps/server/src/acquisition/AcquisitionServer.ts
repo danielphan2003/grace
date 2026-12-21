@@ -1328,19 +1328,20 @@ const lookupLyrics = async (
   }
 
   let result: LyricsLookupResult;
+  let usedFallback = false;
   if (config.lyricsDir.length > 0) {
     try {
       const output = await runBounded(
         config.pythonPath,
         [
           "-c",
-          "import fetch_lyrics, json, sys; lvl, ext, txt, _, src = fetch_lyrics.best_text(sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])); print(json.dumps({'level': lvl, 'extension': ext, 'content': txt, 'source': src}))",
+          "import fetch_lyrics, json, sys; lvl, ext, txt, _, src = fetch_lyrics.best_text(sys.argv[1], fetch_lyrics.clean_title(sys.argv[2]), sys.argv[3], float(sys.argv[4])); print(json.dumps({'level': lvl, 'extension': ext, 'content': txt, 'source': src}))",
           artist,
           title,
           album,
           String(durationSec),
         ],
-        15_000,
+        20_000,
         { PYTHONPATH: config.lyricsDir },
       );
       const parsed = JSON.parse(output) as Partial<LyricsLookupResult>;
@@ -1351,6 +1352,7 @@ const lookupLyrics = async (
         source: typeof parsed.source === "string" ? parsed.source : null,
       };
     } catch {
+      usedFallback = true;
       result = await lookupLyricsViaLrclib(artist, title, album, durationSec).catch(() => ({
         level: "none",
         extension: null,
@@ -1359,6 +1361,7 @@ const lookupLyrics = async (
       }));
     }
   } else {
+    usedFallback = true;
     result = await lookupLyricsViaLrclib(artist, title, album, durationSec).catch(() => ({
       level: "none",
       extension: null,
@@ -1367,7 +1370,9 @@ const lookupLyrics = async (
     }));
   }
 
-  lyricsCache.set(cacheKey, { result, expiresAt: Date.now() + LYRICS_CACHE_TTL_MS });
+  // Keep fallback or empty results on a short TTL so transient failures recover quickly.
+  const cacheTtlMs = usedFallback || result.level === "none" ? 60_000 : LYRICS_CACHE_TTL_MS;
+  lyricsCache.set(cacheKey, { result, expiresAt: Date.now() + cacheTtlMs });
   if (lyricsCache.size > 128) {
     const oldest = lyricsCache.keys().next().value;
     if (oldest !== undefined) lyricsCache.delete(oldest);

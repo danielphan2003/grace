@@ -239,8 +239,44 @@ describe("@grace/server/scanner", () => {
           }),
         ),
     });
-    expect(LyricsParser.isRawTtmlPlainDocument(poisoned)).toBe(true);
-    expect(LyricsParser.isRawTtmlPlainDocument(parsed)).toBe(false);
+    expect(LyricsParser.isPoisonedPlainLyricsDocument(poisoned)).toBe(true);
+    expect(LyricsParser.isPoisonedPlainLyricsDocument(parsed)).toBe(false);
+
+    const poisonedLrc = LyricsDocument.make({
+      trackId: TrackId.make("trk_poison_lrc"),
+      format: "plain",
+      lines: [
+        LyricLine.make({
+          startMs: 0,
+          endMs: 0,
+          text: "[00:02.60]Ladies and gentlemen",
+          voice: "lead",
+          words: [],
+        }),
+        LyricLine.make({
+          startMs: 0,
+          endMs: 0,
+          text: "[00:04.77]Welcome to the show-off",
+          voice: "lead",
+          words: [],
+        }),
+      ],
+    });
+    expect(LyricsParser.isPoisonedPlainLyricsDocument(poisonedLrc)).toBe(true);
+    const repairedLrc = LyricsParser.parseLyricsByFormat(
+      TrackId.make("trk_poison_lrc"),
+      "plain",
+      "[00:02.60]Ladies and gentlemen\n[00:04.77]Welcome to the show-off",
+    );
+    expect(repairedLrc.format).toBe("lrc");
+    expect(repairedLrc.lines.map((line) => line.text)).toEqual([
+      "Ladies and gentlemen",
+      "Welcome to the show-off",
+    ]);
+    expect(repairedLrc.lines[0]?.startMs).toBe(2600);
+    expect(LyricsParser.isPoisonedPlainLyricsDocument(repairedLrc)).toBe(false);
+    expect(LyricsParser.hasWordTiming(parsed)).toBe(true);
+    expect(LyricsParser.hasWordTiming(repairedLrc)).toBe(false);
   });
 
   it.effect(

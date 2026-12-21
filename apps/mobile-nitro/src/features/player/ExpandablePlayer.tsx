@@ -1,4 +1,4 @@
-// @effect-diagnostics globalTimers:off -- coordinates post-spring visibility settling and gesture tap deduplication.
+// @effect-diagnostics globalTimers:off globalDate:off -- coordinates post-spring visibility settling, gesture velocity sampling, and tap deduplication.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   type Animator,
@@ -45,6 +45,7 @@ import {
   computeCoverSize,
   computeHeroTransform,
   computeProgressFraction,
+  createGestureVelocityTracker,
   describeRepeatMode,
   formatCodecBadge,
   type HeroSlotRect,
@@ -488,13 +489,16 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   // Mini player gestures: vertical swipe up morphs 1:1 into Now Playing; horizontal swipe switches track with OG rubber-band.
   const miniPanRecognizers = useMemo(() => {
     const pan = new PanGestureRecognizer();
+    const velocityTracker = createGestureVelocityTracker();
     pan.gestureRecognizerShouldBegin = () => !expandedRef.current;
     pan.onPan = (recognizer, view) => {
       const refView = overlayRootRef.current ?? view;
       const t = recognizer.translation(refView);
+      const nowMs = Date.now();
       const g = geomRef.current;
 
       if (recognizer.state === GestureRecognizerState.Began) {
+        velocityTracker.reset(t.x, t.y, nowMs);
         stopExpansionAnimator();
         stopCoverAnimator();
         if (Math.abs(t.y) >= Math.abs(t.x)) {
@@ -505,6 +509,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         } else {
           draggingAxisRef.current = "horizontal";
         }
+      } else if (recognizer.state === GestureRecognizerState.Changed) {
+        velocityTracker.push(t.x, t.y, nowMs);
       }
 
       const axis = draggingAxisRef.current;
@@ -543,19 +549,20 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         }, 140);
         draggingAxisRef.current = null;
         const cancelled = recognizer.state !== GestureRecognizerState.Ended;
-        const v = recognizer.velocity(refView);
+        velocityTracker.push(t.x, t.y, nowMs);
+        const v = velocityTracker.velocity(nowMs);
 
         if (axis === "vertical") {
           const { open } = cancelled
             ? { open: false }
-            : resolveExpansionSettle(progressRef.current, v.y, false, t.y);
+            : resolveExpansionSettle(progressRef.current, v.vy, false, t.y);
           if (open) triggerHaptic("selection");
           animateToExpanded(open);
         } else if (axis === "horizontal") {
           const { canNext: allowNext, canMiniPrevious: allowPrev } = queueNavRef.current;
           const action = cancelled
             ? "none"
-            : resolveMiniHorizontalCommit(t.x, v.x, allowNext, allowPrev);
+            : resolveMiniHorizontalCommit(t.x, v.vx, allowNext, allowPrev);
           if (action !== "none") {
             switchTrackDirection(action);
           }
@@ -602,13 +609,16 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   // Expanded artwork gestures: horizontal cover carousel with peeking prev/next covers, OR vertical minimize / swipe-up to queue.
   const coverPanRecognizers = useMemo(() => {
     const pan = new PanGestureRecognizer();
+    const velocityTracker = createGestureVelocityTracker();
     pan.gestureRecognizerShouldBegin = () => expandedRef.current && tabRef.current === "cover";
     pan.onPan = (recognizer, view) => {
       const refView = overlayRootRef.current ?? view;
       const t = recognizer.translation(refView);
+      const nowMs = Date.now();
       const g = geomRef.current;
 
       if (recognizer.state === GestureRecognizerState.Began) {
+        velocityTracker.reset(t.x, t.y, nowMs);
         stopExpansionAnimator();
         stopCoverAnimator();
         if (Math.abs(t.x) > Math.abs(t.y)) {
@@ -617,6 +627,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           draggingAxisRef.current = "vertical";
           hidePeekCovers();
         }
+      } else if (recognizer.state === GestureRecognizerState.Changed) {
+        velocityTracker.push(t.x, t.y, nowMs);
       }
 
       const axis = draggingAxisRef.current;
@@ -667,13 +679,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       ) {
         draggingAxisRef.current = null;
         const cancelled = recognizer.state !== GestureRecognizerState.Ended;
-        const v = recognizer.velocity(refView);
+        velocityTracker.push(t.x, t.y, nowMs);
+        const v = velocityTracker.velocity(nowMs);
 
         if (axis === "horizontal") {
           const { canNext: allowNext, canPrevious: allowPrev } = queueNavRef.current;
           const result = cancelled
             ? { action: "none" as const, settleStart: 0 }
-            : resolveCoverHorizontalCommit(t.x, v.x, g.coverSize, allowNext, allowPrev);
+            : resolveCoverHorizontalCommit(t.x, v.vx, g.coverSize, allowNext, allowPrev);
 
           const stage = heroArtStageRef.current;
           if (result.action !== "none" && stage) {
@@ -713,7 +726,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         } else if (axis === "vertical") {
           const { open, openQueue } = cancelled
             ? { open: true, openQueue: false }
-            : resolveExpansionSettle(progressRef.current, v.y, true, t.y);
+            : resolveExpansionSettle(progressRef.current, v.vy, true, t.y);
           if (openQueue) {
             triggerHaptic("selection");
             animateToExpanded(true);
@@ -738,6 +751,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   // Vertical minimize / swipe-up-to-queue anywhere on the expanded Cover chrome (skipped while scrubbing the waveform).
   const expandedVerticalPanRecognizers = useMemo(() => {
     const pan = new PanGestureRecognizer();
+    const velocityTracker = createGestureVelocityTracker();
     pan.gestureRecognizerShouldBegin = (recognizer, view) => {
       if (!expandedRef.current || tabRef.current !== "cover") return false;
       if (scrubActiveRef.current || draggingAxisRef.current !== null) return false;
@@ -748,13 +762,17 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     pan.onPan = (recognizer, view) => {
       const refView = overlayRootRef.current ?? view;
       const t = recognizer.translation(refView);
+      const nowMs = Date.now();
       const g = geomRef.current;
 
       if (recognizer.state === GestureRecognizerState.Began) {
+        velocityTracker.reset(t.x, t.y, nowMs);
         stopExpansionAnimator();
         stopCoverAnimator();
         hidePeekCovers();
         draggingAxisRef.current = "vertical";
+      } else if (recognizer.state === GestureRecognizerState.Changed) {
+        velocityTracker.push(t.x, t.y, nowMs);
       }
 
       if (
@@ -785,10 +803,11 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         if (draggingAxisRef.current !== "vertical") return;
         draggingAxisRef.current = null;
         const cancelled = recognizer.state !== GestureRecognizerState.Ended;
-        const v = recognizer.velocity(refView);
+        velocityTracker.push(t.x, t.y, nowMs);
+        const v = velocityTracker.velocity(nowMs);
         const { open, openQueue } = cancelled
           ? { open: true, openQueue: false }
-          : resolveExpansionSettle(progressRef.current, v.y, true, t.y);
+          : resolveExpansionSettle(progressRef.current, v.vy, true, t.y);
         if (openQueue) {
           triggerHaptic("selection");
           animateToExpanded(true);
@@ -1207,7 +1226,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           right: 0,
           bottom: 0,
           paddingTop: Math.max(insets.top, 0) + 14,
-          paddingBottom: bottomPadding,
         }}
       >
         {tab === "cover" ? (
@@ -1363,7 +1381,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                   layout={{
                     paddingHorizontal: 14,
                     paddingTop: 6,
-                    paddingBottom: 6,
+                    paddingBottom: bottomPadding + 6,
                     gap: 10,
                     alignItems: "center",
                   }}
@@ -1377,6 +1395,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                   flex: 1,
                   paddingHorizontal: 14,
                   paddingTop: geom.isCompact ? 4 : 8,
+                  paddingBottom: bottomPadding,
                   justifyContent: "space-between",
                   alignItems: "center",
                 }}

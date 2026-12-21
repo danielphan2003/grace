@@ -1,5 +1,5 @@
 import type { Track, TrackId } from "@grace/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import type {
   GraceAudioHost,
   GraceAudioSnapshot,
@@ -366,5 +366,75 @@ describe("GraceClientStore", () => {
     expect(store.getSnapshot().currentTrack?.id).toBe(trackB.id);
     expect(store.getSnapshot().audio.positionMs).toBe(300);
     store.dispose();
+  });
+
+  it("auto-recovers from offline mode and re-syncs once the server is reachable again", async () => {
+    vi.useFakeTimers();
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    let online = false;
+    let wsCreatedCount = 0;
+    let syncCalls = 0;
+
+    try {
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        createWebSocket: () => {
+          wsCreatedCount += 1;
+          return {
+            addEventListener: () => {},
+            close: () => {},
+          };
+        },
+        fetch: async (url) => {
+          if (!online) {
+            throw new Error("Network unreachable");
+          }
+          if (url.includes("/api/auth/ws-ticket")) {
+            return jsonResponse({ ticket: "tkt_recover" });
+          }
+          if (url.includes("/api/sync?")) {
+            syncCalls += 1;
+            return jsonResponse({
+              fromCursor: 0,
+              cursor: 1,
+              hasMore: false,
+              upsertedTracks: [sampleTrack],
+              removedTrackIds: [],
+            });
+          }
+          if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+          if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+          if (url.includes("/api/stats")) {
+            return jsonResponse({
+              trackCount: 1,
+              albumCount: 1,
+              artistCount: 1,
+              memoryCount: 0,
+              syncCursor: 1,
+            });
+          }
+          return jsonResponse({});
+        },
+      });
+
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(store.getSnapshot().syncStatus).toBe("offline");
+
+      // Server comes back online; advancing past the 1s reconnect delay recovers automatically.
+      online = true;
+      await vi.advanceTimersByTimeAsync(1_500);
+
+      expect(wsCreatedCount).toBe(1);
+      expect(syncCalls).toBeGreaterThan(0);
+      expect(store.getSnapshot().syncStatus).toBe("live");
+      expect(store.getSnapshot().statusMessage).toBeNull();
+      expect(store.getSnapshot().tracks).toHaveLength(1);
+      store.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -21,6 +21,7 @@ import androidx.activity.ComponentDialog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.doOnLayout
 import androidx.fragment.app.DialogFragment
 import androidx.fragment.app.FragmentContainerView
 import com.google.android.material.R as MaterialR
@@ -212,14 +213,21 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     }
   }
 
-  private fun installSheetBackground(sheet: View, ctx: android.content.Context, radiusPx: Float) {
-    val bg = sheetBackground ?: buildSheetBackground(ctx, radiusPx).also { sheetBackground = it }
-    bg.shapeAppearanceModel = buildSheetShapeModel(radiusPx)
-    bg.fillColor = ColorStateList.valueOf(resolveSheetBackgroundColor(ctx))
+  private fun applySheetSurface(sheet: View, ctx: android.content.Context, radiusPx: Float) {
+    val fill = ColorStateList.valueOf(resolveSheetBackgroundColor(ctx))
+    val shape = buildSheetShapeModel(radiusPx)
+    // Prefer mutating Material's own attached MaterialShapeDrawable so BottomSheetBehavior
+    // and MaterialBottomContainerBackHelper share the exact surface fill with zero uncolored gap.
+    val existing = sheet.background as? MaterialShapeDrawable
+    val bg = existing ?: sheetBackground ?: buildSheetBackground(ctx, radiusPx)
+    bg.shapeAppearanceModel = shape
+    bg.fillColor = fill
     bg.elevation = 0f
+    sheetBackground = bg
     if (sheet.background !== bg) {
       sheet.background = bg
     }
+    sheet.elevation = 0f
     sheet.outlineProvider = object : ViewOutlineProvider() {
       override fun getOutline(view: View, outline: Outline) {
         val r = currentCornerRadiusPx
@@ -238,18 +246,28 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     }
     sheet.clipToOutline = radiusPx > 0.5f
     sheet.invalidateOutline()
+    sheet.invalidate()
   }
 
   private fun applyCornerRadius(radiusPx: Float) {
     val clamped = radiusPx.coerceAtLeast(0f)
-    if (kotlin.math.abs(clamped - currentCornerRadiusPx) < 0.5f) return
-    currentCornerRadiusPx = clamped
     val sheet = sheetView ?: return
-    val bg = sheetBackground ?: buildSheetBackground(GraceUIKitHelpers.themedContext(), clamped).also {
-      sheetBackground = it
+    val fill = ColorStateList.valueOf(resolveSheetBackgroundColor(GraceUIKitHelpers.themedContext()))
+    val attached = sheet.background as? MaterialShapeDrawable
+    val radiusChanged = kotlin.math.abs(clamped - currentCornerRadiusPx) >= 0.5f
+    val colorDrifted = attached == null || attached.fillColor != fill
+    if (!radiusChanged && !colorDrifted) return
+    currentCornerRadiusPx = clamped
+    val bg = attached ?: sheetBackground ?: buildSheetBackground(GraceUIKitHelpers.themedContext(), clamped).also {
       sheet.background = it
     }
+    sheetBackground = bg
     bg.shapeAppearanceModel = buildSheetShapeModel(clamped)
+    bg.fillColor = fill
+    bg.elevation = 0f
+    if (sheet.background !== bg) {
+      sheet.background = bg
+    }
     sheet.clipToOutline = clamped > 0.5f
     sheet.invalidateOutline()
   }
@@ -285,32 +303,36 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     ).top
   }
 
+  private fun configureDialogWindowEdgeToEdge(window: android.view.Window) {
+    @Suppress("DEPRECATION")
+    window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+    WindowCompat.setDecorFitsSystemWindows(window, false)
+    @Suppress("DEPRECATION")
+    window.statusBarColor = Color.TRANSPARENT
+    @Suppress("DEPRECATION")
+    window.navigationBarColor = Color.TRANSPARENT
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      window.isNavigationBarContrastEnforced = false
+    }
+    val attrs = window.attributes
+    attrs.layoutInDisplayCutoutMode =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+      } else {
+        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+      }
+    window.attributes = attrs
+  }
+
   override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
     val modal = resolveOwner()
     isPageSheet = modal?.presentation == "pageSheet"
     reachesTopEdge = resolveReachesTopEdge(modal)
-    val dialog = BottomSheetDialog(GraceUIKitHelpers.themedContext(), theme)
+    val ctx = GraceUIKitHelpers.themedContext()
+    val sheetThemeId = ctx.resources.getIdentifier("GraceBottomSheetDialogTheme", "style", ctx.packageName)
+    val dialog = BottomSheetDialog(ctx, if (sheetThemeId != 0) sheetThemeId else theme)
     dialog.dismissWithAnimation = true
-    dialog.window?.let { window ->
-      @Suppress("DEPRECATION")
-      window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-      WindowCompat.setDecorFitsSystemWindows(window, false)
-      @Suppress("DEPRECATION")
-      window.statusBarColor = Color.TRANSPARENT
-      @Suppress("DEPRECATION")
-      window.navigationBarColor = Color.TRANSPARENT
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        window.isNavigationBarContrastEnforced = false
-      }
-      val attrs = window.attributes
-      attrs.layoutInDisplayCutoutMode =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-        } else {
-          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-        }
-      window.attributes = attrs
-    }
+    dialog.window?.let { configureDialogWindowEdgeToEdge(it) }
     return dialog
   }
 
@@ -403,10 +425,14 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
 
   override fun refreshTheme() {
     val ctx = GraceUIKitHelpers.themedContext()
-    sheetBackground?.fillColor = ColorStateList.valueOf(resolveSheetBackgroundColor(ctx))
-    sheetView?.invalidate()
+    val sheet = sheetView
+    if (sheet != null) {
+      applySheetSurface(sheet, ctx, currentCornerRadiusPx)
+    } else {
+      sheetBackground?.fillColor = ColorStateList.valueOf(resolveSheetBackgroundColor(ctx))
+    }
     handlePill?.background = buildHandleDrawable(ctx)
-    if (reachesTopEdge) syncSystemBarsAppearance()
+    syncSystemBarsAppearance()
   }
 
   override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -427,11 +453,22 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     val modal = resolveOwner() ?: return
     val sheetDialog = dialog as? BottomSheetDialog ?: return
     sheetDialog.dismissWithAnimation = true
+    sheetDialog.window?.let { configureDialogWindowEdgeToEdge(it) }
     sheetDialog.findViewById<View>(MaterialR.id.touch_outside)?.contentDescription = "Dismiss sheet"
     val sheet = sheetDialog.findViewById<View>(MaterialR.id.design_bottom_sheet) ?: return
     sheetView = sheet
     sheet.elevation = 0f
-    installSheetBackground(sheet, GraceUIKitHelpers.themedContext(), currentCornerRadiusPx)
+    val themedCtx = GraceUIKitHelpers.themedContext()
+    applySheetSurface(sheet, themedCtx, currentCornerRadiusPx)
+    // Material's BottomSheetBehavior installs its default MaterialShapeDrawable during first
+    // layout; re-apply our artwork-tinted fill once layout finishes and on dialog show so
+    // predictive back never exposes Material's uncolored fallback surface below the scroll content.
+    sheet.doOnLayout { laidOut ->
+      applySheetSurface(laidOut, GraceUIKitHelpers.themedContext(), currentCornerRadiusPx)
+    }
+    sheetDialog.setOnShowListener {
+      applySheetSurface(sheet, GraceUIKitHelpers.themedContext(), currentCornerRadiusPx)
+    }
 
     val decor = requireActivity().window.decorView
     val rootInsets = ViewCompat.getRootWindowInsets(decor)

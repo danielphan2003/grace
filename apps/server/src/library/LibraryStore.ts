@@ -208,6 +208,12 @@ export class LibraryStore extends Context.Service<
     readonly getLyrics: (
       trackId: TrackId,
     ) => Effect.Effect<Option.Option<LyricsDocument>, LibraryStoreError>;
+    readonly getLyricsEntry: (
+      trackId: TrackId,
+    ) => Effect.Effect<
+      Option.Option<{ readonly doc: LyricsDocument; readonly sourceMtimeMs: number }>,
+      LibraryStoreError
+    >;
     readonly upsertCover: (cover: CoverAsset) => Effect.Effect<void, LibraryStoreError>;
     readonly replaceCover: (cover: CoverAsset) => Effect.Effect<void, LibraryStoreError>;
     readonly listOptimizableCoverHashes: (
@@ -421,6 +427,7 @@ const decodeTrackIndexRows = Schema.decodeUnknownEffect(Schema.Array(TrackIndexR
 
 const LyricsCacheRow = Schema.Struct({
   document_json: Schema.String,
+  source_mtime_ms: Schema.optional(Schema.Number),
 });
 const decodeLyricsCacheRows = Schema.decodeUnknownEffect(Schema.Array(LyricsCacheRow));
 const decodeLyricsJson = Schema.decodeUnknownEffect(Schema.fromJsonString(LyricsDocument));
@@ -1190,6 +1197,18 @@ const make = Effect.gen(function* () {
     if (row === undefined) return Option.none();
     return Option.some(yield* decodeLyricsJson(row.document_json));
   }, storeError("LibraryStore.getLyrics"));
+
+  const getLyricsEntry = Effect.fn("LibraryStore.getLyricsEntry")(function* (trackId: TrackId) {
+    const rows = yield* reader`
+        SELECT document_json, source_mtime_ms FROM lyrics_cache WHERE track_id = ${trackId} LIMIT 1
+      `.pipe(Effect.flatMap(decodeLyricsCacheRows));
+    const row = rows[0];
+    if (row === undefined) return Option.none();
+    return Option.some({
+      doc: yield* decodeLyricsJson(row.document_json),
+      sourceMtimeMs: row.source_mtime_ms ?? 0,
+    });
+  }, storeError("LibraryStore.getLyricsEntry"));
 
   const upsertCover = Effect.fn("LibraryStore.upsertCover")(function* (cover: CoverAsset) {
     yield* writer`
@@ -3072,6 +3091,7 @@ const make = Effect.gen(function* () {
     transferFavoritesAndRemoveTrack,
     upsertLyrics,
     getLyrics,
+    getLyricsEntry,
     upsertCover,
     replaceCover,
     listOptimizableCoverHashes,

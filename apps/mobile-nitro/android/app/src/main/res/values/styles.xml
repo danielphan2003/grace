@@ -1,4 +1,12 @@
 <resources>
+  <style name="GraceBottomSheetDialogTheme" parent="ThemeOverlay.Material3.BottomSheetDialog">
+    <item name="enableEdgeToEdge">true</item>
+    <item name="android:windowIsFloating">false</item>
+    <item name="android:statusBarColor">@android:color/transparent</item>
+    <item name="android:navigationBarColor">@android:color/transparent</item>
+    <item name="android:enforceNavigationBarContrast">false</item>
+  </style>
+
   <style name="NitroUITheme" parent="Theme.Material3Expressive.DynamicColors.DayNight.NoActionBar">
     <item name="colorPrimary">#006A60</item>
     <item name="colorOnPrimary">#FFFFFF</item>
@@ -11,5 +19,6 @@
     <item name="android:statusBarColor">@android:color/transparent</item>
     <item name="android:navigationBarColor">@android:color/transparent</item>
     <item name="android:enforceNavigationBarContrast">false</item>
+    <item name="bottomSheetDialogTheme">@style/GraceBottomSheetDialogTheme</item>
   </style>
 </resources>

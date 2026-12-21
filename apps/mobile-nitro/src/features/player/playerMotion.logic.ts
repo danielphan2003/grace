@@ -117,6 +117,59 @@ export function resolveCoverHorizontalCommit(
   return { action: "none", settleStart: 0 };
 }
 
+export interface GestureVelocitySample {
+  readonly x: number;
+  readonly y: number;
+  readonly timeMs: number;
+}
+
+export interface GestureVelocityTracker {
+  reset(x: number, y: number, timeMs: number): void;
+  push(x: number, y: number, timeMs: number): void;
+  velocity(nowMs?: number): { readonly vx: number; readonly vy: number };
+}
+
+/**
+ * Computes screen-space pointer velocity directly from raw-coordinate pan
+ * translations (`dp/s`), avoiding Android VelocityTracker distortion when
+ * the gesture host view translates along with the finger.
+ */
+export function createGestureVelocityTracker(windowMs = 90): GestureVelocityTracker {
+  const samples: GestureVelocitySample[] = [];
+  return {
+    reset(x: number, y: number, timeMs: number) {
+      samples.length = 0;
+      samples.push({ x, y, timeMs });
+    },
+    push(x: number, y: number, timeMs: number) {
+      const last = samples[samples.length - 1];
+      if (last && timeMs <= last.timeMs) {
+        samples[samples.length - 1] = { x, y, timeMs };
+      } else {
+        samples.push({ x, y, timeMs });
+      }
+      const cutoff = timeMs - windowMs;
+      while (samples.length > 2 && samples[1]!.timeMs < cutoff) {
+        samples.shift();
+      }
+    },
+    velocity(nowMs?: number) {
+      if (samples.length < 2) return { vx: 0, vy: 0 };
+      const newest = samples[samples.length - 1]!;
+      if (nowMs !== undefined && nowMs - newest.timeMs > 120) {
+        return { vx: 0, vy: 0 };
+      }
+      const oldest = samples[0]!;
+      const dtSec = (newest.timeMs - oldest.timeMs) / 1000;
+      if (dtSec <= 0.004) return { vx: 0, vy: 0 };
+      return {
+        vx: (newest.x - oldest.x) / dtSec,
+        vy: (newest.y - oldest.y) / dtSec,
+      };
+    },
+  };
+}
+
 export function resolveExpansionSettle(
   progress: number,
   vy: number,
@@ -125,7 +178,20 @@ export function resolveExpansionSettle(
 ): { readonly open: boolean; readonly openQueue: boolean } {
   const p = clampUnit(progress);
   const speedUp = -vy;
-  const open = Math.abs(speedUp) > 500 ? speedUp > 0 : p >= 0.5;
+  let open: boolean;
+  if (!wasExpanded) {
+    // From the mini player, a brisk upward flick or clear upward drag expands
+    // unless the user reversed downward before release.
+    if (vy > 280) {
+      open = false;
+    } else if (speedUp > 320 || (dy < -72 && vy <= 120)) {
+      open = true;
+    } else {
+      open = p >= 0.42;
+    }
+  } else {
+    open = Math.abs(speedUp) > 480 ? speedUp > 0 : p >= 0.5;
+  }
   const openQueue = wasExpanded && open && (dy < -66 || (dy < -24 && vy < -600));
   return { open, openQueue };
 }

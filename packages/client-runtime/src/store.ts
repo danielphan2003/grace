@@ -608,16 +608,35 @@ export class GraceClientStore {
         syncStatus: this.ws ? "live" : "idle",
         statusMessage: null,
       });
+      if (!this.ws && this.createWebSocket && !this.disposed) {
+        void this.connectLive();
+      }
     } catch (error) {
       this.emit({
         syncStatus: "offline",
         statusMessage: error instanceof Error ? error.message : "Sync failed",
       });
+      if (!this.ws && !this.wsReconnectTimer && this.createWebSocket && !this.disposed) {
+        this.scheduleLiveReconnect();
+      }
     }
+  }
+
+  private scheduleLiveReconnect(): void {
+    if (!this.connection || !this.createWebSocket || this.disposed || this.wsReconnectTimer) {
+      return;
+    }
+    const delay = Math.min(nextReconnectDelayMs(this.wsAttempt), 15_000);
+    this.wsAttempt += 1;
+    this.wsReconnectTimer = setTimeout(() => {
+      this.wsReconnectTimer = undefined;
+      void this.connectLive();
+    }, delay);
   }
 
   async connectLive(): Promise<void> {
     if (!this.connection || !this.createWebSocket || this.disposed) return;
+    const wasOffline = this.state.syncStatus === "offline" || this.state.syncStatus === "error";
     this.disconnectLive();
     try {
       const ticket = await this.api.requestWsTicket();
@@ -626,6 +645,9 @@ export class GraceClientStore {
       this.ws = ws;
       this.wsAttempt = 0;
       this.emit({ syncStatus: "live" });
+      if (wasOffline) {
+        void this.syncAll();
+      }
       ws.addEventListener("message", (event) => {
         try {
           const parsed = JSON.parse(String(event.data)) as { _tag?: string; trackIds?: TrackId[] };
@@ -639,20 +661,17 @@ export class GraceClientStore {
           // Ignore malformed WS frame.
         }
       });
-      const scheduleReconnect = () => {
+      const onDisconnect = () => {
         if (this.ws !== ws || this.disposed) return;
         this.ws = null;
         this.emit({ syncStatus: "offline" });
-        const delay = nextReconnectDelayMs(this.wsAttempt);
-        this.wsAttempt += 1;
-        this.wsReconnectTimer = setTimeout(() => {
-          void this.connectLive();
-        }, delay);
+        this.scheduleLiveReconnect();
       };
-      ws.addEventListener("close", scheduleReconnect);
-      ws.addEventListener("error", scheduleReconnect);
+      ws.addEventListener("close", onDisconnect);
+      ws.addEventListener("error", onDisconnect);
     } catch {
       this.emit({ syncStatus: "offline" });
+      this.scheduleLiveReconnect();
     }
   }
 

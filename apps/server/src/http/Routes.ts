@@ -18,6 +18,7 @@ import {
   LibraryStats,
   ListeningHistoryResponse,
   type ListeningStatsRange,
+  type LyricsDocument,
   MemoryId,
   MobilePairResponse,
   MusicMemoriesResponse,
@@ -53,7 +54,8 @@ import * as Sqlite from "../persistence/Sqlite.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import {
   detectLyricsFormat,
-  isRawTtmlPlainDocument,
+  hasWordTiming,
+  isPoisonedPlainLyricsDocument,
   parseLyricsByFormat,
 } from "../scanner/LyricsParser.ts";
 import * as SyncHub from "../sync/SyncHub.ts";
@@ -1186,6 +1188,13 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const LYRICS_UPGRADE_RETRY_MS = 6 * 60 * 60 * 1000;
+  const lyricsQualityRank = (doc: LyricsDocument): number => {
+    if (hasWordTiming(doc)) return 3;
+    if (doc.format === "lrc" || doc.format === "elrc" || doc.format === "ttml") return 2;
+    return 1;
+  };
+
   const trackLyrics = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     yield* auth.authenticateRequest(request);
@@ -1195,17 +1204,29 @@ const apiRoutes = Effect.gen(function* () {
       return json({ error: "missing track id" }, 400);
     }
     const trackId = TrackId.make(rawId);
-    const doc = yield* store.getLyrics(trackId);
-    const poisonedDoc = Option.isSome(doc) && isRawTtmlPlainDocument(doc.value) ? doc.value : null;
-    if (Option.isSome(doc) && poisonedDoc === null) {
-      return yield* conditionalJson(request, doc.value, `lyrics-${rawId}`);
-    }
+    const entry = yield* store.getLyricsEntry(trackId);
     const foundFile = yield* store.getTrackFile(trackId);
-    if (
+    const isOnDemand =
+      Option.isSome(foundFile) && foundFile.value.filePath.startsWith("youtube://");
+    const cachedEntry = Option.isSome(entry) ? entry.value : null;
+    const cachedDoc = cachedEntry?.doc ?? null;
+    const poisonedDoc =
+      cachedDoc !== null && isPoisonedPlainLyricsDocument(cachedDoc) ? cachedDoc : null;
+    const now = yield* Clock.currentTimeMillis;
+    const shouldTryUpgrade =
+      cachedEntry !== null &&
+      cachedDoc !== null &&
+      poisonedDoc === null &&
+      isOnDemand &&
       Option.isSome(foundFile) &&
-      foundFile.value.filePath.startsWith("youtube://") &&
-      acquisitionBaseUrl !== undefined
-    ) {
+      !hasWordTiming(cachedDoc) &&
+      (cachedEntry.sourceMtimeMs === foundFile.value.mtimeMs ||
+        now - cachedEntry.sourceMtimeMs >= LYRICS_UPGRADE_RETRY_MS);
+
+    if (cachedDoc !== null && poisonedDoc === null && !shouldTryUpgrade) {
+      return yield* conditionalJson(request, cachedDoc, `lyrics-${rawId}`);
+    }
+    if (isOnDemand && Option.isSome(foundFile) && acquisitionBaseUrl !== undefined) {
       const t = foundFile.value.track;
       const upstream = yield* Effect.tryPromise({
         try: async () => {
@@ -1217,7 +1238,7 @@ const apiRoutes = Effect.gen(function* () {
           const res = await fetch(endpoint, {
             method: "GET",
             redirect: "error",
-            signal: AbortSignal.timeout(12_000),
+            signal: AbortSignal.timeout(22_000),
           });
           if (!res.ok) return null;
           return (await res.json()) as {
@@ -1239,23 +1260,33 @@ const apiRoutes = Effect.gen(function* () {
           artist: t.artist,
         });
         if (parsed.lines.length > 0) {
-          yield* store.upsertLyrics(parsed, foundFile.value.mtimeMs).pipe(Effect.ignore);
-          return yield* conditionalJson(request, parsed, `lyrics-${rawId}`);
+          const shouldSave =
+            cachedDoc === null ||
+            poisonedDoc !== null ||
+            lyricsQualityRank(parsed) > lyricsQualityRank(cachedDoc);
+          if (shouldSave) {
+            yield* store.upsertLyrics(parsed, now).pipe(Effect.ignore);
+            return yield* conditionalJson(request, parsed, `lyrics-${rawId}`);
+          }
         }
+      }
+      if (shouldTryUpgrade && cachedDoc !== null) {
+        yield* store.upsertLyrics(cachedDoc, now).pipe(Effect.ignore);
+        return yield* conditionalJson(request, cachedDoc, `lyrics-${rawId}`);
       }
     }
     if (poisonedDoc !== null) {
-      const rawXml = poisonedDoc.lines.map((line) => line.text).join("\n");
+      const rawText = poisonedDoc.lines.map((line) => line.text).join("\n");
+      const detectedFormat = detectLyricsFormat(rawText);
       const options = Option.isSome(foundFile)
         ? {
             title: foundFile.value.track.title,
             artist: foundFile.value.track.artist,
           }
         : undefined;
-      const repaired = parseLyricsByFormat(trackId, "ttml", rawXml, options);
+      const repaired = parseLyricsByFormat(trackId, detectedFormat, rawText, options);
       if (repaired.lines.length > 0) {
-        const mtimeMs = Option.isSome(foundFile) ? foundFile.value.mtimeMs : 0;
-        yield* store.upsertLyrics(repaired, mtimeMs).pipe(Effect.ignore);
+        yield* store.upsertLyrics(repaired, now).pipe(Effect.ignore);
         return yield* conditionalJson(request, repaired, `lyrics-${rawId}`);
       }
     }

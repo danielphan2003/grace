@@ -858,26 +858,32 @@ const looksLikeTtml = (content: string): boolean => {
   return /^(?:<\?xml\b[^>]*>\s*)?<tt\b/iu.test(trimmed);
 };
 
+const looksLikeElrc = (content: string): boolean => /<\d{1,2}:\d{2}(?:\.\d{1,3})?>/u.test(content);
+
+const looksLikeLrc = (content: string): boolean =>
+  /^\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]/mu.test(content);
+
 export const detectLyricsFormat = (content: string, hint?: string | null): LyricsFormat => {
   const normalizedHint = hint?.trim().toLowerCase().replace(/^\./u, "");
   if (normalizedHint === "ttml" || looksLikeTtml(content)) {
     return "ttml";
   }
-  if (normalizedHint === "elrc") return "elrc";
-  if (normalizedHint === "lrc") return "lrc";
-  if (/<\d{1,2}:\d{2}(?:\.\d{1,3})?>/u.test(content)) return "elrc";
-  if (/^\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]/mu.test(content)) return "lrc";
+  if (normalizedHint === "elrc" || looksLikeElrc(content)) return "elrc";
+  if (normalizedHint === "lrc" || looksLikeLrc(content)) return "lrc";
   return "plain";
 };
 
-export const isRawTtmlPlainDocument = (doc: LyricsDocument): boolean => {
+export const isPoisonedPlainLyricsDocument = (doc: LyricsDocument): boolean => {
   if (doc.format !== "plain" || doc.lines.length === 0) return false;
-  const head = doc.lines
-    .slice(0, 3)
+  const sample = doc.lines
+    .slice(0, 6)
     .map((line) => line.text)
     .join("\n");
-  return looksLikeTtml(head);
+  return looksLikeTtml(sample) || looksLikeElrc(sample) || looksLikeLrc(sample);
 };
+
+export const hasWordTiming = (doc: LyricsDocument): boolean =>
+  doc.lines.some((line) => line.words.length > 0);
 
 export const parseLyricsByFormat = (
   trackId: TrackId,
@@ -885,7 +891,7 @@ export const parseLyricsByFormat = (
   content: string,
   options?: LyricsParseOptions,
 ): LyricsDocument => {
-  const effectiveFormat = format === "plain" && looksLikeTtml(content) ? "ttml" : format;
+  const effectiveFormat = format === "plain" ? detectLyricsFormat(content) : format;
   switch (effectiveFormat) {
     case "ttml":
       return parseTtmlLyrics(trackId, content, options);

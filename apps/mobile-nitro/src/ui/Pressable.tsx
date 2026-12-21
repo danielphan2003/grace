@@ -8,8 +8,7 @@ import {
   type ViewProps,
 } from "nitro-ui-renderer";
 
-const PRESS_START_SECONDS = 0.05;
-const LONG_PRESS_SECONDS = 0.5;
+const ANDROID_LONG_PRESS_SECONDS = 0.4;
 
 interface PressHandlers {
   readonly onPress: () => void;
@@ -57,7 +56,11 @@ export function Pressable(
     if (observesLongPress) {
       const longPress = new LongPressGestureRecognizer();
       longPress.isEnabled = recognizersEnabled;
-      longPress.minimumPressDuration = LONG_PRESS_SECONDS;
+      // Match Android's system ViewConfiguration.getLongPressTimeout() (400ms)
+      // instead of nitro-ui-renderer's 500ms default so there is no extra delay.
+      if (Platform.OS === "android") {
+        longPress.minimumPressDuration = ANDROID_LONG_PRESS_SECONDS;
+      }
       longPress.onLongPress = (recognizer) => {
         if (recognizer.state === GestureRecognizerState.Began && handlers.current.enabled) {
           handlers.current.onLongPress?.();
@@ -68,7 +71,7 @@ export function Pressable(
     if (!observesStart) return [tap];
     const hold = new LongPressGestureRecognizer();
     hold.isEnabled = recognizersEnabled;
-    hold.minimumPressDuration = PRESS_START_SECONDS;
+    hold.minimumPressDuration = 0.05;
     hold.onLongPress = (recognizer) => {
       switch (recognizer.state) {
         case GestureRecognizerState.Began:

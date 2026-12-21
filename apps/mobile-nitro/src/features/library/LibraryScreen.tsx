@@ -637,11 +637,12 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         <ScrollView
           showsHorizontalScrollIndicator={false}
           showsVerticalScrollIndicator={false}
-          layout={{ flex: 0, width: "100%", height: 58, marginBottom: 4 }}
+          layout={{ flex: 0, flexDirection: "row", width: "100%", height: 58, marginBottom: 4 }}
         >
           <ScrollViewContent
             layout={{
               flexDirection: "row",
+              flexShrink: 0,
               alignItems: "flex-start",
               paddingHorizontal: CONTENT_GUTTER,
               paddingTop: 2,

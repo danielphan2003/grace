@@ -5,6 +5,7 @@ import {
   computeCoverSize,
   computeHeroTransform,
   computeProgressFraction,
+  createGestureVelocityTracker,
   describeRepeatMode,
   formatClock,
   formatCodecBadge,
@@ -100,9 +101,39 @@ describe("playerMotion.logic", () => {
   it("resolves interactive expansion settle and upward swipe to queue", () => {
     expect(resolveExpansionSettle(0.6, 0, false, -300)).toEqual({ open: true, openQueue: false });
     expect(resolveExpansionSettle(0.2, -700, false, -80)).toEqual({ open: true, openQueue: false });
+    // Quick upward flick on mini player expands even with small progress
+    expect(resolveExpansionSettle(0.08, -380, false, -52)).toEqual({
+      open: true,
+      openQueue: false,
+    });
+    // Clear upward drag past 72dp without downward reversal expands
+    expect(resolveExpansionSettle(0.12, -40, false, -84)).toEqual({
+      open: true,
+      openQueue: false,
+    });
+    // Reversing downward cancels mini player expansion
+    expect(resolveExpansionSettle(0.25, 340, false, -90)).toEqual({
+      open: false,
+      openQueue: false,
+    });
     expect(resolveExpansionSettle(0.8, 700, true, 90)).toEqual({ open: false, openQueue: false });
     expect(resolveExpansionSettle(1, -100, true, -80)).toEqual({ open: true, openQueue: true });
     expect(resolveExpansionSettle(0.4, 0, true, 350)).toEqual({ open: false, openQueue: false });
+  });
+
+  it("tracks screen-space gesture velocity over a recent window", () => {
+    const tracker = createGestureVelocityTracker(90);
+    tracker.reset(0, 0, 100);
+    tracker.push(0, -10, 120);
+    tracker.push(0, -60, 170);
+    // Samples span 70ms from (0, 0) to (0, -60) -> -857 dp/s
+    const v = tracker.velocity(170);
+    expect(v.vy).toBeLessThan(-800);
+    expect(v.vx).toBeCloseTo(0, 4);
+
+    // Samples older than the window are pruned
+    tracker.push(0, -60, 300);
+    expect(tracker.velocity(300).vy).toBe(0);
   });
 
   it("interpolates hero artwork transform accurately between mini thumb and Symfonium slot", () => {

@@ -193,7 +193,8 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
       val activity = runCatching { AndroidHost.activity }.getOrNull() ?: return@post
       if (activity.isFinishing || activity.isDestroyed) return@post
       val ctx = GraceUIKitHelpers.themedContext()
-      val dialog = BottomSheetDialog(ctx)
+      val sheetThemeId = ctx.resources.getIdentifier("GraceBottomSheetDialogTheme", "style", ctx.packageName)
+      val dialog = if (sheetThemeId != 0) BottomSheetDialog(ctx, sheetThemeId) else BottomSheetDialog(ctx)
       dialog.dismissWithAnimation = true
       dialog.window?.let { window ->
         WindowCompat.setDecorFitsSystemWindows(window, false)

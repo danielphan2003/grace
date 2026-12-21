@@ -337,11 +337,12 @@ export function SearchScreen(props: { readonly navigation: RootNavigationProp })
       <ScrollView
         showsHorizontalScrollIndicator={false}
         showsVerticalScrollIndicator={false}
-        layout={{ flex: 0, width: "100%", height: 158, marginBottom: 4 }}
+        layout={{ flex: 0, flexDirection: "row", width: "100%", height: 158, marginBottom: 4 }}
       >
         <ScrollViewContent
           layout={{
             flexDirection: "row",
+            flexShrink: 0,
             paddingHorizontal: CONTENT_GUTTER,
             paddingTop: 4,
             gap: 12,

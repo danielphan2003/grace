@@ -1419,8 +1419,15 @@ const apiRoutes = Effect.gen(function* () {
   const getFavorites = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
-    const trackIds = yield* store.listFavorites(user.id);
-    return yield* conditionalJson(request, { trackIds }, `favorites-${user.id}`);
+    const entries = yield* store.listFavoriteEntries(user.id);
+    const trackIds = entries.map((entry) => entry.trackId);
+    const favoritedAtMs: Record<string, number> = {};
+    for (const entry of entries) {
+      if (entry.createdAtMs > 0) {
+        favoritedAtMs[entry.trackId] = entry.createdAtMs;
+      }
+    }
+    return yield* conditionalJson(request, { trackIds, favoritedAtMs }, `favorites-${user.id}`);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -1445,8 +1452,15 @@ const apiRoutes = Effect.gen(function* () {
         }
       }
       const trackIds = yield* store.setFavorite(user.id, trackId, favorite);
+      const entries = yield* store.listFavoriteEntries(user.id);
+      const favoritedAtMs: Record<string, number> = {};
+      for (const entry of entries) {
+        if (entry.createdAtMs > 0) {
+          favoritedAtMs[entry.trackId] = entry.createdAtMs;
+        }
+      }
       yield* hub.publishFavorites(user.id, trackIds);
-      return yield* HttpConditional.jsonResponse(request, { trackIds });
+      return yield* HttpConditional.jsonResponse(request, { trackIds, favoritedAtMs });
     },
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),

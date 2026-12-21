@@ -8,7 +8,14 @@ import type {
   Track,
   TrackId,
 } from "@grace/contracts";
-import { deterministicShuffle, type DomainRepeatMode } from "@grace/domain";
+import {
+  applyTieredShuffle,
+  DEFAULT_SHUFFLE_CONFIG,
+  deterministicShuffle,
+  type DomainRepeatMode,
+  sanitizeShuffleConfig,
+  type ShuffleConfig,
+} from "@grace/domain";
 import { GraceApiClient } from "./api.ts";
 import { PlaybackClock, type PlaybackClockSnapshot } from "./clock.ts";
 import type {
@@ -53,7 +60,9 @@ const STORAGE_CONNECTION = "grace.connection.v1";
 const STORAGE_CATALOG = "grace.catalog.v1";
 const STORAGE_CURSOR = "grace.cursor.v1";
 const STORAGE_FAVORITES = "grace.favorites.v1";
+const STORAGE_FAVORITE_TIMESTAMPS = "grace.favoriteTimestamps.v1";
 const STORAGE_LYRICS_PREFS = "grace.lyricsPrefs.v1";
+const STORAGE_SHUFFLE_CONFIG = "grace.shuffleConfig.v1";
 const STORAGE_REPLAY_GAIN = "grace.replayGain.v1";
 const STORAGE_CELLULAR_LOSSLESS = "grace.cellular.lossless.v1";
 const STORAGE_PLAYBACK = "grace.playback.v1";
@@ -77,6 +86,7 @@ export interface GraceClientSnapshot {
   readonly tracks: ReadonlyArray<Track>;
   readonly stats: LibraryStats | null;
   readonly favoriteIds: ReadonlySet<TrackId>;
+  readonly favoriteAddedAtMs: ReadonlyMap<TrackId, number>;
   readonly recentTrackIds: ReadonlyArray<TrackId>;
   readonly memories: ReadonlyArray<MusicMemory>;
   readonly pinnedTrackIds: ReadonlySet<TrackId>;
@@ -87,6 +97,7 @@ export interface GraceClientSnapshot {
   readonly currentTrack: Track | null;
   readonly audio: GraceAudioSnapshot;
   readonly shuffle: boolean;
+  readonly shuffleConfig: ShuffleConfig;
   readonly repeatMode: DomainRepeatMode;
   readonly replayGainMode: ReplayGainMode;
   readonly cellularLossless: boolean;
@@ -232,6 +243,17 @@ export class GraceClientStore {
     }
 
     const savedFavs = readJson<ReadonlyArray<string>>(this.storage, STORAGE_FAVORITES) ?? [];
+    const savedFavTimestampsRaw =
+      readJson<Record<string, unknown>>(this.storage, STORAGE_FAVORITE_TIMESTAMPS) ?? {};
+    const savedFavTimestamps = new Map<TrackId, number>();
+    for (const [key, val] of Object.entries(savedFavTimestampsRaw)) {
+      if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+        savedFavTimestamps.set(key as TrackId, Math.round(val));
+      }
+    }
+    const savedShuffleConfig = sanitizeShuffleConfig(
+      readJson<unknown>(this.storage, STORAGE_SHUFFLE_CONFIG),
+    );
     const savedRecent = readJson<ReadonlyArray<string>>(this.storage, STORAGE_RECENT) ?? [];
     const savedLyricsPrefs = readJson<Partial<LyricsDisplayPrefs>>(
       this.storage,
@@ -422,6 +444,7 @@ export class GraceClientStore {
       tracks: savedTracks,
       stats: null,
       favoriteIds: new Set(savedFavs as ReadonlyArray<TrackId>),
+      favoriteAddedAtMs: savedFavTimestamps,
       recentTrackIds: savedRecent as ReadonlyArray<TrackId>,
       memories: [],
       pinnedTrackIds: pinned,
@@ -432,6 +455,7 @@ export class GraceClientStore {
       currentTrack: initialCurrentTrack,
       audio: initialAudio,
       shuffle: restoredShuffle,
+      shuffleConfig: savedShuffleConfig,
       repeatMode: restoredRepeat,
       replayGainMode,
       cellularLossless,
@@ -704,6 +728,7 @@ export class GraceClientStore {
     this.storage.removeItem(STORAGE_CATALOG);
     this.storage.removeItem(STORAGE_CURSOR);
     this.storage.removeItem(STORAGE_FAVORITES);
+    this.storage.removeItem(STORAGE_FAVORITE_TIMESTAMPS);
     this.storage.removeItem(STORAGE_PLAYBACK);
     this.storage.removeItem(STORAGE_RECENT);
     this.storage.removeItem(STORAGE_PIN_REVISIONS);
@@ -718,6 +743,7 @@ export class GraceClientStore {
       syncStatus: "idle",
       tracks: [],
       favoriteIds: new Set(),
+      favoriteAddedAtMs: new Map(),
       recentTrackIds: [],
       pinnedTrackIds: new Set(),
       pinningTrackIds: new Set(),
@@ -1247,20 +1273,37 @@ export class GraceClientStore {
         pages += 1;
       }
 
-      const [serverFavorites, history, stats, remoteQueue] = await Promise.all([
-        this.api.getFavorites().catch(() => [...this.state.favoriteIds]),
+      const [serverFavoritesPayload, history, stats, remoteQueue] = await Promise.all([
+        this.api.getFavoritesWithTimestamps().catch(() => ({
+          trackIds: [...this.state.favoriteIds],
+          favoritedAtMs: Object.fromEntries(this.state.favoriteAddedAtMs.entries()),
+        })),
         this.api.getHistory(24).catch(() => ({ entries: [] })),
         this.api.getStats().catch(() => this.state.stats),
         this.api.getQueue().catch(() => null),
       ]);
 
-      const mergedFavorites = this.mergePendingFavorites(serverFavorites);
+      const mergedFavorites = this.mergePendingFavorites(serverFavoritesPayload.trackIds);
+      const nextFavTimestamps = new Map<TrackId, number>();
+      for (const id of mergedFavorites) {
+        const serverTs = serverFavoritesPayload.favoritedAtMs[id];
+        const existingTs = this.state.favoriteAddedAtMs.get(id);
+        if (typeof serverTs === "number" && serverTs > 0) {
+          nextFavTimestamps.set(id, serverTs);
+        } else if (existingTs !== undefined && existingTs > 0) {
+          nextFavTimestamps.set(id, existingTs);
+        }
+      }
       const tracks = [...byId.values()].sort((a, b) => a.title.localeCompare(b.title));
       const recentIds = history.entries.map((e) => e.trackId);
       this.syncCursor = cursor;
       this.storage.setItem(STORAGE_CURSOR, String(cursor));
       this.storage.setItem(STORAGE_CATALOG, JSON.stringify(tracks));
       this.storage.setItem(STORAGE_FAVORITES, JSON.stringify([...mergedFavorites]));
+      this.storage.setItem(
+        STORAGE_FAVORITE_TIMESTAMPS,
+        JSON.stringify(Object.fromEntries(nextFavTimestamps.entries())),
+      );
       if (recentIds.length > 0) {
         this.storage.setItem(STORAGE_RECENT, JSON.stringify(recentIds));
       }
@@ -1269,6 +1312,7 @@ export class GraceClientStore {
         tracks,
         stats,
         favoriteIds: mergedFavorites,
+        favoriteAddedAtMs: nextFavTimestamps,
         recentTrackIds: recentIds.length > 0 ? recentIds : this.state.recentTrackIds,
         searchIndex: indexTracks(tracks),
         syncStatus: this.ws ? "live" : "idle",
@@ -1368,6 +1412,23 @@ export class GraceClientStore {
     }
   }
 
+  private shuffleTracksWithConfig(
+    tracks: ReadonlyArray<Track>,
+    seed: number,
+  ): ReadonlyArray<Track> {
+    if (tracks.length <= 1) return tracks;
+    if (this.state.shuffleConfig.mode === "tiered") {
+      return applyTieredShuffle(tracks, {
+        config: this.state.shuffleConfig,
+        favoriteIds: this.state.favoriteIds,
+        favoriteAddedAtMs: this.state.favoriteAddedAtMs,
+        seed,
+        nowMs: Date.now(),
+      });
+    }
+    return deterministicShuffle(tracks, seed);
+  }
+
   playQueue(
     tracks: ReadonlyArray<Track>,
     startIndex: number,
@@ -1383,7 +1444,7 @@ export class GraceClientStore {
     if (this.state.shuffle && tracks.length > 1) {
       const anchor = tracks[clampedIndex]!;
       const rest = tracks.filter((_, i) => i !== clampedIndex);
-      const shuffledRest = deterministicShuffle(rest, this.shuffleSeed);
+      const shuffledRest = this.shuffleTracksWithConfig(rest, this.shuffleSeed);
       effectiveQueue = [anchor, ...shuffledRest];
       effectiveIndex = 0;
     }
@@ -1406,6 +1467,39 @@ export class GraceClientStore {
 
     const refs = effectiveQueue.map((t) => this.toAudioTrackRef(t));
     this.audio.setQueue(refs, effectiveIndex, 0, autoPlay);
+    this.nativeQueueLoaded = true;
+    this.persistPlayback();
+    this.schedulePushQueue();
+    if (autoPlay) this.prewarmAdjacentTracks();
+    if (currentTrack) {
+      void this.loadLyricsForTrack(currentTrack);
+    }
+  }
+
+  playShuffledQueue(tracks: ReadonlyArray<Track>, sourceLabel = "Library", autoPlay = true): void {
+    if (tracks.length === 0) return;
+    this.shuffleSeed += 1;
+    this.unshuffledQueue = tracks;
+    const effectiveQueue = this.shuffleTracksWithConfig(tracks, this.shuffleSeed);
+    const currentTrack = effectiveQueue[0] ?? null;
+    this.lastRecordedTrackId = null;
+    this.pendingTrackGuard = currentTrack
+      ? {
+          trackId: currentTrack.id,
+          previousTrackId: this.state.currentTrack?.id ?? null,
+          untilMs: Date.now() + 1_500,
+        }
+      : null;
+    this.emit({
+      shuffle: true,
+      queue: effectiveQueue,
+      queueIndex: 0,
+      queueSourceLabel: sourceLabel,
+      currentTrack,
+    });
+
+    const refs = effectiveQueue.map((t) => this.toAudioTrackRef(t));
+    this.audio.setQueue(refs, 0, 0, autoPlay);
     this.nativeQueueLoaded = true;
     this.persistPlayback();
     this.schedulePushQueue();
@@ -1707,7 +1801,7 @@ export class GraceClientStore {
     let nextIndex: number;
     if (nextShuffle) {
       const rest = this.state.queue.filter((t) => t.id !== current.id);
-      nextQueue = [current, ...deterministicShuffle(rest, this.shuffleSeed)];
+      nextQueue = [current, ...this.shuffleTracksWithConfig(rest, this.shuffleSeed)];
       nextIndex = 0;
     } else {
       const base = this.unshuffledQueue.length > 0 ? this.unshuffledQueue : this.state.queue;
@@ -1722,6 +1816,34 @@ export class GraceClientStore {
     this.persistPlayback();
     this.schedulePushQueue();
     if (this.state.audio.isPlaying) this.prewarmAdjacentTracks();
+  }
+
+  updateShuffleConfig(config: ShuffleConfig): void {
+    const sanitized = sanitizeShuffleConfig(config ?? DEFAULT_SHUFFLE_CONFIG);
+    this.storage.setItem(STORAGE_SHUFFLE_CONFIG, JSON.stringify(sanitized));
+    const current = this.state.currentTrack;
+    if (this.state.shuffle && current && this.state.queue.length > 1) {
+      this.shuffleSeed += 1;
+      const base = this.unshuffledQueue.length > 0 ? this.unshuffledQueue : this.state.queue;
+      const rest = base.filter((t) => t.id !== current.id);
+      const nextQueue = [
+        current,
+        ...applyTieredShuffle(rest, {
+          config: sanitized,
+          favoriteIds: this.state.favoriteIds,
+          favoriteAddedAtMs: this.state.favoriteAddedAtMs,
+          seed: this.shuffleSeed,
+          nowMs: Date.now(),
+        }),
+      ];
+      this.emit({ shuffleConfig: sanitized, queue: nextQueue, queueIndex: 0 });
+      this.syncUpcomingAudioQueue(nextQueue, 0);
+      this.persistPlayback();
+      this.schedulePushQueue();
+      if (this.state.audio.isPlaying) this.prewarmAdjacentTracks();
+      return;
+    }
+    this.emit({ shuffleConfig: sanitized });
   }
 
   cycleRepeatMode(): void {
@@ -1772,10 +1894,17 @@ export class GraceClientStore {
       ? new Set<TrackId>([trackId, ...this.state.favoriteIds])
       : new Set<TrackId>(this.state.favoriteIds);
     if (!shouldFavorite) next.delete(trackId);
+    const nextTimestamps = new Map(this.state.favoriteAddedAtMs);
+    if (shouldFavorite) nextTimestamps.set(trackId, Date.now());
+    else nextTimestamps.delete(trackId);
 
     this.storage.setItem(STORAGE_FAVORITES, JSON.stringify([...next]));
+    this.storage.setItem(
+      STORAGE_FAVORITE_TIMESTAMPS,
+      JSON.stringify(Object.fromEntries(nextTimestamps.entries())),
+    );
     this.audio.updateTrackFavorite?.(trackId, shouldFavorite);
-    this.emit({ favoriteIds: next });
+    this.emit({ favoriteIds: next, favoriteAddedAtMs: nextTimestamps });
 
     try {
       await this.api.setFavorite(trackId, shouldFavorite);

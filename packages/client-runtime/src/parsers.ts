@@ -59,6 +59,8 @@ export const OFFLINE_POLICIES: ReadonlyArray<{
   },
 ];
 
+export type LyricsBackgroundStyle = "default" | "blur" | "solid";
+
 export interface LyricsDisplayPrefs {
   readonly fontSizePx: number;
   readonly showRomanization: boolean;
@@ -67,6 +69,8 @@ export interface LyricsDisplayPrefs {
   readonly centerText: boolean;
   readonly autoScroll: boolean;
   readonly syllableSync: boolean;
+  readonly reducedMotion: boolean;
+  readonly backgroundStyle: LyricsBackgroundStyle;
 }
 
 export const DEFAULT_LYRICS_PREFS: LyricsDisplayPrefs = {
@@ -76,7 +80,9 @@ export const DEFAULT_LYRICS_PREFS: LyricsDisplayPrefs = {
   showBackgroundVoices: true,
   centerText: false,
   autoScroll: true,
-  syllableSync: false,
+  syllableSync: true,
+  reducedMotion: false,
+  backgroundStyle: "blur",
 };
 
 export interface OfflineProgress {
@@ -260,12 +266,36 @@ export const parseListeningHistoryResponse = (raw: unknown): ListeningHistoryRes
   return raw as unknown as ListeningHistoryResponse;
 };
 
-export const parseFavoritesResponse = (raw: unknown): ReadonlyArray<TrackId> => {
+export interface FavoritesResponse {
+  readonly trackIds: ReadonlyArray<TrackId>;
+  readonly favoritedAtMs: Readonly<Record<string, number>>;
+}
+
+export const parseFavoritesWithTimestamps = (raw: unknown): FavoritesResponse => {
   if (!isRecord(raw) || !Array.isArray(raw.trackIds) || !raw.trackIds.every(isNonEmptyString)) {
     throw new Error("Invalid favorites response");
   }
-  return raw.trackIds as unknown as ReadonlyArray<TrackId>;
+  const favoritedAtMs: Record<string, number> = {};
+  if (isRecord(raw.favoritedAtMs)) {
+    for (const [key, value] of Object.entries(raw.favoritedAtMs)) {
+      if (
+        isNonEmptyString(key) &&
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        value > 0
+      ) {
+        favoritedAtMs[key] = Math.round(value);
+      }
+    }
+  }
+  return {
+    trackIds: raw.trackIds as unknown as ReadonlyArray<TrackId>,
+    favoritedAtMs,
+  };
 };
+
+export const parseFavoritesResponse = (raw: unknown): ReadonlyArray<TrackId> =>
+  parseFavoritesWithTimestamps(raw).trackIds;
 
 export const parseWsServerMessage = (raw: unknown): WsServerMessage => {
   if (!isRecord(raw) || typeof raw._tag !== "string") {

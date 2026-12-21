@@ -1526,4 +1526,167 @@ describe("GraceClientStore", () => {
     expect(store.getSnapshot().audio.isPlaying).toBe(true);
     store.dispose();
   });
+
+  it("populates and persists favorite timestamps on sync and toggleFavorite, and applies tiered shuffle", async () => {
+    vi.useFakeTimers();
+    const nowMs = Date.UTC(2026, 6, 15, 12, 0, 0);
+    const msPerDay = 86_400_000;
+    const msPerWeek = 7 * msPerDay;
+    vi.setSystemTime(nowMs);
+
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    const favRecentTrack: Track = {
+      ...sampleTrack,
+      id: "trk_fav_recent" as TrackId,
+      title: "Recent Favorite",
+      updatedAtMs: nowMs - 10 * msPerWeek,
+    };
+    const favOlderTrack: Track = {
+      ...sampleTrack,
+      id: "trk_fav_older" as TrackId,
+      title: "Older Favorite",
+      updatedAtMs: nowMs - 10 * msPerWeek,
+    };
+    const libTrack: Track = {
+      ...sampleTrack,
+      id: "trk_lib" as TrackId,
+      title: "Library Track",
+      updatedAtMs: nowMs - 10 * msPerWeek,
+    };
+    const toggledTrack: Track = {
+      ...sampleTrack,
+      id: "trk_toggled" as TrackId,
+      title: "Toggled Favorite",
+      updatedAtMs: nowMs - 10 * msPerWeek,
+    };
+
+    const serverFavorites: Record<string, number> = {
+      [favRecentTrack.id]: nowMs - 2 * msPerDay,
+      [favOlderTrack.id]: nowMs - 3 * msPerWeek,
+    };
+
+    try {
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        fetch: async (url, init) => {
+          if (url.includes("/api/sync?")) {
+            return jsonResponse({
+              fromCursor: 0,
+              cursor: 1,
+              hasMore: false,
+              upsertedTracks: [libTrack, favOlderTrack, favRecentTrack, toggledTrack],
+              removedTrackIds: [],
+            });
+          }
+          if (url.includes("/api/favorites")) {
+            return jsonResponse({
+              trackIds: Object.keys(serverFavorites),
+              favoritedAtMs: serverFavorites,
+            });
+          }
+          if (url.includes("/favorite")) {
+            const trackId = url.split("/api/tracks/")[1]?.split("/")[0] ?? "";
+            if (init?.method === "PUT") {
+              serverFavorites[trackId] = nowMs;
+            } else if (init?.method === "DELETE") {
+              delete serverFavorites[trackId];
+            }
+            return jsonResponse({
+              trackIds: Object.keys(serverFavorites),
+              favoritedAtMs: serverFavorites,
+            });
+          }
+          if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+          if (url.includes("/api/stats")) {
+            return jsonResponse({
+              trackCount: 4,
+              albumCount: 1,
+              artistCount: 1,
+              memoryCount: 0,
+              syncCursor: 1,
+            });
+          }
+          return jsonResponse({});
+        },
+      });
+
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_shuffle" });
+      await vi.advanceTimersByTimeAsync(10);
+
+      // syncAll() populates favoriteAddedAtMs and persists it.
+      expect(store.getSnapshot().favoriteAddedAtMs.get(favRecentTrack.id)).toBe(
+        nowMs - 2 * msPerDay,
+      );
+      expect(store.getSnapshot().favoriteAddedAtMs.get(favOlderTrack.id)).toBe(
+        nowMs - 3 * msPerWeek,
+      );
+      expect(JSON.parse(storage.getItem("grace.favoriteTimestamps.v1") ?? "{}")).toEqual({
+        [favRecentTrack.id]: nowMs - 2 * msPerDay,
+        [favOlderTrack.id]: nowMs - 3 * msPerWeek,
+      });
+
+      // toggleFavorite() updates favoriteAddedAtMs immediately and persists it.
+      vi.setSystemTime(nowMs + 5_000);
+      await store.toggleFavorite(toggledTrack.id);
+      expect(store.getSnapshot().favoriteIds.has(toggledTrack.id)).toBe(true);
+      expect(store.getSnapshot().favoriteAddedAtMs.get(toggledTrack.id)).toBe(nowMs + 5_000);
+      expect(
+        JSON.parse(storage.getItem("grace.favoriteTimestamps.v1") ?? "{}")[toggledTrack.id],
+      ).toBe(nowMs + 5_000);
+
+      await store.toggleFavorite(toggledTrack.id);
+      expect(store.getSnapshot().favoriteIds.has(toggledTrack.id)).toBe(false);
+      expect(store.getSnapshot().favoriteAddedAtMs.has(toggledTrack.id)).toBe(false);
+
+      // updateShuffleConfig() persists config and playShuffledQueue() applies tiered order.
+      const tieredConfig = {
+        mode: "tiered" as const,
+        tiers: [
+          { id: "t1", source: "favorites" as const, order: "recent" as const, withinWeeks: 1 },
+          { id: "t2", source: "favorites" as const, order: "recent" as const, withinWeeks: null },
+          { id: "t3", source: "library" as const, order: "random" as const, withinWeeks: null },
+        ],
+      };
+      store.updateShuffleConfig(tieredConfig);
+      expect(store.getSnapshot().shuffleConfig).toEqual(tieredConfig);
+      expect(JSON.parse(storage.getItem("grace.shuffleConfig.v1") ?? "{}")).toEqual(tieredConfig);
+
+      store.playShuffledQueue([libTrack, favOlderTrack, favRecentTrack], "Library", true);
+      expect(store.getSnapshot().shuffle).toBe(true);
+      expect(store.getSnapshot().queueIndex).toBe(0);
+      expect(store.getSnapshot().queueSourceLabel).toBe("Library");
+      expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([
+        favRecentTrack.id,
+        favOlderTrack.id,
+        libTrack.id,
+      ]);
+
+      // Updating shuffleConfig while shuffle is active re-shuffles the upcoming queue.
+      store.updateShuffleConfig({
+        mode: "tiered",
+        tiers: [{ id: "t_lib", source: "library", order: "random", withinWeeks: null }],
+      });
+      expect(store.getSnapshot().queue[0]?.id).toBe(favRecentTrack.id);
+      expect(store.getSnapshot().queue).toHaveLength(3);
+
+      // Rehydrating a fresh store restores favoriteAddedAtMs and shuffleConfig from storage.
+      store.updateShuffleConfig(tieredConfig);
+      store.dispose();
+
+      const restoredStore = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        fetch: async () => jsonResponse({}),
+      });
+      expect(restoredStore.getSnapshot().favoriteAddedAtMs.get(favRecentTrack.id)).toBe(
+        nowMs - 2 * msPerDay,
+      );
+      expect(restoredStore.getSnapshot().shuffleConfig).toEqual(tieredConfig);
+      restoredStore.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

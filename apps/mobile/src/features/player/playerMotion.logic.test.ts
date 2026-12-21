@@ -10,6 +10,7 @@ import {
   describeRepeatMode,
   formatClock,
   formatCodecBadge,
+  resolveAdjacentMiniTracks,
   resolveAdjacentQueueTracks,
   resolveCoverHorizontalCommit,
   resolveCoverHorizontalOffset,
@@ -101,13 +102,23 @@ describe("playerMotion.logic", () => {
     expect(rejected.action).toBe("none");
   });
 
-  it("resolves interactive expansion settle via velocity projection and upward swipe to queue", () => {
+  it("resolves interactive expansion settle for effortless one-hand swipe up and down", () => {
     expect(resolveExpansionSettle(0.6, 0, false, -420, 700)).toEqual({
       open: true,
       openQueue: false,
     });
-    // Upward flick from low progress projects past 0.5 and opens
-    expect(resolveExpansionSettle(0.18, -1600, false, -126, 700)).toEqual({
+    // Upward flick from low progress with -vy >= 420 and dy < -16 opens
+    expect(resolveExpansionSettle(0.18, -440, false, -20, 700)).toEqual({
+      open: true,
+      openQueue: false,
+    });
+    // Fast upward flick (-vy >= 560) opens regardless of tiny distance
+    expect(resolveExpansionSettle(0.05, -580, false, -8, 700)).toEqual({
+      open: true,
+      openQueue: false,
+    });
+    // Progress >= 0.28 without strong downward reversal opens effortlessly
+    expect(resolveExpansionSettle(0.3, 100, false, -210, 700)).toEqual({
       open: true,
       openQueue: false,
     });
@@ -116,14 +127,29 @@ describe("playerMotion.logic", () => {
       open: false,
       openQueue: false,
     });
-    // Reversing downward cancels mini player expansion
+    // Reversing downward (vy >= 240) cancels mini player expansion
     expect(resolveExpansionSettle(0.55, 700, false, -385, 700)).toEqual({
       open: false,
       openQueue: false,
     });
-    // Fast downward flick while expanded collapses
-    expect(resolveExpansionSettle(0.8, 1600, true, 140, 700)).toEqual({
+    // Downward flick while expanded collapses (vy >= 420 && dy > 16)
+    expect(resolveExpansionSettle(0.88, 440, true, 24, 700)).toEqual({
       open: false,
+      openQueue: false,
+    });
+    // Fast downward flick while expanded collapses (vy >= 560)
+    expect(resolveExpansionSettle(0.95, 580, true, 10, 700)).toEqual({
+      open: false,
+      openQueue: false,
+    });
+    // Progress <= 0.72 without strong upward reversal collapses effortlessly
+    expect(resolveExpansionSettle(0.7, -100, true, 210, 700)).toEqual({
+      open: false,
+      openQueue: false,
+    });
+    // Strong upward reversal while still above 0 keeps expanded
+    expect(resolveExpansionSettle(0.65, -300, true, 245, 700)).toEqual({
+      open: true,
       openQueue: false,
     });
     expect(resolveExpansionSettle(1, -100, true, -80, 700)).toEqual({
@@ -220,6 +246,38 @@ describe("playerMotion.logic", () => {
       prevIndex: 1,
       nextTrack: queue[0],
       nextIndex: 0,
+    });
+  });
+
+  it("resolves adjacent mini tracks with repeat-all wraparound and boundary nulls", () => {
+    const queue = [makeTrack("a"), makeTrack("b"), makeTrack("c")];
+    expect(resolveAdjacentMiniTracks(queue, 1, "off")).toEqual({
+      prev: queue[0],
+      next: queue[2],
+    });
+    expect(resolveAdjacentMiniTracks(queue, 0, "off")).toEqual({
+      prev: null,
+      next: queue[1],
+    });
+    expect(resolveAdjacentMiniTracks(queue, 2, "one")).toEqual({
+      prev: queue[1],
+      next: null,
+    });
+    expect(resolveAdjacentMiniTracks(queue, 0, "all")).toEqual({
+      prev: queue[2],
+      next: queue[1],
+    });
+    expect(resolveAdjacentMiniTracks(queue, 2, "all")).toEqual({
+      prev: queue[1],
+      next: queue[0],
+    });
+    expect(resolveAdjacentMiniTracks([queue[0]!], 0, "all")).toEqual({
+      prev: null,
+      next: null,
+    });
+    expect(resolveAdjacentMiniTracks([], 0, "all")).toEqual({
+      prev: null,
+      next: null,
     });
   });
 

@@ -21,12 +21,14 @@ import type {
 } from "@grace/contracts";
 import type { GraceHttpHost, GraceHttpRequestInit, GraceHttpResponse } from "./host.ts";
 import {
+  type FavoritesResponse,
   isNonEmptyString,
   isRecord,
   type OnDemandCatalogSong,
   type OnDemandUpgradeStatus,
   type OnDemandYoutubeCandidate,
   parseFavoritesResponse,
+  parseFavoritesWithTimestamps,
   parseLibraryStats,
   parseListeningHistoryResponse,
   parsePlaybackQueueState,
@@ -471,6 +473,10 @@ export class GraceApiClient {
 
   async getFavorites(): Promise<ReadonlyArray<TrackId>> {
     return parseFavoritesResponse(await this.requestJson("/api/favorites"));
+  }
+
+  async getFavoritesWithTimestamps(): Promise<FavoritesResponse> {
+    return parseFavoritesWithTimestamps(await this.requestJson("/api/favorites"));
   }
 
   async setFavorite(trackId: TrackId, favorite: boolean): Promise<void> {

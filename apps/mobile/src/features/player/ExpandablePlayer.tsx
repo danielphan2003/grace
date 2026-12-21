@@ -20,6 +20,7 @@ import {
   useGraceState,
   useSleepTimer,
 } from "../../state/graceStore.ts";
+import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { FavoriteHeartButton } from "../../ui/FavoriteHeartButton.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
@@ -39,11 +40,11 @@ import { CONTENT_GUTTER, useSafeAreaInsets, useTheme, useWindowSize } from "../.
 import {
   areAnimatorsEnabled,
   setBackGestureHandler,
-  showNativeMenu,
   startNativeSpring,
   triggerHaptic,
 } from "../../ui/uikit.ts";
 import { buildTrackMenuActions } from "../library/libraryList.logic.ts";
+import { LyricSettingsPanel } from "./LyricSettingsPanel.tsx";
 import {
   clampUnit,
   computeCoverSize,
@@ -53,6 +54,7 @@ import {
   describeRepeatMode,
   formatClock,
   formatCodecBadge,
+  resolveAdjacentMiniTracks,
   resolveAdjacentQueueTracks,
   resolveCoverHorizontalCommit,
   resolveCoverHorizontalOffset,
@@ -141,6 +143,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   const [expanded, setExpanded] = useState(false);
   const [tab, setTab] = useState<PlayerTab>("cover");
+  const [lyricSettingsOpen, setLyricSettingsOpen] = useState(false);
+  const [miniTrackOffsetX, setMiniTrackOffsetX] = useState(0);
   const [sessionSalt] = useState(() => Date.now() & 0x7fffffff);
   const [tapSeekFeedback, setTapSeekFeedback] = useState<{
     readonly deltaSec: number;
@@ -161,6 +165,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const targetOpenRef = useRef(false);
   const expandedRef = useRef(false);
   const tabRef = useRef<PlayerTab>("cover");
+  const lyricSettingsOpenRef = useRef(false);
+  const miniTrackOffsetRef = useRef(0);
   const draggingAxisRef = useRef<"vertical" | "horizontal" | null>(null);
   const scrubActiveRef = useRef(false);
   const suppressMiniTapRef = useRef(false);
@@ -170,6 +176,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const tapSeekTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tapSeekAccumRef = useRef<{ deltaSec: number; targetMs: number } | null>(null);
   const stopSpringRef = useRef<(() => void) | null>(null);
+  const stopMiniTrackSpringRef = useRef<(() => void) | null>(null);
   const coverAnimatorRef = useRef<Animator | null>(null);
   const peekHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -181,6 +188,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     : 0;
   const adjacent = useMemo(
     () => resolveAdjacentQueueTracks(state.queue, state.queueIndex, state.repeatMode),
+    [state.queue, state.queueIndex, state.repeatMode],
+  );
+  const adjacentMini = useMemo(
+    () => resolveAdjacentMiniTracks(state.queue, state.queueIndex, state.repeatMode),
     [state.queue, state.queueIndex, state.repeatMode],
   );
   const canNext = adjacent.nextTrack !== null;
@@ -234,6 +245,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     geomRef.current = geom;
     expandedRef.current = expanded;
     tabRef.current = tab;
+    lyricSettingsOpenRef.current = lyricSettingsOpen;
     isImmersiveRef.current = isImmersive;
     tapSeekEnabledRef.current = tapArtworkSideToSeek;
     durationMsRef.current = durationMs;
@@ -244,6 +256,18 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       prevIndex: adjacent.prevIndex,
     };
   });
+
+  const stopMiniTrackSpring = useCallback(() => {
+    if (stopMiniTrackSpringRef.current !== null) {
+      stopMiniTrackSpringRef.current();
+      stopMiniTrackSpringRef.current = null;
+    }
+  }, []);
+
+  const updateMiniTrackOffset = useCallback((nextOffset: number) => {
+    miniTrackOffsetRef.current = nextOffset;
+    setMiniTrackOffsetX(nextOffset);
+  }, []);
 
   const clearTapSeekFeedback = useCallback(() => {
     if (tapSeekTimerRef.current !== null) {
@@ -326,6 +350,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     (open: boolean, releaseVelocityY = 0) => {
       stopExpansionAnimator();
       stopCoverAnimator();
+      stopMiniTrackSpring();
+      updateMiniTrackOffset(0);
       hidePeekCovers();
       targetOpenRef.current = open;
 
@@ -342,6 +368,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       }
 
       if (!open) {
+        setLyricSettingsOpen(false);
         setTab("cover");
       }
       setExpanded(open);
@@ -385,6 +412,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     [
       stopExpansionAnimator,
       stopCoverAnimator,
+      stopMiniTrackSpring,
+      updateMiniTrackOffset,
       hidePeekCovers,
       clearTapSeekFeedback,
       props.miniHidden,
@@ -447,9 +476,12 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     if (!track) {
       stopExpansionAnimator();
       stopCoverAnimator();
+      stopMiniTrackSpring();
+      updateMiniTrackOffset(0);
       clearTapSeekFeedback();
       targetOpenRef.current = false;
       progressRef.current = 0;
+      if (lyricSettingsOpenRef.current) setLyricSettingsOpen(false);
       if (expandedRef.current) setExpanded(false);
       if (tabRef.current !== "cover") setTab("cover");
       return;
@@ -470,6 +502,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     syncRestingVisibility,
     stopExpansionAnimator,
     stopCoverAnimator,
+    stopMiniTrackSpring,
+    updateMiniTrackOffset,
     clearTapSeekFeedback,
   ]);
 
@@ -495,7 +529,11 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       if (tabRef.current !== "cover") {
         if (phase === "commit") {
           triggerHaptic("selection");
-          setTab("cover");
+          if (lyricSettingsOpenRef.current) {
+            setLyricSettingsOpen(false);
+          } else {
+            setTab("cover");
+          }
         }
         return;
       }
@@ -522,6 +560,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     return () => {
       stopExpansionAnimator();
       stopCoverAnimator();
+      stopMiniTrackSpring();
       if (suppressTapTimerRef.current !== null) {
         clearTimeout(suppressTapTimerRef.current);
         suppressTapTimerRef.current = null;
@@ -536,7 +575,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       }
       setBackGestureHandler(false);
     };
-  }, [stopExpansionAnimator, stopCoverAnimator]);
+  }, [stopExpansionAnimator, stopCoverAnimator, stopMiniTrackSpring]);
 
   useEntranceSpring(tabBodyRef, {
     triggerKey: tab,
@@ -561,9 +600,11 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         velocityTracker.reset(t.x, t.y, nowMs);
         stopExpansionAnimator();
         stopCoverAnimator();
+        stopMiniTrackSpring();
         const nextAxis = resolveMiniPanAxis(t.x, t.y);
         draggingAxisRef.current = nextAxis;
         if (nextAxis === "vertical") {
+          updateMiniTrackOffset(0);
           expandedBgRef.current?.setHidden(false);
           expandedChromeRef.current?.setHidden(false);
         }
@@ -583,7 +624,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         } else if (axis === "horizontal") {
           const { canNext: allowNext, canMiniPrevious: allowPrev } = queueNavRef.current;
           const offset = resolveMiniHorizontalOffset(t.x, allowNext, allowPrev);
-          miniPillRef.current?.setTranslation(offset, 0, 0);
+          if (Math.abs(offset - miniTrackOffsetRef.current) >= 0.5) {
+            updateMiniTrackOffset(offset);
+          }
         }
         return;
       }
@@ -617,16 +660,26 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             : resolveMiniHorizontalCommit(t.x, v.vx, allowNext, allowPrev);
           if (action !== "none") {
             switchTrackDirection(action);
-          }
-          const mini = miniPillRef.current;
-          if (mini) {
-            coverAnimatorRef.current = runSpring(
-              mini,
-              () => {
-                mini.setTranslation(0, 0, 0);
-              },
-              SWIPE_SNAP_SPRING,
-            );
+            updateMiniTrackOffset(0);
+          } else {
+            const startOffset = miniTrackOffsetRef.current;
+            if (!areAnimatorsEnabled() || Math.abs(startOffset) < 0.5) {
+              updateMiniTrackOffset(0);
+            } else {
+              stopMiniTrackSpringRef.current = startNativeSpring({
+                from: startOffset,
+                to: 0,
+                stiffness: 520,
+                dampingRatio: 0.9,
+                onFrame: (val) => {
+                  updateMiniTrackOffset(val);
+                },
+                onComplete: () => {
+                  stopMiniTrackSpringRef.current = null;
+                  updateMiniTrackOffset(0);
+                },
+              });
+            }
           }
         }
       }
@@ -635,6 +688,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   }, [
     stopExpansionAnimator,
     stopCoverAnimator,
+    stopMiniTrackSpring,
+    updateMiniTrackOffset,
     applyProgress,
     animateToExpanded,
     switchTrackDirection,
@@ -689,7 +744,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       if (draggingAxisRef.current !== null) return false;
       const refView = overlayRootRef.current ?? view;
       const t = recognizer.translation(refView);
-      return Math.abs(t.x) > Math.abs(t.y) * 1.05;
+      return Math.abs(t.x) > Math.abs(t.y) * 1.25;
     };
     pan.onPan = (recognizer, view) => {
       const refView = overlayRootRef.current ?? view;
@@ -829,7 +884,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       if (scrubActiveRef.current || draggingAxisRef.current !== null) return false;
       const refView = overlayRootRef.current ?? view;
       const t = recognizer.translation(refView);
-      return Math.abs(t.y) >= Math.abs(t.x) * 1.05;
+      return Math.abs(t.y) >= Math.abs(t.x) * 0.8;
     };
     pan.onPan = (recognizer, view) => {
       const refView = overlayRootRef.current ?? view;
@@ -918,6 +973,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         const v = recognizer.velocity(refView);
         if (t.y > 44 || v.y > 500) {
           triggerHaptic("selection");
+          setLyricSettingsOpen(false);
           setTab("cover");
         }
       }
@@ -949,6 +1005,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       : formatCodecBadge(track);
   const upcoming = state.queue.slice(state.queueIndex + 1);
   const bottomPadding = Math.max(insets.bottom + 10, 16);
+  const lyricsBgStyle = state.lyricsPrefs.backgroundStyle;
+  const miniSlotWidth = Math.max(120, geom.miniWidth - MINI_THUMB_PAD_LEFT - 4 - 6 - 48);
 
   const navigateAfterCollapse = (fn: () => void) => {
     animateToExpanded(false);
@@ -961,26 +1019,25 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     props.onOpenAudioSource(track.id);
   };
 
-  const openTrackMenu = () => {
-    const actions = buildTrackMenuActions({
-      isFavorite,
-      isPinned,
-      hasAlbum: track.album.trim().length > 0,
-      hasArtist: track.artist.trim().length > 0,
-      isOnDemand,
-    });
-    showNativeMenu(track.title, actions, (actionId) => {
-      if (actionId === "favorite") void store.toggleFavorite(track.id);
-      else if (actionId === "pin") void store.togglePinTrack(track);
-      else if (actionId === "audio_source") openAudioSource();
-      else if (actionId === "radio") void store.startSonicRadio(track);
-      else if (actionId === "memory") props.onOpenSaveMemory(track.id);
-      else if (actionId === "album") {
-        navigateAfterCollapse(() => props.onNavigateAlbum(track.album, track.artist, track.id));
-      } else if (actionId === "artist") {
-        navigateAfterCollapse(() => props.onNavigateArtist(track.artist));
-      }
-    });
+  const trackMenuActions = buildTrackMenuActions({
+    isFavorite,
+    isPinned,
+    hasAlbum: track.album.trim().length > 0,
+    hasArtist: track.artist.trim().length > 0,
+    isOnDemand,
+  });
+
+  const handleTrackMenuSelect = (actionId: string) => {
+    if (actionId === "favorite") void store.toggleFavorite(track.id);
+    else if (actionId === "pin") void store.togglePinTrack(track);
+    else if (actionId === "audio_source") openAudioSource();
+    else if (actionId === "radio") void store.startSonicRadio(track);
+    else if (actionId === "memory") props.onOpenSaveMemory(track.id);
+    else if (actionId === "album") {
+      navigateAfterCollapse(() => props.onNavigateAlbum(track.album, track.artist, track.id));
+    } else if (actionId === "artist") {
+      navigateAfterCollapse(() => props.onNavigateArtist(track.artist));
+    }
   };
 
   const titleFontSize = geom.isCompact || track.title.length > 16 ? 21 : 28;
@@ -1189,16 +1246,20 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           contentDescription="Lyrics"
           onPress={() => {
             triggerHaptic("selection");
+            setLyricSettingsOpen(false);
             setTab("lyrics");
             void store.loadLyricsForTrack(track);
           }}
         />
-        <M3Button
-          variant="icon"
-          icon="more_horiz"
-          contentDescription="Track options"
-          onPress={openTrackMenu}
-        />
+        <ContextMenu
+          opensOnTap
+          menuGravity="end"
+          title={track.title}
+          items={trackMenuActions}
+          onSelect={handleTrackMenuSelect}
+        >
+          <M3Button variant="icon" icon="more_horiz" contentDescription="Track options" />
+        </ContextMenu>
       </View>
 
       <View layout={{ width: "100%", paddingHorizontal: 6 }}>
@@ -1411,6 +1472,36 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               }}
             />
           </View>
+        ) : tab === "lyrics" ? (
+          lyricsBgStyle === "solid" ? null : blurredCover ? (
+            <>
+              <Image
+                image={blurredCover}
+                resizeMode="cover"
+                isUserInteractionEnabled={false}
+                layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+                style={{
+                  opacity:
+                    lyricsBgStyle === "blur"
+                      ? theme.dark
+                        ? 0.28
+                        : 0.18
+                      : theme.dark
+                        ? 0.12
+                        : 0.07,
+                }}
+              />
+              {lyricsBgStyle === "default" ? (
+                <View
+                  isUserInteractionEnabled={false}
+                  layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+                  style={{
+                    background: colorWithAlpha(theme.surfaceContainerLow, theme.dark ? 0.56 : 0.64),
+                  }}
+                />
+              ) : null}
+            </>
+          ) : null
         ) : blurredCover ? (
           <Image
             image={blurredCover}
@@ -1435,71 +1526,83 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           left: 0,
           right: 0,
           bottom: 0,
-          paddingTop: Math.max(insets.top, 0) + 14,
+          paddingTop: Math.max(insets.top, 0) + (tab === "cover" ? 8 : 14),
         }}
       >
         {tab === "cover" ? (
-          <View
-            layout={{
-              flexDirection: "row",
-              alignItems: "center",
-              paddingHorizontal: 8,
-              height: 48,
-              gap: 4,
-            }}
-          >
-            <M3Button
-              variant="icon"
-              icon="keyboard_arrow_down"
-              contentDescription="Minimize player"
-              onPress={() => {
-                triggerHaptic("selection");
-                animateToExpanded(false);
-              }}
-            />
-            <Pressable
-              disabled={!track.album.trim()}
-              onPress={() => {
-                triggerHaptic("selection");
-                navigateAfterCollapse(() =>
-                  props.onNavigateAlbum(track.album, track.artist, track.id),
-                );
-              }}
+          <View>
+            <View layout={{ alignItems: "center", paddingTop: 2, paddingBottom: 4 }}>
+              <View
+                isUserInteractionEnabled={false}
+                layout={{ width: 36, height: 4 }}
+                style={{
+                  background: colorWithAlpha(headerFg, isImmersive ? 0.36 : 0.22),
+                  cornerRadius: 2,
+                }}
+              />
+            </View>
+            <View
               layout={{
-                flex: 1,
                 flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "center",
-                minHeight: 48,
                 paddingHorizontal: 8,
-                gap: 7,
+                height: 48,
+                gap: 4,
               }}
-              style={{ cornerRadius: 16 }}
-            >
-              <MaterialIcon name="album" size={17} color={headerMuted} />
-              <Text fontSize={14} fontWeight="semibold" color={headerFg} numberOfLines={1}>
-                {track.album || "Now playing"}
-              </Text>
-            </Pressable>
-            <View
-              layout={{ width: 48, height: 48, alignItems: "center", justifyContent: "center" }}
             >
               <M3Button
                 variant="icon"
-                icon="headphones"
-                contentDescription="Playback settings"
+                icon="keyboard_arrow_down"
+                contentDescription="Minimize player"
                 onPress={() => {
                   triggerHaptic("selection");
-                  props.onOpenPlaybackSettings();
+                  animateToExpanded(false);
                 }}
               />
-              {sleepMinutes !== 0 ? (
-                <View
-                  isUserInteractionEnabled={false}
-                  layout={{ position: "absolute", top: 10, right: 10, width: 6, height: 6 }}
-                  style={{ background: theme.primary, cornerRadius: 3 }}
+              <Pressable
+                disabled={!track.album.trim()}
+                onPress={() => {
+                  triggerHaptic("selection");
+                  navigateAfterCollapse(() =>
+                    props.onNavigateAlbum(track.album, track.artist, track.id),
+                  );
+                }}
+                layout={{
+                  flex: 1,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  minHeight: 48,
+                  paddingHorizontal: 8,
+                  gap: 7,
+                }}
+                style={{ cornerRadius: 16 }}
+              >
+                <MaterialIcon name="album" size={17} color={headerMuted} />
+                <Text fontSize={14} fontWeight="semibold" color={headerFg} numberOfLines={1}>
+                  {track.album || "Now playing"}
+                </Text>
+              </Pressable>
+              <View
+                layout={{ width: 48, height: 48, alignItems: "center", justifyContent: "center" }}
+              >
+                <M3Button
+                  variant="icon"
+                  icon="headphones"
+                  contentDescription="Playback settings"
+                  onPress={() => {
+                    triggerHaptic("selection");
+                    props.onOpenPlaybackSettings();
+                  }}
                 />
-              ) : null}
+                {sleepMinutes !== 0 ? (
+                  <View
+                    isUserInteractionEnabled={false}
+                    layout={{ position: "absolute", top: 10, right: 10, width: 6, height: 6 }}
+                    style={{ background: theme.primary, cornerRadius: 3 }}
+                  />
+                ) : null}
+              </View>
             </View>
           </View>
         ) : (
@@ -1520,12 +1623,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                 contentDescription="Back to cover"
                 onPress={() => {
                   triggerHaptic("selection");
+                  setLyricSettingsOpen(false);
                   setTab("cover");
                 }}
               />
               <Pressable
                 onPress={() => {
                   triggerHaptic("selection");
+                  setLyricSettingsOpen(false);
                   setTab("cover");
                 }}
                 layout={{
@@ -1656,32 +1761,51 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               authHeader={authHeader}
               bottomPadding={16}
             />
+          ) : lyricSettingsOpen ? (
+            <View layout={{ flex: 1 }}>
+              <View layout={{ flex: 1 }}>
+                <PlayerLyricsView track={track} bottomPadding={12} compact />
+              </View>
+              <LyricSettingsPanel
+                onClose={() => setLyricSettingsOpen(false)}
+                bottomInset={Math.max(insets.bottom, 12)}
+              />
+            </View>
           ) : (
             <PlayerLyricsView track={track} bottomPadding={16} />
           )}
         </View>
 
-        {tab !== "cover" ? (
+        {tab !== "cover" && !(tab === "lyrics" && lyricSettingsOpen) ? (
           <View
-            style={{
-              background: colorWithAlpha(theme.surfaceContainerLow, 0.96),
+            layout={{
+              paddingHorizontal: 20,
+              paddingTop: 6,
+              paddingBottom: Math.max(insets.bottom + 4, 12),
+              alignItems: "center",
             }}
           >
-            <View layout={{ height: 1 }} style={{ background: theme.separator }} />
             <View
               layout={{
+                width: "100%",
+                maxWidth: 360,
                 flexDirection: "row",
                 alignItems: "center",
-                paddingHorizontal: 16,
-                paddingTop: 8,
-                paddingBottom: Math.max(insets.bottom + 4, 10),
-                gap: 10,
+                padding: 4,
+                gap: 6,
+                borderWidth: 1,
+              }}
+              style={{
+                background: colorWithAlpha(theme.surfaceContainerHigh, 0.96),
+                cornerRadius: 28,
+                borderColor: colorWithAlpha(theme.outlineVariant, theme.dark ? 0.5 : 0.65),
               }}
             >
               <Pressable
                 onPress={() => {
                   if (tab === "queue") return;
                   triggerHaptic("selection");
+                  setLyricSettingsOpen(false);
                   setTab("queue");
                 }}
                 layout={{
@@ -1694,7 +1818,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                 }}
                 style={{
                   background: tab === "queue" ? theme.secondaryContainer : undefined,
-                  cornerRadius: 22,
+                  cornerRadius: 24,
                 }}
               >
                 <MaterialIcon
@@ -1713,8 +1837,12 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
               <Pressable
                 onPress={() => {
-                  if (tab === "lyrics") return;
                   triggerHaptic("selection");
+                  if (tab === "lyrics") {
+                    setLyricSettingsOpen(true);
+                    return;
+                  }
+                  setLyricSettingsOpen(false);
                   setTab("lyrics");
                   void store.loadLyricsForTrack(track);
                 }}
@@ -1728,7 +1856,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                 }}
                 style={{
                   background: tab === "lyrics" ? theme.secondaryContainer : undefined,
-                  cornerRadius: 22,
+                  cornerRadius: 24,
                 }}
               >
                 <MaterialIcon
@@ -1794,34 +1922,126 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             gestureRecognizers={!expanded && !props.miniHidden ? miniTapRecognizers : undefined}
             layout={{
               flex: 1,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 12,
-              minHeight: MINI_THUMB_SIZE,
+              height: MINI_THUMB_SIZE,
+              overflow: "hidden",
             }}
           >
-            <RemoteImage
-              url={store.getTrackCoverUrl(track, 128)}
-              authHeader={authHeader}
-              album={track.album}
-              artist={track.artist}
-              title={track.title}
-              size={MINI_THUMB_SIZE}
-              cornerRadius={13}
-            />
-            <View layout={{ flex: 1, gap: 2 }}>
-              <Text
-                fontSize={16}
-                fontWeight="bold"
-                color={theme.onSecondaryContainer}
-                numberOfLines={1}
-              >
-                {track.title}
-              </Text>
-              <Text fontSize={13} color={theme.muted} numberOfLines={1}>
-                {track.artist}
-              </Text>
+            <View
+              layout={{
+                position: "absolute",
+                top: 0,
+                bottom: 0,
+                left: 0,
+                right: 0,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 12,
+              }}
+              style={miniTrackOffsetX !== 0 ? { translateX: miniTrackOffsetX } : undefined}
+            >
+              <RemoteImage
+                url={store.getTrackCoverUrl(track, 128)}
+                authHeader={authHeader}
+                album={track.album}
+                artist={track.artist}
+                title={track.title}
+                size={MINI_THUMB_SIZE}
+                cornerRadius={13}
+              />
+              <View layout={{ flex: 1, gap: 2 }}>
+                <Text
+                  fontSize={16}
+                  fontWeight="bold"
+                  color={theme.onSecondaryContainer}
+                  numberOfLines={1}
+                >
+                  {track.title}
+                </Text>
+                <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                  {track.artist}
+                </Text>
+              </View>
             </View>
+
+            {miniTrackOffsetX < 0 && adjacentMini.next ? (
+              <View
+                isUserInteractionEnabled={false}
+                layout={{
+                  position: "absolute",
+                  top: 0,
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 12,
+                }}
+                style={{ translateX: miniSlotWidth + miniTrackOffsetX }}
+              >
+                <RemoteImage
+                  url={store.getTrackCoverUrl(adjacentMini.next, 128)}
+                  authHeader={authHeader}
+                  album={adjacentMini.next.album}
+                  artist={adjacentMini.next.artist}
+                  title={adjacentMini.next.title}
+                  size={MINI_THUMB_SIZE}
+                  cornerRadius={13}
+                />
+                <View layout={{ flex: 1, gap: 2 }}>
+                  <Text
+                    fontSize={16}
+                    fontWeight="bold"
+                    color={theme.onSecondaryContainer}
+                    numberOfLines={1}
+                  >
+                    {adjacentMini.next.title}
+                  </Text>
+                  <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                    {adjacentMini.next.artist}
+                  </Text>
+                </View>
+              </View>
+            ) : null}
+
+            {miniTrackOffsetX > 0 && adjacentMini.prev ? (
+              <View
+                isUserInteractionEnabled={false}
+                layout={{
+                  position: "absolute",
+                  top: 0,
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 12,
+                }}
+                style={{ translateX: -miniSlotWidth + miniTrackOffsetX }}
+              >
+                <RemoteImage
+                  url={store.getTrackCoverUrl(adjacentMini.prev, 128)}
+                  authHeader={authHeader}
+                  album={adjacentMini.prev.album}
+                  artist={adjacentMini.prev.artist}
+                  title={adjacentMini.prev.title}
+                  size={MINI_THUMB_SIZE}
+                  cornerRadius={13}
+                />
+                <View layout={{ flex: 1, gap: 2 }}>
+                  <Text
+                    fontSize={16}
+                    fontWeight="bold"
+                    color={theme.onSecondaryContainer}
+                    numberOfLines={1}
+                  >
+                    {adjacentMini.prev.title}
+                  </Text>
+                  <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                    {adjacentMini.prev.artist}
+                  </Text>
+                </View>
+              </View>
+            ) : null}
           </View>
 
           <View layout={{ flexDirection: "row", alignItems: "center", gap: 0 }}>
@@ -1848,17 +2068,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                 }}
               />
             )}
-            <M3Button
-              variant="icon"
-              icon="skip_next"
-              iconSize={26}
-              enabled={canNext}
-              contentDescription="Next track"
-              onPress={() => {
-                triggerHaptic("selection");
-                store.next();
-              }}
-            />
           </View>
         </View>
       </View>

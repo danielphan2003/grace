@@ -1,8 +1,153 @@
 import type { ReplayGainMode } from "@grace/client-runtime";
+import {
+  DEFAULT_SHUFFLE_TIERS,
+  type ShuffleConfig,
+  type ShuffleMode,
+  type ShuffleTierOrder,
+  type ShuffleTierRule,
+  type ShuffleTierSource,
+} from "@grace/domain";
 import type { ArtworkStylePref, SeekbarStylePref } from "../../state/graceStore.ts";
 import type { GraceAppearancePref } from "../../ui/theme.ts";
 
 const SPEED_STEPS = [0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2] as const;
+
+export const SHUFFLE_MODE_OPTIONS: ReadonlyArray<{
+  readonly mode: ShuffleMode;
+  readonly label: string;
+}> = [
+  { mode: "classic", label: "Classic" },
+  { mode: "tiered", label: "Tiered" },
+];
+
+export const SHUFFLE_SOURCE_OPTIONS: ReadonlyArray<{
+  readonly source: ShuffleTierSource;
+  readonly label: string;
+}> = [
+  { source: "favorites", label: "Favorites" },
+  { source: "library", label: "Library" },
+];
+
+export const SHUFFLE_ORDER_OPTIONS: ReadonlyArray<{
+  readonly order: ShuffleTierOrder;
+  readonly label: string;
+}> = [
+  { order: "random", label: "Random" },
+  { order: "recent", label: "Recent first" },
+];
+
+export const SHUFFLE_WINDOW_OPTIONS: ReadonlyArray<{
+  readonly weeks: number | null;
+  readonly label: string;
+  readonly shortLabel: string;
+}> = [
+  { weeks: 1, label: "1 week", shortLabel: "1w" },
+  { weeks: 2, label: "2 weeks", shortLabel: "2w" },
+  { weeks: 4, label: "4 weeks", shortLabel: "4w" },
+  { weeks: 8, label: "8 weeks", shortLabel: "8w" },
+  { weeks: null, label: "All time", shortLabel: "All" },
+];
+
+export function describeShuffleTier(tier: ShuffleTierRule): string {
+  const sourceLabel = tier.source === "favorites" ? "favorites" : "library";
+  const base =
+    tier.order === "recent"
+      ? `Chronological ${sourceLabel} · recent first`
+      : `Randomized ${sourceLabel}`;
+  if (tier.withinWeeks === null) {
+    return base;
+  }
+  const unit = tier.withinWeeks === 1 ? "ISO week" : "ISO weeks";
+  return tier.order === "recent"
+    ? `${base} (${tier.withinWeeks} ${unit})`
+    : `${base} · within ${tier.withinWeeks} ${unit}`;
+}
+
+export function summarizeShuffleConfig(config: ShuffleConfig): string {
+  if (config.mode === "classic") {
+    return "Uniform random order across the whole queue";
+  }
+  const tiers = config.tiers.length > 0 ? config.tiers : DEFAULT_SHUFFLE_TIERS;
+  const labels = tiers.map((tier) => {
+    const src = tier.source === "favorites" ? "Favorites" : "Library";
+    const ord = tier.order === "recent" ? "Recent" : "Random";
+    const win = tier.withinWeeks !== null ? ` (${tier.withinWeeks}w)` : "";
+    return `${ord} ${src}${win}`;
+  });
+  return `${tiers.length} ${tiers.length === 1 ? "tier" : "tiers"} · ${labels.join(" · ")}`;
+}
+
+export function updateTierRule(
+  tiers: ReadonlyArray<ShuffleTierRule>,
+  index: number,
+  patch: Partial<Omit<ShuffleTierRule, "id">>,
+): ReadonlyArray<ShuffleTierRule> {
+  if (index < 0 || index >= tiers.length) return [...tiers];
+  return tiers.map((tier, idx) => {
+    if (idx !== index) return tier;
+    const nextSource = patch.source ?? tier.source;
+    const nextWithinWeeks =
+      patch.withinWeeks !== undefined
+        ? patch.withinWeeks
+        : nextSource === "library" && patch.source === "library"
+          ? null
+          : tier.withinWeeks;
+    return {
+      ...tier,
+      ...patch,
+      source: nextSource,
+      withinWeeks: nextWithinWeeks,
+    };
+  });
+}
+
+export function moveTierRule(
+  tiers: ReadonlyArray<ShuffleTierRule>,
+  index: number,
+  direction: -1 | 1,
+): ReadonlyArray<ShuffleTierRule> {
+  const target = index + direction;
+  if (index < 0 || index >= tiers.length || target < 0 || target >= tiers.length) {
+    return [...tiers];
+  }
+  const next = [...tiers];
+  const current = next[index]!;
+  next[index] = next[target]!;
+  next[target] = current;
+  return next;
+}
+
+export function removeTierRule(
+  tiers: ReadonlyArray<ShuffleTierRule>,
+  index: number,
+): ReadonlyArray<ShuffleTierRule> {
+  if (tiers.length <= 1 || index < 0 || index >= tiers.length) {
+    return [...tiers];
+  }
+  return tiers.filter((_, idx) => idx !== index);
+}
+
+export function appendTierRule(
+  tiers: ReadonlyArray<ShuffleTierRule>,
+): ReadonlyArray<ShuffleTierRule> {
+  const usedIds = new Set(tiers.map((tier) => tier.id));
+  let suffix = tiers.length + 1;
+  let id = `tier_${suffix}`;
+  while (usedIds.has(id)) {
+    suffix += 1;
+    id = `tier_${suffix}`;
+  }
+
+  let nextRule: ShuffleTierRule;
+  if (!tiers.some((tier) => tier.source === "favorites")) {
+    nextRule = { id, source: "favorites", order: "random", withinWeeks: 1 };
+  } else if (!tiers.some((tier) => tier.source === "library")) {
+    nextRule = { id, source: "library", order: "random", withinWeeks: null };
+  } else {
+    nextRule = { id, source: "favorites", order: "random", withinWeeks: 4 };
+  }
+  return [...tiers, nextRule];
+}
 
 export const SLEEP_OPTIONS: ReadonlyArray<{ readonly minutes: number; readonly label: string }> = [
   { minutes: 0, label: "None" },

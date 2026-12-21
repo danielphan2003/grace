@@ -12,7 +12,6 @@ import {
   View,
 } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
-import { gracePlatform } from "../../platform/native.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
 import {
   getGraceStore,
@@ -23,6 +22,7 @@ import {
   useGraceState,
   useOfflineReconcileProgress,
 } from "../../state/graceStore.ts";
+import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
 import { M3WavyProgress } from "../../ui/M3WavyProgress.tsx";
@@ -37,7 +37,7 @@ import {
   useTheme,
   useWindowSize,
 } from "../../ui/theme.ts";
-import { showNativeMenu, triggerHaptic } from "../../ui/uikit.ts";
+import { triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
 import { AlbumCard } from "./AlbumCard.tsx";
 import {
@@ -318,11 +318,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           <Pressable
             onPress={() => {
               triggerHaptic("impact");
-              if (!state.shuffle) store.toggleShuffle();
-              const bytes = new Uint8Array(gracePlatform().randomBytes(2));
-              const rand = ((bytes[0] ?? 0) << 8) | (bytes[1] ?? 0);
-              const startIdx = visibleTracks.length > 0 ? rand % visibleTracks.length : 0;
-              void store.playQueue(visibleTracks, startIdx);
+              store.playShuffledQueue(visibleTracks, filter, true);
             }}
             layout={{
               flexDirection: "row",
@@ -521,22 +517,22 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     spacer: ({ item }) => <View layout={{ height: item.data.height }} />,
   };
 
-  const openSortMenu = () => {
-    showNativeMenu(
-      "Sort library",
+  const sortMenuItems = useMemo(
+    () =>
       LIBRARY_SORTS.map((s) => ({
         id: s,
         title: s,
         checked: s === sort,
       })),
-      (actionId) => {
-        const picked = LIBRARY_SORTS.find((s) => s === actionId);
-        if (picked) {
-          triggerHaptic("selection");
-          setSort(picked);
-        }
-      },
-    );
+    [sort],
+  );
+
+  const handleSortSelect = (actionId: string) => {
+    const picked = LIBRARY_SORTS.find((s) => s === actionId);
+    if (picked) {
+      triggerHaptic("selection");
+      setSort(picked);
+    }
   };
 
   return (
@@ -578,38 +574,51 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
 
           <View layout={{ flexDirection: "row", alignItems: "center", gap: 0 }}>
             {narrow ? (
-              <M3Button
-                variant="icon"
-                icon="sort"
-                contentDescription={`Sort library (${sort})`}
-                onPress={openSortMenu}
-              />
-            ) : (
-              <Pressable
-                onPress={() => {
-                  triggerHaptic("selection");
-                  openSortMenu();
-                }}
-                layout={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  minHeight: 48,
-                  paddingHorizontal: 10,
-                  gap: 6,
-                }}
-                style={{ cornerRadius: 24 }}
+              <ContextMenu
+                opensOnTap
+                menuGravity="end"
+                title="Sort library"
+                items={sortMenuItems}
+                onSelect={handleSortSelect}
               >
-                <MaterialIcon name="sort" size={22} color={theme.foreground} />
-                <Text
-                  fontSize={14}
-                  fontWeight="semibold"
-                  color={theme.foreground}
-                  numberOfLines={1}
+                <M3Button
+                  variant="icon"
+                  icon="sort"
+                  contentDescription={`Sort library (${sort})`}
+                  onPress={() => {}}
+                />
+              </ContextMenu>
+            ) : (
+              <ContextMenu
+                opensOnTap
+                menuGravity="end"
+                title="Sort library"
+                items={sortMenuItems}
+                onSelect={handleSortSelect}
+              >
+                <Pressable
+                  onPress={() => {}}
+                  layout={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    minHeight: 48,
+                    paddingHorizontal: 10,
+                    gap: 6,
+                  }}
+                  style={{ cornerRadius: 24 }}
                 >
-                  {sort}
-                </Text>
-              </Pressable>
+                  <MaterialIcon name="sort" size={22} color={theme.foreground} />
+                  <Text
+                    fontSize={14}
+                    fontWeight="semibold"
+                    color={theme.foreground}
+                    numberOfLines={1}
+                  >
+                    {sort}
+                  </Text>
+                </Pressable>
+              </ContextMenu>
             )}
             <M3Button
               variant="icon"

@@ -16,6 +16,7 @@ import android.view.Choreographer
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.widget.SeekBar
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.AccessibilityDelegateCompat
@@ -94,6 +95,13 @@ internal class GraceStyledSeekbarView(
   private val onEnd: (Float) -> Unit,
 ) : View(context) {
 
+  private enum class TouchState {
+    IDLE,
+    PENDING,
+    SCRUBBING,
+    YIELDED,
+  }
+
   private var style: GraceSeekbarStyle = GraceSeekbarStyle.Wavy
   private var isPlaying: Boolean = false
   private var minVal: Float = 0f
@@ -101,8 +109,12 @@ internal class GraceStyledSeekbarView(
   private var currentVal: Float = 0f
   private var dragVal: Float? = null
   private var scrubFilter: StyledScrubFilter? = null
+  private var touchState: TouchState = TouchState.IDLE
+  private var downX: Float = 0f
+  private var downY: Float = 0f
 
   private val density = context.resources.displayMetrics.density
+  private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
   private fun dp(v: Float): Float = v * density
 
   // Palette colors
@@ -265,8 +277,12 @@ internal class GraceStyledSeekbarView(
       this.currentVal = currentVal.coerceIn(this.minVal, this.maxVal)
     }
     this.isEnabled = isEnabled
-    if (!isEnabled && dragVal != null) {
-      dragVal = null
+    if (!isEnabled) {
+      if (dragVal != null) {
+        dragVal = null
+      }
+      scrubFilter = null
+      touchState = TouchState.IDLE
     }
     this.contentDescription = description
     updateSpringTargets(snap = styleChanged, playingJustResumed = playingChanged && playing)
@@ -465,74 +481,131 @@ internal class GraceStyledSeekbarView(
     if (!isEnabled || maxVal <= minVal) return false
     when (event.actionMasked) {
       MotionEvent.ACTION_DOWN -> {
-        parent?.requestDisallowInterceptTouchEvent(true)
-        val now = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
-        val filter = StyledScrubFilter(
-          initialX = event.x,
-          initialUptimeMs = now,
-          holdSlopPx = dp(2.5f),
-        )
-        scrubFilter = filter
-        lastDragX = filter.outputX
-        lastDragTimeMs = now
-        val pos = valueAtX(filter.outputX)
-        dragVal = pos
-        updateSpringTargets()
-        onStart()
-        onChange(pos)
-        updateStateDescription()
-        invalidate()
-        ensureFrameLoop()
+        downX = event.x
+        downY = event.y
+        touchState = TouchState.PENDING
         return true
       }
       MotionEvent.ACTION_MOVE -> {
-        val filter = scrubFilter ?: return true
-        val now = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
-        val filteredX = filter.update(event.x, now)
-        val dtMs = (now - lastDragTimeMs).coerceAtLeast(8L)
-        val velDpPerSec = ((filteredX - lastDragX) / density) / (dtMs / 1000f)
-        if (style == GraceSeekbarStyle.Liquid) {
-          val normalized = (velDpPerSec / 650f).coerceIn(-1.2f, 1.2f)
-          liquidVelSpring.setTarget(normalized, 300f, 0.5f)
-          ensureFrameLoop()
+        when (touchState) {
+          TouchState.PENDING -> {
+            val dx = event.x - downX
+            val dy = event.y - downY
+            if (abs(dy) > touchSlop && abs(dy) > abs(dx) * 1.1f) {
+              touchState = TouchState.YIELDED
+              parent?.requestDisallowInterceptTouchEvent(false)
+              return false
+            }
+            if (abs(dx) >= touchSlop) {
+              touchState = TouchState.SCRUBBING
+              parent?.requestDisallowInterceptTouchEvent(true)
+              val now = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
+              val filter = StyledScrubFilter(
+                initialX = event.x,
+                initialUptimeMs = now,
+                holdSlopPx = dp(2.5f),
+              )
+              scrubFilter = filter
+              lastDragX = filter.outputX
+              lastDragTimeMs = now
+              val pos = valueAtX(filter.outputX)
+              dragVal = pos
+              updateSpringTargets()
+              onStart()
+              onChange(pos)
+              updateStateDescription()
+              invalidate()
+              ensureFrameLoop()
+            }
+            return true
+          }
+          TouchState.SCRUBBING -> {
+            val filter = scrubFilter ?: return true
+            val now = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
+            val filteredX = filter.update(event.x, now)
+            val dtMs = (now - lastDragTimeMs).coerceAtLeast(8L)
+            val velDpPerSec = ((filteredX - lastDragX) / density) / (dtMs / 1000f)
+            if (style == GraceSeekbarStyle.Liquid) {
+              val normalized = (velDpPerSec / 650f).coerceIn(-1.2f, 1.2f)
+              liquidVelSpring.setTarget(normalized, 300f, 0.5f)
+              ensureFrameLoop()
+            }
+            lastDragX = filteredX
+            lastDragTimeMs = now
+            val pos = valueAtX(filteredX)
+            if (pos != dragVal) {
+              dragVal = pos
+              onChange(pos)
+              updateStateDescription()
+              invalidate()
+            }
+            return true
+          }
+          TouchState.YIELDED, TouchState.IDLE -> return false
         }
-        lastDragX = filteredX
-        lastDragTimeMs = now
-        val pos = valueAtX(filteredX)
-        if (pos != dragVal) {
-          dragVal = pos
-          onChange(pos)
-          updateStateDescription()
-          invalidate()
-        }
-        return true
       }
       MotionEvent.ACTION_UP -> {
-        val filter = scrubFilter
-        val finalPos = valueAtX(filter?.outputX ?: event.x)
-        scrubFilter = null
-        dragVal = null
-        currentVal = finalPos
-        updateSpringTargets()
-        updateStateDescription()
-        invalidate()
-        ensureFrameLoop()
-        onEnd(finalPos)
-        performClick()
-        parent?.requestDisallowInterceptTouchEvent(false)
-        return true
+        when (touchState) {
+          TouchState.PENDING -> {
+            val pos = valueAtX(event.x)
+            currentVal = pos
+            touchState = TouchState.IDLE
+            updateSpringTargets()
+            updateStateDescription()
+            invalidate()
+            ensureFrameLoop()
+            onStart()
+            onChange(pos)
+            onEnd(pos)
+            performClick()
+            return true
+          }
+          TouchState.SCRUBBING -> {
+            val filter = scrubFilter
+            val finalPos = valueAtX(filter?.outputX ?: event.x)
+            scrubFilter = null
+            dragVal = null
+            currentVal = finalPos
+            touchState = TouchState.IDLE
+            updateSpringTargets()
+            updateStateDescription()
+            invalidate()
+            ensureFrameLoop()
+            onEnd(finalPos)
+            performClick()
+            parent?.requestDisallowInterceptTouchEvent(false)
+            return true
+          }
+          TouchState.YIELDED, TouchState.IDLE -> {
+            touchState = TouchState.IDLE
+            return false
+          }
+        }
       }
       MotionEvent.ACTION_CANCEL -> {
-        scrubFilter = null
-        val fallback = dragVal ?: currentVal
-        dragVal = null
-        updateSpringTargets()
-        updateStateDescription()
-        invalidate()
-        ensureFrameLoop()
-        onEnd(fallback)
-        parent?.requestDisallowInterceptTouchEvent(false)
-        return true
+        when (touchState) {
+          TouchState.SCRUBBING -> {
+            scrubFilter = null
+            val fallback = dragVal ?: currentVal
+            dragVal = null
+            touchState = TouchState.IDLE
+            updateSpringTargets()
+            updateStateDescription()
+            invalidate()
+            ensureFrameLoop()
+            onEnd(fallback)
+            parent?.requestDisallowInterceptTouchEvent(false)
+            return true
+          }
+          TouchState.PENDING, TouchState.YIELDED -> {
+            scrubFilter = null
+            dragVal = null
+            touchState = TouchState.IDLE
+            parent?.requestDisallowInterceptTouchEvent(false)
+            return true
+          }
+          TouchState.IDLE -> return false
+        }
       }
     }
     return super.onTouchEvent(event)

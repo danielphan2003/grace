@@ -285,6 +285,12 @@ export class LibraryStore extends Context.Service<
     readonly listFavorites: (
       userId: UserId,
     ) => Effect.Effect<ReadonlyArray<TrackId>, LibraryStoreError>;
+    readonly listFavoriteEntries: (
+      userId: UserId,
+    ) => Effect.Effect<
+      ReadonlyArray<{ readonly trackId: TrackId; readonly createdAtMs: number }>,
+      LibraryStoreError
+    >;
     readonly setFavorite: (
       userId: UserId,
       trackId: TrackId,
@@ -1934,6 +1940,21 @@ const make = Effect.gen(function* () {
     return rows.map((row) => TrackId.make(row.track_id));
   }, storeError("LibraryStore.listFavorites"));
 
+  const listFavoriteEntries = Effect.fn("LibraryStore.listFavoriteEntries")(function* (
+    userId: UserId,
+  ) {
+    const rows = yield* reader<{ readonly track_id: string; readonly created_at_ms: number }>`
+      SELECT track_id, created_at_ms
+      FROM favorite_tracks
+      WHERE user_id = ${userId}
+      ORDER BY created_at_ms DESC
+    `;
+    return rows.map((row) => ({
+      trackId: TrackId.make(row.track_id),
+      createdAtMs: Number(row.created_at_ms) || 0,
+    }));
+  }, storeError("LibraryStore.listFavoriteEntries"));
+
   const setFavorite = Effect.fn("LibraryStore.setFavorite")(function* (
     userId: UserId,
     trackId: TrackId,
@@ -3180,6 +3201,7 @@ const make = Effect.gen(function* () {
     saveQueue,
     updatePlaybackState,
     listFavorites,
+    listFavoriteEntries,
     setFavorite,
     createApiToken,
     listApiTokens,

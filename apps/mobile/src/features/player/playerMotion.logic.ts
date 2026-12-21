@@ -199,13 +199,19 @@ export function resolveExpansionSettle(
   vy: number,
   wasExpanded: boolean,
   dy: number,
-  travel = 700,
+  _travel = 700,
 ): { readonly open: boolean; readonly openQueue: boolean } {
   const p = clampUnit(progress);
-  const safeTravel = Math.max(1, travel);
-  const progressVelocity = -vy / safeTravel;
-  const projected = p + progressVelocity * 0.18;
-  const open = projected >= 0.5;
+  let open: boolean;
+  if (wasExpanded) {
+    const flickCollapse = (vy >= 420 && dy > 16) || vy >= 560;
+    const progressCollapse = p <= 0.72 && vy > -240;
+    open = !(flickCollapse || progressCollapse);
+  } else {
+    const flickExpand = (-vy >= 420 && dy < -16) || -vy >= 560;
+    const progressExpand = p >= 0.28 && vy < 240;
+    open = flickExpand || progressExpand;
+  }
   const openQueue = wasExpanded && open && (dy < -66 || (dy < -24 && vy < -600));
   return { open, openQueue };
 }
@@ -274,6 +280,18 @@ export function resolveAdjacentQueueTracks(
     prevIndex,
     nextTrack: nextIndex !== null ? (queue[nextIndex] ?? null) : null,
     nextIndex,
+  };
+}
+
+export function resolveAdjacentMiniTracks(
+  queue: ReadonlyArray<Track>,
+  queueIndex: number,
+  repeatMode: "off" | "all" | "one",
+): { readonly prev: Track | null; readonly next: Track | null } {
+  const adjacent = resolveAdjacentQueueTracks(queue, queueIndex, repeatMode);
+  return {
+    prev: adjacent.prevTrack,
+    next: adjacent.nextTrack,
   };
 }
 

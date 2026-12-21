@@ -17,6 +17,21 @@ export {
   type PlaybackStatus,
 } from "./playback.ts";
 export {
+  applyTieredShuffle,
+  DEFAULT_SHUFFLE_CONFIG,
+  DEFAULT_SHUFFLE_TIERS,
+  getIsoWeekInfo,
+  sanitizeShuffleConfig,
+  type IsoWeekInfo,
+  type ShuffleConfig,
+  type ShuffleMode,
+  type ShuffleTierOrder,
+  type ShuffleTierRule,
+  type ShuffleTierSource,
+  type ShuffleTrackLike,
+  type TieredShuffleOptions,
+} from "./shuffle.ts";
+export {
   acknowledgeOperation,
   appendPendingOperation,
   applyEvents,

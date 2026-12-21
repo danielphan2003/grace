@@ -19,6 +19,7 @@ import {
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
 import { getGraceStore, useActiveBlurredCover, useGraceState } from "../../state/graceStore.ts";
+import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { FavoriteHeartButton } from "../../ui/FavoriteHeartButton.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
@@ -26,6 +27,7 @@ import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
+import { SwipeActions } from "../../ui/SwipeActions.tsx";
 import { CONTENT_GUTTER, MINI_PLAYER_HEIGHT, useSafeAreaInsets, useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
@@ -442,64 +444,105 @@ export function SearchScreen(props: { readonly navigation: RootNavigationProp })
     },
     onDemand: ({ item }) => {
       const { result } = item.data;
+      const handleOnDemandAction = (actionId: string) => {
+        if (actionId === "play") {
+          dismissKeyboard();
+          void store.playOnDemand(result);
+        } else if (actionId === "favorite") {
+          void store.toggleOnDemandFavorite(result);
+        }
+      };
       return (
-        <View
-          layout={{
-            flexDirection: "row",
-            alignItems: "center",
-            marginHorizontal: 10,
-            paddingLeft: 10,
-            paddingRight: 2,
-            minHeight: 68,
-          }}
+        <SwipeActions
+          resetKey={result.id}
+          compact
+          actions={() => [
+            {
+              id: "favorite",
+              title: "Favorite",
+              accessibilityLabel: `Save ${result.title} to favorites`,
+              icon: "favorite",
+              tone: "tertiary",
+              fullSwipe: "close",
+            },
+            {
+              id: "play",
+              title: "Play",
+              accessibilityLabel: `Play ${result.title}`,
+              icon: "play_arrow",
+              tone: "primary",
+              fullSwipe: "close",
+            },
+          ]}
+          onAction={handleOnDemandAction}
         >
-          <Pressable
-            onPress={() => {
-              triggerHaptic("selection");
-              dismissKeyboard();
-              void store.playOnDemand(result);
-            }}
-            layout={{
-              flex: 1,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 12,
-              paddingRight: 6,
-              paddingVertical: 8,
-              minHeight: 60,
-            }}
-            style={{ cornerRadius: 14 }}
+          <ContextMenu
+            title={result.title}
+            items={() => [
+              { id: "play", title: "Play now", icon: "play_arrow" },
+              { id: "favorite", title: "Save to favorites", icon: "favorite" },
+            ]}
+            onSelect={handleOnDemandAction}
           >
-            <RemoteImage
-              url={store.api.onDemandCoverUrl(result.artworkThumbUrl ?? result.artworkUrl)}
-              authHeader={authHeader}
-              album={result.album ?? ""}
-              artist={result.artist}
-              title={result.title}
-              size={48}
-              cornerRadius={10}
-            />
-            <View layout={{ flex: 1, gap: 2 }}>
-              <Text fontSize={15} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
-                {result.title}
-              </Text>
-              <Text fontSize={13} color={theme.muted} numberOfLines={1}>
-                {result.album ? `${result.artist} · ${result.album}` : result.artist}
-              </Text>
+            <View
+              layout={{
+                flexDirection: "row",
+                alignItems: "center",
+                marginHorizontal: 10,
+                paddingLeft: 10,
+                paddingRight: 2,
+                minHeight: 68,
+              }}
+            >
+              <Pressable
+                onPress={() => {
+                  triggerHaptic("selection");
+                  dismissKeyboard();
+                  void store.playOnDemand(result);
+                }}
+                layout={{
+                  flex: 1,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 12,
+                  paddingRight: 6,
+                  paddingVertical: 8,
+                  minHeight: 60,
+                }}
+                style={{ cornerRadius: 14 }}
+              >
+                <RemoteImage
+                  url={store.api.onDemandCoverUrl(result.artworkThumbUrl ?? result.artworkUrl)}
+                  authHeader={authHeader}
+                  album={result.album ?? ""}
+                  artist={result.artist}
+                  title={result.title}
+                  size={48}
+                  cornerRadius={10}
+                />
+                <View layout={{ flex: 1, gap: 2 }}>
+                  <Text fontSize={15} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
+                    {result.title}
+                  </Text>
+                  <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                    {result.album ? `${result.artist} · ${result.album}` : result.artist}
+                  </Text>
+                </View>
+                <Text fontSize={12} color={theme.muted} numberOfLines={1}>
+                  {formatClock(result.durationMs)}
+                </Text>
+              </Pressable>
+              <FavoriteHeartButton
+                favorite={false}
+                label={`Save ${result.title} to favorites`}
+                onPress={() => {
+                  triggerHaptic("impact");
+                  void store.toggleOnDemandFavorite(result);
+                }}
+              />
             </View>
-            <Text fontSize={12} color={theme.muted} numberOfLines={1}>
-              {formatClock(result.durationMs)}
-            </Text>
-          </Pressable>
-          <FavoriteHeartButton
-            favorite={false}
-            label={`Save ${result.title} to favorites`}
-            onPress={() => {
-              triggerHaptic("impact");
-              void store.toggleOnDemandFavorite(result);
-            }}
-          />
-        </View>
+          </ContextMenu>
+        </SwipeActions>
       );
     },
     empty: ({ item }) => (

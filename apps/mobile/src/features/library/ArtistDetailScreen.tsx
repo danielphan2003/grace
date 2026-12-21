@@ -59,8 +59,7 @@ export function ArtistDetailScreen(props: {
             enabled={artistTracks.length > 0}
             onPress={() => {
               triggerHaptic("selection");
-              if (!state.shuffle) store.toggleShuffle();
-              void store.playQueue(artistTracks, 0);
+              store.playShuffledQueue(artistTracks, props.artist.trim() || "Artist", true);
             }}
             layout={{ flex: 1 }}
           />

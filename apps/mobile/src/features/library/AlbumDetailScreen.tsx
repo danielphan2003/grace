@@ -104,8 +104,7 @@ export function AlbumDetailScreen(props: {
             enabled={albumTracks.length > 0}
             onPress={() => {
               triggerHaptic("selection");
-              if (!state.shuffle) store.toggleShuffle();
-              void store.playQueue(albumTracks, 0);
+              store.playShuffledQueue(albumTracks, props.album.trim() || "Album", true);
             }}
             layout={{ flex: 1 }}
           />

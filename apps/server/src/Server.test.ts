@@ -339,7 +339,7 @@ describe("@grace/server", () => {
             expect(savedQueue.revision).toBe(1);
             expect(savedQueue.trackIds).toEqual([graceTrack.id]);
 
-            // Favorites PUT + GET + DELETE persistence.
+            // Favorites PUT + GET + DELETE persistence (including favoritedAtMs timestamps).
             const addFavRes = yield* Effect.promise(() =>
               webHandler.handler(
                 new Request(`http://grace.local/api/tracks/${graceTrack.id}/favorite`, {
@@ -350,8 +350,12 @@ describe("@grace/server", () => {
             expect(addFavRes.status).toBe(200);
             const addFavJson = (yield* Effect.promise(() => addFavRes.json())) as {
               readonly trackIds: ReadonlyArray<string>;
+              readonly favoritedAtMs: Readonly<Record<string, number>>;
             };
             expect(addFavJson.trackIds).toEqual([graceTrack.id]);
+            const putTimestamp = addFavJson.favoritedAtMs[graceTrack.id];
+            expect(typeof putTimestamp).toBe("number");
+            expect(putTimestamp).toBeGreaterThan(0);
 
             const listFavRes = yield* Effect.promise(() =>
               webHandler.handler(new Request("http://grace.local/api/favorites")),
@@ -359,8 +363,10 @@ describe("@grace/server", () => {
             expect(listFavRes.status).toBe(200);
             const listFavJson = (yield* Effect.promise(() => listFavRes.json())) as {
               readonly trackIds: ReadonlyArray<string>;
+              readonly favoritedAtMs: Readonly<Record<string, number>>;
             };
             expect(listFavJson.trackIds).toEqual([graceTrack.id]);
+            expect(listFavJson.favoritedAtMs[graceTrack.id]).toBe(putTimestamp);
 
             const delFavRes = yield* Effect.promise(() =>
               webHandler.handler(
@@ -372,8 +378,10 @@ describe("@grace/server", () => {
             expect(delFavRes.status).toBe(200);
             const delFavJson = (yield* Effect.promise(() => delFavRes.json())) as {
               readonly trackIds: ReadonlyArray<string>;
+              readonly favoritedAtMs: Readonly<Record<string, number>>;
             };
             expect(delFavJson.trackIds).toEqual([]);
+            expect(delFavJson.favoritedAtMs).toEqual({});
 
             // OpenSubsonic /rest endpoints.
             const pingRes = yield* Effect.promise(() =>

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { DEFAULT_SHUFFLE_TIERS } from "@grace/domain";
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
@@ -22,13 +23,23 @@ import { loadListeningStats } from "./ListeningStatsSheet.tsx";
 import { requestPairingCode } from "./PairDeviceSheet.tsx";
 import {
   APPEARANCE_OPTIONS,
+  appendTierRule,
   ARTWORK_STYLE_OPTIONS,
+  describeShuffleTier,
   formatSleepSummary,
   formatSpeedLabel,
+  moveTierRule,
+  removeTierRule,
   REPLAYGAIN_OPTIONS,
   SEEKBAR_STYLE_OPTIONS,
+  SHUFFLE_MODE_OPTIONS,
+  SHUFFLE_ORDER_OPTIONS,
+  SHUFFLE_SOURCE_OPTIONS,
+  SHUFFLE_WINDOW_OPTIONS,
   SLEEP_OPTIONS,
   stepPlaybackSpeed,
+  summarizeShuffleConfig,
+  updateTierRule,
 } from "./settings.logic.ts";
 
 export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }) {
@@ -73,6 +84,12 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
     0,
     SEEKBAR_STYLE_OPTIONS.findIndex((opt) => opt.style === seekbarStyle),
   );
+  const shuffleModeIdx = Math.max(
+    0,
+    SHUFFLE_MODE_OPTIONS.findIndex((opt) => opt.mode === state.shuffleConfig.mode),
+  );
+  const shuffleTiers =
+    state.shuffleConfig.tiers.length > 0 ? state.shuffleConfig.tiers : DEFAULT_SHUFFLE_TIERS;
   const activePolicyLabel = OFFLINE_POLICIES.find((p) => p.id === offlinePolicy)?.label ?? "Custom";
 
   return (
@@ -227,6 +244,243 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
             />
           }
         />
+      </GroupedSection>
+
+      <GroupedSection title="Shuffle">
+        <View layout={{ padding: 16, gap: 14 }}>
+          <View layout={{ gap: 8 }}>
+            <View layout={{ gap: 2 }}>
+              <Text fontSize={15} fontWeight="medium" color={theme.foreground}>
+                Shuffle mode
+              </Text>
+              <Text fontSize={13} color={theme.muted} numberOfLines={2}>
+                {summarizeShuffleConfig(state.shuffleConfig)}
+              </Text>
+              {state.shuffleConfig.mode === "tiered" ? (
+                <Text fontSize={12} color={theme.tertiaryText} numberOfLines={2}>
+                  Favorites and recency windows group songs by ISO week-of-year buckets before
+                  remaining tracks.
+                </Text>
+              ) : null}
+            </View>
+            <M3ButtonGroup
+              items={SHUFFLE_MODE_OPTIONS.map((o) => ({
+                label: o.label,
+                contentDescription: `Shuffle mode: ${o.label}`,
+              }))}
+              selectedIndex={shuffleModeIdx}
+              onSelect={(idx) => {
+                const picked = SHUFFLE_MODE_OPTIONS[idx];
+                if (picked) {
+                  triggerHaptic("selection");
+                  store.updateShuffleConfig({
+                    ...state.shuffleConfig,
+                    mode: picked.mode,
+                  });
+                }
+              }}
+            />
+          </View>
+
+          {state.shuffleConfig.mode === "tiered" ? (
+            <View layout={{ gap: 10 }}>
+              {shuffleTiers.map((tier, idx) => {
+                const sourceIdx = Math.max(
+                  0,
+                  SHUFFLE_SOURCE_OPTIONS.findIndex((o) => o.source === tier.source),
+                );
+                const orderIdx = Math.max(
+                  0,
+                  SHUFFLE_ORDER_OPTIONS.findIndex((o) => o.order === tier.order),
+                );
+                const windowIdx = Math.max(
+                  0,
+                  SHUFFLE_WINDOW_OPTIONS.findIndex((o) => o.weeks === tier.withinWeeks),
+                );
+
+                return (
+                  <View
+                    key={tier.id}
+                    layout={{ padding: 12, gap: 10 }}
+                    style={{
+                      background: theme.surfaceContainerHigh,
+                      cornerRadius: 18,
+                    }}
+                  >
+                    <View
+                      layout={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
+                      <View layout={{ flex: 1, gap: 2 }}>
+                        <Text fontSize={14} fontWeight="semibold" color={theme.primary}>
+                          {`Tier ${idx + 1}`}
+                        </Text>
+                        <Text fontSize={12} color={theme.muted} numberOfLines={2}>
+                          {describeShuffleTier(tier)}
+                        </Text>
+                      </View>
+                      <View layout={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+                        <M3Button
+                          variant="icon"
+                          icon="keyboard_arrow_up"
+                          iconSize={20}
+                          enabled={idx > 0}
+                          contentDescription={`Move tier ${idx + 1} up`}
+                          layout={{ width: 40, height: 40, minHeight: 40 }}
+                          onPress={() => {
+                            triggerHaptic("selection");
+                            store.updateShuffleConfig({
+                              ...state.shuffleConfig,
+                              tiers: moveTierRule(shuffleTiers, idx, -1),
+                            });
+                          }}
+                        />
+                        <M3Button
+                          variant="icon"
+                          icon="keyboard_arrow_down"
+                          iconSize={20}
+                          enabled={idx < shuffleTiers.length - 1}
+                          contentDescription={`Move tier ${idx + 1} down`}
+                          layout={{ width: 40, height: 40, minHeight: 40 }}
+                          onPress={() => {
+                            triggerHaptic("selection");
+                            store.updateShuffleConfig({
+                              ...state.shuffleConfig,
+                              tiers: moveTierRule(shuffleTiers, idx, 1),
+                            });
+                          }}
+                        />
+                        <M3Button
+                          variant="icon"
+                          icon="delete_outline"
+                          iconSize={20}
+                          enabled={shuffleTiers.length > 1}
+                          contentDescription={`Remove tier ${idx + 1}`}
+                          layout={{ width: 40, height: 40, minHeight: 40 }}
+                          onPress={() => {
+                            triggerHaptic("selection");
+                            store.updateShuffleConfig({
+                              ...state.shuffleConfig,
+                              tiers: removeTierRule(shuffleTiers, idx),
+                            });
+                          }}
+                        />
+                      </View>
+                    </View>
+
+                    <View layout={{ gap: 6 }}>
+                      <Text fontSize={12} fontWeight="medium" color={theme.muted}>
+                        Source
+                      </Text>
+                      <M3ButtonGroup
+                        items={SHUFFLE_SOURCE_OPTIONS.map((o) => ({
+                          label: o.label,
+                          contentDescription: `Tier ${idx + 1} source: ${o.label}`,
+                        }))}
+                        selectedIndex={sourceIdx}
+                        onSelect={(pickedIdx) => {
+                          const picked = SHUFFLE_SOURCE_OPTIONS[pickedIdx];
+                          if (picked) {
+                            triggerHaptic("selection");
+                            store.updateShuffleConfig({
+                              ...state.shuffleConfig,
+                              tiers: updateTierRule(shuffleTiers, idx, { source: picked.source }),
+                            });
+                          }
+                        }}
+                      />
+                    </View>
+
+                    <View layout={{ gap: 6 }}>
+                      <Text fontSize={12} fontWeight="medium" color={theme.muted}>
+                        Order
+                      </Text>
+                      <M3ButtonGroup
+                        items={SHUFFLE_ORDER_OPTIONS.map((o) => ({
+                          label: o.label,
+                          contentDescription: `Tier ${idx + 1} order: ${o.label}`,
+                        }))}
+                        selectedIndex={orderIdx}
+                        onSelect={(pickedIdx) => {
+                          const picked = SHUFFLE_ORDER_OPTIONS[pickedIdx];
+                          if (picked) {
+                            triggerHaptic("selection");
+                            store.updateShuffleConfig({
+                              ...state.shuffleConfig,
+                              tiers: updateTierRule(shuffleTiers, idx, { order: picked.order }),
+                            });
+                          }
+                        }}
+                      />
+                    </View>
+
+                    {tier.source === "favorites" ? (
+                      <View layout={{ gap: 6 }}>
+                        <Text fontSize={12} fontWeight="medium" color={theme.muted}>
+                          ISO week window
+                        </Text>
+                        <M3ButtonGroup
+                          items={SHUFFLE_WINDOW_OPTIONS.map((o) => ({
+                            label: o.shortLabel,
+                            contentDescription: `Tier ${idx + 1} window: ${o.label}`,
+                          }))}
+                          selectedIndex={windowIdx}
+                          scrollable
+                          onSelect={(pickedIdx) => {
+                            const picked = SHUFFLE_WINDOW_OPTIONS[pickedIdx];
+                            if (picked) {
+                              triggerHaptic("selection");
+                              store.updateShuffleConfig({
+                                ...state.shuffleConfig,
+                                tiers: updateTierRule(shuffleTiers, idx, {
+                                  withinWeeks: picked.weeks,
+                                }),
+                              });
+                            }
+                          }}
+                        />
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
+
+              <View layout={{ flexDirection: "row", gap: 10 }}>
+                <M3Button
+                  variant="tonal"
+                  label="Add tier"
+                  icon="add"
+                  contentDescription="Add shuffle tier"
+                  onPress={() => {
+                    triggerHaptic("selection");
+                    store.updateShuffleConfig({
+                      ...state.shuffleConfig,
+                      tiers: appendTierRule(shuffleTiers),
+                    });
+                  }}
+                  layout={{ flex: 1 }}
+                />
+                <M3Button
+                  variant="outlined"
+                  label="Reset defaults"
+                  contentDescription="Reset shuffle tiers to defaults"
+                  onPress={() => {
+                    triggerHaptic("selection");
+                    store.updateShuffleConfig({
+                      ...state.shuffleConfig,
+                      tiers: DEFAULT_SHUFFLE_TIERS,
+                    });
+                  }}
+                  layout={{ flex: 1 }}
+                />
+              </View>
+            </View>
+          ) : null}
+        </View>
       </GroupedSection>
 
       <GroupedSection title="Now Playing">

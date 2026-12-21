@@ -1,4 +1,4 @@
-// @effect-diagnostics globalTimers:off -- uses short UI timers for post-seek thumb hold.
+// @effect-diagnostics globalTimers:off globalDate:off -- uses short UI timers for post-seek thumb hold and auto-scroll grace detection.
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { LyricLine, LyricWord, Track } from "@grace/contracts";
 import {
@@ -388,16 +388,27 @@ type LyricRowTypes = {
   readonly controls: {
     readonly hasTranslation: boolean;
     readonly hasRomanization: boolean;
+    readonly hasSyllables: boolean;
+    readonly hasBackgroundVoices: boolean;
     readonly showTranslation: boolean;
     readonly showRomanization: boolean;
+    readonly syllableSync: boolean;
+    readonly showBackgroundVoices: boolean;
+    readonly offsetMs: number;
     readonly themeKey: string;
   };
   readonly line: {
     readonly line: LyricLine;
+    readonly isPlain: boolean;
     readonly isActive: boolean;
     readonly activeWordIndex: number;
+    readonly activePartIndex: number;
     readonly showRomanization: boolean;
     readonly showTranslation: boolean;
+    readonly syllableSync: boolean;
+    readonly centerText: boolean;
+    readonly fontSizePx: number;
+    readonly offsetMs: number;
     readonly themeKey: string;
   };
 };
@@ -408,46 +419,101 @@ export function PlayerLyricsView(props: { readonly track: Track; readonly bottom
   const theme = useTheme();
   const clock = useGraceClock("lyrics");
 
+  const [prevTrackId, setPrevTrackId] = useState(props.track.id);
+  const [manualBrowse, setManualBrowse] = useState(false);
+  const [resumeNonce, setResumeNonce] = useState(0);
+  if (prevTrackId !== props.track.id) {
+    setPrevTrackId(props.track.id);
+    if (manualBrowse) setManualBrowse(false);
+  }
+
+  const autoScrollUntilRef = useRef(0);
+  const lastScrollYRef = useRef(0);
+  const lastAnchorKeyRef = useRef<string | null>(null);
+
   const lyrics = state.lyrics;
-  const activeLineIndex = lyrics ? clock.activeLyric.lineIndex : -1;
-  const activeWordIndex = lyrics ? clock.activeLyric.wordIndex : -1;
+  const isPlain = lyrics?.format === "plain";
+  const offsetMs = state.lyricsOffsetMs;
+  const prefs = state.lyricsPrefs;
+  const fontSizePx = Math.max(16, Math.min(34, Math.round(prefs.fontSizePx || 24)));
+  const activeLineIndex = lyrics && !isPlain ? clock.activeLyric.lineIndex : -1;
+  const activeWordIndex = lyrics && !isPlain ? clock.activeLyric.wordIndex : -1;
+  const activePartIndex = lyrics && !isPlain ? clock.activeLyric.partIndex : -1;
+
   const hasTranslation = lyrics?.lines.some((l) => Boolean(l.translation)) ?? false;
   const hasRomanization = lyrics?.lines.some((l) => Boolean(l.romanization)) ?? false;
+  const hasSyllables =
+    lyrics?.lines.some((l) => l.words.some((w) => (w.parts?.length ?? 0) > 0)) ?? false;
+  const hasBackgroundVoices = lyrics?.lines.some((l) => l.voice === "background") ?? false;
   const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}`;
 
-  const scrollAnchorIndex = useMemo(
-    () => (lyrics ? resolveLyricScrollIndex(lyrics.lines, activeLineIndex, clock.positionMs) : -1),
-    [lyrics, activeLineIndex, clock.positionMs],
+  const effectivePositionMs = Math.max(0, clock.positionMs + offsetMs);
+  const rawScrollAnchorIndex = useMemo(
+    () =>
+      lyrics && !isPlain
+        ? resolveLyricScrollIndex(lyrics.lines, activeLineIndex, effectivePositionMs)
+        : -1,
+    [lyrics, isPlain, activeLineIndex, effectivePositionMs],
   );
+
+  // If the anchored line is a hidden background vocal, fall back to the nearest visible line.
+  const scrollAnchorKey = useMemo(() => {
+    if (!lyrics || isPlain || rawScrollAnchorIndex < 0) return null;
+    for (let idx = rawScrollAnchorIndex; idx >= 0; idx--) {
+      const line = lyrics.lines[idx];
+      if (!line) continue;
+      if (line.voice === "background" && !prefs.showBackgroundVoices) continue;
+      return `line-${idx}`;
+    }
+    return null;
+  }, [lyrics, isPlain, rawScrollAnchorIndex, prefs.showBackgroundVoices]);
 
   const items = useMemo((): ReadonlyArray<ListItem<LyricRowTypes>> => {
     if (!lyrics || lyrics.lines.length === 0) return [];
     const out: Array<ListItem<LyricRowTypes>> = [];
-    if (hasTranslation || hasRomanization) {
+    if (
+      hasTranslation ||
+      hasRomanization ||
+      hasSyllables ||
+      hasBackgroundVoices ||
+      offsetMs !== 0
+    ) {
       out.push({
         key: "controls",
         type: "controls",
         data: {
           hasTranslation,
           hasRomanization,
-          showTranslation: state.lyricsPrefs.showTranslation,
-          showRomanization: state.lyricsPrefs.showRomanization,
+          hasSyllables,
+          hasBackgroundVoices,
+          showTranslation: prefs.showTranslation,
+          showRomanization: prefs.showRomanization,
+          syllableSync: prefs.syllableSync,
+          showBackgroundVoices: prefs.showBackgroundVoices,
+          offsetMs,
           themeKey,
         },
       });
     }
     for (let idx = 0; idx < lyrics.lines.length; idx++) {
       const line = lyrics.lines[idx]!;
-      const isActive = idx === activeLineIndex;
+      if (line.voice === "background" && !prefs.showBackgroundVoices) continue;
+      const isActive = !isPlain && idx === activeLineIndex;
       out.push({
         key: `line-${idx}`,
         type: "line",
         data: {
           line,
+          isPlain,
           isActive,
           activeWordIndex: isActive ? activeWordIndex : -1,
-          showRomanization: state.lyricsPrefs.showRomanization,
-          showTranslation: state.lyricsPrefs.showTranslation,
+          activePartIndex: isActive ? activePartIndex : -1,
+          showRomanization: prefs.showRomanization,
+          showTranslation: prefs.showTranslation,
+          syllableSync: prefs.syllableSync,
+          centerText: prefs.centerText,
+          fontSizePx,
+          offsetMs,
           themeKey,
         },
       });
@@ -455,12 +521,21 @@ export function PlayerLyricsView(props: { readonly track: Track; readonly bottom
     return out;
   }, [
     lyrics,
+    isPlain,
     hasTranslation,
     hasRomanization,
-    state.lyricsPrefs.showTranslation,
-    state.lyricsPrefs.showRomanization,
+    hasSyllables,
+    hasBackgroundVoices,
+    prefs.showTranslation,
+    prefs.showRomanization,
+    prefs.syllableSync,
+    prefs.showBackgroundVoices,
+    prefs.centerText,
+    fontSizePx,
+    offsetMs,
     activeLineIndex,
     activeWordIndex,
+    activePartIndex,
     themeKey,
   ]);
 
@@ -470,15 +545,26 @@ export function PlayerLyricsView(props: { readonly track: Track; readonly bottom
         controls: (a, b) =>
           a.data.hasTranslation === b.data.hasTranslation &&
           a.data.hasRomanization === b.data.hasRomanization &&
+          a.data.hasSyllables === b.data.hasSyllables &&
+          a.data.hasBackgroundVoices === b.data.hasBackgroundVoices &&
           a.data.showTranslation === b.data.showTranslation &&
           a.data.showRomanization === b.data.showRomanization &&
+          a.data.syllableSync === b.data.syllableSync &&
+          a.data.showBackgroundVoices === b.data.showBackgroundVoices &&
+          a.data.offsetMs === b.data.offsetMs &&
           a.data.themeKey === b.data.themeKey,
         line: (a, b) =>
           a.data.line === b.data.line &&
+          a.data.isPlain === b.data.isPlain &&
           a.data.isActive === b.data.isActive &&
           a.data.activeWordIndex === b.data.activeWordIndex &&
+          a.data.activePartIndex === b.data.activePartIndex &&
           a.data.showRomanization === b.data.showRomanization &&
           a.data.showTranslation === b.data.showTranslation &&
+          a.data.syllableSync === b.data.syllableSync &&
+          a.data.centerText === b.data.centerText &&
+          a.data.fontSizePx === b.data.fontSizePx &&
+          a.data.offsetMs === b.data.offsetMs &&
           a.data.themeKey === b.data.themeKey,
       },
     });
@@ -486,10 +572,14 @@ export function PlayerLyricsView(props: { readonly track: Track; readonly bottom
     return ds;
   });
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronously syncs virtualized lyric rows before paint
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronously syncs virtualized lyric rows and auto-scroll grace timestamp before paint
   useLayoutEffect(() => {
     dataSource.replaceData(items, false);
-  }, [dataSource, items]);
+    if (!manualBrowse && scrollAnchorKey !== lastAnchorKeyRef.current) {
+      lastAnchorKeyRef.current = scrollAnchorKey;
+      autoScrollUntilRef.current = Date.now() + 500;
+    }
+  }, [dataSource, items, manualBrowse, scrollAnchorKey]);
 
   if (state.lyricsStatus === "loading") {
     return (
@@ -538,6 +628,11 @@ export function PlayerLyricsView(props: { readonly track: Track; readonly bottom
 
   const inactiveOpacity = theme.dark ? 0.56 : 0.64;
 
+  const seekLyricTimestamp = (targetMs: number, currentOffsetMs: number) => {
+    triggerHaptic("selection");
+    store.seek(Math.max(0, targetMs - currentOffsetMs));
+  };
+
   const renderers: ListRenderers<LyricRowTypes> = {
     controls: ({ item }) => (
       <View
@@ -574,67 +669,202 @@ export function PlayerLyricsView(props: { readonly track: Track; readonly bottom
             }
           />
         ) : null}
+        {item.data.hasSyllables ? (
+          <M3Button
+            variant={item.data.syllableSync ? "tonal" : "outlined"}
+            label="Syllables"
+            icon={item.data.syllableSync ? "check" : undefined}
+            onPress={() =>
+              store.updateLyricsPrefs({
+                syllableSync: !item.data.syllableSync,
+              })
+            }
+          />
+        ) : null}
+        {item.data.hasBackgroundVoices ? (
+          <M3Button
+            variant={item.data.showBackgroundVoices ? "tonal" : "outlined"}
+            label="Background"
+            icon={item.data.showBackgroundVoices ? "check" : undefined}
+            onPress={() =>
+              store.updateLyricsPrefs({
+                showBackgroundVoices: !item.data.showBackgroundVoices,
+              })
+            }
+          />
+        ) : null}
+        {item.data.offsetMs !== 0 ? (
+          <M3Button
+            variant="outlined"
+            label={`Offset ${item.data.offsetMs > 0 ? "+" : ""}${item.data.offsetMs} ms`}
+            contentDescription="Reset lyrics timing offset to 0 ms"
+            onPress={() => {
+              triggerHaptic("selection");
+              store.setLyricsOffsetMs(0);
+            }}
+          />
+        ) : null}
       </View>
     ),
     line: ({ item }) => {
       const {
         line,
+        isPlain: plainMode,
         isActive,
         activeWordIndex: wordIdx,
+        activePartIndex: partIdx,
         showRomanization,
         showTranslation,
+        syllableSync,
+        centerText,
+        fontSizePx: baseSize,
+        offsetMs: lineOffsetMs,
       } = item.data;
-      const isSynced = line.startMs !== undefined;
-      const hasWordHighlight = isActive && line.words.length > 0 && wordIdx >= 0;
+      const isSynced = !plainMode;
+      const isDuet = line.voice === "duet";
+      const isBackground = line.voice === "background";
+      const lineFontSize = isBackground ? Math.max(14, Math.round(baseSize * 0.8)) : baseSize;
+      const lineHeight = Math.round(lineFontSize * 1.35);
+      const lineWeight = isBackground ? "medium" : "bold";
+      const align = isDuet ? "end" : centerText ? "center" : "start";
+      const flexAlign = isDuet ? "flex-end" : centerText ? "center" : "flex-start";
+      const hasWordHighlight = isActive && isSynced && line.words.length > 0 && wordIdx >= 0;
 
       return (
-        <View layout={{ paddingHorizontal: 24, paddingVertical: 4 }}>
+        <View
+          layout={{
+            paddingHorizontal: 24,
+            paddingLeft: isBackground && !isDuet && !centerText ? 34 : 24,
+            paddingRight: isBackground && isDuet ? 34 : 24,
+            paddingVertical: isBackground ? 2 : 4,
+          }}
+        >
           <Pressable
             disabled={!isSynced}
             onPress={() => {
-              if (line.startMs !== undefined) {
-                triggerHaptic("selection");
-                store.seek(line.startMs);
+              if (isSynced) {
+                seekLyricTimestamp(line.startMs, lineOffsetMs);
               }
             }}
-            layout={{ gap: 4, paddingVertical: 10, minHeight: 48 }}
+            layout={{
+              gap: 4,
+              paddingVertical: isBackground ? 6 : 10,
+              minHeight: 48,
+              alignItems: flexAlign,
+            }}
             style={{ cornerRadius: 12 }}
           >
             {hasWordHighlight ? (
-              <View layout={{ flexDirection: "row", flexWrap: "wrap", rowGap: 2 }}>
+              <View
+                layout={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  justifyContent: flexAlign,
+                  rowGap: 2,
+                }}
+              >
                 {line.words.map((word, j) => {
                   const prev = j > 0 ? line.words[j - 1] : undefined;
                   const prefix = prev ? lyricWordGap(prev, word) : "";
-                  const isSung = j <= wordIdx;
+                  const isBeforeCurrent = j < wordIdx;
+                  const isCurrentWord = j === wordIdx;
+                  const useParts =
+                    isCurrentWord && syllableSync && word.parts && word.parts.length > 0;
+                  const activeColor = isBackground ? theme.secondary : theme.primary;
+                  const wordSung = isBeforeCurrent || isCurrentWord;
+
                   return (
-                    <Text
+                    <Pressable
                       key={j}
-                      fontSize={22}
-                      lineHeight={30}
-                      fontWeight="bold"
-                      color={isSung ? theme.primary : theme.foreground}
-                      style={{ opacity: isSung ? 1 : inactiveOpacity }}
+                      onPress={() => seekLyricTimestamp(word.startMs, lineOffsetMs)}
+                      layout={{ flexDirection: "row", alignItems: "baseline" }}
+                      style={{ cornerRadius: 6 }}
                     >
-                      {`${prefix}${word.text}`}
-                    </Text>
+                      {useParts ? (
+                        <>
+                          {prefix ? (
+                            <Text
+                              fontSize={lineFontSize}
+                              lineHeight={lineHeight}
+                              fontWeight={lineWeight}
+                              color={activeColor}
+                            >
+                              {prefix}
+                            </Text>
+                          ) : null}
+                          {word.parts!.map((part, pIdx) => {
+                            const partSung = pIdx <= partIdx;
+                            return (
+                              <Text
+                                key={pIdx}
+                                fontSize={lineFontSize}
+                                lineHeight={lineHeight}
+                                fontWeight={lineWeight}
+                                color={partSung ? activeColor : theme.foreground}
+                                style={{ opacity: partSung ? 1 : inactiveOpacity }}
+                              >
+                                {part.text}
+                              </Text>
+                            );
+                          })}
+                        </>
+                      ) : (
+                        <Text
+                          fontSize={lineFontSize}
+                          lineHeight={lineHeight}
+                          fontWeight={lineWeight}
+                          color={wordSung ? activeColor : theme.foreground}
+                          style={{
+                            opacity: wordSung
+                              ? isBackground
+                                ? 0.9
+                                : 1
+                              : isBackground
+                                ? inactiveOpacity * 0.82
+                                : inactiveOpacity,
+                          }}
+                        >
+                          {`${prefix}${word.text}`}
+                        </Text>
+                      )}
+                    </Pressable>
                   );
                 })}
               </View>
             ) : (
               <Text
-                fontSize={22}
-                lineHeight={30}
-                fontWeight="bold"
-                color={isActive ? theme.primary : theme.foreground}
-                style={{ opacity: !isSynced || isActive ? 1 : inactiveOpacity }}
+                fontSize={lineFontSize}
+                lineHeight={lineHeight}
+                fontWeight={lineWeight}
+                textAlign={align}
+                color={
+                  isActive
+                    ? isBackground
+                      ? theme.secondary
+                      : theme.primary
+                    : isBackground
+                      ? theme.muted
+                      : theme.foreground
+                }
+                style={{
+                  opacity:
+                    !isSynced || isActive
+                      ? isBackground
+                        ? 0.9
+                        : 1
+                      : isBackground
+                        ? inactiveOpacity * 0.85
+                        : inactiveOpacity,
+                }}
               >
                 {line.text}
               </Text>
             )}
             {showRomanization && line.romanization ? (
               <Text
-                fontSize={14}
-                lineHeight={20}
+                fontSize={Math.max(12, Math.round(lineFontSize * 0.62))}
+                lineHeight={Math.max(18, Math.round(lineFontSize * 0.88))}
+                textAlign={align}
                 color={theme.muted}
                 style={{ opacity: !isSynced || isActive ? 0.92 : inactiveOpacity }}
               >
@@ -643,8 +873,9 @@ export function PlayerLyricsView(props: { readonly track: Track; readonly bottom
             ) : null}
             {showTranslation && line.translation ? (
               <Text
-                fontSize={14}
-                lineHeight={20}
+                fontSize={Math.max(12, Math.round(lineFontSize * 0.62))}
+                lineHeight={Math.max(18, Math.round(lineFontSize * 0.88))}
+                textAlign={align}
                 color={theme.muted}
                 style={{ opacity: !isSynced || isActive ? 0.88 : inactiveOpacity }}
               >
@@ -658,17 +889,53 @@ export function PlayerLyricsView(props: { readonly track: Track; readonly bottom
   };
 
   const anchorItem =
-    scrollAnchorIndex >= 0
-      ? { type: "line" as const, key: `line-${scrollAnchorIndex}`, alignment: 0.42 }
+    !manualBrowse && scrollAnchorKey !== null
+      ? {
+          type: "line" as const,
+          key: scrollAnchorKey,
+          alignment: 0.42 + (resumeNonce % 2) * 0.0001,
+        }
       : undefined;
 
   return (
-    <List
-      dataSource={dataSource}
-      renderers={renderers}
-      anchorItem={anchorItem}
-      contentPadding={{ top: 8, bottom: props.bottomPadding + 24 }}
-      layout={{ flex: 1 }}
-    />
+    <View layout={{ flex: 1 }}>
+      <List
+        dataSource={dataSource}
+        renderers={renderers}
+        anchorItem={anchorItem}
+        onScroll={(event) => {
+          const y = event.contentOffset.y;
+          const delta = Math.abs(y - lastScrollYRef.current);
+          lastScrollYRef.current = y;
+          if (!isPlain && !manualBrowse && Date.now() > autoScrollUntilRef.current && delta > 18) {
+            setManualBrowse(true);
+          }
+        }}
+        contentPadding={{ top: 8, bottom: props.bottomPadding + 56 }}
+        layout={{ flex: 1 }}
+      />
+      {manualBrowse && scrollAnchorKey !== null ? (
+        <View
+          layout={{
+            position: "absolute",
+            right: CONTENT_GUTTER,
+            bottom: props.bottomPadding + 12,
+          }}
+        >
+          <M3Button
+            variant="tonal"
+            icon="sync"
+            label="Resume sync"
+            contentDescription="Resume automatic lyrics scroll"
+            onPress={() => {
+              triggerHaptic("selection");
+              autoScrollUntilRef.current = Date.now() + 600;
+              setManualBrowse(false);
+              setResumeNonce((n) => n + 1);
+            }}
+          />
+        </View>
+      ) : null}
+    </View>
   );
 }

@@ -824,7 +824,7 @@ export class GraceClientStore {
       if (!recordedRev) {
         this.pinRevisions[id] = expectedRev;
         revChanged = true;
-      } else if (recordedRev !== expectedRev) {
+      } else if (recordedRev !== expectedRev && !this.state.pinningTrackIds.has(id)) {
         try {
           await this.pinTrackAssets(track);
         } catch {
@@ -1969,15 +1969,9 @@ export class GraceClientStore {
     this.persistPlayback();
   }
 
-  async togglePinTrack(track: Track): Promise<void> {
+  async pinTrack(track: Track): Promise<void> {
     if (!this.offline) return;
-    if (this.state.pinnedTrackIds.has(track.id)) {
-      await this.offline.unpinTrack(track.id);
-      const next = new Set(this.state.pinnedTrackIds);
-      next.delete(track.id);
-      delete this.pinRevisions[track.id];
-      this.persistPinRevisions();
-      this.emit({ pinnedTrackIds: next });
+    if (this.state.pinnedTrackIds.has(track.id) || this.state.pinningTrackIds.has(track.id)) {
       return;
     }
     const pinning = new Set(this.state.pinningTrackIds);
@@ -1998,5 +1992,24 @@ export class GraceClientStore {
         statusMessage: error instanceof Error ? error.message : "Download failed",
       });
     }
+  }
+
+  async unpinTrack(trackId: TrackId): Promise<void> {
+    if (!this.offline || !this.state.pinnedTrackIds.has(trackId)) return;
+    await this.offline.unpinTrack(trackId);
+    const next = new Set(this.state.pinnedTrackIds);
+    next.delete(trackId);
+    delete this.pinRevisions[trackId];
+    this.persistPinRevisions();
+    this.emit({ pinnedTrackIds: next });
+  }
+
+  async togglePinTrack(track: Track): Promise<void> {
+    if (!this.offline) return;
+    if (this.state.pinnedTrackIds.has(track.id)) {
+      await this.unpinTrack(track.id);
+      return;
+    }
+    await this.pinTrack(track);
   }
 }

@@ -620,7 +620,9 @@ describe("GraceClientStore", () => {
     store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
     await store.syncAll();
 
-    await store.togglePinTrack(trackWithCover);
+    await store.pinTrack(trackWithCover);
+    // Calling pinTrack again for an already-pinned track must not redownload or unpin.
+    await store.pinTrack(trackWithCover);
     expect(pinCount).toBe(1);
     expect(store.getTrackCoverUrl(trackWithCover, 512)).toBe("file:///offline_covers/trk_1.img");
 

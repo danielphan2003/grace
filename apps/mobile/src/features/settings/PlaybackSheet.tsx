@@ -13,6 +13,7 @@ import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3ButtonGroup } from "../../ui/M3ButtonGroup.tsx";
 import { M3Switch } from "../../ui/M3Switch.tsx";
+import { Pressable } from "../../ui/Pressable.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
@@ -178,6 +179,143 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
               onCheckedChange={(checked) => {
                 triggerHaptic("selection");
                 store.setCellularLossless(checked);
+              }}
+            />
+          }
+        />
+      </GroupedSection>
+
+      <GroupedSection title="Lyrics">
+        <View layout={{ padding: 16, gap: 14 }}>
+          <View
+            layout={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <View layout={{ flex: 1, gap: 2 }}>
+              <Text fontSize={15} fontWeight="medium" color={theme.foreground}>
+                Timing offset
+              </Text>
+              <Text fontSize={13} color={theme.muted} numberOfLines={2}>
+                Shift synced lyrics earlier or later
+              </Text>
+            </View>
+            <View layout={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <M3Button
+                variant="iconTonal"
+                icon="remove"
+                enabled={state.lyricsOffsetMs > -10_000}
+                contentDescription="Shift lyrics 100 ms earlier"
+                onPress={() => {
+                  triggerHaptic("selection");
+                  store.setLyricsOffsetMs(state.lyricsOffsetMs - 100);
+                }}
+              />
+              <Pressable
+                disabled={state.lyricsOffsetMs === 0}
+                onPress={() => {
+                  triggerHaptic("selection");
+                  store.setLyricsOffsetMs(0);
+                }}
+                layout={{
+                  minWidth: 64,
+                  minHeight: 36,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+                style={{ cornerRadius: 10 }}
+              >
+                <Text fontSize={14} fontWeight="bold" color={theme.foreground} textAlign="center">
+                  {state.lyricsOffsetMs > 0
+                    ? `+${state.lyricsOffsetMs} ms`
+                    : `${state.lyricsOffsetMs} ms`}
+                </Text>
+              </Pressable>
+              <M3Button
+                variant="iconTonal"
+                icon="add"
+                enabled={state.lyricsOffsetMs < 10_000}
+                contentDescription="Shift lyrics 100 ms later"
+                onPress={() => {
+                  triggerHaptic("selection");
+                  store.setLyricsOffsetMs(state.lyricsOffsetMs + 100);
+                }}
+              />
+            </View>
+          </View>
+
+          <View
+            layout={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <View layout={{ flex: 1, gap: 2 }}>
+              <Text fontSize={15} fontWeight="medium" color={theme.foreground}>
+                Text size
+              </Text>
+              <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                Default 24 px
+              </Text>
+            </View>
+            <View layout={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <M3Button
+                variant="iconTonal"
+                icon="remove"
+                enabled={state.lyricsPrefs.fontSizePx > 16}
+                contentDescription="Decrease lyrics text size"
+                onPress={() => {
+                  triggerHaptic("selection");
+                  store.updateLyricsPrefs({
+                    fontSizePx: Math.max(16, state.lyricsPrefs.fontSizePx - 2),
+                  });
+                }}
+              />
+              <Text
+                fontSize={14}
+                fontWeight="bold"
+                color={theme.foreground}
+                textAlign="center"
+                layout={{ minWidth: 52 }}
+              >
+                {`${state.lyricsPrefs.fontSizePx} px`}
+              </Text>
+              <M3Button
+                variant="iconTonal"
+                icon="add"
+                enabled={state.lyricsPrefs.fontSizePx < 34}
+                contentDescription="Increase lyrics text size"
+                onPress={() => {
+                  triggerHaptic("selection");
+                  store.updateLyricsPrefs({
+                    fontSizePx: Math.min(34, state.lyricsPrefs.fontSizePx + 2),
+                  });
+                }}
+              />
+            </View>
+          </View>
+        </View>
+
+        <GroupedRow
+          icon="lyrics"
+          title="Center lyrics text"
+          subtitle="Center lead lines while keeping duets right-aligned"
+          onPress={() => {
+            triggerHaptic("selection");
+            store.updateLyricsPrefs({ centerText: !state.lyricsPrefs.centerText });
+          }}
+          accessory={
+            <M3Switch
+              checked={state.lyricsPrefs.centerText}
+              contentDescription="Center lyrics text"
+              onCheckedChange={(checked) => {
+                triggerHaptic("selection");
+                store.updateLyricsPrefs({ centerText: checked });
               }}
             />
           }

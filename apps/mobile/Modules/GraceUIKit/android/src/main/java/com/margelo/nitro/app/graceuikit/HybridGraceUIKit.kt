@@ -20,8 +20,8 @@ import android.view.ViewOutlineProvider
 import android.view.inputmethod.InputMethodManager
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.widget.NestedScrollView
 import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -442,8 +442,9 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
       }
 
       root.addView(
-        ScrollView(ctx).apply {
+        NestedScrollView(ctx).apply {
           isVerticalScrollBarEnabled = false
+          isNestedScrollingEnabled = true
           addView(list)
         },
         LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),

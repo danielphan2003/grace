@@ -25,6 +25,7 @@ class MainActivity : NitroActivity() {
       clearNavigationIntent()
     }
     super.onCreate(savedInstanceState)
+    GraceUIKitHelpers.initContext(applicationContext)
     GraceUIKitHelpers.syncSystemConfiguration(resources.configuration)
     GraceAudioController.initContext(applicationContext)
     HybridGracePlatform.initContext(this)
@@ -70,6 +71,13 @@ class MainActivity : NitroActivity() {
   override fun onStop() {
     GraceAudioController.setUiActive(false)
     super.onStop()
+  }
+
+  override fun onDestroy() {
+    if (!isChangingConfigurations) {
+      GraceUIKitHelpers.clearStaleListeners()
+    }
+    super.onDestroy()
   }
 
   override fun onNewIntent(intent: Intent) {

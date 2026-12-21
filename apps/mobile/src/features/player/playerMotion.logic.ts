@@ -30,6 +30,31 @@ export function rubberBand(distance: number, maxTravel: number): number {
 
 export type HorizontalTrackAction = "none" | "next" | "previous";
 export type MiniSwipeAction = "none" | "next" | "previous" | "expand";
+export type MiniPanAxis = "vertical" | "horizontal";
+
+/**
+ * Resolves mini-player drag axis with upward one-hand thumb bias: natural
+ * one-hand thumb flicks from the bottom edge arc slightly sideways, so upward
+ * drags lock vertically unless the movement is clearly horizontal.
+ */
+export function resolveMiniPanAxis(dx: number, dy: number): MiniPanAxis {
+  const absX = Math.abs(dx);
+  const absY = Math.abs(dy);
+  if (dy < 0 && absY >= absX * 0.72) {
+    return "vertical";
+  }
+  return absY >= absX ? "vertical" : "horizontal";
+}
+
+/**
+ * Maps mini-player upward drag distance into `[0, 1]` morph progress using a
+ * comfortable one-hand thumb travel ceiling (~420dp) instead of the entire
+ * screen height so short upward flicks feel immediately responsive.
+ */
+export function computeMiniExpandProgress(dy: number, miniTop: number): number {
+  const travel = Math.max(1, Math.min(miniTop, 420));
+  return clampUnit(-dy / travel);
+}
 
 export function resolveMiniSwipeAction(
   dx: number,
@@ -180,14 +205,14 @@ export function resolveExpansionSettle(
   const speedUp = -vy;
   let open: boolean;
   if (!wasExpanded) {
-    // From the mini player, a brisk upward flick or clear upward drag expands
-    // unless the user reversed downward before release.
-    if (vy > 280) {
+    // From the mini player, a light one-hand upward flick or short upward drag expands
+    // unless the user deliberately reversed downward before release.
+    if (vy > 220) {
       open = false;
-    } else if (speedUp > 320 || (dy < -72 && vy <= 120)) {
+    } else if ((speedUp > 180 && dy < -16) || (dy < -44 && vy <= 140)) {
       open = true;
     } else {
-      open = p >= 0.42;
+      open = p >= 0.24;
     }
   } else {
     open = Math.abs(speedUp) > 480 ? speedUp > 0 : p >= 0.5;

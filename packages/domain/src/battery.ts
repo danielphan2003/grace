@@ -50,6 +50,7 @@ export const computeNextClockWakeupMs = (input: ClockWakeupInput): number | null
 
   const effectiveMs = Math.max(0, input.positionMs + input.lyricsOffsetMs);
   let nextBoundaryMs = Number.POSITIVE_INFINITY;
+  let hasPartBoundary = false;
 
   for (const line of lyrics.lines) {
     if (line.startMs > effectiveMs && line.startMs < nextBoundaryMs) {
@@ -66,6 +67,23 @@ export const computeNextClockWakeupMs = (input: ClockWakeupInput): number | null
         if (word.endMs > effectiveMs && word.endMs < nextBoundaryMs) {
           nextBoundaryMs = word.endMs;
         }
+        if (
+          word.parts &&
+          word.parts.length > 0 &&
+          effectiveMs >= word.startMs - 150 &&
+          effectiveMs <= word.endMs + 150
+        ) {
+          for (const part of word.parts) {
+            if (part.startMs > effectiveMs && part.startMs < nextBoundaryMs) {
+              nextBoundaryMs = part.startMs;
+              hasPartBoundary = true;
+            }
+            if (part.endMs > effectiveMs && part.endMs < nextBoundaryMs) {
+              nextBoundaryMs = part.endMs;
+              hasPartBoundary = true;
+            }
+          }
+        }
       }
     }
     if (line.startMs > effectiveMs + 1_200) {
@@ -78,7 +96,8 @@ export const computeNextClockWakeupMs = (input: ClockWakeupInput): number | null
   }
 
   const rawDelta = Math.ceil((nextBoundaryMs - effectiveMs) / rate);
-  return Math.max(100, Math.min(1_000, rawDelta));
+  const minWakeupMs = hasPartBoundary ? 50 : 100;
+  return Math.max(minWakeupMs, Math.min(1_000, rawDelta));
 };
 
 export const shouldKeepLiveConnection = (input: {

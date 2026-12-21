@@ -2681,8 +2681,8 @@ index 2416276c830cd3ce814298512e18e1af3bb6133f..831917def9579ba28c014421607dbb3c
 -    if (!popsOnBack || outgoing.onAndroidBackPress != null || outgoing.sharedElementId != null) return null
 +  ): Pair<BackPreviewSession?, BackPreviewTarget?> {
 +    if (displayedScreen !== outgoing || !content.isAttachedToWindow) return null to null
-+    // A custom back handler can veto the pop; shared elements keep the fragment transition.
-+    if (outgoing.onAndroidBackPress != null || outgoing.sharedElementId != null) return null to null
++    // A custom back handler can veto the pop; shared-element routes still support predictive back.
++    if (outgoing.onAndroidBackPress != null) return null to null
      val swipeEdge = when (backEvent.swipeEdge) {
        BackEventCompat.EDGE_LEFT -> AndroidBackSwipeEdge.LEFT
        BackEventCompat.EDGE_RIGHT -> AndroidBackSwipeEdge.RIGHT

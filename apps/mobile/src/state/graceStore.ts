@@ -209,15 +209,19 @@ export async function reconcileOfflinePolicy(policy: OfflinePolicyId): Promise<v
       managedChanged = true;
       const track = byId.get(id as never);
       if (track && store.getSnapshot().pinnedTrackIds.has(track.id)) {
-        await store.togglePinTrack(track).catch(() => {});
+        await store.unpinTrack(track.id).catch(() => {});
       }
     }
   }
   if (managedChanged) writePolicyManagedPins(managed);
 
   const total = desired.size;
-  const pending = [...desired].filter((id) => !store.getSnapshot().pinnedTrackIds.has(id as never));
-  let completed = total - pending.length;
+  const currentSnap = store.getSnapshot();
+  const pending = [...desired].filter(
+    (id) =>
+      !currentSnap.pinnedTrackIds.has(id as never) && !currentSnap.pinningTrackIds.has(id as never),
+  );
+  let completed = [...desired].filter((id) => currentSnap.pinnedTrackIds.has(id as never)).length;
   let failed = 0;
 
   if (pending.length === 0) {
@@ -229,6 +233,10 @@ export async function reconcileOfflinePolicy(policy: OfflinePolicyId): Promise<v
     if (epoch !== reconcileEpoch) return;
     const track = byId.get(id as never);
     if (!track) continue;
+    if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
+      completed++;
+      continue;
+    }
     setOfflineProgress({
       active: true,
       completed,
@@ -237,7 +245,7 @@ export async function reconcileOfflinePolicy(policy: OfflinePolicyId): Promise<v
       currentTitle: track.title,
     });
     try {
-      await store.togglePinTrack(track);
+      await store.pinTrack(track);
       if (epoch !== reconcileEpoch) return;
       if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
         managed.add(id);

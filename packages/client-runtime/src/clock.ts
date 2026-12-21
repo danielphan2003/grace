@@ -14,7 +14,7 @@ export interface PlaybackClockSnapshot {
   readonly activeLyric: ActiveLyricPosition;
 }
 
-const idle: ActiveLyricPosition = { lineIndex: -1, wordIndex: -1, wordProgress: 0 };
+const idle: ActiveLyricPosition = { lineIndex: -1, wordIndex: -1, partIndex: -1, wordProgress: 0 };
 
 export class PlaybackClock {
   private timer: unknown;
@@ -66,7 +66,8 @@ export class PlaybackClock {
     const previous = this.snapshot;
     const lyricChanged =
       activeLyric.lineIndex !== previous.activeLyric.lineIndex ||
-      activeLyric.wordIndex !== previous.activeLyric.wordIndex;
+      activeLyric.wordIndex !== previous.activeLyric.wordIndex ||
+      activeLyric.partIndex !== previous.activeLyric.partIndex;
     const positionChanged = positionMs !== previous.positionMs;
     const wholeSecondChanged =
       Math.floor(Math.max(0, positionMs) / 1_000) !==

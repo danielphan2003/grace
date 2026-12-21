@@ -47,6 +47,7 @@ data class ActivePalette(
 
 object GraceUIKitHelpers {
   private val mainHandler = Handler(Looper.getMainLooper())
+  @Volatile private var appContext: Context? = null
   @Volatile private var cachedIconFont: Typeface? = null
   @Volatile private var appearanceOverride: String = "system"
   @Volatile private var systemNight: Boolean = false
@@ -60,6 +61,28 @@ object GraceUIKitHelpers {
 
   private val listeners = CopyOnWriteArrayList<WeakReference<ThemeRefreshable>>()
   @Volatile private var jsAppearanceListener: Callback<(dark: Boolean) -> Unit>? = null
+
+  fun initContext(context: Context) {
+    appContext = context.applicationContext
+  }
+
+  fun clearStaleListeners() {
+    listeners.clear()
+  }
+
+  private fun isHostAttached(): Boolean =
+    runCatching {
+      val activity = AndroidHost.activity
+      !activity.isDestroyed && !activity.isFinishing
+    }.getOrDefault(false)
+
+  private fun dispatchThemeRefresh() {
+    mainHandler.post {
+      listeners.removeAll { it.get() == null }
+      if (!isHostAttached()) return@post
+      listeners.forEach { it.get()?.refreshTheme() }
+    }
+  }
 
   fun withAlpha(color: Int, fraction: Float): Int {
     val a = (fraction.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
@@ -111,10 +134,7 @@ object GraceUIKitHelpers {
     if (activePalette == parsed) return
     activePalette = parsed
     paletteGeneration += 1
-    mainHandler.post {
-      listeners.removeAll { it.get() == null }
-      listeners.forEach { it.get()?.refreshTheme() }
-    }
+    dispatchThemeRefresh()
   }
 
   fun registerThemeListener(target: ThemeRefreshable) {
@@ -156,9 +176,7 @@ object GraceUIKitHelpers {
     } else {
       // Even if dark/light didn't flip, wallpaper/dynamic colors or font scale may have changed.
       themeGeneration += 1
-      mainHandler.post {
-        listeners.forEach { it.get()?.refreshTheme() }
-      }
+      dispatchThemeRefresh()
     }
   }
 
@@ -180,13 +198,16 @@ object GraceUIKitHelpers {
     val dark = resolvedDark()
     mainHandler.post {
       listeners.removeAll { it.get() == null }
+      if (!isHostAttached()) return@post
       listeners.forEach { it.get()?.refreshTheme() }
       jsAppearanceListener?.callAndForget(dark)
     }
   }
 
   fun themedContext(): Context {
-    val base = runCatching { AndroidHost.activity as Context }.getOrNull() ?: AndroidHost.context
+    val base = runCatching { AndroidHost.activity as Context }.getOrNull()
+      ?: runCatching { AndroidHost.context }.getOrNull()
+      ?: checkNotNull(appContext) { "GraceUIKitHelpers context not initialized." }
     val dark = resolvedDark()
     val desiredNight = if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
     val currentNight = base.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK

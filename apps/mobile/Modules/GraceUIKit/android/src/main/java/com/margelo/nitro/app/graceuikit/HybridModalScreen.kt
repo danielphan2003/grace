@@ -468,7 +468,19 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     }
     sheetDialog.setOnShowListener {
       applySheetSurface(sheet, GraceUIKitHelpers.themedContext(), currentCornerRadiusPx)
+      // Re-run CoordinatorLayout's onLayoutChild once the dialog and nested React ScrollView are
+      // attached so BottomSheetBehavior binds its nestedScrollingChildRef reliably.
+      sheet.post { sheet.requestLayout() }
     }
+    contentContainer.setOnHierarchyChangeListener(
+      object : ViewGroup.OnHierarchyChangeListener {
+        override fun onChildViewAdded(parent: View?, child: View?) {
+          sheet.post { sheet.requestLayout() }
+        }
+
+        override fun onChildViewRemoved(parent: View?, child: View?) = Unit
+      },
+    )
 
     val decor = requireActivity().window.decorView
     val rootInsets = ViewCompat.getRootWindowInsets(decor)

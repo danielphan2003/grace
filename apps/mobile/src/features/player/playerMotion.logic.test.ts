@@ -4,6 +4,7 @@ import {
   clampMiniSwipeOffset,
   computeCoverSize,
   computeHeroTransform,
+  computeMiniExpandProgress,
   computeProgressFraction,
   createGestureVelocityTracker,
   describeRepeatMode,
@@ -16,6 +17,7 @@ import {
   resolveLyricScrollIndex,
   resolveMiniHorizontalCommit,
   resolveMiniHorizontalOffset,
+  resolveMiniPanAxis,
   resolveMiniSwipeAction,
   rubberBand,
 } from "./playerMotion.logic.ts";
@@ -101,24 +103,33 @@ describe("playerMotion.logic", () => {
   it("resolves interactive expansion settle and upward swipe to queue", () => {
     expect(resolveExpansionSettle(0.6, 0, false, -300)).toEqual({ open: true, openQueue: false });
     expect(resolveExpansionSettle(0.2, -700, false, -80)).toEqual({ open: true, openQueue: false });
-    // Quick upward flick on mini player expands even with small progress
-    expect(resolveExpansionSettle(0.08, -380, false, -52)).toEqual({
+    // Light one-hand upward flick on mini player expands with small progress
+    expect(resolveExpansionSettle(0.08, -210, false, -26)).toEqual({
       open: true,
       openQueue: false,
     });
-    // Clear upward drag past 72dp without downward reversal expands
-    expect(resolveExpansionSettle(0.12, -40, false, -84)).toEqual({
+    // Short upward drag past 44dp without downward reversal expands
+    expect(resolveExpansionSettle(0.11, -30, false, -48)).toEqual({
       open: true,
       openQueue: false,
     });
     // Reversing downward cancels mini player expansion
-    expect(resolveExpansionSettle(0.25, 340, false, -90)).toEqual({
+    expect(resolveExpansionSettle(0.25, 260, false, -90)).toEqual({
       open: false,
       openQueue: false,
     });
     expect(resolveExpansionSettle(0.8, 700, true, 90)).toEqual({ open: false, openQueue: false });
     expect(resolveExpansionSettle(1, -100, true, -80)).toEqual({ open: true, openQueue: true });
     expect(resolveExpansionSettle(0.4, 0, true, 350)).toEqual({ open: false, openQueue: false });
+  });
+
+  it("biases arcing one-hand upward mini-player drags toward vertical expand", () => {
+    expect(resolveMiniPanAxis(-24, -20)).toBe("vertical");
+    expect(resolveMiniPanAxis(24, -20)).toBe("vertical");
+    expect(resolveMiniPanAxis(-40, -10)).toBe("horizontal");
+    expect(resolveMiniPanAxis(-20, 10)).toBe("horizontal");
+    expect(computeMiniExpandProgress(-105, 820)).toBeCloseTo(0.25, 4);
+    expect(computeMiniExpandProgress(-100, 300)).toBeCloseTo(1 / 3, 4);
   });
 
   it("tracks screen-space gesture velocity over a recent window", () => {

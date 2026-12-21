@@ -3,6 +3,7 @@ import type { LyricsDocument, LyricLine, LyricWord } from "@grace/contracts";
 export interface ActiveLyricPosition {
   readonly lineIndex: number;
   readonly wordIndex: number;
+  readonly partIndex: number;
   readonly wordProgress: number;
 }
 
@@ -40,13 +41,15 @@ const computeWordProgress = (word: LyricWord, positionMs: number): number => {
 const findActiveWord = (
   line: LyricLine,
   positionMs: number,
-): { index: number; progress: number } => {
-  if (line.words.length === 0) return { index: -1, progress: 0 };
+): { index: number; partIndex: number; progress: number } => {
+  if (line.words.length === 0) return { index: -1, partIndex: -1, progress: 0 };
   const idx = findLastStartingAtOrBefore(line.words, positionMs);
-  if (idx < 0) return { index: -1, progress: 0 };
+  if (idx < 0) return { index: -1, partIndex: -1, progress: 0 };
   const word = line.words[idx];
-  if (word === undefined) return { index: -1, progress: 0 };
-  return { index: idx, progress: computeWordProgress(word, positionMs) };
+  if (word === undefined) return { index: -1, partIndex: -1, progress: 0 };
+  const partIndex =
+    word.parts && word.parts.length > 0 ? findLastStartingAtOrBefore(word.parts, positionMs) : -1;
+  return { index: idx, partIndex, progress: computeWordProgress(word, positionMs) };
 };
 
 export const findActiveLyricPosition = (
@@ -55,12 +58,12 @@ export const findActiveLyricPosition = (
 ): ActiveLyricPosition => {
   const lineIndex = findLastStartingAtOrBefore(doc.lines, positionMs);
   if (lineIndex < 0) {
-    return { lineIndex: -1, wordIndex: -1, wordProgress: 0 };
+    return { lineIndex: -1, wordIndex: -1, partIndex: -1, wordProgress: 0 };
   }
   const line = doc.lines[lineIndex];
   if (line === undefined || positionMs > line.endMs) {
-    return { lineIndex: -1, wordIndex: -1, wordProgress: 0 };
+    return { lineIndex: -1, wordIndex: -1, partIndex: -1, wordProgress: 0 };
   }
-  const { index, progress } = findActiveWord(line, positionMs);
-  return { lineIndex, wordIndex: index, wordProgress: progress };
+  const { index, partIndex, progress } = findActiveWord(line, positionMs);
+  return { lineIndex, wordIndex: index, partIndex, wordProgress: progress };
 };

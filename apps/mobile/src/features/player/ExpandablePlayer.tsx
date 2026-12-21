@@ -45,6 +45,7 @@ import {
   clampUnit,
   computeCoverSize,
   computeHeroTransform,
+  computeMiniExpandProgress,
   computeProgressFraction,
   createGestureVelocityTracker,
   describeRepeatMode,
@@ -56,6 +57,7 @@ import {
   resolveExpansionSettle,
   resolveMiniHorizontalCommit,
   resolveMiniHorizontalOffset,
+  resolveMiniPanAxis,
   rubberBand,
 } from "./playerMotion.logic.ts";
 import { PlayerLyricsView, PlayerQueueList, PlayerSeekBar } from "./PlayerPanels.tsx";
@@ -503,13 +505,12 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         velocityTracker.reset(t.x, t.y, nowMs);
         stopExpansionAnimator();
         stopCoverAnimator();
-        if (Math.abs(t.y) >= Math.abs(t.x)) {
-          draggingAxisRef.current = "vertical";
+        const nextAxis = resolveMiniPanAxis(t.x, t.y);
+        draggingAxisRef.current = nextAxis;
+        if (nextAxis === "vertical") {
           expandedBgRef.current?.setHidden(false);
           expandedChromeRef.current?.setHidden(false);
           heroArtStageRef.current?.setHidden(false);
-        } else {
-          draggingAxisRef.current = "horizontal";
         }
       } else if (recognizer.state === GestureRecognizerState.Changed) {
         velocityTracker.push(t.x, t.y, nowMs);
@@ -521,7 +522,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         recognizer.state === GestureRecognizerState.Changed
       ) {
         if (axis === "vertical") {
-          const nextP = clampUnit(-t.y / g.miniTop);
+          const nextP = computeMiniExpandProgress(t.y, g.miniTop);
           progressRef.current = nextP;
           applyProgress(nextP);
         } else if (axis === "horizontal") {

@@ -30,7 +30,16 @@ describe("@grace/client-runtime", () => {
           romanization: "hoshi o kiku",
           voice: "lead",
           words: [
-            { startMs: 1_000, endMs: 2_000, text: "星を", romanization: "hoshi o" },
+            {
+              startMs: 1_000,
+              endMs: 2_000,
+              text: "星を",
+              romanization: "hoshi o",
+              parts: [
+                { startMs: 1_000, endMs: 1_400, text: "星" },
+                { startMs: 1_400, endMs: 2_000, text: "を" },
+              ],
+            },
             { startMs: 2_000, endMs: 3_000, text: "聴く", romanization: "kiku" },
           ],
         },
@@ -40,21 +49,31 @@ describe("@grace/client-runtime", () => {
     expect(findActiveLyricPosition(doc, 500)).toEqual({
       lineIndex: -1,
       wordIndex: -1,
+      partIndex: -1,
       wordProgress: 0,
+    });
+    expect(findActiveLyricPosition(doc, 1_200)).toEqual({
+      lineIndex: 0,
+      wordIndex: 0,
+      partIndex: 0,
+      wordProgress: 0.2,
     });
     expect(findActiveLyricPosition(doc, 1_500)).toEqual({
       lineIndex: 0,
       wordIndex: 0,
+      partIndex: 1,
       wordProgress: 0.5,
     });
     expect(findActiveLyricPosition(doc, 2_250)).toEqual({
       lineIndex: 0,
       wordIndex: 1,
+      partIndex: -1,
       wordProgress: 0.25,
     });
     expect(findActiveLyricPosition(doc, 3_500)).toEqual({
       lineIndex: -1,
       wordIndex: -1,
+      partIndex: -1,
       wordProgress: 0,
     });
   });

@@ -5494,3 +5494,31 @@ index 1202f93186b05b34743ed595975aec61a8b30392..bda6c507c2510139a5446001357f71bb
 +export function setCachedViewLayoutNode(view: View, node: NLNodeRef): void {
 +  layoutNodeCache.set(view, node)
  }
+diff --git a/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt b/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt
+--- a/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt
++++ b/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt
+@@ -6,14 +6,14 @@ import android.view.MotionEvent
+ import android.view.View
+ import android.view.ViewGroup
+ import android.widget.HorizontalScrollView
+-import android.widget.ScrollView
++import androidx.core.widget.NestedScrollView
+ import kotlin.math.abs
+ 
+ /**
+  * Scrolls its content on both axes, like `UIScrollView`. `ScrollView` only scrolls vertically, so the content goes
+  * into a `HorizontalScrollView`, this view's only direct child. A drag scrolls along one axis at a time.
+  */
+-class NitroScrollView(context: Context) : ScrollView(context), GestureHost {
++class NitroScrollView(context: Context) : NestedScrollView(context), GestureHost {
+   override var observeTouch: ((MotionEvent) -> Unit)? = null
+ 
+   /** Called with the content offset in pixels when either axis scrolls. */
+@@ -24,6 +24,7 @@ class NitroScrollView(context: Context) : ScrollView(context), GestureHost {
+   private var downY = 0f
+ 
+   init {
++    isNestedScrollingEnabled = true
+     horizontal.clipChildren = false
+     horizontal.clipToPadding = false
+     // This view draws the horizontal indicator, so it stays at the bottom of the viewport instead of the content.

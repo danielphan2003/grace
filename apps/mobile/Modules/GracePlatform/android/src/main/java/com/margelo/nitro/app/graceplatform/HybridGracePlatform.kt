@@ -95,6 +95,15 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     if (key == KEY_CONNECTION) {
       migrateLegacyComposeSessionIfNeeded(context())
     }
+    if (
+      key == KEY_PIN_REVISIONS ||
+      key == KEY_OFFLINE_POLICY ||
+      key == KEY_POLICY_PINS ||
+      key == KEY_APPEARANCE ||
+      key == KEY_CELLULAR_LOSSLESS
+    ) {
+      migrateLegacyComposeOfflineIfNeeded(context())
+    }
     return prefs().getString(key, null)
   }
 
@@ -107,6 +116,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   }
 
   override fun listPinnedTrackIds(): Array<String> {
+    migrateLegacyComposeOfflineIfNeeded(context())
     val dir = offlineDir()
     val index = readPinIndex()
     val valid = mutableListOf<String>()
@@ -401,9 +411,16 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   companion object : HybridGracePlatformSpec.Companion {
     private const val KEY_PIN_INDEX = "__grace_pin_index_v1"
     private const val KEY_CONNECTION = "grace.connection.v1"
+    private const val KEY_PIN_REVISIONS = "grace.pinRevisions.v1"
+    private const val KEY_OFFLINE_POLICY = "grace.offline.policy.v1"
+    private const val KEY_POLICY_PINS = "grace.offline.policy_pins.v1"
+    private const val KEY_APPEARANCE = "grace.appearance.v1"
+    private const val KEY_CELLULAR_LOSSLESS = "grace.cellular.lossless.v1"
     private const val KEY_LEGACY_MIGRATED = "__grace_legacy_compose_migrated_v1"
+    private const val KEY_LEGACY_OFFLINE_MIGRATED = "__grace_legacy_compose_offline_migrated_v1"
     private val legacyMigrationLock = Any()
     @Volatile private var legacyMigrationChecked = false
+    @Volatile private var legacyOfflineMigrationChecked = false
 
     @Volatile private var appContext: Context? = null
     @Volatile private var currentActivityRef: WeakReference<Activity>? = null
@@ -412,6 +429,51 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     @Volatile private var backPressListener: Callback<() -> Unit>? = null
 
     override fun constructor(): HybridGracePlatform = HybridGracePlatform()
+
+    private fun legacyComposeDigest(value: String): String {
+      val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+      return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    }
+
+    private fun nitroHashedBaseName(trackId: String): String {
+      val bytes = MessageDigest.getInstance("SHA-256").digest(trackId.toByteArray(Charsets.UTF_8))
+      return bytes.joinToString("") { "%02x".format(it) }.take(32)
+    }
+
+    private fun decryptLegacyComposeSession(ctx: Context): Pair<String, JSONObject>? {
+      val legacy = ctx.getSharedPreferences("grace", Context.MODE_PRIVATE)
+      val encrypted = legacy.getString("session", null)
+      if (encrypted.isNullOrBlank()) return null
+      return runCatching {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val key = keyStore.getKey("grace-session", null) as? SecretKey ?: return@runCatching null
+        val raw = Base64.getUrlDecoder().decode(encrypted)
+        if (raw.size <= 12) return@runCatching null
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, raw, 0, 12))
+        val payload = JSONObject(String(cipher.doFinal(raw, 12, raw.size - 12), Charsets.UTF_8))
+        val serverUrl =
+          legacy.getString("server", null)?.trim()?.trimEnd('/')?.ifEmpty { null }
+            ?: "https://grace.c-137.me"
+        serverUrl to payload
+      }.getOrNull()
+    }
+
+    private fun moveOrCopyFile(src: File, dst: File): Boolean {
+      if (src.renameTo(dst)) return true
+      return runCatching {
+        src.inputStream().use { input ->
+          dst.outputStream().use { output -> input.copyTo(output) }
+        }
+        if (dst.isFile && dst.length() == src.length()) {
+          src.delete()
+          true
+        } else {
+          dst.delete()
+          false
+        }
+      }.getOrDefault(false)
+    }
 
     private fun migrateLegacyComposeSessionIfNeeded(ctx: Context) {
       if (legacyMigrationChecked) return
@@ -422,26 +484,14 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
           legacyMigrationChecked = true
           return
         }
-        val legacy = ctx.getSharedPreferences("grace", Context.MODE_PRIVATE)
-        val encrypted = legacy.getString("session", null)
         val editor = kv.edit().putBoolean(KEY_LEGACY_MIGRATED, true)
-        if (!encrypted.isNullOrBlank()) {
-          runCatching {
-            val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            val key = keyStore.getKey("grace-session", null) as? SecretKey ?: return@runCatching
-            val raw = Base64.getUrlDecoder().decode(encrypted)
-            if (raw.size <= 12) return@runCatching
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, raw, 0, 12))
-            val payload = JSONObject(String(cipher.doFinal(raw, 12, raw.size - 12), Charsets.UTF_8))
-            val token = payload.optString("token", "").trim()
-            val serverUrl =
-              legacy.getString("server", null)?.trim()?.trimEnd('/')?.ifEmpty { null }
-                ?: "https://grace.c-137.me"
-            if (token.isNotEmpty()) {
-              val conn = JSONObject().put("serverUrl", serverUrl).put("token", token)
-              editor.putString(KEY_CONNECTION, conn.toString())
-            }
+        val decrypted = decryptLegacyComposeSession(ctx)
+        if (decrypted != null) {
+          val (serverUrl, payload) = decrypted
+          val token = payload.optString("token", "").trim()
+          if (token.isNotEmpty()) {
+            val conn = JSONObject().put("serverUrl", serverUrl).put("token", token)
+            editor.putString(KEY_CONNECTION, conn.toString())
           }
         }
         editor.commit()
@@ -449,10 +499,160 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       }
     }
 
+    private fun migrateLegacyComposeOfflineIfNeeded(ctx: Context) {
+      if (legacyOfflineMigrationChecked) return
+      synchronized(legacyMigrationLock) {
+        if (legacyOfflineMigrationChecked) return
+        val kv = ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
+        if (kv.getBoolean(KEY_LEGACY_OFFLINE_MIGRATED, false)) {
+          legacyOfflineMigrationChecked = true
+          return
+        }
+        val decrypted = decryptLegacyComposeSession(ctx)
+        val editor = kv.edit().putBoolean(KEY_LEGACY_OFFLINE_MIGRATED, true)
+        if (decrypted != null) {
+          runCatching {
+            val (serverUrl, payload) = decrypted
+            val userId = payload.optString("id", "").trim()
+            if (userId.isEmpty()) return@runCatching
+            val account = legacyComposeDigest("$serverUrl\n$userId")
+            val accountPrefs = ctx.getSharedPreferences(account, Context.MODE_PRIVATE)
+            val legacyDir = File(ctx.filesDir, account)
+
+            val offlineAudioDir = File(ctx.filesDir, "offline_audio").apply { mkdirs() }
+            val offlineLyricsDir = File(ctx.filesDir, "offline_lyrics").apply { mkdirs() }
+
+            val pinIndex = mutableMapOf<String, String>()
+            kv.getString(KEY_PIN_INDEX, null)?.let { raw ->
+              runCatching {
+                val obj = JSONObject(raw)
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                  val k = keys.next()
+                  val v = obj.optString(k, "")
+                  if (k.isNotEmpty() && v.isNotEmpty()) pinIndex[k] = v
+                }
+              }
+            }
+
+            var pinIndexChanged = false
+            val legacyPins = accountPrefs.getStringSet("pins", emptySet()).orEmpty()
+            if (legacyDir.isDirectory && legacyPins.isNotEmpty()) {
+              for (trackId in legacyPins) {
+                if (trackId.isBlank()) continue
+                val legacyHash = legacyComposeDigest(trackId)
+                val legacyAudio = File(legacyDir, legacyHash)
+                val baseName = nitroHashedBaseName(trackId)
+                val targetName = "$baseName.audio"
+                val targetAudio = File(offlineAudioDir, targetName)
+
+                if (targetAudio.isFile && targetAudio.length() > 0L) {
+                  if (pinIndex[trackId] != targetName) {
+                    pinIndex[trackId] = targetName
+                    pinIndexChanged = true
+                  }
+                  if (legacyAudio.exists()) legacyAudio.delete()
+                } else if (legacyAudio.isFile && legacyAudio.length() > 0L) {
+                  if (moveOrCopyFile(legacyAudio, targetAudio)) {
+                    pinIndex[trackId] = targetName
+                    pinIndexChanged = true
+                  }
+                }
+
+                val legacyLyrics = File(legacyDir, "$legacyHash.lyrics")
+                val targetLyrics = File(offlineLyricsDir, "$baseName.json")
+                if (legacyLyrics.isFile && legacyLyrics.length() > 0L) {
+                  if (!targetLyrics.isFile || targetLyrics.length() == 0L) {
+                    moveOrCopyFile(legacyLyrics, targetLyrics)
+                  } else {
+                    legacyLyrics.delete()
+                  }
+                }
+              }
+
+              // Clean up legacy cover cache files once pins have been adopted so storage is not duplicated.
+              legacyDir.listFiles()?.forEach { f ->
+                if (f.isFile && (f.name.endsWith(".cover1024") || f.name.endsWith(".cover"))) {
+                  f.delete()
+                }
+              }
+              if (legacyDir.listFiles().isNullOrEmpty()) {
+                legacyDir.delete()
+              }
+            }
+
+            if (pinIndexChanged) {
+              val obj = JSONObject()
+              for ((k, v) in pinIndex) obj.put(k, v)
+              editor.putString(KEY_PIN_INDEX, obj.toString())
+            }
+
+            // Adopt recorded audio revisions so migrated tracks are not redownloaded on next sync.
+            val legacyVersionsRaw = accountPrefs.getString("pinVersions", null)
+            if (!legacyVersionsRaw.isNullOrBlank()) {
+              runCatching {
+                val mergedRevs = JSONObject(kv.getString(KEY_PIN_REVISIONS, null) ?: "{}")
+                val legacyRevs = JSONObject(legacyVersionsRaw)
+                val keys = legacyRevs.keys()
+                var revsChanged = false
+                while (keys.hasNext()) {
+                  val id = keys.next()
+                  val rev = legacyRevs.optString(id, "")
+                  if (rev.contains(":") && !mergedRevs.has(id) && pinIndex.containsKey(id)) {
+                    mergedRevs.put(id, rev)
+                    revsChanged = true
+                  }
+                }
+                if (revsChanged) {
+                  editor.putString(KEY_PIN_REVISIONS, mergedRevs.toString())
+                }
+              }
+            }
+
+            // Adopt offline policy and policy-managed pin set if not already configured in Nitro.
+            if (!kv.contains(KEY_OFFLINE_POLICY)) {
+              val mappedPolicy = when (accountPrefs.getString("offline_policy", null)) {
+                "favorites" -> "favorites"
+                "recent" -> "recent"
+                "favorites_recent", "favorites_and_recent" -> "favorites_and_recent"
+                else -> null
+              }
+              if (mappedPolicy != null) {
+                editor.putString(KEY_OFFLINE_POLICY, mappedPolicy)
+              }
+            }
+            val legacyPolicyPins = accountPrefs.getStringSet("policy_pins", emptySet()).orEmpty()
+            if (legacyPolicyPins.isNotEmpty() && !kv.contains(KEY_POLICY_PINS)) {
+              val arr = org.json.JSONArray()
+              for (id in legacyPolicyPins) {
+                if (id.isNotBlank() && pinIndex.containsKey(id)) arr.put(id)
+              }
+              if (arr.length() > 0) {
+                editor.putString(KEY_POLICY_PINS, arr.toString())
+              }
+            }
+            if (!kv.contains(KEY_APPEARANCE)) {
+              val legacyAppearance = accountPrefs.getString("appearance", null)
+              if (legacyAppearance == "light" || legacyAppearance == "dark" || legacyAppearance == "system") {
+                editor.putString(KEY_APPEARANCE, legacyAppearance)
+              }
+            }
+            if (!kv.contains(KEY_CELLULAR_LOSSLESS) && accountPrefs.contains("cellularLossless")) {
+              val legacyCellular = accountPrefs.getBoolean("cellularLossless", false)
+              editor.putString(KEY_CELLULAR_LOSSLESS, if (legacyCellular) "true" else "false")
+            }
+          }
+        }
+        editor.commit()
+        legacyOfflineMigrationChecked = true
+      }
+    }
+
     fun initContext(activity: Activity) {
       appContext = activity.applicationContext
       currentActivityRef = WeakReference(activity)
       migrateLegacyComposeSessionIfNeeded(activity.applicationContext)
+      migrateLegacyComposeOfflineIfNeeded(activity.applicationContext)
     }
 
     fun handleOpenUrl(url: String) {

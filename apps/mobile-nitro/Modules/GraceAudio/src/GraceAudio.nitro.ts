@@ -47,6 +47,8 @@ export declare class GraceAudio extends HybridObject {
   setPlaybackSpeed(speed: number): void;
   updateTrackFavorite(trackId: string, favorite: boolean): void;
   clearAuth(): void;
+  prewarmUrl(url: string, authHeader: string): void;
+  clearStreamCache(): Promise<void>;
   getState(): GraceAudioState;
   setStateListener(listener?: (state: GraceAudioState) => void): void;
   setRemoteCommandListener(listener?: (command: string) => void): void;

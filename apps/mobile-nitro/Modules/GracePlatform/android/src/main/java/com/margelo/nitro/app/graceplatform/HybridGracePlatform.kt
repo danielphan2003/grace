@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import com.margelo.nitro.core.ArrayBuffer
@@ -43,11 +44,18 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   private fun offlineDir(): File =
     File(context().filesDir, "offline_audio").apply { mkdirs() }
 
-  private fun hashedFileName(trackId: String): String {
+  private fun offlineCoversDir(): File =
+    File(context().filesDir, "offline_covers").apply { mkdirs() }
+
+  private fun offlineLyricsDir(): File =
+    File(context().filesDir, "offline_lyrics").apply { mkdirs() }
+
+  private fun hashedBaseName(trackId: String): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(trackId.toByteArray(Charsets.UTF_8))
-    val hex = digest.joinToString("") { "%02x".format(it) }.take(32)
-    return "$hex.audio"
+    return digest.joinToString("") { "%02x".format(it) }.take(32)
   }
+
+  private fun hashedFileName(trackId: String): String = "${hashedBaseName(trackId)}.audio"
 
   @Synchronized
   private fun readPinIndex(): MutableMap<String, String> {
@@ -147,22 +155,104 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       writePinIndex(index)
       val file = File(offlineDir(), fileName)
       if (file.exists()) file.delete()
+      val base = hashedBaseName(trackId)
+      File(offlineCoversDir(), "$base.cover").delete()
+      File(offlineLyricsDir(), "$base.json").delete()
     }
 
   override fun clearOfflineFiles(): Promise<Unit> =
     Promise.async {
       writePinIndex(emptyMap())
       offlineDir().listFiles()?.forEach { it.delete() }
+      offlineCoversDir().listFiles()?.forEach { it.delete() }
+      offlineLyricsDir().listFiles()?.forEach { it.delete() }
     }
+
+  override fun getLocalCoverUri(trackId: String): String? {
+    val file = File(offlineCoversDir(), "${hashedBaseName(trackId)}.cover")
+    return if (file.isFile && file.length() > 0L) "file://${file.absolutePath}" else null
+  }
+
+  override fun pinCover(trackId: String, url: String, authHeader: String): Promise<String> =
+    Promise.async {
+      if (url.isBlank()) return@async ""
+      val dir = offlineCoversDir()
+      val target = File(dir, "${hashedBaseName(trackId)}.cover")
+      if (target.isFile && target.length() > 0L) return@async "file://${target.absolutePath}"
+      val tmp = File(dir, "${hashedBaseName(trackId)}.cover.part")
+      try {
+        val reqBuilder = Request.Builder().url(url)
+        if (authHeader.isNotBlank()) reqBuilder.header("Authorization", authHeader)
+        http.newCall(reqBuilder.build()).execute().use { res ->
+          if (!res.isSuccessful) return@async ""
+          val body = res.body ?: return@async ""
+          body.byteStream().use { input ->
+            tmp.outputStream().use { output -> input.copyTo(output) }
+          }
+        }
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) return@async ""
+        "file://${target.absolutePath}"
+      } finally {
+        if (tmp.exists()) tmp.delete()
+      }
+    }
+
+  override fun readLocalCover(uri: String): Promise<ArrayBuffer> =
+    Promise.async {
+      val path = if (uri.startsWith("file://")) Uri.parse(uri).path else uri
+      val file = if (path != null) File(path).canonicalFile else throw RuntimeException("Invalid cover path")
+      val allowedDir = offlineCoversDir().canonicalFile
+      if (!file.path.startsWith(allowedDir.path + File.separator) || !file.isFile) {
+        throw RuntimeException("Offline cover not found")
+      }
+      ArrayBuffer.copy(ByteBuffer.wrap(file.readBytes()))
+    }
+
+  override fun getLocalLyrics(trackId: String): String? {
+    val file = File(offlineLyricsDir(), "${hashedBaseName(trackId)}.json")
+    if (!file.isFile || file.length() == 0L) return null
+    return runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+  }
+
+  override fun saveLocalLyrics(trackId: String, json: String) {
+    val dir = offlineLyricsDir()
+    val base = hashedBaseName(trackId)
+    val target = File(dir, "$base.json")
+    val tmp = File(dir, "$base.json.part")
+    runCatching {
+      tmp.writeText(json, Charsets.UTF_8)
+      if (target.exists()) target.delete()
+      tmp.renameTo(target)
+    }
+    if (tmp.exists()) tmp.delete()
+  }
+
+  override fun isNetworkMetered(): Boolean {
+    val cm = context().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+      ?: return false
+    return runCatching { cm.isActiveNetworkMetered }.getOrDefault(false)
+  }
+
+  private fun loadImageBytes(url: String, authHeader: String): ByteArray? {
+    if (url.isBlank()) return null
+    if (url.startsWith("file://")) {
+      val path = Uri.parse(url).path ?: return null
+      val file = File(path)
+      return if (file.isFile && file.length() > 0L) runCatching { file.readBytes() }.getOrNull() else null
+    }
+    val reqBuilder = Request.Builder().url(url)
+    if (authHeader.isNotBlank()) reqBuilder.header("Authorization", authHeader)
+    return runCatching {
+      http.newCall(reqBuilder.build()).execute().use { res ->
+        if (res.isSuccessful) res.body?.bytes() else null
+      }
+    }.getOrNull()
+  }
 
   override fun extractImageHue(url: String, authHeader: String): Promise<Double> =
     Promise.async {
-      val reqBuilder = Request.Builder().url(url)
-      if (authHeader.isNotBlank()) reqBuilder.header("Authorization", authHeader)
-      val bytes = http.newCall(reqBuilder.build()).execute().use { res ->
-        if (!res.isSuccessful) return@async -1.0
-        res.body?.bytes() ?: return@async -1.0
-      }
+      val bytes = loadImageBytes(url, authHeader) ?: return@async -1.0
       val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
       BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
       var sampleSize = 1
@@ -230,13 +320,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       var bmp: Bitmap? = null
       try {
         if (url.isNotBlank()) {
-          val reqBuilder = Request.Builder().url(url)
-          if (authHeader.isNotBlank()) reqBuilder.header("Authorization", authHeader)
-          val bytes = runCatching {
-            http.newCall(reqBuilder.build()).execute().use { res ->
-              if (res.isSuccessful) res.body?.bytes() else null
-            }
-          }.getOrNull()
+          val bytes = loadImageBytes(url, authHeader)
           if (bytes != null) {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)

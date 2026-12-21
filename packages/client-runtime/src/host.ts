@@ -77,6 +77,8 @@ export interface GraceAudioHost {
   readonly setReplayGainMode: (mode: ReplayGainMode) => void;
   readonly setRepeatMode?: (mode: "off" | "all" | "one") => void;
   readonly updateTrackFavorite?: (trackId: string, favorite: boolean) => void;
+  readonly prewarmUrl?: (url: string, authHeader: string) => void;
+  readonly clearStreamCache?: () => Promise<void>;
   readonly clearAuth?: () => void;
   readonly getSnapshot: () => GraceAudioSnapshot;
   readonly subscribe: (listener: (snapshot: GraceAudioSnapshot) => void) => () => void;
@@ -88,6 +90,10 @@ export interface GraceAudioHost {
 export interface GraceOfflineHost {
   readonly isTrackPinned: (trackId: string) => boolean;
   readonly getLocalAudioUri: (trackId: string) => string | null;
+  readonly getLocalCoverUri?: (trackId: string) => string | null;
+  readonly pinCover?: (trackId: string, url: string, authHeader: string) => Promise<void>;
+  readonly getLocalLyrics?: (trackId: string) => string | null;
+  readonly saveLocalLyrics?: (trackId: string, json: string) => void;
   readonly pinTrack: (track: GraceAudioTrackRef) => Promise<void>;
   readonly unpinTrack: (trackId: string) => Promise<void>;
   readonly clearAllPins?: () => Promise<void>;

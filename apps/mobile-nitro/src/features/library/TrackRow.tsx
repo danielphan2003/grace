@@ -1,4 +1,5 @@
 import { memo } from "react";
+import { isOnDemandTrackId } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import { Text, View } from "nitro-ui-renderer";
 import { getGraceStore } from "../../state/graceStore.ts";
@@ -26,6 +27,7 @@ export const TrackRow = memo(function TrackRow(props: {
   readonly onOpenAlbum?: () => void;
   readonly onOpenArtist?: () => void;
   readonly onSaveMemory?: () => void;
+  readonly onOpenAudioSource?: () => void;
 }) {
   const store = getGraceStore();
   const theme = useTheme();
@@ -39,13 +41,17 @@ export const TrackRow = memo(function TrackRow(props: {
       hasAlbum: Boolean(props.onOpenAlbum && track.album.trim()),
       hasArtist: Boolean(props.onOpenArtist && track.artist.trim()),
       includeQueueActions: true,
+      isOnDemand: Boolean(props.onOpenAudioSource && isOnDemandTrackId(track.id)),
     });
     showNativeMenu(track.title, actions, (actionId) => {
       if (actionId === "play_next") store.playNext(track);
       else if (actionId === "add_queue") store.addToQueue(track);
       else if (actionId === "favorite") void store.toggleFavorite(track.id);
       else if (actionId === "pin") void store.togglePinTrack(track);
-      else if (actionId === "radio") void store.startSonicRadio(track);
+      else if (actionId === "audio_source") {
+        void store.loadOnDemandCandidates(track);
+        props.onOpenAudioSource?.();
+      } else if (actionId === "radio") void store.startSonicRadio(track);
       else if (actionId === "memory") props.onSaveMemory?.();
       else if (actionId === "album") props.onOpenAlbum?.();
       else if (actionId === "artist") props.onOpenArtist?.();

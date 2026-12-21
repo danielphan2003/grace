@@ -134,6 +134,7 @@ export function buildTrackMenuActions(options: {
   readonly hasAlbum: boolean;
   readonly hasArtist: boolean;
   readonly includeQueueActions?: boolean;
+  readonly isOnDemand?: boolean;
 }): ReadonlyArray<NativeMenuAction> {
   const actions: NativeMenuAction[] = [];
   if (options.includeQueueActions) {
@@ -153,6 +154,9 @@ export function buildTrackMenuActions(options: {
       title: options.isPinned ? "Remove offline download" : "Save offline",
       icon: options.isPinned ? "offline_pin" : "download",
     },
+    ...(options.isOnDemand
+      ? [{ id: "audio_source", title: "Audio source", icon: "tune" as const }]
+      : []),
     { id: "radio", title: "Start sonic radio", icon: "radio" },
     { id: "memory", title: "Save listening memory", icon: "bookmark_add" },
   );

@@ -1,14 +1,12 @@
 import { createContext, type ReactNode, useCallback, useContext, useMemo, useState } from "react";
 import {
   readStoredAppearance,
-  readStoredCellularLossless,
   readStoredFilter,
   readStoredOfflinePolicy,
   readStoredSort,
   readStoredSpeed,
   reconcileOfflinePolicy,
   writeStoredAppearance,
-  writeStoredCellularLossless,
   writeStoredFilter,
   writeStoredOfflinePolicy,
   writeStoredSort,
@@ -26,13 +24,11 @@ export interface AppPrefsValue {
   readonly appearance: GraceAppearancePref;
   readonly offlinePolicy: OfflinePolicyId;
   readonly speed: number;
-  readonly cellularLossless: boolean;
   readonly setFilter: (next: LibraryFilter) => void;
   readonly setSort: (next: LibrarySort) => void;
   readonly setAppearance: (next: GraceAppearancePref) => void;
   readonly setOfflinePolicy: (next: OfflinePolicyId) => void;
   readonly setSpeed: (next: number) => void;
-  readonly setCellularLossless: (next: boolean) => void;
 }
 
 const AppPrefsContext = createContext<AppPrefsValue | null>(null);
@@ -43,9 +39,6 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
   const [appearance, setAppearanceState] = useState<GraceAppearancePref>(readStoredAppearance);
   const [offlinePolicy, setOfflinePolicyState] = useState<OfflinePolicyId>(readStoredOfflinePolicy);
   const [speed, setSpeedState] = useState<number>(readStoredSpeed);
-  const [cellularLossless, setCellularLosslessState] = useState<boolean>(
-    readStoredCellularLossless,
-  );
 
   const setFilter = useCallback((next: LibraryFilter) => {
     setFilterState(next);
@@ -74,11 +67,6 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
     writeStoredSpeed(next);
   }, []);
 
-  const setCellularLossless = useCallback((next: boolean) => {
-    setCellularLosslessState(next);
-    writeStoredCellularLossless(next);
-  }, []);
-
   const value = useMemo<AppPrefsValue>(
     () => ({
       filter,
@@ -86,13 +74,11 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
       appearance,
       offlinePolicy,
       speed,
-      cellularLossless,
       setFilter,
       setSort,
       setAppearance,
       setOfflinePolicy,
       setSpeed,
-      setCellularLossless,
     }),
     [
       filter,
@@ -100,13 +86,11 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
       appearance,
       offlinePolicy,
       speed,
-      cellularLossless,
       setFilter,
       setSort,
       setAppearance,
       setOfflinePolicy,
       setSpeed,
-      setCellularLossless,
     ],
   );
 

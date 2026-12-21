@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
@@ -16,6 +17,7 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { showNativeMenu, triggerHaptic } from "../../ui/uikit.ts";
+import { loadListeningStats } from "./ListeningStatsSheet.tsx";
 import { requestPairingCode } from "./PairDeviceSheet.tsx";
 import {
   APPEARANCE_OPTIONS,
@@ -31,15 +33,8 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
   const state = useGraceState();
   const theme = useTheme();
   const sleepMinutes = useSleepTimer();
-  const {
-    appearance,
-    offlinePolicy,
-    speed,
-    cellularLossless,
-    setAppearance,
-    setSpeed,
-    setCellularLossless,
-  } = useAppPrefs();
+  const [cacheCleared, setCacheCleared] = useState(false);
+  const { appearance, offlinePolicy, speed, setAppearance, setSpeed } = useAppPrefs();
 
   const replayGainIdx = Math.max(
     0,
@@ -171,18 +166,18 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
         <GroupedRow
           icon="signal_cellular_alt"
           title="Lossless over cellular"
-          subtitle="Stream full FLAC on mobile data"
+          subtitle="Stream full FLAC on mobile data, otherwise 128k Opus"
           onPress={() => {
             triggerHaptic("selection");
-            setCellularLossless(!cellularLossless);
+            store.setCellularLossless(!state.cellularLossless);
           }}
           accessory={
             <M3Switch
-              checked={cellularLossless}
+              checked={state.cellularLossless}
               contentDescription="Lossless over cellular"
               onCheckedChange={(checked) => {
                 triggerHaptic("selection");
-                setCellularLossless(checked);
+                store.setCellularLossless(checked);
               }}
             />
           }
@@ -221,7 +216,10 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
           title="Listening stats"
           detail={`${state.tracks.length} ${state.tracks.length === 1 ? "song" : "songs"}`}
           chevron
-          onPress={() => props.navigation.navigate("ListeningStats")}
+          onPress={() => {
+            loadListeningStats();
+            props.navigation.navigate("ListeningStats");
+          }}
         />
         <GroupedRow
           icon="qr_code_2"
@@ -241,6 +239,27 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
             void store.syncAll();
           }}
         />
+        <GroupedRow
+          icon="cleaning_services"
+          title="Clear streaming cache"
+          subtitle="Remove buffered audio chunks"
+          detail={cacheCleared ? "Cleared" : "Up to 128 MB"}
+          onPress={() => {
+            triggerHaptic("selection");
+            void store.clearStreamCache().then(() => setCacheCleared(true));
+          }}
+        />
+        {state.queue.length > 0 ? (
+          <GroupedRow
+            icon="clear_all"
+            title="Clear playback queue"
+            detail={`${state.queue.length} ${state.queue.length === 1 ? "song" : "songs"}`}
+            onPress={() => {
+              triggerHaptic("selection");
+              store.clearQueue();
+            }}
+          />
+        ) : null}
       </GroupedSection>
 
       <GroupedSection>

@@ -437,4 +437,427 @@ describe("GraceClientStore", () => {
       vi.useRealTimers();
     }
   });
+
+  it("streams 128k Opus on metered cellular unless cellularLossless is enabled, always pins lossless, and prewarms next track", async () => {
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    const prewarmedUrls: Array<string> = [];
+    const prewarmRequests: Array<string> = [];
+    const pinnedRefs: Array<GraceAudioTrackRef> = [];
+    const pinnedIds = new Set<string>();
+    let metered = true;
+
+    const trackB: Track = { ...sampleTrack, id: "trk_2" as TrackId, title: "Houdini" };
+    const audioWithPrewarm: GraceAudioHost = {
+      ...audio.host,
+      prewarmUrl: (url) => {
+        prewarmedUrls.push(url);
+      },
+    };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: audioWithPrewarm,
+      isNetworkMetered: () => metered,
+      offline: {
+        isTrackPinned: (id) => pinnedIds.has(id),
+        getLocalAudioUri: (id) => (pinnedIds.has(id) ? `file:///offline/${id}.audio` : null),
+        pinTrack: async (ref) => {
+          pinnedRefs.push(ref);
+          pinnedIds.add(ref.id);
+        },
+        unpinTrack: async (id) => {
+          pinnedIds.delete(id);
+        },
+        listPinnedTrackIds: () => [...pinnedIds],
+      },
+      fetch: async (url) => {
+        if (url.includes("/prewarm")) {
+          prewarmRequests.push(url);
+          return jsonResponse({ ok: true });
+        }
+        return jsonResponse({
+          trackIds: [],
+          entries: [],
+          upsertedTracks: [],
+          removedTrackIds: [],
+          fromCursor: 0,
+          cursor: 0,
+          hasMore: false,
+        });
+      },
+    });
+
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
+    store.playQueue([sampleTrack, trackB], 0, "Library", true);
+
+    expect(audio.getQueue()[0]?.streamUrl).toBe(
+      "https://grace.c-137.me/api/tracks/trk_1/stream?format=opus&bitrate=128",
+    );
+    expect(prewarmRequests).toContain(
+      "https://grace.c-137.me/api/tracks/trk_2/prewarm?format=opus&bitrate=128",
+    );
+    expect(prewarmedUrls).toContain(
+      "https://grace.c-137.me/api/tracks/trk_2/stream?format=opus&bitrate=128",
+    );
+
+    // Offline pin ALWAYS downloads lossless even while metered and cellularLossless is false.
+    await store.togglePinTrack(sampleTrack);
+    expect(pinnedRefs[0]?.streamUrl).toBe("https://grace.c-137.me/api/tracks/trk_1/stream");
+
+    // Enabling cellularLossless switches unpinned upcoming tracks to lossless and re-prewarms lossless.
+    store.setCellularLossless(true);
+    expect(store.getSnapshot().cellularLossless).toBe(true);
+    expect(audio.getQueue()[1]?.streamUrl).toBe("https://grace.c-137.me/api/tracks/trk_2/stream");
+    expect(prewarmedUrls).toContain("https://grace.c-137.me/api/tracks/trk_2/stream");
+
+    metered = false;
+    store.dispose();
+  });
+
+  it("pins offline covers and lyrics, falls back offline, and invalidates stale or deleted pins on sync", async () => {
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    const pinnedIds = new Set<string>();
+    const localCovers = new Map<string, string>();
+    const localLyrics = new Map<string, string>();
+    let pinCount = 0;
+    let lyricsNetworkOnline = true;
+    let serverPhase: "initial" | "upgraded" | "removed" = "initial";
+
+    const trackWithCover: Track = {
+      ...sampleTrack,
+      coverHash: "cov_abc",
+      audioUpdatedAtMs: 1_000,
+    };
+    const trackUpgraded: Track = {
+      ...trackWithCover,
+      sizeBytes: 35_000_000,
+      audioUpdatedAtMs: 2_000,
+    };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      offline: {
+        isTrackPinned: (id) => pinnedIds.has(id),
+        getLocalAudioUri: (id) => (pinnedIds.has(id) ? `file:///offline/${id}.audio` : null),
+        getLocalCoverUri: (id) => localCovers.get(id) ?? null,
+        pinCover: async (id) => {
+          localCovers.set(id, `file:///offline_covers/${id}.img`);
+        },
+        getLocalLyrics: (id) => localLyrics.get(id) ?? null,
+        saveLocalLyrics: (id, json) => {
+          localLyrics.set(id, json);
+        },
+        pinTrack: async (ref) => {
+          pinCount += 1;
+          pinnedIds.add(ref.id);
+        },
+        unpinTrack: async (id) => {
+          pinnedIds.delete(id);
+          localCovers.delete(id);
+          localLyrics.delete(id);
+        },
+        listPinnedTrackIds: () => [...pinnedIds],
+      },
+      fetch: async (url) => {
+        if (url.includes("/lyrics")) {
+          if (!lyricsNetworkOnline) throw new Error("Offline");
+          return jsonResponse({
+            trackId: trackWithCover.id,
+            format: "lrc",
+            source: "embedded",
+            synced: true,
+            lines: [{ startMs: 1000, text: "Hello offline world" }],
+          });
+        }
+        if (url.includes("/api/sync?")) {
+          if (serverPhase === "initial") {
+            return jsonResponse({
+              fromCursor: 0,
+              cursor: 1,
+              hasMore: false,
+              upsertedTracks: [trackWithCover],
+              removedTrackIds: [],
+            });
+          }
+          if (serverPhase === "upgraded") {
+            return jsonResponse({
+              fromCursor: 1,
+              cursor: 2,
+              hasMore: false,
+              upsertedTracks: [trackUpgraded],
+              removedTrackIds: [],
+            });
+          }
+          return jsonResponse({
+            fromCursor: 2,
+            cursor: 3,
+            hasMore: false,
+            upsertedTracks: [],
+            removedTrackIds: [trackWithCover.id],
+          });
+        }
+        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+        if (url.includes("/api/stats")) {
+          return jsonResponse({
+            trackCount: serverPhase === "removed" ? 0 : 1,
+            albumCount: serverPhase === "removed" ? 0 : 1,
+            artistCount: serverPhase === "removed" ? 0 : 1,
+            memoryCount: 0,
+            syncCursor: serverPhase === "initial" ? 1 : serverPhase === "upgraded" ? 2 : 3,
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
+    await store.syncAll();
+
+    await store.togglePinTrack(trackWithCover);
+    expect(pinCount).toBe(1);
+    expect(store.getTrackCoverUrl(trackWithCover, 512)).toBe("file:///offline_covers/trk_1.img");
+
+    // Offline lyrics fallback serves cached lyrics when network throws.
+    store.playQueue([trackWithCover], 0, "Library", false);
+    lyricsNetworkOnline = false;
+    await store.loadLyricsForTrack(trackWithCover);
+    expect(store.getSnapshot().lyricsStatus).toBe("ready");
+    expect(store.getSnapshot().lyrics?.lines[0]?.text).toBe("Hello offline world");
+
+    // Revised audio triggers re-pin; server deletion unpins automatically.
+    serverPhase = "upgraded";
+    await store.syncAll();
+    await vi.waitFor(() => expect(pinCount).toBe(2));
+
+    serverPhase = "removed";
+    await store.syncAll();
+    await vi.waitFor(() => {
+      expect(store.getSnapshot().pinnedTrackIds.has(trackWithCover.id)).toBe(false);
+      expect(pinnedIds.has(trackWithCover.id)).toBe(false);
+    });
+    store.dispose();
+  });
+
+  it("queues failed favorite toggles and play events offline and replays them before reading server state", async () => {
+    const storage = makeMemoryStorage();
+    const audioListeners = new Set<(s: GraceAudioSnapshot) => void>();
+    const audio: GraceAudioHost = {
+      ...makeFakeAudio().host,
+      subscribe: (l) => {
+        audioListeners.add(l);
+        return () => audioListeners.delete(l);
+      },
+    };
+    const callOrder: Array<string> = [];
+    let online = false;
+    const serverFavs = new Set<TrackId>();
+
+    const store = new GraceClientStore({
+      storage,
+      audio,
+      fetch: async (url, init) => {
+        if (!online) throw new Error("Offline");
+        if (url.includes("/favorite") && init?.method === "PUT") {
+          callOrder.push("PUT /favorite");
+          serverFavs.add(sampleTrack.id);
+          return jsonResponse({ ok: true });
+        }
+        if (url.includes("/api/history/play")) {
+          callOrder.push("POST /history/play");
+          return jsonResponse({ ok: true });
+        }
+        if (url.includes("/api/sync?")) {
+          return jsonResponse({
+            fromCursor: 0,
+            cursor: 1,
+            hasMore: false,
+            upsertedTracks: [sampleTrack],
+            removedTrackIds: [],
+          });
+        }
+        if (url.includes("/api/favorites")) {
+          callOrder.push("GET /favorites");
+          return jsonResponse({ trackIds: [...serverFavs] });
+        }
+        if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+        if (url.includes("/api/stats")) {
+          return jsonResponse({
+            trackCount: 1,
+            albumCount: 1,
+            artistCount: 1,
+            memoryCount: 0,
+            syncCursor: 1,
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
+    store.playQueue([sampleTrack], 0, "Library", true);
+    await store.toggleFavorite(sampleTrack.id);
+    for (const l of audioListeners) {
+      l({
+        isPlaying: true,
+        isBuffering: false,
+        positionMs: 6_000,
+        durationMs: sampleTrack.durationMs,
+        currentIndex: 0,
+        activeTrackId: sampleTrack.id,
+        error: null,
+      });
+    }
+    await vi.waitFor(() => expect(storage.getItem("grace.pendingPlays.v1")).toContain("trk_1"));
+
+    // Reconnect and sync: replay runs before GET /favorites so the favorite survives.
+    online = true;
+    await store.syncAll();
+
+    expect(callOrder.indexOf("PUT /favorite")).toBeGreaterThanOrEqual(0);
+    expect(callOrder.indexOf("POST /history/play")).toBeGreaterThanOrEqual(0);
+    expect(callOrder.indexOf("PUT /favorite")).toBeLessThan(callOrder.indexOf("GET /favorites"));
+    expect(store.getSnapshot().favoriteIds.has(sampleTrack.id)).toBe(true);
+    store.dispose();
+  });
+
+  it("syncs /api/queue across devices and switches On Demand YouTube audio candidates", async () => {
+    vi.useFakeTimers();
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    const trackB: Track = { ...sampleTrack, id: "trk_2" as TrackId, title: "Houdini" };
+    const wsMessageHandlers: Array<(event: { readonly data?: unknown }) => void> = [];
+    const putQueues: Array<unknown> = [];
+
+    try {
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        createWebSocket: () => ({
+          addEventListener: (type, listener) => {
+            if (type === "message") wsMessageHandlers.push(listener);
+          },
+          close: () => {},
+        }),
+        fetch: async (url, init) => {
+          if (url.includes("/api/auth/ws-ticket")) return jsonResponse({ ticket: "tkt_q" });
+          if (url.includes("/api/sync?")) {
+            return jsonResponse({
+              fromCursor: 0,
+              cursor: 1,
+              hasMore: false,
+              upsertedTracks: [sampleTrack, trackB],
+              removedTrackIds: [],
+            });
+          }
+          if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+          if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+          if (url.includes("/api/stats")) {
+            return jsonResponse({
+              trackCount: 2,
+              albumCount: 1,
+              artistCount: 1,
+              memoryCount: 0,
+              syncCursor: 1,
+            });
+          }
+          if (url.endsWith("/api/queue") && init?.method === "PUT") {
+            const body = JSON.parse(init.body ?? "{}");
+            putQueues.push(body);
+            return jsonResponse({
+              userId: "usr_1",
+              ...body,
+              revision: 2,
+              membershipRevision: 2,
+              updatedAtMs: 1000,
+            });
+          }
+          if (url.endsWith("/api/queue")) {
+            return jsonResponse({
+              userId: "usr_1",
+              trackIds: [sampleTrack.id, trackB.id],
+              currentIndex: 1,
+              positionMs: 12_000,
+              isPlaying: false,
+              revision: 1,
+              membershipRevision: 1,
+              updatedAtMs: 900,
+            });
+          }
+          if (url.includes("/api/discovery/youtube/match")) {
+            return jsonResponse({
+              best: {
+                id: "vid_1",
+                title: "Official Audio",
+                channel: "Artist",
+                durationMs: 200_000,
+              },
+              candidates: [
+                { id: "vid_1", title: "Official Audio", channel: "Artist", durationMs: 200_000 },
+                { id: "vid_2", title: "Live Session", channel: "Session", durationMs: 205_000 },
+              ],
+            });
+          }
+          if (url.includes("/api/discovery/upgrade")) {
+            return jsonResponse({ status: "no_match" });
+          }
+          return jsonResponse({});
+        },
+      });
+
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
+      await vi.advanceTimersByTimeAsync(20);
+
+      // Remote queue from syncAll applied while paused.
+      expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([sampleTrack.id, trackB.id]);
+      expect(store.getSnapshot().queueIndex).toBe(1);
+
+      // Local edit pushes debounced PUT /api/queue.
+      store.playQueue([sampleTrack], 0, "Songs", false);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(putQueues.length).toBe(1);
+
+      // Incoming WS QueueUpdated with higher revision updates paused client.
+      for (const handler of wsMessageHandlers) {
+        handler({
+          data: JSON.stringify({
+            _tag: "QueueUpdated",
+            queue: {
+              userId: "usr_1",
+              trackIds: [trackB.id, sampleTrack.id],
+              currentIndex: 0,
+              positionMs: 5_000,
+              isPlaying: false,
+              revision: 5,
+              membershipRevision: 5,
+              updatedAtMs: 2000,
+            },
+          }),
+        });
+      }
+      expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([trackB.id, sampleTrack.id]);
+      expect(store.getSnapshot().currentTrack?.id).toBe(trackB.id);
+
+      // On Demand candidate selection switches active stream URL immediately.
+      const odTrack: Track = {
+        ...sampleTrack,
+        id: "od_999" as TrackId,
+        codec: "opus",
+        sizeBytes: 0,
+      };
+      store.playQueue([odTrack], 0, "On Demand", true);
+      await store.loadOnDemandCandidates(odTrack);
+      expect(store.getSnapshot().onDemand["od_999"]?.youtubeCandidates).toHaveLength(2);
+      await store.selectOnDemandCandidate(odTrack.id, "vid_2");
+      expect(audio.getQueue()[0]?.streamUrl).toBe(
+        "https://grace.c-137.me/api/discovery/youtube/vid_2/stream",
+      );
+      store.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -14,6 +14,7 @@ import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
 import { M3Slider } from "../../ui/M3Slider.tsx";
 import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
+import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
 import { CONTENT_GUTTER, useTheme } from "../../ui/theme.ts";
@@ -31,6 +32,7 @@ export function PlayerSeekBar(props: {
   readonly trackId: string;
   readonly durationMs: number;
   readonly codecBadge: string;
+  readonly onCodecPress?: () => void;
   readonly error: string | null;
   readonly onScrubActiveChange?: (active: boolean) => void;
 }) {
@@ -99,22 +101,49 @@ export function PlayerSeekBar(props: {
           {knownDuration ? formatClock(effectivePosMs) : "--:--"}
         </Text>
         {props.codecBadge ? (
-          <View
-            layout={{
-              paddingHorizontal: 10,
-              paddingVertical: 3,
-            }}
-            style={{
-              background: theme.dark
-                ? colorWithAlpha("#000000", 0.26)
-                : colorWithAlpha(theme.foreground, 0.07),
-              cornerRadius: 8,
-            }}
-          >
-            <Text fontSize={11} fontWeight="semibold" color={theme.muted} numberOfLines={1}>
-              {props.codecBadge}
-            </Text>
-          </View>
+          props.onCodecPress ? (
+            <Pressable
+              onPress={props.onCodecPress}
+              layout={{
+                flexDirection: "row",
+                alignItems: "center",
+                paddingHorizontal: 10,
+                paddingVertical: 4,
+                gap: 5,
+              }}
+              style={{
+                background: colorWithAlpha(theme.primaryContainer, theme.dark ? 0.55 : 0.7),
+                cornerRadius: 10,
+              }}
+            >
+              <MaterialIcon name="tune" size={13} color={theme.onPrimaryContainer} />
+              <Text
+                fontSize={11}
+                fontWeight="semibold"
+                color={theme.onPrimaryContainer}
+                numberOfLines={1}
+              >
+                {props.codecBadge}
+              </Text>
+            </Pressable>
+          ) : (
+            <View
+              layout={{
+                paddingHorizontal: 10,
+                paddingVertical: 3,
+              }}
+              style={{
+                background: theme.dark
+                  ? colorWithAlpha("#000000", 0.26)
+                  : colorWithAlpha(theme.foreground, 0.07),
+                cornerRadius: 8,
+              }}
+            >
+              <Text fontSize={11} fontWeight="semibold" color={theme.muted} numberOfLines={1}>
+                {props.codecBadge}
+              </Text>
+            </View>
+          )
         ) : null}
         <Text fontSize={12} fontWeight="medium" color={theme.muted}>
           {knownDuration ? formatClock(props.durationMs) : "--:--"}

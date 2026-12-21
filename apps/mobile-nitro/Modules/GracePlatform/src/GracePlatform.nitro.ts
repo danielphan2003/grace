@@ -16,6 +16,12 @@ export declare class GracePlatform extends HybridObject {
   pinTrack(trackId: string, url: string, authHeader: string): Promise<string>;
   unpinTrack(trackId: string): Promise<void>;
   clearOfflineFiles(): Promise<void>;
+  getLocalCoverUri(trackId: string): string | undefined;
+  pinCover(trackId: string, url: string, authHeader: string): Promise<string>;
+  readLocalCover(uri: string): Promise<ArrayBuffer>;
+  getLocalLyrics(trackId: string): string | undefined;
+  saveLocalLyrics(trackId: string, json: string): void;
+  isNetworkMetered(): boolean;
 
   extractImageHue(url: string, authHeader: string): Promise<number>;
   renderGeneratedCover(album: string, artist: string, title: string, sizePx: number): ArrayBuffer;

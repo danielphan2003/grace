@@ -1,6 +1,7 @@
 package com.margelo.nitro.app.graceaudio
 
 import com.margelo.nitro.core.Callback
+import com.margelo.nitro.core.Promise
 
 class HybridGraceAudio : HybridGraceAudioSpec() {
   override fun setQueue(
@@ -40,6 +41,11 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
     GraceAudioController.updateTrackFavorite(trackId, favorite)
 
   override fun clearAuth() = GraceAudioController.clearAuth()
+
+  override fun prewarmUrl(url: String, authHeader: String) =
+    GraceAudioController.prewarmUrl(url, authHeader)
+
+  override fun clearStreamCache(): Promise<Unit> = GraceAudioController.clearStreamCache()
 
   override fun getState(): GraceAudioState = GraceAudioController.currentState()
 

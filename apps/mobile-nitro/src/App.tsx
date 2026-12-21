@@ -9,6 +9,7 @@ import { MemoryDetailScreen } from "./features/library/MemoryDetailScreen.tsx";
 import { SearchScreen } from "./features/library/SearchScreen.tsx";
 import { PairingScreen } from "./features/pairing/PairingScreen.tsx";
 import { ExpandablePlayer } from "./features/player/ExpandablePlayer.tsx";
+import { AudioSourceSheet } from "./features/settings/AudioSourceSheet.tsx";
 import { ListeningStatsSheet } from "./features/settings/ListeningStatsSheet.tsx";
 import { OfflinePolicySheet } from "./features/settings/OfflinePolicySheet.tsx";
 import { PairDeviceSheet } from "./features/settings/PairDeviceSheet.tsx";
@@ -51,9 +52,10 @@ function ConnectedNavigator() {
 
   const playbackDetent = sheetDetentFor(740, windowSize.height, 0.9);
   const offlineDetent = sheetDetentFor(470, windowSize.height, 0.82);
-  const statsDetent = sheetDetentFor(490, windowSize.height, 0.84);
+  const statsDetent = sheetDetentFor(640, windowSize.height, 0.9);
   const pairDetent = sheetDetentFor(500, windowSize.height, 0.84);
   const memoryDetent = sheetDetentFor(470, windowSize.height, 0.84);
+  const audioSourceDetent = sheetDetentFor(560, windowSize.height, 0.86);
 
   return (
     <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
@@ -143,7 +145,7 @@ function ConnectedNavigator() {
               name="ListeningStats"
               options={{
                 presentation: "formSheet",
-                sheetDetents: [statsDetent],
+                sheetDetents: [statsDetent, 1],
                 headerShown: false,
                 title: "Listening stats",
               }}
@@ -176,6 +178,20 @@ function ConnectedNavigator() {
                 <SaveMemorySheet navigation={navigation} trackId={route.params.trackId} />
               )}
             </RootStack.Screen>
+
+            <RootStack.Screen
+              name="AudioSource"
+              options={{
+                presentation: "formSheet",
+                sheetDetents: [audioSourceDetent, 1],
+                headerShown: false,
+                title: "Audio source",
+              }}
+            >
+              {({ navigation, route }) => (
+                <AudioSourceSheet navigation={navigation} trackId={route.params.trackId} />
+              )}
+            </RootStack.Screen>
           </RootStack.Navigator>
         </NavigationContainer>
       </View>
@@ -194,6 +210,9 @@ function ConnectedNavigator() {
         }}
         onOpenSaveMemory={(trackId) => {
           navigateTo("SaveMemory", { trackId });
+        }}
+        onOpenAudioSource={(trackId) => {
+          navigateTo("AudioSource", { trackId });
         }}
       />
     </View>

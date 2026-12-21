@@ -62,7 +62,6 @@ const PREF_APPEARANCE_KEY = "grace.appearance.v1";
 const PREF_OFFLINE_POLICY_KEY = "grace.offline.policy.v1";
 const PREF_POLICY_PINS_KEY = "grace.offline.policy_pins.v1";
 const PREF_SPEED_KEY = "grace.playback.speed.v1";
-const PREF_CELLULAR_LOSSLESS_KEY = "grace.cellular.lossless.v1";
 
 export const DEFAULT_SERVER_URL = "https://grace.c-137.me";
 
@@ -115,14 +114,6 @@ export function writeStoredSpeed(speed: number): void {
   const clamped = Math.round(Math.max(0.5, Math.min(2, speed)) * 20) / 20;
   gracePlatform().setItem(PREF_SPEED_KEY, String(clamped));
   graceAudio().setPlaybackSpeed(clamped);
-}
-
-export function readStoredCellularLossless(): boolean {
-  return gracePlatform().getItem(PREF_CELLULAR_LOSSLESS_KEY) === "1";
-}
-
-export function writeStoredCellularLossless(enabled: boolean): void {
-  gracePlatform().setItem(PREF_CELLULAR_LOSSLESS_KEY, enabled ? "1" : "0");
 }
 
 function readPolicyManagedPins(): Set<string> {
@@ -313,6 +304,7 @@ export function getGraceStore(): GraceClientStore {
     storage: createNativeStorageHost(),
     audio: createNativeAudioHost(),
     offline: createNativeOfflineHost(),
+    isNetworkMetered: () => gracePlatform().isNetworkMetered(),
     defaultServerUrl: DEFAULT_SERVER_URL,
     fetch: async (input, init): Promise<GraceHttpResponse> => {
       const response = await platformFetch(input, {

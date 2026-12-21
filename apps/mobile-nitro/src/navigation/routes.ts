@@ -14,6 +14,7 @@ export type RootStackParamList = {
   ListeningStats: undefined;
   PairDevice: undefined;
   SaveMemory: { readonly trackId: string };
+  AudioSource: { readonly trackId: string };
 };
 
 export type RootNavigationProp = StackNavigationProp<RootStackParamList>;

@@ -420,6 +420,11 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
               trackId: track.id,
             })
           }
+          onOpenAudioSource={() =>
+            props.navigation.navigate("AudioSource", {
+              trackId: track.id,
+            })
+          }
         />
       );
     },

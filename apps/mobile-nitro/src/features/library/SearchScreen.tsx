@@ -431,6 +431,12 @@ export function SearchScreen(props: { readonly navigation: RootNavigationProp })
               trackId: track.id,
             })
           }
+          onOpenAudioSource={() => {
+            dismissKeyboard();
+            props.navigation.navigate("AudioSource", {
+              trackId: track.id,
+            });
+          }}
         />
       );
     },

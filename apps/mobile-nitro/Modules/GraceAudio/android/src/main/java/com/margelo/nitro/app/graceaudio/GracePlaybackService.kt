@@ -23,8 +23,10 @@ import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSourceBitmapLoader
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -40,10 +42,14 @@ import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.margelo.nitro.core.Callback
+import com.margelo.nitro.core.Promise
 import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.renderer.AndroidHost
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 import kotlin.math.pow
 import okhttp3.CacheControl
@@ -161,6 +167,9 @@ object GraceAudioController {
   private const val BUFFER_STALL_TIMEOUT_MS = 10_000L
 
   private val mainHandler = Handler(Looper.getMainLooper())
+  private val cacheIoExecutor = Executors.newSingleThreadExecutor()
+  @Volatile private var activePrewarmTask: Future<*>? = null
+  @Volatile private var activePrewarmCancel: AtomicBoolean? = null
   @Volatile private var appContext: Context? = null
   private var player: ExoPlayer? = null
   private var streamCache: SimpleCache? = null
@@ -868,7 +877,49 @@ object GraceAudioController {
 
   fun clearAuth() {
     authHeader = ""
+    activePrewarmCancel?.set(true)
+    activePrewarmTask?.cancel(true)
   }
+
+  fun prewarmUrl(url: String, header: String) {
+    if (url.isBlank() || url.startsWith("file://")) return
+    if (header.isNotBlank()) authHeader = header
+    activePrewarmCancel?.set(true)
+    activePrewarmTask?.cancel(true)
+    val ctx = requireAppContext() ?: return
+    val cancelFlag = AtomicBoolean(false)
+    activePrewarmCancel = cancelFlag
+    activePrewarmTask = cacheIoExecutor.submit {
+      runCatching {
+        if (cancelFlag.get()) return@runCatching
+        val cache = ensureStreamCache(ctx) ?: return@runCatching
+        val upstream = OkHttpDataSource.Factory(httpClient)
+        val cacheSource = CacheDataSource.Factory()
+          .setCache(cache)
+          .setUpstreamDataSourceFactory(upstream)
+          .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+          .createDataSource()
+        val spec = DataSpec.Builder()
+          .setUri(Uri.parse(url))
+          .setPosition(0L)
+          .setLength(256L * 1024L)
+          .build()
+        val writer = CacheWriter(cacheSource, spec, ByteArray(16 * 1024), null)
+        writer.cache()
+      }
+    }
+  }
+
+  fun clearStreamCache(): Promise<Unit> =
+    Promise.async {
+      activePrewarmCancel?.set(true)
+      activePrewarmTask?.cancel(true)
+      val ctx = requireAppContext() ?: return@async
+      val cache = ensureStreamCache(ctx) ?: return@async
+      for (key in cache.keys.toList()) {
+        runCatching { cache.removeResource(key) }
+      }
+    }
 
   fun setStateListener(listener: Callback<(state: GraceAudioState) -> Unit>?) {
     stateListener = listener

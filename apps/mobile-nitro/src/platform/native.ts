@@ -40,6 +40,12 @@ export function createNativeOfflineHost(): GraceOfflineHost {
   return {
     isTrackPinned: (trackId) => p.getLocalAudioUri(trackId) !== undefined,
     getLocalAudioUri: (trackId) => p.getLocalAudioUri(trackId) ?? null,
+    getLocalCoverUri: (trackId) => p.getLocalCoverUri(trackId) ?? null,
+    pinCover: async (trackId, url, authHeader) => {
+      await p.pinCover(trackId, url, authHeader);
+    },
+    getLocalLyrics: (trackId) => p.getLocalLyrics(trackId) ?? null,
+    saveLocalLyrics: (trackId, json) => p.saveLocalLyrics(trackId, json),
     pinTrack: async (track) => {
       await p.pinTrack(track.id, track.streamUrl, track.authHeader ?? "");
     },
@@ -148,6 +154,8 @@ export function createNativeAudioHost(): GraceAudioHost {
     setReplayGainMode: (mode) => native.setReplayGainMode(mode),
     setRepeatMode: (mode) => native.setRepeatMode(mode),
     updateTrackFavorite: (trackId, favorite) => native.updateTrackFavorite(trackId, favorite),
+    prewarmUrl: (url, authHeader) => native.prewarmUrl(url, authHeader),
+    clearStreamCache: () => native.clearStreamCache(),
     clearAuth: () => native.clearAuth(),
     getSnapshot: () => toAudioSnapshot(native.getState()),
     subscribe: (listener) => {

@@ -3,10 +3,13 @@ import type {
   CreateMusicMemoryInput,
   LibraryStats,
   ListeningHistoryResponse,
+  ListeningStatsRange,
+  ListeningStatsResponse,
   LyricsDocument,
   MemoryId,
   MusicMemory,
   PlaybackQueueState,
+  PlaybackQueueStatePatch,
   ScanSummary,
   SimilarTracksSource,
   SyncDeltaResponse,
@@ -27,6 +30,7 @@ import {
   parseLibraryStats,
   parseListeningHistoryResponse,
   parsePlaybackQueueState,
+  parsePlaybackQueueStatePatch,
   parseSyncDeltaResponse,
   parseSyncEventsResponse,
   parseTrack,
@@ -243,9 +247,16 @@ export class GraceApiClient {
     return this.resolveUrl(`/api/covers/${encodeURIComponent(coverId)}?w=${width}`);
   }
 
-  streamUrl(trackId: string, format?: "opus"): string {
-    const query = format === "opus" ? "?format=opus&bitrate=160" : "";
+  streamUrl(trackId: string, format?: "opus", bitrateKbps = 128): string {
+    const query = format === "opus" ? `?format=opus&bitrate=${bitrateKbps}` : "";
     return this.resolveUrl(`/api/tracks/${encodeURIComponent(trackId)}/stream${query}`);
+  }
+
+  async prewarmTrack(trackId: TrackId, format?: "opus", bitrateKbps = 128): Promise<void> {
+    const query = format === "opus" ? `?format=opus&bitrate=${bitrateKbps}` : "";
+    await this.request(`/api/tracks/${encodeURIComponent(trackId)}/prewarm${query}`, {
+      method: "POST",
+    }).catch(() => {});
   }
 
   onDemandStreamUrl(videoId: string): string {
@@ -441,8 +452,8 @@ export class GraceApiClient {
     );
   }
 
-  async patchQueueState(input: UpdatePlaybackStateInput): Promise<PlaybackQueueState> {
-    return parsePlaybackQueueState(
+  async patchQueueState(input: UpdatePlaybackStateInput): Promise<PlaybackQueueStatePatch> {
+    return parsePlaybackQueueStatePatch(
       await this.requestJson("/api/queue/state", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -466,12 +477,24 @@ export class GraceApiClient {
     return parseListeningHistoryResponse(await this.requestJson(`/api/history?limit=${limit}`));
   }
 
+  async getListeningStats(
+    range: ListeningStatsRange,
+    tzOffsetMin: number,
+  ): Promise<ListeningStatsResponse> {
+    const query = buildQuery([
+      ["range", range],
+      ["tzOffsetMin", Math.round(tzOffsetMin)],
+    ]);
+    return (await this.requestJson(`/api/history/stats${query}`)) as ListeningStatsResponse;
+  }
+
   async recordPlay(trackId: TrackId, positionMs: number): Promise<void> {
-    await this.request("/api/history/play", {
+    const res = await this.request("/api/history/play", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ trackId, positionMs: Math.max(0, Math.round(positionMs)) }),
-    }).catch(() => {});
+    });
+    if (!res.ok) throw new Error(`Play record failed (${res.status})`);
   }
 
   async getLyrics(trackId: TrackId): Promise<LyricsDocument | null> {

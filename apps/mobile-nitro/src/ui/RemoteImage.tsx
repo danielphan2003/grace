@@ -115,8 +115,12 @@ export function RemoteImage({
     () =>
       new ImageLoader(
         async () => {
+          const targetUrl = url ?? "";
+          if (targetUrl.startsWith("file://")) {
+            return gracePlatform().readLocalCover(targetUrl);
+          }
           const response = await platformFetch(
-            url ?? "",
+            targetUrl,
             authHeader ? { headers: { Authorization: authHeader } } : undefined,
           );
           if (!response.ok) throw new Error(`Image request failed (${response.status})`);

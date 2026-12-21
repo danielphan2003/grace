@@ -1,5 +1,6 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- coordinates post-spring visibility settling, gesture velocity sampling, and tap deduplication.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { isOnDemandTrackId } from "@grace/client-runtime";
 import {
   type Animator,
   GestureRecognizerState,
@@ -115,6 +116,7 @@ interface ExpandablePlayerProps {
   readonly onNavigateArtist: (artist: string) => void;
   readonly onOpenPlaybackSettings: () => void;
   readonly onOpenSaveMemory: (trackId: string) => void;
+  readonly onOpenAudioSource: (trackId: string) => void;
 }
 
 interface PlayerGeometry {
@@ -853,7 +855,16 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const durationMs = state.audio.durationMs > 0 ? state.audio.durationMs : track.durationMs;
   const isFavorite = state.favoriteIds.has(track.id);
   const isPinned = state.pinnedTrackIds.has(track.id);
-  const codecBadge = formatCodecBadge(track);
+  const onDemandEntry = state.onDemand[track.id];
+  const isOnDemand = isOnDemandTrackId(track.id) || onDemandEntry !== undefined;
+  const codecBadge = isOnDemand
+    ? onDemandEntry?.upgradeStatus === "ready" && onDemandEntry.upgradeCodec
+      ? `${onDemandEntry.upgradeCodec.toUpperCase()} · Source`
+      : onDemandEntry?.upgradeStatus === "downloading" ||
+          onDemandEntry?.upgradeStatus === "importing"
+        ? "YouTube · Upgrading"
+        : "YouTube · Source"
+    : formatCodecBadge(track);
   const upcoming = state.queue.slice(state.queueIndex + 1);
   const bottomPadding = Math.max(insets.bottom + 10, 16);
 
@@ -862,16 +873,24 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     setTimeout(fn, 60);
   };
 
+  const openAudioSource = () => {
+    triggerHaptic("selection");
+    void store.loadOnDemandCandidates(track);
+    props.onOpenAudioSource(track.id);
+  };
+
   const openTrackMenu = () => {
     const actions = buildTrackMenuActions({
       isFavorite,
       isPinned,
       hasAlbum: track.album.trim().length > 0,
       hasArtist: track.artist.trim().length > 0,
+      isOnDemand,
     });
     showNativeMenu(track.title, actions, (actionId) => {
       if (actionId === "favorite") void store.toggleFavorite(track.id);
       else if (actionId === "pin") void store.togglePinTrack(track);
+      else if (actionId === "audio_source") openAudioSource();
       else if (actionId === "radio") void store.startSonicRadio(track);
       else if (actionId === "memory") props.onOpenSaveMemory(track.id);
       else if (actionId === "album") {
@@ -979,6 +998,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           trackId={track.id}
           durationMs={durationMs}
           codecBadge={codecBadge}
+          onCodecPress={isOnDemand ? openAudioSource : undefined}
           error={state.audio.error}
           onScrubActiveChange={(active) => {
             scrubActiveRef.current = active;

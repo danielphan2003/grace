@@ -66,6 +66,7 @@ class MainActivity : NitroActivity() {
   override fun onStart() {
     super.onStart()
     GraceAudioController.setUiActive(true)
+    GraceUIKitHelpers.onActivityStarted()
   }
 
   override fun onStop() {
@@ -76,6 +77,8 @@ class MainActivity : NitroActivity() {
   override fun onDestroy() {
     if (!isChangingConfigurations) {
       GraceUIKitHelpers.clearStaleListeners()
+      GraceAudioController.clearJsListeners()
+      HybridGracePlatform.clearJsListeners()
     }
     super.onDestroy()
   }

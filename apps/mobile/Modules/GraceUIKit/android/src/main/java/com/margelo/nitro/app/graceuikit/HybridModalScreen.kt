@@ -328,7 +328,7 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     val modal = resolveOwner()
     isPageSheet = modal?.presentation == "pageSheet"
     reachesTopEdge = resolveReachesTopEdge(modal)
-    val ctx = GraceUIKitHelpers.themedContext()
+    val ctx = GraceUIKitHelpers.themedContext(requireContext())
     val sheetThemeId = ctx.resources.getIdentifier("GraceBottomSheetDialogTheme", "style", ctx.packageName)
     val dialog = BottomSheetDialog(ctx, if (sheetThemeId != 0) sheetThemeId else theme)
     dialog.dismissWithAnimation = true
@@ -341,7 +341,7 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     container: ViewGroup?,
     savedInstanceState: Bundle?,
   ): View {
-    val context = GraceUIKitHelpers.themedContext()
+    val context = GraceUIKitHelpers.themedContext(requireContext())
     val modal = resolveOwner()
     isPageSheet = modal?.presentation == "pageSheet"
     reachesTopEdge = resolveReachesTopEdge(modal)

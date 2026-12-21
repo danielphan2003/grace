@@ -865,4 +865,335 @@ describe("GraceClientStore", () => {
       vi.useRealTimers();
     }
   });
+
+  it("reattaches to live native playback without calling setQueue, prewarms adjacent tracks, and uses seekToIndex", async () => {
+    const storage = makeMemoryStorage();
+    const trackA: Track = { ...sampleTrack, id: "trk_a" as TrackId, title: "Alpha" };
+    const trackB: Track = { ...sampleTrack, id: "trk_b" as TrackId, title: "Beta" };
+    const trackC: Track = { ...sampleTrack, id: "trk_c" as TrackId, title: "Gamma" };
+
+    storage.setItem(
+      "grace.connection.v1",
+      JSON.stringify({ serverUrl: "https://grace.c-137.me", token: "tok_live" }),
+    );
+    storage.setItem("grace.catalog.v1", JSON.stringify([trackA, trackB, trackC]));
+    // Persisted queue was at index 0, while background service advanced to trk_b (index 1).
+    storage.setItem(
+      "grace.playback.v1",
+      JSON.stringify({
+        queueIds: [trackA.id, trackB.id, trackC.id],
+        queueIndex: 0,
+        queueSourceLabel: "Favorites",
+        shuffle: false,
+        repeatMode: "off",
+        lyricsOffsetMs: 0,
+      }),
+    );
+
+    const setQueueCalls: Array<unknown> = [];
+    const seekToIndexCalls: Array<{ index: number; pos: number; autoPlay: boolean }> = [];
+    const prewarmedUrls: Array<string> = [];
+    const fakeAudio = makeFakeAudio();
+    const liveAudio: GraceAudioHost = {
+      ...fakeAudio.host,
+      setQueue: (...args) => {
+        setQueueCalls.push(args);
+        fakeAudio.host.setQueue(...args);
+      },
+      seekToIndex: (index, pos, autoPlay) => {
+        seekToIndexCalls.push({ index, pos, autoPlay });
+      },
+      prewarmUrl: (url) => {
+        prewarmedUrls.push(url);
+      },
+      getSnapshot: () => ({
+        isPlaying: true,
+        isBuffering: false,
+        positionMs: 42_000,
+        durationMs: trackB.durationMs,
+        currentIndex: 1,
+        activeTrackId: trackB.id,
+        error: null,
+      }),
+    };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: liveAudio,
+      fetch: async () => jsonResponse({}, 404),
+    });
+
+    // Must reattach to live track B without calling setQueue (which would pause/reset playback).
+    expect(setQueueCalls).toHaveLength(0);
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackB.id);
+    expect(store.getSnapshot().queueIndex).toBe(1);
+    expect(store.getSnapshot().audio.isPlaying).toBe(true);
+    // Both next (trk_c) and previous (trk_a) must be prewarmed.
+    expect(prewarmedUrls).toContain("https://grace.c-137.me/api/tracks/trk_c/stream");
+    expect(prewarmedUrls).toContain("https://grace.c-137.me/api/tracks/trk_a/stream");
+
+    // Jumping to previous track uses fast seekToIndex instead of re-marshaling full setQueue.
+    store.jumpToQueueIndex(0);
+    expect(setQueueCalls).toHaveLength(0);
+    expect(seekToIndexCalls).toEqual([{ index: 0, pos: 0, autoPlay: true }]);
+    store.dispose();
+  });
+
+  it("resumes active lossless upgrade polling on candidate load and stops cleanly on 404", async () => {
+    vi.useFakeTimers();
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    let pollCount = 0;
+
+    try {
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        fetch: async (url) => {
+          if (url.includes("/api/discovery/youtube/match")) {
+            return jsonResponse({ best: null, candidates: [] });
+          }
+          if (url.includes("/api/discovery/upgrade/od_up_1")) {
+            pollCount += 1;
+            if (pollCount === 1) {
+              return jsonResponse({
+                status: "downloading",
+                selectedCodec: "flac",
+                selectedFilename: "song.flac",
+                transferStatus: "transferring",
+                bytesTransferred: 10_000_000,
+                totalBytes: 20_000_000,
+                progress: 0.5,
+                candidateIndex: 1,
+                candidateCount: 3,
+              });
+            }
+            if (pollCount === 2) {
+              return jsonResponse({
+                status: "downloading",
+                selectedCodec: "flac",
+                selectedFilename: "song.flac",
+                transferStatus: "transferring",
+                bytesTransferred: 16_000_000,
+                totalBytes: 20_000_000,
+                progress: 0.8,
+                candidateIndex: 1,
+                candidateCount: 3,
+              });
+            }
+            return jsonResponse({ error: "upgrade not found" }, 404);
+          }
+          return jsonResponse({}, 404);
+        },
+      });
+
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_up" });
+      const odTrack: Track = {
+        ...sampleTrack,
+        id: "od_up_1" as TrackId,
+        codec: "opus",
+        sizeBytes: 0,
+      };
+      await store.loadOnDemandCandidates(odTrack);
+      expect(store.getSnapshot().onDemand["od_up_1"]?.upgradeStatus).toBe("downloading");
+      expect(store.getSnapshot().onDemand["od_up_1"]?.upgradeProgress).toBe(0.5);
+
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(store.getSnapshot().onDemand["od_up_1"]?.upgradeProgress).toBe(0.8);
+
+      // Next poll gets 404 -> polling stops cleanly and status resets to no_match.
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(store.getSnapshot().onDemand["od_up_1"]?.upgradeStatus).toBe("no_match");
+      const pollsAfter404 = pollCount;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(pollCount).toBe(pollsAfter404);
+      store.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reattaches live On Demand queues via getLiveQueue and preserves paused session on stale remote revision", async () => {
+    const storage = makeMemoryStorage();
+    const trackA: Track = { ...sampleTrack, id: "trk_a" as TrackId, title: "Alpha" };
+
+    storage.setItem(
+      "grace.connection.v1",
+      JSON.stringify({ serverUrl: "https://grace.c-137.me", token: "tok_live" }),
+    );
+    storage.setItem("grace.catalog.v1", JSON.stringify([trackA]));
+    storage.setItem(
+      "grace.playback.v1",
+      JSON.stringify({
+        queueIds: [trackA.id],
+        queueIndex: 0,
+        queueSourceLabel: "On Demand",
+        shuffle: false,
+        repeatMode: "all",
+        lyricsOffsetMs: 0,
+        queueRevision: 12,
+        queueMembershipRevision: 12,
+      }),
+    );
+
+    const setQueueCalls: Array<unknown> = [];
+    const seekToIndexCalls: Array<{ index: number; pos: number; autoPlay: boolean }> = [];
+    const fakeAudio = makeFakeAudio();
+    const liveAudio: GraceAudioHost = {
+      ...fakeAudio.host,
+      setQueue: (...args) => {
+        setQueueCalls.push(args);
+        fakeAudio.host.setQueue(...args);
+      },
+      seekToIndex: (index, pos, autoPlay) => {
+        seekToIndexCalls.push({ index, pos, autoPlay });
+      },
+      getSnapshot: () => ({
+        isPlaying: false,
+        isBuffering: false,
+        positionMs: 1_500,
+        durationMs: 200_000,
+        currentIndex: 0,
+        activeTrackId: "od_live_1",
+        error: null,
+      }),
+      getLiveQueue: () => [
+        {
+          id: "od_live_1",
+          title: "Neon Sky",
+          artist: "Vesper",
+          album: "Single",
+          durationMs: 200_000,
+          streamUrl: "https://grace.c-137.me/api/discovery/youtube/vidLive99/stream",
+          coverUrl: "https://grace.c-137.me/api/discovery/cover?url=abc",
+          authHeader: "Bearer tok_live",
+          replayGainDb: null,
+          replayGainPeak: null,
+          isFavorite: false,
+        },
+        {
+          id: trackA.id,
+          title: trackA.title,
+          artist: trackA.artist,
+          album: trackA.album,
+          durationMs: trackA.durationMs,
+          streamUrl: "https://grace.c-137.me/api/tracks/trk_a/stream",
+          coverUrl: null,
+          authHeader: "Bearer tok_live",
+          replayGainDb: null,
+          replayGainPeak: null,
+          isFavorite: false,
+        },
+      ],
+    };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: liveAudio,
+      fetch: async (url) => {
+        if (url.includes("/api/sync?")) {
+          return jsonResponse({
+            fromCursor: 0,
+            cursor: 1,
+            hasMore: false,
+            upsertedTracks: [trackA],
+            removedTrackIds: [],
+          });
+        }
+        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+        if (url.includes("/api/stats")) {
+          return jsonResponse({
+            trackCount: 1,
+            albumCount: 1,
+            artistCount: 1,
+            memoryCount: 0,
+            syncCursor: 1,
+          });
+        }
+        if (url.includes("/api/queue")) {
+          return jsonResponse({
+            trackIds: [trackA.id],
+            currentIndex: 0,
+            positionMs: 500,
+            isPlaying: false,
+            revision: 12,
+            membershipRevision: 12,
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    // Live queue including od_live_1 must be recovered intact without setQueue.
+    expect(store.getSnapshot().currentTrack?.id).toBe("od_live_1");
+    expect(store.getSnapshot().queue).toHaveLength(2);
+    expect(store.getSnapshot().onDemand["od_live_1"]?.youtubeVideoId).toBe("vidLive99");
+
+    // Syncing with an unchanged remote revision (12 <= 12) must not clobber paused live playback.
+    await store.syncAll();
+    expect(setQueueCalls).toHaveLength(0);
+    expect(store.getSnapshot().currentTrack?.id).toBe("od_live_1");
+
+    // Repeat-all previous at index 0 wraps to last track via seekToIndex without setQueue.
+    store.previous();
+    expect(seekToIndexCalls).toEqual([{ index: 1, pos: 0, autoPlay: true }]);
+    expect(setQueueCalls).toHaveLength(0);
+
+    // Repeat-all next at last track wraps to index 0 via seekToIndex without setQueue.
+    store.next();
+    expect(seekToIndexCalls).toEqual([
+      { index: 1, pos: 0, autoPlay: true },
+      { index: 0, pos: 0, autoPlay: true },
+    ]);
+    expect(setQueueCalls).toHaveLength(0);
+    store.dispose();
+  });
+
+  it("marks upgrade as failed on POST error and clears stale retry metadata", async () => {
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    let failStart = true;
+
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      fetch: async (url) => {
+        if (url.includes("/api/discovery/upgrade") && !url.includes("/od_retry")) {
+          if (failStart) {
+            return jsonResponse({ error: "unavailable" }, 502);
+          }
+          return jsonResponse({
+            status: "downloading",
+            selectedCodec: "flac",
+            transferStatus: "queued",
+            bytesTransferred: 0,
+            totalBytes: 20_000_000,
+            progress: 0,
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_retry" });
+    const odTrack: Track = {
+      ...sampleTrack,
+      id: "od_retry" as TrackId,
+      codec: "opus",
+      sizeBytes: 0,
+    };
+
+    // Initial retry fails POST -> status must settle to "failed" rather than spinning in "searching".
+    await store.retryOnDemandUpgrade(odTrack);
+    expect(store.getSnapshot().onDemand["od_retry"]?.upgradeStatus).toBe("failed");
+    expect(store.getSnapshot().onDemand["od_retry"]?.upgradeError).toBeTruthy();
+
+    // Subsequent retry succeeds -> stale upgradeError must be cleared.
+    failStart = false;
+    await store.retryOnDemandUpgrade(odTrack);
+    expect(store.getSnapshot().onDemand["od_retry"]?.upgradeStatus).toBe("downloading");
+    expect(store.getSnapshot().onDemand["od_retry"]?.upgradeError).toBeUndefined();
+    store.dispose();
+  });
 });

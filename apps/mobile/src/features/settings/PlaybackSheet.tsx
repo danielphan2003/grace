@@ -381,7 +381,7 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
           icon="cleaning_services"
           title="Clear streaming cache"
           subtitle="Remove buffered audio chunks"
-          detail={cacheCleared ? "Cleared" : "Up to 128 MB"}
+          detail={cacheCleared ? "Cleared" : "Up to 256 MB"}
           onPress={() => {
             triggerHaptic("selection");
             void store.clearStreamCache().then(() => setCacheCleared(true));

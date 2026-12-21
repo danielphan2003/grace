@@ -172,14 +172,17 @@ export function useOfflineReconcileProgress(): OfflineReconcileProgress {
  * and saved YouTube on-demand (`od_*`) tracks without rejecting sizeBytes === 0,
  * and continues past single-track failures instead of aborting the batch.
  */
-export async function reconcileOfflinePolicy(policy: OfflinePolicyId): Promise<void> {
+export async function reconcileOfflinePolicy(
+  policy: OfflinePolicyId,
+  storeOverride?: GraceClientStore,
+): Promise<void> {
   const epoch = ++reconcileEpoch;
   if (policy === "custom") {
     setOfflineProgress({ active: false, completed: 0, total: 0, failed: 0, currentTitle: "" });
     return;
   }
 
-  const store = getGraceStore();
+  const store = storeOverride ?? getGraceStore();
   const snap = store.getSnapshot();
   if (!snap.connected) return;
 
@@ -330,6 +333,10 @@ export function getGraceStore(): GraceClientStore {
     createWebSocket: createNitroWebSocket,
   });
 
+  // Publish singleton before subscribing or triggering syncAll() so re-entrant
+  // callers (such as offline policy reconciliation) never recurse into construction.
+  storeInstance = store;
+
   // Apply saved playback speed and native appearance mode on startup.
   graceAudio().setPlaybackSpeed(readStoredSpeed());
   applyAppearanceMode(readStoredAppearance());
@@ -370,7 +377,7 @@ export function getGraceStore(): GraceClientStore {
       const sig = `${policy}|${snap.tracks.length}|${snap.favoriteIds.size}|${snap.recentTrackIds.length}`;
       if (sig !== lastOfflinePolicySig) {
         lastOfflinePolicySig = sig;
-        void reconcileOfflinePolicy(policy);
+        void Promise.resolve().then(() => reconcileOfflinePolicy(policy, store));
       }
     } else {
       lastOfflinePolicySig = "";
@@ -409,12 +416,11 @@ export function getGraceStore(): GraceClientStore {
   if (store.getSnapshot().connected) {
     void store.syncAll().then(() => {
       const policy = readStoredOfflinePolicy();
-      if (policy !== "custom") void reconcileOfflinePolicy(policy);
+      if (policy !== "custom") void reconcileOfflinePolicy(policy, store);
     });
     void store.connectLive();
   }
 
-  storeInstance = store;
   return store;
 }
 

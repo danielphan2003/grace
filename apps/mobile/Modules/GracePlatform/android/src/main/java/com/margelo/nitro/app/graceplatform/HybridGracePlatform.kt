@@ -669,5 +669,10 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       listener.callAndForget()
       return true
     }
+
+    fun clearJsListeners() {
+      urlListener = null
+      backPressListener = null
+    }
   }
 }

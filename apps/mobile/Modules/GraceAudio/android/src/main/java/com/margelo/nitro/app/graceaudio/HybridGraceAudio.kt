@@ -21,6 +21,9 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
   override fun updateUpcomingQueue(tracks: Array<GraceAudioTrack>, currentIndex: Double) =
     GraceAudioController.updateUpcomingQueue(tracks, currentIndex.toInt())
 
+  override fun seekToIndex(index: Double, positionMs: Double, autoPlay: Boolean) =
+    GraceAudioController.seekToIndex(index.toInt(), positionMs.toLong(), autoPlay)
+
   override fun play() = GraceAudioController.play()
 
   override fun pause() = GraceAudioController.pause()
@@ -48,6 +51,8 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
   override fun clearStreamCache(): Promise<Unit> = GraceAudioController.clearStreamCache()
 
   override fun getState(): GraceAudioState = GraceAudioController.currentState()
+
+  override fun getLiveQueue(): Array<GraceAudioTrack> = GraceAudioController.getLiveQueue()
 
   override fun setStateListener(listener: Callback<(state: GraceAudioState) -> Unit>?) =
     GraceAudioController.setStateListener(listener)

@@ -69,6 +69,7 @@ export interface GraceAudioHost {
     tracks: ReadonlyArray<GraceAudioTrackRef>,
     currentIndex: number,
   ) => void;
+  readonly seekToIndex?: (index: number, positionMs: number, autoPlay: boolean) => void;
   readonly play: () => void;
   readonly pause: () => void;
   readonly seek: (positionMs: number) => void;
@@ -81,6 +82,7 @@ export interface GraceAudioHost {
   readonly clearStreamCache?: () => Promise<void>;
   readonly clearAuth?: () => void;
   readonly getSnapshot: () => GraceAudioSnapshot;
+  readonly getLiveQueue?: () => ReadonlyArray<GraceAudioTrackRef>;
   readonly subscribe: (listener: (snapshot: GraceAudioSnapshot) => void) => () => void;
   readonly subscribeRemoteCommand?: (
     listener: (command: "next" | "previous" | "toggleFavorite") => void,

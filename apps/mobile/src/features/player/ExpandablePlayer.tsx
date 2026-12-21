@@ -13,16 +13,17 @@ import {
   View,
 } from "nitro-ui-renderer";
 import type { PlayerTab } from "../../navigation/routes.ts";
+import { useAppPrefs } from "../../state/appPrefs.tsx";
 import {
   getGraceStore,
   useActiveBlurredCover,
-  useGraceClock,
   useGraceState,
   useSleepTimer,
 } from "../../state/graceStore.ts";
 import { FavoriteHeartButton } from "../../ui/FavoriteHeartButton.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
+import { M3MiniProgress } from "../../ui/M3MiniProgress.tsx";
 import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import {
@@ -46,7 +47,6 @@ import {
   computeCoverSize,
   computeHeroTransform,
   computeMiniExpandProgress,
-  computeProgressFraction,
   createGestureVelocityTracker,
   describeRepeatMode,
   formatCodecBadge,
@@ -73,41 +73,34 @@ const HERO_SPRING = { duration: 0.4, dampingRatio: 0.9 } as const;
 const SWIPE_COMMIT_SPRING = { duration: 0.32, dampingRatio: 0.92 } as const;
 const SWIPE_SNAP_SPRING = { duration: 0.28, dampingRatio: 0.86 } as const;
 
-function MiniProgressOverlay(props: { readonly durationMs: number }) {
+function MiniProgressOverlay(props: {
+  readonly trackId: string;
+  readonly positionMs: number;
+  readonly durationMs: number;
+  readonly isPlaying: boolean;
+  readonly playbackSpeed: number;
+  readonly active: boolean;
+}) {
   const theme = useTheme();
-  const clock = useGraceClock("timeline");
-  const progress = computeProgressFraction(clock.positionMs, props.durationMs);
-  if (progress <= 0) return null;
-  const progressPercent = `${Math.round(progress * 1000) / 10}%` as `${number}%`;
+  if (props.durationMs <= 0) return null;
   return (
-    <>
-      <View
-        isUserInteractionEnabled={false}
-        layout={{
-          position: "absolute",
-          top: 0,
-          bottom: 0,
-          left: 0,
-          width: progressPercent,
-        }}
-        style={{
-          background: colorWithAlpha(theme.primary, theme.dark ? 0.19 : 0.15),
-        }}
-      />
-      <View
-        isUserInteractionEnabled={false}
-        layout={{
-          position: "absolute",
-          bottom: 0,
-          left: 0,
-          height: 2,
-          width: progressPercent,
-        }}
-        style={{
-          background: colorWithAlpha(theme.primary, theme.dark ? 0.78 : 0.72),
-        }}
-      />
-    </>
+    <M3MiniProgress
+      trackId={props.trackId}
+      positionMs={props.positionMs}
+      durationMs={props.durationMs}
+      isPlaying={props.isPlaying}
+      playbackSpeed={props.playbackSpeed}
+      active={props.active}
+      fillColor={colorWithAlpha(theme.primary, theme.dark ? 0.19 : 0.15)}
+      barColor={colorWithAlpha(theme.primary, theme.dark ? 0.78 : 0.72)}
+      layout={{
+        position: "absolute",
+        top: 0,
+        bottom: 0,
+        left: 0,
+        right: 0,
+      }}
+    />
   );
 }
 
@@ -137,6 +130,7 @@ interface PlayerGeometry {
 export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const store = getGraceStore();
   const state = useGraceState();
+  const { speed } = useAppPrefs();
   const sleepMinutes = useSleepTimer();
   const theme = useTheme();
   const insets = useSafeAreaInsets();
@@ -854,13 +848,15 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const prevCoverUrl = adjacent.prevTrack ? store.getTrackCoverUrl(adjacent.prevTrack, 1024) : null;
   const nextCoverUrl = adjacent.nextTrack ? store.getTrackCoverUrl(adjacent.nextTrack, 1024) : null;
   const durationMs = state.audio.durationMs > 0 ? state.audio.durationMs : track.durationMs;
-  const isFavorite = state.favoriteIds.has(track.id);
-  const isPinned = state.pinnedTrackIds.has(track.id);
   const onDemandEntry = state.onDemand[track.id];
   const isOnDemand = isOnDemandTrackId(track.id) || onDemandEntry !== undefined;
+  const isFavorite =
+    state.favoriteIds.has(track.id) ||
+    (onDemandEntry?.upgradedTrack ? state.favoriteIds.has(onDemandEntry.upgradedTrack.id) : false);
+  const isPinned = state.pinnedTrackIds.has(track.id);
   const codecBadge = isOnDemand
     ? onDemandEntry?.upgradeStatus === "ready" && onDemandEntry.upgradeCodec
-      ? `${onDemandEntry.upgradeCodec.toUpperCase()} · Source`
+      ? `YouTube · ${onDemandEntry.upgradeCodec.toUpperCase()} ready`
       : onDemandEntry?.upgradeStatus === "downloading" ||
           onDemandEntry?.upgradeStatus === "importing"
         ? "YouTube · Upgrading"
@@ -1457,7 +1453,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           borderColor: colorWithAlpha("#FFFFFF", theme.dark ? 0.22 : 0.72),
         }}
       >
-        <MiniProgressOverlay durationMs={durationMs} />
+        <MiniProgressOverlay
+          trackId={track.id}
+          positionMs={state.audio.positionMs}
+          durationMs={durationMs}
+          isPlaying={state.audio.isPlaying}
+          playbackSpeed={speed}
+          active={!expanded && !props.miniHidden}
+        />
 
         <View
           layout={{

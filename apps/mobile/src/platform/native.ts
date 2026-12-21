@@ -123,6 +123,22 @@ function toNativeTrack(track: GraceAudioTrackRef): GraceAudioTrack {
   };
 }
 
+function fromNativeTrack(track: GraceAudioTrack): GraceAudioTrackRef {
+  return {
+    id: track.id,
+    title: track.title,
+    artist: track.artist,
+    album: track.album,
+    durationMs: track.durationMs,
+    streamUrl: track.streamUrl,
+    coverUrl: track.coverUrl.length > 0 ? track.coverUrl : null,
+    authHeader: track.authHeader.length > 0 ? track.authHeader : null,
+    replayGainDb: track.replayGainDb <= -500 ? null : track.replayGainDb,
+    replayGainPeak: track.replayGainPeak > 0 ? track.replayGainPeak : null,
+    isFavorite: track.isFavorite,
+  };
+}
+
 export function createNativeAudioHost(): GraceAudioHost {
   const native = graceAudio();
   const stateListeners = new Set<(snapshot: GraceAudioSnapshot) => void>();
@@ -146,6 +162,9 @@ export function createNativeAudioHost(): GraceAudioHost {
     updateUpcomingQueue: (tracks, currentIndex) => {
       native.updateUpcomingQueue(tracks.map(toNativeTrack), currentIndex);
     },
+    seekToIndex: (index, positionMs, autoPlay) => {
+      native.seekToIndex(index, positionMs, autoPlay);
+    },
     play: () => native.play(),
     pause: () => native.pause(),
     seek: (positionMs) => native.seek(positionMs),
@@ -158,6 +177,7 @@ export function createNativeAudioHost(): GraceAudioHost {
     clearStreamCache: () => native.clearStreamCache(),
     clearAuth: () => native.clearAuth(),
     getSnapshot: () => toAudioSnapshot(native.getState()),
+    getLiveQueue: () => native.getLiveQueue().map(fromNativeTrack),
     subscribe: (listener) => {
       stateListeners.add(listener);
       return () => {

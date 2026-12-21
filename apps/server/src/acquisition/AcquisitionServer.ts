@@ -1526,6 +1526,34 @@ const server = NodeHttp.createServer(async (request, response) => {
       return;
     }
 
+    if (request.method === "GET" && url.pathname === "/soulseek/transfers") {
+      const upstream = await soulseek("/api/v0/transfers");
+      const payload: unknown = await upstream.json();
+      const items = Array.isArray(payload)
+        ? payload
+        : typeof payload === "object" &&
+            payload !== null &&
+            Array.isArray((payload as { transfers?: unknown }).transfers)
+          ? (payload as { transfers: ReadonlyArray<unknown> }).transfers
+          : [];
+      const readablePeers = new Set<string>();
+      for (const entry of items) {
+        if (typeof entry !== "object" || entry === null) continue;
+        const record = entry as { status?: unknown; peer_username?: unknown };
+        const status = typeof record.status === "string" ? record.status.toLowerCase() : "";
+        if (
+          (status === "succeeded" || status === "completed" || status === "complete") &&
+          typeof record.peer_username === "string" &&
+          !readablePeers.has(record.peer_username)
+        ) {
+          readablePeers.add(record.peer_username);
+          await makePeerDownloadsReadable(record.peer_username);
+        }
+      }
+      json(response, payload, upstream.status);
+      return;
+    }
+
     if (request.method === "POST" && url.pathname === "/soulseek/transfers") {
       const body = (await readJsonBody(request)) as {
         peerUsername?: unknown;
@@ -1551,6 +1579,15 @@ const server = NodeHttp.createServer(async (request, response) => {
         }),
       });
       const payload: unknown = await upstream.json();
+      if (typeof payload === "object" && payload !== null) {
+        const record = payload as { status?: unknown; peer_username?: unknown };
+        const status = typeof record.status === "string" ? record.status.toLowerCase() : "";
+        const peerName =
+          typeof record.peer_username === "string" ? record.peer_username : body.peerUsername;
+        if (status === "succeeded" || status === "completed" || status === "complete") {
+          await makePeerDownloadsReadable(peerName);
+        }
+      }
       json(response, payload, upstream.status);
       return;
     }

@@ -42,13 +42,14 @@ import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.navigation.AndroidNavigationChrome
 import com.margelo.nitro.renderer.AndroidHost
+import java.lang.ref.WeakReference
 import org.json.JSONObject
 
 class HybridGraceUIKit : HybridGraceUIKitSpec() {
   private val mainHandler = Handler(Looper.getMainLooper())
   private var backGestureEnabled = false
   private var backGestureListener: Callback<(phase: String, progress: Double) -> Unit>? = null
-  private var registeredBackActivityHash: Int = 0
+  private var registeredBackActivityRef: WeakReference<ComponentActivity>? = null
   private val backCallback = object : OnBackPressedCallback(false) {
     override fun handleOnBackProgressed(backEvent: BackEventCompat) {
       backGestureListener?.callAndForget("progress", backEvent.progress.toDouble())
@@ -61,6 +62,18 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
     override fun handleOnBackCancelled() {
       backGestureListener?.callAndForget("cancel", 0.0)
     }
+  }
+
+  private fun syncBackCallbackRegistration() {
+    val activity = runCatching { AndroidHost.activity as? ComponentActivity }.getOrNull() ?: return
+    if (activity.isDestroyed || activity.isFinishing) return
+    val current = registeredBackActivityRef?.get()
+    if (current !== activity) {
+      backCallback.remove()
+      activity.onBackPressedDispatcher.addCallback(activity, backCallback)
+      registeredBackActivityRef = WeakReference(activity)
+    }
+    backCallback.isEnabled = backGestureEnabled && backGestureListener != null
   }
 
   override fun setAndroidNavigationStyle(configJson: String) {
@@ -172,15 +185,15 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
   ) {
     backGestureEnabled = enabled
     backGestureListener = onEvent
+    GraceUIKitHelpers.setBackGestureRegistrar(
+      if (enabled && onEvent != null) {
+        { syncBackCallbackRegistration() }
+      } else {
+        null
+      },
+    )
     mainHandler.post {
-      val activity = runCatching { AndroidHost.activity as? ComponentActivity }.getOrNull() ?: return@post
-      val hash = System.identityHashCode(activity)
-      if (registeredBackActivityHash != hash) {
-        backCallback.remove()
-        activity.onBackPressedDispatcher.addCallback(activity, backCallback)
-        registeredBackActivityHash = hash
-      }
-      backCallback.isEnabled = backGestureEnabled && backGestureListener != null
+      syncBackCallbackRegistration()
     }
   }
 
@@ -192,9 +205,17 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
     mainHandler.post {
       val activity = runCatching { AndroidHost.activity }.getOrNull() ?: return@post
       if (activity.isFinishing || activity.isDestroyed) return@post
-      val ctx = GraceUIKitHelpers.themedContext()
+      val ctx = GraceUIKitHelpers.themedContext(activity)
       val sheetThemeId = ctx.resources.getIdentifier("GraceBottomSheetDialogTheme", "style", ctx.packageName)
       val dialog = if (sheetThemeId != 0) BottomSheetDialog(ctx, sheetThemeId) else BottomSheetDialog(ctx)
+      var pendingSelect: Callback<(id: String) -> Unit>? = onSelect
+      GraceUIKitHelpers.registerMenuDialog(dialog) {
+        pendingSelect = null
+      }
+      dialog.setOnDismissListener {
+        pendingSelect = null
+        GraceUIKitHelpers.unregisterMenuDialog(dialog)
+      }
       dialog.dismissWithAnimation = true
       dialog.window?.let { window ->
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -359,8 +380,10 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
           alpha = if (item.disabled) 0.38f else 1f
           if (!item.disabled) {
             setOnClickListener {
+              val callback = pendingSelect
+              pendingSelect = null
               dialog.dismiss()
-              onSelect.callAndForget(item.id)
+              callback?.callAndForget(item.id)
             }
           }
         }

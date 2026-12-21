@@ -45,6 +45,12 @@ export interface OnDemandUpgradeJobResponse {
   readonly status: OnDemandUpgradeStatus;
   readonly codec?: string;
   readonly filename?: string;
+  readonly transferStatus?: string;
+  readonly bytesTransferred?: number;
+  readonly totalBytes?: number;
+  readonly progress?: number;
+  readonly candidateIndex?: number;
+  readonly candidateCount?: number;
   readonly track?: Track;
   readonly error?: string;
 }
@@ -584,8 +590,10 @@ export class GraceApiClient {
     return this.parseUpgradeJob(raw);
   }
 
-  async getOnDemandUpgradeStatus(trackId: string): Promise<OnDemandUpgradeJobResponse> {
-    const raw = await this.requestJson(`/api/discovery/upgrade/${encodeURIComponent(trackId)}`);
+  async getOnDemandUpgradeStatus(trackId: string): Promise<OnDemandUpgradeJobResponse | null> {
+    const res = await this.request(`/api/discovery/upgrade/${encodeURIComponent(trackId)}`);
+    if (res.status === 404) return null;
+    const raw = await parseJsonBody(res, "Upgrade status fetch failed");
     return this.parseUpgradeJob(raw);
   }
 
@@ -610,10 +618,43 @@ export class GraceApiClient {
       : isNonEmptyString(raw.filename)
         ? raw.filename
         : undefined;
+    const transferStatus = isNonEmptyString(raw.transferStatus) ? raw.transferStatus : undefined;
+    const bytesTransferred =
+      typeof raw.bytesTransferred === "number" &&
+      Number.isFinite(raw.bytesTransferred) &&
+      raw.bytesTransferred >= 0
+        ? Math.round(raw.bytesTransferred)
+        : undefined;
+    const totalBytes =
+      typeof raw.totalBytes === "number" && Number.isFinite(raw.totalBytes) && raw.totalBytes > 0
+        ? Math.round(raw.totalBytes)
+        : undefined;
+    const progress =
+      typeof raw.progress === "number" && Number.isFinite(raw.progress)
+        ? Math.max(0, Math.min(1, raw.progress))
+        : undefined;
+    const candidateIndex =
+      typeof raw.candidateIndex === "number" &&
+      Number.isInteger(raw.candidateIndex) &&
+      raw.candidateIndex > 0
+        ? raw.candidateIndex
+        : undefined;
+    const candidateCount =
+      typeof raw.candidateCount === "number" &&
+      Number.isInteger(raw.candidateCount) &&
+      raw.candidateCount > 0
+        ? raw.candidateCount
+        : undefined;
     return {
       status: parseUpgradeStatus(raw.status),
       ...(codec !== undefined ? { codec } : {}),
       ...(filename !== undefined ? { filename } : {}),
+      ...(transferStatus !== undefined ? { transferStatus } : {}),
+      ...(bytesTransferred !== undefined ? { bytesTransferred } : {}),
+      ...(totalBytes !== undefined ? { totalBytes } : {}),
+      ...(progress !== undefined ? { progress } : {}),
+      ...(candidateIndex !== undefined ? { candidateIndex } : {}),
+      ...(candidateCount !== undefined ? { candidateCount } : {}),
       ...(track ? { track } : {}),
       ...(isNonEmptyString(raw.error) ? { error: raw.error } : {}),
     };

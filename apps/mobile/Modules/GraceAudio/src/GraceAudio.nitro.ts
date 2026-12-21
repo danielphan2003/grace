@@ -37,6 +37,7 @@ export declare class GraceAudio extends HybridObject {
     autoPlay: boolean,
   ): void;
   updateUpcomingQueue(tracks: GraceAudioTrack[], currentIndex: number): void;
+  seekToIndex(index: number, positionMs: number, autoPlay: boolean): void;
   play(): void;
   pause(): void;
   seek(positionMs: number): void;
@@ -50,6 +51,7 @@ export declare class GraceAudio extends HybridObject {
   prewarmUrl(url: string, authHeader: string): void;
   clearStreamCache(): Promise<void>;
   getState(): GraceAudioState;
+  getLiveQueue(): GraceAudioTrack[];
   setStateListener(listener?: (state: GraceAudioState) => void): void;
   setRemoteCommandListener(listener?: (command: string) => void): void;
 }

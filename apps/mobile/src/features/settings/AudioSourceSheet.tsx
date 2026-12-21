@@ -1,3 +1,5 @@
+import { useEffect } from "react";
+import type { OnDemandEntry } from "@grace/client-runtime";
 import type { TrackId } from "@grace/contracts";
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
@@ -14,12 +16,19 @@ import { useTheme } from "../../ui/theme.ts";
 import { triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
 
-function describeUpgradeStatus(
-  status: string,
-  codec?: string,
-  filename?: string,
-  error?: string,
-): { readonly title: string; readonly subtitle: string; readonly active: boolean } {
+function formatMegabytes(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function describeUpgradeStatus(entry: OnDemandEntry | undefined): {
+  readonly title: string;
+  readonly subtitle: string;
+  readonly active: boolean;
+} {
+  const status = entry?.upgradeStatus ?? "no_match";
+  const codec = entry?.upgradeCodec;
+  const filename = entry?.upgradeFilename;
+  const error = entry?.upgradeError;
   switch (status) {
     case "searching":
       return {
@@ -27,12 +36,39 @@ function describeUpgradeStatus(
         subtitle: "Looking for a lossless FLAC copy",
         active: true,
       };
-    case "downloading":
+    case "downloading": {
+      const attemptLabel =
+        entry?.upgradeAttempt && entry?.upgradeTotalAttempts && entry.upgradeTotalAttempts > 1
+          ? `Peer ${entry.upgradeAttempt}/${entry.upgradeTotalAttempts}`
+          : "";
+      const transferBytes = entry?.upgradeBytesTransferred ?? 0;
+      const totalBytes = entry?.upgradeTotalBytes;
+      const pct =
+        entry?.upgradeProgress !== undefined && transferBytes > 0
+          ? `${Math.round(entry.upgradeProgress * 100)}%`
+          : "";
+      let progressText = "";
+      if (transferBytes > 0 && totalBytes) {
+        progressText = `${formatMegabytes(transferBytes)} / ${formatMegabytes(totalBytes)} (${pct})`;
+      } else if (transferBytes > 0) {
+        progressText = `${formatMegabytes(transferBytes)} downloaded`;
+      } else if (entry?.upgradeTransferStatus) {
+        const s = entry.upgradeTransferStatus.toLowerCase();
+        progressText = s.includes("queue")
+          ? "Waiting in peer queue"
+          : `Status: ${entry.upgradeTransferStatus}`;
+      }
+      const title = pct ? `Downloading lossless · ${pct}` : "Downloading lossless";
+      const detailParts = [
+        attemptLabel,
+        progressText || filename || "Transferring audio from Soulseek",
+      ].filter(Boolean);
       return {
-        title: "Downloading lossless",
-        subtitle: filename || "Transferring audio from Soulseek",
+        title,
+        subtitle: detailParts.join(" · "),
         active: true,
       };
+    }
     case "importing":
       return {
         title: "Importing into library",
@@ -79,12 +115,14 @@ export function AudioSourceSheet(props: {
   const activeVideoId =
     entry?.youtubeVideoId ?? (props.trackId.startsWith("yt_") ? props.trackId.slice(3) : undefined);
 
-  const upgradeInfo = describeUpgradeStatus(
-    entry?.upgradeStatus ?? "no_match",
-    entry?.upgradeCodec,
-    entry?.upgradeFilename,
-    entry?.upgradeError,
-  );
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- fetches current server upgrade progress and resumes polling when sheet opens
+  useEffect(() => {
+    if (track) {
+      void store.loadOnDemandCandidates(track);
+    }
+  }, [store, track?.id]);
+
+  const upgradeInfo = describeUpgradeStatus(entry);
   const canRetryUpgrade = track !== null && !upgradeInfo.active && entry?.upgradeStatus !== "ready";
 
   const candidates = entry?.youtubeCandidates ?? [];

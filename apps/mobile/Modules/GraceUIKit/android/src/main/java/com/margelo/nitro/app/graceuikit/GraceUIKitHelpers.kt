@@ -1,5 +1,6 @@
 package com.margelo.nitro.app.graceuikit
 
+import android.app.Dialog
 import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -61,13 +62,52 @@ object GraceUIKitHelpers {
 
   private val listeners = CopyOnWriteArrayList<WeakReference<ThemeRefreshable>>()
   @Volatile private var jsAppearanceListener: Callback<(dark: Boolean) -> Unit>? = null
+  @Volatile private var backGestureRegistrar: (() -> Unit)? = null
+  @Volatile private var activeMenuDialog: WeakReference<Dialog>? = null
+  @Volatile private var clearActiveMenuCallback: (() -> Unit)? = null
 
   fun initContext(context: Context) {
     appContext = context.applicationContext
   }
 
+  fun setBackGestureRegistrar(registrar: (() -> Unit)?) {
+    backGestureRegistrar = registrar
+  }
+
+  fun onActivityStarted() {
+    mainHandler.post {
+      backGestureRegistrar?.invoke()
+    }
+  }
+
+  fun registerMenuDialog(dialog: Dialog, onClearCallback: () -> Unit) {
+    val previous = activeMenuDialog?.get()
+    clearActiveMenuCallback?.invoke()
+    if (previous != null && previous !== dialog && previous.isShowing) {
+      runCatching { previous.dismiss() }
+    }
+    activeMenuDialog = WeakReference(dialog)
+    clearActiveMenuCallback = onClearCallback
+  }
+
+  fun unregisterMenuDialog(dialog: Dialog) {
+    if (activeMenuDialog?.get() === dialog) {
+      activeMenuDialog = null
+      clearActiveMenuCallback = null
+    }
+  }
+
   fun clearStaleListeners() {
     listeners.clear()
+    jsAppearanceListener = null
+    backGestureRegistrar = null
+    clearActiveMenuCallback?.invoke()
+    clearActiveMenuCallback = null
+    val dialog = activeMenuDialog?.get()
+    activeMenuDialog = null
+    if (dialog != null && dialog.isShowing) {
+      mainHandler.post { runCatching { dialog.dismiss() } }
+    }
   }
 
   private fun isHostAttached(): Boolean =
@@ -204,22 +244,27 @@ object GraceUIKitHelpers {
     }
   }
 
-  fun themedContext(): Context {
-    val base = runCatching { AndroidHost.activity as Context }.getOrNull()
+  fun themedContext(baseOverride: Context? = null): Context {
+    val base = baseOverride
+      ?: runCatching { AndroidHost.activity as Context }.getOrNull()
       ?: runCatching { AndroidHost.context }.getOrNull()
       ?: checkNotNull(appContext) { "GraceUIKitHelpers context not initialized." }
     val dark = resolvedDark()
     val desiredNight = if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
     val currentNight = base.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
     val themeId = base.resources.getIdentifier("NitroUITheme", "style", base.packageName)
-    if (currentNight == desiredNight && base !is android.app.Application) {
-      return if (themeId != 0) ContextThemeWrapper(base, themeId) else base
+    // Always wrap the Activity/base context via ContextThemeWrapper + applyOverrideConfiguration
+    // instead of base.createConfigurationContext(cfg), which strips the Activity window token
+    // and crashes BottomSheetDialog/Modal windows with BadTokenException when app Appearance
+    // disagrees with the OS theme.
+    val wrapper = ContextThemeWrapper(base, themeId)
+    if (currentNight != desiredNight) {
+      val cfg = Configuration(base.resources.configuration).apply {
+        uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or desiredNight
+      }
+      wrapper.applyOverrideConfiguration(cfg)
     }
-    val cfg = Configuration(base.resources.configuration).apply {
-      uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or desiredNight
-    }
-    val themedBase = base.createConfigurationContext(cfg)
-    return if (themeId != 0) ContextThemeWrapper(themedBase, themeId) else themedBase
+    return wrapper
   }
 
   fun dp(context: Context, value: Float): Int =

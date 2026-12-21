@@ -134,6 +134,12 @@ export interface OnDemandEntry {
   readonly upgradeStatus: OnDemandUpgradeStatus;
   readonly upgradeCodec?: string;
   readonly upgradeFilename?: string;
+  readonly upgradeTransferStatus?: string;
+  readonly upgradeBytesTransferred?: number;
+  readonly upgradeTotalBytes?: number;
+  readonly upgradeProgress?: number;
+  readonly upgradeAttempt?: number;
+  readonly upgradeTotalAttempts?: number;
   readonly upgradedTrack?: Track;
   readonly upgradeError?: string;
 }

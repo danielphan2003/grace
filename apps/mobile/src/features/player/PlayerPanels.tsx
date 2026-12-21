@@ -9,6 +9,7 @@ import {
   Text,
   View,
 } from "nitro-ui-renderer";
+import { useAppPrefs } from "../../state/appPrefs.tsx";
 import { getGraceStore, useGraceClock, useGraceState } from "../../state/graceStore.ts";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
@@ -31,6 +32,7 @@ function lyricWordGap(previous: LyricWord, next: LyricWord): string {
 export function PlayerSeekBar(props: {
   readonly trackId: string;
   readonly durationMs: number;
+  readonly isPlaying: boolean;
   readonly codecBadge: string;
   readonly onCodecPress?: () => void;
   readonly error: string | null;
@@ -38,16 +40,30 @@ export function PlayerSeekBar(props: {
 }) {
   const store = getGraceStore();
   const theme = useTheme();
+  const { seekbarStyle } = useAppPrefs();
   const clock = useGraceClock("timeline");
-  const [scrubMs, setScrubMs] = useState<number | null>(null);
-  const [pendingSeekMs, setPendingSeekMs] = useState<number | null>(null);
+  const [showRemaining, setShowRemaining] = useState(false);
+  const [seekState, setSeekState] = useState<{
+    readonly trackId: string;
+    readonly scrubMs: number | null;
+    readonly pendingSeekMs: number | null;
+  }>({
+    trackId: props.trackId,
+    scrubMs: null,
+    pendingSeekMs: null,
+  });
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const sameTrack = seekState.trackId === props.trackId;
+  const scrubMs = sameTrack ? seekState.scrubMs : null;
+  const pendingSeekMs = sameTrack ? seekState.pendingSeekMs : null;
 
   const settledSeek = pendingSeekMs !== null && Math.abs(clock.positionMs - pendingSeekMs) <= 1_500;
   const effectivePosMs =
     scrubMs ?? (pendingSeekMs !== null && !settledSeek ? pendingSeekMs : clock.positionMs);
   const knownDuration = props.durationMs > 0;
   const safeDuration = Math.max(1, props.durationMs);
+  const remainingMs = Math.max(0, props.durationMs - effectivePosMs);
 
   return (
     <View layout={{ width: "100%", gap: 4 }}>
@@ -65,7 +81,7 @@ export function PlayerSeekBar(props: {
         min={0}
         max={safeDuration}
         enabled={knownDuration}
-        valueFormat={`waveform:${props.trackId}:${props.durationMs}`}
+        valueFormat={`seekbar:${seekbarStyle}:${props.isPlaying ? "playing" : "paused"}`}
         contentDescription="Playback position"
         onChangeStart={() => {
           if (holdTimerRef.current !== null) {
@@ -74,19 +90,22 @@ export function PlayerSeekBar(props: {
           }
           props.onScrubActiveChange?.(true);
         }}
-        onValueChange={(val) => setScrubMs(val)}
+        onValueChange={(val) =>
+          setSeekState({ trackId: props.trackId, scrubMs: val, pendingSeekMs: null })
+        }
         onChangeFinished={(val) => {
           props.onScrubActiveChange?.(false);
-          setScrubMs(null);
-          setPendingSeekMs(val);
+          setSeekState({ trackId: props.trackId, scrubMs: null, pendingSeekMs: val });
           if (holdTimerRef.current !== null) clearTimeout(holdTimerRef.current);
           holdTimerRef.current = setTimeout(() => {
-            setPendingSeekMs(null);
+            setSeekState((prev) =>
+              prev.trackId === props.trackId ? { ...prev, pendingSeekMs: null } : prev,
+            );
             holdTimerRef.current = null;
           }, 900);
           store.seek(val);
         }}
-        layout={{ width: "100%", height: 48 }}
+        layout={{ width: "100%", height: 44 }}
       />
 
       <View
@@ -145,9 +164,28 @@ export function PlayerSeekBar(props: {
             </View>
           )
         ) : null}
-        <Text fontSize={12} fontWeight="medium" color={theme.muted}>
-          {knownDuration ? formatClock(props.durationMs) : "--:--"}
-        </Text>
+        <Pressable
+          disabled={!knownDuration}
+          onPress={() => {
+            triggerHaptic("selection");
+            setShowRemaining((prev) => !prev);
+          }}
+          layout={{
+            minHeight: 32,
+            paddingHorizontal: 6,
+            justifyContent: "center",
+            alignItems: "flex-end",
+          }}
+          style={{ cornerRadius: 8 }}
+        >
+          <Text fontSize={12} fontWeight="medium" color={theme.muted}>
+            {knownDuration
+              ? showRemaining
+                ? `-${formatClock(remainingMs)}`
+                : formatClock(props.durationMs)
+              : "--:--"}
+          </Text>
+        </Pressable>
       </View>
     </View>
   );

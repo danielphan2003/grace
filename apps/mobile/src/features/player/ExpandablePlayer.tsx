@@ -24,6 +24,7 @@ import { FavoriteHeartButton } from "../../ui/FavoriteHeartButton.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
 import { M3MiniProgress } from "../../ui/M3MiniProgress.tsx";
+import { M3TransportControls } from "../../ui/M3TransportControls.tsx";
 import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import {
@@ -39,6 +40,7 @@ import {
   areAnimatorsEnabled,
   setBackGestureHandler,
   showNativeMenu,
+  startNativeSpring,
   triggerHaptic,
 } from "../../ui/uikit.ts";
 import { buildTrackMenuActions } from "../library/libraryList.logic.ts";
@@ -47,13 +49,16 @@ import {
   computeCoverSize,
   computeHeroTransform,
   computeMiniExpandProgress,
+  computeSheetMorphFrame,
   createGestureVelocityTracker,
   describeRepeatMode,
+  formatClock,
   formatCodecBadge,
   type HeroSlotRect,
   resolveAdjacentQueueTracks,
   resolveCoverHorizontalCommit,
   resolveCoverHorizontalOffset,
+  resolveEffectiveArtworkStyle,
   resolveExpansionSettle,
   resolveMiniHorizontalCommit,
   resolveMiniHorizontalOffset,
@@ -68,8 +73,9 @@ const MINI_THUMB_SIZE = 50;
 const MINI_THUMB_PAD_LEFT = 8;
 const MINI_THUMB_PAD_TOP = 7;
 const PEEK_GAP = 20;
+const TAP_SEEK_STEP_SEC = 10;
+const TAP_SEEK_DISMISS_MS = 1200;
 
-const HERO_SPRING = { duration: 0.4, dampingRatio: 0.9 } as const;
 const SWIPE_COMMIT_SPRING = { duration: 0.32, dampingRatio: 0.92 } as const;
 const SWIPE_SNAP_SPRING = { duration: 0.28, dampingRatio: 0.86 } as const;
 
@@ -130,7 +136,7 @@ interface PlayerGeometry {
 export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const store = getGraceStore();
   const state = useGraceState();
-  const { speed } = useAppPrefs();
+  const { speed, artworkStyle, tapArtworkSideToSeek } = useAppPrefs();
   const sleepMinutes = useSleepTimer();
   const theme = useTheme();
   const insets = useSafeAreaInsets();
@@ -139,9 +145,15 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   const [expanded, setExpanded] = useState(false);
   const [tab, setTab] = useState<PlayerTab>("cover");
+  const [sessionSalt] = useState(() => Date.now() & 0x7fffffff);
+  const [tapSeekFeedback, setTapSeekFeedback] = useState<{
+    readonly deltaSec: number;
+    readonly targetMs: number;
+  } | null>(null);
 
   const overlayRootRef = useRef<NativeViewHandle | null>(null);
   const expandedBgRef = useRef<NativeViewHandle | null>(null);
+  const immersiveArtRef = useRef<NativeViewHandle | null>(null);
   const expandedChromeRef = useRef<NativeViewHandle | null>(null);
   const miniPillRef = useRef<NativeViewHandle | null>(null);
   const heroArtStageRef = useRef<NativeViewHandle | null>(null);
@@ -158,12 +170,20 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const scrubActiveRef = useRef(false);
   const suppressMiniTapRef = useRef(false);
   const suppressTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const activeAnimatorRef = useRef<Animator | null>(null);
+  const suppressCoverTapRef = useRef(false);
+  const suppressCoverTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tapSeekTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tapSeekAccumRef = useRef<{ deltaSec: number; targetMs: number } | null>(null);
+  const stopSpringRef = useRef<(() => void) | null>(null);
   const coverAnimatorRef = useRef<Animator | null>(null);
-  const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const peekHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const track = state.currentTrack;
+  const durationMs = track
+    ? state.audio.durationMs > 0
+      ? state.audio.durationMs
+      : track.durationMs
+    : 0;
   const adjacent = useMemo(
     () => resolveAdjacentQueueTracks(state.queue, state.queueIndex, state.repeatMode),
     [state.queue, state.queueIndex, state.repeatMode],
@@ -205,8 +225,19 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     };
   }, [windowSize.width, windowSize.height, insets.top, insets.bottom]);
 
+  const effectiveArtworkStyle = resolveEffectiveArtworkStyle(
+    artworkStyle,
+    track?.id ?? "",
+    sessionSalt,
+  );
+  const isImmersive =
+    effectiveArtworkStyle === "immersive" && tab === "cover" && !geom.isUltraShort;
+
   const opaqueCallbackRef = useRef(props.onOpaqueCoverChange);
   const geomRef = useRef(geom);
+  const isImmersiveRef = useRef(isImmersive);
+  const tapSeekEnabledRef = useRef(tapArtworkSideToSeek);
+  const durationMsRef = useRef(durationMs);
   const queueNavRef = useRef({
     canNext,
     canPrevious,
@@ -220,6 +251,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     geomRef.current = geom;
     expandedRef.current = expanded;
     tabRef.current = tab;
+    isImmersiveRef.current = isImmersive;
+    tapSeekEnabledRef.current = tapArtworkSideToSeek;
+    durationMsRef.current = durationMs;
     queueNavRef.current = {
       canNext,
       canPrevious,
@@ -228,14 +262,19 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     };
   });
 
-  const stopExpansionAnimator = useCallback(() => {
-    if (settleTimerRef.current !== null) {
-      clearTimeout(settleTimerRef.current);
-      settleTimerRef.current = null;
+  const clearTapSeekFeedback = useCallback(() => {
+    if (tapSeekTimerRef.current !== null) {
+      clearTimeout(tapSeekTimerRef.current);
+      tapSeekTimerRef.current = null;
     }
-    if (activeAnimatorRef.current !== null) {
-      activeAnimatorRef.current.stopAnimation(true);
-      activeAnimatorRef.current = null;
+    tapSeekAccumRef.current = null;
+    setTapSeekFeedback(null);
+  }, []);
+
+  const stopExpansionAnimator = useCallback(() => {
+    if (stopSpringRef.current !== null) {
+      stopSpringRef.current();
+      stopSpringRef.current = null;
     }
   }, []);
 
@@ -267,25 +306,24 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   const applyProgress = useCallback((rawProgress: number) => {
     const p = clampUnit(rawProgress);
-    const q = 1 - p;
     const g = geomRef.current;
-    const y = g.miniTop * q;
+    const frame = computeSheetMorphFrame(p, g.miniTop);
     const bg = expandedBgRef.current;
     if (bg) {
-      bg.setTranslation(0, y, 0);
-      bg.cornerRadius = 22 * q;
-      bg.opacity = clampUnit(p * 2.5);
+      bg.setTranslation(0, frame.sheetTop, 0);
+      bg.cornerRadius = frame.sheetCornerRadius;
+      bg.opacity = frame.sheetAlpha;
     }
     const chrome = expandedChromeRef.current;
     if (chrome) {
-      chrome.setTranslation(0, y, 0);
-      chrome.opacity = clampUnit((p - 0.12) / 0.65);
+      chrome.setTranslation(0, frame.sheetTop + frame.contentSlideY, 0);
+      chrome.opacity = frame.contentAlpha;
     }
     const mini = miniPillRef.current;
     if (mini) {
       mini.setTranslation(0, -g.miniTop * p, 0);
-      mini.setScale(1 + ((MINI_INSET * 2) / g.miniWidth) * p, 1, 1);
-      mini.opacity = clampUnit(1 - p * 3.5);
+      mini.setScale(1, 1, 1);
+      mini.opacity = frame.miniAlpha;
     }
     const hero = computeHeroTransform(p, g.miniSlot, g.largeSlot);
     const stage = heroArtStageRef.current;
@@ -293,9 +331,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       stage.setTranslation(hero.translateX, hero.translateY, 0);
       stage.setScale(hero.scale, hero.scale, 1);
     }
-    const frame = heroCoverFrameRef.current;
-    if (frame) {
-      frame.cornerRadius = hero.cornerRadius;
+    const frameView = heroCoverFrameRef.current;
+    if (frameView) {
+      frameView.cornerRadius = hero.cornerRadius;
+      frameView.opacity = isImmersiveRef.current ? clampUnit(1 - (p - 0.1) / 0.45) : 1;
     }
   }, []);
 
@@ -316,19 +355,18 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   );
 
   const animateToExpanded = useCallback(
-    (open: boolean) => {
+    (open: boolean, releaseVelocityY = 0) => {
       stopExpansionAnimator();
       stopCoverAnimator();
       hidePeekCovers();
       targetOpenRef.current = open;
-      progressRef.current = open ? 1 : 0;
 
-      // Reveal underlying screen before starting a collapse morph.
       if (!open) {
+        clearTapSeekFeedback();
         opaqueCallbackRef.current?.(false);
       }
 
-      // Ensure both participating surfaces are visible throughout the morph.
+      // Ensure participating surfaces are visible throughout the morph.
       expandedBgRef.current?.setHidden(false);
       expandedChromeRef.current?.setHidden(false);
       if (!props.miniHidden || !open) {
@@ -343,40 +381,87 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       }
       setExpanded(open);
 
-      const anchorView = expandedBgRef.current ?? heroArtStageRef.current ?? miniPillRef.current;
-      if (!anchorView || !areAnimatorsEnabled()) {
-        applyProgress(open ? 1 : 0);
+      const from = progressRef.current;
+      const to = open ? 1 : 0;
+      const travel = Math.max(1, geomRef.current.miniTop);
+      const initialVelocity = Math.max(-6, Math.min(6, -releaseVelocityY / travel));
+
+      if (
+        !areAnimatorsEnabled() ||
+        (Math.abs(to - from) < 0.001 && Math.abs(initialVelocity) < 0.05)
+      ) {
+        progressRef.current = to;
+        applyProgress(to);
         syncRestingVisibility(open);
         return;
       }
 
-      activeAnimatorRef.current = runSpring(
-        anchorView,
-        () => {
-          applyProgress(open ? 1 : 0);
+      stopSpringRef.current = startNativeSpring({
+        from,
+        to,
+        initialVelocity,
+        stiffness: 420,
+        dampingRatio: 1.0,
+        onFrame: (val) => {
+          const clamped = clampUnit(val);
+          progressRef.current = clamped;
+          applyProgress(clamped);
         },
-        HERO_SPRING,
-      );
-      settleTimerRef.current = setTimeout(() => {
-        settleTimerRef.current = null;
-        activeAnimatorRef.current = null;
-        if (draggingAxisRef.current === null && targetOpenRef.current === open) {
-          syncRestingVisibility(open);
-        }
-      }, 420);
+        onComplete: () => {
+          stopSpringRef.current = null;
+          if (draggingAxisRef.current === null && targetOpenRef.current === open) {
+            progressRef.current = to;
+            applyProgress(to);
+            syncRestingVisibility(open);
+          }
+        },
+      });
     },
     [
       stopExpansionAnimator,
       stopCoverAnimator,
       hidePeekCovers,
+      clearTapSeekFeedback,
       props.miniHidden,
       applyProgress,
       syncRestingVisibility,
     ],
   );
 
+  const triggerTapSideSeek = useCallback(
+    (deltaSec: number) => {
+      if (!expandedRef.current || tabRef.current !== "cover" || !tapSeekEnabledRef.current) return;
+      if (draggingAxisRef.current !== null || suppressCoverTapRef.current) return;
+      const duration = durationMsRef.current;
+      if (duration <= 0) return;
+
+      const baseMs =
+        tapSeekAccumRef.current !== null
+          ? tapSeekAccumRef.current.targetMs
+          : store.getClockSnapshot().positionMs;
+      const targetMs = Math.max(0, Math.min(duration, Math.round(baseMs + deltaSec * 1000)));
+      const accumDelta = (tapSeekAccumRef.current?.deltaSec ?? 0) + deltaSec;
+      const nextFeedback = { deltaSec: accumDelta, targetMs };
+      tapSeekAccumRef.current = nextFeedback;
+      setTapSeekFeedback(nextFeedback);
+      store.seek(targetMs);
+      triggerHaptic("confirm");
+
+      if (tapSeekTimerRef.current !== null) {
+        clearTimeout(tapSeekTimerRef.current);
+      }
+      tapSeekTimerRef.current = setTimeout(() => {
+        tapSeekTimerRef.current = null;
+        tapSeekAccumRef.current = null;
+        setTapSeekFeedback(null);
+      }, TAP_SEEK_DISMISS_MS);
+    },
+    [store],
+  );
+
   const switchTrackDirection = useCallback(
     (direction: "next" | "previous") => {
+      clearTapSeekFeedback();
       triggerHaptic("selection");
       if (direction === "next") {
         store.next();
@@ -389,21 +474,22 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         }
       }
     },
-    [store],
+    [store, clearTapSeekFeedback],
   );
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- snaps native hero transforms and resting visibility on geometry, tab, or track presence changes
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- snaps native hero transforms and resting visibility on geometry, artwork mode, tab, or track presence changes
   useLayoutEffect(() => {
     if (!track) {
       stopExpansionAnimator();
       stopCoverAnimator();
+      clearTapSeekFeedback();
       targetOpenRef.current = false;
       progressRef.current = 0;
       if (expandedRef.current) setExpanded(false);
       if (tabRef.current !== "cover") setTab("cover");
       return;
     }
-    if (draggingAxisRef.current !== null || activeAnimatorRef.current !== null) {
+    if (draggingAxisRef.current !== null || stopSpringRef.current !== null) {
       // Only update hero visibility if tab switched while expanded.
       if (targetOpenRef.current) {
         heroArtStageRef.current?.setHidden(tab !== "cover" || geom.isUltraShort);
@@ -417,12 +503,19 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     track?.id,
     geom,
     tab,
+    isImmersive,
     props.miniHidden,
     applyProgress,
     syncRestingVisibility,
     stopExpansionAnimator,
     stopCoverAnimator,
+    clearTapSeekFeedback,
   ]);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- clears tap-seek overlay when track changes or user leaves cover tab
+  useEffect(() => {
+    clearTapSeekFeedback();
+  }, [track?.id, tab, clearTapSeekFeedback]);
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- keeps adjacent peek covers hidden and pre-scaled until horizontal cover swipe starts
   useLayoutEffect(() => {
@@ -471,6 +564,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       if (suppressTapTimerRef.current !== null) {
         clearTimeout(suppressTapTimerRef.current);
         suppressTapTimerRef.current = null;
+      }
+      if (suppressCoverTapTimerRef.current !== null) {
+        clearTimeout(suppressCoverTapTimerRef.current);
+        suppressCoverTapTimerRef.current = null;
+      }
+      if (tapSeekTimerRef.current !== null) {
+        clearTimeout(tapSeekTimerRef.current);
+        tapSeekTimerRef.current = null;
       }
       setBackGestureHandler(false);
     };
@@ -552,9 +653,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         if (axis === "vertical") {
           const { open } = cancelled
             ? { open: false }
-            : resolveExpansionSettle(progressRef.current, v.vy, false, t.y);
+            : resolveExpansionSettle(progressRef.current, v.vy, false, t.y, g.miniTop);
           if (open) triggerHaptic("selection");
-          animateToExpanded(open);
+          animateToExpanded(open, cancelled ? 0 : v.vy);
         } else if (axis === "horizontal") {
           const { canNext: allowNext, canMiniPrevious: allowPrev } = queueNavRef.current;
           const action = cancelled
@@ -603,6 +704,34 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     return [tap];
   }, [animateToExpanded]);
 
+  const leftSeekTapRecognizers = useMemo(() => {
+    const tap = new TapGestureRecognizer();
+    tap.gestureRecognizerShouldBegin = () =>
+      expandedRef.current &&
+      tabRef.current === "cover" &&
+      tapSeekEnabledRef.current &&
+      draggingAxisRef.current === null &&
+      !suppressCoverTapRef.current;
+    tap.onTap = () => {
+      triggerTapSideSeek(-TAP_SEEK_STEP_SEC);
+    };
+    return [tap];
+  }, [triggerTapSideSeek]);
+
+  const rightSeekTapRecognizers = useMemo(() => {
+    const tap = new TapGestureRecognizer();
+    tap.gestureRecognizerShouldBegin = () =>
+      expandedRef.current &&
+      tabRef.current === "cover" &&
+      tapSeekEnabledRef.current &&
+      draggingAxisRef.current === null &&
+      !suppressCoverTapRef.current;
+    tap.onTap = () => {
+      triggerTapSideSeek(TAP_SEEK_STEP_SEC);
+    };
+    return [tap];
+  }, [triggerTapSideSeek]);
+
   // Expanded artwork gestures: horizontal cover carousel with peeking prev/next covers, OR vertical minimize / swipe-up to queue.
   const coverPanRecognizers = useMemo(() => {
     const pan = new PanGestureRecognizer();
@@ -636,21 +765,26 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         if (axis === "horizontal") {
           const { canNext: allowNext, canPrevious: allowPrev } = queueNavRef.current;
           const swipe = resolveCoverHorizontalOffset(t.x, g.coverSize, allowNext, allowPrev);
-          heroArtStageRef.current?.setTranslation(swipe.offset, 0, 0);
-          const peekScale = 0.9 + 0.1 * swipe.reveal;
-          const peekOpacity = 0.55 + 0.45 * swipe.reveal;
-          if (swipe.dir === "prev" && prevPeekRef.current) {
-            prevPeekRef.current.setHidden(false);
-            prevPeekRef.current.opacity = peekOpacity;
-            prevPeekRef.current.setScale(peekScale, peekScale, 1);
-            nextPeekRef.current?.setHidden(true);
-          } else if (swipe.dir === "next" && nextPeekRef.current) {
-            nextPeekRef.current.setHidden(false);
-            nextPeekRef.current.opacity = peekOpacity;
-            nextPeekRef.current.setScale(peekScale, peekScale, 1);
-            prevPeekRef.current?.setHidden(true);
-          } else {
+          if (isImmersiveRef.current) {
+            immersiveArtRef.current?.setTranslation(swipe.offset * 0.38, 0, 0);
             hidePeekCovers();
+          } else {
+            heroArtStageRef.current?.setTranslation(swipe.offset, 0, 0);
+            const peekScale = 0.9 + 0.1 * swipe.reveal;
+            const peekOpacity = 0.55 + 0.45 * swipe.reveal;
+            if (swipe.dir === "prev" && prevPeekRef.current) {
+              prevPeekRef.current.setHidden(false);
+              prevPeekRef.current.opacity = peekOpacity;
+              prevPeekRef.current.setScale(peekScale, peekScale, 1);
+              nextPeekRef.current?.setHidden(true);
+            } else if (swipe.dir === "next" && nextPeekRef.current) {
+              nextPeekRef.current.setHidden(false);
+              nextPeekRef.current.opacity = peekOpacity;
+              nextPeekRef.current.setScale(peekScale, peekScale, 1);
+              prevPeekRef.current?.setHidden(true);
+            } else {
+              hidePeekCovers();
+            }
           }
         } else if (axis === "vertical") {
           if (t.y >= 0) {
@@ -674,6 +808,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         recognizer.state === GestureRecognizerState.Cancelled ||
         recognizer.state === GestureRecognizerState.Failed
       ) {
+        suppressCoverTapRef.current = true;
+        if (suppressCoverTapTimerRef.current !== null) {
+          clearTimeout(suppressCoverTapTimerRef.current);
+        }
+        suppressCoverTapTimerRef.current = setTimeout(() => {
+          suppressCoverTapRef.current = false;
+          suppressCoverTapTimerRef.current = null;
+        }, 140);
         draggingAxisRef.current = null;
         const cancelled = recognizer.state !== GestureRecognizerState.Ended;
         velocityTracker.push(t.x, t.y, nowMs);
@@ -684,6 +826,23 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           const result = cancelled
             ? { action: "none" as const, settleStart: 0 }
             : resolveCoverHorizontalCommit(t.x, v.vx, g.coverSize, allowNext, allowPrev);
+
+          if (isImmersiveRef.current) {
+            const art = immersiveArtRef.current;
+            if (result.action !== "none") {
+              switchTrackDirection(result.action);
+            }
+            if (art) {
+              coverAnimatorRef.current = runSpring(
+                art,
+                () => {
+                  art.setTranslation(0, 0, 0);
+                },
+                SWIPE_SNAP_SPRING,
+              );
+            }
+            return;
+          }
 
           const stage = heroArtStageRef.current;
           if (result.action !== "none" && stage) {
@@ -723,14 +882,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         } else if (axis === "vertical") {
           const { open, openQueue } = cancelled
             ? { open: true, openQueue: false }
-            : resolveExpansionSettle(progressRef.current, v.vy, true, t.y);
+            : resolveExpansionSettle(progressRef.current, v.vy, true, t.y, g.miniTop);
           if (openQueue) {
             triggerHaptic("selection");
-            animateToExpanded(true);
+            animateToExpanded(true, 0);
             setTab("queue");
           } else {
             if (!open) triggerHaptic("selection");
-            animateToExpanded(open);
+            animateToExpanded(open, cancelled ? 0 : v.vy);
           }
         }
       }
@@ -804,14 +963,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         const v = velocityTracker.velocity(nowMs);
         const { open, openQueue } = cancelled
           ? { open: true, openQueue: false }
-          : resolveExpansionSettle(progressRef.current, v.vy, true, t.y);
+          : resolveExpansionSettle(progressRef.current, v.vy, true, t.y, g.miniTop);
         if (openQueue) {
           triggerHaptic("selection");
-          animateToExpanded(true);
+          animateToExpanded(true, 0);
           setTab("queue");
         } else {
           if (!open) triggerHaptic("selection");
-          animateToExpanded(open);
+          animateToExpanded(open, cancelled ? 0 : v.vy);
         }
       }
     };
@@ -847,7 +1006,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const coverUrl = store.getTrackCoverUrl(track, 1024);
   const prevCoverUrl = adjacent.prevTrack ? store.getTrackCoverUrl(adjacent.prevTrack, 1024) : null;
   const nextCoverUrl = adjacent.nextTrack ? store.getTrackCoverUrl(adjacent.nextTrack, 1024) : null;
-  const durationMs = state.audio.durationMs > 0 ? state.audio.durationMs : track.durationMs;
   const onDemandEntry = state.onDemand[track.id];
   const isOnDemand = isOnDemandTrackId(track.id) || onDemandEntry !== undefined;
   const isFavorite =
@@ -902,10 +1060,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   const titleFontSize = geom.isCompact || track.title.length > 16 ? 21 : 28;
   const transportHeight = geom.isCompact ? 62 : 74;
-  const skipWidth = geom.isCompact ? 56 : 68;
-  const glassBorder = colorWithAlpha("#FFFFFF", theme.dark ? 0.16 : 0.68);
-  const primaryGlassBorder = colorWithAlpha("#FFFFFF", theme.dark ? 0.24 : 0.78);
   const coverBorderColor = colorWithAlpha(theme.foreground, theme.dark ? 0.12 : 0.14);
+  const immersiveHeight = Math.min(Math.round(geom.winH * 0.64), Math.round(geom.winW * 1.7));
+  const headerFg = isImmersive ? (theme.dark ? "#FFFFFF" : "#111111") : theme.foreground;
+  const headerMuted = isImmersive
+    ? theme.dark
+      ? "rgba(255,255,255,0.82)"
+      : "rgba(17,17,17,0.78)"
+    : theme.muted;
 
   const coverBody = (
     <>
@@ -993,9 +1155,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
       <View layout={{ width: "100%", paddingHorizontal: 6 }}>
         <PlayerSeekBar
-          key={track.id}
           trackId={track.id}
           durationMs={durationMs}
+          isPlaying={state.audio.isPlaying}
           codecBadge={codecBadge}
           onCodecPress={isOnDemand ? openAudioSource : undefined}
           error={state.audio.error}
@@ -1038,113 +1200,26 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           />
         </View>
 
-        <View
-          layout={{
-            flex: 1,
-            flexDirection: "row",
-            alignItems: "center",
-            height: transportHeight,
-            gap: geom.isCompact ? 6 : 8,
+        <M3TransportControls
+          isPlaying={state.audio.isPlaying}
+          isBuffering={state.audio.isBuffering}
+          canPrevious={true}
+          canNext={canNext}
+          compact={geom.isCompact}
+          onPrevious={() => {
+            triggerHaptic("selection");
+            store.previous();
           }}
-        >
-          <View
-            layout={{
-              width: skipWidth,
-              height: transportHeight,
-              overflow: "hidden",
-              borderWidth: 1,
-            }}
-            style={{
-              background: colorWithAlpha(theme.secondaryContainer, theme.dark ? 0.68 : 0.84),
-              cornerRadius: Math.round(transportHeight / 2),
-              borderColor: glassBorder,
-            }}
-          >
-            <M3Button
-              variant="icon"
-              icon="skip_previous"
-              iconSize={geom.isCompact ? 26 : 28}
-              contentDescription="Previous track"
-              onPress={() => {
-                triggerHaptic("selection");
-                store.previous();
-              }}
-              layout={{ width: "100%", height: "100%" }}
-            />
-          </View>
-
-          <View
-            layout={{
-              flex: 1,
-              height: transportHeight,
-              overflow: "hidden",
-              alignItems: "center",
-              justifyContent: "center",
-              borderWidth: 1,
-            }}
-            style={{
-              background: colorWithAlpha(theme.primaryContainer, theme.dark ? 0.84 : 0.94),
-              cornerRadius: 22,
-              borderColor: primaryGlassBorder,
-            }}
-          >
-            {state.audio.isBuffering ? (
-              <Pressable
-                onPress={() => {
-                  triggerHaptic("impact");
-                  store.togglePlayPause();
-                }}
-                layout={{
-                  width: "100%",
-                  height: "100%",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <M3LoadingIndicator size={34} contentDescription="Buffering, tap to pause" />
-              </Pressable>
-            ) : (
-              <M3Button
-                variant="icon"
-                icon={state.audio.isPlaying ? "pause" : "play_arrow"}
-                iconSize={geom.isCompact ? 32 : 36}
-                contentDescription={state.audio.isPlaying ? "Pause" : "Play"}
-                onPress={() => {
-                  triggerHaptic("impact");
-                  store.togglePlayPause();
-                }}
-                layout={{ width: "100%", height: "100%" }}
-              />
-            )}
-          </View>
-
-          <View
-            layout={{
-              width: skipWidth,
-              height: transportHeight,
-              overflow: "hidden",
-              borderWidth: 1,
-            }}
-            style={{
-              background: colorWithAlpha(theme.secondaryContainer, theme.dark ? 0.68 : 0.84),
-              cornerRadius: Math.round(transportHeight / 2),
-              borderColor: glassBorder,
-            }}
-          >
-            <M3Button
-              variant="icon"
-              icon="skip_next"
-              iconSize={geom.isCompact ? 26 : 28}
-              enabled={canNext}
-              contentDescription="Next track"
-              onPress={() => {
-                triggerHaptic("selection");
-                store.next();
-              }}
-              layout={{ width: "100%", height: "100%" }}
-            />
-          </View>
-        </View>
+          onPlayPause={() => {
+            triggerHaptic("impact");
+            store.togglePlayPause();
+          }}
+          onNext={() => {
+            triggerHaptic("selection");
+            store.next();
+          }}
+          layout={{ flex: 1, height: transportHeight }}
+        />
 
         <View layout={{ alignItems: "center" }}>
           <M3Button
@@ -1201,7 +1276,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       ref={overlayRootRef}
       layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
     >
-      {/* Layer 1: Full-bleed edge-to-edge Now Playing backdrop + blurred artwork haze */}
+      {/* Layer 1: Full-bleed edge-to-edge Now Playing backdrop + immersive artwork or blurred haze */}
       <View
         ref={expandedBgRef}
         isUserInteractionEnabled={expanded}
@@ -1215,7 +1290,82 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         }}
         style={{ background: theme.screen }}
       >
-        {blurredCover ? (
+        {isImmersive ? (
+          <View
+            ref={immersiveArtRef}
+            isUserInteractionEnabled={false}
+            layout={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              right: 0,
+              height: immersiveHeight,
+              overflow: "hidden",
+            }}
+          >
+            <RemoteImage
+              url={coverUrl}
+              authHeader={authHeader}
+              album={track.album}
+              artist={track.artist}
+              title={track.title}
+              size={geom.winW}
+              cornerRadius={0}
+              layout={{ width: "100%", height: "100%" }}
+            />
+            <View
+              isUserInteractionEnabled={false}
+              layout={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+                height: Math.max(insets.top, 0) + 120,
+              }}
+              style={{
+                background: {
+                  type: "linear-gradient",
+                  colors: theme.dark
+                    ? ["rgba(0,0,0,0.78)", "rgba(0,0,0,0.52)", "rgba(0,0,0,0.18)", "rgba(0,0,0,0)"]
+                    : [
+                        "rgba(255,255,255,0.78)",
+                        "rgba(255,255,255,0.52)",
+                        "rgba(255,255,255,0.18)",
+                        "rgba(255,255,255,0)",
+                      ],
+                  locations: [0, 0.45, 0.78, 1],
+                  start: { x: 0, y: 0 },
+                  end: { x: 0, y: 1 },
+                },
+              }}
+            />
+            <View
+              isUserInteractionEnabled={false}
+              layout={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: 0,
+              }}
+              style={{
+                background: {
+                  type: "linear-gradient",
+                  colors: [
+                    colorWithAlpha(theme.screen, 0),
+                    colorWithAlpha(theme.screen, 0),
+                    colorWithAlpha(theme.screen, 0.36),
+                    colorWithAlpha(theme.screen, 0.82),
+                    theme.screen,
+                  ],
+                  locations: [0, 0.46, 0.68, 0.88, 1],
+                  start: { x: 0, y: 0 },
+                  end: { x: 0, y: 1 },
+                },
+              }}
+            />
+          </View>
+        ) : blurredCover ? (
           <Image
             image={blurredCover}
             resizeMode="cover"
@@ -1280,8 +1430,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               }}
               style={{ cornerRadius: 16 }}
             >
-              <MaterialIcon name="album" size={17} color={theme.muted} />
-              <Text fontSize={14} fontWeight="semibold" color={theme.foreground} numberOfLines={1}>
+              <MaterialIcon name="album" size={17} color={headerMuted} />
+              <Text fontSize={14} fontWeight="semibold" color={headerFg} numberOfLines={1}>
                 {track.album || "Now playing"}
               </Text>
             </Pressable>
@@ -1360,27 +1510,60 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                   </Text>
                 </View>
               </Pressable>
-              <M3Button
-                variant="icon"
-                icon={tab === "lyrics" ? "playlist_play" : "lyrics"}
-                contentDescription={tab === "lyrics" ? "Open queue" : "Open lyrics"}
-                onPress={() => {
-                  triggerHaptic("selection");
-                  const nextTab = tab === "lyrics" ? "queue" : "lyrics";
-                  setTab(nextTab);
-                  if (nextTab === "lyrics") void store.loadLyricsForTrack(track);
-                }}
-              />
-              <M3Button
-                variant="icon"
-                icon={state.audio.isPlaying ? "pause" : "play_arrow"}
-                iconSize={26}
-                contentDescription={state.audio.isPlaying ? "Pause" : "Play"}
-                onPress={() => {
-                  triggerHaptic("impact");
-                  store.togglePlayPause();
-                }}
-              />
+              <View layout={{ flexDirection: "row", alignItems: "center", gap: 0 }}>
+                <M3Button
+                  variant="icon"
+                  icon="skip_previous"
+                  iconSize={24}
+                  contentDescription="Previous track"
+                  onPress={() => {
+                    triggerHaptic("selection");
+                    store.previous();
+                  }}
+                  layout={{ width: 40, height: 44 }}
+                />
+                {state.audio.isBuffering ? (
+                  <Pressable
+                    onPress={() => {
+                      triggerHaptic("impact");
+                      store.togglePlayPause();
+                    }}
+                    layout={{
+                      width: 44,
+                      height: 44,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                    style={{ cornerRadius: 22 }}
+                  >
+                    <M3LoadingIndicator size={24} contentDescription="Buffering, tap to pause" />
+                  </Pressable>
+                ) : (
+                  <M3Button
+                    variant="icon"
+                    icon={state.audio.isPlaying ? "pause" : "play_arrow"}
+                    iconSize={26}
+                    contentDescription={state.audio.isPlaying ? "Pause" : "Play"}
+                    onPress={() => {
+                      triggerHaptic("impact");
+                      store.togglePlayPause();
+                    }}
+                    layout={{ width: 44, height: 44 }}
+                  />
+                )}
+                <M3Button
+                  variant="icon"
+                  icon="skip_next"
+                  iconSize={24}
+                  enabled={canNext}
+                  contentDescription="Next track"
+                  onPress={() => {
+                    triggerHaptic("selection");
+                    store.next();
+                  }}
+                  layout={{ width: 40, height: 44 }}
+                />
+              </View>
             </View>
             <View
               layout={{ height: 1, marginHorizontal: CONTENT_GUTTER }}
@@ -1425,12 +1608,99 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               queueIndex={state.queueIndex}
               queueLength={state.queue.length}
               authHeader={authHeader}
-              bottomPadding={bottomPadding}
+              bottomPadding={16}
             />
           ) : (
-            <PlayerLyricsView track={track} bottomPadding={bottomPadding} />
+            <PlayerLyricsView track={track} bottomPadding={16} />
           )}
         </View>
+
+        {tab !== "cover" ? (
+          <View
+            style={{
+              background: colorWithAlpha(theme.surfaceContainerLow, 0.96),
+            }}
+          >
+            <View layout={{ height: 1 }} style={{ background: theme.separator }} />
+            <View
+              layout={{
+                flexDirection: "row",
+                alignItems: "center",
+                paddingHorizontal: 16,
+                paddingTop: 8,
+                paddingBottom: Math.max(insets.bottom + 4, 10),
+                gap: 10,
+              }}
+            >
+              <Pressable
+                onPress={() => {
+                  if (tab === "queue") return;
+                  triggerHaptic("selection");
+                  setTab("queue");
+                }}
+                layout={{
+                  flex: 1,
+                  height: 44,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 8,
+                }}
+                style={{
+                  background: tab === "queue" ? theme.secondaryContainer : undefined,
+                  cornerRadius: 22,
+                }}
+              >
+                <MaterialIcon
+                  name="playlist_play"
+                  size={20}
+                  color={tab === "queue" ? theme.onSecondaryContainer : theme.muted}
+                />
+                <Text
+                  fontSize={14}
+                  fontWeight={tab === "queue" ? "bold" : "semibold"}
+                  color={tab === "queue" ? theme.onSecondaryContainer : theme.muted}
+                >
+                  Queue
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  if (tab === "lyrics") return;
+                  triggerHaptic("selection");
+                  setTab("lyrics");
+                  void store.loadLyricsForTrack(track);
+                }}
+                layout={{
+                  flex: 1,
+                  height: 44,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 8,
+                }}
+                style={{
+                  background: tab === "lyrics" ? theme.secondaryContainer : undefined,
+                  cornerRadius: 22,
+                }}
+              >
+                <MaterialIcon
+                  name="lyrics"
+                  size={20}
+                  color={tab === "lyrics" ? theme.onSecondaryContainer : theme.muted}
+                />
+                <Text
+                  fontSize={14}
+                  fontWeight={tab === "lyrics" ? "bold" : "semibold"}
+                  color={tab === "lyrics" ? theme.onSecondaryContainer : theme.muted}
+                >
+                  Lyrics
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
       </View>
 
       {/* Layer 3: Floating glass Mini Player pill (uses a 50x50 slot where the shared hero artwork sits) */}
@@ -1631,6 +1901,71 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               cornerRadius={22}
               borderColor={coverBorderColor}
             />
+          </View>
+        ) : null}
+
+        {expanded && tab === "cover" && !geom.isUltraShort && tapArtworkSideToSeek ? (
+          <>
+            <View
+              gestureRecognizers={leftSeekTapRecognizers}
+              layout={{
+                position: "absolute",
+                top: 0,
+                bottom: 0,
+                left: 0,
+                width: "35%",
+                overflow: "hidden",
+              }}
+              style={{ cornerRadius: isImmersive ? 0 : 22 }}
+            />
+            <View
+              gestureRecognizers={rightSeekTapRecognizers}
+              layout={{
+                position: "absolute",
+                top: 0,
+                bottom: 0,
+                right: 0,
+                width: "35%",
+                overflow: "hidden",
+              }}
+              style={{ cornerRadius: isImmersive ? 0 : 22 }}
+            />
+          </>
+        ) : null}
+
+        {tapSeekFeedback !== null ? (
+          <View
+            isUserInteractionEnabled={false}
+            layout={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              bottom: 18,
+              alignItems: "center",
+            }}
+          >
+            <View
+              layout={{
+                flexDirection: "row",
+                alignItems: "center",
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                gap: 6,
+              }}
+              style={{
+                background: colorWithAlpha("#000000", 0.72),
+                cornerRadius: 20,
+              }}
+            >
+              <MaterialIcon
+                name={tapSeekFeedback.deltaSec < 0 ? "replay_10" : "forward_10"}
+                size={18}
+                color="#FFFFFF"
+              />
+              <Text fontSize={14} fontWeight="bold" color="#FFFFFF">
+                {`${formatClock(tapSeekFeedback.targetMs)} (${tapSeekFeedback.deltaSec > 0 ? "+" : ""}${tapSeekFeedback.deltaSec}s)`}
+              </Text>
+            </View>
           </View>
         ) : null}
       </View>

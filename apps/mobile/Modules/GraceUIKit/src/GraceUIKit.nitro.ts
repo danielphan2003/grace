@@ -31,4 +31,14 @@ export declare class GraceUIKit extends HybridObject {
     onEvent?: (phase: string, progress: number) => void,
   ): void;
   showMenu(title: string, items: GraceMenuItem[], onSelect: (id: string) => void): void;
+  startSpring(
+    from: number,
+    to: number,
+    initialVelocity: number,
+    stiffness: number,
+    dampingRatio: number,
+    onFrame: (value: number) => void,
+    onComplete?: () => void,
+  ): number;
+  stopSpring(id: number): void;
 }

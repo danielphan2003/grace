@@ -22,9 +22,11 @@ import { loadListeningStats } from "./ListeningStatsSheet.tsx";
 import { requestPairingCode } from "./PairDeviceSheet.tsx";
 import {
   APPEARANCE_OPTIONS,
+  ARTWORK_STYLE_OPTIONS,
   formatSleepSummary,
   formatSpeedLabel,
   REPLAYGAIN_OPTIONS,
+  SEEKBAR_STYLE_OPTIONS,
   SLEEP_OPTIONS,
   stepPlaybackSpeed,
 } from "./settings.logic.ts";
@@ -35,7 +37,21 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
   const theme = useTheme();
   const sleepMinutes = useSleepTimer();
   const [cacheCleared, setCacheCleared] = useState(false);
-  const { appearance, offlinePolicy, speed, setAppearance, setSpeed } = useAppPrefs();
+  const {
+    appearance,
+    offlinePolicy,
+    speed,
+    ignoreAudioFocus,
+    artworkStyle,
+    seekbarStyle,
+    tapArtworkSideToSeek,
+    setAppearance,
+    setSpeed,
+    setIgnoreAudioFocus,
+    setArtworkStyle,
+    setSeekbarStyle,
+    setTapArtworkSideToSeek,
+  } = useAppPrefs();
 
   const replayGainIdx = Math.max(
     0,
@@ -48,6 +64,14 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
   const appearanceIdx = Math.max(
     0,
     APPEARANCE_OPTIONS.findIndex((opt) => opt.pref === appearance),
+  );
+  const artworkIdx = Math.max(
+    0,
+    ARTWORK_STYLE_OPTIONS.findIndex((opt) => opt.style === artworkStyle),
+  );
+  const seekbarIdx = Math.max(
+    0,
+    SEEKBAR_STYLE_OPTIONS.findIndex((opt) => opt.style === seekbarStyle),
   );
   const activePolicyLabel = OFFLINE_POLICIES.find((p) => p.id === offlinePolicy)?.label ?? "Custom";
 
@@ -179,6 +203,91 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
               onCheckedChange={(checked) => {
                 triggerHaptic("selection");
                 store.setCellularLossless(checked);
+              }}
+            />
+          }
+        />
+
+        <GroupedRow
+          icon="headphones"
+          title="Ignore audio focus"
+          subtitle="Keep playing when other apps play audio"
+          onPress={() => {
+            triggerHaptic("selection");
+            setIgnoreAudioFocus(!ignoreAudioFocus);
+          }}
+          accessory={
+            <M3Switch
+              checked={ignoreAudioFocus}
+              contentDescription="Ignore audio focus"
+              onCheckedChange={(checked) => {
+                triggerHaptic("selection");
+                setIgnoreAudioFocus(checked);
+              }}
+            />
+          }
+        />
+      </GroupedSection>
+
+      <GroupedSection title="Now Playing">
+        <View layout={{ padding: 16, gap: 14 }}>
+          <View layout={{ gap: 8 }}>
+            <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
+              Artwork
+            </Text>
+            <M3ButtonGroup
+              items={ARTWORK_STYLE_OPTIONS.map((o) => ({
+                label: o.label,
+                contentDescription: `Artwork style: ${o.label}`,
+              }))}
+              selectedIndex={artworkIdx}
+              onSelect={(idx) => {
+                const picked = ARTWORK_STYLE_OPTIONS[idx];
+                if (picked) {
+                  triggerHaptic("selection");
+                  setArtworkStyle(picked.style);
+                }
+              }}
+            />
+          </View>
+
+          <View layout={{ gap: 8 }}>
+            <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
+              Seekbar style
+            </Text>
+            <M3ButtonGroup
+              items={SEEKBAR_STYLE_OPTIONS.map((o) => ({
+                label: o.label,
+                contentDescription: `Seekbar style: ${o.label}`,
+              }))}
+              selectedIndex={seekbarIdx}
+              scrollable
+              onSelect={(idx) => {
+                const picked = SEEKBAR_STYLE_OPTIONS[idx];
+                if (picked) {
+                  triggerHaptic("selection");
+                  setSeekbarStyle(picked.style);
+                }
+              }}
+            />
+          </View>
+        </View>
+
+        <GroupedRow
+          icon="tune"
+          title="Tap artwork sides to seek"
+          subtitle="Tap left or right side of cover art to seek 10s"
+          onPress={() => {
+            triggerHaptic("selection");
+            setTapArtworkSideToSeek(!tapArtworkSideToSeek);
+          }}
+          accessory={
+            <M3Switch
+              checked={tapArtworkSideToSeek}
+              contentDescription="Tap artwork sides to seek"
+              onCheckedChange={(checked) => {
+                triggerHaptic("selection");
+                setTapArtworkSideToSeek(checked);
               }}
             />
           }

@@ -1,4 +1,5 @@
 import type { ReplayGainMode } from "@grace/client-runtime";
+import type { ArtworkStylePref, SeekbarStylePref } from "../../state/graceStore.ts";
 import type { GraceAppearancePref } from "../../ui/theme.ts";
 
 const SPEED_STEPS = [0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2] as const;
@@ -28,6 +29,26 @@ export const APPEARANCE_OPTIONS: ReadonlyArray<{
   { pref: "system", label: "Auto" },
   { pref: "light", label: "Light" },
   { pref: "dark", label: "Dark" },
+];
+
+export const ARTWORK_STYLE_OPTIONS: ReadonlyArray<{
+  readonly style: ArtworkStylePref;
+  readonly label: string;
+}> = [
+  { style: "normal", label: "Normal" },
+  { style: "immersive", label: "Immersive" },
+  { style: "random", label: "Random" },
+];
+
+export const SEEKBAR_STYLE_OPTIONS: ReadonlyArray<{
+  readonly style: SeekbarStylePref;
+  readonly label: string;
+}> = [
+  { style: "normal", label: "Normal" },
+  { style: "standard", label: "Standard" },
+  { style: "wavy", label: "Wavy" },
+  { style: "slim", label: "Slim" },
+  { style: "liquid", label: "Liquid" },
 ];
 
 export function stepPlaybackSpeed(current: number, direction: -1 | 1): number {

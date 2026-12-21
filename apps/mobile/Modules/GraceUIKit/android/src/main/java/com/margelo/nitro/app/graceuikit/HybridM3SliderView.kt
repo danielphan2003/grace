@@ -48,6 +48,7 @@ private constructor(
 
   private var slider: Slider? = null
   private var waveform: GraceWaveformSeekView? = null
+  private var styledSeekbar: GraceStyledSeekbarView? = null
   private var builtThemeGen: Int = -1
   private var appliedPaletteGen: Int = -1
   private var dragging = false
@@ -142,8 +143,10 @@ private constructor(
 
   private fun isWaveformMode(): Boolean = valueFormat.startsWith("waveform:")
 
+  private fun isStyledSeekbarMode(): Boolean = valueFormat.startsWith("seekbar:")
+
   private fun formatLabel(v: Float): String =
-    if (valueFormat == "clock" || isWaveformMode()) {
+    if (valueFormat == "clock" || isWaveformMode() || isStyledSeekbarMode()) {
       GraceUIKitHelpers.formatClockMs(v)
     } else {
       v.toInt().toString()
@@ -152,6 +155,32 @@ private constructor(
   private fun applyNow() {
     val currentGen = GraceUIKitHelpers.themeGeneration
     val currentPaletteGen = GraceUIKitHelpers.paletteGeneration
+    if (isStyledSeekbarMode()) {
+      if (!dirty && styledSeekbar != null && builtThemeGen == currentGen && appliedPaletteGen == currentPaletteGen) {
+        return
+      }
+      dirty = false
+      val sb = ensureStyledSeekbar(currentGen)
+      if (appliedPaletteGen != currentPaletteGen) {
+        sb.refreshPalette()
+        appliedPaletteGen = currentPaletteGen
+      }
+      val parts = valueFormat.removePrefix("seekbar:").split(":")
+      val style = GraceSeekbarStyle.parse(parts.getOrElse(0) { "wavy" })
+      val playing = parts.getOrElse(1) { "paused" } == "playing"
+      val from = valueFrom.toFloat()
+      val to = if (valueTo > valueFrom) valueTo.toFloat() else from + 1f
+      sb.configure(
+        nextStyle = style,
+        playing = playing,
+        minVal = from,
+        maxVal = to,
+        currentVal = value.toFloat(),
+        isEnabled = enabled,
+        description = contentDescription.ifEmpty { "Playback position" },
+      )
+      return
+    }
     if (isWaveformMode()) {
       if (!dirty && waveform != null && builtThemeGen == currentGen && appliedPaletteGen == currentPaletteGen) {
         return
@@ -220,9 +249,46 @@ private constructor(
     )
   }
 
+  private fun ensureStyledSeekbar(themeGen: Int): GraceStyledSeekbarView {
+    styledSeekbar?.let { if (builtThemeGen == themeGen) return it }
+    slider = null
+    waveform = null
+    host.removeAllViews()
+    val ctx = GraceUIKitHelpers.themedContext()
+    val created = GraceStyledSeekbarView(
+      context = ctx,
+      onStart = {
+        dragging = true
+        onSlidingStart?.callAndForget()
+      },
+      onChange = { next ->
+        this@HybridM3SliderView.value = next.toDouble()
+        onValueChange?.callAndForget(next.toDouble())
+      },
+      onEnd = { finalVal ->
+        dragging = false
+        this@HybridM3SliderView.value = finalVal.toDouble()
+        onSlidingEnd?.callAndForget(finalVal.toDouble())
+      },
+    )
+    host.addView(
+      created,
+      FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        Gravity.CENTER_VERTICAL,
+      ),
+    )
+    styledSeekbar = created
+    builtThemeGen = themeGen
+    appliedPaletteGen = -1
+    return created
+  }
+
   private fun ensureWaveform(themeGen: Int): GraceWaveformSeekView {
     waveform?.let { if (builtThemeGen == themeGen) return it }
     slider = null
+    styledSeekbar = null
     host.removeAllViews()
     val ctx = GraceUIKitHelpers.themedContext()
     val created = GraceWaveformSeekView(
@@ -258,6 +324,7 @@ private constructor(
   private fun ensureSlider(themeGen: Int): Slider {
     slider?.let { if (builtThemeGen == themeGen) return it }
     waveform = null
+    styledSeekbar = null
     host.removeAllViews()
     val ctx = GraceUIKitHelpers.themedContext()
     val created = Slider(ctx).apply {

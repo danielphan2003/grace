@@ -6,6 +6,7 @@ import {
   computeHeroTransform,
   computeMiniExpandProgress,
   computeProgressFraction,
+  computeSheetMorphFrame,
   createGestureVelocityTracker,
   describeRepeatMode,
   formatClock,
@@ -13,6 +14,7 @@ import {
   resolveAdjacentQueueTracks,
   resolveCoverHorizontalCommit,
   resolveCoverHorizontalOffset,
+  resolveEffectiveArtworkStyle,
   resolveExpansionSettle,
   resolveLyricScrollIndex,
   resolveMiniHorizontalCommit,
@@ -100,36 +102,82 @@ describe("playerMotion.logic", () => {
     expect(rejected.action).toBe("none");
   });
 
-  it("resolves interactive expansion settle and upward swipe to queue", () => {
-    expect(resolveExpansionSettle(0.6, 0, false, -300)).toEqual({ open: true, openQueue: false });
-    expect(resolveExpansionSettle(0.2, -700, false, -80)).toEqual({ open: true, openQueue: false });
-    // Light one-hand upward flick on mini player expands with small progress
-    expect(resolveExpansionSettle(0.08, -210, false, -26)).toEqual({
+  it("resolves interactive expansion settle via velocity projection and upward swipe to queue", () => {
+    expect(resolveExpansionSettle(0.6, 0, false, -420, 700)).toEqual({
       open: true,
       openQueue: false,
     });
-    // Short upward drag past 44dp without downward reversal expands
-    expect(resolveExpansionSettle(0.11, -30, false, -48)).toEqual({
+    // Upward flick from low progress projects past 0.5 and opens
+    expect(resolveExpansionSettle(0.18, -1600, false, -126, 700)).toEqual({
       open: true,
       openQueue: false,
     });
-    // Reversing downward cancels mini player expansion
-    expect(resolveExpansionSettle(0.25, 260, false, -90)).toEqual({
+    // Tiny bump with low velocity stays collapsed
+    expect(resolveExpansionSettle(0.08, -200, false, -56, 700)).toEqual({
       open: false,
       openQueue: false,
     });
-    expect(resolveExpansionSettle(0.8, 700, true, 90)).toEqual({ open: false, openQueue: false });
-    expect(resolveExpansionSettle(1, -100, true, -80)).toEqual({ open: true, openQueue: true });
-    expect(resolveExpansionSettle(0.4, 0, true, 350)).toEqual({ open: false, openQueue: false });
+    // Reversing downward cancels mini player expansion
+    expect(resolveExpansionSettle(0.55, 700, false, -385, 700)).toEqual({
+      open: false,
+      openQueue: false,
+    });
+    // Fast downward flick while expanded collapses
+    expect(resolveExpansionSettle(0.8, 1600, true, 140, 700)).toEqual({
+      open: false,
+      openQueue: false,
+    });
+    expect(resolveExpansionSettle(1, -100, true, -80, 700)).toEqual({
+      open: true,
+      openQueue: true,
+    });
+    expect(resolveExpansionSettle(0.4, 0, true, 420, 700)).toEqual({
+      open: false,
+      openQueue: false,
+    });
   });
 
-  it("biases arcing one-hand upward mini-player drags toward vertical expand", () => {
+  it("maps mini-player drag 1:1 to travel and computes staged sheet morph curves", () => {
     expect(resolveMiniPanAxis(-24, -20)).toBe("vertical");
     expect(resolveMiniPanAxis(24, -20)).toBe("vertical");
     expect(resolveMiniPanAxis(-40, -10)).toBe("horizontal");
     expect(resolveMiniPanAxis(-20, 10)).toBe("horizontal");
-    expect(computeMiniExpandProgress(-105, 820)).toBeCloseTo(0.25, 4);
+    expect(computeMiniExpandProgress(-205, 820)).toBeCloseTo(0.25, 4);
     expect(computeMiniExpandProgress(-100, 300)).toBeCloseTo(1 / 3, 4);
+
+    const closed = computeSheetMorphFrame(0, 800);
+    expect(closed.sheetTop).toBe(800);
+    expect(closed.sheetCornerRadius).toBe(22);
+    expect(closed.miniAlpha).toBe(1);
+    expect(closed.contentAlpha).toBe(0);
+    expect(closed.contentSlideY).toBe(24);
+
+    const mid = computeSheetMorphFrame(0.5, 800);
+    expect(mid.sheetTop).toBe(400);
+    expect(mid.sheetCornerRadius).toBe(11);
+    expect(mid.miniAlpha).toBe(0);
+    expect(mid.contentAlpha).toBeCloseTo(0.5, 4);
+    expect(mid.contentSlideY).toBeCloseTo(12, 4);
+
+    const open = computeSheetMorphFrame(1, 800);
+    expect(open.sheetTop).toBe(0);
+    expect(open.sheetCornerRadius).toBe(0);
+    expect(open.miniAlpha).toBe(0);
+    expect(open.contentAlpha).toBe(1);
+    expect(open.contentSlideY).toBe(0);
+  });
+
+  it("resolves normal, immersive, and deterministic per-track random artwork styles", () => {
+    expect(resolveEffectiveArtworkStyle("normal", "track-1", 42)).toBe("normal");
+    expect(resolveEffectiveArtworkStyle("immersive", "track-1", 42)).toBe("immersive");
+    const first = resolveEffectiveArtworkStyle("random", "track-1", 12345);
+    expect(resolveEffectiveArtworkStyle("random", "track-1", 12345)).toBe(first);
+    const seen = new Set<string>();
+    for (let i = 0; i < 20; i++) {
+      seen.add(resolveEffectiveArtworkStyle("random", `track-${i}`, 12345));
+    }
+    expect(seen.has("normal")).toBe(true);
+    expect(seen.has("immersive")).toBe(true);
   });
 
   it("tracks screen-space gesture velocity over a recent window", () => {

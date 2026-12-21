@@ -40,6 +40,8 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
 
   override fun setPlaybackSpeed(speed: Double) = GraceAudioController.setPlaybackSpeed(speed.toFloat())
 
+  override fun setIgnoreAudioFocus(ignore: Boolean) = GraceAudioController.setIgnoreAudioFocus(ignore)
+
   override fun updateTrackFavorite(trackId: String, favorite: Boolean) =
     GraceAudioController.updateTrackFavorite(trackId, favorite)
 

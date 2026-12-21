@@ -40,6 +40,8 @@ declare function clearTimeout(handle: unknown): void;
 
 export type LibraryFilter = "Favorites" | "Albums" | "Songs" | "Offline" | "Memories";
 export type LibrarySort = "Newest" | "Oldest" | "Title" | "Artist";
+export type ArtworkStylePref = "normal" | "immersive" | "random";
+export type SeekbarStylePref = "normal" | "standard" | "wavy" | "slim" | "liquid";
 
 export interface OfflinePolicyOption {
   readonly id: OfflinePolicyId;
@@ -74,6 +76,10 @@ const PREF_APPEARANCE_KEY = "grace.appearance.v1";
 const PREF_OFFLINE_POLICY_KEY = "grace.offline.policy.v1";
 const PREF_POLICY_PINS_KEY = "grace.offline.policy_pins.v1";
 const PREF_SPEED_KEY = "grace.playback.speed.v1";
+const PREF_IGNORE_AUDIO_FOCUS_KEY = "grace.playback.ignore_audio_focus.v1";
+const PREF_ARTWORK_STYLE_KEY = "grace.player.artwork_style.v1";
+const PREF_SEEKBAR_STYLE_KEY = "grace.player.seekbar_style.v1";
+const PREF_TAP_ARTWORK_SEEK_KEY = "grace.player.tap_artwork_seek.v1";
 
 export const DEFAULT_SERVER_URL = "https://grace.c-137.me";
 
@@ -126,6 +132,48 @@ export function writeStoredSpeed(speed: number): void {
   const clamped = Math.round(Math.max(0.5, Math.min(2, speed)) * 20) / 20;
   gracePlatform().setItem(PREF_SPEED_KEY, String(clamped));
   graceAudio().setPlaybackSpeed(clamped);
+}
+
+export function readStoredIgnoreAudioFocus(): boolean {
+  return gracePlatform().getItem(PREF_IGNORE_AUDIO_FOCUS_KEY) === "1";
+}
+
+export function writeStoredIgnoreAudioFocus(ignore: boolean): void {
+  gracePlatform().setItem(PREF_IGNORE_AUDIO_FOCUS_KEY, ignore ? "1" : "0");
+  graceAudio().setIgnoreAudioFocus(ignore);
+}
+
+export function readStoredArtworkStyle(): ArtworkStylePref {
+  const saved = gracePlatform().getItem(PREF_ARTWORK_STYLE_KEY);
+  return saved === "normal" || saved === "immersive" || saved === "random" ? saved : "normal";
+}
+
+export function writeStoredArtworkStyle(style: ArtworkStylePref): void {
+  gracePlatform().setItem(PREF_ARTWORK_STYLE_KEY, style);
+}
+
+export function readStoredSeekbarStyle(): SeekbarStylePref {
+  const saved = gracePlatform().getItem(PREF_SEEKBAR_STYLE_KEY);
+  return saved === "normal" ||
+    saved === "standard" ||
+    saved === "wavy" ||
+    saved === "slim" ||
+    saved === "liquid"
+    ? saved
+    : "wavy";
+}
+
+export function writeStoredSeekbarStyle(style: SeekbarStylePref): void {
+  gracePlatform().setItem(PREF_SEEKBAR_STYLE_KEY, style);
+}
+
+export function readStoredTapArtworkSideToSeek(): boolean {
+  const saved = gracePlatform().getItem(PREF_TAP_ARTWORK_SEEK_KEY);
+  return saved === null || saved === undefined ? true : saved === "1";
+}
+
+export function writeStoredTapArtworkSideToSeek(enabled: boolean): void {
+  gracePlatform().setItem(PREF_TAP_ARTWORK_SEEK_KEY, enabled ? "1" : "0");
 }
 
 function readPolicyManagedPins(): Set<string> {
@@ -410,8 +458,9 @@ export function getGraceStore(): GraceClientStore {
   // callers (such as offline policy reconciliation) never recurse into construction.
   storeInstance = store;
 
-  // Apply saved playback speed and native appearance mode on startup.
+  // Apply saved playback speed, audio focus preference, and native appearance mode on startup.
   graceAudio().setPlaybackSpeed(readStoredSpeed());
+  graceAudio().setIgnoreAudioFocus(readStoredIgnoreAudioFocus());
   applyAppearanceMode(readStoredAppearance());
 
   // Watch for end-of-song sleep timer, offline policy updates, and active artwork hue.

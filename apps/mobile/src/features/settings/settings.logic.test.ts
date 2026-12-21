@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
-import { formatSleepSummary, formatSpeedLabel, stepPlaybackSpeed } from "./settings.logic.ts";
+import {
+  ARTWORK_STYLE_OPTIONS,
+  formatSleepSummary,
+  formatSpeedLabel,
+  SEEKBAR_STYLE_OPTIONS,
+  stepPlaybackSpeed,
+} from "./settings.logic.ts";
 
 describe("settings.logic", () => {
   it("steps playback speed cleanly within bounds", () => {
@@ -15,5 +21,16 @@ describe("settings.logic", () => {
     expect(formatSleepSummary(0)).toBe("Off");
     expect(formatSleepSummary(-1)).toBe("End of song");
     expect(formatSleepSummary(30)).toBe("30 min");
+  });
+
+  it("exposes all artwork and seekbar style options", () => {
+    expect(ARTWORK_STYLE_OPTIONS.map((o) => o.style)).toEqual(["normal", "immersive", "random"]);
+    expect(SEEKBAR_STYLE_OPTIONS.map((o) => o.style)).toEqual([
+      "normal",
+      "standard",
+      "wavy",
+      "slim",
+      "liquid",
+    ]);
   });
 });

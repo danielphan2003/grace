@@ -216,6 +216,7 @@ object GraceAudioController {
   @Volatile private var replayGainMode: String = "track"
   @Volatile private var repeatMode: Int = Player.REPEAT_MODE_OFF
   @Volatile private var playbackSpeed: Float = 1.0f
+  @Volatile private var ignoreAudioFocus: Boolean = false
   @Volatile private var uiActive: Boolean = false
   @Volatile private var lastError: String = ""
   @Volatile private var latestState: GraceAudioState = EMPTY_STATE
@@ -576,15 +577,12 @@ object GraceAudioController {
       .setBufferDurationsMs(30_000, 90_000, 250, 500)
       .setBackBuffer(15_000, true)
       .build()
-    val attrs = AudioAttributes.Builder()
-      .setUsage(C.USAGE_MEDIA)
-      .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-      .build()
+    val attrs = buildMusicAudioAttributes()
 
     val created = ExoPlayer.Builder(ctx)
       .setMediaSourceFactory(mediaSourceFactory)
       .setLoadControl(loadControl)
-      .setAudioAttributes(attrs, true)
+      .setAudioAttributes(attrs, !ignoreAudioFocus)
       .setHandleAudioBecomingNoisy(true)
       .setWakeMode(C.WAKE_MODE_LOCAL)
       .experimentalSetDynamicSchedulingEnabled(true)
@@ -1089,6 +1087,12 @@ object GraceAudioController {
     }
   }
 
+  private fun buildMusicAudioAttributes(): AudioAttributes =
+    AudioAttributes.Builder()
+      .setUsage(C.USAGE_MEDIA)
+      .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+      .build()
+
   fun setPlaybackSpeed(speed: Float) {
     val clamped = speed.coerceIn(0.5f, 2.0f)
     playbackSpeed = clamped
@@ -1097,6 +1101,13 @@ object GraceAudioController {
         p.setPlaybackSpeed(clamped)
         applyOffloadPreference(p)
       }
+    }
+  }
+
+  fun setIgnoreAudioFocus(ignore: Boolean) {
+    ignoreAudioFocus = ignore
+    mainHandler.post {
+      player?.setAudioAttributes(buildMusicAudioAttributes(), !ignore)
     }
   }
 

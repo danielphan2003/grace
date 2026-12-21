@@ -129,3 +129,39 @@ export function showNativeMenu(
     // Non-fatal in headless or test environments.
   }
 }
+
+export function startNativeSpring(options: {
+  readonly from: number;
+  readonly to: number;
+  readonly initialVelocity?: number;
+  readonly stiffness?: number;
+  readonly dampingRatio?: number;
+  readonly onFrame: (value: number) => void;
+  readonly onComplete?: () => void;
+}): () => void {
+  try {
+    const id = graceUIKit().startSpring(
+      options.from,
+      options.to,
+      options.initialVelocity ?? 0,
+      options.stiffness ?? 420,
+      options.dampingRatio ?? 1,
+      options.onFrame,
+      options.onComplete,
+    );
+    let stopped = false;
+    return () => {
+      if (stopped) return;
+      stopped = true;
+      try {
+        graceUIKit().stopSpring(id);
+      } catch {
+        // Non-fatal in headless or test environments.
+      }
+    };
+  } catch {
+    options.onFrame(options.to);
+    options.onComplete?.();
+    return () => {};
+  }
+}

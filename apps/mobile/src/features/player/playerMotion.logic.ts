@@ -47,12 +47,11 @@ export function resolveMiniPanAxis(dx: number, dy: number): MiniPanAxis {
 }
 
 /**
- * Maps mini-player upward drag distance into `[0, 1]` morph progress using a
- * comfortable one-hand thumb travel ceiling (~420dp) instead of the entire
- * screen height so short upward flicks feel immediately responsive.
+ * Maps mini-player upward drag distance into `[0, 1]` morph progress with 1:1
+ * vertical finger travel from the mini player's resting top to the top of the screen.
  */
 export function computeMiniExpandProgress(dy: number, miniTop: number): number {
-  const travel = Math.max(1, Math.min(miniTop, 420));
+  const travel = Math.max(1, miniTop);
   return clampUnit(-dy / travel);
 }
 
@@ -200,25 +199,49 @@ export function resolveExpansionSettle(
   vy: number,
   wasExpanded: boolean,
   dy: number,
+  travel = 700,
 ): { readonly open: boolean; readonly openQueue: boolean } {
   const p = clampUnit(progress);
-  const speedUp = -vy;
-  let open: boolean;
-  if (!wasExpanded) {
-    // From the mini player, a light one-hand upward flick or short upward drag expands
-    // unless the user deliberately reversed downward before release.
-    if (vy > 220) {
-      open = false;
-    } else if ((speedUp > 180 && dy < -16) || (dy < -44 && vy <= 140)) {
-      open = true;
-    } else {
-      open = p >= 0.24;
-    }
-  } else {
-    open = Math.abs(speedUp) > 480 ? speedUp > 0 : p >= 0.5;
-  }
+  const safeTravel = Math.max(1, travel);
+  const progressVelocity = -vy / safeTravel;
+  const projected = p + progressVelocity * 0.18;
+  const open = projected >= 0.5;
   const openQueue = wasExpanded && open && (dy < -66 || (dy < -24 && vy < -600));
   return { open, openQueue };
+}
+
+export interface SheetMorphFrame {
+  readonly sheetTop: number;
+  readonly sheetCornerRadius: number;
+  readonly sheetAlpha: number;
+  readonly miniAlpha: number;
+  readonly contentAlpha: number;
+  readonly contentSlideY: number;
+}
+
+/**
+ * Staged morph curves matching mpvRx's InAppMusicPlayer:
+ * - Sheet translates 1:1 with finger travel and unrounds from 22dp to 0dp
+ * - Mini player fades out over the first half of expansion (`1 - p * 2`)
+ * - Expanded chrome fades in between 20% and 80% with a subtle 24dp upward glide
+ */
+export function computeSheetMorphFrame(progress: number, miniTop: number): SheetMorphFrame {
+  const p = clampUnit(progress);
+  const q = 1 - p;
+  const sheetTop = miniTop * q;
+  const sheetCornerRadius = 22 * q;
+  const sheetAlpha = clampUnit(p * 6);
+  const miniAlpha = clampUnit(1 - p * 2);
+  const contentAlpha = clampUnit((p - 0.2) / 0.6);
+  const contentSlideY = 24 * (1 - contentAlpha);
+  return {
+    sheetTop,
+    sheetCornerRadius,
+    sheetAlpha,
+    miniAlpha,
+    contentAlpha,
+    contentSlideY,
+  };
 }
 
 export interface HeroSlotRect {
@@ -338,4 +361,25 @@ export function describeRepeatMode(mode: "off" | "all" | "one"): string {
   if (mode === "one") return "Repeat one";
   if (mode === "all") return "Repeat all";
   return "Repeat off";
+}
+
+export type EffectiveArtworkStyle = "normal" | "immersive";
+
+/**
+ * Resolves the active Now Playing artwork mode. In `random` mode, picks
+ * deterministically per `(trackId, sessionSalt)` so each track holds a stable
+ * layout while playing and varies across tracks and sessions.
+ */
+export function resolveEffectiveArtworkStyle(
+  pref: "normal" | "immersive" | "random",
+  trackId: string,
+  sessionSalt: number,
+): EffectiveArtworkStyle {
+  if (pref === "normal" || pref === "immersive") return pref;
+  let hash = (sessionSalt ^ 0x811c9dc5) >>> 0;
+  for (let i = 0; i < trackId.length; i++) {
+    hash ^= trackId.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return (hash & 1) === 1 ? "immersive" : "normal";
 }

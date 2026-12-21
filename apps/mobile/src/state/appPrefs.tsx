@@ -1,19 +1,29 @@
 import { createContext, type ReactNode, useCallback, useContext, useMemo, useState } from "react";
 import {
   readStoredAppearance,
+  readStoredArtworkStyle,
   readStoredFilter,
+  readStoredIgnoreAudioFocus,
   readStoredOfflinePolicy,
+  readStoredSeekbarStyle,
   readStoredSort,
   readStoredSpeed,
+  readStoredTapArtworkSideToSeek,
   reconcileOfflinePolicy,
   writeStoredAppearance,
+  writeStoredArtworkStyle,
   writeStoredFilter,
+  writeStoredIgnoreAudioFocus,
   writeStoredOfflinePolicy,
+  writeStoredSeekbarStyle,
   writeStoredSort,
   writeStoredSpeed,
+  writeStoredTapArtworkSideToSeek,
+  type ArtworkStylePref,
   type LibraryFilter,
   type LibrarySort,
   type OfflinePolicyId,
+  type SeekbarStylePref,
 } from "./graceStore.ts";
 import type { GraceAppearancePref } from "../ui/theme.ts";
 import { applyAppearanceMode } from "../ui/uikit.ts";
@@ -24,11 +34,19 @@ export interface AppPrefsValue {
   readonly appearance: GraceAppearancePref;
   readonly offlinePolicy: OfflinePolicyId;
   readonly speed: number;
+  readonly ignoreAudioFocus: boolean;
+  readonly artworkStyle: ArtworkStylePref;
+  readonly seekbarStyle: SeekbarStylePref;
+  readonly tapArtworkSideToSeek: boolean;
   readonly setFilter: (next: LibraryFilter) => void;
   readonly setSort: (next: LibrarySort) => void;
   readonly setAppearance: (next: GraceAppearancePref) => void;
   readonly setOfflinePolicy: (next: OfflinePolicyId) => void;
   readonly setSpeed: (next: number) => void;
+  readonly setIgnoreAudioFocus: (next: boolean) => void;
+  readonly setArtworkStyle: (next: ArtworkStylePref) => void;
+  readonly setSeekbarStyle: (next: SeekbarStylePref) => void;
+  readonly setTapArtworkSideToSeek: (next: boolean) => void;
 }
 
 const AppPrefsContext = createContext<AppPrefsValue | null>(null);
@@ -39,6 +57,14 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
   const [appearance, setAppearanceState] = useState<GraceAppearancePref>(readStoredAppearance);
   const [offlinePolicy, setOfflinePolicyState] = useState<OfflinePolicyId>(readStoredOfflinePolicy);
   const [speed, setSpeedState] = useState<number>(readStoredSpeed);
+  const [ignoreAudioFocus, setIgnoreAudioFocusState] = useState<boolean>(
+    readStoredIgnoreAudioFocus,
+  );
+  const [artworkStyle, setArtworkStyleState] = useState<ArtworkStylePref>(readStoredArtworkStyle);
+  const [seekbarStyle, setSeekbarStyleState] = useState<SeekbarStylePref>(readStoredSeekbarStyle);
+  const [tapArtworkSideToSeek, setTapArtworkSideToSeekState] = useState<boolean>(
+    readStoredTapArtworkSideToSeek,
+  );
 
   const setFilter = useCallback((next: LibraryFilter) => {
     setFilterState(next);
@@ -67,6 +93,26 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
     writeStoredSpeed(next);
   }, []);
 
+  const setIgnoreAudioFocus = useCallback((next: boolean) => {
+    setIgnoreAudioFocusState(next);
+    writeStoredIgnoreAudioFocus(next);
+  }, []);
+
+  const setArtworkStyle = useCallback((next: ArtworkStylePref) => {
+    setArtworkStyleState(next);
+    writeStoredArtworkStyle(next);
+  }, []);
+
+  const setSeekbarStyle = useCallback((next: SeekbarStylePref) => {
+    setSeekbarStyleState(next);
+    writeStoredSeekbarStyle(next);
+  }, []);
+
+  const setTapArtworkSideToSeek = useCallback((next: boolean) => {
+    setTapArtworkSideToSeekState(next);
+    writeStoredTapArtworkSideToSeek(next);
+  }, []);
+
   const value = useMemo<AppPrefsValue>(
     () => ({
       filter,
@@ -74,11 +120,19 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
       appearance,
       offlinePolicy,
       speed,
+      ignoreAudioFocus,
+      artworkStyle,
+      seekbarStyle,
+      tapArtworkSideToSeek,
       setFilter,
       setSort,
       setAppearance,
       setOfflinePolicy,
       setSpeed,
+      setIgnoreAudioFocus,
+      setArtworkStyle,
+      setSeekbarStyle,
+      setTapArtworkSideToSeek,
     }),
     [
       filter,
@@ -86,11 +140,19 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
       appearance,
       offlinePolicy,
       speed,
+      ignoreAudioFocus,
+      artworkStyle,
+      seekbarStyle,
+      tapArtworkSideToSeek,
       setFilter,
       setSort,
       setAppearance,
       setOfflinePolicy,
       setSpeed,
+      setIgnoreAudioFocus,
+      setArtworkStyle,
+      setSeekbarStyle,
+      setTapArtworkSideToSeek,
     ],
   );
 

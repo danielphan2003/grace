@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
@@ -47,6 +48,8 @@ import org.json.JSONObject
 
 class HybridGraceUIKit : HybridGraceUIKitSpec() {
   private val mainHandler = Handler(Looper.getMainLooper())
+  private var nextSpringId = 1
+  private val activeSprings = LinkedHashMap<Int, Choreographer.FrameCallback>()
   private var backGestureEnabled = false
   private var backGestureListener: Callback<(phase: String, progress: Double) -> Unit>? = null
   private var registeredBackActivityRef: WeakReference<ComponentActivity>? = null
@@ -513,6 +516,62 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
         dialog.findViewById<View>(MaterialR.id.touch_outside)?.contentDescription = "Dismiss menu"
       }
       dialog.show()
+    }
+  }
+
+  override fun startSpring(
+    from: Double,
+    to: Double,
+    initialVelocity: Double,
+    stiffness: Double,
+    dampingRatio: Double,
+    onFrame: Callback<(value: Double) -> Unit>,
+    onComplete: Callback<() -> Unit>?,
+  ): Double {
+    val id = nextSpringId++
+    mainHandler.post {
+      if (!areAnimatorsEnabled()) {
+        onFrame.callAndForget(to)
+        onComplete?.callAndForget()
+        return@post
+      }
+      val spring = SpringScalar(
+        initial = from.toFloat(),
+        stiffness = stiffness.toFloat().coerceAtLeast(10f),
+        dampingRatio = dampingRatio.toFloat().coerceAtLeast(0.1f),
+        threshold = 0.001f,
+      ).apply {
+        target = to.toFloat()
+        velocity = initialVelocity.toFloat()
+      }
+      var lastNanos = 0L
+      val choreographer = Choreographer.getInstance()
+      val cb = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+          if (!activeSprings.containsKey(id)) return
+          val dt = if (lastNanos == 0L) 0.016f else ((frameTimeNanos - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+          lastNanos = frameTimeNanos
+          val running = spring.step(dt)
+          onFrame.callAndForget(spring.value.toDouble())
+          if (running && activeSprings.containsKey(id)) {
+            choreographer.postFrameCallback(this)
+          } else {
+            activeSprings.remove(id)
+            onComplete?.callAndForget()
+          }
+        }
+      }
+      activeSprings[id] = cb
+      choreographer.postFrameCallback(cb)
+    }
+    return id.toDouble()
+  }
+
+  override fun stopSpring(id: Double) {
+    val key = id.toInt()
+    mainHandler.post {
+      val cb = activeSprings.remove(key) ?: return@post
+      Choreographer.getInstance().removeFrameCallback(cb)
     }
   }
 

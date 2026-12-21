@@ -74,7 +74,7 @@ export function M3Slider(props: {
   readonly enabled?: boolean;
   readonly showLabel?: boolean;
   readonly contentDescription?: string;
-  readonly valueFormat?: "clock" | "number" | `waveform:${string}`;
+  readonly valueFormat?: "clock" | "number" | `waveform:${string}` | `seekbar:${string}`;
   readonly onValueChange?: (value: number) => void;
   readonly onChangeStart?: () => void;
   readonly onChangeFinished?: (value: number) => void;

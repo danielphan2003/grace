@@ -5,6 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 
+import { embedFlacCoverInFile, MAX_COVER_IMAGE_BYTES } from "./FlacCoverEmbed.ts";
 import {
   resolveIncomingAudioSource,
   SUPPORTED_AUDIO_EXTENSIONS,
@@ -19,6 +20,7 @@ const SIDECAR_TIER: Readonly<Record<string, number>> = {
   ".txt": 1,
 };
 const MAX_SIDECAR_BYTES = 2 * 1024 * 1024;
+const MAX_COVER_BODY_BYTES = 12 * 1024 * 1024;
 
 const config = {
   host: process.env.GRACE_IMPORT_HOST ?? "127.0.0.1",
@@ -187,6 +189,58 @@ const importer = NodeHttp.createServer(async (req, res) => {
       });
     } catch {
       if (!res.headersSent) reply(res, 500, { error: "could not write lyrics sidecar" });
+      else res.destroy();
+    }
+    return;
+  }
+  if (req.method === "POST" && req.url === "/cover") {
+    try {
+      const body = (await readBody(req, MAX_COVER_BODY_BYTES)) as {
+        relativePath?: unknown;
+        mimeType?: unknown;
+        dataBase64?: unknown;
+      };
+      if (
+        typeof body.relativePath !== "string" ||
+        typeof body.mimeType !== "string" ||
+        typeof body.dataBase64 !== "string" ||
+        body.mimeType.trim().length === 0 ||
+        body.dataBase64.trim().length === 0
+      ) {
+        reply(res, 400, { error: "invalid cover request" });
+        return;
+      }
+      const audioPath = await resolveLibraryAudio(body.relativePath);
+      if (audioPath === null) {
+        reply(res, 404, { error: "library audio file was not found" });
+        return;
+      }
+      if (NodePath.extname(audioPath).toLowerCase() !== ".flac") {
+        reply(res, 200, {
+          status: "unsupported_format",
+          relativePath: NodePath.relative(config.musicDir, audioPath),
+        });
+        return;
+      }
+      const data = Buffer.from(body.dataBase64, "base64");
+      if (data.byteLength === 0 || data.byteLength > MAX_COVER_IMAGE_BYTES) {
+        reply(res, 400, { error: "invalid cover payload size" });
+        return;
+      }
+      const status = await embedFlacCoverInFile(audioPath, {
+        mimeType: body.mimeType,
+        data,
+      });
+      if (status === "invalid") {
+        reply(res, 400, { error: "invalid flac or cover image" });
+        return;
+      }
+      reply(res, status === "embedded" ? 201 : 200, {
+        status,
+        relativePath: NodePath.relative(config.musicDir, audioPath),
+      });
+    } catch {
+      if (!res.headersSent) reply(res, 500, { error: "could not embed cover art" });
       else res.destroy();
     }
     return;

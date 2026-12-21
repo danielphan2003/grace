@@ -1,4 +1,4 @@
-// @effect-diagnostics globalDate:off runEffectInsideEffect:off -- Background and on-demand Soulseek lossless upgrade service bridging UpgradeManager callbacks into Effect services.
+// @effect-diagnostics globalDate:off globalFetchInEffect:off preferSchemaOverJson:off runEffectInsideEffect:off -- Background and on-demand Soulseek lossless upgrade service calling loopback acquisition/importer and bridging UpgradeManager callbacks into Effect services.
 import { type Track, TrackId } from "@grace/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -67,7 +67,7 @@ export const layer = Layer.effect(
         ? new UpgradeManager(
             acquisitionBaseUrl,
             importBaseUrl,
-            async (relativePath, virtualTrackId) =>
+            async (relativePath, virtualTrackId, artworkUrl) =>
               Effect.runPromise(
                 Effect.gen(function* () {
                   const summary = yield* scanner.scanNow();
@@ -78,6 +78,92 @@ export const layer = Layer.effect(
                     yield* hub.publishLibrary(latestCursor);
                     return null;
                   }
+
+                  // Preserve on-demand artwork when an imported Soulseek FLAC lacks an embedded picture.
+                  if (relativePath.toLowerCase().endsWith(".flac")) {
+                    const importedTrackOpt = yield* store
+                      .getTrack(imported.id)
+                      .pipe(Effect.orElseSucceed(Option.none));
+                    if (
+                      Option.isSome(importedTrackOpt) &&
+                      importedTrackOpt.value.coverHash === undefined
+                    ) {
+                      let fallbackCover: {
+                        readonly mimeType: string;
+                        readonly data: Uint8Array;
+                      } | null = null;
+                      if (virtualTrackId.startsWith("od_")) {
+                        const virtualTrackOpt = yield* store
+                          .getTrack(TrackId.make(virtualTrackId))
+                          .pipe(Effect.orElseSucceed(Option.none));
+                        const virtualCoverHash = Option.isSome(virtualTrackOpt)
+                          ? virtualTrackOpt.value.coverHash
+                          : undefined;
+                        if (virtualCoverHash !== undefined) {
+                          const coverOpt = yield* store
+                            .getCover(virtualCoverHash)
+                            .pipe(Effect.orElseSucceed(Option.none));
+                          if (Option.isSome(coverOpt)) {
+                            fallbackCover = {
+                              mimeType: coverOpt.value.mimeType,
+                              data: coverOpt.value.data,
+                            };
+                          }
+                        }
+                      }
+                      if (
+                        fallbackCover === null &&
+                        artworkUrl !== undefined &&
+                        artworkUrl.length > 0
+                      ) {
+                        fallbackCover = yield* Effect.tryPromise({
+                          try: async () => {
+                            const res = await fetch(
+                              new URL(
+                                `/cover?url=${encodeURIComponent(artworkUrl)}`,
+                                acquisitionBaseUrl,
+                              ),
+                              {
+                                method: "GET",
+                                redirect: "error",
+                                signal: AbortSignal.timeout(8_000),
+                              },
+                            );
+                            if (!res.ok) return null;
+                            const mimeType = res.headers.get("content-type") ?? "image/jpeg";
+                            const data = new Uint8Array(await res.arrayBuffer());
+                            return data.byteLength > 0 ? { mimeType, data } : null;
+                          },
+                          catch: () => null,
+                        }).pipe(Effect.orElseSucceed(() => null));
+                      }
+                      if (fallbackCover !== null) {
+                        const coverPayload = fallbackCover;
+                        const embedded = yield* Effect.tryPromise({
+                          try: async () => {
+                            const res = await fetch(new URL("/cover", importBaseUrl), {
+                              method: "POST",
+                              headers: { "content-type": "application/json" },
+                              body: JSON.stringify({
+                                relativePath,
+                                mimeType: coverPayload.mimeType,
+                                dataBase64: Buffer.from(coverPayload.data).toString("base64"),
+                              }),
+                              signal: AbortSignal.timeout(15_000),
+                              redirect: "error",
+                            });
+                            return res.status === 201;
+                          },
+                          catch: () => false,
+                        }).pipe(Effect.orElseSucceed(() => false));
+                        if (embedded) {
+                          const rescan = yield* scanner.scanNow();
+                          latestCursor = rescan.syncCursor;
+                        }
+                      }
+                    }
+                  }
+
                   if (virtualTrackId.startsWith("od_")) {
                     const virtualId = TrackId.make(virtualTrackId);
                     const virtualFile = yield* store.getTrackFile(virtualId);

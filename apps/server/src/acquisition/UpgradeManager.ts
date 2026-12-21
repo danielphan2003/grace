@@ -15,6 +15,7 @@ export interface UpgradeRequest {
   readonly title: string;
   readonly album: string;
   readonly durationMs: number;
+  readonly artworkUrl?: string;
 }
 
 export interface UpgradeJob {
@@ -408,6 +409,7 @@ export class UpgradeManager {
   private readonly onImported: (
     relativePath: string,
     virtualTrackId: string,
+    artworkUrl?: string,
   ) => Promise<Track | null>;
   private readonly findExistingLibraryMatch: (
     artist: string,
@@ -424,7 +426,11 @@ export class UpgradeManager {
   constructor(
     acquisitionBaseUrl: string,
     importerBaseUrl: string,
-    onImported: (relativePath: string, virtualTrackId: string) => Promise<Track | null>,
+    onImported: (
+      relativePath: string,
+      virtualTrackId: string,
+      artworkUrl?: string,
+    ) => Promise<Track | null>,
     findExistingLibraryMatch: (
       artist: string,
       title: string,
@@ -971,7 +977,7 @@ export class UpgradeManager {
       return null;
     }
 
-    const track = await this.onImported(importPayload.relativePath, req.trackId);
+    const track = await this.onImported(importPayload.relativePath, req.trackId, req.artworkUrl);
     if (track === null) return null;
 
     this.update(req.trackId, {

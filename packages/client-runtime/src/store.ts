@@ -1995,6 +1995,7 @@ export class GraceClientStore {
         title: song.title,
         album: song.album,
         durationMs: song.durationMs,
+        ...(song.artworkUrl ? { artworkUrl: song.artworkUrl } : {}),
       });
       if ((this.upgradeRequestGen.get(odId) ?? 0) !== gen) return;
       this.applyUpgradeJob(odId, initial);

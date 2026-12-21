@@ -72,6 +72,7 @@ export interface StartOnDemandUpgradePayload {
   readonly title: string;
   readonly album: string;
   readonly durationMs: number;
+  readonly artworkUrl?: string;
 }
 
 export interface SimilarTracksResponse {

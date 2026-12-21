@@ -387,6 +387,7 @@ const apiRoutes = Effect.gen(function* () {
       title?: unknown;
       album?: unknown;
       durationMs?: unknown;
+      artworkUrl?: unknown;
     };
     if (
       typeof body.trackId !== "string" ||
@@ -399,6 +400,10 @@ const apiRoutes = Effect.gen(function* () {
     ) {
       return json({ error: "invalid upgrade request" }, 400);
     }
+    const artworkUrl =
+      typeof body.artworkUrl === "string" && body.artworkUrl.trim().length > 0
+        ? body.artworkUrl.trim()
+        : undefined;
     const job = losslessUpgrader.start({
       trackId: body.trackId,
       artist: body.artist.trim(),
@@ -408,6 +413,7 @@ const apiRoutes = Effect.gen(function* () {
         typeof body.durationMs === "number" && Number.isFinite(body.durationMs)
           ? Math.max(0, Math.round(body.durationMs))
           : 0,
+      ...(artworkUrl === undefined ? {} : { artworkUrl }),
     });
     if (job === undefined) return json({ error: "upgrade unavailable" }, 503);
     return json(job, 200);

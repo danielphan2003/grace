@@ -222,6 +222,13 @@ describe("playerMotion.logic", () => {
     expect(closed.miniAlpha).toBe(1);
     expect(closed.contentAlpha).toBe(0);
     expect(closed.contentSlideY).toBe(24);
+    expect(closed.immersiveExpandAlpha).toBe(0);
+
+    const dockEdge = computeSheetMorphFrame(0.15, 800);
+    expect(dockEdge.immersiveExpandAlpha).toBe(0);
+
+    const bloomMid = computeSheetMorphFrame(0.3, 800);
+    expect(bloomMid.immersiveExpandAlpha).toBeCloseTo(0.5, 4);
 
     const mid = computeSheetMorphFrame(0.5, 800);
     expect(mid.sheetTop).toBe(400);
@@ -230,6 +237,7 @@ describe("playerMotion.logic", () => {
     expect(mid.miniAlpha).toBe(0);
     expect(mid.contentAlpha).toBeCloseTo(0.5, 4);
     expect(mid.contentSlideY).toBeCloseTo(12, 4);
+    expect(mid.immersiveExpandAlpha).toBe(1);
 
     const open = computeSheetMorphFrame(1, 800);
     expect(open.sheetTop).toBe(0);
@@ -237,6 +245,7 @@ describe("playerMotion.logic", () => {
     expect(open.miniAlpha).toBe(0);
     expect(open.contentAlpha).toBe(1);
     expect(open.contentSlideY).toBe(0);
+    expect(open.immersiveExpandAlpha).toBe(1);
   });
 
   it("resolves normal, immersive, and stable per-album auto artwork styles", () => {
@@ -497,14 +506,22 @@ describe("playerMotion.logic", () => {
     expect(rest.coverScale).toBe(1);
     expect(rest.immersiveMaskOpacity).toBe(1);
 
-    // Sequential crossfade: Cover clears quickly before Queue/Lyrics fades in
+    // Sequential crossfade: Cover clears quickly before Queue/Lyrics fades in while the
+    // immersive backdrop smoothly S-curve dissolves into the blurred glass backdrop
     const early = computeSubSurfaceTransitionFrame(0.2);
     expect(early.subOpacity).toBe(0);
     expect(early.coverOpacity).toBeCloseTo(0.48, 4);
+    expect(early.immersiveMaskOpacity).toBeGreaterThan(0.75);
+    expect(early.immersiveMaskOpacity).toBeLessThan(1);
 
     const mid = computeSubSurfaceTransitionFrame(0.5);
     expect(mid.coverOpacity).toBe(0);
     expect(mid.subOpacity).toBeGreaterThan(0.3);
+    expect(mid.immersiveMaskOpacity).toBeGreaterThan(0.1);
+    expect(mid.immersiveMaskOpacity).toBeLessThan(0.3);
+
+    const dissolved = computeSubSurfaceTransitionFrame(0.7);
+    expect(dissolved.immersiveMaskOpacity).toBe(0);
 
     const open = computeSubSurfaceTransitionFrame(1);
     expect(open.subOpacity).toBe(1);

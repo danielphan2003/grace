@@ -243,13 +243,12 @@ export interface SheetMorphFrame {
   readonly miniAlpha: number;
   readonly contentAlpha: number;
   readonly contentSlideY: number;
+  readonly immersiveExpandAlpha: number;
 }
 
 /**
- * Staged morph curves matching mpvRx's InAppMusicPlayer:
- * - Sheet translates 1:1 with finger travel and unrounds from 22dp to 0dp
- * - Mini player fades out over the first half of expansion (`1 - p * 2`)
- * - Expanded chrome fades in between 20% and 80% with a subtle 24dp upward glide
+ * Staged sheet morph curves: 1:1 travel with 22dp->0dp corner unrounding, early mini fade,
+ * mid-travel chrome glide, and 16%->44% immersive bloom so raw art stays hidden under the dock.
  */
 export function computeSheetMorphFrame(progress: number, miniTop: number): SheetMorphFrame {
   const p = clampUnit(progress);
@@ -260,6 +259,8 @@ export function computeSheetMorphFrame(progress: number, miniTop: number): Sheet
   const miniAlpha = clampUnit(1 - p * 2.5);
   const contentAlpha = clampUnit((p - 0.2) / 0.6);
   const contentSlideY = 24 * (1 - contentAlpha);
+  const imT = clampUnit((p - 0.16) / 0.28);
+  const immersiveExpandAlpha = imT * imT * (3 - 2 * imT);
   return {
     sheetTop,
     sheetCornerRadius,
@@ -267,6 +268,7 @@ export function computeSheetMorphFrame(progress: number, miniTop: number): Sheet
     miniAlpha,
     contentAlpha,
     contentSlideY,
+    immersiveExpandAlpha,
   };
 }
 
@@ -629,7 +631,8 @@ export interface SubSurfaceTransitionFrame {
 
 /**
  * Sequential Cover <-> Queue / Lyrics choreography so Cover controls fade out cleanly before
- * Queue/Lyrics fades in while the shared hero artwork bridges the two surfaces without overlap.
+ * Queue/Lyrics fades in while the Immersive backdrop smoothly dissolves into the blurred glass
+ * background (and Normal mode's hero card bridges the two surfaces without overlap).
  */
 export function computeSubSurfaceTransitionFrame(progress: number): SubSurfaceTransitionFrame {
   const p = clampUnit(progress);
@@ -638,7 +641,8 @@ export function computeSubSurfaceTransitionFrame(progress: number): SubSurfaceTr
   const subScale = 0.985 + 0.015 * p;
   const coverOpacity = clampUnit(1 - p * 2.6);
   const coverScale = 1 - 0.02 * p;
-  const immersiveMaskOpacity = clampUnit(1 - p * 2.2);
+  const imT = clampUnit(p / 0.68);
+  const immersiveMaskOpacity = 1 - imT * imT * (3 - 2 * imT);
   return {
     subOpacity,
     subTranslateY,

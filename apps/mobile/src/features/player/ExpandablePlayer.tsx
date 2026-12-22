@@ -233,6 +233,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const playerCardRef = useRef<NativeViewHandle | null>(null);
   const expandedBgRef = useRef<NativeViewHandle | null>(null);
   const coverBlurredBgRef = useRef<NativeViewHandle | null>(null);
+  const immersiveGroupRef = useRef<NativeViewHandle | null>(null);
   const immersiveArtRef = useRef<NativeViewHandle | null>(null);
   const artworkMorphHeroRef = useRef<NativeViewHandle | null>(null);
   const artworkMorphImageRef = useRef<NativeViewHandle | null>(null);
@@ -532,7 +533,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     readonly miniThumbRect: HeroArtworkRect;
     readonly normalCoverRect: HeroArtworkRect;
     readonly immersiveCoverRect: HeroArtworkRect;
-    readonly coverArtRect: HeroArtworkRect;
     readonly subHeaderThumbRect: HeroArtworkRect;
     readonly useImmersiveHero: boolean;
   } => {
@@ -562,7 +562,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       height: immersiveH,
       cornerRadius: 0,
     };
-    const coverArtRect = useImmersiveHero ? immersiveCoverRect : normalCoverRect;
     const subHeaderThumbRect: HeroArtworkRect = {
       x: 60,
       y: topInset + 18,
@@ -574,7 +573,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       miniThumbRect,
       normalCoverRect,
       immersiveCoverRect,
-      coverArtRect,
       subHeaderThumbRect,
       useImmersiveHero,
     };
@@ -607,11 +605,25 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         return { active: false, immersiveYield: 1 };
       }
 
-      const { miniThumbRect, coverArtRect, subHeaderThumbRect, useImmersiveHero } = getHeroRects();
+      const { miniThumbRect, normalCoverRect, subHeaderThumbRect, useImmersiveHero } =
+        getHeroRects();
+      // In Immersive mode the artwork is a full-bleed dissolved backdrop inside Layer 1, not a
+      // floating card. Flying an un-dissolved Layer 4 rectangle over the chrome pops and covers
+      // the title/controls; instead keep the dissolved immersive sheet cohesive on expand/collapse
+      // and optically cross-dissolve the composited group into blurred glass for Queue/Lyrics.
+      if (useImmersiveHero) {
+        hideHeroArtwork();
+        const expandFade =
+          mode === "expand"
+            ? computeSheetMorphFrame(p, geomRef.current.miniTop).immersiveExpandAlpha
+            : 1;
+        return { active: false, immersiveYield: expandFade };
+      }
+
       const frame =
         mode === "expand"
-          ? computeHeroArtworkFrame(p, miniThumbRect, coverArtRect)
-          : computeHeroArtworkFrame(1 - p, subHeaderThumbRect, coverArtRect);
+          ? computeHeroArtworkFrame(p, miniThumbRect, normalCoverRect)
+          : computeHeroArtworkFrame(1 - p, subHeaderThumbRect, normalCoverRect);
 
       if (!frame.visible) {
         hideHeroArtwork();
@@ -623,29 +635,17 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       hero.setScale(frame.scaleX, frame.scaleY, 1);
       hero.cornerRadius = frame.cornerRadius;
       heroArtImageRef.current?.setScale(frame.imageScaleX, frame.imageScaleY, 1);
+      hero.opacity = 1;
 
       if (mode === "expand") {
         if (miniThumbRef.current) miniThumbRef.current.opacity = 0;
         if (subHeaderThumbRef.current) subHeaderThumbRef.current.opacity = 1;
-        if (useImmersiveHero) {
-          // Smoothly hand off from solid hero artwork to gradient-blended immersive backdrop near landing.
-          hero.opacity = clampUnit((0.996 - p) / 0.16);
-          const immersiveReveal = clampUnit((p - 0.8) / 0.19);
-          return { active: true, immersiveYield: immersiveReveal };
-        }
-        hero.opacity = 1;
         return { active: true, immersiveYield: 0 };
       }
 
-      // mode === "sub": Cover <-> Queue/Lyrics shared-element flight
+      // mode === "sub": Normal Cover <-> Queue/Lyrics shared-element card flight
       if (miniThumbRef.current) miniThumbRef.current.opacity = 1;
       if (subHeaderThumbRef.current) subHeaderThumbRef.current.opacity = 0;
-      if (useImmersiveHero) {
-        hero.opacity = clampUnit(p / 0.18);
-        const immersiveReveal = clampUnit(1 - p * 4.2);
-        return { active: true, immersiveYield: immersiveReveal };
-      }
-      hero.opacity = 1;
       return { active: true, immersiveYield: 0 };
     },
     [getHeroRects, hideHeroArtwork],
@@ -664,7 +664,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       const b = clampUnit(blend);
       immersiveBlendRef.current = b;
       const baseBlurOpacity = themeDarkRef.current ? 0.44 : 0.3;
-      const subFrame = computeSubSurfaceTransitionFrame(subSurfaceProgressRef.current);
+      const subP = subSurfaceProgressRef.current;
+      const subFrame = computeSubSurfaceTransitionFrame(subP);
       const { normalCoverRect, immersiveCoverRect } = getHeroRects();
       const frame = computeArtworkMorphFrame(
         b,
@@ -681,12 +682,27 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         (isCrossSliding || frame.morphHeroVisible) &&
         !geomRef.current.isUltraShort;
 
+      const expandYield = heroOverride?.immersiveYield ?? 1;
+      const groupOpacity =
+        heroOverride?.active === true ? expandYield : subFrame.immersiveMaskOpacity * expandYield;
+      const groupHasVisibleContent =
+        isCrossSliding ||
+        morphHeroActive ||
+        frame.immersiveOpacity > 0.001 ||
+        frame.veilOpacity > 0.001;
+      const immersiveGroup = immersiveGroupRef.current;
+      if (immersiveGroup) {
+        const showGroup = groupOpacity > 0.001 && groupHasVisibleContent;
+        immersiveGroup.setHidden(!showGroup);
+        immersiveGroup.opacity = showGroup ? groupOpacity : 0;
+      }
+
       const morphHero = artworkMorphHeroRef.current;
       const morphImage = artworkMorphImageRef.current;
       if (morphHero) {
         if (morphHeroActive) {
           morphHero.setHidden(false);
-          morphHero.opacity = subFrame.immersiveMaskOpacity;
+          morphHero.opacity = 1;
           morphHero.setTranslation(
             frame.boxTranslateX + (crossSlideOverride?.incomingSlideX ?? 0),
             frame.boxTranslateY,
@@ -718,24 +734,21 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         normalViewport.opacity = normalOpacity;
         normalViewport.setScale(1, 1, 1);
       }
-      const immersiveScaleFactor =
-        heroOverride?.active === true ? heroOverride.immersiveYield : subFrame.immersiveMaskOpacity;
+
       const effectiveImmersiveOpacity = isCrossSliding
         ? crossSlideOverride.fromStyle === "immersive"
-          ? crossSlideOverride.outgoingOpacity * immersiveScaleFactor
+          ? crossSlideOverride.outgoingOpacity
           : 0
         : morphHeroActive
           ? 0
-          : frame.immersiveOpacity * immersiveScaleFactor;
+          : frame.immersiveOpacity;
       const immersiveArt = immersiveArtRef.current;
       if (immersiveArt) {
         immersiveArt.setHidden(effectiveImmersiveOpacity <= 0.001);
         immersiveArt.opacity = effectiveImmersiveOpacity;
         immersiveArt.setScale(1, 1, 1);
       }
-      const effectiveVeilOpacity = morphHeroActive
-        ? frame.veilOpacity * subFrame.immersiveMaskOpacity
-        : frame.veilOpacity * immersiveScaleFactor;
+      const effectiveVeilOpacity = frame.veilOpacity;
       const immersiveVeil = immersiveBlendVeilRef.current;
       if (immersiveVeil) {
         immersiveVeil.setHidden(effectiveVeilOpacity <= 0.001);
@@ -743,9 +756,11 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       }
       const blurBg = coverBlurredBgRef.current;
       if (blurBg) {
-        // Keep the luminous glassy blurred artwork visible behind Queue/Lyrics even in Immersive mode.
-        const subBoostBlur = baseBlurOpacity * subSurfaceProgressRef.current;
-        const effectiveBlurOpacity = Math.max(frame.blurOpacity, subBoostBlur);
+        // Bring blurred artwork glass up behind the dissolving immersive group during both
+        // Immersive <-> Queue/Lyrics and the bottom dock phase of Immersive <-> Mini-Player.
+        const subBoostBlur = baseBlurOpacity * clampUnit(subP * 5);
+        const expandBoostBlur = baseBlurOpacity * clampUnit((1 - expandYield) * 3);
+        const effectiveBlurOpacity = Math.max(frame.blurOpacity, subBoostBlur, expandBoostBlur);
         blurBg.setHidden(effectiveBlurOpacity <= 0.001);
         blurBg.opacity = effectiveBlurOpacity;
       }
@@ -1011,7 +1026,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         }
       }
       const heroState = applyHeroArtworkFlight("expand", p);
-      applyArtworkMorph(immersiveBlendRef.current, heroState.active ? heroState : undefined);
+      applyArtworkMorph(
+        immersiveBlendRef.current,
+        heroState.active || heroState.immersiveYield < 0.999 ? heroState : undefined,
+      );
     },
     [applyHeroArtworkFlight, applyArtworkMorph],
   );
@@ -1610,15 +1628,20 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             const coverScale = 0.96 + 0.04 * eased;
             coverLayerRef.current.setScale(coverScale, coverScale, 1);
           }
-          // Reveal immersive Cover backdrop cleanly behind the solid detaching Queue/Lyrics card.
+          // Reveal composited immersive Cover backdrop cleanly behind the solid detaching Queue/Lyrics card.
+          const hasImmersive = immersiveBlendRef.current > 0.001;
           const immersiveReveal = immersiveBlendRef.current * clampUnit(eased * 4);
+          if (immersiveGroupRef.current) {
+            immersiveGroupRef.current.setHidden(immersiveReveal <= 0.001);
+            immersiveGroupRef.current.opacity = immersiveReveal;
+          }
           if (immersiveArtRef.current) {
-            immersiveArtRef.current.setHidden(immersiveReveal <= 0.001);
-            immersiveArtRef.current.opacity = immersiveReveal;
+            immersiveArtRef.current.setHidden(!hasImmersive);
+            immersiveArtRef.current.opacity = hasImmersive ? 1 : 0;
           }
           if (immersiveBlendVeilRef.current) {
-            immersiveBlendVeilRef.current.setHidden(immersiveReveal <= 0.001);
-            immersiveBlendVeilRef.current.opacity = immersiveReveal;
+            immersiveBlendVeilRef.current.setHidden(!hasImmersive);
+            immersiveBlendVeilRef.current.opacity = hasImmersive ? 1 : 0;
           }
         };
 
@@ -1694,14 +1717,18 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                 const cs = 0.96 + 0.04 * (startTf.easedProgress + (1 - startTf.easedProgress) * p);
                 coverLayerRef.current.setScale(cs, cs, 1);
               }
-              const immersiveReveal = immersiveBlendRef.current;
+              const hasImmersive = immersiveBlendRef.current > 0.001;
+              if (immersiveGroupRef.current) {
+                immersiveGroupRef.current.setHidden(!hasImmersive);
+                immersiveGroupRef.current.opacity = hasImmersive ? 1 : 0;
+              }
               if (immersiveArtRef.current) {
-                immersiveArtRef.current.setHidden(immersiveReveal <= 0.001);
-                immersiveArtRef.current.opacity = immersiveReveal;
+                immersiveArtRef.current.setHidden(!hasImmersive);
+                immersiveArtRef.current.opacity = hasImmersive ? 1 : 0;
               }
               if (immersiveBlendVeilRef.current) {
-                immersiveBlendVeilRef.current.setHidden(immersiveReveal <= 0.001);
-                immersiveBlendVeilRef.current.opacity = immersiveReveal;
+                immersiveBlendVeilRef.current.setHidden(!hasImmersive);
+                immersiveBlendVeilRef.current.opacity = hasImmersive ? 1 : 0;
               }
             },
             onComplete: () => {
@@ -2433,16 +2460,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const navBarWidth = computePlayerNavBarWidth(playerNavItems.length);
   const navBarLeft = Math.round((geom.winW - navBarWidth) / 2);
   const navFloatingClearance = navBottom + PLAYER_NAV_BAR_HEIGHT + 24;
-  const heroUseImmersive = displayedArtworkStyle === "immersive" && !geom.isUltraShort;
-  const heroBaseLeft = heroUseImmersive ? 0 : Math.round((geom.winW - geom.coverSize) / 2);
-  const heroBaseTop = heroUseImmersive
-    ? 0
-    : Math.max(insets.top, 0) + 12 + (geom.isUltraShort ? 4 : geom.isCompact ? 2 : 6);
-  const heroBaseWidth = heroUseImmersive ? geom.winW : geom.coverSize;
-  const heroBaseHeight = heroUseImmersive ? immersiveHeight : geom.coverSize;
-  const heroSquareSize = Math.max(heroBaseWidth, heroBaseHeight);
-  const heroImageLeft = Math.round((heroBaseWidth - heroSquareSize) / 2);
-  const heroImageTop = Math.round((heroBaseHeight - heroSquareSize) / 2);
+  const heroBaseLeft = Math.round((geom.winW - geom.coverSize) / 2);
+  const heroBaseTop =
+    Math.max(insets.top, 0) + 12 + (geom.isUltraShort ? 4 : geom.isCompact ? 2 : 6);
+  const heroBaseWidth = geom.coverSize;
+  const heroBaseHeight = geom.coverSize;
+  const heroSquareSize = geom.coverSize;
+  const heroImageLeft = 0;
+  const heroImageTop = 0;
   const morphSquareSize = Math.max(geom.winW, immersiveHeight);
   const morphImageLeft = Math.round((geom.winW - morphSquareSize) / 2);
   const morphImageTop = Math.round((immersiveHeight - morphSquareSize) / 2);
@@ -3012,219 +3037,226 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                 }}
               />
 
+              {/* Unified Immersive layer group so sub-surface cross-dissolves composite artwork + veil together with zero bottom-edge seam */}
               <View
-                ref={immersiveArtRef}
-                isUserInteractionEnabled={false}
-                layout={{
-                  position: "absolute",
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  height: immersiveHeight,
-                  overflow: "hidden",
-                }}
-              >
-                <View
-                  ref={immersiveCarouselRef}
-                  isUserInteractionEnabled={false}
-                  layout={{
-                    position: "absolute",
-                    top: 0,
-                    left: -geom.winW,
-                    width: geom.winW * 3,
-                    height: immersiveHeight,
-                  }}
-                >
-                  {carouselPrev ? (
-                    <View
-                      ref={immersivePrevSlotRef}
-                      layout={{
-                        position: "absolute",
-                        top: 0,
-                        left: 0,
-                        width: geom.winW,
-                        height: immersiveHeight,
-                      }}
-                    >
-                      <RemoteImage
-                        eager
-                        url={carouselPrevCoverUrl}
-                        authHeader={authHeader}
-                        album={carouselPrev.album}
-                        artist={carouselPrev.artist}
-                        title={carouselPrev.title}
-                        size={geom.winW}
-                        cornerRadius={0}
-                        layout={{ width: "100%", height: "100%" }}
-                      />
-                    </View>
-                  ) : null}
-
-                  <View
-                    ref={immersiveCurrentSlotRef}
-                    layout={{
-                      position: "absolute",
-                      top: 0,
-                      left: geom.winW,
-                      width: geom.winW,
-                      height: immersiveHeight,
-                    }}
-                  >
-                    <RemoteImage
-                      eager
-                      url={carouselCurrentCoverUrl}
-                      authHeader={authHeader}
-                      album={carouselCurrent.album}
-                      artist={carouselCurrent.artist}
-                      title={carouselCurrent.title}
-                      size={geom.winW}
-                      cornerRadius={0}
-                      layout={{ width: "100%", height: "100%" }}
-                    />
-                  </View>
-
-                  {carouselNext ? (
-                    <View
-                      ref={immersiveNextSlotRef}
-                      layout={{
-                        position: "absolute",
-                        top: 0,
-                        left: geom.winW * 2,
-                        width: geom.winW,
-                        height: immersiveHeight,
-                      }}
-                    >
-                      <RemoteImage
-                        eager
-                        url={carouselNextCoverUrl}
-                        authHeader={authHeader}
-                        album={carouselNext.album}
-                        artist={carouselNext.artist}
-                        title={carouselNext.title}
-                        size={geom.winW}
-                        cornerRadius={0}
-                        layout={{ width: "100%", height: "100%" }}
-                      />
-                    </View>
-                  ) : null}
-                </View>
-              </View>
-
-              {/* Single-artwork FLIP hero layer for Normal <-> Immersive transitions in auto mode (sits behind chrome so controls stay unobstructed) */}
-              <View
-                ref={artworkMorphHeroRef}
-                isUserInteractionEnabled={false}
-                layout={{
-                  position: "absolute",
-                  top: 0,
-                  left: 0,
-                  width: geom.winW,
-                  height: immersiveHeight,
-                  overflow: "hidden",
-                }}
-              >
-                <View
-                  ref={artworkMorphImageRef}
-                  isUserInteractionEnabled={false}
-                  layout={{
-                    position: "absolute",
-                    left: morphImageLeft,
-                    top: morphImageTop,
-                    width: morphSquareSize,
-                    height: morphSquareSize,
-                  }}
-                >
-                  <RemoteImage
-                    eager
-                    url={morphHeroCoverUrl}
-                    authHeader={authHeader}
-                    album={morphHeroTrack.album}
-                    artist={morphHeroTrack.artist}
-                    title={morphHeroTrack.title}
-                    size={morphSquareSize}
-                    cornerRadius={0}
-                    layout={{ width: "100%", height: "100%" }}
-                  />
-                </View>
-              </View>
-
-              {/* Full-viewport seamless cubic S-curve blend + status bar scrim so Immersive artwork dissolves cleanly into the lower backdrop with zero horizontal seam */}
-              <View
-                ref={immersiveBlendVeilRef}
+                ref={immersiveGroupRef}
                 isUserInteractionEnabled={false}
                 layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
               >
                 <View
+                  ref={immersiveArtRef}
                   isUserInteractionEnabled={false}
                   layout={{
                     position: "absolute",
                     top: 0,
                     left: 0,
                     right: 0,
-                    height: Math.max(insets.top, 0) + 120,
+                    height: immersiveHeight,
+                    overflow: "hidden",
                   }}
-                  style={{
-                    background: {
-                      type: "linear-gradient",
-                      colors: theme.dark
-                        ? [
-                            "rgba(0,0,0,0.78)",
-                            "rgba(0,0,0,0.52)",
-                            "rgba(0,0,0,0.18)",
-                            "rgba(0,0,0,0)",
-                          ]
-                        : [
-                            "rgba(255,255,255,0.78)",
-                            "rgba(255,255,255,0.52)",
-                            "rgba(255,255,255,0.18)",
-                            "rgba(255,255,255,0)",
-                          ],
-                      locations: [0, 0.45, 0.78, 1],
-                      start: { x: 0, y: 0 },
-                      end: { x: 0, y: 1 },
-                    },
-                  }}
-                />
+                >
+                  <View
+                    ref={immersiveCarouselRef}
+                    isUserInteractionEnabled={false}
+                    layout={{
+                      position: "absolute",
+                      top: 0,
+                      left: -geom.winW,
+                      width: geom.winW * 3,
+                      height: immersiveHeight,
+                    }}
+                  >
+                    {carouselPrev ? (
+                      <View
+                        ref={immersivePrevSlotRef}
+                        layout={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: geom.winW,
+                          height: immersiveHeight,
+                        }}
+                      >
+                        <RemoteImage
+                          eager
+                          url={carouselPrevCoverUrl}
+                          authHeader={authHeader}
+                          album={carouselPrev.album}
+                          artist={carouselPrev.artist}
+                          title={carouselPrev.title}
+                          size={geom.winW}
+                          cornerRadius={0}
+                          layout={{ width: "100%", height: "100%" }}
+                        />
+                      </View>
+                    ) : null}
+
+                    <View
+                      ref={immersiveCurrentSlotRef}
+                      layout={{
+                        position: "absolute",
+                        top: 0,
+                        left: geom.winW,
+                        width: geom.winW,
+                        height: immersiveHeight,
+                      }}
+                    >
+                      <RemoteImage
+                        eager
+                        url={carouselCurrentCoverUrl}
+                        authHeader={authHeader}
+                        album={carouselCurrent.album}
+                        artist={carouselCurrent.artist}
+                        title={carouselCurrent.title}
+                        size={geom.winW}
+                        cornerRadius={0}
+                        layout={{ width: "100%", height: "100%" }}
+                      />
+                    </View>
+
+                    {carouselNext ? (
+                      <View
+                        ref={immersiveNextSlotRef}
+                        layout={{
+                          position: "absolute",
+                          top: 0,
+                          left: geom.winW * 2,
+                          width: geom.winW,
+                          height: immersiveHeight,
+                        }}
+                      >
+                        <RemoteImage
+                          eager
+                          url={carouselNextCoverUrl}
+                          authHeader={authHeader}
+                          album={carouselNext.album}
+                          artist={carouselNext.artist}
+                          title={carouselNext.title}
+                          size={geom.winW}
+                          cornerRadius={0}
+                          layout={{ width: "100%", height: "100%" }}
+                        />
+                      </View>
+                    ) : null}
+                  </View>
+                </View>
+
+                {/* Single-artwork FLIP hero layer for Normal <-> Immersive transitions in auto mode (sits behind chrome so controls stay unobstructed) */}
                 <View
+                  ref={artworkMorphHeroRef}
+                  isUserInteractionEnabled={false}
+                  layout={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: geom.winW,
+                    height: immersiveHeight,
+                    overflow: "hidden",
+                  }}
+                >
+                  <View
+                    ref={artworkMorphImageRef}
+                    isUserInteractionEnabled={false}
+                    layout={{
+                      position: "absolute",
+                      left: morphImageLeft,
+                      top: morphImageTop,
+                      width: morphSquareSize,
+                      height: morphSquareSize,
+                    }}
+                  >
+                    <RemoteImage
+                      eager
+                      url={morphHeroCoverUrl}
+                      authHeader={authHeader}
+                      album={morphHeroTrack.album}
+                      artist={morphHeroTrack.artist}
+                      title={morphHeroTrack.title}
+                      size={morphSquareSize}
+                      cornerRadius={0}
+                      layout={{ width: "100%", height: "100%" }}
+                    />
+                  </View>
+                </View>
+
+                {/* Full-viewport seamless cubic S-curve blend + status bar scrim so Immersive artwork dissolves cleanly into the lower backdrop with zero horizontal seam */}
+                <View
+                  ref={immersiveBlendVeilRef}
                   isUserInteractionEnabled={false}
                   layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-                  style={{
-                    background: {
-                      type: "linear-gradient",
-                      colors: immersiveFadeStops.map((stop) =>
-                        colorWithAlpha(theme.screen, stop.alpha),
-                      ),
-                      locations: immersiveFadeStops.map((stop) => stop.location),
-                      start: { x: 0, y: 0 },
-                      end: { x: 0, y: 1 },
-                    },
-                  }}
-                />
-                <View
-                  isUserInteractionEnabled={false}
-                  layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-                  style={{
-                    background: {
-                      type: "linear-gradient",
-                      colors: theme.dark
-                        ? [
-                            "rgba(0,0,0,0)",
-                            "rgba(0,0,0,0)",
-                            colorWithAlpha(theme.primaryContainer, 0.14),
-                            colorWithAlpha(theme.surfaceContainerLow, 0.24),
-                          ]
-                        : [
-                            "rgba(255,255,255,0)",
-                            "rgba(255,255,255,0)",
-                            colorWithAlpha(theme.primaryContainer, 0.16),
-                            colorWithAlpha(theme.surfaceContainerLow, 0.22),
-                          ],
-                      locations: [0, 0.42, 0.74, 1],
-                      start: { x: 0, y: 0 },
-                      end: { x: 0, y: 1 },
-                    },
-                  }}
-                />
+                >
+                  <View
+                    isUserInteractionEnabled={false}
+                    layout={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      height: Math.max(insets.top, 0) + 120,
+                    }}
+                    style={{
+                      background: {
+                        type: "linear-gradient",
+                        colors: theme.dark
+                          ? [
+                              "rgba(0,0,0,0.78)",
+                              "rgba(0,0,0,0.52)",
+                              "rgba(0,0,0,0.18)",
+                              "rgba(0,0,0,0)",
+                            ]
+                          : [
+                              "rgba(255,255,255,0.78)",
+                              "rgba(255,255,255,0.52)",
+                              "rgba(255,255,255,0.18)",
+                              "rgba(255,255,255,0)",
+                            ],
+                        locations: [0, 0.45, 0.78, 1],
+                        start: { x: 0, y: 0 },
+                        end: { x: 0, y: 1 },
+                      },
+                    }}
+                  />
+                  <View
+                    isUserInteractionEnabled={false}
+                    layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+                    style={{
+                      background: {
+                        type: "linear-gradient",
+                        colors: immersiveFadeStops.map((stop) =>
+                          colorWithAlpha(theme.screen, stop.alpha),
+                        ),
+                        locations: immersiveFadeStops.map((stop) => stop.location),
+                        start: { x: 0, y: 0 },
+                        end: { x: 0, y: 1 },
+                      },
+                    }}
+                  />
+                  <View
+                    isUserInteractionEnabled={false}
+                    layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+                    style={{
+                      background: {
+                        type: "linear-gradient",
+                        colors: theme.dark
+                          ? [
+                              "rgba(0,0,0,0)",
+                              "rgba(0,0,0,0)",
+                              colorWithAlpha(theme.primaryContainer, 0.14),
+                              colorWithAlpha(theme.surfaceContainerLow, 0.24),
+                            ]
+                          : [
+                              "rgba(255,255,255,0)",
+                              "rgba(255,255,255,0)",
+                              colorWithAlpha(theme.primaryContainer, 0.16),
+                              colorWithAlpha(theme.surfaceContainerLow, 0.22),
+                            ],
+                        locations: [0, 0.42, 0.74, 1],
+                        start: { x: 0, y: 0 },
+                        end: { x: 0, y: 1 },
+                      },
+                    }}
+                  />
+                </View>
               </View>
             </>
           ) : blurredCover ? (

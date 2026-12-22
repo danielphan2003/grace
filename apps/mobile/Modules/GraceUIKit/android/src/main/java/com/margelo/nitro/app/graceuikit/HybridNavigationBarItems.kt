@@ -326,10 +326,12 @@ private constructor(
     styleToolbar(toolbar, palette)
 
     val iconTint = palette.headerFg
+    val segmentBg = splitSegmentColor(palette)
     val filterCustomized = isFilterCustomized()
     val accentTint = GraceUIKitHelpers.activePalette?.primary ?: palette.actionBg
     val signature = buildString {
-      append(iconTint).append('|').append(palette.headerBg).append('|').append(accentTint).append('|')
+      append(iconTint).append('|').append(palette.headerBg).append('|').append(segmentBg).append('|')
+      append(accentTint).append('|')
       append(searchPlaceholder ?: "").append('|')
       append(filterCustomized).append('|').append(filterTitle ?: "").append('|')
       filters.forEach { append(it.id).append(':').append(it.on).append(',') }

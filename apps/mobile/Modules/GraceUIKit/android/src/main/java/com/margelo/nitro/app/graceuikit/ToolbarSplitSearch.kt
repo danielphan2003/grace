@@ -41,13 +41,7 @@ private const val GLYPH_SEARCH = "\ue8b6"
 private const val GLYPH_CLOSE = "\ue5cd"
 
 internal fun splitSegmentColor(palette: AndroidNavigationChrome.Palette): Int =
-  if (palette.dark) liftColor(palette.headerBg, palette.headerFg, 0.09f) else palette.screenBg
-
-internal fun liftColor(base: Int, toward: Int, amount: Float): Int {
-  fun channel(shift: Int) =
-    (((base shr shift) and 0xFF) * (1f - amount) + ((toward shr shift) and 0xFF) * amount).roundToInt()
-  return (0xFF shl 24) or (channel(16) shl 16) or (channel(8) shl 8) or channel(0)
-}
+  if (palette.dark) palette.subtleBg else palette.screenBg
 
 internal fun tintedGlyphDrawable(context: Context, glyph: String, tint: Int, sizeDp: Float = 20f): Drawable? {
   val drawable = GraceUIKitHelpers.glyphDrawable(context, glyph, sizeDp) ?: return null

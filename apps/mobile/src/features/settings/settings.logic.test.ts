@@ -29,8 +29,8 @@ describe("settings.logic", () => {
     expect(summarizePlaybackSettings(false, "classic", "normal")).toBe(
       "Auto · Classic shuffle\nArtwork position · Normal",
     );
-    expect(summarizePlaybackSettings(true, "tiered", "random")).toBe(
-      "Lossless · Tiered shuffle\nArtwork position · Random",
+    expect(summarizePlaybackSettings(true, "tiered", "auto")).toBe(
+      "Lossless · Tiered shuffle\nArtwork position · Auto",
     );
     expect(summarizeAppearance("system")).toBe("System");
     expect(summarizeAppearance("dark")).toBe("Dark");
@@ -61,7 +61,11 @@ describe("settings.logic", () => {
   });
 
   it("exposes all artwork position and seekbar style options", () => {
-    expect(ARTWORK_POSITION_OPTIONS.map((o) => o.style)).toEqual(["normal", "immersive", "random"]);
+    expect(ARTWORK_POSITION_OPTIONS).toEqual([
+      { style: "normal", label: "Normal" },
+      { style: "immersive", label: "Immersive" },
+      { style: "auto", label: "Auto" },
+    ]);
     expect(SEEKBAR_STYLE_OPTIONS.map((o) => o.style)).toEqual([
       "normal",
       "standard",

@@ -226,6 +226,22 @@ function parseRgb(hex: string): readonly [number, number, number] {
   ];
 }
 
+function linearChannel(byte: number): number {
+  const c = byte / 255;
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+}
+
+function relativeLuminance(hex: string): number {
+  const [r, g, b] = parseRgb(hex);
+  return 0.2126 * linearChannel(r) + 0.7152 * linearChannel(g) + 0.0722 * linearChannel(b);
+}
+
+export function contrastRatio(hexA: string, hexB: string): number {
+  const a = relativeLuminance(hexA);
+  const b = relativeLuminance(hexB);
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+
 export function lerpHex(fromHex: string, toHex: string, fraction: number): string {
   const t = Math.max(0, Math.min(1, fraction));
   const [r1, g1, b1] = parseRgb(fromHex);
@@ -248,7 +264,30 @@ export function buildArtworkPalette(dark: boolean, hue: number): MaterialYouPale
   const panel = dark ? tone(0.22, 0.14) : tone(0.2, 0.918);
   const accent = dark ? tone(0.63, 0.792) : tone(0.66, 0.22);
   const tint = tone(0.65, dark ? 0.76 : 0.735);
-  const secondaryContainer = lerpHex(panel, tint, dark ? 0.19 : 0.37);
+
+  // Equal HSL lightness can give very different contrast across artwork hues.
+  // Check the final rounded, blended color that Android will actually draw.
+  function contrastingTone(
+    start: number,
+    limit: number,
+    minimum: number,
+    colorAt: (lightness: number) => string,
+  ) {
+    let lightness = start;
+    let color = colorAt(lightness);
+    while (lightness !== limit && contrastRatio(color, base) < minimum) {
+      lightness = dark ? Math.min(limit, lightness + 0.005) : Math.max(limit, lightness - 0.005);
+      color = colorAt(lightness);
+    }
+    return { color, lightness };
+  }
+
+  const secondaryContainer = dark
+    ? contrastingTone(0.24, 0.36, 2, (l) => lerpHex(tone(0.24, l), accent, 0.08)).color
+    : contrastingTone(0.84, 0.76, 1.35, (l) => lerpHex(tone(0.26, l), tint, 0.1)).color;
+  const high = dark
+    ? contrastingTone(0.175, 0.24, 1.45, (l) => tone(0.22, l))
+    : contrastingTone(0.892, 0.86, 1.15, (l) => tone(0.2, l));
 
   return {
     primary: accent,
@@ -268,8 +307,10 @@ export function buildArtworkPalette(dark: boolean, hue: number): MaterialYouPale
     surfaceContainerLowest: dark ? tone(0.25, 0.062) : "#FFFFFF",
     surfaceContainerLow: dark ? tone(0.23, 0.112) : tone(0.19, 0.946),
     surfaceContainer: panel,
-    surfaceContainerHigh: dark ? tone(0.22, 0.172) : tone(0.2, 0.892),
-    surfaceContainerHighest: dark ? tone(0.21, 0.21) : tone(0.2, 0.86),
+    surfaceContainerHigh: high.color,
+    surfaceContainerHighest: dark
+      ? tone(0.21, high.lightness + 0.035)
+      : tone(0.2, high.lightness - 0.032),
     outline: quiet,
     outlineVariant: dark ? tone(0.18, 0.26) : tone(0.16, 0.78),
     error: dark ? "#FFB4AB" : "#BA1A1A",

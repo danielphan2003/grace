@@ -103,6 +103,7 @@ internal class GraceStyledSeekbarView(
   }
 
   private var style: GraceSeekbarStyle = GraceSeekbarStyle.Wavy
+  private var configuredOnce = false
   private var isPlaying: Boolean = false
   private var minVal: Float = 0f
   private var maxVal: Float = 1f
@@ -141,7 +142,7 @@ internal class GraceStyledSeekbarView(
   private val trackHeightSpring = SpringScalar(dp(8f), stiffness = 380f, dampingRatio = 0.8f, threshold = 0.05f)
   private val thumbRadiusSpring = SpringScalar(dp(6.5f), stiffness = 380f, dampingRatio = 0.8f, threshold = 0.05f)
   private val standardThumbWidthSpring = SpringScalar(dp(6f), stiffness = 900f, dampingRatio = 0.9f, threshold = 0.05f)
-  private val wavyHeightFracSpring = SpringScalar(1f, stiffness = 380f, dampingRatio = 0.8f, threshold = 0.002f)
+  private val wavyHeightFracSpring = SpringScalar(0f, stiffness = 380f, dampingRatio = 0.8f, threshold = 0.002f)
   private val wavyThumbVisSpring = SpringScalar(1f, stiffness = 1600f, dampingRatio = 1.0f, threshold = 0.002f)
 
   // Liquid style damped drag capsule springs
@@ -285,7 +286,8 @@ internal class GraceStyledSeekbarView(
       touchState = TouchState.IDLE
     }
     this.contentDescription = description
-    updateSpringTargets(snap = styleChanged, playingJustResumed = playingChanged && playing)
+    updateSpringTargets(snap = !configuredOnce || styleChanged, playingJustResumed = playingChanged && playing)
+    configuredOnce = true
     updateStateDescription()
     invalidate()
     ensureFrameLoop()

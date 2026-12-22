@@ -189,7 +189,7 @@ export const ARTWORK_POSITION_OPTIONS: ReadonlyArray<{
 }> = [
   { style: "normal", label: "Normal" },
   { style: "immersive", label: "Immersive" },
-  { style: "random", label: "Random" },
+  { style: "auto", label: "Auto" },
 ];
 
 export const SEEKBAR_STYLE_OPTIONS: ReadonlyArray<{

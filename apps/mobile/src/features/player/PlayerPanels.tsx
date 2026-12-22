@@ -149,15 +149,22 @@ export function PlayerSeekBar(props: {
               layout={{
                 paddingHorizontal: 10,
                 paddingVertical: 3,
+                borderWidth: 1,
               }}
               style={{
                 background: theme.dark
-                  ? colorWithAlpha("#000000", 0.26)
+                  ? colorWithAlpha(theme.foreground, 0.11)
                   : colorWithAlpha(theme.foreground, 0.07),
+                borderColor: colorWithAlpha(theme.foreground, theme.dark ? 0.14 : 0.1),
                 cornerRadius: 8,
               }}
             >
-              <Text fontSize={11} fontWeight="semibold" color={theme.muted} numberOfLines={1}>
+              <Text
+                fontSize={11}
+                fontWeight="semibold"
+                color={colorWithAlpha(theme.foreground, 0.86)}
+                numberOfLines={1}
+              >
                 {props.codecBadge}
               </Text>
             </View>

@@ -40,7 +40,7 @@ declare function clearTimeout(handle: unknown): void;
 
 export type LibraryFilter = "Favorites" | "Albums" | "Songs" | "Offline" | "Memories";
 export type LibrarySort = "Newest" | "Oldest" | "Title" | "Artist";
-export type ArtworkStylePref = "normal" | "immersive" | "random";
+export type ArtworkStylePref = "normal" | "immersive" | "auto";
 export type SeekbarStylePref = "normal" | "standard" | "wavy" | "slim" | "liquid";
 
 export interface OfflinePolicyOption {
@@ -145,7 +145,8 @@ export function writeStoredIgnoreAudioFocus(ignore: boolean): void {
 
 export function readStoredArtworkStyle(): ArtworkStylePref {
   const saved = gracePlatform().getItem(PREF_ARTWORK_STYLE_KEY);
-  return saved === "normal" || saved === "immersive" || saved === "random" ? saved : "normal";
+  if (saved === "auto" || saved === "random") return "auto";
+  return saved === "immersive" ? "immersive" : "normal";
 }
 
 export function writeStoredArtworkStyle(style: ArtworkStylePref): void {

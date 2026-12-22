@@ -85,7 +85,7 @@ export function resolveMiniHorizontalOffset(
   canPrevious: boolean,
 ): number {
   const blocked = dx < 0 ? !canNext : !canPrevious;
-  return blocked ? clampBlockedHorizontalOffset(dx, 18) : rubberBand(dx, 52);
+  return blocked ? clampBlockedHorizontalOffset(dx, 18) : rubberBand(dx, 156);
 }
 
 export function resolveMiniHorizontalCommit(
@@ -121,10 +121,9 @@ export function resolveCoverHorizontalOffset(
 ): CoverSwipeOffsetState {
   const stride = Math.max(1, coverSize + gap);
   const blocked = dx < 0 ? !canNext : !canPrevious;
-  const offset = blocked
-    ? clampBlockedHorizontalOffset(dx, 18)
-    : Math.max(-stride, Math.min(stride, dx));
-  const reveal = Math.min(1, Math.abs(offset) / stride);
+  const maxTravel = Math.min(stride * 0.45, 168);
+  const offset = blocked ? clampBlockedHorizontalOffset(dx, 18) : rubberBand(dx, maxTravel);
+  const reveal = Math.min(1, Math.abs(offset) / Math.max(1, maxTravel));
   const dir: "prev" | "next" | "none" = offset > 1 ? "prev" : offset < -1 ? "next" : "none";
   return { offset, stride, reveal, dir };
 }
@@ -138,14 +137,15 @@ export function resolveCoverHorizontalCommit(
   gap = 20,
 ): { readonly action: HorizontalTrackAction; readonly settleStart: number } {
   if (dx === 0) return { action: "none", settleStart: 0 };
-  const { offset, stride } = resolveCoverHorizontalOffset(dx, coverSize, canNext, canPrevious, gap);
+  const { stride } = resolveCoverHorizontalOffset(dx, coverSize, canNext, canPrevious, gap);
   const allowed = dx < 0 ? canNext : canPrevious;
   if (!allowed) return { action: "none", settleStart: 0 };
   const distance = Math.abs(dx);
-  const threshold = Math.min(96, coverSize * 0.24);
-  const flick = distance > 24 && Math.abs(vx) > 750 && vx * dx > 0;
+  const threshold = Math.min(72, coverSize * 0.2);
+  const flick = distance > 20 && Math.abs(vx) > 650 && vx * dx > 0;
   if (flick || distance >= threshold) {
-    const settleStart = dx < 0 ? offset + stride : offset - stride;
+    const settleDist = Math.min(stride * 0.52, 180);
+    const settleStart = dx < 0 ? settleDist : -settleDist;
     return { action: dx < 0 ? "next" : "previous", settleStart };
   }
   return { action: "none", settleStart: 0 };
@@ -322,16 +322,16 @@ export function formatCodecBadge(track: Track): string {
 }
 
 export function clampMiniSwipeOffset(dx: number): number {
-  return rubberBand(dx, 52);
+  return rubberBand(dx, 156);
 }
 
 export function computeCoverSize(windowWidth: number, windowHeight: number): number {
   const safeWidth = Number.isFinite(windowWidth) && windowWidth > 0 ? windowWidth : 412;
   const safeHeight = Number.isFinite(windowHeight) && windowHeight > 0 ? windowHeight : 892;
-  const maxByWidth = Math.floor(safeWidth - 28);
-  const reserve = safeHeight < 700 ? 412 : 452;
+  const maxByWidth = Math.floor(safeWidth - 32);
+  const reserve = safeHeight < 700 ? 336 : 368;
   const maxByHeight = Math.floor(safeHeight - reserve);
-  return Math.max(168, Math.min(420, maxByWidth, maxByHeight));
+  return Math.max(168, Math.min(440, maxByWidth, maxByHeight));
 }
 
 export function resolveLyricScrollIndex(
@@ -361,19 +361,29 @@ export function describeRepeatMode(mode: "off" | "all" | "one"): string {
 export type EffectiveArtworkStyle = "normal" | "immersive";
 
 /**
- * Resolves the active Now Playing artwork mode. In `random` mode, picks
- * deterministically per `(trackId, sessionSalt)` so each track holds a stable
- * layout while playing and varies across tracks and sessions.
+ * Resolves the active Now Playing artwork mode. In `auto` mode, computes a
+ * zero-salt deterministic FNV-1a hash of the album (falling back to artist or
+ * title) so tracks on the same album keep a stable layout across restarts and
+ * upgrades, and falls back to `normal` when no artwork is available.
  */
 export function resolveEffectiveArtworkStyle(
-  pref: "normal" | "immersive" | "random",
-  trackId: string,
-  sessionSalt: number,
+  pref: "normal" | "immersive" | "auto",
+  track: {
+    readonly album: string;
+    readonly artist: string;
+    readonly title: string;
+    readonly hasArtwork: boolean;
+  },
 ): EffectiveArtworkStyle {
   if (pref === "normal" || pref === "immersive") return pref;
-  let hash = (sessionSalt ^ 0x811c9dc5) >>> 0;
-  for (let i = 0; i < trackId.length; i++) {
-    hash ^= trackId.charCodeAt(i);
+  if (!track.hasArtwork) return "normal";
+  const key =
+    track.album.trim().toLowerCase() ||
+    track.artist.trim().toLowerCase() ||
+    track.title.trim().toLowerCase();
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < key.length; i++) {
+    hash ^= key.charCodeAt(i);
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return (hash & 1) === 1 ? "immersive" : "normal";

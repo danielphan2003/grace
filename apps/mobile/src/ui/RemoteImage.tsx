@@ -1,7 +1,7 @@
 // @effect-diagnostics globalFetch:off -- loads authenticated Grace artwork bytes for native ImageLoader.
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { Image, View, type ViewProps } from "nitro-ui-renderer";
-import { ImageLoader } from "nitro-ui-renderer/hybrids";
+import { ImageLoader, type Image as NativeImage } from "nitro-ui-renderer/hybrids";
 import { platformFetch } from "../platform/globals.ts";
 import { gracePlatform } from "../platform/native.ts";
 import { RefCountedLoaderPool } from "./imageLoaderPool.ts";
@@ -10,7 +10,45 @@ const remoteLoaderPool = new RefCountedLoaderPool<ImageLoader>({ maxIdle: 120 })
 const generatedLoaderPool = new RefCountedLoaderPool<ImageLoader>({ maxIdle: 120 });
 const qrLoaderPool = new RefCountedLoaderPool<ImageLoader>({ maxIdle: 8 });
 const blurLoaderPool = new RefCountedLoaderPool<ImageLoader>({ maxIdle: 16 });
+const eagerImageCache = new WeakMap<ImageLoader, NativeImage>();
 let brandMarkLoader: ImageLoader | null = null;
+
+function useEagerImage(
+  loader: ImageLoader | null,
+  eager: boolean,
+): NativeImage | ImageLoader | null {
+  const cached = eager && loader !== null ? (eagerImageCache.get(loader) ?? null) : null;
+  const [resolved, setResolved] = useState<{
+    readonly loader: ImageLoader;
+    readonly image: NativeImage;
+  } | null>(null);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- preloads off-screen carousel artwork into an in-memory Image so VisibleImageView paints during native translation
+  useEffect(() => {
+    if (!eager || loader === null) return;
+    if (eagerImageCache.has(loader)) return;
+    let cancelled = false;
+    void loader
+      .loadImage()
+      .then((img) => {
+        eagerImageCache.set(loader, img);
+        if (!cancelled) {
+          setResolved({ loader, image: img });
+        }
+      })
+      .catch(() => {
+        // Fallback artwork remains visible underneath if remote artwork fails to load.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [eager, loader]);
+
+  if (!eager || loader === null) return loader;
+  if (cached !== null) return cached;
+  if (resolved !== null && resolved.loader === loader) return resolved.image;
+  return loader;
+}
 
 function useManagedImageLoader(
   pool: RefCountedLoaderPool<ImageLoader>,
@@ -77,6 +115,7 @@ export function RemoteImage({
   cornerRadius = 10,
   borderColor,
   shadowColor,
+  eager = false,
   layout,
   style,
 }: {
@@ -91,6 +130,7 @@ export function RemoteImage({
   readonly cornerRadius?: number;
   readonly borderColor?: string | undefined;
   readonly shadowColor?: string | undefined;
+  readonly eager?: boolean;
   readonly layout?: ViewProps["layout"];
   readonly style?: ViewProps["style"];
 }) {
@@ -130,6 +170,9 @@ export function RemoteImage({
       ),
   );
 
+  const fallbackImage = useEagerImage(fallbackLoader, eager);
+  const remoteImage = useEagerImage(remoteLoader, eager);
+
   return (
     <View
       layout={{
@@ -159,17 +202,17 @@ export function RemoteImage({
         ...style,
       }}
     >
-      {fallbackLoader ? (
+      {fallbackImage ? (
         <Image
-          image={fallbackLoader}
+          image={fallbackImage}
           recyclingKey={fallbackKey}
           resizeMode="cover"
           layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
         />
       ) : null}
-      {remoteLoader && url ? (
+      {remoteImage && url ? (
         <Image
-          image={remoteLoader}
+          image={remoteImage}
           recyclingKey={url}
           resizeMode="cover"
           layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}

@@ -5,7 +5,6 @@ import {
   GestureRecognizerState,
   Image,
   PanGestureRecognizer,
-  processColor,
   ScrollView,
   ScrollViewContent,
   TapGestureRecognizer,
@@ -75,6 +74,7 @@ const MINI_HEIGHT = 64;
 const MINI_THUMB_SIZE = 50;
 const MINI_THUMB_PAD_LEFT = 8;
 const MINI_THUMB_PAD_TOP = 7;
+const MINI_PEEK_GAP = 10;
 const PEEK_GAP = 20;
 const TAP_SEEK_STEP_SEC = 10;
 const TAP_SEEK_DISMISS_MS = 1200;
@@ -145,14 +145,13 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const [tab, setTab] = useState<PlayerTab>("cover");
   const [lyricSettingsOpen, setLyricSettingsOpen] = useState(false);
   const [lyricSettingsHeight, setLyricSettingsHeight] = useState(0);
-  const [miniTrackOffsetX, setMiniTrackOffsetX] = useState(0);
-  const [sessionSalt] = useState(() => Date.now() & 0x7fffffff);
   const [tapSeekFeedback, setTapSeekFeedback] = useState<{
     readonly deltaSec: number;
     readonly targetMs: number;
   } | null>(null);
 
   const track = state.currentTrack;
+  const coverUrl = track ? store.getTrackCoverUrl(track, 1024) : null;
   const durationMs = track
     ? state.audio.durationMs > 0
       ? state.audio.durationMs
@@ -191,11 +190,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     };
   }, [windowSize.width, windowSize.height, insets.bottom]);
 
-  const targetArtworkStyle = resolveEffectiveArtworkStyle(
-    artworkStyle,
-    track?.id ?? "",
-    sessionSalt,
-  );
+  const normalizedArtworkStyle: "normal" | "immersive" | "auto" =
+    artworkStyle === "normal" || artworkStyle === "immersive" ? artworkStyle : "auto";
+  const targetArtworkStyle = resolveEffectiveArtworkStyle(normalizedArtworkStyle, {
+    album: track?.album ?? "",
+    artist: track?.artist ?? "",
+    title: track?.title ?? "",
+    hasArtwork: Boolean(coverUrl),
+  });
   const [displayedArtworkStyle, setDisplayedArtworkStyle] = useState<EffectiveArtworkStyle>(
     () => targetArtworkStyle,
   );
@@ -203,19 +205,18 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     displayedArtworkStyle === "immersive" && tab === "cover" && !geom.isUltraShort;
 
   const overlayRootRef = useRef<NativeViewHandle | null>(null);
-  const backScrimRef = useRef<NativeViewHandle | null>(null);
-  const expandedCardRef = useRef<NativeViewHandle | null>(null);
   const expandedBgRef = useRef<NativeViewHandle | null>(null);
   const coverBlurredBgRef = useRef<NativeViewHandle | null>(null);
   const immersiveArtRef = useRef<NativeViewHandle | null>(null);
   const immersiveCarouselRef = useRef<NativeViewHandle | null>(null);
   const expandedChromeRef = useRef<NativeViewHandle | null>(null);
+  const coverLayerRef = useRef<NativeViewHandle | null>(null);
   const subSurfaceRef = useRef<NativeViewHandle | null>(null);
   const miniPillRef = useRef<NativeViewHandle | null>(null);
+  const miniSideViewportRef = useRef<NativeViewHandle | null>(null);
+  const miniSideTrackRef = useRef<NativeViewHandle | null>(null);
+  const normalArtViewportRef = useRef<NativeViewHandle | null>(null);
   const coverArtStageRef = useRef<NativeViewHandle | null>(null);
-  const normalArtCardRef = useRef<NativeViewHandle | null>(null);
-  const prevPeekRef = useRef<NativeViewHandle | null>(null);
-  const nextPeekRef = useRef<NativeViewHandle | null>(null);
   const tabBodyRef = useRef<NativeViewHandle | null>(null);
   const lyricSettingsWrapperRef = useRef<NativeViewHandle | null>(null);
   const lyricSettingsCardRef = useRef<NativeViewHandle | null>(null);
@@ -245,7 +246,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const stopCoverSpringRef = useRef<(() => void) | null>(null);
   const stopArtworkMorphRef = useRef<(() => void) | null>(null);
   const stopLyricSettingsSpringRef = useRef<(() => void) | null>(null);
-  const stopBackCardSpringRef = useRef<(() => void) | null>(null);
   const stopSubSurfaceSpringRef = useRef<(() => void) | null>(null);
 
   const displayedArtworkStyleRef = useRef<EffectiveArtworkStyle>(displayedArtworkStyle);
@@ -258,7 +258,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const tapSeekEnabledRef = useRef(tapArtworkSideToSeek);
   const durationMsRef = useRef(durationMs);
   const themeDarkRef = useRef(theme.dark);
-  const themeScreenRef = useRef(theme.screen);
   const insetsTopRef = useRef(insets.top);
   const insetsBottomRef = useRef(insets.bottom);
   const queueNavRef = useRef({
@@ -280,7 +279,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     tapSeekEnabledRef.current = tapArtworkSideToSeek;
     durationMsRef.current = durationMs;
     themeDarkRef.current = theme.dark;
-    themeScreenRef.current = theme.screen;
     insetsTopRef.current = insets.top;
     insetsBottomRef.current = insets.bottom;
     queueNavRef.current = {
@@ -298,9 +296,22 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     }
   }, []);
 
-  const updateMiniTrackOffset = useCallback((nextOffset: number) => {
+  const applyMiniHorizontalOffset = useCallback((nextOffset: number, showNeighbors = true) => {
     miniTrackOffsetRef.current = nextOffset;
-    setMiniTrackOffsetX(nextOffset);
+    const mini = miniPillRef.current;
+    if (mini) {
+      mini.setTranslation(nextOffset, 0, 0);
+    }
+    const sideTrack = miniSideTrackRef.current;
+    if (sideTrack) {
+      sideTrack.setTranslation(nextOffset, 0, 0);
+    }
+    const sideViewport = miniSideViewportRef.current;
+    if (sideViewport) {
+      const visible = showNeighbors && Math.abs(nextOffset) >= 0.5;
+      sideViewport.setHidden(!visible);
+      sideViewport.opacity = visible ? 1 : 0;
+    }
   }, []);
 
   const clearTapSeekFeedback = useCallback(() => {
@@ -341,31 +352,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     }
   }, []);
 
-  const stopBackCardSpring = useCallback(() => {
-    if (stopBackCardSpringRef.current !== null) {
-      stopBackCardSpringRef.current();
-      stopBackCardSpringRef.current = null;
-    }
-  }, []);
-
   const stopSubSurfaceSpring = useCallback(() => {
     if (stopSubSurfaceSpringRef.current !== null) {
       stopSubSurfaceSpringRef.current();
       stopSubSurfaceSpringRef.current = null;
-    }
-  }, []);
-
-  const resetExpandedCardTransform = useCallback(() => {
-    const scrim = backScrimRef.current;
-    if (scrim) {
-      scrim.opacity = 0;
-      scrim.setHidden(true);
-    }
-    const card = expandedCardRef.current;
-    if (card) {
-      card.setScale(1, 1, 1);
-      card.setTranslation(0, 0, 0);
-      card.cornerRadius = 0;
     }
   }, []);
 
@@ -376,22 +366,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       sub.setTranslation(0, 0, 0);
       sub.cornerRadius = 0;
       sub.opacity = 1;
-      sub.setBackgroundColor(undefined);
-    }
-  }, []);
-
-  const hidePeekCovers = useCallback(() => {
-    const prev = prevPeekRef.current;
-    if (prev) {
-      prev.opacity = 0;
-      prev.setScale(0.9, 0.9, 1);
-      prev.setHidden(true);
-    }
-    const next = nextPeekRef.current;
-    if (next) {
-      next.opacity = 0;
-      next.setScale(0.9, 0.9, 1);
-      next.setHidden(true);
     }
   }, []);
 
@@ -401,11 +375,11 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     const baseBlurOpacity = themeDarkRef.current ? 0.26 : 0.16;
     const frame = computeArtworkMorphFrame(b, baseBlurOpacity);
 
-    const normalCard = normalArtCardRef.current;
-    if (normalCard) {
-      normalCard.setHidden(b >= 0.999);
-      normalCard.opacity = frame.normalOpacity;
-      normalCard.setScale(frame.normalScale, frame.normalScale, 1);
+    const normalViewport = normalArtViewportRef.current;
+    if (normalViewport) {
+      normalViewport.setHidden(b >= 0.999);
+      normalViewport.opacity = frame.normalOpacity;
+      normalViewport.setScale(frame.normalScale, frame.normalScale, 1);
     }
     const immersiveArt = immersiveArtRef.current;
     if (immersiveArt) {
@@ -433,7 +407,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         return;
       }
 
-      normalArtCardRef.current?.setHidden(false);
+      normalArtViewportRef.current?.setHidden(false);
       immersiveArtRef.current?.setHidden(false);
       coverBlurredBgRef.current?.setHidden(false);
 
@@ -573,6 +547,13 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       mini.setScale(1, 1, 1);
       mini.opacity = frame.miniAlpha;
     }
+    if (p > 0.001) {
+      const sideViewport = miniSideViewportRef.current;
+      if (sideViewport) {
+        sideViewport.opacity = 0;
+        sideViewport.setHidden(true);
+      }
+    }
   }, []);
 
   const syncRestingVisibility = useCallback(
@@ -581,14 +562,19 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       expandedBgRef.current?.setHidden(!isOpen);
       expandedChromeRef.current?.setHidden(!isOpen);
       miniPillRef.current?.setHidden(miniShouldHide);
+      if (isOpen || props.miniHidden || Math.abs(miniTrackOffsetRef.current) < 0.5) {
+        const sideViewport = miniSideViewportRef.current;
+        if (sideViewport) {
+          sideViewport.opacity = 0;
+          sideViewport.setHidden(true);
+        }
+      }
       if (!isOpen) {
-        hidePeekCovers();
-        resetExpandedCardTransform();
         resetSubSurfaceTransform();
       }
       opaqueCallbackRef.current?.(isOpen);
     },
-    [props.miniHidden, hidePeekCovers, resetExpandedCardTransform, resetSubSurfaceTransform],
+    [props.miniHidden, resetSubSurfaceTransform],
   );
 
   const animateToExpanded = useCallback(
@@ -596,51 +582,15 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       stopExpansionAnimator();
       stopCoverSpring();
       stopMiniTrackSpring();
-      stopBackCardSpring();
       stopSubSurfaceSpring();
-      updateMiniTrackOffset(0);
-      hidePeekCovers();
+      applyMiniHorizontalOffset(0);
       targetOpenRef.current = open;
 
       if (open) {
-        resetExpandedCardTransform();
         resetSubSurfaceTransform();
       } else {
         clearTapSeekFeedback();
         opaqueCallbackRef.current?.(false);
-        const scrim = backScrimRef.current;
-        if (scrim) {
-          scrim.opacity = 0;
-          scrim.setHidden(true);
-        }
-        const card = expandedCardRef.current;
-        if (card) {
-          const currentScale = card.scale.x;
-          if (Math.abs(1 - currentScale) > 0.002 && areAnimatorsEnabled()) {
-            const startTx = card.translation.x;
-            const startTy = card.translation.y;
-            const startR = card.cornerRadius;
-            stopBackCardSpringRef.current = startNativeSpring({
-              from: 0,
-              to: 1,
-              stiffness: 420,
-              dampingRatio: 1.0,
-              onFrame: (t) => {
-                const k = 1 - clampUnit(t);
-                const s = 1 - (1 - currentScale) * k;
-                card.setScale(s, s, 1);
-                card.setTranslation(startTx * k, startTy * k, 0);
-                card.cornerRadius = Math.round(startR * k);
-              },
-              onComplete: () => {
-                stopBackCardSpringRef.current = null;
-                resetExpandedCardTransform();
-              },
-            });
-          } else {
-            resetExpandedCardTransform();
-          }
-        }
       }
 
       expandedBgRef.current?.setHidden(false);
@@ -699,11 +649,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       stopExpansionAnimator,
       stopCoverSpring,
       stopMiniTrackSpring,
-      stopBackCardSpring,
       stopSubSurfaceSpring,
-      updateMiniTrackOffset,
-      hidePeekCovers,
-      resetExpandedCardTransform,
+      applyMiniHorizontalOffset,
       resetSubSurfaceTransform,
       clearTapSeekFeedback,
       props.miniHidden,
@@ -775,8 +722,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   useEffect(() => {
     if (!track) return;
     if (horizontalSwipeInFlightRef.current) return;
-    if (tab !== "cover" || geom.isUltraShort) {
-      if (displayedArtworkStyleRef.current !== "normal" && geom.isUltraShort) {
+    if (geom.isUltraShort) {
+      if (displayedArtworkStyleRef.current !== "normal") {
         syncArtworkStyleNow("normal", false);
       }
       return;
@@ -787,7 +734,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       false,
     );
     if (decision.shouldMorph) {
-      syncArtworkStyleNow(decision.nextDisplayedStyle, expanded);
+      syncArtworkStyleNow(decision.nextDisplayedStyle, expanded && tab === "cover");
     }
   }, [track?.id, targetArtworkStyle, expanded, tab, geom.isUltraShort, syncArtworkStyleNow]);
 
@@ -798,15 +745,13 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       stopCoverSpring();
       stopArtworkMorph();
       stopLyricSettingsSpring();
-      stopBackCardSpring();
       stopSubSurfaceSpring();
       stopMiniTrackSpring();
-      updateMiniTrackOffset(0);
+      applyMiniHorizontalOffset(0);
       clearTapSeekFeedback();
       backGestureActiveRef.current = false;
       targetOpenRef.current = false;
       progressRef.current = 0;
-      resetExpandedCardTransform();
       resetSubSurfaceTransform();
       if (lyricSettingsOpenRef.current || lyricSettingsHeightRef.current > 0) {
         closeLyricSettingsImmediate();
@@ -816,8 +761,11 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       return;
     }
 
-    if (tab === "cover" && !geom.isUltraShort && stopArtworkMorphRef.current === null) {
+    if (!geom.isUltraShort && stopArtworkMorphRef.current === null) {
       applyArtworkMorph(displayedArtworkStyleRef.current === "immersive" ? 1 : 0);
+    }
+    if (coverLayerRef.current && !backGestureActiveRef.current) {
+      coverLayerRef.current.opacity = tab === "cover" ? 1 : 0;
     }
     if (tab === "lyrics" && stopLyricSettingsSpringRef.current === null) {
       lyricSettingsWrapperRef.current?.setHidden(lyricSettingsHeightRef.current <= 0);
@@ -847,12 +795,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     stopCoverSpring,
     stopArtworkMorph,
     stopLyricSettingsSpring,
-    stopBackCardSpring,
     stopSubSurfaceSpring,
     stopMiniTrackSpring,
-    updateMiniTrackOffset,
+    applyMiniHorizontalOffset,
     clearTapSeekFeedback,
-    resetExpandedCardTransform,
     resetSubSurfaceTransform,
     closeLyricSettingsImmediate,
   ]);
@@ -861,13 +807,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   useEffect(() => {
     clearTapSeekFeedback();
   }, [track?.id, tab, clearTapSeekFeedback]);
-
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- keeps adjacent peek covers hidden until horizontal cover swipe starts
-  useLayoutEffect(() => {
-    if (draggingAxisRef.current !== "horizontal" && !horizontalSwipeInFlightRef.current) {
-      hidePeekCovers();
-    }
-  }, [adjacent.prevTrack?.id, adjacent.nextTrack?.id, expanded, tab, hidePeekCovers]);
 
   const backHandlerRef = useRef<(event: BackGestureEvent) => void>(() => {});
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- keeps predictive back handler synced with latest player refs without re-registering native callback
@@ -916,6 +855,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           backGestureActiveRef.current = true;
           backLastEventRef.current = event;
           stopSubSurfaceSpring();
+          if (coverLayerRef.current) {
+            coverLayerRef.current.opacity = 1;
+          }
           const sub = subSurfaceRef.current;
           if (sub) {
             const tf = computePredictiveBackTransform(
@@ -929,9 +871,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             sub.setTranslation(tf.translateX, tf.translateY, 0);
             sub.cornerRadius = tf.cornerRadius;
             sub.opacity = 1 - 0.14 * tf.progress;
-            sub.setBackgroundColor(
-              processColor(colorWithAlpha(themeScreenRef.current, 0.92 * tf.progress)),
-            );
           }
           return;
         }
@@ -940,6 +879,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           stopSubSurfaceSpring();
           backLastEventRef.current = null;
           resetSubSurfaceTransform();
+          if (coverLayerRef.current) {
+            coverLayerRef.current.opacity = 1;
+          }
           const chrome = expandedChromeRef.current;
           if (chrome) {
             chrome.opacity = 1;
@@ -958,6 +900,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           const sub = subSurfaceRef.current;
           if (!sub || !areAnimatorsEnabled()) {
             resetSubSurfaceTransform();
+            if (coverLayerRef.current) {
+              coverLayerRef.current.opacity = 0;
+            }
             return;
           }
           const startTf = computePredictiveBackTransform(
@@ -984,94 +929,39 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               sub.setTranslation(tf.translateX, tf.translateY, 0);
               sub.cornerRadius = tf.cornerRadius;
               sub.opacity = 1 - 0.14 * tf.progress;
-              sub.setBackgroundColor(
-                processColor(colorWithAlpha(themeScreenRef.current, 0.92 * tf.progress)),
-              );
             },
             onComplete: () => {
               stopSubSurfaceSpringRef.current = null;
               resetSubSurfaceTransform();
+              const activeTab: PlayerTab = tabRef.current;
+              if (coverLayerRef.current && activeTab !== "cover") {
+                coverLayerRef.current.opacity = 0;
+              }
             },
           });
         }
         return;
       }
 
-      // Case 4: Cover tab
+      // Case 4: Cover tab (smooth bottom-sheet collapse back toward floating mini player)
       if (event.phase === "start" || event.phase === "progress") {
         backGestureActiveRef.current = true;
-        backLastEventRef.current = event;
         stopExpansionAnimator();
-        stopBackCardSpring();
         opaqueCallbackRef.current?.(false);
-        const tf = computePredictiveBackTransform(
-          event.progress,
-          event.swipeEdge,
-          event.touchOffsetY,
-          g.winW,
-          g.winH,
-        );
-        const scrim = backScrimRef.current;
-        if (scrim) {
-          scrim.setHidden(false);
-          scrim.opacity = tf.scrimAlpha;
-        }
-        const card = expandedCardRef.current;
-        if (card) {
-          card.setScale(tf.scale, tf.scale, 1);
-          card.setTranslation(tf.translateX, tf.translateY, 0);
-          card.cornerRadius = tf.cornerRadius;
-        }
+        miniPillRef.current?.setHidden(false);
+        expandedBgRef.current?.setHidden(false);
+        expandedChromeRef.current?.setHidden(false);
+        const nextP = 1 - clampUnit(event.progress);
+        progressRef.current = nextP;
+        applyProgress(nextP);
         return;
       }
 
       backGestureActiveRef.current = false;
       if (event.phase === "commit") {
-        backLastEventRef.current = null;
         animateToExpanded(false);
       } else if (event.phase === "cancel") {
-        const last = backLastEventRef.current ?? event;
-        backLastEventRef.current = null;
-        const card = expandedCardRef.current;
-        const scrim = backScrimRef.current;
-        if (!card || !areAnimatorsEnabled()) {
-          resetExpandedCardTransform();
-          syncRestingVisibility(true);
-          return;
-        }
-        const startTf = computePredictiveBackTransform(
-          last.progress,
-          last.swipeEdge,
-          last.touchOffsetY,
-          g.winW,
-          g.winH,
-        );
-        stopBackCardSpringRef.current = startNativeSpring({
-          from: startTf.progress,
-          to: 0,
-          stiffness: 420,
-          dampingRatio: 1.0,
-          onFrame: (p) => {
-            const tf = computePredictiveBackTransform(
-              p,
-              last.swipeEdge,
-              last.touchOffsetY,
-              g.winW,
-              g.winH,
-            );
-            card.setScale(tf.scale, tf.scale, 1);
-            card.setTranslation(tf.translateX, tf.translateY, 0);
-            card.cornerRadius = tf.cornerRadius;
-            if (scrim) {
-              scrim.opacity = tf.scrimAlpha;
-            }
-          },
-          onComplete: () => {
-            stopBackCardSpringRef.current = null;
-            resetExpandedCardTransform();
-            syncRestingVisibility(true);
-          },
-        });
+        animateToExpanded(true);
       }
     };
   });
@@ -1101,7 +991,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       stopCoverSpring();
       stopArtworkMorph();
       stopLyricSettingsSpring();
-      stopBackCardSpring();
       stopSubSurfaceSpring();
       stopMiniTrackSpring();
       if (suppressTapTimerRef.current !== null) {
@@ -1123,7 +1012,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     stopCoverSpring,
     stopArtworkMorph,
     stopLyricSettingsSpring,
-    stopBackCardSpring,
     stopSubSurfaceSpring,
     stopMiniTrackSpring,
   ]);
@@ -1155,7 +1043,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         const nextAxis = resolveMiniPanAxis(t.x, t.y);
         draggingAxisRef.current = nextAxis;
         if (nextAxis === "vertical") {
-          updateMiniTrackOffset(0);
+          applyMiniHorizontalOffset(0);
           expandedBgRef.current?.setHidden(false);
           expandedChromeRef.current?.setHidden(false);
         }
@@ -1176,7 +1064,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           const { canNext: allowNext, canMiniPrevious: allowPrev } = queueNavRef.current;
           const offset = resolveMiniHorizontalOffset(t.x, allowNext, allowPrev);
           if (Math.abs(offset - miniTrackOffsetRef.current) >= 0.5) {
-            updateMiniTrackOffset(offset);
+            applyMiniHorizontalOffset(offset);
           }
         }
         return;
@@ -1211,11 +1099,29 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             : resolveMiniHorizontalCommit(t.x, v.vx, allowNext, allowPrev);
           if (action !== "none") {
             switchTrackDirection(action);
-            updateMiniTrackOffset(0);
+            if (!areAnimatorsEnabled()) {
+              applyMiniHorizontalOffset(0, false);
+            } else {
+              const settleStart = action === "next" ? 120 : -120;
+              applyMiniHorizontalOffset(settleStart, false);
+              stopMiniTrackSpringRef.current = startNativeSpring({
+                from: settleStart,
+                to: 0,
+                stiffness: 480,
+                dampingRatio: 1.0,
+                onFrame: (val) => {
+                  applyMiniHorizontalOffset(val, false);
+                },
+                onComplete: () => {
+                  stopMiniTrackSpringRef.current = null;
+                  applyMiniHorizontalOffset(0, false);
+                },
+              });
+            }
           } else {
             const startOffset = miniTrackOffsetRef.current;
             if (!areAnimatorsEnabled() || Math.abs(startOffset) < 0.5) {
-              updateMiniTrackOffset(0);
+              applyMiniHorizontalOffset(0);
             } else {
               stopMiniTrackSpringRef.current = startNativeSpring({
                 from: startOffset,
@@ -1223,11 +1129,11 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                 stiffness: 520,
                 dampingRatio: 1.0,
                 onFrame: (val) => {
-                  updateMiniTrackOffset(val);
+                  applyMiniHorizontalOffset(val);
                 },
                 onComplete: () => {
                   stopMiniTrackSpringRef.current = null;
-                  updateMiniTrackOffset(0);
+                  applyMiniHorizontalOffset(0);
                 },
               });
             }
@@ -1240,7 +1146,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     stopExpansionAnimator,
     stopCoverSpring,
     stopMiniTrackSpring,
-    updateMiniTrackOffset,
+    applyMiniHorizontalOffset,
     applyProgress,
     animateToExpanded,
     switchTrackDirection,
@@ -1297,25 +1203,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         if (isImmersiveRef.current) {
           const swipe = resolveCoverHorizontalOffset(t.x, g.winW, allowNext, allowPrev, 0);
           immersiveCarouselRef.current?.setTranslation(swipe.offset, 0, 0);
-          hidePeekCovers();
         } else {
           const swipe = resolveCoverHorizontalOffset(t.x, g.coverSize, allowNext, allowPrev);
           coverArtStageRef.current?.setTranslation(swipe.offset, 0, 0);
-          const peekScale = 0.9 + 0.1 * swipe.reveal;
-          const peekOpacity = 0.55 + 0.45 * swipe.reveal;
-          if (swipe.dir === "prev" && prevPeekRef.current) {
-            prevPeekRef.current.setHidden(false);
-            prevPeekRef.current.opacity = peekOpacity;
-            prevPeekRef.current.setScale(peekScale, peekScale, 1);
-            nextPeekRef.current?.setHidden(true);
-          } else if (swipe.dir === "next" && nextPeekRef.current) {
-            nextPeekRef.current.setHidden(false);
-            nextPeekRef.current.opacity = peekOpacity;
-            nextPeekRef.current.setScale(peekScale, peekScale, 1);
-            prevPeekRef.current?.setHidden(true);
-          } else {
-            hidePeekCovers();
-          }
         }
         return;
       }
@@ -1355,9 +1245,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           stopCoverSpringRef.current = null;
           horizontalSwipeInFlightRef.current = false;
           carousel?.setTranslation(0, 0, 0);
-          if (!useImmersiveCarousel) {
-            hidePeekCovers();
-          }
           const decision = resolveDeferredArtworkStyle(
             displayedArtworkStyleRef.current,
             targetArtworkStyleRef.current,
@@ -1369,9 +1256,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         };
 
         if (result.action !== "none") {
-          if (!useImmersiveCarousel) {
-            hidePeekCovers();
-          }
           switchTrackDirection(result.action);
           if (!carousel || !areAnimatorsEnabled()) {
             finishSwipe();
@@ -1401,19 +1285,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             dampingRatio: 1.0,
             onFrame: (val) => {
               carousel.setTranslation(val, 0, 0);
-              if (!useImmersiveCarousel && Math.abs(startOffset) > 0.5) {
-                const frac = clampUnit(Math.abs(val) / Math.abs(startOffset));
-                if (prevPeekRef.current && startOffset > 0) {
-                  prevPeekRef.current.opacity = 0.55 * frac;
-                  const s = 0.9 + 0.1 * frac * swipe.reveal;
-                  prevPeekRef.current.setScale(s, s, 1);
-                }
-                if (nextPeekRef.current && startOffset < 0) {
-                  nextPeekRef.current.opacity = 0.55 * frac;
-                  const s = 0.9 + 0.1 * frac * swipe.reveal;
-                  nextPeekRef.current.setScale(s, s, 1);
-                }
-              }
             },
             onComplete: finishSwipe,
           });
@@ -1425,7 +1296,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     stopExpansionAnimator,
     stopCoverSpring,
     stopArtworkMorph,
-    hidePeekCovers,
     switchTrackDirection,
     syncArtworkStyleNow,
   ]);
@@ -1457,7 +1327,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         velocityTracker.reset(t.x, t.y, nowMs);
         stopExpansionAnimator();
         stopCoverSpring();
-        hidePeekCovers();
         draggingAxisRef.current = "vertical";
       } else if (recognizer.state === GestureRecognizerState.Changed) {
         if (draggingAxisRef.current !== "vertical") return;
@@ -1514,7 +1383,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       }
     };
     return [pan];
-  }, [stopExpansionAnimator, stopCoverSpring, hidePeekCovers, applyProgress, animateToExpanded]);
+  }, [stopExpansionAnimator, stopCoverSpring, applyProgress, animateToExpanded]);
 
   // Swipe down on the Queue/Lyrics mini header returns to the Cover view.
   const subHeaderPanRecognizers = useMemo(() => {
@@ -1560,14 +1429,20 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               : "Lyrics settings"
             : "Lyrics",
       },
+      {
+        id: "playback",
+        label: "Playback",
+        icon: "headphones",
+        accessibilityLabel:
+          sleepMinutes !== 0 ? "Playback settings, sleep timer active" : "Playback settings",
+      },
     ],
-    [tab, lyricSettingsOpen],
+    [tab, lyricSettingsOpen, sleepMinutes],
   );
 
   if (!track) return null;
 
   const authHeader = store.api.getAuthHeader();
-  const coverUrl = store.getTrackCoverUrl(track, 1024);
   const prevCoverUrl = adjacent.prevTrack ? store.getTrackCoverUrl(adjacent.prevTrack, 1024) : null;
   const nextCoverUrl = adjacent.nextTrack ? store.getTrackCoverUrl(adjacent.nextTrack, 1024) : null;
   const onDemandEntry = state.onDemand[track.id];
@@ -1587,8 +1462,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       ? "OPUS · 128 kbps · Cellular"
       : formatCodecBadge(track);
   const upcoming = state.queue.slice(state.queueIndex + 1);
-  const bottomPadding = Math.max(insets.bottom + 10, 16);
-  const miniSlotWidth = Math.max(120, geom.miniWidth - MINI_THUMB_PAD_LEFT - 4 - 6 - 48);
 
   const navigateAfterCollapse = (fn: () => void) => {
     animateToExpanded(false);
@@ -1622,88 +1495,71 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     }
   };
 
-  const titleFontSize = geom.isCompact || track.title.length > 16 ? 21 : 28;
   const transportHeight = geom.isCompact ? 62 : 74;
   const coverBorderColor = colorWithAlpha(theme.foreground, theme.dark ? 0.12 : 0.14);
   const immersiveHeight = Math.min(Math.round(geom.winH * 0.64), Math.round(geom.winW * 1.7));
-  const headerFg = isImmersive ? (theme.dark ? "#FFFFFF" : "#111111") : theme.foreground;
-  const headerMuted = isImmersive
-    ? theme.dark
-      ? "rgba(255,255,255,0.82)"
-      : "rgba(17,17,17,0.78)"
-    : theme.muted;
 
   const peekStride = geom.coverSize + PEEK_GAP;
+  const stageRestLeft = Math.round((geom.winW - geom.coverSize) / 2) - peekStride;
 
   const coverBody = (
     <>
       <View
         gestureRecognizers={expanded && tab === "cover" ? coverPanRecognizers : undefined}
         layout={{
-          width: isImmersive ? geom.winW : geom.coverSize,
+          width: geom.winW,
           height: geom.coverSize,
           alignItems: "center",
           justifyContent: "center",
         }}
       >
         <View
-          ref={coverArtStageRef}
+          ref={normalArtViewportRef}
           layout={{
-            width: geom.coverSize,
+            position: "absolute",
+            top: 0,
+            left: 0,
+            width: geom.winW,
             height: geom.coverSize,
-            alignItems: "center",
-            justifyContent: "center",
+            overflow: "hidden",
           }}
         >
-          {adjacent.prevTrack ? (
-            <View
-              ref={prevPeekRef}
-              isUserInteractionEnabled={false}
-              layout={{
-                position: "absolute",
-                top: 0,
-                left: -peekStride,
-                width: geom.coverSize,
-                height: geom.coverSize,
-              }}
-              style={{ opacity: 0 }}
-            >
-              <RemoteImage
-                url={prevCoverUrl}
-                authHeader={authHeader}
-                album={adjacent.prevTrack.album}
-                artist={adjacent.prevTrack.artist}
-                title={adjacent.prevTrack.title}
-                size={geom.coverSize}
-                cornerRadius={22}
-                borderColor={coverBorderColor}
-              />
-            </View>
-          ) : null}
-
           <View
-            ref={normalArtCardRef}
+            ref={coverArtStageRef}
             layout={{
-              width: geom.coverSize,
+              position: "absolute",
+              top: 0,
+              left: stageRestLeft,
+              width: peekStride * 3,
               height: geom.coverSize,
             }}
           >
-            <RemoteImage
-              url={coverUrl}
-              authHeader={authHeader}
-              album={track.album}
-              artist={track.artist}
-              title={track.title}
-              size={geom.coverSize}
-              cornerRadius={22}
-              borderColor={coverBorderColor}
-            />
-          </View>
+            {adjacent.prevTrack ? (
+              <View
+                isUserInteractionEnabled={false}
+                layout={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: geom.coverSize,
+                  height: geom.coverSize,
+                }}
+              >
+                <RemoteImage
+                  eager
+                  url={prevCoverUrl}
+                  authHeader={authHeader}
+                  album={adjacent.prevTrack.album}
+                  artist={adjacent.prevTrack.artist}
+                  title={adjacent.prevTrack.title}
+                  size={geom.coverSize}
+                  cornerRadius={22}
+                  borderColor={coverBorderColor}
+                />
+              </View>
+            ) : null}
 
-          {adjacent.nextTrack ? (
             <View
-              ref={nextPeekRef}
-              isUserInteractionEnabled={false}
               layout={{
                 position: "absolute",
                 top: 0,
@@ -1711,20 +1567,45 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                 width: geom.coverSize,
                 height: geom.coverSize,
               }}
-              style={{ opacity: 0 }}
             >
               <RemoteImage
-                url={nextCoverUrl}
+                eager
+                url={coverUrl}
                 authHeader={authHeader}
-                album={adjacent.nextTrack.album}
-                artist={adjacent.nextTrack.artist}
-                title={adjacent.nextTrack.title}
+                album={track.album}
+                artist={track.artist}
+                title={track.title}
                 size={geom.coverSize}
                 cornerRadius={22}
                 borderColor={coverBorderColor}
               />
             </View>
-          ) : null}
+
+            {adjacent.nextTrack ? (
+              <View
+                isUserInteractionEnabled={false}
+                layout={{
+                  position: "absolute",
+                  top: 0,
+                  left: peekStride * 2,
+                  width: geom.coverSize,
+                  height: geom.coverSize,
+                }}
+              >
+                <RemoteImage
+                  eager
+                  url={nextCoverUrl}
+                  authHeader={authHeader}
+                  album={adjacent.nextTrack.album}
+                  artist={adjacent.nextTrack.artist}
+                  title={adjacent.nextTrack.title}
+                  size={geom.coverSize}
+                  cornerRadius={22}
+                  borderColor={coverBorderColor}
+                />
+              </View>
+            ) : null}
+          </View>
         </View>
 
         <SilentTapZone
@@ -1775,70 +1656,79 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       <View
         layout={{
           width: "100%",
+          height: 78,
           flexDirection: "row",
           alignItems: "center",
-          paddingHorizontal: 6,
-          gap: 0,
+          paddingHorizontal: CONTENT_GUTTER,
+          gap: 4,
         }}
       >
-        <Pressable
-          disabled={!track.artist.trim()}
-          onPress={() => {
-            triggerHaptic("selection");
-            navigateAfterCollapse(() => props.onNavigateArtist(track.artist));
-          }}
+        <View
           layout={{
             flex: 1,
-            minHeight: 52,
+            height: 78,
             justifyContent: "center",
             gap: 2,
             paddingRight: 4,
           }}
-          style={{ cornerRadius: 12 }}
         >
-          <Text
-            fontSize={titleFontSize}
-            fontWeight="bold"
-            color={theme.foreground}
-            numberOfLines={2}
-          >
+          <Text fontSize={21} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
             {track.title}
           </Text>
-          <Text fontSize={15} color={theme.muted} numberOfLines={1}>
-            {track.artist}
-          </Text>
-        </Pressable>
-        <FavoriteHeartButton
-          favorite={isFavorite}
-          label={isFavorite ? "Remove from favorites" : "Add to favorites"}
-          onPress={() => {
-            triggerHaptic("impact");
-            void store.toggleFavorite(track.id);
-          }}
-        />
-        <M3Button
-          variant="icon"
-          icon="lyrics"
-          contentDescription="Lyrics"
-          onPress={() => {
-            triggerHaptic("selection");
-            closeLyricSettingsImmediate();
-            setTab("lyrics");
-            void store.loadLyricsForTrack(track);
-          }}
-        />
-        <ContextMenu
-          opensOnTap
-          menuGravity="end"
-          title={track.title}
-          items={trackMenuActions}
-          onSelect={handleTrackMenuSelect}
-        >
-          <M3Button variant="icon" icon="more_horiz" contentDescription="Track options" />
-        </ContextMenu>
+          <Pressable
+            disabled={!track.artist.trim()}
+            onPress={() => {
+              triggerHaptic("selection");
+              navigateAfterCollapse(() => props.onNavigateArtist(track.artist));
+            }}
+            layout={{ justifyContent: "center" }}
+            style={{ cornerRadius: 8 }}
+          >
+            <Text fontSize={15} color={theme.muted} numberOfLines={1}>
+              {track.artist}
+            </Text>
+          </Pressable>
+          {track.album.trim() ? (
+            <Pressable
+              onPress={() => {
+                triggerHaptic("selection");
+                navigateAfterCollapse(() =>
+                  props.onNavigateAlbum(track.album, track.artist, track.id),
+                );
+              }}
+              layout={{ justifyContent: "center" }}
+              style={{ cornerRadius: 8 }}
+            >
+              <Text fontSize={13} color={theme.tertiaryText} numberOfLines={1}>
+                {track.album}
+              </Text>
+            </Pressable>
+          ) : (
+            <View layout={{ height: 18 }} />
+          )}
+        </View>
+        <View layout={{ flexDirection: "row", alignItems: "center" }}>
+          <FavoriteHeartButton
+            favorite={isFavorite}
+            label={isFavorite ? "Remove from favorites" : "Add to favorites"}
+            onPress={() => {
+              triggerHaptic("impact");
+              void store.toggleFavorite(track.id);
+            }}
+          />
+          <ContextMenu
+            opensOnTap
+            menuGravity="end"
+            title={track.title}
+            items={trackMenuActions}
+            onSelect={handleTrackMenuSelect}
+          >
+            <M3Button variant="icon" icon="more_horiz" contentDescription="Track options" />
+          </ContextMenu>
+        </View>
       </View>
 
-      <View layout={{ width: "100%", paddingHorizontal: 6 }}>
+      <View layout={{ width: "100%", paddingHorizontal: CONTENT_GUTTER }}>
         <PlayerSeekBar
           trackId={track.id}
           durationMs={durationMs}
@@ -1857,7 +1747,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           width: "100%",
           flexDirection: "row",
           alignItems: "center",
-          paddingHorizontal: 6,
+          paddingHorizontal: CONTENT_GUTTER,
           height: transportHeight,
           gap: geom.isCompact ? 4 : 6,
         }}
@@ -1929,92 +1819,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           />
         </View>
       </View>
-
-      <Pressable
-        onPress={() => {
-          triggerHaptic("selection");
-          closeLyricSettingsImmediate();
-          setTab("queue");
-        }}
-        layout={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "center",
-          minHeight: 48,
-          paddingHorizontal: 22,
-          gap: 6,
-          maxWidth: "100%",
-        }}
-        style={{ cornerRadius: 24 }}
-      >
-        <MaterialIcon name="keyboard_arrow_up" size={20} color={theme.muted} />
-        <Text fontSize={14} fontWeight="semibold" color={theme.muted} numberOfLines={1}>
-          {upcoming.length > 0 ? `Up next · ${upcoming[0]!.title}` : "Up next"}
-        </Text>
-      </Pressable>
     </>
-  );
-
-  const coverTopBar = (
-    <View
-      layout={{
-        flexDirection: "row",
-        alignItems: "center",
-        paddingHorizontal: 8,
-        height: 48,
-        gap: 4,
-      }}
-    >
-      <M3Button
-        variant="icon"
-        icon="keyboard_arrow_down"
-        contentDescription="Minimize player"
-        onPress={() => {
-          triggerHaptic("selection");
-          animateToExpanded(false);
-        }}
-      />
-      <Pressable
-        disabled={!track.album.trim()}
-        onPress={() => {
-          triggerHaptic("selection");
-          navigateAfterCollapse(() => props.onNavigateAlbum(track.album, track.artist, track.id));
-        }}
-        layout={{
-          flex: 1,
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "center",
-          minHeight: 48,
-          paddingHorizontal: 8,
-          gap: 7,
-        }}
-        style={{ cornerRadius: 16 }}
-      >
-        <MaterialIcon name="album" size={17} color={headerMuted} />
-        <Text fontSize={14} fontWeight="semibold" color={headerFg} numberOfLines={1}>
-          {track.album || "Now playing"}
-        </Text>
-      </Pressable>
-      <View layout={{ width: 48, height: 48, alignItems: "center", justifyContent: "center" }}>
-        <M3Button
-          variant="icon"
-          icon="headphones"
-          contentDescription="Playback settings"
-          onPress={() => {
-            triggerHaptic("selection");
-            props.onOpenPlaybackSettings();
-          }}
-        />
-        {sleepMinutes !== 0 ? (
-          <View
-            isUserInteractionEnabled={false}
-            layout={{ position: "absolute", top: 10, right: 10, width: 6, height: 6 }}
-            style={{ background: theme.primary, cornerRadius: 3 }}
-          />
-        ) : null}
-      </View>
-    </View>
   );
 
   const subHeader = (
@@ -2135,22 +1940,19 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     </View>
   );
 
+  const miniPrevTrack = adjacentMini.prev ?? track;
+  const miniStride = geom.miniWidth + MINI_PEEK_GAP;
+  const miniTrackRestLeft = MINI_INSET - miniStride;
+
   return (
     <View
       ref={overlayRootRef}
       layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
     >
-      {/* Dimmed backdrop revealed during Cover predictive back over the Library */}
+      {/* Layer 1: Full-bleed edge-to-edge Now Playing backdrop + immersive 3-slot carousel or blurred haze */}
       <View
-        ref={backScrimRef}
-        isUserInteractionEnabled={false}
-        layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-        style={{ background: "#000000", opacity: 0 }}
-      />
-
-      {/* Predictive back card wrapper around expanded backdrop and chrome */}
-      <View
-        ref={expandedCardRef}
+        ref={expandedBgRef}
+        isUserInteractionEnabled={expanded}
         layout={{
           position: "absolute",
           top: 0,
@@ -2159,85 +1961,50 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           bottom: 0,
           overflow: "hidden",
         }}
+        style={{ background: theme.screen }}
       >
-        {/* Layer 1: Full-bleed edge-to-edge Now Playing backdrop + immersive 3-slot carousel or blurred haze */}
-        <View
-          ref={expandedBgRef}
-          isUserInteractionEnabled={expanded}
-          layout={{
-            position: "absolute",
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            overflow: "hidden",
-          }}
-          style={{ background: theme.screen }}
-        >
-          {tab === "cover" && !geom.isUltraShort ? (
-            <>
-              {blurredCover ? (
-                <View
-                  ref={coverBlurredBgRef}
+        {!geom.isUltraShort ? (
+          <>
+            {blurredCover ? (
+              <View
+                ref={coverBlurredBgRef}
+                isUserInteractionEnabled={false}
+                layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+              >
+                <Image
+                  image={blurredCover}
+                  resizeMode="cover"
                   isUserInteractionEnabled={false}
                   layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-                >
-                  <Image
-                    image={blurredCover}
-                    resizeMode="cover"
-                    isUserInteractionEnabled={false}
-                    layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-                    style={{ opacity: 1 }}
-                  />
-                </View>
-              ) : null}
+                  style={{ opacity: 1 }}
+                />
+              </View>
+            ) : null}
 
+            <View
+              ref={immersiveArtRef}
+              isUserInteractionEnabled={false}
+              layout={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+                height: immersiveHeight,
+                overflow: "hidden",
+              }}
+            >
               <View
-                ref={immersiveArtRef}
+                ref={immersiveCarouselRef}
                 isUserInteractionEnabled={false}
                 layout={{
                   position: "absolute",
                   top: 0,
-                  left: 0,
-                  right: 0,
+                  left: -geom.winW,
+                  width: geom.winW * 3,
                   height: immersiveHeight,
-                  overflow: "hidden",
                 }}
               >
-                <View
-                  ref={immersiveCarouselRef}
-                  isUserInteractionEnabled={false}
-                  layout={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                  }}
-                >
-                  {adjacent.prevTrack ? (
-                    <View
-                      layout={{
-                        position: "absolute",
-                        top: 0,
-                        left: -geom.winW,
-                        width: geom.winW,
-                        height: immersiveHeight,
-                      }}
-                    >
-                      <RemoteImage
-                        url={prevCoverUrl}
-                        authHeader={authHeader}
-                        album={adjacent.prevTrack.album}
-                        artist={adjacent.prevTrack.artist}
-                        title={adjacent.prevTrack.title}
-                        size={geom.winW}
-                        cornerRadius={0}
-                        layout={{ width: "100%", height: "100%" }}
-                      />
-                    </View>
-                  ) : null}
-
+                {adjacent.prevTrack ? (
                   <View
                     layout={{
                       position: "absolute",
@@ -2248,175 +2015,220 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                     }}
                   >
                     <RemoteImage
-                      url={coverUrl}
+                      eager
+                      url={prevCoverUrl}
                       authHeader={authHeader}
-                      album={track.album}
-                      artist={track.artist}
-                      title={track.title}
+                      album={adjacent.prevTrack.album}
+                      artist={adjacent.prevTrack.artist}
+                      title={adjacent.prevTrack.title}
                       size={geom.winW}
                       cornerRadius={0}
                       layout={{ width: "100%", height: "100%" }}
                     />
                   </View>
+                ) : null}
 
-                  {adjacent.nextTrack ? (
-                    <View
-                      layout={{
-                        position: "absolute",
-                        top: 0,
-                        left: geom.winW,
-                        width: geom.winW,
-                        height: immersiveHeight,
-                      }}
-                    >
-                      <RemoteImage
-                        url={nextCoverUrl}
-                        authHeader={authHeader}
-                        album={adjacent.nextTrack.album}
-                        artist={adjacent.nextTrack.artist}
-                        title={adjacent.nextTrack.title}
-                        size={geom.winW}
-                        cornerRadius={0}
-                        layout={{ width: "100%", height: "100%" }}
-                      />
-                    </View>
-                  ) : null}
+                <View
+                  layout={{
+                    position: "absolute",
+                    top: 0,
+                    left: geom.winW,
+                    width: geom.winW,
+                    height: immersiveHeight,
+                  }}
+                >
+                  <RemoteImage
+                    eager
+                    url={coverUrl}
+                    authHeader={authHeader}
+                    album={track.album}
+                    artist={track.artist}
+                    title={track.title}
+                    size={geom.winW}
+                    cornerRadius={0}
+                    layout={{ width: "100%", height: "100%" }}
+                  />
                 </View>
 
-                <View
-                  isUserInteractionEnabled={false}
-                  layout={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    height: Math.max(insets.top, 0) + 120,
-                  }}
-                  style={{
-                    background: {
-                      type: "linear-gradient",
-                      colors: theme.dark
-                        ? [
-                            "rgba(0,0,0,0.78)",
-                            "rgba(0,0,0,0.52)",
-                            "rgba(0,0,0,0.18)",
-                            "rgba(0,0,0,0)",
-                          ]
-                        : [
-                            "rgba(255,255,255,0.78)",
-                            "rgba(255,255,255,0.52)",
-                            "rgba(255,255,255,0.18)",
-                            "rgba(255,255,255,0)",
-                          ],
-                      locations: [0, 0.45, 0.78, 1],
-                      start: { x: 0, y: 0 },
-                      end: { x: 0, y: 1 },
-                    },
-                  }}
-                />
-                <View
-                  isUserInteractionEnabled={false}
-                  layout={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                  }}
-                  style={{
-                    background: {
-                      type: "linear-gradient",
-                      colors: [
-                        colorWithAlpha(theme.screen, 0),
-                        colorWithAlpha(theme.screen, 0),
-                        colorWithAlpha(theme.screen, 0.36),
-                        colorWithAlpha(theme.screen, 0.82),
-                        theme.screen,
-                      ],
-                      locations: [0, 0.46, 0.68, 0.88, 1],
-                      start: { x: 0, y: 0 },
-                      end: { x: 0, y: 1 },
-                    },
-                  }}
-                />
-              </View>
-            </>
-          ) : blurredCover ? (
-            <>
-              <Image
-                image={blurredCover}
-                resizeMode="cover"
-                isUserInteractionEnabled={false}
-                layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-                style={{ opacity: theme.dark ? 0.26 : 0.16 }}
-              />
-              {tab !== "cover" ? (
-                <View
-                  isUserInteractionEnabled={false}
-                  layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-                  style={{
-                    background: colorWithAlpha(theme.screen, theme.dark ? 0.16 : 0.22),
-                  }}
-                />
-              ) : null}
-            </>
-          ) : null}
-        </View>
-
-        {/* Layer 2: Expanded Now Playing chrome (top bar, title, waveform, transport, Up next / Lyrics) */}
-        <View
-          ref={expandedChromeRef}
-          isUserInteractionEnabled={expanded}
-          gestureRecognizers={
-            expanded && tab === "cover" ? expandedVerticalPanRecognizers : undefined
-          }
-          layout={{
-            position: "absolute",
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            paddingTop: Math.max(insets.top, 0) + (tab === "cover" ? 8 : 14),
-          }}
-        >
-          {tab === "cover" ? (
-            <>
-              {coverTopBar}
-              <View ref={tabBodyRef} layout={{ flex: 1 }}>
-                {geom.isUltraShort ? (
-                  <GraceListHost showScrollBar={false} disableOverscroll layout={{ flex: 1 }}>
-                    <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator={false}>
-                      <ScrollViewContent
-                        layout={{
-                          paddingHorizontal: 14,
-                          paddingTop: 6,
-                          paddingBottom: bottomPadding + 6,
-                          gap: 10,
-                          alignItems: "center",
-                        }}
-                      >
-                        {coverBody}
-                      </ScrollViewContent>
-                    </ScrollView>
-                  </GraceListHost>
-                ) : (
+                {adjacent.nextTrack ? (
                   <View
                     layout={{
-                      flex: 1,
-                      paddingHorizontal: 14,
-                      paddingTop: geom.isCompact ? 4 : 8,
-                      paddingBottom: bottomPadding,
-                      justifyContent: "space-between",
+                      position: "absolute",
+                      top: 0,
+                      left: geom.winW * 2,
+                      width: geom.winW,
+                      height: immersiveHeight,
+                    }}
+                  >
+                    <RemoteImage
+                      eager
+                      url={nextCoverUrl}
+                      authHeader={authHeader}
+                      album={adjacent.nextTrack.album}
+                      artist={adjacent.nextTrack.artist}
+                      title={adjacent.nextTrack.title}
+                      size={geom.winW}
+                      cornerRadius={0}
+                      layout={{ width: "100%", height: "100%" }}
+                    />
+                  </View>
+                ) : null}
+              </View>
+
+              <View
+                isUserInteractionEnabled={false}
+                layout={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  height: Math.max(insets.top, 0) + 120,
+                }}
+                style={{
+                  background: {
+                    type: "linear-gradient",
+                    colors: theme.dark
+                      ? [
+                          "rgba(0,0,0,0.78)",
+                          "rgba(0,0,0,0.52)",
+                          "rgba(0,0,0,0.18)",
+                          "rgba(0,0,0,0)",
+                        ]
+                      : [
+                          "rgba(255,255,255,0.78)",
+                          "rgba(255,255,255,0.52)",
+                          "rgba(255,255,255,0.18)",
+                          "rgba(255,255,255,0)",
+                        ],
+                    locations: [0, 0.45, 0.78, 1],
+                    start: { x: 0, y: 0 },
+                    end: { x: 0, y: 1 },
+                  },
+                }}
+              />
+              <View
+                isUserInteractionEnabled={false}
+                layout={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                }}
+                style={{
+                  background: {
+                    type: "linear-gradient",
+                    colors: [
+                      colorWithAlpha(theme.screen, 0),
+                      colorWithAlpha(theme.screen, 0),
+                      colorWithAlpha(theme.screen, 0.36),
+                      colorWithAlpha(theme.screen, 0.82),
+                      theme.screen,
+                    ],
+                    locations: [0, 0.46, 0.68, 0.88, 1],
+                    start: { x: 0, y: 0 },
+                    end: { x: 0, y: 1 },
+                  },
+                }}
+              />
+            </View>
+          </>
+        ) : blurredCover ? (
+          <Image
+            image={blurredCover}
+            resizeMode="cover"
+            isUserInteractionEnabled={false}
+            layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+            style={{ opacity: theme.dark ? 0.26 : 0.16 }}
+          />
+        ) : null}
+      </View>
+
+      {/* Layer 2: Expanded Now Playing chrome (permanently mounted Cover + Queue/Lyrics overlay + persistent bottom PlayerNavBar) */}
+      <View
+        ref={expandedChromeRef}
+        isUserInteractionEnabled={expanded}
+        gestureRecognizers={
+          expanded && tab === "cover" ? expandedVerticalPanRecognizers : undefined
+        }
+        layout={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+        }}
+      >
+        <View layout={{ flex: 1, minHeight: 0 }}>
+          <View
+            ref={coverLayerRef}
+            isUserInteractionEnabled={expanded && tab === "cover"}
+            layout={{
+              flex: 1,
+              paddingTop: Math.max(insets.top, 0) + 12,
+            }}
+            style={{ opacity: tab === "cover" ? 1 : 0 }}
+          >
+            {geom.isUltraShort ? (
+              <GraceListHost showScrollBar={false} disableOverscroll layout={{ flex: 1 }}>
+                <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator={false}>
+                  <ScrollViewContent
+                    layout={{
+                      paddingTop: 4,
+                      paddingBottom: 12,
+                      gap: 10,
                       alignItems: "center",
                     }}
                   >
                     {coverBody}
-                  </View>
-                )}
+                  </ScrollViewContent>
+                </ScrollView>
+              </GraceListHost>
+            ) : (
+              <View
+                layout={{
+                  flex: 1,
+                  paddingTop: geom.isCompact ? 2 : 6,
+                  paddingBottom: geom.isCompact ? 4 : 8,
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                }}
+              >
+                {coverBody}
               </View>
-            </>
-          ) : (
-            <View ref={subSurfaceRef} layout={{ flex: 1, overflow: "hidden" }}>
+            )}
+          </View>
+
+          {tab !== "cover" ? (
+            <View
+              ref={subSurfaceRef}
+              layout={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: 0,
+                paddingTop: Math.max(insets.top, 0) + 14,
+                overflow: "hidden",
+              }}
+              style={{ background: theme.screen }}
+            >
+              {blurredCover ? (
+                <Image
+                  image={blurredCover}
+                  resizeMode="cover"
+                  isUserInteractionEnabled={false}
+                  layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+                  style={{ opacity: theme.dark ? 0.26 : 0.16 }}
+                />
+              ) : null}
+              <View
+                isUserInteractionEnabled={false}
+                layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+                style={{
+                  background: colorWithAlpha(theme.screen, theme.dark ? 0.16 : 0.22),
+                }}
+              />
               {subHeader}
               <View ref={tabBodyRef} layout={{ flex: 1, minHeight: 0 }}>
                 {tab === "queue" ? (
@@ -2459,42 +2271,167 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                   </View>
                 )}
               </View>
-              <View
-                layout={{
-                  paddingHorizontal: 20,
-                  paddingTop: 6,
-                  paddingBottom: Math.max(insets.bottom + 4, 12),
-                }}
-              >
-                <PlayerNavBar
-                  items={playerNavItems}
-                  selectedIndex={tab === "queue" ? 0 : tab === "lyrics" ? 1 : -1}
-                  onSelect={(index) => {
-                    triggerHaptic("selection");
-                    closeLyricSettingsImmediate();
-                    if (index === 0) {
-                      setTab("queue");
-                    } else if (index === 1) {
-                      setTab("lyrics");
-                      void store.loadLyricsForTrack(track);
-                    }
-                  }}
-                  onReselect={(index) => {
-                    if (index === 0) {
-                      closeLyricSettingsImmediate();
-                      setTab("cover");
-                    } else if (index === 1) {
-                      animateLyricSettings(!lyricSettingsOpenRef.current);
-                    }
-                  }}
-                />
-              </View>
             </View>
-          )}
+          ) : null}
+        </View>
+
+        <View
+          layout={{
+            paddingHorizontal: 20,
+            paddingTop: 6,
+            paddingBottom: Math.max(insets.bottom + 4, 12),
+          }}
+        >
+          <PlayerNavBar
+            items={playerNavItems}
+            selectedIndex={tab === "queue" ? 0 : tab === "lyrics" ? 1 : -1}
+            onSelect={(index) => {
+              triggerHaptic("selection");
+              if (index === 0) {
+                closeLyricSettingsImmediate();
+                setTab("queue");
+              } else if (index === 1) {
+                closeLyricSettingsImmediate();
+                setTab("lyrics");
+                void store.loadLyricsForTrack(track);
+              } else if (index === 2) {
+                props.onOpenPlaybackSettings();
+              }
+            }}
+            onReselect={(index) => {
+              triggerHaptic("selection");
+              if (index === 0) {
+                closeLyricSettingsImmediate();
+                setTab("cover");
+              } else if (index === 1) {
+                animateLyricSettings(!lyricSettingsOpenRef.current);
+              }
+            }}
+          />
         </View>
       </View>
 
-      {/* Layer 3: Floating glass Mini Player pill */}
+      {/* Layer 3a: Side-by-side prev/next mini player peek cards (zero overlap with active pill) */}
+      <View
+        ref={miniSideViewportRef}
+        isUserInteractionEnabled={false}
+        layout={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          top: geom.miniTop,
+          height: MINI_HEIGHT,
+          overflow: "hidden",
+        }}
+        style={{ opacity: 0 }}
+      >
+        <View
+          ref={miniSideTrackRef}
+          isUserInteractionEnabled={false}
+          layout={{
+            position: "absolute",
+            top: 0,
+            left: miniTrackRestLeft,
+            width: miniStride * 3,
+            height: MINI_HEIGHT,
+          }}
+        >
+          <View
+            isUserInteractionEnabled={false}
+            layout={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              width: geom.miniWidth,
+              height: MINI_HEIGHT,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              paddingLeft: 16,
+              paddingRight: MINI_THUMB_PAD_LEFT,
+              gap: 12,
+              overflow: "hidden",
+              borderWidth: 1,
+            }}
+            style={{
+              background: colorWithAlpha(theme.surfaceContainerHigh, theme.dark ? 0.94 : 0.96),
+              cornerRadius: 22,
+              borderColor: colorWithAlpha("#FFFFFF", theme.dark ? 0.18 : 0.65),
+            }}
+          >
+            <View layout={{ flex: 1, alignItems: "flex-end", gap: 2 }}>
+              <Text
+                fontSize={16}
+                fontWeight="bold"
+                color={theme.foreground}
+                textAlign="end"
+                numberOfLines={1}
+              >
+                {miniPrevTrack.title}
+              </Text>
+              <Text fontSize={13} color={theme.muted} textAlign="end" numberOfLines={1}>
+                {miniPrevTrack.artist}
+              </Text>
+            </View>
+            <RemoteImage
+              eager
+              url={store.getTrackCoverUrl(miniPrevTrack, 128)}
+              authHeader={authHeader}
+              album={miniPrevTrack.album}
+              artist={miniPrevTrack.artist}
+              title={miniPrevTrack.title}
+              size={MINI_THUMB_SIZE}
+              cornerRadius={13}
+            />
+          </View>
+
+          {adjacentMini.next ? (
+            <View
+              isUserInteractionEnabled={false}
+              layout={{
+                position: "absolute",
+                top: 0,
+                left: miniStride * 2,
+                width: geom.miniWidth,
+                height: MINI_HEIGHT,
+                flexDirection: "row",
+                alignItems: "center",
+                paddingLeft: MINI_THUMB_PAD_LEFT,
+                paddingRight: 16,
+                gap: 12,
+                overflow: "hidden",
+                borderWidth: 1,
+              }}
+              style={{
+                background: colorWithAlpha(theme.surfaceContainerHigh, theme.dark ? 0.94 : 0.96),
+                cornerRadius: 22,
+                borderColor: colorWithAlpha("#FFFFFF", theme.dark ? 0.18 : 0.65),
+              }}
+            >
+              <RemoteImage
+                eager
+                url={store.getTrackCoverUrl(adjacentMini.next, 128)}
+                authHeader={authHeader}
+                album={adjacentMini.next.album}
+                artist={adjacentMini.next.artist}
+                title={adjacentMini.next.title}
+                size={MINI_THUMB_SIZE}
+                cornerRadius={13}
+              />
+              <View layout={{ flex: 1, gap: 2 }}>
+                <Text fontSize={16} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
+                  {adjacentMini.next.title}
+                </Text>
+                <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                  {adjacentMini.next.artist}
+                </Text>
+              </View>
+            </View>
+          ) : null}
+        </View>
+      </View>
+
+      {/* Layer 3b: Floating glass Mini Player pill (slides as one cohesive card) */}
       <View
         ref={miniPillRef}
         isUserInteractionEnabled={!expanded && !props.miniHidden}
@@ -2540,125 +2477,34 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             layout={{
               flex: 1,
               height: MINI_THUMB_SIZE,
-              overflow: "hidden",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 12,
             }}
           >
-            <View
-              layout={{
-                position: "absolute",
-                top: 0,
-                bottom: 0,
-                left: 0,
-                right: 0,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 12,
-              }}
-              style={miniTrackOffsetX !== 0 ? { translateX: miniTrackOffsetX } : undefined}
-            >
-              <RemoteImage
-                url={store.getTrackCoverUrl(track, 128)}
-                authHeader={authHeader}
-                album={track.album}
-                artist={track.artist}
-                title={track.title}
-                size={MINI_THUMB_SIZE}
-                cornerRadius={13}
-              />
-              <View layout={{ flex: 1, gap: 2 }}>
-                <Text
-                  fontSize={16}
-                  fontWeight="bold"
-                  color={theme.onSecondaryContainer}
-                  numberOfLines={1}
-                >
-                  {track.title}
-                </Text>
-                <Text fontSize={13} color={theme.muted} numberOfLines={1}>
-                  {track.artist}
-                </Text>
-              </View>
+            <RemoteImage
+              eager
+              url={store.getTrackCoverUrl(track, 128)}
+              authHeader={authHeader}
+              album={track.album}
+              artist={track.artist}
+              title={track.title}
+              size={MINI_THUMB_SIZE}
+              cornerRadius={13}
+            />
+            <View layout={{ flex: 1, gap: 2 }}>
+              <Text
+                fontSize={16}
+                fontWeight="bold"
+                color={theme.onSecondaryContainer}
+                numberOfLines={1}
+              >
+                {track.title}
+              </Text>
+              <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                {track.artist}
+              </Text>
             </View>
-
-            {miniTrackOffsetX < 0 && adjacentMini.next ? (
-              <View
-                isUserInteractionEnabled={false}
-                layout={{
-                  position: "absolute",
-                  top: 0,
-                  bottom: 0,
-                  left: 0,
-                  right: 0,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 12,
-                }}
-                style={{ translateX: miniSlotWidth + miniTrackOffsetX }}
-              >
-                <RemoteImage
-                  url={store.getTrackCoverUrl(adjacentMini.next, 128)}
-                  authHeader={authHeader}
-                  album={adjacentMini.next.album}
-                  artist={adjacentMini.next.artist}
-                  title={adjacentMini.next.title}
-                  size={MINI_THUMB_SIZE}
-                  cornerRadius={13}
-                />
-                <View layout={{ flex: 1, gap: 2 }}>
-                  <Text
-                    fontSize={16}
-                    fontWeight="bold"
-                    color={theme.onSecondaryContainer}
-                    numberOfLines={1}
-                  >
-                    {adjacentMini.next.title}
-                  </Text>
-                  <Text fontSize={13} color={theme.muted} numberOfLines={1}>
-                    {adjacentMini.next.artist}
-                  </Text>
-                </View>
-              </View>
-            ) : null}
-
-            {miniTrackOffsetX > 0 && adjacentMini.prev ? (
-              <View
-                isUserInteractionEnabled={false}
-                layout={{
-                  position: "absolute",
-                  top: 0,
-                  bottom: 0,
-                  left: 0,
-                  right: 0,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 12,
-                }}
-                style={{ translateX: -miniSlotWidth + miniTrackOffsetX }}
-              >
-                <RemoteImage
-                  url={store.getTrackCoverUrl(adjacentMini.prev, 128)}
-                  authHeader={authHeader}
-                  album={adjacentMini.prev.album}
-                  artist={adjacentMini.prev.artist}
-                  title={adjacentMini.prev.title}
-                  size={MINI_THUMB_SIZE}
-                  cornerRadius={13}
-                />
-                <View layout={{ flex: 1, gap: 2 }}>
-                  <Text
-                    fontSize={16}
-                    fontWeight="bold"
-                    color={theme.onSecondaryContainer}
-                    numberOfLines={1}
-                  >
-                    {adjacentMini.prev.title}
-                  </Text>
-                  <Text fontSize={13} color={theme.muted} numberOfLines={1}>
-                    {adjacentMini.prev.artist}
-                  </Text>
-                </View>
-              </View>
-            ) : null}
           </View>
 
           <View layout={{ flexDirection: "row", alignItems: "center", gap: 0 }}>

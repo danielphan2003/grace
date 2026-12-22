@@ -13,7 +13,6 @@ import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import androidx.core.graphics.ColorUtils
 import com.google.android.material.R as MaterialR
 import com.google.android.material.color.MaterialColors
 import com.margelo.nitro.core.Callback
@@ -162,7 +161,6 @@ private class ExpressiveTransportGroup(context: Context) : ViewGroup(context) {
   private var onPrimaryColor = Color.BLACK
   private var secondaryContainer = Color.DKGRAY
   private var onSecondaryContainer = Color.WHITE
-  private var isDark = true
 
   // Weight springs (matching mpvRx: sideWeight = 68, playWeight = 104, squishRatio = 0.15)
   private val prevWeightSpring = SpringScalar(68f, stiffness = 560f, dampingRatio = 0.54f, threshold = 0.08f)
@@ -249,13 +247,15 @@ private class ExpressiveTransportGroup(context: Context) : ViewGroup(context) {
 
   fun refreshPalette() {
     val p = GraceUIKitHelpers.activePalette
-    isDark = p?.dark ?: GraceUIKitHelpers.resolvedDark()
+    val isDark = p?.dark ?: GraceUIKitHelpers.resolvedDark()
     primaryColor = p?.primary ?: MaterialColors.getColor(context, androidx.appcompat.R.attr.colorPrimary, Color.WHITE)
     onPrimaryColor = p?.onPrimary ?: MaterialColors.getColor(context, MaterialR.attr.colorOnPrimary, Color.BLACK)
     secondaryContainer = p?.secondaryContainer
       ?: MaterialColors.getColor(context, MaterialR.attr.colorSecondaryContainer, Color.DKGRAY)
     onSecondaryContainer = p?.onSecondaryContainer
       ?: MaterialColors.getColor(context, MaterialR.attr.colorOnSecondaryContainer, Color.WHITE)
+    prevButton.setTonalStroke(onSecondaryContainer, isDark)
+    nextButton.setTonalStroke(onSecondaryContainer, isDark)
     applyVisuals()
   }
 
@@ -338,22 +338,10 @@ private class ExpressiveTransportGroup(context: Context) : ViewGroup(context) {
   }
 
   private fun applyVisuals() {
-    val sideIdleBg = GraceUIKitHelpers.withAlpha(secondaryContainer, 0.85f)
-    val sidePressedBg = secondaryContainer
     val sideDisabledBg = GraceUIKitHelpers.withAlpha(secondaryContainer, 0.38f)
     val sideRipple = GraceUIKitHelpers.withAlpha(onSecondaryContainer, 0.14f)
     val playRipple = GraceUIKitHelpers.withAlpha(onPrimaryColor, 0.18f)
 
-    val prevBg = when {
-      !prevEnabled -> sideDisabledBg
-      prevPressed -> sidePressedBg
-      else -> sideIdleBg
-    }
-    val nextBg = when {
-      !nextEnabled -> sideDisabledBg
-      nextPressed -> sidePressedBg
-      else -> sideIdleBg
-    }
     val prevFg = GraceUIKitHelpers.withAlpha(onSecondaryContainer, if (prevEnabled) 1f else 0.38f)
     val nextFg = GraceUIKitHelpers.withAlpha(onSecondaryContainer, if (nextEnabled) 1f else 0.38f)
 
@@ -361,7 +349,7 @@ private class ExpressiveTransportGroup(context: Context) : ViewGroup(context) {
     val playIconDp = if (compact) 30f else 34f
 
     prevButton.updateVisual(
-      bgColor = prevBg,
+      bgColor = if (prevEnabled) secondaryContainer else sideDisabledBg,
       rippleColor = sideRipple,
       cornerPx = dp(prevCornerSpring.value),
       glyphPrimary = GLYPH_PREV,
@@ -385,7 +373,7 @@ private class ExpressiveTransportGroup(context: Context) : ViewGroup(context) {
       bufferAngleDeg = bufferAngleDeg,
     )
     nextButton.updateVisual(
-      bgColor = nextBg,
+      bgColor = if (nextEnabled) secondaryContainer else sideDisabledBg,
       rippleColor = sideRipple,
       cornerPx = dp(nextCornerSpring.value),
       glyphPrimary = GLYPH_NEXT,
@@ -582,6 +570,13 @@ private class ExpressiveControlButton(
     isClickable = true
     isFocusable = true
     background = rippleDrawable
+  }
+
+  fun setTonalStroke(onSecondaryContainer: Int, isDark: Boolean) {
+    bgShape.setStroke(
+      dp(1f).roundToInt().coerceAtLeast(1),
+      GraceUIKitHelpers.withAlpha(onSecondaryContainer, if (isDark) 0.14f else 0.10f),
+    )
   }
 
   fun updateVisual(

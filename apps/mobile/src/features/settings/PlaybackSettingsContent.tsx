@@ -226,6 +226,9 @@ export function PlaybackSettingsContent(): React.JSX.Element {
                 }
               }}
             />
+            <Text fontSize={13} color={theme.muted}>
+              Auto picks Normal or Immersive once per album with cover art.
+            </Text>
           </View>
 
           <View layout={{ gap: 8 }}>

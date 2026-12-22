@@ -4,6 +4,7 @@ import {
   buildArtworkPalette,
   buildGraceTheme,
   colorWithAlpha,
+  contrastRatio,
   coverArtHue,
   FALLBACK_M3E_PALETTES,
   hslToHex,
@@ -41,6 +42,29 @@ describe("materialYou", () => {
     expect(darkPalette.surface).not.toBe(lightPalette.surface);
     expect(coverArtHue("Hot Baby", "BESTie", "Love Options")).toBeGreaterThanOrEqual(0);
   });
+
+  it("computes WCAG contrast from linearized sRGB channels", () => {
+    expect(contrastRatio("#000000", "#FFFFFF")).toBe(21);
+    expect(contrastRatio("#FFFFFF", "#777777")).toBeCloseTo(4.478, 3);
+    expect(contrastRatio("#FF0000", "#FF0000")).toBe(1);
+  });
+
+  const hues = Array.from({ length: 24 }, (_, index) => index * 15);
+  for (const dark of [true, false]) {
+    it.each(hues)(`keeps ${dark ? "dark" : "light"} artwork controls distinct at %i°`, (hue) => {
+      const palette = buildArtworkPalette(dark, hue);
+      const { primary, onPrimary, secondaryContainer, onSecondaryContainer, surface } = palette;
+      expect(contrastRatio(primary, surface)).toBeGreaterThanOrEqual(5);
+      expect(contrastRatio(onPrimary, primary)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(secondaryContainer, surface)).toBeGreaterThanOrEqual(dark ? 2 : 1.35);
+      expect(contrastRatio(onSecondaryContainer, secondaryContainer)).toBeGreaterThanOrEqual(
+        dark ? 6.5 : 7,
+      );
+      const highContrast = contrastRatio(palette.surfaceContainerHigh, surface);
+      expect(highContrast).toBeGreaterThanOrEqual(dark ? 1.45 : 1.15);
+      expect(contrastRatio(palette.surfaceContainerHighest, surface)).toBeGreaterThan(highContrast);
+    });
+  }
 
   it("builds theme tokens and Android navigation chrome config JSON", () => {
     const theme = buildGraceTheme(FALLBACK_M3E_PALETTES.dark, true);

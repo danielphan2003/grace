@@ -68,13 +68,15 @@ describe("playerMotion.logic", () => {
   });
 
   it("applies OG exponential rubber-band curve symmetrically and bounds travel", () => {
-    expect(rubberBand(0, 52)).toBe(0);
-    expect(rubberBand(500, 52)).toBeLessThanOrEqual(52);
-    expect(rubberBand(-500, 52)).toBeGreaterThanOrEqual(-52);
-    expect(Math.abs(rubberBand(30, 52))).toBeCloseTo(Math.abs(rubberBand(-30, 52)), 6);
+    expect(rubberBand(0, 156)).toBe(0);
+    expect(rubberBand(500, 156)).toBeLessThanOrEqual(156);
+    expect(rubberBand(-500, 156)).toBeGreaterThanOrEqual(-156);
+    expect(Math.abs(rubberBand(30, 156))).toBeCloseTo(Math.abs(rubberBand(-30, 156)), 6);
     expect(Math.abs(resolveMiniHorizontalOffset(-100, false, true))).toBeLessThanOrEqual(18);
-    expect(Math.abs(resolveMiniHorizontalOffset(-100, true, true))).toBeGreaterThan(30);
-    expect(clampMiniSwipeOffset(500)).toBeLessThanOrEqual(52);
+    expect(Math.abs(resolveMiniHorizontalOffset(-100, true, true))).toBeGreaterThan(60);
+    expect(Math.abs(resolveMiniHorizontalOffset(-600, true, true))).toBeLessThanOrEqual(156);
+    expect(Math.abs(resolveMiniHorizontalOffset(-600, true, true))).toBeGreaterThan(120);
+    expect(clampMiniSwipeOffset(500)).toBeLessThanOrEqual(156);
   });
 
   it("commits mini player horizontal swipes matching OG thresholds", () => {
@@ -85,26 +87,44 @@ describe("playerMotion.logic", () => {
     expect(resolveMiniHorizontalCommit(-20, -700, true, true)).toBe("none");
   });
 
-  it("computes expanded cover carousel offset, reveal, and continuous commit settleStart", () => {
+  it("computes bounded expanded cover carousel offset, reveal, and crisp commit settleStart", () => {
     const swipe = resolveCoverHorizontalOffset(-100, 380, true, true);
     expect(swipe.stride).toBe(400);
-    expect(swipe.offset).toBe(-100);
+    expect(swipe.offset).toBeCloseTo(rubberBand(-100, 168), 4);
     expect(swipe.dir).toBe("next");
-    expect(swipe.reveal).toBeCloseTo(0.25, 4);
+    expect(swipe.reveal).toBeCloseTo(Math.abs(swipe.offset) / 168, 4);
+
+    // Bounded travel limit even on huge drags
+    const largeDrag = resolveCoverHorizontalOffset(-800, 380, true, true);
+    expect(Math.abs(largeDrag.offset)).toBeLessThanOrEqual(168);
+    expect(Math.abs(largeDrag.offset)).toBeGreaterThan(140);
+
+    // Smaller screens scale maxTravel with stride * 0.45
+    const compactDrag = resolveCoverHorizontalOffset(-600, 240, true, true);
+    expect(Math.abs(compactDrag.offset)).toBeLessThanOrEqual(260 * 0.45);
 
     const blocked = resolveCoverHorizontalOffset(120, 380, true, false);
-    expect(blocked.offset).toBeLessThanOrEqual(42);
+    expect(blocked.offset).toBe(18);
 
-    const commitNext = resolveCoverHorizontalCommit(-110, -200, 380, true, true);
+    const commitNext = resolveCoverHorizontalCommit(-80, -200, 380, true, true);
     expect(commitNext.action).toBe("next");
-    expect(commitNext.settleStart).toBe(290);
+    expect(commitNext.settleStart).toBe(180);
 
-    const commitPrev = resolveCoverHorizontalCommit(110, 200, 380, true, true);
+    const commitPrev = resolveCoverHorizontalCommit(80, 200, 380, true, true);
     expect(commitPrev.action).toBe("previous");
-    expect(commitPrev.settleStart).toBe(-290);
+    expect(commitPrev.settleStart).toBe(-180);
+
+    const flickNext = resolveCoverHorizontalCommit(-24, -700, 380, true, true);
+    expect(flickNext.action).toBe("next");
+    expect(flickNext.settleStart).toBe(180);
+
+    const smallerCommit = resolveCoverHorizontalCommit(-80, -100, 300, true, true, 0);
+    expect(smallerCommit.action).toBe("next");
+    expect(smallerCommit.settleStart).toBe(156);
 
     const rejected = resolveCoverHorizontalCommit(-40, -100, 380, true, true);
     expect(rejected.action).toBe("none");
+    expect(rejected.settleStart).toBe(0);
   });
 
   it("resolves interactive expansion settle for effortless one-hand swipe up and down", () => {
@@ -198,14 +218,59 @@ describe("playerMotion.logic", () => {
     expect(open.contentSlideY).toBe(0);
   });
 
-  it("resolves normal, immersive, and deterministic per-track random artwork styles", () => {
-    expect(resolveEffectiveArtworkStyle("normal", "track-1", 42)).toBe("normal");
-    expect(resolveEffectiveArtworkStyle("immersive", "track-1", 42)).toBe("immersive");
-    const first = resolveEffectiveArtworkStyle("random", "track-1", 12345);
-    expect(resolveEffectiveArtworkStyle("random", "track-1", 12345)).toBe(first);
+  it("resolves normal, immersive, and stable per-album auto artwork styles", () => {
+    const track = {
+      album: "Kind of Blue",
+      artist: "Miles Davis",
+      title: "So What",
+      hasArtwork: true,
+    };
+    expect(resolveEffectiveArtworkStyle("normal", track)).toBe("normal");
+    expect(resolveEffectiveArtworkStyle("immersive", track)).toBe("immersive");
+    expect(
+      resolveEffectiveArtworkStyle("auto", {
+        ...track,
+        hasArtwork: false,
+      }),
+    ).toBe("normal");
+
+    // Same album across different tracks / casing / whitespace stays identical
+    const first = resolveEffectiveArtworkStyle("auto", track);
+    expect(
+      resolveEffectiveArtworkStyle("auto", {
+        album: "  kind of blue ",
+        artist: "Different Artist",
+        title: "Freddie Freeloader",
+        hasArtwork: true,
+      }),
+    ).toBe(first);
+
+    // Falls back to artist then title when album is empty
+    const byArtist = resolveEffectiveArtworkStyle("auto", {
+      album: "   ",
+      artist: "Nujabes",
+      title: "Track A",
+      hasArtwork: true,
+    });
+    expect(
+      resolveEffectiveArtworkStyle("auto", {
+        album: "",
+        artist: "nujabes",
+        title: "Track B",
+        hasArtwork: true,
+      }),
+    ).toBe(byArtist);
+
     const seen = new Set<string>();
     for (let i = 0; i < 20; i++) {
-      seen.add(resolveEffectiveArtworkStyle("random", `track-${i}`, 12345));
+      seen.add(
+        resolveEffectiveArtworkStyle("auto", {
+          album: `Album ${i}`,
+          artist: "Artist",
+          title: `Title ${i}`,
+          hasArtwork: true,
+        }),
+      );
     }
     expect(seen.has("normal")).toBe(true);
     expect(seen.has("immersive")).toBe(true);
@@ -291,10 +356,11 @@ describe("playerMotion.logic", () => {
   });
 
   it("computes responsive cover sizes for compact and full-height screens", () => {
-    expect(computeCoverSize(360, 640)).toBe(228);
-    expect(computeCoverSize(412, 915)).toBe(384);
-    expect(computeCoverSize(448, 998)).toBe(420);
-    expect(computeCoverSize(320, 568)).toBe(168);
+    expect(computeCoverSize(360, 640)).toBe(304);
+    expect(computeCoverSize(412, 915)).toBe(380);
+    expect(computeCoverSize(472, 998)).toBe(440);
+    expect(computeCoverSize(320, 568)).toBe(232);
+    expect(computeCoverSize(200, 480)).toBe(168);
   });
 
   it("retains last started lyric line during inter-line gaps", () => {
@@ -321,12 +387,12 @@ describe("playerMotion.logic", () => {
 
     const immersiveSwipe = resolveCoverHorizontalOffset(-206, 412, true, true, 0);
     expect(immersiveSwipe.stride).toBe(412);
-    expect(immersiveSwipe.offset).toBe(-206);
-    expect(immersiveSwipe.reveal).toBeCloseTo(0.5, 4);
+    expect(immersiveSwipe.offset).toBeCloseTo(rubberBand(-206, 168), 4);
+    expect(immersiveSwipe.reveal).toBeCloseTo(Math.abs(immersiveSwipe.offset) / 168, 4);
 
     const immersiveCommit = resolveCoverHorizontalCommit(-160, -100, 412, true, true, 0);
     expect(immersiveCommit.action).toBe("next");
-    expect(immersiveCommit.settleStart).toBe(252);
+    expect(immersiveCommit.settleStart).toBe(180);
   });
 
   it("computes predictive back card transforms for left and right edge swipes", () => {

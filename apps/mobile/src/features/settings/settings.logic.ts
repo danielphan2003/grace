@@ -196,6 +196,7 @@ export const SEEKBAR_STYLE_OPTIONS: ReadonlyArray<{
   readonly style: SeekbarStylePref;
   readonly label: string;
 }> = [
+  { style: "waveform", label: "Waveform" },
   { style: "normal", label: "Normal" },
   { style: "standard", label: "Standard" },
   { style: "wavy", label: "Wavy" },

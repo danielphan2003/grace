@@ -67,6 +67,7 @@ describe("settings.logic", () => {
       { style: "auto", label: "Auto" },
     ]);
     expect(SEEKBAR_STYLE_OPTIONS.map((o) => o.style)).toEqual([
+      "waveform",
       "normal",
       "standard",
       "wavy",

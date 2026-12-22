@@ -87,44 +87,59 @@ describe("playerMotion.logic", () => {
     expect(resolveMiniHorizontalCommit(-20, -700, true, true)).toBe("none");
   });
 
-  it("computes bounded expanded cover carousel offset, reveal, and crisp commit settleStart", () => {
+  it("computes bounded expanded cover carousel offset, reveal, and continuous commit targetOffset", () => {
     const swipe = resolveCoverHorizontalOffset(-100, 380, true, true);
     expect(swipe.stride).toBe(400);
-    expect(swipe.offset).toBeCloseTo(rubberBand(-100, 168), 4);
+    expect(swipe.offset).toBeCloseTo(rubberBand(-100, 184), 4);
     expect(swipe.dir).toBe("next");
-    expect(swipe.reveal).toBeCloseTo(Math.abs(swipe.offset) / 168, 4);
+    expect(swipe.reveal).toBeCloseTo(Math.abs(swipe.offset) / 184, 4);
 
     // Bounded travel limit even on huge drags
     const largeDrag = resolveCoverHorizontalOffset(-800, 380, true, true);
-    expect(Math.abs(largeDrag.offset)).toBeLessThanOrEqual(168);
-    expect(Math.abs(largeDrag.offset)).toBeGreaterThan(140);
+    expect(Math.abs(largeDrag.offset)).toBeLessThanOrEqual(184);
+    expect(Math.abs(largeDrag.offset)).toBeGreaterThan(155);
 
-    // Smaller screens scale maxTravel with stride * 0.45
+    // Smaller screens scale maxTravel with stride * 0.48
     const compactDrag = resolveCoverHorizontalOffset(-600, 240, true, true);
-    expect(Math.abs(compactDrag.offset)).toBeLessThanOrEqual(260 * 0.45);
+    expect(Math.abs(compactDrag.offset)).toBeLessThanOrEqual(260 * 0.48);
 
     const blocked = resolveCoverHorizontalOffset(120, 380, true, false);
     expect(blocked.offset).toBe(18);
 
     const commitNext = resolveCoverHorizontalCommit(-80, -200, 380, true, true);
     expect(commitNext.action).toBe("next");
-    expect(commitNext.settleStart).toBe(180);
+    expect(commitNext.targetOffset).toBe(-400);
+    expect(commitNext.releaseVelocity).toBeCloseTo(-110, 4);
 
     const commitPrev = resolveCoverHorizontalCommit(80, 200, 380, true, true);
     expect(commitPrev.action).toBe("previous");
-    expect(commitPrev.settleStart).toBe(-180);
+    expect(commitPrev.targetOffset).toBe(400);
+    expect(commitPrev.releaseVelocity).toBeCloseTo(110, 4);
 
     const flickNext = resolveCoverHorizontalCommit(-24, -700, 380, true, true);
     expect(flickNext.action).toBe("next");
-    expect(flickNext.settleStart).toBe(180);
+    expect(flickNext.targetOffset).toBe(-400);
+    expect(flickNext.releaseVelocity).toBeCloseTo(-385, 4);
+
+    // Extreme flick velocity is clamped to avoid overshoot
+    const hugeFlick = resolveCoverHorizontalCommit(-60, -5000, 380, true, true);
+    expect(hugeFlick.action).toBe("next");
+    expect(hugeFlick.releaseVelocity).toBe(-1400);
+
+    // Velocity pointing opposite to commit direction is zeroed instead of pulling backward
+    const reverseVelCommit = resolveCoverHorizontalCommit(-100, 400, 380, true, true);
+    expect(reverseVelCommit.action).toBe("next");
+    expect(reverseVelCommit.targetOffset).toBe(-400);
+    expect(reverseVelCommit.releaseVelocity).toBe(0);
 
     const smallerCommit = resolveCoverHorizontalCommit(-80, -100, 300, true, true, 0);
     expect(smallerCommit.action).toBe("next");
-    expect(smallerCommit.settleStart).toBe(156);
+    expect(smallerCommit.targetOffset).toBe(-300);
 
     const rejected = resolveCoverHorizontalCommit(-40, -100, 380, true, true);
     expect(rejected.action).toBe("none");
-    expect(rejected.settleStart).toBe(0);
+    expect(rejected.targetOffset).toBe(0);
+    expect(rejected.releaseVelocity).toBeCloseTo(-45, 4);
   });
 
   it("resolves interactive expansion settle for effortless one-hand swipe up and down", () => {
@@ -387,12 +402,13 @@ describe("playerMotion.logic", () => {
 
     const immersiveSwipe = resolveCoverHorizontalOffset(-206, 412, true, true, 0);
     expect(immersiveSwipe.stride).toBe(412);
-    expect(immersiveSwipe.offset).toBeCloseTo(rubberBand(-206, 168), 4);
-    expect(immersiveSwipe.reveal).toBeCloseTo(Math.abs(immersiveSwipe.offset) / 168, 4);
+    expect(immersiveSwipe.offset).toBeCloseTo(rubberBand(-206, 184), 4);
+    expect(immersiveSwipe.reveal).toBeCloseTo(Math.abs(immersiveSwipe.offset) / 184, 4);
 
     const immersiveCommit = resolveCoverHorizontalCommit(-160, -100, 412, true, true, 0);
     expect(immersiveCommit.action).toBe("next");
-    expect(immersiveCommit.settleStart).toBe(180);
+    expect(immersiveCommit.targetOffset).toBe(-412);
+    expect(immersiveCommit.releaseVelocity).toBeCloseTo(-55, 4);
   });
 
   it("computes predictive back card transforms for left and right edge swipes", () => {

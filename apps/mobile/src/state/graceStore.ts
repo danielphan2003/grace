@@ -41,7 +41,7 @@ declare function clearTimeout(handle: unknown): void;
 export type LibraryFilter = "Favorites" | "Albums" | "Songs" | "Offline" | "Memories";
 export type LibrarySort = "Newest" | "Oldest" | "Title" | "Artist";
 export type ArtworkStylePref = "normal" | "immersive" | "auto";
-export type SeekbarStylePref = "normal" | "standard" | "wavy" | "slim" | "liquid";
+export type SeekbarStylePref = "waveform" | "normal" | "standard" | "wavy" | "slim" | "liquid";
 
 export interface OfflinePolicyOption {
   readonly id: OfflinePolicyId;
@@ -155,13 +155,14 @@ export function writeStoredArtworkStyle(style: ArtworkStylePref): void {
 
 export function readStoredSeekbarStyle(): SeekbarStylePref {
   const saved = gracePlatform().getItem(PREF_SEEKBAR_STYLE_KEY);
-  return saved === "normal" ||
+  return saved === "waveform" ||
+    saved === "normal" ||
     saved === "standard" ||
     saved === "wavy" ||
     saved === "slim" ||
     saved === "liquid"
     ? saved
-    : "wavy";
+    : "waveform";
 }
 
 export function writeStoredSeekbarStyle(style: SeekbarStylePref): void {

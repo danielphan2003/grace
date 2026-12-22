@@ -78,7 +78,11 @@ export function PlayerSeekBar(props: {
         min={0}
         max={safeDuration}
         enabled={knownDuration}
-        valueFormat={`seekbar:${seekbarStyle}:${props.isPlaying ? "playing" : "paused"}`}
+        valueFormat={
+          seekbarStyle === "waveform"
+            ? `waveform:${props.trackId}:${props.durationMs}`
+            : `seekbar:${seekbarStyle}:${props.isPlaying ? "playing" : "paused"}`
+        }
         contentDescription="Playback position"
         onChangeStart={() => {
           if (holdTimerRef.current !== null) {
@@ -102,7 +106,7 @@ export function PlayerSeekBar(props: {
           }, 900);
           store.seek(val);
         }}
-        layout={{ width: "100%", height: 44 }}
+        layout={{ width: "100%", height: seekbarStyle === "waveform" ? 48 : 44 }}
       />
 
       <View
@@ -352,6 +356,7 @@ export function PlayerQueueList(props: {
             opensOnTap
             menuGravity="end"
             title="Clear up next?"
+            layout={{ flexShrink: 0 }}
             items={[
               {
                 id: "clear",
@@ -372,10 +377,9 @@ export function PlayerQueueList(props: {
             <M3Button
               variant="tonal"
               icon="clear_all"
-              iconSize={16}
+              iconSize={18}
               label="Clear"
               contentDescription="Clear upcoming queue"
-              layout={{ minHeight: 34, height: 34, paddingHorizontal: 14 }}
             />
           </ContextMenu>
         ) : null}

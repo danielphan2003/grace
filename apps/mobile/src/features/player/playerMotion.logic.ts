@@ -112,6 +112,12 @@ export interface CoverSwipeOffsetState {
   readonly dir: "prev" | "next" | "none";
 }
 
+export interface CoverCommitResult {
+  readonly action: HorizontalTrackAction;
+  readonly targetOffset: number;
+  readonly releaseVelocity: number;
+}
+
 export function resolveCoverHorizontalOffset(
   dx: number,
   coverSize: number,
@@ -121,7 +127,7 @@ export function resolveCoverHorizontalOffset(
 ): CoverSwipeOffsetState {
   const stride = Math.max(1, coverSize + gap);
   const blocked = dx < 0 ? !canNext : !canPrevious;
-  const maxTravel = Math.min(stride * 0.45, 168);
+  const maxTravel = Math.min(stride * 0.48, 184);
   const offset = blocked ? clampBlockedHorizontalOffset(dx, 18) : rubberBand(dx, maxTravel);
   const reveal = Math.min(1, Math.abs(offset) / Math.max(1, maxTravel));
   const dir: "prev" | "next" | "none" = offset > 1 ? "prev" : offset < -1 ? "next" : "none";
@@ -135,20 +141,24 @@ export function resolveCoverHorizontalCommit(
   canNext: boolean,
   canPrevious: boolean,
   gap = 20,
-): { readonly action: HorizontalTrackAction; readonly settleStart: number } {
-  if (dx === 0) return { action: "none", settleStart: 0 };
+): CoverCommitResult {
+  const safeVx = Number.isFinite(vx) ? vx : 0;
+  const cancelVelocity = Math.max(-900, Math.min(900, safeVx * 0.45));
+  if (dx === 0) return { action: "none", targetOffset: 0, releaseVelocity: 0 };
   const { stride } = resolveCoverHorizontalOffset(dx, coverSize, canNext, canPrevious, gap);
   const allowed = dx < 0 ? canNext : canPrevious;
-  if (!allowed) return { action: "none", settleStart: 0 };
+  if (!allowed) return { action: "none", targetOffset: 0, releaseVelocity: cancelVelocity };
   const distance = Math.abs(dx);
   const threshold = Math.min(72, coverSize * 0.2);
-  const flick = distance > 20 && Math.abs(vx) > 650 && vx * dx > 0;
+  const flick = distance > 20 && Math.abs(safeVx) > 650 && safeVx * dx > 0;
   if (flick || distance >= threshold) {
-    const settleDist = Math.min(stride * 0.52, 180);
-    const settleStart = dx < 0 ? settleDist : -settleDist;
-    return { action: dx < 0 ? "next" : "previous", settleStart };
+    const action: HorizontalTrackAction = dx < 0 ? "next" : "previous";
+    const targetOffset = action === "next" ? -stride : stride;
+    const directedVx = safeVx * targetOffset > 0 ? safeVx * 0.55 : 0;
+    const releaseVelocity = Math.max(-1400, Math.min(1400, directedVx));
+    return { action, targetOffset, releaseVelocity };
   }
-  return { action: "none", settleStart: 0 };
+  return { action: "none", targetOffset: 0, releaseVelocity: cancelVelocity };
 }
 
 export interface GestureVelocitySample {

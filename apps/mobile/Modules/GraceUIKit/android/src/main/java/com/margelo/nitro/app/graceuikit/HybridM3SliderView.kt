@@ -13,6 +13,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
@@ -454,6 +455,18 @@ internal class GraceWaveformSeekView(
   private val onChange: (Float) -> Unit,
   private val onEnd: (Float) -> Unit,
 ) : View(context) {
+  private enum class TouchState {
+    IDLE,
+    PENDING,
+    SCRUBBING,
+    YIELDED,
+  }
+
+  private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+  private var touchState = TouchState.IDLE
+  private var downX = 0f
+  private var downY = 0f
+
   private var waveformSeed: String = ""
   private var minVal: Float = 0f
   private var maxVal: Float = 1f
@@ -584,8 +597,10 @@ internal class GraceWaveformSeekView(
       this.currentVal = currentVal.coerceIn(this.minVal, this.maxVal)
     }
     this.isEnabled = isEnabled
-    if (!isEnabled && dragVal != null) {
+    if (!isEnabled && (dragVal != null || touchState != TouchState.IDLE)) {
       dragVal = null
+      scrubFilter = null
+      touchState = TouchState.IDLE
       animateLift(0f)
     }
     this.contentDescription = description
@@ -645,62 +660,115 @@ internal class GraceWaveformSeekView(
     if (!isEnabled || maxVal <= minVal) return false
     when (event.actionMasked) {
       MotionEvent.ACTION_DOWN -> {
-        parent?.requestDisallowInterceptTouchEvent(true)
-        val filter = WaveformScrubFilter(
-          initialX = event.x,
-          initialUptimeMs = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis(),
-          holdSlopPx = dp(3f),
-        )
-        scrubFilter = filter
-        val pos = valueAtX(filter.outputX)
-        dragVal = pos
-        needleVal = pos
-        onStart()
-        onChange(pos)
-        animateLift(1f)
-        updateStateDescription()
-        invalidate()
+        downX = event.x
+        downY = event.y
+        touchState = TouchState.PENDING
         return true
       }
       MotionEvent.ACTION_MOVE -> {
-        val filter = scrubFilter ?: return true
-        val uptime = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
-        val filteredX = filter.update(event.x, uptime)
-        val pos = valueAtX(filteredX)
-        if (pos != dragVal) {
-          dragVal = pos
-          needleVal = pos
-          onChange(pos)
-          updateStateDescription()
-          invalidate()
+        when (touchState) {
+          TouchState.PENDING -> {
+            val dx = event.x - downX
+            val dy = event.y - downY
+            if (abs(dy) > touchSlop && abs(dy) > abs(dx) * 1.1f) {
+              touchState = TouchState.YIELDED
+              parent?.requestDisallowInterceptTouchEvent(false)
+              return false
+            }
+            if (abs(dx) >= touchSlop) {
+              touchState = TouchState.SCRUBBING
+              parent?.requestDisallowInterceptTouchEvent(true)
+              val filter = WaveformScrubFilter(
+                initialX = event.x,
+                initialUptimeMs = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis(),
+                holdSlopPx = dp(3f),
+              )
+              scrubFilter = filter
+              val pos = valueAtX(filter.outputX)
+              dragVal = pos
+              needleVal = pos
+              onStart()
+              onChange(pos)
+              animateLift(1f)
+              updateStateDescription()
+              invalidate()
+            }
+            return true
+          }
+          TouchState.SCRUBBING -> {
+            val filter = scrubFilter ?: return true
+            val uptime = event.eventTime.takeIf { it > 0L } ?: SystemClock.uptimeMillis()
+            val filteredX = filter.update(event.x, uptime)
+            val pos = valueAtX(filteredX)
+            if (pos != dragVal) {
+              dragVal = pos
+              needleVal = pos
+              onChange(pos)
+              updateStateDescription()
+              invalidate()
+            }
+            return true
+          }
+          TouchState.YIELDED, TouchState.IDLE -> return false
         }
-        return true
       }
       MotionEvent.ACTION_UP -> {
-        val filter = scrubFilter
-        val finalPos = valueAtX(filter?.outputX ?: event.x)
-        scrubFilter = null
-        dragVal = null
-        currentVal = finalPos
-        needleVal = finalPos
-        animateLift(0f)
-        updateStateDescription()
-        invalidate()
-        onEnd(finalPos)
-        performClick()
-        parent?.requestDisallowInterceptTouchEvent(false)
-        return true
+        when (touchState) {
+          TouchState.PENDING -> {
+            val pos = valueAtX(event.x)
+            currentVal = pos
+            needleVal = pos
+            touchState = TouchState.IDLE
+            updateStateDescription()
+            invalidate()
+            onStart()
+            onChange(pos)
+            onEnd(pos)
+            performClick()
+            return true
+          }
+          TouchState.SCRUBBING -> {
+            val filter = scrubFilter
+            val finalPos = valueAtX(filter?.outputX ?: event.x)
+            scrubFilter = null
+            dragVal = null
+            currentVal = finalPos
+            needleVal = finalPos
+            touchState = TouchState.IDLE
+            animateLift(0f)
+            updateStateDescription()
+            invalidate()
+            onEnd(finalPos)
+            performClick()
+            parent?.requestDisallowInterceptTouchEvent(false)
+            return true
+          }
+          TouchState.YIELDED, TouchState.IDLE -> {
+            touchState = TouchState.IDLE
+            return false
+          }
+        }
       }
       MotionEvent.ACTION_CANCEL -> {
-        scrubFilter = null
-        val fallback = dragVal ?: currentVal
-        dragVal = null
-        animateLift(0f)
-        updateStateDescription()
-        invalidate()
-        onEnd(fallback)
-        parent?.requestDisallowInterceptTouchEvent(false)
-        return true
+        when (touchState) {
+          TouchState.SCRUBBING -> {
+            scrubFilter = null
+            val fallback = dragVal ?: currentVal
+            dragVal = null
+            touchState = TouchState.IDLE
+            animateLift(0f)
+            updateStateDescription()
+            invalidate()
+            onEnd(fallback)
+            parent?.requestDisallowInterceptTouchEvent(false)
+            return true
+          }
+          TouchState.PENDING, TouchState.YIELDED, TouchState.IDLE -> {
+            touchState = TouchState.IDLE
+            parent?.requestDisallowInterceptTouchEvent(false)
+            return false
+          }
+        }
       }
     }
     return super.onTouchEvent(event)

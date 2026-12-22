@@ -6,6 +6,7 @@ import {
   computeArtworkMorphFrame,
   computeCarouselSlotTransforms,
   computeCoverSize,
+  computeCrossStyleSlideFrame,
   computeHeroArtworkFrame,
   computeImmersiveFadeStops,
   computeLyricSettingsTargetHeight,
@@ -536,9 +537,21 @@ describe("playerMotion.logic", () => {
     expect(atEnd.visible).toBe(false);
     expect(atEnd.scaleX).toBe(1);
     expect(atEnd.scaleY).toBe(1);
+    expect(atEnd.imageScaleX).toBeCloseTo(1, 5);
+    expect(atEnd.imageScaleY).toBeCloseTo(1, 5);
     expect(atEnd.translateX).toBe(0);
     expect(atEnd.translateY).toBe(0);
     expect(atEnd.cornerRadius).toBeCloseTo(22, 4);
+
+    // Portrait immersive target keeps exact 1:1 on-screen aspect ratio via counter-scaled inner square
+    const immersive = { x: 0, y: 0, width: 412, height: 586, cornerRadius: 0 };
+    const squareSize = Math.max(immersive.width, immersive.height);
+    for (const p of [0.1, 0.5, 0.9]) {
+      const f = computeHeroArtworkFrame(p, mini, immersive);
+      const renderedW = squareSize * f.imageScaleX * f.scaleX;
+      const renderedH = squareSize * f.imageScaleY * f.scaleY;
+      expect(renderedW).toBeCloseTo(renderedH, 4);
+    }
   });
 
   it("computes smooth full-viewport immersive fade stops reaching opacity 1 before artwork edge", () => {
@@ -590,23 +603,64 @@ describe("playerMotion.logic", () => {
     });
   });
 
-  it("computes smooth normal-to-immersive morph frames", () => {
-    const start = computeArtworkMorphFrame(0, 0.26);
+  it("choreographs unified cross-style slide and shape morph in one continuous motion", () => {
+    const startN2I = computeCrossStyleSlideFrame(0, "normal", "immersive");
+    expect(startN2I.blend).toBe(0);
+    expect(startN2I.incomingSlideFraction).toBe(1);
+    expect(startN2I.outgoingOpacity).toBe(1);
+
+    const midN2I = computeCrossStyleSlideFrame(0.57, "normal", "immersive");
+    expect(midN2I.blend).toBeCloseTo(0.5, 2);
+    expect(midN2I.incomingSlideFraction).toBeCloseTo(0.43, 4);
+    expect(midN2I.outgoingOpacity).toBeGreaterThan(0);
+    expect(midN2I.outgoingOpacity).toBeLessThan(1);
+
+    const endN2I = computeCrossStyleSlideFrame(1, "normal", "immersive");
+    expect(endN2I.blend).toBe(1);
+    expect(endN2I.incomingSlideFraction).toBe(0);
+    expect(endN2I.outgoingOpacity).toBe(0);
+
+    const startI2N = computeCrossStyleSlideFrame(0, "immersive", "normal");
+    expect(startI2N.blend).toBe(1);
+    const endI2N = computeCrossStyleSlideFrame(1, "immersive", "normal");
+    expect(endI2N.blend).toBe(0);
+  });
+
+  it("computes single-artwork normal-to-immersive FLIP morph frames with exact 1:1 aspect ratio", () => {
+    const normalRect = { x: 24, y: 54, width: 364, height: 364, cornerRadius: 22 };
+    const immersiveRect = { x: 0, y: 0, width: 412, height: 586, cornerRadius: 0 };
+    const morphSquareSize = Math.max(immersiveRect.width, immersiveRect.height);
+
+    const start = computeArtworkMorphFrame(0, 0.26, normalRect, immersiveRect);
+    expect(start.morphHeroVisible).toBe(false);
     expect(start.normalOpacity).toBe(1);
     expect(start.normalScale).toBe(1);
     expect(start.immersiveOpacity).toBe(0);
-    expect(start.immersiveScale).toBeCloseTo(0.94, 5);
+    expect(start.immersiveScale).toBe(1);
+    expect(start.veilOpacity).toBe(0);
     expect(start.blurOpacity).toBeCloseTo(0.26, 5);
 
-    const mid = computeArtworkMorphFrame(0.5, 0.26);
-    expect(mid.normalOpacity).toBeCloseTo(0.5, 5);
-    expect(mid.immersiveOpacity).toBeCloseTo(0.5, 5);
+    // Mid-morph hides both resting layers (zero double vision) and keeps exact 1:1 inner image scale
+    for (const t of [0.005, 0.25, 0.5, 0.75, 0.995]) {
+      const f = computeArtworkMorphFrame(t, 0.26, normalRect, immersiveRect);
+      expect(f.morphHeroVisible).toBe(true);
+      expect(f.normalOpacity).toBe(0);
+      expect(f.immersiveOpacity).toBe(0);
+      const renderedW = morphSquareSize * f.imageScaleX * f.boxScaleX;
+      const renderedH = morphSquareSize * f.imageScaleY * f.boxScaleY;
+      expect(renderedW).toBeCloseTo(renderedH, 4);
+    }
+
+    const mid = computeArtworkMorphFrame(0.5, 0.26, normalRect, immersiveRect);
+    expect(mid.veilOpacity).toBeCloseTo(0.5, 5);
     expect(mid.blurOpacity).toBeCloseTo(0.13, 5);
 
-    const end = computeArtworkMorphFrame(1, 0.26);
+    const end = computeArtworkMorphFrame(1, 0.26, normalRect, immersiveRect);
+    expect(end.morphHeroVisible).toBe(false);
     expect(end.normalOpacity).toBe(0);
     expect(end.immersiveOpacity).toBe(1);
     expect(end.immersiveScale).toBe(1);
+    expect(end.veilOpacity).toBe(1);
     expect(end.blurOpacity).toBe(0);
   });
 });

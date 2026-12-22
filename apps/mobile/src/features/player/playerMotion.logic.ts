@@ -494,6 +494,8 @@ export interface HeroArtworkFrame {
   readonly translateY: number;
   readonly scaleX: number;
   readonly scaleY: number;
+  readonly imageScaleX: number;
+  readonly imageScaleY: number;
   readonly cornerRadius: number;
   readonly visible: boolean;
 }
@@ -501,7 +503,8 @@ export interface HeroArtworkFrame {
 /**
  * Computes GPU-compositor transforms (relative to a view laid out at `toRect`) that fly a single
  * shared-element artwork smoothly between `fromRect` (`progress = 0`) and `toRect` (`progress = 1`),
- * compensating `cornerRadius` for scale so rounded corners match visually at every frame.
+ * compensating `cornerRadius` for scale and counter-scaling a centered `max(toW, toH)` square inner
+ * image so the artwork keeps an exact 1:1 aspect ratio at every frame even when `toRect` is portrait.
  */
 export function computeHeroArtworkFrame(
   progress: number,
@@ -525,6 +528,10 @@ export function computeHeroArtworkFrame(
 
   const scaleX = curW / safeToW;
   const scaleY = curH / safeToH;
+  const squareSize = Math.max(safeToW, safeToH);
+  const coverDim = Math.max(curW, curH);
+  const imageScaleX = coverDim / Math.max(1e-4, squareSize * scaleX);
+  const imageScaleY = coverDim / Math.max(1e-4, squareSize * scaleY);
   const minScale = Math.max(0.05, Math.min(scaleX, scaleY));
   const visualRadius =
     Math.max(0, fromRect.cornerRadius) +
@@ -537,6 +544,8 @@ export function computeHeroArtworkFrame(
     translateY: curCenterY - toCenterY,
     scaleX,
     scaleY,
+    imageScaleX,
+    imageScaleY,
     cornerRadius,
     visible: p > 0.002 && p < 0.998,
   };
@@ -670,24 +679,113 @@ export function resolveDeferredArtworkStyle(
   };
 }
 
+export interface CrossStyleSlideFrame {
+  /** Effective `0` (normal) to `1` (immersive) morph blend for the incoming artwork. */
+  readonly blend: number;
+  /** Remaining horizontal slide fraction (`1` at start, `0` centered) for the incoming hero. */
+  readonly incomingSlideFraction: number;
+  /** Smooth exit fade for the outgoing track slot as it clears the screen edge. */
+  readonly outgoingOpacity: number;
+}
+
+/**
+ * Unified single-spring choreography for `auto` mode track switches where the incoming track
+ * changes between Normal and Immersive artwork. Combines the horizontal slide and the single-artwork
+ * FLIP shape morph into one continuous motion so there is zero pause between sliding and morphing.
+ */
+export function computeCrossStyleSlideFrame(
+  progress: number,
+  fromStyle: EffectiveArtworkStyle,
+  toStyle: EffectiveArtworkStyle,
+): CrossStyleSlideFrame {
+  const p = clampUnit(progress);
+  const morphPhase = clampUnit((p - 0.14) / 0.86);
+  const fromBlend = fromStyle === "immersive" ? 1 : 0;
+  const toBlend = toStyle === "immersive" ? 1 : 0;
+  const blend = fromBlend + (toBlend - fromBlend) * morphPhase;
+  const outgoingOpacity = 1 - clampUnit((p - 0.52) / 0.34);
+  return {
+    blend,
+    incomingSlideFraction: 1 - p,
+    outgoingOpacity,
+  };
+}
+
 export interface ArtworkMorphFrame {
+  readonly morphHeroVisible: boolean;
+  readonly boxTranslateX: number;
+  readonly boxTranslateY: number;
+  readonly boxScaleX: number;
+  readonly boxScaleY: number;
+  readonly imageScaleX: number;
+  readonly imageScaleY: number;
+  readonly cornerRadius: number;
   readonly normalOpacity: number;
   readonly normalScale: number;
   readonly immersiveOpacity: number;
   readonly immersiveScale: number;
+  readonly veilOpacity: number;
   readonly blurOpacity: number;
 }
 
+/**
+ * Single-artwork FLIP container morph between Normal (`blend = 0`) and Immersive (`blend = 1`).
+ * During `0 < blend < 1`, both resting artwork layers stay hidden while a single clipping container
+ * behind the player chrome expands or contracts between `normalRect` and `immersiveRect` with an
+ * inner counter-scaled square image that keeps an exact 1:1 aspect ratio at every frame.
+ */
 export function computeArtworkMorphFrame(
   blend: number,
   baseBlurOpacity: number,
+  normalRect: HeroArtworkRect = { x: 24, y: 54, width: 364, height: 364, cornerRadius: 22 },
+  immersiveRect: HeroArtworkRect = { x: 0, y: 0, width: 412, height: 586, cornerRadius: 0 },
 ): ArtworkMorphFrame {
   const t = clampUnit(blend);
+  const smooth = t * t * (3 - 2 * t);
+  const morphHeroVisible = t > 0.001 && t < 0.999;
+
+  const safeImW = Math.max(1, immersiveRect.width);
+  const safeImH = Math.max(1, immersiveRect.height);
+  const safeNormW = Math.max(1, normalRect.width);
+  const safeNormH = Math.max(1, normalRect.height);
+
+  const curW = safeNormW + (safeImW - safeNormW) * t;
+  const curH = safeNormH + (safeImH - safeNormH) * t;
+  const normCx = normalRect.x + safeNormW * 0.5;
+  const normCy = normalRect.y + safeNormH * 0.5;
+  const imCx = immersiveRect.x + safeImW * 0.5;
+  const imCy = immersiveRect.y + safeImH * 0.5;
+  const curCx = normCx + (imCx - normCx) * t;
+  const curCy = normCy + (imCy - normCy) * t;
+
+  const boxScaleX = curW / safeImW;
+  const boxScaleY = curH / safeImH;
+  const morphSquareSize = Math.max(safeImW, safeImH);
+  const coverDim = Math.max(curW, curH);
+  const imageScaleX = coverDim / Math.max(1e-4, morphSquareSize * boxScaleX);
+  const imageScaleY = coverDim / Math.max(1e-4, morphSquareSize * boxScaleY);
+
+  const geomScale = Math.sqrt(Math.max(0.01, boxScaleX * boxScaleY));
+  const visualRadius =
+    Math.max(0, normalRect.cornerRadius) +
+    (Math.max(0, immersiveRect.cornerRadius) - Math.max(0, normalRect.cornerRadius)) * t;
+  const maxPreScaleRadius = Math.min(safeImW, safeImH) * 0.5;
+  const cornerRadius = Math.min(maxPreScaleRadius, visualRadius / geomScale);
+
   return {
-    normalOpacity: 1 - t,
-    normalScale: 1 + 0.06 * t,
-    immersiveOpacity: t,
-    immersiveScale: 0.94 + 0.06 * t,
-    blurOpacity: Math.max(0, baseBlurOpacity) * (1 - t),
+    morphHeroVisible,
+    boxTranslateX: curCx - imCx,
+    boxTranslateY: curCy - imCy,
+    boxScaleX,
+    boxScaleY,
+    imageScaleX,
+    imageScaleY,
+    cornerRadius,
+    normalOpacity: t <= 0.001 ? 1 : 0,
+    normalScale: 1,
+    immersiveOpacity: t >= 0.999 ? 1 : 0,
+    immersiveScale: 1,
+    veilOpacity: smooth,
+    blurOpacity: Math.max(0, baseBlurOpacity) * (1 - smooth),
   };
 }

@@ -6,6 +6,8 @@ import {
   computeArtworkMorphFrame,
   computeCarouselSlotTransforms,
   computeCoverSize,
+  computeHeroArtworkFrame,
+  computeImmersiveFadeStops,
   computeLyricSettingsTargetHeight,
   computeMiniExpandProgress,
   computePredictiveBackTransform,
@@ -460,28 +462,27 @@ describe("playerMotion.logic", () => {
   it("computes hero carousel slot transforms for normal and immersive modes", () => {
     const normalRest = computeCarouselSlotTransforms(0, false);
     expect(normalRest.current).toEqual({ scale: 1, opacity: 1, translateY: 0 });
-    expect(normalRest.prev.scale).toBeCloseTo(0.87, 4);
-    expect(normalRest.next.scale).toBeCloseTo(0.87, 4);
-    expect(normalRest.next.opacity).toBeCloseTo(0.58, 4);
-    expect(normalRest.next.translateY).toBeCloseTo(12, 4);
+    expect(normalRest.prev.scale).toBeCloseTo(0.94, 4);
+    expect(normalRest.next.scale).toBeCloseTo(0.94, 4);
+    expect(normalRest.next.opacity).toBeCloseTo(0.86, 4);
+    expect(normalRest.next.translateY).toBe(0);
 
-    // At unitOffset = -1 (arrived at next), next becomes full hero and current recedes
+    // At unitOffset = -1 (arrived at next), next becomes full hero and current recedes calmly
     const normalSettledNext = computeCarouselSlotTransforms(-1, false);
     expect(normalSettledNext.next).toEqual({ scale: 1, opacity: 1, translateY: 0 });
-    expect(normalSettledNext.current.scale).toBeCloseTo(0.87, 4);
-    expect(normalSettledNext.current.translateY).toBeCloseTo(12, 4);
+    expect(normalSettledNext.current.scale).toBeCloseTo(0.94, 4);
+    expect(normalSettledNext.current.translateY).toBe(0);
 
-    // Mid-swipe left: next rises smoothly toward hero prominence
+    // Mid-swipe left: next rises smoothly toward hero prominence without vertical drop
     const normalMid = computeCarouselSlotTransforms(-0.5, false);
     expect(normalMid.next.scale).toBeGreaterThan(normalRest.next.scale);
     expect(normalMid.next.scale).toBeLessThan(1);
     expect(normalMid.current.scale).toBeLessThan(1);
 
-    // Immersive mode: subtle cinematic depth without vertical lift
+    // Immersive mode: clean flat slide with no uncanny scale-and-crop distortion
     const immersiveMid = computeCarouselSlotTransforms(-0.5, true);
-    expect(immersiveMid.next.scale).toBeGreaterThan(1);
-    expect(immersiveMid.current.scale).toBeLessThan(1);
-    expect(immersiveMid.next.translateY).toBe(0);
+    expect(immersiveMid.next).toEqual({ scale: 1, opacity: 1, translateY: 0 });
+    expect(immersiveMid.current).toEqual({ scale: 1, opacity: 1, translateY: 0 });
     const immersiveSettledNext = computeCarouselSlotTransforms(-1, true);
     expect(immersiveSettledNext.next).toEqual({ scale: 1, opacity: 1, translateY: 0 });
   });
@@ -489,19 +490,74 @@ describe("playerMotion.logic", () => {
   it("computes animated Cover <-> Queue/Lyrics sub-surface transition frames", () => {
     const rest = computeSubSurfaceTransitionFrame(0);
     expect(rest.subOpacity).toBe(0);
-    expect(rest.subTranslateY).toBe(42);
-    expect(rest.subScale).toBeCloseTo(0.96, 4);
+    expect(rest.subTranslateY).toBe(26);
+    expect(rest.subScale).toBeCloseTo(0.985, 4);
     expect(rest.coverOpacity).toBe(1);
     expect(rest.coverScale).toBe(1);
     expect(rest.immersiveMaskOpacity).toBe(1);
+
+    // Sequential crossfade: Cover clears quickly before Queue/Lyrics fades in
+    const early = computeSubSurfaceTransitionFrame(0.2);
+    expect(early.subOpacity).toBe(0);
+    expect(early.coverOpacity).toBeCloseTo(0.48, 4);
+
+    const mid = computeSubSurfaceTransitionFrame(0.5);
+    expect(mid.coverOpacity).toBe(0);
+    expect(mid.subOpacity).toBeGreaterThan(0.3);
 
     const open = computeSubSurfaceTransitionFrame(1);
     expect(open.subOpacity).toBe(1);
     expect(open.subTranslateY).toBe(0);
     expect(open.subScale).toBe(1);
     expect(open.coverOpacity).toBe(0);
-    expect(open.coverScale).toBeCloseTo(0.955, 4);
+    expect(open.coverScale).toBeCloseTo(0.98, 4);
     expect(open.immersiveMaskOpacity).toBe(0);
+  });
+
+  it("computes shared-element hero artwork flight transforms with scale-compensated corners", () => {
+    const mini = { x: 21, y: 816, width: 50, height: 50, cornerRadius: 13 };
+    const cover = { x: 16, y: 54, width: 380, height: 380, cornerRadius: 22 };
+
+    const atStart = computeHeroArtworkFrame(0, mini, cover);
+    expect(atStart.visible).toBe(false);
+    expect(atStart.scaleX).toBeCloseTo(50 / 380, 4);
+    expect(atStart.scaleY).toBeCloseTo(50 / 380, 4);
+    expect(atStart.translateX).toBeCloseTo(21 + 25 - (16 + 190), 4);
+    expect(atStart.translateY).toBeCloseTo(816 + 25 - (54 + 190), 4);
+    expect(atStart.cornerRadius).toBeCloseTo(13 / (50 / 380), 2);
+
+    const atMid = computeHeroArtworkFrame(0.5, mini, cover);
+    expect(atMid.visible).toBe(true);
+    expect(atMid.scaleX).toBeCloseTo((50 + 380) / 2 / 380, 4);
+    expect(atMid.scaleY).toBeCloseTo(atMid.scaleX, 4);
+    expect(atMid.cornerRadius * atMid.scaleX).toBeCloseTo(17.5, 2);
+
+    const atEnd = computeHeroArtworkFrame(1, mini, cover);
+    expect(atEnd.visible).toBe(false);
+    expect(atEnd.scaleX).toBe(1);
+    expect(atEnd.scaleY).toBe(1);
+    expect(atEnd.translateX).toBe(0);
+    expect(atEnd.translateY).toBe(0);
+    expect(atEnd.cornerRadius).toBeCloseTo(22, 4);
+  });
+
+  it("computes smooth full-viewport immersive fade stops reaching opacity 1 before artwork edge", () => {
+    const stops = computeImmersiveFadeStops(570, 915);
+    const edgeFrac = 570 / 915;
+    expect(stops.length).toBeGreaterThanOrEqual(10);
+    expect(stops[0]).toEqual({ location: 0, alpha: 0 });
+    expect(stops[stops.length - 1]).toEqual({ location: 1, alpha: 1 });
+
+    // Strictly monotonic locations and non-decreasing alphas
+    for (let i = 1; i < stops.length; i++) {
+      expect(stops[i]!.location).toBeGreaterThan(stops[i - 1]!.location);
+      expect(stops[i]!.alpha).toBeGreaterThanOrEqual(stops[i - 1]!.alpha);
+    }
+
+    // Reaches full opacity before the bitmap bottom edge so zero horizontal cliff can appear
+    const firstOpaque = stops.find((s) => s.alpha >= 1);
+    expect(firstOpaque).toBeDefined();
+    expect(firstOpaque!.location).toBeLessThan(edgeFrac);
   });
 
   it("computes clamped inline lyric settings target height", () => {

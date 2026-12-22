@@ -63,15 +63,22 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
   private fun syncBackCallbackRegistration() {
     val activity = runCatching { AndroidHost.activity as? ComponentActivity }.getOrNull() ?: return
     if (activity.isDestroyed || activity.isFinishing) return
+    val enabled = backGestureListener != null
+    // Never toggle or re-order callback mid-gesture on a prolonged hold; wait until commit/cancel settles.
+    if (backGestureInProgress) return
     val current = registeredBackActivityRef?.get()
-    if (current !== activity) {
+    if (enabled) {
+      HybridNavigationBarItems.dismissAllActiveSearches()
+      // Re-add on enable so Now Playing always sits above any stack or toolbar search callback (LIFO).
+      backCallback.remove()
+      activity.onBackPressedDispatcher.addCallback(activity, backCallback)
+      registeredBackActivityRef = WeakReference(activity)
+    } else if (current !== activity) {
       backCallback.remove()
       activity.onBackPressedDispatcher.addCallback(activity, backCallback)
       registeredBackActivityRef = WeakReference(activity)
     }
-    val enabled = backGestureListener != null
-    // Never toggle callback off mid-gesture on a prolonged hold; wait until commit/cancel settles.
-    if (!backGestureInProgress && backCallback.isEnabled != enabled) {
+    if (backCallback.isEnabled != enabled) {
       backCallback.isEnabled = enabled
     }
   }

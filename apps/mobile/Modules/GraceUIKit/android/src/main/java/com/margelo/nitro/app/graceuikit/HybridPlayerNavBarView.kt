@@ -4,6 +4,7 @@ import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -13,7 +14,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
-import android.view.animation.DecelerateInterpolator
+import android.view.ViewOutlineProvider
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.TextView
 import com.margelo.nitro.core.Callback
@@ -53,15 +55,27 @@ private constructor(
   }
 }
 
+/**
+ * Material 3 Expressive floating pill toolbar / navigation bar for Now Playing, Queue, and Lyrics.
+ * Preserves T3 Code's drag-scrubbing, haptic slot ticks, live press indicator, and hold tooltips
+ * inside a compact floating glass capsule that hovers cleanly above Queue and Lyrics content.
+ */
 private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefreshable {
   private fun dp(value: Int) = GraceUIKitHelpers.dp(context, value.toFloat())
+  private fun dpf(value: Float) = value * resources.displayMetrics.density
 
   private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
     typeface = GraceUIKitHelpers.iconTypeface(context)
     textAlign = Paint.Align.CENTER
   }
+  private val containerFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.FILL
+  }
+  private val containerStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.STROKE
+  }
   private val slop = ViewConfiguration.get(context).scaledTouchSlop
-  private val easing = DecelerateInterpolator()
+  private val easing = PathInterpolator(0.2f, 0f, 0f, 1f)
   private var pitch = 0
   private var outgoing = -1
   private var progress = 1f
@@ -75,10 +89,10 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
   private var tooltipHost: ViewGroup? = null
   private val tooltip = TextView(context).apply {
     setSingleLine()
-    textSize = 14f
+    textSize = 13.5f
     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     gravity = Gravity.CENTER
-    setPadding(dp(14), dp(8), dp(14), dp(8))
+    setPadding(dp(14), dp(7), dp(14), dp(7))
     importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
   }
   private val showOnHold = Runnable {
@@ -88,6 +102,13 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
     }
   }
   private val hideLabel = Runnable { hideTooltip() }
+
+  private val pillOutline = object : ViewOutlineProvider() {
+    override fun getOutline(view: View, outline: Outline) {
+      if (view.width <= 0 || view.height <= 0) return
+      outline.setRoundRect(0, 0, view.width, view.height, view.height / 2f)
+    }
+  }
 
   var onSelect: Callback<(Double) -> Unit>? = null
   var onReselect: Callback<(Double) -> Unit>? = null
@@ -130,7 +151,7 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
         return
       }
       animation = ValueAnimator.ofFloat(0f, 1f).apply {
-        duration = 210L
+        duration = 220L
         interpolator = easing
         addUpdateListener {
           progress = it.animatedValue as Float
@@ -143,6 +164,9 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
   init {
     setWillNotDraw(false)
     importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    outlineProvider = pillOutline
+    clipToOutline = true
+    elevation = dpf(8f)
   }
 
   override fun onAttachedToWindow() {
@@ -173,11 +197,15 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
     invalidate()
   }
 
+  private val horizontalPad get() = dp(7)
+
   override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
     val w = MeasureSpec.getSize(widthMeasureSpec)
     val h = MeasureSpec.getSize(heightMeasureSpec)
     setMeasuredDimension(w, h)
-    pitch = minOf(dp(82), w / childCount.coerceAtLeast(1))
+    val count = childCount.coerceAtLeast(1)
+    val innerW = (w - horizontalPad * 2).coerceAtLeast(1)
+    pitch = minOf(dp(60), innerW / count)
     for (i in 0 until childCount) {
       getChildAt(i).measure(
         MeasureSpec.makeMeasureSpec(pitch, MeasureSpec.EXACTLY),
@@ -193,6 +221,7 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
       val x = rowLeft + i * pitch
       getChildAt(i).layout(x, 0, x + pitch, height)
     }
+    invalidateOutline()
   }
 
   private fun center(index: Int) = rowLeft + pitch * (index + 0.5f)
@@ -200,13 +229,13 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
 
   private fun pill(canvas: Canvas, x: Float, amount: Float, color: Int) {
     if (amount <= 0f) return
-    val scale = 0.85f + 0.15f * amount
-    val w = minOf(dp(64), pitch) * scale / 2f
-    val h = dp(20) * scale
+    val scale = 0.88f + 0.12f * amount
+    val halfW = minOf(dp(50), pitch - dp(4)) * scale / 2f
+    val halfH = dp(20) * scale
     val y = height / 2f
     paint.color = color
     paint.alpha = (paint.alpha * amount).roundToInt()
-    canvas.drawRoundRect(x - w, y - h, x + w, y + h, h, h, paint)
+    canvas.drawRoundRect(x - halfW, y - halfH, x + halfW, y + halfH, halfH, halfH, paint)
   }
 
   private fun glyph(canvas: Canvas, text: String, x: Float, y: Float, size: Int, color: Int) {
@@ -218,21 +247,55 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
   override fun onDraw(canvas: Canvas) {
     super.onDraw(canvas)
     val p = GraceUIKitHelpers.activePalette ?: return
-    val y = height / 2f
-    if (outgoing in items.indices) pill(canvas, center(outgoing), 1f - progress, p.secondaryContainer)
-    if (selected in items.indices) pill(canvas, center(selected), progress, p.secondaryContainer)
-    pill(canvas, pressCenter, pressProgress, p.secondaryContainer)
+    val w = width.toFloat()
+    val h = height.toFloat()
+    val radius = h / 2f
+
+    // Floating M3E translucent pill container + delicate specular glass rim.
+    containerFillPaint.color = GraceUIKitHelpers.withAlpha(
+      p.surfaceContainerHigh,
+      if (p.dark) 0.93f else 0.96f,
+    )
+    canvas.drawRoundRect(0f, 0f, w, h, radius, radius, containerFillPaint)
+
+    val stroke = dpf(1f)
+    containerStrokePaint.strokeWidth = stroke
+    containerStrokePaint.color = GraceUIKitHelpers.withAlpha(
+      if (p.dark) Color.WHITE else p.onSurface,
+      if (p.dark) 0.14f else 0.10f,
+    )
+    val inset = stroke / 2f
+    canvas.drawRoundRect(inset, inset, w - inset, h - inset, radius - inset, radius - inset, containerStrokePaint)
+
+    val y = h / 2f
+    val activeIndicatorColor = p.secondaryContainer
+    // Smoothly glide the active capsule when switching directly between two active tabs.
+    if (outgoing in items.indices && selected in items.indices && outgoing != selected) {
+      val glideX = center(outgoing) + (center(selected) - center(outgoing)) * progress
+      pill(canvas, glideX, 1f, activeIndicatorColor)
+    } else {
+      if (outgoing in items.indices) pill(canvas, center(outgoing), 1f - progress, activeIndicatorColor)
+      if (selected in items.indices) pill(canvas, center(selected), progress, activeIndicatorColor)
+    }
+    if (pressProgress > 0.001f) {
+      val pressTint = GraceUIKitHelpers.withAlpha(
+        p.onSurface,
+        if (p.dark) 0.14f else 0.10f,
+      )
+      pill(canvas, pressCenter, pressProgress, pressTint)
+    }
+
     items.forEachIndexed { index, item ->
       val x = center(index)
       val active = index == selected
       val color = if (active || index == hovered) p.onSecondaryContainer else p.onSurfaceVariant
-      glyph(canvas, item.glyph, x, y, 24, color)
+      glyph(canvas, item.glyph, x, y, 22, color)
       if (active && item.activeBadgeGlyph.isNotEmpty()) {
-        val badgeX = x + dp(13)
-        val badgeY = y - dp(9)
+        val badgeX = x + dp(12)
+        val badgeY = y - dp(8)
         paint.color = p.primary
-        canvas.drawCircle(badgeX, badgeY, dp(8).toFloat(), paint)
-        glyph(canvas, item.activeBadgeGlyph, badgeX, badgeY, 11, p.onPrimary)
+        canvas.drawCircle(badgeX, badgeY, dp(7).toFloat(), paint)
+        glyph(canvas, item.activeBadgeGlyph, badgeX, badgeY, 10, p.onPrimary)
       }
     }
   }
@@ -252,12 +315,13 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
     if (items.isEmpty() || pitch <= 0) return false
     when (event.actionMasked) {
       MotionEvent.ACTION_DOWN -> {
-        if (event.x < rowLeft || event.x >= rowLeft + pitch * childCount) return false
+        if (event.x < 0f || event.x > width.toFloat()) return false
         hideTooltip()
         downX = event.x
         hovered = indexAt(downX)
         pressCenter = center(hovered)
         animatePress(1f)
+        animate().scaleX(0.97f).scaleY(0.97f).setDuration(130L).setInterpolator(easing).start()
         parent?.requestDisallowInterceptTouchEvent(true)
         postDelayed(showOnHold, ViewConfiguration.getLongPressTimeout().toLong())
         invalidate()
@@ -311,6 +375,7 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
     if (hovered >= 0) {
       parent?.requestDisallowInterceptTouchEvent(false)
       animatePress(0f)
+      animate().scaleX(1f).scaleY(1f).setDuration(170L).setInterpolator(easing).start()
     }
     hovered = -1
     scrubbing = false
@@ -340,7 +405,7 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
     val margin = dp(8).toFloat()
     val x = barLocation[0] - hostLocation[0] + pressCenter - tooltip.width / 2f
     tooltip.translationX = x.coerceIn(margin, (host.width - tooltip.width - margin).coerceAtLeast(margin))
-    tooltip.translationY = barLocation[1] - hostLocation[1] + height / 2f - dp(28) - tooltip.height
+    tooltip.translationY = (barLocation[1] - hostLocation[1] - dp(10) - tooltip.height).toFloat()
   }
 
   private fun hideTooltip() {

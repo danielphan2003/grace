@@ -82,13 +82,13 @@ export function LyricSettingsPanel(props: {
     <View
       layout={{
         flex: 1,
+        marginHorizontal: 12,
         overflow: "hidden",
         borderWidth: 1,
       }}
       style={{
-        background: colorWithAlpha(theme.surfaceContainer, theme.dark ? 0.94 : 0.97),
+        background: colorWithAlpha(theme.surfaceContainer, theme.dark ? 0.95 : 0.98),
         cornerRadius: 24,
-        maskedCorners: ["topLeft", "topRight"],
         borderColor: colorWithAlpha(theme.outlineVariant, theme.dark ? 0.55 : 0.7),
       }}
     >

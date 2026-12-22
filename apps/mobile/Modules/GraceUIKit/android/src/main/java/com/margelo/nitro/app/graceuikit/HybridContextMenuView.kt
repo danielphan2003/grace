@@ -1,6 +1,7 @@
 package com.margelo.nitro.app.graceuikit
 
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -8,6 +9,7 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.core.callSync
@@ -117,6 +119,23 @@ private class ContextMenuHostView(context: Context) : NitroViewGroup(context) {
     cancel.recycle()
   }
 
+  private fun isInSystemGestureEdge(event: MotionEvent): Boolean {
+    val fallbackPx = 28f * resources.displayMetrics.density
+    val screenWidth = (rootView?.width?.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels).toFloat()
+    val insets = rootWindowInsets
+    val leftEdge: Float
+    val rightEdge: Float
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && insets != null) {
+      val sys = insets.getInsets(WindowInsets.Type.systemGestures())
+      leftEdge = maxOf(sys.left.toFloat(), fallbackPx)
+      rightEdge = maxOf(sys.right.toFloat(), fallbackPx)
+    } else {
+      leftEdge = fallbackPx
+      rightEdge = fallbackPx
+    }
+    return event.rawX <= leftEdge || event.rawX >= screenWidth - rightEdge
+  }
+
   override fun dispatchTouchEvent(event: MotionEvent): Boolean {
     if (opensOnTap) {
       when (event.actionMasked) {
@@ -154,12 +173,17 @@ private class ContextMenuHostView(context: Context) : NitroViewGroup(context) {
         downX = event.x
         downY = event.y
         handler.removeCallbacks(triggerLongPress)
-        handler.postDelayed(triggerLongPress, longPressTimeout)
+        if (!isInSystemGestureEdge(event)) {
+          handler.postDelayed(triggerLongPress, longPressTimeout)
+        }
       }
       MotionEvent.ACTION_MOVE -> {
         if (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop) {
           handler.removeCallbacks(triggerLongPress)
         }
+      }
+      MotionEvent.ACTION_POINTER_DOWN -> {
+        handler.removeCallbacks(triggerLongPress)
       }
       MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
         handler.removeCallbacks(triggerLongPress)
@@ -170,6 +194,13 @@ private class ContextMenuHostView(context: Context) : NitroViewGroup(context) {
       }
     }
     return super.dispatchTouchEvent(event)
+  }
+
+  override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+    if (!hasWindowFocus) {
+      handler.removeCallbacks(triggerLongPress)
+    }
+    super.onWindowFocusChanged(hasWindowFocus)
   }
 
   override fun onDetachedFromWindow() {

@@ -10,6 +10,7 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.TextView
 import android.widget.Toolbar
+import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import com.margelo.nitro.core.Callback
@@ -53,12 +54,18 @@ private constructor(
     val shown = isHostFragmentVisible()
     if (shown && !wasShown) {
       wasShown = true
-      lastSignature = null
-      lastTitleSignature = null
-      scheduleApply()
+      val current = configuredToolbar
+      if (current == null || activeOwnerByToolbar[current] !== this) {
+        lastSignature = null
+        lastTitleSignature = null
+        scheduleApply()
+      }
     } else if (!shown && wasShown) {
       wasShown = false
-      configuredToolbar?.let(::dismissSearch)
+      val current = configuredToolbar
+      if (current != null && searchByToolbar[current]?.isBackGestureActive != true) {
+        dismissSearch(current)
+      }
     }
     true
   }
@@ -223,10 +230,23 @@ private constructor(
       onClosed = { onSearchClosed(toolbar, opened) },
     )
     searchByToolbar[toolbar] = opened
+    searchOwnersByToolbar[toolbar] = this
     searchBack?.remove()
     searchBack = object : OnBackPressedCallback(true) {
+      override fun handleOnBackStarted(backEvent: BackEventCompat) {
+        opened.beginBackGesture()
+      }
+
+      override fun handleOnBackProgressed(backEvent: BackEventCompat) {
+        opened.updateBackGesture(backEvent.progress)
+      }
+
+      override fun handleOnBackCancelled() {
+        opened.cancelBackGesture()
+      }
+
       override fun handleOnBackPressed() {
-        opened.close()
+        opened.commitBackGesture()
       }
     }.also { activity.onBackPressedDispatcher.addCallback(it) }
     opened.open(segment)
@@ -237,6 +257,7 @@ private constructor(
   private fun onSearchClosed(toolbar: Toolbar, closed: ToolbarSearch) {
     if (searchByToolbar[toolbar] !== closed) return
     searchByToolbar.remove(toolbar)
+    searchOwnersByToolbar.remove(toolbar)
     searchBack?.remove()
     searchBack = null
     onSearchActiveChanged?.callAndForget(false)
@@ -245,6 +266,7 @@ private constructor(
 
   private fun dismissSearch(toolbar: Toolbar) {
     val open = searchByToolbar.remove(toolbar) ?: return
+    searchOwnersByToolbar.remove(toolbar)
     open.dismissNow()
     searchBack?.remove()
     searchBack = null
@@ -426,11 +448,20 @@ private constructor(
   companion object : HybridNavigationBarItemsSpec.Companion {
     private val activeOwnerByToolbar = WeakHashMap<Toolbar, HybridNavigationBarItems>()
     private val searchByToolbar = WeakHashMap<Toolbar, ToolbarSearch>()
+    private val searchOwnersByToolbar = WeakHashMap<Toolbar, HybridNavigationBarItems>()
     private const val CUSTOM_TITLE_TAG = "t3_custom_title"
     private const val ID_GROUP = 1001
     private const val GLYPH_SEARCH = "\ue8b6"
     private const val GLYPH_FILTER = "\ue164"
     private const val GLYPH_MORE = "\ueae1"
+
+    internal fun dismissAllActiveSearches() {
+      val entries = searchOwnersByToolbar.entries.toList()
+      for ((toolbar, owner) in entries) {
+        if (searchByToolbar[toolbar]?.isBackGestureActive == true) continue
+        owner.dismissSearch(toolbar)
+      }
+    }
 
     override fun constructor(): HybridNavigationBarItems {
       val view = NitroViewGroup(AndroidHost.context)

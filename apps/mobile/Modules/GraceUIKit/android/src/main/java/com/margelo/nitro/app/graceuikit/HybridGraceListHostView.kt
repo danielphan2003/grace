@@ -365,6 +365,9 @@ private class RowReorder(
   override fun onInterceptTouchEvent(rv: RecyclerView, event: MotionEvent): Boolean {
     if (event.actionMasked == MotionEvent.ACTION_DOWN) {
       finish(false)
+      val edgePx = GraceUIKitHelpers.dp(rv.context, 28f).toFloat()
+      val screenWidth = (rv.rootView?.width?.takeIf { it > 0 } ?: rv.resources.displayMetrics.widthPixels).toFloat()
+      if (event.rawX <= edgePx || event.rawX >= screenWidth - edgePx) return false
       val row = rv.findChildViewUnder(event.x, event.y) ?: return false
       val index = rv.getChildAdapterPosition(row)
       if (index < minIndex) return false

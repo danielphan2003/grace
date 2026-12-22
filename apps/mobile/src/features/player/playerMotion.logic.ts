@@ -481,9 +481,109 @@ export interface CarouselSlotTransforms {
   readonly next: CarouselSlotTransform;
 }
 
+export interface HeroArtworkRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly cornerRadius: number;
+}
+
+export interface HeroArtworkFrame {
+  readonly translateX: number;
+  readonly translateY: number;
+  readonly scaleX: number;
+  readonly scaleY: number;
+  readonly cornerRadius: number;
+  readonly visible: boolean;
+}
+
 /**
- * Hero choreography for the 3-slot Now Playing artwork carousel.
+ * Computes GPU-compositor transforms (relative to a view laid out at `toRect`) that fly a single
+ * shared-element artwork smoothly between `fromRect` (`progress = 0`) and `toRect` (`progress = 1`),
+ * compensating `cornerRadius` for scale so rounded corners match visually at every frame.
+ */
+export function computeHeroArtworkFrame(
+  progress: number,
+  fromRect: HeroArtworkRect,
+  toRect: HeroArtworkRect,
+): HeroArtworkFrame {
+  const p = clampUnit(progress);
+  const safeToW = Math.max(1, toRect.width);
+  const safeToH = Math.max(1, toRect.height);
+  const safeFromW = Math.max(1, fromRect.width);
+  const safeFromH = Math.max(1, fromRect.height);
+
+  const curW = safeFromW + (safeToW - safeFromW) * p;
+  const curH = safeFromH + (safeToH - safeFromH) * p;
+  const fromCenterX = fromRect.x + safeFromW * 0.5;
+  const fromCenterY = fromRect.y + safeFromH * 0.5;
+  const toCenterX = toRect.x + safeToW * 0.5;
+  const toCenterY = toRect.y + safeToH * 0.5;
+  const curCenterX = fromCenterX + (toCenterX - fromCenterX) * p;
+  const curCenterY = fromCenterY + (toCenterY - fromCenterY) * p;
+
+  const scaleX = curW / safeToW;
+  const scaleY = curH / safeToH;
+  const minScale = Math.max(0.05, Math.min(scaleX, scaleY));
+  const visualRadius =
+    Math.max(0, fromRect.cornerRadius) +
+    (Math.max(0, toRect.cornerRadius) - Math.max(0, fromRect.cornerRadius)) * p;
+  const maxPreScaleRadius = Math.min(safeToW, safeToH) * 0.5;
+  const cornerRadius = Math.min(maxPreScaleRadius, visualRadius / minScale);
+
+  return {
+    translateX: curCenterX - toCenterX,
+    translateY: curCenterY - toCenterY,
+    scaleX,
+    scaleY,
+    cornerRadius,
+    visible: p > 0.002 && p < 0.998,
+  };
+}
+
+export interface ImmersiveFadeStop {
+  readonly location: number;
+  readonly alpha: number;
+}
+
+/**
+ * Generates an eased cubic S-curve alpha schedule spanning the full viewport height (`0..1`)
+ * that reaches 100% opacity cleanly before `immersiveHeight / winH`, eliminating any visible
+ * color cliff or hard cutoff where the immersive artwork meets the lower backdrop.
+ */
+export function computeImmersiveFadeStops(
+  immersiveHeight: number,
+  winH: number,
+): ReadonlyArray<ImmersiveFadeStop> {
+  const safeWinH = Math.max(1, Number.isFinite(winH) ? winH : 892);
+  const edgeFrac = clampUnit((Number.isFinite(immersiveHeight) ? immersiveHeight : 540) / safeWinH);
+  const startFrac = Math.max(0.18, edgeFrac * 0.34);
+  const solidFrac = Math.max(startFrac + 0.16, Math.min(0.96, edgeFrac * 0.92));
+  const span = solidFrac - startFrac;
+  const steps = 8;
+  const out: ImmersiveFadeStop[] = [
+    { location: 0, alpha: 0 },
+    { location: Number(startFrac.toFixed(4)), alpha: 0 },
+  ];
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    // Smoothstep + subtle cubic blend (0 slope at both ends avoids gradient Mach bands)
+    const smooth = t * t * (3 - 2 * t);
+    const alpha = Math.round(smooth * 1000) / 1000;
+    const loc = Number((startFrac + span * t).toFixed(4));
+    out.push({ location: loc, alpha });
+  }
+  if (solidFrac < 1) {
+    out.push({ location: 1, alpha: 1 });
+  }
+  return out;
+}
+
+/**
+ * Clean, physical choreography for the 3-slot Now Playing artwork carousel.
  * `unitOffset` is `offset / stride`: `0` = centered on current, `-1` = settled on next, `+1` = settled on prev.
+ * Keeps adjacent covers tactile without heavy shrink/drop/fade-to-destroy artifacts.
  */
 export function computeCarouselSlotTransforms(
   unitOffset: number,
@@ -493,17 +593,13 @@ export function computeCarouselSlotTransforms(
 
   const slotTransform = (slotIndex: -1 | 0 | 1): CarouselSlotTransform => {
     const d = clampUnit(Math.abs(slotIndex + safeUnit));
-    const smooth = d * (1.25 - 0.25 * d);
+    const smooth = d * (1.2 - 0.2 * d);
     if (isImmersive) {
-      const incoming = (slotIndex === 1 && safeUnit < 0) || (slotIndex === -1 && safeUnit > 0);
-      const scale = incoming ? 1 + 0.06 * smooth : 1 - 0.04 * smooth;
-      const opacity = 1 - 0.22 * smooth;
-      return { scale, opacity, translateY: 0 };
+      return { scale: 1, opacity: 1, translateY: 0 };
     }
-    const scale = 1 - 0.13 * smooth;
-    const opacity = 1 - 0.42 * smooth;
-    const translateY = 12 * smooth;
-    return { scale, opacity, translateY };
+    const scale = 1 - 0.06 * smooth;
+    const opacity = 1 - 0.14 * smooth;
+    return { scale, opacity, translateY: 0 };
   };
 
   return {
@@ -523,17 +619,17 @@ export interface SubSurfaceTransitionFrame {
 }
 
 /**
- * Animated Cover <-> Queue / Lyrics choreography so sub-surfaces jump in cleanly
- * over the shared glassy backdrop while the Cover layer gently recedes.
+ * Sequential Cover <-> Queue / Lyrics choreography so Cover controls fade out cleanly before
+ * Queue/Lyrics fades in while the shared hero artwork bridges the two surfaces without overlap.
  */
 export function computeSubSurfaceTransitionFrame(progress: number): SubSurfaceTransitionFrame {
   const p = clampUnit(progress);
-  const subOpacity = clampUnit(p * 1.35);
-  const subTranslateY = 42 * (1 - p);
-  const subScale = 0.96 + 0.04 * p;
-  const coverOpacity = clampUnit(1 - p * 1.4);
-  const coverScale = 1 - 0.045 * p;
-  const immersiveMaskOpacity = clampUnit(1 - p * 1.3);
+  const subOpacity = clampUnit((p - 0.24) / 0.76);
+  const subTranslateY = 26 * (1 - p);
+  const subScale = 0.985 + 0.015 * p;
+  const coverOpacity = clampUnit(1 - p * 2.6);
+  const coverScale = 1 - 0.02 * p;
+  const immersiveMaskOpacity = clampUnit(1 - p * 2.2);
   return {
     subOpacity,
     subTranslateY,

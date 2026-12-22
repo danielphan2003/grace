@@ -374,13 +374,42 @@ export function PlayerQueueList(props: {
               }
             }}
           >
-            <M3Button
-              variant="tonal"
-              icon="clear_all"
-              iconSize={18}
-              label="Clear"
-              contentDescription="Clear upcoming queue"
-            />
+            <View
+              layout={{
+                minHeight: 40,
+                justifyContent: "center",
+              }}
+            >
+              <View
+                layout={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  height: 32,
+                  paddingHorizontal: 11,
+                  gap: 5,
+                  borderWidth: 1,
+                }}
+                style={{
+                  background: colorWithAlpha(theme.foreground, theme.dark ? 0.08 : 0.055),
+                  borderColor: colorWithAlpha(theme.foreground, theme.dark ? 0.14 : 0.1),
+                  cornerRadius: 16,
+                }}
+              >
+                <MaterialIcon
+                  name="clear_all"
+                  size={16}
+                  color={colorWithAlpha(theme.foreground, 0.84)}
+                />
+                <Text
+                  fontSize={13}
+                  fontWeight="semibold"
+                  color={colorWithAlpha(theme.foreground, 0.88)}
+                  numberOfLines={1}
+                >
+                  Clear
+                </Text>
+              </View>
+            </View>
           </ContextMenu>
         ) : null}
       </View>

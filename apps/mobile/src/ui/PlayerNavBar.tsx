@@ -42,6 +42,15 @@ export interface PlayerNavBarItem {
   readonly accessibilityLabel?: string;
 }
 
+export const PLAYER_NAV_BAR_HEIGHT = 54;
+const PLAYER_NAV_BAR_SLOT_PITCH = 60;
+const PLAYER_NAV_BAR_HORIZONTAL_PAD = 7;
+
+export function computePlayerNavBarWidth(itemCount: number): number {
+  const count = Math.max(1, itemCount);
+  return count * PLAYER_NAV_BAR_SLOT_PITCH + PLAYER_NAV_BAR_HORIZONTAL_PAD * 2;
+}
+
 export function PlayerNavBar(props: {
   readonly items: ReadonlyArray<PlayerNavBarItem>;
   readonly selectedIndex: number;
@@ -63,7 +72,11 @@ export function PlayerNavBar(props: {
       onSelect={props.onSelect}
       onReselect={props.onReselect}
       style={props.style}
-      layout={{ height: 64, ...props.layout }}
+      layout={{
+        width: computePlayerNavBarWidth(props.items.length),
+        height: PLAYER_NAV_BAR_HEIGHT,
+        ...props.layout,
+      }}
     />
   );
 }

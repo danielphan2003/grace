@@ -222,9 +222,14 @@ internal class ToolbarSearch(
   private var toolbarClippedChildren = true
   private var segmentBounds = Rect()
   private var header: BitmapDrawable? = null
+  private var headerInOverlay = false
   private var leadingCenter: Float? = null
   private var animator: ValueAnimator? = null
+  private var currentProgress = 0f
+  private val predictiveCurve = PathInterpolator(0.1f, 0.1f, 0f, 1f)
   var isOpen = false
+    private set
+  var isBackGestureActive = false
     private set
 
   init {
@@ -383,30 +388,84 @@ internal class ToolbarSearch(
     container.visibility = View.VISIBLE
     header?.let {
       it.alpha = 255
-      toolbar.overlay.add(it)
+      attachHeaderOverlay(it)
     }
     field.setText("")
     clear.visibility = View.INVISIBLE
     clear.alpha = 0f
     setProgress(0f)
     container.post {
-      animate(0f, 1f, 260L) { done -> if (done) header?.let { toolbar.overlay.remove(it) } }
+      animate(0f, 1f, 260L) { done -> if (done) detachHeaderOverlay() }
       field.requestFocus()
       (context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
         ?.showSoftInput(field, 0)
     }
   }
 
+  private fun attachHeaderOverlay(drawable: BitmapDrawable) {
+    if (headerInOverlay) return
+    toolbar.overlay.add(drawable)
+    headerInOverlay = true
+  }
+
+  private fun detachHeaderOverlay() {
+    if (!headerInOverlay) return
+    header?.let { toolbar.overlay.remove(it) }
+    headerInOverlay = false
+  }
+
   fun close() {
     if (!isOpen) return
     isOpen = false
+    isBackGestureActive = false
     hideKeyboard()
     if (field.text.isNotEmpty()) field.setText("")
-    header?.let {
-      toolbar.overlay.remove(it)
-      toolbar.overlay.add(it)
+    header?.let(::attachHeaderOverlay)
+    animate(currentProgress.coerceIn(0f, 1f), 0f, 220L) { done ->
+      if (done) restore()
+      onClosed()
     }
-    animate(1f, 0f, 220L) { done ->
+  }
+
+  fun beginBackGesture() {
+    if (!isOpen) return
+    isBackGestureActive = true
+    animator?.cancel()
+    header?.let(::attachHeaderOverlay)
+  }
+
+  fun updateBackGesture(rawProgress: Float) {
+    if (!isOpen) return
+    isBackGestureActive = true
+    animator?.cancel()
+    val clamped = rawProgress.coerceIn(0f, 1f)
+    header?.let(::attachHeaderOverlay)
+    val eased = predictiveCurve.getInterpolation(clamped)
+    setProgress((1f - eased * 0.42f).coerceIn(0.55f, 1f))
+  }
+
+  fun cancelBackGesture() {
+    if (!isOpen) return
+    isBackGestureActive = false
+    val start = currentProgress.coerceIn(0f, 1f)
+    if (start >= 0.995f) {
+      setProgress(1f)
+      detachHeaderOverlay()
+      return
+    }
+    animate(start, 1f, 180L) { done ->
+      if (done) detachHeaderOverlay()
+    }
+  }
+
+  fun commitBackGesture() {
+    if (!isOpen) return
+    isOpen = false
+    isBackGestureActive = false
+    hideKeyboard()
+    if (field.text.isNotEmpty()) field.setText("")
+    header?.let(::attachHeaderOverlay)
+    animate(currentProgress.coerceIn(0f, 1f), 0f, 180L) { done ->
       if (done) restore()
       onClosed()
     }
@@ -421,6 +480,7 @@ internal class ToolbarSearch(
   fun dismissNow() {
     if (!isOpen) return
     isOpen = false
+    isBackGestureActive = false
     animator?.cancel()
     hideKeyboard()
     if (field.text.isNotEmpty()) field.setText("")
@@ -432,10 +492,8 @@ internal class ToolbarSearch(
     for ((view, visibility) in hidden) view.visibility = visibility
     hidden = emptyList()
     (container.parent as? ViewGroup)?.removeView(container)
-    header?.let {
-      toolbar.overlay.remove(it)
-      it.bitmap.recycle()
-    }
+    detachHeaderOverlay()
+    header?.bitmap?.recycle()
     header = null
   }
 
@@ -470,6 +528,7 @@ internal class ToolbarSearch(
   }
 
   private fun setProgress(t: Float) {
+    currentProgress = t.coerceIn(0f, 1f)
     if (pill.width <= 0) return
     val pillInToolbar = boundsIn(pill, toolbar)
     val startLeft = segmentBounds.left - pillInToolbar.left

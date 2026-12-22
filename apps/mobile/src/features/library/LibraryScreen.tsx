@@ -23,6 +23,7 @@ import {
   useOfflineReconcileProgress,
 } from "../../state/graceStore.ts";
 import { ContextMenu } from "../../ui/ContextMenu.tsx";
+import { GraceListHost } from "../../ui/GraceListHost.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
 import { M3WavyProgress } from "../../ui/M3WavyProgress.tsx";
@@ -642,7 +643,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
               contentDescription="Settings"
               onPress={() => {
                 triggerHaptic("selection");
-                props.navigation.navigate("PlaybackSettings");
+                props.navigation.navigate("Settings");
               }}
             />
           </View>
@@ -784,21 +785,23 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           </View>
         ) : null}
 
-        <List
-          dataSource={dataSource}
-          renderers={renderers}
-          anchorItem={{ type: "top", key: `top:${filter}`, alignment: 0 }}
-          contentPadding={{ top: 4 }}
-          refreshControl={{
-            refreshing: state.syncStatus === "syncing",
-            onRefresh: () => {
-              triggerHaptic("selection");
-              void store.syncAll();
-            },
-            tintColor: theme.primary,
-          }}
-          layout={{ flex: 1 }}
-        />
+        <GraceListHost showScrollBar layout={{ flex: 1 }}>
+          <List
+            dataSource={dataSource}
+            renderers={renderers}
+            anchorItem={{ type: "top", key: `top:${filter}`, alignment: 0 }}
+            contentPadding={{ top: 4 }}
+            refreshControl={{
+              refreshing: state.syncStatus === "syncing",
+              onRefresh: () => {
+                triggerHaptic("selection");
+                void store.syncAll();
+              },
+              tintColor: theme.primary,
+            }}
+            layout={{ flex: 1 }}
+          />
+        </GraceListHost>
       </View>
     </View>
   );

@@ -12,7 +12,6 @@ import android.view.inputmethod.InputMethodManager
 import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
-import androidx.fragment.app.FragmentActivity
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.navigation.AndroidNavigationChrome
@@ -24,20 +23,33 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
   private val mainHandler = Handler(Looper.getMainLooper())
   private var nextSpringId = 1
   private val activeSprings = LinkedHashMap<Int, Choreographer.FrameCallback>()
-  private var backGestureEnabled = false
-  private var backGestureListener: Callback<(phase: String, progress: Double) -> Unit>? = null
+  @Volatile private var backGestureListener: Callback<(String, Double, String, Double) -> Unit>? = null
   private var registeredBackActivityRef: WeakReference<ComponentActivity>? = null
   private val backCallback = object : OnBackPressedCallback(false) {
+    private var initialTouchY: Float? = null
+    private var lastSwipeEdge = "left"
+
+    override fun handleOnBackStarted(backEvent: BackEventCompat) {
+      initialTouchY = backEvent.touchY
+      lastSwipeEdge = if (backEvent.swipeEdge == BackEventCompat.EDGE_RIGHT) "right" else "left"
+      backGestureListener?.callAndForget("start", 0.0, lastSwipeEdge, 0.0)
+    }
+
     override fun handleOnBackProgressed(backEvent: BackEventCompat) {
-      backGestureListener?.callAndForget("progress", backEvent.progress.toDouble())
+      lastSwipeEdge = if (backEvent.swipeEdge == BackEventCompat.EDGE_RIGHT) "right" else "left"
+      val density = AndroidHost.context.resources.displayMetrics.density
+      val offsetYDp = initialTouchY?.let { ((backEvent.touchY - it) / density).toDouble() } ?: 0.0
+      backGestureListener?.callAndForget("progress", backEvent.progress.toDouble(), lastSwipeEdge, offsetYDp)
     }
 
     override fun handleOnBackPressed() {
-      backGestureListener?.callAndForget("commit", 1.0)
+      initialTouchY = null
+      backGestureListener?.callAndForget("commit", 1.0, lastSwipeEdge, 0.0)
     }
 
     override fun handleOnBackCancelled() {
-      backGestureListener?.callAndForget("cancel", 0.0)
+      initialTouchY = null
+      backGestureListener?.callAndForget("cancel", 0.0, lastSwipeEdge, 0.0)
     }
   }
 
@@ -50,12 +62,13 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
       activity.onBackPressedDispatcher.addCallback(activity, backCallback)
       registeredBackActivityRef = WeakReference(activity)
     }
-    backCallback.isEnabled = backGestureEnabled && backGestureListener != null
+    val enabled = backGestureListener != null
+    if (backCallback.isEnabled != enabled) backCallback.isEnabled = enabled
   }
 
   override fun setAndroidNavigationStyle(configJson: String) {
     GraceUIKitHelpers.applyPaletteFromConfigJson(configJson)
-    val activity = runCatching { AndroidHost.activity as? FragmentActivity }.getOrNull()
+    val activity = runCatching { AndroidHost.activity }.getOrNull()
     AndroidNavigationChrome.applyNavigationConfig(configJson, activity)
   }
 
@@ -158,10 +171,9 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
 
   override fun setBackGestureHandler(
     enabled: Boolean,
-    onEvent: Callback<(phase: String, progress: Double) -> Unit>?,
+    onEvent: Callback<(String, Double, String, Double) -> Unit>?,
   ) {
-    backGestureEnabled = enabled
-    backGestureListener = onEvent
+    backGestureListener = if (enabled) onEvent else null
     GraceUIKitHelpers.setBackGestureRegistrar(
       if (enabled && onEvent != null) {
         { syncBackCallbackRegistration() }

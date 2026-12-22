@@ -3,10 +3,6 @@ import { M3Button } from "./M3Button.tsx";
 import { useTheme } from "./theme.ts";
 import { triggerHaptic } from "./uikit.ts";
 
-/**
- * Compact header for form bottom sheets. Sits directly beneath the overlaid 36x4dp native drag
- * pill on the exact same artwork-tinted sheet surface, eliminating stacked bars and empty gaps.
- */
 export function SheetHeader(props: {
   readonly title: string;
   readonly subtitle?: string;
@@ -20,7 +16,7 @@ export function SheetHeader(props: {
         alignItems: "center",
         paddingLeft: 20,
         paddingRight: 8,
-        paddingTop: 22,
+        paddingTop: 12,
         paddingBottom: 6,
         minHeight: 56,
         gap: 8,

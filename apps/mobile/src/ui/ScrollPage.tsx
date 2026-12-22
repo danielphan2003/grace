@@ -8,6 +8,7 @@ import {
   useKeyboardInset,
   viewPropsSetters,
 } from "nitro-ui-renderer";
+import { GraceListHost } from "./GraceListHost.tsx";
 import { useSafeAreaInsets, useTheme } from "./theme.ts";
 
 interface NativeKeyboardInsetProps extends SharedViewProps {
@@ -39,7 +40,10 @@ export function ScrollPage(props: {
   readonly background?: string;
   readonly safeArea?: boolean;
   readonly includeTopSafeArea?: boolean;
+  readonly showScrollBar?: boolean;
+  readonly disableOverscroll?: boolean;
 }) {
+  const { showScrollBar = true, disableOverscroll = false } = props;
   const theme = useTheme();
   const safeInsets = useSafeAreaInsets();
   const keyboardInset = useKeyboardInset();
@@ -58,19 +62,29 @@ export function ScrollPage(props: {
   return (
     <NativeKeyboardInset layout={{ flex: 1 }} style={{ background }}>
       {props.header ?? null}
-      <ScrollView layout={{ flex: 1 }} style={{ background }} showsVerticalScrollIndicator={false}>
-        <ScrollViewContent
-          layout={{
-            gap: props.gap ?? 14,
-            paddingTop: top,
-            paddingBottom: bottom,
-            paddingLeft: left,
-            paddingRight: right,
-          }}
+      <GraceListHost
+        showScrollBar={showScrollBar}
+        disableOverscroll={disableOverscroll}
+        layout={{ flex: 1 }}
+      >
+        <ScrollView
+          layout={{ flex: 1 }}
+          style={{ background }}
+          showsVerticalScrollIndicator={showScrollBar}
         >
-          {props.children}
-        </ScrollViewContent>
-      </ScrollView>
+          <ScrollViewContent
+            layout={{
+              gap: props.gap ?? 14,
+              paddingTop: top,
+              paddingBottom: bottom,
+              paddingLeft: left,
+              paddingRight: right,
+            }}
+          >
+            {props.children}
+          </ScrollViewContent>
+        </ScrollView>
+      </GraceListHost>
     </NativeKeyboardInset>
   );
 }

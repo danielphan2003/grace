@@ -1,9 +1,13 @@
 import type { Track, TrackId } from "@grace/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  clampBlockedHorizontalOffset,
   clampMiniSwipeOffset,
+  computeArtworkMorphFrame,
   computeCoverSize,
+  computeLyricSettingsTargetHeight,
   computeMiniExpandProgress,
+  computePredictiveBackTransform,
   computeProgressFraction,
   computeSheetMorphFrame,
   createGestureVelocityTracker,
@@ -14,6 +18,7 @@ import {
   resolveAdjacentQueueTracks,
   resolveCoverHorizontalCommit,
   resolveCoverHorizontalOffset,
+  resolveDeferredArtworkStyle,
   resolveEffectiveArtworkStyle,
   resolveExpansionSettle,
   resolveLyricScrollIndex,
@@ -303,5 +308,108 @@ describe("playerMotion.logic", () => {
     expect(describeRepeatMode("off")).toBe("Repeat off");
     expect(describeRepeatMode("all")).toBe("Repeat all");
     expect(describeRepeatMode("one")).toBe("Repeat one");
+  });
+
+  it("clamps blocked horizontal swipes firmly without bouncy overshoot", () => {
+    expect(clampBlockedHorizontalOffset(0)).toBe(0);
+    expect(clampBlockedHorizontalOffset(200, 18)).toBe(18);
+    expect(clampBlockedHorizontalOffset(-200, 18)).toBe(-18);
+    expect(clampBlockedHorizontalOffset(40, 18)).toBeCloseTo(8.8, 4);
+
+    const blockedCover = resolveCoverHorizontalOffset(120, 380, true, false);
+    expect(blockedCover.offset).toBe(18);
+
+    const immersiveSwipe = resolveCoverHorizontalOffset(-206, 412, true, true, 0);
+    expect(immersiveSwipe.stride).toBe(412);
+    expect(immersiveSwipe.offset).toBe(-206);
+    expect(immersiveSwipe.reveal).toBeCloseTo(0.5, 4);
+
+    const immersiveCommit = resolveCoverHorizontalCommit(-160, -100, 412, true, true, 0);
+    expect(immersiveCommit.action).toBe("next");
+    expect(immersiveCommit.settleStart).toBe(252);
+  });
+
+  it("computes predictive back card transforms for left and right edge swipes", () => {
+    const rest = computePredictiveBackTransform(0, "left", 100, 400, 800);
+    expect(rest).toEqual({
+      progress: 0,
+      scale: 1,
+      cornerRadius: 0,
+      translateX: 0,
+      translateY: 0,
+      scrimAlpha: 0.35,
+    });
+
+    const leftMid = computePredictiveBackTransform(0.5, "left", 100, 400, 800);
+    expect(leftMid.progress).toBe(0.5);
+    expect(leftMid.scale).toBeCloseTo(0.95, 5);
+    expect(leftMid.cornerRadius).toBe(14);
+    expect(leftMid.translateX).toBeCloseTo(13, 5); // min(28, 400*0.065=26) * 0.5
+    expect(leftMid.translateY).toBeCloseTo(6, 5); // clamp(12, -28, 28) * 0.5
+    expect(leftMid.scrimAlpha).toBeCloseTo(0.175, 5);
+
+    const rightFull = computePredictiveBackTransform(1.5, "right", -500, 500, 900);
+    expect(rightFull.progress).toBe(1);
+    expect(rightFull.scale).toBeCloseTo(0.9, 5);
+    expect(rightFull.cornerRadius).toBe(28);
+    expect(rightFull.translateX).toBe(-28);
+    expect(rightFull.translateY).toBe(-28);
+    expect(rightFull.scrimAlpha).toBe(0);
+
+    const nanInput = computePredictiveBackTransform(Number.NaN, "left", Number.NaN, 0, 0);
+    expect(nanInput.progress).toBe(0);
+    expect(nanInput.scale).toBe(1);
+    expect(nanInput.translateX).toBe(0);
+    expect(nanInput.translateY).toBe(0);
+  });
+
+  it("computes clamped inline lyric settings target height", () => {
+    expect(computeLyricSettingsTargetHeight(360)).toBe(240);
+    expect(computeLyricSettingsTargetHeight(640)).toBe(320);
+    expect(computeLyricSettingsTargetHeight(1000)).toBe(420);
+    expect(computeLyricSettingsTargetHeight(0)).toBe(240);
+  });
+
+  it("defers normal/immersive artwork style switches while horizontal swipe is in flight", () => {
+    expect(resolveDeferredArtworkStyle("normal", "immersive", true)).toEqual({
+      nextDisplayedStyle: "normal",
+      shouldMorph: false,
+      targetBlend: 0,
+    });
+    expect(resolveDeferredArtworkStyle("normal", "immersive", false)).toEqual({
+      nextDisplayedStyle: "immersive",
+      shouldMorph: true,
+      targetBlend: 1,
+    });
+    expect(resolveDeferredArtworkStyle("immersive", "normal", false)).toEqual({
+      nextDisplayedStyle: "normal",
+      shouldMorph: true,
+      targetBlend: 0,
+    });
+    expect(resolveDeferredArtworkStyle("immersive", "immersive", false)).toEqual({
+      nextDisplayedStyle: "immersive",
+      shouldMorph: false,
+      targetBlend: 1,
+    });
+  });
+
+  it("computes smooth normal-to-immersive morph frames", () => {
+    const start = computeArtworkMorphFrame(0, 0.26);
+    expect(start.normalOpacity).toBe(1);
+    expect(start.normalScale).toBe(1);
+    expect(start.immersiveOpacity).toBe(0);
+    expect(start.immersiveScale).toBeCloseTo(0.94, 5);
+    expect(start.blurOpacity).toBeCloseTo(0.26, 5);
+
+    const mid = computeArtworkMorphFrame(0.5, 0.26);
+    expect(mid.normalOpacity).toBeCloseTo(0.5, 5);
+    expect(mid.immersiveOpacity).toBeCloseTo(0.5, 5);
+    expect(mid.blurOpacity).toBeCloseTo(0.13, 5);
+
+    const end = computeArtworkMorphFrame(1, 0.26);
+    expect(end.normalOpacity).toBe(0);
+    expect(end.immersiveOpacity).toBe(1);
+    expect(end.immersiveScale).toBe(1);
+    expect(end.blurOpacity).toBe(0);
   });
 });

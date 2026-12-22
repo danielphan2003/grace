@@ -1,8 +1,9 @@
+import { DEFAULT_LYRICS_PREFS } from "@grace/client-runtime";
 import { DEFAULT_SHUFFLE_CONFIG, DEFAULT_SHUFFLE_TIERS, type ShuffleTierRule } from "@grace/domain";
 import { describe, expect, it } from "vite-plus/test";
 import {
   appendTierRule,
-  ARTWORK_STYLE_OPTIONS,
+  ARTWORK_POSITION_OPTIONS,
   describeShuffleTier,
   formatSleepSummary,
   formatSpeedLabel,
@@ -10,17 +11,45 @@ import {
   removeTierRule,
   SEEKBAR_STYLE_OPTIONS,
   SHUFFLE_WINDOW_OPTIONS,
-  stepPlaybackSpeed,
+  SPEED_STEPS,
+  lyricsSizeIndex,
+  summarizeLyricsPrefs,
+  summarizeAppearance,
+  summarizePlaybackSettings,
   summarizeShuffleConfig,
   updateTierRule,
 } from "./settings.logic.ts";
 
 describe("settings.logic", () => {
-  it("steps playback speed cleanly within bounds", () => {
-    expect(stepPlaybackSpeed(1, 1)).toBe(1.15);
-    expect(stepPlaybackSpeed(1, -1)).toBe(0.85);
-    expect(stepPlaybackSpeed(2, 1)).toBe(2);
-    expect(stepPlaybackSpeed(0.75, -1)).toBe(0.75);
+  it("keeps speed options ordered and includes normal speed", () => {
+    expect(SPEED_STEPS).toEqual([0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2]);
+  });
+
+  it("summarizes actual playback, artwork position and theme selections", () => {
+    expect(summarizePlaybackSettings(false, "classic", "normal")).toBe(
+      "Auto · Classic shuffle\nArtwork position · Normal",
+    );
+    expect(summarizePlaybackSettings(true, "tiered", "random")).toBe(
+      "Lossless · Tiered shuffle\nArtwork position · Random",
+    );
+    expect(summarizeAppearance("system")).toBe("System");
+    expect(summarizeAppearance("dark")).toBe("Dark");
+  });
+
+  it("summarizes lyrics and selects the nearest size for existing preferences", () => {
+    expect(summarizeLyricsPrefs(DEFAULT_LYRICS_PREFS)).toBe("Syllables · Standard · Left");
+    expect(
+      summarizeLyricsPrefs({
+        ...DEFAULT_LYRICS_PREFS,
+        syllableSync: false,
+        centerText: true,
+        fontSizePx: 34,
+      }),
+    ).toBe("Line by line · Large · Center");
+    expect(lyricsSizeIndex(16)).toBe(0);
+    expect(lyricsSizeIndex(24)).toBe(1);
+    expect(lyricsSizeIndex(28)).toBe(1);
+    expect(lyricsSizeIndex(32)).toBe(2);
   });
 
   it("formats speed and sleep labels", () => {
@@ -31,8 +60,8 @@ describe("settings.logic", () => {
     expect(formatSleepSummary(30)).toBe("30 min");
   });
 
-  it("exposes all artwork and seekbar style options", () => {
-    expect(ARTWORK_STYLE_OPTIONS.map((o) => o.style)).toEqual(["normal", "immersive", "random"]);
+  it("exposes all artwork position and seekbar style options", () => {
+    expect(ARTWORK_POSITION_OPTIONS.map((o) => o.style)).toEqual(["normal", "immersive", "random"]);
     expect(SEEKBAR_STYLE_OPTIONS.map((o) => o.style)).toEqual([
       "normal",
       "standard",
@@ -43,6 +72,13 @@ describe("settings.logic", () => {
   });
 
   it("exposes ISO week window options and describes shuffle tiers", () => {
+    expect(SHUFFLE_WINDOW_OPTIONS.map((o) => o.shortLabel)).toEqual([
+      "1w",
+      "2w",
+      "4w",
+      "8w",
+      "All",
+    ]);
     expect(SHUFFLE_WINDOW_OPTIONS.map((o) => ({ weeks: o.weeks, label: o.label }))).toEqual([
       { weeks: 1, label: "1 week" },
       { weeks: 2, label: "2 weeks" },

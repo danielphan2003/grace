@@ -9,6 +9,10 @@ export type RootStackParamList = {
   AlbumDetail: { readonly album: string; readonly artist: string; readonly seedTrackId: string };
   ArtistDetail: { readonly artist: string };
   MemoryDetail: { readonly memoryId: string };
+  Settings: undefined;
+  SettingsPlayback: undefined;
+  SettingsLyrics: undefined;
+  SettingsAppearance: undefined;
   PlaybackSettings: undefined;
   OfflinePolicy: undefined;
   ListeningStats: undefined;

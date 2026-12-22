@@ -512,13 +512,13 @@ private class LyricLineCanvasView(context: Context) : View(context) {
     }
 
     val targetEmphasis = if (active) 1f else 0f
-    if (reducedMotion || !animatorsEnabled() || contentChanged) {
+    if (effectiveReduced || contentChanged) {
       activeEmphasisSpring.snapTo(targetEmphasis)
     } else {
       activeEmphasisSpring.setTarget(targetEmphasis)
     }
 
-    if (reducedMotion || !active || !animatorsEnabled()) {
+    if (effectiveReduced || !active) {
       for (i in 0 until segmentSprings.size) {
         segmentSprings[i].snapTo(0f)
       }
@@ -539,7 +539,7 @@ private class LyricLineCanvasView(context: Context) : View(context) {
     val clean = newPositionMs.coerceAtLeast(0.0)
     lastPropPositionMs = newPositionMs
     val now = SystemClock.uptimeMillis()
-    if (isActive && isPlaying && !reducedMotion && animatorsEnabled()) {
+    if (isActive && isPlaying && !effectiveReduced) {
       val rendered = currentInterpolatedPositionMs(now)
       val delta = clean - rendered
       if (delta >= -150.0 && delta <= 450.0) {
@@ -555,11 +555,11 @@ private class LyricLineCanvasView(context: Context) : View(context) {
     syncFrameLoop()
   }
 
-  private fun animatorsEnabled(): Boolean =
-    runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
+  private val effectiveReduced: Boolean
+    get() = reducedMotion || !ValueAnimator.areAnimatorsEnabled()
 
   private fun currentInterpolatedPositionMs(nowUptimeMs: Long): Double {
-    if (!isActive || !isPlaying || reducedMotion || !animatorsEnabled()) {
+    if (!isActive || !isPlaying || effectiveReduced) {
       return anchorPositionMs.coerceAtLeast(0.0)
     }
     val elapsed = (nowUptimeMs - anchorUptimeMs).coerceAtLeast(0L).toDouble()
@@ -787,7 +787,7 @@ private class LyricLineCanvasView(context: Context) : View(context) {
             !w.spaceBefore &&
             !(endsWithCjk(prevWord.text) && startsWithCjk(w.text))
         if (attachToPrev) {
-          prevCluster!!.add(w)
+          prevCluster.add(w)
         } else {
           clusters.add(ArrayList<LyricWordItem>(2).apply { add(w) })
         }
@@ -982,7 +982,7 @@ private class LyricLineCanvasView(context: Context) : View(context) {
   }
 
   private fun needsFrame(): Boolean {
-    if (!isEffectivelyVisible || reducedMotion || !animatorsEnabled()) return false
+    if (!isEffectivelyVisible || effectiveReduced) return false
     if (isActive && isPlaying) return true
     if (!activeEmphasisSpring.isSettled) return true
     for (i in 0 until segmentSprings.size) {
@@ -1012,7 +1012,7 @@ private class LyricLineCanvasView(context: Context) : View(context) {
   }
 
   private fun onFrame(nanos: Long) {
-    if (!isEffectivelyVisible || reducedMotion || !animatorsEnabled()) {
+    if (!isEffectivelyVisible || effectiveReduced) {
       lastFrameNanos = 0L
       return
     }
@@ -1214,7 +1214,8 @@ private class LyricLineCanvasView(context: Context) : View(context) {
     if (visualLines.isEmpty()) return
 
     val posMs = currentInterpolatedPositionMs(SystemClock.uptimeMillis())
-    val emphasis = if (reducedMotion) {
+    val reduced = effectiveReduced
+    val emphasis = if (reduced) {
       if (isActive) 1f else 0f
     } else {
       activeEmphasisSpring.value.coerceIn(0f, 1f)
@@ -1225,7 +1226,7 @@ private class LyricLineCanvasView(context: Context) : View(context) {
     val effInactiveColor = scaleAlpha(inactiveColor, voiceScale)
     val effAccentColor = accentColor
 
-    val lineScale = if (reducedMotion) 1f else 1f + 0.02f * emphasis
+    val lineScale = if (reduced) 1f else 1f + 0.02f * emphasis
     val pivotX = when (alignment) {
       "center" -> w * 0.5f
       "end" -> w
@@ -1267,7 +1268,7 @@ private class LyricLineCanvasView(context: Context) : View(context) {
             val part = word.parts[pIdx]
             val partX = pw.x + pw.partOffsets[pIdx]
             val prog = computeSegmentProgress(part.startMs, part.endMs, posMs)
-            val lift = if (reducedMotion) {
+            val lift = if (reduced) {
               0f
             } else {
               segmentSprings.getOrNull(part.segmentIndex)?.value?.coerceIn(0f, 1f) ?: 0f
@@ -1282,6 +1283,7 @@ private class LyricLineCanvasView(context: Context) : View(context) {
               posMs = posMs,
               progress = prog,
               lift = lift,
+              reduced = reduced,
               activeColor = effActiveColor,
               inactiveColor = effInactiveColor,
               accentColor = effAccentColor,
@@ -1289,7 +1291,7 @@ private class LyricLineCanvasView(context: Context) : View(context) {
           }
         } else {
           val prog = computeSegmentProgress(word.startMs, word.endMs, posMs)
-          val lift = if (reducedMotion) {
+          val lift = if (reduced) {
             0f
           } else {
             segmentSprings.getOrNull(word.segmentIndex)?.value?.coerceIn(0f, 1f) ?: 0f
@@ -1304,6 +1306,7 @@ private class LyricLineCanvasView(context: Context) : View(context) {
             posMs = posMs,
             progress = prog,
             lift = lift,
+            reduced = reduced,
             activeColor = effActiveColor,
             inactiveColor = effInactiveColor,
             accentColor = effAccentColor,
@@ -1327,13 +1330,14 @@ private class LyricLineCanvasView(context: Context) : View(context) {
     posMs: Double,
     progress: Float,
     lift: Float,
+    reduced: Boolean,
     activeColor: Int,
     inactiveColor: Int,
     accentColor: Int,
   ) {
     if (segText.isEmpty()) return
 
-    if (reducedMotion) {
+    if (reduced) {
       val highlighted = posMs >= startMs
       textPaint.color = if (highlighted) activeColor else inactiveColor
       canvas.drawText(segText, segX, baselineY, textPaint)

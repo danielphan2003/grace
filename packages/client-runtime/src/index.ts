@@ -51,7 +51,6 @@ export {
   parseTrack,
   parseWsServerMessage,
   type FavoritesResponse,
-  type LyricsBackgroundStyle,
   type LyricsDisplayPrefs,
   type OfflinePolicy,
   type OfflineProgress,

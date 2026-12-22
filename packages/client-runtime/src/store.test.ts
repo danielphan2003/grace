@@ -7,6 +7,7 @@ import type {
   GraceHttpResponse,
   GraceStorageHost,
 } from "./host.ts";
+import { DEFAULT_LYRICS_PREFS } from "./parsers.ts";
 import { GraceClientStore } from "./store.ts";
 
 const jsonResponse = (body: unknown, status = 200): GraceHttpResponse => ({
@@ -122,6 +123,36 @@ const sampleTrack: Track = {
 };
 
 describe("GraceClientStore", () => {
+  it("restores known lyrics preferences and drops obsolete and invalid fields on save", () => {
+    const storage = makeMemoryStorage();
+    const key = "grace.lyricsPrefs.v1";
+    storage.setItem(
+      key,
+      JSON.stringify({
+        fontSizePx: 28,
+        syllableSync: false,
+        centerText: true,
+        showTranslation: "invalid",
+        obsoleteOption: true,
+      }),
+    );
+    const store = new GraceClientStore({
+      storage,
+      audio: makeFakeAudio().host,
+      fetch: async () => jsonResponse({}),
+    });
+    const restored = {
+      ...DEFAULT_LYRICS_PREFS,
+      fontSizePx: 28,
+      syllableSync: false,
+      centerText: true,
+    };
+    expect(store.getSnapshot().lyricsPrefs).toEqual(restored);
+    store.updateLyricsPrefs({ showBackgroundVoices: false });
+    expect(JSON.parse(storage.getItem(key)!)).toEqual({ ...restored, showBackgroundVoices: false });
+    store.dispose();
+  });
+
   it("syncs library, pairs with code/label, toggles favorites via PUT/DELETE, and plays On Demand songs", async () => {
     const storage = makeMemoryStorage();
     const audio = makeFakeAudio();

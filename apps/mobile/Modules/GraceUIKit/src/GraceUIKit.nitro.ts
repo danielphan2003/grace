@@ -28,7 +28,9 @@ export declare class GraceUIKit extends HybridObject {
   haptic(kind: string): void;
   setBackGestureHandler(
     enabled: boolean,
-    onEvent?: (phase: string, progress: number) => void,
+    onEvent:
+      | ((phase: string, progress: number, swipeEdge: string, touchOffsetY: number) => void)
+      | undefined,
   ): void;
   showMenu(title: string, items: GraceMenuItem[], onSelect: (id: string) => void): void;
   startSpring(

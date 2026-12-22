@@ -59,8 +59,6 @@ export const OFFLINE_POLICIES: ReadonlyArray<{
   },
 ];
 
-export type LyricsBackgroundStyle = "default" | "blur" | "solid";
-
 export interface LyricsDisplayPrefs {
   readonly fontSizePx: number;
   readonly showRomanization: boolean;
@@ -69,8 +67,6 @@ export interface LyricsDisplayPrefs {
   readonly centerText: boolean;
   readonly autoScroll: boolean;
   readonly syllableSync: boolean;
-  readonly reducedMotion: boolean;
-  readonly backgroundStyle: LyricsBackgroundStyle;
 }
 
 export const DEFAULT_LYRICS_PREFS: LyricsDisplayPrefs = {
@@ -81,9 +77,25 @@ export const DEFAULT_LYRICS_PREFS: LyricsDisplayPrefs = {
   centerText: false,
   autoScroll: true,
   syllableSync: true,
-  reducedMotion: false,
-  backgroundStyle: "blur",
 };
+
+export function parseLyricsPrefs(raw: unknown): LyricsDisplayPrefs {
+  if (!isRecord(raw)) return DEFAULT_LYRICS_PREFS;
+  const flag = (key: Exclude<keyof LyricsDisplayPrefs, "fontSizePx">) =>
+    typeof raw[key] === "boolean" ? raw[key] : DEFAULT_LYRICS_PREFS[key];
+  return {
+    fontSizePx:
+      isInt(raw.fontSizePx) && raw.fontSizePx >= 16 && raw.fontSizePx <= 34
+        ? raw.fontSizePx
+        : DEFAULT_LYRICS_PREFS.fontSizePx,
+    showRomanization: flag("showRomanization"),
+    showTranslation: flag("showTranslation"),
+    showBackgroundVoices: flag("showBackgroundVoices"),
+    centerText: flag("centerText"),
+    autoScroll: flag("autoScroll"),
+    syllableSync: flag("syllableSync"),
+  };
+}
 
 export interface OfflineProgress {
   readonly active: boolean;

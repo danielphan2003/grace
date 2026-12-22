@@ -19,6 +19,8 @@ import androidx.core.content.res.ResourcesCompat
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.renderer.AndroidHost
+import com.margelo.nitro.renderer.TextInputColors
+import com.margelo.nitro.renderer.TextInputTheme
 import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.roundToInt
@@ -174,12 +176,25 @@ object GraceUIKitHelpers {
     if (activePalette == parsed) return
     activePalette = parsed
     paletteGeneration += 1
+    // The renderer also updates every attached EditText from this setter.
+    mainHandler.post {
+      TextInputTheme.colors = TextInputColors(
+        text = parsed.onSurface,
+        placeholder = parsed.onSurfaceVariant,
+        cursor = parsed.primary,
+        selection = withAlpha(parsed.primary, 0.28f),
+      )
+    }
     dispatchThemeRefresh()
   }
 
   fun registerThemeListener(target: ThemeRefreshable) {
     listeners.removeAll { it.get() == null || it.get() === target }
     listeners.add(WeakReference(target))
+  }
+
+  fun unregisterThemeListener(target: ThemeRefreshable) {
+    listeners.removeAll { it.get() == null || it.get() === target }
   }
 
   fun setJsAppearanceListener(listener: Callback<(dark: Boolean) -> Unit>?) {

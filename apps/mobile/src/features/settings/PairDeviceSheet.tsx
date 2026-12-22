@@ -1,14 +1,12 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- ticks 1-second expiration countdown for active server pairing code.
 import { useSyncExternalStore } from "react";
 import { Image, Text, View } from "nitro-ui-renderer";
-import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { getGraceStore } from "../../state/graceStore.ts";
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
 import { useQrCodeLoader } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
-import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
 
@@ -118,20 +116,14 @@ function getPairSheetSnapshot(): PairSheetSnapshot {
   return pairSheetSnapshot;
 }
 
-export function PairDeviceSheet(props: { readonly navigation: RootNavigationProp }) {
+export function PairDeviceSheet() {
   const theme = useTheme();
   const { issued, nowMs, failure } = useSyncExternalStore(subscribePairSheet, getPairSheetSnapshot);
 
   const qrLoader = useQrCodeLoader(issued?.pairUri ?? null);
 
   return (
-    <ScrollPage
-      sheet
-      gap={14}
-      paddingTop={4}
-      paddingBottom={18}
-      header={<SheetHeader title="Pair device" onClose={() => props.navigation.goBack()} />}
-    >
+    <ScrollPage gap={20}>
       <GroupedSection>
         <View layout={{ padding: 20, alignItems: "center", gap: 14 }}>
           {failure ? (

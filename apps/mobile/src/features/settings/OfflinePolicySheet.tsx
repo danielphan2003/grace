@@ -1,5 +1,4 @@
 import { Text, View } from "nitro-ui-renderer";
-import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
 import {
   getGraceStore,
@@ -12,11 +11,10 @@ import { M3Button } from "../../ui/M3Button.tsx";
 import { M3WavyProgress } from "../../ui/M3WavyProgress.tsx";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
-import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { showNativeMenu, triggerHaptic } from "../../ui/uikit.ts";
 
-export function OfflinePolicySheet(props: { readonly navigation: RootNavigationProp }) {
+export function OfflinePolicySheet() {
   const store = getGraceStore();
   const state = useGraceState();
   const theme = useTheme();
@@ -24,13 +22,7 @@ export function OfflinePolicySheet(props: { readonly navigation: RootNavigationP
   const { offlinePolicy, setOfflinePolicy } = useAppPrefs();
 
   return (
-    <ScrollPage
-      sheet
-      gap={14}
-      paddingTop={4}
-      paddingBottom={18}
-      header={<SheetHeader title="Offline downloads" onClose={() => props.navigation.goBack()} />}
-    >
+    <ScrollPage gap={20}>
       <GroupedSection
         title="Auto-download policy"
         footer={`${state.pinnedTrackIds.size} ${state.pinnedTrackIds.size === 1 ? "song" : "songs"} currently saved offline on this device.`}

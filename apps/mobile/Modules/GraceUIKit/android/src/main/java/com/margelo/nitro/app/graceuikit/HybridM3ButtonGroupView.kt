@@ -143,6 +143,7 @@ private constructor(
       isSingleSelection = true
       isSelectionRequired = true
     }
+    val compact = !scrollable && labels.size >= 4
     val ids = ArrayList<Int>(labels.size)
     labels.forEachIndexed { index, label ->
       val btnId = View.generateViewId()
@@ -154,7 +155,17 @@ private constructor(
         ellipsize = TextUtils.TruncateAt.END
         insetTop = 0
         insetBottom = 0
-        minWidth = GraceUIKitHelpers.dp(ctx, 48f)
+        if (compact) {
+          minWidth = 0
+          minimumWidth = 0
+          insetLeft = 0
+          insetRight = 0
+          setSingleLine(true)
+          val padding = GraceUIKitHelpers.dp(ctx, 8f)
+          setPaddingRelative(padding, paddingTop, padding, paddingBottom)
+        } else {
+          minWidth = GraceUIKitHelpers.dp(ctx, 48f)
+        }
         val desc = contentDescriptions.getOrNull(index).orEmpty()
         if (desc.isNotEmpty()) {
           contentDescription = desc

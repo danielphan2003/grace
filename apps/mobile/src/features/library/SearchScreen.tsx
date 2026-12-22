@@ -21,9 +21,9 @@ import { useAppPrefs } from "../../state/appPrefs.tsx";
 import { getGraceStore, useActiveBlurredCover, useGraceState } from "../../state/graceStore.ts";
 import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { FavoriteHeartButton } from "../../ui/FavoriteHeartButton.tsx";
+import { GraceListHost } from "../../ui/GraceListHost.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
-import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
@@ -605,7 +605,7 @@ export function SearchScreen(props: { readonly navigation: RootNavigationProp })
               minHeight: 50,
             }}
             style={{
-              background: colorWithAlpha(theme.surfaceContainerHigh, theme.dark ? 0.9 : 0.96),
+              background: theme.surfaceContainerHigh,
               cornerRadius: 25,
             }}
           >
@@ -633,7 +633,9 @@ export function SearchScreen(props: { readonly navigation: RootNavigationProp })
           </View>
         </View>
 
-        <List dataSource={dataSource} renderers={renderers} layout={{ flex: 1 }} />
+        <GraceListHost showScrollBar layout={{ flex: 1 }}>
+          <List dataSource={dataSource} renderers={renderers} layout={{ flex: 1 }} />
+        </GraceListHost>
       </View>
     </View>
   );

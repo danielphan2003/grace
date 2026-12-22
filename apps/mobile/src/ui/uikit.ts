@@ -75,19 +75,33 @@ export function dismissKeyboard(): void {
   }
 }
 
-export type BackGesturePhase = "progress" | "commit" | "cancel";
+export type BackGesturePhase = "start" | "progress" | "commit" | "cancel";
+export type BackGestureEdge = "left" | "right";
+
+export interface BackGestureEvent {
+  readonly phase: BackGesturePhase;
+  readonly progress: number;
+  readonly swipeEdge: BackGestureEdge;
+  readonly touchOffsetY: number;
+}
 
 export function setBackGestureHandler(
   enabled: boolean,
-  onEvent?: (phase: BackGesturePhase, progress: number) => void,
+  onEvent?: (event: BackGestureEvent) => void,
 ): void {
   try {
     graceUIKit().setBackGestureHandler(
       enabled,
       onEvent
-        ? (phase, progress) => {
-            if (phase === "progress" || phase === "commit" || phase === "cancel") {
-              onEvent(phase, progress);
+        ? (phase, progress, swipeEdge, touchOffsetY) => {
+            if (
+              (phase === "start" ||
+                phase === "progress" ||
+                phase === "commit" ||
+                phase === "cancel") &&
+              (swipeEdge === "left" || swipeEdge === "right")
+            ) {
+              onEvent({ phase, progress, swipeEdge, touchOffsetY });
             }
           }
         : undefined,

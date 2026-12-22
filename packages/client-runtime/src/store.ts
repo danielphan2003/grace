@@ -36,11 +36,11 @@ declare function setInterval(callback: () => void, ms: number): unknown;
 declare function clearInterval(handle: unknown): void;
 import {
   audioRevisionOf,
-  DEFAULT_LYRICS_PREFS,
   isOnDemandTrackId,
   type LyricsDisplayPrefs,
   type OnDemandCatalogSong,
   type OnDemandEntry,
+  parseLyricsPrefs,
   parseTrack,
   parseWsServerMessage,
 } from "./parsers.ts";
@@ -255,9 +255,8 @@ export class GraceClientStore {
       readJson<unknown>(this.storage, STORAGE_SHUFFLE_CONFIG),
     );
     const savedRecent = readJson<ReadonlyArray<string>>(this.storage, STORAGE_RECENT) ?? [];
-    const savedLyricsPrefs = readJson<Partial<LyricsDisplayPrefs>>(
-      this.storage,
-      STORAGE_LYRICS_PREFS,
+    const savedLyricsPrefs = parseLyricsPrefs(
+      readJson<unknown>(this.storage, STORAGE_LYRICS_PREFS),
     );
     const savedRg = this.storage.getItem(STORAGE_REPLAY_GAIN);
     const replayGainMode: ReplayGainMode =
@@ -466,7 +465,7 @@ export class GraceClientStore {
       lyrics: null,
       lyricsStatus: "idle",
       lyricsOffsetMs: restoredLyricsOffsetMs,
-      lyricsPrefs: { ...DEFAULT_LYRICS_PREFS, ...savedLyricsPrefs },
+      lyricsPrefs: savedLyricsPrefs,
       searchIndex: indexTracks(savedTracks),
     };
 

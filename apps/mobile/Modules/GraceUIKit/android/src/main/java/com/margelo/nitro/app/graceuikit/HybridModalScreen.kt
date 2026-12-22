@@ -5,12 +5,10 @@ import android.content.DialogInterface
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Outline
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -49,7 +47,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Presents sheet and modal routes as Material 3 BottomSheetDialogFragment / DialogFragment
- * with crisp 28dp top curvature, artwork-tinted surface, sleek overlaid 36x4dp pill handle,
+ * with crisp 28dp top curvature, artwork-tinted surface,
  * IME inset handling, and Predictive Back.
  */
 class HybridModalScreen
@@ -151,10 +149,8 @@ private constructor(
 }
 
 class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
-  private var rootView: FrameLayout? = null
   private var sheetView: View? = null
   private var sheetBackground: MaterialShapeDrawable? = null
-  private var handlePill: View? = null
   private var currentCornerRadiusPx: Float = 0f
   private var isPageSheet: Boolean = false
   private var reachesTopEdge: Boolean = false
@@ -182,13 +178,6 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     return MaterialColors.getColor(ctx, MaterialR.attr.colorSurfaceContainerLow, Color.DKGRAY)
   }
 
-  private fun resolveHandleColor(ctx: android.content.Context): Int {
-    val p = GraceUIKitHelpers.activePalette
-    val base = p?.onSurfaceVariant
-      ?: MaterialColors.getColor(ctx, MaterialR.attr.colorOnSurfaceVariant, Color.GRAY)
-    return GraceUIKitHelpers.withAlpha(base, if (p?.dark != false) 0.42f else 0.34f)
-  }
-
   private fun buildSheetShapeModel(radiusPx: Float): ShapeAppearanceModel {
     return ShapeAppearanceModel.builder()
       .setTopLeftCorner(CornerFamily.ROUNDED, radiusPx)
@@ -202,14 +191,6 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     return MaterialShapeDrawable(buildSheetShapeModel(radiusPx)).apply {
       fillColor = ColorStateList.valueOf(resolveSheetBackgroundColor(ctx))
       elevation = 0f
-    }
-  }
-
-  private fun buildHandleDrawable(ctx: android.content.Context): GradientDrawable {
-    return GradientDrawable().apply {
-      shape = GradientDrawable.RECTANGLE
-      cornerRadius = GraceUIKitHelpers.dp(ctx, 2f).toFloat()
-      setColor(resolveHandleColor(ctx))
     }
   }
 
@@ -277,14 +258,7 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     val overlap = (cachedTopInsetPx - sheetTopPx).coerceAtLeast(0)
     if (overlap == appliedDynamicTopPad) return
     appliedDynamicTopPad = overlap
-    val ctx = rootView?.context ?: return
     contentContainer.setPadding(0, overlap, 0, 0)
-    val pill = handlePill
-    val lp = pill?.layoutParams as? FrameLayout.LayoutParams
-    if (lp != null) {
-      lp.topMargin = overlap + GraceUIKitHelpers.dp(ctx, 10f)
-      pill.layoutParams = lp
-    }
   }
 
   private fun syncSystemBarsAppearance() {
@@ -353,7 +327,7 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     // consistent 28dp top curvature whenever pulled below the top edge.
     currentCornerRadiusPx = if (startsAtTop) 0f else maxCornerRadiusPx
 
-    // Keep rootView transparent so Material's design_bottom_sheet container owns the sheet
+    // Keep the root transparent so Material's design_bottom_sheet container owns the sheet
     // background and corners. During M3 predictive back, MaterialBottomContainerBackHelper
     // scales design_bottom_sheet from the bottom and counter-scales its direct children from
     // the top; putting the MaterialShapeDrawable directly on design_bottom_sheet ensures the
@@ -380,26 +354,6 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
       ),
     )
 
-    val initialPillTop =
-      if (isPageSheet) cachedTopInsetPx + GraceUIKitHelpers.dp(context, 6f)
-      else GraceUIKitHelpers.dp(context, 10f)
-
-    // Sleek 36dp x 4dp floating drag pill overlaid seamlessly at top center.
-    val pill = View(context).apply {
-      background = buildHandleDrawable(context)
-      importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-    }
-    root.addView(
-      pill,
-      FrameLayout.LayoutParams(
-        GraceUIKitHelpers.dp(context, 36f),
-        GraceUIKitHelpers.dp(context, 4f),
-        Gravity.TOP or Gravity.CENTER_HORIZONTAL,
-      ).apply {
-        topMargin = initialPillTop
-      },
-    )
-
     ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
       val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
       v.setPadding(0, 0, 0, imeBottom)
@@ -407,18 +361,8 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
         WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout(),
       ).top
       if (topInset > 0) cachedTopInsetPx = topInset
-      if (isPageSheet) {
-        val lp = pill.layoutParams as? FrameLayout.LayoutParams
-        val targetTop = cachedTopInsetPx + GraceUIKitHelpers.dp(context, 6f)
-        if (lp != null && lp.topMargin != targetTop) {
-          lp.topMargin = targetTop
-          pill.layoutParams = lp
-        }
-      }
       insets
     }
-    rootView = root
-    handlePill = pill
     GraceUIKitHelpers.registerThemeListener(this)
     return root
   }
@@ -431,7 +375,6 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     } else {
       sheetBackground?.fillColor = ColorStateList.valueOf(resolveSheetBackgroundColor(ctx))
     }
-    handlePill?.background = buildHandleDrawable(ctx)
     syncSystemBarsAppearance()
   }
 

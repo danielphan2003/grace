@@ -1,4 +1,11 @@
-import { useCallback, type ComponentRef, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  type ComponentRef,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { NavigationContainer } from "nitro-ui-navigation";
 import { View } from "nitro-ui-renderer";
 import { AlbumDetailScreen } from "./features/library/AlbumDetailScreen.tsx";
@@ -9,15 +16,21 @@ import { MemoryDetailScreen } from "./features/library/MemoryDetailScreen.tsx";
 import { SearchScreen } from "./features/library/SearchScreen.tsx";
 import { PairingScreen } from "./features/pairing/PairingScreen.tsx";
 import { ExpandablePlayer } from "./features/player/ExpandablePlayer.tsx";
+import { AppearanceScreen } from "./features/settings/AppearanceScreen.tsx";
 import { AudioSourceSheet } from "./features/settings/AudioSourceSheet.tsx";
 import { ListeningStatsSheet } from "./features/settings/ListeningStatsSheet.tsx";
 import { OfflinePolicySheet } from "./features/settings/OfflinePolicySheet.tsx";
 import { PairDeviceSheet } from "./features/settings/PairDeviceSheet.tsx";
 import { PlaybackSheet } from "./features/settings/PlaybackSheet.tsx";
 import { SaveMemorySheet } from "./features/settings/SaveMemorySheet.tsx";
+import { SettingsScreen } from "./features/settings/SettingsScreen.tsx";
+import {
+  SettingsLyricsScreen,
+  SettingsPlaybackScreen,
+} from "./features/settings/SettingsSubScreens.tsx";
 import { RootStack } from "./navigation/routes.ts";
 import { AppPrefsProvider, useAppPrefs } from "./state/appPrefs.tsx";
-import { useActiveArtworkHue, useGraceState } from "./state/graceStore.ts";
+import { getGraceStore, useActiveArtworkHue } from "./state/graceStore.ts";
 import { type NativeViewHandle } from "./ui/Motion.ts";
 import { ThemeProvider, useTheme, useWindowSize } from "./ui/theme.ts";
 
@@ -27,7 +40,7 @@ function sheetDetentFor(targetDp: number, windowHeight: number, maxFraction = 0.
   return Math.round(Math.min(maxFraction, Math.max(0.42, fraction)) * 100) / 100;
 }
 
-function ConnectedNavigator() {
+const ConnectedNavigator = memo(function ConnectedNavigator() {
   const theme = useTheme();
   const windowSize = useWindowSize();
   const navRef = useRef<ComponentRef<typeof NavigationContainer> | null>(null);
@@ -51,9 +64,6 @@ function ConnectedNavigator() {
     activeRouteName === "MemoryDetail";
 
   const playbackDetent = sheetDetentFor(740, windowSize.height, 0.9);
-  const offlineDetent = sheetDetentFor(470, windowSize.height, 0.82);
-  const statsDetent = sheetDetentFor(640, windowSize.height, 0.9);
-  const pairDetent = sheetDetentFor(500, windowSize.height, 0.84);
   const memoryDetent = sheetDetentFor(470, windowSize.height, 0.84);
   const audioSourceDetent = sheetDetentFor(560, windowSize.height, 0.86);
 
@@ -118,51 +128,64 @@ function ConnectedNavigator() {
             </RootStack.Screen>
 
             <RootStack.Screen
-              name="PlaybackSettings"
-              options={{
-                presentation: "formSheet",
-                sheetDetents: [playbackDetent, 1],
-                headerShown: false,
-                title: "Settings",
-              }}
+              name="Settings"
+              options={{ presentation: "card", headerShown: true, title: "Settings" }}
             >
-              {({ navigation }) => <PlaybackSheet navigation={navigation} />}
+              {({ navigation }) => <SettingsScreen navigation={navigation} />}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="SettingsPlayback"
+              options={{ presentation: "card", headerShown: true, title: "Playback & Now Playing" }}
+            >
+              {() => <SettingsPlaybackScreen />}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="SettingsLyrics"
+              options={{ presentation: "card", headerShown: true, title: "Lyrics" }}
+            >
+              {() => <SettingsLyricsScreen />}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="SettingsAppearance"
+              options={{ presentation: "card", headerShown: true, title: "Appearance" }}
+            >
+              {() => <AppearanceScreen />}
             </RootStack.Screen>
 
             <RootStack.Screen
               name="OfflinePolicy"
-              options={{
-                presentation: "formSheet",
-                sheetDetents: [offlineDetent],
-                headerShown: false,
-                title: "Offline downloads",
-              }}
+              options={{ presentation: "card", headerShown: true, title: "Offline downloads" }}
             >
-              {({ navigation }) => <OfflinePolicySheet navigation={navigation} />}
+              {() => <OfflinePolicySheet />}
             </RootStack.Screen>
 
             <RootStack.Screen
               name="ListeningStats"
-              options={{
-                presentation: "formSheet",
-                sheetDetents: [statsDetent, 1],
-                headerShown: false,
-                title: "Listening stats",
-              }}
+              options={{ presentation: "card", headerShown: true, title: "Listening stats" }}
             >
               {({ navigation }) => <ListeningStatsSheet navigation={navigation} />}
             </RootStack.Screen>
 
             <RootStack.Screen
               name="PairDevice"
+              options={{ presentation: "card", headerShown: true, title: "Pair another device" }}
+            >
+              {() => <PairDeviceSheet />}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="PlaybackSettings"
               options={{
                 presentation: "formSheet",
-                sheetDetents: [pairDetent],
+                sheetDetents: [playbackDetent, 1],
                 headerShown: false,
-                title: "Pair device",
+                title: "Playback & Now Playing",
               }}
             >
-              {({ navigation }) => <PairDeviceSheet navigation={navigation} />}
+              {({ navigation }) => <PlaybackSheet navigation={navigation} />}
             </RootStack.Screen>
 
             <RootStack.Screen
@@ -217,16 +240,17 @@ function ConnectedNavigator() {
       />
     </View>
   );
-}
+});
 
 function AppShell() {
-  const state = useGraceState();
+  const store = getGraceStore();
+  const connected = useSyncExternalStore(store.subscribe, () => store.getSnapshot().connected);
   const { appearance } = useAppPrefs();
   const artworkHue = useActiveArtworkHue();
 
   return (
     <ThemeProvider appearance={appearance} artworkHue={artworkHue}>
-      {state.connected ? <ConnectedNavigator /> : <PairingScreen />}
+      {connected ? <ConnectedNavigator /> : <PairingScreen />}
     </ThemeProvider>
   );
 }

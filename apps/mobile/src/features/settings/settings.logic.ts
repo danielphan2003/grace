@@ -1,4 +1,4 @@
-import type { ReplayGainMode } from "@grace/client-runtime";
+import type { LyricsDisplayPrefs } from "@grace/client-runtime";
 import {
   DEFAULT_SHUFFLE_TIERS,
   type ShuffleConfig,
@@ -10,7 +10,7 @@ import {
 import type { ArtworkStylePref, SeekbarStylePref } from "../../state/graceStore.ts";
 import type { GraceAppearancePref } from "../../ui/theme.ts";
 
-const SPEED_STEPS = [0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2] as const;
+export const SPEED_STEPS = [0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2] as const;
 
 export const SHUFFLE_MODE_OPTIONS: ReadonlyArray<{
   readonly mode: ShuffleMode;
@@ -158,25 +158,32 @@ export const SLEEP_OPTIONS: ReadonlyArray<{ readonly minutes: number; readonly l
   { minutes: -1, label: "End" },
 ];
 
-export const REPLAYGAIN_OPTIONS: ReadonlyArray<{
-  readonly mode: ReplayGainMode;
-  readonly label: string;
-}> = [
-  { mode: "off", label: "Off" },
-  { mode: "track", label: "Track" },
-  { mode: "album", label: "Album" },
-];
+export const STREAM_QUALITY_OPTIONS = [
+  { lossless: false, label: "Auto" },
+  { lossless: true, label: "Lossless" },
+] as const;
+
+export const LYRICS_SIZE_OPTIONS = [
+  { px: 22, label: "Compact" },
+  { px: 26, label: "Standard" },
+  { px: 30, label: "Large" },
+] as const;
+
+export const LYRICS_ALIGNMENT_OPTIONS = [
+  { center: false, label: "Left" },
+  { center: true, label: "Center" },
+] as const;
 
 export const APPEARANCE_OPTIONS: ReadonlyArray<{
   readonly pref: GraceAppearancePref;
   readonly label: string;
 }> = [
-  { pref: "system", label: "Auto" },
+  { pref: "system", label: "System" },
   { pref: "light", label: "Light" },
   { pref: "dark", label: "Dark" },
 ];
 
-export const ARTWORK_STYLE_OPTIONS: ReadonlyArray<{
+export const ARTWORK_POSITION_OPTIONS: ReadonlyArray<{
   readonly style: ArtworkStylePref;
   readonly label: string;
 }> = [
@@ -196,18 +203,36 @@ export const SEEKBAR_STYLE_OPTIONS: ReadonlyArray<{
   { style: "liquid", label: "Liquid" },
 ];
 
-export function stepPlaybackSpeed(current: number, direction: -1 | 1): number {
-  let nearestIdx = 0;
-  let bestDist = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < SPEED_STEPS.length; i++) {
-    const dist = Math.abs(SPEED_STEPS[i]! - current);
-    if (dist < bestDist) {
-      bestDist = dist;
-      nearestIdx = i;
-    }
-  }
-  const nextIdx = Math.max(0, Math.min(SPEED_STEPS.length - 1, nearestIdx + direction));
-  return SPEED_STEPS[nextIdx]!;
+// Older versions saved arbitrary sizes. Select the closest preset without modifying storage.
+export function lyricsSizeIndex(fontSizePx: number): number {
+  return LYRICS_SIZE_OPTIONS.reduce(
+    (nearest, option, index) =>
+      Math.abs(option.px - fontSizePx) < Math.abs(LYRICS_SIZE_OPTIONS[nearest]!.px - fontSizePx)
+        ? index
+        : nearest,
+    1,
+  );
+}
+
+export function summarizeLyricsPrefs(prefs: LyricsDisplayPrefs): string {
+  const sync = prefs.syllableSync ? "Syllables" : "Line by line";
+  const size = LYRICS_SIZE_OPTIONS[lyricsSizeIndex(prefs.fontSizePx)]!.label;
+  return `${sync} · ${size} · ${prefs.centerText ? "Center" : "Left"}`;
+}
+
+export function summarizePlaybackSettings(
+  cellularLossless: boolean,
+  shuffleMode: ShuffleMode,
+  artworkStyle: ArtworkStylePref,
+): string {
+  const quality = STREAM_QUALITY_OPTIONS[cellularLossless ? 1 : 0].label;
+  const shuffle = SHUFFLE_MODE_OPTIONS.find((option) => option.mode === shuffleMode)!.label;
+  const position = ARTWORK_POSITION_OPTIONS.find((option) => option.style === artworkStyle)!.label;
+  return `${quality} · ${shuffle} shuffle\nArtwork position · ${position}`;
+}
+
+export function summarizeAppearance(appearance: GraceAppearancePref): string {
+  return APPEARANCE_OPTIONS.find((option) => option.pref === appearance)!.label;
 }
 
 export function formatSpeedLabel(speed: number): string {

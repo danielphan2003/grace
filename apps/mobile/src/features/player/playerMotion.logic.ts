@@ -73,13 +73,19 @@ export function resolveMiniSwipeAction(
   return "none";
 }
 
+export function clampBlockedHorizontalOffset(dx: number, maxResistance = 18): number {
+  if (!Number.isFinite(dx) || dx === 0 || maxResistance <= 0) return 0;
+  const sign = dx >= 0 ? 1 : -1;
+  return sign * Math.min(maxResistance, Math.abs(dx) * 0.22);
+}
+
 export function resolveMiniHorizontalOffset(
   dx: number,
   canNext: boolean,
   canPrevious: boolean,
 ): number {
   const blocked = dx < 0 ? !canNext : !canPrevious;
-  return rubberBand(dx, blocked ? 18 : 52);
+  return blocked ? clampBlockedHorizontalOffset(dx, 18) : rubberBand(dx, 52);
 }
 
 export function resolveMiniHorizontalCommit(
@@ -111,10 +117,13 @@ export function resolveCoverHorizontalOffset(
   coverSize: number,
   canNext: boolean,
   canPrevious: boolean,
+  gap = 20,
 ): CoverSwipeOffsetState {
-  const stride = Math.max(1, coverSize + 20);
+  const stride = Math.max(1, coverSize + gap);
   const blocked = dx < 0 ? !canNext : !canPrevious;
-  const offset = blocked ? rubberBand(dx, 42) : Math.max(-stride, Math.min(stride, dx));
+  const offset = blocked
+    ? clampBlockedHorizontalOffset(dx, 18)
+    : Math.max(-stride, Math.min(stride, dx));
   const reveal = Math.min(1, Math.abs(offset) / stride);
   const dir: "prev" | "next" | "none" = offset > 1 ? "prev" : offset < -1 ? "next" : "none";
   return { offset, stride, reveal, dir };
@@ -126,9 +135,10 @@ export function resolveCoverHorizontalCommit(
   coverSize: number,
   canNext: boolean,
   canPrevious: boolean,
+  gap = 20,
 ): { readonly action: HorizontalTrackAction; readonly settleStart: number } {
   if (dx === 0) return { action: "none", settleStart: 0 };
-  const { offset, stride } = resolveCoverHorizontalOffset(dx, coverSize, canNext, canPrevious);
+  const { offset, stride } = resolveCoverHorizontalOffset(dx, coverSize, canNext, canPrevious, gap);
   const allowed = dx < 0 ? canNext : canPrevious;
   if (!allowed) return { action: "none", settleStart: 0 };
   const distance = Math.abs(dx);
@@ -367,4 +377,93 @@ export function resolveEffectiveArtworkStyle(
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return (hash & 1) === 1 ? "immersive" : "normal";
+}
+
+export interface PredictiveBackTransform {
+  readonly progress: number;
+  readonly scale: number;
+  readonly cornerRadius: number;
+  readonly translateX: number;
+  readonly translateY: number;
+  readonly scrimAlpha: number;
+}
+
+export function computePredictiveBackTransform(
+  progress: number,
+  swipeEdge: "left" | "right",
+  touchOffsetY: number,
+  winW: number,
+  winH: number,
+): PredictiveBackTransform {
+  const clamped = clampUnit(progress);
+  const safeW = Number.isFinite(winW) && winW > 0 ? winW : 412;
+  const safeH = Number.isFinite(winH) && winH > 0 ? winH : 892;
+  const safeTouchY = Number.isFinite(touchOffsetY) ? touchOffsetY : 0;
+  const scale = 1 - 0.1 * clamped;
+  const cornerRadius = Math.round(28 * clamped);
+  const maxShiftX = Math.min(28, safeW * 0.065);
+  const translateX = (swipeEdge === "left" ? 1 : -1) * maxShiftX * clamped;
+  const maxShiftY = Math.min(28, safeH * 0.05);
+  const translateY = Math.max(-maxShiftY, Math.min(maxShiftY, safeTouchY * 0.12)) * clamped;
+  const scrimAlpha = 0.35 * (1 - clamped);
+  return {
+    progress: clamped,
+    scale,
+    cornerRadius,
+    translateX,
+    translateY,
+    scrimAlpha,
+  };
+}
+
+export function computeLyricSettingsTargetHeight(subBodyHeight: number): number {
+  const safe = Number.isFinite(subBodyHeight) && subBodyHeight > 0 ? subBodyHeight : 480;
+  return Math.max(240, Math.min(420, Math.round(safe * 0.5)));
+}
+
+export interface DeferredArtworkStyleDecision {
+  readonly nextDisplayedStyle: EffectiveArtworkStyle;
+  readonly shouldMorph: boolean;
+  readonly targetBlend: 0 | 1;
+}
+
+export function resolveDeferredArtworkStyle(
+  currentDisplayedStyle: EffectiveArtworkStyle,
+  targetStyle: EffectiveArtworkStyle,
+  swipeInFlight: boolean,
+): DeferredArtworkStyleDecision {
+  if (swipeInFlight) {
+    return {
+      nextDisplayedStyle: currentDisplayedStyle,
+      shouldMorph: false,
+      targetBlend: currentDisplayedStyle === "immersive" ? 1 : 0,
+    };
+  }
+  return {
+    nextDisplayedStyle: targetStyle,
+    shouldMorph: targetStyle !== currentDisplayedStyle,
+    targetBlend: targetStyle === "immersive" ? 1 : 0,
+  };
+}
+
+export interface ArtworkMorphFrame {
+  readonly normalOpacity: number;
+  readonly normalScale: number;
+  readonly immersiveOpacity: number;
+  readonly immersiveScale: number;
+  readonly blurOpacity: number;
+}
+
+export function computeArtworkMorphFrame(
+  blend: number,
+  baseBlurOpacity: number,
+): ArtworkMorphFrame {
+  const t = clampUnit(blend);
+  return {
+    normalOpacity: 1 - t,
+    normalScale: 1 + 0.06 * t,
+    immersiveOpacity: t,
+    immersiveScale: 0.94 + 0.06 * t,
+    blurOpacity: Math.max(0, baseBlurOpacity) * (1 - t),
+  };
 }

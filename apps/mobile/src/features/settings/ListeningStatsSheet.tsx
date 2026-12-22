@@ -11,7 +11,6 @@ import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
-import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { triggerHaptic } from "../../ui/uikit.ts";
 
@@ -123,13 +122,7 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
     : null;
 
   return (
-    <ScrollPage
-      sheet
-      gap={14}
-      paddingTop={4}
-      paddingBottom={20}
-      header={<SheetHeader title="Listening stats" onClose={() => props.navigation.goBack()} />}
-    >
+    <ScrollPage gap={20}>
       <M3ButtonGroup
         items={RANGES.map((item) => ({
           label: item.label,

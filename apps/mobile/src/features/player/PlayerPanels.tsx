@@ -1,5 +1,5 @@
-// @effect-diagnostics globalTimers:off globalDate:off -- uses short UI timers for post-seek thumb hold and auto-scroll grace detection.
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+// @effect-diagnostics globalTimers:off -- uses a short UI timer for post-seek thumb hold.
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { LyricLine, Track } from "@grace/contracts";
 import {
   List,
@@ -12,6 +12,7 @@ import {
 import { useAppPrefs } from "../../state/appPrefs.tsx";
 import { getGraceStore, useGraceClock, useGraceState } from "../../state/graceStore.ts";
 import { ContextMenu } from "../../ui/ContextMenu.tsx";
+import { GraceListHost } from "../../ui/GraceListHost.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
 import { M3LyricLine } from "../../ui/M3LyricLine.tsx";
@@ -22,7 +23,7 @@ import { Pressable } from "../../ui/Pressable.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
 import { SwipeActions, type SwipeActionSpec } from "../../ui/SwipeActions.tsx";
 import { CONTENT_GUTTER, useTheme } from "../../ui/theme.ts";
-import { type NativeMenuAction, triggerHaptic } from "../../ui/uikit.ts";
+import { areAnimatorsEnabled, type NativeMenuAction, triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock, resolveLyricScrollIndex } from "./playerMotion.logic.ts";
 
 export function PlayerSeekBar(props: {
@@ -298,6 +299,26 @@ export function PlayerQueueList(props: {
     dataSource.replaceData(items, false);
   }, [dataSource, items]);
 
+  const handleQueueReorder = useCallback(
+    (fromUpcomingIndex: number, toUpcomingIndex: number) => {
+      if (
+        fromUpcomingIndex === toUpcomingIndex ||
+        fromUpcomingIndex < 0 ||
+        toUpcomingIndex < 0 ||
+        fromUpcomingIndex >= props.upcoming.length ||
+        toUpcomingIndex >= props.upcoming.length
+      ) {
+        return;
+      }
+      triggerHaptic("selection");
+      store.moveQueueItem(
+        props.queueIndex + 1 + fromUpcomingIndex,
+        props.queueIndex + 1 + toUpcomingIndex,
+      );
+    },
+    [store, props.queueIndex, props.upcoming.length],
+  );
+
   const renderers: ListRenderers<QueueRowTypes> = {
     header: ({ item }) => (
       <View
@@ -308,7 +329,7 @@ export function PlayerQueueList(props: {
           paddingHorizontal: CONTENT_GUTTER,
           paddingTop: 14,
           paddingBottom: 10,
-          gap: 8,
+          gap: 12,
         }}
       >
         <View layout={{ flex: 1, gap: 2 }}>
@@ -342,10 +363,12 @@ export function PlayerQueueList(props: {
             }}
           >
             <M3Button
-              variant="text"
+              variant="tonal"
               icon="clear_all"
+              iconSize={16}
               label="Clear"
               contentDescription="Clear upcoming queue"
+              layout={{ minHeight: 34, height: 34, paddingHorizontal: 14 }}
             />
           </ContextMenu>
         ) : null}
@@ -438,97 +461,91 @@ export function PlayerQueueList(props: {
           actions={swipeActions}
           onAction={handleMenuSelect}
         >
-          <ContextMenu title={track.title} items={menuActions} onSelect={handleMenuSelect}>
-            <View
+          <View
+            layout={{
+              flexDirection: "row",
+              alignItems: "center",
+              paddingLeft: CONTENT_GUTTER,
+              paddingRight: 8,
+              paddingVertical: 6,
+              gap: 8,
+            }}
+          >
+            <Pressable
+              onPress={() => {
+                triggerHaptic("selection");
+                store.jumpToQueueIndex(realIdx);
+              }}
               layout={{
+                flex: 1,
                 flexDirection: "row",
                 alignItems: "center",
-                paddingLeft: CONTENT_GUTTER,
-                paddingRight: 8,
-                paddingVertical: 6,
-                gap: 8,
+                gap: 12,
+                paddingVertical: 4,
+                minHeight: 52,
               }}
-              style={{ background: theme.screen }}
+              style={{ cornerRadius: 14 }}
             >
-              <Pressable
-                onPress={() => {
-                  triggerHaptic("selection");
-                  store.jumpToQueueIndex(realIdx);
-                }}
-                layout={{
-                  flex: 1,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 12,
-                  paddingVertical: 4,
-                  minHeight: 52,
-                }}
-                style={{ cornerRadius: 14 }}
-              >
-                <RemoteImage
-                  url={store.getTrackCoverUrl(track, 128)}
-                  authHeader={props.authHeader}
-                  album={track.album}
-                  artist={track.artist}
-                  title={track.title}
-                  size={46}
-                  cornerRadius={10}
-                />
-                <View layout={{ flex: 1, gap: 2 }}>
-                  <Text fontSize={15} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
-                    {track.title}
-                  </Text>
-                  <Text fontSize={13} color={theme.muted} numberOfLines={1}>
-                    {track.artist}
-                  </Text>
-                </View>
-                <Text fontSize={12} color={theme.muted} numberOfLines={1}>
-                  {formatClock(track.durationMs)}
-                </Text>
-              </Pressable>
-              <ContextMenu
-                opensOnTap
-                menuGravity="end"
+              <RemoteImage
+                url={store.getTrackCoverUrl(track, 128)}
+                authHeader={props.authHeader}
+                album={track.album}
+                artist={track.artist}
                 title={track.title}
-                items={menuActions}
-                onSelect={handleMenuSelect}
-              >
-                <M3Button
-                  variant="icon"
-                  icon="more_horiz"
-                  contentDescription={`Queue options for ${track.title}`}
-                />
-              </ContextMenu>
-            </View>
-          </ContextMenu>
+                size={46}
+                cornerRadius={10}
+              />
+              <View layout={{ flex: 1, gap: 2 }}>
+                <Text fontSize={15} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
+                  {track.title}
+                </Text>
+                <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                  {track.artist}
+                </Text>
+              </View>
+              <Text fontSize={12} color={theme.muted} numberOfLines={1}>
+                {formatClock(track.durationMs)}
+              </Text>
+            </Pressable>
+            <ContextMenu
+              opensOnTap
+              menuGravity="end"
+              title={track.title}
+              items={menuActions}
+              onSelect={handleMenuSelect}
+            >
+              <M3Button
+                variant="icon"
+                icon="more_horiz"
+                contentDescription={`Queue options for ${track.title}`}
+              />
+            </ContextMenu>
+          </View>
         </SwipeActions>
       );
     },
   };
 
   return (
-    <List
-      dataSource={dataSource}
-      renderers={renderers}
-      contentPadding={{ bottom: props.bottomPadding }}
+    <GraceListHost
+      showScrollBar
+      disableOverscroll
+      reorderable
+      reorderMinIndex={1}
+      onReorder={handleQueueReorder}
       layout={{ flex: 1 }}
-    />
+    >
+      <List
+        dataSource={dataSource}
+        renderers={renderers}
+        contentPadding={{ bottom: props.bottomPadding }}
+        layout={{ flex: 1 }}
+      />
+    </GraceListHost>
   );
 }
 
 type LyricRowTypes = {
-  readonly controls: {
-    readonly hasTranslation: boolean;
-    readonly hasRomanization: boolean;
-    readonly hasSyllables: boolean;
-    readonly hasBackgroundVoices: boolean;
-    readonly showTranslation: boolean;
-    readonly showRomanization: boolean;
-    readonly syllableSync: boolean;
-    readonly showBackgroundVoices: boolean;
-    readonly offsetMs: number;
-    readonly themeKey: string;
-  };
   readonly line: {
     readonly line: LyricLine;
     readonly isPlain: boolean;
@@ -564,22 +581,14 @@ export function PlayerLyricsView(props: {
     if (manualBrowse) setManualBrowse(false);
   }
 
-  const autoScrollUntilRef = useRef(0);
-  const lastScrollYRef = useRef(0);
-  const lastAnchorKeyRef = useRef<string | null>(null);
-
   const lyrics = state.lyrics;
   const isPlain = lyrics?.format === "plain";
   const offsetMs = state.lyricsOffsetMs;
   const prefs = state.lyricsPrefs;
+  const reducedMotion = !areAnimatorsEnabled();
   const fontSizePx = Math.max(16, Math.min(34, Math.round(prefs.fontSizePx || 24)));
   const activeLineIndex = lyrics && !isPlain ? clock.activeLyric.lineIndex : -1;
 
-  const hasTranslation = lyrics?.lines.some((l) => Boolean(l.translation)) ?? false;
-  const hasRomanization = lyrics?.lines.some((l) => Boolean(l.romanization)) ?? false;
-  const hasSyllables =
-    lyrics?.lines.some((l) => l.words.some((w) => (w.parts?.length ?? 0) > 0)) ?? false;
-  const hasBackgroundVoices = lyrics?.lines.some((l) => l.voice === "background") ?? false;
   const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}`;
 
   const effectivePositionMs = Math.max(0, clock.positionMs + offsetMs);
@@ -606,27 +615,6 @@ export function PlayerLyricsView(props: {
   const items = useMemo((): ReadonlyArray<ListItem<LyricRowTypes>> => {
     if (!lyrics || lyrics.lines.length === 0) return [];
     const out: Array<ListItem<LyricRowTypes>> = [];
-    if (
-      !props.compact &&
-      (hasTranslation || hasRomanization || hasSyllables || hasBackgroundVoices || offsetMs !== 0)
-    ) {
-      out.push({
-        key: "controls",
-        type: "controls",
-        data: {
-          hasTranslation,
-          hasRomanization,
-          hasSyllables,
-          hasBackgroundVoices,
-          showTranslation: prefs.showTranslation,
-          showRomanization: prefs.showRomanization,
-          syllableSync: prefs.syllableSync,
-          showBackgroundVoices: prefs.showBackgroundVoices,
-          offsetMs,
-          themeKey,
-        },
-      });
-    }
     for (let idx = 0; idx < lyrics.lines.length; idx++) {
       const line = lyrics.lines[idx]!;
       if (line.voice === "background" && !prefs.showBackgroundVoices) continue;
@@ -643,7 +631,7 @@ export function PlayerLyricsView(props: {
           showRomanization: prefs.showRomanization,
           showTranslation: prefs.showTranslation,
           syllableSync: prefs.syllableSync,
-          reducedMotion: prefs.reducedMotion,
+          reducedMotion,
           centerText: prefs.centerText,
           fontSizePx,
           offsetMs,
@@ -654,16 +642,11 @@ export function PlayerLyricsView(props: {
     return out;
   }, [
     lyrics,
-    props.compact,
     isPlain,
-    hasTranslation,
-    hasRomanization,
-    hasSyllables,
-    hasBackgroundVoices,
     prefs.showTranslation,
     prefs.showRomanization,
     prefs.syllableSync,
-    prefs.reducedMotion,
+    reducedMotion,
     prefs.showBackgroundVoices,
     prefs.centerText,
     fontSizePx,
@@ -677,17 +660,6 @@ export function PlayerLyricsView(props: {
   const [dataSource] = useState(() => {
     const ds = new ListDataSource<LyricRowTypes>({
       isContentEqualByType: {
-        controls: (a, b) =>
-          a.data.hasTranslation === b.data.hasTranslation &&
-          a.data.hasRomanization === b.data.hasRomanization &&
-          a.data.hasSyllables === b.data.hasSyllables &&
-          a.data.hasBackgroundVoices === b.data.hasBackgroundVoices &&
-          a.data.showTranslation === b.data.showTranslation &&
-          a.data.showRomanization === b.data.showRomanization &&
-          a.data.syllableSync === b.data.syllableSync &&
-          a.data.showBackgroundVoices === b.data.showBackgroundVoices &&
-          a.data.offsetMs === b.data.offsetMs &&
-          a.data.themeKey === b.data.themeKey,
         line: (a, b) =>
           a.data.line === b.data.line &&
           a.data.isPlain === b.data.isPlain &&
@@ -708,14 +680,16 @@ export function PlayerLyricsView(props: {
     return ds;
   });
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronously syncs virtualized lyric rows and auto-scroll grace timestamp before paint
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronously syncs virtualized lyric rows before paint
   useLayoutEffect(() => {
     dataSource.replaceData(items, false);
-    if (!manualBrowse && scrollAnchorKey !== lastAnchorKeyRef.current) {
-      lastAnchorKeyRef.current = scrollAnchorKey;
-      autoScrollUntilRef.current = Date.now() + 500;
+  }, [dataSource, items]);
+
+  const handleUserDragStart = useCallback(() => {
+    if (!isPlain) {
+      setManualBrowse(true);
     }
-  }, [dataSource, items, manualBrowse, scrollAnchorKey]);
+  }, [isPlain]);
 
   if (state.lyricsStatus === "loading") {
     return (
@@ -770,78 +744,6 @@ export function PlayerLyricsView(props: {
   };
 
   const renderers: ListRenderers<LyricRowTypes> = {
-    controls: ({ item }) => (
-      <View
-        layout={{
-          flexDirection: "row",
-          flexWrap: "wrap",
-          gap: 8,
-          paddingHorizontal: 24,
-          paddingTop: 12,
-          paddingBottom: 12,
-        }}
-      >
-        {item.data.hasTranslation ? (
-          <M3Button
-            variant={item.data.showTranslation ? "tonal" : "outlined"}
-            label="Translation"
-            icon={item.data.showTranslation ? "check" : undefined}
-            onPress={() =>
-              store.updateLyricsPrefs({
-                showTranslation: !item.data.showTranslation,
-              })
-            }
-          />
-        ) : null}
-        {item.data.hasRomanization ? (
-          <M3Button
-            variant={item.data.showRomanization ? "tonal" : "outlined"}
-            label="Romanization"
-            icon={item.data.showRomanization ? "check" : undefined}
-            onPress={() =>
-              store.updateLyricsPrefs({
-                showRomanization: !item.data.showRomanization,
-              })
-            }
-          />
-        ) : null}
-        {item.data.hasSyllables ? (
-          <M3Button
-            variant={item.data.syllableSync ? "tonal" : "outlined"}
-            label="Syllables"
-            icon={item.data.syllableSync ? "check" : undefined}
-            onPress={() =>
-              store.updateLyricsPrefs({
-                syllableSync: !item.data.syllableSync,
-              })
-            }
-          />
-        ) : null}
-        {item.data.hasBackgroundVoices ? (
-          <M3Button
-            variant={item.data.showBackgroundVoices ? "tonal" : "outlined"}
-            label="Background"
-            icon={item.data.showBackgroundVoices ? "check" : undefined}
-            onPress={() =>
-              store.updateLyricsPrefs({
-                showBackgroundVoices: !item.data.showBackgroundVoices,
-              })
-            }
-          />
-        ) : null}
-        {item.data.offsetMs !== 0 ? (
-          <M3Button
-            variant="outlined"
-            label={`Offset ${item.data.offsetMs > 0 ? "+" : ""}${item.data.offsetMs} ms`}
-            contentDescription="Reset lyrics timing offset to 0 ms"
-            onPress={() => {
-              triggerHaptic("selection");
-              store.setLyricsOffsetMs(0);
-            }}
-          />
-        ) : null}
-      </View>
-    ),
     line: ({ item }) => {
       const {
         line,
@@ -949,24 +851,23 @@ export function PlayerLyricsView(props: {
 
   return (
     <View layout={{ flex: 1 }}>
-      <List
-        dataSource={dataSource}
-        renderers={renderers}
-        anchorItem={anchorItem}
-        onScroll={(event) => {
-          const y = event.contentOffset.y;
-          const delta = Math.abs(y - lastScrollYRef.current);
-          lastScrollYRef.current = y;
-          if (!isPlain && !manualBrowse && Date.now() > autoScrollUntilRef.current && delta > 18) {
-            setManualBrowse(true);
-          }
-        }}
-        contentPadding={{
-          top: props.compact ? 4 : 8,
-          bottom: props.bottomPadding + (props.compact ? 8 : 56),
-        }}
+      <GraceListHost
+        showScrollBar={false}
+        disableOverscroll
+        onUserDragStart={handleUserDragStart}
         layout={{ flex: 1 }}
-      />
+      >
+        <List
+          dataSource={dataSource}
+          renderers={renderers}
+          anchorItem={anchorItem}
+          contentPadding={{
+            top: props.compact ? 4 : 8,
+            bottom: props.bottomPadding + (props.compact ? 8 : 56),
+          }}
+          layout={{ flex: 1 }}
+        />
+      </GraceListHost>
       {manualBrowse && scrollAnchorKey !== null ? (
         <View
           layout={{
@@ -982,7 +883,6 @@ export function PlayerLyricsView(props: {
             contentDescription="Resume automatic lyrics scroll"
             onPress={() => {
               triggerHaptic("selection");
-              autoScrollUntilRef.current = Date.now() + 600;
               setManualBrowse(false);
               setResumeNonce((n) => n + 1);
             }}

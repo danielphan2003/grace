@@ -5,7 +5,7 @@ export type PlayerTab = "cover" | "queue" | "lyrics";
 
 export type RootStackParamList = {
   Library: undefined;
-  Search: undefined;
+  Search: { readonly initialQuery?: string } | undefined;
   AlbumDetail: { readonly album: string; readonly artist: string; readonly seedTrackId: string };
   ArtistDetail: { readonly artist: string };
   MemoryDetail: { readonly memoryId: string };

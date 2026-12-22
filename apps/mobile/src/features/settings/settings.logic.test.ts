@@ -5,6 +5,8 @@ import {
   appendTierRule,
   ARTWORK_POSITION_OPTIONS,
   describeShuffleTier,
+  filterSettingsEntries,
+  formatServerHost,
   formatSleepSummary,
   formatSpeedLabel,
   moveTierRule,
@@ -13,8 +15,10 @@ import {
   SHUFFLE_WINDOW_OPTIONS,
   SPEED_STEPS,
   lyricsSizeIndex,
-  summarizeLyricsPrefs,
   summarizeAppearance,
+  summarizeLyricsBrief,
+  summarizeLyricsPrefs,
+  summarizePlaybackBrief,
   summarizePlaybackSettings,
   summarizeShuffleConfig,
   updateTierRule,
@@ -221,5 +225,50 @@ describe("settings.logic", () => {
     const stillSingle = removeTierRule(single, 0);
     expect(stillSingle).toHaveLength(1);
     expect(stillSingle[0]?.id).toBe("tier_3");
+  });
+
+  it("formats compact Settings details and filters entries by query and section", () => {
+    expect(formatServerHost("https://grace.c-137.me/")).toBe("grace.c-137.me");
+    expect(formatServerHost("http://127.0.0.1:41236")).toBe("127.0.0.1:41236");
+    expect(formatServerHost("")).toBe("Not paired");
+    expect(summarizePlaybackBrief(false, "normal")).toBe("Auto · Normal");
+    expect(summarizePlaybackBrief(true, "immersive")).toBe("Lossless · Immersive");
+    expect(summarizeLyricsBrief(DEFAULT_LYRICS_PREFS)).toBe("Syllables · Standard");
+
+    const sample = [
+      {
+        id: "playback",
+        section: "experience" as const,
+        title: "Playback & Now Playing",
+        detail: "Auto · Normal",
+        keywords: "shuffle seekbar waveform audio",
+      },
+      {
+        id: "offline",
+        section: "library" as const,
+        title: "Offline downloads",
+        detail: "12 songs",
+        keywords: "pinned cache storage",
+      },
+      {
+        id: "server",
+        section: "server" as const,
+        title: "Server",
+        detail: "grace.c-137.me",
+        keywords: "host url sync",
+      },
+    ];
+
+    expect(filterSettingsEntries(sample, "", "all").map((e) => e.id)).toEqual([
+      "playback",
+      "offline",
+      "server",
+    ]);
+    expect(filterSettingsEntries(sample, "", "library").map((e) => e.id)).toEqual(["offline"]);
+    expect(filterSettingsEntries(sample, "waveform", "all").map((e) => e.id)).toEqual(["playback"]);
+    expect(filterSettingsEntries(sample, "grace.c-137", "server").map((e) => e.id)).toEqual([
+      "server",
+    ]);
+    expect(filterSettingsEntries(sample, "waveform", "server")).toEqual([]);
   });
 });

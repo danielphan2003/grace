@@ -539,7 +539,7 @@ export function PlayerQueueList(props: {
 
   return (
     <GraceListHost
-      showScrollBar
+      showScrollBar={false}
       disableOverscroll
       reorderable
       reorderMinIndex={1}

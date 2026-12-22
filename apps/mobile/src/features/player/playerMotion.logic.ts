@@ -401,11 +401,41 @@ export function resolveEffectiveArtworkStyle(
 
 export interface PredictiveBackTransform {
   readonly progress: number;
+  readonly easedProgress: number;
   readonly scale: number;
   readonly cornerRadius: number;
   readonly translateX: number;
   readonly translateY: number;
   readonly scrimAlpha: number;
+}
+
+/**
+ * Material 3 predictive back deceleration curve: cubic-bezier(0.1, 0.1, 0, 1).
+ * Evaluates Y for input X via Newton-Raphson refinement so JS previews match
+ * Android's native `PathInterpolator(0.1f, 0.1f, 0f, 1f)`.
+ */
+export function easePredictiveBack(x: number): number {
+  const clamped = clampUnit(x);
+  if (clamped <= 0) return 0;
+  if (clamped >= 1) return 1;
+  // Cubic bezier with P0=(0,0), P1=(0.1, 0.1), P2=(0, 1), P3=(1, 1)
+  const sampleX = (t: number) => {
+    const u = 1 - t;
+    return 3 * u * u * t * 0.1 + t * t * t;
+  };
+  const sampleDx = (t: number) => {
+    const u = 1 - t;
+    return 0.3 * u * u - 0.6 * u * t + 3 * t * t;
+  };
+  let t = clamped;
+  for (let i = 0; i < 6; i++) {
+    const err = sampleX(t) - clamped;
+    const dx = sampleDx(t);
+    if (Math.abs(err) < 1e-5 || Math.abs(dx) < 1e-6) break;
+    t = clampUnit(t - err / dx);
+  }
+  const u = 1 - t;
+  return clampUnit(3 * u * u * t * 0.1 + 3 * u * t * t + t * t * t);
 }
 
 export function computePredictiveBackTransform(
@@ -416,23 +446,101 @@ export function computePredictiveBackTransform(
   winH: number,
 ): PredictiveBackTransform {
   const clamped = clampUnit(progress);
+  const eased = easePredictiveBack(clamped);
   const safeW = Number.isFinite(winW) && winW > 0 ? winW : 412;
   const safeH = Number.isFinite(winH) && winH > 0 ? winH : 892;
   const safeTouchY = Number.isFinite(touchOffsetY) ? touchOffsetY : 0;
-  const scale = 1 - 0.1 * clamped;
-  const cornerRadius = Math.round(28 * clamped);
-  const maxShiftX = Math.min(28, safeW * 0.065);
-  const translateX = (swipeEdge === "left" ? 1 : -1) * maxShiftX * clamped;
+  const scale = 1 - 0.1 * eased;
+  const cornerRadius = Math.round(24 * eased);
+  const shrinkX = safeW * (1 - scale);
+  const maxShiftX = Math.max(0, shrinkX * 0.5 - 8 * eased);
+  const translateX = (swipeEdge === "left" ? 1 : -1) * maxShiftX;
   const maxShiftY = Math.min(28, safeH * 0.05);
-  const translateY = Math.max(-maxShiftY, Math.min(maxShiftY, safeTouchY * 0.12)) * clamped;
-  const scrimAlpha = 0.35 * (1 - clamped);
+  const translateY = Math.max(-maxShiftY, Math.min(maxShiftY, safeTouchY * 0.12)) * eased;
+  const scrimAlpha = 0.28 * (1 - eased * 0.72);
   return {
     progress: clamped,
+    easedProgress: eased,
     scale,
     cornerRadius,
     translateX,
     translateY,
     scrimAlpha,
+  };
+}
+
+export interface CarouselSlotTransform {
+  readonly scale: number;
+  readonly opacity: number;
+  readonly translateY: number;
+}
+
+export interface CarouselSlotTransforms {
+  readonly prev: CarouselSlotTransform;
+  readonly current: CarouselSlotTransform;
+  readonly next: CarouselSlotTransform;
+}
+
+/**
+ * Hero choreography for the 3-slot Now Playing artwork carousel.
+ * `unitOffset` is `offset / stride`: `0` = centered on current, `-1` = settled on next, `+1` = settled on prev.
+ */
+export function computeCarouselSlotTransforms(
+  unitOffset: number,
+  isImmersive: boolean,
+): CarouselSlotTransforms {
+  const safeUnit = Number.isFinite(unitOffset) ? Math.max(-1.25, Math.min(1.25, unitOffset)) : 0;
+
+  const slotTransform = (slotIndex: -1 | 0 | 1): CarouselSlotTransform => {
+    const d = clampUnit(Math.abs(slotIndex + safeUnit));
+    const smooth = d * (1.25 - 0.25 * d);
+    if (isImmersive) {
+      const incoming = (slotIndex === 1 && safeUnit < 0) || (slotIndex === -1 && safeUnit > 0);
+      const scale = incoming ? 1 + 0.06 * smooth : 1 - 0.04 * smooth;
+      const opacity = 1 - 0.22 * smooth;
+      return { scale, opacity, translateY: 0 };
+    }
+    const scale = 1 - 0.13 * smooth;
+    const opacity = 1 - 0.42 * smooth;
+    const translateY = 12 * smooth;
+    return { scale, opacity, translateY };
+  };
+
+  return {
+    prev: slotTransform(-1),
+    current: slotTransform(0),
+    next: slotTransform(1),
+  };
+}
+
+export interface SubSurfaceTransitionFrame {
+  readonly subOpacity: number;
+  readonly subTranslateY: number;
+  readonly subScale: number;
+  readonly coverOpacity: number;
+  readonly coverScale: number;
+  readonly immersiveMaskOpacity: number;
+}
+
+/**
+ * Animated Cover <-> Queue / Lyrics choreography so sub-surfaces jump in cleanly
+ * over the shared glassy backdrop while the Cover layer gently recedes.
+ */
+export function computeSubSurfaceTransitionFrame(progress: number): SubSurfaceTransitionFrame {
+  const p = clampUnit(progress);
+  const subOpacity = clampUnit(p * 1.35);
+  const subTranslateY = 42 * (1 - p);
+  const subScale = 0.96 + 0.04 * p;
+  const coverOpacity = clampUnit(1 - p * 1.4);
+  const coverScale = 1 - 0.045 * p;
+  const immersiveMaskOpacity = clampUnit(1 - p * 1.3);
+  return {
+    subOpacity,
+    subTranslateY,
+    subScale,
+    coverOpacity,
+    coverScale,
+    immersiveMaskOpacity,
   };
 }
 

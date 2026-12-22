@@ -43,7 +43,7 @@ export function ScrollPage(props: {
   readonly showScrollBar?: boolean;
   readonly disableOverscroll?: boolean;
 }) {
-  const { showScrollBar = true, disableOverscroll = false } = props;
+  const { showScrollBar = props.sheet !== true, disableOverscroll = false } = props;
   const theme = useTheme();
   const safeInsets = useSafeAreaInsets();
   const keyboardInset = useKeyboardInset();

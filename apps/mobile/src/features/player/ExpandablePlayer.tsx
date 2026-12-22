@@ -47,11 +47,13 @@ import { LyricSettingsPanel } from "./LyricSettingsPanel.tsx";
 import {
   clampUnit,
   computeArtworkMorphFrame,
+  computeCarouselSlotTransforms,
   computeCoverSize,
   computeLyricSettingsTargetHeight,
   computeMiniExpandProgress,
   computePredictiveBackTransform,
   computeSheetMorphFrame,
+  computeSubSurfaceTransitionFrame,
   createGestureVelocityTracker,
   describeRepeatMode,
   type EffectiveArtworkStyle,
@@ -152,6 +154,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   const [expanded, setExpanded] = useState(false);
   const [tab, setTab] = useState<PlayerTab>("cover");
+  const [renderedSubTab, setRenderedSubTab] = useState<"queue" | "lyrics" | null>(null);
   const [lyricSettingsOpen, setLyricSettingsOpen] = useState(false);
   const [lyricSettingsHeight, setLyricSettingsHeight] = useState(0);
   const [tapSeekFeedback, setTapSeekFeedback] = useState<{
@@ -215,10 +218,15 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     displayedArtworkStyle === "immersive" && tab === "cover" && !geom.isUltraShort;
 
   const overlayRootRef = useRef<NativeViewHandle | null>(null);
+  const predictiveScrimRef = useRef<NativeViewHandle | null>(null);
+  const playerCardRef = useRef<NativeViewHandle | null>(null);
   const expandedBgRef = useRef<NativeViewHandle | null>(null);
   const coverBlurredBgRef = useRef<NativeViewHandle | null>(null);
   const immersiveArtRef = useRef<NativeViewHandle | null>(null);
   const immersiveCarouselRef = useRef<NativeViewHandle | null>(null);
+  const immersivePrevSlotRef = useRef<NativeViewHandle | null>(null);
+  const immersiveCurrentSlotRef = useRef<NativeViewHandle | null>(null);
+  const immersiveNextSlotRef = useRef<NativeViewHandle | null>(null);
   const expandedChromeRef = useRef<NativeViewHandle | null>(null);
   const coverLayerRef = useRef<NativeViewHandle | null>(null);
   const subSurfaceRef = useRef<NativeViewHandle | null>(null);
@@ -227,11 +235,15 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const miniSideTrackRef = useRef<NativeViewHandle | null>(null);
   const normalArtViewportRef = useRef<NativeViewHandle | null>(null);
   const coverArtStageRef = useRef<NativeViewHandle | null>(null);
+  const normalPrevSlotRef = useRef<NativeViewHandle | null>(null);
+  const normalCurrentSlotRef = useRef<NativeViewHandle | null>(null);
+  const normalNextSlotRef = useRef<NativeViewHandle | null>(null);
   const tabBodyRef = useRef<NativeViewHandle | null>(null);
   const lyricSettingsWrapperRef = useRef<NativeViewHandle | null>(null);
   const lyricSettingsCardRef = useRef<NativeViewHandle | null>(null);
 
   const progressRef = useRef(0);
+  const subSurfaceProgressRef = useRef(0);
   const targetOpenRef = useRef(false);
   const expandedRef = useRef(false);
   const tabRef = useRef<PlayerTab>("cover");
@@ -270,6 +282,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const stopArtworkMorphRef = useRef<(() => void) | null>(null);
   const stopLyricSettingsSpringRef = useRef<(() => void) | null>(null);
   const stopSubSurfaceSpringRef = useRef<(() => void) | null>(null);
+  const stopPlayerBackSpringRef = useRef<(() => void) | null>(null);
 
   const displayedArtworkStyleRef = useRef<EffectiveArtworkStyle>(displayedArtworkStyle);
   const targetArtworkStyleRef = useRef<EffectiveArtworkStyle>(targetArtworkStyle);
@@ -366,6 +379,55 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     }
   }, []);
 
+  const applyCarouselVisuals = useCallback((offset: number, stride: number, immersive: boolean) => {
+    const safeStride = Math.max(1, stride);
+    const unit = offset / safeStride;
+    const slots = computeCarouselSlotTransforms(unit, immersive);
+    if (immersive) {
+      immersiveCarouselRef.current?.setTranslation(offset, 0, 0);
+      const prev = immersivePrevSlotRef.current;
+      if (prev) {
+        prev.setScale(slots.prev.scale, slots.prev.scale, 1);
+        prev.opacity = slots.prev.opacity;
+      }
+      const curr = immersiveCurrentSlotRef.current;
+      if (curr) {
+        curr.setScale(slots.current.scale, slots.current.scale, 1);
+        curr.opacity = slots.current.opacity;
+      }
+      const next = immersiveNextSlotRef.current;
+      if (next) {
+        next.setScale(slots.next.scale, slots.next.scale, 1);
+        next.opacity = slots.next.opacity;
+      }
+    } else {
+      coverArtStageRef.current?.setTranslation(offset, 0, 0);
+      const prev = normalPrevSlotRef.current;
+      if (prev) {
+        prev.setScale(slots.prev.scale, slots.prev.scale, 1);
+        prev.setTranslation(0, slots.prev.translateY, 0);
+        prev.opacity = slots.prev.opacity;
+      }
+      const curr = normalCurrentSlotRef.current;
+      if (curr) {
+        curr.setScale(slots.current.scale, slots.current.scale, 1);
+        curr.setTranslation(0, slots.current.translateY, 0);
+        curr.opacity = slots.current.opacity;
+      }
+      const next = normalNextSlotRef.current;
+      if (next) {
+        next.setScale(slots.next.scale, slots.next.scale, 1);
+        next.setTranslation(0, slots.next.translateY, 0);
+        next.opacity = slots.next.opacity;
+      }
+    }
+  }, []);
+
+  const resetCarouselVisuals = useCallback(() => {
+    applyCarouselVisuals(0, 1, false);
+    applyCarouselVisuals(0, 1, true);
+  }, [applyCarouselVisuals]);
+
   const stopCoverSpring = useCallback(() => {
     if (stopCoverSpringRef.current !== null) {
       stopCoverSpringRef.current();
@@ -378,9 +440,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       frozenCarouselRef.current = null;
       setFrozenCarousel(null);
     }
-    coverArtStageRef.current?.setTranslation(0, 0, 0);
-    immersiveCarouselRef.current?.setTranslation(0, 0, 0);
-  }, [clearCarouselSafetyTimer]);
+    resetCarouselVisuals();
+  }, [clearCarouselSafetyTimer, resetCarouselVisuals]);
 
   const stopArtworkMorph = useCallback(() => {
     if (stopArtworkMorphRef.current !== null) {
@@ -403,6 +464,28 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     }
   }, []);
 
+  const stopPlayerBackSpring = useCallback(() => {
+    if (stopPlayerBackSpringRef.current !== null) {
+      stopPlayerBackSpringRef.current();
+      stopPlayerBackSpringRef.current = null;
+    }
+  }, []);
+
+  const resetPlayerCardTransform = useCallback(() => {
+    const card = playerCardRef.current;
+    if (card) {
+      card.setScale(1, 1, 1);
+      card.setTranslation(0, 0, 0);
+      card.cornerRadius = 0;
+      card.opacity = 1;
+    }
+    const scrim = predictiveScrimRef.current;
+    if (scrim) {
+      scrim.opacity = 0;
+      scrim.setHidden(true);
+    }
+  }, []);
+
   const resetSubSurfaceTransform = useCallback(() => {
     const sub = subSurfaceRef.current;
     if (sub) {
@@ -416,7 +499,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const applyArtworkMorph = useCallback((blend: number) => {
     const b = clampUnit(blend);
     immersiveBlendRef.current = b;
-    const baseBlurOpacity = themeDarkRef.current ? 0.26 : 0.16;
+    const baseBlurOpacity = themeDarkRef.current ? 0.44 : 0.3;
+    const subFrame = computeSubSurfaceTransitionFrame(subSurfaceProgressRef.current);
     const frame = computeArtworkMorphFrame(b, baseBlurOpacity);
 
     const normalViewport = normalArtViewportRef.current;
@@ -427,16 +511,42 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     }
     const immersiveArt = immersiveArtRef.current;
     if (immersiveArt) {
-      immersiveArt.setHidden(b <= 0.001);
-      immersiveArt.opacity = frame.immersiveOpacity;
+      const effectiveImmersiveOpacity = frame.immersiveOpacity * subFrame.immersiveMaskOpacity;
+      immersiveArt.setHidden(effectiveImmersiveOpacity <= 0.001);
+      immersiveArt.opacity = effectiveImmersiveOpacity;
       immersiveArt.setScale(frame.immersiveScale, frame.immersiveScale, 1);
     }
     const blurBg = coverBlurredBgRef.current;
     if (blurBg) {
-      blurBg.setHidden(b >= 0.999);
-      blurBg.opacity = frame.blurOpacity;
+      // Keep the luminous glassy blurred artwork visible behind Queue/Lyrics even in Immersive mode.
+      const subBoostBlur = baseBlurOpacity * subSurfaceProgressRef.current;
+      const effectiveBlurOpacity = Math.max(frame.blurOpacity, subBoostBlur);
+      blurBg.setHidden(effectiveBlurOpacity <= 0.001);
+      blurBg.opacity = effectiveBlurOpacity;
     }
   }, []);
+
+  const applySubSurfaceTransition = useCallback(
+    (progress: number) => {
+      const p = clampUnit(progress);
+      subSurfaceProgressRef.current = p;
+      const frame = computeSubSurfaceTransitionFrame(p);
+      const sub = subSurfaceRef.current;
+      if (sub) {
+        sub.setTranslation(0, frame.subTranslateY, 0);
+        sub.setScale(frame.subScale, frame.subScale, 1);
+        sub.cornerRadius = 0;
+        sub.opacity = frame.subOpacity;
+      }
+      const cover = coverLayerRef.current;
+      if (cover) {
+        cover.opacity = frame.coverOpacity;
+        cover.setScale(frame.coverScale, frame.coverScale, 1);
+      }
+      applyArtworkMorph(immersiveBlendRef.current);
+    },
+    [applyArtworkMorph],
+  );
 
   const syncArtworkStyleNow = useCallback(
     (nextStyle: EffectiveArtworkStyle, animate: boolean) => {
@@ -510,6 +620,65 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     setLyricSettingsOpen(false);
     applyLyricSettingsVisuals(0, 240);
   }, [stopLyricSettingsSpring, applyLyricSettingsVisuals]);
+
+  const switchPlayerTab = useCallback(
+    (nextTab: PlayerTab, animate = true) => {
+      stopSubSurfaceSpring();
+      if (nextTab !== "lyrics") {
+        closeLyricSettingsImmediate();
+      }
+      if (nextTab === "cover") {
+        const from = subSurfaceProgressRef.current;
+        tabRef.current = "cover";
+        setTab("cover");
+        if (!animate || !areAnimatorsEnabled() || from <= 0.01) {
+          applySubSurfaceTransition(0);
+          setRenderedSubTab(null);
+          return;
+        }
+        stopSubSurfaceSpringRef.current = startNativeSpring({
+          from,
+          to: 0,
+          stiffness: 400,
+          dampingRatio: 0.94,
+          onFrame: (val) => {
+            applySubSurfaceTransition(val);
+          },
+          onComplete: () => {
+            stopSubSurfaceSpringRef.current = null;
+            applySubSurfaceTransition(0);
+            if (tabRef.current === "cover") {
+              setRenderedSubTab(null);
+            }
+          },
+        });
+        return;
+      }
+
+      const from = subSurfaceProgressRef.current;
+      tabRef.current = nextTab;
+      setTab(nextTab);
+      setRenderedSubTab(nextTab);
+      if (!animate || !areAnimatorsEnabled() || from >= 0.99) {
+        applySubSurfaceTransition(1);
+        return;
+      }
+      stopSubSurfaceSpringRef.current = startNativeSpring({
+        from,
+        to: 1,
+        stiffness: 380,
+        dampingRatio: 0.88,
+        onFrame: (val) => {
+          applySubSurfaceTransition(val);
+        },
+        onComplete: () => {
+          stopSubSurfaceSpringRef.current = null;
+          applySubSurfaceTransition(1);
+        },
+      });
+    },
+    [stopSubSurfaceSpring, closeLyricSettingsImmediate, applySubSurfaceTransition],
+  );
 
   const animateLyricSettings = useCallback(
     (open: boolean, initialVelocity = 0) => {
@@ -603,6 +772,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const syncRestingVisibility = useCallback(
     (isOpen: boolean) => {
       const miniShouldHide = isOpen || props.miniHidden;
+      playerCardRef.current?.setHidden(!isOpen);
       expandedBgRef.current?.setHidden(!isOpen);
       expandedChromeRef.current?.setHidden(!isOpen);
       miniPillRef.current?.setHidden(miniShouldHide);
@@ -614,20 +784,23 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         }
       }
       if (!isOpen) {
+        resetPlayerCardTransform();
         resetSubSurfaceTransform();
       }
       opaqueCallbackRef.current?.(isOpen);
     },
-    [props.miniHidden, resetSubSurfaceTransform],
+    [props.miniHidden, resetPlayerCardTransform, resetSubSurfaceTransform],
   );
 
   const animateToExpanded = useCallback(
     (open: boolean, releaseVelocityY = 0) => {
       stopExpansionAnimator();
+      stopPlayerBackSpring();
       stopCoverSpring();
       stopMiniTrackSpring();
       stopSubSurfaceSpring();
       applyMiniHorizontalOffset(0);
+      resetPlayerCardTransform();
       targetOpenRef.current = open;
 
       if (open) {
@@ -637,6 +810,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         opaqueCallbackRef.current?.(false);
       }
 
+      playerCardRef.current?.setHidden(false);
       expandedBgRef.current?.setHidden(false);
       expandedChromeRef.current?.setHidden(false);
       if (!props.miniHidden || !open) {
@@ -645,7 +819,11 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
       if (!open) {
         closeLyricSettingsImmediate();
+        subSurfaceProgressRef.current = 0;
+        tabRef.current = "cover";
         setTab("cover");
+        setRenderedSubTab(null);
+        applySubSurfaceTransition(0);
       }
       setExpanded(open);
 
@@ -691,14 +869,17 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     },
     [
       stopExpansionAnimator,
+      stopPlayerBackSpring,
       stopCoverSpring,
       stopMiniTrackSpring,
       stopSubSurfaceSpring,
       applyMiniHorizontalOffset,
+      resetPlayerCardTransform,
       resetSubSurfaceTransform,
       clearTapSeekFeedback,
       props.miniHidden,
       closeLyricSettingsImmediate,
+      applySubSurfaceTransition,
       applyProgress,
       syncRestingVisibility,
     ],
@@ -785,11 +966,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       pendingCarouselResetRef.current = true;
       setFrozenCarousel(null);
     } else {
-      coverArtStageRef.current?.setTranslation(0, 0, 0);
-      immersiveCarouselRef.current?.setTranslation(0, 0, 0);
+      resetCarouselVisuals();
       triggerDeferredArtworkMorphIfNeeded();
     }
-  }, [clearCarouselSafetyTimer, triggerDeferredArtworkMorphIfNeeded]);
+  }, [clearCarouselSafetyTimer, resetCarouselVisuals, triggerDeferredArtworkMorphIfNeeded]);
 
   // Smooth pixel-continuous 3-slot slide shared by swipe commits and Next/Previous button taps.
   const animateCarouselSlide = useCallback(
@@ -837,19 +1017,19 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       const fromUnit = fromOffset / stride;
       const initialVelocityUnit = releaseVelocity / stride;
 
-      carousel.setTranslation(fromOffset, 0, 0);
+      applyCarouselVisuals(fromOffset, stride, useImmersiveCarousel);
       stopCoverSpringRef.current = startNativeSpring({
         from: fromUnit,
         to: targetUnit,
         initialVelocity: initialVelocityUnit,
-        stiffness: 260,
-        dampingRatio: 0.96,
+        stiffness: 205,
+        dampingRatio: 0.9,
         onFrame: (unit) => {
-          carousel.setTranslation(unit * stride, 0, 0);
+          applyCarouselVisuals(unit * stride, stride, useImmersiveCarousel);
         },
         onComplete: () => {
           stopCoverSpringRef.current = null;
-          carousel.setTranslation(targetOffset, 0, 0);
+          applyCarouselVisuals(targetOffset, stride, useImmersiveCarousel);
           const active = frozenCarouselRef.current;
           if (!active || active !== snapshot) return;
           const liveId = currentTrackIdRef.current;
@@ -876,11 +1056,12 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       clearCarouselSafetyTimer,
       stopArtworkMorph,
       switchTrackDirection,
+      applyCarouselVisuals,
       unfreezeCarousel,
     ],
   );
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- atomically zeroes carousel translation on the exact frame unfrozen slot 1 replaces the settled off-center slot
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- atomically zeroes carousel translation and hero slot transforms on the exact frame unfrozen slot 1 replaces the settled off-center slot
   useLayoutEffect(() => {
     if (frozenCarousel !== null) {
       if (
@@ -894,11 +1075,29 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     }
     if (pendingCarouselResetRef.current) {
       pendingCarouselResetRef.current = false;
-      coverArtStageRef.current?.setTranslation(0, 0, 0);
-      immersiveCarouselRef.current?.setTranslation(0, 0, 0);
+      resetCarouselVisuals();
       triggerDeferredArtworkMorphIfNeeded();
     }
-  }, [frozenCarousel, track?.id, unfreezeCarousel, triggerDeferredArtworkMorphIfNeeded]);
+  }, [
+    frozenCarousel,
+    track?.id,
+    unfreezeCarousel,
+    resetCarouselVisuals,
+    triggerDeferredArtworkMorphIfNeeded,
+  ]);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- initializes hero slot resting transforms on mount or geometry/track changes when no swipe is running
+  useLayoutEffect(() => {
+    if (!track || horizontalSwipeInFlightRef.current || frozenCarouselRef.current !== null) return;
+    resetCarouselVisuals();
+  }, [track?.id, geom, isImmersive, resetCarouselVisuals]);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- applies current sub-surface spring frame before first paint when Queue/Lyrics mounts
+  useLayoutEffect(() => {
+    if (renderedSubTab !== null && !backGestureActiveRef.current) {
+      applySubSurfaceTransition(subSurfaceProgressRef.current);
+    }
+  }, [renderedSubTab, applySubSurfaceTransition]);
 
   // Deferred smooth artwork morph between normal <-> immersive when not mid-swipe.
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- defers normal/immersive layout morph until horizontal track swipe finishes
@@ -925,6 +1124,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   useLayoutEffect(() => {
     if (!track) {
       stopExpansionAnimator();
+      stopPlayerBackSpring();
       stopCoverSpring();
       stopArtworkMorph();
       stopLyricSettingsSpring();
@@ -935,20 +1135,29 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       backGestureActiveRef.current = false;
       targetOpenRef.current = false;
       progressRef.current = 0;
+      subSurfaceProgressRef.current = 0;
+      resetPlayerCardTransform();
       resetSubSurfaceTransform();
       if (lyricSettingsOpenRef.current || lyricSettingsHeightRef.current > 0) {
         closeLyricSettingsImmediate();
       }
       if (expandedRef.current) setExpanded(false);
       if (tabRef.current !== "cover") setTab("cover");
+      setRenderedSubTab(null);
       return;
     }
 
     if (!geom.isUltraShort && stopArtworkMorphRef.current === null) {
       applyArtworkMorph(displayedArtworkStyleRef.current === "immersive" ? 1 : 0);
     }
-    if (coverLayerRef.current && !backGestureActiveRef.current) {
-      coverLayerRef.current.opacity = tab === "cover" ? 1 : 0;
+    if (
+      coverLayerRef.current &&
+      !backGestureActiveRef.current &&
+      stopSubSurfaceSpringRef.current === null
+    ) {
+      const subFrame = computeSubSurfaceTransitionFrame(subSurfaceProgressRef.current);
+      coverLayerRef.current.opacity = subFrame.coverOpacity;
+      coverLayerRef.current.setScale(subFrame.coverScale, subFrame.coverScale, 1);
     }
     if (tab === "lyrics" && stopLyricSettingsSpringRef.current === null) {
       lyricSettingsWrapperRef.current?.setHidden(lyricSettingsHeightRef.current <= 0);
@@ -957,6 +1166,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     if (
       draggingAxisRef.current !== null ||
       stopSpringRef.current !== null ||
+      stopPlayerBackSpringRef.current !== null ||
       backGestureActiveRef.current
     ) {
       return;
@@ -975,6 +1185,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     applyProgress,
     syncRestingVisibility,
     stopExpansionAnimator,
+    stopPlayerBackSpring,
     stopCoverSpring,
     stopArtworkMorph,
     stopLyricSettingsSpring,
@@ -982,6 +1193,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     stopMiniTrackSpring,
     applyMiniHorizontalOffset,
     clearTapSeekFeedback,
+    resetPlayerCardTransform,
     resetSubSurfaceTransform,
     closeLyricSettingsImmediate,
   ]);
@@ -1038,54 +1250,41 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           backGestureActiveRef.current = true;
           backLastEventRef.current = event;
           stopSubSurfaceSpring();
+          const tf = computePredictiveBackTransform(
+            event.progress,
+            event.swipeEdge,
+            event.touchOffsetY,
+            g.winW,
+            g.winH,
+          );
           if (coverLayerRef.current) {
-            coverLayerRef.current.opacity = 1;
+            coverLayerRef.current.opacity = clampUnit(tf.easedProgress * 1.05);
+            const coverScale = 0.955 + 0.045 * tf.easedProgress;
+            coverLayerRef.current.setScale(coverScale, coverScale, 1);
           }
           const sub = subSurfaceRef.current;
           if (sub) {
-            const tf = computePredictiveBackTransform(
-              event.progress,
-              event.swipeEdge,
-              event.touchOffsetY,
-              g.winW,
-              g.winH,
-            );
             sub.setScale(tf.scale, tf.scale, 1);
             sub.setTranslation(tf.translateX, tf.translateY, 0);
             sub.cornerRadius = tf.cornerRadius;
-            sub.opacity = 1 - 0.14 * tf.progress;
+            sub.opacity = 1 - 0.16 * tf.easedProgress;
           }
           return;
         }
         backGestureActiveRef.current = false;
         if (event.phase === "commit") {
-          stopSubSurfaceSpring();
-          backLastEventRef.current = null;
-          resetSubSurfaceTransform();
-          if (coverLayerRef.current) {
-            coverLayerRef.current.opacity = 1;
-          }
-          const chrome = expandedChromeRef.current;
-          if (chrome) {
-            chrome.opacity = 1;
-            chrome.setTranslation(0, 0, 0);
-            chrome.setHidden(false);
-          }
-          if (tabBodyRef.current) {
-            tabBodyRef.current.opacity = 1;
-          }
-          triggerHaptic("selection");
-          closeLyricSettingsImmediate();
-          setTab("cover");
-        } else if (event.phase === "cancel") {
           const last = backLastEventRef.current ?? event;
           backLastEventRef.current = null;
+          stopSubSurfaceSpring();
+          triggerHaptic("selection");
+          closeLyricSettingsImmediate();
           const sub = subSurfaceRef.current;
+          tabRef.current = "cover";
+          setTab("cover");
           if (!sub || !areAnimatorsEnabled()) {
             resetSubSurfaceTransform();
-            if (coverLayerRef.current) {
-              coverLayerRef.current.opacity = 0;
-            }
+            applySubSurfaceTransition(0);
+            setRenderedSubTab(null);
             return;
           }
           const startTf = computePredictiveBackTransform(
@@ -1096,10 +1295,51 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             g.winH,
           );
           stopSubSurfaceSpringRef.current = startNativeSpring({
-            from: startTf.progress,
+            from: 0,
+            to: 1,
+            stiffness: 380,
+            dampingRatio: 0.94,
+            onFrame: (t) => {
+              const p = clampUnit(t);
+              subSurfaceProgressRef.current = 1 - p;
+              const s = startTf.scale - 0.05 * p;
+              sub.setScale(s, s, 1);
+              sub.setTranslation(startTf.translateX, startTf.translateY + 34 * p, 0);
+              sub.cornerRadius = startTf.cornerRadius;
+              sub.opacity = Math.max(0, (1 - 0.16 * startTf.easedProgress) * (1 - p));
+              if (coverLayerRef.current) {
+                coverLayerRef.current.opacity = clampUnit(
+                  startTf.easedProgress + (1 - startTf.easedProgress) * p,
+                );
+                const cs =
+                  0.955 + 0.045 * (startTf.easedProgress + (1 - startTf.easedProgress) * p);
+                coverLayerRef.current.setScale(cs, cs, 1);
+              }
+              applyArtworkMorph(immersiveBlendRef.current);
+            },
+            onComplete: () => {
+              stopSubSurfaceSpringRef.current = null;
+              resetSubSurfaceTransform();
+              applySubSurfaceTransition(0);
+              if (tabRef.current === "cover") {
+                setRenderedSubTab(null);
+              }
+            },
+          });
+        } else if (event.phase === "cancel") {
+          const last = backLastEventRef.current ?? event;
+          backLastEventRef.current = null;
+          const sub = subSurfaceRef.current;
+          if (!sub || !areAnimatorsEnabled()) {
+            resetSubSurfaceTransform();
+            applySubSurfaceTransition(1);
+            return;
+          }
+          stopSubSurfaceSpringRef.current = startNativeSpring({
+            from: last.progress,
             to: 0,
             stiffness: 420,
-            dampingRatio: 1.0,
+            dampingRatio: 0.96,
             onFrame: (p) => {
               const tf = computePredictiveBackTransform(
                 p,
@@ -1111,40 +1351,168 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               sub.setScale(tf.scale, tf.scale, 1);
               sub.setTranslation(tf.translateX, tf.translateY, 0);
               sub.cornerRadius = tf.cornerRadius;
-              sub.opacity = 1 - 0.14 * tf.progress;
+              sub.opacity = 1 - 0.16 * tf.easedProgress;
+              if (coverLayerRef.current) {
+                coverLayerRef.current.opacity = clampUnit(tf.easedProgress * 1.05);
+                const cs = 0.955 + 0.045 * tf.easedProgress;
+                coverLayerRef.current.setScale(cs, cs, 1);
+              }
             },
             onComplete: () => {
               stopSubSurfaceSpringRef.current = null;
               resetSubSurfaceTransform();
-              const activeTab: PlayerTab = tabRef.current;
-              if (coverLayerRef.current && activeTab !== "cover") {
-                coverLayerRef.current.opacity = 0;
-              }
+              applySubSurfaceTransition(1);
             },
           });
         }
         return;
       }
 
-      // Case 4: Cover tab (smooth bottom-sheet collapse back toward floating mini player)
+      // Case 4: Cover tab (Material 3 predictive back zoom-out card revealing Library behind,
+      // matching Android 17 / X.com / T3 Code without ever snapping back on prolonged holds).
       if (event.phase === "start" || event.phase === "progress") {
         backGestureActiveRef.current = true;
+        backLastEventRef.current = event;
         stopExpansionAnimator();
+        stopPlayerBackSpring();
         opaqueCallbackRef.current?.(false);
-        miniPillRef.current?.setHidden(false);
+        playerCardRef.current?.setHidden(false);
         expandedBgRef.current?.setHidden(false);
         expandedChromeRef.current?.setHidden(false);
-        const nextP = 1 - clampUnit(event.progress);
-        progressRef.current = nextP;
-        applyProgress(nextP);
+        const tf = computePredictiveBackTransform(
+          event.progress,
+          event.swipeEdge,
+          event.touchOffsetY,
+          g.winW,
+          g.winH,
+        );
+        const scrim = predictiveScrimRef.current;
+        if (scrim) {
+          scrim.setHidden(false);
+          scrim.opacity = tf.scrimAlpha;
+        }
+        const card = playerCardRef.current;
+        if (card) {
+          card.setScale(tf.scale, tf.scale, 1);
+          card.setTranslation(tf.translateX, tf.translateY, 0);
+          card.cornerRadius = tf.cornerRadius;
+          card.opacity = 1;
+        }
         return;
       }
 
       backGestureActiveRef.current = false;
+      const last = backLastEventRef.current ?? event;
+      backLastEventRef.current = null;
+
       if (event.phase === "commit") {
-        animateToExpanded(false);
+        stopExpansionAnimator();
+        stopPlayerBackSpring();
+        stopCoverSpring();
+        stopMiniTrackSpring();
+        stopSubSurfaceSpring();
+        clearTapSeekFeedback();
+        closeLyricSettingsImmediate();
+        targetOpenRef.current = false;
+        tabRef.current = "cover";
+        setTab("cover");
+        setRenderedSubTab(null);
+        setExpanded(false);
+
+        const card = playerCardRef.current;
+        const scrim = predictiveScrimRef.current;
+        const mini = miniPillRef.current;
+        const startTf = computePredictiveBackTransform(
+          last.progress,
+          last.swipeEdge,
+          last.touchOffsetY,
+          g.winW,
+          g.winH,
+        );
+
+        if (!card || !areAnimatorsEnabled()) {
+          progressRef.current = 0;
+          resetPlayerCardTransform();
+          applyProgress(0);
+          syncRestingVisibility(false);
+          return;
+        }
+
+        if (!props.miniHidden && mini) {
+          mini.setHidden(false);
+          mini.opacity = 0;
+          mini.setTranslation(0, 18, 0);
+        }
+
+        stopPlayerBackSpringRef.current = startNativeSpring({
+          from: 0,
+          to: 1,
+          stiffness: 340,
+          dampingRatio: 0.95,
+          onFrame: (raw) => {
+            const t = clampUnit(raw);
+            const s = startTf.scale - 0.08 * t;
+            card.setScale(s, s, 1);
+            card.setTranslation(startTf.translateX, startTf.translateY + 44 * t, 0);
+            card.cornerRadius = Math.max(24, startTf.cornerRadius);
+            card.opacity = 1 - t;
+            if (scrim) {
+              scrim.opacity = startTf.scrimAlpha * (1 - t);
+            }
+            if (!props.miniHidden && mini) {
+              mini.opacity = t;
+              mini.setTranslation(0, 18 * (1 - t), 0);
+            }
+          },
+          onComplete: () => {
+            stopPlayerBackSpringRef.current = null;
+            if (!targetOpenRef.current && !backGestureActiveRef.current) {
+              progressRef.current = 0;
+              resetPlayerCardTransform();
+              applyProgress(0);
+              syncRestingVisibility(false);
+            }
+          },
+        });
       } else if (event.phase === "cancel") {
-        animateToExpanded(true);
+        const card = playerCardRef.current;
+        const scrim = predictiveScrimRef.current;
+        if (!card || !areAnimatorsEnabled() || last.progress <= 0.005) {
+          resetPlayerCardTransform();
+          if (targetOpenRef.current) {
+            opaqueCallbackRef.current?.(true);
+          }
+          return;
+        }
+        stopPlayerBackSpringRef.current = startNativeSpring({
+          from: last.progress,
+          to: 0,
+          stiffness: 420,
+          dampingRatio: 0.96,
+          onFrame: (p) => {
+            const tf = computePredictiveBackTransform(
+              p,
+              last.swipeEdge,
+              last.touchOffsetY,
+              g.winW,
+              g.winH,
+            );
+            card.setScale(tf.scale, tf.scale, 1);
+            card.setTranslation(tf.translateX, tf.translateY, 0);
+            card.cornerRadius = tf.cornerRadius;
+            card.opacity = 1;
+            if (scrim) {
+              scrim.opacity = tf.scrimAlpha;
+            }
+          },
+          onComplete: () => {
+            stopPlayerBackSpringRef.current = null;
+            resetPlayerCardTransform();
+            if (targetOpenRef.current && !backGestureActiveRef.current) {
+              opaqueCallbackRef.current?.(true);
+            }
+          },
+        });
       }
     };
   });
@@ -1171,6 +1539,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   useEffect(() => {
     return () => {
       stopExpansionAnimator();
+      stopPlayerBackSpring();
       stopCoverSpring();
       stopArtworkMorph();
       stopLyricSettingsSpring();
@@ -1192,6 +1561,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     };
   }, [
     stopExpansionAnimator,
+    stopPlayerBackSpring,
     stopCoverSpring,
     stopArtworkMorph,
     stopLyricSettingsSpring,
@@ -1201,10 +1571,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   useEntranceSpring(tabBodyRef, {
     triggerKey: tab,
-    fromY: 0,
-    fromScale: 1,
-    duration: 0.2,
-    dampingRatio: 1.0,
+    fromY: 16,
+    fromScale: 0.985,
+    duration: 0.22,
+    dampingRatio: 0.92,
   });
 
   // Mini player gestures: vertical swipe up morphs 1:1 into Now Playing; horizontal swipe switches track.
@@ -1227,6 +1597,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         draggingAxisRef.current = nextAxis;
         if (nextAxis === "vertical") {
           applyMiniHorizontalOffset(0);
+          resetPlayerCardTransform();
+          playerCardRef.current?.setHidden(false);
           expandedBgRef.current?.setHidden(false);
           expandedChromeRef.current?.setHidden(false);
         }
@@ -1330,6 +1702,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     stopCoverSpring,
     stopMiniTrackSpring,
     applyMiniHorizontalOffset,
+    resetPlayerCardTransform,
     applyProgress,
     animateToExpanded,
     switchTrackDirection,
@@ -1385,10 +1758,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         const { canNext: allowNext, canPrevious: allowPrev } = queueNavRef.current;
         if (isImmersiveRef.current) {
           const swipe = resolveCoverHorizontalOffset(t.x, g.winW, allowNext, allowPrev, 0);
-          immersiveCarouselRef.current?.setTranslation(swipe.offset, 0, 0);
+          applyCarouselVisuals(swipe.offset, swipe.stride, true);
         } else {
           const swipe = resolveCoverHorizontalOffset(t.x, g.coverSize, allowNext, allowPrev);
-          coverArtStageRef.current?.setTranslation(swipe.offset, 0, 0);
+          applyCarouselVisuals(swipe.offset, swipe.stride, false);
         }
         return;
       }
@@ -1427,7 +1800,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         const finishCancel = () => {
           stopCoverSpringRef.current = null;
           horizontalSwipeInFlightRef.current = false;
-          carousel?.setTranslation(0, 0, 0);
+          applyCarouselVisuals(0, swipe.stride, useImmersiveCarousel);
           triggerDeferredArtworkMorphIfNeeded();
         };
 
@@ -1443,10 +1816,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             from: swipe.offset / stride,
             to: 0,
             initialVelocity: result.releaseVelocity / stride,
-            stiffness: 320,
-            dampingRatio: 0.94,
+            stiffness: 290,
+            dampingRatio: 0.92,
             onFrame: (unit) => {
-              carousel.setTranslation(unit * stride, 0, 0);
+              applyCarouselVisuals(unit * stride, stride, useImmersiveCarousel);
             },
             onComplete: finishCancel,
           });
@@ -1458,6 +1831,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     stopExpansionAnimator,
     stopCoverSpring,
     stopArtworkMorph,
+    applyCarouselVisuals,
     animateCarouselSlide,
     triggerDeferredArtworkMorphIfNeeded,
   ]);
@@ -1537,7 +1911,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         if (openQueue) {
           triggerHaptic("selection");
           animateToExpanded(true, 0);
-          setTab("queue");
+          switchPlayerTab("queue");
         } else {
           if (!open) triggerHaptic("selection");
           animateToExpanded(open, cancelled ? 0 : v.vy);
@@ -1545,7 +1919,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       }
     };
     return [pan];
-  }, [stopExpansionAnimator, stopCoverSpring, applyProgress, animateToExpanded]);
+  }, [stopExpansionAnimator, stopCoverSpring, applyProgress, animateToExpanded, switchPlayerTab]);
 
   // Swipe down on the Queue/Lyrics mini header returns to the Cover view.
   const subHeaderPanRecognizers = useMemo(() => {
@@ -1563,13 +1937,12 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         const v = recognizer.velocity(refView);
         if (t.y > 44 || v.y > 500) {
           triggerHaptic("selection");
-          closeLyricSettingsImmediate();
-          setTab("cover");
+          switchPlayerTab("cover");
         }
       }
     };
     return [pan];
-  }, [closeLyricSettingsImmediate]);
+  }, [switchPlayerTab]);
 
   const playerNavItems = useMemo(
     (): ReadonlyArray<PlayerNavBarItem> => [
@@ -1702,6 +2075,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           >
             {carouselPrev ? (
               <View
+                ref={normalPrevSlotRef}
                 isUserInteractionEnabled={false}
                 layout={{
                   position: "absolute",
@@ -1726,6 +2100,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             ) : null}
 
             <View
+              ref={normalCurrentSlotRef}
               layout={{
                 position: "absolute",
                 top: 0,
@@ -1749,6 +2124,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
             {carouselNext ? (
               <View
+                ref={normalNextSlotRef}
                 isUserInteractionEnabled={false}
                 layout={{
                   position: "absolute",
@@ -2014,15 +2390,13 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           contentDescription="Back to cover"
           onPress={() => {
             triggerHaptic("selection");
-            closeLyricSettingsImmediate();
-            setTab("cover");
+            switchPlayerTab("cover");
           }}
         />
         <Pressable
           onPress={() => {
             triggerHaptic("selection");
-            closeLyricSettingsImmediate();
-            setTab("cover");
+            switchPlayerTab("cover");
           }}
           layout={{
             flex: 1,
@@ -2123,9 +2497,17 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       ref={overlayRootRef}
       layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
     >
-      {/* Layer 1: Full-bleed edge-to-edge Now Playing backdrop + immersive 3-slot carousel or blurred haze */}
+      {/* Predictive back backdrop scrim revealed behind the zoomed Now Playing card */}
       <View
-        ref={expandedBgRef}
+        ref={predictiveScrimRef}
+        isUserInteractionEnabled={false}
+        layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+        style={{ background: "#000000", opacity: 0 }}
+      />
+
+      {/* Unified Now Playing card surface (scales/rounds cohesively during M3 predictive back) */}
+      <View
+        ref={playerCardRef}
         isUserInteractionEnabled={expanded}
         layout={{
           position: "absolute",
@@ -2135,120 +2517,67 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           bottom: 0,
           overflow: "hidden",
         }}
-        style={{ background: theme.screen }}
       >
-        {!geom.isUltraShort ? (
-          <>
-            {blurredCover ? (
-              <View
-                ref={coverBlurredBgRef}
-                isUserInteractionEnabled={false}
-                layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-              >
-                <Image
-                  image={blurredCover}
-                  resizeMode="cover"
+        {/* Layer 1: Symfonium-colored glassy backdrop shared across Cover, Queue, and Lyrics */}
+        <View
+          ref={expandedBgRef}
+          isUserInteractionEnabled={expanded}
+          layout={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            overflow: "hidden",
+          }}
+          style={{ background: theme.screen }}
+        >
+          {!geom.isUltraShort ? (
+            <>
+              {blurredCover ? (
+                <View
+                  ref={coverBlurredBgRef}
                   isUserInteractionEnabled={false}
                   layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-                  style={{ opacity: 1 }}
-                />
-              </View>
-            ) : null}
-
-            <View
-              ref={immersiveArtRef}
-              isUserInteractionEnabled={false}
-              layout={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                right: 0,
-                height: immersiveHeight,
-                overflow: "hidden",
-              }}
-            >
-              <View
-                ref={immersiveCarouselRef}
-                isUserInteractionEnabled={false}
-                layout={{
-                  position: "absolute",
-                  top: 0,
-                  left: -geom.winW,
-                  width: geom.winW * 3,
-                  height: immersiveHeight,
-                }}
-              >
-                {carouselPrev ? (
-                  <View
-                    layout={{
-                      position: "absolute",
-                      top: 0,
-                      left: 0,
-                      width: geom.winW,
-                      height: immersiveHeight,
-                    }}
-                  >
-                    <RemoteImage
-                      eager
-                      url={carouselPrevCoverUrl}
-                      authHeader={authHeader}
-                      album={carouselPrev.album}
-                      artist={carouselPrev.artist}
-                      title={carouselPrev.title}
-                      size={geom.winW}
-                      cornerRadius={0}
-                      layout={{ width: "100%", height: "100%" }}
-                    />
-                  </View>
-                ) : null}
-
-                <View
-                  layout={{
-                    position: "absolute",
-                    top: 0,
-                    left: geom.winW,
-                    width: geom.winW,
-                    height: immersiveHeight,
-                  }}
                 >
-                  <RemoteImage
-                    eager
-                    url={carouselCurrentCoverUrl}
-                    authHeader={authHeader}
-                    album={carouselCurrent.album}
-                    artist={carouselCurrent.artist}
-                    title={carouselCurrent.title}
-                    size={geom.winW}
-                    cornerRadius={0}
-                    layout={{ width: "100%", height: "100%" }}
+                  <Image
+                    image={blurredCover}
+                    resizeMode="cover"
+                    isUserInteractionEnabled={false}
+                    layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+                    style={{ opacity: 1 }}
                   />
                 </View>
+              ) : null}
 
-                {carouselNext ? (
-                  <View
-                    layout={{
-                      position: "absolute",
-                      top: 0,
-                      left: geom.winW * 2,
-                      width: geom.winW,
-                      height: immersiveHeight,
-                    }}
-                  >
-                    <RemoteImage
-                      eager
-                      url={carouselNextCoverUrl}
-                      authHeader={authHeader}
-                      album={carouselNext.album}
-                      artist={carouselNext.artist}
-                      title={carouselNext.title}
-                      size={geom.winW}
-                      cornerRadius={0}
-                      layout={{ width: "100%", height: "100%" }}
-                    />
-                  </View>
-                ) : null}
-              </View>
+              {/* Symfonium multi-stop artwork color harmony wash */}
+              <View
+                isUserInteractionEnabled={false}
+                layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+                style={{
+                  background: {
+                    type: "linear-gradient",
+                    colors: theme.dark
+                      ? [
+                          colorWithAlpha(theme.primaryContainer, 0.26),
+                          colorWithAlpha(theme.secondaryContainer, 0.24),
+                          colorWithAlpha(theme.surfaceContainerLow, 0.56),
+                          colorWithAlpha(theme.screen, 0.9),
+                        ]
+                      : [
+                          colorWithAlpha(theme.primaryContainer, 0.28),
+                          colorWithAlpha(theme.secondaryContainer, 0.22),
+                          colorWithAlpha(theme.surfaceContainerLow, 0.52),
+                          colorWithAlpha(theme.screen, 0.86),
+                        ],
+                    locations: [0, 0.34, 0.72, 1],
+                    start: { x: 0.12, y: 0 },
+                    end: { x: 0.88, y: 1 },
+                  },
+                }}
+              />
 
+              {/* Subtle top glassy specular highlight sheen */}
               <View
                 isUserInteractionEnabled={false}
                 layout={{
@@ -2256,232 +2585,341 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                   top: 0,
                   left: 0,
                   right: 0,
-                  height: Math.max(insets.top, 0) + 120,
+                  height: Math.round(geom.winH * 0.42),
                 }}
                 style={{
                   background: {
                     type: "linear-gradient",
                     colors: theme.dark
-                      ? [
-                          "rgba(0,0,0,0.78)",
-                          "rgba(0,0,0,0.52)",
-                          "rgba(0,0,0,0.18)",
-                          "rgba(0,0,0,0)",
-                        ]
-                      : [
-                          "rgba(255,255,255,0.78)",
-                          "rgba(255,255,255,0.52)",
-                          "rgba(255,255,255,0.18)",
-                          "rgba(255,255,255,0)",
-                        ],
-                    locations: [0, 0.45, 0.78, 1],
+                      ? ["rgba(255,255,255,0.08)", "rgba(255,255,255,0.025)", "rgba(255,255,255,0)"]
+                      : ["rgba(255,255,255,0.44)", "rgba(255,255,255,0.14)", "rgba(255,255,255,0)"],
+                    locations: [0, 0.45, 1],
                     start: { x: 0, y: 0 },
                     end: { x: 0, y: 1 },
                   },
                 }}
               />
+
               <View
+                ref={immersiveArtRef}
                 isUserInteractionEnabled={false}
+                layout={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  height: immersiveHeight,
+                  overflow: "hidden",
+                }}
+              >
+                <View
+                  ref={immersiveCarouselRef}
+                  isUserInteractionEnabled={false}
+                  layout={{
+                    position: "absolute",
+                    top: 0,
+                    left: -geom.winW,
+                    width: geom.winW * 3,
+                    height: immersiveHeight,
+                  }}
+                >
+                  {carouselPrev ? (
+                    <View
+                      ref={immersivePrevSlotRef}
+                      layout={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: geom.winW,
+                        height: immersiveHeight,
+                      }}
+                    >
+                      <RemoteImage
+                        eager
+                        url={carouselPrevCoverUrl}
+                        authHeader={authHeader}
+                        album={carouselPrev.album}
+                        artist={carouselPrev.artist}
+                        title={carouselPrev.title}
+                        size={geom.winW}
+                        cornerRadius={0}
+                        layout={{ width: "100%", height: "100%" }}
+                      />
+                    </View>
+                  ) : null}
+
+                  <View
+                    ref={immersiveCurrentSlotRef}
+                    layout={{
+                      position: "absolute",
+                      top: 0,
+                      left: geom.winW,
+                      width: geom.winW,
+                      height: immersiveHeight,
+                    }}
+                  >
+                    <RemoteImage
+                      eager
+                      url={carouselCurrentCoverUrl}
+                      authHeader={authHeader}
+                      album={carouselCurrent.album}
+                      artist={carouselCurrent.artist}
+                      title={carouselCurrent.title}
+                      size={geom.winW}
+                      cornerRadius={0}
+                      layout={{ width: "100%", height: "100%" }}
+                    />
+                  </View>
+
+                  {carouselNext ? (
+                    <View
+                      ref={immersiveNextSlotRef}
+                      layout={{
+                        position: "absolute",
+                        top: 0,
+                        left: geom.winW * 2,
+                        width: geom.winW,
+                        height: immersiveHeight,
+                      }}
+                    >
+                      <RemoteImage
+                        eager
+                        url={carouselNextCoverUrl}
+                        authHeader={authHeader}
+                        album={carouselNext.album}
+                        artist={carouselNext.artist}
+                        title={carouselNext.title}
+                        size={geom.winW}
+                        cornerRadius={0}
+                        layout={{ width: "100%", height: "100%" }}
+                      />
+                    </View>
+                  ) : null}
+                </View>
+
+                <View
+                  isUserInteractionEnabled={false}
+                  layout={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    height: Math.max(insets.top, 0) + 120,
+                  }}
+                  style={{
+                    background: {
+                      type: "linear-gradient",
+                      colors: theme.dark
+                        ? [
+                            "rgba(0,0,0,0.78)",
+                            "rgba(0,0,0,0.52)",
+                            "rgba(0,0,0,0.18)",
+                            "rgba(0,0,0,0)",
+                          ]
+                        : [
+                            "rgba(255,255,255,0.78)",
+                            "rgba(255,255,255,0.52)",
+                            "rgba(255,255,255,0.18)",
+                            "rgba(255,255,255,0)",
+                          ],
+                      locations: [0, 0.45, 0.78, 1],
+                      start: { x: 0, y: 0 },
+                      end: { x: 0, y: 1 },
+                    },
+                  }}
+                />
+                <View
+                  isUserInteractionEnabled={false}
+                  layout={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                  }}
+                  style={{
+                    background: {
+                      type: "linear-gradient",
+                      colors: [
+                        colorWithAlpha(theme.screen, 0),
+                        colorWithAlpha(theme.screen, 0),
+                        colorWithAlpha(theme.screen, 0.36),
+                        colorWithAlpha(theme.screen, 0.82),
+                        theme.screen,
+                      ],
+                      locations: [0, 0.46, 0.68, 0.88, 1],
+                      start: { x: 0, y: 0 },
+                      end: { x: 0, y: 1 },
+                    },
+                  }}
+                />
+              </View>
+            </>
+          ) : blurredCover ? (
+            <Image
+              image={blurredCover}
+              resizeMode="cover"
+              isUserInteractionEnabled={false}
+              layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
+              style={{ opacity: theme.dark ? 0.36 : 0.24 }}
+            />
+          ) : null}
+        </View>
+
+        {/* Layer 2: Expanded Now Playing chrome (permanently mounted Cover + animated glassy Queue/Lyrics + persistent bottom PlayerNavBar) */}
+        <View
+          ref={expandedChromeRef}
+          isUserInteractionEnabled={expanded}
+          gestureRecognizers={
+            expanded && tab === "cover" ? expandedVerticalPanRecognizers : undefined
+          }
+          layout={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+          }}
+        >
+          <View layout={{ flex: 1, minHeight: 0 }}>
+            <View
+              ref={coverLayerRef}
+              isUserInteractionEnabled={expanded && tab === "cover"}
+              layout={{
+                flex: 1,
+                paddingTop: Math.max(insets.top, 0) + 12,
+              }}
+              style={{ opacity: tab === "cover" ? 1 : 0 }}
+            >
+              {geom.isUltraShort ? (
+                <GraceListHost showScrollBar={false} disableOverscroll layout={{ flex: 1 }}>
+                  <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator={false}>
+                    <ScrollViewContent
+                      layout={{
+                        paddingTop: 4,
+                        paddingBottom: 12,
+                        gap: 10,
+                        alignItems: "center",
+                      }}
+                    >
+                      {coverBody}
+                    </ScrollViewContent>
+                  </ScrollView>
+                </GraceListHost>
+              ) : (
+                <View
+                  layout={{
+                    flex: 1,
+                    paddingTop: geom.isCompact ? 2 : 6,
+                    paddingBottom: geom.isCompact ? 4 : 8,
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                  }}
+                >
+                  {coverBody}
+                </View>
+              )}
+            </View>
+
+            {renderedSubTab !== null ? (
+              <View
+                ref={subSurfaceRef}
+                isUserInteractionEnabled={expanded && tab !== "cover"}
                 layout={{
                   position: "absolute",
                   top: 0,
                   left: 0,
                   right: 0,
                   bottom: 0,
-                }}
-                style={{
-                  background: {
-                    type: "linear-gradient",
-                    colors: [
-                      colorWithAlpha(theme.screen, 0),
-                      colorWithAlpha(theme.screen, 0),
-                      colorWithAlpha(theme.screen, 0.36),
-                      colorWithAlpha(theme.screen, 0.82),
-                      theme.screen,
-                    ],
-                    locations: [0, 0.46, 0.68, 0.88, 1],
-                    start: { x: 0, y: 0 },
-                    end: { x: 0, y: 1 },
-                  },
-                }}
-              />
-            </View>
-          </>
-        ) : blurredCover ? (
-          <Image
-            image={blurredCover}
-            resizeMode="cover"
-            isUserInteractionEnabled={false}
-            layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-            style={{ opacity: theme.dark ? 0.26 : 0.16 }}
-          />
-        ) : null}
-      </View>
-
-      {/* Layer 2: Expanded Now Playing chrome (permanently mounted Cover + Queue/Lyrics overlay + persistent bottom PlayerNavBar) */}
-      <View
-        ref={expandedChromeRef}
-        isUserInteractionEnabled={expanded}
-        gestureRecognizers={
-          expanded && tab === "cover" ? expandedVerticalPanRecognizers : undefined
-        }
-        layout={{
-          position: "absolute",
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-        }}
-      >
-        <View layout={{ flex: 1, minHeight: 0 }}>
-          <View
-            ref={coverLayerRef}
-            isUserInteractionEnabled={expanded && tab === "cover"}
-            layout={{
-              flex: 1,
-              paddingTop: Math.max(insets.top, 0) + 12,
-            }}
-            style={{ opacity: tab === "cover" ? 1 : 0 }}
-          >
-            {geom.isUltraShort ? (
-              <GraceListHost showScrollBar={false} disableOverscroll layout={{ flex: 1 }}>
-                <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator={false}>
-                  <ScrollViewContent
-                    layout={{
-                      paddingTop: 4,
-                      paddingBottom: 12,
-                      gap: 10,
-                      alignItems: "center",
-                    }}
-                  >
-                    {coverBody}
-                  </ScrollViewContent>
-                </ScrollView>
-              </GraceListHost>
-            ) : (
-              <View
-                layout={{
-                  flex: 1,
-                  paddingTop: geom.isCompact ? 2 : 6,
-                  paddingBottom: geom.isCompact ? 4 : 8,
-                  justifyContent: "space-between",
-                  alignItems: "center",
+                  paddingTop: Math.max(insets.top, 0) + 14,
+                  overflow: "hidden",
                 }}
               >
-                {coverBody}
-              </View>
-            )}
-          </View>
-
-          {tab !== "cover" ? (
-            <View
-              ref={subSurfaceRef}
-              layout={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                right: 0,
-                bottom: 0,
-                paddingTop: Math.max(insets.top, 0) + 14,
-                overflow: "hidden",
-              }}
-              style={{ background: theme.screen }}
-            >
-              {blurredCover ? (
-                <Image
-                  image={blurredCover}
-                  resizeMode="cover"
+                {/* Delicate translucent frosted veil over the shared Layer 1 glassy backdrop */}
+                <View
                   isUserInteractionEnabled={false}
                   layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-                  style={{ opacity: theme.dark ? 0.26 : 0.16 }}
+                  style={{
+                    background: colorWithAlpha(theme.screen, theme.dark ? 0.22 : 0.28),
+                  }}
                 />
-              ) : null}
-              <View
-                isUserInteractionEnabled={false}
-                layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-                style={{
-                  background: colorWithAlpha(theme.screen, theme.dark ? 0.16 : 0.22),
-                }}
-              />
-              {subHeader}
-              <View ref={tabBodyRef} layout={{ flex: 1, minHeight: 0 }}>
-                {tab === "queue" ? (
-                  <PlayerQueueList
-                    upcoming={upcoming}
-                    queueIndex={state.queueIndex}
-                    queueLength={state.queue.length}
-                    authHeader={authHeader}
-                    bottomPadding={16}
-                  />
-                ) : (
-                  <View layout={{ flex: 1 }}>
-                    <View layout={{ flex: 1, minHeight: 0 }}>
-                      <PlayerLyricsView
-                        track={track}
-                        bottomPadding={16}
-                        compact={lyricSettingsOpen}
-                      />
-                    </View>
-                    <View
-                      ref={lyricSettingsWrapperRef}
-                      isUserInteractionEnabled={lyricSettingsOpen}
-                      layout={{
-                        height: lyricSettingsHeight,
-                        overflow: "hidden",
-                      }}
-                    >
-                      <View ref={lyricSettingsCardRef} layout={{ flex: 1 }}>
-                        <LyricSettingsPanel
-                          onClose={() => {
-                            animateLyricSettings(false);
-                          }}
-                          onDragDismissProgress={handleLyricSettingsDragProgress}
-                          onDragDismissEnd={handleLyricSettingsDragEnd}
-                          gestureHostRef={overlayRootRef}
-                          bottomInset={8}
+                {subHeader}
+                <View ref={tabBodyRef} layout={{ flex: 1, minHeight: 0 }}>
+                  {renderedSubTab === "queue" ? (
+                    <PlayerQueueList
+                      upcoming={upcoming}
+                      queueIndex={state.queueIndex}
+                      queueLength={state.queue.length}
+                      authHeader={authHeader}
+                      bottomPadding={16}
+                    />
+                  ) : (
+                    <View layout={{ flex: 1 }}>
+                      <View layout={{ flex: 1, minHeight: 0 }}>
+                        <PlayerLyricsView
+                          track={track}
+                          bottomPadding={16}
+                          compact={lyricSettingsOpen}
                         />
                       </View>
+                      <View
+                        ref={lyricSettingsWrapperRef}
+                        isUserInteractionEnabled={lyricSettingsOpen}
+                        layout={{
+                          height: lyricSettingsHeight,
+                          overflow: "hidden",
+                        }}
+                      >
+                        <View ref={lyricSettingsCardRef} layout={{ flex: 1 }}>
+                          <LyricSettingsPanel
+                            onClose={() => {
+                              animateLyricSettings(false);
+                            }}
+                            onDragDismissProgress={handleLyricSettingsDragProgress}
+                            onDragDismissEnd={handleLyricSettingsDragEnd}
+                            gestureHostRef={overlayRootRef}
+                            bottomInset={8}
+                          />
+                        </View>
+                      </View>
                     </View>
-                  </View>
-                )}
+                  )}
+                </View>
               </View>
-            </View>
-          ) : null}
-        </View>
+            ) : null}
+          </View>
 
-        <View
-          layout={{
-            paddingHorizontal: 20,
-            paddingTop: 6,
-            paddingBottom: Math.max(insets.bottom + 4, 12),
-          }}
-        >
-          <PlayerNavBar
-            items={playerNavItems}
-            selectedIndex={tab === "queue" ? 0 : tab === "lyrics" ? 1 : -1}
-            onSelect={(index) => {
-              triggerHaptic("selection");
-              if (index === 0) {
-                closeLyricSettingsImmediate();
-                setTab("queue");
-              } else if (index === 1) {
-                closeLyricSettingsImmediate();
-                setTab("lyrics");
-                void store.loadLyricsForTrack(track);
-              } else if (index === 2) {
-                props.onOpenPlaybackSettings();
-              }
+          <View
+            layout={{
+              paddingHorizontal: 20,
+              paddingTop: 6,
+              paddingBottom: Math.max(insets.bottom + 4, 12),
             }}
-            onReselect={(index) => {
-              triggerHaptic("selection");
-              if (index === 0) {
-                closeLyricSettingsImmediate();
-                setTab("cover");
-              } else if (index === 1) {
-                animateLyricSettings(!lyricSettingsOpenRef.current);
-              }
-            }}
-          />
+          >
+            <PlayerNavBar
+              items={playerNavItems}
+              selectedIndex={tab === "queue" ? 0 : tab === "lyrics" ? 1 : -1}
+              onSelect={(index) => {
+                triggerHaptic("selection");
+                if (index === 0) {
+                  switchPlayerTab("queue");
+                } else if (index === 1) {
+                  switchPlayerTab("lyrics");
+                  void store.loadLyricsForTrack(track);
+                } else if (index === 2) {
+                  props.onOpenPlaybackSettings();
+                }
+              }}
+              onReselect={(index) => {
+                triggerHaptic("selection");
+                if (index === 0) {
+                  switchPlayerTab("cover");
+                } else if (index === 1) {
+                  animateLyricSettings(!lyricSettingsOpenRef.current);
+                }
+              }}
+            />
+          </View>
         </View>
       </View>
 

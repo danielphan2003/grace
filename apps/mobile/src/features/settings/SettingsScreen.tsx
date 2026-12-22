@@ -1,21 +1,25 @@
-import { useState, useSyncExternalStore } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import type { GraceClientSnapshot } from "@grace/client-runtime";
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
 import { getGraceStore } from "../../state/graceStore.ts";
-import { GroupedSection } from "../../ui/Grouped.tsx";
-import { MaterialIcon, type MaterialIconName } from "../../ui/MaterialIcon.tsx";
-import { Pressable } from "../../ui/Pressable.tsx";
+import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
+import type { MaterialIconName } from "../../ui/MaterialIcon.tsx";
+import { NavigationBar, type NavBarMenuItem } from "../../ui/NavigationBar.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { showNativeMenu, triggerHaptic } from "../../ui/uikit.ts";
 import { loadListeningStats } from "./ListeningStatsSheet.tsx";
 import { requestPairingCode } from "./PairDeviceSheet.tsx";
 import {
+  filterSettingsEntries,
+  formatServerHost,
+  type SettingsSearchEntry,
+  type SettingsSectionId,
   summarizeAppearance,
-  summarizeLyricsPrefs,
-  summarizePlaybackSettings,
+  summarizeLyricsBrief,
+  summarizePlaybackBrief,
 } from "./settings.logic.ts";
 
 function useSettingsValue<T>(select: (state: GraceClientSnapshot) => T): T {
@@ -23,207 +27,321 @@ function useSettingsValue<T>(select: (state: GraceClientSnapshot) => T): T {
   return useSyncExternalStore(store.subscribe, () => select(store.getSnapshot()));
 }
 
-function SettingsRow(props: {
+interface SettingsRowSpec extends SettingsSearchEntry {
   readonly icon: MaterialIconName;
-  readonly title: string;
-  readonly subtitle?: string;
-  readonly detail?: string;
   readonly chevron?: boolean;
   readonly destructive?: boolean;
   readonly onPress?: () => void;
-}) {
-  const theme = useTheme();
-  const layout = {
-    flexDirection: "row",
-    alignItems: "center",
-    minHeight: 60,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    gap: 12,
-  } as const;
-  const content = (
-    <>
-      <View
-        layout={{ width: 36, height: 36, alignItems: "center", justifyContent: "center" }}
-        style={{
-          background: props.destructive ? theme.errorContainer : theme.secondaryContainer,
-          cornerRadius: 12,
-        }}
-      >
-        <MaterialIcon
-          name={props.icon}
-          size={20}
-          color={props.destructive ? theme.onErrorContainer : theme.onSecondaryContainer}
-        />
-      </View>
-      <View layout={{ flex: 1, gap: 3 }}>
-        <Text
-          fontSize={15}
-          fontWeight="medium"
-          color={props.destructive ? theme.danger : theme.foreground}
-          numberOfLines={2}
-        >
-          {props.title}
-        </Text>
-        {props.subtitle ? (
-          <Text fontSize={13} color={theme.muted} numberOfLines={0}>
-            {props.subtitle}
-          </Text>
-        ) : null}
-      </View>
-      {props.detail ? (
-        <Text
-          fontSize={13}
-          color={theme.muted}
-          textAlign="end"
-          numberOfLines={2}
-          layout={{ maxWidth: "40%" }}
-        >
-          {props.detail}
-        </Text>
-      ) : null}
-      {props.chevron ? <MaterialIcon name="chevron_right" size={20} color={theme.muted} /> : null}
-    </>
-  );
-  return props.onPress ? (
-    <Pressable layout={layout} onPress={props.onPress}>
-      {content}
-    </Pressable>
-  ) : (
-    <View layout={layout}>{content}</View>
-  );
 }
+
+const SECTION_FILTERS: ReadonlyArray<{
+  readonly id: SettingsSectionId;
+  readonly title: string;
+}> = [
+  { id: "all", title: "All sections" },
+  { id: "experience", title: "Playback & Display" },
+  { id: "library", title: "Library & Devices" },
+  { id: "server", title: "Server" },
+];
 
 export function SettingsScreen(props: { readonly navigation: RootNavigationProp }) {
   const { navigation } = props;
+  const theme = useTheme();
   const store = getGraceStore();
   const lyricsPrefs = useSettingsValue((state) => state.lyricsPrefs);
   const cellularLossless = useSettingsValue((state) => state.cellularLossless);
-  const shuffleMode = useSettingsValue((state) => state.shuffleConfig.mode);
   const downloaded = useSettingsValue((state) => state.pinnedTrackIds.size);
   const queued = useSettingsValue((state) => state.queue.length);
   const serverUrl = useSettingsValue((state) => state.serverUrl);
   const syncing = useSettingsValue((state) => state.syncStatus === "syncing");
   const { appearance, artworkStyle } = useAppPrefs();
-  const [cacheStatus, setCacheStatus] = useState("Up to 256 MB");
+
+  const [cacheStatus, setCacheStatus] = useState("256 MB max");
+  const [query, setQuery] = useState("");
+  const [sectionFilter, setSectionFilter] = useState<SettingsSectionId>("all");
+
+  const handleRefresh = () => {
+    if (syncing) return;
+    triggerHaptic("selection");
+    void store.syncAll();
+  };
+
+  const handleClearCache = () => {
+    triggerHaptic("selection");
+    void store.clearStreamCache().then(
+      () => setCacheStatus("Cleared"),
+      () => setCacheStatus("Failed"),
+    );
+  };
+
+  const handleClearQueue = () => {
+    triggerHaptic("selection");
+    store.clearQueue();
+  };
+
+  const handleDisconnect = () => {
+    showNativeMenu(
+      "Disconnect server?",
+      [
+        {
+          id: "disconnect",
+          title: "Disconnect",
+          subtitle: "You will need to pair again to reconnect",
+          icon: "logout",
+          destructive: true,
+        },
+      ],
+      (actionId) => {
+        if (actionId === "disconnect") {
+          triggerHaptic("impact");
+          store.disconnect();
+        }
+      },
+    );
+  };
+
+  const entries = useMemo((): ReadonlyArray<SettingsRowSpec> => {
+    const rows: SettingsRowSpec[] = [
+      {
+        id: "playback",
+        section: "experience",
+        icon: "headphones",
+        title: "Playback & Now Playing",
+        detail: summarizePlaybackBrief(cellularLossless, artworkStyle),
+        keywords: "quality lossless shuffle artwork seekbar waveform immersive",
+        chevron: true,
+        onPress: () => navigation.navigate("SettingsPlayback"),
+      },
+      {
+        id: "lyrics",
+        section: "experience",
+        icon: "lyrics",
+        title: "Lyrics",
+        detail: summarizeLyricsBrief(lyricsPrefs),
+        keywords: "syllable sync font size alignment center left",
+        chevron: true,
+        onPress: () => navigation.navigate("SettingsLyrics"),
+      },
+      {
+        id: "appearance",
+        section: "experience",
+        icon: "contrast",
+        title: "Appearance",
+        detail: summarizeAppearance(appearance),
+        keywords: "theme dark light system material colors dynamic",
+        chevron: true,
+        onPress: () => navigation.navigate("SettingsAppearance"),
+      },
+      {
+        id: "offline",
+        section: "library",
+        icon: "offline_pin",
+        title: "Offline downloads",
+        detail: `${downloaded} ${downloaded === 1 ? "song" : "songs"}`,
+        keywords: "downloads pinned offline policy storage",
+        chevron: true,
+        onPress: () => navigation.navigate("OfflinePolicy"),
+      },
+      {
+        id: "stats",
+        section: "library",
+        icon: "bar_chart",
+        title: "Listening stats",
+        keywords: "history top tracks artists plays",
+        chevron: true,
+        onPress: () => {
+          loadListeningStats();
+          navigation.navigate("ListeningStats");
+        },
+      },
+      {
+        id: "pair",
+        section: "library",
+        icon: "qr_code_2",
+        title: "Pair another device",
+        keywords: "qr code link phone tablet connect",
+        chevron: true,
+        onPress: () => {
+          requestPairingCode();
+          navigation.navigate("PairDevice");
+        },
+      },
+      {
+        id: "server",
+        section: "server",
+        icon: "dns",
+        title: "Server",
+        detail: formatServerHost(serverUrl),
+        keywords: `host url endpoint ${serverUrl}`,
+      },
+      {
+        id: "refresh",
+        section: "server",
+        icon: "refresh",
+        title: "Refresh library",
+        detail: syncing ? "Syncing..." : undefined,
+        keywords: "sync reload tracks scan",
+        onPress: handleRefresh,
+      },
+      {
+        id: "cache",
+        section: "server",
+        icon: "cleaning_services",
+        title: "Clear cache",
+        detail: cacheStatus,
+        keywords: "audio stream buffer storage clear",
+        onPress: handleClearCache,
+      },
+    ];
+
+    if (queued > 0) {
+      rows.push({
+        id: "clear-queue",
+        section: "server",
+        icon: "clear_all",
+        title: "Clear queue",
+        detail: `${queued} ${queued === 1 ? "song" : "songs"}`,
+        keywords: "up next playback queue reset",
+        onPress: handleClearQueue,
+      });
+    }
+
+    rows.push({
+      id: "disconnect",
+      section: "server",
+      icon: "logout",
+      title: "Disconnect",
+      keywords: "sign out logout unpair server",
+      destructive: true,
+      onPress: handleDisconnect,
+    });
+
+    return rows;
+  }, [
+    cellularLossless,
+    artworkStyle,
+    lyricsPrefs,
+    appearance,
+    downloaded,
+    serverUrl,
+    syncing,
+    cacheStatus,
+    queued,
+    navigation,
+  ]);
+
+  const filtered = useMemo(
+    () => filterSettingsEntries(entries, query, sectionFilter),
+    [entries, query, sectionFilter],
+  );
+
+  const experienceRows = filtered.filter((row) => row.section === "experience");
+  const libraryRows = filtered.filter((row) => row.section === "library");
+  const serverRows = filtered.filter((row) => row.section === "server" && !row.destructive);
+  const destructiveRows = filtered.filter((row) => row.destructive);
+
+  const navFilters = useMemo(
+    () =>
+      SECTION_FILTERS.map((item) => ({
+        id: item.id,
+        title: item.title,
+        group: "section",
+        on: sectionFilter === item.id,
+      })),
+    [sectionFilter],
+  );
+
+  const quickMenuItems = useMemo((): ReadonlyArray<NavBarMenuItem> => {
+    const items: NavBarMenuItem[] = [
+      {
+        id: "refresh",
+        title: syncing ? "Syncing library..." : "Refresh library",
+        icon: "refresh",
+        disabled: syncing,
+        onPress: handleRefresh,
+      },
+      {
+        id: "clear-cache",
+        title: "Clear audio cache",
+        icon: "cleaning_services",
+        onPress: handleClearCache,
+      },
+    ];
+    if (queued > 0) {
+      items.push({
+        id: "clear-queue",
+        title: "Clear queue",
+        icon: "clear_all",
+        disabled: false,
+        onPress: handleClearQueue,
+      });
+    }
+    return items;
+  }, [syncing, queued]);
+
+  const renderRow = (row: SettingsRowSpec) => (
+    <GroupedRow
+      key={row.id}
+      icon={row.icon}
+      title={row.title}
+      detail={row.detail}
+      chevron={row.chevron}
+      tint={row.destructive ? theme.danger : undefined}
+      onPress={row.onPress}
+    />
+  );
 
   return (
-    <ScrollPage gap={24}>
-      <GroupedSection title="Playback & Display">
-        <SettingsRow
-          icon="headphones"
-          title="Playback & Now Playing"
-          subtitle={summarizePlaybackSettings(cellularLossless, shuffleMode, artworkStyle)}
-          chevron
-          onPress={() => navigation.navigate("SettingsPlayback")}
-        />
-        <SettingsRow
-          icon="lyrics"
-          title="Lyrics"
-          subtitle={summarizeLyricsPrefs(lyricsPrefs)}
-          chevron
-          onPress={() => navigation.navigate("SettingsLyrics")}
-        />
-        <SettingsRow
-          icon="contrast"
-          title="Appearance"
-          subtitle="Dynamic album colors"
-          detail={summarizeAppearance(appearance)}
-          chevron
-          onPress={() => navigation.navigate("SettingsAppearance")}
-        />
-      </GroupedSection>
-      <GroupedSection title="Library & Devices">
-        <SettingsRow
-          icon="offline_pin"
-          title="Offline downloads"
-          detail={`${downloaded} ${downloaded === 1 ? "song" : "songs"}`}
-          chevron
-          onPress={() => navigation.navigate("OfflinePolicy")}
-        />
-        <SettingsRow
-          icon="bar_chart"
-          title="Listening stats"
-          detail="Top tracks & artists"
-          chevron
-          onPress={() => {
-            loadListeningStats();
-            navigation.navigate("ListeningStats");
-          }}
-        />
-        <SettingsRow
-          icon="qr_code_2"
-          title="Pair another device"
-          subtitle="Generate a short-lived pairing code"
-          chevron
-          onPress={() => {
-            requestPairingCode();
-            navigation.navigate("PairDevice");
-          }}
-        />
-      </GroupedSection>
-      <GroupedSection title="Server & Storage">
-        <SettingsRow icon="dns" title="Server" subtitle={serverUrl} />
-        <SettingsRow
-          icon="refresh"
-          title="Refresh library"
-          detail={syncing ? "Syncing..." : undefined}
-          onPress={() => {
-            if (syncing) return;
-            triggerHaptic("selection");
-            void store.syncAll();
-          }}
-        />
-        <SettingsRow
-          icon="cleaning_services"
-          title="Clear cache"
-          subtitle="Remove buffered audio"
-          detail={cacheStatus}
-          onPress={() => {
-            triggerHaptic("selection");
-            void store.clearStreamCache().then(
-              () => setCacheStatus("Cleared"),
-              () => setCacheStatus("Could not clear"),
-            );
-          }}
-        />
-        {queued > 0 ? (
-          <SettingsRow
-            icon="clear_all"
-            title="Clear queue"
-            detail={`${queued} ${queued === 1 ? "song" : "songs"}`}
-            onPress={() => {
+    <ScrollPage gap={22} paddingTop={16}>
+      <NavigationBar
+        title="Settings"
+        search={{
+          placeholder: "Search settings",
+          onChange: setQuery,
+        }}
+        filters={{
+          title: "Filter settings",
+          items: navFilters,
+          onSelect: (id) => {
+            const next = SECTION_FILTERS.find((item) => item.id === id)?.id;
+            if (next) {
               triggerHaptic("selection");
-              store.clearQueue();
-            }}
-          />
-        ) : null}
-        <SettingsRow
-          icon="logout"
-          title="Disconnect"
-          destructive
-          onPress={() => {
-            showNativeMenu(
-              "Disconnect server?",
-              [
-                {
-                  id: "disconnect",
-                  title: "Disconnect",
-                  subtitle: "You will need to pair again to reconnect",
-                  icon: "logout",
-                  destructive: true,
-                },
-              ],
-              (actionId) => {
-                if (actionId === "disconnect") {
-                  triggerHaptic("impact");
-                  store.disconnect();
-                }
-              },
-            );
-          }}
-        />
-      </GroupedSection>
+              setSectionFilter(next);
+            }
+          },
+        }}
+        menu={{
+          title: "Actions",
+          items: quickMenuItems,
+        }}
+      />
+
+      {experienceRows.length > 0 ? (
+        <GroupedSection>{experienceRows.map(renderRow)}</GroupedSection>
+      ) : null}
+
+      {libraryRows.length > 0 ? (
+        <GroupedSection>{libraryRows.map(renderRow)}</GroupedSection>
+      ) : null}
+
+      {serverRows.length > 0 ? (
+        <GroupedSection title="Server">{serverRows.map(renderRow)}</GroupedSection>
+      ) : null}
+
+      {destructiveRows.length > 0 ? (
+        <GroupedSection>{destructiveRows.map(renderRow)}</GroupedSection>
+      ) : null}
+
+      {filtered.length === 0 ? (
+        <View layout={{ paddingHorizontal: 24, paddingVertical: 48, alignItems: "center", gap: 6 }}>
+          <Text fontSize={16} fontWeight="semibold" color={theme.foreground} textAlign="center">
+            No matching settings
+          </Text>
+          <Text fontSize={13} color={theme.muted} textAlign="center">
+            Try a different search term or section filter.
+          </Text>
+        </View>
+      ) : null}
     </ScrollPage>
   );
 }

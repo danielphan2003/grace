@@ -246,3 +246,53 @@ export function formatSleepSummary(minutes: number): string {
   if (minutes < 0) return "End of song";
   return `${minutes} min`;
 }
+
+export type SettingsSectionId = "all" | "experience" | "library" | "server";
+
+export interface SettingsSearchEntry {
+  readonly id: string;
+  readonly section: Exclude<SettingsSectionId, "all">;
+  readonly title: string;
+  readonly detail?: string;
+  readonly keywords: string;
+}
+
+export function formatServerHost(serverUrl: string): string {
+  const trimmed = serverUrl.trim();
+  if (!trimmed) return "Not paired";
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.host || trimmed;
+  } catch {
+    return trimmed.replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  }
+}
+
+export function summarizePlaybackBrief(
+  cellularLossless: boolean,
+  artworkStyle: ArtworkStylePref,
+): string {
+  const quality = STREAM_QUALITY_OPTIONS[cellularLossless ? 1 : 0].label;
+  const position = ARTWORK_POSITION_OPTIONS.find((option) => option.style === artworkStyle)!.label;
+  return `${quality} · ${position}`;
+}
+
+export function summarizeLyricsBrief(prefs: LyricsDisplayPrefs): string {
+  const sync = prefs.syllableSync ? "Syllables" : "Line";
+  const size = LYRICS_SIZE_OPTIONS[lyricsSizeIndex(prefs.fontSizePx)]!.label;
+  return `${sync} · ${size}`;
+}
+
+export function filterSettingsEntries<T extends SettingsSearchEntry>(
+  entries: ReadonlyArray<T>,
+  query: string,
+  section: SettingsSectionId,
+): ReadonlyArray<T> {
+  const needle = query.trim().toLowerCase();
+  return entries.filter((entry) => {
+    if (section !== "all" && entry.section !== section) return false;
+    if (!needle) return true;
+    const haystack = `${entry.title} ${entry.detail ?? ""} ${entry.keywords}`.toLowerCase();
+    return haystack.includes(needle);
+  });
+}

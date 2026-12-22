@@ -4,14 +4,17 @@ import {
   clampBlockedHorizontalOffset,
   clampMiniSwipeOffset,
   computeArtworkMorphFrame,
+  computeCarouselSlotTransforms,
   computeCoverSize,
   computeLyricSettingsTargetHeight,
   computeMiniExpandProgress,
   computePredictiveBackTransform,
   computeProgressFraction,
   computeSheetMorphFrame,
+  computeSubSurfaceTransitionFrame,
   createGestureVelocityTracker,
   describeRepeatMode,
+  easePredictiveBack,
   formatClock,
   formatCodecBadge,
   resolveAdjacentMiniTracks,
@@ -411,38 +414,94 @@ describe("playerMotion.logic", () => {
     expect(immersiveCommit.releaseVelocity).toBeCloseTo(-55, 4);
   });
 
-  it("computes predictive back card transforms for left and right edge swipes", () => {
+  it("computes M3 predictive back card transforms for left and right edge swipes", () => {
+    expect(easePredictiveBack(0)).toBe(0);
+    expect(easePredictiveBack(1)).toBe(1);
+    expect(easePredictiveBack(0.5)).toBeGreaterThan(0.7);
+
     const rest = computePredictiveBackTransform(0, "left", 100, 400, 800);
     expect(rest).toEqual({
       progress: 0,
+      easedProgress: 0,
       scale: 1,
       cornerRadius: 0,
       translateX: 0,
       translateY: 0,
-      scrimAlpha: 0.35,
+      scrimAlpha: 0.28,
     });
 
     const leftMid = computePredictiveBackTransform(0.5, "left", 100, 400, 800);
     expect(leftMid.progress).toBe(0.5);
-    expect(leftMid.scale).toBeCloseTo(0.95, 5);
-    expect(leftMid.cornerRadius).toBe(14);
-    expect(leftMid.translateX).toBeCloseTo(13, 5); // min(28, 400*0.065=26) * 0.5
-    expect(leftMid.translateY).toBeCloseTo(6, 5); // clamp(12, -28, 28) * 0.5
-    expect(leftMid.scrimAlpha).toBeCloseTo(0.175, 5);
+    expect(leftMid.easedProgress).toBeGreaterThan(0.7);
+    expect(leftMid.scale).toBeLessThan(0.93);
+    expect(leftMid.scale).toBeGreaterThan(0.9);
+    expect(leftMid.cornerRadius).toBeGreaterThanOrEqual(17);
+    expect(leftMid.translateX).toBeGreaterThan(8);
+    expect(leftMid.translateY).toBeGreaterThan(8);
+    expect(leftMid.scrimAlpha).toBeLessThan(0.28);
+    expect(leftMid.scrimAlpha).toBeGreaterThan(0.07);
 
     const rightFull = computePredictiveBackTransform(1.5, "right", -500, 500, 900);
     expect(rightFull.progress).toBe(1);
+    expect(rightFull.easedProgress).toBe(1);
     expect(rightFull.scale).toBeCloseTo(0.9, 5);
-    expect(rightFull.cornerRadius).toBe(28);
-    expect(rightFull.translateX).toBe(-28);
+    expect(rightFull.cornerRadius).toBe(24);
+    expect(rightFull.translateX).toBeCloseTo(-17, 4); // (500 * 0.1 * 0.5) - 8 = 17
     expect(rightFull.translateY).toBe(-28);
-    expect(rightFull.scrimAlpha).toBe(0);
+    expect(rightFull.scrimAlpha).toBeCloseTo(0.28 * 0.28, 4);
 
     const nanInput = computePredictiveBackTransform(Number.NaN, "left", Number.NaN, 0, 0);
     expect(nanInput.progress).toBe(0);
     expect(nanInput.scale).toBe(1);
     expect(nanInput.translateX).toBe(0);
     expect(nanInput.translateY).toBe(0);
+  });
+
+  it("computes hero carousel slot transforms for normal and immersive modes", () => {
+    const normalRest = computeCarouselSlotTransforms(0, false);
+    expect(normalRest.current).toEqual({ scale: 1, opacity: 1, translateY: 0 });
+    expect(normalRest.prev.scale).toBeCloseTo(0.87, 4);
+    expect(normalRest.next.scale).toBeCloseTo(0.87, 4);
+    expect(normalRest.next.opacity).toBeCloseTo(0.58, 4);
+    expect(normalRest.next.translateY).toBeCloseTo(12, 4);
+
+    // At unitOffset = -1 (arrived at next), next becomes full hero and current recedes
+    const normalSettledNext = computeCarouselSlotTransforms(-1, false);
+    expect(normalSettledNext.next).toEqual({ scale: 1, opacity: 1, translateY: 0 });
+    expect(normalSettledNext.current.scale).toBeCloseTo(0.87, 4);
+    expect(normalSettledNext.current.translateY).toBeCloseTo(12, 4);
+
+    // Mid-swipe left: next rises smoothly toward hero prominence
+    const normalMid = computeCarouselSlotTransforms(-0.5, false);
+    expect(normalMid.next.scale).toBeGreaterThan(normalRest.next.scale);
+    expect(normalMid.next.scale).toBeLessThan(1);
+    expect(normalMid.current.scale).toBeLessThan(1);
+
+    // Immersive mode: subtle cinematic depth without vertical lift
+    const immersiveMid = computeCarouselSlotTransforms(-0.5, true);
+    expect(immersiveMid.next.scale).toBeGreaterThan(1);
+    expect(immersiveMid.current.scale).toBeLessThan(1);
+    expect(immersiveMid.next.translateY).toBe(0);
+    const immersiveSettledNext = computeCarouselSlotTransforms(-1, true);
+    expect(immersiveSettledNext.next).toEqual({ scale: 1, opacity: 1, translateY: 0 });
+  });
+
+  it("computes animated Cover <-> Queue/Lyrics sub-surface transition frames", () => {
+    const rest = computeSubSurfaceTransitionFrame(0);
+    expect(rest.subOpacity).toBe(0);
+    expect(rest.subTranslateY).toBe(42);
+    expect(rest.subScale).toBeCloseTo(0.96, 4);
+    expect(rest.coverOpacity).toBe(1);
+    expect(rest.coverScale).toBe(1);
+    expect(rest.immersiveMaskOpacity).toBe(1);
+
+    const open = computeSubSurfaceTransitionFrame(1);
+    expect(open.subOpacity).toBe(1);
+    expect(open.subTranslateY).toBe(0);
+    expect(open.subScale).toBe(1);
+    expect(open.coverOpacity).toBe(0);
+    expect(open.coverScale).toBeCloseTo(0.955, 4);
+    expect(open.immersiveMaskOpacity).toBe(0);
   });
 
   it("computes clamped inline lyric settings target height", () => {

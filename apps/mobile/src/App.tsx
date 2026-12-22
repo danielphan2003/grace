@@ -83,12 +83,14 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
               headerTintColor: theme.foreground,
             }}
           >
-            <RootStack.Screen name="Library" options={{ headerShown: false, title: "Grace" }}>
+            <RootStack.Screen name="Library" options={{ headerShown: true, title: "Library" }}>
               {({ navigation }) => <LibraryScreen navigation={navigation} />}
             </RootStack.Screen>
 
             <RootStack.Screen name="Search" options={{ headerShown: false, title: "Search" }}>
-              {({ navigation }) => <SearchScreen navigation={navigation} />}
+              {({ navigation, route }) => (
+                <SearchScreen navigation={navigation} initialQuery={route.params?.initialQuery} />
+              )}
             </RootStack.Screen>
 
             <RootStack.Screen

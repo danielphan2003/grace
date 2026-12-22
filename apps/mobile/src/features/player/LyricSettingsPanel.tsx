@@ -121,8 +121,8 @@ export function LyricSettingsPanel(props: {
 
       <View layout={{ height: 1, marginHorizontal: 16 }} style={{ background: theme.separator }} />
 
-      <GraceListHost showScrollBar disableOverscroll layout={{ flex: 1 }}>
-        <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator>
+      <GraceListHost showScrollBar={false} disableOverscroll layout={{ flex: 1 }}>
+        <ScrollView layout={{ flex: 1 }} showsVerticalScrollIndicator={false}>
           <ScrollViewContent
             layout={{
               paddingHorizontal: 20,

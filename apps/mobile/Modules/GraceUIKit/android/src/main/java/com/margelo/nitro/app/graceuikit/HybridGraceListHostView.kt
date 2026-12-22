@@ -66,6 +66,8 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
   private var scrollbarAlpha = 0f
   private var fadeAnimator: ValueAnimator? = null
   private var lastScrollOffset = Int.MIN_VALUE
+  private var userDragging = false
+  private var userScrollWindowUntilMs = 0L
   private val fadeOutRunnable = Runnable { startScrollbarFadeOut() }
 
   init {
@@ -73,16 +75,44 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
   }
   private val scrollListener = object : RecyclerView.OnScrollListener() {
     override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
-      if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
-        onUserDragStart?.callAndForget()
-        awakenOverlayScrollbar()
+      when (newState) {
+        RecyclerView.SCROLL_STATE_DRAGGING -> {
+          userDragging = true
+          userScrollWindowUntilMs = android.os.SystemClock.uptimeMillis() + 1800L
+          onUserDragStart?.callAndForget()
+          awakenOverlayScrollbar()
+        }
+        RecyclerView.SCROLL_STATE_SETTLING -> {
+          userDragging = false
+          if (android.os.SystemClock.uptimeMillis() <= userScrollWindowUntilMs) {
+            userScrollWindowUntilMs = android.os.SystemClock.uptimeMillis() + 1200L
+          }
+        }
+        else -> {
+          userDragging = false
+        }
       }
     }
 
     override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
-      if (dy != 0) awakenOverlayScrollbar()
+      if (dy != 0 && isUserScrollActive()) awakenOverlayScrollbar()
     }
   }
+
+  override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+    when (ev.actionMasked) {
+      MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+        userScrollWindowUntilMs = android.os.SystemClock.uptimeMillis() + 1800L
+      }
+      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+        userScrollWindowUntilMs = android.os.SystemClock.uptimeMillis() + 1000L
+      }
+    }
+    return super.dispatchTouchEvent(ev)
+  }
+
+  private fun isUserScrollActive(): Boolean =
+    userDragging || android.os.SystemClock.uptimeMillis() <= userScrollWindowUntilMs
 
   var onUserDragStart: Callback<() -> Unit>? = null
   var onReorder: Callback<(Double, Double) -> Unit>? = null
@@ -156,7 +186,7 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
     }
     if (offset != lastScrollOffset) {
       lastScrollOffset = offset
-      awakenOverlayScrollbar()
+      if (isUserScrollActive()) awakenOverlayScrollbar()
     }
   }
 
@@ -215,13 +245,15 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
     if (!showScrollBar) return
     val view = scrollable ?: return
     val (range, extent, _) = verticalScrollMetrics(view) ?: return
-    if (range <= extent || extent <= 0) return
+    // Match T3 Code Mobile: only show a scroll indicator when content genuinely overflows
+    // meaningfully beyond the viewport, never on short or nearly-fitting surfaces.
+    if (extent <= 0 || range <= (extent * 1.25f).roundToInt()) return
     removeCallbacks(fadeOutRunnable)
     fadeAnimator?.cancel()
     fadeAnimator = null
     scrollbarAlpha = 1f
     invalidate()
-    postDelayed(fadeOutRunnable, 1000L)
+    postDelayed(fadeOutRunnable, 700L)
   }
 
   private fun startScrollbarFadeOut() {
@@ -233,7 +265,7 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
       return
     }
     fadeAnimator = ValueAnimator.ofFloat(scrollbarAlpha, 0f).apply {
-      duration = 300L
+      duration = 240L
       interpolator = DecelerateInterpolator()
       addUpdateListener {
         scrollbarAlpha = it.animatedValue as Float
@@ -258,14 +290,14 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
     if (!showScrollBar || scrollbarAlpha <= 0.005f || width <= 0 || height <= 0) return
     val view = scrollable ?: return
     val (range, extent, offset) = verticalScrollMetrics(view) ?: return
-    if (range <= extent || extent <= 0) return
+    if (extent <= 0 || range <= (extent * 1.25f).roundToInt()) return
 
-    val thumbWidth = GraceUIKitHelpers.dp(context, 4f).toFloat()
+    val thumbWidth = GraceUIKitHelpers.dp(context, 3f).toFloat()
     val insetRight = GraceUIKitHelpers.dp(context, 3f).toFloat()
-    val insetVertical = GraceUIKitHelpers.dp(context, 6f).toFloat()
+    val insetVertical = GraceUIKitHelpers.dp(context, 8f).toFloat()
     val trackTop = insetVertical
     val trackHeight = (height - insetVertical * 2f).coerceAtLeast(1f)
-    val minThumbHeight = GraceUIKitHelpers.dp(context, 36f).toFloat().coerceAtMost(trackHeight * 0.5f)
+    val minThumbHeight = GraceUIKitHelpers.dp(context, 32f).toFloat().coerceAtMost(trackHeight * 0.45f)
     val thumbHeight = (trackHeight * (extent.toFloat() / range.toFloat())).coerceIn(minThumbHeight, trackHeight)
     val maxOffset = (range - extent).coerceAtLeast(1)
     val fraction = (offset.toFloat() / maxOffset.toFloat()).coerceIn(0f, 1f)
@@ -275,7 +307,7 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
     val radius = thumbWidth / 2f
 
     val baseColor = GraceUIKitHelpers.activePalette?.onSurfaceVariant ?: 0xFF888888.toInt()
-    scrollbarPaint.color = GraceUIKitHelpers.withAlpha(baseColor, 0.55f * scrollbarAlpha)
+    scrollbarPaint.color = GraceUIKitHelpers.withAlpha(baseColor, 0.38f * scrollbarAlpha)
     canvas.drawRoundRect(left, thumbTop, right, thumbTop + thumbHeight, radius, radius, scrollbarPaint)
   }
 }

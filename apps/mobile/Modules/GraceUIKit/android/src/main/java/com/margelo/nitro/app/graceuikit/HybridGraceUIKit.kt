@@ -25,17 +25,20 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
   private val activeSprings = LinkedHashMap<Int, Choreographer.FrameCallback>()
   @Volatile private var backGestureListener: Callback<(String, Double, String, Double) -> Unit>? = null
   private var registeredBackActivityRef: WeakReference<ComponentActivity>? = null
+  @Volatile private var backGestureInProgress: Boolean = false
   private val backCallback = object : OnBackPressedCallback(false) {
     private var initialTouchY: Float? = null
     private var lastSwipeEdge = "left"
 
     override fun handleOnBackStarted(backEvent: BackEventCompat) {
+      backGestureInProgress = true
       initialTouchY = backEvent.touchY
       lastSwipeEdge = if (backEvent.swipeEdge == BackEventCompat.EDGE_RIGHT) "right" else "left"
       backGestureListener?.callAndForget("start", 0.0, lastSwipeEdge, 0.0)
     }
 
     override fun handleOnBackProgressed(backEvent: BackEventCompat) {
+      backGestureInProgress = true
       lastSwipeEdge = if (backEvent.swipeEdge == BackEventCompat.EDGE_RIGHT) "right" else "left"
       val density = AndroidHost.context.resources.displayMetrics.density
       val offsetYDp = initialTouchY?.let { ((backEvent.touchY - it) / density).toDouble() } ?: 0.0
@@ -43,13 +46,17 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
     }
 
     override fun handleOnBackPressed() {
+      backGestureInProgress = false
       initialTouchY = null
       backGestureListener?.callAndForget("commit", 1.0, lastSwipeEdge, 0.0)
+      syncBackCallbackRegistration()
     }
 
     override fun handleOnBackCancelled() {
+      backGestureInProgress = false
       initialTouchY = null
       backGestureListener?.callAndForget("cancel", 0.0, lastSwipeEdge, 0.0)
+      syncBackCallbackRegistration()
     }
   }
 
@@ -63,7 +70,10 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
       registeredBackActivityRef = WeakReference(activity)
     }
     val enabled = backGestureListener != null
-    if (backCallback.isEnabled != enabled) backCallback.isEnabled = enabled
+    // Never toggle callback off mid-gesture on a prolonged hold; wait until commit/cancel settles.
+    if (!backGestureInProgress && backCallback.isEnabled != enabled) {
+      backCallback.isEnabled = enabled
+    }
   }
 
   override fun setAndroidNavigationStyle(configJson: String) {

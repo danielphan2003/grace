@@ -386,19 +386,28 @@ internal object GraceArtworkRenderer {
     }
   }
 
-  // Smooth separable 3-pass box blur on a 72x72 cover thumbnail for Haze backdrop.
+  // Smooth separable 3-pass box blur on a 96x96 cover thumbnail with subtle vibrancy lift
+  // so the glassy Now Playing backdrop preserves rich Symfonium-style artwork color depth.
   fun blurBitmapToPng(source: Bitmap): ByteArray {
-    val w = 72
-    val h = 72
+    val w = 96
+    val h = 96
     val scaled = Bitmap.createScaledBitmap(source, w, h, true)
     val pixels = IntArray(w * h)
     scaled.getPixels(pixels, 0, w, 0, 0, w, h)
     if (scaled !== source) scaled.recycle()
 
+    val hsv = FloatArray(3)
+    for (i in pixels.indices) {
+      Color.colorToHSV(pixels[i], hsv)
+      hsv[1] = (hsv[1] * 1.24f).coerceIn(0f, 1f)
+      hsv[2] = (hsv[2] * 1.06f).coerceIn(0f, 1f)
+      pixels[i] = Color.HSVToColor(0xFF, hsv)
+    }
+
     val temp = IntArray(w * h)
     repeat(3) {
-      boxBlurHorizontal(pixels, temp, w, h, 8)
-      boxBlurVertical(temp, pixels, w, h, 8)
+      boxBlurHorizontal(pixels, temp, w, h, 10)
+      boxBlurVertical(temp, pixels, w, h, 10)
     }
     val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     out.setPixels(pixels, 0, w, 0, 0, w, h)

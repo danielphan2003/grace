@@ -68,7 +68,10 @@ type SearchRowTypes = {
   };
 };
 
-export function SearchScreen(props: { readonly navigation: RootNavigationProp }) {
+export function SearchScreen(props: {
+  readonly navigation: RootNavigationProp;
+  readonly initialQuery?: string;
+}) {
   const store = getGraceStore();
   const state = useGraceState();
   const { sort } = useAppPrefs();
@@ -77,7 +80,8 @@ export function SearchScreen(props: { readonly navigation: RootNavigationProp })
   const keyboardInset = useKeyboardInset();
   const blurredCover = useActiveBlurredCover();
 
-  const [query, setQuery] = useState("");
+  const initialQuery = props.initialQuery?.trim() ?? "";
+  const [query, setQuery] = useState(initialQuery);
   const inputRef = useRef<TextInputRef | null>(null);
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -95,10 +99,15 @@ export function SearchScreen(props: { readonly navigation: RootNavigationProp })
     }, 240);
   };
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- focuses search pill once screen transitions in and clears pending debounce timer on unmount
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- focuses search pill once screen transitions in, triggers initial On-Demand lookup if seeded, and clears pending debounce timer on unmount
   useEffect(() => {
+    if (initialQuery.length >= 2) {
+      void store.searchOnDemand(initialQuery);
+    }
     const timer = setTimeout(() => {
-      inputRef.current?.focus();
+      if (initialQuery.length === 0) {
+        inputRef.current?.focus();
+      }
     }, 80);
     return () => {
       clearTimeout(timer);
@@ -107,7 +116,7 @@ export function SearchScreen(props: { readonly navigation: RootNavigationProp })
         searchDebounceRef.current = null;
       }
     };
-  }, []);
+  }, [initialQuery, store]);
 
   const trimmed = query.trim();
 
@@ -633,7 +642,7 @@ export function SearchScreen(props: { readonly navigation: RootNavigationProp })
           </View>
         </View>
 
-        <GraceListHost showScrollBar layout={{ flex: 1 }}>
+        <GraceListHost showScrollBar={items.length > 12} layout={{ flex: 1 }}>
           <List dataSource={dataSource} renderers={renderers} layout={{ flex: 1 }} />
         </GraceListHost>
       </View>

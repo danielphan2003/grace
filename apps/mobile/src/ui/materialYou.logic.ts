@@ -358,7 +358,7 @@ export function buildAndroidNavigationConfigJson(theme: GraceTheme): string {
   return JSON.stringify({
     dark: theme.dark,
     screenBg: theme.screen,
-    headerBg: theme.screen,
+    headerBg: theme.surfaceContainerLow,
     headerFg: theme.foreground,
     headerMuted: theme.muted,
     subtleBg: theme.surfaceContainerHigh,

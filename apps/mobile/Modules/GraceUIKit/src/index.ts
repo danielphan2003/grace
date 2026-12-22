@@ -13,6 +13,11 @@ export { M3LoadingIndicatorView } from "./M3LoadingIndicatorView.nitro";
 export { M3MiniProgressView } from "./M3MiniProgressView.nitro";
 export { M3WavyProgressView } from "./M3WavyProgressView.nitro";
 export { ModalScreen } from "./ModalScreen.nitro";
+export {
+  NavigationBarItems,
+  type GraceNavAction,
+  type GraceNavFilter,
+} from "./NavigationBarItems.nitro";
 export { PlayerNavBarView, type PlayerNavBarItemData } from "./PlayerNavBarView.nitro";
 export { SilentTapZoneView } from "./SilentTapZoneView.nitro";
 export { SwipeActionsView, type GraceSwipeAction } from "./SwipeActionsView.nitro";

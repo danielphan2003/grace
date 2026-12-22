@@ -22,13 +22,12 @@ import {
   useGraceState,
   useOfflineReconcileProgress,
 } from "../../state/graceStore.ts";
-import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { GraceListHost } from "../../ui/GraceListHost.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
-import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
 import { M3WavyProgress } from "../../ui/M3WavyProgress.tsx";
 import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
+import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
 import {
@@ -91,6 +90,10 @@ type LibraryListTypes = {
     readonly memory: MusicMemory;
     readonly themeKey: string;
   };
+  readonly searchCatalog: {
+    readonly query: string;
+    readonly themeKey: string;
+  };
   readonly empty: {
     readonly title: string;
     readonly subtitle: string;
@@ -110,6 +113,8 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
   const insets = useSafeAreaInsets();
   const windowSize = useWindowSize();
   const blurredCover = useActiveBlurredCover();
+  const [searchQuery, setSearchQuery] = useState("");
+  const trimmedSearch = searchQuery.trim();
 
   const authHeader = store.api.getAuthHeader();
   const activeTrackId = state.currentTrack?.id ?? null;
@@ -124,20 +129,26 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         pinnedTrackIds: state.pinnedTrackIds,
         filter,
         sort,
-        query: "",
+        query: trimmedSearch,
       }),
-    [state.tracks, state.favoriteIds, state.pinnedTrackIds, filter, sort],
+    [state.tracks, state.favoriteIds, state.pinnedTrackIds, filter, sort, trimmedSearch],
   );
 
   const visibleAlbums = useMemo(
-    () => (filter === "Albums" ? groupAlbums(state.tracks, "", sort) : []),
-    [filter, state.tracks, sort],
+    () => (filter === "Albums" ? groupAlbums(state.tracks, trimmedSearch, sort) : []),
+    [filter, state.tracks, trimmedSearch, sort],
   );
 
-  const visibleMemories = useMemo(
-    () => (filter === "Memories" ? state.memories : []),
-    [filter, state.memories],
-  );
+  const visibleMemories = useMemo(() => {
+    if (filter !== "Memories") return [];
+    if (trimmedSearch.length === 0) return state.memories;
+    const needle = trimmedSearch.toLowerCase();
+    return state.memories.filter((memory) =>
+      `${memory.recognizedTitle} ${memory.recognizedArtist} ${memory.placeLabel ?? ""} ${memory.note ?? ""}`
+        .toLowerCase()
+        .includes(needle),
+    );
+  }, [filter, state.memories, trimmedSearch]);
 
   const bottomSpacerHeight = state.currentTrack
     ? MINI_PLAYER_HEIGHT + Math.max(insets.bottom, 16) + 28
@@ -248,6 +259,14 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       }
     }
 
+    if (trimmedSearch.length >= 2) {
+      rows.push({
+        key: `search-catalog:${trimmedSearch}`,
+        type: "searchCatalog",
+        data: { query: trimmedSearch, themeKey },
+      });
+    }
+
     rows.push({
       key: "bottom-spacer",
       type: "spacer",
@@ -257,6 +276,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     return rows;
   }, [
     filter,
+    trimmedSearch,
     visibleAlbums,
     visibleMemories,
     visibleTracks,
@@ -294,6 +314,8 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           a.data.right === b.data.right &&
           a.data.themeKey === b.data.themeKey,
         memory: (a, b) => a.data.memory === b.data.memory && a.data.themeKey === b.data.themeKey,
+        searchCatalog: (a, b) =>
+          a.data.query === b.data.query && a.data.themeKey === b.data.themeKey,
         empty: (a, b) =>
           a.data.title === b.data.title &&
           a.data.subtitle === b.data.subtitle &&
@@ -498,6 +520,40 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         </View>
       );
     },
+    searchCatalog: ({ item }) => (
+      <View layout={{ paddingHorizontal: CONTENT_GUTTER, paddingTop: 6, paddingBottom: 8 }}>
+        <Pressable
+          onPress={() => {
+            triggerHaptic("selection");
+            props.navigation.navigate("Search", { initialQuery: item.data.query });
+          }}
+          layout={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 12,
+            paddingHorizontal: 14,
+            paddingVertical: 12,
+            minHeight: 54,
+          }}
+          style={{
+            background: theme.surfaceContainerHigh,
+            cornerRadius: 18,
+          }}
+        >
+          <MaterialIcon name="public" size={20} color={theme.primary} />
+          <Text
+            fontSize={14}
+            fontWeight="semibold"
+            color={theme.foreground}
+            numberOfLines={1}
+            layout={{ flex: 1 }}
+          >
+            {`Search On Demand for "${item.data.query}"`}
+          </Text>
+          <MaterialIcon name="chevron_right" size={20} color={theme.muted} />
+        </Pressable>
+      </View>
+    ),
     empty: ({ item }) => (
       <View
         layout={{
@@ -518,12 +574,13 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     spacer: ({ item }) => <View layout={{ height: item.data.height }} />,
   };
 
-  const sortMenuItems = useMemo(
+  const sortFilterItems = useMemo(
     () =>
       LIBRARY_SORTS.map((s) => ({
         id: s,
         title: s,
-        checked: s === sort,
+        group: "sort",
+        on: s === sort,
       })),
     [sort],
   );
@@ -538,117 +595,54 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
 
   return (
     <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
+      <NavigationBar
+        title="Library"
+        subtitle={state.syncStatus === "syncing" ? "Syncing..." : undefined}
+        search={{
+          placeholder: "Search library",
+          onChange: setSearchQuery,
+          onSubmit: (submitted) => {
+            const cleaned = submitted.trim();
+            if (cleaned.length > 0) {
+              triggerHaptic("selection");
+              props.navigation.navigate("Search", { initialQuery: cleaned });
+            }
+          },
+        }}
+        filters={{
+          title: "Sort library",
+          items: sortFilterItems,
+          onSelect: handleSortSelect,
+        }}
+        actions={[
+          {
+            id: "settings",
+            title: "Settings",
+            icon: "settings",
+            onPress: () => {
+              triggerHaptic("selection");
+              props.navigation.navigate("Settings");
+            },
+          },
+        ]}
+      />
+
       {blurredCover ? (
         <Image
           image={blurredCover}
           resizeMode="cover"
           isUserInteractionEnabled={false}
           layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-          style={{ opacity: theme.dark ? 0.09 : 0.06 }}
+          style={{ opacity: theme.dark ? 0.08 : 0.05 }}
         />
       ) : null}
 
       <View
         layout={{
           flex: 1,
-          paddingTop: Math.max(insets.top + 6, 14),
+          paddingTop: 10,
         }}
       >
-        <View
-          layout={{
-            flexDirection: "row",
-            alignItems: "center",
-            paddingLeft: CONTENT_GUTTER,
-            paddingRight: 8,
-            minHeight: 62,
-          }}
-        >
-          <Text
-            fontSize={narrow ? 28 : 32}
-            fontWeight="bold"
-            color={theme.foreground}
-            numberOfLines={1}
-            layout={{ flex: 1 }}
-          >
-            Library
-          </Text>
-
-          <View layout={{ flexDirection: "row", alignItems: "center", gap: 0 }}>
-            {narrow ? (
-              <ContextMenu
-                opensOnTap
-                menuGravity="end"
-                title="Sort library"
-                items={sortMenuItems}
-                onSelect={handleSortSelect}
-              >
-                <M3Button
-                  variant="icon"
-                  icon="sort"
-                  contentDescription={`Sort library (${sort})`}
-                  onPress={() => {}}
-                />
-              </ContextMenu>
-            ) : (
-              <ContextMenu
-                opensOnTap
-                menuGravity="end"
-                title="Sort library"
-                items={sortMenuItems}
-                onSelect={handleSortSelect}
-              >
-                <Pressable
-                  onPress={() => {}}
-                  layout={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    minHeight: 48,
-                    paddingHorizontal: 10,
-                    gap: 6,
-                  }}
-                  style={{ cornerRadius: 24 }}
-                >
-                  <MaterialIcon name="sort" size={22} color={theme.foreground} />
-                  <Text
-                    fontSize={14}
-                    fontWeight="semibold"
-                    color={theme.foreground}
-                    numberOfLines={1}
-                  >
-                    {sort}
-                  </Text>
-                </Pressable>
-              </ContextMenu>
-            )}
-            <M3Button
-              variant="icon"
-              icon="search"
-              contentDescription="Search"
-              onPress={() => {
-                triggerHaptic("selection");
-                props.navigation.navigate("Search");
-              }}
-            />
-            {state.syncStatus === "syncing" ? (
-              <View
-                layout={{ width: 40, height: 48, alignItems: "center", justifyContent: "center" }}
-              >
-                <M3LoadingIndicator size={22} contentDescription="Syncing library" />
-              </View>
-            ) : null}
-            <M3Button
-              variant="icon"
-              icon="settings"
-              contentDescription="Settings"
-              onPress={() => {
-                triggerHaptic("selection");
-                props.navigation.navigate("Settings");
-              }}
-            />
-          </View>
-        </View>
-
         <ScrollView
           showsHorizontalScrollIndicator={false}
           showsVerticalScrollIndicator={false}
@@ -785,7 +779,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           </View>
         ) : null}
 
-        <GraceListHost showScrollBar layout={{ flex: 1 }}>
+        <GraceListHost showScrollBar={listItems.length > 12} layout={{ flex: 1 }}>
           <List
             dataSource={dataSource}
             renderers={renderers}

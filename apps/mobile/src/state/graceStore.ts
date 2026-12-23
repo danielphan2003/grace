@@ -28,7 +28,6 @@ import {
   graceAudio,
   gracePlatform,
 } from "../platform/native.ts";
-import { setNativeRelayFetchConfigs } from "../platform/relayFetch.ts";
 import { coverArtHue, DEFAULT_GRACE_HUE } from "../ui/materialYou.logic.ts";
 import { useBlurredCoverLoader } from "../ui/RemoteImage.tsx";
 import type { GraceAppearancePref } from "../ui/theme.ts";
@@ -632,7 +631,6 @@ export function getGraceStore(): GraceClientStore {
     const json = JSON.stringify(relayConfigs);
     if (json === lastSyncedRelayJson) return;
     lastSyncedRelayJson = json;
-    setNativeRelayFetchConfigs(relayConfigs);
     gracePlatform().setRelayConfigs(json);
   };
   syncNativeRelayConfigs();

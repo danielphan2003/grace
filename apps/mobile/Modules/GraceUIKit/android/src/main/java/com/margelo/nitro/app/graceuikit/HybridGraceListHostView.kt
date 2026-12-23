@@ -171,8 +171,13 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
   }
 
   override fun onGlobalLayout() {
+    val current = scrollable
+    if (current != null && current.isAttachedToWindow) {
+      if (current.isVerticalScrollBarEnabled) refreshTheme()
+      return
+    }
     val child = findScrollable(this)
-    if (child !== scrollable) bind(child)
+    if (child !== current) bind(child)
     else if (child != null && child.isVerticalScrollBarEnabled) refreshTheme()
   }
 

@@ -10,6 +10,7 @@ import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.os.Build
 import androidx.core.graphics.PathParser
 import androidx.core.graphics.withSave
 import com.google.zxing.BarcodeFormat
@@ -322,10 +323,10 @@ internal object GraceArtworkRenderer {
     return bitmap
   }
 
-  fun renderGeneratedCoverPng(album: String, artist: String, title: String, sizePx: Int): ByteArray {
+  fun renderGeneratedCoverWebp(album: String, artist: String, title: String, sizePx: Int): ByteArray {
     val bmp = renderGeneratedCoverBitmap(album, artist, title, sizePx)
     return try {
-      encodePng(bmp)
+      encodeWebp(bmp, 88)
     } finally {
       bmp.recycle()
     }
@@ -388,7 +389,7 @@ internal object GraceArtworkRenderer {
 
   // Smooth separable 3-pass box blur on a 96x96 cover thumbnail with subtle vibrancy lift
   // so the glassy Now Playing backdrop preserves rich Symfonium-style artwork color depth.
-  fun blurBitmapToPng(source: Bitmap): ByteArray {
+  fun blurBitmapToWebp(source: Bitmap): ByteArray {
     val w = 96
     val h = 96
     val scaled = Bitmap.createScaledBitmap(source, w, h, true)
@@ -412,7 +413,7 @@ internal object GraceArtworkRenderer {
     val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     out.setPixels(pixels, 0, w, 0, 0, w, h)
     return try {
-      encodePng(out)
+      encodeWebp(out, 86)
     } finally {
       out.recycle()
     }
@@ -468,6 +469,17 @@ internal object GraceArtworkRenderer {
   private fun encodePng(bitmap: Bitmap): ByteArray {
     val stream = ByteArrayOutputStream()
     bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+    return stream.toByteArray()
+  }
+
+  private fun encodeWebp(bitmap: Bitmap, quality: Int): ByteArray {
+    val stream = ByteArrayOutputStream()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, quality, stream)
+    } else {
+      @Suppress("DEPRECATION")
+      bitmap.compress(Bitmap.CompressFormat.WEBP, quality, stream)
+    }
     return stream.toByteArray()
   }
 }

@@ -169,6 +169,7 @@ export {
   encryptRelayFrame,
   generateRelayKey,
   hmacSha256,
+  registerNativeAesGcmBackend,
   RELAY_FRAME_MIN_BYTES,
   RELAY_FRAME_VERSION,
   RELAY_NONCE_BYTES,
@@ -177,6 +178,7 @@ export {
   utf8Decode,
   utf8Encode,
   type LengthPrefixedDecoder,
+  type NativeAesGcmBackend,
   type RelayDerivedKeys,
 } from "./relayCrypto.ts";
 export {

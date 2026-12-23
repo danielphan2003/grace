@@ -3,7 +3,6 @@ import { useEffect, useState } from "react";
 import { Image, View, type ViewProps } from "nitro-ui-renderer";
 import { ImageLoader, type Image as NativeImage } from "nitro-ui-renderer/hybrids";
 import { gracePlatform } from "../platform/native.ts";
-import { fetchRemoteArrayBuffer } from "../platform/relayFetch.ts";
 import { RefCountedLoaderPool } from "./imageLoaderPool.ts";
 
 const remoteLoaderPool = new RefCountedLoaderPool<ImageLoader>({ maxIdle: 120 });
@@ -162,7 +161,7 @@ export function RemoteImage({
             if (targetUrl.startsWith("file://")) {
               return await gracePlatform().readLocalCover(targetUrl);
             }
-            return await fetchRemoteArrayBuffer(targetUrl, authHeader);
+            return await gracePlatform().fetchCoverBytes(targetUrl, authHeader ?? "");
           } catch (error) {
             setFailedUrl(targetUrl);
             throw error;

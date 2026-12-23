@@ -1,5 +1,6 @@
 // Must load first: installs Nitro UI runtime globals (`fetch`, timers, `WebSocket`) and `crypto`.
 import "nitro-ui-runtime";
+import { registerNativeAesGcmBackend } from "@grace/client-runtime";
 import { gracePlatform } from "./native.ts";
 
 export const platformFetch: typeof globalThis.fetch = globalThis.fetch;
@@ -12,6 +13,40 @@ globalThis.clearTimeout = ((id?: Parameters<typeof clearTimeout>[0]) => {
 globalThis.clearInterval = ((id?: Parameters<typeof clearInterval>[0]) => {
   if (id !== undefined && id !== null) nitroClearInterval(id);
 }) as typeof clearInterval;
+
+function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer;
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+registerNativeAesGcmBackend({
+  encrypt: (key, nonce, plaintext, aad) =>
+    new Uint8Array(
+      gracePlatform().aesGcmEncrypt(
+        toOwnedArrayBuffer(key),
+        toOwnedArrayBuffer(nonce),
+        toOwnedArrayBuffer(plaintext),
+        toOwnedArrayBuffer(aad),
+      ),
+    ),
+  decrypt: (key, nonce, ciphertextWithTag, aad) =>
+    new Uint8Array(
+      gracePlatform().aesGcmDecrypt(
+        toOwnedArrayBuffer(key),
+        toOwnedArrayBuffer(nonce),
+        toOwnedArrayBuffer(ciphertextWithTag),
+        toOwnedArrayBuffer(aad),
+      ),
+    ),
+});
 
 function getRandomValues<T extends ArrayBufferView | null>(array: T): T {
   if (array === null) return array;

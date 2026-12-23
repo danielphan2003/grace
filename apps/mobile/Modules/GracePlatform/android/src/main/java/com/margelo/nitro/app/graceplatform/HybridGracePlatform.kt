@@ -23,11 +23,15 @@ import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -45,6 +49,15 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   private val downloadExecutor = Executors.newFixedThreadPool(4) { runnable ->
     Thread(runnable, "grace-offline-dl").apply { isDaemon = true }
   }
+  private val artworkExecutor = Executors.newFixedThreadPool(4) { runnable ->
+    Thread(runnable, "grace-artwork").apply { isDaemon = true }
+  }
+  private val kvWriteExecutor = Executors.newSingleThreadExecutor { runnable ->
+    Thread(runnable, "grace-kv-io").apply { isDaemon = true }
+  }
+  private val inFlightCoverLoads = ConcurrentHashMap<String, CompletableFuture<ByteArray?>>()
+  private val coverCacheWrites = AtomicInteger(0)
+  private var cachedPinIndex: MutableMap<String, String>? = null
   private val baseDownloadHttp = OkHttpClient.Builder()
     .connectTimeout(15, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
@@ -72,31 +85,36 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   private fun localCoversDir(): File =
     File(context().cacheDir, "local_covers").apply { mkdirs() }
 
-  private fun hashedBaseName(trackId: String): String {
-    val digest = MessageDigest.getInstance("SHA-256").digest(trackId.toByteArray(Charsets.UTF_8))
-    return digest.joinToString("") { "%02x".format(it) }.take(32)
-  }
+  private fun coverCacheDir(): File =
+    File(context().cacheDir, "cover_bytes").apply { mkdirs() }
+
+  private fun hashedBaseName(trackId: String): String = nitroHashedBaseName(trackId)
 
   private fun hashedFileName(trackId: String): String = "${hashedBaseName(trackId)}.audio"
 
   @Synchronized
   private fun readPinIndex(): MutableMap<String, String> {
-    val raw = prefs().getString(KEY_PIN_INDEX, null) ?: return mutableMapOf()
+    cachedPinIndex?.let { return it }
+    val raw = prefs().getString(KEY_PIN_INDEX, null)
     val out = mutableMapOf<String, String>()
-    runCatching {
-      val obj = JSONObject(raw)
-      val keys = obj.keys()
-      while (keys.hasNext()) {
-        val k = keys.next()
-        val v = obj.optString(k, "")
-        if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+    if (raw != null) {
+      runCatching {
+        val obj = JSONObject(raw)
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+          val k = keys.next()
+          val v = obj.optString(k, "")
+          if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+        }
       }
     }
+    cachedPinIndex = out
     return out
   }
 
   @Synchronized
   private fun writePinIndex(map: Map<String, String>) {
+    cachedPinIndex = HashMap(map)
     val obj = JSONObject()
     for ((k, v) in map) obj.put(k, v)
     prefs().edit().putString(KEY_PIN_INDEX, obj.toString()).apply()
@@ -110,15 +128,91 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     return result
   }
 
+  private fun arrayBufferToBytes(buf: ArrayBuffer): ByteArray {
+    val len = buf.size
+    if (len <= 0) return ByteArray(0)
+    val bb = buf.getBuffer(false)
+    val out = ByteArray(len)
+    bb.get(out)
+    return out
+  }
+
   override fun randomBytes(length: Double): ArrayBuffer {
     val bytes = ByteArray(length.toInt().coerceAtLeast(0))
     random.nextBytes(bytes)
     return ArrayBuffer.copy(ByteBuffer.wrap(bytes))
   }
 
+  override fun aesGcmEncrypt(
+    key: ArrayBuffer,
+    nonce: ArrayBuffer,
+    plaintext: ArrayBuffer,
+    aad: ArrayBuffer,
+  ): ArrayBuffer {
+    val keyBytes = arrayBufferToBytes(key)
+    val nonceBytes = arrayBufferToBytes(nonce)
+    val plainBytes = arrayBufferToBytes(plaintext)
+    val aadBytes = arrayBufferToBytes(aad)
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(
+      Cipher.ENCRYPT_MODE,
+      SecretKeySpec(keyBytes, "AES"),
+      GCMParameterSpec(128, nonceBytes),
+    )
+    if (aadBytes.isNotEmpty()) cipher.updateAAD(aadBytes)
+    val sealed = cipher.doFinal(plainBytes)
+    return ArrayBuffer.copy(ByteBuffer.wrap(sealed))
+  }
+
+  override fun aesGcmDecrypt(
+    key: ArrayBuffer,
+    nonce: ArrayBuffer,
+    ciphertextWithTag: ArrayBuffer,
+    aad: ArrayBuffer,
+  ): ArrayBuffer {
+    val keyBytes = arrayBufferToBytes(key)
+    val nonceBytes = arrayBufferToBytes(nonce)
+    val cipherBytes = arrayBufferToBytes(ciphertextWithTag)
+    val aadBytes = arrayBufferToBytes(aad)
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(
+      Cipher.DECRYPT_MODE,
+      SecretKeySpec(keyBytes, "AES"),
+      GCMParameterSpec(128, nonceBytes),
+    )
+    if (aadBytes.isNotEmpty()) cipher.updateAAD(aadBytes)
+    val plain = cipher.doFinal(cipherBytes)
+    return ArrayBuffer.copy(ByteBuffer.wrap(plain))
+  }
+
+  private fun enqueueKvBlobWrite(ctx: Context, key: String, value: String) {
+    kvWriteExecutor.execute {
+      if (kvBlobCache[key] != value) return@execute
+      val target = kvBlobFile(ctx, key)
+      val tmp = File(target.parentFile, "${target.name}.${System.nanoTime()}.part")
+      try {
+        tmp.writeText(value, Charsets.UTF_8)
+        if (target.exists()) target.delete()
+        tmp.renameTo(target)
+      } catch (_: Throwable) {
+        // Ignore transient write errors; latest value stays live in kvBlobCache.
+      } finally {
+        if (tmp.exists()) tmp.delete()
+      }
+    }
+  }
+
+  private fun enqueueKvBlobDelete(ctx: Context, key: String) {
+    kvWriteExecutor.execute {
+      if (kvBlobCache[key] != KV_ABSENT) return@execute
+      runCatching { kvBlobFile(ctx, key).delete() }
+    }
+  }
+
   override fun getItem(key: String): String? {
+    val ctx = context()
     if (key == KEY_CONNECTION) {
-      migrateLegacyComposeSessionIfNeeded(context())
+      migrateLegacyComposeSessionIfNeeded(ctx)
     }
     if (
       key == KEY_PIN_REVISIONS ||
@@ -127,17 +221,60 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       key == KEY_APPEARANCE ||
       key == KEY_CELLULAR_LOSSLESS
     ) {
-      migrateLegacyComposeOfflineIfNeeded(context())
+      migrateLegacyComposeOfflineIfNeeded(ctx)
     }
-    return prefs().getString(key, null)
+    val cached = kvBlobCache[key]
+    if (cached != null) {
+      if (cached !== KV_ABSENT) return cached
+      return prefs().getString(key, null)
+    }
+    val blobFile = kvBlobFile(ctx, key)
+    if (blobFile.isFile) {
+      val fromFile = runCatching { blobFile.readText(Charsets.UTF_8) }.getOrNull()
+      if (fromFile != null) {
+        kvBlobCache[key] = fromFile
+        return fromFile
+      }
+    }
+    val fromPrefs = prefs().getString(key, null)
+    if (fromPrefs != null && fromPrefs.length >= KV_BLOB_THRESHOLD) {
+      kvBlobCache[key] = fromPrefs
+      enqueueKvBlobWrite(ctx, key, fromPrefs)
+      prefs().edit().remove(key).apply()
+      return fromPrefs
+    }
+    kvBlobCache[key] = KV_ABSENT
+    return fromPrefs
   }
 
   override fun setItem(key: String, value: String) {
+    val ctx = context()
+    if (value.length >= KV_BLOB_THRESHOLD) {
+      kvBlobCache[key] = value
+      enqueueKvBlobWrite(ctx, key, value)
+      val p = prefs()
+      if (p.contains(key)) {
+        p.edit().remove(key).apply()
+      }
+      return
+    }
+    val prev = kvBlobCache.put(key, KV_ABSENT)
+    if (prev != null && prev !== KV_ABSENT) {
+      enqueueKvBlobDelete(ctx, key)
+    }
     prefs().edit().putString(key, value).apply()
   }
 
   override fun removeItem(key: String) {
-    prefs().edit().remove(key).apply()
+    val ctx = context()
+    val prev = kvBlobCache.put(key, KV_ABSENT)
+    if (prev == null || prev !== KV_ABSENT) {
+      enqueueKvBlobDelete(ctx, key)
+    }
+    val p = prefs()
+    if (p.contains(key)) {
+      p.edit().remove(key).apply()
+    }
   }
 
   override fun listPinnedTrackIds(): Array<String> {
@@ -162,8 +299,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   }
 
   override fun getLocalAudioUri(trackId: String): String? {
-    val index = readPinIndex()
-    val fileName = index[trackId] ?: hashedFileName(trackId)
+    val fileName = synchronized(this) { readPinIndex()[trackId] } ?: hashedFileName(trackId)
     val file = File(offlineDir(), fileName)
     return if (file.isFile && file.length() > 0L) "file://${file.absolutePath}" else null
   }
@@ -291,6 +427,37 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     return runCatching { cm.isActiveNetworkMetered }.getOrDefault(false)
   }
 
+  private fun writeCoverCacheFile(target: File, bytes: ByteArray) {
+    val dir = target.parentFile ?: return
+    val tmp = File(dir, "${target.name}.${random.nextLong().toULong().toString(16)}.part")
+    try {
+      tmp.writeBytes(bytes)
+      if (target.exists()) target.delete()
+      tmp.renameTo(target)
+    } catch (_: Throwable) {
+      // Ignore cache write failures; fetched bytes are still returned to caller.
+    } finally {
+      if (tmp.exists()) tmp.delete()
+    }
+    if (coverCacheWrites.incrementAndGet() % 32 == 0) {
+      val cacheDir = coverCacheDir()
+      kvWriteExecutor.execute { trimCoverCache(cacheDir) }
+    }
+  }
+
+  private fun trimCoverCache(cacheDir: File) {
+    val files = cacheDir.listFiles { f -> f.isFile && f.name.endsWith(".img") } ?: return
+    var total = 0L
+    for (f in files) total += f.length()
+    if (total <= COVER_CACHE_MAX_BYTES) return
+    files.sortBy { it.lastModified() }
+    for (f in files) {
+      if (total <= COVER_CACHE_TRIM_TARGET_BYTES) break
+      val len = f.length()
+      if (f.delete()) total -= len
+    }
+  }
+
   private fun loadImageBytes(url: String, authHeader: String): ByteArray? {
     if (url.isBlank()) return null
     if (url.startsWith("file://")) {
@@ -298,18 +465,55 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       val file = File(path)
       return if (file.isFile && file.length() > 0L) runCatching { file.readBytes() }.getOrNull() else null
     }
-    val reqBuilder = Request.Builder().url(url)
-    if (authHeader.isNotBlank()) reqBuilder.header("Authorization", authHeader)
-    return runCatching {
-      http.newCall(reqBuilder.build()).execute().use { res ->
-        if (res.isSuccessful) res.body?.bytes() else null
+    val cacheFile = File(coverCacheDir(), "${hashedBaseName(url)}.img")
+    if (cacheFile.isFile && cacheFile.length() > 0L) {
+      val cachedBytes = runCatching { cacheFile.readBytes() }.getOrNull()
+      if (cachedBytes != null && cachedBytes.isNotEmpty()) {
+        val now = System.currentTimeMillis()
+        if (now - cacheFile.lastModified() > 60_000L) {
+          runCatching { cacheFile.setLastModified(now) }
+        }
+        return cachedBytes
       }
-    }.getOrNull()
+    }
+    val created = CompletableFuture<ByteArray?>()
+    val existing = inFlightCoverLoads.putIfAbsent(url, created)
+    if (existing != null) {
+      return runCatching { existing.get() }.getOrNull()
+    }
+    return try {
+      val reqBuilder = Request.Builder()
+        .url(url)
+        .header("Accept", IMAGE_ACCEPT_HEADER)
+      if (authHeader.isNotBlank()) reqBuilder.header("Authorization", authHeader)
+      val bytes = runCatching {
+        http.newCall(reqBuilder.build()).execute().use { res ->
+          if (res.isSuccessful) res.body?.bytes()?.takeIf { it.isNotEmpty() } else null
+        }
+      }.getOrNull()
+      if (bytes != null && bytes.size <= MAX_CACHED_COVER_BYTES) {
+        writeCoverCacheFile(cacheFile, bytes)
+      }
+      created.complete(bytes)
+      bytes
+    } catch (_: Throwable) {
+      created.complete(null)
+      null
+    } finally {
+      inFlightCoverLoads.remove(url, created)
+    }
   }
 
+  override fun fetchCoverBytes(url: String, authHeader: String): Promise<ArrayBuffer> =
+    Promise.parallel(artworkExecutor) {
+      val bytes = loadImageBytes(url, authHeader)
+        ?: throw RuntimeException("Image request failed")
+      ArrayBuffer.copy(ByteBuffer.wrap(bytes))
+    }
+
   override fun extractImageHue(url: String, authHeader: String): Promise<Double> =
-    Promise.async {
-      val bytes = loadImageBytes(url, authHeader) ?: return@async -1.0
+    Promise.parallel(artworkExecutor) {
+      val bytes = loadImageBytes(url, authHeader) ?: return@parallel -1.0
       val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
       BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
       var sampleSize = 1
@@ -320,7 +524,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       var bmp: Bitmap? = null
       var scaled: Bitmap? = null
       try {
-        bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return@async -1.0
+        bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return@parallel -1.0
         scaled = Bitmap.createScaledBitmap(bmp, 32, 32, true)
         val hsv = FloatArray(3)
         var sinSum = 0.0
@@ -341,7 +545,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
             weightSum += weight
           }
         }
-        if (weightSum <= 0.0) return@async -1.0
+        if (weightSum <= 0.0) return@parallel -1.0
         var deg = Math.toDegrees(kotlin.math.atan2(sinSum, cosSum))
         if (deg < 0) deg += 360.0
         deg
@@ -356,10 +560,11 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     artist: String,
     title: String,
     sizePx: Double,
-  ): ArrayBuffer {
-    val bytes = GraceArtworkRenderer.renderGeneratedCoverPng(album, artist, title, sizePx.toInt())
-    return ArrayBuffer.copy(ByteBuffer.wrap(bytes))
-  }
+  ): Promise<ArrayBuffer> =
+    Promise.parallel(artworkExecutor) {
+      val bytes = GraceArtworkRenderer.renderGeneratedCoverWebp(album, artist, title, sizePx.toInt())
+      ArrayBuffer.copy(ByteBuffer.wrap(bytes))
+    }
 
   override fun renderBrandMark(sizePx: Double): ArrayBuffer {
     val bytes = GraceArtworkRenderer.renderBrandMarkPng(sizePx.toInt())
@@ -373,7 +578,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     artist: String,
     title: String,
   ): Promise<ArrayBuffer> =
-    Promise.async {
+    Promise.parallel(artworkExecutor) {
       var bmp: Bitmap? = null
       try {
         if (url.isNotBlank()) {
@@ -394,7 +599,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
         }
         val source = bmp ?: GraceArtworkRenderer.renderGeneratedCoverBitmap(album, artist, title, 128)
         try {
-          val blurred = GraceArtworkRenderer.blurBitmapToPng(source)
+          val blurred = GraceArtworkRenderer.blurBitmapToWebp(source)
           ArrayBuffer.copy(ByteBuffer.wrap(blurred))
         } finally {
           if (source !== bmp) source.recycle()
@@ -535,14 +740,47 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     }
   }
 
+  private fun loadLocalScanCache(ctx: Context): Map<String, JSONObject> {
+    val file = File(ctx.filesDir, LOCAL_SCAN_CACHE_FILE)
+    if (!file.isFile || file.length() == 0L) return emptyMap()
+    val out = HashMap<String, JSONObject>()
+    runCatching {
+      val arr = JSONArray(file.readText(Charsets.UTF_8))
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val uri = obj.optString("audioUri", "")
+        if (uri.isNotEmpty()) out[uri] = obj
+      }
+    }
+    return out
+  }
+
+  private fun saveLocalScanCache(ctx: Context, items: JSONArray) {
+    val target = File(ctx.filesDir, LOCAL_SCAN_CACHE_FILE)
+    val tmp = File(ctx.filesDir, "$LOCAL_SCAN_CACHE_FILE.${System.nanoTime()}.part")
+    try {
+      tmp.writeText(items.toString(), Charsets.UTF_8)
+      if (target.exists()) target.delete()
+      tmp.renameTo(target)
+    } catch (_: Throwable) {
+      // Ignore scan cache write errors.
+    } finally {
+      if (tmp.exists()) tmp.delete()
+    }
+  }
+
   override fun scanLocalAudioFolders(): Promise<String> =
     Promise.parallel {
       val ctx = context()
       val resolver = ctx.contentResolver
       val folders = readLocalAudioFolders(ctx)
       val out = JSONArray()
-      if (folders.isEmpty()) return@parallel out.toString()
+      if (folders.isEmpty()) {
+        saveLocalScanCache(ctx, out)
+        return@parallel out.toString()
+      }
 
+      val previousByUri = loadLocalScanCache(ctx)
       val seenIds = HashSet<String>()
       val projection = arrayOf(
         DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -599,6 +837,28 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
                   0L
                 }
                 val updatedAtMs = if (lastModified > 0L) lastModified else System.currentTimeMillis()
+
+                // Reuse cached metadata when file fingerprint (sizeBytes, lastModified) is unchanged.
+                val cached = if (lastModified > 0L) previousByUri[docUriStr] else null
+                if (
+                  cached != null &&
+                  cached.optString("id", "") == trackId &&
+                  cached.optLong("sizeBytes", -1L) == sizeBytes &&
+                  cached.optLong("updatedAtMs", -1L) == lastModified &&
+                  cached.optString("codec", "") == codec
+                ) {
+                  val cachedCoverUri = cached.optString("coverUri", "")
+                  val coverValid = if (cachedCoverUri.startsWith("file://")) {
+                    val coverPath = Uri.parse(cachedCoverUri).path
+                    coverPath != null && File(coverPath).let { it.isFile && it.length() > 0L }
+                  } else {
+                    true
+                  }
+                  if (coverValid) {
+                    out.put(cached)
+                    continue
+                  }
+                }
 
                 var title = ""
                 var artist = ""
@@ -657,6 +917,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
           }
         }
       }
+      saveLocalScanCache(ctx, out)
       out.toString()
     }
 
@@ -671,7 +932,15 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val KEY_LEGACY_MIGRATED = "__grace_legacy_compose_migrated_v1"
     private const val KEY_LEGACY_OFFLINE_MIGRATED = "__grace_legacy_compose_offline_migrated_v1"
     private const val KEY_LOCAL_AUDIO_FOLDERS = "__grace_local_audio_folders_v1"
+    private const val LOCAL_SCAN_CACHE_FILE = "local_scan_cache_v1.json"
+    private const val IMAGE_ACCEPT_HEADER = "image/webp, image/jpeg"
+    private const val KV_BLOB_THRESHOLD = 4096
+    private const val KV_ABSENT = "\u0000__GRACE_KV_ABSENT__"
+    private const val COVER_CACHE_MAX_BYTES = 64L shl 20
+    private const val COVER_CACHE_TRIM_TARGET_BYTES = 48L shl 20
+    private const val MAX_CACHED_COVER_BYTES = 8 shl 20
     private const val REQUEST_PICK_LOCAL_AUDIO_FOLDER = 4102
+    private val kvBlobCache = ConcurrentHashMap<String, String>()
     private val legacyMigrationLock = Any()
     private val folderListLock = Any()
     private val folderPickLock = Any()
@@ -686,6 +955,29 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     @Volatile private var pendingFolderPick: Promise<String>? = null
 
     override fun constructor(): HybridGracePlatform = HybridGracePlatform()
+
+    private fun kvBlobsDir(ctx: Context): File =
+      File(ctx.filesDir, "kv_blobs").apply { mkdirs() }
+
+    private fun kvBlobFile(ctx: Context, key: String): File =
+      File(kvBlobsDir(ctx), "${nitroHashedBaseName(key)}.val")
+
+    internal fun readKvItem(ctx: Context, key: String): String? {
+      val cached = kvBlobCache[key]
+      if (cached != null) {
+        if (cached !== KV_ABSENT) return cached
+        return ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE).getString(key, null)
+      }
+      val blobFile = kvBlobFile(ctx, key)
+      if (blobFile.isFile) {
+        val fromFile = runCatching { blobFile.readText(Charsets.UTF_8) }.getOrNull()
+        if (fromFile != null) {
+          kvBlobCache[key] = fromFile
+          return fromFile
+        }
+      }
+      return ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE).getString(key, null)
+    }
 
     private fun legacyComposeDigest(value: String): String {
       val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))

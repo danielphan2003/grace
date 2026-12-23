@@ -122,8 +122,7 @@ object RelayE2eeRegistry {
     if (initialized || context == null) return
     synchronized(loadLock) {
       if (initialized) return
-      val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .getString(ENVIRONMENTS_KEY, null)
+      val raw = HybridGracePlatform.readKvItem(context, ENVIRONMENTS_KEY)
       if (!raw.isNullOrBlank()) {
         val next = HashMap<String, DerivedRelayConfig>()
         runCatching {

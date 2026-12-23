@@ -7,6 +7,18 @@ export declare class GracePlatform extends HybridObject {
   public constructor();
 
   randomBytes(length: number): ArrayBuffer;
+  aesGcmEncrypt(
+    key: ArrayBuffer,
+    nonce: ArrayBuffer,
+    plaintext: ArrayBuffer,
+    aad: ArrayBuffer,
+  ): ArrayBuffer;
+  aesGcmDecrypt(
+    key: ArrayBuffer,
+    nonce: ArrayBuffer,
+    ciphertextWithTag: ArrayBuffer,
+    aad: ArrayBuffer,
+  ): ArrayBuffer;
   getItem(key: string): string | undefined;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
@@ -19,12 +31,18 @@ export declare class GracePlatform extends HybridObject {
   getLocalCoverUri(trackId: string): string | undefined;
   pinCover(trackId: string, url: string, authHeader: string): Promise<string>;
   readLocalCover(uri: string): Promise<ArrayBuffer>;
+  fetchCoverBytes(url: string, authHeader: string): Promise<ArrayBuffer>;
   getLocalLyrics(trackId: string): string | undefined;
   saveLocalLyrics(trackId: string, json: string): void;
   isNetworkMetered(): boolean;
 
   extractImageHue(url: string, authHeader: string): Promise<number>;
-  renderGeneratedCover(album: string, artist: string, title: string, sizePx: number): ArrayBuffer;
+  renderGeneratedCover(
+    album: string,
+    artist: string,
+    title: string,
+    sizePx: number,
+  ): Promise<ArrayBuffer>;
   renderBrandMark(sizePx: number): ArrayBuffer;
   renderBlurredCover(
     url: string,

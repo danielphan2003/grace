@@ -90,14 +90,13 @@ private class ContextMenuHostView(context: Context) : NitroViewGroup(context) {
     set(value) {
       if (field == value) return
       field = value
-      handler.removeCallbacks(triggerLongPress)
+      mainHandler.removeCallbacks(triggerLongPress)
       longPressed = false
       movedBeyondSlop = false
     }
   var onLongPress: (() -> Boolean)? = null
   var onTap: (() -> Boolean)? = null
 
-  private val handler = Handler(Looper.getMainLooper())
   private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
   private val longPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
   private var downX = 0f
@@ -172,21 +171,21 @@ private class ContextMenuHostView(context: Context) : NitroViewGroup(context) {
         longPressed = false
         downX = event.x
         downY = event.y
-        handler.removeCallbacks(triggerLongPress)
+        mainHandler.removeCallbacks(triggerLongPress)
         if (!isInSystemGestureEdge(event)) {
-          handler.postDelayed(triggerLongPress, longPressTimeout)
+          mainHandler.postDelayed(triggerLongPress, longPressTimeout)
         }
       }
       MotionEvent.ACTION_MOVE -> {
         if (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop) {
-          handler.removeCallbacks(triggerLongPress)
+          mainHandler.removeCallbacks(triggerLongPress)
         }
       }
       MotionEvent.ACTION_POINTER_DOWN -> {
-        handler.removeCallbacks(triggerLongPress)
+        mainHandler.removeCallbacks(triggerLongPress)
       }
       MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-        handler.removeCallbacks(triggerLongPress)
+        mainHandler.removeCallbacks(triggerLongPress)
         if (longPressed) {
           longPressed = false
           return true
@@ -198,13 +197,17 @@ private class ContextMenuHostView(context: Context) : NitroViewGroup(context) {
 
   override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
     if (!hasWindowFocus) {
-      handler.removeCallbacks(triggerLongPress)
+      mainHandler.removeCallbacks(triggerLongPress)
     }
     super.onWindowFocusChanged(hasWindowFocus)
   }
 
   override fun onDetachedFromWindow() {
-    handler.removeCallbacks(triggerLongPress)
+    mainHandler.removeCallbacks(triggerLongPress)
     super.onDetachedFromWindow()
+  }
+
+  private companion object {
+    val mainHandler = Handler(Looper.getMainLooper())
   }
 }

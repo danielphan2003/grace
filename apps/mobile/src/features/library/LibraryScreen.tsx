@@ -1,4 +1,5 @@
 import { useLayoutEffect, useMemo, useState } from "react";
+import { filterTracksByEnvironment } from "@grace/client-runtime";
 import type { MusicMemory, Track } from "@grace/contracts";
 import {
   Image,
@@ -18,6 +19,7 @@ import {
   LIBRARY_FILTERS,
   LIBRARY_SORTS,
   type LibraryFilter,
+  pickAndScanLocalAudioFolder,
   useActiveBlurredCover,
   useGraceState,
   useOfflineReconcileProgress,
@@ -44,6 +46,8 @@ import {
   type AlbumSummary,
   chunkPairs,
   filterAndSortTracks,
+  filterMemoriesByEnvironment,
+  getFilterableEnvironments,
   groupAlbums,
 } from "./libraryList.logic.ts";
 import { TrackRow } from "./TrackRow.tsx";
@@ -79,6 +83,7 @@ type LibraryListTypes = {
     readonly isFavorite: boolean;
     readonly isPinned: boolean;
     readonly isPinning: boolean;
+    readonly isUnavailable: boolean;
     readonly themeKey: string;
   };
   readonly albumPair: {
@@ -97,6 +102,7 @@ type LibraryListTypes = {
   readonly empty: {
     readonly title: string;
     readonly subtitle: string;
+    readonly showOnboardingActions?: boolean;
     readonly themeKey: string;
   };
   readonly spacer: {
@@ -116,10 +122,21 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
   const [searchQuery, setSearchQuery] = useState("");
   const trimmedSearch = searchQuery.trim();
 
-  const authHeader = store.api.getAuthHeader();
   const activeTrackId = state.currentTrack?.id ?? null;
   const narrow = windowSize.width < 385;
-  const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${theme.secondaryContainer}:${authHeader ?? ""}`;
+  const envStateKey = state.environments.map((e) => `${e.id}:${e.status}`).join(",");
+  const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${theme.secondaryContainer}:${envStateKey}`;
+
+  const filterableEnvs = useMemo(
+    () => getFilterableEnvironments(state.environments),
+    [state.environments],
+  );
+  const showEnvPills = filterableEnvs.length > 1;
+  const activeEnvFilter =
+    state.environmentFilter !== "all" &&
+    filterableEnvs.some((env) => env.id === state.environmentFilter)
+      ? state.environmentFilter
+      : "all";
 
   const visibleTracks = useMemo(
     () =>
@@ -130,25 +147,39 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         filter,
         sort,
         query: trimmedSearch,
+        environmentFilter: activeEnvFilter,
+        trackEnvironments: state.trackEnvironments,
       }),
-    [state.tracks, state.favoriteIds, state.pinnedTrackIds, filter, sort, trimmedSearch],
+    [
+      state.tracks,
+      state.favoriteIds,
+      state.pinnedTrackIds,
+      filter,
+      sort,
+      trimmedSearch,
+      activeEnvFilter,
+      state.trackEnvironments,
+    ],
   );
 
-  const visibleAlbums = useMemo(
-    () => (filter === "Albums" ? groupAlbums(state.tracks, trimmedSearch, sort) : []),
-    [filter, state.tracks, trimmedSearch, sort],
-  );
+  const visibleAlbums = useMemo(() => {
+    if (filter !== "Albums") return [];
+    const envTracks =
+      activeEnvFilter === "all"
+        ? state.tracks
+        : filterTracksByEnvironment(state.tracks, state.trackEnvironments, activeEnvFilter);
+    return groupAlbums(envTracks, trimmedSearch, sort);
+  }, [filter, state.tracks, state.trackEnvironments, activeEnvFilter, trimmedSearch, sort]);
 
   const visibleMemories = useMemo(() => {
     if (filter !== "Memories") return [];
-    if (trimmedSearch.length === 0) return state.memories;
-    const needle = trimmedSearch.toLowerCase();
-    return state.memories.filter((memory) =>
-      `${memory.recognizedTitle} ${memory.recognizedArtist} ${memory.placeLabel ?? ""} ${memory.note ?? ""}`
-        .toLowerCase()
-        .includes(needle),
+    return filterMemoriesByEnvironment(
+      state.memories,
+      activeEnvFilter,
+      state.trackEnvironments,
+      trimmedSearch,
     );
-  }, [filter, state.memories, trimmedSearch]);
+  }, [filter, state.memories, activeEnvFilter, state.trackEnvironments, trimmedSearch]);
 
   const bottomSpacerHeight = state.currentTrack
     ? MINI_PLAYER_HEIGHT + Math.max(insets.bottom, 16) + 28
@@ -205,22 +236,26 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       }
     } else {
       if (visibleTracks.length === 0) {
+        const isUnconfiguredLocal = !state.connected && state.localTrackCount === 0;
         rows.push({
           key: `empty-${filter}`,
           type: "empty",
           data: {
-            title:
-              filter === "Favorites"
+            title: isUnconfiguredLocal
+              ? "Your library is empty"
+              : filter === "Favorites"
                 ? "No favorites yet"
                 : filter === "Offline"
                   ? "No offline songs"
                   : "No songs found",
-            subtitle:
-              filter === "Favorites"
+            subtitle: isUnconfiguredLocal
+              ? "Import an on-device music folder or connect a Grace server."
+              : filter === "Favorites"
                 ? "Tap the heart on any song to keep it here."
                 : filter === "Offline"
                   ? "Save songs offline or pick an offline policy in Settings."
                   : "Pull down to refresh your library.",
+            showOnboardingActions: isUnconfiguredLocal,
             themeKey,
           },
         });
@@ -252,6 +287,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
               isFavorite: state.favoriteIds.has(track.id),
               isPinned: state.pinnedTrackIds.has(track.id),
               isPinning: state.pinningTrackIds.has(track.id),
+              isUnavailable: state.unavailableTrackIds.has(track.id),
               themeKey,
             },
           });
@@ -259,7 +295,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       }
     }
 
-    if (trimmedSearch.length >= 2) {
+    if (trimmedSearch.length >= 2 && state.effectiveCapabilities.acquisition) {
       rows.push({
         key: `search-catalog:${trimmedSearch}`,
         type: "searchCatalog",
@@ -285,6 +321,10 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     state.favoriteIds,
     state.pinnedTrackIds,
     state.pinningTrackIds,
+    state.unavailableTrackIds,
+    state.connected,
+    state.localTrackCount,
+    state.effectiveCapabilities.acquisition,
     bottomSpacerHeight,
     themeKey,
   ]);
@@ -308,6 +348,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           a.data.isFavorite === b.data.isFavorite &&
           a.data.isPinned === b.data.isPinned &&
           a.data.isPinning === b.data.isPinning &&
+          a.data.isUnavailable === b.data.isUnavailable &&
           a.data.themeKey === b.data.themeKey,
         albumPair: (a, b) =>
           a.data.left === b.data.left &&
@@ -319,6 +360,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         empty: (a, b) =>
           a.data.title === b.data.title &&
           a.data.subtitle === b.data.subtitle &&
+          a.data.showOnboardingActions === b.data.showOnboardingActions &&
           a.data.themeKey === b.data.themeKey,
         spacer: (a, b) => a.data.height === b.data.height,
       },
@@ -356,8 +398,8 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
             <View layout={{ width: 48, height: 48 }}>
               <View layout={{ position: "absolute", top: 0, left: 0 }}>
                 <RemoteImage
-                  url={store.getTrackCoverUrl(first, 128)}
-                  authHeader={authHeader}
+                  url={store.getCoverUrlForTrack(first, 128)}
+                  authHeader={store.getAuthHeaderForTrack(first)}
                   album={first.album}
                   artist={first.artist}
                   title={first.title}
@@ -367,8 +409,8 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
               </View>
               <View layout={{ position: "absolute", top: 3, left: 7 }}>
                 <RemoteImage
-                  url={store.getTrackCoverUrl(second, 128)}
-                  authHeader={authHeader}
+                  url={store.getCoverUrlForTrack(second, 128)}
+                  authHeader={store.getAuthHeaderForTrack(second)}
                   album={second.album}
                   artist={second.artist}
                   title={second.title}
@@ -409,16 +451,17 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       );
     },
     track: ({ item }) => {
-      const { track, index, isActive, isPlaying, isFavorite, isPinned, isPinning } = item.data;
+      const { track, index, isActive, isPlaying, isFavorite, isPinned, isPinning, isUnavailable } =
+        item.data;
       return (
         <TrackRow
           track={track}
-          authHeader={authHeader}
           isActive={isActive}
           isPlaying={isPlaying}
           isFavorite={isFavorite}
           isPinned={isPinned}
           isPinning={isPinning}
+          isUnavailable={isUnavailable}
           onPress={() => {
             void store.playQueue(visibleTracks, index);
           }}
@@ -458,7 +501,6 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       >
         <AlbumCard
           album={item.data.left}
-          authHeader={authHeader}
           onPress={() => {
             props.navigation.navigate("AlbumDetail", {
               album: item.data.left.album,
@@ -470,7 +512,6 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         {item.data.right ? (
           <AlbumCard
             album={item.data.right}
-            authHeader={authHeader}
             onPress={() => {
               props.navigation.navigate("AlbumDetail", {
                 album: item.data.right!.album,
@@ -560,7 +601,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           paddingHorizontal: 32,
           paddingVertical: 56,
           alignItems: "center",
-          gap: 8,
+          gap: 10,
         }}
       >
         <Text fontSize={18} fontWeight="semibold" color={theme.foreground} textAlign="center">
@@ -569,6 +610,28 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         <Text fontSize={14} color={theme.muted} textAlign="center" numberOfLines={0}>
           {item.data.subtitle}
         </Text>
+        {item.data.showOnboardingActions ? (
+          <View layout={{ flexDirection: "row", gap: 10, paddingTop: 8 }}>
+            <M3Button
+              variant="tonal"
+              label="Import folder"
+              icon="folder_open"
+              onPress={() => {
+                triggerHaptic("selection");
+                void pickAndScanLocalAudioFolder();
+              }}
+            />
+            <M3Button
+              variant="outlined"
+              label="Add server"
+              icon="add"
+              onPress={() => {
+                triggerHaptic("selection");
+                props.navigation.navigate("AddEnvironment");
+              }}
+            />
+          </View>
+        ) : null}
       </View>
     ),
     spacer: ({ item }) => <View layout={{ height: item.data.height }} />,
@@ -713,6 +776,62 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
             })}
           </ScrollViewContent>
         </ScrollView>
+
+        {showEnvPills ? (
+          <ScrollView
+            showsHorizontalScrollIndicator={false}
+            showsVerticalScrollIndicator={false}
+            layout={{ flex: 0, flexDirection: "row", width: "100%", height: 40, marginBottom: 4 }}
+          >
+            <ScrollViewContent
+              layout={{
+                flexDirection: "row",
+                flexShrink: 0,
+                alignItems: "center",
+                paddingHorizontal: CONTENT_GUTTER,
+                gap: 6,
+              }}
+            >
+              {[
+                { id: "all", label: "All" },
+                ...filterableEnvs.map((env) => ({ id: env.id, label: env.name })),
+              ].map((pill) => {
+                const selected = pill.id === activeEnvFilter;
+                return (
+                  <Pressable
+                    key={pill.id}
+                    onPress={() => {
+                      triggerHaptic("selection");
+                      store.setEnvironmentFilter(pill.id);
+                    }}
+                    layout={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      minHeight: 34,
+                      paddingHorizontal: 12,
+                    }}
+                    style={{
+                      background: selected
+                        ? theme.primaryContainer
+                        : colorWithAlpha(theme.surfaceContainer, theme.dark ? 0.52 : 0.65),
+                      cornerRadius: 17,
+                    }}
+                  >
+                    <Text
+                      fontSize={12}
+                      fontWeight={selected ? "bold" : "medium"}
+                      color={selected ? theme.onPrimaryContainer : theme.muted}
+                      numberOfLines={1}
+                    >
+                      {pill.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollViewContent>
+          </ScrollView>
+        ) : null}
 
         {state.syncStatus === "offline" || state.syncStatus === "error" ? (
           <View

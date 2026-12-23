@@ -11,13 +11,13 @@ import { type AlbumSummary, buildAlbumSharedKey } from "./libraryList.logic.ts";
 
 export const AlbumCard = memo(function AlbumCard(props: {
   readonly album: AlbumSummary;
-  readonly authHeader: string | null;
   readonly onPress: () => void;
 }) {
   const store = getGraceStore();
   const theme = useTheme();
   const { album } = props;
-  const coverUrl = store.getTrackCoverUrl(album.seed, 256);
+  const coverUrl = store.getCoverUrlForTrack(album.seed, 256);
+  const authHeader = store.getAuthHeaderForTrack(album.seed);
   const sharedKey = buildAlbumSharedKey(album.album, album.artist);
 
   return (
@@ -37,7 +37,7 @@ export const AlbumCard = memo(function AlbumCard(props: {
       <SharedElement id={sharedKey} layout={{ width: "100%", aspectRatio: 1, overflow: "hidden" }}>
         <RemoteImage
           url={coverUrl}
-          authHeader={props.authHeader}
+          authHeader={authHeader}
           album={album.album}
           artist={album.artist}
           title={album.seed.title}

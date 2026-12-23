@@ -1,6 +1,6 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- coordinates post-spring visibility settling, gesture velocity sampling, and tap deduplication.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { isOnDemandTrackId } from "@grace/client-runtime";
+import { isOnDemandTrackId, LOCAL_ENVIRONMENT_ID } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import {
   GestureRecognizerState,
@@ -175,7 +175,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const [frozenCarousel, setFrozenCarousel] = useState<FrozenCarouselSnapshot | null>(null);
 
   const track = state.currentTrack;
-  const coverUrl = track ? store.getTrackCoverUrl(track, 1024) : null;
+  const coverUrl = track ? store.getCoverUrlForTrack(track, 1024) : null;
+  const trackAuthHeader = track ? store.getAuthHeaderForTrack(track) : null;
   const durationMs = track
     ? state.audio.durationMs > 0
       ? state.audio.durationMs
@@ -1287,7 +1288,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             album: targetTrack.album,
             artist: targetTrack.artist,
             title: targetTrack.title,
-            hasArtwork: Boolean(store.getTrackCoverUrl(targetTrack, 1024)),
+            hasArtwork: Boolean(store.getCoverUrlForTrack(targetTrack, 1024)),
           });
       const willMorphStyle = targetStyleForSlide !== fromStyle;
 
@@ -2393,15 +2394,19 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   if (!track) return null;
 
-  const authHeader = store.api.getAuthHeader();
   const carouselPrev = frozenCarousel ? frozenCarousel.prev : adjacent.prevTrack;
   const carouselCurrent = frozenCarousel ? frozenCarousel.current : track;
   const carouselNext = frozenCarousel ? frozenCarousel.next : adjacent.nextTrack;
-  const carouselPrevCoverUrl = carouselPrev ? store.getTrackCoverUrl(carouselPrev, 1024) : null;
-  const carouselCurrentCoverUrl = store.getTrackCoverUrl(carouselCurrent, 1024);
-  const carouselNextCoverUrl = carouselNext ? store.getTrackCoverUrl(carouselNext, 1024) : null;
+  const carouselPrevCoverUrl = carouselPrev ? store.getCoverUrlForTrack(carouselPrev, 1024) : null;
+  const carouselPrevAuthHeader = carouselPrev ? store.getAuthHeaderForTrack(carouselPrev) : null;
+  const carouselCurrentCoverUrl = store.getCoverUrlForTrack(carouselCurrent, 1024);
+  const carouselCurrentAuthHeader = store.getAuthHeaderForTrack(carouselCurrent);
+  const carouselNextCoverUrl = carouselNext ? store.getCoverUrlForTrack(carouselNext, 1024) : null;
+  const carouselNextAuthHeader = carouselNext ? store.getAuthHeaderForTrack(carouselNext) : null;
   const morphHeroTrack = frozenCarousel?.crossStyleMorph ? frozenCarousel.targetTrack : track;
-  const morphHeroCoverUrl = store.getTrackCoverUrl(morphHeroTrack, 1024);
+  const morphHeroCoverUrl = store.getCoverUrlForTrack(morphHeroTrack, 1024);
+  const morphHeroAuthHeader = store.getAuthHeaderForTrack(morphHeroTrack);
+  const isLocalTrack = store.getTrackOrigin(track.id).environmentId === LOCAL_ENVIRONMENT_ID;
   const onDemandEntry = state.onDemand[track.id];
   const isOnDemand = isOnDemandTrackId(track.id) || onDemandEntry !== undefined;
   const isFavorite =
@@ -2437,6 +2442,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     hasAlbum: track.album.trim().length > 0,
     hasArtist: track.artist.trim().length > 0,
     isOnDemand,
+    isLocal: isLocalTrack,
+    canRadio: state.effectiveCapabilities.sonicRadio,
+    canMemory: state.connected,
   });
 
   const handleTrackMenuSelect = (actionId: string) => {
@@ -2522,7 +2530,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                 <RemoteImage
                   eager
                   url={carouselPrevCoverUrl}
-                  authHeader={authHeader}
+                  authHeader={carouselPrevAuthHeader}
                   album={carouselPrev.album}
                   artist={carouselPrev.artist}
                   title={carouselPrev.title}
@@ -2546,7 +2554,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               <RemoteImage
                 eager
                 url={carouselCurrentCoverUrl}
-                authHeader={authHeader}
+                authHeader={carouselCurrentAuthHeader}
                 album={carouselCurrent.album}
                 artist={carouselCurrent.artist}
                 title={carouselCurrent.title}
@@ -2571,7 +2579,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                 <RemoteImage
                   eager
                   url={carouselNextCoverUrl}
-                  authHeader={authHeader}
+                  authHeader={carouselNextAuthHeader}
                   album={carouselNext.album}
                   artist={carouselNext.artist}
                   title={carouselNext.title}
@@ -2845,8 +2853,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           <View ref={subHeaderThumbRef} layout={{ width: 42, height: 42 }}>
             <RemoteImage
               eager
-              url={store.getTrackCoverUrl(track, 128)}
-              authHeader={authHeader}
+              url={store.getCoverUrlForTrack(track, 128)}
+              authHeader={trackAuthHeader}
               album={track.album}
               artist={track.artist}
               title={track.title}
@@ -3080,7 +3088,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                         <RemoteImage
                           eager
                           url={carouselPrevCoverUrl}
-                          authHeader={authHeader}
+                          authHeader={carouselPrevAuthHeader}
                           album={carouselPrev.album}
                           artist={carouselPrev.artist}
                           title={carouselPrev.title}
@@ -3104,7 +3112,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                       <RemoteImage
                         eager
                         url={carouselCurrentCoverUrl}
-                        authHeader={authHeader}
+                        authHeader={carouselCurrentAuthHeader}
                         album={carouselCurrent.album}
                         artist={carouselCurrent.artist}
                         title={carouselCurrent.title}
@@ -3128,7 +3136,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                         <RemoteImage
                           eager
                           url={carouselNextCoverUrl}
-                          authHeader={authHeader}
+                          authHeader={carouselNextAuthHeader}
                           album={carouselNext.album}
                           artist={carouselNext.artist}
                           title={carouselNext.title}
@@ -3168,7 +3176,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                     <RemoteImage
                       eager
                       url={morphHeroCoverUrl}
-                      authHeader={authHeader}
+                      authHeader={morphHeroAuthHeader}
                       album={morphHeroTrack.album}
                       artist={morphHeroTrack.artist}
                       title={morphHeroTrack.title}
@@ -3379,7 +3387,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                       upcoming={upcoming}
                       queueIndex={state.queueIndex}
                       queueLength={state.queue.length}
-                      authHeader={authHeader}
                       bottomPadding={navFloatingClearance}
                     />
                   ) : (
@@ -3542,8 +3549,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             </View>
             <RemoteImage
               eager
-              url={store.getTrackCoverUrl(miniPrevTrack, 128)}
-              authHeader={authHeader}
+              url={store.getCoverUrlForTrack(miniPrevTrack, 128)}
+              authHeader={store.getAuthHeaderForTrack(miniPrevTrack)}
               album={miniPrevTrack.album}
               artist={miniPrevTrack.artist}
               title={miniPrevTrack.title}
@@ -3577,8 +3584,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             >
               <RemoteImage
                 eager
-                url={store.getTrackCoverUrl(adjacentMini.next, 128)}
-                authHeader={authHeader}
+                url={store.getCoverUrlForTrack(adjacentMini.next, 128)}
+                authHeader={store.getAuthHeaderForTrack(adjacentMini.next)}
                 album={adjacentMini.next.album}
                 artist={adjacentMini.next.artist}
                 title={adjacentMini.next.title}
@@ -3652,8 +3659,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             <View ref={miniThumbRef} layout={{ width: MINI_THUMB_SIZE, height: MINI_THUMB_SIZE }}>
               <RemoteImage
                 eager
-                url={store.getTrackCoverUrl(track, 128)}
-                authHeader={authHeader}
+                url={store.getCoverUrlForTrack(track, 128)}
+                authHeader={trackAuthHeader}
                 album={track.album}
                 artist={track.artist}
                 title={track.title}
@@ -3731,7 +3738,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           <RemoteImage
             eager
             url={coverUrl}
-            authHeader={authHeader}
+            authHeader={trackAuthHeader}
             album={track.album}
             artist={track.artist}
             title={track.title}

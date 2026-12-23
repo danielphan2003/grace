@@ -111,7 +111,6 @@ export function AudioSourceSheet(props: {
     null;
 
   const entry = state.onDemand[props.trackId];
-  const authHeader = store.api.getAuthHeader();
   const activeVideoId =
     entry?.youtubeVideoId ?? (props.trackId.startsWith("yt_") ? props.trackId.slice(3) : undefined);
 
@@ -146,8 +145,8 @@ export function AudioSourceSheet(props: {
           style={{ background: theme.surfaceContainer, cornerRadius: 24 }}
         >
           <RemoteImage
-            url={store.getTrackCoverUrl(track, 128)}
-            authHeader={authHeader}
+            url={store.getCoverUrlForTrack(track, 128)}
+            authHeader={store.getAuthHeaderForTrack(track)}
             album={track.album}
             artist={track.artist}
             title={track.title}

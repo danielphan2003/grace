@@ -6,9 +6,11 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.media.MediaMetadataRetriever
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import com.margelo.nitro.core.ArrayBuffer
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.Promise
@@ -28,6 +30,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 
 class HybridGracePlatform : HybridGracePlatformSpec() {
@@ -59,6 +62,9 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
 
   private fun offlineLyricsDir(): File =
     File(context().filesDir, "offline_lyrics").apply { mkdirs() }
+
+  private fun localCoversDir(): File =
+    File(context().cacheDir, "local_covers").apply { mkdirs() }
 
   private fun hashedBaseName(trackId: String): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(trackId.toByteArray(Charsets.UTF_8))
@@ -243,9 +249,13 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     Promise.parallel {
       val path = if (uri.startsWith("file://")) Uri.parse(uri).path else uri
       val file = if (path != null) File(path).canonicalFile else throw RuntimeException("Invalid cover path")
-      val allowedDir = offlineCoversDir().canonicalFile
-      if (!file.path.startsWith(allowedDir.path + File.separator) || !file.isFile) {
-        throw RuntimeException("Offline cover not found")
+      val offlineAllowed = offlineCoversDir().canonicalFile
+      val localAllowed = localCoversDir().canonicalFile
+      val inAllowedDir =
+        file.path.startsWith(offlineAllowed.path + File.separator) ||
+        file.path.startsWith(localAllowed.path + File.separator)
+      if (!inAllowedDir || !file.isFile) {
+        throw RuntimeException("Local cover not found")
       }
       ArrayBuffer.copy(ByteBuffer.wrap(file.readBytes()))
     }
@@ -429,6 +439,217 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     return if (model.startsWith(manufacturer, ignoreCase = true)) model else "$manufacturer $model".trim()
   }
 
+  override fun pickLocalAudioFolder(): Promise<String> {
+    val activity = currentActivityRef?.get() ?: return Promise.resolved("")
+    val promise = Promise<String>()
+    synchronized(folderPickLock) {
+      pendingFolderPick?.resolve("")
+      pendingFolderPick = promise
+    }
+    activity.runOnUiThread {
+      runCatching {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+          addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PREFIX_URI_PERMISSION,
+          )
+        }
+        @Suppress("DEPRECATION")
+        activity.startActivityForResult(intent, REQUEST_PICK_LOCAL_AUDIO_FOLDER)
+      }.onFailure {
+        resolvePendingFolderPick("")
+      }
+    }
+    return promise
+  }
+
+  override fun listLocalAudioFolders(): Array<String> =
+    readLocalAudioFolders(context()).toTypedArray()
+
+  override fun removeLocalAudioFolder(treeUri: String) {
+    val ctx = context()
+    removeStoredLocalAudioFolder(ctx, treeUri)
+    runCatching {
+      ctx.contentResolver.releasePersistableUriPermission(
+        Uri.parse(treeUri),
+        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+      )
+    }
+  }
+
+  private fun resolveAudioCodec(displayName: String, mimeType: String?): String? {
+    val ext = displayName.substringAfterLast('.', "").lowercase()
+    when (ext) {
+      "flac" -> return "flac"
+      "mp3" -> return "mp3"
+      "m4a", "mp4", "aac" -> return "aac"
+      "ogg", "opus" -> return "opus"
+      "wav" -> return "wav"
+    }
+    return when (mimeType?.lowercase()) {
+      "audio/flac", "audio/x-flac" -> "flac"
+      "audio/mpeg", "audio/mp3" -> "mp3"
+      "audio/mp4", "audio/aac", "audio/x-m4a", "audio/m4a" -> "aac"
+      "audio/ogg", "audio/opus", "application/ogg" -> "opus"
+      "audio/wav", "audio/x-wav", "audio/vnd.wave" -> "wav"
+      else -> null
+    }
+  }
+
+  private fun titleFromFilename(displayName: String): String {
+    val stem = displayName.substringBeforeLast('.').trim()
+    return if (stem.isNotEmpty()) stem else displayName.trim().ifEmpty { "Unknown track" }
+  }
+
+  private fun writeLocalCoverIfNeeded(trackId: String, artBytes: ByteArray?): String? {
+    if (artBytes == null || artBytes.isEmpty()) return null
+    val dir = localCoversDir()
+    val target = File(dir, "$trackId.cover")
+    if (target.isFile && target.length() > 0L) {
+      return "file://${target.absolutePath}"
+    }
+    val tmp = File(dir, "$trackId.${random.nextLong().toULong().toString(16)}.cover.part")
+    return try {
+      tmp.writeBytes(artBytes)
+      if (target.exists()) target.delete()
+      if (tmp.renameTo(target) && target.isFile && target.length() > 0L) {
+        "file://${target.absolutePath}"
+      } else {
+        null
+      }
+    } catch (_: Throwable) {
+      null
+    } finally {
+      if (tmp.exists()) tmp.delete()
+    }
+  }
+
+  override fun scanLocalAudioFolders(): Promise<String> =
+    Promise.parallel {
+      val ctx = context()
+      val resolver = ctx.contentResolver
+      val folders = readLocalAudioFolders(ctx)
+      val out = JSONArray()
+      if (folders.isEmpty()) return@parallel out.toString()
+
+      val seenIds = HashSet<String>()
+      val projection = arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+        DocumentsContract.Document.COLUMN_SIZE,
+        DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+      )
+
+      for (folderUriStr in folders) {
+        val treeUri = runCatching { Uri.parse(folderUriStr) }.getOrNull() ?: continue
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: continue
+        val queue = ArrayDeque<String>()
+        val visitedDirs = HashSet<String>()
+        queue.addLast(rootDocId)
+
+        while (queue.isNotEmpty()) {
+          val dirDocId = queue.removeFirst()
+          if (!visitedDirs.add(dirDocId)) continue
+          val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
+          runCatching {
+            resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+              val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+              val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+              val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+              val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+              val modifiedCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+
+              while (cursor.moveToNext()) {
+                if (idCol < 0) continue
+                val docId = cursor.getString(idCol) ?: continue
+                val displayName = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
+                val mimeType = if (mimeCol >= 0) cursor.getString(mimeCol) else null
+
+                if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+                  queue.addLast(docId)
+                  continue
+                }
+
+                val codec = resolveAudioCodec(displayName, mimeType) ?: continue
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                val docUriStr = docUri.toString()
+                val trackId = "local_${hashedBaseName(docUriStr).take(24)}"
+                if (!seenIds.add(trackId)) continue
+
+                val sizeBytes = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) {
+                  cursor.getLong(sizeCol).coerceAtLeast(0L)
+                } else {
+                  0L
+                }
+                val lastModified = if (modifiedCol >= 0 && !cursor.isNull(modifiedCol)) {
+                  cursor.getLong(modifiedCol)
+                } else {
+                  0L
+                }
+                val updatedAtMs = if (lastModified > 0L) lastModified else System.currentTimeMillis()
+
+                var title = ""
+                var artist = ""
+                var album = ""
+                var durationMs = 0L
+                var trackNumber: Int? = null
+                var coverUri: String? = null
+
+                val retriever = MediaMetadataRetriever()
+                try {
+                  retriever.setDataSource(ctx, docUri)
+                  title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim().orEmpty()
+                  artist = (
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim()?.ifEmpty { null }
+                      ?: retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)?.trim()?.ifEmpty { null }
+                  ).orEmpty()
+                  album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)?.trim().orEmpty()
+                  durationMs = retriever
+                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull()
+                    ?.coerceAtLeast(0L)
+                    ?: 0L
+                  trackNumber = retriever
+                    .extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)
+                    ?.substringBefore('/')
+                    ?.trim()
+                    ?.toIntOrNull()
+                    ?.takeIf { it > 0 }
+                  val embeddedArt = runCatching { retriever.embeddedPicture }.getOrNull()
+                  coverUri = writeLocalCoverIfNeeded(trackId, embeddedArt)
+                } catch (_: Throwable) {
+                  // Gracefully fall back to filename-derived metadata on unreadable tags.
+                } finally {
+                  runCatching { retriever.release() }
+                }
+
+                val item = JSONObject()
+                  .put("id", trackId)
+                  .put("title", title.ifEmpty { titleFromFilename(displayName) })
+                  .put("artist", artist.ifEmpty { "Unknown artist" })
+                  .put("album", album.ifEmpty { "Singles" })
+                  .put("durationMs", durationMs)
+                  .put("codec", codec)
+                  .put("sizeBytes", sizeBytes)
+                  .put("audioUri", docUriStr)
+                  .put("updatedAtMs", updatedAtMs)
+                if (trackNumber != null) {
+                  item.put("trackNumber", trackNumber)
+                }
+                if (coverUri != null) {
+                  item.put("coverUri", coverUri)
+                }
+                out.put(item)
+              }
+            }
+          }
+        }
+      }
+      out.toString()
+    }
+
   companion object : HybridGracePlatformSpec.Companion {
     private const val KEY_PIN_INDEX = "__grace_pin_index_v1"
     private const val KEY_CONNECTION = "grace.connection.v1"
@@ -439,7 +660,11 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private const val KEY_CELLULAR_LOSSLESS = "grace.cellular.lossless.v1"
     private const val KEY_LEGACY_MIGRATED = "__grace_legacy_compose_migrated_v1"
     private const val KEY_LEGACY_OFFLINE_MIGRATED = "__grace_legacy_compose_offline_migrated_v1"
+    private const val KEY_LOCAL_AUDIO_FOLDERS = "__grace_local_audio_folders_v1"
+    private const val REQUEST_PICK_LOCAL_AUDIO_FOLDER = 4102
     private val legacyMigrationLock = Any()
+    private val folderListLock = Any()
+    private val folderPickLock = Any()
     @Volatile private var legacyMigrationChecked = false
     @Volatile private var legacyOfflineMigrationChecked = false
 
@@ -448,6 +673,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     @Volatile private var pendingUrl: String? = null
     @Volatile private var urlListener: Callback<(url: String) -> Unit>? = null
     @Volatile private var backPressListener: Callback<() -> Unit>? = null
+    @Volatile private var pendingFolderPick: Promise<String>? = null
 
     override fun constructor(): HybridGracePlatform = HybridGracePlatform()
 
@@ -694,6 +920,91 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     fun clearJsListeners() {
       urlListener = null
       backPressListener = null
+      resolvePendingFolderPick("")
+    }
+
+    private fun readLocalAudioFolders(ctx: Context): List<String> =
+      synchronized(folderListLock) {
+        val raw = ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
+          .getString(KEY_LOCAL_AUDIO_FOLDERS, null)
+          ?: return emptyList()
+        val out = mutableListOf<String>()
+        val seen = HashSet<String>()
+        runCatching {
+          val arr = JSONArray(raw)
+          for (i in 0 until arr.length()) {
+            val uri = arr.optString(i, "").trim()
+            if (uri.isNotEmpty() && seen.add(uri)) {
+              out.add(uri)
+            }
+          }
+        }
+        out
+      }
+
+    private fun writeLocalAudioFolders(ctx: Context, folders: List<String>) {
+      synchronized(folderListLock) {
+        val arr = JSONArray()
+        for (folder in folders) {
+          if (folder.isNotBlank()) arr.put(folder)
+        }
+        ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
+          .edit()
+          .putString(KEY_LOCAL_AUDIO_FOLDERS, arr.toString())
+          .apply()
+      }
+    }
+
+    private fun addLocalAudioFolder(ctx: Context, uri: String) {
+      synchronized(folderListLock) {
+        val current = readLocalAudioFolders(ctx).toMutableList()
+        if (!current.contains(uri)) {
+          current.add(uri)
+          writeLocalAudioFolders(ctx, current)
+        }
+      }
+    }
+
+    private fun removeStoredLocalAudioFolder(ctx: Context, uri: String) {
+      synchronized(folderListLock) {
+        val filtered = readLocalAudioFolders(ctx).filter { it != uri }
+        writeLocalAudioFolders(ctx, filtered)
+      }
+    }
+
+    private fun resolvePendingFolderPick(value: String) {
+      val promise = synchronized(folderPickLock) {
+        val active = pendingFolderPick
+        pendingFolderPick = null
+        active
+      }
+      promise?.resolve(value)
+    }
+
+    fun handleActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+      if (requestCode != REQUEST_PICK_LOCAL_AUDIO_FOLDER) return
+      if (resultCode != Activity.RESULT_OK) {
+        resolvePendingFolderPick("")
+        return
+      }
+      val treeUri = data?.data
+      if (treeUri == null) {
+        resolvePendingFolderPick("")
+        return
+      }
+      val ctx = appContext ?: currentActivityRef?.get()?.applicationContext
+      if (ctx == null) {
+        resolvePendingFolderPick("")
+        return
+      }
+      val flags = (data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        .let { if (it != 0) it else Intent.FLAG_GRANT_READ_URI_PERMISSION }
+      runCatching {
+        ctx.contentResolver.takePersistableUriPermission(treeUri, flags)
+      }
+      val uriStr = treeUri.toString()
+      addLocalAudioFolder(ctx, uriStr)
+      resolvePendingFolderPick(uriStr)
     }
   }
 }

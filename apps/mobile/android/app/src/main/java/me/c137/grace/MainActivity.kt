@@ -94,6 +94,13 @@ class MainActivity : NitroActivity() {
     forwardIntent(intent)
   }
 
+  @Suppress("OVERRIDE_DEPRECATION")
+  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    @Suppress("DEPRECATION")
+    super.onActivityResult(requestCode, resultCode, data)
+    HybridGracePlatform.handleActivityResult(requestCode, resultCode, data)
+  }
+
   private fun requestNotificationsPermissionIfNeeded() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
     val granted = ContextCompat.checkSelfPermission(

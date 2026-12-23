@@ -3,7 +3,13 @@ import { useEffect, useRef, useState } from "react";
 import { Image, Text, TextInput, View } from "nitro-ui-renderer";
 import { type NativeViewHandle, useEntranceSpring } from "../../ui/Motion.ts";
 import { gracePlatform } from "../../platform/native.ts";
-import { DEFAULT_SERVER_URL, getGraceStore, useGraceState } from "../../state/graceStore.ts";
+import {
+  DEFAULT_SERVER_URL,
+  getGraceStore,
+  pickAndScanLocalAudioFolder,
+  setLocalModeDismissed,
+  useGraceState,
+} from "../../state/graceStore.ts";
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
@@ -30,14 +36,22 @@ interface QuickConnectState {
   readonly serverUrl: string;
 }
 
-export function PairingScreen() {
+export function PairingScreen(props?: {
+  readonly mode?: "onboarding" | "add";
+  readonly onComplete?: () => void;
+}) {
+  const mode = props?.mode ?? "onboarding";
+  const isAddMode = mode === "add";
+  const onComplete = props?.onComplete;
   const store = getGraceStore();
   const state = useGraceState();
   const theme = useTheme();
   const heroRef = useRef<NativeViewHandle | null>(null);
   useEntranceSpring(heroRef, { fromY: 18, fromScale: 0.96 });
 
-  const [serverUrl, setServerUrl] = useState(state.serverUrl || DEFAULT_SERVER_URL);
+  const [serverUrl, setServerUrl] = useState(
+    isAddMode ? "" : state.serverUrl || DEFAULT_SERVER_URL,
+  );
   const [pairingCode, setPairingCode] = useState("");
   const [quickConnect, setQuickConnect] = useState<QuickConnectState | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -68,9 +82,28 @@ export function PairingScreen() {
         .then((res) => {
           if (cancelled) return;
           if (res.status === "approved") {
-            triggerHaptic("confirm");
             setQuickConnect(null);
-            store.setConnection({ serverUrl: quickConnect.serverUrl, token: res.token });
+            if (isAddMode) {
+              setBusy(true);
+              void store
+                .addEnvironment(quickConnect.serverUrl, res.token)
+                .then(() => {
+                  if (cancelled) return;
+                  triggerHaptic("confirm");
+                  onComplete?.();
+                })
+                .catch((err: unknown) => {
+                  if (cancelled) return;
+                  triggerHaptic("reject");
+                  setError(formatPairingError(err, "Could not add environment."));
+                })
+                .finally(() => {
+                  if (!cancelled) setBusy(false);
+                });
+            } else {
+              triggerHaptic("confirm");
+              store.setConnection({ serverUrl: quickConnect.serverUrl, token: res.token });
+            }
           } else if (res.status === "expired") {
             setQuickConnect(null);
             setError("Pairing code expired. Request a new code.");
@@ -87,7 +120,7 @@ export function PairingScreen() {
       cancelled = true;
       clearInterval(tick);
     };
-  }, [quickConnect, store]);
+  }, [quickConnect, store, isAddMode, onComplete]);
 
   const handleRequestQuickCode = async () => {
     dismissKeyboard();
@@ -135,8 +168,14 @@ export function PairingScreen() {
     setError(null);
     try {
       const deviceName = gracePlatform().getDeviceName() || "Android";
-      await store.pairWithCode(normalizedServer, cleanCode, deviceName);
-      triggerHaptic("confirm");
+      if (isAddMode) {
+        await store.addEnvironmentWithPairCode(normalizedServer, cleanCode, deviceName);
+        triggerHaptic("confirm");
+        onComplete?.();
+      } else {
+        await store.pairWithCode(normalizedServer, cleanCode, deviceName);
+        triggerHaptic("confirm");
+      }
     } catch (err) {
       triggerHaptic("reject");
       setError(formatPairingError(err, "Pairing failed. Check the code and try again."));
@@ -161,8 +200,14 @@ export function PairingScreen() {
     setBusy(true);
     setError(null);
     try {
-      await store.connectWithToken(normalizedServer, token.trim());
-      triggerHaptic("confirm");
+      if (isAddMode) {
+        await store.addEnvironment(normalizedServer, token.trim());
+        triggerHaptic("confirm");
+        onComplete?.();
+      } else {
+        await store.connectWithToken(normalizedServer, token.trim());
+        triggerHaptic("confirm");
+      }
     } catch (err) {
       triggerHaptic("reject");
       setError(formatPairingError(err, "Could not connect with that API token."));
@@ -171,17 +216,42 @@ export function PairingScreen() {
     }
   };
 
+  const handlePickLocalFolder = async () => {
+    dismissKeyboard();
+    setBusy(true);
+    setError(null);
+    try {
+      const picked = await pickAndScanLocalAudioFolder();
+      if (picked) {
+        triggerHaptic("confirm");
+        setLocalModeDismissed(true);
+      }
+    } catch (err) {
+      triggerHaptic("reject");
+      setError(formatPairingError(err, "Could not scan the selected music folder."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
-    <ScrollPage includeTopSafeArea paddingTop={20} paddingBottom={40} gap={20}>
-      <View ref={heroRef} layout={{ alignItems: "center", gap: 12, paddingVertical: 8 }}>
-        <Image image={brandMark} resizeMode="contain" layout={{ width: 72, height: 72 }} />
-        <Text fontSize={30} fontWeight="bold" color={theme.foreground}>
-          Grace
-        </Text>
-        <Text fontSize={15} color={theme.muted} textAlign="center" numberOfLines={0}>
-          Connect to your personal Grace music server.
-        </Text>
-      </View>
+    <ScrollPage
+      includeTopSafeArea={!isAddMode}
+      paddingTop={isAddMode ? 12 : 20}
+      paddingBottom={40}
+      gap={20}
+    >
+      {!isAddMode ? (
+        <View ref={heroRef} layout={{ alignItems: "center", gap: 12, paddingVertical: 8 }}>
+          <Image image={brandMark} resizeMode="contain" layout={{ width: 72, height: 72 }} />
+          <Text fontSize={30} fontWeight="bold" color={theme.foreground}>
+            Grace
+          </Text>
+          <Text fontSize={15} color={theme.muted} textAlign="center" numberOfLines={0}>
+            Connect to a Grace server or import on-device music.
+          </Text>
+        </View>
+      ) : null}
 
       <GroupedSection title="Server">
         <View layout={{ padding: 16, gap: 8 }}>
@@ -325,6 +395,34 @@ export function PairingScreen() {
           </GroupedSection>
         ) : null}
       </View>
+
+      {!isAddMode ? (
+        <GroupedSection title="On-Device Library">
+          <View layout={{ padding: 16, gap: 10 }}>
+            <Text fontSize={14} color={theme.muted} numberOfLines={0}>
+              Play MP3, FLAC, M4A, Opus, and WAV files directly from a folder on this device without
+              a server.
+            </Text>
+            <M3Button
+              variant="tonal"
+              label="Import on-device music"
+              icon="folder_open"
+              enabled={!busy}
+              onPress={() => void handlePickLocalFolder()}
+            />
+            <M3Button
+              variant="text"
+              label="Use local library"
+              icon="smartphone"
+              enabled={!busy}
+              onPress={() => {
+                triggerHaptic("selection");
+                setLocalModeDismissed(true);
+              }}
+            />
+          </View>
+        </GroupedSection>
+      ) : null}
 
       {busy ? (
         <View layout={{ alignItems: "center", paddingVertical: 8 }}>

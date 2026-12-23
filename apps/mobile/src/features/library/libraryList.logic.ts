@@ -1,5 +1,11 @@
-import { foldSearchText } from "@grace/client-runtime";
-import type { MusicMemory, Track } from "@grace/contracts";
+import {
+  filterTracksByEnvironment,
+  foldSearchText,
+  LOCAL_ENVIRONMENT_ID,
+  type EnvironmentId,
+  type EnvironmentSummary,
+} from "@grace/client-runtime";
+import type { MusicMemory, Track, TrackId } from "@grace/contracts";
 import type { LibraryFilter, LibrarySort } from "../../state/graceStore.ts";
 import type { NativeMenuAction } from "../../ui/uikit.ts";
 
@@ -56,9 +62,15 @@ export function filterAndSortTracks(params: {
   readonly filter: LibraryFilter;
   readonly sort: LibrarySort;
   readonly query: string;
+  readonly environmentFilter?: "all" | EnvironmentId;
+  readonly trackEnvironments?: ReadonlyMap<TrackId, EnvironmentId>;
 }): ReadonlyArray<Track> {
   const q = normalizeQuery(params.query);
-  const filtered = params.tracks.filter((track) => {
+  const envScoped =
+    params.environmentFilter && params.environmentFilter !== "all" && params.trackEnvironments
+      ? filterTracksByEnvironment(params.tracks, params.trackEnvironments, params.environmentFilter)
+      : params.tracks;
+  const filtered = envScoped.filter((track) => {
     if (params.filter === "Favorites" && !params.favoriteIds.has(track.id)) return false;
     if (params.filter === "Offline" && !params.pinnedTrackIds.has(track.id)) return false;
     return matchesTrackQuery(track, q);
@@ -68,6 +80,32 @@ export function filterAndSortTracks(params: {
       ? new Map([...params.favoriteIds].map((id, idx) => [id, idx]))
       : undefined;
   return sortTracks(filtered, params.sort, favoriteOrder);
+}
+
+export function getFilterableEnvironments(
+  environments: ReadonlyArray<EnvironmentSummary>,
+): ReadonlyArray<EnvironmentSummary> {
+  return environments.filter(
+    (env) => env.kind === "remote" || (env.id === LOCAL_ENVIRONMENT_ID && env.trackCount > 0),
+  );
+}
+
+export function filterMemoriesByEnvironment(
+  memories: ReadonlyArray<MusicMemory>,
+  environmentFilter: "all" | EnvironmentId,
+  trackEnvironments: ReadonlyMap<TrackId, EnvironmentId>,
+  query: string,
+): ReadonlyArray<MusicMemory> {
+  let scoped = memories;
+  if (environmentFilter === LOCAL_ENVIRONMENT_ID) {
+    scoped = [];
+  } else if (environmentFilter !== "all") {
+    scoped = memories.filter(
+      (memory) =>
+        memory.trackId !== undefined && trackEnvironments.get(memory.trackId) === environmentFilter,
+    );
+  }
+  return filterMemories(scoped, query);
 }
 
 export function groupAlbums(
@@ -151,7 +189,13 @@ export function buildTrackMenuActions(options: {
   readonly hasArtist: boolean;
   readonly includeQueueActions?: boolean;
   readonly isOnDemand?: boolean;
+  readonly isLocal?: boolean;
+  readonly canRadio?: boolean;
+  readonly canMemory?: boolean;
 }): ReadonlyArray<NativeMenuAction> {
+  const isLocal = options.isLocal ?? false;
+  const canRadio = options.canRadio ?? true;
+  const canMemory = options.canMemory ?? true;
   const actions: NativeMenuAction[] = [];
   if (options.includeQueueActions) {
     actions.push(
@@ -159,23 +203,27 @@ export function buildTrackMenuActions(options: {
       { id: "add_queue", title: "Add to queue", icon: "playlist_add" },
     );
   }
-  actions.push(
-    {
-      id: "favorite",
-      title: options.isFavorite ? "Remove from favorites" : "Add to favorites",
-      icon: options.isFavorite ? "favorite" : "favorite_border",
-    },
-    {
+  actions.push({
+    id: "favorite",
+    title: options.isFavorite ? "Remove from favorites" : "Add to favorites",
+    icon: options.isFavorite ? "favorite" : "favorite_border",
+  });
+  if (!isLocal) {
+    actions.push({
       id: "pin",
       title: options.isPinned ? "Remove offline download" : "Save offline",
       icon: options.isPinned ? "offline_pin" : "download",
-    },
-    ...(options.isOnDemand
-      ? [{ id: "audio_source", title: "Audio source", icon: "tune" as const }]
-      : []),
-    { id: "radio", title: "Start sonic radio", icon: "radio" },
-    { id: "memory", title: "Save listening memory", icon: "bookmark_add" },
-  );
+    });
+  }
+  if (options.isOnDemand) {
+    actions.push({ id: "audio_source", title: "Audio source", icon: "tune" });
+  }
+  if (canRadio) {
+    actions.push({ id: "radio", title: "Start sonic radio", icon: "radio" });
+  }
+  if (canMemory) {
+    actions.push({ id: "memory", title: "Save listening memory", icon: "bookmark_add" });
+  }
   if (options.hasAlbum) {
     actions.push({ id: "album", title: "Go to album", icon: "album" });
   }

@@ -1,5 +1,6 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- ticks 1-second expiration countdown for active server pairing code.
 import { useSyncExternalStore } from "react";
+import type { GraceApiClient } from "@grace/client-runtime";
 import { Image, Text, View } from "nitro-ui-renderer";
 import { getGraceStore } from "../../state/graceStore.ts";
 import { GroupedSection } from "../../ui/Grouped.tsx";
@@ -68,12 +69,34 @@ function syncCountdown(): void {
   }, 1000);
 }
 
-export function requestPairingCode(): void {
+function resolvePairingApi(envId?: string): GraceApiClient | null {
   const store = getGraceStore();
+  const snap = store.getSnapshot();
+  if (envId) {
+    if (envId === snap.primaryEnvironmentId) return store.api;
+    const sampleTrack = snap.tracks.find((t) => snap.trackEnvironments.get(t.id) === envId);
+    if (sampleTrack) {
+      const trackApi = store.getApiForTrack(sampleTrack.id);
+      if (trackApi) return trackApi;
+    }
+  }
+  return store.getApiForCapability("streaming") ?? (snap.connected ? store.api : null);
+}
+
+export function requestPairingCode(envId?: string): void {
+  const api = resolvePairingApi(envId);
   const seq = ++pairRequestSeq;
   stopCountdown();
   emitPairSheet({ issued: null, nowMs: Date.now(), failure: null });
-  void store.api
+  if (!api) {
+    emitPairSheet({
+      issued: null,
+      nowMs: Date.now(),
+      failure: "Connect a server first to create a pairing code.",
+    });
+    return;
+  }
+  void api
     .createPairingCode()
     .then((res) => {
       if (seq !== pairRequestSeq) return;
@@ -116,7 +139,7 @@ function getPairSheetSnapshot(): PairSheetSnapshot {
   return pairSheetSnapshot;
 }
 
-export function PairDeviceSheet() {
+export function PairDeviceSheet(props: { readonly envId?: string }) {
   const theme = useTheme();
   const { issued, nowMs, failure } = useSyncExternalStore(subscribePairSheet, getPairSheetSnapshot);
 
@@ -135,7 +158,7 @@ export function PairDeviceSheet() {
                 variant="filled"
                 label="Get a new code"
                 icon="refresh"
-                onPress={requestPairingCode}
+                onPress={() => requestPairingCode(props.envId)}
               />
             </>
           ) : !issued ? (

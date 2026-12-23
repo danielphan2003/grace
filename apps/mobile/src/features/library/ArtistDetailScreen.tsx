@@ -17,7 +17,6 @@ export function ArtistDetailScreen(props: {
   const store = getGraceStore();
   const state = useGraceState();
   const theme = useTheme();
-  const authHeader = store.api.getAuthHeader();
 
   const artistTracks = useMemo(() => {
     const key = props.artist.trim().toLowerCase();
@@ -75,7 +74,6 @@ export function ArtistDetailScreen(props: {
             <View key={left.key} layout={{ flexDirection: "row", gap: 16 }}>
               <AlbumCard
                 album={left}
-                authHeader={authHeader}
                 onPress={() =>
                   props.navigation.navigate("AlbumDetail", {
                     album: left.album,
@@ -87,7 +85,6 @@ export function ArtistDetailScreen(props: {
               {right ? (
                 <AlbumCard
                   album={right}
-                  authHeader={authHeader}
                   onPress={() =>
                     props.navigation.navigate("AlbumDetail", {
                       album: right.album,
@@ -124,12 +121,12 @@ export function ArtistDetailScreen(props: {
             <TrackRow
               key={track.id}
               track={track}
-              authHeader={authHeader}
               isActive={state.currentTrack?.id === track.id}
               isPlaying={state.audio.isPlaying}
               isFavorite={state.favoriteIds.has(track.id)}
               isPinned={state.pinnedTrackIds.has(track.id)}
               isPinning={state.pinningTrackIds.has(track.id)}
+              isUnavailable={state.unavailableTrackIds.has(track.id)}
               onPress={() => {
                 void store.playQueue(artistTracks, idx);
               }}

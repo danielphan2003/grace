@@ -363,11 +363,14 @@ object GraceAudioController {
     }
   }
 
+  private fun isLocalUri(uri: String): Boolean =
+    uri.startsWith("file://") || uri.startsWith("content://")
+
   private fun syncWakeMode(p: ExoPlayer) {
     val activeUri = currentTracks.getOrNull(p.currentMediaItemIndex)?.streamUrl.orEmpty()
     val desired = when {
       sleepingForOffload -> C.WAKE_MODE_NONE
-      activeUri.startsWith("file://") -> C.WAKE_MODE_LOCAL
+      isLocalUri(activeUri) -> C.WAKE_MODE_LOCAL
       else -> C.WAKE_MODE_NETWORK
     }
     if (lastWakeMode != desired) {
@@ -416,7 +419,7 @@ object GraceAudioController {
 
   private fun evictStreamCacheAndRun(url: String, gen: Long, onDone: () -> Unit) {
     val ctx = requireAppContext()
-    if (ctx == null || url.isBlank() || url.startsWith("file://")) {
+    if (ctx == null || url.isBlank() || isLocalUri(url)) {
       mainHandler.post {
         if (retryGeneration == gen) onDone()
       }
@@ -494,7 +497,7 @@ object GraceAudioController {
       offloadDisabledAfterStall = true
       applyOffloadPreference(current)
       val activeUri = currentTracks.getOrNull(trackedIndex)?.streamUrl.orEmpty()
-      if (activeUri.isNotBlank() && !activeUri.startsWith("file://")) {
+      if (activeUri.isNotBlank() && !isLocalUri(activeUri)) {
         val gen = retryGeneration
         current.stop()
         current.playWhenReady = true
@@ -701,8 +704,8 @@ object GraceAudioController {
         }
 
         val activeUri = currentTracks.getOrNull(idx)?.streamUrl.orEmpty()
-        val isLocal = activeUri.startsWith("file://")
-        val isMissingLocalFile = isLocal && runCatching {
+        val isLocal = isLocalUri(activeUri)
+        val isMissingLocalFile = activeUri.startsWith("file://") && runCatching {
           val path = Uri.parse(activeUri).path
           path.isNullOrBlank() || !File(path).exists()
         }.getOrDefault(false)
@@ -1180,7 +1183,7 @@ object GraceAudioController {
   }
 
   fun prewarmUrl(url: String, header: String) {
-    if (url.isBlank() || url.startsWith("file://")) return
+    if (url.isBlank() || isLocalUri(url)) return
     if (header.isNotBlank()) authHeader = header
     val ctx = requireAppContext() ?: return
     synchronized(prewarmLock) {

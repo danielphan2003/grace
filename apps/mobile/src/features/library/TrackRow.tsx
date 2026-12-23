@@ -1,5 +1,5 @@
 import { memo, useMemo } from "react";
-import { isOnDemandTrackId } from "@grace/client-runtime";
+import { isOnDemandTrackId, LOCAL_ENVIRONMENT_ID } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import { Text, View } from "nitro-ui-renderer";
 import { getGraceStore } from "../../state/graceStore.ts";
@@ -18,12 +18,12 @@ import { buildTrackMenuActions } from "./libraryList.logic.ts";
 
 export const TrackRow = memo(function TrackRow(props: {
   readonly track: Track;
-  readonly authHeader: string | null;
   readonly isActive: boolean;
   readonly isPlaying?: boolean;
   readonly isFavorite: boolean;
   readonly isPinned: boolean;
   readonly isPinning?: boolean;
+  readonly isUnavailable?: boolean;
   readonly showTrackNumber?: number;
   readonly onPress: () => void;
   readonly onOpenAlbum?: () => void;
@@ -33,18 +33,34 @@ export const TrackRow = memo(function TrackRow(props: {
 }) {
   const store = getGraceStore();
   const theme = useTheme();
-  const { track, isActive, isPlaying = false, isFavorite, isPinned, isPinning = false } = props;
-  const coverUrl = store.getTrackCoverUrl(track, 128);
+  const {
+    track,
+    isActive,
+    isPlaying = false,
+    isFavorite,
+    isPinned,
+    isPinning = false,
+    isUnavailable = false,
+  } = props;
+  const coverUrl = store.getCoverUrlForTrack(track, 128);
+  const trackAuthHeader = store.getAuthHeaderForTrack(track);
 
-  const getMenuActions = () =>
-    buildTrackMenuActions({
+  const getMenuActions = () => {
+    const snap = store.getSnapshot();
+    const origin = store.getTrackOrigin(track.id);
+    const isLocal = origin.environmentId === LOCAL_ENVIRONMENT_ID;
+    return buildTrackMenuActions({
       isFavorite,
       isPinned,
       hasAlbum: Boolean(props.onOpenAlbum && track.album.trim()),
       hasArtist: Boolean(props.onOpenArtist && track.artist.trim()),
       includeQueueActions: true,
-      isOnDemand: Boolean(props.onOpenAudioSource && isOnDemandTrackId(track.id)),
+      isOnDemand: Boolean(props.onOpenAudioSource && isOnDemandTrackId(origin.rawTrackId)),
+      isLocal,
+      canRadio: snap.effectiveCapabilities.sonicRadio,
+      canMemory: snap.connected,
     });
+  };
 
   const handleMenuAction = (actionId: string) => {
     if (actionId === "play_next") store.playNext(track);
@@ -110,6 +126,7 @@ export const TrackRow = memo(function TrackRow(props: {
               ? colorWithAlpha(theme.secondaryContainer, theme.dark ? 0.44 : 0.56)
               : undefined,
             cornerRadius: 16,
+            ...(isUnavailable ? { opacity: 0.55 } : {}),
           }}
         >
           <Pressable
@@ -143,7 +160,7 @@ export const TrackRow = memo(function TrackRow(props: {
             ) : (
               <RemoteImage
                 url={coverUrl}
-                authHeader={props.authHeader}
+                authHeader={trackAuthHeader}
                 album={track.album}
                 artist={track.artist}
                 title={track.title}
@@ -165,7 +182,9 @@ export const TrackRow = memo(function TrackRow(props: {
                 {isActive && isPlaying && props.showTrackNumber === undefined ? (
                   <MaterialIcon name="graphic_eq" size={15} color={theme.primary} />
                 ) : null}
-                {isPinning ? (
+                {isUnavailable ? (
+                  <MaterialIcon name="cloud_off" size={14} color={theme.muted} />
+                ) : isPinning ? (
                   <MaterialIcon name="downloading" size={14} color={theme.primary} />
                 ) : isPinned ? (
                   <MaterialIcon name="offline_pin" size={14} color={theme.primary} />

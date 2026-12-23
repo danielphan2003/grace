@@ -1,11 +1,4 @@
-import {
-  memo,
-  useCallback,
-  type ComponentRef,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { memo, useCallback, type ComponentRef, useRef, useState } from "react";
 import { NavigationContainer } from "nitro-ui-navigation";
 import { View } from "nitro-ui-renderer";
 import { AlbumDetailScreen } from "./features/library/AlbumDetailScreen.tsx";
@@ -18,6 +11,7 @@ import { PairingScreen } from "./features/pairing/PairingScreen.tsx";
 import { ExpandablePlayer } from "./features/player/ExpandablePlayer.tsx";
 import { AppearanceScreen } from "./features/settings/AppearanceScreen.tsx";
 import { AudioSourceSheet } from "./features/settings/AudioSourceSheet.tsx";
+import { EnvironmentsScreen } from "./features/settings/EnvironmentsScreen.tsx";
 import { ListeningStatsSheet } from "./features/settings/ListeningStatsSheet.tsx";
 import { OfflinePolicySheet } from "./features/settings/OfflinePolicySheet.tsx";
 import { PairDeviceSheet } from "./features/settings/PairDeviceSheet.tsx";
@@ -30,7 +24,7 @@ import {
 } from "./features/settings/SettingsSubScreens.tsx";
 import { RootStack } from "./navigation/routes.ts";
 import { AppPrefsProvider, useAppPrefs } from "./state/appPrefs.tsx";
-import { getGraceStore, useActiveArtworkHue } from "./state/graceStore.ts";
+import { useActiveArtworkHue, useGraceState, useLocalModeDismissed } from "./state/graceStore.ts";
 import { type NativeViewHandle } from "./ui/Motion.ts";
 import { ThemeProvider, useTheme, useWindowSize } from "./ui/theme.ts";
 
@@ -137,6 +131,22 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
             </RootStack.Screen>
 
             <RootStack.Screen
+              name="SettingsEnvironments"
+              options={{ presentation: "card", headerShown: true, title: "Environments" }}
+            >
+              {({ navigation }) => <EnvironmentsScreen navigation={navigation} />}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="AddEnvironment"
+              options={{ presentation: "card", headerShown: true, title: "Add environment" }}
+            >
+              {({ navigation }) => (
+                <PairingScreen mode="add" onComplete={() => navigation.goBack()} />
+              )}
+            </RootStack.Screen>
+
+            <RootStack.Screen
               name="SettingsPlayback"
               options={{ presentation: "card", headerShown: true, title: "Playback & Now Playing" }}
             >
@@ -175,7 +185,7 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
               name="PairDevice"
               options={{ presentation: "card", headerShown: true, title: "Pair another device" }}
             >
-              {() => <PairDeviceSheet />}
+              {({ route }) => <PairDeviceSheet envId={route.params?.envId} />}
             </RootStack.Screen>
 
             <RootStack.Screen
@@ -245,14 +255,15 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
 });
 
 function AppShell() {
-  const store = getGraceStore();
-  const connected = useSyncExternalStore(store.subscribe, () => store.getSnapshot().connected);
+  const state = useGraceState();
+  const localModeDismissed = useLocalModeDismissed();
   const { appearance } = useAppPrefs();
   const artworkHue = useActiveArtworkHue();
+  const showApp = state.connected || state.localTrackCount > 0 || localModeDismissed;
 
   return (
     <ThemeProvider appearance={appearance} artworkHue={artworkHue}>
-      {connected ? <ConnectedNavigator /> : <PairingScreen />}
+      {showApp ? <ConnectedNavigator /> : <PairingScreen />}
     </ThemeProvider>
   );
 }

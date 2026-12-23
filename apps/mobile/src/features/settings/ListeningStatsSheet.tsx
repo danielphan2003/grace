@@ -65,9 +65,18 @@ export function loadListeningStats(range: ListeningStatsRange = statsSnapshot.ra
   });
   const tzOffsetMin = -new Date().getTimezoneOffset();
   void getGraceStore()
-    .api.getListeningStats(range, tzOffsetMin)
+    .loadListeningStats(range, tzOffsetMin)
     .then((data) => {
       if (seq !== statsReqSeq) return;
+      if (!data) {
+        emitStats({
+          range,
+          stats: statsSnapshot.stats,
+          loading: false,
+          error: "Listening stats are unavailable offline or on local-only libraries.",
+        });
+        return;
+      }
       emitStats({ range, stats: data, loading: false, error: null });
     })
     .catch((err: unknown) => {
@@ -103,7 +112,8 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
     RANGES.findIndex((item) => item.id === range),
   );
   const tracksById = new Map(state.tracks.map((t) => [t.id, t]));
-  const authHeader = store.api.getAuthHeader();
+  const streamingApi = store.getApiForCapability("streaming") ?? store.api;
+  const fallbackAuthHeader = streamingApi.getAuthHeader();
 
   const totalSongs = state.stats?.trackCount ?? state.tracks.length;
   const totalAlbums = state.stats?.albumCount ?? new Set(state.tracks.map((t) => t.album)).size;
@@ -187,8 +197,11 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
               {stats.topTracks.slice(0, 5).map((item, idx) => {
                 const track = item.trackId ? tracksById.get(item.trackId) : undefined;
                 const coverUrl = track
-                  ? store.getTrackCoverUrl(track, 128)
-                  : store.api.coverUrl(item.coverHash, 128);
+                  ? store.getCoverUrlForTrack(track, 128)
+                  : streamingApi.coverUrl(item.coverHash, 128);
+                const itemAuthHeader = track
+                  ? store.getAuthHeaderForTrack(track)
+                  : fallbackAuthHeader;
                 return (
                   <Pressable
                     key={`${item.trackId ?? item.title}-${idx}`}
@@ -210,7 +223,7 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
                   >
                     <RemoteImage
                       url={coverUrl}
-                      authHeader={authHeader}
+                      authHeader={itemAuthHeader}
                       album={item.album}
                       artist={item.artist}
                       title={item.title}

@@ -17,7 +17,6 @@ export function MemoryDetailScreen(props: {
   const store = getGraceStore();
   const state = useGraceState();
   const theme = useTheme();
-  const authHeader = store.api.getAuthHeader();
   const bottomPadding = state.currentTrack ? MINI_PLAYER_HEIGHT + 36 : 28;
 
   const memory = useMemo(
@@ -44,8 +43,8 @@ export function MemoryDetailScreen(props: {
       <GroupedSection>
         <View layout={{ padding: 18, gap: 14, alignItems: "center" }}>
           <RemoteImage
-            url={track ? store.getTrackCoverUrl(track, 256) : null}
-            authHeader={authHeader}
+            url={track ? store.getCoverUrlForTrack(track, 256) : null}
+            authHeader={track ? store.getAuthHeaderForTrack(track) : null}
             album={track?.album ?? ""}
             artist={memory.recognizedArtist}
             title={memory.recognizedTitle}

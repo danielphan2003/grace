@@ -1,4 +1,10 @@
-import { DEFAULT_LYRICS_PREFS } from "@grace/client-runtime";
+import {
+  DEFAULT_LYRICS_PREFS,
+  defaultRemoteCapabilities,
+  LOCAL_ENVIRONMENT_CAPABILITIES,
+  LOCAL_ENVIRONMENT_ID,
+  type EnvironmentSummary,
+} from "@grace/client-runtime";
 import { DEFAULT_SHUFFLE_CONFIG, DEFAULT_SHUFFLE_TIERS, type ShuffleTierRule } from "@grace/domain";
 import { describe, expect, it } from "vite-plus/test";
 import {
@@ -6,6 +12,10 @@ import {
   ARTWORK_POSITION_OPTIONS,
   describeShuffleTier,
   filterSettingsEntries,
+  formatCapabilitySummary,
+  formatEnvironmentsSummary,
+  formatEnvironmentStatus,
+  formatLocalFolderLabel,
   formatServerHost,
   formatSleepSummary,
   formatSpeedLabel,
@@ -270,5 +280,71 @@ describe("settings.logic", () => {
       "server",
     ]);
     expect(filterSettingsEntries(sample, "waveform", "server")).toEqual([]);
+  });
+
+  it("formats multi-environment summaries, statuses, capabilities, and SAF folder labels", () => {
+    const localEmpty: EnvironmentSummary = {
+      id: LOCAL_ENVIRONMENT_ID,
+      name: "Local",
+      kind: "local",
+      status: "local",
+      capabilities: LOCAL_ENVIRONMENT_CAPABILITIES,
+      trackCount: 0,
+      isPrimary: false,
+      error: null,
+    };
+    const homeEnv: EnvironmentSummary = {
+      id: "env-home",
+      name: "Home",
+      kind: "remote",
+      serverUrl: "https://grace.c-137.me",
+      status: "connected",
+      capabilities: defaultRemoteCapabilities("env-home", "Home"),
+      trackCount: 42,
+      isPrimary: true,
+      error: null,
+    };
+    const studioEnv: EnvironmentSummary = {
+      ...homeEnv,
+      id: "env-studio",
+      name: "Studio",
+      isPrimary: false,
+    };
+
+    expect(formatEnvironmentsSummary([localEmpty])).toBe("No servers linked");
+    expect(formatEnvironmentsSummary([{ ...localEmpty, trackCount: 3 }])).toBe(
+      "Local library only",
+    );
+    expect(formatEnvironmentsSummary([localEmpty, homeEnv])).toBe("Home");
+    expect(formatEnvironmentsSummary([{ ...localEmpty, trackCount: 3 }, homeEnv])).toBe(
+      "Home · Local",
+    );
+    expect(formatEnvironmentsSummary([localEmpty, homeEnv, studioEnv])).toBe("Home +1 servers");
+    expect(formatEnvironmentsSummary([{ ...localEmpty, trackCount: 3 }, homeEnv, studioEnv])).toBe(
+      "Home +1 · Local",
+    );
+
+    expect(formatEnvironmentStatus("connected")).toBe("Connected");
+    expect(formatEnvironmentStatus("connecting")).toBe("Connecting...");
+    expect(formatEnvironmentStatus("offline")).toBe("Offline");
+    expect(formatEnvironmentStatus("auth-required")).toBe("Sign-in required");
+    expect(formatEnvironmentStatus("error", "Timed out")).toBe("Error · Timed out");
+    expect(formatEnvironmentStatus("local")).toBe("On device");
+
+    expect(formatCapabilitySummary(homeEnv.capabilities.features)).toBe(
+      "Streaming · On Demand · Radio · Scan",
+    );
+    expect(formatCapabilitySummary(LOCAL_ENVIRONMENT_CAPABILITIES.features)).toBe("Basic");
+
+    expect(
+      formatLocalFolderLabel(
+        "content://com.android.externalstorage.documents/tree/primary%3AMusic%2FFLAC",
+      ),
+    ).toBe("Internal Storage/Music/FLAC");
+    expect(
+      formatLocalFolderLabel(
+        "content://com.android.externalstorage.documents/tree/ABCD-1234%3AAudio",
+      ),
+    ).toBe("ABCD-1234/Audio");
   });
 });

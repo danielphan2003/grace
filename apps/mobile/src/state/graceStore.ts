@@ -2,6 +2,7 @@
 import { useSyncExternalStore } from "react";
 import {
   GraceClientStore,
+  LOCAL_ENVIRONMENT_ID,
   parseArtworkStylePref,
   parseSeekbarStylePref,
   STORAGE_ARTWORK_STYLE,
@@ -13,7 +14,7 @@ import {
   type PlaybackClockSnapshot,
   type SeekbarStylePref,
 } from "@grace/client-runtime";
-import type { Track, TrackId } from "@grace/contracts";
+import type { AudioCodec, Track, TrackId } from "@grace/contracts";
 import type { ClockSubscriberDemand } from "@grace/domain";
 import type { ImageLoader } from "nitro-ui-renderer/hybrids";
 import { platformFetch } from "../platform/globals.ts";
@@ -82,10 +83,173 @@ const PREF_OFFLINE_POLICY_KEY = "grace.offline.policy.v1";
 const PREF_POLICY_PINS_KEY = "grace.offline.policy_pins.v1";
 const PREF_SPEED_KEY = "grace.playback.speed.v1";
 const PREF_IGNORE_AUDIO_FOCUS_KEY = "grace.playback.ignore_audio_focus.v1";
+const STORAGE_LOCAL_TRACKS_V1 = "grace.mobile.localTracks.v1";
 
 export const DEFAULT_SERVER_URL = "https://grace.c-137.me";
 
 let storeInstance: GraceClientStore | null = null;
+const localAudioUris = new Map<TrackId, string>();
+const localCoverUris = new Map<TrackId, string>();
+let localScanSeq = 0;
+
+let localModeDismissedState = false;
+const localModeDismissedListeners = new Set<() => void>();
+
+export function useLocalModeDismissed(): boolean {
+  return useSyncExternalStore(
+    (cb) => {
+      localModeDismissedListeners.add(cb);
+      return () => localModeDismissedListeners.delete(cb);
+    },
+    () => localModeDismissedState,
+  );
+}
+
+export function setLocalModeDismissed(dismissed: boolean): void {
+  if (dismissed === localModeDismissedState) return;
+  localModeDismissedState = dismissed;
+  for (const listener of localModeDismissedListeners) listener();
+}
+
+interface ScannedLocalTrackRecord {
+  readonly id: string;
+  readonly title: string;
+  readonly artist: string;
+  readonly album: string;
+  readonly trackNumber?: number;
+  readonly durationMs: number;
+  readonly codec: AudioCodec;
+  readonly sizeBytes: number;
+  readonly audioUri: string;
+  readonly coverUri?: string;
+  readonly updatedAtMs: number;
+}
+
+const VALID_CODECS = new Set<string>(["flac", "opus", "aac", "mp3", "alac", "wav"]);
+
+function parseScannedLocalTracksJson(rawJson: string): ReadonlyArray<ScannedLocalTrackRecord> {
+  if (!rawJson) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const out: ScannedLocalTrackRecord[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === "string" ? obj.id.trim() : "";
+    const title = typeof obj.title === "string" ? obj.title.trim() : "";
+    const artist = typeof obj.artist === "string" ? obj.artist.trim() : "Unknown artist";
+    const album = typeof obj.album === "string" ? obj.album.trim() : "Singles";
+    const audioUri = typeof obj.audioUri === "string" ? obj.audioUri.trim() : "";
+    if (!id || !title || !audioUri) continue;
+    const rawCodec = typeof obj.codec === "string" ? obj.codec.toLowerCase() : "mp3";
+    const codec: AudioCodec = VALID_CODECS.has(rawCodec) ? (rawCodec as AudioCodec) : "mp3";
+    const trackNumber =
+      typeof obj.trackNumber === "number" &&
+      Number.isInteger(obj.trackNumber) &&
+      obj.trackNumber > 0
+        ? obj.trackNumber
+        : undefined;
+    const durationMs =
+      typeof obj.durationMs === "number" && Number.isFinite(obj.durationMs) && obj.durationMs >= 0
+        ? Math.round(obj.durationMs)
+        : 0;
+    const sizeBytes =
+      typeof obj.sizeBytes === "number" && Number.isFinite(obj.sizeBytes) && obj.sizeBytes >= 0
+        ? Math.round(obj.sizeBytes)
+        : 0;
+    const updatedAtMs =
+      typeof obj.updatedAtMs === "number" && Number.isFinite(obj.updatedAtMs)
+        ? Math.round(obj.updatedAtMs)
+        : Date.now();
+    const coverUri =
+      typeof obj.coverUri === "string" && obj.coverUri.trim().length > 0
+        ? obj.coverUri.trim()
+        : undefined;
+    out.push({
+      id,
+      title,
+      artist: artist || "Unknown artist",
+      album: album || "Singles",
+      ...(trackNumber !== undefined ? { trackNumber } : {}),
+      durationMs,
+      codec,
+      sizeBytes,
+      audioUri,
+      ...(coverUri ? { coverUri } : {}),
+      updatedAtMs,
+    });
+  }
+  return out;
+}
+
+function applyLocalTrackRecords(
+  store: GraceClientStore,
+  records: ReadonlyArray<ScannedLocalTrackRecord>,
+): void {
+  localAudioUris.clear();
+  localCoverUris.clear();
+  const tracks: Track[] = [];
+  for (const record of records) {
+    const id = record.id as TrackId;
+    localAudioUris.set(id, record.audioUri);
+    if (record.coverUri) {
+      localCoverUris.set(id, record.coverUri);
+    }
+    tracks.push({
+      id,
+      title: record.title,
+      artist: record.artist,
+      album: record.album,
+      ...(record.trackNumber !== undefined ? { trackNumber: record.trackNumber } : {}),
+      durationMs: record.durationMs,
+      codec: record.codec,
+      sizeBytes: record.sizeBytes,
+      hasLyrics: false,
+      updatedAtMs: record.updatedAtMs,
+    });
+  }
+  store.setLocalCoverResolver((id) => localCoverUris.get(id) ?? null);
+  store.setLocalTracks(tracks, (id) => localAudioUris.get(id) ?? null);
+}
+
+export async function refreshLocalAudioLibrary(): Promise<number> {
+  const store = getGraceStore();
+  const seq = ++localScanSeq;
+  const platform = gracePlatform();
+  if (platform.listLocalAudioFolders().length === 0) {
+    platform.removeItem(STORAGE_LOCAL_TRACKS_V1);
+    applyLocalTrackRecords(store, []);
+    return 0;
+  }
+  const rawJson = await platform.scanLocalAudioFolders();
+  if (seq !== localScanSeq) {
+    return store.getSnapshot().localTrackCount;
+  }
+  const records = parseScannedLocalTracksJson(rawJson);
+  platform.setItem(STORAGE_LOCAL_TRACKS_V1, JSON.stringify(records));
+  applyLocalTrackRecords(store, records);
+  return records.length;
+}
+
+export async function pickAndScanLocalAudioFolder(): Promise<{
+  readonly treeUri: string;
+  readonly trackCount: number;
+} | null> {
+  const treeUri = await gracePlatform().pickLocalAudioFolder();
+  if (!treeUri) return null;
+  const trackCount = await refreshLocalAudioLibrary();
+  return { treeUri, trackCount };
+}
+
+export async function removeLocalAudioFolderAndRescan(treeUri: string): Promise<number> {
+  gracePlatform().removeLocalAudioFolder(treeUri);
+  return refreshLocalAudioLibrary();
+}
 
 // Match Jetpack Compose Collection.kt default tab: Favorites.
 export function readStoredFilter(): LibraryFilter {
@@ -271,9 +435,12 @@ export async function reconcileOfflinePolicy(
       if (!snap.connected) return;
 
       const byId = new Map<TrackId, Track>(snap.tracks.map((t) => [t.id, t]));
+      const remoteTracks = snap.tracks.filter(
+        (t) => store.getTrackOrigin(t.id).environmentId !== LOCAL_ENVIRONMENT_ID,
+      );
       const desiredIds = computeDesiredOfflineTrackIds(
         policy,
-        snap.tracks,
+        remoteTracks,
         snap.favoriteIds,
         snap.recentTrackIds,
       );
@@ -457,6 +624,14 @@ export function getGraceStore(): GraceClientStore {
   graceAudio().setIgnoreAudioFocus(readStoredIgnoreAudioFocus());
   applyAppearanceMode(readStoredAppearance());
 
+  const cachedLocalJson = gracePlatform().getItem(STORAGE_LOCAL_TRACKS_V1);
+  if (cachedLocalJson) {
+    const cachedRecords = parseScannedLocalTracksJson(cachedLocalJson);
+    if (cachedRecords.length > 0) {
+      applyLocalTrackRecords(store, cachedRecords);
+    }
+  }
+
   // Watch for end-of-song sleep timer, offline policy updates, and active artwork hue.
   let lastOfflinePolicySig = "";
   let prevConnected = false;
@@ -473,8 +648,8 @@ export function getGraceStore(): GraceClientStore {
     const seed = track
       ? coverArtHue(track.album || track.id, track.artist, track.title)
       : DEFAULT_GRACE_HUE;
-    const coverUrl = track ? (store.getTrackCoverUrl(track, 128) ?? "") : "";
-    const auth = store.api.getAuthHeader() ?? "";
+    const coverUrl = track ? (store.getCoverUrlForTrack(track, 128) ?? "") : "";
+    const auth = track ? (store.getAuthHeaderForTrack(track) ?? "") : "";
     const cacheKey = coverUrl ? `${coverUrl}|${auth}` : "";
     if (cacheKey === lastArtworkKey && seed === lastArtworkSeed) return;
     lastArtworkKey = cacheKey;
@@ -512,9 +687,12 @@ export function getGraceStore(): GraceClientStore {
         prevFavoriteIds = snap.favoriteIds;
         prevRecentTrackIds = snap.recentTrackIds;
         prevSyncCursor = syncCursor;
+        const remoteTracks = snap.tracks.filter(
+          (t) => store.getTrackOrigin(t.id).environmentId !== LOCAL_ENVIRONMENT_ID,
+        );
         const desiredIds = computeDesiredOfflineTrackIds(
           policy,
-          snap.tracks,
+          remoteTracks,
           snap.favoriteIds,
           snap.recentTrackIds,
         );
@@ -566,6 +744,10 @@ export function getGraceStore(): GraceClientStore {
         .catch(() => {});
     }
   });
+
+  if (gracePlatform().listLocalAudioFolders().length > 0) {
+    void refreshLocalAudioLibrary().catch(() => {});
+  }
 
   if (store.getSnapshot().connected) {
     void store.syncAll().then(() => {
@@ -651,8 +833,8 @@ export function useActiveBlurredCover(): ImageLoader | null {
   const store = getGraceStore();
   const state = useGraceState();
   const track = state.currentTrack;
-  const coverUrl = track ? (store.getTrackCoverUrl(track, 128) ?? "") : "";
-  const auth = store.api.getAuthHeader() ?? "";
+  const coverUrl = track ? (store.getCoverUrlForTrack(track, 128) ?? "") : "";
+  const auth = track ? (store.getAuthHeaderForTrack(track) ?? "") : "";
   const key = track
     ? `${coverUrl}|${track.album}|${track.artist}|${track.album ? "" : track.title}`
     : null;

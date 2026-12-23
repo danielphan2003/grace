@@ -227,13 +227,13 @@ export function PlayerQueueList(props: {
   readonly upcoming: ReadonlyArray<Track>;
   readonly queueIndex: number;
   readonly queueLength: number;
-  readonly authHeader: string | null;
   readonly bottomPadding: number;
 }) {
   const store = getGraceStore();
-  const { favoriteIds } = useGraceState();
+  const { favoriteIds, environments } = useGraceState();
   const theme = useTheme();
-  const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${props.authHeader ?? ""}`;
+  const envStateKey = environments.map((e) => `${e.id}:${e.status}`).join(",");
+  const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${envStateKey}`;
 
   const upcomingMs = useMemo(
     () => props.upcoming.reduce((sum, t) => sum + Math.max(0, t.durationMs), 0),
@@ -527,8 +527,8 @@ export function PlayerQueueList(props: {
               style={{ cornerRadius: 14 }}
             >
               <RemoteImage
-                url={store.getTrackCoverUrl(track, 128)}
-                authHeader={props.authHeader}
+                url={store.getCoverUrlForTrack(track, 128)}
+                authHeader={store.getAuthHeaderForTrack(track)}
                 album={track.album}
                 artist={track.artist}
                 title={track.title}

@@ -10,13 +10,15 @@ export type RootStackParamList = {
   ArtistDetail: { readonly artist: string };
   MemoryDetail: { readonly memoryId: string };
   Settings: undefined;
+  SettingsEnvironments: undefined;
+  AddEnvironment: undefined;
   SettingsPlayback: undefined;
   SettingsLyrics: undefined;
   SettingsAppearance: undefined;
   PlaybackSettings: undefined;
   OfflinePolicy: undefined;
   ListeningStats: undefined;
-  PairDevice: undefined;
+  PairDevice: { readonly envId?: string } | undefined;
   SaveMemory: { readonly trackId: string };
   AudioSource: { readonly trackId: string };
 };

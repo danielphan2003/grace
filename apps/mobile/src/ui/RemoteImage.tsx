@@ -148,7 +148,7 @@ export function RemoteImage({
       ),
   );
 
-  const remoteKey = url ? `${authHeader ?? ""}|${url}` : null;
+  const remoteKey = url ? (url.startsWith("file://") ? url : `${authHeader ?? ""}|${url}`) : null;
   const remoteLoader = useManagedImageLoader(
     remoteLoaderPool,
     remoteKey,

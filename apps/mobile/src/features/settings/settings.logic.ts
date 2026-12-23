@@ -16,6 +16,9 @@ import {
   summarizeShuffleConfig,
   updateTierRule,
   type ArtworkStylePref,
+  type EnvironmentConnectionStatus,
+  type EnvironmentFeatures,
+  type EnvironmentSummary,
   type LyricsDisplayPrefs,
 } from "@grace/client-runtime";
 import type { ShuffleMode } from "@grace/domain";
@@ -116,6 +119,77 @@ export function formatServerHost(serverUrl: string): string {
   } catch {
     return trimmed.replace(/^https?:\/\//, "").replace(/\/+$/, "");
   }
+}
+
+export function formatEnvironmentsSummary(environments: ReadonlyArray<EnvironmentSummary>): string {
+  const remotes = environments.filter((env) => env.kind === "remote");
+  const local = environments.find((env) => env.kind === "local");
+  const hasLocal = (local?.trackCount ?? 0) > 0;
+  if (remotes.length === 0) {
+    return hasLocal ? "Local library only" : "No servers linked";
+  }
+  const first = remotes[0]!;
+  if (remotes.length === 1) {
+    return hasLocal ? `${first.name} · Local` : first.name;
+  }
+  return hasLocal
+    ? `${first.name} +${remotes.length - 1} · Local`
+    : `${first.name} +${remotes.length - 1} servers`;
+}
+
+export function formatEnvironmentStatus(
+  status: EnvironmentConnectionStatus,
+  error?: string | null,
+): string {
+  switch (status) {
+    case "connected":
+      return "Connected";
+    case "connecting":
+      return "Connecting...";
+    case "offline":
+      return "Offline";
+    case "auth-required":
+      return "Sign-in required";
+    case "error": {
+      const msg = error?.trim();
+      return msg ? `Error · ${msg}` : "Connection error";
+    }
+    case "local":
+      return "On device";
+  }
+}
+
+export function formatCapabilitySummary(features: EnvironmentFeatures): string {
+  const parts: string[] = [];
+  if (features.streaming) parts.push("Streaming");
+  if (features.acquisition) parts.push("On Demand");
+  if (features.sonicRadio) parts.push("Radio");
+  if (features.scan) parts.push("Scan");
+  return parts.length > 0 ? parts.join(" · ") : "Basic";
+}
+
+export function formatLocalFolderLabel(treeUri: string): string {
+  const trimmed = treeUri.trim();
+  if (!trimmed) return "Music folder";
+  let decoded = trimmed;
+  try {
+    decoded = decodeURIComponent(trimmed);
+  } catch {
+    decoded = trimmed;
+  }
+  const treeIdx = decoded.lastIndexOf("/tree/");
+  let segment = treeIdx >= 0 ? decoded.slice(treeIdx + 6) : decoded;
+  const docIdx = segment.indexOf("/document/");
+  if (docIdx >= 0) {
+    segment = segment.slice(0, docIdx);
+  }
+  segment = segment.replace(/^primary:/u, "Internal Storage/");
+  const colonIdx = segment.indexOf(":");
+  if (colonIdx > 0) {
+    segment = `${segment.slice(0, colonIdx)}/${segment.slice(colonIdx + 1)}`;
+  }
+  segment = segment.replace(/\/+$/u, "");
+  return segment || "Music folder";
 }
 
 export function summarizePlaybackBrief(

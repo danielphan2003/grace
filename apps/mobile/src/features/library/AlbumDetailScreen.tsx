@@ -22,7 +22,6 @@ export function AlbumDetailScreen(props: {
   const store = getGraceStore();
   const state = useGraceState();
   const theme = useTheme();
-  const authHeader = store.api.getAuthHeader();
 
   const albumTracks = useMemo(() => {
     const key = props.album.trim().toLowerCase();
@@ -49,8 +48,8 @@ export function AlbumDetailScreen(props: {
       <View layout={{ alignItems: "center", paddingHorizontal: 24, paddingTop: 12, gap: 14 }}>
         <SharedElement id={sharedKey} layout={{ width: 220, height: 220, overflow: "hidden" }}>
           <RemoteImage
-            url={seed ? store.getTrackCoverUrl(seed, 512) : null}
-            authHeader={authHeader}
+            url={seed ? store.getCoverUrlForTrack(seed, 512) : null}
+            authHeader={seed ? store.getAuthHeaderForTrack(seed) : null}
             album={props.album}
             artist={props.artist}
             title={seed?.title ?? props.album}
@@ -123,12 +122,12 @@ export function AlbumDetailScreen(props: {
             <TrackRow
               key={track.id}
               track={track}
-              authHeader={authHeader}
               isActive={state.currentTrack?.id === track.id}
               isPlaying={state.audio.isPlaying}
               isFavorite={state.favoriteIds.has(track.id)}
               isPinned={state.pinnedTrackIds.has(track.id)}
               isPinning={state.pinningTrackIds.has(track.id)}
+              isUnavailable={state.unavailableTrackIds.has(track.id)}
               showTrackNumber={track.trackNumber ?? idx + 1}
               onPress={() => {
                 void store.playQueue(albumTracks, idx);

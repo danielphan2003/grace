@@ -1,3 +1,9 @@
+import {
+  defaultRemoteCapabilities,
+  LOCAL_ENVIRONMENT_CAPABILITIES,
+  LOCAL_ENVIRONMENT_ID,
+  type EnvironmentSummary,
+} from "@grace/client-runtime";
 import type { MemoryId, MusicMemory, Track, TrackId, UserId } from "@grace/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
@@ -5,6 +11,8 @@ import {
   chunkPairs,
   filterAndSortTracks,
   filterMemories,
+  filterMemoriesByEnvironment,
+  getFilterableEnvironments,
   groupAlbums,
 } from "./libraryList.logic.ts";
 
@@ -178,5 +186,123 @@ describe("libraryList.logic", () => {
         "cafe d'orleans",
       ),
     ).toHaveLength(1);
+  });
+
+  it("filters tracks, memories, and filterable environments across local and remote environments", () => {
+    const trackEnvironments = new Map<TrackId, string>([
+      ["t1" as TrackId, "env-home"],
+      ["t2" as TrackId, "env-office"],
+      ["t3" as TrackId, LOCAL_ENVIRONMENT_ID],
+    ]);
+
+    expect(
+      filterAndSortTracks({
+        tracks,
+        favoriteIds: new Set(),
+        pinnedTrackIds: new Set(),
+        filter: "Songs",
+        sort: "Title",
+        query: "",
+        environmentFilter: "all",
+        trackEnvironments,
+      }).map((t) => t.id),
+    ).toEqual(["t2", "t3", "t1"]);
+
+    expect(
+      filterAndSortTracks({
+        tracks,
+        favoriteIds: new Set(),
+        pinnedTrackIds: new Set(),
+        filter: "Songs",
+        sort: "Title",
+        query: "",
+        environmentFilter: LOCAL_ENVIRONMENT_ID,
+        trackEnvironments,
+      }).map((t) => t.id),
+    ).toEqual(["t3"]);
+
+    expect(
+      filterAndSortTracks({
+        tracks,
+        favoriteIds: new Set(),
+        pinnedTrackIds: new Set(),
+        filter: "Songs",
+        sort: "Title",
+        query: "",
+        environmentFilter: "env-home",
+        trackEnvironments,
+      }).map((t) => t.id),
+    ).toEqual(["t1"]);
+
+    const memories: MusicMemory[] = [
+      {
+        id: "m1" as MemoryId,
+        userId: "u1" as UserId,
+        trackId: "t1" as TrackId,
+        recognizedTitle: "Home Song",
+        recognizedArtist: "Alpha",
+        heardAtMs: 1_000,
+        source: "playback",
+      },
+      {
+        id: "m2" as MemoryId,
+        userId: "u1" as UserId,
+        trackId: "t2" as TrackId,
+        recognizedTitle: "Office Song",
+        recognizedArtist: "Beta",
+        heardAtMs: 2_000,
+        source: "playback",
+      },
+    ];
+    expect(filterMemoriesByEnvironment(memories, "all", trackEnvironments, "")).toHaveLength(2);
+    expect(
+      filterMemoriesByEnvironment(memories, LOCAL_ENVIRONMENT_ID, trackEnvironments, ""),
+    ).toHaveLength(0);
+    expect(
+      filterMemoriesByEnvironment(memories, "env-home", trackEnvironments, "").map((m) => m.id),
+    ).toEqual(["m1"]);
+
+    const envs: EnvironmentSummary[] = [
+      {
+        id: LOCAL_ENVIRONMENT_ID,
+        name: "Local",
+        kind: "local",
+        status: "local",
+        capabilities: LOCAL_ENVIRONMENT_CAPABILITIES,
+        trackCount: 0,
+        isPrimary: false,
+        error: null,
+      },
+      {
+        id: "env-home",
+        name: "Home",
+        kind: "remote",
+        serverUrl: "https://grace.c-137.me",
+        status: "connected",
+        capabilities: defaultRemoteCapabilities("env-home", "Home"),
+        trackCount: 100,
+        isPrimary: true,
+        error: null,
+      },
+    ];
+    expect(getFilterableEnvironments(envs).map((e) => e.id)).toEqual(["env-home"]);
+    const withLocal = [{ ...envs[0]!, trackCount: 5 }, envs[1]!];
+    expect(getFilterableEnvironments(withLocal).map((e) => e.id)).toEqual([
+      LOCAL_ENVIRONMENT_ID,
+      "env-home",
+    ]);
+  });
+
+  it("omits server-only track actions when local or capabilities are disabled", () => {
+    const localActions = buildTrackMenuActions({
+      isFavorite: false,
+      isPinned: false,
+      hasAlbum: true,
+      hasArtist: true,
+      isLocal: true,
+      canRadio: false,
+      canMemory: false,
+    });
+    expect(localActions.map((a) => a.id)).toEqual(["favorite", "album", "artist"]);
   });
 });

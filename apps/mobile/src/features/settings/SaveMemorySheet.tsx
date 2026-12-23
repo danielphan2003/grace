@@ -17,7 +17,6 @@ export function SaveMemorySheet(props: {
   const store = getGraceStore();
   const state = useGraceState();
   const theme = useTheme();
-  const authHeader = store.api.getAuthHeader();
 
   const track = useMemo(
     () =>
@@ -76,8 +75,8 @@ export function SaveMemorySheet(props: {
       <GroupedSection>
         <View layout={{ flexDirection: "row", alignItems: "center", padding: 14, gap: 12 }}>
           <RemoteImage
-            url={store.getTrackCoverUrl(track, 128)}
-            authHeader={authHeader}
+            url={store.getCoverUrlForTrack(track, 128)}
+            authHeader={store.getAuthHeaderForTrack(track)}
             album={track.album}
             artist={track.artist}
             title={track.title}

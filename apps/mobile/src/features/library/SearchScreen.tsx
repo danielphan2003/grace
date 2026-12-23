@@ -53,6 +53,7 @@ type SearchRowTypes = {
     readonly isFavorite: boolean;
     readonly isPinned: boolean;
     readonly isPinning: boolean;
+    readonly isUnavailable: boolean;
     readonly themeKey: string;
   };
   readonly onDemand: {
@@ -92,16 +93,18 @@ export function SearchScreen(props: {
       searchDebounceRef.current = null;
     }
     const nextTrimmed = nextText.trim();
-    if (nextTrimmed.length < 2) return;
+    if (nextTrimmed.length < 2 || !store.getSnapshot().effectiveCapabilities.acquisition) return;
     searchDebounceRef.current = setTimeout(() => {
       searchDebounceRef.current = null;
-      void store.searchOnDemand(nextTrimmed);
+      if (store.getSnapshot().effectiveCapabilities.acquisition) {
+        void store.searchOnDemand(nextTrimmed);
+      }
     }, 240);
   };
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- focuses search pill once screen transitions in, triggers initial On-Demand lookup if seeded, and clears pending debounce timer on unmount
   useEffect(() => {
-    if (initialQuery.length >= 2) {
+    if (initialQuery.length >= 2 && store.getSnapshot().effectiveCapabilities.acquisition) {
       void store.searchOnDemand(initialQuery);
     }
     const timer = setTimeout(() => {
@@ -119,10 +122,11 @@ export function SearchScreen(props: {
   }, [initialQuery, store]);
 
   const trimmed = query.trim();
+  const canAcquisition = state.effectiveCapabilities.acquisition;
 
-  const authHeader = store.api.getAuthHeader();
   const activeTrackId = state.currentTrack?.id ?? null;
-  const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${theme.secondaryContainer}:${authHeader ?? ""}`;
+  const envStateKey = state.environments.map((e) => `${e.id}:${e.status}`).join(",");
+  const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${theme.secondaryContainer}:${envStateKey}`;
 
   const recentTracks = useMemo(() => {
     if (trimmed.length > 0) return [];
@@ -194,6 +198,7 @@ export function SearchScreen(props: {
               isFavorite: state.favoriteIds.has(track.id),
               isPinned: state.pinnedTrackIds.has(track.id),
               isPinning: state.pinningTrackIds.has(track.id),
+              isUnavailable: state.unavailableTrackIds.has(track.id),
               themeKey,
             },
           });
@@ -239,13 +244,14 @@ export function SearchScreen(props: {
               isFavorite: state.favoriteIds.has(track.id),
               isPinned: state.pinnedTrackIds.has(track.id),
               isPinning: state.pinningTrackIds.has(track.id),
+              isUnavailable: state.unavailableTrackIds.has(track.id),
               themeKey,
             },
           });
         }
       }
 
-      if (trimmed.length >= 2) {
+      if (trimmed.length >= 2 && canAcquisition) {
         const isCurrentQuery = state.onDemandQuery.trim().toLowerCase() === trimmed.toLowerCase();
         const odLoading = state.onDemandSearching;
         const odResults = isCurrentQuery ? state.onDemandResults : [];
@@ -293,6 +299,8 @@ export function SearchScreen(props: {
     state.favoriteIds,
     state.pinnedTrackIds,
     state.pinningTrackIds,
+    state.unavailableTrackIds,
+    canAcquisition,
     state.onDemandQuery,
     state.onDemandSearching,
     state.onDemandResults,
@@ -318,6 +326,7 @@ export function SearchScreen(props: {
           a.data.isFavorite === b.data.isFavorite &&
           a.data.isPinned === b.data.isPinned &&
           a.data.isPinning === b.data.isPinning &&
+          a.data.isUnavailable === b.data.isUnavailable &&
           a.data.themeKey === b.data.themeKey,
         onDemand: (a, b) => a.data.result === b.data.result && a.data.themeKey === b.data.themeKey,
         empty: (a, b) => a.data.message === b.data.message && a.data.themeKey === b.data.themeKey,
@@ -387,8 +396,8 @@ export function SearchScreen(props: {
               style={{ cornerRadius: 12 }}
             >
               <RemoteImage
-                url={store.getTrackCoverUrl(album.seed, 256)}
-                authHeader={authHeader}
+                url={store.getCoverUrlForTrack(album.seed, 256)}
+                authHeader={store.getAuthHeaderForTrack(album.seed)}
                 album={album.album}
                 artist={album.artist}
                 title={album.seed.title}
@@ -409,16 +418,17 @@ export function SearchScreen(props: {
       </ScrollView>
     ),
     track: ({ item }) => {
-      const { track, index, isActive, isPlaying, isFavorite, isPinned, isPinning } = item.data;
+      const { track, index, isActive, isPlaying, isFavorite, isPinned, isPinning, isUnavailable } =
+        item.data;
       return (
         <TrackRow
           track={track}
-          authHeader={authHeader}
           isActive={isActive}
           isPlaying={isPlaying}
           isFavorite={isFavorite}
           isPinned={isPinned}
           isPinning={isPinning}
+          isUnavailable={isUnavailable}
           onPress={() => {
             dismissKeyboard();
             void store.playQueue(matchingTracks, index);
@@ -453,6 +463,8 @@ export function SearchScreen(props: {
     },
     onDemand: ({ item }) => {
       const { result } = item.data;
+      const acquisitionApi = store.getApiForCapability("acquisition") ?? store.api;
+      const onDemandAuthHeader = acquisitionApi.getAuthHeader();
       const handleOnDemandAction = (actionId: string) => {
         if (actionId === "play") {
           dismissKeyboard();
@@ -521,8 +533,8 @@ export function SearchScreen(props: {
                 style={{ cornerRadius: 14 }}
               >
                 <RemoteImage
-                  url={store.api.onDemandCoverUrl(result.artworkThumbUrl ?? result.artworkUrl)}
-                  authHeader={authHeader}
+                  url={acquisitionApi.onDemandCoverUrl(result.artworkThumbUrl ?? result.artworkUrl)}
+                  authHeader={onDemandAuthHeader}
                   album={result.album ?? ""}
                   artist={result.artist}
                   title={result.title}

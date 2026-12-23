@@ -3,7 +3,7 @@ import type { GraceClientSnapshot } from "@grace/client-runtime";
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
-import { getGraceStore } from "../../state/graceStore.ts";
+import { getGraceStore, setLocalModeDismissed } from "../../state/graceStore.ts";
 import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import type { MaterialIconName } from "../../ui/MaterialIcon.tsx";
 import { NavigationBar, type NavBarMenuItem } from "../../ui/NavigationBar.tsx";
@@ -14,7 +14,7 @@ import { loadListeningStats } from "./ListeningStatsSheet.tsx";
 import { requestPairingCode } from "./PairDeviceSheet.tsx";
 import {
   filterSettingsEntries,
-  formatServerHost,
+  formatEnvironmentsSummary,
   type SettingsSearchEntry,
   type SettingsSectionId,
   summarizeAppearance,
@@ -41,7 +41,7 @@ const SECTION_FILTERS: ReadonlyArray<{
   { id: "all", title: "All sections" },
   { id: "experience", title: "Playback & Display" },
   { id: "library", title: "Library & Devices" },
-  { id: "server", title: "Server" },
+  { id: "server", title: "Environments" },
 ];
 
 export function SettingsScreen(props: { readonly navigation: RootNavigationProp }) {
@@ -52,7 +52,9 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
   const cellularLossless = useSettingsValue((state) => state.cellularLossless);
   const downloaded = useSettingsValue((state) => state.pinnedTrackIds.size);
   const queued = useSettingsValue((state) => state.queue.length);
-  const serverUrl = useSettingsValue((state) => state.serverUrl);
+  const connected = useSettingsValue((state) => state.connected);
+  const environments = useSettingsValue((state) => state.environments);
+  const canStreaming = useSettingsValue((state) => state.effectiveCapabilities.streaming);
   const syncing = useSettingsValue((state) => state.syncStatus === "syncing");
   const { appearance, artworkStyle } = useAppPrefs();
 
@@ -94,11 +96,22 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
       (actionId) => {
         if (actionId === "disconnect") {
           triggerHaptic("impact");
+          setLocalModeDismissed(false);
           store.disconnect();
         }
       },
     );
   };
+
+  const envSummary = useMemo(() => formatEnvironmentsSummary(environments), [environments]);
+  const envKeywords = useMemo(
+    () =>
+      environments
+        .map((env) => `${env.name} ${env.serverUrl ?? ""}`)
+        .join(" ")
+        .trim(),
+    [environments],
+  );
 
   const entries = useMemo((): ReadonlyArray<SettingsRowSpec> => {
     const rows: SettingsRowSpec[] = [
@@ -132,7 +145,10 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
         chevron: true,
         onPress: () => navigation.navigate("SettingsAppearance"),
       },
-      {
+    ];
+
+    if (canStreaming || downloaded > 0) {
+      rows.push({
         id: "offline",
         section: "library",
         icon: "offline_pin",
@@ -141,40 +157,51 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
         keywords: "downloads pinned offline policy storage",
         chevron: true,
         onPress: () => navigation.navigate("OfflinePolicy"),
-      },
-      {
-        id: "stats",
-        section: "library",
-        icon: "bar_chart",
-        title: "Listening stats",
-        keywords: "history top tracks artists plays",
-        chevron: true,
-        onPress: () => {
-          loadListeningStats();
-          navigation.navigate("ListeningStats");
+      });
+    }
+
+    if (canStreaming) {
+      rows.push(
+        {
+          id: "stats",
+          section: "library",
+          icon: "bar_chart",
+          title: "Listening stats",
+          keywords: "history top tracks artists plays",
+          chevron: true,
+          onPress: () => {
+            loadListeningStats();
+            navigation.navigate("ListeningStats");
+          },
         },
-      },
-      {
-        id: "pair",
-        section: "library",
-        icon: "qr_code_2",
-        title: "Pair another device",
-        keywords: "qr code link phone tablet connect",
-        chevron: true,
-        onPress: () => {
-          requestPairingCode();
-          navigation.navigate("PairDevice");
+        {
+          id: "pair",
+          section: "library",
+          icon: "qr_code_2",
+          title: "Pair another device",
+          keywords: "qr code link phone tablet connect",
+          chevron: true,
+          onPress: () => {
+            requestPairingCode();
+            navigation.navigate("PairDevice");
+          },
         },
-      },
-      {
-        id: "server",
-        section: "server",
-        icon: "dns",
-        title: "Server",
-        detail: formatServerHost(serverUrl),
-        keywords: `host url endpoint ${serverUrl}`,
-      },
-      {
+      );
+    }
+
+    rows.push({
+      id: "environments",
+      section: "server",
+      icon: "dns",
+      title: "Environments",
+      detail: envSummary,
+      keywords: `server host local folders multi environment ${envKeywords}`,
+      chevron: true,
+      onPress: () => navigation.navigate("SettingsEnvironments"),
+    });
+
+    if (canStreaming && connected) {
+      rows.push({
         id: "refresh",
         section: "server",
         icon: "refresh",
@@ -182,17 +209,18 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
         detail: syncing ? "Syncing..." : undefined,
         keywords: "sync reload tracks scan",
         onPress: handleRefresh,
-      },
-      {
-        id: "cache",
-        section: "server",
-        icon: "cleaning_services",
-        title: "Clear cache",
-        detail: cacheStatus,
-        keywords: "audio stream buffer storage clear",
-        onPress: handleClearCache,
-      },
-    ];
+      });
+    }
+
+    rows.push({
+      id: "cache",
+      section: "server",
+      icon: "cleaning_services",
+      title: "Clear cache",
+      detail: cacheStatus,
+      keywords: "audio stream buffer storage clear",
+      onPress: handleClearCache,
+    });
 
     if (queued > 0) {
       rows.push({
@@ -206,15 +234,17 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
       });
     }
 
-    rows.push({
-      id: "disconnect",
-      section: "server",
-      icon: "logout",
-      title: "Disconnect",
-      keywords: "sign out logout unpair server",
-      destructive: true,
-      onPress: handleDisconnect,
-    });
+    if (connected) {
+      rows.push({
+        id: "disconnect",
+        section: "server",
+        icon: "logout",
+        title: "Disconnect",
+        keywords: "sign out logout unpair server",
+        destructive: true,
+        onPress: handleDisconnect,
+      });
+    }
 
     return rows;
   }, [
@@ -222,8 +252,11 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
     artworkStyle,
     lyricsPrefs,
     appearance,
+    canStreaming,
     downloaded,
-    serverUrl,
+    connected,
+    envSummary,
+    envKeywords,
     syncing,
     cacheStatus,
     queued,
@@ -252,21 +285,22 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
   );
 
   const quickMenuItems = useMemo((): ReadonlyArray<NavBarMenuItem> => {
-    const items: NavBarMenuItem[] = [
-      {
+    const items: NavBarMenuItem[] = [];
+    if (canStreaming && connected) {
+      items.push({
         id: "refresh",
         title: syncing ? "Syncing library..." : "Refresh library",
         icon: "refresh",
         disabled: syncing,
         onPress: handleRefresh,
-      },
-      {
-        id: "clear-cache",
-        title: "Clear audio cache",
-        icon: "cleaning_services",
-        onPress: handleClearCache,
-      },
-    ];
+      });
+    }
+    items.push({
+      id: "clear-cache",
+      title: "Clear audio cache",
+      icon: "cleaning_services",
+      onPress: handleClearCache,
+    });
     if (queued > 0) {
       items.push({
         id: "clear-queue",
@@ -277,7 +311,7 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
       });
     }
     return items;
-  }, [syncing, queued]);
+  }, [canStreaming, connected, syncing, queued]);
 
   const renderRow = (row: SettingsRowSpec) => (
     <GroupedRow
@@ -325,7 +359,7 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
       ) : null}
 
       {serverRows.length > 0 ? (
-        <GroupedSection title="Server">{serverRows.map(renderRow)}</GroupedSection>
+        <GroupedSection title="Environments">{serverRows.map(renderRow)}</GroupedSection>
       ) : null}
 
       {destructiveRows.length > 0 ? (

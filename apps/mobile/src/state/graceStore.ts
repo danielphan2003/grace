@@ -1,5 +1,5 @@
 // @effect-diagnostics globalFetch:off globalTimers:off globalDate:off -- binds Nitro runtime fetch, offline policy reconciliation, and sleep timer into GraceClientStore.
-import { useSyncExternalStore } from "react";
+import { useRef, useSyncExternalStore } from "react";
 import {
   GraceClientStore,
   LOCAL_ENVIRONMENT_ID,
@@ -300,6 +300,7 @@ export function writeStoredSpeed(speed: number): void {
   const clamped = Math.round(Math.max(0.5, Math.min(2, speed)) * 20) / 20;
   gracePlatform().setItem(PREF_SPEED_KEY, String(clamped));
   graceAudio().setPlaybackSpeed(clamped);
+  storeInstance?.setPlaybackRate(clamped);
 }
 
 export function readStoredIgnoreAudioFocus(): boolean {
@@ -636,9 +637,15 @@ export function getGraceStore(): GraceClientStore {
   syncNativeRelayConfigs();
 
   // Apply saved playback speed, audio focus preference, and native appearance mode on startup.
-  graceAudio().setPlaybackSpeed(readStoredSpeed());
+  const initialSpeed = readStoredSpeed();
+  graceAudio().setPlaybackSpeed(initialSpeed);
+  store.setPlaybackRate(initialSpeed);
   graceAudio().setIgnoreAudioFocus(readStoredIgnoreAudioFocus());
   applyAppearanceMode(readStoredAppearance());
+
+  const initialVisible = gracePlatform().isAppVisible();
+  setAppVisibleState(initialVisible);
+  store.setAppVisible(initialVisible);
 
   const cachedLocalJson = gracePlatform().getItem(STORAGE_LOCAL_TRACKS_V1);
   if (cachedLocalJson) {
@@ -659,6 +666,7 @@ export function getGraceStore(): GraceClientStore {
   let lastArtworkKey = "";
   let lastArtworkSeed = DEFAULT_GRACE_HUE;
   const syncArtworkHueFromSnapshot = () => {
+    if (!appVisibleState) return;
     const snap = store.getSnapshot();
     const track = snap.currentTrack;
     const seed = track
@@ -673,6 +681,14 @@ export function getGraceStore(): GraceClientStore {
     syncActiveArtworkHue(cacheKey, coverUrl, auth, seed);
   };
   syncArtworkHueFromSnapshot();
+
+  gracePlatform().setAppVisibilityListener((visible) => {
+    setAppVisibleState(visible);
+    store.setAppVisible(visible);
+    if (visible) {
+      syncArtworkHueFromSnapshot();
+    }
+  });
 
   store.subscribe(() => {
     syncNativeRelayConfigs();
@@ -785,6 +801,29 @@ let activeArtworkHue = DEFAULT_GRACE_HUE;
 let artworkHueReqSeq = 0;
 const artworkHueListeners = new Set<() => void>();
 
+let appVisibleState = true;
+const appVisibleListeners = new Set<() => void>();
+
+function setAppVisibleState(visible: boolean): void {
+  if (visible === appVisibleState) return;
+  appVisibleState = visible;
+  for (const listener of appVisibleListeners) {
+    listener();
+  }
+}
+
+export function useAppVisible(): boolean {
+  return useSyncExternalStore(
+    (cb) => {
+      appVisibleListeners.add(cb);
+      return () => {
+        appVisibleListeners.delete(cb);
+      };
+    },
+    () => appVisibleState,
+  );
+}
+
 function setActiveArtworkHue(next: number): void {
   if (next === activeArtworkHue) return;
   activeArtworkHue = next;
@@ -842,13 +881,19 @@ export function useActiveArtworkHue(): number {
 export function useActiveBlurredCover(): ImageLoader | null {
   const store = getGraceStore();
   const state = useGraceState();
+  const appVisible = useAppVisible();
   const track = state.currentTrack;
   const coverUrl = track ? (store.getCoverUrlForTrack(track, 128) ?? "") : "";
   const auth = track ? (store.getAuthHeaderForTrack(track) ?? "") : "";
-  const key = track
+  const liveKey = track
     ? `${coverUrl}|${track.album}|${track.artist}|${track.album ? "" : track.title}`
     : null;
-  return useBlurredCoverLoader(key, () =>
+  const lastVisibleKeyRef = useRef<string | null>(liveKey);
+  if (appVisible) {
+    lastVisibleKeyRef.current = liveKey;
+  }
+  const effectiveKey = appVisible ? liveKey : lastVisibleKeyRef.current;
+  return useBlurredCoverLoader(effectiveKey, () =>
     gracePlatform().renderBlurredCover(
       coverUrl,
       auth,

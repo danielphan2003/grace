@@ -1,5 +1,5 @@
 // @effect-diagnostics globalTimers:off -- uses a short UI timer for post-seek thumb hold.
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { LyricLine, Track } from "@grace/contracts";
 import {
   List,
@@ -30,6 +30,7 @@ export function PlayerSeekBar(props: {
   readonly trackId: string;
   readonly durationMs: number;
   readonly isPlaying: boolean;
+  readonly active: boolean;
   readonly codecBadge: string;
   readonly onCodecPress?: () => void;
   readonly error: string | null;
@@ -38,7 +39,7 @@ export function PlayerSeekBar(props: {
   const store = getGraceStore();
   const theme = useTheme();
   const { seekbarStyle } = useAppPrefs();
-  const clock = useGraceClock("timeline");
+  const clock = useGraceClock(props.active ? "timeline" : "none");
   const [showRemaining, setShowRemaining] = useState(false);
   const [seekState, setSeekState] = useState<{
     readonly trackId: string;
@@ -612,6 +613,14 @@ export function PlayerLyricsView(props: {
   const state = useGraceState();
   const theme = useTheme();
   const clock = useGraceClock("lyrics-line");
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- registers Lyrics panel mount lifecycle with GraceClientStore so remote lyrics fetches defer until visible
+  useEffect(() => {
+    store.setLyricsVisible(true);
+    return () => {
+      store.setLyricsVisible(false);
+    };
+  }, [store]);
 
   const [prevTrackId, setPrevTrackId] = useState(props.track.id);
   const [manualBrowse, setManualBrowse] = useState(false);

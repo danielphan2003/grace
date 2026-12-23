@@ -136,6 +136,13 @@ private class MiniProgressCanvasView(context: Context) : View(context) {
   private var active: Boolean = true
   private var attached: Boolean = false
   private var windowVisible: Boolean = true
+  private var tickScheduled: Boolean = false
+  private val tickRunnable = Runnable {
+    tickScheduled = false
+    if (shouldAnimate()) {
+      invalidate()
+    }
+  }
 
   init {
     isClickable = false
@@ -233,9 +240,34 @@ private class MiniProgressCanvasView(context: Context) : View(context) {
     invalidate()
   }
 
+  private fun nextInvalidateDelayMs(): Long {
+    val w = width.toDouble()
+    if (w <= 1.0 || durationMs <= 0.0) return 250L
+    // Repaint roughly once per 1px of horizontal bar progress so LTPO displays can drop
+    // out of 120Hz while keeping progress movement pixel-smooth (~4-12fps instead of 120fps).
+    val msPerPx = durationMs / (w * speed.coerceAtLeast(0.25))
+    return msPerPx.toLong().coerceIn(80L, 500L)
+  }
+
+  private fun cancelScheduledTick() {
+    if (tickScheduled) {
+      removeCallbacks(tickRunnable)
+      tickScheduled = false
+    }
+  }
+
+  private fun scheduleNextTick() {
+    if (!tickScheduled && shouldAnimate()) {
+      tickScheduled = true
+      postDelayed(tickRunnable, nextInvalidateDelayMs())
+    }
+  }
+
   fun syncAnimationLoop() {
     if (shouldAnimate()) {
-      postInvalidateOnAnimation()
+      scheduleNextTick()
+    } else {
+      cancelScheduledTick()
     }
   }
 
@@ -258,7 +290,9 @@ private class MiniProgressCanvasView(context: Context) : View(context) {
     }
 
     if (shouldAnimate() && fraction < 1f) {
-      postInvalidateOnAnimation()
+      scheduleNextTick()
+    } else {
+      cancelScheduledTick()
     }
   }
 
@@ -271,6 +305,7 @@ private class MiniProgressCanvasView(context: Context) : View(context) {
 
   override fun onDetachedFromWindow() {
     attached = false
+    cancelScheduledTick()
     super.onDetachedFromWindow()
   }
 

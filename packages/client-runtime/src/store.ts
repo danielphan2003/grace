@@ -13,7 +13,12 @@ import type {
   Track,
   TrackId,
 } from "@grace/contracts";
-import { applyTieredShuffle, type DomainRepeatMode, type ShuffleConfig } from "@grace/domain";
+import {
+  applyTieredShuffle,
+  shouldKeepLiveConnection,
+  type DomainRepeatMode,
+  type ShuffleConfig,
+} from "@grace/domain";
 import { GraceApiClient, type SimilarTracksResponse } from "./api.ts";
 import { PlaybackClock, type PlaybackClockSnapshot } from "./clock.ts";
 import {
@@ -206,6 +211,8 @@ export interface GraceClientStoreOptions {
     close: () => void;
   };
   readonly defaultServerUrl?: string;
+  /** Grace period before closing LiveSync WebSockets after app backgrounding (default 15_000ms). */
+  readonly liveHiddenGraceMs?: number;
 }
 
 const normalizeOnDemandId = (id: string): TrackId =>
@@ -313,6 +320,7 @@ export class GraceClientStore {
   private readonly isNetworkMetered: (() => boolean) | undefined;
   private readonly createWebSocket: GraceClientStoreOptions["createWebSocket"];
   private readonly defaultServerUrl: string;
+  private readonly liveHiddenGraceMs: number;
 
   private connection: GraceConnectionConfig | null = null;
   private primaryRemoteEnvId: EnvironmentId | null = null;
@@ -342,6 +350,13 @@ export class GraceClientStore {
   private listeners = new Set<() => void>();
   private state: GraceClientSnapshot;
   private latestAudioPositionMs: number;
+  private latestAudioAnchorNowMs: number;
+  private playbackRate = 1;
+  private appVisible = true;
+  private lyricsVisible = false;
+  private loadedLyricsTrackId: TrackId | null = null;
+  private liveHiddenTimer: unknown = undefined;
+  private disconnectedForBackground = false;
   private unsubAudio: (() => void) | null = null;
   private unsubRemote: (() => void) | null = null;
   private upgradeTimers = new Map<string, unknown>();
@@ -378,6 +393,7 @@ export class GraceClientStore {
     this.defaultServerUrl = options.defaultServerUrl
       ? normalizeGraceServerUrl(options.defaultServerUrl)
       : DEFAULT_GRACE_SERVER_URL;
+    this.liveHiddenGraceMs = options.liveHiddenGraceMs ?? 15_000;
 
     const httpHost: GraceHttpHost = {
       getConnection: () => this.connection,
@@ -677,11 +693,12 @@ export class GraceClientStore {
     };
 
     this.latestAudioPositionMs = initialAudio.positionMs;
+    this.latestAudioAnchorNowMs = Date.now();
     this.clock = new PlaybackClock(() => ({
       isPlaying: this.state.audio.isPlaying,
-      appVisible: true,
-      positionMs: this.latestAudioPositionMs,
-      playbackRate: 1,
+      appVisible: this.appVisible,
+      positionMs: this.getInterpolatedPositionMs(),
+      playbackRate: this.playbackRate,
       lyrics: this.state.lyrics,
       lyricsOffsetMs: this.state.lyricsOffsetMs,
     }));
@@ -690,7 +707,7 @@ export class GraceClientStore {
     this.audio.setRepeatMode?.(restoredRepeat);
     if (hasLiveNativePlayback) {
       if (initialCurrentTrack) {
-        void this.loadLyricsForTrack(initialCurrentTrack);
+        this.maybeLoadLyricsForTrack(initialCurrentTrack);
       }
       if (initialIndex !== restoredIndex) {
         this.persistPlayback();
@@ -707,7 +724,7 @@ export class GraceClientStore {
       );
       this.nativeQueueLoaded = true;
       const current = restoredQueue[restoredIndex];
-      if (current) void this.loadLyricsForTrack(current);
+      if (current) this.maybeLoadLyricsForTrack(current);
     }
     this.unsubAudio = this.audio.subscribe((audioSnapshot) => {
       this.handleAudioSnapshot(audioSnapshot);
@@ -1118,6 +1135,117 @@ export class GraceClientStore {
 
   getClockSnapshot = (): PlaybackClockSnapshot => this.clock.getClockSnapshot();
 
+  isAppVisible = (): boolean => this.appVisible;
+
+  setPlaybackRate(rate: number): void {
+    const clean = Number.isFinite(rate) ? Math.max(0.25, Math.min(4, rate)) : 1;
+    if (clean === this.playbackRate) return;
+    this.latestAudioPositionMs = this.getInterpolatedPositionMs();
+    this.latestAudioAnchorNowMs = Date.now();
+    this.playbackRate = clean;
+    this.clock.refresh();
+  }
+
+  setAppVisible(visible: boolean): void {
+    if (this.appVisible === visible || this.disposed) return;
+    this.appVisible = visible;
+    clearTimeout(this.liveHiddenTimer);
+    this.liveHiddenTimer = undefined;
+
+    if (!visible) {
+      // Halt PlaybackClock wakeups immediately and stop any background WS reconnect timers.
+      this.clock.refresh();
+      for (const session of this.remoteSessions.values()) {
+        clearTimeout(session.wsReconnectTimer);
+        session.wsReconnectTimer = undefined;
+      }
+      if (this.hasAnyRemoteConnection()) {
+        const teardown = () => {
+          this.liveHiddenTimer = undefined;
+          if (this.appVisible || this.disposed) return;
+          let hadLive = false;
+          for (const session of this.remoteSessions.values()) {
+            if (session.ws !== null || session.wsReconnectTimer !== undefined) {
+              hadLive = true;
+            }
+          }
+          if (hadLive) {
+            this.disconnectedForBackground = true;
+            this.disconnectLive();
+          }
+        };
+        if (this.liveHiddenGraceMs <= 0) {
+          teardown();
+        } else {
+          this.liveHiddenTimer = setTimeout(teardown, this.liveHiddenGraceMs);
+        }
+      }
+      return;
+    }
+
+    // Returning to foreground: snap anchor to live audio snapshot, resume clock, reconnect LiveSync,
+    // and load any lyrics that were deferred while backgrounded.
+    const liveAudio = this.audio.getSnapshot();
+    this.latestAudioPositionMs = liveAudio.positionMs;
+    this.latestAudioAnchorNowMs = Date.now();
+    this.clock.refresh();
+
+    if (this.hasAnyRemoteConnection()) {
+      const shouldCatchUpSync = this.disconnectedForBackground;
+      this.disconnectedForBackground = false;
+      for (const [envId, session] of this.remoteSessions) {
+        if (!session.ws && session.config.token && this.createWebSocket) {
+          void this.connectLiveForEnvironment(envId);
+        }
+      }
+      if (shouldCatchUpSync) {
+        void this.syncAll();
+      }
+    }
+
+    if (this.lyricsVisible && this.state.currentTrack) {
+      this.maybeLoadLyricsForTrack(this.state.currentTrack);
+    }
+  }
+
+  setLyricsVisible(visible: boolean): void {
+    if (this.lyricsVisible === visible) return;
+    this.lyricsVisible = visible;
+    if (visible && this.appVisible && this.state.currentTrack) {
+      this.maybeLoadLyricsForTrack(this.state.currentTrack);
+    }
+  }
+
+  private getInterpolatedPositionMs(): number {
+    const base = Math.max(0, this.latestAudioPositionMs);
+    if (!this.state.audio.isPlaying || this.state.audio.isBuffering) {
+      return base;
+    }
+    const elapsedMs = Math.max(0, Date.now() - this.latestAudioAnchorNowMs);
+    const interpolated = base + elapsedMs * this.playbackRate;
+    const durationMs =
+      this.state.audio.durationMs > 0
+        ? this.state.audio.durationMs
+        : (this.state.currentTrack?.durationMs ?? 0);
+    return durationMs > 0 ? Math.min(durationMs, interpolated) : interpolated;
+  }
+
+  private maybeLoadLyricsForTrack(track: Track): void {
+    if (this.loadedLyricsTrackId === track.id && this.state.lyricsStatus !== "idle") {
+      return;
+    }
+    if (!this.appVisible || !this.lyricsVisible) {
+      if (this.loadedLyricsTrackId !== track.id) {
+        this.loadedLyricsTrackId = null;
+        if (this.state.lyrics !== null || this.state.lyricsStatus !== "idle") {
+          this.emit({ lyrics: null, lyricsStatus: "idle" });
+        }
+      }
+      return;
+    }
+    void this.loadLyricsForTrack(track);
+  }
+
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
     return () => {
@@ -1130,6 +1258,8 @@ export class GraceClientStore {
     this.clock.dispose();
     this.unsubAudio?.();
     this.unsubRemote?.();
+    clearTimeout(this.liveHiddenTimer);
+    this.liveHiddenTimer = undefined;
     this.disconnectLive();
     clearTimeout(this.pushQueueTimer);
     this.pushQueueTimer = undefined;
@@ -1147,6 +1277,7 @@ export class GraceClientStore {
 
   private handleAudioSnapshot(snapshot: GraceAudioSnapshot): void {
     this.latestAudioPositionMs = snapshot.positionMs;
+    this.latestAudioAnchorNowMs = Date.now();
     const prevAudio = this.state.audio;
     const prevTrackId = this.state.currentTrack?.id ?? null;
     let nextIndex = this.state.queueIndex;
@@ -1226,7 +1357,7 @@ export class GraceClientStore {
 
     if (trackChanged && nextTrack) {
       this.persistPlayback();
-      void this.loadLyricsForTrack(nextTrack);
+      this.maybeLoadLyricsForTrack(nextTrack);
       if (snapshot.isPlaying) {
         this.prewarmAdjacentTracks();
       }
@@ -2079,7 +2210,7 @@ export class GraceClientStore {
     if (nextIndex >= 0) {
       this.prewarmSingleTrack(this.state.queue[nextIndex]);
     }
-    if (prevIndex >= 0 && prevIndex !== nextIndex) {
+    if (this.appVisible && prevIndex >= 0 && prevIndex !== nextIndex) {
       this.prewarmSingleTrack(this.state.queue[prevIndex]);
     }
   }
@@ -2465,7 +2596,7 @@ export class GraceClientStore {
       this.nativeQueueLoaded = true;
       this.persistPlayback();
       if (nextTrack && nextTrack.id !== prevTrackId) {
-        void this.loadLyricsForTrack(nextTrack);
+        this.maybeLoadLyricsForTrack(nextTrack);
       }
     } finally {
       this.applyingRemoteQueue = false;
@@ -2525,7 +2656,7 @@ export class GraceClientStore {
       }
       this.persistPlayback();
       if (nextTrack && nextTrack.id !== prevTrackId) {
-        void this.loadLyricsForTrack(nextTrack);
+        this.maybeLoadLyricsForTrack(nextTrack);
       }
     } finally {
       this.applyingRemoteQueue = false;
@@ -2667,7 +2798,15 @@ export class GraceClientStore {
 
   private scheduleLiveReconnect(envId: EnvironmentId): void {
     const session = this.remoteSessions.get(envId);
-    if (!session || !session.config.token || !this.createWebSocket || this.disposed) {
+    if (
+      !session ||
+      !shouldKeepLiveConnection({
+        appVisible: this.appVisible,
+        authenticated: Boolean(session.config.token),
+      }) ||
+      !this.createWebSocket ||
+      this.disposed
+    ) {
       return;
     }
     if (session.wsReconnectTimer) return;
@@ -2675,13 +2814,24 @@ export class GraceClientStore {
     session.wsAttempt += 1;
     session.wsReconnectTimer = setTimeout(() => {
       session.wsReconnectTimer = undefined;
+      if (!this.appVisible || this.disposed) return;
       void this.connectLiveForEnvironment(envId);
     }, delay);
   }
 
   private async connectLiveForEnvironment(envId: EnvironmentId): Promise<void> {
     const session = this.remoteSessions.get(envId);
-    if (!session || !session.config.token || !this.createWebSocket || this.disposed) return;
+    if (
+      !session ||
+      !shouldKeepLiveConnection({
+        appVisible: this.appVisible,
+        authenticated: Boolean(session.config.token),
+      }) ||
+      !this.createWebSocket ||
+      this.disposed
+    ) {
+      return;
+    }
 
     const wasOffline = session.status === "offline" || session.status === "error";
     this.disconnectLiveForEnvironment(envId);
@@ -2887,7 +3037,7 @@ export class GraceClientStore {
     this.schedulePushQueue();
     if (autoPlay) this.prewarmAdjacentTracks();
     if (currentTrack) {
-      void this.loadLyricsForTrack(currentTrack);
+      this.maybeLoadLyricsForTrack(currentTrack);
     }
   }
 
@@ -2920,7 +3070,7 @@ export class GraceClientStore {
     this.schedulePushQueue();
     if (autoPlay) this.prewarmAdjacentTracks();
     if (currentTrack) {
-      void this.loadLyricsForTrack(currentTrack);
+      this.maybeLoadLyricsForTrack(currentTrack);
     }
   }
 
@@ -2998,7 +3148,7 @@ export class GraceClientStore {
     this.persistPlayback();
     this.schedulePushQueueState();
     this.prewarmAdjacentTracks();
-    if (currentTrack) void this.loadLyricsForTrack(currentTrack);
+    if (currentTrack) this.maybeLoadLyricsForTrack(currentTrack);
   }
 
   removeFromQueue(index: number): void {
@@ -3022,7 +3172,7 @@ export class GraceClientStore {
         0,
         this.state.audio.isPlaying,
       );
-      if (nextTrack) void this.loadLyricsForTrack(nextTrack);
+      if (nextTrack) this.maybeLoadLyricsForTrack(nextTrack);
     } else {
       const nextIndex =
         index < this.state.queueIndex ? this.state.queueIndex - 1 : this.state.queueIndex;
@@ -4011,6 +4161,7 @@ export class GraceClientStore {
   }
 
   async loadLyricsForTrack(track: Track): Promise<void> {
+    this.loadedLyricsTrackId = track.id;
     const origin = this.getTrackOrigin(track.id);
     if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
       const localDoc = this.readLocalLyrics(origin.rawTrackId) ?? this.readLocalLyrics(track.id);

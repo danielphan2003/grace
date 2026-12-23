@@ -102,6 +102,7 @@ export class PlaybackClock {
 
     if (lyricChanged || wholeSecondChanged || playingChanged || positionJumped || offsetChanged) {
       for (const [listener, listenerDemand] of this.listeners) {
+        if (listenerDemand === "none") continue;
         if (listenerDemand === "lyrics") {
           if (lyricChanged || playingChanged || positionJumped || offsetChanged) listener();
         } else if (listenerDemand === "lyrics-line") {

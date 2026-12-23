@@ -54,6 +54,8 @@ export declare class GracePlatform extends HybridObject {
   renderQrCode(content: string, sizePx: number): ArrayBuffer;
   setOpenUrlListener(listener?: (url: string) => void): void;
   setBackPressListener(listener?: () => void): void;
+  setAppVisibilityListener(listener?: (visible: boolean) => void): void;
+  isAppVisible(): boolean;
   exitApp(): void;
   openBrowser(url: string): void;
   getDeviceName(): string;

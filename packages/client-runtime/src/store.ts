@@ -940,7 +940,7 @@ export class GraceClientStore {
       const summary: EnvironmentSummary = {
         id: session.config.id,
         name: session.config.name,
-        kind: "remote",
+        kind: session.capabilities.kind,
         serverUrl: session.config.serverUrl,
         isRelayed: Boolean(session.config.relay),
         ...(session.config.relay ? { relayUrl: session.config.relay.relayUrl } : {}),
@@ -1467,7 +1467,7 @@ export class GraceClientStore {
     return {
       id: resolvedId,
       name: resolvedSession?.config.name ?? displayNameForServerUrl(cleanUrl),
-      kind: "remote",
+      kind: resolvedSession?.capabilities.kind ?? "remote",
       serverUrl: cleanUrl,
       isRelayed: Boolean(resolvedSession?.config.relay),
       ...(resolvedSession?.config.relay ? { relayUrl: resolvedSession.config.relay.relayUrl } : {}),

@@ -471,7 +471,7 @@ describe("Grace E2EE Relay and Node", () => {
           );
           expect(caps.environmentId).toBe(nodeStore.environmentId);
           expect(caps.name).toBe("Desk Node");
-          expect(caps.kind).toBe("remote");
+          expect(caps.kind).toBe("desktop");
           expect(caps.features.openSubsonic).toBe(false);
           expect(caps.relay).toEqual({
             relayUrl,
@@ -606,12 +606,7 @@ describe("Grace E2EE Relay and Node", () => {
             const received: Array<string> = [];
             const ws = createRelayWebSocket(
               relayConfig,
-              (url) => {
-                const raw = new WebSocket(url);
-                // Bind addEventListener for Wave 1 createRelayWebSocket unbound method call.
-                raw.addEventListener = raw.addEventListener.bind(raw);
-                return raw as unknown as RelayWebSocketLike;
-              },
+              (url) => new WebSocket(url) as unknown as RelayWebSocketLike,
               { ticket: ticketBody.ticket },
             );
             ws.addEventListener("message", (event) => {

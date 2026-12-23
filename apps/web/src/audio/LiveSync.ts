@@ -358,30 +358,7 @@ export class LiveSync {
       if (this.socket !== socket || typeof event.data !== "string") return;
       let frame: WsServerMessage;
       try {
-        const rawFrame = JSON.parse(event.data) as unknown;
-        if (
-          isRecord(rawFrame) &&
-          rawFrame._tag === "Hello" &&
-          isRecord(rawFrame.capabilities) &&
-          rawFrame.capabilities.kind === "desktop"
-        ) {
-          const normalized = parseWsServerMessage({
-            ...rawFrame,
-            capabilities: { ...rawFrame.capabilities, kind: "remote" },
-          });
-          frame =
-            normalized._tag === "Hello" && normalized.capabilities !== undefined
-              ? {
-                  ...normalized,
-                  capabilities: {
-                    ...normalized.capabilities,
-                    kind: "desktop" as unknown as EnvironmentCapabilities["kind"],
-                  },
-                }
-              : normalized;
-        } else {
-          frame = parseWsServerMessage(rawFrame);
-        }
+        frame = parseWsServerMessage(JSON.parse(event.data));
       } catch {
         return;
       }

@@ -126,7 +126,7 @@ export function isRemoteEnvironment(env: EnvironmentSummary): boolean {
 }
 
 export function isDesktopEnvironment(env: EnvironmentSummary): boolean {
-  return (env.kind as string) === "desktop" || (env.capabilities.kind as string) === "desktop";
+  return env.kind === "desktop" || env.capabilities.kind === "desktop";
 }
 
 export function formatEnvironmentTags(env: EnvironmentSummary): ReadonlyArray<string> {

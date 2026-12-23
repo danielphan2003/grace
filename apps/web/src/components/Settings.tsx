@@ -652,7 +652,7 @@ function EnvironmentsSection({
             const capTags = capabilityTagsFor(env.capabilities);
             const isSyncing = syncingIds.has(env.id);
             const isRenaming = renamingId === env.id;
-            const isDesktop = (env.kind as string) === "desktop";
+            const isDesktop = env.kind === "desktop";
             const metadataOrigin =
               env.isRelayed && env.relayUrl
                 ? ` · via ${formatRelayHost(env.relayUrl)}`

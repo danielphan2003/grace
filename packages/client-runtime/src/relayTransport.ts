@@ -726,10 +726,11 @@ export function createRelayWebSocket(
   if (typeof baseWs.send === "function") {
     if (baseWs.readyState === 0) {
       const addAnyListener = baseWs.addEventListener as (
+        this: RelayWebSocketLike,
         type: string,
         listener: (event: { readonly data?: unknown }) => void,
       ) => void;
-      addAnyListener("open", () => {
+      addAnyListener.call(baseWs, "open", () => {
         flushPending();
       });
     }

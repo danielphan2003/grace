@@ -109,8 +109,7 @@ export const buildServerCapabilities = (
   return EnvironmentCapabilities.make({
     environmentId,
     name: environmentName,
-    // Wire contract EnvironmentCapabilities.kind is "local" | "remote"; desktop nodes disable OpenSubsonic below.
-    kind: "remote",
+    kind: isDesktopNode ? "desktop" : "remote",
     version: config.version,
     features: {
       streaming: true,

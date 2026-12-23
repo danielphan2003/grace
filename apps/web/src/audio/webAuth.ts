@@ -287,12 +287,8 @@ const parseServerCapabilities = (
     : isNonEmptyString(raw.serverName)
       ? raw.serverName.trim()
       : fallbackName;
-  const resolvedKind =
-    raw.kind === "desktop"
-      ? ("desktop" as unknown as EnvironmentCapabilities["kind"])
-      : raw.kind === "local"
-        ? "local"
-        : "remote";
+  const resolvedKind: EnvironmentCapabilities["kind"] =
+    raw.kind === "desktop" ? "desktop" : raw.kind === "local" ? "local" : "remote";
   const resolvedRelay =
     isRecord(raw.relay) &&
     isNonEmptyString(raw.relay.relayUrl) &&

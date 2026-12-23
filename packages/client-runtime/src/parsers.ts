@@ -315,7 +315,7 @@ export const parseEnvironmentCapabilities = (raw: unknown): EnvironmentCapabilit
     !isRecord(raw) ||
     !isNonEmptyString(raw.environmentId) ||
     !isNonEmptyString(raw.name) ||
-    (raw.kind !== "local" && raw.kind !== "remote") ||
+    (raw.kind !== "local" && raw.kind !== "remote" && raw.kind !== "desktop") ||
     !isNonEmptyString(raw.version) ||
     !isRecord(raw.features) ||
     typeof raw.features.streaming !== "boolean" ||

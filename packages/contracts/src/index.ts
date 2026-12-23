@@ -241,7 +241,7 @@ export interface RelayEndpointInfo extends Schema.Schema.Type<typeof RelayEndpoi
 export const EnvironmentCapabilities = Schema.Struct({
   environmentId: Schema.String,
   name: Schema.String,
-  kind: Schema.Literals(["local", "remote"]),
+  kind: Schema.Literals(["local", "remote", "desktop"]),
   version: Schema.String,
   features: EnvironmentFeatures,
   relay: Schema.optional(RelayEndpointInfo),

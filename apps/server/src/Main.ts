@@ -8,6 +8,7 @@ import * as SubsonicRoutes from "./http/SubsonicRoutes.ts";
 import * as AudioMuseClient from "./library/AudioMuseClient.ts";
 import * as LibraryStore from "./library/LibraryStore.ts";
 import * as MediaFiles from "./library/MediaFiles.ts";
+import * as RelayServer from "./relay/RelayServer.ts";
 import * as LibraryScanner from "./scanner/LibraryScanner.ts";
 import * as SyncHub from "./sync/SyncHub.ts";
 
@@ -16,6 +17,7 @@ const coreServices = Layer.mergeAll(
   AudioMuseClient.layer,
   MediaFiles.layer,
   SyncHub.layer,
+  RelayServer.layer,
 ).pipe(Layer.provideMerge(LibraryStore.layer));
 
 const enrichmentServices = Layer.mergeAll(LibraryScanner.layer, LyricsEnricher.layer).pipe(
@@ -24,6 +26,8 @@ const enrichmentServices = Layer.mergeAll(LibraryScanner.layer, LyricsEnricher.l
 
 export const services = LosslessUpgrader.layer.pipe(Layer.provideMerge(enrichmentServices));
 
-export const router = Layer.mergeAll(Routes.layer, SubsonicRoutes.layer).pipe(
-  Layer.provideMerge(services),
-);
+export const router = Layer.mergeAll(
+  Routes.layer,
+  SubsonicRoutes.layer,
+  RelayServer.routesLayer,
+).pipe(Layer.provideMerge(services));

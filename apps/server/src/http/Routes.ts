@@ -68,9 +68,61 @@ const runtimeKind = (): "bun" | "node" => ("Bun" in globalThis ? "bun" : "node")
 const API_CORS_HEADERS: Readonly<Record<string, string>> = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-  "access-control-allow-headers": "Authorization, Content-Type, Accept, Range",
+  "access-control-allow-headers":
+    "Authorization, Content-Type, Accept, Range, X-Grace-Relay-Client-Auth",
   "access-control-expose-headers": "Content-Range, Content-Length, Accept-Ranges, ETag",
   "access-control-max-age": "86400",
+};
+
+const trimTrailingSlashes = (url: string): string => {
+  const trimmed = url.trim();
+  let end = trimmed.length;
+  while (end > 0 && trimmed.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return trimmed.slice(0, end);
+};
+
+export const buildServerCapabilities = (
+  config: ServerConfig.ServerConfig["Service"],
+  environmentId: string,
+  relayOverride?: { readonly relayUrl: string; readonly nodeId: string },
+): EnvironmentCapabilities => {
+  const acquisitionBaseUrl = Option.getOrUndefined(config.acquisitionUrl ?? Option.none());
+  const acquisitionEnabled = (acquisitionBaseUrl?.trim().length ?? 0) > 0;
+  const sonicRadioEnabled = (Option.getOrUndefined(config.audioMuseUrl)?.trim().length ?? 0) > 0;
+  const environmentName = (config.environmentName ?? "Grace").trim() || "Grace";
+  const isDesktopNode = config.environmentKind === "desktop";
+  const hasSubsonicServiceUser =
+    Option.isSome(config.subsonicServiceUser) && config.subsonicServiceUser.value.trim().length > 0;
+  const configuredRelayUrl =
+    relayOverride?.relayUrl ?? Option.getOrUndefined(config.relayUrl ?? Option.none());
+  const configuredNodeId =
+    relayOverride?.nodeId ?? Option.getOrUndefined(config.relayNodeId ?? Option.none());
+  const cleanRelayUrl = configuredRelayUrl ? trimTrailingSlashes(configuredRelayUrl) : "";
+  const cleanNodeId = configuredNodeId ? configuredNodeId.trim() : "";
+  const relay =
+    cleanRelayUrl.length > 0 && cleanNodeId.length > 0
+      ? { relayUrl: cleanRelayUrl, nodeId: cleanNodeId }
+      : undefined;
+
+  return EnvironmentCapabilities.make({
+    environmentId,
+    name: environmentName,
+    // Wire contract EnvironmentCapabilities.kind is "local" | "remote"; desktop nodes disable OpenSubsonic below.
+    kind: "remote",
+    version: config.version,
+    features: {
+      streaming: true,
+      transcode: true,
+      liveSync: true,
+      acquisition: acquisitionEnabled,
+      sonicRadio: sonicRadioEnabled,
+      scan: true,
+      openSubsonic: isDesktopNode ? hasSubsonicServiceUser : true,
+    },
+    ...(relay !== undefined ? { relay } : {}),
+  });
 };
 
 const isApiRequestPath = (rawUrl: string): boolean => {
@@ -219,24 +271,7 @@ const apiRoutes = Effect.gen(function* () {
   const path = yield* Path.Path;
   const acquisitionBaseUrl = Option.getOrUndefined(config.acquisitionUrl ?? Option.none());
   const importBaseUrl = Option.getOrUndefined(config.importUrl ?? Option.none());
-  const acquisitionEnabled = (acquisitionBaseUrl?.trim().length ?? 0) > 0;
-  const sonicRadioEnabled = (Option.getOrUndefined(config.audioMuseUrl)?.trim().length ?? 0) > 0;
-  const environmentName = (config.environmentName ?? "Grace").trim() || "Grace";
-  const serverCapabilities = EnvironmentCapabilities.make({
-    environmentId: store.environmentId,
-    name: environmentName,
-    kind: "remote",
-    version: config.version,
-    features: {
-      streaming: true,
-      transcode: true,
-      liveSync: true,
-      acquisition: acquisitionEnabled,
-      sonicRadio: sonicRadioEnabled,
-      scan: true,
-      openSubsonic: true,
-    },
-  });
+  const serverCapabilities = buildServerCapabilities(config, store.environmentId);
 
   const acquisitionJson = Effect.fn("Routes.acquisitionJson")(function* (
     request: HttpServerRequest.HttpServerRequest,

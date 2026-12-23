@@ -1,7 +1,12 @@
+// @effect-diagnostics nodeBuiltinImport:off -- bin entrypoint sets up POSIX directory permissions and dispatches CLI commands.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
 import * as BunHttpServer from "@effect/platform-bun/BunHttpServer";
 import * as BunRuntime from "@effect/platform-bun/BunRuntime";
 import * as BunServices from "@effect/platform-bun/BunServices";
 import * as SqliteClient from "@effect/sql-sqlite-bun/SqliteClient";
+import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -19,6 +24,7 @@ import * as ServerConfig from "./config/ServerConfig.ts";
 import * as LibraryStore from "./library/LibraryStore.ts";
 import * as Main from "./Main.ts";
 import * as Sqlite from "./persistence/Sqlite.ts";
+import * as RelayNodeClient from "./relay/RelayNodeClient.ts";
 import * as LibraryScanner from "./scanner/LibraryScanner.ts";
 import * as LibraryWatcher from "./scanner/LibraryWatcher.ts";
 import * as SyncHub from "./sync/SyncHub.ts";
@@ -188,18 +194,158 @@ const cliLayer = AuthService.layer.pipe(
   Layer.provideMerge(BunServices.layer),
 );
 
-const appLayer = Layer.mergeAll(
-  HttpRouter.serve(Main.router, {
-    disableLogger: false,
+const serveConfigLayer = Layer.effect(
+  ServerConfig.ServerConfig,
+  Effect.gen(function* () {
+    const base = yield* ServerConfig.ServerConfig;
+    const rawRelayUrl = Option.getOrUndefined(base.relayUrl ?? Option.none())?.trim();
+    if (rawRelayUrl === undefined || rawRelayUrl.length === 0) {
+      return base;
+    }
+    const existingNodeId = Option.getOrUndefined(base.relayNodeId ?? Option.none())?.trim();
+    if (existingNodeId !== undefined && existingNodeId.length > 0) {
+      return base;
+    }
+    const dataDir =
+      Option.getOrUndefined(base.relayDataDir ?? Option.none())?.trim() ||
+      NodePath.dirname(base.dbPath);
+    const identity = RelayNodeClient.loadOrCreateRelayIdentity(
+      dataDir,
+      base.environmentName ?? "grace-node",
+    );
+    return ServerConfig.ServerConfig.of({
+      ...base,
+      relayNodeId: Option.some(identity.nodeId),
+    });
   }),
-  backgroundScanLayer,
-).pipe(
-  Layer.provideMerge(httpServerLayer),
-  Layer.provideMerge(sqliteLayer),
-  Layer.provideMerge(Reactivity.layer),
-  Layer.provideMerge(ServerConfig.layer),
-  Layer.provideMerge(BunServices.layer),
-);
+).pipe(Layer.provide(ServerConfig.layer));
+
+const makeServeAppLayer = (
+  configLayer: Layer.Layer<ServerConfig.ServerConfig, Config.ConfigError>,
+) =>
+  Layer.mergeAll(
+    HttpRouter.serve(Layer.provideMerge(RelayNodeClient.layer, Main.router), {
+      disableLogger: false,
+    }),
+    backgroundScanLayer,
+  ).pipe(
+    Layer.provideMerge(httpServerLayer),
+    Layer.provideMerge(sqliteLayer),
+    Layer.provideMerge(Reactivity.layer),
+    Layer.provideMerge(configLayer),
+    Layer.provideMerge(BunServices.layer),
+  );
+
+const makeNodeAppLayer = (command: Extract<Cli.CliCommand, { readonly _tag: "Node" }>) => {
+  NodeFS.mkdirSync(command.dataDir, { recursive: true, mode: 0o700 });
+  try {
+    NodeFS.chmodSync(command.dataDir, 0o700);
+  } catch {
+    // Best-effort permission hardening on platforms without POSIX modes.
+  }
+
+  const relayIdentity =
+    command.relayUrl !== undefined
+      ? RelayNodeClient.loadOrCreateRelayIdentity(command.dataDir, command.name)
+      : undefined;
+
+  const nodeConfigLayer = Layer.effect(
+    ServerConfig.ServerConfig,
+    Effect.gen(function* () {
+      const base = yield* ServerConfig.ServerConfig;
+      return ServerConfig.ServerConfig.of({
+        ...base,
+        host: command.host,
+        port: command.port,
+        unixSocket: Option.none(),
+        dbPath: NodePath.join(command.dataDir, "grace.sqlite"),
+        musicDir: command.musicDir,
+        environmentName: command.name,
+        environmentKind: "desktop",
+        scanOnStart: true,
+        watchMusicDir: true,
+        devUser: Option.none(),
+        relayEnabled: false,
+        relayUrl: Option.fromNullishOr(command.relayUrl),
+        relayDataDir: Option.some(command.dataDir),
+        relayNodeId: Option.fromNullishOr(relayIdentity?.nodeId),
+      });
+    }),
+  ).pipe(Layer.provide(ServerConfig.layer));
+
+  const nodeBannerLayer = Layer.effectDiscard(
+    Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const auth = yield* AuthService.AuthService;
+      const user = yield* store.upsertUser({
+        username: command.username,
+        displayName: command.username,
+        role: command.role,
+      });
+      const existingTokens = yield* store.listApiTokens(user.id);
+      const issued =
+        command.pair || existingTokens.length === 0
+          ? yield* auth.issueMobileLoginCode(user, { short: true })
+          : undefined;
+      const directHost = command.host === "0.0.0.0" ? "127.0.0.1" : command.host;
+      const directUrl = `http://${directHost}:${command.port}`;
+      const banner = Cli.formatNodeStartupBanner({
+        name: command.name,
+        directUrl,
+        musicDir: command.musicDir,
+        dataDir: command.dataDir,
+        webOrigin: command.webOrigin,
+        username: user.username,
+        role: user.role,
+        ...(command.relayUrl !== undefined && relayIdentity !== undefined
+          ? {
+              relay: {
+                relayUrl: command.relayUrl,
+                nodeId: relayIdentity.nodeId,
+                keyFingerprint: relayIdentity.keys.keyFingerprint,
+                e2eeKey: relayIdentity.e2eeKey,
+              },
+            }
+          : {}),
+        ...(issued !== undefined ? { pairingCode: issued.code } : {}),
+      });
+      process.stdout.write(`${banner}\n`);
+    }),
+  ).pipe(Layer.provide(Main.services));
+
+  return Layer.mergeAll(
+    HttpRouter.serve(Layer.provideMerge(RelayNodeClient.layer, Main.router), {
+      disableLogger: false,
+    }),
+    backgroundScanLayer,
+    nodeBannerLayer,
+  ).pipe(
+    Layer.provideMerge(httpServerLayer),
+    Layer.provideMerge(sqliteLayer),
+    Layer.provideMerge(Reactivity.layer),
+    Layer.provideMerge(nodeConfigLayer),
+    Layer.provideMerge(BunServices.layer),
+  );
+};
+
+const makeRelayAppLayer = (command: Extract<Cli.CliCommand, { readonly _tag: "Relay" }>) => {
+  const relayConfigLayer = Layer.effect(
+    ServerConfig.ServerConfig,
+    Effect.gen(function* () {
+      const base = yield* ServerConfig.ServerConfig;
+      return ServerConfig.ServerConfig.of({
+        ...base,
+        host: command.host ?? base.host,
+        port: command.port ?? base.port,
+        relayEnabled: true,
+        scanOnStart: false,
+        watchMusicDir: false,
+      });
+    }),
+  ).pipe(Layer.provide(ServerConfig.layer));
+
+  return makeServeAppLayer(relayConfigLayer);
+};
 
 let cliCommand: Cli.CliCommand;
 try {
@@ -214,8 +360,18 @@ try {
 if (cliCommand._tag === "Help") {
   process.stdout.write(`${Cli.CLI_USAGE}\n`);
 } else if (cliCommand._tag === "Serve") {
-  Layer.launch(appLayer).pipe(
+  Layer.launch(makeServeAppLayer(serveConfigLayer)).pipe(
     Effect.tapCause((cause) => Effect.logError("grace-server stopped", cause)),
+    BunRuntime.runMain,
+  );
+} else if (cliCommand._tag === "Node") {
+  Layer.launch(makeNodeAppLayer(cliCommand)).pipe(
+    Effect.tapCause((cause) => Effect.logError("grace-server node stopped", cause)),
+    BunRuntime.runMain,
+  );
+} else if (cliCommand._tag === "Relay") {
+  Layer.launch(makeRelayAppLayer(cliCommand)).pipe(
+    Effect.tapCause((cause) => Effect.logError("grace-server relay stopped", cause)),
     BunRuntime.runMain,
   );
 } else {

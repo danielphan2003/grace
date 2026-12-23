@@ -1,0 +1,774 @@
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalDate:off anyUnknownInErrorContext:off preferSchemaOverJson:off runEffectInsideEffect:off -- Outbound E2EE relay connector dispatches in-process HTTP and WebSocket frames over Bun WebSocket using HttpRouter.asHttpEffect().
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
+import {
+  type EnvironmentCapabilities,
+  type PlaybackQueueState,
+  type UserIdentity,
+  WsClientMessage,
+  WsServerMessage,
+} from "@grace/contracts";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import type * as Scope from "effect/Scope";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as HttpEffect from "effect/http/HttpEffect";
+import * as HttpRouter from "effect/http/HttpRouter";
+import type * as HttpServerRequest from "effect/http/HttpServerRequest";
+
+import {
+  base64ToBytes,
+  base64UrlToBytes,
+  bytesToBase64,
+  bytesToBase64Url,
+  decryptRelayFrame,
+  deriveRelayKeys,
+  encryptRelayFrame,
+  generateRelayKey,
+  type RelayDerivedKeys,
+  utf8Decode,
+  utf8Encode,
+} from "../../../../packages/client-runtime/src/relayCrypto.ts";
+import {
+  buildRelayNodeWsUrl,
+  RELAY_HEADER_CLIENT_AUTH,
+  RELAY_HEADER_NODE_AUTH,
+  type RelayHttpRequestEnvelope,
+} from "../../../../packages/client-runtime/src/relayTransport.ts";
+import * as AuthService from "../auth/AuthService.ts";
+import * as ServerConfig from "../config/ServerConfig.ts";
+import * as Routes from "../http/Routes.ts";
+import * as LibraryStore from "../library/LibraryStore.ts";
+import * as SyncHub from "../sync/SyncHub.ts";
+
+const MAX_RESPONSE_CHUNK_BYTES = 64 * 1024;
+const INITIAL_RECONNECT_DELAY_MS = 1_000;
+const MAX_RECONNECT_DELAY_MS = 30_000;
+const KEEPALIVE_INTERVAL_MS = 25_000;
+
+const decodeWsClientMessageJson = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(WsClientMessage),
+);
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const slugifyNodeId = (raw: string): string => {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/gu, "-")
+    .replace(/^-+|-+$/gu, "")
+    .slice(0, 48);
+  return cleaned.length > 0 ? cleaned : "grace-node";
+};
+
+export interface RelayNodeIdentity {
+  readonly nodeId: string;
+  readonly e2eeKey: string;
+  readonly createdAtMs: number;
+  readonly keys: RelayDerivedKeys;
+}
+
+export function loadOrCreateRelayIdentity(
+  dataDir: string,
+  fallbackNodeId: string,
+): RelayNodeIdentity {
+  NodeFS.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  try {
+    NodeFS.chmodSync(dataDir, 0o700);
+  } catch {
+    // Best-effort permission hardening on platforms without POSIX modes.
+  }
+
+  const keyPath = NodePath.join(dataDir, "relay-key.json");
+  if (NodeFS.existsSync(keyPath)) {
+    const rawText = NodeFS.readFileSync(keyPath, "utf8");
+    const parsed = JSON.parse(rawText) as unknown;
+    if (
+      isRecord(parsed) &&
+      typeof parsed.nodeId === "string" &&
+      parsed.nodeId.trim().length > 0 &&
+      typeof parsed.e2eeKey === "string"
+    ) {
+      const nodeId = parsed.nodeId.trim();
+      const e2eeKey = parsed.e2eeKey.trim();
+      const keys = deriveRelayKeys(e2eeKey);
+      const createdAtMs =
+        typeof parsed.createdAtMs === "number" && Number.isFinite(parsed.createdAtMs)
+          ? parsed.createdAtMs
+          : Date.now();
+      try {
+        NodeFS.chmodSync(keyPath, 0o600);
+      } catch {
+        // Ignore chmod failures on non-POSIX filesystems.
+      }
+      return { nodeId, e2eeKey, createdAtMs, keys };
+    }
+    throw new Error(`Invalid relay identity file at ${keyPath}`);
+  }
+
+  const nodeId = `${slugifyNodeId(fallbackNodeId)}-${NodeCrypto.randomBytes(4).toString("hex")}`;
+  const e2eeKey = generateRelayKey(() => NodeCrypto.randomBytes(32));
+  const createdAtMs = Date.now();
+  const keys = deriveRelayKeys(e2eeKey);
+  NodeFS.writeFileSync(keyPath, `${JSON.stringify({ nodeId, e2eeKey, createdAtMs }, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  try {
+    NodeFS.chmodSync(keyPath, 0o600);
+  } catch {
+    // Ignore chmod failures on non-POSIX filesystems.
+  }
+  return { nodeId, e2eeKey, createdAtMs, keys };
+}
+
+interface RelayNodeClientOptions {
+  readonly relayUrl: string;
+  readonly identity: RelayNodeIdentity;
+  readonly handler: (request: Request) => Promise<Response>;
+  readonly authenticateWsTicket: (ticket: string) => Promise<UserIdentity | null>;
+  readonly loadHelloState: (user: UserIdentity) => Promise<{
+    readonly syncCursor: number;
+    readonly queue: PlaybackQueueState;
+    readonly environmentId: string;
+  }>;
+  readonly subscribeUserSync: (
+    user: UserIdentity,
+    onMessage: (message: WsServerMessage) => void,
+  ) => () => void;
+  readonly handleWsClientMessage: (
+    user: UserIdentity,
+    rawText: string,
+    reply: (message: WsServerMessage) => void,
+  ) => Promise<void>;
+  readonly capabilities: EnvironmentCapabilities;
+  readonly onConnected?: () => void;
+  readonly onDisconnected?: (reason: string) => void;
+  readonly onError?: (error: unknown) => void;
+  readonly randomBytes?: (len: number) => Uint8Array;
+}
+
+interface RelayNodeHandle {
+  readonly nodeId: string;
+  readonly keyFingerprint: string;
+  readonly isConnected: () => boolean;
+  readonly close: () => void;
+}
+
+interface RelayedWsSession {
+  readonly streamId: string;
+  user: UserIdentity | null;
+  closed: boolean;
+  unsubscribe: (() => void) | undefined;
+  chain: Promise<void>;
+}
+
+const SKIPPED_REQUEST_HEADERS = new Set([
+  "host",
+  "connection",
+  "content-length",
+  "transfer-encoding",
+  "accept-encoding",
+]);
+
+const SKIPPED_RESPONSE_HEADERS = new Set(["connection", "transfer-encoding"]);
+
+function parseRequestEnvelope(plainBytes: Uint8Array): RelayHttpRequestEnvelope {
+  const parsed = JSON.parse(utf8Decode(plainBytes)) as unknown;
+  if (
+    !isRecord(parsed) ||
+    typeof parsed.method !== "string" ||
+    typeof parsed.path !== "string" ||
+    !parsed.path.startsWith("/")
+  ) {
+    throw new Error("Invalid relay HTTP request envelope");
+  }
+  const headers: Record<string, string> = {};
+  if (isRecord(parsed.headers)) {
+    for (const [key, val] of Object.entries(parsed.headers)) {
+      if (typeof val === "string" && !SKIPPED_REQUEST_HEADERS.has(key.toLowerCase())) {
+        headers[key] = val;
+      }
+    }
+  }
+  return {
+    method: parsed.method.toUpperCase(),
+    path: parsed.path,
+    headers,
+    ...(typeof parsed.bodyBase64 === "string" ? { bodyBase64: parsed.bodyBase64 } : {}),
+  };
+}
+
+function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle {
+  const { identity } = options;
+  const { encKey, nodeAuthProof, clientAuthProof, keyFingerprint } = identity.keys;
+  const rand = options.randomBytes ?? ((len: number) => NodeCrypto.randomBytes(len));
+
+  let stopped = false;
+  let connected = false;
+  let retryAttempt = 0;
+  let currentWs: WebSocket | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
+
+  const inflightAbort = new Map<string, AbortController>();
+  const wsSessions = new Map<string, RelayedWsSession>();
+
+  const clearTimers = () => {
+    if (reconnectTimer !== undefined) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
+    if (keepaliveTimer !== undefined) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = undefined;
+    }
+  };
+
+  const cleanupActiveStreams = () => {
+    for (const controller of inflightAbort.values()) {
+      controller.abort();
+    }
+    inflightAbort.clear();
+    for (const session of wsSessions.values()) {
+      session.closed = true;
+      session.unsubscribe?.();
+      session.unsubscribe = undefined;
+    }
+    wsSessions.clear();
+  };
+
+  const sendJson = (ws: WebSocket, payload: unknown): boolean => {
+    if (stopped || ws !== currentWs || ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      ws.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const sendEncryptedWsMessage = (
+    ws: WebSocket,
+    streamId: string,
+    message: WsServerMessage,
+  ): void => {
+    try {
+      const encoded = JSON.stringify(message);
+      const encrypted = encryptRelayFrame(encKey, utf8Encode(encoded), "ws-n2c", undefined, rand);
+      sendJson(ws, {
+        type: "ws_n2c",
+        streamId,
+        frame: bytesToBase64Url(encrypted),
+      });
+    } catch (err) {
+      options.onError?.(err);
+    }
+  };
+
+  const handleHttpReq = async (
+    ws: WebSocket,
+    reqId: string,
+    payloadBase64: string,
+  ): Promise<void> => {
+    let envelope: RelayHttpRequestEnvelope;
+    try {
+      const frameBytes = base64ToBytes(payloadBase64);
+      const plainBytes = decryptRelayFrame(encKey, frameBytes, "req");
+      envelope = parseRequestEnvelope(plainBytes);
+    } catch {
+      sendJson(ws, { type: "http_err", reqId, message: "decryption_failed" });
+      return;
+    }
+
+    const controller = new AbortController();
+    inflightAbort.set(reqId, controller);
+
+    try {
+      const hasBody =
+        envelope.bodyBase64 !== undefined &&
+        envelope.method !== "GET" &&
+        envelope.method !== "HEAD";
+      const bodyBytes = hasBody ? base64ToBytes(envelope.bodyBase64!) : undefined;
+      const localRequest = new Request(`http://grace-node.local${envelope.path}`, {
+        method: envelope.method,
+        headers: envelope.headers,
+        ...(bodyBytes !== undefined ? { body: bodyBytes } : {}),
+        signal: controller.signal,
+      });
+
+      const localResponse = await options.handler(localRequest);
+      if (controller.signal.aborted || ws !== currentWs) return;
+
+      const resHeaders: Record<string, string> = {};
+      localResponse.headers.forEach((value, key) => {
+        if (!SKIPPED_RESPONSE_HEADERS.has(key.toLowerCase())) {
+          resHeaders[key] = value;
+        }
+      });
+
+      const headBytes = utf8Encode(
+        JSON.stringify({
+          status: localResponse.status,
+          headers: resHeaders,
+        }),
+      );
+      const headFrame = encryptRelayFrame(encKey, headBytes, "res-head", undefined, rand);
+      if (!sendJson(ws, { type: "http_frame", reqId, frameBase64: bytesToBase64(headFrame) })) {
+        return;
+      }
+
+      let seq = 0;
+      const emitChunk = (chunk: Uint8Array): boolean => {
+        for (let offset = 0; offset < chunk.byteLength; offset += MAX_RESPONSE_CHUNK_BYTES) {
+          const slice = chunk.subarray(
+            offset,
+            Math.min(offset + MAX_RESPONSE_CHUNK_BYTES, chunk.byteLength),
+          );
+          if (slice.byteLength === 0) continue;
+          const encrypted = encryptRelayFrame(encKey, slice, `res-chunk:${seq}`, undefined, rand);
+          seq += 1;
+          if (!sendJson(ws, { type: "http_frame", reqId, frameBase64: bytesToBase64(encrypted) })) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      if (envelope.method !== "HEAD") {
+        if (localResponse.body !== null) {
+          const reader = localResponse.body.getReader();
+          try {
+            while (!controller.signal.aborted) {
+              const next = await reader.read();
+              if (next.done) break;
+              if (next.value.byteLength > 0 && !emitChunk(next.value)) {
+                await reader.cancel().catch(() => {});
+                return;
+              }
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        } else {
+          const fallbackBytes = new Uint8Array(await localResponse.arrayBuffer());
+          if (fallbackBytes.byteLength > 0 && !emitChunk(fallbackBytes)) {
+            return;
+          }
+        }
+      }
+
+      if (controller.signal.aborted || ws !== currentWs) return;
+      const eofFrame = encryptRelayFrame(
+        encKey,
+        new Uint8Array(0),
+        `res-chunk:${seq}`,
+        undefined,
+        rand,
+      );
+      if (!sendJson(ws, { type: "http_frame", reqId, frameBase64: bytesToBase64(eofFrame) })) {
+        return;
+      }
+      sendJson(ws, { type: "http_end", reqId });
+    } catch (err) {
+      if (!controller.signal.aborted && ws === currentWs) {
+        options.onError?.(err);
+        sendJson(ws, { type: "http_err", reqId, message: "local_dispatch_failed" });
+      }
+    } finally {
+      inflightAbort.delete(reqId);
+    }
+  };
+
+  const closeRelayedSession = (ws: WebSocket, streamId: string) => {
+    const session = wsSessions.get(streamId);
+    if (session !== undefined) {
+      session.closed = true;
+      session.unsubscribe?.();
+      session.unsubscribe = undefined;
+      wsSessions.delete(streamId);
+    }
+    sendJson(ws, { type: "ws_close", streamId });
+  };
+
+  const handleWsClientFrame = (ws: WebSocket, streamId: string, encodedFrame: string): void => {
+    let session = wsSessions.get(streamId);
+    if (session === undefined) {
+      session = {
+        streamId,
+        user: null,
+        closed: false,
+        unsubscribe: undefined,
+        chain: Promise.resolve(),
+      };
+      wsSessions.set(streamId, session);
+    }
+
+    const activeSession = session;
+    activeSession.chain = activeSession.chain
+      .then(async () => {
+        if (activeSession.closed || ws !== currentWs) return;
+        let plainText: string;
+        try {
+          const frameBytes = base64UrlToBytes(encodedFrame);
+          const plainBytes = decryptRelayFrame(encKey, frameBytes, "ws-c2n");
+          plainText = utf8Decode(plainBytes);
+        } catch {
+          closeRelayedSession(ws, streamId);
+          return;
+        }
+
+        if (activeSession.user === null) {
+          let authPayload: unknown;
+          try {
+            authPayload = JSON.parse(plainText) as unknown;
+          } catch {
+            closeRelayedSession(ws, streamId);
+            return;
+          }
+          if (
+            !isRecord(authPayload) ||
+            authPayload.type !== "auth" ||
+            typeof authPayload.ticket !== "string"
+          ) {
+            closeRelayedSession(ws, streamId);
+            return;
+          }
+
+          const user = await options.authenticateWsTicket(authPayload.ticket);
+          if (user === null || activeSession.closed || ws !== currentWs) {
+            closeRelayedSession(ws, streamId);
+            return;
+          }
+          activeSession.user = user;
+
+          const helloState = await options.loadHelloState(user);
+          if (activeSession.closed || ws !== currentWs) return;
+
+          sendEncryptedWsMessage(
+            ws,
+            streamId,
+            WsServerMessage.cases.Hello.make({
+              user,
+              syncCursor: helloState.syncCursor,
+              queue: helloState.queue,
+              environmentId: helloState.environmentId,
+              capabilities: options.capabilities,
+            }),
+          );
+
+          activeSession.unsubscribe = options.subscribeUserSync(user, (msg) => {
+            if (!activeSession.closed && ws === currentWs) {
+              sendEncryptedWsMessage(ws, streamId, msg);
+            }
+          });
+          return;
+        }
+
+        await options.handleWsClientMessage(activeSession.user, plainText, (reply) => {
+          if (!activeSession.closed && ws === currentWs) {
+            sendEncryptedWsMessage(ws, streamId, reply);
+          }
+        });
+      })
+      .catch((err) => {
+        options.onError?.(err);
+        if (!activeSession.closed && ws === currentWs) {
+          closeRelayedSession(ws, streamId);
+        }
+      });
+  };
+
+  const scheduleReconnect = () => {
+    if (stopped || reconnectTimer !== undefined) return;
+    const delayMs = Math.min(
+      MAX_RECONNECT_DELAY_MS,
+      INITIAL_RECONNECT_DELAY_MS * 2 ** Math.min(retryAttempt, 5),
+    );
+    retryAttempt += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      connect();
+    }, delayMs);
+  };
+
+  const connect = () => {
+    if (stopped) return;
+    const wsUrl = new URL(buildRelayNodeWsUrl(options.relayUrl, identity.nodeId));
+    wsUrl.searchParams.set("nodeAuth", nodeAuthProof);
+    wsUrl.searchParams.set("clientAuth", clientAuthProof);
+
+    const ws = new WebSocket(wsUrl.toString(), {
+      headers: {
+        [RELAY_HEADER_NODE_AUTH]: nodeAuthProof,
+        [RELAY_HEADER_CLIENT_AUTH]: clientAuthProof,
+      },
+    });
+    currentWs = ws;
+
+    ws.addEventListener("open", () => {
+      if (stopped || ws !== currentWs) {
+        ws.close();
+        return;
+      }
+      connected = true;
+      retryAttempt = 0;
+      if (keepaliveTimer !== undefined) {
+        clearInterval(keepaliveTimer);
+      }
+      keepaliveTimer = setInterval(() => {
+        sendJson(ws, { type: "ping" });
+      }, KEEPALIVE_INTERVAL_MS);
+      options.onConnected?.();
+    });
+
+    ws.addEventListener("message", (event) => {
+      if (stopped || ws !== currentWs) return;
+      const text =
+        typeof event.data === "string"
+          ? event.data
+          : event.data instanceof Uint8Array
+            ? utf8Decode(event.data)
+            : event.data instanceof ArrayBuffer
+              ? utf8Decode(new Uint8Array(event.data))
+              : "";
+      if (text.length === 0) return;
+      let msg: unknown;
+      try {
+        msg = JSON.parse(text) as unknown;
+      } catch {
+        return;
+      }
+      if (!isRecord(msg) || typeof msg.type !== "string") return;
+
+      switch (msg.type) {
+        case "pong":
+          return;
+        case "http_req": {
+          if (typeof msg.reqId !== "string" || typeof msg.payloadBase64 !== "string") return;
+          void handleHttpReq(ws, msg.reqId, msg.payloadBase64);
+          return;
+        }
+        case "ws_open": {
+          if (typeof msg.streamId !== "string") return;
+          wsSessions.set(msg.streamId, {
+            streamId: msg.streamId,
+            user: null,
+            closed: false,
+            unsubscribe: undefined,
+            chain: Promise.resolve(),
+          });
+          return;
+        }
+        case "ws_c2n": {
+          if (typeof msg.streamId !== "string" || typeof msg.frame !== "string") return;
+          handleWsClientFrame(ws, msg.streamId, msg.frame);
+          return;
+        }
+        case "ws_close": {
+          if (typeof msg.streamId !== "string") return;
+          const session = wsSessions.get(msg.streamId);
+          if (session !== undefined) {
+            session.closed = true;
+            session.unsubscribe?.();
+            session.unsubscribe = undefined;
+            wsSessions.delete(msg.streamId);
+          }
+          return;
+        }
+        default:
+          return;
+      }
+    });
+
+    ws.addEventListener("close", (event) => {
+      if (ws !== currentWs) return;
+      connected = false;
+      currentWs = null;
+      if (keepaliveTimer !== undefined) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = undefined;
+      }
+      cleanupActiveStreams();
+      const closeReason =
+        typeof (event as { readonly reason?: unknown }).reason === "string"
+          ? (event as { readonly reason: string }).reason || "closed"
+          : "closed";
+      options.onDisconnected?.(closeReason);
+      scheduleReconnect();
+    });
+
+    ws.addEventListener("error", (event) => {
+      if (ws !== currentWs) return;
+      options.onError?.(event);
+    });
+  };
+
+  connect();
+
+  return {
+    nodeId: identity.nodeId,
+    keyFingerprint,
+    isConnected: () => connected,
+    close: () => {
+      stopped = true;
+      connected = false;
+      clearTimers();
+      cleanupActiveStreams();
+      const ws = currentWs;
+      currentWs = null;
+      if (ws !== null) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore close errors during shutdown.
+        }
+      }
+    },
+  };
+}
+
+export const acquireWithHandler = Effect.fn("RelayNodeClient.acquireWithHandler")(
+  function* (options: {
+    readonly handler: (request: Request) => Promise<Response>;
+    readonly onConnected?: () => void;
+  }) {
+    const config = yield* ServerConfig.ServerConfig;
+    const rawRelayUrl = Option.getOrUndefined(config.relayUrl ?? Option.none())?.trim();
+    if (rawRelayUrl === undefined || rawRelayUrl.length === 0) {
+      return undefined;
+    }
+
+    const auth = yield* AuthService.AuthService;
+    const store = yield* LibraryStore.LibraryStore;
+    const hub = yield* SyncHub.SyncHub;
+    const context = yield* Effect.context<never>();
+    const runPromise = Effect.runPromiseWith(context);
+    const runFork = Effect.runForkWith(context);
+
+    const dataDir =
+      Option.getOrUndefined(config.relayDataDir ?? Option.none())?.trim() ||
+      NodePath.dirname(config.dbPath);
+    const identity = loadOrCreateRelayIdentity(dataDir, config.environmentName ?? "grace-node");
+    const capabilities = Routes.buildServerCapabilities(config, store.environmentId, {
+      relayUrl: rawRelayUrl,
+      nodeId: identity.nodeId,
+    });
+
+    return yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        startRelayNodeClient({
+          relayUrl: rawRelayUrl,
+          identity,
+          handler: options.handler,
+          capabilities,
+          authenticateWsTicket: (ticket) =>
+            runPromise(
+              auth.consumeWsTicket(ticket).pipe(
+                Effect.map((user): UserIdentity | null => user),
+                Effect.catchTags({
+                  UnauthorizedError: () => Effect.succeed(null),
+                  LibraryStoreError: () => Effect.succeed(null),
+                }),
+              ),
+            ),
+          loadHelloState: (user) =>
+            runPromise(
+              Effect.all([store.getUserSyncCursor(user.id), store.getQueue(user.id)]).pipe(
+                Effect.map(([syncCursor, queue]) => ({
+                  syncCursor,
+                  queue,
+                  environmentId: store.environmentId,
+                })),
+              ),
+            ),
+          subscribeUserSync: (user, onMessage) => {
+            const fiber = runFork(
+              hub.streamForUser(user.id).pipe(
+                Stream.runForEach((msg) => Effect.sync(() => onMessage(msg))),
+                Effect.ignore,
+              ),
+            );
+            return () => {
+              fiber.interruptUnsafe();
+            };
+          },
+          handleWsClientMessage: (user, rawText, reply) =>
+            runPromise(
+              Effect.gen(function* () {
+                const parsed = yield* decodeWsClientMessageJson(rawText);
+                if (parsed._tag === "Ping") {
+                  const now = yield* Clock.currentTimeMillis;
+                  reply(WsServerMessage.cases.Pong.make({ serverTimeMs: now }));
+                  return;
+                }
+                if (parsed._tag === "UpdatePlaybackState") {
+                  const res = yield* store.updatePlaybackState(user.id, parsed.input);
+                  if (res.applied) {
+                    yield* hub.publishQueueState(res.statePatch);
+                  } else {
+                    reply(WsServerMessage.cases.QueueUpdated.make({ queue: res.queue }));
+                  }
+                  return;
+                }
+                const saved = yield* store.saveQueue(user.id, parsed.input);
+                yield* hub.publishQueue(saved);
+              }).pipe(Effect.ignore),
+            ),
+          onConnected: () => {
+            runFork(
+              Effect.log("Connected to Grace E2EE relay").pipe(
+                Effect.annotateLogs({
+                  relayUrl: rawRelayUrl,
+                  nodeId: identity.nodeId,
+                  fingerprint: identity.keys.keyFingerprint,
+                }),
+              ),
+            );
+            options.onConnected?.();
+          },
+          onDisconnected: (reason) => {
+            runFork(
+              Effect.logWarning("Disconnected from Grace E2EE relay; reconnecting").pipe(
+                Effect.annotateLogs({
+                  relayUrl: rawRelayUrl,
+                  nodeId: identity.nodeId,
+                  reason,
+                }),
+              ),
+            );
+          },
+        }),
+      ),
+      (handle) => Effect.sync(() => handle.close()),
+    );
+  },
+);
+
+export const layer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const rawRelayUrl = Option.getOrUndefined(config.relayUrl ?? Option.none())?.trim();
+    if (rawRelayUrl === undefined || rawRelayUrl.length === 0) {
+      return;
+    }
+
+    const router = yield* HttpRouter.HttpRouter;
+    const context = yield* Effect.context<never>();
+    const handler = HttpEffect.toWebHandlerWith<
+      never,
+      HttpServerRequest.HttpServerRequest | Scope.Scope
+    >(context)(router.asHttpEffect());
+
+    yield* acquireWithHandler({ handler });
+  }),
+);

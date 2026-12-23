@@ -3554,7 +3554,7 @@ describe("@grace/server", () => {
                 "GET, POST, PUT, PATCH, DELETE, OPTIONS",
               );
               expect(capsRes.headers.get("access-control-allow-headers")).toBe(
-                "Authorization, Content-Type, Accept, Range",
+                "Authorization, Content-Type, Accept, Range, X-Grace-Relay-Client-Auth",
               );
               expect(capsRes.headers.get("access-control-expose-headers")).toBe(
                 "Content-Range, Content-Length, Accept-Ranges, ETag",
@@ -3599,7 +3599,7 @@ describe("@grace/server", () => {
                 "GET, POST, PUT, PATCH, DELETE, OPTIONS",
               );
               expect(preflightRes.headers.get("access-control-allow-headers")).toBe(
-                "Authorization, Content-Type, Accept, Range",
+                "Authorization, Content-Type, Accept, Range, X-Grace-Relay-Client-Auth",
               );
               expect(preflightRes.headers.get("access-control-expose-headers")).toBe(
                 "Content-Range, Content-Length, Accept-Ranges, ETag",

@@ -28,7 +28,12 @@ export class ServerConfig extends Context.Service<
     readonly subsonicServiceUser: Option.Option<string>;
     readonly subsonicServicePassword: Option.Option<string>;
     readonly environmentName?: string;
+    readonly environmentKind?: "remote" | "desktop";
     readonly publicOrigin?: Option.Option<string>;
+    readonly relayEnabled?: boolean;
+    readonly relayUrl?: Option.Option<string>;
+    readonly relayDataDir?: Option.Option<string>;
+    readonly relayNodeId?: Option.Option<string>;
   }
 >()("@grace/server/config/ServerConfig") {}
 
@@ -72,7 +77,16 @@ const make = Effect.gen(function* () {
   const environmentName = yield* Config.String("GRACE_ENVIRONMENT_NAME").pipe(
     Config.withDefault("Grace"),
   );
+  const environmentKindRaw = yield* Config.String("GRACE_ENVIRONMENT_KIND").pipe(
+    Config.withDefault("remote"),
+  );
+  const environmentKind: "remote" | "desktop" =
+    environmentKindRaw.trim().toLowerCase() === "desktop" ? "desktop" : "remote";
   const publicOrigin = yield* Config.String("GRACE_PUBLIC_ORIGIN").pipe(Config.option);
+  const relayEnabled = yield* Config.Boolean("GRACE_RELAY_ENABLED").pipe(Config.withDefault(false));
+  const relayUrl = yield* Config.String("GRACE_RELAY_URL").pipe(Config.option);
+  const relayDataDir = yield* Config.String("GRACE_RELAY_DATA_DIR").pipe(Config.option);
+  const relayNodeId = yield* Config.String("GRACE_RELAY_NODE_ID").pipe(Config.option);
 
   return ServerConfig.of({
     host,
@@ -96,7 +110,12 @@ const make = Effect.gen(function* () {
     subsonicServiceUser,
     subsonicServicePassword,
     environmentName,
+    environmentKind,
     publicOrigin,
+    relayEnabled,
+    relayUrl,
+    relayDataDir,
+    relayNodeId,
   });
 });
 

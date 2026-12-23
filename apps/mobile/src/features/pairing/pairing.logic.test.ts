@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   canSubmitPairingCode,
-  canSubmitToken,
   formatPairingCountdown,
   formatPairingError,
   normalizeServerUrl,
@@ -39,7 +38,7 @@ describe("pairing.logic", () => {
       ),
     ).toContain("Could not find that server");
     expect(formatPairingError(new Error("Unauthorized"), "Fallback")).toContain(
-      "Invalid API token",
+      "invalid or expired",
     );
     expect(
       formatPairingError(new Error("org.chromium.net.CronetException: unknown"), "Fallback"),
@@ -51,7 +50,7 @@ describe("pairing.logic", () => {
     expect(formatPairingCountdown(61_000)).toBe("1:01");
     expect(canSubmitPairingCode("https://grace.c-137.me", "ABCD", false)).toBe(true);
     expect(canSubmitPairingCode("https://grace.c-137.me", "ABCD", true)).toBe(false);
-    expect(canSubmitToken("https://grace.c-137.me", "tok", false)).toBe(true);
+    expect(canSubmitPairingCode("", "ABCD", false)).toBe(false);
   });
 
   it("parses direct and E2EE relayed pairing URIs", () => {
@@ -100,10 +99,7 @@ describe("pairing.logic", () => {
 
     expect(
       parseGracePairingUri("grace://auth/callback?server=https%3A%2F%2Fgrace.c-137.me&token=grc_1"),
-    ).toEqual({
-      serverUrl: "https://grace.c-137.me",
-      token: "grc_1",
-    });
+    ).toBeNull();
 
     expect(parseGracePairingUri("https://grace.c-137.me")).toBeNull();
     expect(

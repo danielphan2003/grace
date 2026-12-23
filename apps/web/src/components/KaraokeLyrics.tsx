@@ -190,7 +190,7 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
           )}
           {hasSyllableParts && (
             <button
-              aria-label="Syllable sync"
+              aria-label="Word-by-word syllables"
               aria-pressed={prefs.syllableSync}
               onClick={() => player.updateLyricsPrefs({ syllableSync: !prefs.syllableSync })}
             >

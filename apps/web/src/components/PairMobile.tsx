@@ -1,5 +1,5 @@
-// @effect-diagnostics globalFetch:off globalDate:off -- Pair mobile calls same-origin /api/tokens and /api/auth/pair endpoints and ticks pairing countdown in browser UI.
-import { Check, Copy, KeyRound, Smartphone, Trash2 } from "lucide-react";
+// @effect-diagnostics globalFetch:off globalDate:off -- Pair mobile calls /api/tokens and /api/auth/pair endpoints and ticks pairing countdown in browser UI.
+import { Check, Copy, Smartphone, Trash2 } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
 import { createEnvApiClient, fetchWithEnvAuth, webApiClient } from "../audio/webHost.ts";
@@ -23,7 +23,8 @@ function SettingRow({ title, description, children }: SettingRowProps) {
     </div>
   );
 }
-interface ApiTokenRecord {
+
+interface PairedDeviceRecord {
   readonly id: string;
   readonly label: string;
   readonly createdAtMs: number;
@@ -37,7 +38,7 @@ interface PairCodeState {
   readonly qr: ReturnType<typeof pairingQr>;
 }
 
-const formatTokenDate = (ms: number): string =>
+const formatDeviceDate = (ms: number): string =>
   new Intl.DateTimeFormat(undefined, {
     dateStyle: "medium",
     timeStyle: "short",
@@ -51,11 +52,11 @@ const formatCountdown = (remainingMs: number): string => {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 };
 
-let mobileTokensSnapshot: ReadonlyArray<ApiTokenRecord> = [];
+let mobileTokensSnapshot: ReadonlyArray<PairedDeviceRecord> = [];
 let tokensController: AbortController | null = null;
 const tokenListeners = new Set<() => void>();
 
-function setMobileTokens(next: ReadonlyArray<ApiTokenRecord>): void {
+function setMobileTokens(next: ReadonlyArray<PairedDeviceRecord>): void {
   mobileTokensSnapshot = next;
   for (const listener of tokenListeners) {
     listener();
@@ -69,7 +70,7 @@ function subscribeMobileTokens(listener: () => void): () => void {
   };
 }
 
-function getMobileTokensSnapshot(): ReadonlyArray<ApiTokenRecord> {
+function getMobileTokensSnapshot(): ReadonlyArray<PairedDeviceRecord> {
   return mobileTokensSnapshot;
 }
 
@@ -91,7 +92,7 @@ export function loadMobileTokens(): void {
   const envId = resolvePairingTargetEnvId();
   void fetchWithEnvAuth(envId, "/api/tokens", { signal: controller.signal })
     .then((res) => (res.ok ? res.json() : null))
-    .then((data: { readonly tokens?: ReadonlyArray<ApiTokenRecord> } | null) => {
+    .then((data: { readonly tokens?: ReadonlyArray<PairedDeviceRecord> } | null) => {
       if (!controller.signal.aborted && data !== null && Array.isArray(data.tokens)) {
         setMobileTokens(data.tokens);
       }
@@ -102,10 +103,8 @@ export function loadMobileTokens(): void {
 }
 
 export function PairMobile() {
-  const tokens = useSyncExternalStore(subscribeMobileTokens, getMobileTokensSnapshot);
-  const [label, setLabel] = useState("Android phone");
-  const [freshToken, setFreshToken] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<"server" | "pair" | "token" | null>(null);
+  const devices = useSyncExternalStore(subscribeMobileTokens, getMobileTokensSnapshot);
+  const [copiedPair, setCopiedPair] = useState(false);
   const [pairState, setPairState] = useState<PairCodeState | null>(null);
   const [pairNowMs, setPairNowMs] = useState(() => Date.now());
   const [pairingBusy, setPairingBusy] = useState(false);
@@ -113,7 +112,6 @@ export function PairMobile() {
   const [approveBusy, setApproveBusy] = useState(false);
   const [approvedNotice, setApprovedNotice] = useState<string | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const targetEnvId = resolvePairingTargetEnvId();
@@ -142,21 +140,21 @@ export function PairMobile() {
     };
   }, [pairState]);
 
-  const copyValue = (key: "server" | "pair" | "token", value: string) => {
+  const copyPairLink = (value: string) => {
     if (!navigator.clipboard) {
-      setError("Clipboard unavailable. Select and copy the text manually.");
+      setError("Clipboard unavailable. Select and copy the link manually.");
       return;
     }
     void navigator.clipboard
       .writeText(value)
-      .then(() => setCopiedKey(key))
-      .catch(() => setError("Select and copy the text manually."));
+      .then(() => setCopiedPair(true))
+      .catch(() => setError("Select and copy the link manually."));
   };
 
   const handleCreatePairCode = async () => {
     setPairingBusy(true);
     setError(null);
-    setCopiedKey(null);
+    setCopiedPair(false);
     try {
       const created = await targetApi.createPairingCode();
       const pairUri =
@@ -187,47 +185,11 @@ export function PairMobile() {
       const approved = await targetApi.approveDeviceCode(trimmed);
       setDeviceCodeInput("");
       setApprovedNotice(`Approved ${approved.label || "device"}.`);
+      loadMobileTokens();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not approve code.");
     } finally {
       setApproveBusy(false);
-    }
-  };
-
-  const handleGenerate = async () => {
-    setBusy(true);
-    setError(null);
-    setCopiedKey(null);
-    try {
-      const res = await fetchWithEnvAuth(targetEnvId, "/api/tokens", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ label: label.trim() || "Mobile device" }),
-      });
-      if (!res.ok) {
-        setError(`Could not create token (${res.status})`);
-        return;
-      }
-      const created = (await res.json()) as {
-        readonly token: string;
-        readonly id: string;
-        readonly label: string;
-        readonly createdAtMs: number;
-      };
-      setFreshToken(created.token);
-      setMobileTokens([
-        {
-          id: created.id,
-          label: created.label,
-          createdAtMs: created.createdAtMs,
-          lastUsedAtMs: null,
-        },
-        ...mobileTokensSnapshot,
-      ]);
-    } catch {
-      setError("Server unreachable.");
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -240,10 +202,10 @@ export function PairMobile() {
         setMobileTokens(mobileTokensSnapshot.filter((item) => item.id !== id));
         setConfirmRevokeId(null);
       } else {
-        setError(`Could not revoke token (${res.status})`);
+        setError(`Could not revoke device (${res.status})`);
       }
     } catch {
-      setError("Could not revoke token.");
+      setError("Could not revoke device.");
     }
   };
 
@@ -260,34 +222,10 @@ export function PairMobile() {
       <h2>Connect a device</h2>
       <p>
         {pairState && !pairExpired
-          ? pairState.qr
-            ? "Scan with your new device or enter this short code in Grace."
-            : "Enter this short code on your new device or copy the link."
-          : "Enter a 6-character code shown on a new device, or create a pairing code below."}
+          ? "Scan this QR code, copy the link, or enter the code in Grace on your new device."
+          : "Create a pairing link for a new device, or approve a code shown on another device."}
       </p>
-      <div className="pair-block">
-        <div className="pair-inline">
-          <input
-            type="text"
-            aria-label="Device pairing code"
-            value={deviceCodeInput}
-            onChange={(event) => setDeviceCodeInput(event.target.value.toUpperCase())}
-            placeholder="Code from device (e.g. A7K-92M)"
-            className="pair-input"
-            maxLength={10}
-          />
-          <button
-            type="button"
-            className="pair-pill"
-            disabled={approveBusy || deviceCodeInput.trim().length < 6}
-            onClick={() => void handleApproveDeviceCode()}
-          >
-            <Check />
-            <span>{approveBusy ? "Approving..." : "Approve"}</span>
-          </button>
-        </div>
-        {approvedNotice !== null ? <small role="status">{approvedNotice}</small> : null}
-      </div>
+
       {pairState && !pairExpired ? (
         <div className="pair-block">
           {pairState.qr && (
@@ -305,12 +243,9 @@ export function PairMobile() {
             {pairState.code}
           </strong>
           <small>Expires in {formatCountdown(pairRemainingMs)}</small>
-          <button
-            className="button glass primary"
-            onClick={() => copyValue("pair", pairState.pairUri)}
-          >
-            {copiedKey === "pair" ? <Check /> : <Copy />}
-            {copiedKey === "pair" ? "Copied" : "Copy link"}
+          <button className="button glass primary" onClick={() => copyPairLink(pairState.pairUri)}>
+            {copiedPair ? <Check /> : <Copy />}
+            {copiedPair ? "Copied link" : "Copy pairing link"}
           </button>
           <details className="pair-link">
             <summary>Show pairing link</summary>
@@ -318,7 +253,7 @@ export function PairMobile() {
           </details>
         </div>
       ) : (
-        <>
+        <div className="pair-block">
           {pairExpired && <p role="status">Code expired</p>}
           <button
             className="button glass primary"
@@ -329,10 +264,35 @@ export function PairMobile() {
               ? "Creating link…"
               : pairExpired
                 ? "Get a new code"
-                : "Create pairing link"}
+                : "Create pairing code"}
           </button>
-        </>
+        </div>
       )}
+
+      <div className="pair-block pair-approve-block">
+        <div className="pair-inline">
+          <input
+            type="text"
+            aria-label="Device pairing code"
+            value={deviceCodeInput}
+            onChange={(event) => setDeviceCodeInput(event.target.value.toUpperCase())}
+            placeholder="Approve code (e.g. A7K-92M)"
+            className="pair-input"
+            maxLength={10}
+          />
+          <button
+            type="button"
+            className="pair-pill"
+            disabled={approveBusy || deviceCodeInput.trim().length < 6}
+            onClick={() => void handleApproveDeviceCode()}
+          >
+            <Check />
+            <span>{approveBusy ? "Approving..." : "Approve"}</span>
+          </button>
+        </div>
+        {approvedNotice !== null ? <small role="status">{approvedNotice}</small> : null}
+      </div>
+
       {error !== null ? (
         <div className="pair-danger-text" role="alert">
           {error}
@@ -340,79 +300,16 @@ export function PairMobile() {
       ) : null}
 
       <details className="pair-list">
-        <summary>Manual setup and devices</summary>
-        <SettingRow
-          title="Server URL"
-          description="Copy this origin URL when setting up Grace on your phone."
-        >
-          <div className="pair-inline">
-            <code className="pair-code">{serverUrl}</code>
-            <button
-              type="button"
-              className="pair-pill"
-              onClick={() => copyValue("server", serverUrl)}
-            >
-              {copiedKey === "server" ? <Check className="mint" /> : <Copy />}
-              <span>{copiedKey === "server" ? "Copied" : "Copy"}</span>
-            </button>
-          </div>
-        </SettingRow>
-
-        <SettingRow
-          title="Generate mobile token"
-          description="Create a token you can revoke later."
-        >
-          <div className="pair-inline">
-            <input
-              type="text"
-              aria-label="Device label"
-              value={label}
-              onChange={(event) => setLabel(event.target.value)}
-              placeholder="Device label"
-              className="pair-input"
-            />
-            <button
-              type="button"
-              className="pair-pill"
-              disabled={busy}
-              onClick={() => void handleGenerate()}
-            >
-              <KeyRound />
-              <span>{busy ? "Creating..." : "Create token"}</span>
-            </button>
-          </div>
-        </SettingRow>
-
-        {freshToken !== null ? (
-          <div className="pair-block">
-            <p className="pair-desc">
-              Copy this token into the Grace Android app now. It is shown only once.
-            </p>
-            <div className="pair-inline">
-              <code className="pair-code pair-code-grow">{freshToken}</code>
-              <button
-                type="button"
-                className="pair-pill"
-                onClick={() => copyValue("token", freshToken)}
-              >
-                {copiedKey === "token" ? <Check className="mint" /> : <Copy />}
-                <span>{copiedKey === "token" ? "Copied" : "Copy"}</span>
-              </button>
-            </div>
-          </div>
-        ) : null}
-
-        {tokens.length === 0 ? (
-          <div className="pair-empty">
-            No mobile tokens created yet. Pair your phone or create a token above.
-          </div>
+        <summary>Connected devices ({devices.length})</summary>
+        {devices.length === 0 ? (
+          <div className="pair-empty">No paired devices yet.</div>
         ) : (
-          tokens.map((item) => {
+          devices.map((item) => {
             const isConfirming = confirmRevokeId === item.id;
             const dateMeta =
               item.lastUsedAtMs !== null
-                ? `Created ${formatTokenDate(item.createdAtMs)}, Last used ${formatTokenDate(item.lastUsedAtMs)}`
-                : `Created ${formatTokenDate(item.createdAtMs)}, Never used`;
+                ? `Added ${formatDeviceDate(item.createdAtMs)} · Last used ${formatDeviceDate(item.lastUsedAtMs)}`
+                : `Added ${formatDeviceDate(item.createdAtMs)} · Never used`;
             return (
               <SettingRow key={item.id} title={item.label} description={dateMeta}>
                 {isConfirming ? (

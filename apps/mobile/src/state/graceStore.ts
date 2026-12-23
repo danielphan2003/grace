@@ -734,36 +734,24 @@ export function getGraceStore(): GraceClientStore {
     syncArtworkHueFromSnapshot();
   });
 
-  // Handle grace://pair, grace://auth/callback, and web #pair= links from Android intents.
+  // Handle grace://pair and web #pair= links from Android intents.
   gracePlatform().setOpenUrlListener((url) => {
     const parsed = parseGracePairingUri(url, store.getSnapshot().serverUrl);
     if (!parsed) return;
-    if (parsed.token) {
-      if (parsed.relay) {
-        void store
-          .addEnvironment(parsed.serverUrl, parsed.token, { relay: parsed.relay })
-          .catch(() => {});
-      } else {
-        void store.connectWithToken(parsed.serverUrl, parsed.token).catch(() => {});
-      }
-      return;
-    }
-    if (parsed.code) {
-      const deviceName = gracePlatform().getDeviceName() || "Android";
-      if (parsed.relay || store.getSnapshot().connected) {
-        void store
-          .addEnvironmentWithPairCode(parsed.serverUrl, parsed.code, deviceName, parsed.relay)
-          .catch(() => {});
-      } else {
-        void store
-          .pairWithCode(
-            parsed.serverUrl,
-            parsed.code,
-            deviceName,
-            parsed.state ? { state: parsed.state } : undefined,
-          )
-          .catch(() => {});
-      }
+    const deviceName = gracePlatform().getDeviceName() || "Android";
+    if (parsed.relay || store.getSnapshot().connected) {
+      void store
+        .addEnvironmentWithPairCode(parsed.serverUrl, parsed.code, deviceName, parsed.relay)
+        .catch(() => {});
+    } else {
+      void store
+        .pairWithCode(
+          parsed.serverUrl,
+          parsed.code,
+          deviceName,
+          parsed.state ? { state: parsed.state } : undefined,
+        )
+        .catch(() => {});
     }
   });
 

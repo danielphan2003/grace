@@ -142,8 +142,10 @@ function Timeline({
 }) {
   const clock = useSyncExternalStore(player.timeline, player.getClockSnapshot);
   const [sourceAnchor, setSourceAnchor] = useState<HTMLElement | null>(null);
+  const [showRemaining, setShowRemaining] = useState(false);
   const duration = (state.currentTrack && state.audio.durationMs) || track.durationMs;
   const position = state.currentTrack ? clock.positionMs : 0;
+  const remaining = Math.max(0, duration - position);
   const onDemand = state.onDemand[track.id];
   const codec = track.codec.trim().toUpperCase();
   const readyTrack = onDemand?.upgradeStatus === "ready" ? onDemand.upgradedTrack : undefined;
@@ -186,7 +188,21 @@ function Timeline({
         ) : (
           codec && <span className="format">{codec}</span>
         )}
-        <time>{duration ? formatDuration(duration) : "--:--"}</time>
+        <button
+          type="button"
+          className="time-toggle"
+          disabled={!duration}
+          aria-label={showRemaining ? "Show total duration" : "Show remaining time"}
+          onClick={() => setShowRemaining((prev) => !prev)}
+        >
+          <time>
+            {duration
+              ? showRemaining
+                ? `-${formatDuration(remaining)}`
+                : formatDuration(duration)
+              : "--:--"}
+          </time>
+        </button>
       </div>
       {onDemand && sourceAnchor && (
         <Menu title="Audio source" anchor={sourceAnchor} close={() => setSourceAnchor(null)} center>

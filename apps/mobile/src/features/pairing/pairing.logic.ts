@@ -6,8 +6,7 @@ import {
 
 export interface ParsedGracePairingUri {
   readonly serverUrl: string;
-  readonly code?: string;
-  readonly token?: string;
+  readonly code: string;
   readonly state?: string;
   readonly relay?: RelayConfig;
 }
@@ -66,7 +65,7 @@ export function parseGracePairingUri(
   const customMatch = /^grace:\/\/([^/?#]+)(.*)$/iu.exec(trimmed);
   if (customMatch) {
     const host = customMatch[1]!.toLowerCase();
-    if (host !== "pair" && host !== "auth") return null;
+    if (host !== "pair") return null;
     const rest = customMatch[2] ?? "";
     const hashIdx = rest.indexOf("#");
     const withoutHash = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
@@ -74,10 +73,9 @@ export function parseGracePairingUri(
     const queryPart = queryIdx >= 0 ? withoutHash.slice(queryIdx + 1) : "";
     const params = parseQueryParams(queryPart);
 
-    const code = params.get("code")?.trim() || undefined;
-    const token = params.get("token")?.trim() || undefined;
+    const code = params.get("code")?.trim() || params.get("pair")?.trim() || "";
     const state = params.get("state")?.trim() || undefined;
-    if (!code && !token) return null;
+    if (!code) return null;
 
     const relayResult = resolveRelayFromParams(params);
     if (!relayResult.ok) return null;
@@ -94,8 +92,7 @@ export function parseGracePairingUri(
 
     return {
       serverUrl,
-      ...(code ? { code } : {}),
-      ...(token ? { token } : {}),
+      code,
       ...(state ? { state } : {}),
       ...(relayResult.relay ? { relay: relayResult.relay } : {}),
     };
@@ -108,10 +105,9 @@ export function parseGracePairingUri(
     if (hashIdx < 0) return null;
     const hashPart = trimmed.slice(hashIdx + 1);
     const hashParams = parseQueryParams(hashPart);
-    const code = hashParams.get("pair")?.trim() || hashParams.get("code")?.trim() || undefined;
-    const token = hashParams.get("token")?.trim() || undefined;
+    const code = hashParams.get("pair")?.trim() || hashParams.get("code")?.trim() || "";
     const state = hashParams.get("state")?.trim() || undefined;
-    if (!hashParams.has("pair") || (!code && !token)) return null;
+    if (!hashParams.has("pair") || !code) return null;
 
     const relayResult = resolveRelayFromParams(hashParams);
     if (!relayResult.ok) return null;
@@ -125,8 +121,7 @@ export function parseGracePairingUri(
 
     return {
       serverUrl,
-      ...(code ? { code } : {}),
-      ...(token ? { token } : {}),
+      code,
       ...(state ? { state } : {}),
       ...(relayResult.relay ? { relay: relayResult.relay } : {}),
     };
@@ -193,10 +188,10 @@ export function formatPairingError(err: unknown, fallback: string): string {
     return "Secure connection failed. Check the server's HTTPS certificate.";
   }
   if (lower.includes("unauthorized") || lower.includes("401")) {
-    return "Invalid API token or credentials. Check your token and try again.";
+    return "Pairing code is invalid or expired. Try pairing again.";
   }
   if (lower.includes("403") || lower.includes("forbidden")) {
-    return "Access denied by the server. Check your token permissions.";
+    return "Access denied by the server. Try pairing again.";
   }
   if (lower.includes("404") || lower.includes("not found")) {
     return "That server did not respond like a Grace server. Check the URL.";
@@ -228,8 +223,4 @@ export function canSubmitPairingCode(serverUrl: string, code: string, busy: bool
     return true;
   }
   return normalizeServerUrl(serverUrl).length > 0 && code.trim().length > 0;
-}
-
-export function canSubmitToken(serverUrl: string, token: string, busy: boolean): boolean {
-  return !busy && normalizeServerUrl(serverUrl).length > 0 && token.trim().length > 0;
 }

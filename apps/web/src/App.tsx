@@ -230,8 +230,12 @@ export function App() {
   }, [nav, panel, activeLayer, full]);
   const close = () => setPanel(null);
   const status = state.audio.errorMessage || state.statusMessage;
+  const emptyShell = !mobile && !track && state.tracks.length === 0;
   return (
-    <main className={"shell" + (mobile ? " mobile" : " desktop")} style={style}>
+    <main
+      className={"shell" + (mobile ? " mobile" : " desktop") + (emptyShell ? " empty-shell" : "")}
+      style={style}
+    >
       <Library
         state={state}
         mobile={mobile}
@@ -281,7 +285,8 @@ export function App() {
           onSong={song}
         />
       ) : (
-        !mobile && (
+        !mobile &&
+        !emptyShell && (
           <section className="idle">
             <p>Choose a song to play</p>
           </section>
@@ -320,8 +325,8 @@ export function App() {
                     : panel.kind === "stats"
                       ? "Listening stats"
                       : panel.kind === "pair"
-                        ? "Device approval"
-                        : "Playback settings"
+                        ? "Connect a device"
+                        : "Settings"
           }
         >
           {panel.kind === "settings" ? (

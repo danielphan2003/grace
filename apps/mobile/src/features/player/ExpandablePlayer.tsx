@@ -60,7 +60,8 @@ import {
   computeImmersiveFadeStops,
   computeLyricSettingsTargetHeight,
   computeMiniExpandProgress,
-  computePredictiveBackTransform,
+  computePredictiveCollapseProgress,
+  computePredictiveSubBackProgress,
   computeSheetMorphFrame,
   computeSubSurfaceTransitionFrame,
   createGestureVelocityTracker,
@@ -247,7 +248,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     displayedArtworkStyle === "immersive" && tab === "cover" && !geom.isUltraShort;
 
   const overlayRootRef = useRef<NativeViewHandle | null>(null);
-  const predictiveScrimRef = useRef<NativeViewHandle | null>(null);
   const playerCardRef = useRef<NativeViewHandle | null>(null);
   const expandedBgRef = useRef<NativeViewHandle | null>(null);
   const coverBlurredBgRef = useRef<NativeViewHandle | null>(null);
@@ -262,9 +262,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const immersiveNextSlotRef = useRef<NativeViewHandle | null>(null);
   const expandedChromeRef = useRef<NativeViewHandle | null>(null);
   const coverLayerRef = useRef<NativeViewHandle | null>(null);
-  const subBackScrimRef = useRef<NativeViewHandle | null>(null);
   const subSurfaceRef = useRef<NativeViewHandle | null>(null);
-  const subBackCardBgRef = useRef<NativeViewHandle | null>(null);
   const subHeaderThumbRef = useRef<NativeViewHandle | null>(null);
   const miniPillRef = useRef<NativeViewHandle | null>(null);
   const miniThumbRef = useRef<NativeViewHandle | null>(null);
@@ -290,7 +288,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const lyricSettingsHeightRef = useRef(0);
   const backLyricStartHeightRef = useRef(0);
   const backGestureActiveRef = useRef(false);
-  const backLastEventRef = useRef<BackGestureEvent | null>(null);
   const miniTrackOffsetRef = useRef(0);
   const draggingAxisRef = useRef<"vertical" | "horizontal" | null>(null);
   const horizontalSwipeInFlightRef = useRef(false);
@@ -321,7 +318,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const stopArtworkMorphRef = useRef<(() => void) | null>(null);
   const stopLyricSettingsSpringRef = useRef<(() => void) | null>(null);
   const stopSubSurfaceSpringRef = useRef<(() => void) | null>(null);
-  const stopPlayerBackSpringRef = useRef<(() => void) | null>(null);
 
   const displayedArtworkStyleRef = useRef<EffectiveArtworkStyle>(displayedArtworkStyle);
   const normalizedArtworkStyleRef = useRef<"normal" | "immersive" | "auto">(normalizedArtworkStyle);
@@ -505,13 +501,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     }
   }, []);
 
-  const stopPlayerBackSpring = useCallback(() => {
-    if (stopPlayerBackSpringRef.current !== null) {
-      stopPlayerBackSpringRef.current();
-      stopPlayerBackSpringRef.current = null;
-    }
-  }, []);
-
   const resetPlayerCardTransform = useCallback(() => {
     const card = playerCardRef.current;
     if (card) {
@@ -519,11 +508,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       card.setTranslation(0, 0, 0);
       card.cornerRadius = 0;
       card.opacity = 1;
-    }
-    const scrim = predictiveScrimRef.current;
-    if (scrim) {
-      scrim.opacity = 0;
-      scrim.setHidden(true);
     }
   }, []);
 
@@ -534,16 +518,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       sub.setTranslation(0, 0, 0);
       sub.cornerRadius = 0;
       sub.opacity = 1;
-    }
-    const cardBg = subBackCardBgRef.current;
-    if (cardBg) {
-      cardBg.opacity = 0;
-      cardBg.setHidden(true);
-    }
-    const scrim = subBackScrimRef.current;
-    if (scrim) {
-      scrim.opacity = 0;
-      scrim.setHidden(true);
     }
   }, []);
 
@@ -617,7 +591,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     (mode: "expand" | "sub", progress: number) => {
       const hero = heroArtRef.current;
       const p = clampUnit(progress);
-      const active = !backGestureActiveRef.current && p > 0.002 && p < 0.998;
+      const active = p > 0.002 && p < 0.998;
       if (!hero || !active) {
         hideHeroArtwork();
         return { active: false, immersiveYield: 1 };
@@ -696,7 +670,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       const isCrossSliding = crossSlideOverride !== undefined;
       const morphHeroActive =
         heroOverride?.active !== true &&
-        !backGestureActiveRef.current &&
         (isCrossSliding || frame.morphHeroVisible) &&
         !geomRef.current.isUltraShort;
 
@@ -804,7 +777,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         cover.setScale(frame.coverScale, frame.coverScale, 1);
       }
       const heroState =
-        progressRef.current >= 0.998 && !backGestureActiveRef.current
+        progressRef.current >= 0.998
           ? applyHeroArtworkFlight("sub", p)
           : { active: false, immersiveYield: 1 };
       applyArtworkMorph(immersiveBlendRef.current, heroState.active ? heroState : undefined);
@@ -1086,7 +1059,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const animateToExpanded = useCallback(
     (open: boolean, releaseVelocityY = 0) => {
       stopExpansionAnimator();
-      stopPlayerBackSpring();
       stopCoverSpring();
       if (stopArtworkMorphRef.current !== null) {
         stopArtworkMorph();
@@ -1114,11 +1086,13 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
       if (!open) {
         closeLyricSettingsImmediate();
-        subSurfaceProgressRef.current = 0;
-        tabRef.current = "cover";
-        setTab("cover");
-        setRenderedSubTab(null);
-        applySubSurfaceTransition(0);
+        if (tabRef.current !== "cover" || subSurfaceProgressRef.current > 0) {
+          subSurfaceProgressRef.current = 0;
+          tabRef.current = "cover";
+          setTab("cover");
+          setRenderedSubTab(null);
+          applySubSurfaceTransition(0);
+        }
       }
       setExpanded(open);
 
@@ -1137,6 +1111,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         return;
       }
 
+      applyProgress(from);
       stopSpringRef.current = startNativeSpring({
         from,
         to,
@@ -1164,7 +1139,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     },
     [
       stopExpansionAnimator,
-      stopPlayerBackSpring,
       stopCoverSpring,
       stopArtworkMorph,
       applyArtworkMorph,
@@ -1499,7 +1473,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   useLayoutEffect(() => {
     if (!track) {
       stopExpansionAnimator();
-      stopPlayerBackSpring();
       stopCoverSpring();
       stopArtworkMorph();
       stopLyricSettingsSpring();
@@ -1548,7 +1521,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       stopSpringRef.current !== null ||
       stopArtworkMorphRef.current !== null ||
       stopSubSurfaceSpringRef.current !== null ||
-      stopPlayerBackSpringRef.current !== null ||
       backGestureActiveRef.current
     ) {
       return;
@@ -1567,7 +1539,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     applyProgress,
     syncRestingVisibility,
     stopExpansionAnimator,
-    stopPlayerBackSpring,
     stopCoverSpring,
     stopArtworkMorph,
     stopLyricSettingsSpring,
@@ -1589,8 +1560,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- keeps predictive back handler synced with latest player refs without re-registering native callback
   useLayoutEffect(() => {
     backHandlerRef.current = (event: BackGestureEvent) => {
-      const g = geomRef.current;
-
       // Case 1: Inline Lyric Settings is open on Lyrics
       if (tabRef.current === "lyrics" && lyricSettingsOpenRef.current) {
         if (event.phase === "start") {
@@ -1626,322 +1595,51 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         return;
       }
 
-      // Case 2 & 3: Queue or Lyrics sub-view (when Lyric Settings is closed)
+      // Case 2 & 3: Queue or Lyrics sub-view -> Now Playing Cover.
+      // Scrubs the exact same cross-transition and shared-element artwork return that swiping down
+      // on the collapsed Now Playing header triggers.
       if (tabRef.current !== "cover") {
-        const applySubBackCoverReveal = (eased: number) => {
-          const cardBg = subBackCardBgRef.current;
-          if (cardBg) {
-            const bgAlpha = clampUnit(eased * 5);
-            cardBg.setHidden(bgAlpha <= 0.001);
-            cardBg.opacity = bgAlpha;
-          }
-          const scrim = subBackScrimRef.current;
-          if (scrim) {
-            const scrimAlpha = eased > 0.001 ? 0.34 * (1 - eased * 0.65) : 0;
-            scrim.setHidden(scrimAlpha <= 0.001);
-            scrim.opacity = scrimAlpha;
-          }
-          if (coverLayerRef.current) {
-            coverLayerRef.current.opacity = eased > 0.001 ? 1 : 0;
-            const coverScale = 0.96 + 0.04 * eased;
-            coverLayerRef.current.setScale(coverScale, coverScale, 1);
-          }
-          // Reveal composited immersive Cover backdrop cleanly behind the solid detaching Queue/Lyrics card.
-          const hasImmersive = immersiveBlendRef.current > 0.001;
-          const immersiveReveal = immersiveBlendRef.current * clampUnit(eased * 4);
-          if (immersiveGroupRef.current) {
-            immersiveGroupRef.current.setHidden(immersiveReveal <= 0.001);
-            immersiveGroupRef.current.opacity = immersiveReveal;
-          }
-          if (immersiveArtRef.current) {
-            immersiveArtRef.current.setHidden(!hasImmersive);
-            immersiveArtRef.current.opacity = hasImmersive ? 1 : 0;
-          }
-          if (immersiveBlendVeilRef.current) {
-            immersiveBlendVeilRef.current.setHidden(!hasImmersive);
-            immersiveBlendVeilRef.current.opacity = hasImmersive ? 1 : 0;
-          }
-        };
-
         if (event.phase === "start" || event.phase === "progress") {
           backGestureActiveRef.current = true;
-          backLastEventRef.current = event;
           stopSubSurfaceSpring();
-          hideHeroArtwork();
-          const tf = computePredictiveBackTransform(
-            event.progress,
-            event.swipeEdge,
-            event.touchOffsetY,
-            g.winW,
-            g.winH,
-          );
-          applySubBackCoverReveal(tf.easedProgress);
-          const sub = subSurfaceRef.current;
-          if (sub) {
-            sub.setScale(tf.scale, tf.scale, 1);
-            sub.setTranslation(tf.translateX, tf.translateY, 0);
-            sub.cornerRadius = tf.cornerRadius;
-            sub.opacity = 1;
-          }
+          const nextP = computePredictiveSubBackProgress(event.progress);
+          applySubSurfaceTransition(nextP);
           return;
         }
         backGestureActiveRef.current = false;
         if (event.phase === "commit") {
-          const last = backLastEventRef.current ?? event;
-          backLastEventRef.current = null;
-          stopSubSurfaceSpring();
-          hideHeroArtwork();
           triggerHaptic("selection");
-          closeLyricSettingsImmediate();
-          const sub = subSurfaceRef.current;
-          tabRef.current = "cover";
-          setTab("cover");
-          if (!sub || !areAnimatorsEnabled()) {
-            resetSubSurfaceTransform();
-            applySubSurfaceTransition(0);
-            setRenderedSubTab(null);
-            return;
-          }
-          const startTf = computePredictiveBackTransform(
-            last.progress,
-            last.swipeEdge,
-            last.touchOffsetY,
-            g.winW,
-            g.winH,
-          );
-          stopSubSurfaceSpringRef.current = startNativeSpring({
-            from: 0,
-            to: 1,
-            stiffness: 380,
-            dampingRatio: 0.94,
-            onFrame: (t) => {
-              const p = clampUnit(t);
-              subSurfaceProgressRef.current = 1 - p;
-              const s = startTf.scale - 0.05 * p;
-              sub.setScale(s, s, 1);
-              sub.setTranslation(startTf.translateX, startTf.translateY + 38 * p, 0);
-              sub.cornerRadius = Math.max(20, startTf.cornerRadius);
-              sub.opacity = 1 - p;
-              if (subBackCardBgRef.current) {
-                subBackCardBgRef.current.setHidden(false);
-                subBackCardBgRef.current.opacity = 1;
-              }
-              if (subBackScrimRef.current) {
-                const startScrim = 0.34 * (1 - startTf.easedProgress * 0.65);
-                subBackScrimRef.current.opacity = startScrim * (1 - p);
-              }
-              if (coverLayerRef.current) {
-                coverLayerRef.current.opacity = 1;
-                const cs = 0.96 + 0.04 * (startTf.easedProgress + (1 - startTf.easedProgress) * p);
-                coverLayerRef.current.setScale(cs, cs, 1);
-              }
-              const hasImmersive = immersiveBlendRef.current > 0.001;
-              if (immersiveGroupRef.current) {
-                immersiveGroupRef.current.setHidden(!hasImmersive);
-                immersiveGroupRef.current.opacity = hasImmersive ? 1 : 0;
-              }
-              if (immersiveArtRef.current) {
-                immersiveArtRef.current.setHidden(!hasImmersive);
-                immersiveArtRef.current.opacity = hasImmersive ? 1 : 0;
-              }
-              if (immersiveBlendVeilRef.current) {
-                immersiveBlendVeilRef.current.setHidden(!hasImmersive);
-                immersiveBlendVeilRef.current.opacity = hasImmersive ? 1 : 0;
-              }
-            },
-            onComplete: () => {
-              stopSubSurfaceSpringRef.current = null;
-              resetSubSurfaceTransform();
-              applySubSurfaceTransition(0);
-              if (tabRef.current === "cover") {
-                setRenderedSubTab(null);
-              }
-            },
-          });
+          switchPlayerTab("cover", true);
         } else if (event.phase === "cancel") {
-          const last = backLastEventRef.current ?? event;
-          backLastEventRef.current = null;
-          const sub = subSurfaceRef.current;
-          if (!sub || !areAnimatorsEnabled()) {
-            resetSubSurfaceTransform();
-            applySubSurfaceTransition(1);
-            return;
-          }
-          stopSubSurfaceSpringRef.current = startNativeSpring({
-            from: last.progress,
-            to: 0,
-            stiffness: 420,
-            dampingRatio: 0.96,
-            onFrame: (p) => {
-              const tf = computePredictiveBackTransform(
-                p,
-                last.swipeEdge,
-                last.touchOffsetY,
-                g.winW,
-                g.winH,
-              );
-              sub.setScale(tf.scale, tf.scale, 1);
-              sub.setTranslation(tf.translateX, tf.translateY, 0);
-              sub.cornerRadius = tf.cornerRadius;
-              sub.opacity = 1;
-              applySubBackCoverReveal(tf.easedProgress);
-            },
-            onComplete: () => {
-              stopSubSurfaceSpringRef.current = null;
-              resetSubSurfaceTransform();
-              applySubSurfaceTransition(1);
-            },
-          });
+          switchPlayerTab(tabRef.current, true);
         }
         return;
       }
 
-      // Case 4: Cover tab (Material 3 predictive back zoom-out card revealing Library behind,
-      // matching Android 17 / X.com / T3 Code without ever snapping back on prolonged holds).
+      // Case 4: Now Playing Cover -> Mini Player.
+      // Scrubs the exact same downward sheet collapse morph as dragging Now Playing down.
       if (event.phase === "start" || event.phase === "progress") {
         backGestureActiveRef.current = true;
-        backLastEventRef.current = event;
         stopExpansionAnimator();
-        stopPlayerBackSpring();
-        hideHeroArtwork();
         opaqueCallbackRef.current?.(false);
         playerCardRef.current?.setHidden(false);
         expandedBgRef.current?.setHidden(false);
         expandedChromeRef.current?.setHidden(false);
-        const tf = computePredictiveBackTransform(
-          event.progress,
-          event.swipeEdge,
-          event.touchOffsetY,
-          g.winW,
-          g.winH,
-        );
-        const scrim = predictiveScrimRef.current;
-        if (scrim) {
-          scrim.setHidden(false);
-          scrim.opacity = tf.scrimAlpha;
+        if (!props.miniHidden) {
+          miniPillRef.current?.setHidden(false);
         }
-        const card = playerCardRef.current;
-        if (card) {
-          card.setScale(tf.scale, tf.scale, 1);
-          card.setTranslation(tf.translateX, tf.translateY, 0);
-          card.cornerRadius = tf.cornerRadius;
-          card.opacity = 1;
-        }
+        const nextP = computePredictiveCollapseProgress(event.progress);
+        progressRef.current = nextP;
+        applyProgress(nextP);
         return;
       }
 
       backGestureActiveRef.current = false;
-      const last = backLastEventRef.current ?? event;
-      backLastEventRef.current = null;
-
       if (event.phase === "commit") {
-        stopExpansionAnimator();
-        stopPlayerBackSpring();
-        stopCoverSpring();
-        stopMiniTrackSpring();
-        stopSubSurfaceSpring();
-        clearTapSeekFeedback();
-        closeLyricSettingsImmediate();
-        targetOpenRef.current = false;
-        tabRef.current = "cover";
-        setTab("cover");
-        setRenderedSubTab(null);
-        setExpanded(false);
-
-        const card = playerCardRef.current;
-        const scrim = predictiveScrimRef.current;
-        const mini = miniPillRef.current;
-        const startTf = computePredictiveBackTransform(
-          last.progress,
-          last.swipeEdge,
-          last.touchOffsetY,
-          g.winW,
-          g.winH,
-        );
-
-        if (!card || !areAnimatorsEnabled()) {
-          progressRef.current = 0;
-          resetPlayerCardTransform();
-          applyProgress(0);
-          syncRestingVisibility(false);
-          return;
-        }
-
-        if (!props.miniHidden && mini) {
-          mini.setHidden(false);
-          mini.opacity = 0;
-          mini.setTranslation(0, 18, 0);
-        }
-
-        stopPlayerBackSpringRef.current = startNativeSpring({
-          from: 0,
-          to: 1,
-          stiffness: 340,
-          dampingRatio: 0.95,
-          onFrame: (raw) => {
-            const t = clampUnit(raw);
-            const s = startTf.scale - 0.08 * t;
-            card.setScale(s, s, 1);
-            card.setTranslation(startTf.translateX, startTf.translateY + 44 * t, 0);
-            card.cornerRadius = Math.max(24, startTf.cornerRadius);
-            card.opacity = 1 - t;
-            if (scrim) {
-              scrim.opacity = startTf.scrimAlpha * (1 - t);
-            }
-            if (!props.miniHidden && mini) {
-              mini.opacity = t;
-              mini.setTranslation(0, 18 * (1 - t), 0);
-            }
-          },
-          onComplete: () => {
-            stopPlayerBackSpringRef.current = null;
-            if (!targetOpenRef.current && !backGestureActiveRef.current) {
-              progressRef.current = 0;
-              resetPlayerCardTransform();
-              applyProgress(0);
-              syncRestingVisibility(false);
-            }
-          },
-        });
+        triggerHaptic("selection");
+        animateToExpanded(false);
       } else if (event.phase === "cancel") {
-        const card = playerCardRef.current;
-        const scrim = predictiveScrimRef.current;
-        if (!card || !areAnimatorsEnabled() || last.progress <= 0.005) {
-          resetPlayerCardTransform();
-          if (targetOpenRef.current) {
-            opaqueCallbackRef.current?.(true);
-          }
-          return;
-        }
-        stopPlayerBackSpringRef.current = startNativeSpring({
-          from: last.progress,
-          to: 0,
-          stiffness: 420,
-          dampingRatio: 0.96,
-          onFrame: (p) => {
-            const tf = computePredictiveBackTransform(
-              p,
-              last.swipeEdge,
-              last.touchOffsetY,
-              g.winW,
-              g.winH,
-            );
-            card.setScale(tf.scale, tf.scale, 1);
-            card.setTranslation(tf.translateX, tf.translateY, 0);
-            card.cornerRadius = tf.cornerRadius;
-            card.opacity = 1;
-            if (scrim) {
-              scrim.opacity = tf.scrimAlpha;
-            }
-          },
-          onComplete: () => {
-            stopPlayerBackSpringRef.current = null;
-            resetPlayerCardTransform();
-            if (targetOpenRef.current && !backGestureActiveRef.current) {
-              opaqueCallbackRef.current?.(true);
-            }
-          },
-        });
+        animateToExpanded(true);
       }
     };
   });
@@ -1968,7 +1666,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   useEffect(() => {
     return () => {
       stopExpansionAnimator();
-      stopPlayerBackSpring();
       stopCoverSpring();
       stopArtworkMorph();
       stopLyricSettingsSpring();
@@ -1990,7 +1687,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     };
   }, [
     stopExpansionAnimator,
-    stopPlayerBackSpring,
     stopCoverSpring,
     stopArtworkMorph,
     stopLyricSettingsSpring,
@@ -2968,15 +2664,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       ref={overlayRootRef}
       layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
     >
-      {/* Predictive back backdrop scrim revealed behind the zoomed Now Playing card */}
-      <View
-        ref={predictiveScrimRef}
-        isUserInteractionEnabled={false}
-        layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-        style={{ background: "#000000" }}
-      />
-
-      {/* Unified Now Playing card surface (scales/rounds cohesively during M3 predictive back) */}
+      {/* Unified Now Playing surface */}
       <View
         ref={playerCardRef}
         isUserInteractionEnabled={expanded}
@@ -3359,14 +3047,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               )}
             </View>
 
-            {/* Dimming scrim between Cover and detaching Queue/Lyrics predictive back card */}
-            <View
-              ref={subBackScrimRef}
-              isUserInteractionEnabled={false}
-              layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
-              style={{ background: "#000000" }}
-            />
-
             {renderedSubTab !== null ? (
               <View
                 ref={subSurfaceRef}
@@ -3381,23 +3061,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                   overflow: "hidden",
                 }}
               >
-                {/* Opaque harmonized card backing shown only during Queue/Lyrics predictive back so Cover never bleeds through */}
-                <View
-                  ref={subBackCardBgRef}
-                  isUserInteractionEnabled={false}
-                  layout={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    borderWidth: 1,
-                  }}
-                  style={{
-                    background: theme.surfaceContainerLow,
-                    borderColor: colorWithAlpha(theme.foreground, theme.dark ? 0.14 : 0.1),
-                  }}
-                />
                 {/* Delicate translucent frosted veil over the shared Layer 1 glassy backdrop */}
                 <View
                   isUserInteractionEnabled={false}

@@ -11,13 +11,13 @@ import {
   computeImmersiveFadeStops,
   computeLyricSettingsTargetHeight,
   computeMiniExpandProgress,
-  computePredictiveBackTransform,
+  computePredictiveCollapseProgress,
+  computePredictiveSubBackProgress,
   computeProgressFraction,
   computeSheetMorphFrame,
   computeSubSurfaceTransitionFrame,
   createGestureVelocityTracker,
   describeRepeatMode,
-  easePredictiveBack,
   formatClock,
   formatCodecBadge,
   resolveAdjacentMiniTracks,
@@ -426,47 +426,18 @@ describe("playerMotion.logic", () => {
     expect(immersiveCommit.releaseVelocity).toBeCloseTo(-55, 4);
   });
 
-  it("computes M3 predictive back card transforms for left and right edge swipes", () => {
-    expect(easePredictiveBack(0)).toBe(0);
-    expect(easePredictiveBack(1)).toBe(1);
-    expect(easePredictiveBack(0.5)).toBeGreaterThan(0.7);
+  it("maps predictive back progress onto sheet collapse and sub-surface transitions", () => {
+    expect(computePredictiveCollapseProgress(0)).toBe(1);
+    expect(computePredictiveCollapseProgress(0.5)).toBeCloseTo(0.725, 4);
+    expect(computePredictiveCollapseProgress(1)).toBeCloseTo(0.45, 4);
+    expect(computePredictiveCollapseProgress(1.5)).toBeCloseTo(0.45, 4);
+    expect(computePredictiveCollapseProgress(Number.NaN)).toBe(1);
 
-    const rest = computePredictiveBackTransform(0, "left", 100, 400, 800);
-    expect(rest).toEqual({
-      progress: 0,
-      easedProgress: 0,
-      scale: 1,
-      cornerRadius: 0,
-      translateX: 0,
-      translateY: 0,
-      scrimAlpha: 0.28,
-    });
-
-    const leftMid = computePredictiveBackTransform(0.5, "left", 100, 400, 800);
-    expect(leftMid.progress).toBe(0.5);
-    expect(leftMid.easedProgress).toBeGreaterThan(0.7);
-    expect(leftMid.scale).toBeLessThan(0.93);
-    expect(leftMid.scale).toBeGreaterThan(0.9);
-    expect(leftMid.cornerRadius).toBeGreaterThanOrEqual(17);
-    expect(leftMid.translateX).toBeGreaterThan(8);
-    expect(leftMid.translateY).toBeGreaterThan(8);
-    expect(leftMid.scrimAlpha).toBeLessThan(0.28);
-    expect(leftMid.scrimAlpha).toBeGreaterThan(0.07);
-
-    const rightFull = computePredictiveBackTransform(1.5, "right", -500, 500, 900);
-    expect(rightFull.progress).toBe(1);
-    expect(rightFull.easedProgress).toBe(1);
-    expect(rightFull.scale).toBeCloseTo(0.9, 5);
-    expect(rightFull.cornerRadius).toBe(24);
-    expect(rightFull.translateX).toBeCloseTo(-17, 4); // (500 * 0.1 * 0.5) - 8 = 17
-    expect(rightFull.translateY).toBe(-28);
-    expect(rightFull.scrimAlpha).toBeCloseTo(0.28 * 0.28, 4);
-
-    const nanInput = computePredictiveBackTransform(Number.NaN, "left", Number.NaN, 0, 0);
-    expect(nanInput.progress).toBe(0);
-    expect(nanInput.scale).toBe(1);
-    expect(nanInput.translateX).toBe(0);
-    expect(nanInput.translateY).toBe(0);
+    expect(computePredictiveSubBackProgress(0)).toBe(1);
+    expect(computePredictiveSubBackProgress(0.5)).toBeCloseTo(0.61, 4);
+    expect(computePredictiveSubBackProgress(1)).toBeCloseTo(0.22, 4);
+    expect(computePredictiveSubBackProgress(1.5)).toBeCloseTo(0.22, 4);
+    expect(computePredictiveSubBackProgress(Number.NaN)).toBe(1);
   });
 
   it("computes hero carousel slot transforms for normal and immersive modes", () => {

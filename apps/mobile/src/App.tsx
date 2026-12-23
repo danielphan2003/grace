@@ -8,6 +8,7 @@ import { LibraryScreen } from "./features/library/LibraryScreen.tsx";
 import { MemoryDetailScreen } from "./features/library/MemoryDetailScreen.tsx";
 import { SearchScreen } from "./features/library/SearchScreen.tsx";
 import { PairingScreen } from "./features/pairing/PairingScreen.tsx";
+import { WelcomeScreen } from "./features/pairing/WelcomeScreen.tsx";
 import { ExpandablePlayer } from "./features/player/ExpandablePlayer.tsx";
 import { AppearanceScreen } from "./features/settings/AppearanceScreen.tsx";
 import { AudioSourceSheet } from "./features/settings/AudioSourceSheet.tsx";
@@ -22,9 +23,15 @@ import {
   SettingsLyricsScreen,
   SettingsPlaybackScreen,
 } from "./features/settings/SettingsSubScreens.tsx";
+import { createSheetStackNavigator } from "./navigation/createSheetStackNavigator.tsx";
 import { RootStack } from "./navigation/routes.ts";
 import { AppPrefsProvider, useAppPrefs } from "./state/appPrefs.tsx";
-import { useActiveArtworkHue, useGraceState, useLocalModeDismissed } from "./state/graceStore.ts";
+import {
+  setLocalModeDismissed,
+  useActiveArtworkHue,
+  useGraceState,
+  useLocalModeDismissed,
+} from "./state/graceStore.ts";
 import { type NativeViewHandle } from "./ui/Motion.ts";
 import { ThemeProvider, useTheme, useWindowSize } from "./ui/theme.ts";
 
@@ -254,6 +261,44 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
   );
 });
 
+type OnboardingStackParamList = {
+  Welcome: undefined;
+  ConnectServer: undefined;
+};
+
+const OnboardingStack = createSheetStackNavigator<OnboardingStackParamList>();
+
+const OnboardingNavigator = memo(function OnboardingNavigator() {
+  const theme = useTheme();
+  return (
+    <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
+      <NavigationContainer>
+        <OnboardingStack.Navigator
+          initialRouteName="Welcome"
+          screenOptions={{
+            headerTintColor: theme.foreground,
+          }}
+        >
+          <OnboardingStack.Screen name="Welcome" options={{ headerShown: false, title: "Welcome" }}>
+            {({ navigation }) => (
+              <WelcomeScreen
+                onConnect={() => navigation.navigate("ConnectServer")}
+                onUseLocal={() => setLocalModeDismissed(true)}
+              />
+            )}
+          </OnboardingStack.Screen>
+          <OnboardingStack.Screen
+            name="ConnectServer"
+            options={{ presentation: "card", headerShown: true, title: "Connect to a server" }}
+          >
+            {() => <PairingScreen mode="onboarding" />}
+          </OnboardingStack.Screen>
+        </OnboardingStack.Navigator>
+      </NavigationContainer>
+    </View>
+  );
+});
+
 function AppShell() {
   const state = useGraceState();
   const localModeDismissed = useLocalModeDismissed();
@@ -263,7 +308,7 @@ function AppShell() {
 
   return (
     <ThemeProvider appearance={appearance} artworkHue={artworkHue}>
-      {showApp ? <ConnectedNavigator /> : <PairingScreen />}
+      {showApp ? <ConnectedNavigator /> : <OnboardingNavigator />}
     </ThemeProvider>
   );
 }

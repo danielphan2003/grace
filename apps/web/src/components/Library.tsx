@@ -7,6 +7,7 @@ import type { MusicMemory, Track, TrackId } from "@grace/contracts";
 import {
   ArrowDownWideNarrow,
   ArrowLeft,
+  ArrowRight,
   AudioLines,
   CheckCircle2,
   ChevronRight,
@@ -19,7 +20,6 @@ import {
   Play,
   RefreshCw,
   Search,
-  Server,
   Settings2,
   Shuffle,
   Trash2,
@@ -365,106 +365,32 @@ export function Library(props: Props) {
   };
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const isEmptyLibrary = !state.tracks.length && !group && !searching;
   const searchBox = <SearchField input={props.input} query={query} onQuery={props.onQuery} />;
   const previous = (
     <button className="icon back" aria-label="Back to library" onClick={back}>
       <ArrowLeft />
     </button>
   );
-  const empty = !state.tracks.length ? (
-    <div className="empty-onboarding">
-      <h2>Your library is quiet</h2>
-      <p className="empty-subtitle">
-        Import audio files from this device for instant offline playback, or connect your Grace
-        server.
-      </p>
-      <div className="onboarding-actions">
-        <button
-          type="button"
-          className="button glass primary"
-          onClick={() => fileInputRef.current?.click()}
-        >
-          <Upload />
-          Import music files
-        </button>
-        <button
-          type="button"
-          className="button glass"
-          onClick={() => {
-            if (supportsDirectoryPicker()) {
-              void player.pickLocalFolder();
-            } else {
-              folderInputRef.current?.click();
-            }
-          }}
-        >
-          <FolderOpen />
-          Add music folder
-        </button>
-        {state.remoteStatus !== "connected" && (
-          <button
-            type="button"
-            className="button glass"
-            onClick={(e) => onConnectServer(e.currentTarget)}
-          >
-            <Server />
-            Connect Grace server
-          </button>
-        )}
-        {state.remoteCapabilities.scan && (
-          <button
-            type="button"
-            className="button glass"
-            disabled={state.isScanning}
-            onClick={() => void player.triggerScan()}
-          >
-            <RefreshCw />
-            {state.isScanning ? "Scanning…" : "Scan music folder"}
-          </button>
-        )}
-      </div>
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        accept={LOCAL_AUDIO_ACCEPT}
-        hidden
-        onChange={(e) => {
-          const files = e.currentTarget.files;
-          if (files && files.length > 0) {
-            void player.importLocalFiles(files);
-          }
-          e.currentTarget.value = "";
-        }}
-      />
-      <input
-        ref={folderInputRef}
-        type="file"
-        multiple
-        hidden
-        {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
-        onChange={(e) => {
-          const files = e.currentTarget.files;
-          if (files && files.length > 0) {
-            void player.importLocalFiles(files);
-          }
-          e.currentTarget.value = "";
-        }}
-      />
-    </div>
-  ) : recent ? (
-    "No recently played songs."
-  ) : searching ? (
-    "No matches."
-  ) : offline ? (
-    "Pin songs or pick an offline policy to listen without a connection."
-  ) : tab === "Favorites" ? (
-    "Tap the heart on any song to save it here."
-  ) : state.environmentFilter !== "all" ? (
-    "No songs in this environment."
-  ) : (
-    "No songs yet."
-  );
+  const handleFolderPick = () => {
+    if (supportsDirectoryPicker()) {
+      void player.pickLocalFolder();
+    } else {
+      folderInputRef.current?.click();
+    }
+  };
+  const empty = recent
+    ? "No recently played songs."
+    : searching
+      ? "No matches."
+      : offline
+        ? "Pin songs or pick an offline policy to listen without a connection."
+        : tab === "Favorites"
+          ? "Tap the heart on any song to save it here."
+          : state.environmentFilter !== "all"
+            ? "No songs in this environment."
+            : "No songs yet.";
   return (
     <section className="browser" aria-label="Library" inert={hidden} aria-hidden={hidden}>
       <div className={"browser-head" + (searching && mobile ? " searching" : "")}>
@@ -484,7 +410,7 @@ export function Library(props: Props) {
         ) : (
           <>
             <h1>
-              {mobile ? (
+              {mobile && !isEmptyLibrary ? (
                 "Library"
               ) : (
                 <>
@@ -493,16 +419,18 @@ export function Library(props: Props) {
                 </>
               )}
             </h1>
-            <button
-              className="sort"
-              aria-label={"Sort library, " + sort}
-              aria-haspopup="dialog"
-              onClick={(e) => onSort(e.currentTarget)}
-            >
-              <ArrowDownWideNarrow />
-              <span>{sort}</span>
-            </button>
-            {mobile && (
+            {!isEmptyLibrary && (
+              <button
+                className="sort"
+                aria-label={"Sort library, " + sort}
+                aria-haspopup="dialog"
+                onClick={(e) => onSort(e.currentTarget)}
+              >
+                <ArrowDownWideNarrow />
+                <span>{sort}</span>
+              </button>
+            )}
+            {mobile && !isEmptyLibrary && (
               <button className="icon" aria-label="Search" onClick={onSearch}>
                 <Search />
               </button>
@@ -512,15 +440,15 @@ export function Library(props: Props) {
         <button
           className="icon"
           ref={props.settingsButton}
-          aria-label="Playback settings"
+          aria-label="Settings"
           aria-haspopup="dialog"
           onClick={(e) => onSettings(e.currentTarget)}
         >
           <Settings2 />
         </button>
       </div>
-      {!mobile && !group && searchBox}
-      {root && (
+      {!isEmptyLibrary && !mobile && !group && searchBox}
+      {!isEmptyLibrary && root && (
         <div className="tabs" role="tablist" aria-label="Library views">
           {filters.map((value, i) => (
             <button
@@ -556,7 +484,7 @@ export function Library(props: Props) {
           ))}
         </div>
       )}
-      {root && state.environments.length > 1 && (
+      {!isEmptyLibrary && root && state.environments.length > 1 && (
         <div className="env-filter-row" role="group" aria-label="Filter by environment">
           <button
             type="button"
@@ -587,7 +515,115 @@ export function Library(props: Props) {
           <button onClick={() => add(false)}>Add to queue</button>
         </div>
       )}
-      {memoriesTab ? (
+      {isEmptyLibrary ? (
+        <div
+          className={"empty-onboarding-stage" + (dragActive ? " drag-active" : "")}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!dragActive) setDragActive(true);
+          }}
+          onDragLeave={(e) => {
+            if (e.currentTarget === e.target) setDragActive(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragActive(false);
+            const files = e.dataTransfer?.files;
+            if (files && files.length > 0) {
+              void player.importLocalFiles(files);
+            }
+          }}
+        >
+          <div className="empty-onboarding">
+            <span className="empty-brand-mark" aria-hidden="true">
+              <AudioLines />
+            </span>
+            <h2>
+              {state.remoteStatus === "connected" ? "Your library is quiet" : "Welcome to Grace"}
+            </h2>
+            <p className="empty-subtitle">
+              {state.remoteStatus === "connected"
+                ? "Scan your server's music folder, or drop audio files here for offline playback."
+                : "Stream from your Grace server, or listen to audio files offline."}
+            </p>
+            <div className="empty-onboarding-cta">
+              {state.remoteStatus !== "connected" ? (
+                <button
+                  type="button"
+                  className="button glass primary empty-primary-btn"
+                  onClick={(e) => onConnectServer(e.currentTarget)}
+                >
+                  Connect to a server
+                  <ArrowRight />
+                </button>
+              ) : state.remoteCapabilities.scan ? (
+                <button
+                  type="button"
+                  className="button glass primary empty-primary-btn"
+                  disabled={state.isScanning}
+                  onClick={() => void player.triggerScan()}
+                >
+                  <RefreshCw />
+                  {state.isScanning ? "Scanning…" : "Scan music folder"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="button glass primary empty-primary-btn"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Upload />
+                  Import audio files
+                </button>
+              )}
+              <div className="empty-secondary-links">
+                {(state.remoteStatus !== "connected" || state.remoteCapabilities.scan) && (
+                  <button
+                    type="button"
+                    className="empty-text-link"
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <Upload />
+                    Import files
+                  </button>
+                )}
+                <button type="button" className="empty-text-link" onClick={handleFolderPick}>
+                  <FolderOpen />
+                  Add folder
+                </button>
+              </div>
+            </div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept={LOCAL_AUDIO_ACCEPT}
+              hidden
+              onChange={(e) => {
+                const files = e.currentTarget.files;
+                if (files && files.length > 0) {
+                  void player.importLocalFiles(files);
+                }
+                e.currentTarget.value = "";
+              }}
+            />
+            <input
+              ref={folderInputRef}
+              type="file"
+              multiple
+              hidden
+              {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+              onChange={(e) => {
+                const files = e.currentTarget.files;
+                if (files && files.length > 0) {
+                  void player.importLocalFiles(files);
+                }
+                e.currentTarget.value = "";
+              }}
+            />
+          </div>
+        </div>
+      ) : memoriesTab ? (
         <div
           id="library-panel"
           role="tabpanel"

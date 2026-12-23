@@ -374,74 +374,23 @@ import { resolveEffectiveArtworkStyle, type EffectiveArtworkStyle } from "@grace
 
 export { resolveEffectiveArtworkStyle, type EffectiveArtworkStyle };
 
-export interface PredictiveBackTransform {
-  readonly progress: number;
-  readonly easedProgress: number;
-  readonly scale: number;
-  readonly cornerRadius: number;
-  readonly translateX: number;
-  readonly translateY: number;
-  readonly scrimAlpha: number;
+/**
+ * Maps Android predictive back progress (`0..1`) to Now Playing sheet collapse progress (`1..0.45`),
+ * scrubbing the exact same slide-down-to-mini-player morph as dragging the sheet downward.
+ */
+export function computePredictiveCollapseProgress(backProgress: number): number {
+  const clamped = clampUnit(backProgress);
+  return clampUnit(1 - clamped * 0.55);
 }
 
 /**
- * Material 3 predictive back deceleration curve: cubic-bezier(0.1, 0.1, 0, 1).
- * Evaluates Y for input X via Newton-Raphson refinement so JS previews match
- * Android's native `PathInterpolator(0.1f, 0.1f, 0f, 1f)`.
+ * Maps Android predictive back progress (`0..1`) to Queue/Lyrics sub-surface progress (`1..0.22`),
+ * scrubbing the exact same cross-transition and shared-element artwork return as swiping down
+ * from the collapsed Now Playing header.
  */
-export function easePredictiveBack(x: number): number {
-  const clamped = clampUnit(x);
-  if (clamped <= 0) return 0;
-  if (clamped >= 1) return 1;
-  // Cubic bezier with P0=(0,0), P1=(0.1, 0.1), P2=(0, 1), P3=(1, 1)
-  const sampleX = (t: number) => {
-    const u = 1 - t;
-    return 3 * u * u * t * 0.1 + t * t * t;
-  };
-  const sampleDx = (t: number) => {
-    const u = 1 - t;
-    return 0.3 * u * u - 0.6 * u * t + 3 * t * t;
-  };
-  let t = clamped;
-  for (let i = 0; i < 6; i++) {
-    const err = sampleX(t) - clamped;
-    const dx = sampleDx(t);
-    if (Math.abs(err) < 1e-5 || Math.abs(dx) < 1e-6) break;
-    t = clampUnit(t - err / dx);
-  }
-  const u = 1 - t;
-  return clampUnit(3 * u * u * t * 0.1 + 3 * u * t * t + t * t * t);
-}
-
-export function computePredictiveBackTransform(
-  progress: number,
-  swipeEdge: "left" | "right",
-  touchOffsetY: number,
-  winW: number,
-  winH: number,
-): PredictiveBackTransform {
-  const clamped = clampUnit(progress);
-  const eased = easePredictiveBack(clamped);
-  const safeW = Number.isFinite(winW) && winW > 0 ? winW : 412;
-  const safeH = Number.isFinite(winH) && winH > 0 ? winH : 892;
-  const safeTouchY = Number.isFinite(touchOffsetY) ? touchOffsetY : 0;
-  const scale = 1 - 0.1 * eased;
-  const cornerRadius = Math.round(24 * eased);
-  const shrinkX = safeW * (1 - scale);
-  const maxShiftX = Math.max(0, shrinkX * 0.5 - 8 * eased);
-  const translateX = (swipeEdge === "left" ? 1 : -1) * maxShiftX;
-  const maxShiftY = Math.min(28, safeH * 0.05);
-  const translateY = Math.max(-maxShiftY, Math.min(maxShiftY, safeTouchY * 0.12)) * eased;
-  const scrimAlpha = 0.28 * (1 - eased * 0.72);
-  return {
-    progress: clamped,
-    easedProgress: eased,
-    scale,
-    cornerRadius,
-    translateX,
-    translateY,
-    scrimAlpha,
-  };
+export function computePredictiveSubBackProgress(backProgress: number): number {
+  const clamped = clampUnit(backProgress);
+  return clampUnit(1 - clamped * 0.78);
 }
 
 export interface CarouselSlotTransform {

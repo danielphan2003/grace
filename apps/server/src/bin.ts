@@ -462,201 +462,218 @@ const shouldUseEnvServe = (
   return NodeConfig.loadNodeConfig(NodeConfig.defaultGraceDataDir()) === undefined;
 };
 
-let cliCommand: Cli.CliCommand;
-try {
-  cliCommand = Cli.parseCliArgs(process.argv.slice(2));
-} catch (error) {
-  process.stderr.write(
-    `${error instanceof Error ? error.message : String(error)}\n\n${Cli.CLI_USAGE}\n`,
-  );
-  process.exit(2);
+const internalSubcommand = process.argv[2];
+if (internalSubcommand === "_acquisition") {
+  void import("./acquisition/AcquisitionServer.ts").then((mod) => {
+    mod.startAcquisitionServer();
+  });
+} else if (internalSubcommand === "_importer") {
+  void import("./acquisition/LibraryImporter.ts").then((mod) => {
+    mod.startLibraryImporter();
+  });
+} else {
+  runMainCli();
 }
 
-if (cliCommand._tag === "Help") {
-  process.stdout.write(`${Cli.CLI_USAGE}\n`);
-} else if (cliCommand._tag === "Version") {
-  process.stdout.write(`grace ${process.env.GRACE_VERSION ?? "0.1.0"}\n`);
-} else if (cliCommand._tag === "Serve") {
-  if (shouldUseEnvServe(cliCommand)) {
-    Layer.launch(makeServeAppLayer(serveEnvConfigLayer)).pipe(
-      Effect.tapCause((cause) => Effect.logError("grace stopped", cause)),
-      BunRuntime.runMain,
+function runMainCli(): void {
+  let cliCommand: Cli.CliCommand;
+  try {
+    cliCommand = Cli.parseCliArgs(process.argv.slice(2));
+  } catch (error) {
+    process.stderr.write(
+      `${error instanceof Error ? error.message : String(error)}\n\n${Cli.CLI_USAGE}\n`,
     );
-  } else {
+    process.exit(2);
+  }
+
+  if (cliCommand._tag === "Help") {
+    process.stdout.write(`${Cli.CLI_USAGE}\n`);
+  } else if (cliCommand._tag === "Version") {
+    process.stdout.write(`grace ${process.env.GRACE_VERSION ?? "0.1.0"}\n`);
+  } else if (cliCommand._tag === "Serve") {
+    if (shouldUseEnvServe(cliCommand)) {
+      Layer.launch(makeServeAppLayer(serveEnvConfigLayer)).pipe(
+        Effect.tapCause((cause) => Effect.logError("grace stopped", cause)),
+        BunRuntime.runMain,
+      );
+    } else {
+      const dataDir = cliCommand.dataDir ?? NodeConfig.defaultGraceDataDir();
+      const existing = NodeConfig.loadNodeConfig(dataDir);
+      const merged = Cli.mergeNodeConfig(existing, cliCommand);
+      Layer.launch(makeNodeServeAppLayer(dataDir, merged, cliCommand.pair === true)).pipe(
+        Effect.tapCause((cause) => Effect.logError("grace stopped", cause)),
+        BunRuntime.runMain,
+      );
+    }
+  } else if (cliCommand._tag === "Up") {
     const dataDir = cliCommand.dataDir ?? NodeConfig.defaultGraceDataDir();
     const existing = NodeConfig.loadNodeConfig(dataDir);
     const merged = Cli.mergeNodeConfig(existing, cliCommand);
-    Layer.launch(makeNodeServeAppLayer(dataDir, merged, cliCommand.pair === true)).pipe(
-      Effect.tapCause((cause) => Effect.logError("grace stopped", cause)),
+    NodeConfig.saveNodeConfig(dataDir, merged);
+    const relayIdentity =
+      merged.relayUrl !== undefined
+        ? RelayNodeClient.loadOrCreateRelayIdentity(dataDir, merged.name)
+        : undefined;
+    const status = ServiceManager.installService({ dataDir, platform: hostPlatform });
+    issueCodeForNode(dataDir, merged, `${status.detail} (${status.unitPath})`, relayIdentity).pipe(
+      Effect.tap((output) => Effect.sync(() => process.stdout.write(`${output}\n`))),
+      Effect.provide(makeCliLayer(dataDir)),
+      BunRuntime.runMain,
+    );
+  } else if (cliCommand._tag === "Service") {
+    const dataDir = cliCommand.dataDir ?? NodeConfig.defaultGraceDataDir();
+    const serviceOptions: ServiceManager.ServiceManagerOptions = {
+      dataDir,
+      platform: hostPlatform,
+    };
+    try {
+      let status: ServiceManager.ServiceStatus;
+      switch (cliCommand.action) {
+        case "install": {
+          if (NodeConfig.loadNodeConfig(dataDir) === undefined) {
+            NodeConfig.saveNodeConfig(dataDir, NodeConfig.defaultNodeConfig());
+          }
+          status = ServiceManager.installService(serviceOptions);
+          break;
+        }
+        case "uninstall":
+          status = ServiceManager.uninstallService(serviceOptions);
+          break;
+        case "start":
+          status = ServiceManager.startService(serviceOptions);
+          break;
+        case "stop":
+          status = ServiceManager.stopService(serviceOptions);
+          break;
+        case "restart":
+          status = ServiceManager.restartService(serviceOptions);
+          break;
+        case "status":
+          status = ServiceManager.getServiceStatus(serviceOptions);
+          break;
+      }
+      process.stdout.write(`${Cli.formatServiceStatusOutput(status, dataDir)}\n`);
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      process.exit(1);
+    }
+  } else if (cliCommand._tag === "Connect") {
+    const dataDir = cliCommand.dataDir ?? NodeConfig.defaultGraceDataDir();
+    const existing = NodeConfig.loadNodeConfig(dataDir);
+    const next = Cli.mergeNodeConfig(existing, {
+      relayUrl: cliCommand.relayUrl,
+      ...(cliCommand.webOrigin !== undefined ? { webOrigin: cliCommand.webOrigin } : {}),
+      ...(cliCommand.username !== undefined ? { username: cliCommand.username } : {}),
+      ...(cliCommand.role !== undefined ? { role: cliCommand.role } : {}),
+    });
+    NodeConfig.saveNodeConfig(dataDir, next);
+    const relayIdentity = RelayNodeClient.loadOrCreateRelayIdentity(dataDir, next.name);
+    let serviceDetail = "not installed (run `grace service install` or `grace serve`)";
+    const currentService = ServiceManager.getServiceStatus({ dataDir, platform: hostPlatform });
+    if (currentService.installed) {
+      const restarted = ServiceManager.restartService({ dataDir, platform: hostPlatform });
+      serviceDetail = `${restarted.detail} (restarted)`;
+    }
+    issueCodeForNode(dataDir, next, serviceDetail, relayIdentity).pipe(
+      Effect.tap((output) => Effect.sync(() => process.stdout.write(`${output}\n`))),
+      Effect.provide(makeCliLayer(dataDir)),
+      BunRuntime.runMain,
+    );
+  } else if (cliCommand._tag === "ConnectStatus") {
+    const dataDir = cliCommand.dataDir ?? NodeConfig.defaultGraceDataDir();
+    const saved = NodeConfig.loadNodeConfig(dataDir);
+    const identity = Cli.loadExistingRelayIdentity(dataDir, saved?.name ?? "grace");
+    Effect.gen(function* () {
+      if (!saved?.relayUrl) {
+        const lines = [
+          "Relay:        disabled",
+          `Data dir:     ${dataDir}`,
+          ...(identity !== undefined
+            ? [
+                `Stored key:   node ${identity.nodeId} (fingerprint: ${identity.keys.keyFingerprint})`,
+              ]
+            : []),
+        ];
+        process.stdout.write(`${lines.join("\n")}\n`);
+        return;
+      }
+      const activeIdentity =
+        identity ?? RelayNodeClient.loadOrCreateRelayIdentity(dataDir, saved.name);
+      const probe = yield* Effect.promise(() =>
+        Cli.probeRelayNodeStatus(saved.relayUrl!, activeIdentity),
+      );
+      const lines = [
+        `Relay:        ${saved.relayUrl}`,
+        `Node ID:      ${activeIdentity.nodeId}`,
+        `Fingerprint:  ${activeIdentity.keys.keyFingerprint}`,
+        `Reachability: ${probe.state} (${probe.detail})`,
+        `Data dir:     ${dataDir}`,
+      ];
+      process.stdout.write(`${lines.join("\n")}\n`);
+    }).pipe(BunRuntime.runMain);
+  } else if (cliCommand._tag === "ConnectUnlink") {
+    const dataDir = cliCommand.dataDir ?? NodeConfig.defaultGraceDataDir();
+    const existing = NodeConfig.loadNodeConfig(dataDir);
+    if (existing !== undefined && existing.relayUrl !== undefined) {
+      const { relayUrl: _removed, ...rest } = existing;
+      NodeConfig.saveNodeConfig(dataDir, rest);
+    }
+    const currentService = ServiceManager.getServiceStatus({ dataDir, platform: hostPlatform });
+    let serviceNote = "service not installed";
+    if (currentService.installed) {
+      const restarted = ServiceManager.restartService({ dataDir, platform: hostPlatform });
+      serviceNote = `restarted ${restarted.serviceName} (${restarted.detail})`;
+    }
+    process.stdout.write(
+      `Disabled outbound E2EE relay for ${dataDir} (stored relay key preserved; ${serviceNote}).\n`,
+    );
+  } else if (cliCommand._tag === "Status") {
+    const dataDir = cliCommand.dataDir ?? NodeConfig.defaultGraceDataDir();
+    const saved = NodeConfig.loadNodeConfig(dataDir);
+    const service = ServiceManager.getServiceStatus({ dataDir, platform: hostPlatform });
+    Effect.gen(function* () {
+      const lines = [
+        `Config:       ${saved ? NodeConfig.nodeConfigPath(dataDir) : "not configured (run `grace up` or `grace service install`)"}`,
+        `Data dir:     ${dataDir}`,
+        ...(saved
+          ? [
+              `Name:         ${saved.name}`,
+              `Music dir:    ${saved.musicDir}`,
+              `Listen:       http://${saved.host === "0.0.0.0" ? "127.0.0.1" : saved.host}:${saved.port}`,
+            ]
+          : []),
+        `Service:      ${service.detail} (${service.unitPath})`,
+      ];
+      if (saved?.relayUrl) {
+        const identity =
+          Cli.loadExistingRelayIdentity(dataDir, saved.name) ??
+          RelayNodeClient.loadOrCreateRelayIdentity(dataDir, saved.name);
+        const probe = yield* Effect.promise(() =>
+          Cli.probeRelayNodeStatus(saved.relayUrl!, identity),
+        );
+        lines.push(
+          `Relay:        ${saved.relayUrl} (${probe.state}, node: ${identity.nodeId}, fingerprint: ${identity.keys.keyFingerprint})`,
+        );
+      } else {
+        lines.push("Relay:        disabled");
+      }
+      process.stdout.write(`${lines.join("\n")}\n`);
+    }).pipe(BunRuntime.runMain);
+  } else if (cliCommand._tag === "Relay") {
+    Layer.launch(makeRelayAppLayer(cliCommand)).pipe(
+      Effect.tapCause((cause) => Effect.logError("grace relay stopped", cause)),
+      BunRuntime.runMain,
+    );
+  } else {
+    const command = cliCommand;
+    Cli.runCliCommand(command).pipe(
+      Effect.tap((result) =>
+        Effect.sync(() => {
+          process.stdout.write(`${result.output}\n`);
+        }),
+      ),
+      Effect.provide(makeCliLayer(command.dataDir)),
       BunRuntime.runMain,
     );
   }
-} else if (cliCommand._tag === "Up") {
-  const dataDir = cliCommand.dataDir ?? NodeConfig.defaultGraceDataDir();
-  const existing = NodeConfig.loadNodeConfig(dataDir);
-  const merged = Cli.mergeNodeConfig(existing, cliCommand);
-  NodeConfig.saveNodeConfig(dataDir, merged);
-  const relayIdentity =
-    merged.relayUrl !== undefined
-      ? RelayNodeClient.loadOrCreateRelayIdentity(dataDir, merged.name)
-      : undefined;
-  const status = ServiceManager.installService({ dataDir, platform: hostPlatform });
-  issueCodeForNode(dataDir, merged, `${status.detail} (${status.unitPath})`, relayIdentity).pipe(
-    Effect.tap((output) => Effect.sync(() => process.stdout.write(`${output}\n`))),
-    Effect.provide(makeCliLayer(dataDir)),
-    BunRuntime.runMain,
-  );
-} else if (cliCommand._tag === "Service") {
-  const dataDir = cliCommand.dataDir ?? NodeConfig.defaultGraceDataDir();
-  const serviceOptions: ServiceManager.ServiceManagerOptions = {
-    dataDir,
-    platform: hostPlatform,
-  };
-  try {
-    let status: ServiceManager.ServiceStatus;
-    switch (cliCommand.action) {
-      case "install": {
-        if (NodeConfig.loadNodeConfig(dataDir) === undefined) {
-          NodeConfig.saveNodeConfig(dataDir, NodeConfig.defaultNodeConfig());
-        }
-        status = ServiceManager.installService(serviceOptions);
-        break;
-      }
-      case "uninstall":
-        status = ServiceManager.uninstallService(serviceOptions);
-        break;
-      case "start":
-        status = ServiceManager.startService(serviceOptions);
-        break;
-      case "stop":
-        status = ServiceManager.stopService(serviceOptions);
-        break;
-      case "restart":
-        status = ServiceManager.restartService(serviceOptions);
-        break;
-      case "status":
-        status = ServiceManager.getServiceStatus(serviceOptions);
-        break;
-    }
-    process.stdout.write(`${Cli.formatServiceStatusOutput(status, dataDir)}\n`);
-  } catch (error) {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-    process.exit(1);
-  }
-} else if (cliCommand._tag === "Connect") {
-  const dataDir = cliCommand.dataDir ?? NodeConfig.defaultGraceDataDir();
-  const existing = NodeConfig.loadNodeConfig(dataDir);
-  const next = Cli.mergeNodeConfig(existing, {
-    relayUrl: cliCommand.relayUrl,
-    ...(cliCommand.webOrigin !== undefined ? { webOrigin: cliCommand.webOrigin } : {}),
-    ...(cliCommand.username !== undefined ? { username: cliCommand.username } : {}),
-    ...(cliCommand.role !== undefined ? { role: cliCommand.role } : {}),
-  });
-  NodeConfig.saveNodeConfig(dataDir, next);
-  const relayIdentity = RelayNodeClient.loadOrCreateRelayIdentity(dataDir, next.name);
-  let serviceDetail = "not installed (run `grace service install` or `grace serve`)";
-  const currentService = ServiceManager.getServiceStatus({ dataDir, platform: hostPlatform });
-  if (currentService.installed) {
-    const restarted = ServiceManager.restartService({ dataDir, platform: hostPlatform });
-    serviceDetail = `${restarted.detail} (restarted)`;
-  }
-  issueCodeForNode(dataDir, next, serviceDetail, relayIdentity).pipe(
-    Effect.tap((output) => Effect.sync(() => process.stdout.write(`${output}\n`))),
-    Effect.provide(makeCliLayer(dataDir)),
-    BunRuntime.runMain,
-  );
-} else if (cliCommand._tag === "ConnectStatus") {
-  const dataDir = cliCommand.dataDir ?? NodeConfig.defaultGraceDataDir();
-  const saved = NodeConfig.loadNodeConfig(dataDir);
-  const identity = Cli.loadExistingRelayIdentity(dataDir, saved?.name ?? "grace");
-  Effect.gen(function* () {
-    if (!saved?.relayUrl) {
-      const lines = [
-        "Relay:        disabled",
-        `Data dir:     ${dataDir}`,
-        ...(identity !== undefined
-          ? [`Stored key:   node ${identity.nodeId} (fingerprint: ${identity.keys.keyFingerprint})`]
-          : []),
-      ];
-      process.stdout.write(`${lines.join("\n")}\n`);
-      return;
-    }
-    const activeIdentity =
-      identity ?? RelayNodeClient.loadOrCreateRelayIdentity(dataDir, saved.name);
-    const probe = yield* Effect.promise(() =>
-      Cli.probeRelayNodeStatus(saved.relayUrl!, activeIdentity),
-    );
-    const lines = [
-      `Relay:        ${saved.relayUrl}`,
-      `Node ID:      ${activeIdentity.nodeId}`,
-      `Fingerprint:  ${activeIdentity.keys.keyFingerprint}`,
-      `Reachability: ${probe.state} (${probe.detail})`,
-      `Data dir:     ${dataDir}`,
-    ];
-    process.stdout.write(`${lines.join("\n")}\n`);
-  }).pipe(BunRuntime.runMain);
-} else if (cliCommand._tag === "ConnectUnlink") {
-  const dataDir = cliCommand.dataDir ?? NodeConfig.defaultGraceDataDir();
-  const existing = NodeConfig.loadNodeConfig(dataDir);
-  if (existing !== undefined && existing.relayUrl !== undefined) {
-    const { relayUrl: _removed, ...rest } = existing;
-    NodeConfig.saveNodeConfig(dataDir, rest);
-  }
-  const currentService = ServiceManager.getServiceStatus({ dataDir, platform: hostPlatform });
-  let serviceNote = "service not installed";
-  if (currentService.installed) {
-    const restarted = ServiceManager.restartService({ dataDir, platform: hostPlatform });
-    serviceNote = `restarted ${restarted.serviceName} (${restarted.detail})`;
-  }
-  process.stdout.write(
-    `Disabled outbound E2EE relay for ${dataDir} (stored relay key preserved; ${serviceNote}).\n`,
-  );
-} else if (cliCommand._tag === "Status") {
-  const dataDir = cliCommand.dataDir ?? NodeConfig.defaultGraceDataDir();
-  const saved = NodeConfig.loadNodeConfig(dataDir);
-  const service = ServiceManager.getServiceStatus({ dataDir, platform: hostPlatform });
-  Effect.gen(function* () {
-    const lines = [
-      `Config:       ${saved ? NodeConfig.nodeConfigPath(dataDir) : "not configured (run `grace up` or `grace service install`)"}`,
-      `Data dir:     ${dataDir}`,
-      ...(saved
-        ? [
-            `Name:         ${saved.name}`,
-            `Music dir:    ${saved.musicDir}`,
-            `Listen:       http://${saved.host === "0.0.0.0" ? "127.0.0.1" : saved.host}:${saved.port}`,
-          ]
-        : []),
-      `Service:      ${service.detail} (${service.unitPath})`,
-    ];
-    if (saved?.relayUrl) {
-      const identity =
-        Cli.loadExistingRelayIdentity(dataDir, saved.name) ??
-        RelayNodeClient.loadOrCreateRelayIdentity(dataDir, saved.name);
-      const probe = yield* Effect.promise(() =>
-        Cli.probeRelayNodeStatus(saved.relayUrl!, identity),
-      );
-      lines.push(
-        `Relay:        ${saved.relayUrl} (${probe.state}, node: ${identity.nodeId}, fingerprint: ${identity.keys.keyFingerprint})`,
-      );
-    } else {
-      lines.push("Relay:        disabled");
-    }
-    process.stdout.write(`${lines.join("\n")}\n`);
-  }).pipe(BunRuntime.runMain);
-} else if (cliCommand._tag === "Relay") {
-  Layer.launch(makeRelayAppLayer(cliCommand)).pipe(
-    Effect.tapCause((cause) => Effect.logError("grace relay stopped", cause)),
-    BunRuntime.runMain,
-  );
-} else {
-  const command = cliCommand;
-  Cli.runCliCommand(command).pipe(
-    Effect.tap((result) =>
-      Effect.sync(() => {
-        process.stdout.write(`${result.output}\n`);
-      }),
-    ),
-    Effect.provide(makeCliLayer(command.dataDir)),
-    BunRuntime.runMain,
-  );
 }

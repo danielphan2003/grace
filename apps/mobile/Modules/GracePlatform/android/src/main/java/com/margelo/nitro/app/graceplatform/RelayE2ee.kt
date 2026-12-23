@@ -9,6 +9,7 @@ import java.util.Base64
 import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import okhttp3.Headers
@@ -25,6 +26,7 @@ import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import okio.BufferedSource
+import okio.GzipSource
 import okio.Source
 import okio.Timeout
 import okio.buffer
@@ -34,12 +36,14 @@ import org.json.JSONObject
 object RelayE2eeRegistry {
   const val VIRTUAL_HOST = "grace-relay.local"
   const val FRAME_VERSION: Byte = 0x01
+  const val FRAME_VERSION_V2: Byte = 0x02
   const val NONCE_BYTES = 12
   const val TAG_BYTES = 16
   const val FRAME_MIN_BYTES = 1 + NONCE_BYTES + TAG_BYTES
   const val MAX_FRAME_BYTES = 128L * 1024L * 1024L
   const val CLIENT_AUTH_HEADER = "X-Grace-Relay-Client-Auth"
-  private const val AAD_PREFIX = "grace-relay-v1|"
+  private const val AAD_PREFIX_V1 = "grace-relay-v1|"
+  private const val AAD_PREFIX_V2 = "grace-relay-v2|"
   private const val PREFS_NAME = "grace_nitro_kv"
   private const val ENVIRONMENTS_KEY = "grace.environments.v1"
 
@@ -146,12 +150,16 @@ object RelayE2eeRegistry {
   fun encryptFrame(encKey: ByteArray, plaintext: ByteArray, context: String): ByteArray {
     val nonce = ByteArray(NONCE_BYTES)
     random.nextBytes(nonce)
-    val cipher = Cipher.getInstance("ChaCha20-Poly1305")
-    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(encKey, "ChaCha20"), IvParameterSpec(nonce))
-    cipher.updateAAD((AAD_PREFIX + context).toByteArray(Charsets.UTF_8))
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(
+      Cipher.ENCRYPT_MODE,
+      SecretKeySpec(encKey, "AES"),
+      GCMParameterSpec(TAG_BYTES * 8, nonce),
+    )
+    cipher.updateAAD((AAD_PREFIX_V2 + context).toByteArray(Charsets.UTF_8))
     val sealed = cipher.doFinal(plaintext)
     val frame = ByteArray(1 + NONCE_BYTES + sealed.size)
-    frame[0] = FRAME_VERSION
+    frame[0] = FRAME_VERSION_V2
     System.arraycopy(nonce, 0, frame, 1, NONCE_BYTES)
     System.arraycopy(sealed, 0, frame, 1 + NONCE_BYTES, sealed.size)
     return frame
@@ -159,18 +167,33 @@ object RelayE2eeRegistry {
 
   @Throws(IOException::class)
   fun decryptFrame(encKey: ByteArray, frame: ByteArray, context: String): ByteArray {
-    if (frame.size < FRAME_MIN_BYTES || frame[0] != FRAME_VERSION) {
+    if (frame.size < FRAME_MIN_BYTES) {
       throw IOException("Relay decryption failed")
     }
     return try {
-      val cipher = Cipher.getInstance("ChaCha20-Poly1305")
-      cipher.init(
-        Cipher.DECRYPT_MODE,
-        SecretKeySpec(encKey, "ChaCha20"),
-        IvParameterSpec(frame, 1, NONCE_BYTES),
-      )
-      cipher.updateAAD((AAD_PREFIX + context).toByteArray(Charsets.UTF_8))
-      cipher.doFinal(frame, 1 + NONCE_BYTES, frame.size - (1 + NONCE_BYTES))
+      when (frame[0]) {
+        FRAME_VERSION_V2 -> {
+          val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+          cipher.init(
+            Cipher.DECRYPT_MODE,
+            SecretKeySpec(encKey, "AES"),
+            GCMParameterSpec(TAG_BYTES * 8, frame, 1, NONCE_BYTES),
+          )
+          cipher.updateAAD((AAD_PREFIX_V2 + context).toByteArray(Charsets.UTF_8))
+          cipher.doFinal(frame, 1 + NONCE_BYTES, frame.size - (1 + NONCE_BYTES))
+        }
+        FRAME_VERSION -> {
+          val cipher = Cipher.getInstance("ChaCha20-Poly1305")
+          cipher.init(
+            Cipher.DECRYPT_MODE,
+            SecretKeySpec(encKey, "ChaCha20"),
+            IvParameterSpec(frame, 1, NONCE_BYTES),
+          )
+          cipher.updateAAD((AAD_PREFIX_V1 + context).toByteArray(Charsets.UTF_8))
+          cipher.doFinal(frame, 1 + NONCE_BYTES, frame.size - (1 + NONCE_BYTES))
+        }
+        else -> throw IOException("Relay decryption failed")
+      }
     } catch (e: GeneralSecurityException) {
       throw IOException("Relay decryption failed", e)
     }
@@ -227,6 +250,7 @@ class RelayE2eeInterceptor(
       .put("method", original.method.uppercase(Locale.US))
       .put("path", innerPath)
       .put("headers", headersObj)
+      .put("acceptTunnelEncoding", "gzip")
 
     if (origBody != null) {
       val buf = Buffer()
@@ -299,9 +323,11 @@ class RelayE2eeInterceptor(
           .build()
       }
 
-      val contentLength = resHeaders["Content-Length"]?.toLongOrNull() ?: -1L
-      val decryptingSource = RelayDecryptingSource(relayRes, source, config.encKey)
-      val bufferedDecrypting = decryptingSource.buffer()
+      val isGzipped = headJson.optString("tunnelEncoding", "") == "gzip"
+      val contentLength = if (isGzipped) -1L else resHeaders["Content-Length"]?.toLongOrNull() ?: -1L
+      val decryptingSource: Source = RelayDecryptingSource(relayRes, source, config.encKey)
+      val decodedSource: Source = if (isGzipped) GzipSource(decryptingSource) else decryptingSource
+      val bufferedDecrypting = decodedSource.buffer()
       val responseBody = object : ResponseBody() {
         override fun contentType(): MediaType? = contentType
         override fun contentLength(): Long = contentLength

@@ -21,8 +21,8 @@ android {
     applicationId = "me.c137.grace"
     minSdk = 28
     targetSdk = 36
-    versionCode = providers.gradleProperty("graceVersionCode").orNull?.toInt() ?: 26122309
-    versionName = providers.gradleProperty("graceVersionName").orNull ?: "0.5.20"
+    versionCode = providers.gradleProperty("graceVersionCode").orNull?.toInt() ?: 26122310
+    versionName = providers.gradleProperty("graceVersionName").orNull ?: "0.5.21"
     ndk {
       abiFilters.clear()
       abiFilters.addAll(abiFiltersEnv)
@@ -45,6 +45,12 @@ android {
       signingConfig = signingConfigs.getByName("debug")
     }
     getByName("release") {
+      isMinifyEnabled = true
+      isShrinkResources = true
+      proguardFiles(
+        getDefaultProguardFile("proguard-android-optimize.txt"),
+        "proguard-rules.pro",
+      )
       signingConfig = signingConfigs.getByName("debug")
     }
   }

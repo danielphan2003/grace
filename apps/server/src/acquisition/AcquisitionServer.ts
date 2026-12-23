@@ -1696,12 +1696,18 @@ const server = NodeHttp.createServer(async (request, response) => {
   }
 });
 
-server.listen(config.port, config.host, () => {
-  void getVisitorData().catch(() => {});
-});
+export function startAcquisitionServer(): void {
+  server.listen(config.port, config.host, () => {
+    void getVisitorData().catch(() => {});
+  });
 
-const shutdown = (): void => {
-  server.close();
-};
-process.once("SIGINT", shutdown);
-process.once("SIGTERM", shutdown);
+  const shutdown = (): void => {
+    server.close();
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+}
+
+if (import.meta.main) {
+  startAcquisitionServer();
+}

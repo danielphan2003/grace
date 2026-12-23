@@ -329,9 +329,15 @@ const importer = NodeHttp.createServer(async (req, res) => {
   }
 });
 
-importer.listen(config.port, config.host);
-const shutdown = (): void => {
-  importer.close();
-};
-process.once("SIGINT", shutdown);
-process.once("SIGTERM", shutdown);
+export function startLibraryImporter(): void {
+  importer.listen(config.port, config.host);
+  const shutdown = (): void => {
+    importer.close();
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+}
+
+if (import.meta.main) {
+  startLibraryImporter();
+}

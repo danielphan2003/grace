@@ -10,7 +10,7 @@ import { fetchWithRemoteAuth } from "./webHost.ts";
 
 export type ReplayGainMode = "track" | "album" | "off";
 
-const DESKTOP_PCM_BYTE_BUDGET = 160 * 1024 * 1024;
+const DESKTOP_PCM_BYTE_BUDGET = 64 * 1024 * 1024;
 const LOOKAHEAD_PLAYBACK_THRESHOLD_MS = 15_000;
 const LOOKAHEAD_COMMIT_WINDOW_MS = 30_000;
 

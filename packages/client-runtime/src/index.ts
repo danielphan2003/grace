@@ -15,6 +15,19 @@ export {
 } from "./cover.ts";
 export { coverArtHue, coverArtSpec, renderCoverArtSvg } from "./coverArt.ts";
 export {
+  defaultRemoteCapabilities,
+  filterTracksByEnvironment,
+  mergeEnvironmentLibraries,
+  resolveTrackOrigin,
+  scopedTrackIdForEnvironment,
+  selectEnvironmentForCapability,
+  type EnvironmentLibrarySlice,
+  type EnvironmentSummary,
+  type MergedEnvironmentLibrary,
+  type MergeEnvironmentLibrariesOptions,
+  type TrackOrigin,
+} from "./environmentRegistry.ts";
+export {
   encodeTrackRef,
   LOCAL_ENVIRONMENT_CAPABILITIES,
   LOCAL_ENVIRONMENT_ID,
@@ -144,6 +157,7 @@ export {
   GraceClientStore,
   type GraceClientSnapshot,
   type GraceClientStoreOptions,
+  type ServerProbeResult,
 } from "./store.ts";
 export {
   buildSongTintedThemeTokens,

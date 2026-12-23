@@ -1,0 +1,262 @@
+import { describe, expect, it } from "@effect/vitest";
+import { MemoryId, TrackId, UserId, type MusicMemory, type Track } from "@grace/contracts";
+import {
+  defaultRemoteCapabilities,
+  encodeTrackRef,
+  filterTracksByEnvironment,
+  LOCAL_ENVIRONMENT_CAPABILITIES,
+  LOCAL_ENVIRONMENT_ID,
+  mergeEnvironmentLibraries,
+  resolveTrackOrigin,
+  scopedTrackIdForEnvironment,
+  selectEnvironmentForCapability,
+  type EnvironmentSummary,
+} from "./index.ts";
+
+const FIXED_TS_MS = 1_796_880_000_000;
+
+const makeTrack = (id: string, overrides?: Partial<Track>): Track => ({
+  id: TrackId.make(id),
+  title: overrides?.title ?? `Song ${id}`,
+  artist: overrides?.artist ?? "Artist",
+  album: overrides?.album ?? "Album",
+  durationMs: overrides?.durationMs ?? 200_000,
+  codec: overrides?.codec ?? "flac",
+  sizeBytes: overrides?.sizeBytes ?? 25_000_000,
+  hasLyrics: overrides?.hasLyrics ?? true,
+  updatedAtMs: overrides?.updatedAtMs ?? FIXED_TS_MS,
+  ...(overrides?.coverHash ? { coverHash: overrides.coverHash } : {}),
+});
+
+const makeMemory = (id: string, trackId?: string): MusicMemory => ({
+  id: MemoryId.make(id),
+  userId: UserId.make("usr_1"),
+  ...(trackId ? { trackId: TrackId.make(trackId) } : {}),
+  recognizedTitle: "Song",
+  recognizedArtist: "Artist",
+  heardAtMs: FIXED_TS_MS,
+  source: "playback",
+});
+
+describe("@grace/client-runtime environmentRegistry", () => {
+  it("scopes and resolves track IDs across local, primary, secondary, and on-demand origins", () => {
+    const rawId = TrackId.make("trk_42");
+    const odId = TrackId.make("od_999");
+    const ytId = TrackId.make("yt_abc");
+
+    expect(scopedTrackIdForEnvironment(LOCAL_ENVIRONMENT_ID, rawId, "env_a")).toBe(rawId);
+    expect(scopedTrackIdForEnvironment("env_a", rawId, "env_a")).toBe(rawId);
+    expect(scopedTrackIdForEnvironment("env_b", odId, "env_a")).toBe(odId);
+    expect(scopedTrackIdForEnvironment("env_b", ytId, "env_a")).toBe(ytId);
+
+    const scopedB = scopedTrackIdForEnvironment("env_b", rawId, "env_a");
+    expect(scopedB).toBe(encodeTrackRef("env_b", "trk_42"));
+    expect(scopedB).not.toBe(rawId);
+
+    const knownOrigins = new Map([
+      [
+        scopedB,
+        {
+          environmentId: "env_b",
+          rawTrackId: rawId,
+          scopedTrackId: scopedB,
+        },
+      ],
+    ]);
+
+    expect(resolveTrackOrigin(scopedB, knownOrigins, "env_a")).toEqual({
+      environmentId: "env_b",
+      rawTrackId: rawId,
+      scopedTrackId: scopedB,
+    });
+    expect(resolveTrackOrigin(TrackId.make("local_99"), knownOrigins, "env_a")).toEqual({
+      environmentId: LOCAL_ENVIRONMENT_ID,
+      rawTrackId: TrackId.make("local_99"),
+      scopedTrackId: TrackId.make("local_99"),
+    });
+    expect(
+      resolveTrackOrigin(encodeTrackRef("env_c", "trk_7") as TrackId, knownOrigins, "env_a"),
+    ).toEqual({
+      environmentId: "env_c",
+      rawTrackId: TrackId.make("trk_7"),
+      scopedTrackId: encodeTrackRef("env_c", "trk_7") as TrackId,
+    });
+    expect(resolveTrackOrigin(rawId, knownOrigins, "env_a")).toEqual({
+      environmentId: "env_a",
+      rawTrackId: rawId,
+      scopedTrackId: rawId,
+    });
+    expect(resolveTrackOrigin(rawId, knownOrigins, null)).toEqual({
+      environmentId: LOCAL_ENVIRONMENT_ID,
+      rawTrackId: rawId,
+      scopedTrackId: rawId,
+    });
+  });
+
+  it("merges local and multiple remote libraries with duplicate matching and availability tracking", () => {
+    const localMatch = makeTrack("local_1", {
+      title: "  Café   Del Mar ",
+      artist: "Energy 52",
+      album: "Classics",
+      durationMs: 210_000,
+    });
+    const localMismatchDuration = makeTrack("local_2", {
+      title: "Far Duration",
+      artist: "Artist X",
+      album: "Album X",
+      durationMs: 180_000,
+    });
+
+    const primaryTrack = makeTrack("trk_1", {
+      title: "Primary Song",
+      coverHash: "cov_primary",
+    });
+    const secondaryDup = makeTrack("trk_1", {
+      title: "Cafe Del Mar",
+      artist: "energy 52",
+      album: "Classics",
+      durationMs: 211_500,
+      coverHash: "cov_sec_1",
+    });
+    const secondaryPinned = makeTrack("trk_2", {
+      title: "Pinned Remote",
+      coverHash: "cov_sec_2",
+    });
+    const secondaryUnavailable = makeTrack("trk_3", {
+      title: "Far Duration",
+      artist: "Artist X",
+      album: "Album X",
+      durationMs: 185_000,
+      coverHash: "cov_sec_3",
+    });
+
+    const scopedPinned = scopedTrackIdForEnvironment("env_b", secondaryPinned.id, "env_a");
+    const scopedDup = scopedTrackIdForEnvironment("env_b", secondaryDup.id, "env_a");
+    const scopedUnavailable = scopedTrackIdForEnvironment(
+      "env_b",
+      secondaryUnavailable.id,
+      "env_a",
+    );
+
+    const merged = mergeEnvironmentLibraries(
+      [
+        {
+          environmentId: "env_a",
+          status: "connected",
+          tracks: [primaryTrack],
+          favoriteIds: new Set([primaryTrack.id]),
+          favoriteAddedAtMs: new Map([[primaryTrack.id, FIXED_TS_MS - 1_000]]),
+          memories: [makeMemory("mem_a", primaryTrack.id)],
+        },
+        {
+          environmentId: "env_b",
+          status: "offline",
+          tracks: [secondaryDup, secondaryPinned, secondaryUnavailable],
+          favoriteIds: new Set([secondaryPinned.id]),
+          favoriteAddedAtMs: new Map([[secondaryPinned.id, FIXED_TS_MS]]),
+          memories: [makeMemory("mem_b", secondaryPinned.id), makeMemory("mem_unlinked")],
+        },
+        {
+          environmentId: LOCAL_ENVIRONMENT_ID,
+          status: "local",
+          tracks: [localMatch, localMismatchDuration],
+          favoriteIds: new Set([localMatch.id]),
+        },
+      ],
+      {
+        primaryRemoteEnvId: "env_a",
+        pinnedTrackIds: new Set([scopedPinned]),
+      },
+    );
+
+    expect(merged.tracks).toHaveLength(6);
+    expect(merged.tracks.find((t) => t.id === scopedDup)?.coverHash).toBe("cov_sec_1");
+    expect(merged.trackEnvironments.get(primaryTrack.id)).toBe("env_a");
+    expect(merged.trackEnvironments.get(scopedDup)).toBe("env_b");
+    expect(merged.trackEnvironments.get(localMatch.id)).toBe(LOCAL_ENVIRONMENT_ID);
+
+    expect(merged.localDuplicateMap.get(scopedDup)).toBe(localMatch.id);
+    expect(merged.localDuplicateMap.has(scopedUnavailable)).toBe(false);
+
+    expect(merged.unavailableTrackIds.has(scopedUnavailable)).toBe(true);
+    expect(merged.unavailableTrackIds.has(scopedPinned)).toBe(false);
+    expect(merged.unavailableTrackIds.has(scopedDup)).toBe(false);
+    expect(merged.unavailableTrackIds.has(primaryTrack.id)).toBe(false);
+
+    expect(merged.favoriteIds).toEqual(new Set([primaryTrack.id, scopedPinned, localMatch.id]));
+    expect(merged.favoriteAddedAtMs.get(scopedPinned)).toBe(FIXED_TS_MS);
+    expect(merged.memories.find((m) => m.id === "mem_b")?.trackId).toBe(scopedPinned);
+    expect(merged.memories.find((m) => m.id === "mem_unlinked")?.trackId).toBeUndefined();
+
+    expect(filterTracksByEnvironment(merged.tracks, merged.trackEnvironments, "all")).toHaveLength(
+      6,
+    );
+    expect(
+      filterTracksByEnvironment(merged.tracks, merged.trackEnvironments, "env_b").map((t) => t.id),
+    ).toEqual([scopedDup, scopedPinned, scopedUnavailable]);
+    expect(
+      filterTracksByEnvironment(merged.tracks, merged.trackEnvironments, LOCAL_ENVIRONMENT_ID).map(
+        (t) => t.id,
+      ),
+    ).toEqual([localMatch.id, localMismatchDuration.id]);
+  });
+
+  it("selects best connected environment by capability preferring primary", () => {
+    const localSummary: EnvironmentSummary = {
+      id: LOCAL_ENVIRONMENT_ID,
+      name: "Local",
+      kind: "local",
+      status: "local",
+      capabilities: LOCAL_ENVIRONMENT_CAPABILITIES,
+      trackCount: 2,
+      isPrimary: false,
+      error: null,
+    };
+    const primaryNoAcq: EnvironmentSummary = {
+      id: "env_a",
+      name: "Home",
+      kind: "remote",
+      serverUrl: "https://home.example.com",
+      status: "connected",
+      capabilities: {
+        ...defaultRemoteCapabilities("env_a", "Home"),
+        features: {
+          ...defaultRemoteCapabilities("env_a", "Home").features,
+          acquisition: false,
+        },
+      },
+      trackCount: 10,
+      isPrimary: true,
+      error: null,
+    };
+    const secondaryWithAcq: EnvironmentSummary = {
+      id: "env_b",
+      name: "Cloud",
+      kind: "remote",
+      serverUrl: "https://cloud.example.com",
+      status: "connected",
+      capabilities: defaultRemoteCapabilities("env_b", "Cloud"),
+      trackCount: 5,
+      isPrimary: false,
+      error: null,
+    };
+    const offlineWithAcq: EnvironmentSummary = {
+      ...secondaryWithAcq,
+      id: "env_c",
+      status: "offline",
+    };
+
+    expect(
+      selectEnvironmentForCapability(
+        [localSummary, primaryNoAcq, offlineWithAcq, secondaryWithAcq],
+        "acquisition",
+      )?.id,
+    ).toBe("env_b");
+    expect(
+      selectEnvironmentForCapability([localSummary, primaryNoAcq, secondaryWithAcq], "scan")?.id,
+    ).toBe("env_a");
+    expect(
+      selectEnvironmentForCapability([localSummary, offlineWithAcq], "acquisition"),
+    ).toBeNull();
+  });
+});

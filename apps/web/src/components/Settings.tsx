@@ -1,5 +1,23 @@
-import type { Track } from "@grace/contracts";
 import {
+  appendTierRule,
+  ARTWORK_POSITION_OPTIONS,
+  describeShuffleTier,
+  formatLyricsOffsetMs,
+  moveTierRule,
+  removeTierRule,
+  SEEKBAR_STYLE_OPTIONS,
+  SHUFFLE_MODE_OPTIONS,
+  SHUFFLE_ORDER_OPTIONS,
+  SHUFFLE_SOURCE_OPTIONS,
+  SHUFFLE_WINDOW_OPTIONS,
+  summarizeShuffleConfig,
+  updateTierRule,
+} from "@grace/client-runtime";
+import type { Track } from "@grace/contracts";
+import { DEFAULT_SHUFFLE_TIERS } from "@grace/domain";
+import {
+  ArrowDown,
+  ArrowUp,
   AudioLines,
   BarChart3,
   BookmarkPlus,
@@ -10,6 +28,7 @@ import {
   Gauge,
   Headphones,
   Heart,
+  Image as ImageIcon,
   ListChecks,
   ListEnd,
   ListPlus,
@@ -20,18 +39,28 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  Shuffle,
   Signal,
+  SlidersHorizontal,
   Smartphone,
+  Trash2,
   UserRound,
   Volume2,
   type LucideIcon,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   gracePlayerStore as player,
   OFFLINE_POLICIES,
   type GracePlayerState,
 } from "../audio/GracePlayerStore.ts";
+import {
+  getWebPlayerPrefsSnapshot,
+  setWebArtworkStyle,
+  setWebSeekbarStyle,
+  setWebTapArtworkSideToSeek,
+  subscribeWebPlayerPrefs,
+} from "../audio/webHost.ts";
 import { initialMode, setAppearance } from "../lib/appearance.ts";
 import { formatSampleRate } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
@@ -133,6 +162,123 @@ export function OfflinePolicyPicker({
 }
 
 const label = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
+function ShuffleSetting({ state }: { state: GracePlayerState }) {
+  const { shuffleConfig } = state;
+  const tiers = shuffleConfig.tiers.length > 0 ? shuffleConfig.tiers : DEFAULT_SHUFFLE_TIERS;
+  const modeLabel =
+    SHUFFLE_MODE_OPTIONS.find((option) => option.mode === shuffleConfig.mode)?.label ?? "Classic";
+  const setTiers = (nextTiers: typeof tiers) =>
+    player.updateShuffleConfig({ ...shuffleConfig, tiers: nextTiers });
+
+  return (
+    <Setting icon={Shuffle} name="Shuffle" value={modeLabel}>
+      <div className="shuffle-config">
+        <div className="choices">
+          {SHUFFLE_MODE_OPTIONS.map((option) => (
+            <button
+              key={option.mode}
+              aria-pressed={shuffleConfig.mode === option.mode}
+              onClick={() => player.updateShuffleConfig({ ...shuffleConfig, mode: option.mode })}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+        <small className="setting-hint">{summarizeShuffleConfig(shuffleConfig)}</small>
+        {shuffleConfig.mode === "tiered" && (
+          <div className="shuffle-tiers">
+            {tiers.map((tier, idx) => (
+              <div key={tier.id} className="shuffle-tier-card">
+                <div className="shuffle-tier-head">
+                  <span className="meta">
+                    <strong>Tier {idx + 1}</strong>
+                    <small>{describeShuffleTier(tier)}</small>
+                  </span>
+                  <div className="shuffle-tier-actions">
+                    <button
+                      type="button"
+                      className="icon"
+                      aria-label={`Move tier ${idx + 1} up`}
+                      disabled={idx === 0}
+                      onClick={() => setTiers(moveTierRule(tiers, idx, -1))}
+                    >
+                      <ArrowUp />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon"
+                      aria-label={`Move tier ${idx + 1} down`}
+                      disabled={idx === tiers.length - 1}
+                      onClick={() => setTiers(moveTierRule(tiers, idx, 1))}
+                    >
+                      <ArrowDown />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon"
+                      aria-label={`Remove tier ${idx + 1}`}
+                      disabled={tiers.length <= 1}
+                      onClick={() => setTiers(removeTierRule(tiers, idx))}
+                    >
+                      <Trash2 />
+                    </button>
+                  </div>
+                </div>
+                <div className="choices">
+                  {SHUFFLE_SOURCE_OPTIONS.map((option) => (
+                    <button
+                      key={option.source}
+                      aria-pressed={tier.source === option.source}
+                      onClick={() =>
+                        setTiers(updateTierRule(tiers, idx, { source: option.source }))
+                      }
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                  {SHUFFLE_ORDER_OPTIONS.map((option) => (
+                    <button
+                      key={option.order}
+                      aria-pressed={tier.order === option.order}
+                      onClick={() => setTiers(updateTierRule(tiers, idx, { order: option.order }))}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+                {tier.source === "favorites" && (
+                  <div className="choices">
+                    {SHUFFLE_WINDOW_OPTIONS.map((option) => (
+                      <button
+                        key={option.shortLabel}
+                        aria-label={`Tier ${idx + 1} window: ${option.label}`}
+                        aria-pressed={tier.withinWeeks === option.weeks}
+                        onClick={() =>
+                          setTiers(updateTierRule(tiers, idx, { withinWeeks: option.weeks }))
+                        }
+                      >
+                        {option.shortLabel}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+            <div className="choices">
+              <button type="button" onClick={() => setTiers(appendTierRule(tiers))}>
+                Add tier
+              </button>
+              <button type="button" onClick={() => setTiers(DEFAULT_SHUFFLE_TIERS)}>
+                Reset defaults
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </Setting>
+  );
+}
+
 export function Settings({
   state,
   pair,
@@ -145,9 +291,16 @@ export function Settings({
   onStats: () => void;
 }) {
   const [mode, select] = useState(initialMode);
+  const playerPrefs = useSyncExternalStore(subscribeWebPlayerPrefs, getWebPlayerPrefsSnapshot);
   const { audio, lyricsPrefs: prefs, currentTrack: track } = state;
   const activePolicy =
     OFFLINE_POLICIES.find((p) => p.id === state.offlinePolicy) ?? OFFLINE_POLICIES[3]!;
+  const artworkLabel =
+    ARTWORK_POSITION_OPTIONS.find((option) => option.style === playerPrefs.artworkStyle)?.label ??
+    "Normal";
+  const seekbarLabel =
+    SEEKBAR_STYLE_OPTIONS.find((option) => option.style === playerPrefs.seekbarStyle)?.label ??
+    "Waveform";
   const volume = Math.round(audio.volume * 100) + "%";
   const rate = audio.playbackRate;
   const quality = track
@@ -207,6 +360,35 @@ export function Settings({
         <small>{audio.appliedGainDb.toFixed(1)} dB</small>
       </Setting>
       <Sleep state={state} />
+      <ShuffleSetting state={state} />
+      <Setting icon={ImageIcon} name="Artwork" value={artworkLabel}>
+        {ARTWORK_POSITION_OPTIONS.map((option) => (
+          <button
+            key={option.style}
+            aria-pressed={playerPrefs.artworkStyle === option.style}
+            onClick={() => setWebArtworkStyle(option.style)}
+          >
+            {option.label}
+          </button>
+        ))}
+        <button
+          aria-pressed={playerPrefs.tapArtworkSideToSeek}
+          onClick={() => setWebTapArtworkSideToSeek(!playerPrefs.tapArtworkSideToSeek)}
+        >
+          Tap sides to seek
+        </button>
+      </Setting>
+      <Setting icon={SlidersHorizontal} name="Seekbar" value={seekbarLabel}>
+        {SEEKBAR_STYLE_OPTIONS.map((option) => (
+          <button
+            key={option.style}
+            aria-pressed={playerPrefs.seekbarStyle === option.style}
+            onClick={() => setWebSeekbarStyle(option.style)}
+          >
+            {option.label}
+          </button>
+        ))}
+      </Setting>
       <Setting icon={Volume2} name="Volume" value={volume}>
         <Scrubber
           label="Volume"
@@ -295,7 +477,7 @@ export function Settings({
             aria-label={"Reset lyrics timing offset, currently " + state.lyricsOffsetMs + " ms"}
             onClick={() => player.adjustLyricsOffset(0)}
           >
-            {state.lyricsOffsetMs} ms
+            {formatLyricsOffsetMs(state.lyricsOffsetMs)}
           </button>
           <button
             aria-label="Shift lyrics later 100 ms"

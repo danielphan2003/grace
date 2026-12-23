@@ -69,6 +69,50 @@ export {
   type PrefetchTarget,
   type StreamQuality,
 } from "./prefetch.ts";
+export {
+  appendTierRule,
+  ARTWORK_POSITION_OPTIONS,
+  clampLyricsOffsetMs,
+  describeShuffleTier,
+  formatLyricsOffsetMs,
+  isArtworkStylePref,
+  isSeekbarStylePref,
+  LYRICS_ALIGNMENT_OPTIONS,
+  LYRICS_OFFSET_MAX_MS,
+  LYRICS_OFFSET_MIN_MS,
+  LYRICS_OFFSET_STEP_MS,
+  LYRICS_SIZE_OPTIONS,
+  moveTierRule,
+  parseArtworkStylePref,
+  parseSeekbarStylePref,
+  readStoredFavoriteTimestamps,
+  readStoredLyricsPrefs,
+  readStoredShuffleConfig,
+  removeTierRule,
+  resolveEffectiveArtworkStyle,
+  SEEKBAR_STYLE_OPTIONS,
+  SHUFFLE_MODE_OPTIONS,
+  SHUFFLE_ORDER_OPTIONS,
+  SHUFFLE_SOURCE_OPTIONS,
+  SHUFFLE_WINDOW_OPTIONS,
+  shuffleTracksWithConfig,
+  SLEEP_OPTIONS,
+  SPEED_STEPS,
+  STORAGE_ARTWORK_STYLE,
+  STORAGE_FAVORITE_TIMESTAMPS,
+  STORAGE_LYRICS_PREFS,
+  STORAGE_SEEKBAR_STYLE,
+  STORAGE_SHUFFLE_CONFIG,
+  STORAGE_TAP_ARTWORK_SEEK,
+  summarizeShuffleConfig,
+  updateTierRule,
+  writeStoredFavoriteTimestamps,
+  writeStoredLyricsPrefs,
+  writeStoredShuffleConfig,
+  type ArtworkStylePref,
+  type EffectiveArtworkStyle,
+  type SeekbarStylePref,
+} from "./prefs.ts";
 export { nextReconnectDelayMs } from "./reconnect.ts";
 export { buildFtsPrefixQuery, foldSearchText } from "./search.ts";
 export {
@@ -99,4 +143,4 @@ export {
   type SongArtworkPalette,
 } from "./theme.ts";
 export { GRACE_TOKENS } from "./tokens.ts";
-export { generateWaveformHeights } from "./waveform.ts";
+export { generateWaveformBars } from "./waveform.ts";

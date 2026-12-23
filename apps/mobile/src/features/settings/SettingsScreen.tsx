@@ -118,7 +118,7 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
         icon: "lyrics",
         title: "Lyrics",
         detail: summarizeLyricsBrief(lyricsPrefs),
-        keywords: "syllable sync font size alignment center left",
+        keywords: "syllable sync font size alignment center left timing offset delay",
         chevron: true,
         onPress: () => navigation.navigate("SettingsLyrics"),
       },

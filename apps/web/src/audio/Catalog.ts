@@ -7,11 +7,10 @@ import {
   isSyncCursor,
   parseLibraryStats,
   parseSyncDeltaResponse,
-  parseTrack,
 } from "@grace/client-runtime";
 import type { LibraryStats, SyncDeltaResponse, Track, TrackId } from "@grace/contracts";
 
-export { audioRevisionOf, isInt, isNonEmptyString, isRecord, parseTrack };
+export { audioRevisionOf, isInt, isNonEmptyString, isRecord };
 
 const storage = "grace-catalog-v1";
 const key = "/.grace/catalog";

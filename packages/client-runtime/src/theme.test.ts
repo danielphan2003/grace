@@ -3,7 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   coverGradientPalette,
   coverMonogram,
-  generateWaveformHeights,
+  generateWaveformBars,
   getNativeThemeTokens,
   getUniwindThemeName,
   GRACE_BUILT_IN_THEMES,
@@ -50,7 +50,7 @@ describe("shared theme tokens & native color conversion", () => {
     expect(coverMonogram("Nocturne Sessions")).toBe("N");
     expect(coverMonogram("   ")).toBe("G");
 
-    const bars = generateWaveformHeights("track-1");
+    const bars = generateWaveformBars("track-1", 54);
     expect(bars).toHaveLength(54);
     expect(bars.every((bar) => bar >= 0.16 && bar <= 1)).toBe(true);
   });

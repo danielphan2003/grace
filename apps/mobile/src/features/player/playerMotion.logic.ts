@@ -370,36 +370,9 @@ export function describeRepeatMode(mode: "off" | "all" | "one"): string {
   return "Repeat off";
 }
 
-export type EffectiveArtworkStyle = "normal" | "immersive";
+import { resolveEffectiveArtworkStyle, type EffectiveArtworkStyle } from "@grace/client-runtime";
 
-/**
- * Resolves the active Now Playing artwork mode. In `auto` mode, computes a
- * zero-salt deterministic FNV-1a hash of the album (falling back to artist or
- * title) so tracks on the same album keep a stable layout across restarts and
- * upgrades, and falls back to `normal` when no artwork is available.
- */
-export function resolveEffectiveArtworkStyle(
-  pref: "normal" | "immersive" | "auto",
-  track: {
-    readonly album: string;
-    readonly artist: string;
-    readonly title: string;
-    readonly hasArtwork: boolean;
-  },
-): EffectiveArtworkStyle {
-  if (pref === "normal" || pref === "immersive") return pref;
-  if (!track.hasArtwork) return "normal";
-  const key =
-    track.album.trim().toLowerCase() ||
-    track.artist.trim().toLowerCase() ||
-    track.title.trim().toLowerCase();
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < key.length; i++) {
-    hash ^= key.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return (hash & 1) === 1 ? "immersive" : "normal";
-}
+export { resolveEffectiveArtworkStyle, type EffectiveArtworkStyle };
 
 export interface PredictiveBackTransform {
   readonly progress: number;

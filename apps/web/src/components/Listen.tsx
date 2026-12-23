@@ -1,3 +1,4 @@
+import { resolveEffectiveArtworkStyle, type SeekbarStylePref } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import {
   Check,
@@ -25,6 +26,7 @@ import {
   type PointerEvent,
 } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
+import { getWebPlayerPrefsSnapshot, subscribeWebPlayerPrefs } from "../audio/webHost.ts";
 import { formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { KaraokeLyrics } from "./KaraokeLyrics.tsx";
@@ -128,7 +130,15 @@ function MiniProgress({ state, track }: { state: GracePlayerState; track: Track 
     </span>
   );
 }
-function Timeline({ state, track }: { state: GracePlayerState; track: Track }) {
+function Timeline({
+  state,
+  track,
+  seekbarStyle,
+}: {
+  state: GracePlayerState;
+  track: Track;
+  seekbarStyle: SeekbarStylePref;
+}) {
   const clock = useSyncExternalStore(player.timeline, player.getClockSnapshot);
   const [sourceAnchor, setSourceAnchor] = useState<HTMLElement | null>(null);
   const duration = (state.currentTrack && state.audio.durationMs) || track.durationMs;
@@ -150,6 +160,8 @@ function Timeline({ state, track }: { state: GracePlayerState; track: Track }) {
         value={position}
         disabled={!state.currentTrack || !duration}
         waveformSeed={`${track.id}:${duration}`}
+        seekbarStyle={seekbarStyle}
+        playing={state.audio.isPlaying}
         step={1000}
         valueText={duration ? formatDuration(position) : "--:--"}
         formatTooltip={formatDuration}
@@ -495,7 +507,29 @@ function Sheet({ state, track, mobile, layer, back, onGroup, clearQueue }: Props
 }
 export function Listen(props: Props) {
   const { state, track, mobile, full, layer, back, expand, onGroup, onLayer, onSong } = props;
+  const prefs = useSyncExternalStore(subscribeWebPlayerPrefs, getWebPlayerPrefsSnapshot);
+  const tapOrigin = useRef<{ readonly x: number; readonly y: number; readonly id: number } | null>(
+    null,
+  );
+  const seekFeedbackTimer = useRef<number | null>(null);
+  const [seekFeedback, setSeekFeedback] = useState<"back" | "forward" | null>(null);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- clear tap-seek indicator timer on unmount
+  useEffect(
+    () => () => {
+      if (seekFeedbackTimer.current !== null) {
+        window.clearTimeout(seekFeedbackTimer.current);
+      }
+    },
+    [],
+  );
   const favorite = state.favoriteIds.has(track.id);
+  const hasArtwork = Boolean(track.coverHash || player.getOnDemandCoverUrl(track.id));
+  const effectiveArtworkStyle = resolveEffectiveArtworkStyle(prefs.artworkStyle, {
+    album: track.album,
+    artist: track.artist,
+    title: track.title,
+    hasArtwork,
+  });
   const prevTrack = state.currentTrack
     ? state.queueIndex > 0
       ? state.queue[state.queueIndex - 1]
@@ -525,8 +559,46 @@ export function Listen(props: Props) {
   const coverSwipe = useSwipe({ mode: "cover", skip, canNext, canPrevious });
   const miniSwipe = useSwipe({ mode: "mini", skip, canNext, canPrevious });
   const mini = mobile && !full;
+  const immersive = !mini && !layer && effectiveArtworkStyle === "immersive";
+  const handleArtworkPointerDown = (event: PointerEvent<HTMLElement>) => {
+    coverSwipe.onPointerDown(event);
+    if (!prefs.tapArtworkSideToSeek || !event.isPrimary || event.button !== 0) return;
+    tapOrigin.current = { x: event.clientX, y: event.clientY, id: event.pointerId };
+  };
+  const handleArtworkPointerUp = (event: PointerEvent<HTMLElement>) => {
+    coverSwipe.onPointerUp(event);
+    const origin = tapOrigin.current;
+    tapOrigin.current = null;
+    if (!origin || origin.id !== event.pointerId || !prefs.tapArtworkSideToSeek) return;
+    if (Math.hypot(event.clientX - origin.x, event.clientY - origin.y) >= 8) return;
+    const duration = (state.currentTrack && state.audio.durationMs) || track.durationMs;
+    if (!state.currentTrack || duration <= 0) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = (event.clientX - rect.left) / rect.width;
+    if (ratio > 0.32 && ratio < 0.68) return;
+    const deltaMs = ratio <= 0.32 ? -10_000 : 10_000;
+    const currentPos = player.getClockSnapshot().positionMs;
+    const nextPos = Math.max(0, Math.min(duration, currentPos + deltaMs));
+    player.seekTo(nextPos);
+    setSeekFeedback(deltaMs < 0 ? "back" : "forward");
+    if (seekFeedbackTimer.current !== null) {
+      window.clearTimeout(seekFeedbackTimer.current);
+    }
+    seekFeedbackTimer.current = window.setTimeout(() => {
+      seekFeedbackTimer.current = null;
+      setSeekFeedback(null);
+    }, 650);
+  };
   const artwork = (
-    <div {...coverSwipe} className="artwork" inert={mini || !!layer} aria-hidden={mini || !!layer}>
+    <div
+      {...coverSwipe}
+      onPointerDown={handleArtworkPointerDown}
+      onPointerUp={handleArtworkPointerUp}
+      className="artwork"
+      inert={mini || !!layer}
+      aria-hidden={mini || !!layer}
+    >
       {prevTrack && (
         <div className="peek-cover prev" aria-hidden="true">
           <CoverArt track={prevTrack} large />
@@ -540,6 +612,11 @@ export function Listen(props: Props) {
           <CoverArt track={nextTrack} large />
         </div>
       )}
+      {seekFeedback && (
+        <span className={"artwork-seek-badge " + seekFeedback} aria-hidden="true">
+          {seekFeedback === "back" ? "-10s" : "+10s"}
+        </span>
+      )}
     </div>
   );
   const info = (
@@ -551,10 +628,15 @@ export function Listen(props: Props) {
   return (
     <section
       {...events}
-      className={"player" + (mini ? " minimized" : "")}
+      className={"player" + (mini ? " minimized" : "") + (immersive ? " immersive" : "")}
       aria-label={mini ? "Mini player" : "Now Playing"}
     >
       <div className="skin glass" inert={!!layer}>
+        {effectiveArtworkStyle === "immersive" && !mini && (
+          <div className="immersive-bg" aria-hidden="true">
+            <CoverArt track={track} large />
+          </div>
+        )}
         <div className="haze" />
       </div>
       {mobile && (
@@ -634,7 +716,11 @@ export function Listen(props: Props) {
             </button>
           </div>
         </div>
-        {mini ? <div className="timeline" /> : <Timeline state={state} track={track} />}
+        {mini ? (
+          <div className="timeline" />
+        ) : (
+          <Timeline state={state} track={track} seekbarStyle={prefs.seekbarStyle} />
+        )}
         <div className="transport">
           <button
             className="icon"

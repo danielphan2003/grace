@@ -1,6 +1,7 @@
 // @effect-diagnostics globalFetch:off globalDate:off -- Pair mobile calls same-origin /api/tokens and /api/auth/pair endpoints and ticks pairing countdown in browser UI.
 import { Check, Copy, KeyRound, Smartphone, Trash2 } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { webApiClient } from "../audio/webHost.ts";
 import { pairingQr } from "./pairingQr.ts";
 
 interface SettingRowProps {
@@ -139,18 +140,9 @@ export function PairMobile() {
     setError(null);
     setCopiedKey(null);
     try {
-      const res = await fetch("/api/auth/pair", { method: "POST" });
-      if (!res.ok) {
-        setError(`Could not generate pairing link (${res.status})`);
-        return;
-      }
-      const created = (await res.json()) as {
-        readonly code: string;
-        readonly expiresAtMs: number;
-        readonly pairUri?: string;
-      };
+      const created = await webApiClient.createPairingCode();
       const pairUri =
-        typeof created.pairUri === "string" && created.pairUri.length > 0
+        created.pairUri.length > 0
           ? created.pairUri
           : `grace://pair?server=${encodeURIComponent(serverUrl)}&code=${encodeURIComponent(created.code)}`;
       setPairNowMs(Date.now());
@@ -160,8 +152,8 @@ export function PairMobile() {
         pairUri,
         qr: pairingQr(pairUri),
       });
-    } catch {
-      setError("Server unreachable.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Server unreachable.");
     } finally {
       setPairingBusy(false);
     }
@@ -174,21 +166,11 @@ export function PairMobile() {
     setError(null);
     setApprovedNotice(null);
     try {
-      const res = await fetch("/api/auth/device-code/approve", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ code: trimmed }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as { readonly error?: string } | null;
-        setError(body?.error ?? `Could not approve code (${res.status})`);
-        return;
-      }
-      const approved = (await res.json()) as { readonly label?: string };
+      const approved = await webApiClient.approveDeviceCode(trimmed);
       setDeviceCodeInput("");
       setApprovedNotice(`Approved ${approved.label || "device"}.`);
-    } catch {
-      setError("Server unreachable.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not approve code.");
     } finally {
       setApproveBusy(false);
     }

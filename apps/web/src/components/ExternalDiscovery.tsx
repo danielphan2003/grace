@@ -1,4 +1,4 @@
-// @effect-diagnostics globalFetch:off globalTimers:off -- debounced UI integration with the same-origin Grace On Demand catalog API
+// @effect-diagnostics globalTimers:off -- debounced UI integration with the shared GraceApiClient On Demand catalog endpoint
 import type { Track, TrackId } from "@grace/contracts";
 import { Ellipsis, Globe, Heart, Music2 } from "lucide-react";
 import { useSyncExternalStore } from "react";
@@ -7,6 +7,7 @@ import {
   type GracePlayerState,
   type OnDemandCatalogSong,
 } from "../audio/GracePlayerStore.ts";
+import { webApiClient } from "../audio/webHost.ts";
 import { formatDuration } from "../lib/format.ts";
 import { createLongPressHandlers } from "../lib/longPress.ts";
 import type { MenuAnchor } from "./Menu.tsx";
@@ -80,18 +81,13 @@ export function scheduleOnDemandSearch(query: string): void {
     searchTimer = null;
     const controller = new AbortController();
     searchController = controller;
-    void fetch(`/api/discovery/catalog/search?q=${encodeURIComponent(trimmed)}`, {
-      signal: controller.signal,
-    })
-      .then(async (response) => {
-        if (!response.ok) throw new Error("On Demand search unavailable");
-        return (await response.json()) as { results?: ReadonlyArray<OnDemandCatalogSong> };
-      })
-      .then((payload) => {
+    void webApiClient
+      .searchOnDemand(trimmed, controller.signal)
+      .then((results) => {
         if (seq !== searchSeq || controller.signal.aborted) return;
         emitSearch({
           query: trimmed,
-          songs: payload.results ?? [],
+          songs: results,
           loading: false,
           error: null,
         });

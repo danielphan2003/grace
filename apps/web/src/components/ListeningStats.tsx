@@ -1,8 +1,9 @@
-// @effect-diagnostics globalFetch:off globalDate:off -- ListeningStats fetches same-origin /api/history/stats and reads local browser timezone offset for day streaks.
+// @effect-diagnostics globalDate:off -- ListeningStats delegates API transport to shared GraceApiClient and reads local browser timezone offset for day streaks.
 import type { ListeningStatsRange, ListeningStatsResponse } from "@grace/contracts";
 import { ArrowLeft, Download } from "lucide-react";
 import { useSyncExternalStore } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
+import { webApiClient } from "../audio/webHost.ts";
 import { CoverArt } from "./CoverArt.tsx";
 
 const RANGES: ReadonlyArray<{ readonly id: ListeningStatsRange; readonly label: string }> = [
@@ -57,13 +58,8 @@ export function loadListeningStats(range: ListeningStatsRange = statsSnapshot.ra
     error: null,
   });
   const tzOffsetMin = -new Date().getTimezoneOffset();
-  void fetch(`/api/history/stats?range=${range}&tzOffsetMin=${tzOffsetMin}`, {
-    signal: controller.signal,
-  })
-    .then(async (res) => {
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return (await res.json()) as ListeningStatsResponse;
-    })
+  void webApiClient
+    .getListeningStats(range, tzOffsetMin, controller.signal)
     .then((data) => {
       if (controller.signal.aborted) return;
       emitStats({ range, stats: data, loading: false, error: null });

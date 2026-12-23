@@ -6527,4 +6527,62 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
       [tid("a"), tid("c"), tid("d"), tid("b")],
     );
   });
+
+  it("persists shuffleConfig and lyricsPrefs and applies tiered shuffle order on playShuffleAll", async () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => void localMap.set(k, v),
+      removeItem: (k: string) => void localMap.delete(k),
+    });
+    const nowMs = 1_796_880_000_000;
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+    const libTrack: Track = { ...track, id: tid("lib-1"), title: "Library Song" };
+    const recentFav: Track = { ...track, id: tid("fav-1"), title: "Recent Favorite" };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input === "/api/favorites") {
+          return Response.json({
+            trackIds: [recentFav.id],
+            favoritedAtMs: { [recentFav.id]: nowMs - 1_000 },
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    await store.refreshFavorites();
+    expect(store.getSnapshot().favoriteAddedAtMs.get(recentFav.id)).toBe(nowMs - 1_000);
+
+    store.updateShuffleConfig({
+      mode: "tiered",
+      tiers: [
+        { id: "fav_1w", source: "favorites", order: "recent", withinWeeks: 1 },
+        { id: "lib_all", source: "library", order: "random", withinWeeks: null },
+      ],
+    });
+    store.updateLyricsPrefs({ centerText: true, fontSizePx: 30 });
+
+    const reloaded = new GracePlayerStore();
+    expect(reloaded.getSnapshot().shuffleConfig.mode).toBe("tiered");
+    expect(reloaded.getSnapshot().lyricsPrefs.centerText).toBe(true);
+    expect(reloaded.getSnapshot().lyricsPrefs.fontSizePx).toBe(30);
+    expect(localMap.get("grace.shuffleConfig.v1")).toContain('"tiered"');
+
+    // Verify tiered shuffle orders recent favorite before library track without touching audio hardware.
+    const internal = reloaded as unknown as {
+      state: ReturnType<GracePlayerStore["getSnapshot"]>;
+      playQueueAt: (index: number) => Promise<void>;
+    };
+    internal.state = { ...internal.state, tracks: [libTrack, recentFav] };
+    vi.spyOn(internal, "playQueueAt").mockResolvedValue(undefined);
+    reloaded.playShuffleAll();
+    expect(reloaded.getSnapshot().queue.map((item) => item.id)).toEqual([
+      recentFav.id,
+      libTrack.id,
+    ]);
+  });
 });

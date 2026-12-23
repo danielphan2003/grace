@@ -1,5 +1,5 @@
+import { generateWaveformBars, type SeekbarStylePref } from "@grace/client-runtime";
 import { useEffect, useRef, type CSSProperties, type PointerEvent } from "react";
-import { generateWaveformBars } from "./waveform.ts";
 
 const cx = (...parts: ReadonlyArray<string | false | null | undefined>): string =>
   parts.filter(Boolean).join(" ");
@@ -13,6 +13,8 @@ export interface ScrubberProps {
   readonly cached?: boolean;
   readonly alwaysShowThumb?: boolean;
   readonly waveformSeed?: string;
+  readonly seekbarStyle?: SeekbarStylePref;
+  readonly playing?: boolean;
   readonly label: string;
   readonly valueText?: string;
   readonly formatTooltip?: (value: number) => string;
@@ -48,6 +50,21 @@ function buildWaveBars(waveformSeed: string) {
   });
 }
 
+function buildWavyPath(width = 320, midY = 17, amplitude = 4.2, wavelength = 24): string {
+  const parts: Array<string> = [];
+  const startX = -wavelength;
+  const totalWidth = width + wavelength;
+  const steps = 72;
+  for (let i = 0; i <= steps; i += 1) {
+    const x = startX + (i / steps) * totalWidth;
+    const y = midY + Math.sin((x / wavelength) * Math.PI * 2) * amplitude;
+    parts.push(`${i === 0 ? "M" : "L"}${x.toFixed(2)},${y.toFixed(2)}`);
+  }
+  return parts.join(" ");
+}
+
+const WAVY_PATH = buildWavyPath();
+
 export function Scrubber({
   value,
   min = 0,
@@ -57,6 +74,8 @@ export function Scrubber({
   cached = false,
   alwaysShowThumb = false,
   waveformSeed,
+  seekbarStyle,
+  playing = false,
   label,
   valueText,
   formatTooltip,
@@ -79,7 +98,11 @@ export function Scrubber({
     timer: number;
   } | null>(null);
   const tooltip = useRef<HTMLSpanElement>(null);
-  const waveBars = waveformSeed ? buildWaveBars(waveformSeed) : null;
+  const resolvedStyle: SeekbarStylePref | null =
+    waveformSeed !== undefined ? (seekbarStyle ?? "waveform") : null;
+  const waveBars =
+    resolvedStyle === "waveform" && waveformSeed ? buildWaveBars(waveformSeed) : null;
+  const isWavy = resolvedStyle === "wavy";
   const safeMax = max > min ? max : min + step;
   const span = safeMax - min;
   const clampedValue = clamp(value, min, safeMax);
@@ -189,7 +212,14 @@ export function Scrubber({
       aria-valuemax={safeMax}
       aria-valuenow={clampedValue}
       aria-valuetext={valueText}
-      className={cx("scrubber", waveBars && "scrubber-waveform", className)}
+      className={cx(
+        "scrubber",
+        waveBars && "scrubber-waveform",
+        isWavy && "scrubber-wavy",
+        isWavy && playing && !disabled && "scrubber-wavy-playing",
+        resolvedStyle && !waveBars && !isWavy && `scrubber-${resolvedStyle}`,
+        className,
+      )}
       style={{ "--elapsed": ratio * 100 + "%" } as CSSProperties}
       onPointerDown={(event) => {
         if (disabled || !event.isPrimary || event.button !== 0 || pointer.current) return;
@@ -286,6 +316,18 @@ export function Scrubber({
             </g>
           </svg>
         </>
+      ) : isWavy ? (
+        <>
+          <div className="scrubber-track scrubber-wavy-track" aria-hidden="true" />
+          <svg
+            className="scrubber-wave played scrubber-wavy-played"
+            viewBox="0 0 320 34"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <path className="wavy-stroke" d={WAVY_PATH} />
+          </svg>
+        </>
       ) : (
         <div className="scrubber-track" aria-hidden="true">
           {cached && <div className="absolute inset-0 bg-current opacity-10" />}
@@ -297,8 +339,11 @@ export function Scrubber({
           aria-hidden="true"
           className={cx(
             "scrubber-thumb",
-            waveBars && "wave-thumb",
-            alwaysShowThumb && !waveBars && "visible-thumb",
+            (waveBars || isWavy) && "wave-thumb",
+            resolvedStyle === "standard" && "standard-thumb",
+            resolvedStyle === "slim" && "slim-thumb",
+            resolvedStyle === "liquid" && "liquid-thumb",
+            alwaysShowThumb && !waveBars && !isWavy && "visible-thumb",
           )}
         />
       )}

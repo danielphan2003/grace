@@ -1,7 +1,19 @@
 import { describe, expect, it } from "@effect/vitest";
 import { LyricsDocument, Track, TrackId } from "@grace/contracts";
 
-import { findActiveLyricPosition, formatBytes, planLookaheadPrefetch } from "./index.ts";
+import {
+  clampLyricsOffsetMs,
+  findActiveLyricPosition,
+  formatBytes,
+  formatLyricsOffsetMs,
+  generateWaveformBars,
+  planLookaheadPrefetch,
+  readStoredShuffleConfig,
+  resolveEffectiveArtworkStyle,
+  shuffleTracksWithConfig,
+  writeStoredShuffleConfig,
+  type GraceStorageHost,
+} from "./index.ts";
 
 const makeTrack = (id: string, sizeBytes: number, durationMs = 200_000): Track =>
   Track.make({
@@ -143,5 +155,94 @@ describe("@grace/client-runtime", () => {
     expect(formatBytes(512 * 1024)).toBe("512 KiB");
     expect(formatBytes(64 * 1024 * 1024)).toBe("64.0 MiB");
     expect(formatBytes(2.5 * 1024 * 1024 * 1024)).toBe("2.5 GiB");
+  });
+
+  it("generates deterministic musical waveform bars within [0.16, 1]", () => {
+    const a = generateWaveformBars("track-1:180000", 64);
+    const b = generateWaveformBars("track-1:180000", 64);
+    const c = generateWaveformBars("track-2:180000", 64);
+    expect(a).toHaveLength(64);
+    expect(a).toEqual(b);
+    expect(a).not.toEqual(c);
+    expect(a.every((bar) => bar >= 0.16 && bar <= 1)).toBe(true);
+    expect(generateWaveformBars("track-1", 0)).toEqual([]);
+  });
+
+  it("resolves auto artwork style deterministically per album and falls back to normal without art", () => {
+    expect(
+      resolveEffectiveArtworkStyle("normal", {
+        album: "A",
+        artist: "B",
+        title: "C",
+        hasArtwork: true,
+      }),
+    ).toBe("normal");
+    expect(
+      resolveEffectiveArtworkStyle("immersive", {
+        album: "A",
+        artist: "B",
+        title: "C",
+        hasArtwork: false,
+      }),
+    ).toBe("immersive");
+    expect(
+      resolveEffectiveArtworkStyle("auto", {
+        album: "Same Album",
+        artist: "Artist",
+        title: "Song 1",
+        hasArtwork: false,
+      }),
+    ).toBe("normal");
+    const first = resolveEffectiveArtworkStyle("auto", {
+      album: "Same Album",
+      artist: "Artist",
+      title: "Song 1",
+      hasArtwork: true,
+    });
+    const second = resolveEffectiveArtworkStyle("auto", {
+      album: "Same Album",
+      artist: "Artist",
+      title: "Song 2",
+      hasArtwork: true,
+    });
+    expect(first).toBe(second);
+  });
+
+  it("clamps and formats lyrics timing offsets consistently", () => {
+    expect(clampLyricsOffsetMs(15_000)).toBe(10_000);
+    expect(clampLyricsOffsetMs(-15_000)).toBe(-10_000);
+    expect(clampLyricsOffsetMs(Number.NaN)).toBe(0);
+    expect(formatLyricsOffsetMs(0)).toBe("0 ms");
+    expect(formatLyricsOffsetMs(200)).toBe("+200 ms");
+    expect(formatLyricsOffsetMs(-300)).toBe("-300 ms");
+  });
+
+  it("persists shuffle config and applies tiered shuffle rules", () => {
+    const map = new Map<string, string>();
+    const storage: GraceStorageHost = {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => map.set(key, value),
+      removeItem: (key) => map.delete(key),
+    };
+    const saved = writeStoredShuffleConfig(storage, {
+      mode: "tiered",
+      tiers: [
+        { id: "fav_recent", source: "favorites", order: "recent", withinWeeks: 1 },
+        { id: "lib_all", source: "library", order: "random", withinWeeks: null },
+      ],
+    });
+    expect(readStoredShuffleConfig(storage)).toEqual(saved);
+
+    const nowMs = 1_796_880_000_000;
+    const tLib = makeTrack("lib", 1_000);
+    const tFav = makeTrack("fav", 1_000);
+    const ordered = shuffleTracksWithConfig([tLib, tFav], {
+      config: saved,
+      favoriteIds: new Set([tFav.id]),
+      favoriteAddedAtMs: new Map([[tFav.id, nowMs - 1_000]]),
+      seed: 42,
+      nowMs,
+    });
+    expect(ordered[0]?.id).toBe(tFav.id);
   });
 });

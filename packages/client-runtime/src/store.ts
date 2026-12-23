@@ -8,14 +8,7 @@ import type {
   Track,
   TrackId,
 } from "@grace/contracts";
-import {
-  applyTieredShuffle,
-  DEFAULT_SHUFFLE_CONFIG,
-  deterministicShuffle,
-  type DomainRepeatMode,
-  sanitizeShuffleConfig,
-  type ShuffleConfig,
-} from "@grace/domain";
+import { applyTieredShuffle, type DomainRepeatMode, type ShuffleConfig } from "@grace/domain";
 import { GraceApiClient } from "./api.ts";
 import { PlaybackClock, type PlaybackClockSnapshot } from "./clock.ts";
 import type {
@@ -40,10 +33,20 @@ import {
   type LyricsDisplayPrefs,
   type OnDemandCatalogSong,
   type OnDemandEntry,
-  parseLyricsPrefs,
   parseTrack,
   parseWsServerMessage,
 } from "./parsers.ts";
+import {
+  clampLyricsOffsetMs,
+  readStoredFavoriteTimestamps,
+  readStoredLyricsPrefs,
+  readStoredShuffleConfig,
+  shuffleTracksWithConfig,
+  STORAGE_FAVORITE_TIMESTAMPS,
+  writeStoredFavoriteTimestamps,
+  writeStoredLyricsPrefs,
+  writeStoredShuffleConfig,
+} from "./prefs.ts";
 import { nextReconnectDelayMs } from "./reconnect.ts";
 import { foldSearchText } from "./search.ts";
 
@@ -60,9 +63,6 @@ const STORAGE_CONNECTION = "grace.connection.v1";
 const STORAGE_CATALOG = "grace.catalog.v1";
 const STORAGE_CURSOR = "grace.cursor.v1";
 const STORAGE_FAVORITES = "grace.favorites.v1";
-const STORAGE_FAVORITE_TIMESTAMPS = "grace.favoriteTimestamps.v1";
-const STORAGE_LYRICS_PREFS = "grace.lyricsPrefs.v1";
-const STORAGE_SHUFFLE_CONFIG = "grace.shuffleConfig.v1";
 const STORAGE_REPLAY_GAIN = "grace.replayGain.v1";
 const STORAGE_CELLULAR_LOSSLESS = "grace.cellular.lossless.v1";
 const STORAGE_PLAYBACK = "grace.playback.v1";
@@ -243,21 +243,10 @@ export class GraceClientStore {
     }
 
     const savedFavs = readJson<ReadonlyArray<string>>(this.storage, STORAGE_FAVORITES) ?? [];
-    const savedFavTimestampsRaw =
-      readJson<Record<string, unknown>>(this.storage, STORAGE_FAVORITE_TIMESTAMPS) ?? {};
-    const savedFavTimestamps = new Map<TrackId, number>();
-    for (const [key, val] of Object.entries(savedFavTimestampsRaw)) {
-      if (typeof val === "number" && Number.isFinite(val) && val > 0) {
-        savedFavTimestamps.set(key as TrackId, Math.round(val));
-      }
-    }
-    const savedShuffleConfig = sanitizeShuffleConfig(
-      readJson<unknown>(this.storage, STORAGE_SHUFFLE_CONFIG),
-    );
+    const savedFavTimestamps = readStoredFavoriteTimestamps(this.storage);
+    const savedShuffleConfig = readStoredShuffleConfig(this.storage);
     const savedRecent = readJson<ReadonlyArray<string>>(this.storage, STORAGE_RECENT) ?? [];
-    const savedLyricsPrefs = parseLyricsPrefs(
-      readJson<unknown>(this.storage, STORAGE_LYRICS_PREFS),
-    );
+    const savedLyricsPrefs = readStoredLyricsPrefs(this.storage);
     const savedRg = this.storage.getItem(STORAGE_REPLAY_GAIN);
     const replayGainMode: ReplayGainMode =
       savedRg === "album" || savedRg === "off" ? savedRg : "track";
@@ -345,7 +334,7 @@ export class GraceClientStore {
     const restoredLyricsOffsetMs =
       typeof savedPlayback?.lyricsOffsetMs === "number" &&
       Number.isFinite(savedPlayback.lyricsOffsetMs)
-        ? Math.max(-10_000, Math.min(10_000, Math.round(savedPlayback.lyricsOffsetMs)))
+        ? clampLyricsOffsetMs(savedPlayback.lyricsOffsetMs)
         : 0;
     this.unshuffledQueue = restoredQueue;
 
@@ -1299,10 +1288,7 @@ export class GraceClientStore {
       this.storage.setItem(STORAGE_CURSOR, String(cursor));
       this.storage.setItem(STORAGE_CATALOG, JSON.stringify(tracks));
       this.storage.setItem(STORAGE_FAVORITES, JSON.stringify([...mergedFavorites]));
-      this.storage.setItem(
-        STORAGE_FAVORITE_TIMESTAMPS,
-        JSON.stringify(Object.fromEntries(nextFavTimestamps.entries())),
-      );
+      writeStoredFavoriteTimestamps(this.storage, nextFavTimestamps);
       if (recentIds.length > 0) {
         this.storage.setItem(STORAGE_RECENT, JSON.stringify(recentIds));
       }
@@ -1415,17 +1401,13 @@ export class GraceClientStore {
     tracks: ReadonlyArray<Track>,
     seed: number,
   ): ReadonlyArray<Track> {
-    if (tracks.length <= 1) return tracks;
-    if (this.state.shuffleConfig.mode === "tiered") {
-      return applyTieredShuffle(tracks, {
-        config: this.state.shuffleConfig,
-        favoriteIds: this.state.favoriteIds,
-        favoriteAddedAtMs: this.state.favoriteAddedAtMs,
-        seed,
-        nowMs: Date.now(),
-      });
-    }
-    return deterministicShuffle(tracks, seed);
+    return shuffleTracksWithConfig(tracks, {
+      config: this.state.shuffleConfig,
+      favoriteIds: this.state.favoriteIds,
+      favoriteAddedAtMs: this.state.favoriteAddedAtMs,
+      seed,
+      nowMs: Date.now(),
+    });
   }
 
   playQueue(
@@ -1818,8 +1800,7 @@ export class GraceClientStore {
   }
 
   updateShuffleConfig(config: ShuffleConfig): void {
-    const sanitized = sanitizeShuffleConfig(config ?? DEFAULT_SHUFFLE_CONFIG);
-    this.storage.setItem(STORAGE_SHUFFLE_CONFIG, JSON.stringify(sanitized));
+    const sanitized = writeStoredShuffleConfig(this.storage, config);
     const current = this.state.currentTrack;
     if (this.state.shuffle && current && this.state.queue.length > 1) {
       this.shuffleSeed += 1;
@@ -1898,10 +1879,7 @@ export class GraceClientStore {
     else nextTimestamps.delete(trackId);
 
     this.storage.setItem(STORAGE_FAVORITES, JSON.stringify([...next]));
-    this.storage.setItem(
-      STORAGE_FAVORITE_TIMESTAMPS,
-      JSON.stringify(Object.fromEntries(nextTimestamps.entries())),
-    );
+    writeStoredFavoriteTimestamps(this.storage, nextTimestamps);
     this.audio.updateTrackFavorite?.(trackId, shouldFavorite);
     this.emit({ favoriteIds: next, favoriteAddedAtMs: nextTimestamps });
 
@@ -2439,12 +2417,12 @@ export class GraceClientStore {
 
   updateLyricsPrefs(patch: Partial<LyricsDisplayPrefs>): void {
     const next = { ...this.state.lyricsPrefs, ...patch };
-    this.storage.setItem(STORAGE_LYRICS_PREFS, JSON.stringify(next));
+    writeStoredLyricsPrefs(this.storage, next);
     this.emit({ lyricsPrefs: next });
   }
 
   setLyricsOffsetMs(offsetMs: number): void {
-    this.emit({ lyricsOffsetMs: Math.max(-10_000, Math.min(10_000, Math.round(offsetMs))) });
+    this.emit({ lyricsOffsetMs: clampLyricsOffsetMs(offsetMs) });
     this.persistPlayback();
   }
 

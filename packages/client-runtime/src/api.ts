@@ -19,7 +19,12 @@ import type {
   UpdatePlaybackQueueInput,
   UpdatePlaybackStateInput,
 } from "@grace/contracts";
-import type { GraceHttpHost, GraceHttpRequestInit, GraceHttpResponse } from "./host.ts";
+import type {
+  GraceAbortSignal,
+  GraceHttpHost,
+  GraceHttpRequestInit,
+  GraceHttpResponse,
+} from "./host.ts";
 import {
   type FavoritesResponse,
   isNonEmptyString,
@@ -240,10 +245,16 @@ export class GraceApiClient {
   }
 
   private async request(path: string, init?: GraceHttpRequestInit): Promise<GraceHttpResponse> {
-    return this.host.fetch(this.resolveUrl(path), {
-      ...init,
-      headers: this.headers(init?.headers),
-    });
+    const mergedHeaders = this.headers(init?.headers);
+    const hasHeaders = Object.keys(mergedHeaders).length > 0;
+    const nextInit: GraceHttpRequestInit | undefined =
+      init !== undefined || hasHeaders
+        ? {
+            ...init,
+            ...(hasHeaders ? { headers: mergedHeaders } : {}),
+          }
+        : undefined;
+    return this.host.fetch(this.resolveUrl(path), nextInit);
   }
 
   private async requestJson(path: string, init?: GraceHttpRequestInit): Promise<unknown> {
@@ -435,20 +446,36 @@ export class GraceApiClient {
     return parseLibraryStats(await this.requestJson("/api/stats"));
   }
 
-  async syncDelta(cursor: number, limit = 200): Promise<SyncDeltaResponse> {
+  async syncDelta(
+    cursor: number,
+    limit = 200,
+    signal?: GraceAbortSignal,
+  ): Promise<SyncDeltaResponse> {
     return parseSyncDeltaResponse(
-      await this.requestJson(`/api/sync?cursor=${cursor}&limit=${limit}`),
+      await this.requestJson(
+        `/api/sync?cursor=${cursor}&limit=${limit}`,
+        signal ? { signal } : undefined,
+      ),
     );
   }
 
-  async syncEvents(cursor: number, limit = 200): Promise<SyncEventsResponse> {
+  async syncEvents(
+    cursor: number,
+    limit = 200,
+    signal?: GraceAbortSignal,
+  ): Promise<SyncEventsResponse> {
     return parseSyncEventsResponse(
-      await this.requestJson(`/api/sync/events?cursor=${cursor}&limit=${limit}`),
+      await this.requestJson(
+        `/api/sync/events?cursor=${cursor}&limit=${limit}`,
+        signal ? { signal } : undefined,
+      ),
     );
   }
 
-  async getQueue(): Promise<PlaybackQueueState> {
-    return parsePlaybackQueueState(await this.requestJson("/api/queue"));
+  async getQueue(signal?: GraceAbortSignal): Promise<PlaybackQueueState> {
+    return parsePlaybackQueueState(
+      await this.requestJson("/api/queue", signal ? { signal } : undefined),
+    );
   }
 
   async putQueue(input: UpdatePlaybackQueueInput): Promise<PlaybackQueueState> {
@@ -475,8 +502,10 @@ export class GraceApiClient {
     return parseFavoritesResponse(await this.requestJson("/api/favorites"));
   }
 
-  async getFavoritesWithTimestamps(): Promise<FavoritesResponse> {
-    return parseFavoritesWithTimestamps(await this.requestJson("/api/favorites"));
+  async getFavoritesWithTimestamps(signal?: GraceAbortSignal): Promise<FavoritesResponse> {
+    return parseFavoritesWithTimestamps(
+      await this.requestJson("/api/favorites", signal ? { signal } : undefined),
+    );
   }
 
   async setFavorite(trackId: TrackId, favorite: boolean): Promise<void> {
@@ -486,19 +515,25 @@ export class GraceApiClient {
     if (!res.ok) throw new Error(`Favorite update failed (${res.status})`);
   }
 
-  async getHistory(limit = 24): Promise<ListeningHistoryResponse> {
-    return parseListeningHistoryResponse(await this.requestJson(`/api/history?limit=${limit}`));
+  async getHistory(limit = 24, signal?: GraceAbortSignal): Promise<ListeningHistoryResponse> {
+    return parseListeningHistoryResponse(
+      await this.requestJson(`/api/history?limit=${limit}`, signal ? { signal } : undefined),
+    );
   }
 
   async getListeningStats(
     range: ListeningStatsRange,
     tzOffsetMin: number,
+    signal?: GraceAbortSignal,
   ): Promise<ListeningStatsResponse> {
     const query = buildQuery([
       ["range", range],
       ["tzOffsetMin", Math.round(tzOffsetMin)],
     ]);
-    return (await this.requestJson(`/api/history/stats${query}`)) as ListeningStatsResponse;
+    return (await this.requestJson(
+      `/api/history/stats${query}`,
+      signal ? { signal } : undefined,
+    )) as ListeningStatsResponse;
   }
 
   async recordPlay(trackId: TrackId, positionMs: number): Promise<void> {
@@ -535,11 +570,15 @@ export class GraceApiClient {
     return (await parseJsonBody(res, "On Demand lyrics fetch failed")) as LyricsDocument;
   }
 
-  async searchOnDemand(query: string): Promise<ReadonlyArray<OnDemandCatalogSong>> {
+  async searchOnDemand(
+    query: string,
+    signal?: GraceAbortSignal,
+  ): Promise<ReadonlyArray<OnDemandCatalogSong>> {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const raw = await this.requestJson(
       `/api/discovery/catalog/search?q=${encodeURIComponent(trimmed)}`,
+      signal ? { signal } : undefined,
     );
     if (!isRecord(raw)) return [];
     const list = Array.isArray(raw.results)
@@ -578,12 +617,16 @@ export class GraceApiClient {
     return { best, candidates };
   }
 
-  async saveOnDemandTrack(payload: SaveOnDemandPayload): Promise<void> {
-    await this.requestJson("/api/discovery/save", {
+  async saveOnDemandTrack(payload: SaveOnDemandPayload): Promise<ReadonlyArray<TrackId> | null> {
+    const raw = await this.requestJson("/api/discovery/save", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    if (isRecord(raw) && Array.isArray(raw.trackIds)) {
+      return parseFavoritesResponse(raw);
+    }
+    return null;
   }
 
   async startOnDemandUpgrade(

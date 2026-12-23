@@ -1,7 +1,7 @@
 // @effect-diagnostics globalFetch:off globalTimers:off globalRandom:off -- visibility controls browser sockets, catch-up requests, jittered retry timers.
 import {
   isRecord,
-  parseFavoritesResponse,
+  parseFavoritesWithTimestamps,
   parseListeningHistoryResponse,
   parsePlaybackQueueState,
   parsePlaybackQueueStatePatch,
@@ -21,7 +21,7 @@ import type {
 } from "@grace/contracts";
 import { shouldKeepLiveConnection } from "@grace/domain";
 
-export { parseListeningHistoryResponse, parsePlaybackQueueState };
+export { parsePlaybackQueueState };
 
 const HIDDEN_GRACE_MS = 5_000;
 
@@ -46,7 +46,10 @@ export interface LiveSyncReceivers {
     cursor: number,
   ) => Promise<void> | void;
   flushLibrary?: () => Promise<boolean> | Promise<void> | void;
-  favorites: (trackIds: ReadonlyArray<TrackId>) => void;
+  favorites: (
+    trackIds: ReadonlyArray<TrackId>,
+    favoritedAtMs?: Readonly<Record<string, number>>,
+  ) => void;
   hasPendingFavorites?: () => boolean;
   replayPendingFavorites?: () => Promise<boolean>;
   historyEntry: (entry: ListeningHistoryEntry) => void;
@@ -387,7 +390,7 @@ export class LiveSync {
         ? (queueRes.json() as Promise<unknown>).catch(() => null)
         : Promise.resolve(null),
     ]);
-    const favoriteTrackIds = parseFavoritesResponse(favRaw);
+    const favoritesSnapshot = parseFavoritesWithTimestamps(favRaw);
     const historySnapshot = parseListeningHistoryResponse(histRaw).entries;
     let queueSnapshot: PlaybackQueueState | null = null;
     if (queueRaw !== null) {
@@ -424,7 +427,7 @@ export class LiveSync {
     }
     if (signal.aborted) return null;
     if (!replayed && !this.bootstrapWsFavoritesSeen) {
-      this.receive.favorites(favoriteTrackIds);
+      this.receive.favorites(favoritesSnapshot.trackIds, favoritesSnapshot.favoritedAtMs);
     }
 
     if (this.receive.replaceHistory) {

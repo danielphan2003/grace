@@ -2,9 +2,16 @@
 import { useSyncExternalStore } from "react";
 import {
   GraceClientStore,
+  parseArtworkStylePref,
+  parseSeekbarStylePref,
+  STORAGE_ARTWORK_STYLE,
+  STORAGE_SEEKBAR_STYLE,
+  STORAGE_TAP_ARTWORK_SEEK,
+  type ArtworkStylePref,
   type GraceClientSnapshot,
   type GraceHttpResponse,
   type PlaybackClockSnapshot,
+  type SeekbarStylePref,
 } from "@grace/client-runtime";
 import type { Track, TrackId } from "@grace/contracts";
 import type { ClockSubscriberDemand } from "@grace/domain";
@@ -33,15 +40,13 @@ import {
   runBoundedPool,
 } from "./offlinePolicy.logic.ts";
 
-export type { OfflinePolicyId };
+export type { ArtworkStylePref, OfflinePolicyId, SeekbarStylePref };
 
 declare function setTimeout(callback: () => void, ms: number): unknown;
 declare function clearTimeout(handle: unknown): void;
 
 export type LibraryFilter = "Favorites" | "Albums" | "Songs" | "Offline" | "Memories";
 export type LibrarySort = "Newest" | "Oldest" | "Title" | "Artist";
-export type ArtworkStylePref = "normal" | "immersive" | "auto";
-export type SeekbarStylePref = "waveform" | "normal" | "standard" | "wavy" | "slim" | "liquid";
 
 export interface OfflinePolicyOption {
   readonly id: OfflinePolicyId;
@@ -77,9 +82,6 @@ const PREF_OFFLINE_POLICY_KEY = "grace.offline.policy.v1";
 const PREF_POLICY_PINS_KEY = "grace.offline.policy_pins.v1";
 const PREF_SPEED_KEY = "grace.playback.speed.v1";
 const PREF_IGNORE_AUDIO_FOCUS_KEY = "grace.playback.ignore_audio_focus.v1";
-const PREF_ARTWORK_STYLE_KEY = "grace.player.artwork_style.v1";
-const PREF_SEEKBAR_STYLE_KEY = "grace.player.seekbar_style.v1";
-const PREF_TAP_ARTWORK_SEEK_KEY = "grace.player.tap_artwork_seek.v1";
 
 export const DEFAULT_SERVER_URL = "https://grace.c-137.me";
 
@@ -144,38 +146,28 @@ export function writeStoredIgnoreAudioFocus(ignore: boolean): void {
 }
 
 export function readStoredArtworkStyle(): ArtworkStylePref {
-  const saved = gracePlatform().getItem(PREF_ARTWORK_STYLE_KEY);
-  if (saved === "auto" || saved === "random") return "auto";
-  return saved === "immersive" ? "immersive" : "normal";
+  return parseArtworkStylePref(gracePlatform().getItem(STORAGE_ARTWORK_STYLE));
 }
 
 export function writeStoredArtworkStyle(style: ArtworkStylePref): void {
-  gracePlatform().setItem(PREF_ARTWORK_STYLE_KEY, style);
+  gracePlatform().setItem(STORAGE_ARTWORK_STYLE, style);
 }
 
 export function readStoredSeekbarStyle(): SeekbarStylePref {
-  const saved = gracePlatform().getItem(PREF_SEEKBAR_STYLE_KEY);
-  return saved === "waveform" ||
-    saved === "normal" ||
-    saved === "standard" ||
-    saved === "wavy" ||
-    saved === "slim" ||
-    saved === "liquid"
-    ? saved
-    : "waveform";
+  return parseSeekbarStylePref(gracePlatform().getItem(STORAGE_SEEKBAR_STYLE));
 }
 
 export function writeStoredSeekbarStyle(style: SeekbarStylePref): void {
-  gracePlatform().setItem(PREF_SEEKBAR_STYLE_KEY, style);
+  gracePlatform().setItem(STORAGE_SEEKBAR_STYLE, style);
 }
 
 export function readStoredTapArtworkSideToSeek(): boolean {
-  const saved = gracePlatform().getItem(PREF_TAP_ARTWORK_SEEK_KEY);
+  const saved = gracePlatform().getItem(STORAGE_TAP_ARTWORK_SEEK);
   return saved === null || saved === undefined ? true : saved === "1";
 }
 
 export function writeStoredTapArtworkSideToSeek(enabled: boolean): void {
-  gracePlatform().setItem(PREF_TAP_ARTWORK_SEEK_KEY, enabled ? "1" : "0");
+  gracePlatform().setItem(STORAGE_TAP_ARTWORK_SEEK, enabled ? "1" : "0");
 }
 
 function readPolicyManagedPins(): Set<string> {

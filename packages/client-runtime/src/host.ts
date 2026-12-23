@@ -5,10 +5,15 @@ export interface GraceConnectionConfig {
   readonly token: string;
 }
 
+export interface GraceAbortSignal {
+  readonly aborted: boolean;
+}
+
 export interface GraceHttpRequestInit {
   readonly method?: string;
   readonly headers?: Record<string, string>;
   readonly body?: string;
+  readonly signal?: GraceAbortSignal;
 }
 
 export interface GraceHttpResponse {

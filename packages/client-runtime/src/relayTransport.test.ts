@@ -5,9 +5,11 @@ import {
   bytesToBase64Url,
   createLengthPrefixedDecoder,
   decryptRelayFrame,
+  decryptRelayFrameAsync,
   deriveRelayKeys,
   encodeLengthPrefixedFrame,
   encryptRelayFrame,
+  encryptRelayFrameAsync,
   generateRelayKey,
   utf8Decode,
   utf8Encode,
@@ -167,7 +169,7 @@ describe("relayTransport", () => {
       async (input, init): Promise<GraceHttpResponse> => {
         const bodyBytes = init?.body as Uint8Array;
         const envelope = JSON.parse(
-          utf8Decode(decryptRelayFrame(keys.encKey, bodyBytes, "req")),
+          utf8Decode(await decryptRelayFrameAsync(keys.encKey, bodyBytes, "req")),
         ) as RelayHttpRequestEnvelope;
         observedCalls.push({ url: input, init, envelope });
 
@@ -212,6 +214,10 @@ describe("relayTransport", () => {
         "content-type": "application/json",
       },
       bodyBase64: "eyJoZWxsbyI6IndvcmxkIn0=",
+      ...(typeof (globalThis as { readonly DecompressionStream?: unknown }).DecompressionStream ===
+      "function"
+        ? { acceptTunnelEncoding: "gzip" }
+        : {}),
     });
 
     expect(res.ok).toBe(true);
@@ -465,5 +471,93 @@ describe("relayTransport", () => {
     expect(decoder.pendingBytes).toBe(0);
     ws.close();
     expect(ws.readyState).toBe(3);
+  });
+
+  it("decompresses gzip-encoded v2 AES-GCM tunnel responses transparently", async () => {
+    const relay = makeTestRelay();
+    const { encKey } = deriveRelayKeys(relay.e2eeKey);
+    const rand = makeFixedRandom(0x44);
+    const largePayload = JSON.stringify({
+      tracks: Array.from({ length: 40 }, (_, i) => ({
+        id: `trk_${i}`,
+        title: `Ambient Track ${i}`,
+        artist: "Grace Artist",
+      })),
+    });
+
+    const CompressionStreamCtor = (
+      globalThis as unknown as {
+        readonly CompressionStream: new (format: "gzip") => unknown;
+      }
+    ).CompressionStream;
+    const WebReadableStream = (
+      globalThis as unknown as {
+        readonly ReadableStream: new (source: {
+          start: (controller: { enqueue: (chunk: Uint8Array) => void; close: () => void }) => void;
+        }) => { readonly pipeThrough: (t: unknown) => unknown };
+      }
+    ).ReadableStream;
+    const WebResponse = (
+      globalThis as unknown as {
+        readonly Response: new (body: unknown) => {
+          readonly arrayBuffer: () => Promise<ArrayBuffer>;
+        };
+      }
+    ).Response;
+    const compressedBuf = await new WebResponse(
+      new WebReadableStream({
+        start(controller) {
+          controller.enqueue(utf8Encode(largePayload));
+          controller.close();
+        },
+      }).pipeThrough(new CompressionStreamCtor("gzip")),
+    ).arrayBuffer();
+    const compressedBytes = new Uint8Array(compressedBuf);
+    expect(compressedBytes.byteLength * 3).toBeLessThan(utf8Encode(largePayload).byteLength);
+
+    const headFrame = await encryptRelayFrameAsync(
+      encKey,
+      utf8Encode(
+        JSON.stringify({
+          status: 200,
+          headers: { "content-type": "application/json" },
+          tunnelEncoding: "gzip",
+        }),
+      ),
+      "res-head",
+      undefined,
+      rand,
+    );
+    const bodyFrame = await encryptRelayFrameAsync(
+      encKey,
+      compressedBytes,
+      "res-chunk:0",
+      undefined,
+      rand,
+    );
+    const eofFrame = await encryptRelayFrameAsync(
+      encKey,
+      new Uint8Array(0),
+      "res-chunk:1",
+      undefined,
+      rand,
+    );
+    const wire = concatBytes([
+      encodeLengthPrefixedFrame(headFrame),
+      encodeLengthPrefixedFrame(bodyFrame),
+      encodeLengthPrefixedFrame(eofFrame),
+    ]);
+
+    const relayFetch = createRelayGraceFetch(relay, async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({}),
+      text: async () => "",
+      arrayBuffer: async () => wire.buffer,
+    }));
+
+    const res = await relayFetch("/api/sync/delta?cursor=0");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(largePayload);
   });
 });

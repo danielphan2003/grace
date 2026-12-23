@@ -33,8 +33,21 @@ const MAX_CLIENT_WS_PER_NODE = 32;
 const MAX_TUNNEL_REQUEST_BYTES = 16 * 1024 * 1024;
 const REQUEST_IDLE_TIMEOUT_MS = 60_000;
 const MAX_NODE_ID_LENGTH = 128;
+const BIN_OP_HTTP_REQ = 0x01;
+const BIN_OP_HTTP_FRAME = 0x02;
 
+const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
+
+const encodeBinaryNodeFrame = (opcode: number, reqId: string, payload: Uint8Array): Uint8Array => {
+  const idBytes = textEncoder.encode(reqId);
+  const out = new Uint8Array(2 + idBytes.byteLength + payload.byteLength);
+  out[0] = opcode;
+  out[1] = idBytes.byteLength;
+  out.set(idBytes, 2);
+  out.set(payload, 2 + idBytes.byteLength);
+  return out;
+};
 
 export class RelayTunnelError extends Schema.TaggedError<RelayTunnelError>()("RelayTunnelError", {
   status: Schema.Int,
@@ -99,7 +112,7 @@ interface RegisteredNode {
   readonly nodeAuthProof: string;
   readonly clientAuthProof: string;
   readonly connectedAtMs: number;
-  readonly sendToNode: (payload: string) => boolean;
+  readonly sendToNode: (payload: string | Uint8Array) => boolean;
   readonly closeNode: (code: number, reason: string) => void;
   readonly inflightHttp: Map<string, InflightHttpEntry>;
   readonly clientStreams: Map<string, ClientStreamEntry>;
@@ -124,7 +137,7 @@ export class RelayHub extends Context.Service<
       readonly nodeId: string;
       readonly nodeAuthProof: string;
       readonly clientAuthProof: string;
-      readonly sendToNode: (payload: string) => boolean;
+      readonly sendToNode: (payload: string | Uint8Array) => boolean;
       readonly closeNode: (code: number, reason: string) => void;
     }) => Effect.Effect<RegisteredNode, RelayTunnelError>;
     readonly unregisterNode: (nodeId: string, entry: RegisteredNode) => void;
@@ -201,7 +214,7 @@ const makeHub = Effect.sync(() => {
     readonly nodeId: string;
     readonly nodeAuthProof: string;
     readonly clientAuthProof: string;
-    readonly sendToNode: (payload: string) => boolean;
+    readonly sendToNode: (payload: string | Uint8Array) => boolean;
     readonly closeNode: (code: number, reason: string) => void;
   }) {
     const existing = nodes.get(input.nodeId);
@@ -255,7 +268,28 @@ const makeHub = Effect.sync(() => {
     entry.cleanupChildren("node_offline");
   };
 
+  const deliverHttpFrame = (entry: RegisteredNode, reqId: string, frameBytes: Uint8Array): void => {
+    const req = entry.inflightHttp.get(reqId);
+    if (req === undefined || req.settled) return;
+    req.resetIdleTimer();
+    const framed = encodeLengthPrefixedFrame(frameBytes);
+    if (!req.started) {
+      req.started = true;
+      Deferred.doneUnsafe(req.firstFrameDeferred, Effect.succeed(framed));
+    } else {
+      Queue.offerUnsafe(req.queue, framed);
+    }
+  };
+
   const handleNodeMessage = (entry: RegisteredNode, raw: string | Uint8Array): void => {
+    if (raw instanceof Uint8Array && raw.byteLength >= 2 && raw[0] === BIN_OP_HTTP_FRAME) {
+      const idLen = raw[1]!;
+      if (idLen === 0 || 2 + idLen > raw.byteLength) return;
+      const reqId = textDecoder.decode(raw.subarray(2, 2 + idLen));
+      const frameBytes = raw.subarray(2 + idLen);
+      deliverHttpFrame(entry, reqId, frameBytes);
+      return;
+    }
     const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
     let msg: unknown;
     try {
@@ -274,7 +308,6 @@ const makeHub = Effect.sync(() => {
         if (typeof msg.reqId !== "string" || typeof msg.frameBase64 !== "string") return;
         const req = entry.inflightHttp.get(msg.reqId);
         if (req === undefined || req.settled) return;
-        req.resetIdleTimer();
         let frameBytes: Uint8Array<ArrayBuffer>;
         try {
           frameBytes = new Uint8Array(Buffer.from(msg.frameBase64, "base64"));
@@ -282,13 +315,7 @@ const makeHub = Effect.sync(() => {
           req.fail(502, "invalid_node_frame");
           return;
         }
-        const framed = encodeLengthPrefixedFrame(frameBytes);
-        if (!req.started) {
-          req.started = true;
-          Deferred.doneUnsafe(req.firstFrameDeferred, Effect.succeed(framed));
-        } else {
-          Queue.offerUnsafe(req.queue, framed);
-        }
+        deliverHttpFrame(entry, msg.reqId, frameBytes);
         return;
       }
       case "http_end": {
@@ -407,13 +434,7 @@ const makeHub = Effect.sync(() => {
     node.inflightHttp.set(reqId, entry);
     entry.resetIdleTimer();
 
-    const sent = node.sendToNode(
-      JSON.stringify({
-        type: "http_req",
-        reqId,
-        payloadBase64: Buffer.from(input.bodyBytes).toString("base64"),
-      }),
-    );
+    const sent = node.sendToNode(encodeBinaryNodeFrame(BIN_OP_HTTP_REQ, reqId, input.bodyBytes));
     if (!sent) {
       entry.cleanup();
       return yield* new RelayTunnelError({ status: 503, reason: "node_offline" });
@@ -613,7 +634,7 @@ const relayRoutes = Effect.gen(function* () {
 
     yield* hub.verifyNodeAccess(nodeId, nodeAuthProof);
     const socket = yield* request.upgrade;
-    const outboundQueue = yield* Queue.unbounded<string | Socket.CloseEvent>();
+    const outboundQueue = yield* Queue.unbounded<string | Uint8Array | Socket.CloseEvent>();
     const closeSignal = yield* Deferred.make<void>();
 
     const registered = yield* hub

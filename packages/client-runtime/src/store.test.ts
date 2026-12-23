@@ -28,6 +28,7 @@ import type {
   GraceStorageHost,
 } from "./host.ts";
 import { DEFAULT_LYRICS_PREFS } from "./parsers.ts";
+import { decryptRelayFrameAsync } from "./relayCrypto.ts";
 import { GraceClientStore } from "./store.ts";
 
 const jsonResponse = (body: unknown, status = 200): GraceHttpResponse => ({
@@ -2416,7 +2417,7 @@ describe("GraceClientStore", () => {
         }
         expect(init?.headers?.[RELAY_HEADER_CLIENT_AUTH]).toBe(keys.clientAuthProof);
         const envelope = JSON.parse(
-          utf8Decode(decryptRelayFrame(keys.encKey, init?.body as Uint8Array, "req")),
+          utf8Decode(await decryptRelayFrameAsync(keys.encKey, init?.body as Uint8Array, "req")),
         ) as RelayHttpRequestEnvelope;
         tunneledPaths.push(`${envelope.method} ${envelope.path}`);
 

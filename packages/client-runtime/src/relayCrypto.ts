@@ -1,11 +1,148 @@
 export const RELAY_FRAME_VERSION = 0x01;
+export const RELAY_FRAME_VERSION_V2 = 0x02;
+export type RelayFrameVersion = typeof RELAY_FRAME_VERSION | typeof RELAY_FRAME_VERSION_V2;
 export const RELAY_NONCE_BYTES = 12;
 export const RELAY_TAG_BYTES = 16;
 export const RELAY_FRAME_MIN_BYTES = 1 + RELAY_NONCE_BYTES + RELAY_TAG_BYTES;
 
 const RELAY_KEY_BYTES = 32;
-const RELAY_AAD_PREFIX = "grace-relay-v1|";
+const RELAY_AAD_PREFIX_V1 = "grace-relay-v1|";
+const RELAY_AAD_PREFIX_V2 = "grace-relay-v2|";
 const MAX_RELAY_FRAME_BYTES = 128 * 1024 * 1024;
+
+export interface NativeAesGcmBackend {
+  readonly encrypt: (
+    key: Uint8Array,
+    nonce: Uint8Array,
+    plaintext: Uint8Array,
+    aad: Uint8Array,
+  ) => Uint8Array<ArrayBuffer>;
+  readonly decrypt: (
+    key: Uint8Array,
+    nonce: Uint8Array,
+    ciphertextWithTag: Uint8Array,
+    aad: Uint8Array,
+  ) => Uint8Array<ArrayBuffer>;
+}
+
+let nativeAesGcmBackend: NativeAesGcmBackend | undefined;
+
+export function registerNativeAesGcmBackend(backend: NativeAesGcmBackend | undefined): void {
+  nativeAesGcmBackend = backend;
+}
+
+interface SubtleCryptoLike {
+  readonly importKey: (
+    format: "raw",
+    keyData: Uint8Array<ArrayBuffer>,
+    algorithm: { readonly name: "AES-GCM" },
+    extractable: boolean,
+    keyUsages: ReadonlyArray<"encrypt" | "decrypt">,
+  ) => Promise<unknown>;
+  readonly encrypt: (
+    algorithm: {
+      readonly name: "AES-GCM";
+      readonly iv: Uint8Array<ArrayBuffer>;
+      readonly additionalData: Uint8Array<ArrayBuffer>;
+      readonly tagLength: number;
+    },
+    key: unknown,
+    data: Uint8Array<ArrayBuffer>,
+  ) => Promise<ArrayBuffer>;
+  readonly decrypt: (
+    algorithm: {
+      readonly name: "AES-GCM";
+      readonly iv: Uint8Array<ArrayBuffer>;
+      readonly additionalData: Uint8Array<ArrayBuffer>;
+      readonly tagLength: number;
+    },
+    key: unknown,
+    data: Uint8Array<ArrayBuffer>,
+  ) => Promise<ArrayBuffer>;
+}
+
+const getSubtleCrypto = (): SubtleCryptoLike | undefined => {
+  const cryptoObj = (
+    globalThis as unknown as {
+      readonly crypto?: { readonly subtle?: SubtleCryptoLike };
+    }
+  ).crypto;
+  const subtle = cryptoObj?.subtle;
+  if (
+    subtle &&
+    typeof subtle.importKey === "function" &&
+    typeof subtle.encrypt === "function" &&
+    typeof subtle.decrypt === "function"
+  ) {
+    return subtle;
+  }
+  return undefined;
+};
+
+export function hasFastAesGcm(): boolean {
+  return nativeAesGcmBackend !== undefined || getSubtleCrypto() !== undefined;
+}
+
+const subtleKeyCache = new WeakMap<Uint8Array, Promise<unknown>>();
+
+function toOwnedBufferBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes as Uint8Array<ArrayBuffer>;
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy;
+}
+
+function getOrImportSubtleKey(subtle: SubtleCryptoLike, encKey: Uint8Array): Promise<unknown> {
+  const cached = subtleKeyCache.get(encKey);
+  if (cached !== undefined) return cached;
+  const pending = subtle.importKey("raw", toOwnedBufferBytes(encKey), { name: "AES-GCM" }, false, [
+    "encrypt",
+    "decrypt",
+  ]);
+  subtleKeyCache.set(encKey, pending);
+  return pending;
+}
+
+interface TextEncoderLike {
+  readonly encode: (input: string) => Uint8Array;
+}
+
+interface TextDecoderLike {
+  readonly decode: (input: Uint8Array) => string;
+}
+
+const nativeTextEncoder: TextEncoderLike | undefined = (() => {
+  const Ctor = (globalThis as unknown as { readonly TextEncoder?: new () => TextEncoderLike })
+    .TextEncoder;
+  return typeof Ctor === "function" ? new Ctor() : undefined;
+})();
+
+const nativeTextDecoder: TextDecoderLike | undefined = (() => {
+  const Ctor = (
+    globalThis as unknown as { readonly TextDecoder?: new (label?: string) => TextDecoderLike }
+  ).TextDecoder;
+  return typeof Ctor === "function" ? new Ctor("utf-8") : undefined;
+})();
+
+interface BufferStaticLike {
+  readonly from: (
+    data: Uint8Array | string,
+    encoding?: "base64" | "base64url" | "utf8",
+  ) => Uint8Array & {
+    readonly toString: (encoding: "base64" | "base64url" | "utf8") => string;
+  };
+}
+
+const getNodeBuffer = (): BufferStaticLike | undefined => {
+  const buf = (globalThis as unknown as { readonly Buffer?: BufferStaticLike }).Buffer;
+  return typeof buf?.from === "function" ? buf : undefined;
+};
 
 const BASE64_STD_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const BASE64_URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -49,6 +186,9 @@ export interface LengthPrefixedDecoder {
 }
 
 export function utf8Encode(str: string): Uint8Array<ArrayBuffer> {
+  if (nativeTextEncoder !== undefined) {
+    return toOwnedBufferBytes(nativeTextEncoder.encode(str));
+  }
   const out: Array<number> = [];
   for (let i = 0; i < str.length; i += 1) {
     let code = str.charCodeAt(i);
@@ -80,6 +220,9 @@ export function utf8Encode(str: string): Uint8Array<ArrayBuffer> {
 }
 
 export function utf8Decode(bytes: Uint8Array): string {
+  if (nativeTextDecoder !== undefined) {
+    return nativeTextDecoder.decode(bytes);
+  }
   let out = "";
   let i = 0;
   while (i < bytes.length) {
@@ -204,6 +347,10 @@ function decodeBase64(str: string): Uint8Array<ArrayBuffer> {
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
+  const NodeBuf = getNodeBuffer();
+  if (NodeBuf !== undefined) {
+    return NodeBuf.from(bytes).toString("base64");
+  }
   return encodeBase64(bytes, BASE64_STD_ALPHABET, true);
 }
 
@@ -212,6 +359,10 @@ export function base64ToBytes(str: string): Uint8Array<ArrayBuffer> {
 }
 
 export function bytesToBase64Url(bytes: Uint8Array): string {
+  const NodeBuf = getNodeBuffer();
+  if (NodeBuf !== undefined) {
+    return NodeBuf.from(bytes).toString("base64url");
+  }
   return encodeBase64(bytes, BASE64_URL_ALPHABET, false);
 }
 
@@ -912,8 +1063,12 @@ export function deriveRelayKeys(e2eeKey: string): RelayDerivedKeys {
   };
 }
 
-export function buildRelayAad(context: string): Uint8Array<ArrayBuffer> {
-  return utf8Encode(`${RELAY_AAD_PREFIX}${context}`);
+export function buildRelayAad(
+  context: string,
+  version: RelayFrameVersion = RELAY_FRAME_VERSION,
+): Uint8Array<ArrayBuffer> {
+  const prefix = version === RELAY_FRAME_VERSION_V2 ? RELAY_AAD_PREFIX_V2 : RELAY_AAD_PREFIX_V1;
+  return utf8Encode(`${prefix}${context}`);
 }
 
 export function encryptRelayFrame(
@@ -923,16 +1078,42 @@ export function encryptRelayFrame(
   nonceOverride?: Uint8Array,
   randomBytes?: (len: number) => Uint8Array,
 ): Uint8Array<ArrayBuffer> {
+  return encryptRelayFrameForVersion(
+    encKey,
+    plaintext,
+    context,
+    RELAY_FRAME_VERSION,
+    nonceOverride,
+    randomBytes,
+  );
+}
+
+export function encryptRelayFrameForVersion(
+  encKey: Uint8Array,
+  plaintext: Uint8Array,
+  context: string,
+  version: RelayFrameVersion,
+  nonceOverride?: Uint8Array,
+  randomBytes?: (len: number) => Uint8Array,
+): Uint8Array<ArrayBuffer> {
   const nonce =
     nonceOverride ??
     (randomBytes ? randomBytes(RELAY_NONCE_BYTES) : defaultRandomBytes(RELAY_NONCE_BYTES));
   if (nonce.length !== RELAY_NONCE_BYTES) {
     throw new Error("Invalid relay frame nonce length");
   }
-  const aad = buildRelayAad(context);
-  const sealed = chacha20Poly1305Encrypt(encKey, nonce, plaintext, aad);
+  const aad = buildRelayAad(context, version);
+  let sealed: Uint8Array<ArrayBuffer>;
+  if (version === RELAY_FRAME_VERSION_V2) {
+    if (nativeAesGcmBackend === undefined) {
+      throw new Error("Synchronous AES-256-GCM backend unavailable");
+    }
+    sealed = nativeAesGcmBackend.encrypt(encKey, nonce, plaintext, aad);
+  } else {
+    sealed = chacha20Poly1305Encrypt(encKey, nonce, plaintext, aad);
+  }
   const frame = new Uint8Array(1 + RELAY_NONCE_BYTES + sealed.length);
-  frame[0] = RELAY_FRAME_VERSION;
+  frame[0] = version;
   frame.set(nonce, 1);
   frame.set(sealed, 1 + RELAY_NONCE_BYTES);
   return frame;
@@ -943,13 +1124,108 @@ export function decryptRelayFrame(
   frame: Uint8Array,
   context: string,
 ): Uint8Array<ArrayBuffer> {
-  if (frame.length < RELAY_FRAME_MIN_BYTES || frame[0] !== RELAY_FRAME_VERSION) {
+  if (frame.length < RELAY_FRAME_MIN_BYTES) {
+    throw new Error("Relay decryption failed");
+  }
+  const version = frame[0];
+  const nonce = frame.subarray(1, 1 + RELAY_NONCE_BYTES);
+  const ciphertextWithTag = frame.subarray(1 + RELAY_NONCE_BYTES);
+  if (version === RELAY_FRAME_VERSION) {
+    const aad = buildRelayAad(context, RELAY_FRAME_VERSION);
+    return chacha20Poly1305Decrypt(encKey, nonce, ciphertextWithTag, aad);
+  }
+  if (version === RELAY_FRAME_VERSION_V2 && nativeAesGcmBackend !== undefined) {
+    const aad = buildRelayAad(context, RELAY_FRAME_VERSION_V2);
+    try {
+      return nativeAesGcmBackend.decrypt(encKey, nonce, ciphertextWithTag, aad);
+    } catch {
+      throw new Error("Relay decryption failed");
+    }
+  }
+  throw new Error("Relay decryption failed");
+}
+
+export async function encryptRelayFrameAsync(
+  encKey: Uint8Array,
+  plaintext: Uint8Array,
+  context: string,
+  nonceOverride?: Uint8Array,
+  randomBytes?: (len: number) => Uint8Array,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const nonce =
+    nonceOverride ??
+    (randomBytes ? randomBytes(RELAY_NONCE_BYTES) : defaultRandomBytes(RELAY_NONCE_BYTES));
+  if (nonce.length !== RELAY_NONCE_BYTES) {
+    throw new Error("Invalid relay frame nonce length");
+  }
+  if (nativeAesGcmBackend !== undefined) {
+    return encryptRelayFrameForVersion(encKey, plaintext, context, RELAY_FRAME_VERSION_V2, nonce);
+  }
+  const subtle = getSubtleCrypto();
+  if (subtle !== undefined) {
+    const aad = buildRelayAad(context, RELAY_FRAME_VERSION_V2);
+    const key = await getOrImportSubtleKey(subtle, encKey);
+    const sealedBuf = await subtle.encrypt(
+      {
+        name: "AES-GCM",
+        iv: toOwnedBufferBytes(nonce),
+        additionalData: aad,
+        tagLength: RELAY_TAG_BYTES * 8,
+      },
+      key,
+      toOwnedBufferBytes(plaintext),
+    );
+    const sealed = new Uint8Array(sealedBuf);
+    const frame = new Uint8Array(1 + RELAY_NONCE_BYTES + sealed.length);
+    frame[0] = RELAY_FRAME_VERSION_V2;
+    frame.set(nonce, 1);
+    frame.set(sealed, 1 + RELAY_NONCE_BYTES);
+    return frame;
+  }
+  return encryptRelayFrameForVersion(encKey, plaintext, context, RELAY_FRAME_VERSION, nonce);
+}
+
+export async function decryptRelayFrameAsync(
+  encKey: Uint8Array,
+  frame: Uint8Array,
+  context: string,
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (frame.length < RELAY_FRAME_MIN_BYTES) {
+    throw new Error("Relay decryption failed");
+  }
+  const version = frame[0];
+  if (version === RELAY_FRAME_VERSION) {
+    return decryptRelayFrame(encKey, frame, context);
+  }
+  if (version !== RELAY_FRAME_VERSION_V2) {
+    throw new Error("Relay decryption failed");
+  }
+  if (nativeAesGcmBackend !== undefined) {
+    return decryptRelayFrame(encKey, frame, context);
+  }
+  const subtle = getSubtleCrypto();
+  if (subtle === undefined) {
     throw new Error("Relay decryption failed");
   }
   const nonce = frame.subarray(1, 1 + RELAY_NONCE_BYTES);
   const ciphertextWithTag = frame.subarray(1 + RELAY_NONCE_BYTES);
-  const aad = buildRelayAad(context);
-  return chacha20Poly1305Decrypt(encKey, nonce, ciphertextWithTag, aad);
+  const aad = buildRelayAad(context, RELAY_FRAME_VERSION_V2);
+  try {
+    const key = await getOrImportSubtleKey(subtle, encKey);
+    const plainBuf = await subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv: toOwnedBufferBytes(nonce),
+        additionalData: aad,
+        tagLength: RELAY_TAG_BYTES * 8,
+      },
+      key,
+      toOwnedBufferBytes(ciphertextWithTag),
+    );
+    return new Uint8Array(plainBuf);
+  } catch {
+    throw new Error("Relay decryption failed");
+  }
 }
 
 export function encodeLengthPrefixedFrame(frame: Uint8Array): Uint8Array<ArrayBuffer> {

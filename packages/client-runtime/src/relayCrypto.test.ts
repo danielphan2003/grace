@@ -10,12 +10,16 @@ import {
   createLengthPrefixedDecoder,
   ctEqual,
   decryptRelayFrame,
+  decryptRelayFrameAsync,
   deriveRelayKeys,
   encodeLengthPrefixedFrame,
   encryptRelayFrame,
+  encryptRelayFrameAsync,
   generateRelayKey,
+  hasFastAesGcm,
   hmacSha256,
   RELAY_FRAME_VERSION,
+  RELAY_FRAME_VERSION_V2,
   sha256,
   utf8Decode,
   utf8Encode,
@@ -216,5 +220,42 @@ describe("relayCrypto", () => {
     const sample = utf8Encode(text);
     expect(ctEqual(base64ToBytes(bytesToBase64(sample)), sample)).toBe(true);
     expect(ctEqual(base64UrlToBytes(bytesToBase64Url(sample)), sample)).toBe(true);
+  });
+
+  it("encrypts and decrypts v2 AES-256-GCM relay frames via WebCrypto and rejects tampering", async () => {
+    expect(hasFastAesGcm()).toBe(true);
+    const key = generateRelayKey((len) => new Uint8Array(len).fill(11));
+    const { encKey } = deriveRelayKeys(key);
+    const nonce = new Uint8Array(12).fill(5);
+    const payload = utf8Encode("hello hardware aes-256-gcm relay frame");
+
+    const frame = await encryptRelayFrameAsync(encKey, payload, "res-chunk:0", nonce);
+    expect(frame[0]).toBe(RELAY_FRAME_VERSION_V2);
+    expect(frame.length).toBe(1 + 12 + payload.length + 16);
+
+    const opened = await decryptRelayFrameAsync(encKey, frame, "res-chunk:0");
+    expect(utf8Decode(opened)).toBe("hello hardware aes-256-gcm relay frame");
+
+    await expect(decryptRelayFrameAsync(encKey, frame, "res-chunk:1")).rejects.toThrow(
+      "Relay decryption failed",
+    );
+
+    const tampered = new Uint8Array(frame);
+    tampered[tampered.length - 1] = (tampered[tampered.length - 1] ?? 0) ^ 0x01;
+    await expect(decryptRelayFrameAsync(encKey, tampered, "res-chunk:0")).rejects.toThrow(
+      "Relay decryption failed",
+    );
+
+    // Cross-version downgrade (v2 frame retagged as v1) must fail authentication.
+    const downgraded = new Uint8Array(frame);
+    downgraded[0] = RELAY_FRAME_VERSION;
+    await expect(decryptRelayFrameAsync(encKey, downgraded, "res-chunk:0")).rejects.toThrow(
+      "Relay decryption failed",
+    );
+
+    // Async decryptor remains backward-compatible with v1 ChaCha20-Poly1305 frames.
+    const v1Frame = encryptRelayFrame(encKey, payload, "res-chunk:0", nonce);
+    const openedV1 = await decryptRelayFrameAsync(encKey, v1Frame, "res-chunk:0");
+    expect(utf8Decode(openedV1)).toBe("hello hardware aes-256-gcm relay frame");
   });
 });

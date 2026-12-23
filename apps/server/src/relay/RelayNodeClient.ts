@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeZlib from "node:zlib";
 
 import {
   type EnvironmentCapabilities,
@@ -24,13 +25,17 @@ import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import {
   base64ToBytes,
   base64UrlToBytes,
-  bytesToBase64,
   bytesToBase64Url,
   decryptRelayFrame,
   deriveRelayKeys,
   encryptRelayFrame,
+  encryptRelayFrameForVersion,
   generateRelayKey,
+  registerNativeAesGcmBackend,
+  RELAY_FRAME_VERSION,
+  RELAY_FRAME_VERSION_V2,
   type RelayDerivedKeys,
+  type RelayFrameVersion,
   utf8Decode,
   utf8Encode,
 } from "../../../../packages/client-runtime/src/relayCrypto.ts";
@@ -46,10 +51,64 @@ import * as Routes from "../http/Routes.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as SyncHub from "../sync/SyncHub.ts";
 
-const MAX_RESPONSE_CHUNK_BYTES = 64 * 1024;
+registerNativeAesGcmBackend({
+  encrypt(key, nonce, plaintext, aad) {
+    const cipher = NodeCrypto.createCipheriv("aes-256-gcm", key, nonce);
+    cipher.setAAD(aad);
+    const enc = cipher.update(plaintext);
+    const fin = cipher.final();
+    const tag = cipher.getAuthTag();
+    const out = new Uint8Array(enc.byteLength + fin.byteLength + tag.byteLength);
+    out.set(enc, 0);
+    out.set(fin, enc.byteLength);
+    out.set(tag, enc.byteLength + fin.byteLength);
+    return out;
+  },
+  decrypt(key, nonce, ciphertextWithTag, aad) {
+    const ctLen = ciphertextWithTag.byteLength - 16;
+    const ct = ciphertextWithTag.subarray(0, ctLen);
+    const tag = ciphertextWithTag.subarray(ctLen);
+    const decipher = NodeCrypto.createDecipheriv("aes-256-gcm", key, nonce);
+    decipher.setAAD(aad);
+    decipher.setAuthTag(tag);
+    const dec = decipher.update(ct);
+    const fin = decipher.final();
+    const out = new Uint8Array(dec.byteLength + fin.byteLength);
+    out.set(dec, 0);
+    out.set(fin, dec.byteLength);
+    return out;
+  },
+});
+
+const MAX_RESPONSE_CHUNK_BYTES = 128 * 1024;
+const TUNNEL_GZIP_MIN_BYTES = 512;
+const BIN_OP_HTTP_REQ = 0x01;
+const BIN_OP_HTTP_FRAME = 0x02;
 const INITIAL_RECONNECT_DELAY_MS = 1_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const KEEPALIVE_INTERVAL_MS = 25_000;
+
+const isCompressibleContentType = (contentType: string | undefined): boolean => {
+  if (contentType === undefined) return false;
+  const lower = contentType.toLowerCase();
+  return (
+    lower.startsWith("application/json") ||
+    lower.startsWith("text/") ||
+    lower.startsWith("application/javascript") ||
+    lower.startsWith("application/xml") ||
+    lower.startsWith("image/svg+xml")
+  );
+};
+
+const encodeBinaryHttpFrame = (reqId: string, frameBytes: Uint8Array): Uint8Array => {
+  const idBytes = utf8Encode(reqId);
+  const out = new Uint8Array(2 + idBytes.byteLength + frameBytes.byteLength);
+  out[0] = BIN_OP_HTTP_FRAME;
+  out[1] = idBytes.byteLength;
+  out.set(idBytes, 2);
+  out.set(frameBytes, 2 + idBytes.byteLength);
+  return out;
+};
 
 const decodeWsClientMessageJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(WsClientMessage),
@@ -203,6 +262,7 @@ function parseRequestEnvelope(plainBytes: Uint8Array): RelayHttpRequestEnvelope 
     path: parsed.path,
     headers,
     ...(typeof parsed.bodyBase64 === "string" ? { bodyBase64: parsed.bodyBase64 } : {}),
+    ...(parsed.acceptTunnelEncoding === "gzip" ? { acceptTunnelEncoding: "gzip" as const } : {}),
   };
 }
 
@@ -257,6 +317,18 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
     }
   };
 
+  const sendBinary = (ws: WebSocket, payload: Uint8Array): boolean => {
+    if (stopped || ws !== currentWs || ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      ws.send(payload);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const sendEncryptedWsMessage = (
     ws: WebSocket,
     streamId: string,
@@ -278,11 +350,12 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
   const handleHttpReq = async (
     ws: WebSocket,
     reqId: string,
-    payloadBase64: string,
+    frameBytes: Uint8Array,
   ): Promise<void> => {
+    const responseVersion: RelayFrameVersion =
+      frameBytes[0] === RELAY_FRAME_VERSION_V2 ? RELAY_FRAME_VERSION_V2 : RELAY_FRAME_VERSION;
     let envelope: RelayHttpRequestEnvelope;
     try {
-      const frameBytes = base64ToBytes(payloadBase64);
       const plainBytes = decryptRelayFrame(encKey, frameBytes, "req");
       envelope = parseRequestEnvelope(plainBytes);
     } catch {
@@ -316,14 +389,52 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         }
       });
 
+      const contentType = localResponse.headers.get("content-type") ?? undefined;
+      const alreadyEncoded = localResponse.headers.has("content-encoding");
+      const canCompress =
+        envelope.method !== "HEAD" &&
+        envelope.acceptTunnelEncoding === "gzip" &&
+        !alreadyEncoded &&
+        isCompressibleContentType(contentType);
+
+      let bufferedBody: Uint8Array | undefined;
+      let tunnelEncoding: "gzip" | undefined;
+      if (canCompress) {
+        const rawBody = new Uint8Array(await localResponse.arrayBuffer());
+        if (controller.signal.aborted || ws !== currentWs) return;
+        if (rawBody.byteLength >= TUNNEL_GZIP_MIN_BYTES) {
+          const compressed = NodeZlib.gzipSync(rawBody, { level: 6 });
+          if (compressed.byteLength < rawBody.byteLength) {
+            bufferedBody = new Uint8Array(
+              compressed.buffer,
+              compressed.byteOffset,
+              compressed.byteLength,
+            );
+            tunnelEncoding = "gzip";
+          } else {
+            bufferedBody = rawBody;
+          }
+        } else {
+          bufferedBody = rawBody;
+        }
+      }
+
       const headBytes = utf8Encode(
         JSON.stringify({
           status: localResponse.status,
           headers: resHeaders,
+          ...(tunnelEncoding !== undefined ? { tunnelEncoding } : {}),
         }),
       );
-      const headFrame = encryptRelayFrame(encKey, headBytes, "res-head", undefined, rand);
-      if (!sendJson(ws, { type: "http_frame", reqId, frameBase64: bytesToBase64(headFrame) })) {
+      const headFrame = encryptRelayFrameForVersion(
+        encKey,
+        headBytes,
+        "res-head",
+        responseVersion,
+        undefined,
+        rand,
+      );
+      if (!sendBinary(ws, encodeBinaryHttpFrame(reqId, headFrame))) {
         return;
       }
 
@@ -335,9 +446,16 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
             Math.min(offset + MAX_RESPONSE_CHUNK_BYTES, chunk.byteLength),
           );
           if (slice.byteLength === 0) continue;
-          const encrypted = encryptRelayFrame(encKey, slice, `res-chunk:${seq}`, undefined, rand);
+          const encrypted = encryptRelayFrameForVersion(
+            encKey,
+            slice,
+            `res-chunk:${seq}`,
+            responseVersion,
+            undefined,
+            rand,
+          );
           seq += 1;
-          if (!sendJson(ws, { type: "http_frame", reqId, frameBase64: bytesToBase64(encrypted) })) {
+          if (!sendBinary(ws, encodeBinaryHttpFrame(reqId, encrypted))) {
             return false;
           }
         }
@@ -345,7 +463,11 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       };
 
       if (envelope.method !== "HEAD") {
-        if (localResponse.body !== null) {
+        if (bufferedBody !== undefined) {
+          if (bufferedBody.byteLength > 0 && !emitChunk(bufferedBody)) {
+            return;
+          }
+        } else if (localResponse.body !== null) {
           const reader = localResponse.body.getReader();
           try {
             while (!controller.signal.aborted) {
@@ -368,14 +490,15 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       }
 
       if (controller.signal.aborted || ws !== currentWs) return;
-      const eofFrame = encryptRelayFrame(
+      const eofFrame = encryptRelayFrameForVersion(
         encKey,
         new Uint8Array(0),
         `res-chunk:${seq}`,
+        responseVersion,
         undefined,
         rand,
       );
-      if (!sendJson(ws, { type: "http_frame", reqId, frameBase64: bytesToBase64(eofFrame) })) {
+      if (!sendBinary(ws, encodeBinaryHttpFrame(reqId, eofFrame))) {
         return;
       }
       sendJson(ws, { type: "http_end", reqId });
@@ -513,6 +636,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         [RELAY_HEADER_CLIENT_AUTH]: clientAuthProof,
       },
     });
+    ws.binaryType = "arraybuffer";
     currentWs = ws;
 
     ws.addEventListener("open", () => {
@@ -533,6 +657,17 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
 
     ws.addEventListener("message", (event) => {
       if (stopped || ws !== currentWs) return;
+      if (event.data instanceof Uint8Array || event.data instanceof ArrayBuffer) {
+        const bytes = event.data instanceof Uint8Array ? event.data : new Uint8Array(event.data);
+        if (bytes.byteLength >= 2 && bytes[0] === BIN_OP_HTTP_REQ) {
+          const idLen = bytes[1]!;
+          if (idLen === 0 || 2 + idLen > bytes.byteLength) return;
+          const reqId = utf8Decode(bytes.subarray(2, 2 + idLen));
+          const frameBytes = bytes.subarray(2 + idLen);
+          void handleHttpReq(ws, reqId, frameBytes);
+          return;
+        }
+      }
       const text =
         typeof event.data === "string"
           ? event.data
@@ -555,7 +690,11 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
           return;
         case "http_req": {
           if (typeof msg.reqId !== "string" || typeof msg.payloadBase64 !== "string") return;
-          void handleHttpReq(ws, msg.reqId, msg.payloadBase64);
+          try {
+            void handleHttpReq(ws, msg.reqId, base64ToBytes(msg.payloadBase64));
+          } catch {
+            sendJson(ws, { type: "http_err", reqId: msg.reqId, message: "decryption_failed" });
+          }
           return;
         }
         case "ws_open": {

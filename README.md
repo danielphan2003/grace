@@ -2,7 +2,7 @@
 
 Self-hosted lossless music server, offline-first PWA, native Android client (`me.c137.grace`), and E2EE personal music relay.
 
-This GitHub repository is a read-only code mirror; Pull Requests, Actions, Projects, Wiki, and Discussions are disabled. Use Issues for bug reports.
+This repository mirrors `projects/grace/` publicly at `rad:zmNhq38RYUUsUqgjfDDDwCDFteCN` on Radicle and [`danielphan2003/grace`](https://github.com/danielphan2003/grace) on GitHub (read-only code mirror; Pull Requests, Actions, Projects, Wiki, and Discussions are disabled; use Issues for bug reports).
 
 ## Quick start
 

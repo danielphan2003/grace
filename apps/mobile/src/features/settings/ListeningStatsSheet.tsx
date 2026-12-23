@@ -118,8 +118,9 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
     getListeningStatsSnapshot,
   );
 
-  // Re-evaluate report whenever telemetryRevision increments.
+  // Re-evaluate report and ML status whenever telemetryRevision increments.
   const skipReport = state.telemetryRevision >= 0 ? store.getSkipFrequencyReport() : null;
+  const mlStatus = state.telemetryRevision >= 0 ? store.getMlStatus() : null;
   const activePlatforms = skipReport ? skipReport.byPlatform.filter((p) => p.plays > 0) : [];
   const topDayparts = skipReport
     ? [...skipReport.byDaypart]
@@ -301,12 +302,26 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
       ) : null}
 
       {skipReport ? (
-        <GroupedSection title="Skip intelligence (ML)">
+        <GroupedSection title="Playback intelligence (on-device ML)">
+          {mlStatus ? (
+            <GroupedRow
+              icon="lock"
+              title="Private offline training"
+              subtitle={
+                mlStatus.privacyMode === "local_only"
+                  ? `Local only · ${mlStatus.localEventCount} on-device samples · zero network ML traffic`
+                  : `Federated ${mlStatus.privacyMode === "dp_strict" ? "DP Strict" : "DP Balanced"} · round ${mlStatus.federatedRound} · raw logs stay on-device`
+              }
+              detail={
+                mlStatus.privacyMode === "local_only" ? "Offline" : `R${mlStatus.federatedRound}`
+              }
+            />
+          ) : null}
           {skipReport.totalEvents === 0 ? (
             <View layout={{ padding: 16 }}>
               <Text fontSize={13} color={theme.muted}>
-                Play or skip a few songs to train the on-device skip model across mobile, desktop,
-                and web.
+                Play or skip a few songs to train the local skip, shuffle, and suggestion models
+                offline on this device.
               </Text>
             </View>
           ) : (
@@ -329,13 +344,13 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
               />
               <GroupedRow
                 icon="auto_awesome"
-                title="Right now (predicted)"
+                title="Active models"
                 subtitle={
                   skipReport.modelAccuracy !== null
-                    ? `Model accuracy ${formatPercent(skipReport.modelAccuracy)} · avg 1 skip every ${skipReport.meanTracksBetweenSkips} songs`
-                    : `Warming up on-device model (${skipReport.totalEvents} samples)`
+                    ? `Skip ${formatPercent(skipReport.modelAccuracy)}${skipReport.suggestionModelAccuracy !== null ? ` · Suggest ${formatPercent(skipReport.suggestionModelAccuracy)}` : ""}${skipReport.shuffleModelMae !== null ? ` · Shuffle err ${Math.round(skipReport.shuffleModelMae * 100)}%` : ""}`
+                    : `Warming up skip, shuffle, and suggestion models (${skipReport.totalEvents} samples)`
                 }
-                detail={formatPercent(skipReport.currentContextSkipRate)}
+                detail={`Now ${formatPercent(skipReport.currentContextSkipRate)}`}
               />
               {activePlatforms.length > 0 ? (
                 <GroupedRow

@@ -238,11 +238,19 @@ export function ListeningStats({
 
       {skipReport && (
         <div className="stats-section">
-          <h2>Skip intelligence (ML)</h2>
+          <h2>Playback intelligence (on-device ML)</h2>
+          <p className="stats-note">
+            {(() => {
+              const mlStatus = player.getMlStatus();
+              return mlStatus.privacyMode === "local_only"
+                ? `100% offline local training (${mlStatus.localEventCount} samples) · raw logs stay on-device`
+                : `100% offline training · Federated ${mlStatus.privacyMode === "dp_strict" ? "DP Strict" : "DP Balanced"} (round ${mlStatus.federatedRound}) · raw logs never leave this device`;
+            })()}
+          </p>
           {skipReport.totalEvents === 0 ? (
             <p className="stats-note">
-              Play or skip a few songs to train the on-device skip model across web, desktop, and
-              mobile.
+              Play or skip a few songs to train the local skip, shuffle, and suggestion models on
+              this device.
             </p>
           ) : (
             <>
@@ -270,8 +278,8 @@ export function ListeningStats({
                   </strong>
                   <small>
                     {skipReport.modelAccuracy !== null
-                      ? `Accuracy (${skipReport.totalEvents} samples)`
-                      : "Samples collected"}
+                      ? `Skip acc${skipReport.suggestionModelAccuracy !== null ? ` · Sug ${formatPercent(skipReport.suggestionModelAccuracy)}` : ""}`
+                      : "Local samples"}
                   </small>
                 </div>
               </div>

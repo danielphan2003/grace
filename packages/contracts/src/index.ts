@@ -492,20 +492,63 @@ export const PlaybackTelemetryEvent = Schema.Struct({
   volumeArtifactCount: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
   audioMuseAffinity: Schema.optionalKey(Schema.Finite),
 });
+/**
+ * Local-only playback learning observation stored strictly on-device.
+ * Never transmitted to the Grace server; only clipped, differentially-private
+ * federated parameter deltas leave the device when federated learning is enabled.
+ */
 export interface PlaybackTelemetryEvent extends Schema.Schema.Type<typeof PlaybackTelemetryEvent> {}
 
-export const RecordTelemetryBatchInput = Schema.Struct({
-  events: Schema.Array(PlaybackTelemetryEvent),
+export const FederatedPrivacyMode = Schema.Literals(["local_only", "dp_balanced", "dp_strict"]);
+export type FederatedPrivacyMode = typeof FederatedPrivacyMode.Type;
+
+export const FederatedModelWeights = Schema.Struct({
+  modelVersion: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(1))),
+  skipWeights: Schema.Array(Schema.Finite),
+  skipBias: Schema.Finite,
+  shuffleWeights: Schema.Array(Schema.Finite),
+  shuffleBias: Schema.Finite,
+  suggestionWeights: Schema.Array(Schema.Finite),
+  suggestionBias: Schema.Finite,
+  zoneSkipLogits: Schema.Array(Schema.Finite),
+  flowSkipLogits: Schema.Array(Schema.Finite),
 });
-export interface RecordTelemetryBatchInput extends Schema.Schema.Type<
-  typeof RecordTelemetryBatchInput
+export interface FederatedModelWeights extends Schema.Schema.Type<typeof FederatedModelWeights> {}
+
+export const FederatedModelUpdateInput = Schema.Struct({
+  updateId: Schema.NonEmptyString,
+  modelVersion: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(1))),
+  baseRound: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  sampleCount: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(1))),
+  clipNorm: Schema.Finite,
+  dpEpsilon: Schema.Finite,
+  delta: FederatedModelWeights,
+});
+export interface FederatedModelUpdateInput extends Schema.Schema.Type<
+  typeof FederatedModelUpdateInput
 > {}
 
-export const TelemetrySyncResponse = Schema.Struct({
-  events: Schema.Array(PlaybackTelemetryEvent),
-  tasteAffinities: Schema.optionalKey(Schema.Record(Schema.String, Schema.Finite)),
+export const FederatedGlobalModelResponse = Schema.Struct({
+  modelVersion: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(1))),
+  round: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  totalSamples: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  contributorUpdates: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  updatedAtMs: Schema.Int,
+  weights: FederatedModelWeights,
+  accepted: Schema.optionalKey(Schema.Boolean),
 });
-export interface TelemetrySyncResponse extends Schema.Schema.Type<typeof TelemetrySyncResponse> {}
+export interface FederatedGlobalModelResponse extends Schema.Schema.Type<
+  typeof FederatedGlobalModelResponse
+> {}
+
+export const PlaybackMlSettings = Schema.Struct({
+  smartShuffle: Schema.Boolean,
+  smartSuggestions: Schema.Boolean,
+  autoSkipHighRisk: Schema.Boolean,
+  autoSkipThreshold: Schema.Finite,
+  federatedPrivacyMode: FederatedPrivacyMode,
+});
+export interface PlaybackMlSettings extends Schema.Schema.Type<typeof PlaybackMlSettings> {}
 
 export const FavoriteMutation = Schema.TaggedUnion({
   SetFavorite: {
@@ -674,9 +717,13 @@ export const decodeRecordPlayInput = Schema.decodeUnknownEffect(RecordPlayInput)
 export const decodeListeningHistoryResponse = Schema.decodeUnknownEffect(ListeningHistoryResponse);
 export const decodeListeningStatsResponse = Schema.decodeUnknownEffect(ListeningStatsResponse);
 export const decodePlaybackTelemetryEvent = Schema.decodeUnknownEffect(PlaybackTelemetryEvent);
-export const decodeRecordTelemetryBatchInput =
-  Schema.decodeUnknownEffect(RecordTelemetryBatchInput);
-export const decodeTelemetrySyncResponse = Schema.decodeUnknownEffect(TelemetrySyncResponse);
+export const decodeFederatedModelWeights = Schema.decodeUnknownEffect(FederatedModelWeights);
+export const decodeFederatedModelUpdateInput =
+  Schema.decodeUnknownEffect(FederatedModelUpdateInput);
+export const decodeFederatedGlobalModelResponse = Schema.decodeUnknownEffect(
+  FederatedGlobalModelResponse,
+);
+export const decodePlaybackMlSettings = Schema.decodeUnknownEffect(PlaybackMlSettings);
 export const decodeFavoriteMutation = Schema.decodeUnknownEffect(FavoriteMutation);
 export const decodeQueueMutation = Schema.decodeUnknownEffect(QueueMutation);
 export const decodeSyncMutation = Schema.decodeUnknownEffect(SyncMutation);

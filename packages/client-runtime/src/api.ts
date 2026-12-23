@@ -1,6 +1,8 @@
 // @effect-diagnostics globalFetch:off -- shared Grace HTTP API client delegating transport to GraceHttpHost.
 import type {
   CreateMusicMemoryInput,
+  FederatedGlobalModelResponse,
+  FederatedModelUpdateInput,
   LibraryStats,
   ListeningHistoryResponse,
   ListeningStatsRange,
@@ -10,12 +12,10 @@ import type {
   MusicMemory,
   PlaybackQueueState,
   PlaybackQueueStatePatch,
-  PlaybackTelemetryEvent,
   ScanSummary,
   SimilarTracksSource,
   SyncDeltaResponse,
   SyncEventsResponse,
-  TelemetrySyncResponse,
   Track,
   TrackId,
   UpdatePlaybackQueueInput,
@@ -765,53 +765,76 @@ export class GraceApiClient {
     return (await this.requestJson("/api/scan", { method: "POST" })) as ScanSummary;
   }
 
-  async recordPlaybackTelemetry(
-    events: ReadonlyArray<PlaybackTelemetryEvent>,
-  ): Promise<{ readonly inserted: number }> {
-    if (events.length === 0) return { inserted: 0 };
-    const raw = await this.requestJson("/api/telemetry/events", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ events }),
-    });
-    const inserted =
-      isRecord(raw) && typeof raw.inserted === "number" && Number.isFinite(raw.inserted)
-        ? Math.max(0, Math.round(raw.inserted))
-        : 0;
-    return { inserted };
+  async getFederatedModel(): Promise<FederatedGlobalModelResponse | null> {
+    const raw = await this.requestJson("/api/ml/federated/model");
+    return parseFederatedGlobalModel(raw);
   }
 
-  async getPlaybackTelemetry(options?: {
-    readonly sinceMs?: number;
-    readonly limit?: number;
-    readonly includeTaste?: boolean;
-  }): Promise<TelemetrySyncResponse> {
-    const params: Array<string> = [];
-    if (typeof options?.sinceMs === "number" && options.sinceMs > 0) {
-      params.push(`sinceMs=${Math.round(options.sinceMs)}`);
-    }
-    if (typeof options?.limit === "number" && options.limit > 0) {
-      params.push(`limit=${Math.round(options.limit)}`);
-    }
-    if (options?.includeTaste) {
-      params.push("includeTaste=1");
-    }
-    const qs = params.length > 0 ? `?${params.join("&")}` : "";
-    const raw = await this.requestJson(`/api/telemetry/events${qs}`);
-    if (!isRecord(raw) || !Array.isArray(raw.events)) {
-      return { events: [] };
-    }
-    const tasteAffinities: Record<string, number> = {};
-    if (isRecord(raw.tasteAffinities)) {
-      for (const [key, value] of Object.entries(raw.tasteAffinities)) {
-        if (typeof value === "number" && Number.isFinite(value)) {
-          tasteAffinities[key] = value;
-        }
-      }
-    }
-    return {
-      events: raw.events as ReadonlyArray<PlaybackTelemetryEvent>,
-      ...(Object.keys(tasteAffinities).length > 0 ? { tasteAffinities } : {}),
-    };
+  async submitFederatedModelUpdate(
+    update: FederatedModelUpdateInput,
+  ): Promise<FederatedGlobalModelResponse | null> {
+    const raw = await this.requestJson("/api/ml/federated/update", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(update),
+    });
+    return parseFederatedGlobalModel(raw);
   }
+}
+
+function parseNumberArray(raw: unknown): Array<number> | null {
+  if (!Array.isArray(raw)) return null;
+  const out: Array<number> = [];
+  for (const item of raw) {
+    if (typeof item !== "number" || !Number.isFinite(item)) return null;
+    out.push(item);
+  }
+  return out;
+}
+
+function parseFederatedGlobalModel(raw: unknown): FederatedGlobalModelResponse | null {
+  if (!isRecord(raw) || !isRecord(raw.weights)) return null;
+  const w = raw.weights;
+  const skipWeights = parseNumberArray(w.skipWeights);
+  const shuffleWeights = parseNumberArray(w.shuffleWeights);
+  const suggestionWeights = parseNumberArray(w.suggestionWeights);
+  const zoneSkipLogits = parseNumberArray(w.zoneSkipLogits);
+  const flowSkipLogits = parseNumberArray(w.flowSkipLogits);
+  if (
+    !skipWeights ||
+    !shuffleWeights ||
+    !suggestionWeights ||
+    !zoneSkipLogits ||
+    !flowSkipLogits ||
+    typeof raw.modelVersion !== "number" ||
+    typeof raw.round !== "number" ||
+    typeof raw.totalSamples !== "number" ||
+    typeof raw.contributorUpdates !== "number" ||
+    typeof raw.updatedAtMs !== "number" ||
+    typeof w.modelVersion !== "number" ||
+    typeof w.skipBias !== "number" ||
+    typeof w.shuffleBias !== "number" ||
+    typeof w.suggestionBias !== "number"
+  ) {
+    return null;
+  }
+  return {
+    modelVersion: Math.round(raw.modelVersion),
+    round: Math.max(0, Math.round(raw.round)),
+    totalSamples: Math.max(0, Math.round(raw.totalSamples)),
+    contributorUpdates: Math.max(0, Math.round(raw.contributorUpdates)),
+    updatedAtMs: Math.round(raw.updatedAtMs),
+    weights: {
+      modelVersion: Math.round(w.modelVersion),
+      skipWeights,
+      skipBias: w.skipBias,
+      shuffleWeights,
+      shuffleBias: w.shuffleBias,
+      suggestionWeights,
+      suggestionBias: w.suggestionBias,
+      zoneSkipLogits,
+      flowSkipLogits,
+    },
+    ...(typeof raw.accepted === "boolean" ? { accepted: raw.accepted } : {}),
+  };
 }

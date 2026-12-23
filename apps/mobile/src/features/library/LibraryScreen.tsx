@@ -75,6 +75,13 @@ type LibraryListTypes = {
     readonly second: Track;
     readonly themeKey: string;
   };
+  readonly suggestions: {
+    readonly title: string;
+    readonly subtitle: string;
+    readonly first: Track;
+    readonly second: Track;
+    readonly themeKey: string;
+  };
   readonly track: {
     readonly track: Track;
     readonly index: number;
@@ -284,6 +291,29 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
             },
           });
         }
+        if (
+          filter === "Songs" &&
+          trimmedSearch.length === 0 &&
+          state.mlSettings.smartSuggestions &&
+          visibleTracks.length >= 3
+        ) {
+          const picks = store.getSuggestions(6);
+          if (picks.length > 0) {
+            const top = picks[0]!;
+            const second = picks[1]?.track ?? top.track;
+            rows.push({
+              key: `suggestions:${state.telemetryRevision}`,
+              type: "suggestions",
+              data: {
+                title: "Suggested for now",
+                subtitle: `${top.tag} · ${top.track.title}`,
+                first: top.track,
+                second,
+                themeKey,
+              },
+            });
+          }
+        }
         for (let index = 0; index < visibleTracks.length; index++) {
           const track = visibleTracks[index]!;
           const isActive = track.id === activeTrackId;
@@ -336,8 +366,11 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     state.connected,
     state.localTrackCount,
     state.effectiveCapabilities.acquisition,
+    state.mlSettings.smartSuggestions,
+    state.telemetryRevision,
     bottomSpacerHeight,
     themeKey,
+    store,
   ]);
 
   const [dataSource] = useState(() => {
@@ -348,6 +381,12 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           a.data.filter === b.data.filter &&
           a.data.count === b.data.count &&
           a.data.summary === b.data.summary &&
+          a.data.first.id === b.data.first.id &&
+          a.data.second.id === b.data.second.id &&
+          a.data.themeKey === b.data.themeKey,
+        suggestions: (a, b) =>
+          a.data.title === b.data.title &&
+          a.data.subtitle === b.data.subtitle &&
           a.data.first.id === b.data.first.id &&
           a.data.second.id === b.data.second.id &&
           a.data.themeKey === b.data.themeKey,
@@ -459,6 +498,80 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
               </Text>
               <Text fontSize={13} color={theme.muted} numberOfLines={1}>
                 {summary}
+              </Text>
+            </View>
+          </Pressable>
+        </View>
+      );
+    },
+    suggestions: ({ item }) => {
+      const { title, subtitle, first, second } = item.data;
+      return (
+        <View layout={{ marginHorizontal: 10, marginBottom: 4 }}>
+          <Pressable
+            onPress={() => {
+              triggerHaptic("impact");
+              store.playSuggestions(0);
+            }}
+            layout={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 12,
+              paddingHorizontal: 10,
+              paddingVertical: 8,
+              minHeight: 68,
+            }}
+            style={{ cornerRadius: 16 }}
+          >
+            <View layout={{ width: 48, height: 48 }}>
+              <View layout={{ position: "absolute", top: 0, left: 0 }}>
+                <RemoteImage
+                  url={store.getCoverUrlForTrack(first, 128)}
+                  authHeader={store.getAuthHeaderForTrack(first)}
+                  album={first.album}
+                  artist={first.artist}
+                  title={first.title}
+                  size={34}
+                  cornerRadius={8}
+                />
+              </View>
+              <View layout={{ position: "absolute", top: 3, left: 7 }}>
+                <RemoteImage
+                  url={store.getCoverUrlForTrack(second, 128)}
+                  authHeader={store.getAuthHeaderForTrack(second)}
+                  album={second.album}
+                  artist={second.artist}
+                  title={second.title}
+                  size={34}
+                  cornerRadius={8}
+                />
+              </View>
+              <View
+                layout={{
+                  position: "absolute",
+                  bottom: 0,
+                  right: 0,
+                  width: 34,
+                  height: 34,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  borderWidth: 1,
+                }}
+                style={{
+                  background: theme.primaryContainer,
+                  cornerRadius: 10,
+                  borderColor: colorWithAlpha("#FFFFFF", theme.dark ? 0.25 : 0.65),
+                }}
+              >
+                <MaterialIcon name="auto_awesome" size={18} color={theme.onPrimaryContainer} />
+              </View>
+            </View>
+            <View layout={{ flex: 1, gap: 2 }}>
+              <Text fontSize={15} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
+                {title}
+              </Text>
+              <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                {subtitle}
               </Text>
             </View>
           </Pressable>

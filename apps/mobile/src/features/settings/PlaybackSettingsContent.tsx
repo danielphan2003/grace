@@ -1,4 +1,5 @@
-import { useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
+import type { FederatedPrivacyMode } from "@grace/contracts";
 import { DEFAULT_SHUFFLE_TIERS } from "@grace/domain";
 import { Text, View } from "nitro-ui-renderer";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
@@ -205,6 +206,8 @@ export function PlaybackSettingsContent(): React.JSX.Element {
       </GroupedSection>
 
       <ShuffleSettings />
+
+      <PlaybackMlSettingsSection />
 
       <GroupedSection title="Now Playing">
         <View layout={{ padding: 16, gap: 14 }}>
@@ -503,31 +506,153 @@ function ShuffleSettings() {
           </View>
         ) : null}
       </View>
+    </GroupedSection>
+  );
+}
+
+const FEDERATED_PRIVACY_OPTIONS: ReadonlyArray<{
+  readonly mode: FederatedPrivacyMode;
+  readonly label: string;
+}> = [
+  { mode: "local_only", label: "Local only" },
+  { mode: "dp_balanced", label: "DP Balanced" },
+  { mode: "dp_strict", label: "DP Strict" },
+];
+
+function PlaybackMlSettingsSection() {
+  const theme = useTheme();
+  const store = getGraceStore();
+  const mlSettings = useSyncExternalStore(store.subscribe, () => store.getSnapshot().mlSettings);
+  const telemetryRevision = useSyncExternalStore(
+    store.subscribe,
+    () => store.getSnapshot().telemetryRevision,
+  );
+  const [syncing, setSyncing] = useState(false);
+  const mlStatus = telemetryRevision >= 0 ? store.getMlStatus() : null;
+  const privacyIdx = Math.max(
+    0,
+    FEDERATED_PRIVACY_OPTIONS.findIndex((o) => o.mode === mlSettings.federatedPrivacyMode),
+  );
+
+  return (
+    <GroupedSection title="Playback Intelligence (On-Device ML)">
       <GroupedRow
-        icon="auto_awesome"
-        title="Skip-aware shuffle (ML)"
-        subtitle="On-device model down-weights tracks you skip at this time and on this device"
+        icon="shuffle"
+        title="Smart shuffle (ML)"
+        subtitle="Uses on-device shuffle ranker and skip predictor (long-press Shuffle bypasses once)"
         onPress={() => {
           triggerHaptic("selection");
-          store.updateShuffleConfig({
-            ...shuffleConfig,
-            smartSkipAvoidance: shuffleConfig.smartSkipAvoidance === false,
-          });
+          store.setMlSettings({ smartShuffle: !mlSettings.smartShuffle });
         }}
         accessory={
           <M3Switch
-            checked={shuffleConfig.smartSkipAvoidance !== false}
-            contentDescription="Skip-aware shuffle"
+            checked={mlSettings.smartShuffle}
+            contentDescription="Smart shuffle"
             onCheckedChange={(enabled) => {
               triggerHaptic("selection");
-              store.updateShuffleConfig({
-                ...shuffleConfig,
-                smartSkipAvoidance: enabled,
-              });
+              store.setMlSettings({ smartShuffle: enabled });
             }}
           />
         }
       />
+      <GroupedRow
+        icon="auto_awesome"
+        title="Context suggestions (ML)"
+        subtitle="Suggests songs for right now and reranks sonic radio offline"
+        onPress={() => {
+          triggerHaptic("selection");
+          store.setMlSettings({ smartSuggestions: !mlSettings.smartSuggestions });
+        }}
+        accessory={
+          <M3Switch
+            checked={mlSettings.smartSuggestions}
+            contentDescription="Context suggestions"
+            onCheckedChange={(enabled) => {
+              triggerHaptic("selection");
+              store.setMlSettings({ smartSuggestions: enabled });
+            }}
+          />
+        }
+      />
+      <GroupedRow
+        icon="skip_next"
+        title="Auto-skip high-risk tracks"
+        subtitle={`Skip auto-queued tracks predicted above ${Math.round(mlSettings.autoSkipThreshold * 100)}% skip chance (never manual picks)`}
+        onPress={() => {
+          triggerHaptic("selection");
+          store.setMlSettings({ autoSkipHighRisk: !mlSettings.autoSkipHighRisk });
+        }}
+        accessory={
+          <M3Switch
+            checked={mlSettings.autoSkipHighRisk}
+            contentDescription="Auto-skip high-risk tracks"
+            onCheckedChange={(enabled) => {
+              triggerHaptic("selection");
+              store.setMlSettings({ autoSkipHighRisk: enabled });
+            }}
+          />
+        }
+      />
+      <View layout={{ padding: 16, gap: 12 }}>
+        <View layout={{ gap: 4 }}>
+          <Text fontSize={15} fontWeight="medium" color={theme.foreground}>
+            Federated learning privacy
+          </Text>
+          <Text fontSize={13} color={theme.muted}>
+            Models train 100% offline inside the app. Raw listening logs never leave this device;
+            federated mode shares only clipped, differentially-private weight deltas.
+          </Text>
+          {mlStatus ? (
+            <Text fontSize={12} color={theme.tertiaryText}>
+              {`${mlStatus.localEventCount} local samples · Federated round ${mlStatus.federatedRound}${
+                mlStatus.pendingFederatedSamples > 0
+                  ? ` · ${mlStatus.pendingFederatedSamples} pending`
+                  : ""
+              }`}
+            </Text>
+          ) : null}
+        </View>
+        <M3ButtonGroup
+          items={FEDERATED_PRIVACY_OPTIONS.map((o) => ({
+            label: o.label,
+            contentDescription: `Federated privacy: ${o.label}`,
+          }))}
+          selectedIndex={privacyIdx}
+          onSelect={(idx) => {
+            const picked = FEDERATED_PRIVACY_OPTIONS[idx];
+            if (picked) {
+              triggerHaptic("selection");
+              store.setMlSettings({ federatedPrivacyMode: picked.mode });
+            }
+          }}
+        />
+        <View layout={{ flexDirection: "row", gap: 8 }}>
+          <M3Button
+            variant="tonal"
+            icon="sync"
+            label={syncing ? "Syncing..." : "Sync federated"}
+            contentDescription="Sync federated model weights"
+            enabled={!syncing && mlSettings.federatedPrivacyMode !== "local_only"}
+            onPress={() => {
+              triggerHaptic("selection");
+              setSyncing(true);
+              void store.syncFederatedMl().finally(() => setSyncing(false));
+            }}
+            layout={{ flex: 1 }}
+          />
+          <M3Button
+            variant="outlined"
+            icon="delete_outline"
+            label="Reset local ML"
+            contentDescription="Reset local on-device ML models and logs"
+            onPress={() => {
+              triggerHaptic("impact");
+              store.resetLocalMlData();
+            }}
+            layout={{ flex: 1 }}
+          />
+        </View>
+      </View>
     </GroupedSection>
   );
 }

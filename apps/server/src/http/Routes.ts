@@ -6,10 +6,10 @@ import {
   decodeDeviceCodeApproveRequest,
   decodeDeviceCodePollRequest,
   decodeDeviceCodeRequest,
+  decodeFederatedModelUpdateInput,
   decodeMobileExchangeRequest,
   decodeMutationEnvelope,
   decodeRecordPlayInput,
-  decodeRecordTelemetryBatchInput,
   decodeUpdatePlaybackQueueInput,
   decodeUpdatePlaybackStateInput,
   DeviceCodeApproveResponse,
@@ -25,7 +25,6 @@ import {
   MusicMemoriesResponse,
   MusicMemory,
   SimilarTracksResponse,
-  TelemetrySyncResponse,
   Track,
   TrackId,
   TrackSearchResponse,
@@ -1058,89 +1057,31 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
-  const postTelemetryEvents = Effect.gen(function* () {
+  const getFederatedModel = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    const user = yield* auth.authenticateRequest(request);
+    yield* auth.authenticateRequest(request);
+    const model = yield* store.getFederatedModel();
+    return yield* HttpConditional.jsonResponse(request, model);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "federated model unavailable" }, 503)),
+    }),
+  );
+
+  const postFederatedModelUpdate = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
     const rawBody = yield* request.json;
-    const input = yield* decodeRecordTelemetryBatchInput(rawBody);
-    const result = yield* store.recordPlaybackTelemetry(user.id, input.events);
+    const input = yield* decodeFederatedModelUpdateInput(rawBody);
+    const result = yield* store.submitFederatedModelUpdate(input);
     return yield* HttpConditional.jsonResponse(request, result);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
       HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
-      SchemaError: () => Effect.succeed(json({ error: "invalid telemetry payload" }, 400)),
-      LibraryStoreError: () => Effect.succeed(json({ error: "telemetry unavailable" }, 503)),
-    }),
-  );
-
-  const getTelemetryEvents = Effect.gen(function* () {
-    const request = yield* HttpServerRequest.HttpServerRequest;
-    const user = yield* auth.authenticateRequest(request);
-    const url = new URL(request.url, "http://grace.local");
-    const sinceParam = Number.parseInt(url.searchParams.get("sinceMs") ?? "0", 10);
-    const limitParam = Number.parseInt(url.searchParams.get("limit") ?? "1500", 10);
-    const includeTaste = url.searchParams.get("includeTaste") === "1";
-    const events = yield* store.listPlaybackTelemetry(user.id, {
-      sinceMs: Number.isFinite(sinceParam) && sinceParam > 0 ? sinceParam : 0,
-      limit: Number.isFinite(limitParam) && limitParam > 0 ? limitParam : 1_500,
-    });
-
-    let tasteAffinities: Record<string, number> | undefined;
-    if (includeTaste) {
-      // Seed AudioMuse similarity from up to 3 recent completed/manual tracks or recent favorites.
-      const seedIds: Array<TrackId> = [];
-      for (let i = events.length - 1; i >= 0 && seedIds.length < 3; i -= 1) {
-        const ev = events[i]!;
-        if (
-          ev.trackId !== undefined &&
-          ev.outcome === "completed" &&
-          !seedIds.includes(ev.trackId)
-        ) {
-          seedIds.push(ev.trackId);
-        }
-      }
-      if (seedIds.length < 2) {
-        const favs = yield* store.listFavorites(user.id);
-        for (const favId of favs) {
-          if (seedIds.length >= 3) break;
-          if (!seedIds.includes(favId)) seedIds.push(favId);
-        }
-      }
-      if (seedIds.length > 0) {
-        const scores: Record<string, number> = {};
-        for (const seedId of seedIds) {
-          const seedTrackOpt = yield* store.getTrack(seedId);
-          if (Option.isNone(seedTrackOpt)) continue;
-          const similar = yield* audioMuse
-            .similarTracks(seedTrackOpt.value, 24, user.id)
-            .pipe(Effect.orElseSucceed(() => ({ source: "fallback" as const, tracks: [] })));
-          const total = Math.max(1, similar.tracks.length);
-          for (let rank = 0; rank < similar.tracks.length; rank += 1) {
-            const candidate = similar.tracks[rank]!;
-            const weight = similar.source === "audiomuse" ? 1 : 0.6;
-            const score = Math.round((1 - rank / (total + 1)) * weight * 1_000) / 1_000;
-            const prev = scores[candidate.id] ?? 0;
-            scores[candidate.id] = Math.min(1, Math.max(prev, score));
-          }
-        }
-        if (Object.keys(scores).length > 0) {
-          tasteAffinities = scores;
-        }
-      }
-    }
-
-    return yield* HttpConditional.jsonResponse(
-      request,
-      TelemetrySyncResponse.make({
-        events,
-        ...(tasteAffinities !== undefined ? { tasteAffinities } : {}),
-      }),
-    );
-  }).pipe(
-    Effect.catchTags({
-      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
-      LibraryStoreError: () => Effect.succeed(json({ error: "telemetry unavailable" }, 503)),
+      SchemaError: () => Effect.succeed(json({ error: "invalid federated model update" }, 400)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "federated model unavailable" }, 503)),
     }),
   );
 
@@ -2142,8 +2083,8 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("GET", "/api/history/stats", getHistoryStats),
     HttpRouter.route("GET", "/api/history/export", exportHistory),
     HttpRouter.route("POST", "/api/history/play", postHistoryPlay),
-    HttpRouter.route("GET", "/api/telemetry/events", getTelemetryEvents),
-    HttpRouter.route("POST", "/api/telemetry/events", postTelemetryEvents),
+    HttpRouter.route("GET", "/api/ml/federated/model", getFederatedModel),
+    HttpRouter.route("POST", "/api/ml/federated/update", postFederatedModelUpdate),
     HttpRouter.route("POST", "/api/scan", triggerScan),
     HttpRouter.route("GET", "/api/queue", getQueue),
     HttpRouter.route("PUT", "/api/queue", putQueue),

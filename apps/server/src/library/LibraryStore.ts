@@ -4,6 +4,9 @@ import * as NodePath from "node:path";
 
 import {
   AudioCodec,
+  FederatedGlobalModelResponse,
+  type FederatedModelUpdateInput,
+  FederatedModelWeights,
   LibraryStats,
   ListeningHistoryEntry,
   type ListeningStatsRange,
@@ -16,15 +19,8 @@ import {
   MutationReceipt,
   PlayEventEntry,
   PlayEventSource,
-  PlaybackAudioFlow,
-  PlaybackOutcome,
-  PlaybackPlatform,
   PlaybackQueueState,
   PlaybackQueueStatePatch,
-  PlaybackSkipSource,
-  PlaybackSongZone,
-  PlaybackTelemetryEvent,
-  PlaybackTrigger,
   type RecordPlayInput,
   SyncCursor,
   SyncDeltaResponse,
@@ -41,6 +37,12 @@ import {
   UserIdentity,
   UserRole,
 } from "@grace/contracts";
+import {
+  aggregateFederatedUpdate,
+  createDefaultFederatedWeights,
+  FEDERATED_MODEL_VERSION,
+  isCompatibleFederatedWeights,
+} from "../../../../packages/domain/src/playbackMl.ts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -408,14 +410,13 @@ export class LibraryStore extends Context.Service<
       userId: UserId,
       limit?: number,
     ) => Effect.Effect<ReadonlyArray<PlayEventEntry>, LibraryStoreError>;
-    readonly recordPlaybackTelemetry: (
-      userId: UserId,
-      events: ReadonlyArray<PlaybackTelemetryEvent>,
-    ) => Effect.Effect<{ readonly inserted: number }, LibraryStoreError>;
-    readonly listPlaybackTelemetry: (
-      userId: UserId,
-      options?: { readonly sinceMs?: number; readonly limit?: number },
-    ) => Effect.Effect<ReadonlyArray<PlaybackTelemetryEvent>, LibraryStoreError>;
+    readonly getFederatedModel: () => Effect.Effect<
+      FederatedGlobalModelResponse,
+      LibraryStoreError
+    >;
+    readonly submitFederatedModelUpdate: (
+      input: FederatedModelUpdateInput,
+    ) => Effect.Effect<FederatedGlobalModelResponse, LibraryStoreError>;
     readonly getUserTasteProfile: (
       userId: UserId,
       recentWindowMs?: number,
@@ -2993,167 +2994,139 @@ const make = Effect.gen(function* () {
     });
   }, storeError("LibraryStore.getListeningStats"));
 
-  const TelemetryRow = Schema.Struct({
-    event_id: Schema.String,
-    track_id: Schema.NullOr(Schema.String),
-    title: Schema.String,
-    artist: Schema.String,
-    album: Schema.String,
-    duration_ms: Schema.Int,
-    started_at_ms: Schema.Int,
-    ended_at_ms: Schema.Int,
-    tz_offset_min: Schema.Int,
-    played_ms: Schema.Int,
-    ended_position_ms: Schema.Int,
-    completion_ratio: Schema.Finite,
-    song_zone: PlaybackSongZone,
-    audio_flow: PlaybackAudioFlow,
-    outcome: PlaybackOutcome,
-    skip_source: PlaybackSkipSource,
-    play_trigger: PlaybackTrigger,
-    platform: PlaybackPlatform,
-    queue_length: Schema.Int,
-    queue_index: Schema.Int,
-    session_skip_streak: Schema.Int,
-    session_track_index: Schema.Int,
-    inactivity_gap_ms: Schema.Int,
-    volume_start: Schema.NullOr(Schema.Finite),
-    volume_end: Schema.NullOr(Schema.Finite),
-    volume_delta: Schema.NullOr(Schema.Finite),
-    volume_fluctuation: Schema.NullOr(Schema.Finite),
-    volume_delta_opening: Schema.NullOr(Schema.Finite),
-    volume_delta_climax: Schema.NullOr(Schema.Finite),
-    volume_artifact_count: Schema.Int,
-    audio_muse_affinity: Schema.NullOr(Schema.Finite),
-  });
-  const decodeTelemetryRows = Schema.decodeUnknownEffect(Schema.Array(TelemetryRow));
+  const FEDERATED_MODEL_ID = "playback_suite";
 
-  const recordPlaybackTelemetry = Effect.fn("LibraryStore.recordPlaybackTelemetry")(function* (
-    userId: UserId,
-    events: ReadonlyArray<PlaybackTelemetryEvent>,
-  ) {
-    if (events.length === 0) return { inserted: 0 };
-    const batch = events.slice(0, 200);
-    let inserted = 0;
-    yield* writer.withTransaction(
-      Effect.gen(function* () {
-        for (const ev of batch) {
-          const rows = yield* writer<{ readonly event_id: string }>`
-            INSERT OR IGNORE INTO playback_telemetry (
-              user_id, event_id, track_id, title, artist, album, duration_ms,
-              started_at_ms, ended_at_ms, tz_offset_min, played_ms, ended_position_ms,
-              completion_ratio, song_zone, audio_flow, outcome, skip_source, play_trigger,
-              platform, queue_length, queue_index, session_skip_streak, session_track_index,
-              inactivity_gap_ms, volume_start, volume_end, volume_delta, volume_fluctuation,
-              volume_delta_opening, volume_delta_climax, volume_artifact_count, audio_muse_affinity
+  const FederatedModelRow = Schema.Struct({
+    model_version: Schema.Int,
+    round: Schema.Int,
+    total_samples: Schema.Int,
+    contributor_updates: Schema.Int,
+    weights_json: Schema.String,
+    updated_at_ms: Schema.Int,
+  });
+  const decodeFederatedModelRows = Schema.decodeUnknownEffect(Schema.Array(FederatedModelRow));
+
+  const FederatedWeightsJson = Schema.fromJsonString(FederatedModelWeights);
+  const decodeFederatedWeightsJson = Schema.decodeUnknownEffect(FederatedWeightsJson);
+  const encodeFederatedWeightsJson = Schema.encodeEffect(FederatedWeightsJson);
+
+  const decodeStoredFederatedModel = Effect.fn("LibraryStore.decodeStoredFederatedModel")(
+    function* (rows: ReadonlyArray<typeof FederatedModelRow.Type>, fallbackNowMs: number) {
+      const row = rows[0];
+      if (row !== undefined && row.model_version === FEDERATED_MODEL_VERSION) {
+        const parsed = yield* decodeFederatedWeightsJson(row.weights_json).pipe(Effect.option);
+        if (Option.isSome(parsed) && isCompatibleFederatedWeights(parsed.value)) {
+          return FederatedGlobalModelResponse.make({
+            modelVersion: row.model_version,
+            round: row.round,
+            totalSamples: row.total_samples,
+            contributorUpdates: row.contributor_updates,
+            updatedAtMs: row.updated_at_ms,
+            weights: parsed.value,
+          });
+        }
+      }
+      return FederatedGlobalModelResponse.make({
+        modelVersion: FEDERATED_MODEL_VERSION,
+        round: 0,
+        totalSamples: 0,
+        contributorUpdates: 0,
+        updatedAtMs: fallbackNowMs,
+        weights: createDefaultFederatedWeights(),
+      });
+    },
+  );
+
+  const getFederatedModel = Effect.fn("LibraryStore.getFederatedModel")(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    const rows = yield* reader`
+      SELECT model_version, round, total_samples, contributor_updates, weights_json, updated_at_ms
+      FROM federated_ml_models
+      WHERE model_id = ${FEDERATED_MODEL_ID}
+      LIMIT 1
+    `.pipe(Effect.flatMap(decodeFederatedModelRows));
+    return yield* decodeStoredFederatedModel(rows, now);
+  }, storeError("LibraryStore.getFederatedModel"));
+
+  const submitFederatedModelUpdate = Effect.fn("LibraryStore.submitFederatedModelUpdate")(
+    function* (input: FederatedModelUpdateInput) {
+      const now = yield* Clock.currentTimeMillis;
+      return yield* writer.withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* writer`
+            SELECT model_version, round, total_samples, contributor_updates, weights_json, updated_at_ms
+            FROM federated_ml_models
+            WHERE model_id = ${FEDERATED_MODEL_ID}
+            LIMIT 1
+          `.pipe(Effect.flatMap(decodeFederatedModelRows));
+          const current = yield* decodeStoredFederatedModel(rows, now);
+
+          if (
+            input.modelVersion !== FEDERATED_MODEL_VERSION ||
+            !isCompatibleFederatedWeights(input.delta)
+          ) {
+            return FederatedGlobalModelResponse.make({
+              ...current,
+              accepted: false,
+            });
+          }
+
+          const existingReceipt = yield* writer<{ readonly update_id: string }>`
+            SELECT update_id FROM federated_ml_receipts WHERE update_id = ${input.updateId} LIMIT 1
+          `;
+          if (existingReceipt.length > 0) {
+            return FederatedGlobalModelResponse.make({
+              ...current,
+              accepted: false,
+            });
+          }
+
+          const next = aggregateFederatedUpdate(current, input, now);
+          const weightsJson = yield* encodeFederatedWeightsJson(next.weights);
+
+          yield* writer`
+            INSERT INTO federated_ml_models (
+              model_id, model_version, round, total_samples, contributor_updates, weights_json, updated_at_ms
             )
             VALUES (
-              ${userId},
-              ${ev.eventId},
-              ${ev.trackId ?? null},
-              ${ev.title},
-              ${ev.artist},
-              ${ev.album},
-              ${ev.durationMs},
-              ${ev.startedAtMs},
-              ${ev.endedAtMs},
-              ${ev.tzOffsetMin},
-              ${ev.playedMs},
-              ${ev.endedPositionMs},
-              ${ev.completionRatio},
-              ${ev.songZone},
-              ${ev.audioFlow},
-              ${ev.outcome},
-              ${ev.skipSource},
-              ${ev.playTrigger},
-              ${ev.platform},
-              ${ev.queueLength},
-              ${ev.queueIndex},
-              ${ev.sessionSkipStreak},
-              ${ev.sessionTrackIndex},
-              ${ev.inactivityGapMs},
-              ${ev.volumeStart ?? null},
-              ${ev.volumeEnd ?? null},
-              ${ev.volumeDelta ?? null},
-              ${ev.volumeFluctuation ?? null},
-              ${ev.volumeDeltaOpening ?? null},
-              ${ev.volumeDeltaClimax ?? null},
-              ${ev.volumeArtifactCount},
-              ${ev.audioMuseAffinity ?? null}
+              ${FEDERATED_MODEL_ID},
+              ${next.modelVersion},
+              ${next.round},
+              ${next.totalSamples},
+              ${next.contributorUpdates},
+              ${weightsJson},
+              ${next.updatedAtMs}
             )
-            RETURNING event_id
+            ON CONFLICT(model_id) DO UPDATE SET
+              model_version = excluded.model_version,
+              round = excluded.round,
+              total_samples = excluded.total_samples,
+              contributor_updates = excluded.contributor_updates,
+              weights_json = excluded.weights_json,
+              updated_at_ms = excluded.updated_at_ms
           `;
-          if (rows.length > 0) inserted += 1;
-        }
-      }),
-    );
-    return { inserted };
-  }, storeError("LibraryStore.recordPlaybackTelemetry"));
 
-  const listPlaybackTelemetry = Effect.fn("LibraryStore.listPlaybackTelemetry")(function* (
-    userId: UserId,
-    options?: { readonly sinceMs?: number; readonly limit?: number },
-  ) {
-    const limit = Math.max(1, Math.min(options?.limit ?? 1_500, 5_000));
-    const sinceMs = options?.sinceMs ?? 0;
-    const rows = yield* reader`
-      SELECT
-        event_id, track_id, title, artist, album, duration_ms,
-        started_at_ms, ended_at_ms, tz_offset_min, played_ms, ended_position_ms,
-        completion_ratio, song_zone, audio_flow, outcome, skip_source, play_trigger,
-        platform, queue_length, queue_index, session_skip_streak, session_track_index,
-        inactivity_gap_ms, volume_start, volume_end, volume_delta, volume_fluctuation,
-        volume_delta_opening, volume_delta_climax, volume_artifact_count, audio_muse_affinity
-      FROM playback_telemetry
-      WHERE user_id = ${userId} AND ended_at_ms > ${sinceMs}
-      ORDER BY ended_at_ms DESC, id DESC
-      LIMIT ${limit}
-    `.pipe(Effect.flatMap(decodeTelemetryRows));
+          yield* writer`
+            INSERT OR IGNORE INTO federated_ml_receipts (update_id, round, accepted_at_ms)
+            VALUES (${input.updateId}, ${next.round}, ${now})
+          `;
 
-    return rows
-      .map((row) =>
-        PlaybackTelemetryEvent.make({
-          eventId: row.event_id,
-          ...(row.track_id !== null ? { trackId: TrackId.make(row.track_id) } : {}),
-          title: row.title,
-          artist: row.artist,
-          album: row.album,
-          durationMs: row.duration_ms,
-          startedAtMs: row.started_at_ms,
-          endedAtMs: row.ended_at_ms,
-          tzOffsetMin: row.tz_offset_min,
-          playedMs: row.played_ms,
-          endedPositionMs: row.ended_position_ms,
-          completionRatio: row.completion_ratio,
-          songZone: row.song_zone,
-          audioFlow: row.audio_flow,
-          outcome: row.outcome,
-          skipSource: row.skip_source,
-          playTrigger: row.play_trigger,
-          platform: row.platform,
-          queueLength: row.queue_length,
-          queueIndex: row.queue_index,
-          sessionSkipStreak: row.session_skip_streak,
-          sessionTrackIndex: row.session_track_index,
-          inactivityGapMs: row.inactivity_gap_ms,
-          ...(row.volume_start !== null ? { volumeStart: row.volume_start } : {}),
-          ...(row.volume_end !== null ? { volumeEnd: row.volume_end } : {}),
-          ...(row.volume_delta !== null ? { volumeDelta: row.volume_delta } : {}),
-          ...(row.volume_fluctuation !== null ? { volumeFluctuation: row.volume_fluctuation } : {}),
-          ...(row.volume_delta_opening !== null
-            ? { volumeDeltaOpening: row.volume_delta_opening }
-            : {}),
-          ...(row.volume_delta_climax !== null
-            ? { volumeDeltaClimax: row.volume_delta_climax }
-            : {}),
-          volumeArtifactCount: row.volume_artifact_count,
-          ...(row.audio_muse_affinity !== null
-            ? { audioMuseAffinity: row.audio_muse_affinity }
-            : {}),
+          yield* writer`
+            DELETE FROM federated_ml_receipts
+            WHERE update_id NOT IN (
+              SELECT update_id FROM federated_ml_receipts ORDER BY accepted_at_ms DESC LIMIT 2000
+            )
+          `;
+
+          return FederatedGlobalModelResponse.make({
+            ...next,
+            accepted: true,
+          });
         }),
-      )
-      .reverse();
-  }, storeError("LibraryStore.listPlaybackTelemetry"));
+      );
+    },
+    storeError("LibraryStore.submitFederatedModelUpdate"),
+  );
 
   const getUserTasteProfile = Effect.fn("LibraryStore.getUserTasteProfile")(function* (
     userId: UserId,
@@ -3729,8 +3702,8 @@ const make = Effect.gen(function* () {
     listHistory,
     getListeningStats,
     exportPlayEvents,
-    recordPlaybackTelemetry,
-    listPlaybackTelemetry,
+    getFederatedModel,
+    submitFederatedModelUpdate,
     getUserTasteProfile,
     applyMutation,
     listSyncEvents,

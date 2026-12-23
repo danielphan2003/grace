@@ -890,17 +890,62 @@ function PlaybackView({ state, onBack }: { state: GracePlayerState; onBack: () =
           <div className="choices settings-pills">
             <button
               type="button"
-              aria-pressed={shuffleConfig.smartSkipAvoidance !== false}
+              aria-pressed={state.mlSettings.smartShuffle}
+              onClick={() => player.setMlSettings({ smartShuffle: !state.mlSettings.smartShuffle })}
+            >
+              Smart shuffle (ML): {state.mlSettings.smartShuffle ? "On" : "Off"}
+            </button>
+            <button
+              type="button"
+              aria-pressed={state.mlSettings.smartSuggestions}
               onClick={() =>
-                player.updateShuffleConfig({
-                  ...shuffleConfig,
-                  smartSkipAvoidance: shuffleConfig.smartSkipAvoidance === false,
-                })
+                player.setMlSettings({ smartSuggestions: !state.mlSettings.smartSuggestions })
               }
             >
-              Skip-aware shuffle (ML): {shuffleConfig.smartSkipAvoidance === false ? "Off" : "On"}
+              Suggestions (ML): {state.mlSettings.smartSuggestions ? "On" : "Off"}
+            </button>
+            <button
+              type="button"
+              aria-pressed={state.mlSettings.autoSkipHighRisk}
+              onClick={() =>
+                player.setMlSettings({ autoSkipHighRisk: !state.mlSettings.autoSkipHighRisk })
+              }
+            >
+              Auto-skip high-risk: {state.mlSettings.autoSkipHighRisk ? "On" : "Off"}
             </button>
           </div>
+          <div className="choices settings-pills">
+            {(
+              [
+                { mode: "local_only", label: "Local only" },
+                { mode: "dp_balanced", label: "Federated DP" },
+                { mode: "dp_strict", label: "Federated DP (Strict)" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.mode}
+                type="button"
+                aria-pressed={state.mlSettings.federatedPrivacyMode === opt.mode}
+                onClick={() => player.setMlSettings({ federatedPrivacyMode: opt.mode })}
+              >
+                {opt.label}
+              </button>
+            ))}
+            {state.mlSettings.federatedPrivacyMode !== "local_only" && (
+              <button type="button" onClick={() => void player.syncFederatedMl()}>
+                Sync weights
+              </button>
+            )}
+            <button type="button" onClick={() => player.resetLocalMlData()}>
+              Reset local ML
+            </button>
+          </div>
+          <small className="setting-hint">
+            Skip, shuffle, and suggestion models train 100% offline on this device. Raw plays never
+            leave the app; federated mode exchanges only clipped DP weight deltas (round{" "}
+            {player.getMlStatus().federatedRound}, {player.getMlStatus().localEventCount} local
+            samples).
+          </small>
           {shuffleConfig.mode === "tiered" && (
             <div className="shuffle-tiers">
               {tiers.map((tier, idx) => (

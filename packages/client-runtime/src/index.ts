@@ -125,9 +125,11 @@ export {
   parseSeekbarStylePref,
   readStoredFavoriteTimestamps,
   readStoredLyricsPrefs,
+  readStoredMlSettings,
   readStoredShuffleConfig,
   removeTierRule,
   resolveEffectiveArtworkStyle,
+  sanitizeMlSettings,
   SEEKBAR_STYLE_OPTIONS,
   SHUFFLE_MODE_OPTIONS,
   SHUFFLE_ORDER_OPTIONS,
@@ -139,6 +141,7 @@ export {
   STORAGE_ARTWORK_STYLE,
   STORAGE_FAVORITE_TIMESTAMPS,
   STORAGE_LYRICS_PREFS,
+  STORAGE_ML_SETTINGS,
   STORAGE_SEEKBAR_STYLE,
   STORAGE_SHUFFLE_CONFIG,
   STORAGE_TAP_ARTWORK_SEEK,
@@ -146,6 +149,7 @@ export {
   updateTierRule,
   writeStoredFavoriteTimestamps,
   writeStoredLyricsPrefs,
+  writeStoredMlSettings,
   writeStoredShuffleConfig,
   type ArtworkStylePref,
   type EffectiveArtworkStyle,
@@ -214,10 +218,12 @@ export {
 } from "./store.ts";
 export {
   PlaybackTelemetryEngine,
+  STORAGE_FEDERATED_MODEL,
   STORAGE_PLAYBACK_TELEMETRY,
-  STORAGE_PLAYBACK_TELEMETRY_OUTBOX,
   STORAGE_TASTE_AFFINITIES,
+  type FederatedSyncResult,
   type FinishTrackOptions,
+  type PlaybackMlStatus,
 } from "./telemetry.ts";
 export {
   buildSongTintedThemeTokens,

@@ -22,6 +22,7 @@ import {
   Search,
   Settings2,
   Shuffle,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -761,12 +762,44 @@ export function Library(props: Props) {
                   </div>
                 </div>
               ) : root && !albums && !selection.length ? (
-                <ShuffleRow
-                  tracks={list}
-                  tab={tab}
-                  shuffle={() => shuffle(false)}
-                  shuffleIgnoreTiering={() => shuffle(true)}
-                />
+                <>
+                  <ShuffleRow
+                    tracks={list}
+                    tab={tab}
+                    shuffle={() => shuffle(false)}
+                    shuffleIgnoreTiering={() => shuffle(true)}
+                  />
+                  {tab === "Songs" &&
+                    state.mlSettings.smartSuggestions &&
+                    list.length >= 3 &&
+                    (() => {
+                      const picks = state.telemetryRevision >= 0 ? player.getSuggestions(6) : [];
+                      if (picks.length === 0) return null;
+                      const top = picks[0]!;
+                      const second = picks[1]?.track ?? top.track;
+                      return (
+                        <button
+                          className="shuffle-row"
+                          title="Play on-device ML suggestions for right now"
+                          onClick={() => void player.playSuggestions(0)}
+                        >
+                          <span className="stack">
+                            <CoverArt track={second} />
+                            <CoverArt track={top.track} />
+                            <span className="glass">
+                              <Sparkles />
+                            </span>
+                          </span>
+                          <span className="meta">
+                            <strong>Suggested for now</strong>
+                            <small>
+                              {top.tag} · {top.track.title}
+                            </small>
+                          </span>
+                        </button>
+                      );
+                    })()}
+                </>
               ) : null}
             </div>
           }

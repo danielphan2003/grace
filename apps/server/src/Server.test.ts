@@ -12,6 +12,7 @@ import {
   decodeDeviceCodePollResponse,
   decodeDeviceCodeResponse,
   decodeEnvironmentCapabilities,
+  decodeFederatedGlobalModelResponse,
   decodeHealthResponse,
   decodeLibraryStats,
   decodeListeningHistoryResponse,
@@ -27,7 +28,6 @@ import {
   decodeSimilarTracksResponse,
   decodeSyncDeltaResponse,
   decodeSyncEventsResponse,
-  decodeTelemetrySyncResponse,
   decodeTrackSearchResponse,
   decodeUserIdentity,
   decodeWsServerMessage,
@@ -3762,147 +3762,111 @@ describe("@grace/server", () => {
   );
 
   it.effect(
-    "persists cross-platform playback telemetry idempotently and returns synced events with incremental sinceMs",
+    "aggregates privacy-preserving federated ML weight deltas idempotently via FedAvg without storing raw telemetry",
     () =>
       Effect.acquireUseRelease(
         Effect.sync(() => HttpRouter.toWebHandler(testHttpLayer)),
         (webHandler) =>
           Effect.gen(function* () {
-            const scanRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
+            // Raw telemetry endpoints must not exist.
+            const rawRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/telemetry/events")),
             );
-            expect(scanRes.status).toBe(200);
+            expect(rawRes.status).toBe(404);
 
-            const syncRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/sync?cursor=0")),
+            // Round 0 returns default initial weights.
+            const initRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/ml/federated/model")),
             );
-            const delta = yield* decodeSyncDeltaResponse(
-              yield* Effect.promise(() => syncRes.json()),
+            expect(initRes.status).toBe(200);
+            const initModel = yield* decodeFederatedGlobalModelResponse(
+              yield* Effect.promise(() => initRes.json()),
             );
-            const songA = delta.upsertedTracks[0];
-            const songB = delta.upsertedTracks[1] ?? songA;
-            expect(songA).toBeDefined();
-            if (!songA || !songB) return;
+            expect(initModel.round).toBe(0);
+            expect(initModel.contributorUpdates).toBe(0);
 
-            const batch = {
-              events: [
-                {
-                  eventId: "mob_1",
-                  trackId: songA.id,
-                  title: songA.title,
-                  artist: songA.artist,
-                  album: songA.album,
-                  durationMs: 180_000,
-                  startedAtMs: 1_780_000_000_000,
-                  endedAtMs: 1_780_000_175_000,
-                  tzOffsetMin: 420,
-                  playedMs: 175_000,
-                  endedPositionMs: 175_000,
-                  completionRatio: 0.97,
-                  songZone: "ending",
-                  audioFlow: "outro",
-                  outcome: "completed",
-                  skipSource: "none",
-                  playTrigger: "manual_pick",
-                  platform: "mobile",
-                  queueLength: 10,
-                  queueIndex: 0,
-                  sessionSkipStreak: 0,
-                  sessionTrackIndex: 0,
-                  inactivityGapMs: 0,
-                  volumeStart: 0.5,
-                  volumeEnd: 0.65,
-                  volumeDelta: 0.15,
-                  volumeFluctuation: 0.15,
-                  volumeDeltaOpening: 0.1,
-                  volumeDeltaClimax: 0.05,
-                  volumeArtifactCount: 0,
-                },
-                {
-                  eventId: "web_1",
-                  trackId: songB.id,
-                  title: songB.title,
-                  artist: songB.artist,
-                  album: songB.album,
-                  durationMs: 180_000,
-                  startedAtMs: 1_780_000_200_000,
-                  endedAtMs: 1_780_000_220_000,
-                  tzOffsetMin: 420,
-                  playedMs: 20_000,
-                  endedPositionMs: 20_000,
-                  completionRatio: 0.11,
-                  songZone: "opening",
-                  audioFlow: "intro",
-                  outcome: "skipped",
-                  skipSource: "in_app",
-                  playTrigger: "auto_tiered_shuffle",
-                  platform: "web",
-                  queueLength: 10,
-                  queueIndex: 1,
-                  sessionSkipStreak: 0,
-                  sessionTrackIndex: 1,
-                  inactivityGapMs: 86_400_000,
-                  volumeArtifactCount: 1,
-                },
-              ],
+            const makeDelta = (biasDelta: number) => ({
+              modelVersion: initModel.modelVersion,
+              skipWeights: initModel.weights.skipWeights.map((_, idx) => (idx === 1 ? 0.15 : 0)),
+              skipBias: biasDelta,
+              shuffleWeights: initModel.weights.shuffleWeights.map(() => 0.02),
+              shuffleBias: 0.08,
+              suggestionWeights: initModel.weights.suggestionWeights.map(() => 0.03),
+              suggestionBias: 0.05,
+              zoneSkipLogits: [0.1, 0, 0, 0, -0.05],
+              flowSkipLogits: [0, 0.08, 0, 0, 0, 0, 0, 0],
+            });
+
+            const update1 = {
+              updateId: "fed_upd_1",
+              modelVersion: initModel.modelVersion,
+              baseRound: 0,
+              sampleCount: 12,
+              clipNorm: 1.0,
+              dpEpsilon: 4.0,
+              delta: makeDelta(0.25),
             };
 
-            // First upload inserts both events; duplicate replay is idempotent (0 newly inserted).
             const post1 = yield* Effect.promise(() =>
               webHandler.handler(
-                new Request("http://grace.local/api/telemetry/events", {
+                new Request("http://grace.local/api/ml/federated/update", {
                   method: "POST",
                   headers: { "content-type": "application/json" },
-                  body: JSON.stringify(batch),
+                  body: JSON.stringify(update1),
                 }),
               ),
             );
             expect(post1.status).toBe(200);
-            const post1Json = (yield* Effect.promise(() => post1.json())) as {
-              inserted: number;
-            };
-            expect(post1Json.inserted).toBe(2);
+            const round1 = yield* decodeFederatedGlobalModelResponse(
+              yield* Effect.promise(() => post1.json()),
+            );
+            expect(round1.accepted).toBe(true);
+            expect(round1.round).toBe(1);
+            expect(round1.contributorUpdates).toBe(1);
+            expect(round1.totalSamples).toBe(12);
+            expect(round1.weights.skipBias).toBeGreaterThan(initModel.weights.skipBias);
 
-            const post2 = yield* Effect.promise(() =>
+            // Replaying the same updateId is idempotent and does not double-count.
+            const replay = yield* Effect.promise(() =>
               webHandler.handler(
-                new Request("http://grace.local/api/telemetry/events", {
+                new Request("http://grace.local/api/ml/federated/update", {
                   method: "POST",
                   headers: { "content-type": "application/json" },
-                  body: JSON.stringify(batch),
+                  body: JSON.stringify(update1),
+                }),
+              ),
+            );
+            expect(replay.status).toBe(200);
+            const replayModel = yield* decodeFederatedGlobalModelResponse(
+              yield* Effect.promise(() => replay.json()),
+            );
+            expect(replayModel.accepted).toBe(false);
+            expect(replayModel.round).toBe(1);
+
+            // Second device update advances to round 2.
+            const post2 = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/ml/federated/update", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({
+                    ...update1,
+                    updateId: "fed_upd_2",
+                    baseRound: 1,
+                    sampleCount: 18,
+                    delta: makeDelta(0.15),
+                  }),
                 }),
               ),
             );
             expect(post2.status).toBe(200);
-            const post2Json = (yield* Effect.promise(() => post2.json())) as {
-              inserted: number;
-            };
-            expect(post2Json.inserted).toBe(0);
-
-            const getRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/telemetry/events?limit=50&includeTaste=1"),
-              ),
+            const round2 = yield* decodeFederatedGlobalModelResponse(
+              yield* Effect.promise(() => post2.json()),
             );
-            expect(getRes.status).toBe(200);
-            const synced = yield* decodeTelemetrySyncResponse(
-              yield* Effect.promise(() => getRes.json()),
-            );
-            expect(synced.events).toHaveLength(2);
-            expect(synced.events.map((e) => e.platform).sort()).toEqual(["mobile", "web"]);
-
-            // Incremental sinceMs returns only events strictly newer than sinceMs.
-            const deltaRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(
-                  "http://grace.local/api/telemetry/events?sinceMs=1780000175000&limit=50",
-                ),
-              ),
-            );
-            const deltaSynced = yield* decodeTelemetrySyncResponse(
-              yield* Effect.promise(() => deltaRes.json()),
-            );
-            expect(deltaSynced.events).toHaveLength(1);
-            expect(deltaSynced.events[0]?.eventId).toBe("web_1");
+            expect(round2.accepted).toBe(true);
+            expect(round2.round).toBe(2);
+            expect(round2.contributorUpdates).toBe(2);
+            expect(round2.totalSamples).toBe(30);
           }),
         (webHandler) => Effect.promise(() => webHandler.dispose()),
       ),

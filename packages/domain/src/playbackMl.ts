@@ -1,0 +1,2235 @@
+import type {
+  FederatedGlobalModelResponse,
+  FederatedModelUpdateInput,
+  FederatedModelWeights,
+  FederatedPrivacyMode,
+  LyricsDocument,
+  PlaybackAudioFlow,
+  PlaybackMlSettings,
+  PlaybackOutcome,
+  PlaybackPlatform,
+  PlaybackSkipSource,
+  PlaybackSongZone,
+  PlaybackTelemetryEvent,
+  PlaybackTrigger,
+  TrackId,
+} from "@grace/contracts";
+
+const MS_PER_MINUTE = 60_000;
+const MS_PER_DAY = 86_400_000;
+const TWO_PI = Math.PI * 2;
+
+export const FEDERATED_MODEL_VERSION = 2;
+export const SKIP_FEATURE_COUNT = 48;
+export const SHUFFLE_FEATURE_COUNT = 32;
+export const SUGGESTION_FEATURE_COUNT = 32;
+export const DEFAULT_FEDERATED_MIN_SAMPLES = 5;
+
+export const DEFAULT_PLAYBACK_ML_SETTINGS: PlaybackMlSettings = {
+  smartShuffle: true,
+  smartSuggestions: true,
+  autoSkipHighRisk: false,
+  autoSkipThreshold: 0.82,
+  federatedPrivacyMode: "dp_balanced",
+};
+
+export const DAYPARTS = [
+  "late_night",
+  "dawn",
+  "morning",
+  "brunch",
+  "lunch",
+  "afternoon",
+  "evening",
+  "night",
+] as const;
+export type Daypart = (typeof DAYPARTS)[number];
+
+export const SONG_ZONES: ReadonlyArray<PlaybackSongZone> = [
+  "opening",
+  "early",
+  "middle",
+  "late",
+  "ending",
+];
+
+export const AUDIO_FLOWS: ReadonlyArray<PlaybackAudioFlow> = [
+  "silent",
+  "intro",
+  "verse",
+  "chorus",
+  "climax",
+  "outro",
+  "instrumental",
+  "unknown",
+];
+
+export const PLATFORMS: ReadonlyArray<PlaybackPlatform> = ["web", "desktop", "mobile"];
+
+export const SKIP_SOURCES: ReadonlyArray<PlaybackSkipSource> = [
+  "in_app",
+  "notification",
+  "lockscreen",
+  "volume_key",
+  "media_key",
+  "other_device",
+  "auto",
+  "unknown",
+];
+
+export interface LocalTimeDecomposition {
+  readonly year: number;
+  readonly month: number;
+  readonly dayOfMonth: number;
+  readonly dayOfYear: number;
+  readonly dayOfWeek: number;
+  readonly isWeekend: boolean;
+  readonly hour: number;
+  readonly minute: number;
+  readonly hourFloat: number;
+  readonly daypart: Daypart;
+  readonly quarter: 1 | 2 | 3 | 4;
+  readonly halfYear: 1 | 2;
+  readonly yearProgress: number;
+}
+
+function civilFromDays(daysSinceEpoch: number): {
+  readonly year: number;
+  readonly month: number;
+  readonly dayOfMonth: number;
+  readonly dayOfYear: number;
+  readonly daysInYear: number;
+} {
+  const z = daysSinceEpoch + 719_468;
+  const era = Math.floor((z >= 0 ? z : z - 146_096) / 146_097);
+  const doe = z - era * 146_097;
+  const yoe = Math.floor(
+    (doe - Math.floor(doe / 1_460) + Math.floor(doe / 36_524) - Math.floor(doe / 146_096)) / 365,
+  );
+  const y = yoe + era * 400;
+  const doyMar = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doyMar + 2) / 153);
+  const dayOfMonth = doyMar - Math.floor((153 * mp + 2) / 5) + 1;
+  const month = mp < 10 ? mp + 3 : mp - 9;
+  const year = y + (month <= 2 ? 1 : 0);
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const daysInYear = isLeap ? 366 : 365;
+  const monthOffsets = isLeap
+    ? [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335]
+    : [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+  const dayOfYear = (monthOffsets[month - 1] ?? 0) + dayOfMonth;
+  return { year, month, dayOfMonth, dayOfYear, daysInYear };
+}
+
+export function classifyDaypart(hour: number): Daypart {
+  const h = ((Math.floor(hour) % 24) + 24) % 24;
+  if (h < 4) return "late_night";
+  if (h < 6) return "dawn";
+  if (h < 10) return "morning";
+  if (h < 12) return "brunch";
+  if (h < 14) return "lunch";
+  if (h < 17) return "afternoon";
+  if (h < 21) return "evening";
+  return "night";
+}
+
+export function decomposeLocalTime(timestampMs: number, tzOffsetMin = 0): LocalTimeDecomposition {
+  const safeTs = Number.isFinite(timestampMs) ? timestampMs : 0;
+  const safeOffset = Number.isFinite(tzOffsetMin)
+    ? Math.max(-840, Math.min(840, Math.round(tzOffsetMin)))
+    : 0;
+  const localMs = safeTs + safeOffset * MS_PER_MINUTE;
+  const daysSinceEpoch = Math.floor(localMs / MS_PER_DAY);
+  const msInDay = localMs - daysSinceEpoch * MS_PER_DAY;
+  const totalMinutes = Math.floor(msInDay / MS_PER_MINUTE);
+  const hour = Math.floor(totalMinutes / 60);
+  const minute = totalMinutes % 60;
+  const hourFloat = msInDay / 3_600_000;
+  const dayOfWeek = (((daysSinceEpoch + 4) % 7) + 7) % 7;
+  const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
+  const { year, month, dayOfMonth, dayOfYear, daysInYear } = civilFromDays(daysSinceEpoch);
+  const quarter = (Math.floor((month - 1) / 3) + 1) as 1 | 2 | 3 | 4;
+  const halfYear = (month <= 6 ? 1 : 2) as 1 | 2;
+  const yearProgress = Math.max(0, Math.min(0.9999, (dayOfYear - 1) / daysInYear));
+
+  return {
+    year,
+    month,
+    dayOfMonth,
+    dayOfYear,
+    dayOfWeek,
+    isWeekend,
+    hour,
+    minute,
+    hourFloat,
+    daypart: classifyDaypart(hour),
+    quarter,
+    halfYear,
+    yearProgress,
+  };
+}
+
+export function classifySongZone(positionMs: number, durationMs: number): PlaybackSongZone {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return "opening";
+  const ratio = Math.max(0, Math.min(1, positionMs / durationMs));
+  if (ratio < 0.15) return "opening";
+  if (ratio < 0.35) return "early";
+  if (ratio < 0.65) return "middle";
+  if (ratio < 0.85) return "late";
+  return "ending";
+}
+
+function normalizeLyricLine(text: string): string {
+  return text
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9\s]/g, "")
+    .replaceAll(/\s+/g, " ")
+    .trim();
+}
+
+export function inferAudioFlow(params: {
+  readonly positionMs: number;
+  readonly durationMs: number;
+  readonly lyrics?: LyricsDocument | null;
+  readonly audioEnergyRatio?: number;
+}): PlaybackAudioFlow {
+  const { positionMs, durationMs, lyrics, audioEnergyRatio } = params;
+  const safeDuration = Math.max(1, durationMs);
+  const ratio = Math.max(0, Math.min(1, positionMs / safeDuration));
+
+  if (audioEnergyRatio !== undefined && Number.isFinite(audioEnergyRatio)) {
+    if (audioEnergyRatio < 0.08) return "silent";
+    if (audioEnergyRatio >= 0.82 && ratio >= 0.3 && ratio <= 0.88) return "climax";
+  }
+
+  if (lyrics && lyrics.format !== "plain" && lyrics.lines.length >= 4) {
+    const lines = lyrics.lines;
+    const firstLineMs = lines[0]?.startMs ?? 0;
+    const lastLineMs = lines[lines.length - 1]?.startMs ?? safeDuration;
+    if (positionMs < Math.max(2_500, firstLineMs - 400)) {
+      return positionMs < 1_500 ? "silent" : "intro";
+    }
+    if (positionMs > lastLineMs + 6_000) {
+      return "outro";
+    }
+    let activeIdx = -1;
+    for (let i = 0; i < lines.length; i += 1) {
+      if ((lines[i]?.startMs ?? 0) <= positionMs) activeIdx = i;
+      else break;
+    }
+    if (activeIdx >= 0) {
+      const current = lines[activeIdx]!;
+      const next = lines[activeIdx + 1];
+      const gapBefore = activeIdx > 0 ? current.startMs - (lines[activeIdx - 1]?.startMs ?? 0) : 0;
+      const gapAfter = next ? next.startMs - current.startMs : 0;
+      const lineEnd = current.endMs > current.startMs ? current.endMs : current.startMs + 6_000;
+      if (
+        (gapAfter >= 14_000 && positionMs > lineEnd + 2_500) ||
+        (gapBefore >= 14_000 && positionMs < current.startMs + 500)
+      ) {
+        return "instrumental";
+      }
+      const norm = normalizeLyricLine(current.text);
+      if (norm.length >= 6) {
+        let repeats = 0;
+        for (const line of lines) {
+          if (normalizeLyricLine(line.text) === norm) repeats += 1;
+        }
+        if (repeats >= 2) {
+          return ratio >= 0.58 && ratio <= 0.88 ? "climax" : "chorus";
+        }
+      }
+      return ratio >= 0.65 && ratio <= 0.85 ? "climax" : "verse";
+    }
+  }
+
+  if (ratio < 0.025 && positionMs < 2_000) return "silent";
+  if (ratio < 0.14) return "intro";
+  if (ratio < 0.38) return "verse";
+  if (ratio < 0.62) return "chorus";
+  if (ratio < 0.84) return "climax";
+  return "outro";
+}
+
+export interface VolumeTraceSample {
+  readonly atMs: number;
+  readonly positionMs: number;
+  readonly volume: number;
+}
+
+export interface VolumeDynamicsSummary {
+  readonly volumeStart?: number;
+  readonly volumeEnd?: number;
+  readonly volumeDelta?: number;
+  readonly volumeFluctuation?: number;
+  readonly volumeDeltaOpening?: number;
+  readonly volumeDeltaClimax?: number;
+  readonly volumeArtifactCount: number;
+  readonly suspectedVolumeKeySkip: boolean;
+}
+
+/**
+ * Summarizes track volume trajectory while filtering Keysh / hardware volume-hold
+ * skip interference (1-2 step volume bumps within 1.5s of track end).
+ */
+export function summarizeVolumeTrace(
+  samples: ReadonlyArray<VolumeTraceSample>,
+  params: {
+    readonly trackEndedAtMs: number;
+    readonly durationMs: number;
+    readonly outcome: PlaybackOutcome;
+    readonly skipSource?: PlaybackSkipSource;
+  },
+): VolumeDynamicsSummary {
+  if (samples.length === 0) {
+    return { volumeArtifactCount: 0, suspectedVolumeKeySkip: false };
+  }
+
+  const sorted = [...samples]
+    .filter((s) => Number.isFinite(s.volume) && Number.isFinite(s.atMs))
+    .sort((a, b) => a.atMs - b.atMs);
+  if (sorted.length === 0) {
+    return { volumeArtifactCount: 0, suspectedVolumeKeySkip: false };
+  }
+
+  const isSkip = params.outcome === "skipped" || params.outcome === "switched";
+  const skipTriggerWindowMs = 1_500;
+  const filtered: Array<VolumeTraceSample> = [];
+  let artifactCount = 0;
+  let suspectedVolumeKeySkip = params.skipSource === "volume_key";
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    const sample = sorted[i]!;
+    const prev = filtered[filtered.length - 1];
+    const timeBeforeEnd = params.trackEndedAtMs - sample.atMs;
+
+    if (
+      isSkip &&
+      prev &&
+      timeBeforeEnd >= -150 &&
+      timeBeforeEnd <= skipTriggerWindowMs &&
+      Math.abs(sample.volume - prev.volume) <= 0.16 &&
+      Math.abs(sample.volume - prev.volume) >= 0.015
+    ) {
+      const next = sorted[i + 1];
+      const nextStepSmall = !next || Math.abs(next.volume - sample.volume) <= 0.12;
+      if (nextStepSmall && sorted.length - i <= 2) {
+        artifactCount += 1;
+        suspectedVolumeKeySkip = true;
+        continue;
+      }
+    }
+    filtered.push(sample);
+  }
+
+  if (filtered.length === 0) {
+    return {
+      volumeArtifactCount: artifactCount,
+      suspectedVolumeKeySkip,
+    };
+  }
+
+  const startVol = Math.max(0, Math.min(1, filtered[0]!.volume));
+  const endVol = Math.max(0, Math.min(1, filtered[filtered.length - 1]!.volume));
+  let totalFluctuation = 0;
+  let openingDelta = 0;
+  let climaxDelta = 0;
+  const safeDuration = Math.max(1, params.durationMs);
+
+  for (let i = 1; i < filtered.length; i += 1) {
+    const prev = filtered[i - 1]!;
+    const curr = filtered[i]!;
+    const step = curr.volume - prev.volume;
+    totalFluctuation += Math.abs(step);
+    const zone = classifySongZone(curr.positionMs, safeDuration);
+    if (zone === "opening" || zone === "early") openingDelta += step;
+    if (zone === "middle" || zone === "late") climaxDelta += step;
+  }
+
+  return {
+    volumeStart: Math.round(startVol * 1000) / 1000,
+    volumeEnd: Math.round(endVol * 1000) / 1000,
+    volumeDelta: Math.round((endVol - startVol) * 1000) / 1000,
+    volumeFluctuation: Math.round(totalFluctuation * 1000) / 1000,
+    volumeDeltaOpening: Math.round(openingDelta * 1000) / 1000,
+    volumeDeltaClimax: Math.round(climaxDelta * 1000) / 1000,
+    volumeArtifactCount: artifactCount,
+    suspectedVolumeKeySkip,
+  };
+}
+
+export function isManualTrigger(trigger: PlaybackTrigger): boolean {
+  return trigger === "manual_pick" || trigger === "manual_search" || trigger === "manual_replay";
+}
+
+export function isSkipOutcome(outcome: PlaybackOutcome): boolean {
+  return outcome === "skipped" || outcome === "switched";
+}
+
+interface CounterPair {
+  plays: number;
+  skips: number;
+}
+
+interface TrackStats {
+  plays: number;
+  skips: number;
+  completed: number;
+  completionSum: number;
+  manualPlays: number;
+  autoPlays: number;
+  autoSkips: number;
+  lastPlayedAtMs: number;
+  totalPlayedMs: number;
+  zoneSkips: Record<PlaybackSongZone, number>;
+  flowSkips: Record<PlaybackAudioFlow, number>;
+  skipRatioSum: number;
+  platformStats: Record<PlaybackPlatform, CounterPair>;
+  daypartStats: Record<Daypart, CounterPair>;
+  volDeltaSum: number;
+  volOpeningSum: number;
+  volClimaxSum: number;
+  volFluctSum: number;
+  volSamples: number;
+}
+
+interface EntityStats {
+  plays: number;
+  skips: number;
+  completionSum: number;
+  manualPlays: number;
+  autoPlays: number;
+  platformStats: Record<PlaybackPlatform, CounterPair>;
+  zoneSkips: Record<PlaybackSongZone, number>;
+  flowSkips: Record<PlaybackAudioFlow, number>;
+  skipRatioSum: number;
+  volDeltaSum: number;
+  volSamples: number;
+}
+
+function emptyZoneCounts(): Record<PlaybackSongZone, number> {
+  return { opening: 0, early: 0, middle: 0, late: 0, ending: 0 };
+}
+
+function emptyFlowCounts(): Record<PlaybackAudioFlow, number> {
+  return {
+    silent: 0,
+    intro: 0,
+    verse: 0,
+    chorus: 0,
+    climax: 0,
+    outro: 0,
+    instrumental: 0,
+    unknown: 0,
+  };
+}
+
+function emptyPlatformStats(): Record<PlaybackPlatform, CounterPair> {
+  return {
+    web: { plays: 0, skips: 0 },
+    desktop: { plays: 0, skips: 0 },
+    mobile: { plays: 0, skips: 0 },
+  };
+}
+
+function emptyDaypartStats(): Record<Daypart, CounterPair> {
+  return {
+    late_night: { plays: 0, skips: 0 },
+    dawn: { plays: 0, skips: 0 },
+    morning: { plays: 0, skips: 0 },
+    brunch: { plays: 0, skips: 0 },
+    lunch: { plays: 0, skips: 0 },
+    afternoon: { plays: 0, skips: 0 },
+    evening: { plays: 0, skips: 0 },
+    night: { plays: 0, skips: 0 },
+  };
+}
+
+function createTrackStats(): TrackStats {
+  return {
+    plays: 0,
+    skips: 0,
+    completed: 0,
+    completionSum: 0,
+    manualPlays: 0,
+    autoPlays: 0,
+    autoSkips: 0,
+    lastPlayedAtMs: 0,
+    totalPlayedMs: 0,
+    zoneSkips: emptyZoneCounts(),
+    flowSkips: emptyFlowCounts(),
+    skipRatioSum: 0,
+    platformStats: emptyPlatformStats(),
+    daypartStats: emptyDaypartStats(),
+    volDeltaSum: 0,
+    volOpeningSum: 0,
+    volClimaxSum: 0,
+    volFluctSum: 0,
+    volSamples: 0,
+  };
+}
+
+function createEntityStats(): EntityStats {
+  return {
+    plays: 0,
+    skips: 0,
+    completionSum: 0,
+    manualPlays: 0,
+    autoPlays: 0,
+    platformStats: emptyPlatformStats(),
+    zoneSkips: emptyZoneCounts(),
+    flowSkips: emptyFlowCounts(),
+    skipRatioSum: 0,
+    volDeltaSum: 0,
+    volSamples: 0,
+  };
+}
+
+export interface SkipModelContext {
+  readonly nowMs: number;
+  readonly tzOffsetMin: number;
+  readonly platform: PlaybackPlatform;
+  readonly sessionSkipStreak?: number;
+  readonly sessionTrackIndex?: number;
+  readonly queueLength?: number;
+  readonly previousArtist?: string | null;
+  readonly previousAlbum?: string | null;
+  readonly favoriteIds?: ReadonlySet<TrackId>;
+  readonly tasteAffinities?: ReadonlyMap<string, number>;
+}
+
+export interface SkipTrackFeatureInput {
+  readonly id: TrackId;
+  readonly title: string;
+  readonly artist: string;
+  readonly album: string;
+  readonly durationMs: number;
+  readonly isFavorite?: boolean;
+  readonly audioMuseAffinity?: number;
+}
+
+export interface TrackSkipPrediction {
+  readonly skipProbability: number;
+  readonly expectedSkipZone: PlaybackSongZone;
+  readonly expectedSkipPercent: number;
+  readonly expectedAudioFlow: PlaybackAudioFlow;
+  readonly confidence: number;
+  readonly platformSkipRate: number;
+  readonly trackPlayCount: number;
+  readonly trackSkipCount: number;
+  readonly manualPlayCount: number;
+  readonly autoPlayCount: number;
+  readonly inactivityDays: number;
+  readonly reasons: ReadonlyArray<string>;
+}
+
+export interface TrackSuggestion<T extends SkipTrackFeatureInput = SkipTrackFeatureInput> {
+  readonly track: T;
+  readonly score: number;
+  readonly suggestionScore: number;
+  readonly shuffleScore: number;
+  readonly skipProbability: number;
+  readonly confidence: number;
+  readonly tag: string;
+  readonly reasons: ReadonlyArray<string>;
+}
+
+export interface AutoSkipDecision {
+  readonly shouldAutoSkip: boolean;
+  readonly skipProbability: number;
+  readonly confidence: number;
+  readonly reason: string | null;
+}
+
+export interface BucketSkipStat {
+  readonly key: string;
+  readonly plays: number;
+  readonly skips: number;
+  readonly skipRate: number;
+}
+
+export interface SkipFrequencyReport {
+  readonly totalEvents: number;
+  readonly totalSkips: number;
+  readonly totalCompleted: number;
+  readonly totalPlaytimeMs: number;
+  readonly overallSkipRate: number;
+  readonly expectedSkipsPerTen: number;
+  readonly meanTracksBetweenSkips: number;
+  readonly currentContextSkipRate: number;
+  readonly expectedSkipZone: PlaybackSongZone;
+  readonly expectedSkipPercent: number;
+  readonly byPlatform: ReadonlyArray<BucketSkipStat>;
+  readonly byDaypart: ReadonlyArray<BucketSkipStat>;
+  readonly byDayOfWeek: ReadonlyArray<BucketSkipStat>;
+  readonly byQuarter: ReadonlyArray<BucketSkipStat>;
+  readonly bySongZone: ReadonlyArray<{
+    readonly zone: PlaybackSongZone;
+    readonly skips: number;
+    readonly share: number;
+  }>;
+  readonly byAudioFlow: ReadonlyArray<{
+    readonly flow: PlaybackAudioFlow;
+    readonly skips: number;
+    readonly share: number;
+  }>;
+  readonly bySkipSource: ReadonlyArray<{
+    readonly source: PlaybackSkipSource;
+    readonly skips: number;
+    readonly share: number;
+  }>;
+  readonly manualVsAuto: {
+    readonly manualPlays: number;
+    readonly manualSkips: number;
+    readonly manualSkipRate: number;
+    readonly autoPlays: number;
+    readonly autoSkips: number;
+    readonly autoSkipRate: number;
+  };
+  readonly volumeProfile: {
+    readonly sampleCount: number;
+    readonly meanDelta: number;
+    readonly meanOpeningDelta: number;
+    readonly meanClimaxDelta: number;
+    readonly meanFluctuation: number;
+    readonly filteredArtifacts: number;
+  };
+  readonly modelAccuracy: number | null;
+  readonly brierScore: number | null;
+  readonly shuffleModelMae: number | null;
+  readonly suggestionModelAccuracy: number | null;
+  readonly federatedRound: number;
+  readonly pendingFederatedSamples: number;
+}
+
+/**
+ * Offline on-device Playback ML suite (Skip Predictor, Shuffle Ranker, Context
+ * Suggester). Per-track/artist/album priors stay local; only clipped DP deltas
+ * participate in FedAvg sync.
+ */
+export interface PlaybackMlSuite {
+  // Model 1: Skip Predictor
+  readonly weights: Float64Array;
+  readonly gradSq: Float64Array;
+  skipBias: number;
+  skipBiasGradSq: number;
+  readonly zoneSkipLogits: Float64Array;
+  readonly flowSkipLogits: Float64Array;
+
+  // Model 2: Smart Shuffle Ranker
+  readonly shuffleWeights: Float64Array;
+  readonly shuffleGradSq: Float64Array;
+  shuffleBias: number;
+  shuffleBiasGradSq: number;
+
+  // Model 3: Context Suggester
+  readonly suggestionWeights: Float64Array;
+  readonly suggestionGradSq: Float64Array;
+  suggestionBias: number;
+  suggestionBiasGradSq: number;
+
+  // Federated Learning (FedProx anchor + round state)
+  federatedRound: number;
+  pendingFederatedSamples: number;
+  federatedAnchor: FederatedModelWeights;
+
+  // Strictly local-only personalization priors & counters (never uploaded)
+  totalEvents: number;
+  totalSkips: number;
+  totalCompleted: number;
+  totalPlaytimeMs: number;
+  manualPlays: number;
+  manualSkips: number;
+  autoPlays: number;
+  autoSkips: number;
+  readonly globalZoneSkips: Record<PlaybackSongZone, number>;
+  readonly globalFlowSkips: Record<PlaybackAudioFlow, number>;
+  readonly globalSkipSourceCounts: Record<PlaybackSkipSource, number>;
+  globalSkipRatioSum: number;
+  readonly platformStats: Record<PlaybackPlatform, CounterPair>;
+  readonly daypartStats: Record<Daypart, CounterPair>;
+  readonly dayOfWeekStats: ReadonlyArray<CounterPair>;
+  readonly quarterStats: ReadonlyArray<CounterPair>;
+  readonly trackStats: Map<string, TrackStats>;
+  readonly artistStats: Map<string, EntityStats>;
+  readonly albumStats: Map<string, EntityStats>;
+  volDeltaSum: number;
+  volOpeningSum: number;
+  volClimaxSum: number;
+  volFluctSum: number;
+  volSamples: number;
+  volArtifacts: number;
+  evalCount: number;
+  evalCorrect: number;
+  evalBrierSum: number;
+  shuffleEvalCount: number;
+  shuffleMaeSum: number;
+  suggestionEvalCount: number;
+  suggestionEvalCorrect: number;
+}
+
+function sigmoid(z: number): number {
+  if (z >= 30) return 1 - 1e-13;
+  if (z <= -30) return 1e-13;
+  return 1 / (1 + Math.exp(-z));
+}
+
+function logit(p: number): number {
+  const clamped = Math.max(0.01, Math.min(0.99, p));
+  return Math.log(clamped / (1 - clamped));
+}
+
+function smoothedRate(skips: number, plays: number, prior: number, priorStrength: number): number {
+  return (skips + prior * priorStrength) / (plays + priorStrength);
+}
+
+function smoothedMean(sum: number, count: number, prior: number, priorStrength: number): number {
+  return (sum + prior * priorStrength) / (count + priorStrength);
+}
+
+function normalizeKey(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+function clampWeight(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  return Math.max(-6, Math.min(6, v));
+}
+
+function createInitialSkipWeights(): Float64Array {
+  const w = new Float64Array(SKIP_FEATURE_COUNT);
+  w[0] = 0; // kept zero; skipBias owns intercept
+  w[1] = 1.6;
+  w[2] = 1.15;
+  w[3] = 0.75;
+  w[4] = 0.9;
+  w[5] = 0.55;
+  w[6] = 0.4;
+  w[7] = -0.55;
+  w[8] = 0.25;
+  w[9] = -0.18;
+  w[10] = 0.08;
+  w[11] = -0.65;
+  w[12] = -0.45;
+  w[13] = -0.55;
+  w[14] = 0.2;
+  w[15] = 0.55;
+  w[16] = 0.06;
+  w[17] = -0.12;
+  w[18] = -0.15;
+  w[19] = -0.45;
+  w[20] = 0.08;
+  w[21] = -0.75;
+  return w;
+}
+
+function createInitialShuffleWeights(): Float64Array {
+  const w = new Float64Array(SHUFFLE_FEATURE_COUNT);
+  w.set([
+    1.25, 0.65, 0.35, 0.85, 0.75, 0.45, 0.4, 0.55, 0.35, 0.28, -0.3, -0.05, -0.22, -0.28, -0.06,
+    0.75,
+  ]);
+  return w;
+}
+
+function createInitialSuggestionWeights(): Float64Array {
+  const w = new Float64Array(SUGGESTION_FEATURE_COUNT);
+  w.set([
+    1.15, 0.6, 0.35, 0.9, 1.05, 0.95, 0.65, 0.6, 0.45, 0.32, -0.25, 0, 0.2, 0.12, -0.05, 0.95,
+  ]);
+  return w;
+}
+
+function createInitialZoneLogits(): Float64Array {
+  // Slight cold-start prior favoring opening/early skips (typical human music skip curve).
+  return new Float64Array([0.55, 0.25, 0.0, -0.2, -0.45]);
+}
+
+function createInitialFlowLogits(): Float64Array {
+  return new Float64Array([0.1, 0.45, 0.15, -0.1, -0.2, -0.25, 0.0, 0.0]);
+}
+
+export function createDefaultFederatedWeights(): FederatedModelWeights {
+  return {
+    modelVersion: FEDERATED_MODEL_VERSION,
+    skipWeights: Array.from(createInitialSkipWeights()),
+    skipBias: -0.35,
+    shuffleWeights: Array.from(createInitialShuffleWeights()),
+    shuffleBias: 0.2,
+    suggestionWeights: Array.from(createInitialSuggestionWeights()),
+    suggestionBias: -0.15,
+    zoneSkipLogits: Array.from(createInitialZoneLogits()),
+    flowSkipLogits: Array.from(createInitialFlowLogits()),
+  };
+}
+
+function cloneFederatedWeights(w: FederatedModelWeights): FederatedModelWeights {
+  return {
+    modelVersion: w.modelVersion,
+    skipWeights: [...w.skipWeights],
+    skipBias: w.skipBias,
+    shuffleWeights: [...w.shuffleWeights],
+    shuffleBias: w.shuffleBias,
+    suggestionWeights: [...w.suggestionWeights],
+    suggestionBias: w.suggestionBias,
+    zoneSkipLogits: [...w.zoneSkipLogits],
+    flowSkipLogits: [...w.flowSkipLogits],
+  };
+}
+
+export function createPlaybackMlSuite(
+  initialGlobal?: FederatedGlobalModelResponse | null,
+): PlaybackMlSuite {
+  const base =
+    initialGlobal && isCompatibleFederatedWeights(initialGlobal.weights)
+      ? cloneFederatedWeights(initialGlobal.weights)
+      : createDefaultFederatedWeights();
+
+  return {
+    weights: Float64Array.from(base.skipWeights),
+    gradSq: new Float64Array(SKIP_FEATURE_COUNT).fill(1),
+    skipBias: base.skipBias,
+    skipBiasGradSq: 1,
+    zoneSkipLogits: Float64Array.from(base.zoneSkipLogits),
+    flowSkipLogits: Float64Array.from(base.flowSkipLogits),
+
+    shuffleWeights: Float64Array.from(base.shuffleWeights),
+    shuffleGradSq: new Float64Array(SHUFFLE_FEATURE_COUNT).fill(1),
+    shuffleBias: base.shuffleBias,
+    shuffleBiasGradSq: 1,
+
+    suggestionWeights: Float64Array.from(base.suggestionWeights),
+    suggestionGradSq: new Float64Array(SUGGESTION_FEATURE_COUNT).fill(1),
+    suggestionBias: base.suggestionBias,
+    suggestionBiasGradSq: 1,
+
+    federatedRound: initialGlobal?.round ?? 0,
+    pendingFederatedSamples: 0,
+    federatedAnchor: cloneFederatedWeights(base),
+
+    totalEvents: 0,
+    totalSkips: 0,
+    totalCompleted: 0,
+    totalPlaytimeMs: 0,
+    manualPlays: 0,
+    manualSkips: 0,
+    autoPlays: 0,
+    autoSkips: 0,
+    globalZoneSkips: emptyZoneCounts(),
+    globalFlowSkips: emptyFlowCounts(),
+    globalSkipSourceCounts: {
+      none: 0,
+      in_app: 0,
+      notification: 0,
+      lockscreen: 0,
+      volume_key: 0,
+      media_key: 0,
+      other_device: 0,
+      auto: 0,
+      unknown: 0,
+    },
+    globalSkipRatioSum: 0,
+    platformStats: emptyPlatformStats(),
+    daypartStats: emptyDaypartStats(),
+    dayOfWeekStats: Array.from({ length: 7 }, () => ({ plays: 0, skips: 0 })),
+    quarterStats: Array.from({ length: 4 }, () => ({ plays: 0, skips: 0 })),
+    trackStats: new Map(),
+    artistStats: new Map(),
+    albumStats: new Map(),
+    volDeltaSum: 0,
+    volOpeningSum: 0,
+    volClimaxSum: 0,
+    volFluctSum: 0,
+    volSamples: 0,
+    volArtifacts: 0,
+    evalCount: 0,
+    evalCorrect: 0,
+    evalBrierSum: 0,
+    shuffleEvalCount: 0,
+    shuffleMaeSum: 0,
+    suggestionEvalCount: 0,
+    suggestionEvalCorrect: 0,
+  };
+}
+
+export function isCompatibleFederatedWeights(w: FederatedModelWeights | null | undefined): boolean {
+  if (!w || w.modelVersion !== FEDERATED_MODEL_VERSION) return false;
+  return (
+    w.skipWeights.length === SKIP_FEATURE_COUNT &&
+    w.shuffleWeights.length === SHUFFLE_FEATURE_COUNT &&
+    w.suggestionWeights.length === SUGGESTION_FEATURE_COUNT &&
+    w.zoneSkipLogits.length === SONG_ZONES.length &&
+    w.flowSkipLogits.length === AUDIO_FLOWS.length &&
+    Number.isFinite(w.skipBias) &&
+    Number.isFinite(w.shuffleBias) &&
+    Number.isFinite(w.suggestionBias) &&
+    w.skipWeights.every(Number.isFinite) &&
+    w.shuffleWeights.every(Number.isFinite) &&
+    w.suggestionWeights.every(Number.isFinite) &&
+    w.zoneSkipLogits.every(Number.isFinite) &&
+    w.flowSkipLogits.every(Number.isFinite)
+  );
+}
+
+interface RawFeatureInput {
+  readonly trackKey: string;
+  readonly artistKey: string;
+  readonly albumKey: string;
+  readonly durationMs: number;
+  readonly timestampMs: number;
+  readonly tzOffsetMin: number;
+  readonly platform: PlaybackPlatform;
+  readonly sessionSkipStreak: number;
+  readonly sessionTrackIndex: number;
+  readonly queueLength: number;
+  readonly inactivityGapMs: number;
+  readonly sameArtist: boolean;
+  readonly sameAlbum: boolean;
+  readonly isFavorite: boolean;
+  readonly audioMuseAffinity: number;
+  readonly volumeDelta?: number | undefined;
+  readonly volumeDeltaOpening?: number | undefined;
+  readonly volumeDeltaClimax?: number | undefined;
+  readonly volumeFluctuation?: number | undefined;
+}
+
+function buildSkipFeatureVector(model: PlaybackMlSuite, input: RawFeatureInput): Float64Array {
+  const x = new Float64Array(SKIP_FEATURE_COUNT);
+  const time = decomposeLocalTime(input.timestampMs, input.tzOffsetMin);
+
+  const globalPrior = smoothedRate(model.totalSkips, model.totalEvents, 0.28, 6);
+  const platformCounter = model.platformStats[input.platform];
+  const platformPrior = smoothedRate(platformCounter.skips, platformCounter.plays, globalPrior, 4);
+  const daypartCounter = model.daypartStats[time.daypart];
+  const daypartPrior = smoothedRate(daypartCounter.skips, daypartCounter.plays, globalPrior, 4);
+
+  const ts = model.trackStats.get(input.trackKey);
+  const as = model.artistStats.get(input.artistKey);
+  const als = model.albumStats.get(input.albumKey);
+
+  const trackRate = ts ? smoothedRate(ts.skips, ts.plays, globalPrior, 3) : globalPrior;
+  const trackPlatCounter = ts?.platformStats[input.platform];
+  const trackPlatRate = trackPlatCounter
+    ? smoothedRate(trackPlatCounter.skips, trackPlatCounter.plays, platformPrior, 2)
+    : platformPrior;
+  const trackDaypartCounter = ts?.daypartStats[time.daypart];
+  const trackDaypartRate = trackDaypartCounter
+    ? smoothedRate(trackDaypartCounter.skips, trackDaypartCounter.plays, daypartPrior, 2)
+    : daypartPrior;
+
+  const artistRate = as ? smoothedRate(as.skips, as.plays, globalPrior, 4) : globalPrior;
+  const artistPlatCounter = as?.platformStats[input.platform];
+  const artistPlatRate = artistPlatCounter
+    ? smoothedRate(artistPlatCounter.skips, artistPlatCounter.plays, platformPrior, 3)
+    : platformPrior;
+  const albumRate = als ? smoothedRate(als.skips, als.plays, globalPrior, 4) : globalPrior;
+
+  const manualRecurrence = ts ? Math.min(1, Math.log1p(ts.manualPlays) / Math.log(12)) : 0;
+  const autoSkipDelta = ts && ts.autoPlays > 0 ? ts.autoSkips / ts.autoPlays - globalPrior : 0;
+  const dormancyLog = Math.min(
+    1,
+    Math.log1p(Math.max(0, input.inactivityGapMs) / MS_PER_DAY) / Math.log(91),
+  );
+  const queueSizeLog = Math.min(1, Math.log1p(Math.max(0, input.queueLength)) / Math.log(200));
+
+  const volDelta =
+    input.volumeDelta ?? (ts && ts.volSamples > 0 ? ts.volDeltaSum / ts.volSamples : 0);
+  const volOpening =
+    input.volumeDeltaOpening ?? (ts && ts.volSamples > 0 ? ts.volOpeningSum / ts.volSamples : 0);
+  const volClimax =
+    input.volumeDeltaClimax ?? (ts && ts.volSamples > 0 ? ts.volClimaxSum / ts.volSamples : 0);
+  const volFluct =
+    input.volumeFluctuation ?? (ts && ts.volSamples > 0 ? ts.volFluctSum / ts.volSamples : 0);
+
+  x[0] = 0; // bias lives in skipBias
+  x[1] = logit(trackRate) - logit(globalPrior);
+  x[2] = logit(trackPlatRate) - logit(platformPrior);
+  x[3] = logit(trackDaypartRate) - logit(daypartPrior);
+  x[4] = logit(artistRate) - logit(globalPrior);
+  x[5] = logit(artistPlatRate) - logit(platformPrior);
+  x[6] = logit(albumRate) - logit(globalPrior);
+  x[7] = manualRecurrence;
+  x[8] = Math.max(-1, Math.min(1, autoSkipDelta));
+  x[9] = dormancyLog;
+  x[10] = queueSizeLog;
+  x[11] = Math.max(-1, Math.min(1, volDelta * 2.5));
+  x[12] = Math.max(-1, Math.min(1, volOpening * 2.5));
+  x[13] = Math.max(-1, Math.min(1, volClimax * 2.5));
+  x[14] = Math.min(1, Math.max(0, volFluct * 2));
+  x[15] = Math.min(1, Math.max(0, input.sessionSkipStreak) / 5);
+  x[16] = Math.min(1, Math.max(0, input.sessionTrackIndex) / 25);
+  x[17] = input.sameArtist ? 1 : 0;
+  x[18] = input.sameAlbum ? 1 : 0;
+  x[19] = input.isFavorite ? 1 : 0;
+  x[20] = Math.min(1, Math.log1p(Math.max(0, input.durationMs) / 60_000) / Math.log(12));
+  x[21] = Math.max(-1, Math.min(1, input.audioMuseAffinity));
+
+  const platIdx = PLATFORMS.indexOf(input.platform);
+  if (platIdx >= 0) x[22 + platIdx] = 1;
+
+  const daypartIdx = DAYPARTS.indexOf(time.daypart);
+  if (daypartIdx >= 0) x[25 + daypartIdx] = 1;
+
+  const hourAngle = (time.hourFloat / 24) * TWO_PI;
+  x[33] = Math.sin(hourAngle);
+  x[34] = Math.cos(hourAngle);
+  const dowAngle = (time.dayOfWeek / 7) * TWO_PI;
+  x[35] = Math.sin(dowAngle);
+  x[36] = Math.cos(dowAngle);
+  x[37] = time.isWeekend ? 1 : 0;
+  const domAngle = ((time.dayOfMonth - 1) / 31) * TWO_PI;
+  x[38] = Math.sin(domAngle);
+  x[39] = Math.cos(domAngle);
+  x[40 + (time.quarter - 1)] = 1;
+  x[44] = time.halfYear === 1 ? 1 : -1;
+  const yearAngle = time.yearProgress * TWO_PI;
+  x[45] = Math.sin(yearAngle);
+  x[46] = Math.cos(yearAngle);
+  x[47] = ts ? Math.min(1, Math.log1p(ts.plays) / Math.log(30)) : 0;
+
+  return x;
+}
+
+function buildContextAffinityVector(model: PlaybackMlSuite, input: RawFeatureInput): Float64Array {
+  const x = new Float64Array(SHUFFLE_FEATURE_COUNT);
+  const time = decomposeLocalTime(input.timestampMs, input.tzOffsetMin);
+
+  const globalCompletion = smoothedMean(model.totalCompleted, model.totalEvents, 0.72, 6);
+  const ts = model.trackStats.get(input.trackKey);
+  const as = model.artistStats.get(input.artistKey);
+  const als = model.albumStats.get(input.albumKey);
+
+  const trackCompletion = ts
+    ? smoothedMean(ts.completionSum, ts.plays, globalCompletion, 3)
+    : globalCompletion;
+  const artistCompletion = as
+    ? smoothedMean(as.completionSum, as.plays, globalCompletion, 4)
+    : globalCompletion;
+  const albumCompletion = als
+    ? smoothedMean(als.completionSum, als.plays, globalCompletion, 4)
+    : globalCompletion;
+
+  const trackPlat = ts?.platformStats[input.platform];
+  const trackPlatKeep = trackPlat
+    ? 1 - smoothedRate(trackPlat.skips, trackPlat.plays, 1 - globalCompletion, 2)
+    : globalCompletion;
+  const trackDp = ts?.daypartStats[time.daypart];
+  const trackDpKeep = trackDp
+    ? 1 - smoothedRate(trackDp.skips, trackDp.plays, 1 - globalCompletion, 2)
+    : globalCompletion;
+
+  const manualAffinity = ts ? Math.min(1, Math.log1p(ts.manualPlays) / Math.log(10)) : 0;
+  const dormancyLog = Math.min(
+    1,
+    Math.log1p(Math.max(0, input.inactivityGapMs) / MS_PER_DAY) / Math.log(91),
+  );
+  const volDelta =
+    input.volumeDelta ?? (ts && ts.volSamples > 0 ? ts.volDeltaSum / ts.volSamples : 0);
+  const volClimax =
+    input.volumeDeltaClimax ?? (ts && ts.volSamples > 0 ? ts.volClimaxSum / ts.volSamples : 0);
+
+  x[0] = trackCompletion - 0.5;
+  x[1] = artistCompletion - 0.5;
+  x[2] = albumCompletion - 0.5;
+  x[3] = trackPlatKeep - 0.5;
+  x[4] = trackDpKeep - 0.5;
+  x[5] = manualAffinity;
+  x[6] = input.isFavorite ? 1 : 0;
+  x[7] = Math.max(-1, Math.min(1, volDelta * 2.5));
+  x[8] = Math.max(-1, Math.min(1, volClimax * 2.5));
+  x[9] = dormancyLog;
+  x[10] = Math.min(1, Math.max(0, input.sessionSkipStreak) / 5);
+  x[11] = Math.min(1, Math.max(0, input.sessionTrackIndex) / 25);
+  x[12] = input.sameArtist ? 1 : 0;
+  x[13] = input.sameAlbum ? 1 : 0;
+  x[14] = Math.min(1, Math.log1p(Math.max(0, input.durationMs) / 60_000) / Math.log(12));
+  x[15] = Math.max(-1, Math.min(1, input.audioMuseAffinity));
+
+  const platIdx = PLATFORMS.indexOf(input.platform);
+  if (platIdx >= 0) x[16 + platIdx] = 1;
+
+  const dpIdx = DAYPARTS.indexOf(time.daypart);
+  if (dpIdx >= 0) x[19 + dpIdx] = 1;
+
+  x[27] = time.isWeekend ? 1 : 0;
+  const hourAngle = (time.hourFloat / 24) * TWO_PI;
+  x[28] = Math.sin(hourAngle);
+  x[29] = Math.cos(hourAngle);
+  const yearAngle = time.yearProgress * TWO_PI;
+  x[30] = Math.sin(yearAngle);
+  x[31] = Math.cos(yearAngle);
+
+  return x;
+}
+
+function dot(weights: Float64Array, features: Float64Array): number {
+  let sum = 0;
+  for (let i = 0; i < weights.length; i += 1) {
+    sum += weights[i]! * features[i]!;
+  }
+  return sum;
+}
+
+function updateAdaGradFedProx(params: {
+  readonly weights: Float64Array;
+  readonly gradSq: Float64Array;
+  readonly anchor: ReadonlyArray<number>;
+  readonly features: Float64Array;
+  readonly error: number;
+  readonly sampleWeight: number;
+  readonly lr: number;
+  readonly l2: number;
+  readonly fedProxMu: number;
+}): void {
+  const { weights, gradSq, anchor, features, error, sampleWeight, lr, l2, fedProxMu } = params;
+  for (let i = 0; i < weights.length; i += 1) {
+    const xi = features[i]!;
+    if (xi === 0 && fedProxMu === 0) continue;
+    const wi = weights[i]!;
+    const anchorW = anchor[i] ?? 0;
+    const g = error * xi * sampleWeight + l2 * wi + fedProxMu * (wi - anchorW);
+    gradSq[i] = gradSq[i]! + g * g;
+    weights[i] = clampWeight(wi - (lr / Math.sqrt(gradSq[i]! + 1e-8)) * g);
+  }
+}
+
+function updateSoftmaxHead(logits: Float64Array, targetIndex: number, lr: number): void {
+  if (targetIndex < 0 || targetIndex >= logits.length) return;
+  let maxLogit = -Infinity;
+  for (let i = 0; i < logits.length; i += 1) {
+    if (logits[i]! > maxLogit) maxLogit = logits[i]!;
+  }
+  let sumExp = 0;
+  const probs = new Float64Array(logits.length);
+  for (let i = 0; i < logits.length; i += 1) {
+    const e = Math.exp(logits[i]! - maxLogit);
+    probs[i] = e;
+    sumExp += e;
+  }
+  for (let i = 0; i < logits.length; i += 1) {
+    const target = i === targetIndex ? 1 : 0;
+    const grad = probs[i]! / Math.max(1e-9, sumExp) - target + 0.01 * logits[i]!;
+    logits[i] = clampWeight(logits[i]! - lr * grad);
+  }
+}
+
+/**
+ * Online on-device training step across all 3 models (Skip Predictor, Shuffle Ranker,
+ * Context Suggester) plus local-only priors. Runs 100% offline inside the app.
+ */
+export function observePlaybackTelemetry(
+  model: PlaybackMlSuite,
+  event: PlaybackTelemetryEvent,
+  options?: {
+    readonly isFavorite?: boolean;
+    readonly previousArtist?: string | null;
+    readonly previousAlbum?: string | null;
+  },
+): void {
+  const trackKey = String(event.trackId);
+  const artistKey = normalizeKey(event.artist || "unknown");
+  const albumKey = normalizeKey(`${event.artist || "unknown"}\0${event.album || "unknown"}`);
+  const prevArtist = options?.previousArtist ? normalizeKey(options.previousArtist) : null;
+  const prevAlbum = options?.previousAlbum ? normalizeKey(options.previousAlbum) : null;
+  const time = decomposeLocalTime(event.endedAtMs, event.tzOffsetMin);
+
+  const featureInput: RawFeatureInput = {
+    trackKey,
+    artistKey,
+    albumKey,
+    durationMs: event.durationMs,
+    timestampMs: event.endedAtMs,
+    tzOffsetMin: event.tzOffsetMin,
+    platform: event.platform,
+    sessionSkipStreak: event.sessionSkipStreak,
+    sessionTrackIndex: event.sessionTrackIndex,
+    queueLength: event.queueLength,
+    inactivityGapMs: event.inactivityGapMs,
+    sameArtist: prevArtist !== null && prevArtist === artistKey,
+    sameAlbum: prevAlbum !== null && prevAlbum === albumKey,
+    isFavorite: options?.isFavorite ?? false,
+    audioMuseAffinity: event.audioMuseAffinity ?? 0,
+    volumeDelta: event.volumeDelta,
+    volumeDeltaOpening: event.volumeDeltaOpening,
+    volumeDeltaClimax: event.volumeDeltaClimax,
+    volumeFluctuation: event.volumeFluctuation,
+  };
+
+  const xSkip = buildSkipFeatureVector(model, featureInput);
+  const xContext = buildContextAffinityVector(model, featureInput);
+  const predSkip = sigmoid(dot(model.weights, xSkip) + model.skipBias);
+  const predShuffle = sigmoid(dot(model.shuffleWeights, xContext) + model.shuffleBias);
+  const predSuggest = sigmoid(dot(model.suggestionWeights, xContext) + model.suggestionBias);
+
+  const skipped = isSkipOutcome(event.outcome);
+  const completed = event.outcome === "completed";
+  const manual = isManualTrigger(event.playTrigger);
+  const clampedCompletion = Math.max(0, Math.min(1, event.completionRatio));
+
+  // Don't double-train skip classifier on system auto-skips (prevents self-reinforcing loops).
+  const isAutoSystemSkip = skipped && event.skipSource === "auto";
+  const fedProxMu = model.federatedRound > 0 ? 0.015 : 0.002;
+
+  // 1. Train Skip Predictor (binary skip classification)
+  if ((skipped || completed) && !isAutoSystemSkip) {
+    const ySkip = skipped ? 1 : 0;
+    if (model.totalEvents >= 3) {
+      model.evalCount += 1;
+      if ((predSkip >= 0.5 ? 1 : 0) === ySkip) model.evalCorrect += 1;
+      model.evalBrierSum += (predSkip - ySkip) ** 2;
+    }
+
+    const skipWeight = skipped && event.completionRatio < 0.25 ? 1.2 : 1.0;
+    const errSkip = predSkip - ySkip;
+    updateAdaGradFedProx({
+      weights: model.weights,
+      gradSq: model.gradSq,
+      anchor: model.federatedAnchor.skipWeights,
+      features: xSkip,
+      error: errSkip,
+      sampleWeight: skipWeight,
+      lr: 0.24,
+      l2: 0.003,
+      fedProxMu,
+    });
+    const biasG =
+      errSkip * skipWeight + fedProxMu * (model.skipBias - model.federatedAnchor.skipBias);
+    model.skipBiasGradSq += biasG * biasG;
+    model.skipBias = clampWeight(
+      model.skipBias - (0.24 / Math.sqrt(model.skipBiasGradSq + 1e-8)) * biasG,
+    );
+
+    if (skipped) {
+      updateSoftmaxHead(model.zoneSkipLogits, SONG_ZONES.indexOf(event.songZone), 0.12);
+      updateSoftmaxHead(model.flowSkipLogits, AUDIO_FLOWS.indexOf(event.audioFlow), 0.12);
+    }
+  }
+
+  // 2. Train Shuffle Ranker (expected listen quality / completion)
+  if (!isAutoSystemSkip) {
+    const volBonus =
+      event.volumeDelta !== undefined && event.volumeDelta > 0.03
+        ? Math.min(0.14, event.volumeDelta * 0.7)
+        : 0;
+    const manualBonus = manual && !skipped ? 0.1 : 0;
+    const yQuality = Math.max(
+      0,
+      Math.min(1, clampedCompletion * 0.8 + volBonus + manualBonus - (skipped ? 0.18 : 0)),
+    );
+    if (model.totalEvents >= 3) {
+      model.shuffleEvalCount += 1;
+      model.shuffleMaeSum += Math.abs(predShuffle - yQuality);
+    }
+    const errShuffle = predShuffle - yQuality;
+    updateAdaGradFedProx({
+      weights: model.shuffleWeights,
+      gradSq: model.shuffleGradSq,
+      anchor: model.federatedAnchor.shuffleWeights,
+      features: xContext,
+      error: errShuffle,
+      sampleWeight: 1.0,
+      lr: 0.2,
+      l2: 0.003,
+      fedProxMu,
+    });
+    const sBiasG = errShuffle + fedProxMu * (model.shuffleBias - model.federatedAnchor.shuffleBias);
+    model.shuffleBiasGradSq += sBiasG * sBiasG;
+    model.shuffleBias = clampWeight(
+      model.shuffleBias - (0.2 / Math.sqrt(model.shuffleBiasGradSq + 1e-8)) * sBiasG,
+    );
+
+    // 3. Train Context Suggester (strong positive intent vs rejection)
+    const ySuggest =
+      manual && !skipped
+        ? 1.0
+        : completed
+          ? event.volumeDelta !== undefined && event.volumeDelta > 0.04
+            ? 0.94
+            : 0.84
+          : skipped
+            ? clampedCompletion < 0.2
+              ? 0.02
+              : 0.12
+            : 0.45;
+    if (model.totalEvents >= 3 && (ySuggest >= 0.75 || ySuggest <= 0.2)) {
+      model.suggestionEvalCount += 1;
+      const expectedPos = ySuggest >= 0.5 ? 1 : 0;
+      if ((predSuggest >= 0.5 ? 1 : 0) === expectedPos) model.suggestionEvalCorrect += 1;
+    }
+    const errSuggest = predSuggest - ySuggest;
+    updateAdaGradFedProx({
+      weights: model.suggestionWeights,
+      gradSq: model.suggestionGradSq,
+      anchor: model.federatedAnchor.suggestionWeights,
+      features: xContext,
+      error: errSuggest,
+      sampleWeight: manual ? 1.25 : 1.0,
+      lr: 0.22,
+      l2: 0.003,
+      fedProxMu,
+    });
+    const sugBiasG =
+      errSuggest * (manual ? 1.25 : 1.0) +
+      fedProxMu * (model.suggestionBias - model.federatedAnchor.suggestionBias);
+    model.suggestionBiasGradSq += sugBiasG * sugBiasG;
+    model.suggestionBias = clampWeight(
+      model.suggestionBias - (0.22 / Math.sqrt(model.suggestionBiasGradSq + 1e-8)) * sugBiasG,
+    );
+
+    model.pendingFederatedSamples += 1;
+  }
+
+  // Update strictly local-only priors & analytics counters
+  model.totalEvents += 1;
+  if (skipped) model.totalSkips += 1;
+  if (completed) model.totalCompleted += 1;
+  model.totalPlaytimeMs += Math.max(0, event.playedMs);
+  if (manual) {
+    model.manualPlays += 1;
+    if (skipped) model.manualSkips += 1;
+  } else {
+    model.autoPlays += 1;
+    if (skipped) model.autoSkips += 1;
+  }
+
+  model.platformStats[event.platform].plays += 1;
+  if (skipped) model.platformStats[event.platform].skips += 1;
+
+  model.daypartStats[time.daypart].plays += 1;
+  if (skipped) model.daypartStats[time.daypart].skips += 1;
+
+  const dowBucket = model.dayOfWeekStats[time.dayOfWeek];
+  if (dowBucket) {
+    dowBucket.plays += 1;
+    if (skipped) dowBucket.skips += 1;
+  }
+  const qBucket = model.quarterStats[time.quarter - 1];
+  if (qBucket) {
+    qBucket.plays += 1;
+    if (skipped) qBucket.skips += 1;
+  }
+
+  if (skipped) {
+    model.globalZoneSkips[event.songZone] += 1;
+    model.globalFlowSkips[event.audioFlow] += 1;
+    model.globalSkipSourceCounts[event.skipSource] += 1;
+    model.globalSkipRatioSum += clampedCompletion;
+  }
+
+  model.volArtifacts += Math.max(0, event.volumeArtifactCount);
+  if (event.volumeDelta !== undefined && Number.isFinite(event.volumeDelta)) {
+    model.volSamples += 1;
+    model.volDeltaSum += event.volumeDelta;
+    model.volOpeningSum += event.volumeDeltaOpening ?? 0;
+    model.volClimaxSum += event.volumeDeltaClimax ?? 0;
+    model.volFluctSum += event.volumeFluctuation ?? 0;
+  }
+
+  let ts = model.trackStats.get(trackKey);
+  if (!ts) {
+    ts = createTrackStats();
+    model.trackStats.set(trackKey, ts);
+  }
+  ts.plays += 1;
+  ts.completionSum += clampedCompletion;
+  if (skipped) {
+    ts.skips += 1;
+    ts.zoneSkips[event.songZone] += 1;
+    ts.flowSkips[event.audioFlow] += 1;
+    ts.skipRatioSum += clampedCompletion;
+  }
+  if (completed) ts.completed += 1;
+  if (manual) ts.manualPlays += 1;
+  else {
+    ts.autoPlays += 1;
+    if (skipped) ts.autoSkips += 1;
+  }
+  ts.lastPlayedAtMs = Math.max(ts.lastPlayedAtMs, event.endedAtMs);
+  ts.totalPlayedMs += Math.max(0, event.playedMs);
+  ts.platformStats[event.platform].plays += 1;
+  if (skipped) ts.platformStats[event.platform].skips += 1;
+  ts.daypartStats[time.daypart].plays += 1;
+  if (skipped) ts.daypartStats[time.daypart].skips += 1;
+  if (event.volumeDelta !== undefined && Number.isFinite(event.volumeDelta)) {
+    ts.volSamples += 1;
+    ts.volDeltaSum += event.volumeDelta;
+    ts.volOpeningSum += event.volumeDeltaOpening ?? 0;
+    ts.volClimaxSum += event.volumeDeltaClimax ?? 0;
+    ts.volFluctSum += event.volumeFluctuation ?? 0;
+  }
+
+  const updateEntity = (map: Map<string, EntityStats>, key: string) => {
+    let es = map.get(key);
+    if (!es) {
+      es = createEntityStats();
+      map.set(key, es);
+    }
+    es.plays += 1;
+    es.completionSum += clampedCompletion;
+    if (skipped) {
+      es.skips += 1;
+      es.zoneSkips[event.songZone] += 1;
+      es.flowSkips[event.audioFlow] += 1;
+      es.skipRatioSum += clampedCompletion;
+    }
+    if (manual) es.manualPlays += 1;
+    else es.autoPlays += 1;
+    es.platformStats[event.platform].plays += 1;
+    if (skipped) es.platformStats[event.platform].skips += 1;
+    if (event.volumeDelta !== undefined && Number.isFinite(event.volumeDelta)) {
+      es.volSamples += 1;
+      es.volDeltaSum += event.volumeDelta;
+    }
+  };
+
+  updateEntity(model.artistStats, artistKey);
+  updateEntity(model.albumStats, albumKey);
+}
+
+export function fitPlaybackMlSuite(
+  events: ReadonlyArray<PlaybackTelemetryEvent>,
+  options?: {
+    readonly favoriteIds?: ReadonlySet<TrackId>;
+    readonly globalModel?: FederatedGlobalModelResponse | null;
+  },
+): PlaybackMlSuite {
+  const model = createPlaybackMlSuite(options?.globalModel);
+  const sorted = [...events].sort((a, b) => a.endedAtMs - b.endedAtMs);
+  let prevArtist: string | null = null;
+  let prevAlbum: string | null = null;
+  for (const event of sorted) {
+    observePlaybackTelemetry(model, event, {
+      isFavorite:
+        event.trackId !== undefined ? (options?.favoriteIds?.has(event.trackId) ?? false) : false,
+      previousArtist: prevArtist,
+      previousAlbum: prevAlbum,
+    });
+    prevArtist = event.artist;
+    prevAlbum = `${event.artist}\0${event.album}`;
+  }
+  return model;
+}
+
+function pickTopZone(
+  trackZones: Record<PlaybackSongZone, number> | undefined,
+  artistZones: Record<PlaybackSongZone, number> | undefined,
+  globalZones: Record<PlaybackSongZone, number>,
+  federatedLogits: Float64Array,
+): PlaybackSongZone {
+  let bestZone: PlaybackSongZone = "opening";
+  let bestScore = -1;
+  for (let i = 0; i < SONG_ZONES.length; i += 1) {
+    const zone = SONG_ZONES[i]!;
+    const fedPrior = Math.exp(federatedLogits[i] ?? 0) * 0.2;
+    const score =
+      (trackZones?.[zone] ?? 0) * 3 +
+      (artistZones?.[zone] ?? 0) * 1.2 +
+      globalZones[zone] * 0.4 +
+      fedPrior;
+    if (score > bestScore) {
+      bestScore = score;
+      bestZone = zone;
+    }
+  }
+  return bestZone;
+}
+
+function pickTopFlow(
+  trackFlows: Record<PlaybackAudioFlow, number> | undefined,
+  artistFlows: Record<PlaybackAudioFlow, number> | undefined,
+  globalFlows: Record<PlaybackAudioFlow, number>,
+  federatedLogits: Float64Array,
+): PlaybackAudioFlow {
+  let bestFlow: PlaybackAudioFlow = "intro";
+  let bestScore = -1;
+  for (let i = 0; i < AUDIO_FLOWS.length; i += 1) {
+    const flow = AUDIO_FLOWS[i]!;
+    if (flow === "unknown") continue;
+    const fedPrior = Math.exp(federatedLogits[i] ?? 0) * 0.2;
+    const score =
+      (trackFlows?.[flow] ?? 0) * 3 +
+      (artistFlows?.[flow] ?? 0) * 1.2 +
+      globalFlows[flow] * 0.4 +
+      fedPrior;
+    if (score > bestScore) {
+      bestScore = score;
+      bestFlow = flow;
+    }
+  }
+  return bestFlow;
+}
+
+export function predictTrackSkip(
+  model: PlaybackMlSuite,
+  track: SkipTrackFeatureInput,
+  context: SkipModelContext,
+): TrackSkipPrediction {
+  const trackKey = String(track.id);
+  const artistKey = normalizeKey(track.artist || "unknown");
+  const albumKey = normalizeKey(`${track.artist || "unknown"}\0${track.album || "unknown"}`);
+  const prevArtist = context.previousArtist ? normalizeKey(context.previousArtist) : null;
+  const prevAlbum = context.previousAlbum ? normalizeKey(context.previousAlbum) : null;
+  const isFavorite = track.isFavorite ?? context.favoriteIds?.has(track.id) ?? false;
+  const audioMuseAffinity = track.audioMuseAffinity ?? context.tasteAffinities?.get(trackKey) ?? 0;
+
+  const ts = model.trackStats.get(trackKey);
+  const as = model.artistStats.get(artistKey);
+  const inactivityGapMs =
+    ts && ts.lastPlayedAtMs > 0 && context.nowMs > ts.lastPlayedAtMs
+      ? context.nowMs - ts.lastPlayedAtMs
+      : 0;
+
+  const x = buildSkipFeatureVector(model, {
+    trackKey,
+    artistKey,
+    albumKey,
+    durationMs: track.durationMs,
+    timestampMs: context.nowMs,
+    tzOffsetMin: context.tzOffsetMin,
+    platform: context.platform,
+    sessionSkipStreak: context.sessionSkipStreak ?? 0,
+    sessionTrackIndex: context.sessionTrackIndex ?? 0,
+    queueLength: context.queueLength ?? 0,
+    inactivityGapMs,
+    sameArtist: prevArtist !== null && prevArtist === artistKey,
+    sameAlbum: prevAlbum !== null && prevAlbum === albumKey,
+    isFavorite,
+    audioMuseAffinity,
+  });
+
+  const skipProbability = sigmoid(dot(model.weights, x) + model.skipBias);
+  const globalPrior = smoothedRate(model.totalSkips, model.totalEvents, 0.28, 6);
+  const trackPlat = ts?.platformStats[context.platform];
+  const platformSkipRate = trackPlat
+    ? smoothedRate(trackPlat.skips, trackPlat.plays, globalPrior, 2)
+    : smoothedRate(
+        model.platformStats[context.platform].skips,
+        model.platformStats[context.platform].plays,
+        globalPrior,
+        4,
+      );
+
+  const expectedSkipZone = pickTopZone(
+    ts?.zoneSkips,
+    as?.zoneSkips,
+    model.globalZoneSkips,
+    model.zoneSkipLogits,
+  );
+  const expectedAudioFlow = pickTopFlow(
+    ts?.flowSkips,
+    as?.flowSkips,
+    model.globalFlowSkips,
+    model.flowSkipLogits,
+  );
+
+  const globalMeanSkipRatio =
+    model.totalSkips > 0 ? model.globalSkipRatioSum / model.totalSkips : 0.18;
+  const artistMeanSkipRatio = as && as.skips > 0 ? as.skipRatioSum / as.skips : globalMeanSkipRatio;
+  const expectedSkipRatio =
+    ts && ts.skips > 0
+      ? (ts.skipRatioSum + artistMeanSkipRatio * 2) / (ts.skips + 2)
+      : artistMeanSkipRatio;
+
+  const evidence =
+    (ts?.plays ?? 0) * 2 +
+    (as?.plays ?? 0) * 0.5 +
+    model.totalEvents * 0.05 +
+    (model.federatedRound > 0 ? 1.5 : 0);
+  const confidence = Math.min(1, evidence / 12);
+
+  const reasons: Array<string> = [];
+  if (ts && ts.skips >= 2 && ts.skips / Math.max(1, ts.plays) >= 0.5) {
+    reasons.push(`Skipped ${ts.skips}/${ts.plays} plays`);
+  }
+  if (trackPlat && trackPlat.plays >= 2 && trackPlat.skips / trackPlat.plays >= 0.6) {
+    reasons.push(`High skip rate on ${context.platform}`);
+  }
+  if (ts && ts.manualPlays >= 2) {
+    reasons.push(`Manually picked ${ts.manualPlays}x`);
+  }
+  if (ts && ts.volSamples >= 2 && ts.volDeltaSum / ts.volSamples >= 0.06) {
+    reasons.push("Volume usually turned up");
+  } else if (ts && ts.volSamples >= 2 && ts.volDeltaSum / ts.volSamples <= -0.06) {
+    reasons.push("Volume usually turned down");
+  }
+  if (audioMuseAffinity >= 0.5) {
+    reasons.push("Matches sonic taste");
+  }
+  if ((context.sessionSkipStreak ?? 0) >= 2) {
+    reasons.push("Active skip streak");
+  }
+
+  return {
+    skipProbability,
+    expectedSkipZone,
+    expectedSkipPercent: Math.round(Math.max(0, Math.min(1, expectedSkipRatio)) * 100),
+    expectedAudioFlow,
+    confidence,
+    platformSkipRate,
+    trackPlayCount: ts?.plays ?? 0,
+    trackSkipCount: ts?.skips ?? 0,
+    manualPlayCount: ts?.manualPlays ?? 0,
+    autoPlayCount: ts?.autoPlays ?? 0,
+    inactivityDays: Math.round((inactivityGapMs / MS_PER_DAY) * 10) / 10,
+    reasons,
+  };
+}
+
+/**
+ * Evaluates whether an auto-queued / auto-shuffled track should be auto-skipped
+ * when opt-in Auto-Skip is enabled. Never triggers on manual picks or beyond
+ * the consecutive auto-skip safety cap.
+ */
+export function evaluateAutoSkip(params: {
+  readonly model: PlaybackMlSuite;
+  readonly track: SkipTrackFeatureInput;
+  readonly context: SkipModelContext;
+  readonly trigger: PlaybackTrigger;
+  readonly settings: PlaybackMlSettings;
+  readonly consecutiveAutoSkips: number;
+}): AutoSkipDecision {
+  const pred = predictTrackSkip(params.model, params.track, params.context);
+  if (!params.settings.autoSkipHighRisk) {
+    return {
+      shouldAutoSkip: false,
+      skipProbability: pred.skipProbability,
+      confidence: pred.confidence,
+      reason: null,
+    };
+  }
+  if (isManualTrigger(params.trigger) || params.trigger === "auto_repeat") {
+    return {
+      shouldAutoSkip: false,
+      skipProbability: pred.skipProbability,
+      confidence: pred.confidence,
+      reason: null,
+    };
+  }
+  if (params.consecutiveAutoSkips >= 2) {
+    return {
+      shouldAutoSkip: false,
+      skipProbability: pred.skipProbability,
+      confidence: pred.confidence,
+      reason: null,
+    };
+  }
+  const threshold = Math.max(0.65, Math.min(0.96, params.settings.autoSkipThreshold));
+  if (pred.confidence >= 0.55 && pred.skipProbability >= threshold) {
+    return {
+      shouldAutoSkip: true,
+      skipProbability: pred.skipProbability,
+      confidence: pred.confidence,
+      reason: `Predicted ${Math.round(pred.skipProbability * 100)}% skip (${pred.expectedSkipZone})`,
+    };
+  }
+  return {
+    shouldAutoSkip: false,
+    skipProbability: pred.skipProbability,
+    confidence: pred.confidence,
+    reason: null,
+  };
+}
+
+const DAYPART_LABELS: Record<Daypart, string> = {
+  late_night: "Late night",
+  dawn: "Dawn",
+  morning: "Morning",
+  brunch: "Mid-morning",
+  lunch: "Midday",
+  afternoon: "Afternoon",
+  evening: "Evening",
+  night: "Night",
+};
+
+/**
+ * Generates contextual, explainable track suggestions 100% offline on-device
+ * using the Context Suggester + Shuffle Ranker + Skip Predictor models.
+ */
+export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
+  model: PlaybackMlSuite,
+  tracks: ReadonlyArray<T>,
+  context: SkipModelContext,
+  options?: {
+    readonly limit?: number;
+    readonly excludeTrackIds?: ReadonlySet<TrackId>;
+    readonly maxPerArtist?: number;
+  },
+): Array<TrackSuggestion<T>> {
+  const limit = Math.max(1, Math.min(50, options?.limit ?? 8));
+  const maxPerArtist = Math.max(1, options?.maxPerArtist ?? 2);
+  const time = decomposeLocalTime(context.nowMs, context.tzOffsetMin);
+  const daypartLabel = DAYPART_LABELS[time.daypart];
+
+  const scored: Array<TrackSuggestion<T>> = [];
+  for (const track of tracks) {
+    if (options?.excludeTrackIds?.has(track.id)) continue;
+    const trackKey = String(track.id);
+    const artistKey = normalizeKey(track.artist || "unknown");
+    const albumKey = normalizeKey(`${track.artist || "unknown"}\0${track.album || "unknown"}`);
+    const prevArtist = context.previousArtist ? normalizeKey(context.previousArtist) : null;
+    const prevAlbum = context.previousAlbum ? normalizeKey(context.previousAlbum) : null;
+    const isFavorite = track.isFavorite ?? context.favoriteIds?.has(track.id) ?? false;
+    const audioMuseAffinity =
+      track.audioMuseAffinity ?? context.tasteAffinities?.get(trackKey) ?? 0;
+
+    const ts = model.trackStats.get(trackKey);
+    const inactivityGapMs =
+      ts && ts.lastPlayedAtMs > 0 && context.nowMs > ts.lastPlayedAtMs
+        ? context.nowMs - ts.lastPlayedAtMs
+        : 0;
+
+    const rawInput: RawFeatureInput = {
+      trackKey,
+      artistKey,
+      albumKey,
+      durationMs: track.durationMs,
+      timestampMs: context.nowMs,
+      tzOffsetMin: context.tzOffsetMin,
+      platform: context.platform,
+      sessionSkipStreak: context.sessionSkipStreak ?? 0,
+      sessionTrackIndex: context.sessionTrackIndex ?? 0,
+      queueLength: context.queueLength ?? tracks.length,
+      inactivityGapMs,
+      sameArtist: prevArtist !== null && prevArtist === artistKey,
+      sameAlbum: prevAlbum !== null && prevAlbum === albumKey,
+      isFavorite,
+      audioMuseAffinity,
+    };
+
+    const skipPred = predictTrackSkip(model, track, context);
+    const xCtx = buildContextAffinityVector(model, rawInput);
+    const suggestionScore = sigmoid(dot(model.suggestionWeights, xCtx) + model.suggestionBias);
+    const shuffleScore = sigmoid(dot(model.shuffleWeights, xCtx) + model.shuffleBias);
+    const explorationBonus = Math.min(0.14, 0.14 / Math.sqrt(1 + (ts?.plays ?? 0)));
+    const combined =
+      suggestionScore * 0.52 +
+      shuffleScore * 0.25 +
+      (1 - skipPred.skipProbability) * 0.23 +
+      explorationBonus * 0.35 +
+      audioMuseAffinity * 0.18;
+
+    const dpStat = ts?.daypartStats[time.daypart];
+    const strongDaypartFit =
+      dpStat !== undefined && dpStat.plays >= 2 && dpStat.skips / dpStat.plays <= 0.25;
+    const reasons: Array<string> = [];
+    let tag = `${daypartLabel} fit`;
+
+    if (audioMuseAffinity >= 0.45) {
+      tag = "Matches vibe";
+      reasons.push("Matches sonic profile");
+    } else if (strongDaypartFit) {
+      tag = `${daypartLabel} fit`;
+      reasons.push(`Strong completion during ${daypartLabel.toLowerCase()}`);
+    } else if ((ts?.manualPlays ?? 0) >= 2) {
+      tag = "Frequent replay";
+      reasons.push(`Replayed manually ${ts?.manualPlays ?? 0}x`);
+    } else if (skipPred.inactivityDays >= 14 && skipPred.skipProbability < 0.35) {
+      tag = "Rediscovery";
+      reasons.push(`Unplayed for ${Math.round(skipPred.inactivityDays)}d`);
+    } else if (ts && ts.completed >= 2 && ts.skips === 0) {
+      tag = "High completion";
+      reasons.push(`Finished ${ts.completed}/${ts.plays} plays`);
+    } else if (isFavorite) {
+      tag = "Favorite pick";
+      reasons.push("Saved favorite");
+    } else if ((ts?.plays ?? 0) === 0) {
+      tag = "Fresh spin";
+      reasons.push("Exploration pick");
+    }
+
+    if (skipPred.skipProbability <= 0.2) {
+      reasons.push("Low skip risk");
+    }
+
+    scored.push({
+      track,
+      score: Math.max(0, Math.min(1, combined)),
+      suggestionScore,
+      shuffleScore,
+      skipProbability: skipPred.skipProbability,
+      confidence: skipPred.confidence,
+      tag,
+      reasons,
+    });
+  }
+
+  scored.sort((a, b) => b.score - a.score || (a.track.id < b.track.id ? -1 : 1));
+
+  // Enforce gentle artist diversity across top suggestions.
+  const picked: Array<TrackSuggestion<T>> = [];
+  const artistCounts = new Map<string, number>();
+  for (const item of scored) {
+    if (picked.length >= limit) break;
+    const ak = normalizeKey(item.track.artist || "unknown");
+    const count = artistCounts.get(ak) ?? 0;
+    if (count >= maxPerArtist) continue;
+    artistCounts.set(ak, count + 1);
+    picked.push(item);
+  }
+  return picked;
+}
+
+/**
+ * Reranks Sonic Radio / AudioMuse candidates on-device using all 3 models
+ * while preserving the seed's sonic similarity order as a prior.
+ */
+export function rerankRadioCandidates<T extends SkipTrackFeatureInput>(
+  model: PlaybackMlSuite,
+  seedTrack: SkipTrackFeatureInput,
+  candidates: ReadonlyArray<T>,
+  context: SkipModelContext,
+): Array<T> {
+  if (candidates.length <= 1) return [...candidates];
+  const scored = candidates.map((track, idx) => {
+    // Earlier AudioMuse results have higher sonic similarity.
+    const sonicPrior = Math.max(0.15, 1 - idx / Math.max(1, candidates.length));
+    const suggestions = suggestTracksForContext(
+      model,
+      [{ ...track, audioMuseAffinity: Math.max(track.audioMuseAffinity ?? 0, sonicPrior) }],
+      {
+        ...context,
+        previousArtist: seedTrack.artist,
+        previousAlbum: `${seedTrack.artist}\0${seedTrack.album}`,
+      },
+      { limit: 1 },
+    );
+    const mlScore = suggestions[0]?.score ?? 0.5;
+    return {
+      track,
+      blended: sonicPrior * 0.45 + mlScore * 0.55,
+    };
+  });
+  scored.sort((a, b) => b.blended - a.blended);
+  return scored.map((entry) => entry.track);
+}
+
+/**
+ * Scores tracks for Smart Shuffle using both the Shuffle Ranker (completion/flow +
+ * UCB exploration) and Skip Predictor (skip avoidance) models.
+ */
+export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
+  model: PlaybackMlSuite,
+  tracks: ReadonlyArray<T>,
+  context: SkipModelContext,
+): {
+  readonly skipScoreByTrackId: Map<TrackId, number>;
+  readonly shuffleScoreByTrackId: Map<TrackId, number>;
+  readonly tasteBoostByTrackId: Map<TrackId, number>;
+} {
+  const skipScoreByTrackId = new Map<TrackId, number>();
+  const shuffleScoreByTrackId = new Map<TrackId, number>();
+  const tasteBoostByTrackId = new Map<TrackId, number>();
+
+  if (
+    model.totalEvents === 0 &&
+    model.federatedRound === 0 &&
+    (!context.tasteAffinities || context.tasteAffinities.size === 0)
+  ) {
+    return { skipScoreByTrackId, shuffleScoreByTrackId, tasteBoostByTrackId };
+  }
+
+  const prevArtist = context.previousArtist ? normalizeKey(context.previousArtist) : null;
+  const prevAlbum = context.previousAlbum ? normalizeKey(context.previousAlbum) : null;
+
+  for (const track of tracks) {
+    const trackKey = String(track.id);
+    const artistKey = normalizeKey(track.artist || "unknown");
+    const albumKey = normalizeKey(`${track.artist || "unknown"}\0${track.album || "unknown"}`);
+    const isFavorite = track.isFavorite ?? context.favoriteIds?.has(track.id) ?? false;
+    const affinity = track.audioMuseAffinity ?? context.tasteAffinities?.get(trackKey) ?? 0;
+    const ts = model.trackStats.get(trackKey);
+    const inactivityGapMs =
+      ts && ts.lastPlayedAtMs > 0 && context.nowMs > ts.lastPlayedAtMs
+        ? context.nowMs - ts.lastPlayedAtMs
+        : 0;
+
+    const pred = predictTrackSkip(model, track, context);
+    skipScoreByTrackId.set(track.id, pred.skipProbability);
+
+    const xCtx = buildContextAffinityVector(model, {
+      trackKey,
+      artistKey,
+      albumKey,
+      durationMs: track.durationMs,
+      timestampMs: context.nowMs,
+      tzOffsetMin: context.tzOffsetMin,
+      platform: context.platform,
+      sessionSkipStreak: context.sessionSkipStreak ?? 0,
+      sessionTrackIndex: context.sessionTrackIndex ?? 0,
+      queueLength: context.queueLength ?? tracks.length,
+      inactivityGapMs,
+      sameArtist: prevArtist !== null && prevArtist === artistKey,
+      sameAlbum: prevAlbum !== null && prevAlbum === albumKey,
+      isFavorite,
+      audioMuseAffinity: affinity,
+    });
+
+    const expectedQuality = sigmoid(dot(model.shuffleWeights, xCtx) + model.shuffleBias);
+    const ucbExploration = Math.min(0.18, 0.18 / Math.sqrt(1 + (ts?.plays ?? 0)));
+    shuffleScoreByTrackId.set(track.id, Math.max(0, Math.min(1, expectedQuality + ucbExploration)));
+
+    const dormancyBoost =
+      (context.queueLength ?? tracks.length) >= 30 && pred.inactivityDays >= 14
+        ? Math.min(0.25, Math.log1p(pred.inactivityDays) / 16)
+        : 0;
+    const manualBoost = Math.min(0.25, Math.log1p(pred.manualPlayCount) / 8);
+    tasteBoostByTrackId.set(track.id, Math.min(1, affinity * 0.65 + dormancyBoost + manualBoost));
+  }
+
+  return { skipScoreByTrackId, shuffleScoreByTrackId, tasteBoostByTrackId };
+}
+
+const DOW_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+
+export function buildSkipFrequencyReport(
+  model: PlaybackMlSuite,
+  context: SkipModelContext,
+): SkipFrequencyReport {
+  const overallSkipRate = model.totalEvents > 0 ? model.totalSkips / model.totalEvents : 0;
+  const time = decomposeLocalTime(context.nowMs, context.tzOffsetMin);
+
+  const neutralVec = buildSkipFeatureVector(model, {
+    trackKey: "__neutral__",
+    artistKey: "__neutral__",
+    albumKey: "__neutral__",
+    durationMs: 210_000,
+    timestampMs: context.nowMs,
+    tzOffsetMin: context.tzOffsetMin,
+    platform: context.platform,
+    sessionSkipStreak: context.sessionSkipStreak ?? 0,
+    sessionTrackIndex: context.sessionTrackIndex ?? 0,
+    queueLength: context.queueLength ?? 0,
+    inactivityGapMs: 0,
+    sameArtist: false,
+    sameAlbum: false,
+    isFavorite: false,
+    audioMuseAffinity: 0,
+  });
+  const currentContextSkipRate =
+    model.totalEvents > 0 || model.federatedRound > 0
+      ? sigmoid(dot(model.weights, neutralVec) + model.skipBias)
+      : 0;
+
+  const byPlatform: Array<BucketSkipStat> = PLATFORMS.map((platform) => {
+    const c = model.platformStats[platform];
+    return {
+      key: platform,
+      plays: c.plays,
+      skips: c.skips,
+      skipRate: c.plays > 0 ? c.skips / c.plays : 0,
+    };
+  });
+
+  const byDaypart: Array<BucketSkipStat> = DAYPARTS.map((daypart) => {
+    const c = model.daypartStats[daypart];
+    return {
+      key: daypart,
+      plays: c.plays,
+      skips: c.skips,
+      skipRate: c.plays > 0 ? c.skips / c.plays : 0,
+    };
+  });
+
+  const byDayOfWeek: Array<BucketSkipStat> = model.dayOfWeekStats.map((c, idx) => ({
+    key: DOW_LABELS[idx] ?? String(idx),
+    plays: c.plays,
+    skips: c.skips,
+    skipRate: c.plays > 0 ? c.skips / c.plays : 0,
+  }));
+
+  const byQuarter: Array<BucketSkipStat> = model.quarterStats.map((c, idx) => ({
+    key: `Q${idx + 1}`,
+    plays: c.plays,
+    skips: c.skips,
+    skipRate: c.plays > 0 ? c.skips / c.plays : 0,
+  }));
+
+  const skipDenom = Math.max(1, model.totalSkips);
+  const bySongZone = SONG_ZONES.map((zone) => ({
+    zone,
+    skips: model.globalZoneSkips[zone],
+    share: model.totalSkips > 0 ? model.globalZoneSkips[zone] / skipDenom : 0,
+  }));
+
+  const byAudioFlow = AUDIO_FLOWS.filter((flow) => model.globalFlowSkips[flow] > 0).map((flow) => ({
+    flow,
+    skips: model.globalFlowSkips[flow],
+    share: model.globalFlowSkips[flow] / skipDenom,
+  }));
+
+  const bySkipSource = SKIP_SOURCES.filter((source) => model.globalSkipSourceCounts[source] > 0)
+    .map((source) => ({
+      source,
+      skips: model.globalSkipSourceCounts[source],
+      share: model.globalSkipSourceCounts[source] / skipDenom,
+    }))
+    .sort((a, b) => b.skips - a.skips);
+
+  const expectedSkipZone = pickTopZone(
+    undefined,
+    undefined,
+    model.globalZoneSkips,
+    model.zoneSkipLogits,
+  );
+  const expectedSkipPercent =
+    model.totalSkips > 0 ? Math.round((model.globalSkipRatioSum / model.totalSkips) * 100) : 0;
+
+  const effectiveRate =
+    model.totalEvents > 0 ? Math.max(0.01, (overallSkipRate + currentContextSkipRate) / 2) : 0;
+  const meanTracksBetweenSkips = effectiveRate > 0 ? Math.round((1 / effectiveRate) * 10) / 10 : 0;
+
+  return {
+    totalEvents: model.totalEvents,
+    totalSkips: model.totalSkips,
+    totalCompleted: model.totalCompleted,
+    totalPlaytimeMs: model.totalPlaytimeMs,
+    overallSkipRate,
+    expectedSkipsPerTen: Math.round(overallSkipRate * 100) / 10,
+    meanTracksBetweenSkips,
+    currentContextSkipRate:
+      model.daypartStats[time.daypart].plays > 0 || model.federatedRound > 0
+        ? currentContextSkipRate
+        : overallSkipRate,
+    expectedSkipZone,
+    expectedSkipPercent,
+    byPlatform,
+    byDaypart,
+    byDayOfWeek,
+    byQuarter,
+    bySongZone,
+    byAudioFlow,
+    bySkipSource,
+    manualVsAuto: {
+      manualPlays: model.manualPlays,
+      manualSkips: model.manualSkips,
+      manualSkipRate: model.manualPlays > 0 ? model.manualSkips / model.manualPlays : 0,
+      autoPlays: model.autoPlays,
+      autoSkips: model.autoSkips,
+      autoSkipRate: model.autoPlays > 0 ? model.autoSkips / model.autoPlays : 0,
+    },
+    volumeProfile: {
+      sampleCount: model.volSamples,
+      meanDelta: model.volSamples > 0 ? model.volDeltaSum / model.volSamples : 0,
+      meanOpeningDelta: model.volSamples > 0 ? model.volOpeningSum / model.volSamples : 0,
+      meanClimaxDelta: model.volSamples > 0 ? model.volClimaxSum / model.volSamples : 0,
+      meanFluctuation: model.volSamples > 0 ? model.volFluctSum / model.volSamples : 0,
+      filteredArtifacts: model.volArtifacts,
+    },
+    modelAccuracy: model.evalCount >= 5 ? model.evalCorrect / model.evalCount : null,
+    brierScore: model.evalCount >= 5 ? model.evalBrierSum / model.evalCount : null,
+    shuffleModelMae:
+      model.shuffleEvalCount >= 5 ? model.shuffleMaeSum / model.shuffleEvalCount : null,
+    suggestionModelAccuracy:
+      model.suggestionEvalCount >= 5
+        ? model.suggestionEvalCorrect / model.suggestionEvalCount
+        : null,
+    federatedRound: model.federatedRound,
+    pendingFederatedSamples: model.pendingFederatedSamples,
+  };
+}
+
+export function extractFederatedWeights(model: PlaybackMlSuite): FederatedModelWeights {
+  return {
+    modelVersion: FEDERATED_MODEL_VERSION,
+    skipWeights: Array.from(model.weights),
+    skipBias: model.skipBias,
+    shuffleWeights: Array.from(model.shuffleWeights),
+    shuffleBias: model.shuffleBias,
+    suggestionWeights: Array.from(model.suggestionWeights),
+    suggestionBias: model.suggestionBias,
+    zoneSkipLogits: Array.from(model.zoneSkipLogits),
+    flowSkipLogits: Array.from(model.flowSkipLogits),
+  };
+}
+
+function flattenWeights(w: FederatedModelWeights): Array<number> {
+  return [
+    ...w.skipWeights,
+    w.skipBias,
+    ...w.shuffleWeights,
+    w.shuffleBias,
+    ...w.suggestionWeights,
+    w.suggestionBias,
+    ...w.zoneSkipLogits,
+    ...w.flowSkipLogits,
+  ];
+}
+
+function unflattenWeights(flat: ReadonlyArray<number>): FederatedModelWeights {
+  let offset = 0;
+  const skipWeights = flat.slice(offset, offset + SKIP_FEATURE_COUNT);
+  offset += SKIP_FEATURE_COUNT;
+  const skipBias = flat[offset++] ?? 0;
+  const shuffleWeights = flat.slice(offset, offset + SHUFFLE_FEATURE_COUNT);
+  offset += SHUFFLE_FEATURE_COUNT;
+  const shuffleBias = flat[offset++] ?? 0;
+  const suggestionWeights = flat.slice(offset, offset + SUGGESTION_FEATURE_COUNT);
+  offset += SUGGESTION_FEATURE_COUNT;
+  const suggestionBias = flat[offset++] ?? 0;
+  const zoneSkipLogits = flat.slice(offset, offset + SONG_ZONES.length);
+  offset += SONG_ZONES.length;
+  const flowSkipLogits = flat.slice(offset, offset + AUDIO_FLOWS.length);
+  return {
+    modelVersion: FEDERATED_MODEL_VERSION,
+    skipWeights,
+    skipBias,
+    shuffleWeights,
+    shuffleBias,
+    suggestionWeights,
+    suggestionBias,
+    zoneSkipLogits,
+    flowSkipLogits,
+  };
+}
+
+function vectorL2Norm(values: ReadonlyArray<number>): number {
+  let sumSq = 0;
+  for (const v of values) sumSq += v * v;
+  return Math.sqrt(sumSq);
+}
+
+function sampleGaussian(rng: () => number): number {
+  const u1 = Math.max(1e-12, Math.min(1 - 1e-12, rng()));
+  const u2 = rng();
+  return Math.sqrt(-2 * Math.log(u1)) * Math.cos(TWO_PI * u2);
+}
+
+/**
+ * Produces a clipped, differentially-private federated weight delta from local
+ * training (returns `null` in `local_only` mode or below `minSamples`).
+ * Contains numeric deltas only: zero track IDs, timestamps, or raw logs.
+ */
+export function createFederatedModelUpdate(
+  model: PlaybackMlSuite,
+  options: {
+    readonly privacyMode: FederatedPrivacyMode;
+    readonly updateId: string;
+    readonly minSamples?: number;
+    readonly rng?: () => number;
+  },
+): FederatedModelUpdateInput | null {
+  if (options.privacyMode === "local_only") return null;
+  const minSamples = options.minSamples ?? DEFAULT_FEDERATED_MIN_SAMPLES;
+  if (model.pendingFederatedSamples < minSamples) return null;
+
+  const localFlat = flattenWeights(extractFederatedWeights(model));
+  const anchorFlat = flattenWeights(model.federatedAnchor);
+  const rawDelta = localFlat.map((v, idx) => v - (anchorFlat[idx] ?? 0));
+
+  const clipNorm = options.privacyMode === "dp_strict" ? 0.65 : 1.0;
+  const dpEpsilon = options.privacyMode === "dp_strict" ? 1.5 : 4.0;
+  const norm = vectorL2Norm(rawDelta);
+  if (norm < 1e-6) return null;
+
+  const scale = norm > clipNorm ? clipNorm / norm : 1;
+  // Calibrated Gaussian DP noise scaled by clipNorm / (epsilon * sqrt(dim)) so
+  // individual local transitions are masked while aggregate FedAvg converges cleanly.
+  const dim = Math.max(1, rawDelta.length);
+  const noiseSigma = (clipNorm * 0.25) / (dpEpsilon * Math.sqrt(dim));
+  const rng = options.rng ?? Math.random;
+
+  const privateDelta = rawDelta.map((v) => {
+    const clipped = v * scale;
+    const noisy = clipped + sampleGaussian(rng) * noiseSigma;
+    return Math.round(noisy * 1_000_000) / 1_000_000;
+  });
+
+  return {
+    updateId: options.updateId,
+    modelVersion: FEDERATED_MODEL_VERSION,
+    baseRound: model.federatedRound,
+    sampleCount: Math.max(1, Math.min(500, Math.round(model.pendingFederatedSamples))),
+    clipNorm,
+    dpEpsilon,
+    delta: unflattenWeights(privateDelta),
+  };
+}
+
+/**
+ * Server-side asynchronous Sample-Weighted FedAvg aggregator with server-enforced
+ * L2 norm capping and staleness damping for intermittently offline devices.
+ */
+export function aggregateFederatedUpdate(
+  current: FederatedGlobalModelResponse,
+  update: FederatedModelUpdateInput,
+  nowMs: number,
+): FederatedGlobalModelResponse {
+  if (
+    !isCompatibleFederatedWeights(current.weights) ||
+    !isCompatibleFederatedWeights(update.delta)
+  ) {
+    return current;
+  }
+
+  const baseFlat = flattenWeights(current.weights);
+  const deltaFlat = flattenWeights(update.delta);
+  const norm = vectorL2Norm(deltaFlat);
+  const serverMaxNorm = 1.5;
+  const normScale = norm > serverMaxNorm ? serverMaxNorm / norm : 1;
+
+  const effectiveSamples = Math.max(1, Math.min(500, update.sampleCount));
+  const roundLag = Math.max(0, current.round - update.baseRound);
+  const stalenessDamping = 1 / (1 + roundLag * 0.25);
+  const rawWeight =
+    (effectiveSamples / (current.totalSamples + effectiveSamples)) * stalenessDamping;
+  const stepAlpha = Math.max(0.05, Math.min(0.45, rawWeight));
+
+  const nextFlat = baseFlat.map((w, idx) =>
+    clampWeight(w + stepAlpha * (deltaFlat[idx] ?? 0) * normScale),
+  );
+
+  return {
+    modelVersion: FEDERATED_MODEL_VERSION,
+    round: current.round + 1,
+    totalSamples: current.totalSamples + effectiveSamples,
+    contributorUpdates: current.contributorUpdates + 1,
+    updatedAtMs: Math.round(nowMs),
+    weights: unflattenWeights(nextFlat),
+  };
+}
+
+/**
+ * Applies a newly fetched federated global model to the local on-device suite
+ * (Personalized Federated Learning / FedPer + FedProx anchor update) without
+ * overwriting strictly local per-track/artist/album priors.
+ */
+export function applyFederatedGlobalModel(
+  model: PlaybackMlSuite,
+  globalModel: FederatedGlobalModelResponse,
+  options?: {
+    readonly resetPendingSamples?: boolean;
+  },
+): boolean {
+  if (!isCompatibleFederatedWeights(globalModel.weights)) return false;
+
+  const blendRate = model.totalEvents < 12 ? 0.72 : 0.35;
+  const g = globalModel.weights;
+
+  const blendArray = (local: Float64Array, remote: ReadonlyArray<number>) => {
+    for (let i = 0; i < local.length; i += 1) {
+      local[i] = clampWeight(local[i]! * (1 - blendRate) + (remote[i] ?? 0) * blendRate);
+    }
+  };
+
+  if (globalModel.round > model.federatedRound) {
+    blendArray(model.weights, g.skipWeights);
+    model.skipBias = clampWeight(model.skipBias * (1 - blendRate) + g.skipBias * blendRate);
+    blendArray(model.shuffleWeights, g.shuffleWeights);
+    model.shuffleBias = clampWeight(
+      model.shuffleBias * (1 - blendRate) + g.shuffleBias * blendRate,
+    );
+    blendArray(model.suggestionWeights, g.suggestionWeights);
+    model.suggestionBias = clampWeight(
+      model.suggestionBias * (1 - blendRate) + g.suggestionBias * blendRate,
+    );
+    blendArray(model.zoneSkipLogits, g.zoneSkipLogits);
+    blendArray(model.flowSkipLogits, g.flowSkipLogits);
+  }
+
+  model.federatedRound = Math.max(model.federatedRound, globalModel.round);
+  model.federatedAnchor = cloneFederatedWeights(g);
+  if (options?.resetPendingSamples) {
+    model.pendingFederatedSamples = 0;
+  }
+  return true;
+}

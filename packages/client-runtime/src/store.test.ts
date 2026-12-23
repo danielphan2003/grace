@@ -2875,107 +2875,128 @@ describe("GraceClientStore", () => {
     reloaded.dispose();
   });
 
-  it("collects playback telemetry, filters Keysh volume artifacts, trains skip ML, and syncs with server", async () => {
+  it("trains skip, shuffle, and suggestion models offline and syncs only private DP federated weights", async () => {
     const storage = makeMemoryStorage();
     const audio = makeFakeAudio();
-    const uploadedBatches: Array<unknown> = [];
+    const requestedUrls: Array<string> = [];
+    const uploadedUpdates: Array<Record<string, unknown>> = [];
 
     const trackA: Track = { ...sampleTrack, id: "trk_ml_a" as TrackId, title: "Always Skipped" };
     const trackB: Track = { ...sampleTrack, id: "trk_ml_b" as TrackId, title: "Always Finished" };
+    const trackC: Track = { ...sampleTrack, id: "trk_ml_c" as TrackId, title: "Another Song" };
 
+    let globalRound = 0;
     const store = new GraceClientStore({
       storage,
       audio: audio.host,
       platform: "mobile",
       fetch: async (url, init) => {
-        if (url.includes("/api/telemetry/events") && init?.method === "POST") {
-          uploadedBatches.push(JSON.parse(String(init.body)));
-          return jsonResponse({ inserted: 2 });
-        }
-        if (url.includes("/api/telemetry/events")) {
+        requestedUrls.push(`${init?.method ?? "GET"} ${url}`);
+        if (url.includes("/api/ml/federated/update") && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          uploadedUpdates.push(body);
+          globalRound += 1;
           return jsonResponse({
-            events: [
-              {
-                eventId: "desktop_remote_1",
-                trackId: trackA.id,
-                title: trackA.title,
-                artist: trackA.artist,
-                album: trackA.album,
-                durationMs: trackA.durationMs,
-                startedAtMs: 1_780_000_000_000,
-                endedAtMs: 1_780_000_020_000,
-                tzOffsetMin: 420,
-                playedMs: 20_000,
-                endedPositionMs: 20_000,
-                completionRatio: 0.1,
-                songZone: "opening",
-                audioFlow: "intro",
-                outcome: "skipped",
-                skipSource: "media_key",
-                playTrigger: "auto_shuffle",
-                platform: "desktop",
-                queueLength: 20,
-                queueIndex: 1,
-                sessionSkipStreak: 0,
-                sessionTrackIndex: 1,
-                inactivityGapMs: 0,
-                volumeArtifactCount: 0,
-              },
-            ],
-            tasteAffinities: { [trackB.id]: 0.92 },
+            modelVersion: 2,
+            round: globalRound,
+            totalSamples: 6,
+            contributorUpdates: 1,
+            updatedAtMs: 1_780_000_100_000,
+            weights: {
+              modelVersion: 2,
+              skipWeights: Array.from({ length: 48 }, () => 0),
+              skipBias: -0.2,
+              shuffleWeights: Array.from({ length: 32 }, () => 0),
+              shuffleBias: 0.25,
+              suggestionWeights: Array.from({ length: 32 }, () => 0),
+              suggestionBias: -0.1,
+              zoneSkipLogits: [0.6, 0.2, 0, -0.2, -0.4],
+              flowSkipLogits: [0.1, 0.5, 0.1, 0, -0.1, -0.2, 0, 0],
+            },
+            accepted: true,
+          });
+        }
+        if (url.includes("/api/ml/federated/model")) {
+          return jsonResponse({
+            modelVersion: 2,
+            round: globalRound,
+            totalSamples: 0,
+            contributorUpdates: 0,
+            updatedAtMs: 1_780_000_000_000,
+            weights: {
+              modelVersion: 2,
+              skipWeights: Array.from({ length: 48 }, () => 0),
+              skipBias: -0.35,
+              shuffleWeights: Array.from({ length: 32 }, () => 0),
+              shuffleBias: 0.2,
+              suggestionWeights: Array.from({ length: 32 }, () => 0),
+              suggestionBias: -0.15,
+              zoneSkipLogits: [0.55, 0.25, 0, -0.2, -0.45],
+              flowSkipLogits: [0.1, 0.45, 0.15, -0.1, -0.2, -0.25, 0, 0],
+            },
           });
         }
         return jsonResponse({}, 404);
       },
     });
 
+    // Local-only mode must perform zero federated network requests.
     store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_ml" });
+    store.setMlSettings({ federatedPrivacyMode: "local_only" });
     store.recordVolumeSample(0.6);
-    store.playQueue([trackA, trackB], 0, "Songs", true);
 
-    // Simulate playing trackA for 15s, a Keysh-style volume bump right before notification skip.
-    audio.emitSnapshot({
-      isPlaying: true,
-      isBuffering: false,
-      positionMs: 15_000,
-      durationMs: trackA.durationMs,
-      currentIndex: 0,
-      activeTrackId: trackA.id,
-      error: null,
-    });
-    store.recordVolumeSample(0.66);
-    store.next("notification");
+    // Train offline across 6 plays/skips (including a Keysh volume-key artifact).
+    for (let i = 0; i < 3; i += 1) {
+      store.playQueue([trackA, trackB, trackC], 0, "Songs", true);
+      audio.emitSnapshot({
+        isPlaying: true,
+        isBuffering: false,
+        positionMs: 15_000,
+        durationMs: trackA.durationMs,
+        currentIndex: 0,
+        activeTrackId: trackA.id,
+        error: null,
+      });
+      if (i === 0) store.recordVolumeSample(0.66);
+      store.next("notification");
 
-    // Simulate trackB completing naturally.
-    audio.emitSnapshot({
-      isPlaying: true,
-      isBuffering: false,
-      positionMs: 195_000,
-      durationMs: trackB.durationMs,
-      currentIndex: 1,
-      activeTrackId: trackB.id,
-      error: null,
-    });
-    store.playQueue([trackA], 0, "Songs", true);
+      audio.emitSnapshot({
+        isPlaying: true,
+        isBuffering: false,
+        positionMs: 195_000,
+        durationMs: trackB.durationMs,
+        currentIndex: 1,
+        activeTrackId: trackB.id,
+        error: null,
+      });
+      store.playQueue([trackC], 0, "Songs", true);
+    }
 
-    const beforeSync = store.getSkipFrequencyReport();
-    expect(beforeSync.totalEvents).toBe(2);
-    expect(beforeSync.totalSkips).toBe(1);
-    expect(beforeSync.totalCompleted).toBe(1);
-    expect(beforeSync.byPlatform.find((p) => p.key === "mobile")?.plays).toBe(2);
-    expect(beforeSync.volumeProfile.filteredArtifacts).toBeGreaterThanOrEqual(1);
+    const localOnlyResult = await store.syncFederatedMl();
+    expect(localOnlyResult.pulled).toBe(false);
+    expect(localOnlyResult.uploaded).toBe(false);
+    expect(requestedUrls.filter((u) => u.includes("/api/ml/federated"))).toHaveLength(0);
 
-    const synced = await store.syncPlaybackTelemetry(true);
-    expect(synced).toBe(true);
-    expect(uploadedBatches.length).toBeGreaterThan(0);
-
-    const afterSync = store.getSkipFrequencyReport();
-    expect(afterSync.totalEvents).toBe(3);
-    expect(afterSync.byPlatform.find((p) => p.key === "desktop")?.skips).toBe(1);
+    const report = store.getSkipFrequencyReport();
+    expect(report.totalEvents).toBe(6);
+    expect(report.totalSkips).toBe(3);
+    expect(report.totalCompleted).toBe(3);
+    expect(report.volumeProfile.filteredArtifacts).toBeGreaterThanOrEqual(1);
 
     const predA = store.predictTrackSkip(trackA);
     const predB = store.predictTrackSkip(trackB);
     expect(predA.skipProbability).toBeGreaterThan(predB.skipProbability);
+
+    // Enable DP Balanced federated learning and sync: only DP weight deltas are sent, zero raw logs.
+    store.setMlSettings({ federatedPrivacyMode: "dp_balanced" });
+    const fedResult = await store.syncFederatedMl();
+    expect(fedResult.uploaded).toBe(true);
+    expect(fedResult.round).toBe(1);
+    expect(uploadedUpdates).toHaveLength(1);
+    expect(requestedUrls.some((u) => u.includes("/api/telemetry/events"))).toBe(false);
+    const serializedUpload = JSON.stringify(uploadedUpdates[0]);
+    expect(serializedUpload).not.toContain(trackA.id);
+    expect(serializedUpload).not.toContain(trackA.title);
 
     store.dispose();
   });

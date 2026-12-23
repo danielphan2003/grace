@@ -1,6 +1,7 @@
-import type { Track, TrackId } from "@grace/contracts";
+import type { FederatedPrivacyMode, PlaybackMlSettings, Track, TrackId } from "@grace/contracts";
 import {
   applyTieredShuffle,
+  DEFAULT_PLAYBACK_ML_SETTINGS,
   DEFAULT_SHUFFLE_CONFIG,
   DEFAULT_SHUFFLE_TIERS,
   deterministicShuffle,
@@ -21,6 +22,7 @@ export type SeekbarStylePref = "waveform" | "normal" | "standard" | "wavy" | "sl
 export const STORAGE_FAVORITE_TIMESTAMPS = "grace.favoriteTimestamps.v1";
 export const STORAGE_LYRICS_PREFS = "grace.lyricsPrefs.v1";
 export const STORAGE_SHUFFLE_CONFIG = "grace.shuffleConfig.v1";
+export const STORAGE_ML_SETTINGS = "grace.mlSettings.v1";
 export const STORAGE_ARTWORK_STYLE = "grace.player.artwork_style.v1";
 export const STORAGE_SEEKBAR_STYLE = "grace.player.seekbar_style.v1";
 export const STORAGE_TAP_ARTWORK_SEEK = "grace.player.tap_artwork_seek.v1";
@@ -285,6 +287,7 @@ export function shuffleTracksWithConfig<T extends Track>(
     readonly nowMs: number;
     readonly ignoreTiering?: boolean;
     readonly skipScoreByTrackId?: ReadonlyMap<TrackId, number>;
+    readonly shuffleScoreByTrackId?: ReadonlyMap<TrackId, number>;
     readonly tasteBoostByTrackId?: ReadonlyMap<TrackId, number>;
   },
 ): ReadonlyArray<T> {
@@ -360,4 +363,55 @@ export function writeStoredLyricsPrefs(storage: GraceStorageHost, prefs: LyricsD
   } catch {
     // Ignore storage write failures in private browsing.
   }
+}
+
+function sanitizeFederatedPrivacyMode(value: unknown): FederatedPrivacyMode {
+  if (value === "local_only" || value === "dp_strict" || value === "dp_balanced") {
+    return value;
+  }
+  return DEFAULT_PLAYBACK_ML_SETTINGS.federatedPrivacyMode;
+}
+
+export function sanitizeMlSettings(raw: unknown): PlaybackMlSettings {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return DEFAULT_PLAYBACK_ML_SETTINGS;
+  }
+  const rec = raw as Record<string, unknown>;
+  const threshold =
+    typeof rec.autoSkipThreshold === "number" && Number.isFinite(rec.autoSkipThreshold)
+      ? Math.max(0.65, Math.min(0.96, rec.autoSkipThreshold))
+      : DEFAULT_PLAYBACK_ML_SETTINGS.autoSkipThreshold;
+  return {
+    smartShuffle:
+      typeof rec.smartShuffle === "boolean"
+        ? rec.smartShuffle
+        : DEFAULT_PLAYBACK_ML_SETTINGS.smartShuffle,
+    smartSuggestions:
+      typeof rec.smartSuggestions === "boolean"
+        ? rec.smartSuggestions
+        : DEFAULT_PLAYBACK_ML_SETTINGS.smartSuggestions,
+    autoSkipHighRisk:
+      typeof rec.autoSkipHighRisk === "boolean"
+        ? rec.autoSkipHighRisk
+        : DEFAULT_PLAYBACK_ML_SETTINGS.autoSkipHighRisk,
+    autoSkipThreshold: threshold,
+    federatedPrivacyMode: sanitizeFederatedPrivacyMode(rec.federatedPrivacyMode),
+  };
+}
+
+export function readStoredMlSettings(storage: GraceStorageHost): PlaybackMlSettings {
+  return sanitizeMlSettings(readJsonFromStorage(storage, STORAGE_ML_SETTINGS));
+}
+
+export function writeStoredMlSettings(
+  storage: GraceStorageHost,
+  settings: PlaybackMlSettings,
+): PlaybackMlSettings {
+  const sanitized = sanitizeMlSettings(settings);
+  try {
+    storage.setItem(STORAGE_ML_SETTINGS, JSON.stringify(sanitized));
+  } catch {
+    // Ignore storage write failures in private browsing.
+  }
+  return sanitized;
 }

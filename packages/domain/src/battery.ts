@@ -6,7 +6,7 @@ export const WEB_DECODED_PCM_CAP_MOBILE_BYTES = 48 * 1024 * 1024;
 export const WEB_DECODED_PCM_CAP_DESKTOP_BYTES = 160 * 1024 * 1024;
 export const DEFAULT_PREFETCH_BYTE_BUDGET = 48 * 1024 * 1024;
 
-export type ClockSubscriberDemand = "none" | "mini" | "timeline" | "lyrics";
+export type ClockSubscriberDemand = "none" | "mini" | "timeline" | "lyrics-line" | "lyrics";
 
 export interface ClockWakeupInput {
   readonly isPlaying: boolean;
@@ -51,6 +51,7 @@ export const computeNextClockWakeupMs = (input: ClockWakeupInput): number | null
   const effectiveMs = Math.max(0, input.positionMs + input.lyricsOffsetMs);
   let nextBoundaryMs = Number.POSITIVE_INFINITY;
   let hasPartBoundary = false;
+  const lineOnly = input.demand === "lyrics-line";
 
   for (const line of lyrics.lines) {
     if (line.startMs > effectiveMs && line.startMs < nextBoundaryMs) {
@@ -59,7 +60,7 @@ export const computeNextClockWakeupMs = (input: ClockWakeupInput): number | null
     if (line.endMs > effectiveMs && line.endMs < nextBoundaryMs) {
       nextBoundaryMs = line.endMs;
     }
-    if (effectiveMs >= line.startMs - 250 && effectiveMs <= line.endMs + 250) {
+    if (!lineOnly && effectiveMs >= line.startMs - 250 && effectiveMs <= line.endMs + 250) {
       for (const word of line.words) {
         if (word.startMs > effectiveMs && word.startMs < nextBoundaryMs) {
           nextBoundaryMs = word.startMs;

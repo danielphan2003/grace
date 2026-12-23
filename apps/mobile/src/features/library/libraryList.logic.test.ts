@@ -305,4 +305,27 @@ describe("libraryList.logic", () => {
     });
     expect(localActions.map((a) => a.id)).toEqual(["favorite", "album", "artist"]);
   });
+
+  it("uses precomputed searchIndex for track and album filtering", () => {
+    const searchIndex = new Map<TrackId, string>([
+      ["t1" as TrackId, "zebra beta first"],
+      ["t2" as TrackId, "alpha alpha first"],
+      ["t3" as TrackId, "middle gamma second"],
+    ]);
+    expect(
+      filterAndSortTracks({
+        tracks,
+        favoriteIds: new Set(),
+        pinnedTrackIds: new Set(),
+        filter: "Songs",
+        sort: "Title",
+        query: "beta first",
+        searchIndex,
+      }).map((t) => t.id),
+    ).toEqual(["t1"]);
+
+    expect(groupAlbums(tracks, "gamma", "Title", searchIndex).map((a) => a.album)).toEqual([
+      "Second",
+    ]);
+  });
 });

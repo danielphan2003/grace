@@ -20,7 +20,12 @@ export class PlaybackClock {
   private timer: unknown;
   private snapshot: PlaybackClockSnapshot = { positionMs: 0, activeLyric: idle };
   private prevIsPlaying: boolean | null = null;
+  private prevLyricsOffsetMs: number | null = null;
   private listeners = new Map<() => void, ClockSubscriberDemand>();
+  private readonly subscriberByDemand = new Map<
+    ClockSubscriberDemand,
+    (listener: () => void) => () => void
+  >();
   private readonly read: () => Omit<ClockWakeupInput, "demand">;
 
   constructor(read: () => Omit<ClockWakeupInput, "demand">) {
@@ -29,13 +34,20 @@ export class PlaybackClock {
 
   getClockSnapshot = (): PlaybackClockSnapshot => this.snapshot;
 
-  subscribeClock = (demand: ClockSubscriberDemand) => (listener: () => void) => {
-    this.listeners.set(listener, demand);
-    this.refresh();
-    return () => {
-      this.listeners.delete(listener);
-      this.refresh();
-    };
+  subscribeClock = (demand: ClockSubscriberDemand) => {
+    let subscribe = this.subscriberByDemand.get(demand);
+    if (!subscribe) {
+      subscribe = (listener: () => void) => {
+        this.listeners.set(listener, demand);
+        this.refresh();
+        return () => {
+          this.listeners.delete(listener);
+          this.refresh();
+        };
+      };
+      this.subscriberByDemand.set(demand, subscribe);
+    }
+    return subscribe;
   };
 
   dispose = (): void => {
@@ -50,41 +62,51 @@ export class PlaybackClock {
     const levels = new Set(this.listeners.values());
     const isPlainLyrics = input.lyrics?.format === "plain";
     const hasSyncedLyrics = Boolean(input.lyrics?.lines.length) && !isPlainLyrics;
-    const demand =
+    const demand: ClockSubscriberDemand =
       levels.has("lyrics") && hasSyncedLyrics
         ? "lyrics"
-        : levels.has("timeline")
-          ? "timeline"
-          : levels.has("mini")
-            ? "mini"
-            : "none";
+        : levels.has("lyrics-line") && hasSyncedLyrics
+          ? "lyrics-line"
+          : levels.has("timeline")
+            ? "timeline"
+            : levels.has("mini")
+              ? "mini"
+              : "none";
     const { positionMs, lyrics, lyricsOffsetMs, isPlaying } = input;
     const activeLyric =
-      demand === "lyrics" && lyrics
+      (demand === "lyrics" || demand === "lyrics-line") && lyrics
         ? findActiveLyricPosition(lyrics, Math.max(0, positionMs + lyricsOffsetMs))
         : idle;
     const previous = this.snapshot;
+    const lineChanged = activeLyric.lineIndex !== previous.activeLyric.lineIndex;
     const lyricChanged =
-      activeLyric.lineIndex !== previous.activeLyric.lineIndex ||
+      lineChanged ||
       activeLyric.wordIndex !== previous.activeLyric.wordIndex ||
       activeLyric.partIndex !== previous.activeLyric.partIndex;
     const positionChanged = positionMs !== previous.positionMs;
+    const positionJumped =
+      positionMs < previous.positionMs || Math.abs(positionMs - previous.positionMs) > 600;
     const wholeSecondChanged =
       Math.floor(Math.max(0, positionMs) / 1_000) !==
         Math.floor(Math.max(0, previous.positionMs) / 1_000) ||
       (positionMs === 0 && previous.positionMs !== 0);
     const playingChanged = this.prevIsPlaying !== null && isPlaying !== this.prevIsPlaying;
+    const offsetChanged =
+      this.prevLyricsOffsetMs !== null && lyricsOffsetMs !== this.prevLyricsOffsetMs;
 
     if (positionChanged || lyricChanged) {
       this.snapshot = { positionMs, activeLyric };
     }
     this.prevIsPlaying = isPlaying;
+    this.prevLyricsOffsetMs = lyricsOffsetMs;
 
-    if (lyricChanged || wholeSecondChanged || playingChanged) {
+    if (lyricChanged || wholeSecondChanged || playingChanged || positionJumped || offsetChanged) {
       for (const [listener, listenerDemand] of this.listeners) {
         if (listenerDemand === "lyrics") {
-          if (lyricChanged || playingChanged) listener();
-        } else if (wholeSecondChanged || playingChanged) {
+          if (lyricChanged || playingChanged || positionJumped || offsetChanged) listener();
+        } else if (listenerDemand === "lyrics-line") {
+          if (lineChanged || playingChanged || positionJumped || offsetChanged) listener();
+        } else if (wholeSecondChanged || playingChanged || positionJumped) {
           listener();
         }
       }

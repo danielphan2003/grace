@@ -17,6 +17,7 @@ import { useAppPrefs } from "../../state/appPrefs.tsx";
 import {
   getGraceStore,
   useActiveBlurredCover,
+  useGraceClock,
   useGraceState,
   useSleepTimer,
 } from "../../state/graceStore.ts";
@@ -91,24 +92,22 @@ const PEEK_GAP = 20;
 const TAP_SEEK_STEP_SEC = 10;
 const TAP_SEEK_DISMISS_MS = 1200;
 
-function MiniProgressOverlay(props: {
+function MiniProgressOverlayActive(props: {
   readonly trackId: string;
-  readonly positionMs: number;
   readonly durationMs: number;
   readonly isPlaying: boolean;
   readonly playbackSpeed: number;
-  readonly active: boolean;
 }) {
   const theme = useTheme();
-  if (props.durationMs <= 0) return null;
+  const clock = useGraceClock("mini");
   return (
     <M3MiniProgress
       trackId={props.trackId}
-      positionMs={props.positionMs}
+      positionMs={clock.positionMs}
       durationMs={props.durationMs}
       isPlaying={props.isPlaying}
       playbackSpeed={props.playbackSpeed}
-      active={props.active}
+      active
       fillColor={colorWithAlpha(theme.primary, theme.dark ? 0.19 : 0.15)}
       barColor={colorWithAlpha(theme.primary, theme.dark ? 0.78 : 0.72)}
       layout={{
@@ -118,6 +117,24 @@ function MiniProgressOverlay(props: {
         left: 0,
         right: 0,
       }}
+    />
+  );
+}
+
+function MiniProgressOverlay(props: {
+  readonly trackId: string;
+  readonly durationMs: number;
+  readonly isPlaying: boolean;
+  readonly playbackSpeed: number;
+  readonly active: boolean;
+}) {
+  if (props.durationMs <= 0 || !props.active) return null;
+  return (
+    <MiniProgressOverlayActive
+      trackId={props.trackId}
+      durationMs={props.durationMs}
+      isPlaying={props.isPlaying}
+      playbackSpeed={props.playbackSpeed}
     />
   );
 }
@@ -2394,9 +2411,18 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   if (!track) return null;
 
-  const carouselPrev = frozenCarousel ? frozenCarousel.prev : adjacent.prevTrack;
+  const mountAdjacentCarouselSlots = expanded || frozenCarousel !== null;
+  const carouselPrev = mountAdjacentCarouselSlots
+    ? frozenCarousel
+      ? frozenCarousel.prev
+      : adjacent.prevTrack
+    : null;
   const carouselCurrent = frozenCarousel ? frozenCarousel.current : track;
-  const carouselNext = frozenCarousel ? frozenCarousel.next : adjacent.nextTrack;
+  const carouselNext = mountAdjacentCarouselSlots
+    ? frozenCarousel
+      ? frozenCarousel.next
+      : adjacent.nextTrack
+    : null;
   const carouselPrevCoverUrl = carouselPrev ? store.getCoverUrlForTrack(carouselPrev, 1024) : null;
   const carouselPrevAuthHeader = carouselPrev ? store.getAuthHeaderForTrack(carouselPrev) : null;
   const carouselCurrentCoverUrl = store.getCoverUrlForTrack(carouselCurrent, 1024);
@@ -3627,7 +3653,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       >
         <MiniProgressOverlay
           trackId={track.id}
-          positionMs={state.audio.positionMs}
           durationMs={durationMs}
           isPlaying={state.audio.isPlaying}
           playbackSpeed={speed}

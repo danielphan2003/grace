@@ -156,13 +156,22 @@ export function SearchScreen(props: {
       filter: "Songs",
       sort,
       query: trimmed,
+      searchIndex: state.searchIndex,
     });
-  }, [trimmed, recentTracks, state.tracks, state.favoriteIds, state.pinnedTrackIds, sort]);
+  }, [
+    trimmed,
+    recentTracks,
+    state.tracks,
+    state.favoriteIds,
+    state.pinnedTrackIds,
+    sort,
+    state.searchIndex,
+  ]);
 
   const matchingAlbums = useMemo(() => {
     if (trimmed.length === 0) return [];
-    return groupAlbums(state.tracks, trimmed, sort).slice(0, 10);
-  }, [trimmed, state.tracks, sort]);
+    return groupAlbums(state.tracks, trimmed, sort, state.searchIndex).slice(0, 10);
+  }, [trimmed, state.tracks, sort, state.searchIndex]);
 
   const miniReserve = state.currentTrack
     ? MINI_PLAYER_HEIGHT + Math.max(insets.bottom, 16) + 28
@@ -187,14 +196,15 @@ export function SearchScreen(props: {
       } else {
         for (let idx = 0; idx < matchingTracks.length; idx++) {
           const track = matchingTracks[idx]!;
+          const isActive = track.id === activeTrackId;
           rows.push({
             key: `rec:${track.id}`,
             type: "track",
             data: {
               track,
               index: idx,
-              isActive: track.id === activeTrackId,
-              isPlaying: state.audio.isPlaying,
+              isActive,
+              isPlaying: isActive && state.audio.isPlaying,
               isFavorite: state.favoriteIds.has(track.id),
               isPinned: state.pinnedTrackIds.has(track.id),
               isPinning: state.pinningTrackIds.has(track.id),
@@ -233,14 +243,15 @@ export function SearchScreen(props: {
       } else {
         for (let idx = 0; idx < matchingTracks.length; idx++) {
           const track = matchingTracks[idx]!;
+          const isActive = track.id === activeTrackId;
           rows.push({
             key: `lib:${track.id}`,
             type: "track",
             data: {
               track,
               index: idx,
-              isActive: track.id === activeTrackId,
-              isPlaying: state.audio.isPlaying,
+              isActive,
+              isPlaying: isActive && state.audio.isPlaying,
               isFavorite: state.favoriteIds.has(track.id),
               isPinned: state.pinnedTrackIds.has(track.id),
               isPinning: state.pinningTrackIds.has(track.id),

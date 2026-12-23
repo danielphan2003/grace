@@ -611,7 +611,7 @@ export function PlayerLyricsView(props: {
   const store = getGraceStore();
   const state = useGraceState();
   const theme = useTheme();
-  const clock = useGraceClock("lyrics");
+  const clock = useGraceClock("lyrics-line");
 
   const [prevTrackId, setPrevTrackId] = useState(props.track.id);
   const [manualBrowse, setManualBrowse] = useState(false);

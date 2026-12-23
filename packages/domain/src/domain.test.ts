@@ -242,6 +242,30 @@ describe("@grace/domain battery clock & live connection policy", () => {
       }),
     ).toBe(100);
 
+    // lyrics-line skips word/part boundaries (1_400, 1_450) and sleeps toward line end (2_200, clamped to 1_000).
+    expect(
+      computeNextClockWakeupMs({
+        isPlaying: true,
+        appVisible: true,
+        demand: "lyrics-line",
+        positionMs: 1_100,
+        playbackRate: 1,
+        lyricsOffsetMs: 0,
+        lyrics: SAMPLE_LYRICS,
+      }),
+    ).toBe(1_000);
+    expect(
+      computeNextClockWakeupMs({
+        isPlaying: true,
+        appVisible: true,
+        demand: "lyrics-line",
+        positionMs: 1_600,
+        playbackRate: 1,
+        lyricsOffsetMs: 0,
+        lyrics: SAMPLE_LYRICS,
+      }),
+    ).toBe(600);
+
     // Absent, empty, or plain unsynced lyrics never schedule karaoke wakeups.
     expect(
       computeNextClockWakeupMs({

@@ -17,12 +17,27 @@ export interface AlbumSummary {
   readonly seed: Track;
 }
 
+const textCollator =
+  typeof Intl !== "undefined" && typeof Intl.Collator === "function"
+    ? new Intl.Collator(undefined, { sensitivity: "variant" })
+    : null;
+
+function compareText(a: string, b: string): number {
+  return textCollator ? textCollator.compare(a, b) : a.localeCompare(b);
+}
+
 function normalizeQuery(raw: string): string {
   return foldSearchText(raw);
 }
 
-function matchesTrackQuery(track: Track, query: string): boolean {
+function matchesTrackQuery(
+  track: Track,
+  query: string,
+  searchIndex?: ReadonlyMap<TrackId, string>,
+): boolean {
   if (!query) return true;
+  const indexed = searchIndex?.get(track.id);
+  if (indexed !== undefined) return indexed.includes(query);
   return (
     foldSearchText(track.title).includes(query) ||
     foldSearchText(track.artist).includes(query) ||
@@ -37,10 +52,10 @@ function sortTracks(
 ): ReadonlyArray<Track> {
   const copy = [...tracks];
   copy.sort((a, b) => {
-    if (sort === "Title") return a.title.localeCompare(b.title);
+    if (sort === "Title") return compareText(a.title, b.title);
     if (sort === "Artist") {
-      const byArtist = a.artist.localeCompare(b.artist);
-      return byArtist !== 0 ? byArtist : a.title.localeCompare(b.title);
+      const byArtist = compareText(a.artist, b.artist);
+      return byArtist !== 0 ? byArtist : compareText(a.title, b.title);
     }
     if (favoriteOrder) {
       const orderA = favoriteOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER;
@@ -64,6 +79,7 @@ export function filterAndSortTracks(params: {
   readonly query: string;
   readonly environmentFilter?: "all" | EnvironmentId;
   readonly trackEnvironments?: ReadonlyMap<TrackId, EnvironmentId>;
+  readonly searchIndex?: ReadonlyMap<TrackId, string>;
 }): ReadonlyArray<Track> {
   const q = normalizeQuery(params.query);
   const envScoped =
@@ -73,7 +89,7 @@ export function filterAndSortTracks(params: {
   const filtered = envScoped.filter((track) => {
     if (params.filter === "Favorites" && !params.favoriteIds.has(track.id)) return false;
     if (params.filter === "Offline" && !params.pinnedTrackIds.has(track.id)) return false;
-    return matchesTrackQuery(track, q);
+    return matchesTrackQuery(track, q, params.searchIndex);
   });
   const favoriteOrder =
     params.filter === "Favorites"
@@ -112,19 +128,26 @@ export function groupAlbums(
   tracks: ReadonlyArray<Track>,
   query: string,
   sort: LibrarySort,
+  searchIndex?: ReadonlyMap<TrackId, string>,
 ): ReadonlyArray<AlbumSummary> {
   const q = normalizeQuery(query);
   const byKey = new Map<string, { album: string; artist: string; count: number; seed: Track }>();
   for (const track of tracks) {
-    const albumName = track.album.trim() || "Singles";
-    const artistName = track.artist.trim() || "Unknown artist";
-    if (
-      q &&
-      !foldSearchText(albumName).includes(q) &&
-      !foldSearchText(artistName).includes(q) &&
-      !foldSearchText(track.title).includes(q)
-    ) {
-      continue;
+    const rawAlbum = track.album.trim();
+    const rawArtist = track.artist.trim();
+    const albumName = rawAlbum || "Singles";
+    const artistName = rawArtist || "Unknown artist";
+    if (q) {
+      const indexed = searchIndex?.get(track.id);
+      const matched =
+        indexed !== undefined
+          ? indexed.includes(q) ||
+            (!rawAlbum && "singles".includes(q)) ||
+            (!rawArtist && "unknown artist".includes(q))
+          : foldSearchText(albumName).includes(q) ||
+            foldSearchText(artistName).includes(q) ||
+            foldSearchText(track.title).includes(q);
+      if (!matched) continue;
     }
     const key = `${albumName.toLowerCase()}\0${artistName.toLowerCase()}`;
     const existing = byKey.get(key);
@@ -145,8 +168,8 @@ export function groupAlbums(
     seed: value.seed,
   }));
   albums.sort((a, b) => {
-    if (sort === "Title") return a.album.localeCompare(b.album);
-    if (sort === "Artist") return a.artist.localeCompare(b.artist);
+    if (sort === "Title") return compareText(a.album, b.album);
+    if (sort === "Artist") return compareText(a.artist, b.artist);
     if (sort === "Oldest") return a.seed.updatedAtMs - b.seed.updatedAtMs;
     return b.seed.updatedAtMs - a.seed.updatedAtMs;
   });

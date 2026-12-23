@@ -62,9 +62,14 @@ const makeFakeAudio = () => {
     error: null,
   };
   let queue: ReadonlyArray<GraceAudioTrackRef> = [];
+  const seeks: number[] = [];
   const listeners = new Set<(s: GraceAudioSnapshot) => void>();
   const emit = () => {
     for (const l of listeners) l(snapshot);
+  };
+  const emitSnapshot = (next: GraceAudioSnapshot) => {
+    snapshot = next;
+    emit();
   };
   const host: GraceAudioHost = {
     setQueue: (tracks, startIndex, startPositionMs, autoPlay) => {
@@ -90,6 +95,7 @@ const makeFakeAudio = () => {
       emit();
     },
     seek: (positionMs) => {
+      seeks.push(positionMs);
       snapshot = { ...snapshot, positionMs };
       emit();
     },
@@ -126,7 +132,7 @@ const makeFakeAudio = () => {
       };
     },
   };
-  return { host, getQueue: () => queue };
+  return { host, getQueue: () => queue, seeks, emitSnapshot };
 };
 
 const sampleTrack: Track = {
@@ -2539,6 +2545,107 @@ describe("GraceClientStore", () => {
       ]);
     });
 
+    store.dispose();
+  });
+
+  it("suppresses store notifications for playing position-only ticks while updating clock and previous()", async () => {
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      fetch: async () => jsonResponse({}),
+    });
+    store.setLocalTracks([sampleTrack]);
+    store.playQueue([sampleTrack], 0, "Songs", true);
+
+    audio.emitSnapshot({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 1_000,
+      durationMs: sampleTrack.durationMs,
+      currentIndex: 0,
+      activeTrackId: sampleTrack.id,
+      error: null,
+    });
+
+    let storeNotifies = 0;
+    let clockNotifies = 0;
+    const unsubStore = store.subscribe(() => {
+      storeNotifies += 1;
+    });
+    const unsubClock = store.clock.subscribeClock("timeline")(() => {
+      clockNotifies += 1;
+    });
+
+    // Steady 250ms playing ticks should not fire store subscribers, only clock on second rollovers.
+    audio.emitSnapshot({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 1_250,
+      durationMs: sampleTrack.durationMs,
+      currentIndex: 0,
+      activeTrackId: sampleTrack.id,
+      error: null,
+    });
+    audio.emitSnapshot({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 1_500,
+      durationMs: sampleTrack.durationMs,
+      currentIndex: 0,
+      activeTrackId: sampleTrack.id,
+      error: null,
+    });
+    audio.emitSnapshot({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 2_050,
+      durationMs: sampleTrack.durationMs,
+      currentIndex: 0,
+      activeTrackId: sampleTrack.id,
+      error: null,
+    });
+
+    expect(storeNotifies).toBe(0);
+    expect(clockNotifies).toBe(1);
+    expect(store.getClockSnapshot().positionMs).toBe(2_050);
+
+    // previous() still observes live latestAudioPositionMs > 3000 even without store re-emit.
+    audio.emitSnapshot({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 5_200,
+      durationMs: sampleTrack.durationMs,
+      currentIndex: 0,
+      activeTrackId: sampleTrack.id,
+      error: null,
+    });
+    expect(storeNotifies).toBe(0);
+    store.previous();
+    expect(audio.seeks).toContain(0);
+
+    // Pause is a discrete change and emits immediately to store subscribers.
+    audio.emitSnapshot({
+      isPlaying: false,
+      isBuffering: false,
+      positionMs: 5_200,
+      durationMs: sampleTrack.durationMs,
+      currentIndex: 0,
+      activeTrackId: sampleTrack.id,
+      error: null,
+    });
+    expect(storeNotifies).toBe(1);
+    expect(store.getSnapshot().audio.isPlaying).toBe(false);
+    expect(store.getSnapshot().audio.positionMs).toBe(5_200);
+
+    // subscribeClock returns a referentially stable subscribe function per demand.
+    expect(store.clock.subscribeClock("lyrics-line")).toBe(
+      store.clock.subscribeClock("lyrics-line"),
+    );
+
+    unsubClock();
+    unsubStore();
     store.dispose();
   });
 });

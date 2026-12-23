@@ -341,6 +341,7 @@ export class GraceClientStore {
 
   private listeners = new Set<() => void>();
   private state: GraceClientSnapshot;
+  private latestAudioPositionMs: number;
   private unsubAudio: (() => void) | null = null;
   private unsubRemote: (() => void) | null = null;
   private upgradeTimers = new Map<string, unknown>();
@@ -675,10 +676,11 @@ export class GraceClientStore {
       localTrackCount: this.localTracks.length,
     };
 
+    this.latestAudioPositionMs = initialAudio.positionMs;
     this.clock = new PlaybackClock(() => ({
       isPlaying: this.state.audio.isPlaying,
       appVisible: true,
-      positionMs: this.state.audio.positionMs,
+      positionMs: this.latestAudioPositionMs,
       playbackRate: 1,
       lyrics: this.state.lyrics,
       lyricsOffsetMs: this.state.lyricsOffsetMs,
@@ -1144,9 +1146,12 @@ export class GraceClientStore {
   }
 
   private handleAudioSnapshot(snapshot: GraceAudioSnapshot): void {
+    this.latestAudioPositionMs = snapshot.positionMs;
+    const prevAudio = this.state.audio;
     const prevTrackId = this.state.currentTrack?.id ?? null;
     let nextIndex = this.state.queueIndex;
     let nextTrack = this.state.currentTrack;
+    const hadPendingGuard = this.pendingTrackGuard !== null;
 
     if (this.pendingTrackGuard) {
       if (
@@ -1157,13 +1162,24 @@ export class GraceClientStore {
       ) {
         this.pendingTrackGuard = null;
       } else if (Date.now() < this.pendingTrackGuard.untilMs) {
-        this.emit({
-          audio: {
-            ...snapshot,
-            activeTrackId: this.pendingTrackGuard.trackId,
-            currentIndex: this.state.queueIndex,
-          },
-        });
+        const guarded: GraceAudioSnapshot = {
+          ...snapshot,
+          activeTrackId: this.pendingTrackGuard.trackId,
+          currentIndex: this.state.queueIndex,
+        };
+        const guardedDiscreteChanged =
+          guarded.isPlaying !== prevAudio.isPlaying ||
+          guarded.isBuffering !== prevAudio.isBuffering ||
+          guarded.durationMs !== prevAudio.durationMs ||
+          guarded.currentIndex !== prevAudio.currentIndex ||
+          guarded.activeTrackId !== prevAudio.activeTrackId ||
+          guarded.error !== prevAudio.error ||
+          (!guarded.isPlaying && guarded.positionMs !== prevAudio.positionMs);
+        if (guardedDiscreteChanged) {
+          this.emit({ audio: guarded });
+        } else {
+          this.clock.refresh();
+        }
         return;
       } else {
         this.pendingTrackGuard = null;
@@ -1186,12 +1202,27 @@ export class GraceClientStore {
     }
 
     const trackChanged = (nextTrack?.id ?? null) !== prevTrackId;
-    const playingChanged = snapshot.isPlaying !== this.state.audio.isPlaying;
-    this.emit({
-      audio: snapshot,
-      queueIndex: nextIndex,
-      currentTrack: nextTrack,
-    });
+    const playingChanged = snapshot.isPlaying !== prevAudio.isPlaying;
+    const discreteAudioChanged =
+      hadPendingGuard ||
+      trackChanged ||
+      nextIndex !== this.state.queueIndex ||
+      playingChanged ||
+      snapshot.isBuffering !== prevAudio.isBuffering ||
+      snapshot.durationMs !== prevAudio.durationMs ||
+      snapshot.currentIndex !== prevAudio.currentIndex ||
+      snapshot.activeTrackId !== prevAudio.activeTrackId ||
+      snapshot.error !== prevAudio.error ||
+      (!snapshot.isPlaying && snapshot.positionMs !== prevAudio.positionMs);
+    if (discreteAudioChanged) {
+      this.emit({
+        audio: snapshot,
+        queueIndex: nextIndex,
+        currentTrack: nextTrack,
+      });
+    } else {
+      this.clock.refresh();
+    }
 
     if (trackChanged && nextTrack) {
       this.persistPlayback();
@@ -2284,7 +2315,7 @@ export class GraceClientStore {
         .putQueue({
           trackIds,
           currentIndex: mappedIndex,
-          positionMs: Math.max(0, Math.round(this.state.audio.positionMs)),
+          positionMs: Math.max(0, Math.round(this.latestAudioPositionMs)),
           isPlaying: this.state.audio.isPlaying,
         })
         .then((saved) => {
@@ -2333,7 +2364,7 @@ export class GraceClientStore {
         .patchQueueState({
           baseRevision: this.queueRevision,
           currentIndex: this.state.queueIndex,
-          positionMs: Math.max(0, Math.round(this.state.audio.positionMs)),
+          positionMs: Math.max(0, Math.round(this.latestAudioPositionMs)),
           isPlaying: this.state.audio.isPlaying,
         })
         .then((saved) => {
@@ -2902,7 +2933,7 @@ export class GraceClientStore {
       this.audio.setQueue(
         refs,
         currentIndex,
-        this.state.audio.positionMs,
+        this.latestAudioPositionMs,
         this.state.audio.isPlaying,
       );
       this.nativeQueueLoaded = true;
@@ -3232,7 +3263,10 @@ export class GraceClientStore {
   }
 
   seek(positionMs: number): void {
-    this.audio.seek(Math.max(0, Math.round(positionMs)));
+    const cleanPos = Math.max(0, Math.round(positionMs));
+    this.latestAudioPositionMs = cleanPos;
+    this.audio.seek(cleanPos);
+    this.clock.refresh();
     this.schedulePushQueueState();
   }
 
@@ -3254,7 +3288,7 @@ export class GraceClientStore {
   }
 
   previous(): void {
-    if (this.state.audio.positionMs > 3_000) {
+    if (this.latestAudioPositionMs > 3_000) {
       this.audio.seek(0);
     } else if (this.state.queueIndex > 0) {
       const target = this.state.queue[this.state.queueIndex - 1];
@@ -3891,7 +3925,7 @@ export class GraceClientStore {
         this.audio.setQueue(
           refs,
           this.state.queueIndex,
-          this.state.audio.positionMs,
+          this.latestAudioPositionMs,
           this.state.audio.isPlaying,
         );
       } else {

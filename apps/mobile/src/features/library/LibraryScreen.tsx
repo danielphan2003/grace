@@ -149,6 +149,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         query: trimmedSearch,
         environmentFilter: activeEnvFilter,
         trackEnvironments: state.trackEnvironments,
+        searchIndex: state.searchIndex,
       }),
     [
       state.tracks,
@@ -159,6 +160,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       trimmedSearch,
       activeEnvFilter,
       state.trackEnvironments,
+      state.searchIndex,
     ],
   );
 
@@ -168,8 +170,16 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       activeEnvFilter === "all"
         ? state.tracks
         : filterTracksByEnvironment(state.tracks, state.trackEnvironments, activeEnvFilter);
-    return groupAlbums(envTracks, trimmedSearch, sort);
-  }, [filter, state.tracks, state.trackEnvironments, activeEnvFilter, trimmedSearch, sort]);
+    return groupAlbums(envTracks, trimmedSearch, sort, state.searchIndex);
+  }, [
+    filter,
+    state.tracks,
+    state.trackEnvironments,
+    activeEnvFilter,
+    trimmedSearch,
+    sort,
+    state.searchIndex,
+  ]);
 
   const visibleMemories = useMemo(() => {
     if (filter !== "Memories") return [];
@@ -276,14 +286,15 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         }
         for (let index = 0; index < visibleTracks.length; index++) {
           const track = visibleTracks[index]!;
+          const isActive = track.id === activeTrackId;
           rows.push({
             key: `trk:${track.id}`,
             type: "track",
             data: {
               track,
               index,
-              isActive: track.id === activeTrackId,
-              isPlaying: state.audio.isPlaying,
+              isActive,
+              isPlaying: isActive && state.audio.isPlaying,
               isFavorite: state.favoriteIds.has(track.id),
               isPinned: state.pinnedTrackIds.has(track.id),
               isPinning: state.pinningTrackIds.has(track.id),

@@ -123,7 +123,7 @@ export function AlbumDetailScreen(props: {
               key={track.id}
               track={track}
               isActive={state.currentTrack?.id === track.id}
-              isPlaying={state.audio.isPlaying}
+              isPlaying={state.currentTrack?.id === track.id && state.audio.isPlaying}
               isFavorite={state.favoriteIds.has(track.id)}
               isPinned={state.pinnedTrackIds.has(track.id)}
               isPinning={state.pinningTrackIds.has(track.id)}

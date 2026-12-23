@@ -72,9 +72,12 @@ const mergeRequestAuthHeaders = (
 
 export const fetchWithRemoteAuth = (path: string, init?: RequestInit): Promise<Response> => {
   const url = resolveRemoteApiUrl(path);
-  const matchedConn = /^https?:\/\//iu.test(path) ? findRemoteConnectionForUrl(path) : null;
-  const authHeaders = matchedConn?.token
-    ? { Authorization: `Bearer ${matchedConn.token}` }
+  const isAbsolute = /^https?:\/\//iu.test(path);
+  const matchedConn = isAbsolute ? findRemoteConnectionForUrl(path) : null;
+  const authHeaders: Record<string, string> = isAbsolute
+    ? matchedConn?.token
+      ? { Authorization: `Bearer ${matchedConn.token}` }
+      : {}
     : getAuthHeaders();
   const nextInit = mergeRequestAuthHeaders(authHeaders, init);
   return nextInit !== undefined ? globalThis.fetch(url, nextInit) : globalThis.fetch(url);

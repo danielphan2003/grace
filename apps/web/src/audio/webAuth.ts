@@ -538,7 +538,7 @@ export const resolveEnvWsUrl = (envId: EnvironmentId, ticket?: string): string =
   return url.href;
 };
 
-export const upsertRemoteConnection = (conn: RemoteEnvConnection): RemoteEnvConnection => {
+const upsertRemoteConnection = (conn: RemoteEnvConnection): RemoteEnvConnection => {
   const cleanUrl = trimTrailingSlashes(conn.serverUrl);
   const existingConnections = getRemoteConnections();
   const existingConfigs = existingConnections.map((item) =>
@@ -619,17 +619,24 @@ export const renameRemoteConnection = (envId: EnvironmentId, name: string): void
   const existingConfigs = existingConnections.map((item) =>
     connectionToConfig(item, item.environmentId ?? PROVISIONAL_PRIMARY_ENV_ID),
   );
-  const updatedConfigs = existingConfigs.map((cfg) =>
-    cfg.id === envId
-      ? {
-          ...cfg,
-          name: trimmed,
-          ...(cfg.lastCapabilities !== undefined
-            ? { lastCapabilities: { ...cfg.lastCapabilities, name: trimmed } }
-            : {}),
-        }
-      : cfg,
-  );
+  const updatedConfigs: Array<LinkedEnvironmentConfig> = [];
+  for (const cfg of existingConfigs) {
+    if (cfg.id === envId) {
+      updatedConfigs.push({
+        id: cfg.id,
+        name: trimmed,
+        serverUrl: cfg.serverUrl,
+        authKind: cfg.authKind,
+        ...(cfg.token !== undefined ? { token: cfg.token } : {}),
+        ...(cfg.lastCapabilities !== undefined
+          ? { lastCapabilities: { ...cfg.lastCapabilities, name: trimmed } }
+          : {}),
+        addedAtMs: cfg.addedAtMs,
+      });
+    } else {
+      updatedConfigs.push(cfg);
+    }
+  }
   if (typeof localStorage !== "undefined") {
     writeLinkedEnvironments(storageHost, updatedConfigs);
   }
@@ -669,16 +676,22 @@ export const updateRemoteConnectionCapabilities = (
   const existingConfigs = existingConnections.map((item) =>
     connectionToConfig(item, item.environmentId ?? PROVISIONAL_PRIMARY_ENV_ID),
   );
-  const updatedConfigs = existingConfigs.map((cfg) =>
-    cfg.id === envId
-      ? {
-          ...cfg,
-          id: resolvedId,
-          name: resolvedName,
-          lastCapabilities: normalizedCaps,
-        }
-      : cfg,
-  );
+  const updatedConfigs: Array<LinkedEnvironmentConfig> = [];
+  for (const cfg of existingConfigs) {
+    if (cfg.id === envId) {
+      updatedConfigs.push({
+        id: resolvedId,
+        name: resolvedName,
+        serverUrl: cfg.serverUrl,
+        authKind: cfg.authKind,
+        ...(cfg.token !== undefined ? { token: cfg.token } : {}),
+        lastCapabilities: normalizedCaps,
+        addedAtMs: cfg.addedAtMs,
+      });
+    } else {
+      updatedConfigs.push(cfg);
+    }
+  }
   if (typeof localStorage !== "undefined") {
     writeLinkedEnvironments(storageHost, updatedConfigs);
   }

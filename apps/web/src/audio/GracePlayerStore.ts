@@ -5,7 +5,6 @@ import { LiveSync, parsePlaybackQueueState } from "./LiveSync.ts";
 import {
   clampLyricsOffsetMs,
   defaultRemoteCapabilities,
-  filterTracksByEnvironment,
   foldSearchText,
   IDLE_OFFLINE_PROGRESS,
   isOnDemandTrackId,
@@ -83,8 +82,6 @@ import {
 } from "./webAuth.ts";
 
 export {
-  filterTracksByEnvironment,
-  LOCAL_ENVIRONMENT_ID,
   OFFLINE_POLICIES,
   type EnvironmentCapabilities,
   type EnvironmentConnectionStatus,

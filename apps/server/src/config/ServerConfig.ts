@@ -1,8 +1,26 @@
+// @effect-diagnostics nodeBuiltinImport:off -- resolves bundled PWA assets relative to the executable when GRACE_WEB_DIST_DIR is unset.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+
+export const resolveBundledWebDistDir = (execPath = process.execPath): Option.Option<string> => {
+  const execDir = NodePath.dirname(NodePath.resolve(execPath));
+  const candidates = [
+    NodePath.resolve(execDir, "..", "share", "grace", "web"),
+    NodePath.resolve(execDir, "web"),
+  ];
+  for (const candidate of candidates) {
+    if (NodeFS.existsSync(NodePath.join(candidate, "index.html"))) {
+      return Option.some(candidate);
+    }
+  }
+  return Option.none();
+};
 
 export class ServerConfig extends Context.Service<
   ServerConfig,
@@ -43,7 +61,8 @@ const make = Effect.gen(function* () {
   const unixSocket = yield* Config.String("GRACE_UNIX_SOCKET").pipe(Config.option);
   const dbPath = yield* Config.String("GRACE_DB_PATH").pipe(Config.withDefault("./grace.sqlite"));
   const musicDir = yield* Config.String("GRACE_MUSIC_DIR").pipe(Config.withDefault("./music"));
-  const webDistDir = yield* Config.String("GRACE_WEB_DIST_DIR").pipe(Config.option);
+  const configuredWebDistDir = yield* Config.String("GRACE_WEB_DIST_DIR").pipe(Config.option);
+  const webDistDir = Option.orElse(configuredWebDistDir, () => resolveBundledWebDistDir());
   const version = yield* Config.String("GRACE_VERSION").pipe(Config.withDefault("0.1.0"));
   const trustProxyAuth = yield* Config.Boolean("GRACE_TRUST_PROXY_AUTH").pipe(
     Config.withDefault(false),

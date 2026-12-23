@@ -1,0 +1,12 @@
+node_modules
+**/node_modules
+dist
+**/dist
+.git
+.visual
+*.tsbuildinfo
+*.sqlite
+*.sqlite-*
+apps/mobile/.nitro
+apps/mobile/android
+apps/mobile/Modules/*/nitrogen

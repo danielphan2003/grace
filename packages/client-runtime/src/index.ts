@@ -1,5 +1,7 @@
 export {
   GraceApiClient,
+  type OidcConfig,
+  type OidcWebConfig,
   type OnDemandMatchResponse,
   type OnDemandUpgradeJobResponse,
   type SaveOnDemandPayload,
@@ -14,6 +16,30 @@ export {
   type CoverGradientPalette,
 } from "./cover.ts";
 export { coverArtHue, coverArtSpec, renderCoverArtSvg } from "./coverArt.ts";
+export {
+  encodeTrackRef,
+  LOCAL_ENVIRONMENT_CAPABILITIES,
+  LOCAL_ENVIRONMENT_ID,
+  mergeEnvironmentCapabilities,
+  normalizeServerUrl,
+  parseTrackRef,
+  readEnvironmentFilter,
+  readLinkedEnvironments,
+  removeLinkedEnvironment,
+  scopedStorageKey,
+  STORAGE_KEY_ENVIRONMENT_FILTER,
+  STORAGE_KEY_LINKED_ENVIRONMENTS,
+  upsertLinkedEnvironment,
+  writeEnvironmentFilter,
+  writeLinkedEnvironments,
+  type EnvironmentAuthKind,
+  type EnvironmentCapabilities,
+  type EnvironmentConnectionStatus,
+  type EnvironmentFeatures,
+  type EnvironmentId,
+  type EnvironmentKind,
+  type LinkedEnvironmentConfig,
+} from "./environments.ts";
 export { formatBytes, formatDuration, formatSampleRate } from "./format.ts";
 export type {
   GraceAudioHost,
@@ -39,6 +65,7 @@ export {
   isRecord,
   isSyncCursor,
   OFFLINE_POLICIES,
+  parseEnvironmentCapabilities,
   parseFavoritesResponse,
   parseFavoritesWithTimestamps,
   parseLibraryStats,

@@ -10,6 +10,7 @@ import type {
   TrackId,
   WsServerMessage,
 } from "@grace/contracts";
+import type { EnvironmentCapabilities } from "./environments.ts";
 
 const AUDIO_CODECS = new Set(["flac", "opus", "aac", "mp3", "alac", "wav"]);
 
@@ -309,6 +310,41 @@ export const parseFavoritesWithTimestamps = (raw: unknown): FavoritesResponse =>
 export const parseFavoritesResponse = (raw: unknown): ReadonlyArray<TrackId> =>
   parseFavoritesWithTimestamps(raw).trackIds;
 
+export const parseEnvironmentCapabilities = (raw: unknown): EnvironmentCapabilities => {
+  if (
+    !isRecord(raw) ||
+    !isNonEmptyString(raw.environmentId) ||
+    !isNonEmptyString(raw.name) ||
+    (raw.kind !== "local" && raw.kind !== "remote") ||
+    !isNonEmptyString(raw.version) ||
+    !isRecord(raw.features) ||
+    typeof raw.features.streaming !== "boolean" ||
+    typeof raw.features.transcode !== "boolean" ||
+    typeof raw.features.liveSync !== "boolean" ||
+    typeof raw.features.acquisition !== "boolean" ||
+    typeof raw.features.sonicRadio !== "boolean" ||
+    typeof raw.features.scan !== "boolean" ||
+    typeof raw.features.openSubsonic !== "boolean"
+  ) {
+    throw new Error("Invalid capabilities payload");
+  }
+  return {
+    environmentId: raw.environmentId,
+    name: raw.name,
+    kind: raw.kind,
+    version: raw.version,
+    features: {
+      streaming: raw.features.streaming,
+      transcode: raw.features.transcode,
+      liveSync: raw.features.liveSync,
+      acquisition: raw.features.acquisition,
+      sonicRadio: raw.features.sonicRadio,
+      scan: raw.features.scan,
+      openSubsonic: raw.features.openSubsonic,
+    },
+  };
+};
+
 export const parseWsServerMessage = (raw: unknown): WsServerMessage => {
   if (!isRecord(raw) || typeof raw._tag !== "string") {
     throw new Error("Invalid WS message");
@@ -317,6 +353,12 @@ export const parseWsServerMessage = (raw: unknown): WsServerMessage => {
     case "Hello":
       if (!isRecord(raw.user) || !isNonEmptyString(raw.user.id) || !isSyncCursor(raw.syncCursor)) {
         throw new Error("Invalid Hello frame");
+      }
+      if (raw.environmentId !== undefined && !isNonEmptyString(raw.environmentId)) {
+        throw new Error("Invalid Hello frame");
+      }
+      if (raw.capabilities !== undefined) {
+        parseEnvironmentCapabilities(raw.capabilities);
       }
       parsePlaybackQueueState(raw.queue);
       return raw as unknown as WsServerMessage;

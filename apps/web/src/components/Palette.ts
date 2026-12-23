@@ -1,5 +1,6 @@
 import type { Track } from "@grace/contracts";
 import { useEffect, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
 import { resolveCoverArtSrc, subscribeCoverUrls } from "../audio/webHost.ts";
 import { sky } from "./CoverArt.tsx";
 
@@ -31,8 +32,9 @@ function swatch(cover: HTMLImageElement) {
 
 export function usePalette(track: Track | undefined, fallbackSrc?: string) {
   const hash = track?.coverHash;
+  const envId = track ? player.getTrackEnvironmentId(track.id) : undefined;
   const resolvedCover = useSyncExternalStore(subscribeCoverUrls, () =>
-    resolveCoverArtSrc(hash, 128),
+    resolveCoverArtSrc(hash, 128, envId),
   );
   const src = hash ? resolvedCover : fallbackSrc;
   const key = hash ?? fallbackSrc;

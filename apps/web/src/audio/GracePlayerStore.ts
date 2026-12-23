@@ -1,20 +1,39 @@
-// @effect-diagnostics globalFetch:off globalTimers:off globalDate:off -- browser external store coordinating Web Audio, OPFS, WebSocket sync, real queue, favorites, and sleep timer.
+// @effect-diagnostics globalFetch:off globalTimers:off globalDate:off -- browser external store coordinating Web Audio, OPFS, multi-environment WebSocket sync, real queue, favorites, and sleep timer.
 import { audioRevisionOf, Catalog, isInt, isNonEmptyString, isRecord } from "./Catalog.ts";
 import { PlaybackClock } from "./PlaybackClock.ts";
 import { LiveSync, parsePlaybackQueueState } from "./LiveSync.ts";
 import {
   clampLyricsOffsetMs,
+  defaultRemoteCapabilities,
+  filterTracksByEnvironment,
   foldSearchText,
   IDLE_OFFLINE_PROGRESS,
   isOnDemandTrackId,
+  LOCAL_ENVIRONMENT_CAPABILITIES,
+  LOCAL_ENVIRONMENT_ID,
+  mergeEnvironmentCapabilities,
+  mergeEnvironmentLibraries,
   OFFLINE_POLICIES,
+  readEnvironmentFilter,
   readStoredFavoriteTimestamps,
   readStoredLyricsPrefs,
   readStoredShuffleConfig,
+  resolveTrackOrigin,
+  scopedStorageKey,
+  scopedTrackIdForEnvironment,
+  selectEnvironmentForCapability,
   shuffleTracksWithConfig,
+  writeEnvironmentFilter,
   writeStoredFavoriteTimestamps,
   writeStoredLyricsPrefs,
   writeStoredShuffleConfig,
+  type EnvironmentCapabilities,
+  type EnvironmentConnectionStatus,
+  type EnvironmentFeatures,
+  type EnvironmentId,
+  type EnvironmentLibrarySlice,
+  type EnvironmentSummary,
+  type GraceApiClient,
   type LyricsDisplayPrefs,
   type OfflinePolicy,
   type OfflineProgress,
@@ -22,10 +41,12 @@ import {
   type OnDemandEntry,
   type OnDemandUpgradeJobResponse,
   type OnDemandYoutubeCandidate,
+  type TrackOrigin,
 } from "@grace/client-runtime";
 import {
   browserStorageHost,
-  fetchWithRemoteAuth,
+  createEnvApiClient,
+  fetchWithEnvAuth,
   resolveCoverArtSrc,
   webApiClient,
 } from "./webHost.ts";
@@ -41,20 +62,35 @@ import {
   connectWithPairCode as exchangePairCode,
   DEFAULT_REMOTE_CAPABILITIES,
   disconnectRemote as clearRemoteConnection,
-  getRemoteConnection,
+  getAuthHeadersForEnv,
+  getRemoteConnectionById,
+  getRemoteConnections,
   hasRemoteConnection,
   LOCAL_ONLY_CAPABILITIES,
   pollPairingCode,
   probeServer,
+  removeRemoteConnection,
+  renameRemoteConnection,
   requestPairingCode,
-  resolveRemoteApiUrl,
+  resolveEnvApiUrl,
+  resolveEnvWsUrl,
+  toEnvironmentCapabilities,
+  toRemoteEnvCapabilities,
+  updateRemoteConnectionCapabilities,
   type RemoteEnvCapabilities,
   type RemoteEnvConnection,
   type ServerProbeResult,
 } from "./webAuth.ts";
 
 export {
+  filterTracksByEnvironment,
+  LOCAL_ENVIRONMENT_ID,
   OFFLINE_POLICIES,
+  type EnvironmentCapabilities,
+  type EnvironmentConnectionStatus,
+  type EnvironmentFeatures,
+  type EnvironmentId,
+  type EnvironmentSummary,
   type LyricsDisplayPrefs,
   type OfflinePolicy,
   type OfflineProgress,
@@ -93,6 +129,7 @@ import { type AudioEngineSnapshot, type ReplayGainMode, WebAudioEngine } from ".
 
 type SleepTimerMode = "off" | "end-of-track" | "countdown";
 
+const COOKIE_ENV_ID: EnvironmentId = "__grace_cookie__";
 const SLEEP_TIMER_STORAGE_KEY = "grace.sleepTimer.v1";
 const CELLULAR_LOSSLESS_STORAGE_KEY = "grace.cellularLossless.v1";
 const OFFLINE_POLICY_STORAGE_KEY = "grace.offlinePolicy.v1";
@@ -106,11 +143,19 @@ interface PendingFavoriteMutation {
   readonly updatedAtMs: number;
 }
 
-const readPersistedPendingFavorites = (): Map<TrackId, PendingFavoriteMutation> => {
+const syncStateKeyForSession = (envId: EnvironmentId, isPrimary: boolean): string =>
+  isPrimary ? SYNC_STATE_STORAGE_KEY : scopedStorageKey(envId, "syncState.v1");
+
+const pendingFavoritesKeyForSession = (envId: EnvironmentId, isPrimary: boolean): string =>
+  isPrimary ? PENDING_FAVORITES_STORAGE_KEY : scopedStorageKey(envId, "pendingFavorites.v1");
+
+const readPersistedPendingFavorites = (
+  storageKey = PENDING_FAVORITES_STORAGE_KEY,
+): Map<TrackId, PendingFavoriteMutation> => {
   const map = new Map<TrackId, PendingFavoriteMutation>();
   try {
     if (typeof localStorage === "undefined") return map;
-    const raw = localStorage.getItem(PENDING_FAVORITES_STORAGE_KEY);
+    const raw = localStorage.getItem(storageKey);
     if (!raw) return map;
     const parsed = JSON.parse(raw) as unknown;
     if (!isRecord(parsed)) return map;
@@ -136,16 +181,14 @@ const readPersistedPendingFavorites = (): Map<TrackId, PendingFavoriteMutation> 
 
 const writePersistedPendingFavorites = (
   pending: ReadonlyMap<TrackId, PendingFavoriteMutation>,
+  storageKey = PENDING_FAVORITES_STORAGE_KEY,
 ): void => {
   try {
     if (typeof localStorage === "undefined") return;
     if (pending.size === 0) {
-      localStorage.removeItem(PENDING_FAVORITES_STORAGE_KEY);
+      localStorage.removeItem(storageKey);
     } else {
-      localStorage.setItem(
-        PENDING_FAVORITES_STORAGE_KEY,
-        JSON.stringify(Object.fromEntries(pending)),
-      );
+      localStorage.setItem(storageKey, JSON.stringify(Object.fromEntries(pending)));
     }
   } catch {
     // Storage can be disabled in private browsing.
@@ -288,10 +331,10 @@ interface PersistedSyncState {
   }>;
 }
 
-const readPersistedSyncState = (): PersistedSyncState | null => {
+const readPersistedSyncState = (storageKey = SYNC_STATE_STORAGE_KEY): PersistedSyncState | null => {
   try {
     if (typeof localStorage === "undefined") return null;
-    const raw = localStorage.getItem(SYNC_STATE_STORAGE_KEY);
+    const raw = localStorage.getItem(storageKey);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as unknown;
     if (
@@ -329,10 +372,22 @@ const readPersistedSyncState = (): PersistedSyncState | null => {
   }
 };
 
-const writePersistedSyncState = (value: PersistedSyncState): void => {
+const writePersistedSyncState = (
+  value: PersistedSyncState,
+  storageKey = SYNC_STATE_STORAGE_KEY,
+): void => {
   try {
     if (typeof localStorage === "undefined") return;
-    localStorage.setItem(SYNC_STATE_STORAGE_KEY, JSON.stringify(value));
+    localStorage.setItem(storageKey, JSON.stringify(value));
+  } catch {
+    // Storage can be disabled in private browsing.
+  }
+};
+
+const removeStorageKey = (storageKey: string): void => {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.removeItem(storageKey);
   } catch {
     // Storage can be disabled in private browsing.
   }
@@ -394,6 +449,36 @@ const writePersistedSleepTimer = (value: PersistedSleepTimer | null): void => {
   }
 };
 
+interface WebRemoteSession {
+  id: EnvironmentId;
+  readonly isCookieSession: boolean;
+  isPrimary: boolean;
+  serverUrl: string;
+  name: string;
+  status: EnvironmentConnectionStatus;
+  wsStatus: "connecting" | "live" | "offline";
+  capabilities: EnvironmentCapabilities;
+  remoteCapabilities: RemoteEnvCapabilities;
+  capabilitiesProbed: boolean;
+  error: string | null;
+  tracks: ReadonlyArray<Track>;
+  stats: LibraryStats | null;
+  favoriteIds: Set<TrackId>;
+  favoriteAddedAtMs: Map<TrackId, number>;
+  pendingFavorites: Map<TrackId, PendingFavoriteMutation>;
+  readonly favoriteSeqByTrack: Map<TrackId, number>;
+  readonly favoriteQueueByTrack: Map<TrackId, Promise<void>>;
+  replayFavoritesInFlight: Promise<boolean> | null;
+  memories: ReadonlyArray<MusicMemory>;
+  memoriesLoaded: boolean;
+  historyEntries: ReadonlyArray<ListeningHistoryEntry>;
+  readonly historyPositions: Map<TrackId, number>;
+  userSyncCursor: number;
+  catalog: Catalog;
+  sync: LiveSync;
+  api: GraceApiClient;
+}
+
 export interface GracePlayerState {
   readonly tracks: ReadonlyArray<Track>;
   readonly onDemand: Readonly<Record<string, OnDemandEntry>>;
@@ -439,6 +524,11 @@ export interface GracePlayerState {
   readonly remoteName: string | null;
   readonly remoteServerUrl: string;
   readonly remoteCapabilities: RemoteEnvCapabilities;
+  readonly environments: ReadonlyArray<EnvironmentSummary>;
+  readonly environmentFilter: "all" | EnvironmentId;
+  readonly effectiveCapabilities: EnvironmentFeatures;
+  readonly trackEnvironments: ReadonlyMap<TrackId, EnvironmentId>;
+  readonly unavailableTrackIds: ReadonlySet<TrackId>;
   readonly pairingSession: {
     readonly serverUrl: string;
     readonly code: string;
@@ -452,6 +542,7 @@ export class GracePlayerStore {
   private readonly cache = new OpfsAudioCache(WEB_TRANSIENT_CACHE_DEFAULT_BYTES);
   private readonly engine: WebAudioEngine;
   private readonly upgradePolls = new Map<string, number>();
+  private readonly onDemandEnvByTrackId = new Map<TrackId, EnvironmentId>();
   private readonly lyricsCache = new Map<
     TrackId,
     { readonly updatedAtMs: number; readonly doc: LyricsDocument | null }
@@ -474,51 +565,21 @@ export class GracePlayerStore {
   readonly timeline = this.clock.subscribeClock("timeline");
   readonly miniClock = this.clock.subscribeClock("mini");
   readonly lyricsClock = this.clock.subscribeClock("lyrics");
-  private readonly sync = new LiveSync({
-    status: (wsStatus) => this.setState({ wsStatus }),
-    onAuthState: (authState) => this.handleSyncAuthState(authState),
-    isPlaying: () => this.state.audio.isPlaying,
-    getCursor: async () => {
-      await this.catalog.ready();
-      return Math.min(this.catalog.getCursor(), this.userSyncCursor);
-    },
-    onCursor: async (cursor) => {
-      this.userSyncCursor = cursor === 0 ? 0 : Math.max(this.userSyncCursor, cursor);
-      this.persistSyncState();
-      if (cursor === 0) {
-        await this.catalog.resetCursor();
-      } else {
-        await this.catalog.advanceCursor(this.userSyncCursor);
-      }
-    },
-    library: () => this.refreshLibrary(),
-    libraryDelta: (upserted, removedIds, cursor) =>
-      this.catalog.applyDelta(upserted, removedIds, cursor),
-    flushLibrary: () => this.catalog.flushPersist(),
-    favorites: (trackIds, favoritedAtMs) => this.applyFavorites(trackIds, favoritedAtMs),
-    hasPendingFavorites: () => this.pendingFavorites.size > 0,
-    replayPendingFavorites: () => this.replayPendingFavorites(),
-    historyEntry: (entry) => this.applyHistoryEntry(entry),
-    historyEntries: (entries) => this.applyHistoryEntries(entries),
-    replaceHistory: (entries) => this.applyHistorySnapshot(entries),
-    queue: (queue, force) => this.applyRemoteQueue(queue, undefined, force),
-    queueState: (patch) => this.applyRemoteQueueStatePatch(patch),
-  });
+
+  private readonly sessions = new Map<EnvironmentId, WebRemoteSession>();
+  private trackOrigins = new Map<TrackId, TrackOrigin>();
+  private localDuplicateMap = new Map<TrackId, TrackId>();
+  private memoryEnvironments = new Map<MemoryId, EnvironmentId>();
   private sleepTimeout: ReturnType<typeof setTimeout> | null = null;
   private statusMessageTimer: ReturnType<typeof setTimeout> | null = null;
   private unshuffledQueue: ReadonlyArray<Track> | null = null;
   private pendingRemoteQueue: PlaybackQueueState | null = null;
-  private pendingFavorites = new Map<TrackId, PendingFavoriteMutation>();
-  private readonly favoriteSeqByTrack = new Map<TrackId, number>();
-  private readonly favoriteQueueByTrack = new Map<TrackId, Promise<void>>();
   private pendingRepinIds = readPersistedPendingRepins();
-  private replayFavoritesInFlight: Promise<boolean> | null = null;
   private queueSyncInFlight: Promise<void> | null = null;
   private pendingQueueSyncRevision = 0;
   private revisionReconcileChain: Promise<void> = Promise.resolve();
   private remotePosition = 0;
   private shuffleSalt = 17;
-  private userSyncCursor = 0;
   private queueMembershipRevision = 0;
   private syncedQueueTrackIds: ReadonlyArray<TrackId> = [];
   private lyricsVisible = false;
@@ -526,18 +587,15 @@ export class GracePlayerStore {
   private initialized = false;
   private remoteExplicitlyUnlinked = false;
   private localTracks: ReadonlyArray<Track> = [];
-  private remoteTracks: ReadonlyArray<Track> = [];
-  private remoteFavoriteIds = new Set<TrackId>();
-  private remoteFavoriteAddedAtMs = new Map<TrackId, number>();
   private localFavoriteIds = new Set<TrackId>();
   private localFavoriteAddedAtMs = new Map<TrackId, number>();
   private localMemories: ReadonlyArray<MusicMemory> = [];
-  private remoteMemories: ReadonlyArray<MusicMemory> = [];
   private localHistoryEntries: ReadonlyArray<ListeningHistoryEntry> = [];
-  private remoteHistoryEntries: ReadonlyArray<ListeningHistoryEntry> = [];
+  private readonly historyPositions = new Map<TrackId, number>();
   private pairingPollTimer: ReturnType<typeof setInterval> | null = null;
   private pairingPollGeneration = 0;
   private state: GracePlayerState;
+
   constructor() {
     this.engine = new WebAudioEngine(
       this.cache,
@@ -553,27 +611,86 @@ export class GracePlayerStore {
         }
       },
       {
-        readLocalAudio: (track) => localLibrary.readAudioBlob(track.id),
-        resolveCoverUrl: (track) => resolveCoverArtSrc(track.coverHash, 512),
+        hasLocalAudio: (track) => isLocalTrackId(track.id) || this.localDuplicateMap.has(track.id),
+        readLocalAudio: (track) => {
+          const localId = this.localDuplicateMap.get(track.id) ?? track.id;
+          return localLibrary.readAudioBlob(localId);
+        },
+        fetchStream: (track, streamUrl) => {
+          const origin = this.getTrackOrigin(track.id);
+          return fetchWithEnvAuth(origin.environmentId, streamUrl);
+        },
+        resolveCoverUrl: (track) => {
+          const origin = this.getTrackOrigin(track.id);
+          const envId = this.localDuplicateMap.has(track.id)
+            ? LOCAL_ENVIRONMENT_ID
+            : origin.environmentId;
+          return resolveCoverArtSrc(track.coverHash, 512, envId);
+        },
       },
     );
 
-    const persistedSync = readPersistedSyncState();
-    this.pendingFavorites = readPersistedPendingFavorites();
-    if (persistedSync !== null) {
-      this.userSyncCursor = persistedSync.cursor;
-      this.historyPositions = new Map(
-        persistedSync.recentHistory.map((item) => [item.trackId, item.lastPositionMs]),
-      );
-      this.remoteFavoriteIds = new Set(persistedSync.favoriteIds);
+    const initialConnections = getRemoteConnections();
+    const initialPrimary = initialConnections[0] ?? null;
+    const initialFilter = readEnvironmentFilter(browserStorageHost);
+    const validFilter =
+      initialFilter === "all" ||
+      initialFilter === LOCAL_ENVIRONMENT_ID ||
+      initialConnections.some((conn) => conn.environmentId === initialFilter)
+        ? initialFilter
+        : "all";
+
+    const persistedPrimarySync = readPersistedSyncState(SYNC_STATE_STORAGE_KEY);
+    const persistedPrimaryPendingFavs = readPersistedPendingFavorites(
+      PENDING_FAVORITES_STORAGE_KEY,
+    );
+    if (persistedPrimarySync !== null) {
+      for (const item of persistedPrimarySync.recentHistory) {
+        this.historyPositions.set(item.trackId, item.lastPositionMs);
+      }
     }
 
-    const initialRemoteConn = getRemoteConnection();
+    const initialEnvironments: Array<EnvironmentSummary> = [
+      {
+        id: LOCAL_ENVIRONMENT_ID,
+        name: "Local",
+        kind: "local",
+        status: "local",
+        capabilities: LOCAL_ENVIRONMENT_CAPABILITIES,
+        trackCount: 0,
+        isPrimary: true,
+        error: null,
+      },
+      ...initialConnections.map((conn, idx) => {
+        const envId = conn.environmentId ?? `remote_${idx}`;
+        const caps =
+          conn.envCapabilities ?? toEnvironmentCapabilities(envId, conn.name, conn.capabilities);
+        return {
+          id: envId,
+          name: conn.name,
+          kind: "remote" as const,
+          serverUrl: conn.serverUrl,
+          status: "connecting" as const,
+          capabilities: caps,
+          trackCount: 0,
+          isPrimary: idx === 0,
+          error: null,
+        };
+      }),
+    ];
+
+    const initialFavIds = new Set<TrackId>(persistedPrimarySync?.favoriteIds ?? []);
+    for (const [trackId, mut] of persistedPrimaryPendingFavs) {
+      if (mut.favorited && !isLocalTrackId(trackId)) {
+        initialFavIds.add(trackId);
+      } else if (!mut.favorited) {
+        initialFavIds.delete(trackId);
+      }
+    }
 
     this.state = {
       tracks: [],
       onDemand: {},
-
       stats: null,
       isScanning: false,
       lastScan: null,
@@ -581,9 +698,9 @@ export class GracePlayerStore {
       queueIndex: -1,
       queueSourceLabel: "Library",
       currentTrack: null,
-      favoriteIds: this.overlayPendingFavorites(persistedSync?.favoriteIds ?? []),
+      favoriteIds: initialFavIds,
       favoriteAddedAtMs: readStoredFavoriteTimestamps(browserStorageHost),
-      recentTrackIds: persistedSync?.recentHistory.map((item) => item.trackId) ?? [],
+      recentTrackIds: persistedPrimarySync?.recentHistory.map((item) => item.trackId) ?? [],
       memories: [],
       lyrics: null,
       lyricsStatus: "idle",
@@ -602,7 +719,7 @@ export class GracePlayerStore {
       cachedBytes: 0,
       cachedTrackIds: new Set<TrackId>(),
       cacheStorageMode: this.cache.getStorageMode(),
-      wsStatus: initialRemoteConn !== null ? "connecting" : "offline",
+      wsStatus: initialPrimary !== null ? "connecting" : "offline",
       queueRevision: 0,
       statusMessage: null,
       cellularLossless: readPersistedCellularLossless(),
@@ -610,12 +727,454 @@ export class GracePlayerStore {
       offlineProgress: IDLE_OFFLINE_PROGRESS,
       searchIndex: new Map<TrackId, string>(),
       localTrackCount: 0,
-      remoteStatus: initialRemoteConn !== null ? "connecting" : "unlinked",
-      remoteName: initialRemoteConn?.name ?? null,
-      remoteServerUrl: initialRemoteConn?.serverUrl ?? "",
-      remoteCapabilities: initialRemoteConn?.capabilities ?? LOCAL_ONLY_CAPABILITIES,
+      remoteStatus: initialPrimary !== null ? "connecting" : "unlinked",
+      remoteName: initialPrimary?.name ?? null,
+      remoteServerUrl: initialPrimary?.serverUrl ?? "",
+      remoteCapabilities: initialPrimary?.capabilities ?? LOCAL_ONLY_CAPABILITIES,
+      environments: initialEnvironments,
+      environmentFilter: validFilter,
+      effectiveCapabilities: mergeEnvironmentCapabilities([]),
+      trackEnvironments: new Map<TrackId, EnvironmentId>(),
+      unavailableTrackIds: new Set<TrackId>(),
       pairingSession: null,
     };
+
+    this.registerInitialSessions();
+  }
+
+  private registerInitialSessions(): void {
+    const storedConnections = getRemoteConnections();
+    if (storedConnections.length > 0) {
+      for (let i = 0; i < storedConnections.length; i += 1) {
+        const conn = storedConnections[i]!;
+        this.createRemoteSession({
+          kind: "bearer",
+          connection: conn,
+          isPrimary: i === 0,
+        });
+      }
+    } else if (!this.remoteExplicitlyUnlinked) {
+      this.createRemoteSession({ kind: "cookie" });
+    }
+  }
+
+  private get catalog(): Catalog | undefined {
+    return this.getPrimaryRemoteSession()?.catalog;
+  }
+
+  private get userSyncCursor(): number {
+    return this.getPrimaryRemoteSession()?.userSyncCursor ?? 0;
+  }
+
+  private getPrimaryRemoteSession(): WebRemoteSession | null {
+    for (const session of this.sessions.values()) {
+      if (session.isPrimary) return session;
+    }
+    return this.sessions.values().next().value ?? null;
+  }
+
+  private getPrimaryRemoteEnvId(): EnvironmentId | null {
+    return this.getPrimaryRemoteSession()?.id ?? null;
+  }
+
+  private getTrackOrigin(trackId: TrackId): TrackOrigin {
+    return resolveTrackOrigin(trackId, this.trackOrigins, this.getPrimaryRemoteEnvId());
+  }
+
+  getTrackEnvironmentId(trackId: TrackId): EnvironmentId {
+    return this.state.trackEnvironments.get(trackId) ?? this.getTrackOrigin(trackId).environmentId;
+  }
+
+  getMemoryEnvironmentId(memoryId: MemoryId): EnvironmentId {
+    const known = this.memoryEnvironments.get(memoryId);
+    if (known !== undefined) return known;
+    if (memoryId.startsWith("local_mem_")) return LOCAL_ENVIRONMENT_ID;
+    return this.getPrimaryRemoteEnvId() ?? LOCAL_ENVIRONMENT_ID;
+  }
+
+  getEnvIdForCapability(feature: keyof EnvironmentFeatures): EnvironmentId | null {
+    return selectEnvironmentForCapability(this.state.environments, feature)?.id ?? null;
+  }
+
+  getApiForCapability(feature: keyof EnvironmentFeatures): GraceApiClient {
+    const envId = this.getEnvIdForCapability(feature);
+    if (envId !== null) {
+      const session = this.sessions.get(envId);
+      if (session !== undefined) return session.api;
+    }
+    const primary = this.getPrimaryRemoteSession();
+    return primary?.api ?? webApiClient;
+  }
+
+  private getSessionOverlayFavorites(session: WebRemoteSession): Set<TrackId> {
+    const added = [...session.pendingFavorites.entries()]
+      .filter(([trackId, mutation]) => mutation.favorited && !isLocalTrackId(trackId))
+      .sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs)
+      .map(([trackId]) => trackId);
+    const removed = new Set<TrackId>();
+    for (const [trackId, mutation] of session.pendingFavorites) {
+      if (!mutation.favorited) removed.add(trackId);
+    }
+    const merged = new Set<TrackId>(added);
+    for (const id of session.favoriteIds) {
+      if (!removed.has(id)) merged.add(id);
+    }
+    return merged;
+  }
+
+  private persistSessionSyncState(session: WebRemoteSession): void {
+    const syncKey = syncStateKeyForSession(session.id, session.isPrimary);
+    writePersistedSyncState(
+      {
+        cursor: session.userSyncCursor,
+        favoriteIds: [...session.favoriteIds].filter((id) => !isLocalTrackId(id)),
+        recentHistory: session.historyEntries.map((entry) => ({
+          trackId: entry.trackId,
+          lastPositionMs: session.historyPositions.get(entry.trackId) ?? entry.lastPositionMs,
+        })),
+      },
+      syncKey,
+    );
+  }
+
+  private persistSessionPendingFavorites(session: WebRemoteSession): void {
+    const key = pendingFavoritesKeyForSession(session.id, session.isPrimary);
+    writePersistedPendingFavorites(session.pendingFavorites, key);
+  }
+
+  private createRemoteSession(
+    options:
+      | { readonly kind: "cookie" }
+      | {
+          readonly kind: "bearer";
+          readonly connection: RemoteEnvConnection;
+          readonly isPrimary: boolean;
+        },
+  ): WebRemoteSession {
+    const isCookieSession = options.kind === "cookie";
+    const envId: EnvironmentId = isCookieSession
+      ? COOKIE_ENV_ID
+      : (options.connection.environmentId ?? "remote_primary");
+    const isPrimary = isCookieSession ? true : options.isPrimary;
+    const name = isCookieSession ? "This server" : options.connection.name;
+    const serverUrl = isCookieSession ? "" : options.connection.serverUrl;
+    const capabilities = isCookieSession
+      ? defaultRemoteCapabilities(envId, name)
+      : (options.connection.envCapabilities ??
+        toEnvironmentCapabilities(envId, name, options.connection.capabilities));
+    const remoteCapabilities = isCookieSession
+      ? { ...DEFAULT_REMOTE_CAPABILITIES }
+      : (options.connection.capabilities ?? { ...DEFAULT_REMOTE_CAPABILITIES });
+
+    const persistedSync = readPersistedSyncState(syncStateKeyForSession(envId, isPrimary));
+    const pendingFavorites = readPersistedPendingFavorites(
+      pendingFavoritesKeyForSession(envId, isPrimary),
+    );
+    const historyPositions = new Map<TrackId, number>();
+    const historyEntries: Array<ListeningHistoryEntry> = [];
+    if (persistedSync !== null) {
+      for (const item of persistedSync.recentHistory) {
+        historyPositions.set(item.trackId, item.lastPositionMs);
+        historyEntries.push({
+          trackId: item.trackId,
+          lastPlayedAtMs: 0,
+          lastPositionMs: item.lastPositionMs,
+          playCount: 1,
+        });
+      }
+    }
+
+    const session: WebRemoteSession = {
+      id: envId,
+      isCookieSession,
+      isPrimary,
+      serverUrl,
+      name,
+      status: isCookieSession ? "connecting" : "connecting",
+      wsStatus: "connecting",
+      capabilities,
+      remoteCapabilities,
+      capabilitiesProbed: isCookieSession
+        ? false
+        : options.connection.envCapabilities !== undefined,
+      error: null,
+      tracks: [],
+      stats: null,
+      favoriteIds: new Set<TrackId>(persistedSync?.favoriteIds ?? []),
+      favoriteAddedAtMs: new Map<TrackId, number>(),
+      pendingFavorites,
+      favoriteSeqByTrack: new Map<TrackId, number>(),
+      favoriteQueueByTrack: new Map<TrackId, Promise<void>>(),
+      replayFavoritesInFlight: null,
+      memories: [],
+      memoriesLoaded: false,
+      historyEntries,
+      historyPositions,
+      userSyncCursor: persistedSync?.cursor ?? 0,
+      api: isCookieSession ? webApiClient : createEnvApiClient(envId),
+      catalog: undefined as unknown as Catalog,
+      sync: undefined as unknown as LiveSync,
+    };
+
+    session.catalog = new Catalog(
+      (tracks, stats) => {
+        session.tracks = tracks;
+        if (stats !== null) {
+          session.stats = stats;
+        }
+        this.recomputeMergedState(
+          session.isPrimary && stats !== null
+            ? { stats, statusMessage: null }
+            : { statusMessage: null },
+        );
+        if (session.isPrimary && this.pendingRemoteQueue && this.state.tracks.length > 0) {
+          const pending = this.pendingRemoteQueue;
+          this.pendingRemoteQueue = null;
+          if (pending.revision >= this.state.queueRevision) {
+            this.applyRemoteQueue(pending, this.state.tracks, true);
+          }
+        }
+      },
+      {
+        envId: session.id,
+        isPrimary: session.isPrimary,
+        getAuthHeaders: () => (session.isCookieSession ? {} : getAuthHeadersForEnv(session.id)),
+        resolveApiUrl: (path) =>
+          session.isCookieSession ? path : resolveEnvApiUrl(session.id, path),
+      },
+    );
+
+    session.sync = new LiveSync({
+      hasConnection: () => !session.isCookieSession && getRemoteConnectionById(session.id) !== null,
+      getAuthHeaders: () => (session.isCookieSession ? {} : getAuthHeadersForEnv(session.id)),
+      resolveApiUrl: (path) =>
+        session.isCookieSession ? path : resolveEnvApiUrl(session.id, path),
+      resolveWsUrl: (ticket) => {
+        if (session.isCookieSession) {
+          const url = new URL("/api/ws", location.href);
+          url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+          if (ticket) url.searchParams.set("ticket", ticket);
+          return url.href;
+        }
+        return resolveEnvWsUrl(session.id, ticket);
+      },
+      onEnvironmentId: (nextId) => {
+        if (session.isCookieSession) return;
+        this.maybeUpgradeSessionId(session, nextId, session.name, session.capabilities);
+      },
+      onCapabilities: (caps, nextEnvId) => {
+        this.applySessionCapabilities(session, caps, nextEnvId);
+      },
+      status: (wsStatus) => {
+        session.wsStatus = wsStatus;
+        if (wsStatus === "offline" && session.status === "connected") {
+          session.status = "offline";
+          this.recomputeMergedState();
+        } else {
+          this.setState({ wsStatus: this.computeGlobalWsStatus() });
+        }
+      },
+      onAuthState: (authState) => this.handleSessionAuthState(session, authState),
+      isPlaying: () => this.state.audio.isPlaying,
+      getCursor: async () => {
+        await session.catalog.ready();
+        return Math.min(session.catalog.getCursor(), session.userSyncCursor);
+      },
+      onCursor: async (cursor) => {
+        session.userSyncCursor = cursor === 0 ? 0 : Math.max(session.userSyncCursor, cursor);
+        this.persistSessionSyncState(session);
+        if (cursor === 0) {
+          await session.catalog.resetCursor();
+        } else {
+          await session.catalog.advanceCursor(session.userSyncCursor);
+        }
+      },
+      library: () => this.refreshSessionLibrary(session),
+      libraryDelta: (upserted, removedIds, cursor) =>
+        session.catalog.applyDelta(upserted, removedIds, cursor),
+      flushLibrary: () => session.catalog.flushPersist(),
+      favorites: (trackIds, favoritedAtMs) =>
+        this.applySessionFavorites(session, trackIds, favoritedAtMs),
+      hasPendingFavorites: () => session.pendingFavorites.size > 0,
+      replayPendingFavorites: () => this.replaySessionPendingFavorites(session),
+      historyEntry: (entry) => this.applySessionHistoryEntries(session, [entry]),
+      historyEntries: (entries) => this.applySessionHistoryEntries(session, entries),
+      replaceHistory: (entries) => this.applySessionHistorySnapshot(session, entries),
+      queue: (queue, force) => {
+        if (session.isPrimary) {
+          this.applyRemoteQueue(queue, undefined, force);
+        }
+      },
+      queueState: (patch) => {
+        if (session.isPrimary) {
+          this.applyRemoteQueueStatePatch(patch);
+        }
+      },
+    });
+
+    this.sessions.set(session.id, session);
+    return session;
+  }
+
+  private maybeUpgradeSessionId(
+    session: WebRemoteSession,
+    candidateId: EnvironmentId,
+    name: string,
+    caps: EnvironmentCapabilities,
+  ): void {
+    const trimmed = candidateId.trim();
+    if (!trimmed || trimmed === LOCAL_ENVIRONMENT_ID || session.isCookieSession) return;
+    if (trimmed === session.id) return;
+    if (this.sessions.has(trimmed)) return;
+
+    const oldId = session.id;
+    this.sessions.delete(oldId);
+    session.id = trimmed;
+    session.api = createEnvApiClient(trimmed);
+    session.capabilities = { ...caps, environmentId: trimmed, name };
+    this.sessions.set(trimmed, session);
+    updateRemoteConnectionCapabilities(oldId, trimmed, name, session.capabilities);
+    session.catalog.rebindEnvId(trimmed, session.isPrimary);
+    if (this.state.environmentFilter === oldId) {
+      writeEnvironmentFilter(browserStorageHost, trimmed);
+      this.state = { ...this.state, environmentFilter: trimmed };
+    }
+    this.recomputeMergedState();
+  }
+
+  private applySessionCapabilities(
+    session: WebRemoteSession,
+    caps: EnvironmentCapabilities,
+    explicitEnvId?: EnvironmentId,
+  ): void {
+    const resolvedId = explicitEnvId?.trim() || caps.environmentId || session.id;
+    const resolvedName = caps.name.trim() || session.name;
+    session.name = resolvedName;
+    session.remoteCapabilities = toRemoteEnvCapabilities(caps, session.remoteCapabilities);
+    session.capabilitiesProbed = true;
+    if (!session.isCookieSession && resolvedId !== session.id && !this.sessions.has(resolvedId)) {
+      this.maybeUpgradeSessionId(session, resolvedId, resolvedName, caps);
+    } else {
+      session.capabilities = { ...caps, environmentId: session.id, name: resolvedName };
+      if (!session.isCookieSession) {
+        updateRemoteConnectionCapabilities(
+          session.id,
+          session.id,
+          resolvedName,
+          session.capabilities,
+        );
+      }
+      this.recomputeMergedState();
+    }
+  }
+
+  private async probeSessionCapabilities(session: WebRemoteSession): Promise<void> {
+    if (session.isCookieSession || session.capabilitiesProbed) return;
+    try {
+      const probe = await probeServer(session.serverUrl);
+      if (!this.sessions.has(session.id)) return;
+      if (probe.reachable && probe.envCapabilities !== undefined) {
+        this.applySessionCapabilities(session, probe.envCapabilities, probe.environmentId);
+      } else {
+        session.capabilitiesProbed = true;
+      }
+    } catch {
+      // Capabilities can also arrive via WS Hello or remain conservative defaults.
+    }
+  }
+
+  private computeGlobalWsStatus(): "connecting" | "live" | "offline" {
+    let anyConnecting = false;
+    for (const session of this.sessions.values()) {
+      if (session.wsStatus === "live") return "live";
+      if (session.wsStatus === "connecting") anyConnecting = true;
+    }
+    return anyConnecting ? "connecting" : "offline";
+  }
+
+  private buildEnvironmentSummaries(): ReadonlyArray<EnvironmentSummary> {
+    const list: Array<EnvironmentSummary> = [
+      {
+        id: LOCAL_ENVIRONMENT_ID,
+        name: "Local",
+        kind: "local",
+        status: "local",
+        capabilities: LOCAL_ENVIRONMENT_CAPABILITIES,
+        trackCount: this.localTracks.length,
+        isPrimary: true,
+        error: null,
+      },
+    ];
+    for (const session of this.sessions.values()) {
+      if (session.isCookieSession && session.status !== "connected") continue;
+      list.push({
+        id: session.id,
+        name: session.name,
+        kind: "remote",
+        ...(session.serverUrl ? { serverUrl: session.serverUrl } : {}),
+        status: session.status,
+        capabilities: session.capabilities,
+        trackCount: session.tracks.length,
+        isPrimary: session.isPrimary,
+        error: session.error,
+      });
+    }
+    return list;
+  }
+
+  private computeMergedRemoteCapabilities(): RemoteEnvCapabilities {
+    let anyConnected = false;
+    const merged: {
+      library: boolean;
+      scan: boolean;
+      onDemand: boolean;
+      sonicRadio: boolean;
+      devicePairing: boolean;
+      memories: boolean;
+      stats: boolean;
+    } = {
+      library: false,
+      scan: false,
+      onDemand: false,
+      sonicRadio: false,
+      devicePairing: false,
+      memories: false,
+      stats: false,
+    };
+
+    for (const session of this.sessions.values()) {
+      if (session.status !== "connected") continue;
+      anyConnected = true;
+      const caps = session.remoteCapabilities;
+      merged.library = merged.library || caps.library;
+      merged.scan = merged.scan || caps.scan;
+      merged.onDemand = merged.onDemand || caps.onDemand;
+      merged.sonicRadio = merged.sonicRadio || caps.sonicRadio;
+      merged.devicePairing = merged.devicePairing || caps.devicePairing;
+      merged.memories = merged.memories || caps.memories;
+      merged.stats = merged.stats || caps.stats;
+    }
+
+    if (anyConnected) return merged;
+
+    const primary = this.getPrimaryRemoteSession();
+    if (primary !== null && !primary.isCookieSession && primary.status === "connecting") {
+      return primary.remoteCapabilities;
+    }
+    return LOCAL_ONLY_CAPABILITIES;
+  }
+
+  private computeLegacyRemoteStatus(
+    primary: WebRemoteSession | null,
+  ): "unlinked" | "connecting" | "connected" | "auth_error" {
+    if (primary === null) return "unlinked";
+    const anyConnected = [...this.sessions.values()].some((s) => s.status === "connected");
+    if (anyConnected) return "connected";
+    if (primary.status === "auth-required") return "auth_error";
+    if (primary.status === "connecting" || primary.status === "offline") {
+      return primary.isCookieSession ? "unlinked" : "connecting";
+    }
+    return "unlinked";
   }
 
   private isAppVisible(): boolean {
@@ -646,28 +1205,59 @@ export class GracePlayerStore {
     void this.loadLyricsFor(track, true, true);
   }
 
+  async fetchLyrics(trackId: TrackId): Promise<LyricsDocument | null> {
+    if (isLocalTrackId(trackId)) {
+      return localLibrary.readLyrics(trackId).catch(() => null);
+    }
+    const localDupId = this.localDuplicateMap.get(trackId);
+    if (localDupId !== undefined) {
+      const localDoc = await localLibrary.readLyrics(localDupId).catch(() => null);
+      if (localDoc !== null) return localDoc;
+    }
+    const origin = this.getTrackOrigin(trackId);
+    const session = this.sessions.get(origin.environmentId);
+    const api = session?.api ?? this.getPrimaryRemoteSession()?.api ?? webApiClient;
+    return api.getLyrics(origin.rawTrackId);
+  }
+
   resolveStreamUrl(track: Track): string {
     this.cache.rememberTrackRevision(track.id, audioRevisionOf(track));
     if (track.id.startsWith("od_")) {
       const videoId = this.state.onDemand[track.id]?.youtubeVideoId;
-      if (videoId) {
-        return `/api/discovery/youtube/${encodeURIComponent(videoId)}/stream`;
-      }
-      return `/api/tracks/${encodeURIComponent(track.id)}/stream`;
+      const path = videoId
+        ? `/api/discovery/youtube/${encodeURIComponent(videoId)}/stream`
+        : `/api/tracks/${encodeURIComponent(track.id)}/stream`;
+      const envId =
+        this.onDemandEnvByTrackId.get(track.id) ??
+        this.getEnvIdForCapability("acquisition") ??
+        this.getPrimaryRemoteEnvId();
+      return envId && getRemoteConnectionById(envId) !== null
+        ? resolveEnvApiUrl(envId, path)
+        : path;
     }
     if (track.id.startsWith("yt_")) {
-      return `/api/discovery/youtube/${encodeURIComponent(track.id.slice(3))}/stream`;
+      const path = `/api/discovery/youtube/${encodeURIComponent(track.id.slice(3))}/stream`;
+      const envId = this.getEnvIdForCapability("acquisition") ?? this.getPrimaryRemoteEnvId();
+      return envId && getRemoteConnectionById(envId) !== null
+        ? resolveEnvApiUrl(envId, path)
+        : path;
     }
-    const base = `/api/tracks/${encodeURIComponent(track.id)}/stream`;
-    if (
+    const origin = this.getTrackOrigin(track.id);
+    const base = `/api/tracks/${encodeURIComponent(origin.rawTrackId)}/stream`;
+    const path =
       getNetworkProfile() === "cellular" &&
       !this.state.cellularLossless &&
       !this.state.pinned.has(track.id) &&
       !this.cache.isCached(track.id)
+        ? `${base}?format=opus&bitrate=160`
+        : base;
+    if (
+      origin.environmentId !== LOCAL_ENVIRONMENT_ID &&
+      getRemoteConnectionById(origin.environmentId) !== null
     ) {
-      return `${base}?format=opus&bitrate=160`;
+      return resolveEnvApiUrl(origin.environmentId, path);
     }
-    return base;
+    return path;
   }
 
   resolveLookaheadUrl(track: Track): string {
@@ -729,7 +1319,13 @@ export class GracePlayerStore {
         if (this.state.pinned.has(id)) {
           const track = byId.get(id);
           if (track) {
-            await this.cache.setPinned(track, false).catch(() => undefined);
+            const origin = this.getTrackOrigin(track.id);
+            await this.cache
+              .setPinned(track, false, {
+                environmentId: origin.environmentId,
+                rawTrackId: origin.rawTrackId,
+              })
+              .catch(() => undefined);
             const nextPinned = new Set(this.state.pinned);
             nextPinned.delete(id);
             this.setState({ pinned: nextPinned });
@@ -793,7 +1389,11 @@ export class GracePlayerStore {
         },
       });
       try {
-        await this.cache.setPinned(track, true);
+        const origin = this.getTrackOrigin(track.id);
+        await this.cache.setPinned(track, true, {
+          environmentId: origin.environmentId,
+          rawTrackId: origin.rawTrackId,
+        });
         const nextPinned = new Set(this.state.pinned);
         nextPinned.add(track.id);
         this.policyManagedPinIds.add(track.id);
@@ -887,9 +1487,24 @@ export class GracePlayerStore {
     });
     this.restoreSleepTimer();
     void this.hydrateLocalLibrary();
-    this.catalog.restore();
     void this.hydrateCache();
-    this.sync.reconcile();
+
+    if (this.sessions.size === 0 && !this.remoteExplicitlyUnlinked) {
+      this.registerInitialSessions();
+    }
+    let hasBearerSessions = false;
+    for (const session of this.sessions.values()) {
+      session.catalog.restore();
+      session.sync.reconcile();
+      if (!session.isCookieSession) {
+        hasBearerSessions = true;
+        void this.probeSessionCapabilities(session);
+      }
+    }
+    if (hasBearerSessions) {
+      this.recomputeMergedState();
+    }
+
     const handleWakeup = () => {
       if (
         !this.checkSleepTimerExpiry() &&
@@ -901,12 +1516,14 @@ export class GracePlayerStore {
         this.armSleepTimeout(Math.max(0, this.state.sleepDeadlineMs - Date.now()));
       }
       this.clock.refresh();
-      this.sync.reconcile();
+      for (const session of this.sessions.values()) {
+        session.sync.reconcile();
+        if (session.pendingFavorites.size > 0) {
+          void this.replaySessionPendingFavorites(session);
+        }
+      }
       if (this.lyricsVisible && this.isAppVisible() && this.state.lyricsStatus === "idle") {
         this.ensureLyricsLoaded();
-      }
-      if (this.pendingFavorites.size > 0) {
-        void this.replayPendingFavorites();
       }
       if (this.pendingRepinIds.size > 0) {
         void this.processPendingRepins();
@@ -915,7 +1532,9 @@ export class GracePlayerStore {
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) {
-          void this.catalog.flushPersist();
+          for (const session of this.sessions.values()) {
+            void session.catalog.flushPersist();
+          }
         }
         handleWakeup();
       });
@@ -924,7 +1543,9 @@ export class GracePlayerStore {
       window.addEventListener("focus", handleWakeup);
       window.addEventListener("pageshow", handleWakeup);
       window.addEventListener("pagehide", () => {
-        void this.catalog.flushPersist();
+        for (const session of this.sessions.values()) {
+          void session.catalog.flushPersist();
+        }
       });
       window.addEventListener("online", handleWakeup);
     }
@@ -1006,7 +1627,11 @@ export class GracePlayerStore {
 
       this.setState({ pinning: new Set(this.state.pinning).add(track.id) });
       try {
-        await this.cache.setPinned(track, true);
+        const origin = this.getTrackOrigin(track.id);
+        await this.cache.setPinned(track, true, {
+          environmentId: origin.environmentId,
+          rawTrackId: origin.rawTrackId,
+        });
         this.reconciledPinSignatures.delete(track.id);
         this.pendingRepinIds.delete(track.id);
         pendingChanged = true;
@@ -1085,7 +1710,11 @@ export class GracePlayerStore {
     for (const track of staleMetaTracks) {
       this.lyricsCache.delete(track.id);
       if (online) {
-        await this.cache.refreshPinnedMetadata(track);
+        const origin = this.getTrackOrigin(track.id);
+        await this.cache.refreshPinnedMetadata(track, {
+          environmentId: origin.environmentId,
+          rawTrackId: origin.rawTrackId,
+        });
       }
       if (this.state.currentTrack?.id === track.id) {
         if (this.canFetchLyricsRemotely()) {
@@ -1104,7 +1733,11 @@ export class GracePlayerStore {
       for (const track of stalePinnedTracks) {
         this.lyricsCache.delete(track.id);
         this.reconciledPinSignatures.delete(track.id);
-        await this.cache.setPinned(track, false);
+        const origin = this.getTrackOrigin(track.id);
+        await this.cache.setPinned(track, false, {
+          environmentId: origin.environmentId,
+          rawTrackId: origin.rawTrackId,
+        });
         const pinnedAfterEvict = new Set(this.state.pinned);
         pinnedAfterEvict.delete(track.id);
         this.setState({ pinned: pinnedAfterEvict });
@@ -1123,15 +1756,21 @@ export class GracePlayerStore {
     await this.processPendingRepinsBody(tracks);
   }
 
-  async togglePin(track: Track) {
+  private async setTrackPinned(track: Track, shouldPin: boolean): Promise<void> {
     if (this.state.pinning.has(track.id)) return;
     if (this.pendingRepinIds.delete(track.id)) {
       writePersistedPendingRepins(this.pendingRepinIds);
     }
-    const remove = this.state.pinned.has(track.id);
+    const alreadyPinned = this.state.pinned.has(track.id);
+    if (shouldPin === alreadyPinned) return;
+    const remove = !shouldPin;
     this.setState({ pinning: new Set(this.state.pinning).add(track.id) });
     try {
-      await this.cache.setPinned(track, !remove);
+      const origin = this.getTrackOrigin(track.id);
+      await this.cache.setPinned(track, shouldPin, {
+        environmentId: origin.environmentId,
+        rawTrackId: origin.rawTrackId,
+      });
       this.reconciledPinSignatures.delete(track.id);
       const pinned = new Set(this.state.pinned);
       if (remove) {
@@ -1143,8 +1782,9 @@ export class GracePlayerStore {
         pinned.add(track.id);
       }
       this.setState({ pinned });
+      this.recomputeMergedState();
       if (
-        !remove &&
+        shouldPin &&
         this.state.currentTrack?.id === track.id &&
         track.hasLyrics &&
         !this.state.lyrics
@@ -1162,6 +1802,18 @@ export class GracePlayerStore {
       pinning.delete(track.id);
       this.setState({ pinning });
     }
+  }
+
+  async togglePin(track: Track) {
+    await this.setTrackPinned(track, !this.state.pinned.has(track.id));
+  }
+
+  async pinTrack(track: Track): Promise<void> {
+    await this.setTrackPinned(track, true);
+  }
+
+  async unpinTrack(track: Track): Promise<void> {
+    await this.setTrackPinned(track, false);
   }
 
   async clearOfflineCache(): Promise<void> {
@@ -1376,6 +2028,8 @@ export class GracePlayerStore {
   }
 
   private async syncQueueFromServer(minRevision = 0): Promise<void> {
+    const primary = this.getPrimaryRemoteSession();
+    if (primary === null) return;
     if (this.queueSyncInFlight !== null) {
       this.pendingQueueSyncRevision = Math.max(this.pendingQueueSyncRevision, minRevision);
       return this.queueSyncInFlight;
@@ -1385,7 +2039,10 @@ export class GracePlayerStore {
       try {
         while (true) {
           const targetRev = this.pendingQueueSyncRevision;
-          const res = await fetchWithRemoteAuth("/api/queue");
+          const res = await fetchWithEnvAuth(
+            primary.isCookieSession ? undefined : primary.id,
+            "/api/queue",
+          );
           if (!res.ok) return;
           const raw = (await res.json()) as unknown;
           const queue = parsePlaybackQueueState(raw);
@@ -1420,15 +2077,23 @@ export class GracePlayerStore {
   }
 
   private syncQueueToServer(index: number, isPlaying: boolean) {
+    const primary = this.getPrimaryRemoteSession();
     if (
       this.remoteExplicitlyUnlinked ||
-      this.state.queue.some((track) => isOnDemandTrackId(track.id) || isLocalTrackId(track.id))
+      primary === null ||
+      !primary.capabilities.features.liveSync ||
+      this.state.queue.some(
+        (track) =>
+          isOnDemandTrackId(track.id) ||
+          isLocalTrackId(track.id) ||
+          this.getTrackOrigin(track.id).environmentId !== primary.id,
+      )
     ) {
       return;
     }
     const positionMs = this.engine.getPositionMs();
     if (this.isQueueMembershipSynced()) {
-      this.sync.publish({
+      primary.sync.publish({
         _tag: "UpdatePlaybackState",
         input: {
           baseRevision: this.queueMembershipRevision,
@@ -1439,7 +2104,7 @@ export class GracePlayerStore {
       });
       return;
     }
-    this.sync.publish({
+    primary.sync.publish({
       _tag: "UpdateQueue",
       input: {
         trackIds: this.state.queue.map((t) => t.id),
@@ -1474,7 +2139,6 @@ export class GracePlayerStore {
     this.clock.refresh();
   }
 
-  private historyPositions = new Map<TrackId, number>();
   resumeRecent(tracks: readonly Track[], index: number) {
     const track = tracks[index];
     if (!track) return;
@@ -1491,55 +2155,67 @@ export class GracePlayerStore {
       position < track.durationMs ? position : 0,
     );
   }
-  private persistSyncState(): void {
-    writePersistedSyncState({
-      cursor: this.userSyncCursor,
-      favoriteIds: [...this.remoteFavoriteIds].filter((id) => !isLocalTrackId(id)),
-      recentHistory: this.remoteHistoryEntries.map((entry) => ({
-        trackId: entry.trackId,
-        lastPositionMs: this.historyPositions.get(entry.trackId) ?? entry.lastPositionMs,
-      })),
-    });
-  }
 
   private recomputeRecentTrackIds(): ReadonlyArray<TrackId> {
-    const combined = [...this.localHistoryEntries, ...this.remoteHistoryEntries].sort(
-      (a, b) => b.lastPlayedAtMs - a.lastPlayedAtMs,
-    );
+    const primaryEnvId = this.getPrimaryRemoteEnvId();
+    const combined: Array<{
+      readonly scopedTrackId: TrackId;
+      readonly lastPlayedAtMs: number;
+      readonly lastPositionMs: number;
+    }> = [];
+
+    for (const entry of this.localHistoryEntries) {
+      combined.push({
+        scopedTrackId: entry.trackId,
+        lastPlayedAtMs: entry.lastPlayedAtMs,
+        lastPositionMs: entry.lastPositionMs,
+      });
+    }
+    for (const session of this.sessions.values()) {
+      for (const entry of session.historyEntries) {
+        const scopedTrackId = scopedTrackIdForEnvironment(session.id, entry.trackId, primaryEnvId);
+        const pos = session.historyPositions.get(entry.trackId) ?? entry.lastPositionMs;
+        this.historyPositions.set(scopedTrackId, pos);
+        combined.push({
+          scopedTrackId,
+          lastPlayedAtMs: entry.lastPlayedAtMs,
+          lastPositionMs: pos,
+        });
+      }
+    }
+
+    combined.sort((a, b) => b.lastPlayedAtMs - a.lastPlayedAtMs);
     const seen = new Set<TrackId>();
     const recent: Array<TrackId> = [];
-    for (const entry of combined) {
-      if (!seen.has(entry.trackId)) {
-        seen.add(entry.trackId);
-        recent.push(entry.trackId);
+    for (const item of combined) {
+      if (!seen.has(item.scopedTrackId)) {
+        seen.add(item.scopedTrackId);
+        recent.push(item.scopedTrackId);
         if (recent.length >= 24) break;
       }
     }
     return recent;
   }
 
-  private applyHistorySnapshot(entries: ReadonlyArray<ListeningHistoryEntry>): void {
-    this.remoteHistoryEntries = entries.slice(0, 24);
-    for (const entry of this.remoteHistoryEntries) {
-      this.historyPositions.set(entry.trackId, entry.lastPositionMs);
-    }
-    for (const entry of this.localHistoryEntries) {
-      this.historyPositions.set(entry.trackId, entry.lastPositionMs);
+  private applySessionHistorySnapshot(
+    session: WebRemoteSession,
+    entries: ReadonlyArray<ListeningHistoryEntry>,
+  ): void {
+    session.historyEntries = entries.slice(0, 24);
+    for (const entry of session.historyEntries) {
+      session.historyPositions.set(entry.trackId, entry.lastPositionMs);
     }
     this.setState({ recentTrackIds: this.recomputeRecentTrackIds() });
-    this.persistSyncState();
+    this.persistSessionSyncState(session);
   }
 
-  private applyHistoryEntry(entry: ListeningHistoryEntry): void {
-    this.applyHistoryEntries([entry]);
-  }
-
-  private applyHistoryEntries(entries: ReadonlyArray<ListeningHistoryEntry>): void {
+  private applySessionHistoryEntries(
+    session: WebRemoteSession,
+    entries: ReadonlyArray<ListeningHistoryEntry>,
+  ): void {
     if (entries.length === 0) return;
-    const remoteById = new Map<TrackId, ListeningHistoryEntry>();
     for (const entry of entries) {
-      this.historyPositions.set(entry.trackId, entry.lastPositionMs);
-      remoteById.set(entry.trackId, entry);
+      session.historyPositions.set(entry.trackId, entry.lastPositionMs);
     }
     const mergedRemote: Array<ListeningHistoryEntry> = [];
     const seen = new Set<TrackId>();
@@ -1550,133 +2226,93 @@ export class GracePlayerStore {
         mergedRemote.push(entry);
       }
     }
-    for (const entry of this.remoteHistoryEntries) {
+    for (const entry of session.historyEntries) {
       if (mergedRemote.length >= 24) break;
       if (!seen.has(entry.trackId)) {
         seen.add(entry.trackId);
         mergedRemote.push(entry);
       }
     }
-    this.remoteHistoryEntries = mergedRemote;
+    session.historyEntries = mergedRemote;
     this.setState({ recentTrackIds: this.recomputeRecentTrackIds() });
-    this.persistSyncState();
+    this.persistSessionSyncState(session);
   }
 
-  private recomputeMergedFavorites(
-    remoteIdsInput?: ReadonlySet<TrackId>,
-    remoteAddedInput?: ReadonlyMap<TrackId, number>,
-  ): {
-    readonly favoriteIds: Set<TrackId>;
-    readonly favoriteAddedAtMs: Map<TrackId, number>;
-  } {
-    const remoteIds = remoteIdsInput ?? this.remoteFavoriteIds;
-    const overlaidRemote = this.overlayPendingFavorites(remoteIds);
-    const favoriteIds = new Set<TrackId>(this.localFavoriteIds);
-    for (const id of overlaidRemote) {
-      if (!isLocalTrackId(id)) favoriteIds.add(id);
-    }
-
-    const addedSource = remoteAddedInput ?? this.remoteFavoriteAddedAtMs;
-    const favoriteAddedAtMs = new Map<TrackId, number>();
-    for (const [id, ts] of this.localFavoriteAddedAtMs) {
-      if (favoriteIds.has(id)) favoriteAddedAtMs.set(id, ts);
-    }
-    for (const [id, ts] of addedSource) {
-      if (favoriteIds.has(id) && !isLocalTrackId(id)) favoriteAddedAtMs.set(id, ts);
-    }
-    for (const [id, mutation] of this.pendingFavorites) {
-      if (mutation.favorited && favoriteIds.has(id) && !favoriteAddedAtMs.has(id)) {
-        favoriteAddedAtMs.set(id, mutation.updatedAtMs);
-      }
-    }
-    return { favoriteIds, favoriteAddedAtMs };
-  }
-
-  private applyFavorites(
+  private applySessionFavorites(
+    session: WebRemoteSession,
     trackIds: ReadonlyArray<TrackId>,
     favoritedAtMs?: Readonly<Record<string, number>>,
   ): void {
-    this.remoteFavoriteIds = new Set(trackIds.filter((id) => !isLocalTrackId(id)));
+    session.favoriteIds = new Set(trackIds.filter((id) => !isLocalTrackId(id)));
     if (favoritedAtMs !== undefined) {
       const entries = Object.entries(favoritedAtMs);
       if (entries.length > 0) {
-        const nextRemoteTimestamps = new Map<TrackId, number>();
+        const nextTimestamps = new Map<TrackId, number>();
         for (const [id, ts] of entries) {
           const trackId = id as TrackId;
           if (!isLocalTrackId(trackId) && Number.isFinite(ts) && ts > 0) {
-            nextRemoteTimestamps.set(trackId, Math.round(ts));
+            nextTimestamps.set(trackId, Math.round(ts));
           }
         }
-        this.remoteFavoriteAddedAtMs = nextRemoteTimestamps;
+        session.favoriteAddedAtMs = nextTimestamps;
       }
     } else {
-      for (const [id, ts] of this.state.favoriteAddedAtMs) {
-        if (!isLocalTrackId(id) && !this.remoteFavoriteAddedAtMs.has(id)) {
-          this.remoteFavoriteAddedAtMs.set(id, ts);
+      const primaryEnvId = this.getPrimaryRemoteEnvId();
+      for (const [scopedId, ts] of this.state.favoriteAddedAtMs) {
+        if (isLocalTrackId(scopedId)) continue;
+        const origin = resolveTrackOrigin(scopedId, this.trackOrigins, primaryEnvId);
+        if (
+          origin.environmentId === session.id &&
+          !session.favoriteAddedAtMs.has(origin.rawTrackId)
+        ) {
+          session.favoriteAddedAtMs.set(origin.rawTrackId, ts);
         }
       }
     }
-    const { favoriteIds, favoriteAddedAtMs } = this.recomputeMergedFavorites();
-    writeStoredFavoriteTimestamps(browserStorageHost, favoriteAddedAtMs);
-    this.setState({ favoriteIds, favoriteAddedAtMs });
-    this.persistSyncState();
+    this.persistSessionSyncState(session);
+    this.recomputeMergedState();
   }
 
-  private overlayPendingFavorites(serverIds: Iterable<TrackId>): Set<TrackId> {
-    const added = [...this.pendingFavorites.entries()]
-      .filter(([trackId, mutation]) => mutation.favorited && !isLocalTrackId(trackId))
-      .sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs)
-      .map(([trackId]) => trackId);
-    const removed = new Set<TrackId>();
-    for (const [trackId, mutation] of this.pendingFavorites) {
-      if (!mutation.favorited) removed.add(trackId);
-    }
-    const merged = new Set<TrackId>(added);
-    for (const id of serverIds) {
-      if (!removed.has(id)) merged.add(id);
-    }
-    return merged;
-  }
-
-  private persistPendingFavorites(): void {
-    writePersistedPendingFavorites(this.pendingFavorites);
-  }
-
-  private enqueueFavoriteMutation(trackId: TrackId, task: () => Promise<void>): Promise<void> {
-    const prev = this.favoriteQueueByTrack.get(trackId) ?? Promise.resolve();
-    const run = prev.then(task);
-    const tail = run
-      .catch(() => undefined)
-      .finally(() => {
-        if (this.favoriteQueueByTrack.get(trackId) === tail) {
-          this.favoriteQueueByTrack.delete(trackId);
-        }
-      });
-    this.favoriteQueueByTrack.set(trackId, tail);
-    return run;
-  }
-
-  private applyFavoritesSnapshot(
+  private applySessionFavoritesSnapshot(
+    session: WebRemoteSession,
     serverIds: ReadonlyArray<TrackId>,
     seqSnapshot: ReadonlyMap<TrackId, number>,
     favoritedAtMs?: Readonly<Record<string, number>>,
   ): void {
     const merged = new Set<TrackId>(serverIds);
-    for (const [trackId, seq] of this.favoriteSeqByTrack) {
-      if (seqSnapshot.get(trackId) !== seq) {
-        if (this.state.favoriteIds.has(trackId)) merged.add(trackId);
-        else merged.delete(trackId);
+    for (const [rawId, seq] of session.favoriteSeqByTrack) {
+      if (seqSnapshot.get(rawId) !== seq) {
+        if (session.favoriteIds.has(rawId)) merged.add(rawId);
+        else merged.delete(rawId);
       }
     }
-    this.applyFavorites([...merged], favoritedAtMs);
+    this.applySessionFavorites(session, [...merged], favoritedAtMs);
   }
 
-  async replayPendingFavorites(): Promise<boolean> {
-    if (this.replayFavoritesInFlight !== null) {
-      return this.replayFavoritesInFlight;
+  private enqueueSessionFavoriteMutation(
+    session: WebRemoteSession,
+    rawTrackId: TrackId,
+    task: () => Promise<void>,
+  ): Promise<void> {
+    const prev = session.favoriteQueueByTrack.get(rawTrackId) ?? Promise.resolve();
+    const run = prev.then(task);
+    const tail = run
+      .catch(() => undefined)
+      .finally(() => {
+        if (session.favoriteQueueByTrack.get(rawTrackId) === tail) {
+          session.favoriteQueueByTrack.delete(rawTrackId);
+        }
+      });
+    session.favoriteQueueByTrack.set(rawTrackId, tail);
+    return run;
+  }
+
+  async replaySessionPendingFavorites(session: WebRemoteSession): Promise<boolean> {
+    if (session.replayFavoritesInFlight !== null) {
+      return session.replayFavoritesInFlight;
     }
     if (
-      this.pendingFavorites.size === 0 ||
+      session.pendingFavorites.size === 0 ||
       (typeof navigator !== "undefined" && navigator.onLine === false)
     ) {
       return false;
@@ -1684,17 +2320,17 @@ export class GracePlayerStore {
     const run = (async () => {
       let replayedAny = false;
       let appliedServerList = false;
-      const entries = [...this.pendingFavorites.entries()].sort(
+      const entries = [...session.pendingFavorites.entries()].sort(
         (a, b) => a[1].updatedAtMs - b[1].updatedAtMs,
       );
-      for (const [trackId, mutation] of entries) {
-        const seq = this.favoriteSeqByTrack.get(trackId) ?? 0;
+      for (const [rawTrackId, mutation] of entries) {
+        const seq = session.favoriteSeqByTrack.get(rawTrackId) ?? 0;
         let networkFailed = false;
-        await this.enqueueFavoriteMutation(trackId, async () => {
-          if ((this.favoriteSeqByTrack.get(trackId) ?? 0) !== seq) {
+        await this.enqueueSessionFavoriteMutation(session, rawTrackId, async () => {
+          if ((session.favoriteSeqByTrack.get(rawTrackId) ?? 0) !== seq) {
             return;
           }
-          const current = this.pendingFavorites.get(trackId);
+          const current = session.pendingFavorites.get(rawTrackId);
           if (
             current === undefined ||
             current.updatedAtMs !== mutation.updatedAtMs ||
@@ -1704,46 +2340,47 @@ export class GracePlayerStore {
           }
           try {
             if (
-              isLocalTrackId(trackId) ||
-              (isOnDemandTrackId(trackId) && !this.state.tracks.some((t) => t.id === trackId))
+              isLocalTrackId(rawTrackId) ||
+              (isOnDemandTrackId(rawTrackId) && !session.tracks.some((t) => t.id === rawTrackId))
             ) {
-              this.pendingFavorites.delete(trackId);
-              this.persistPendingFavorites();
+              session.pendingFavorites.delete(rawTrackId);
+              this.persistSessionPendingFavorites(session);
               return;
             }
-            const res = await fetchWithRemoteAuth(
-              `/api/tracks/${encodeURIComponent(trackId)}/favorite`,
+            const res = await fetchWithEnvAuth(
+              session.isCookieSession ? undefined : session.id,
+              `/api/tracks/${encodeURIComponent(rawTrackId)}/favorite`,
               {
                 method: mutation.favorited ? "PUT" : "DELETE",
               },
             );
-            if ((this.favoriteSeqByTrack.get(trackId) ?? 0) !== seq) {
+            if ((session.favoriteSeqByTrack.get(rawTrackId) ?? 0) !== seq) {
               return;
             }
             if (!res.ok) {
               if (res.status === 400 || res.status === 404) {
-                this.pendingFavorites.delete(trackId);
-                this.persistPendingFavorites();
+                session.pendingFavorites.delete(rawTrackId);
+                this.persistSessionPendingFavorites(session);
               }
               return;
             }
-            const latest = this.pendingFavorites.get(trackId);
+            const latest = session.pendingFavorites.get(rawTrackId);
             if (
               latest !== undefined &&
               latest.updatedAtMs === mutation.updatedAtMs &&
               latest.favorited === mutation.favorited
             ) {
-              this.pendingFavorites.delete(trackId);
-              this.persistPendingFavorites();
+              session.pendingFavorites.delete(rawTrackId);
+              this.persistSessionPendingFavorites(session);
             }
             replayedAny = true;
             try {
               const payload = (await res.json()) as { readonly trackIds?: ReadonlyArray<TrackId> };
               if (
-                (this.favoriteSeqByTrack.get(trackId) ?? 0) === seq &&
+                (session.favoriteSeqByTrack.get(rawTrackId) ?? 0) === seq &&
                 Array.isArray(payload.trackIds)
               ) {
-                this.applyFavorites(payload.trackIds);
+                this.applySessionFavorites(session, payload.trackIds);
                 appliedServerList = true;
               }
             } catch {
@@ -1757,33 +2394,41 @@ export class GracePlayerStore {
       }
       if (replayedAny && !appliedServerList) {
         try {
-          const seqSnapshot = new Map(this.favoriteSeqByTrack);
-          const { trackIds, favoritedAtMs } = await webApiClient.getFavoritesWithTimestamps();
-          this.applyFavoritesSnapshot(trackIds, seqSnapshot, favoritedAtMs);
+          const seqSnapshot = new Map(session.favoriteSeqByTrack);
+          const { trackIds, favoritedAtMs } = await session.api.getFavoritesWithTimestamps();
+          this.applySessionFavoritesSnapshot(session, trackIds, seqSnapshot, favoritedAtMs);
         } catch {
           // Non-fatal while offline.
         }
       }
       return replayedAny;
     })();
-    this.replayFavoritesInFlight = run;
+    session.replayFavoritesInFlight = run;
     try {
       return await run;
     } finally {
-      if (this.replayFavoritesInFlight === run) {
-        this.replayFavoritesInFlight = null;
+      if (session.replayFavoritesInFlight === run) {
+        session.replayFavoritesInFlight = null;
       }
     }
   }
 
+  async replayPendingFavorites(): Promise<boolean> {
+    let any = false;
+    for (const session of this.sessions.values()) {
+      if (await this.replaySessionPendingFavorites(session)) {
+        any = true;
+      }
+    }
+    return any;
+  }
+
   async refreshHistory(): Promise<void> {
+    const primary = this.getPrimaryRemoteSession();
+    if (primary === null) return;
     try {
-      const { entries } = await webApiClient.getHistory(24);
-      this.historyPositions = new Map(
-        entries.map((entry) => [entry.trackId, entry.lastPositionMs]),
-      );
-      this.setState({ recentTrackIds: entries.map((entry) => entry.trackId) });
-      this.persistSyncState();
+      const { entries } = await primary.api.getHistory(24);
+      this.applySessionHistorySnapshot(primary, entries);
     } catch {
       // Non-fatal while offline.
     }
@@ -1809,30 +2454,49 @@ export class GracePlayerStore {
       void localLibrary.recordLocalPlay(trackId, pos, nowMs).catch(() => undefined);
       return;
     }
+
+    const origin = this.getTrackOrigin(trackId);
+    const session = this.sessions.get(origin.environmentId);
+    if (session !== undefined) {
+      session.historyPositions.set(origin.rawTrackId, pos);
+      session.historyEntries = [
+        {
+          trackId: origin.rawTrackId,
+          lastPlayedAtMs: Date.now(),
+          lastPositionMs: pos,
+          playCount: 1,
+        },
+        ...session.historyEntries.filter((entry) => entry.trackId !== origin.rawTrackId),
+      ].slice(0, 24);
+      this.persistSessionSyncState(session);
+      this.setState({ recentTrackIds: this.recomputeRecentTrackIds() });
+      if (!this.remoteExplicitlyUnlinked) {
+        void session.api.recordPlay(origin.rawTrackId, pos).catch(() => undefined);
+      }
+      return;
+    }
+
     const nextRecent: Array<TrackId> = [
       trackId,
       ...this.state.recentTrackIds.filter((id) => id !== trackId),
     ].slice(0, 24);
-    this.remoteHistoryEntries = [
-      { trackId, lastPlayedAtMs: Date.now(), lastPositionMs: pos, playCount: 1 },
-      ...this.remoteHistoryEntries.filter((entry) => entry.trackId !== trackId),
-    ].slice(0, 24);
     this.setState({ recentTrackIds: nextRecent });
-    this.persistSyncState();
-    if (!this.remoteExplicitlyUnlinked) {
-      void webApiClient.recordPlay(trackId, pos).catch(() => undefined);
-    }
   }
 
-  async refreshFavorites(): Promise<void> {
+  async refreshFavorites(envId?: EnvironmentId): Promise<void> {
     if (this.remoteExplicitlyUnlinked) return;
-    await this.replayPendingFavorites();
-    try {
-      const seqSnapshot = new Map(this.favoriteSeqByTrack);
-      const { trackIds, favoritedAtMs } = await webApiClient.getFavoritesWithTimestamps();
-      this.applyFavoritesSnapshot(trackIds, seqSnapshot, favoritedAtMs);
-    } catch {
-      // Non-fatal while offline.
+    const targets = envId
+      ? [this.sessions.get(envId)].filter((s): s is WebRemoteSession => s !== undefined)
+      : [...this.sessions.values()];
+    for (const session of targets) {
+      await this.replaySessionPendingFavorites(session);
+      try {
+        const seqSnapshot = new Map(session.favoriteSeqByTrack);
+        const { trackIds, favoritedAtMs } = await session.api.getFavoritesWithTimestamps();
+        this.applySessionFavoritesSnapshot(session, trackIds, seqSnapshot, favoritedAtMs);
+      } catch {
+        // Non-fatal while offline.
+      }
     }
   }
 
@@ -1847,11 +2511,11 @@ export class GracePlayerStore {
         this.localFavoriteIds.delete(trackId);
         this.localFavoriteAddedAtMs.delete(trackId);
       }
-      const { favoriteIds, favoriteAddedAtMs } = this.recomputeMergedFavorites();
-      this.setState({ favoriteIds, favoriteAddedAtMs });
+      this.recomputeMergedState();
       await localLibrary.setLocalFavorite(trackId, shouldFavorite, nowMs).catch(() => undefined);
       return;
     }
+
     if (isOnDemandTrackId(trackId)) {
       const entry = this.state.onDemand[trackId];
       if (entry?.upgradedTrack !== undefined) {
@@ -1860,22 +2524,28 @@ export class GracePlayerStore {
       }
       const inLibrary = this.state.tracks.some((t) => t.id === trackId);
       const shouldFavorite = !this.state.favoriteIds.has(trackId);
+      const acqEnvId =
+        this.onDemandEnvByTrackId.get(trackId) ??
+        this.getEnvIdForCapability("acquisition") ??
+        this.getPrimaryRemoteEnvId();
+      const acqSession =
+        (acqEnvId ? this.sessions.get(acqEnvId) : null) ?? this.getPrimaryRemoteSession();
       if (!inLibrary) {
         if (!shouldFavorite) {
           const next = new Set(this.state.favoriteIds);
           next.delete(trackId);
-          this.pendingFavorites.delete(trackId);
-          this.persistPendingFavorites();
+          acqSession?.pendingFavorites.delete(trackId);
+          if (acqSession) this.persistSessionPendingFavorites(acqSession);
           this.setState({ favoriteIds: next });
           return;
         }
         const next = new Set<TrackId>([trackId, ...this.state.favoriteIds]);
-        this.pendingFavorites.delete(trackId);
-        this.persistPendingFavorites();
+        acqSession?.pendingFavorites.delete(trackId);
+        if (acqSession) this.persistSessionPendingFavorites(acqSession);
         this.setState({ favoriteIds: next });
-        if (entry?.youtubeVideoId !== undefined) {
+        if (entry?.youtubeVideoId !== undefined && acqSession !== null) {
           try {
-            const trackIds = await webApiClient.saveOnDemandTrack({
+            const trackIds = await acqSession.api.saveOnDemandTrack({
               trackId,
               title: entry.title,
               artist: entry.artist,
@@ -1886,9 +2556,9 @@ export class GracePlayerStore {
               favorite: true,
             });
             if (trackIds !== null) {
-              this.applyFavorites(trackIds);
+              this.applySessionFavorites(acqSession, trackIds);
             }
-            void this.refreshLibrary();
+            void this.refreshSessionLibrary(acqSession);
           } catch {
             // Keep optimistic favorite until network recovers or upgrade finishes.
           }
@@ -1896,31 +2566,29 @@ export class GracePlayerStore {
         return;
       }
     }
+
+    const origin = this.getTrackOrigin(trackId);
+    const session = this.sessions.get(origin.environmentId) ?? this.getPrimaryRemoteSession();
+    if (session === null) return;
+    const rawTrackId = origin.rawTrackId;
     const shouldFavorite = !this.state.favoriteIds.has(trackId);
-    const next = shouldFavorite
-      ? new Set<TrackId>([trackId, ...this.state.favoriteIds])
-      : new Set<TrackId>(this.state.favoriteIds);
-    if (!shouldFavorite) {
-      next.delete(trackId);
-    }
-    if (shouldFavorite) this.remoteFavoriteIds.add(trackId);
-    else this.remoteFavoriteIds.delete(trackId);
-    const seq = (this.favoriteSeqByTrack.get(trackId) ?? 0) + 1;
-    this.favoriteSeqByTrack.set(trackId, seq);
+
+    if (shouldFavorite) session.favoriteIds.add(rawTrackId);
+    else session.favoriteIds.delete(rawTrackId);
+
+    const seq = (session.favoriteSeqByTrack.get(rawTrackId) ?? 0) + 1;
+    session.favoriteSeqByTrack.set(rawTrackId, seq);
     const updatedAtMs = Date.now();
-    this.pendingFavorites.set(trackId, { favorited: shouldFavorite, updatedAtMs });
-    this.persistPendingFavorites();
-    const nextTimestamps = new Map(this.state.favoriteAddedAtMs);
+    session.pendingFavorites.set(rawTrackId, { favorited: shouldFavorite, updatedAtMs });
+    this.persistSessionPendingFavorites(session);
     if (shouldFavorite) {
-      nextTimestamps.set(trackId, updatedAtMs);
-      this.remoteFavoriteAddedAtMs.set(trackId, updatedAtMs);
+      session.favoriteAddedAtMs.set(rawTrackId, updatedAtMs);
     } else {
-      nextTimestamps.delete(trackId);
-      this.remoteFavoriteAddedAtMs.delete(trackId);
+      session.favoriteAddedAtMs.delete(rawTrackId);
     }
-    writeStoredFavoriteTimestamps(browserStorageHost, nextTimestamps);
-    this.setState({ favoriteIds: next, favoriteAddedAtMs: nextTimestamps });
-    this.persistSyncState();
+    this.persistSessionSyncState(session);
+    this.recomputeMergedState();
+
     if (this.state.offlinePolicy !== "custom") {
       void this.reconcileOfflinePolicy();
     }
@@ -1929,34 +2597,38 @@ export class GracePlayerStore {
       return;
     }
 
-    await this.enqueueFavoriteMutation(trackId, async () => {
+    await this.enqueueSessionFavoriteMutation(session, rawTrackId, async () => {
       if (typeof navigator !== "undefined" && navigator.onLine === false) {
         return;
       }
       try {
-        const res = await fetchWithRemoteAuth(
-          `/api/tracks/${encodeURIComponent(trackId)}/favorite`,
+        const res = await fetchWithEnvAuth(
+          session.isCookieSession ? undefined : session.id,
+          `/api/tracks/${encodeURIComponent(rawTrackId)}/favorite`,
           {
             method: shouldFavorite ? "PUT" : "DELETE",
           },
         );
-        if (this.favoriteSeqByTrack.get(trackId) !== seq) {
+        if ((session.favoriteSeqByTrack.get(rawTrackId) ?? 0) !== seq) {
           return;
         }
         if (res.ok) {
-          this.pendingFavorites.delete(trackId);
-          this.persistPendingFavorites();
+          session.pendingFavorites.delete(rawTrackId);
+          this.persistSessionPendingFavorites(session);
           try {
             const payload = (await res.json()) as { readonly trackIds?: ReadonlyArray<TrackId> };
-            if (this.favoriteSeqByTrack.get(trackId) === seq && payload.trackIds !== undefined) {
-              this.applyFavorites(payload.trackIds);
+            if (
+              (session.favoriteSeqByTrack.get(rawTrackId) ?? 0) === seq &&
+              payload.trackIds !== undefined
+            ) {
+              this.applySessionFavorites(session, payload.trackIds);
             }
           } catch {
             // Empty 2xx body; optimistic state already matches.
           }
         } else if (res.status === 400 || res.status === 404) {
-          this.pendingFavorites.delete(trackId);
-          this.persistPendingFavorites();
+          session.pendingFavorites.delete(rawTrackId);
+          this.persistSessionPendingFavorites(session);
         }
       } catch {
         // Optimistic state and pending mutation stay intact offline.
@@ -1964,31 +2636,119 @@ export class GracePlayerStore {
     });
   }
 
-  private readonly catalog = new Catalog((tracks, stats) => {
-    this.remoteTracks = tracks;
-    this.publishMergedTracks(
-      stats !== null ? { stats, statusMessage: null } : { statusMessage: null },
-    );
-    if (this.pendingRemoteQueue && this.state.tracks.length > 0) {
-      const pending = this.pendingRemoteQueue;
-      this.pendingRemoteQueue = null;
-      if (pending.revision >= this.state.queueRevision) {
-        this.applyRemoteQueue(pending, this.state.tracks, true);
+  private recomputeMergedState(extraPatch: Partial<GracePlayerState> = {}): void {
+    const primaryRemoteEnvId = this.getPrimaryRemoteEnvId();
+    const slices: Array<EnvironmentLibrarySlice> = [
+      {
+        environmentId: LOCAL_ENVIRONMENT_ID,
+        status: "local",
+        tracks: this.localTracks,
+        favoriteIds: this.localFavoriteIds,
+        favoriteAddedAtMs: this.localFavoriteAddedAtMs,
+        memories: this.localMemories,
+      },
+    ];
+
+    const primarySession = this.getPrimaryRemoteSession();
+    if (primarySession !== null) {
+      slices.push({
+        environmentId: primarySession.id,
+        status: primarySession.status,
+        tracks: primarySession.tracks,
+        favoriteIds: this.getSessionOverlayFavorites(primarySession),
+        favoriteAddedAtMs: primarySession.favoriteAddedAtMs,
+        memories: primarySession.memories,
+      });
+    }
+    for (const session of this.sessions.values()) {
+      if (session === primarySession) continue;
+      slices.push({
+        environmentId: session.id,
+        status: session.status,
+        tracks: session.tracks,
+        favoriteIds: this.getSessionOverlayFavorites(session),
+        favoriteAddedAtMs: session.favoriteAddedAtMs,
+        memories: session.memories,
+      });
+    }
+
+    const merged = mergeEnvironmentLibraries(slices, {
+      primaryRemoteEnvId,
+      pinnedTrackIds: this.state.pinned,
+    });
+
+    this.trackOrigins = new Map(merged.trackOrigins);
+    this.localDuplicateMap = new Map(merged.localDuplicateMap);
+
+    // Preserve unsaved virtual On-Demand optimistic favorites when not in catalog yet.
+    const mergedFavIds = new Set(merged.favoriteIds);
+    for (const existingFav of this.state.favoriteIds) {
+      if (isOnDemandTrackId(existingFav) && this.state.onDemand[existingFav] !== undefined) {
+        mergedFavIds.add(existingFav);
       }
     }
-  });
 
-  private publishMergedTracks(extraPatch: Partial<GracePlayerState> = {}): void {
-    const merged = [...this.localTracks, ...this.remoteTracks];
-    const searchIndex = buildSearchIndex(merged);
+    const mergedFavTimestamps = new Map(merged.favoriteAddedAtMs);
+    writeStoredFavoriteTimestamps(browserStorageHost, mergedFavTimestamps);
+
+    const memoryEnvs = new Map<MemoryId, EnvironmentId>();
+    for (const mem of this.localMemories) {
+      memoryEnvs.set(mem.id, LOCAL_ENVIRONMENT_ID);
+    }
+    for (const session of this.sessions.values()) {
+      for (const mem of session.memories) {
+        memoryEnvs.set(mem.id, session.id);
+      }
+    }
+    this.memoryEnvironments = memoryEnvs;
+
+    const environments = this.buildEnvironmentSummaries();
+    const connectedCaps = environments
+      .filter((env) => env.status === "connected")
+      .map((env) => env.capabilities);
+    const effectiveCapabilities = mergeEnvironmentCapabilities(connectedCaps);
+    const remoteCapabilities = this.computeMergedRemoteCapabilities();
+    const remoteStatus = this.computeLegacyRemoteStatus(primarySession);
+    const wsStatus = this.computeGlobalWsStatus();
+    const searchIndex = buildSearchIndex(merged.tracks);
+
+    const currentFilter = this.state.environmentFilter;
+    const validFilter =
+      currentFilter === "all" ||
+      currentFilter === LOCAL_ENVIRONMENT_ID ||
+      this.sessions.has(currentFilter)
+        ? currentFilter
+        : "all";
+
     this.setState({
-      tracks: merged,
+      tracks: merged.tracks,
       localTrackCount: this.localTracks.length,
       searchIndex,
+      favoriteIds: mergedFavIds,
+      favoriteAddedAtMs: mergedFavTimestamps,
+      memories: merged.memories,
+      recentTrackIds: this.recomputeRecentTrackIds(),
+      environments,
+      environmentFilter: validFilter,
+      effectiveCapabilities,
+      trackEnvironments: merged.trackEnvironments,
+      unavailableTrackIds: merged.unavailableTrackIds,
+      remoteCapabilities,
+      remoteStatus,
+      remoteName:
+        primarySession !== null && !primarySession.isCookieSession
+          ? primarySession.name
+          : remoteStatus === "connected"
+            ? (primarySession?.name ?? "This server")
+            : null,
+      remoteServerUrl:
+        primarySession !== null && !primarySession.isCookieSession ? primarySession.serverUrl : "",
+      wsStatus,
       ...extraPatch,
     });
-    this.reconcileQueueWithCatalog(merged);
-    void this.reconcileCachedRevisions(merged);
+
+    this.reconcileQueueWithCatalog(merged.tracks);
+    void this.reconcileCachedRevisions(merged.tracks);
     if (this.state.offlinePolicy !== "custom") {
       void this.reconcileOfflinePolicy();
     }
@@ -2107,28 +2867,70 @@ export class GracePlayerStore {
       }
     }
   }
-  private async refreshLibrary() {
+
+  private async refreshSessionLibrary(session: WebRemoteSession): Promise<void> {
     if (this.remoteExplicitlyUnlinked) return;
     try {
-      await this.catalog.refresh();
+      await session.catalog.refresh();
+      if (session.error !== null && session.status === "offline") {
+        session.error = null;
+        this.recomputeMergedState();
+      }
     } catch {
-      if (hasRemoteConnection() || this.state.remoteStatus === "connected") {
+      if (hasRemoteConnection() || session.status === "connected") {
         this.setState({ statusMessage: "Server unreachable. Only cached songs can play." });
       }
     }
   }
 
-  async triggerScan(): Promise<void> {
+  private async refreshLibrary() {
+    if (this.remoteExplicitlyUnlinked) return;
+    await Promise.all([...this.sessions.values()].map((s) => this.refreshSessionLibrary(s)));
+  }
+
+  async syncEnvironment(envId: EnvironmentId): Promise<void> {
+    if (envId === LOCAL_ENVIRONMENT_ID) {
+      await this.hydrateLocalLibrary();
+      return;
+    }
+    const session = this.sessions.get(envId);
+    if (session === undefined) return;
+    session.sync.reconcile();
+    await this.refreshSessionLibrary(session);
+  }
+
+  async syncAllEnvironments(): Promise<void> {
+    await Promise.all([...this.sessions.keys()].map((envId) => this.syncEnvironment(envId)));
+  }
+
+  setEnvironmentFilter(filter: "all" | EnvironmentId): void {
+    const valid =
+      filter === "all" || filter === LOCAL_ENVIRONMENT_ID || this.sessions.has(filter)
+        ? filter
+        : "all";
+    writeEnvironmentFilter(browserStorageHost, valid);
+    this.setState({ environmentFilter: valid });
+  }
+
+  async triggerScan(envId?: EnvironmentId): Promise<void> {
     if (this.state.isScanning) return;
+    const targetEnvId = envId ?? this.getEnvIdForCapability("scan");
+    const session =
+      (targetEnvId ? this.sessions.get(targetEnvId) : null) ?? this.getPrimaryRemoteSession();
+    const api = session?.api ?? webApiClient;
     this.setState({ isScanning: true, statusMessage: "Scanning music library..." });
     try {
-      const summary = await webApiClient.triggerScan();
+      const summary = await api.triggerScan();
       this.setState({
         isScanning: false,
         lastScan: summary,
         statusMessage: `Indexed ${summary.indexedTracks} tracks (${summary.skippedUnchanged} unchanged).`,
       });
-      await this.refreshLibrary();
+      if (session !== null) {
+        await this.refreshSessionLibrary(session);
+      } else {
+        await this.refreshLibrary();
+      }
     } catch {
       this.setState({ isScanning: false, statusMessage: "Scan request failed." });
     }
@@ -2141,6 +2943,16 @@ export class GracePlayerStore {
         this.setState({ lyrics: doc, lyricsStatus: doc !== null ? "ready" : "absent" });
       }
       return;
+    }
+    const localDupId = this.localDuplicateMap.get(track.id);
+    if (localDupId !== undefined) {
+      const localDoc = await localLibrary.readLyrics(localDupId).catch(() => null);
+      if (localDoc !== null) {
+        if (this.state.currentTrack?.id === track.id) {
+          this.setState({ lyrics: localDoc, lyricsStatus: "ready" });
+        }
+        return;
+      }
     }
     if (!track.hasLyrics) {
       this.lyricsCache.set(track.id, { updatedAtMs: track.updatedAtMs, doc: null });
@@ -2212,16 +3024,28 @@ export class GracePlayerStore {
       };
       try {
         const onDemandEntry = this.state.onDemand[track.id];
-        const doc =
-          onDemandEntry !== undefined
-            ? await webApiClient.getOnDemandLyrics({
-                trackId: track.id,
-                artist: onDemandEntry.artist,
-                title: onDemandEntry.title,
-                album: onDemandEntry.album,
-                durationMs: onDemandEntry.durationMs,
-              })
-            : await webApiClient.getLyrics(track.id);
+        let doc: LyricsDocument | null;
+        if (onDemandEntry !== undefined) {
+          const acqEnvId =
+            this.onDemandEnvByTrackId.get(track.id) ?? this.getEnvIdForCapability("acquisition");
+          const api =
+            (acqEnvId ? this.sessions.get(acqEnvId)?.api : undefined) ??
+            this.getApiForCapability("acquisition");
+          doc = await api.getOnDemandLyrics({
+            trackId: track.id,
+            artist: onDemandEntry.artist,
+            title: onDemandEntry.title,
+            album: onDemandEntry.album,
+            durationMs: onDemandEntry.durationMs,
+          });
+        } else {
+          const origin = this.getTrackOrigin(track.id);
+          const api =
+            this.sessions.get(origin.environmentId)?.api ??
+            this.getPrimaryRemoteSession()?.api ??
+            webApiClient;
+          doc = await api.getLyrics(origin.rawTrackId);
+        }
         if (doc === null) {
           storeInCache(null);
           if (isCurrentRevision()) {
@@ -2305,8 +3129,10 @@ export class GracePlayerStore {
           !isLocalCoverHash(neighbor.coverHash) &&
           !seen.has(neighbor.coverHash)
         ) {
-          seen.add(neighbor.coverHash);
-          const resolved = resolveCoverArtSrc(neighbor.coverHash, 1024);
+          const neighborEnvId = this.getTrackEnvironmentId(neighbor.id);
+          const cacheKey = `${neighborEnvId}:${neighbor.coverHash}`;
+          seen.add(cacheKey);
+          const resolved = resolveCoverArtSrc(neighbor.coverHash, 1024, neighborEnvId);
           if (resolved !== undefined) {
             const img = new Image();
             img.decoding = "async";
@@ -2327,10 +3153,15 @@ export class GracePlayerStore {
           next &&
           next.id !== current?.id &&
           !isLocalTrackId(next.id) &&
+          !this.localDuplicateMap.has(next.id) &&
           !this.state.pinned.has(next.id) &&
           !this.cache.isCached(next.id)
         ) {
-          void webApiClient.prewarmTrack(next.id, "opus", 160);
+          const origin = this.getTrackOrigin(next.id);
+          const api = this.sessions.get(origin.environmentId)?.api;
+          if (api) {
+            void api.prewarmTrack(origin.rawTrackId, "opus", 160);
+          }
         }
       }
     }
@@ -2410,12 +3241,23 @@ export class GracePlayerStore {
     await this.playQueueAt(clampedIndex, positionMs);
   }
 
+  async searchOnDemand(
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<ReadonlyArray<OnDemandCatalogSong>> {
+    return this.getApiForCapability("acquisition").searchOnDemand(query, signal);
+  }
+
   getOnDemandCoverUrl(trackId: string | undefined): string | undefined {
     if (trackId === undefined) return undefined;
     const raw = this.state.onDemand[trackId]?.artworkUrl;
-    return raw
-      ? resolveRemoteApiUrl(`/api/discovery/cover?url=${encodeURIComponent(raw)}`)
-      : undefined;
+    if (!raw) return undefined;
+    const path = `/api/discovery/cover?url=${encodeURIComponent(raw)}`;
+    const envId =
+      this.onDemandEnvByTrackId.get(trackId as TrackId) ??
+      this.getEnvIdForCapability("acquisition") ??
+      this.getPrimaryRemoteEnvId();
+    return envId && getRemoteConnectionById(envId) !== null ? resolveEnvApiUrl(envId, path) : path;
   }
 
   private updateOnDemand(trackId: TrackId, patch: Partial<OnDemandEntry>): void {
@@ -2431,6 +3273,10 @@ export class GracePlayerStore {
 
   ensureOnDemandEntry(song: OnDemandCatalogSong): Track {
     const trackId = `od_${song.id}` as TrackId;
+    const acqEnvId = this.getEnvIdForCapability("acquisition");
+    if (acqEnvId !== null && !this.onDemandEnvByTrackId.has(trackId)) {
+      this.onDemandEnvByTrackId.set(trackId, acqEnvId);
+    }
     const track: Track = {
       id: trackId,
       title: song.title,
@@ -2477,7 +3323,15 @@ export class GracePlayerStore {
       await this.toggleFavorite(trackId);
       return;
     }
-    // Optimistically show favorited immediately while resolving YouTube match if needed.
+    const acqEnvId =
+      this.onDemandEnvByTrackId.get(trackId) ??
+      this.getEnvIdForCapability("acquisition") ??
+      this.getPrimaryRemoteEnvId();
+    if (acqEnvId !== null) this.onDemandEnvByTrackId.set(trackId, acqEnvId);
+    const acqSession =
+      (acqEnvId ? this.sessions.get(acqEnvId) : null) ?? this.getPrimaryRemoteSession();
+    const api = acqSession?.api ?? this.getApiForCapability("acquisition");
+
     const next = new Set(this.state.favoriteIds);
     next.add(trackId);
     this.setState({ favoriteIds: next });
@@ -2485,11 +3339,7 @@ export class GracePlayerStore {
     let videoId = entry?.youtubeVideoId;
     if (!videoId) {
       try {
-        const match = await webApiClient.matchOnDemandYoutube(
-          song.artist,
-          song.title,
-          song.durationMs,
-        );
+        const match = await api.matchOnDemandYoutube(song.artist, song.title, song.durationMs);
         videoId = match.best?.id ?? match.candidates[0]?.id;
         this.updateOnDemand(trackId, {
           ...(videoId === undefined ? {} : { youtubeVideoId: videoId }),
@@ -2500,9 +3350,9 @@ export class GracePlayerStore {
       }
     }
 
-    if (videoId) {
+    if (videoId && acqSession !== null) {
       try {
-        const trackIds = await webApiClient.saveOnDemandTrack({
+        const trackIds = await api.saveOnDemandTrack({
           trackId,
           title: song.title,
           artist: song.artist,
@@ -2513,9 +3363,9 @@ export class GracePlayerStore {
           favorite: true,
         });
         if (trackIds !== null) {
-          this.applyFavorites(trackIds);
+          this.applySessionFavorites(acqSession, trackIds);
         }
-        void this.refreshLibrary();
+        void this.refreshSessionLibrary(acqSession);
       } catch {
         // Optimistic favorite remains.
       }
@@ -2529,6 +3379,14 @@ export class GracePlayerStore {
 
   async playOnDemand(song: OnDemandCatalogSong): Promise<void> {
     const trackId = `od_${song.id}` as TrackId;
+    const acqEnvId = this.getEnvIdForCapability("acquisition") ?? this.getPrimaryRemoteEnvId();
+    if (acqEnvId !== null) {
+      this.onDemandEnvByTrackId.set(trackId, acqEnvId);
+    }
+    const api =
+      (acqEnvId ? this.sessions.get(acqEnvId)?.api : undefined) ??
+      this.getApiForCapability("acquisition");
+
     const track: Track = {
       id: trackId,
       title: song.title,
@@ -2570,21 +3428,13 @@ export class GracePlayerStore {
       statusMessage: `Matching ${song.title}...`,
     });
 
-    // Prefetch synced lyrics from the existing lyrics pipeline in parallel.
     void this.loadLyricsFor(track, false, true);
-
-    // Kick off automatic Soulseek search + highest-quality download on the server.
     void this.startOnDemandUpgrade(entry);
 
-    // Match best YouTube audio stream if we don't already have one.
     let videoId = entry.youtubeVideoId;
     if (!videoId) {
       try {
-        const match = await webApiClient.matchOnDemandYoutube(
-          song.artist,
-          song.title,
-          song.durationMs,
-        );
+        const match = await api.matchOnDemandYoutube(song.artist, song.title, song.durationMs);
         videoId = match.best?.id ?? match.candidates[0]?.id;
         this.updateOnDemand(trackId, {
           ...(videoId === undefined ? {} : { youtubeVideoId: videoId }),
@@ -2607,8 +3457,16 @@ export class GracePlayerStore {
 
   private async startOnDemandUpgrade(entry: OnDemandEntry): Promise<void> {
     if (entry.upgradeStatus === "ready" && entry.upgradedTrack !== undefined) return;
+    const acqEnvId =
+      this.onDemandEnvByTrackId.get(entry.trackId) ??
+      this.getEnvIdForCapability("acquisition") ??
+      this.getPrimaryRemoteEnvId();
+    if (acqEnvId !== null) this.onDemandEnvByTrackId.set(entry.trackId, acqEnvId);
+    const api =
+      (acqEnvId ? this.sessions.get(acqEnvId)?.api : undefined) ??
+      this.getApiForCapability("acquisition");
     try {
-      const job = await webApiClient.startOnDemandUpgrade({
+      const job = await api.startOnDemandUpgrade({
         trackId: entry.trackId,
         artist: entry.artist,
         title: entry.title,
@@ -2631,10 +3489,17 @@ export class GracePlayerStore {
 
   private scheduleUpgradePoll(trackId: TrackId): void {
     if (typeof window === "undefined" || this.upgradePolls.has(trackId)) return;
+    const acqEnvId =
+      this.onDemandEnvByTrackId.get(trackId) ??
+      this.getEnvIdForCapability("acquisition") ??
+      this.getPrimaryRemoteEnvId();
+    const api =
+      (acqEnvId ? this.sessions.get(acqEnvId)?.api : undefined) ??
+      this.getApiForCapability("acquisition");
     const timer = window.setInterval(() => {
       void (async () => {
         try {
-          const job = await webApiClient.getOnDemandUpgradeStatus(trackId);
+          const job = await api.getOnDemandUpgradeStatus(trackId);
           if (job === null) {
             this.stopUpgradePoll(trackId);
             return;
@@ -2666,23 +3531,31 @@ export class GracePlayerStore {
   private applyUpgradeJob(trackId: TrackId, job: OnDemandUpgradeJobResponse): void {
     const prev = this.state.onDemand[trackId];
     if (prev === undefined) return;
+    const acqEnvId = this.onDemandEnvByTrackId.get(trackId) ?? this.getPrimaryRemoteEnvId();
+    const primaryEnvId = this.getPrimaryRemoteEnvId();
+    const rawUpgradedTrack = job.track;
+    const upgradedTrack =
+      rawUpgradedTrack !== undefined && acqEnvId !== null
+        ? {
+            ...rawUpgradedTrack,
+            id: scopedTrackIdForEnvironment(acqEnvId, rawUpgradedTrack.id, primaryEnvId),
+          }
+        : rawUpgradedTrack;
+
     const becameReady = prev.upgradeStatus !== "ready" && job.status === "ready";
     this.updateOnDemand(trackId, {
       upgradeStatus: job.status,
       ...(job.codec === undefined ? {} : { upgradeCodec: job.codec }),
       ...(job.filename === undefined ? {} : { upgradeFilename: job.filename }),
-      ...(job.track === undefined ? {} : { upgradedTrack: job.track }),
+      ...(upgradedTrack === undefined ? {} : { upgradedTrack }),
       ...(job.error === undefined ? {} : { upgradeError: job.error }),
     });
-    if (becameReady && job.track !== undefined) {
-      const upgradedTrack = job.track;
+    if (becameReady && upgradedTrack !== undefined) {
       const codecLabel = upgradedTrack.codec.trim().toUpperCase();
       if (this.state.favoriteIds.has(trackId)) {
         const wasSavedVirtual = this.state.tracks.some((t) => t.id === trackId);
         if (wasSavedVirtual) {
-          // Server already transferred favorite_tracks with the original created_at_ms;
-          // avoid PUT /favorite here so chronological order is preserved.
-          void this.refreshFavorites();
+          void this.refreshFavorites(acqEnvId ?? undefined);
         } else {
           const nextFavs = new Set(this.state.favoriteIds);
           nextFavs.delete(trackId);
@@ -3207,48 +4080,47 @@ export class GracePlayerStore {
     void this.loadMemories();
   }
 
-  async loadMemories(): Promise<void> {
-    const localMemories = await localLibrary.loadLocalMemories().catch(() => []);
-    this.localMemories = localMemories;
-    if (this.remoteExplicitlyUnlinked) {
-      this.memoriesLoaded = true;
-      this.setState({ memories: [...this.localMemories] });
-      return;
-    }
+  private async loadMemoriesForSession(session: WebRemoteSession): Promise<void> {
     try {
-      const rawMemories = await webApiClient.getMemories();
+      const rawMemories = await session.api.getMemories();
       const memories: Array<MusicMemory> = [];
       for (const item of rawMemories) {
         const parsed = this.parseMusicMemory(item);
         if (parsed !== null) memories.push(parsed);
       }
-      this.remoteMemories = memories;
-      this.memoriesLoaded = true;
-      const seen = new Set<MemoryId>();
-      const combined: Array<MusicMemory> = [];
-      for (const item of [...this.localMemories, ...this.remoteMemories]) {
-        if (!seen.has(item.id)) {
-          seen.add(item.id);
-          combined.push(item);
-        }
-      }
-      this.setState({ memories: combined });
+      session.memories = memories;
+      session.memoriesLoaded = true;
     } catch {
-      this.setState({ memories: [...this.localMemories, ...this.remoteMemories] });
+      // Keep previously loaded memories for this session when offline.
     }
   }
 
+  async loadMemories(): Promise<void> {
+    const localMemories = await localLibrary.loadLocalMemories().catch(() => []);
+    this.localMemories = localMemories;
+    if (this.remoteExplicitlyUnlinked) {
+      this.memoriesLoaded = true;
+      this.recomputeMergedState();
+      return;
+    }
+    await Promise.all([...this.sessions.values()].map((s) => this.loadMemoriesForSession(s)));
+    this.memoriesLoaded = true;
+    this.recomputeMergedState();
+  }
+
   async saveMemory(input: CreateMusicMemoryInput): Promise<MusicMemory | null> {
-    if (
+    const origin = input.trackId !== undefined ? this.getTrackOrigin(input.trackId) : null;
+    const isLocalTarget =
       this.remoteExplicitlyUnlinked ||
       (input.trackId !== undefined && isLocalTrackId(input.trackId)) ||
-      (this.initialized && this.state.remoteStatus === "unlinked")
-    ) {
+      (origin !== null && origin.environmentId === LOCAL_ENVIRONMENT_ID) ||
+      (this.initialized && this.state.remoteStatus === "unlinked");
+
+    if (isLocalTarget) {
       try {
         const localSaved = await localLibrary.saveLocalMemory(input);
         this.localMemories = [localSaved, ...this.localMemories];
-        this.setState({
-          memories: [localSaved, ...this.state.memories.filter((m) => m.id !== localSaved.id)],
+        this.recomputeMergedState({
           statusMessage: `Saved local memory for ${localSaved.recognizedTitle}.`,
         });
         return localSaved;
@@ -3257,18 +4129,38 @@ export class GracePlayerStore {
         return null;
       }
     }
+
+    const session =
+      (origin !== null ? this.sessions.get(origin.environmentId) : null) ??
+      this.getPrimaryRemoteSession();
+    if (session === null) {
+      this.setState({ statusMessage: "Could not save memory." });
+      return null;
+    }
     try {
-      const created = this.parseMusicMemory(await webApiClient.createMemory(input));
+      const payload: CreateMusicMemoryInput =
+        origin !== null ? { ...input, trackId: origin.rawTrackId } : input;
+      const created = this.parseMusicMemory(await session.api.createMemory(payload));
       if (created === null) {
         this.setState({ statusMessage: "Could not save memory." });
         return null;
       }
-      this.remoteMemories = [created, ...this.remoteMemories.filter((m) => m.id !== created.id)];
-      this.setState({
-        memories: [created, ...this.state.memories.filter((m) => m.id !== created.id)],
+      session.memories = [created, ...session.memories.filter((m) => m.id !== created.id)];
+      this.recomputeMergedState({
         statusMessage: `Saved memory for ${created.recognizedTitle}.`,
       });
-      return created;
+      const scopedMem =
+        created.trackId !== undefined
+          ? {
+              ...created,
+              trackId: scopedTrackIdForEnvironment(
+                session.id,
+                created.trackId,
+                this.getPrimaryRemoteEnvId(),
+              ),
+            }
+          : created;
+      return scopedMem;
     } catch {
       this.setState({ statusMessage: "Could not save memory." });
       return null;
@@ -3280,20 +4172,19 @@ export class GracePlayerStore {
       const removed = await localLibrary.deleteLocalMemory(id).catch(() => false);
       if (removed) {
         this.localMemories = this.localMemories.filter((m) => m.id !== id);
-        this.setState({
-          memories: this.state.memories.filter((m) => m.id !== id),
-          statusMessage: "Memory deleted.",
-        });
+        this.recomputeMergedState({ statusMessage: "Memory deleted." });
       }
       return removed;
     }
+    const envId = this.memoryEnvironments.get(id) ?? this.getPrimaryRemoteEnvId();
+    const session = (envId ? this.sessions.get(envId) : null) ?? this.getPrimaryRemoteSession();
+    const api = session?.api ?? webApiClient;
     try {
-      await webApiClient.deleteMemory(id);
-      this.remoteMemories = this.remoteMemories.filter((m) => m.id !== id);
-      this.setState({
-        memories: this.state.memories.filter((m) => m.id !== id),
-        statusMessage: "Memory deleted.",
-      });
+      await api.deleteMemory(id);
+      if (session !== null) {
+        session.memories = session.memories.filter((m) => m.id !== id);
+      }
+      this.recomputeMergedState({ statusMessage: "Memory deleted." });
       return true;
     } catch {
       this.setState({ statusMessage: "Could not delete memory." });
@@ -3303,16 +4194,34 @@ export class GracePlayerStore {
 
   async startSonicRadio(seed: Track): Promise<void> {
     this.setState({ statusMessage: `Tuning sonic radio for ${seed.title}...` });
+    const origin = this.getTrackOrigin(seed.id);
+    const seedSession = this.sessions.get(origin.environmentId);
+    const capableEnvId =
+      seedSession !== undefined &&
+      seedSession.status === "connected" &&
+      seedSession.capabilities.features.sonicRadio
+        ? seedSession.id
+        : this.getEnvIdForCapability("sonicRadio");
+    const targetSession =
+      (capableEnvId ? this.sessions.get(capableEnvId) : null) ?? this.getPrimaryRemoteSession();
+    if (targetSession === null) {
+      this.setState({ statusMessage: "Sonic radio requires a connection to Grace." });
+      return;
+    }
+    const seedRawId = targetSession.id === origin.environmentId ? origin.rawTrackId : seed.id;
+    const primaryEnvId = this.getPrimaryRemoteEnvId();
     try {
-      const response = await webApiClient.getSimilarTracks(seed.id, 25);
+      const response = await targetSession.api.getSimilarTracks(seedRawId, 25);
       const source: SimilarTracksSource = response.source;
       const byId = new Map(this.state.tracks.map((t) => [t.id, t]));
       const similar: Array<Track> = [];
       const seen = new Set<TrackId>([seed.id]);
       for (const parsed of response.tracks) {
-        if (seen.has(parsed.id)) continue;
-        seen.add(parsed.id);
-        similar.push(byId.get(parsed.id) ?? parsed);
+        const scopedId = scopedTrackIdForEnvironment(targetSession.id, parsed.id, primaryEnvId);
+        if (seen.has(scopedId)) continue;
+        seen.add(scopedId);
+        const scopedTrack = scopedId === parsed.id ? parsed : { ...parsed, id: scopedId };
+        similar.push(byId.get(scopedId) ?? scopedTrack);
       }
       if (similar.length === 0) {
         this.setState({ statusMessage: "No similar songs found yet." });
@@ -3379,59 +4288,51 @@ export class GracePlayerStore {
       }
     }
 
-    const { favoriteIds, favoriteAddedAtMs } = this.recomputeMergedFavorites();
-    const seenMemIds = new Set<MemoryId>();
-    const combinedMemories: Array<MusicMemory> = [];
-    for (const item of [...this.localMemories, ...this.remoteMemories]) {
-      if (!seenMemIds.has(item.id)) {
-        seenMemIds.add(item.id);
-        combinedMemories.push(item);
-      }
-    }
-    const merged = [...this.localTracks, ...this.remoteTracks];
-    this.setState({
-      tracks: merged,
-      localTrackCount: this.localTracks.length,
-      searchIndex: buildSearchIndex(merged),
-      favoriteIds,
-      favoriteAddedAtMs,
-      memories: combinedMemories,
-      recentTrackIds: this.recomputeRecentTrackIds(),
-    });
+    this.recomputeMergedState();
   }
 
-  private handleSyncAuthState(authState: "authenticated" | "unlinked" | "auth_error"): void {
-    const conn = getRemoteConnection();
+  private handleSessionAuthState(
+    session: WebRemoteSession,
+    authState: "authenticated" | "unlinked" | "auth_error",
+  ): void {
+    if (!this.sessions.has(session.id)) return;
+    const conn = session.isCookieSession ? null : getRemoteConnectionById(session.id);
+
     if (authState === "authenticated") {
       this.remoteExplicitlyUnlinked = false;
-      this.setState({
-        remoteStatus: "connected",
-        remoteName: conn?.name ?? this.state.remoteName ?? "This server",
-        remoteServerUrl: conn?.serverUrl ?? "",
-        remoteCapabilities: conn?.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
-      });
+      session.status = "connected";
+      session.wsStatus = "live";
+      session.error = null;
+      if (conn !== null) {
+        session.name = conn.name;
+        session.serverUrl = conn.serverUrl;
+      }
+      this.recomputeMergedState();
       return;
     }
 
     if (authState === "auth_error") {
-      this.remoteExplicitlyUnlinked = false;
-      this.setState({
-        remoteStatus: "auth_error",
-        wsStatus: "offline",
-        statusMessage: "Remote server session expired. Reconnect in Settings.",
+      session.status = "auth-required";
+      session.wsStatus = "offline";
+      session.error = `Session expired on ${session.name}. Reconnect in Settings.`;
+      this.recomputeMergedState({
+        statusMessage: `Session expired for ${session.name}. Reconnect in Settings.`,
       });
       return;
     }
 
-    // Unlinked cookie-less static/public visit: settle quietly in local-only mode.
-    this.remoteExplicitlyUnlinked = true;
-    this.setState({
-      remoteStatus: "unlinked",
-      remoteName: null,
-      remoteServerUrl: "",
-      remoteCapabilities: LOCAL_ONLY_CAPABILITIES,
-      wsStatus: "offline",
-    });
+    // Cookie session received 401/unlinked on a public/static visit: settle quietly to local-only.
+    if (session.isCookieSession) {
+      session.sync.dispose();
+      this.sessions.delete(session.id);
+      this.remoteExplicitlyUnlinked = true;
+      this.recomputeMergedState();
+      return;
+    }
+
+    session.status = "offline";
+    session.wsStatus = "offline";
+    this.recomputeMergedState();
   }
 
   async importLocalFiles(input: FileList | ReadonlyArray<File | LocalFileInput>): Promise<number> {
@@ -3446,7 +4347,7 @@ export class GracePlayerStore {
           : result.updatedLyricsCount > 0
             ? `Added lyrics for ${result.updatedLyricsCount} ${result.updatedLyricsCount === 1 ? "song" : "songs"}.`
             : "No supported audio files found.";
-      this.publishMergedTracks({ statusMessage: summary });
+      this.recomputeMergedState({ statusMessage: summary });
       return count;
     } catch (err) {
       this.setState({
@@ -3484,12 +4385,7 @@ export class GracePlayerStore {
       await localLibrary.setLocalFavorite(trackId, false).catch(() => undefined);
     }
     this.localTracks = await localLibrary.loadTracks();
-    const { favoriteIds, favoriteAddedAtMs } = this.recomputeMergedFavorites();
-    this.publishMergedTracks({
-      favoriteIds,
-      favoriteAddedAtMs,
-      statusMessage: "Removed from local library.",
-    });
+    this.recomputeMergedState({ statusMessage: "Removed from local library." });
   }
 
   probeRemoteServer(rawServerUrl?: string): Promise<ServerProbeResult> {
@@ -3562,41 +4458,205 @@ export class GracePlayerStore {
   private handleRemoteConnected(connection: RemoteEnvConnection): void {
     this.stopPairingPoll();
     this.remoteExplicitlyUnlinked = false;
-    this.userSyncCursor = 0;
-    this.setState({
+
+    const cookieSession = this.sessions.get(COOKIE_ENV_ID);
+    if (cookieSession !== undefined) {
+      cookieSession.sync.dispose();
+      this.sessions.delete(COOKIE_ENV_ID);
+    }
+
+    const storedConnections = getRemoteConnections();
+    const targetId = connection.environmentId ?? "remote_primary";
+    const isPrimary =
+      storedConnections.length === 0 || storedConnections[0]?.environmentId === targetId;
+
+    const existing = this.sessions.get(targetId);
+    let session: WebRemoteSession;
+    if (existing !== undefined) {
+      existing.isPrimary = isPrimary;
+      existing.serverUrl = connection.serverUrl;
+      existing.name = connection.name;
+      existing.status = "connecting";
+      existing.wsStatus = "connecting";
+      existing.error = null;
+      existing.userSyncCursor = 0;
+      if (connection.envCapabilities !== undefined) {
+        existing.capabilities = connection.envCapabilities;
+        existing.capabilitiesProbed = true;
+      }
+      if (connection.capabilities !== undefined) {
+        existing.remoteCapabilities = connection.capabilities;
+      }
+      session = existing;
+      session.catalog.rebindEnvId(session.id, isPrimary);
+      void session.catalog.resetCursor();
+    } else {
+      session = this.createRemoteSession({
+        kind: "bearer",
+        connection,
+        isPrimary,
+      });
+      session.userSyncCursor = 0;
+      session.catalog.restore();
+    }
+
+    // Re-sync isPrimary flag across all sessions cleanly.
+    const primaryConnId = storedConnections[0]?.environmentId ?? targetId;
+    for (const s of this.sessions.values()) {
+      const nextPrimary = s.id === primaryConnId;
+      if (s.isPrimary !== nextPrimary) {
+        s.isPrimary = nextPrimary;
+        s.catalog.rebindEnvId(s.id, nextPrimary);
+      }
+    }
+
+    this.recomputeMergedState({
       pairingSession: null,
-      remoteStatus: "connecting",
-      remoteName: connection.name,
-      remoteServerUrl: connection.serverUrl,
-      remoteCapabilities: connection.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
-      wsStatus: "connecting",
       statusMessage: `Connected to ${connection.name}.`,
     });
-    this.sync.resetForEnvironmentChange(true);
-    void this.refreshLibrary();
-    void this.loadMemories();
+    session.sync.resetForEnvironmentChange(true);
+    void this.probeSessionCapabilities(session);
+    void this.refreshSessionLibrary(session);
+    void this.loadMemoriesForSession(session).then(() => this.recomputeMergedState());
   }
 
-  disconnectRemote(): void {
+  renameEnvironment(envId: EnvironmentId, newName: string): void {
+    const trimmed = newName.trim();
+    if (!trimmed || envId === LOCAL_ENVIRONMENT_ID) return;
+    renameRemoteConnection(envId, trimmed);
+    const session = this.sessions.get(envId);
+    if (session !== undefined) {
+      session.name = trimmed;
+      session.capabilities = { ...session.capabilities, name: trimmed };
+      this.recomputeMergedState({ statusMessage: `Renamed to ${trimmed}.` });
+    }
+  }
+
+  removeEnvironment(envId: EnvironmentId): void {
+    if (envId === LOCAL_ENVIRONMENT_ID) return;
+    const session = this.sessions.get(envId);
+    removeRemoteConnection(envId);
+
+    const prevPrimaryId = this.getPrimaryRemoteEnvId();
+
+    if (session !== undefined) {
+      const removedName = session.name;
+      session.sync.dispose();
+      void session.catalog.resetCursor();
+      removeStorageKey(syncStateKeyForSession(session.id, session.isPrimary));
+      removeStorageKey(pendingFavoritesKeyForSession(session.id, session.isPrimary));
+      this.sessions.delete(envId);
+
+      // Remove queued/current tracks belonging exclusively to the removed environment.
+      const prevQueue = this.state.queue;
+      const nextQueue = prevQueue.filter((t) => this.getTrackOrigin(t.id).environmentId !== envId);
+      const removedCurrent =
+        this.state.currentTrack !== null &&
+        this.getTrackOrigin(this.state.currentTrack.id).environmentId === envId;
+
+      if (removedCurrent) {
+        this.engine.reset();
+        this.remotePosition = 0;
+        this.unshuffledQueue = null;
+        this.setState({
+          queue: nextQueue,
+          queueIndex: nextQueue.length > 0 ? 0 : -1,
+          currentTrack: nextQueue[0] ?? null,
+          lyrics: null,
+          lyricsStatus: "idle",
+          lyricsOffsetMs: 0,
+          shuffle: false,
+        });
+      } else if (nextQueue.length !== prevQueue.length) {
+        const currentId = this.state.currentTrack?.id;
+        const nextIndex = currentId ? nextQueue.findIndex((t) => t.id === currentId) : -1;
+        this.setState({ queue: nextQueue, queueIndex: nextIndex });
+      }
+
+      if (prevPrimaryId === envId) {
+        this.queueMembershipRevision = 0;
+        this.syncedQueueTrackIds = [];
+        this.pendingRemoteQueue = null;
+      }
+
+      const remainingConnections = getRemoteConnections();
+      const nextPrimaryId =
+        remainingConnections[0]?.environmentId ?? this.sessions.keys().next().value ?? null;
+
+      for (const s of this.sessions.values()) {
+        const shouldBePrimary = s.id === nextPrimaryId;
+        if (s.isPrimary !== shouldBePrimary) {
+          s.isPrimary = shouldBePrimary;
+          s.catalog.rebindEnvId(s.id, shouldBePrimary);
+        }
+      }
+
+      // Update any queued tracks from a newly promoted session to match its new unscoped IDs.
+      if (
+        nextPrimaryId !== null &&
+        nextPrimaryId !== prevPrimaryId &&
+        this.state.queue.length > 0
+      ) {
+        const remapTrack = (track: Track): Track => {
+          const origin = this.getTrackOrigin(track.id);
+          if (origin.environmentId !== nextPrimaryId) return track;
+          const nextId = scopedTrackIdForEnvironment(
+            nextPrimaryId,
+            origin.rawTrackId,
+            nextPrimaryId,
+          );
+          return nextId === track.id ? track : { ...track, id: nextId };
+        };
+        const remappedQueue = this.state.queue.map(remapTrack);
+        const remappedCurrent =
+          this.state.currentTrack !== null ? remapTrack(this.state.currentTrack) : null;
+        this.unshuffledQueue = this.unshuffledQueue?.map(remapTrack) ?? null;
+        this.setState({ queue: remappedQueue, currentTrack: remappedCurrent });
+      }
+
+      if (this.sessions.size === 0) {
+        this.remoteExplicitlyUnlinked = true;
+      }
+      if (this.state.environmentFilter === envId) {
+        writeEnvironmentFilter(browserStorageHost, "all");
+      }
+
+      this.recomputeMergedState({
+        stats: this.sessions.size === 0 ? null : this.state.stats,
+        statusMessage: `Removed ${removedName}.`,
+      });
+    }
+  }
+
+  disconnectRemote(envId?: EnvironmentId): void {
+    if (envId !== undefined) {
+      this.removeEnvironment(envId);
+      return;
+    }
     this.stopPairingPoll();
     clearRemoteConnection();
     this.remoteExplicitlyUnlinked = true;
-    this.userSyncCursor = 0;
     this.queueMembershipRevision = 0;
     this.syncedQueueTrackIds = [];
     this.pendingRemoteQueue = null;
-    this.pendingFavorites.clear();
-    this.persistPendingFavorites();
-    this.remoteTracks = [];
-    this.remoteFavoriteIds.clear();
-    this.remoteFavoriteAddedAtMs.clear();
-    this.remoteMemories = [];
-    this.remoteHistoryEntries = [];
-    this.sync.resetForEnvironmentChange(false);
-    void this.catalog.resetCursor();
 
-    const { favoriteIds, favoriteAddedAtMs } = this.recomputeMergedFavorites();
-    this.setState({
+    for (const session of this.sessions.values()) {
+      session.pendingFavorites.clear();
+      this.persistSessionPendingFavorites(session);
+      session.sync.dispose();
+      void session.catalog.resetCursor();
+      removeStorageKey(syncStateKeyForSession(session.id, session.isPrimary));
+      removeStorageKey(pendingFavoritesKeyForSession(session.id, session.isPrimary));
+    }
+    this.sessions.clear();
+    this.onDemandEnvByTrackId.clear();
+
+    const prevFilter = this.state.environmentFilter;
+    if (prevFilter !== "all" && prevFilter !== LOCAL_ENVIRONMENT_ID) {
+      writeEnvironmentFilter(browserStorageHost, "all");
+    }
+
+    this.recomputeMergedState({
       stats: null,
       pairingSession: null,
       remoteStatus: "unlinked",
@@ -3604,14 +4664,9 @@ export class GracePlayerStore {
       remoteServerUrl: "",
       remoteCapabilities: LOCAL_ONLY_CAPABILITIES,
       wsStatus: "offline",
-      favoriteIds,
-      favoriteAddedAtMs,
-      memories: [...this.localMemories],
-      recentTrackIds: this.recomputeRecentTrackIds(),
+      environmentFilter: prevFilter === LOCAL_ENVIRONMENT_ID ? LOCAL_ENVIRONMENT_ID : "all",
       statusMessage: "Disconnected from remote server.",
     });
-    this.persistSyncState();
-    this.publishMergedTracks();
   }
 }
 

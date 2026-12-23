@@ -7,8 +7,7 @@ import {
   type GracePlayerState,
   type OnDemandCatalogSong,
 } from "../audio/GracePlayerStore.ts";
-import { webApiClient } from "../audio/webHost.ts";
-import { resolveRemoteApiUrl } from "../audio/webAuth.ts";
+import { resolveEnvApiUrl, resolveRemoteApiUrl } from "../audio/webAuth.ts";
 import { formatDuration } from "../lib/format.ts";
 import { createLongPressHandlers } from "../lib/longPress.ts";
 import type { MenuAnchor } from "./Menu.tsx";
@@ -82,7 +81,7 @@ export function scheduleOnDemandSearch(query: string): void {
     searchTimer = null;
     const controller = new AbortController();
     searchController = controller;
-    void webApiClient
+    void player
       .searchOnDemand(trimmed, controller.signal)
       .then((results) => {
         if (seq !== searchSeq || controller.signal.aborted) return;
@@ -150,9 +149,13 @@ export function ExternalDiscovery({ query, state, onSong }: Props) {
                 <span className="external-thumb" aria-hidden="true">
                   {thumbUrl ? (
                     <img
-                      src={resolveRemoteApiUrl(
-                        `/api/discovery/cover?url=${encodeURIComponent(thumbUrl)}`,
-                      )}
+                      src={(() => {
+                        const coverPath = `/api/discovery/cover?url=${encodeURIComponent(thumbUrl)}`;
+                        const acqEnvId = player.getEnvIdForCapability("acquisition");
+                        return acqEnvId
+                          ? resolveEnvApiUrl(acqEnvId, coverPath)
+                          : resolveRemoteApiUrl(coverPath);
+                      })()}
                       alt=""
                       loading="lazy"
                     />

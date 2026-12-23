@@ -60,7 +60,9 @@ const codecMimeType = (track: Track, isOpus: boolean): string => {
 };
 
 export interface WebAudioEngineOptions {
+  readonly hasLocalAudio?: (track: Track) => boolean;
   readonly readLocalAudio?: (track: Track) => Promise<Blob | null>;
+  readonly fetchStream?: (track: Track, streamUrl: string) => Promise<Response>;
   readonly resolveCoverUrl?: (track: Track) => string | undefined;
 }
 
@@ -71,7 +73,11 @@ export class WebAudioEngine {
   private readonly getStreamUrl: (track: Track) => string;
   private readonly getLookaheadUrl: ((track: Track) => string) | undefined;
   private readonly onTranscodeFallback: (() => void) | undefined;
+  private readonly hasLocalAudio: ((track: Track) => boolean) | undefined;
   private readonly readLocalAudio: ((track: Track) => Promise<Blob | null>) | undefined;
+  private readonly fetchStream:
+    | ((track: Track, streamUrl: string) => Promise<Response>)
+    | undefined;
   private readonly resolveCoverUrl: ((track: Track) => string | undefined) | undefined;
 
   private ctx: AudioContext | null = null;
@@ -231,8 +237,14 @@ export class WebAudioEngine {
     this.getStreamUrl = getStreamUrl;
     this.getLookaheadUrl = getLookaheadUrl;
     this.onTranscodeFallback = onTranscodeFallback;
+    this.hasLocalAudio = options?.hasLocalAudio;
     this.readLocalAudio = options?.readLocalAudio;
+    this.fetchStream = options?.fetchStream;
     this.resolveCoverUrl = options?.resolveCoverUrl;
+  }
+
+  private isLocalAudioTrack(track: Track): boolean {
+    return this.hasLocalAudio ? this.hasLocalAudio(track) : isLocalTrackId(track.id);
   }
 
   clearError(): void {
@@ -274,7 +286,7 @@ export class WebAudioEngine {
     }
     const coverSrc =
       this.resolveCoverUrl?.(track) ??
-      (track.coverHash !== undefined && !isLocalTrackId(track.id)
+      (track.coverHash !== undefined && !this.isLocalAudioTrack(track)
         ? `/api/covers/${encodeURIComponent(track.coverHash)}?w=512`
         : undefined);
     navigator.mediaSession.metadata = new MediaMetadata({
@@ -503,7 +515,7 @@ export class WebAudioEngine {
     let objectUrl = preloaded?.objectUrl ?? null;
     try {
       if (audio === null) {
-        if (isLocalTrackId(track.id)) {
+        if (this.isLocalAudioTrack(track)) {
           const localBlob = (await this.readLocalAudio?.(track)) ?? null;
           if (this.playGeneration !== gen) return;
           if (localBlob === null) {
@@ -525,8 +537,10 @@ export class WebAudioEngine {
               new Blob([cached], { type: codecMimeType(track, isOpus) }),
             );
             audio.src = objectUrl;
-          } else if (hasRemoteConnection()) {
-            const res = await fetchWithRemoteAuth(streamUrl);
+          } else if (hasRemoteConnection() || /^https?:\/\//iu.test(streamUrl)) {
+            const res = this.fetchStream
+              ? await this.fetchStream(track, streamUrl)
+              : await fetchWithRemoteAuth(streamUrl);
             if (this.playGeneration !== gen) return;
             if (!res.ok) {
               throw new Error(`Stream fetch failed (${res.status})`);
@@ -713,7 +727,7 @@ export class WebAudioEngine {
       } else {
         if (gen !== this.playGeneration) return;
         let raw: ArrayBuffer;
-        if (isLocalTrackId(track.id)) {
+        if (this.isLocalAudioTrack(track)) {
           const localBlob = (await this.readLocalAudio?.(track)) ?? null;
           if (gen !== this.playGeneration) return;
           if (localBlob === null) {
@@ -823,7 +837,7 @@ export class WebAudioEngine {
   }
 
   private async preloadNextMedia(track: Track, signal: AbortSignal): Promise<void> {
-    if (isLocalTrackId(track.id)) {
+    if (this.isLocalAudioTrack(track)) {
       const localBlob = (await this.readLocalAudio?.(track)) ?? null;
       if (signal.aborted || localBlob === null) return;
       const audio = new Audio();
@@ -842,7 +856,7 @@ export class WebAudioEngine {
     const streamUrl = this.resolveLookaheadStreamUrl(track);
     const cached = await this.cache.read(track.id, streamUrl);
     if (signal.aborted) return;
-    if (hasRemoteConnection() && cached === null) {
+    if ((hasRemoteConnection() || /^https?:\/\//iu.test(streamUrl)) && cached === null) {
       return;
     }
     if (
@@ -898,7 +912,7 @@ export class WebAudioEngine {
       track.durationMs > 0 && (track.durationMs / 1000) * estimatedSampleRate * 2 * 4 <= budget;
     const controller = new AbortController();
     this.lookahead = controller;
-    const rawPromise = isLocalTrackId(track.id)
+    const rawPromise = this.isLocalAudioTrack(track)
       ? (this.readLocalAudio?.(track) ?? Promise.resolve(null)).then((blob) =>
           blob ? blob.arrayBuffer() : null,
         )

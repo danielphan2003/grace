@@ -1,11 +1,16 @@
 import type { LyricsDocument, PlaybackQueueState, Track, TrackId, UserId } from "@grace/contracts";
+import {
+  filterTracksByEnvironment,
+  readLinkedEnvironments,
+  STORAGE_KEY_LINKED_ENVIRONMENTS,
+} from "@grace/client-runtime";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { isPrivateOrLocalOrigin, OpfsAudioCache } from "./OpfsCache.ts";
 import { audioRevisionOf, Catalog } from "./Catalog.ts";
 import { jitteredReconnectDelayMs, LiveSync } from "./LiveSync.ts";
 import { computeDesiredPolicyPins, GracePlayerStore } from "./GracePlayerStore.ts";
-import { disconnectRemote, getRemoteConnection } from "./webAuth.ts";
-import { webApiClient } from "./webHost.ts";
+import { disconnectRemote, getRemoteConnection, getRemoteConnections } from "./webAuth.ts";
+import { browserStorageHost, webApiClient } from "./webHost.ts";
 import { WebAudioEngine } from "./WebAudioEngine.ts";
 import { PlaybackClock } from "./PlaybackClock.ts";
 
@@ -7045,5 +7050,600 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     expect(store.getSnapshot().remoteCapabilities.onDemand).toBe(false);
     expect(localStorage.getItem("grace.web.remoteEnv.v1")).toContain("grc_exchanged_token_123");
     store.disconnectRemote();
+  });
+});
+
+describe("Multi-environment Web runtime (Wave 2A)", () => {
+  const setupMultiEnvGlobals = () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => void localMap.set(k, v),
+      removeItem: (k: string) => void localMap.delete(k),
+    });
+    vi.stubGlobal("document", { hidden: false, addEventListener: vi.fn() });
+    vi.stubGlobal("window", {
+      location: { href: "https://pwa.example.com/", origin: "https://pwa.example.com" },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("location", {
+      href: "https://pwa.example.com/",
+      origin: "https://pwa.example.com",
+      protocol: "https:",
+    });
+    vi.stubGlobal("navigator", { onLine: true, maxTouchPoints: 0 });
+    vi.stubGlobal("caches", {
+      open: async () => ({
+        keys: async () => [],
+        match: async () => undefined,
+        put: async () => undefined,
+        delete: async () => false,
+      }),
+      match: async () => undefined,
+    });
+    class MockAudioContext {
+      sampleRate = 48_000;
+      currentTime = 0;
+      state: "running" | "suspended" = "running";
+      destination = {};
+      createGain() {
+        return { gain: { setTargetAtTime: vi.fn() }, connect: vi.fn() };
+      }
+      createBufferSource() {
+        return {
+          buffer: null,
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 4, length: 16, numberOfChannels: 2 };
+      }
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", MockAudioContext);
+
+    const socketsByUrl = new Map<
+      string,
+      Array<{
+        readyState: number;
+        listeners: Map<string, Array<(e: unknown) => void>>;
+        send: ReturnType<typeof vi.fn>;
+        close: ReturnType<typeof vi.fn>;
+        emit: (event: string, data: unknown) => void;
+      }>
+    >();
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor(url: string | URL) {
+        const key = String(url);
+        const list = socketsByUrl.get(key) ?? [];
+        list.push(this);
+        socketsByUrl.set(key, list);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    return { localMap, socketsByUrl };
+  };
+
+  it("auto-migrates legacy grace.web.remoteEnv.v1 into grace.environments.v1 on first read", () => {
+    const { localMap } = setupMultiEnvGlobals();
+    localMap.set(
+      "grace.web.remoteEnv.v1",
+      JSON.stringify({
+        serverUrl: "https://legacy.c-137.me/",
+        name: "Legacy NAS",
+        token: "grc_legacy_token",
+        environmentId: "env_legacy",
+        capabilities: {
+          name: "Legacy NAS",
+          scan: true,
+          onDemand: false,
+          sonicRadio: true,
+          devicePairing: true,
+          memories: true,
+          stats: true,
+        },
+      }),
+    );
+
+    const conns = getRemoteConnections();
+    expect(conns).toHaveLength(1);
+    expect(conns[0]?.environmentId).toBe("env_legacy");
+    expect(conns[0]?.serverUrl).toBe("https://legacy.c-137.me");
+    expect(conns[0]?.name).toBe("Legacy NAS");
+    expect(conns[0]?.token).toBe("grc_legacy_token");
+    expect(conns[0]?.envCapabilities?.features.acquisition).toBe(false);
+    expect(conns[0]?.envCapabilities?.features.sonicRadio).toBe(true);
+
+    const storedLinked = readLinkedEnvironments(browserStorageHost);
+    expect(localMap.has(STORAGE_KEY_LINKED_ENVIRONMENTS)).toBe(true);
+    expect(storedLinked).toHaveLength(1);
+    expect(storedLinked[0]?.id).toBe("env_legacy");
+    expect(storedLinked[0]?.authKind).toBe("bearer");
+    expect(storedLinked[0]?.token).toBe("grc_legacy_token");
+  });
+
+  it("merges 2 remote servers + local library without collisions, routes requests per server, prefers local duplicates, and dims offline tracks", async () => {
+    const { socketsByUrl } = setupMultiEnvGlobals();
+
+    const alphaShared: Track = {
+      ...track,
+      id: tid("trk_shared"),
+      title: "Shared ID Song (Alpha)",
+      artist: "Alpha Band",
+      album: "Alpha LP",
+      durationMs: 180_000,
+    };
+    const alphaOnly: Track = {
+      ...track,
+      id: tid("trk_alpha_only"),
+      title: "Alpha Original",
+      artist: "Alpha Band",
+      album: "Alpha LP",
+      durationMs: 200_000,
+    };
+    const betaShared: Track = {
+      ...track,
+      id: tid("trk_shared"),
+      title: "Shared ID Song (Beta)",
+      artist: "Beta Band",
+      album: "Beta LP",
+      durationMs: 190_000,
+      hasLyrics: true,
+    };
+    const mockMp3 = new Uint8Array(64);
+    mockMp3[0] = 0xff;
+    mockMp3[1] = 0xfb;
+    mockMp3[2] = 0x90;
+
+    const localAudioFile = {
+      name: "Midnight Echoes.mp3",
+      type: "audio/mpeg",
+      size: mockMp3.byteLength,
+      lastModified: 1_700_000_000_000,
+      arrayBuffer: async () => mockMp3.buffer.slice(0),
+      text: async () => "",
+    } as unknown as File;
+
+    let betaMatchedLocal: Track = {
+      ...track,
+      id: tid("trk_beta_dup"),
+      title: "Midnight Echoes",
+      artist: "Duo Artist",
+      album: "Night Album",
+      durationMs: 210_000,
+    };
+    const betaUnpinned: Track = {
+      ...track,
+      id: tid("trk_beta_unpinned"),
+      title: "Cloud Only",
+      artist: "Beta Band",
+      album: "Beta LP",
+      durationMs: 150_000,
+    };
+    const betaPinned: Track = {
+      ...track,
+      id: tid("trk_beta_pinned"),
+      title: "Pinned Beta",
+      artist: "Beta Band",
+      album: "Beta LP",
+      durationMs: 160_000,
+      sizeBytes: 64,
+    };
+
+    const requests: Array<{ url: string; method: string; auth: string | null; body?: string }> = [];
+
+    let betaReachable = true;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const headers = new Headers(init?.headers);
+        const auth = headers.get("Authorization");
+        const body = typeof init?.body === "string" ? init.body : undefined;
+        requests.push({ url, method, auth, ...(body === undefined ? {} : { body }) });
+
+        // Unlinked cookie check
+        if (url === "/api/me") return new Response("Unauthorized", { status: 401 });
+
+        // Alpha server (primary: scan only, no acquisition, no sonicRadio)
+        if (url.startsWith("https://alpha.c-137.me")) {
+          if (url.endsWith("/api/capabilities")) {
+            return Response.json({
+              environmentId: "env_alpha",
+              name: "Alpha Server",
+              kind: "remote",
+              version: "1.0.0",
+              features: {
+                streaming: true,
+                transcode: true,
+                liveSync: true,
+                acquisition: false,
+                sonicRadio: false,
+                scan: true,
+                openSubsonic: false,
+              },
+            });
+          }
+          if (url.endsWith("/api/me")) {
+            return auth === "Bearer grc_alpha"
+              ? Response.json({ id: "u1", username: "danie", displayName: "Danie", role: "admin" })
+              : new Response("Unauthorized", { status: 401 });
+          }
+          if (url.endsWith("/api/auth/ws-ticket")) return Response.json({ ticket: "ws_alpha" });
+          if (url.endsWith("/api/stats")) {
+            return Response.json({
+              trackCount: 2,
+              albumCount: 1,
+              artistCount: 1,
+              memoryCount: 0,
+              syncCursor: 1,
+            });
+          }
+          if (url.includes("/api/sync?")) {
+            return Response.json({
+              fromCursor: 0,
+              cursor: 1,
+              serverMaxCursor: 1,
+              hasMore: false,
+              upsertedTracks: [alphaShared, alphaOnly],
+              removedTrackIds: [],
+            });
+          }
+          if (url.endsWith("/api/favorites")) return Response.json({ trackIds: [] });
+          if (url.endsWith("/api/history?limit=24")) return Response.json({ entries: [] });
+          if (url.endsWith("/api/memories")) return Response.json({ memories: [] });
+          if (url.endsWith("/api/scan") && method === "POST") {
+            return Response.json({
+              scannedFiles: 2,
+              indexedTracks: 2,
+              skippedUnchanged: 2,
+              removedTracks: 0,
+              durationMs: 12,
+            });
+          }
+        }
+
+        // Beta server (secondary: acquisition + sonicRadio, no scan)
+        if (url.startsWith("https://beta.c-137.me")) {
+          if (!betaReachable) {
+            throw new Error("beta offline");
+          }
+          if (url.endsWith("/api/capabilities")) {
+            return Response.json({
+              environmentId: "env_beta",
+              name: "Beta Server",
+              kind: "remote",
+              version: "1.0.0",
+              features: {
+                streaming: true,
+                transcode: true,
+                liveSync: true,
+                acquisition: true,
+                sonicRadio: true,
+                scan: false,
+                openSubsonic: false,
+              },
+            });
+          }
+          if (url.endsWith("/api/me")) {
+            return auth === "Bearer grc_beta"
+              ? Response.json({ id: "u1", username: "danie", displayName: "Danie", role: "admin" })
+              : new Response("Unauthorized", { status: 401 });
+          }
+          if (url.endsWith("/api/auth/ws-ticket")) return Response.json({ ticket: "ws_beta" });
+          if (url.endsWith("/api/stats")) {
+            return Response.json({
+              trackCount: 4,
+              albumCount: 2,
+              artistCount: 2,
+              memoryCount: 0,
+              syncCursor: 1,
+            });
+          }
+          if (url.includes("/api/sync?")) {
+            return Response.json({
+              fromCursor: 0,
+              cursor: 1,
+              serverMaxCursor: 1,
+              hasMore: false,
+              upsertedTracks: [betaShared, betaMatchedLocal, betaUnpinned, betaPinned],
+              removedTrackIds: [],
+            });
+          }
+          if (url.endsWith("/api/favorites")) return Response.json({ trackIds: [] });
+          if (url.endsWith("/api/tracks/trk_shared/favorite") && method === "PUT") {
+            return Response.json({ trackIds: ["trk_shared"] });
+          }
+          if (url.endsWith("/api/tracks/trk_shared/lyrics")) {
+            return Response.json({
+              trackId: "trk_shared",
+              synced: false,
+              plainText: "Beta shared lyric line",
+              lines: [{ startMs: 0, text: "Beta shared lyric line" }],
+            });
+          }
+          if (url.endsWith("/api/tracks/trk_beta_pinned/stream")) {
+            return new Response(mockMp3.slice(0), { status: 200 });
+          }
+          if (url.endsWith("/api/memories") && method === "GET") {
+            return Response.json({ memories: [] });
+          }
+          if (url.endsWith("/api/memories") && method === "POST") {
+            const parsed = JSON.parse(body ?? "{}") as Record<string, unknown>;
+            return Response.json(
+              {
+                id: "mem_beta_1",
+                userId: "u1",
+                trackId: parsed.trackId,
+                recognizedTitle: parsed.recognizedTitle,
+                recognizedArtist: parsed.recognizedArtist,
+                heardAtMs: 1_700_000_000_000,
+                note: parsed.note,
+                source: "playback",
+              },
+              { status: 201 },
+            );
+          }
+          if (url.includes("/api/discovery/catalog/search")) {
+            return Response.json({ songs: [] });
+          }
+          if (url.includes("/api/tracks/trk_shared/similar")) {
+            return Response.json({
+              seedTrackId: "trk_shared",
+              source: "audiomuse",
+              tracks: [betaUnpinned],
+            });
+          }
+          if (url.endsWith("/api/history?limit=24")) return Response.json({ entries: [] });
+        }
+
+        return new Response("Not found", { status: 404 });
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+
+    // Import matching local file for "Midnight Echoes" with folder path Artist/Album.
+    await store.importLocalFiles([
+      {
+        file: localAudioFile,
+        relativePath: "Duo Artist/Night Album/Midnight Echoes.mp3",
+      },
+    ]);
+    const importedLocal = store.getSnapshot().tracks[0]!;
+    betaMatchedLocal = {
+      ...betaMatchedLocal,
+      title: importedLocal.title,
+      artist: importedLocal.artist,
+      album: importedLocal.album,
+      durationMs: importedLocal.durationMs + 500,
+    };
+
+    await store.connectWithToken("https://alpha.c-137.me", "grc_alpha");
+    await vi.waitFor(() =>
+      expect(socketsByUrl.has("wss://alpha.c-137.me/api/ws?ticket=ws_alpha")).toBe(true),
+    );
+    socketsByUrl.get("wss://alpha.c-137.me/api/ws?ticket=ws_alpha")![0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Danie", role: "admin" },
+        syncCursor: 1,
+        environmentId: "env_alpha",
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 0,
+          updatedAtMs: 0,
+        },
+      }),
+    });
+
+    await store.connectWithToken("https://beta.c-137.me", "grc_beta");
+    await vi.waitFor(() =>
+      expect(socketsByUrl.has("wss://beta.c-137.me/api/ws?ticket=ws_beta")).toBe(true),
+    );
+    socketsByUrl.get("wss://beta.c-137.me/api/ws?ticket=ws_beta")![0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Danie", role: "admin" },
+        syncCursor: 1,
+        environmentId: "env_beta",
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 0,
+          updatedAtMs: 0,
+        },
+      }),
+    });
+
+    // Fix track IDs so all 7 tracks (1 local + 2 alpha + 4 beta) appear without collision.
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(7));
+    const snap = store.getSnapshot();
+    const ids = snap.tracks.map((t) => t.id);
+    expect(ids).toContain(tid("trk_shared"));
+    expect(ids).toContain(tid("trk_alpha_only"));
+    expect(ids).toContain(tid("env_beta:trk_shared"));
+    expect(ids).toContain(tid("env_beta:trk_beta_dup"));
+    expect(ids).toContain(tid("env_beta:trk_beta_unpinned"));
+    expect(ids).toContain(tid("env_beta:trk_beta_pinned"));
+
+    // Environment summaries + merged capabilities across Alpha & Beta.
+    expect(snap.environments.map((e) => e.id)).toEqual(["local", "env_alpha", "env_beta"]);
+    expect(snap.effectiveCapabilities.scan).toBe(true);
+    expect(snap.effectiveCapabilities.acquisition).toBe(true);
+    expect(snap.effectiveCapabilities.sonicRadio).toBe(true);
+
+    // Filter pills slice cleanly.
+    store.setEnvironmentFilter("env_beta");
+    const betaFiltered = filterTracksByEnvironment(
+      store.getSnapshot().tracks,
+      store.getSnapshot().trackEnvironments,
+      store.getSnapshot().environmentFilter,
+    );
+    expect(new Set(betaFiltered.map((t) => t.id))).toEqual(
+      new Set([
+        tid("env_beta:trk_shared"),
+        tid("env_beta:trk_beta_dup"),
+        tid("env_beta:trk_beta_unpinned"),
+        tid("env_beta:trk_beta_pinned"),
+      ]),
+    );
+    expect(betaFiltered).toHaveLength(4);
+    store.setEnvironmentFilter("all");
+
+    // Stream URL, favorite, lyrics, and memory route to Beta with raw track ID + Bearer grc_beta.
+    const betaSharedScoped = snap.tracks.find((t) => t.id === tid("env_beta:trk_shared"))!;
+    expect(store.resolveStreamUrl(betaSharedScoped)).toBe(
+      "https://beta.c-137.me/api/tracks/trk_shared/stream",
+    );
+
+    await store.toggleFavorite(betaSharedScoped.id);
+    expect(store.getSnapshot().favoriteIds.has(tid("env_beta:trk_shared"))).toBe(true);
+    expect(
+      requests.some(
+        (r) =>
+          r.url === "https://beta.c-137.me/api/tracks/trk_shared/favorite" &&
+          r.method === "PUT" &&
+          r.auth === "Bearer grc_beta",
+      ),
+    ).toBe(true);
+
+    const lyrics = await store.fetchLyrics(betaSharedScoped.id);
+    expect(lyrics?.lines[0]?.text).toBe("Beta shared lyric line");
+
+    const mem = await store.saveMemory({
+      trackId: betaSharedScoped.id,
+      recognizedTitle: betaSharedScoped.title,
+      recognizedArtist: betaSharedScoped.artist,
+      note: "Studio session",
+    });
+    expect(mem?.trackId).toBe("env_beta:trk_shared");
+    const memPost = requests.find(
+      (r) => r.url === "https://beta.c-137.me/api/memories" && r.method === "POST",
+    );
+    expect(memPost?.auth).toBe("Bearer grc_beta");
+    expect(JSON.parse(memPost?.body ?? "{}").trackId).toBe("trk_shared");
+
+    // Capability-routed actions: searchOnDemand -> Beta, sonicRadio -> Beta, triggerScan -> Alpha.
+    await store.searchOnDemand("Midnight");
+    expect(
+      requests.some(
+        (r) =>
+          r.url.startsWith("https://beta.c-137.me/api/discovery/catalog/search") &&
+          r.auth === "Bearer grc_beta",
+      ),
+    ).toBe(true);
+
+    const playSpy = vi.spyOn(store, "playFromList").mockResolvedValue(undefined);
+    await store.startSonicRadio(betaSharedScoped);
+    expect(
+      requests.some(
+        (r) =>
+          r.url.startsWith("https://beta.c-137.me/api/tracks/trk_shared/similar") &&
+          r.auth === "Bearer grc_beta",
+      ),
+    ).toBe(true);
+    playSpy.mockRestore();
+
+    await store.triggerScan();
+    expect(
+      requests.some(
+        (r) => r.url === "https://alpha.c-137.me/api/scan" && r.auth === "Bearer grc_alpha",
+      ),
+    ).toBe(true);
+
+    // Pin one Beta track, verify stream hits Beta.
+    const betaPinnedScoped = snap.tracks.find((t) => t.id === tid("env_beta:trk_beta_pinned"))!;
+    await store.togglePin(betaPinnedScoped);
+    await vi.waitFor(() => expect(store.getSnapshot().pinned.has(betaPinnedScoped.id)).toBe(true));
+    expect(
+      requests.some(
+        (r) =>
+          r.url === "https://beta.c-137.me/api/tracks/trk_beta_pinned/stream" &&
+          r.auth === "Bearer grc_beta",
+      ),
+    ).toBe(true);
+
+    // Take Beta offline and verify dimming rules:
+    // - unpinned non-duplicate beta tracks -> unavailableTrackIds
+    // - pinned beta track -> NOT unavailable
+    // - local duplicate betaMatchedLocal -> NOT unavailable, and plays from local audio with 0 HTTP stream requests
+    betaReachable = false;
+    socketsByUrl.get("wss://beta.c-137.me/api/ws?ticket=ws_beta")![0]!.emit("close", {});
+    await vi.waitFor(() =>
+      expect(store.getSnapshot().unavailableTrackIds.has(tid("env_beta:trk_beta_unpinned"))).toBe(
+        true,
+      ),
+    );
+    expect(store.getSnapshot().unavailableTrackIds.has(tid("env_beta:trk_beta_pinned"))).toBe(
+      false,
+    );
+    expect(store.getSnapshot().unavailableTrackIds.has(tid("env_beta:trk_beta_dup"))).toBe(false);
+
+    const reqCountBeforePlay = requests.length;
+    const betaDupScoped = store
+      .getSnapshot()
+      .tracks.find((t) => t.id === tid("env_beta:trk_beta_dup"))!;
+    await store.playFromList([betaDupScoped], 0, "Library");
+    expect(store.getSnapshot().audio.isPlaying).toBe(true);
+    expect(
+      requests.slice(reqCountBeforePlay).some((r) => r.url.includes("trk_beta_dup/stream")),
+    ).toBe(false);
+
+    // Rename Beta without disconnecting.
+    store.renameEnvironment("env_beta", "Studio NAS");
+    expect(store.getSnapshot().environments.find((e) => e.id === "env_beta")?.name).toBe(
+      "Studio NAS",
+    );
+    expect(getRemoteConnections().find((c) => c.environmentId === "env_beta")?.name).toBe(
+      "Studio NAS",
+    );
+
+    // Remove Beta cleanly while preserving Alpha + Local.
+    await store.playFromList([betaPinnedScoped, store.getSnapshot().tracks[0]!], 0, "Queue");
+    store.removeEnvironment("env_beta");
+    const afterRemove = store.getSnapshot();
+    expect(afterRemove.environments.map((e) => e.id)).toEqual(["local", "env_alpha"]);
+    expect(afterRemove.tracks.some((t) => t.id.startsWith("env_beta:"))).toBe(false);
+    expect(afterRemove.tracks.some((t) => t.id === tid("trk_alpha_only"))).toBe(true);
+    expect(afterRemove.queue.some((t) => t.id.startsWith("env_beta:"))).toBe(false);
+    expect(getRemoteConnections().map((c) => c.environmentId)).toEqual(["env_alpha"]);
+
+    // Clean up remaining storage
+    store.removeEnvironment("env_alpha");
+    await store.removeLocalTrack(store.getSnapshot().tracks[0]!.id);
+    unsub();
   });
 });

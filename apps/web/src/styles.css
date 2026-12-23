@@ -2764,6 +2764,151 @@ svg {
   font-size: 0.78rem;
   font-weight: 600;
 }
+.env-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 var(--gutter) 10px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex: none;
+}
+.env-filter-row::-webkit-scrollbar {
+  display: none;
+}
+.env-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  max-width: 180px;
+  min-height: 30px;
+  padding: 0 11px;
+  border-radius: 16px;
+  font-size: 0.75rem;
+  font-weight: 650;
+  color: var(--quiet);
+  border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
+  background: transparent;
+}
+.env-pill[aria-pressed="true"] {
+  background-color: color-mix(in srgb, var(--tone) 15%, var(--mist));
+  border-color: transparent;
+  color: var(--tone);
+  font-weight: 740;
+}
+.env-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--quiet);
+}
+.env-status-dot.status-connected,
+.env-status-dot.status-local {
+  background: #3fb950;
+}
+.env-status-dot.status-connecting {
+  background: #d29922;
+}
+.env-status-dot.status-offline,
+.env-status-dot.status-auth-required,
+.env-status-dot.status-error {
+  background: #f85149;
+}
+.row.unavailable,
+.tile.unavailable {
+  opacity: 0.52;
+}
+.env-offline-badge {
+  font-size: 0.6875rem;
+  font-weight: 680;
+  padding: 2px 6px;
+  border-radius: 8px;
+  background: var(--faint);
+  color: var(--quiet);
+}
+.env-card-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.env-status-pill {
+  flex: none;
+  font-size: 0.6875rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
+  color: var(--quiet);
+}
+.env-status-pill.status-connected {
+  background: color-mix(in srgb, #3fb950 18%, transparent);
+  color: light-dark(#1a7f37, #56d364);
+}
+.env-status-pill.status-connecting {
+  background: color-mix(in srgb, #d29922 18%, transparent);
+  color: light-dark(#9a6700, #e3b341);
+}
+.env-status-pill.status-offline,
+.env-status-pill.status-auth-required,
+.env-status-pill.status-error {
+  background: color-mix(in srgb, #f85149 18%, transparent);
+  color: light-dark(#cf222e, #ff7b72);
+}
+.env-caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.env-cap-tag {
+  font-size: 0.6875rem;
+  font-weight: 640;
+  padding: 2px 7px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  color: var(--quiet);
+}
+.env-rename-form {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.env-rename-form input {
+  box-sizing: border-box;
+  flex: 1;
+  min-width: 0;
+  min-height: 36px;
+  border: 1px solid color-mix(in srgb, var(--ink) 16%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--base) 70%, transparent);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 0.875rem;
+  padding: 5px 10px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.env-rename-form .button {
+  min-height: 36px;
+  padding: 0 10px;
+  flex: none;
+}
+.env-add-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 0 12px;
+  border-radius: 14px;
+  border: 1px dashed color-mix(in srgb, var(--ink) 20%, transparent);
+  font-size: 0.8125rem;
+  font-weight: 680;
+  color: var(--tone);
+  background: transparent;
+}
 @media (hover: hover) and (pointer: fine) {
   button:not(
       .glass,

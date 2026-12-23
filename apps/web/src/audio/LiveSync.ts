@@ -8,6 +8,8 @@ import {
   parseSyncDeltaResponse,
   parseSyncEventsResponse,
   parseWsServerMessage,
+  type EnvironmentCapabilities,
+  type EnvironmentId,
 } from "@grace/client-runtime";
 import type {
   ListeningHistoryEntry,
@@ -22,7 +24,11 @@ import type {
 import { shouldKeepLiveConnection } from "@grace/domain";
 import {
   getAuthHeaders,
+  getAuthHeadersForEnv,
+  getRemoteConnectionById,
   hasRemoteConnection,
+  resolveEnvApiUrl,
+  resolveEnvWsUrl,
   resolveRemoteApiUrl,
   resolveRemoteWsUrl,
 } from "./webAuth.ts";
@@ -41,6 +47,16 @@ const isNavigatorOnline = (): boolean =>
   typeof navigator === "undefined" || navigator.onLine !== false;
 
 export interface LiveSyncReceivers {
+  readonly envId?: EnvironmentId;
+  readonly hasConnection?: () => boolean;
+  readonly getAuthHeaders?: () => Record<string, string>;
+  readonly resolveApiUrl?: (path: string) => string;
+  readonly resolveWsUrl?: (ticket?: string) => string;
+  readonly onEnvironmentId?: (environmentId: EnvironmentId) => void;
+  readonly onCapabilities?: (
+    capabilities: EnvironmentCapabilities,
+    environmentId?: EnvironmentId,
+  ) => void;
   status: (value: "live" | "offline") => void;
   onAuthState?: (state: "authenticated" | "unlinked" | "auth_error") => void;
   isPlaying?: () => boolean;
@@ -98,9 +114,29 @@ export class LiveSync {
       window.addEventListener("offline", this.onOffline);
     }
   }
+  private hasRemoteConn(): boolean {
+    if (this.receive.hasConnection) return this.receive.hasConnection();
+    if (this.receive.envId) return getRemoteConnectionById(this.receive.envId) !== null;
+    return hasRemoteConnection();
+  }
+  private resolveApi(path: string): string {
+    if (this.receive.resolveApiUrl) return this.receive.resolveApiUrl(path);
+    if (this.receive.envId) return resolveEnvApiUrl(this.receive.envId, path);
+    return resolveRemoteApiUrl(path);
+  }
+  private resolveWs(ticket?: string): string {
+    if (this.receive.resolveWsUrl) return this.receive.resolveWsUrl(ticket);
+    if (this.receive.envId) return resolveEnvWsUrl(this.receive.envId, ticket);
+    return resolveRemoteWsUrl(ticket);
+  }
+  private resolveAuthHeaders(): Record<string, string> {
+    if (this.receive.getAuthHeaders) return this.receive.getAuthHeaders();
+    if (this.receive.envId) return getAuthHeadersForEnv(this.receive.envId);
+    return getAuthHeaders();
+  }
   private fetchApi(path: string, init: RequestInit = {}): Promise<Response> {
-    const url = resolveRemoteApiUrl(path);
-    const authHeaders = getAuthHeaders();
+    const url = this.resolveApi(path);
+    const authHeaders = this.resolveAuthHeaders();
     if (Object.keys(authHeaders).length === 0) {
       return fetch(url, init);
     }
@@ -112,7 +148,7 @@ export class LiveSync {
   }
   private handleUnauthorized(): void {
     this.authenticated = false;
-    this.receive.onAuthState?.(hasRemoteConnection() ? "auth_error" : "unlinked");
+    this.receive.onAuthState?.(this.hasRemoteConn() ? "auth_error" : "unlinked");
     this.closeSocket();
   }
   resetForEnvironmentChange(authenticated = true): void {
@@ -205,18 +241,18 @@ export class LiveSync {
     clearTimeout(this.retry);
     this.retry = undefined;
     this.controller = new AbortController();
-    if (hasRemoteConnection()) {
+    if (this.hasRemoteConn()) {
       void this.connectWithWsTicket();
       return;
     }
-    this.openWebSocket(resolveRemoteWsUrl());
+    this.openWebSocket(this.resolveWs());
   };
   private async connectWithWsTicket(): Promise<void> {
     this.ticketInFlight = true;
     const { signal } = this.controller;
     try {
       const res = await this.fetchApi("/api/auth/ws-ticket", { method: "POST", signal });
-      if (signal.aborted || !this.authenticated || !hasRemoteConnection()) return;
+      if (signal.aborted || !this.authenticated || !this.hasRemoteConn()) return;
       if (res.status === 401 || res.status === 403) {
         this.handleUnauthorized();
         return;
@@ -235,7 +271,7 @@ export class LiveSync {
         }
         return;
       }
-      this.openWebSocket(resolveRemoteWsUrl(ticket));
+      this.openWebSocket(this.resolveWs(ticket));
     } catch {
       if (!signal.aborted && this.enabled() && isNavigatorOnline() && !this.socket && !this.retry) {
         this.retry = setTimeout(this.reconcile, jitteredReconnectDelayMs(this.attempts++));
@@ -246,7 +282,7 @@ export class LiveSync {
   }
   private async verifyCookieSessionBeforeRetry(signal: AbortSignal): Promise<void> {
     try {
-      const res = await fetch("/api/me", { signal });
+      const res = await fetch(this.resolveApi("/api/me"), { signal });
       if (signal.aborted) return;
       const contentType = res.headers?.get?.("content-type") ?? "";
       if (
@@ -282,6 +318,12 @@ export class LiveSync {
         case "Hello": {
           hadHello = true;
           this.attempts = 0;
+          if (frame.environmentId !== undefined) {
+            this.receive.onEnvironmentId?.(frame.environmentId);
+          }
+          if (frame.capabilities !== undefined) {
+            this.receive.onCapabilities?.(frame.capabilities, frame.environmentId);
+          }
           this.receive.onAuthState?.("authenticated");
           this.receive.status("live");
           const pending = this.pendingPublish;
@@ -341,7 +383,7 @@ export class LiveSync {
       this.hiddenTimer = undefined;
       this.receive.status("offline");
       if (this.enabled() && isNavigatorOnline()) {
-        if (!hadHello && !hasRemoteConnection() && typeof fetch === "function") {
+        if (!hadHello && !this.hasRemoteConn() && typeof fetch === "function") {
           void this.verifyCookieSessionBeforeRetry(controller.signal);
         } else {
           this.retry = setTimeout(this.reconcile, jitteredReconnectDelayMs(this.attempts++));

@@ -1,8 +1,9 @@
 // @effect-diagnostics globalFetch:off globalDate:off -- Pair mobile calls same-origin /api/tokens and /api/auth/pair endpoints and ticks pairing countdown in browser UI.
 import { Check, Copy, KeyRound, Smartphone, Trash2 } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { fetchWithRemoteAuth, webApiClient } from "../audio/webHost.ts";
-import { getRemoteServerUrl } from "../audio/webAuth.ts";
+import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
+import { createEnvApiClient, fetchWithEnvAuth, webApiClient } from "../audio/webHost.ts";
+import { getRemoteServerUrl, resolveEnvApiUrl } from "../audio/webAuth.ts";
 import { pairingQr } from "./pairingQr.ts";
 
 interface SettingRowProps {
@@ -72,11 +73,23 @@ function getMobileTokensSnapshot(): ReadonlyArray<ApiTokenRecord> {
   return mobileTokensSnapshot;
 }
 
+function resolvePairingTargetEnvId(): string | undefined {
+  const envs = player.getSnapshot().environments;
+  const connectedPrimary = envs.find(
+    (env) => env.kind === "remote" && env.isPrimary && env.status === "connected",
+  );
+  if (connectedPrimary) return connectedPrimary.id;
+  const anyConnected = envs.find((env) => env.kind === "remote" && env.status === "connected");
+  if (anyConnected) return anyConnected.id;
+  return envs.find((env) => env.kind === "remote" && env.isPrimary)?.id;
+}
+
 export function loadMobileTokens(): void {
   tokensController?.abort();
   const controller = new AbortController();
   tokensController = controller;
-  void fetchWithRemoteAuth("/api/tokens", { signal: controller.signal })
+  const envId = resolvePairingTargetEnvId();
+  void fetchWithEnvAuth(envId, "/api/tokens", { signal: controller.signal })
     .then((res) => (res.ok ? res.json() : null))
     .then((data: { readonly tokens?: ReadonlyArray<ApiTokenRecord> } | null) => {
       if (!controller.signal.aborted && data !== null && Array.isArray(data.tokens)) {
@@ -103,8 +116,11 @@ export function PairMobile() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const targetEnvId = resolvePairingTargetEnvId();
+  const targetApi = targetEnvId ? createEnvApiClient(targetEnvId) : webApiClient;
   const serverUrl =
-    getRemoteServerUrl() || (typeof window !== "undefined" ? window.location.origin : "");
+    (targetEnvId ? resolveEnvApiUrl(targetEnvId, "") : getRemoteServerUrl()) ||
+    (typeof window !== "undefined" ? window.location.origin : "");
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronize the pairing deadline with browser visibility.
   useEffect(() => {
@@ -142,7 +158,7 @@ export function PairMobile() {
     setError(null);
     setCopiedKey(null);
     try {
-      const created = await webApiClient.createPairingCode();
+      const created = await targetApi.createPairingCode();
       const pairUri =
         created.pairUri.length > 0
           ? created.pairUri
@@ -168,7 +184,7 @@ export function PairMobile() {
     setError(null);
     setApprovedNotice(null);
     try {
-      const approved = await webApiClient.approveDeviceCode(trimmed);
+      const approved = await targetApi.approveDeviceCode(trimmed);
       setDeviceCodeInput("");
       setApprovedNotice(`Approved ${approved.label || "device"}.`);
     } catch (err) {
@@ -183,7 +199,7 @@ export function PairMobile() {
     setError(null);
     setCopiedKey(null);
     try {
-      const res = await fetchWithRemoteAuth("/api/tokens", {
+      const res = await fetchWithEnvAuth(targetEnvId, "/api/tokens", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ label: label.trim() || "Mobile device" }),
@@ -217,7 +233,7 @@ export function PairMobile() {
 
   const handleRevoke = async (id: string) => {
     try {
-      const res = await fetchWithRemoteAuth(`/api/tokens/${encodeURIComponent(id)}`, {
+      const res = await fetchWithEnvAuth(targetEnvId, `/api/tokens/${encodeURIComponent(id)}`, {
         method: "DELETE",
       });
       if (res.ok) {

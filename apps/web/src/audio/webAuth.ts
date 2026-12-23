@@ -1,7 +1,23 @@
-// @effect-diagnostics globalFetch:off globalDate:off -- browser auth and remote server connection storage for Grace Web.
+// @effect-diagnostics globalFetch:off globalDate:off -- browser auth and multi-environment server connection storage for Grace Web.
+import {
+  LOCAL_ENVIRONMENT_ID,
+  normalizeServerUrl as normalizeBaseUrl,
+  parseEnvironmentCapabilities,
+  readLinkedEnvironments,
+  removeLinkedEnvironment,
+  STORAGE_KEY_LINKED_ENVIRONMENTS,
+  upsertLinkedEnvironment,
+  writeLinkedEnvironments,
+  type EnvironmentCapabilities,
+  type EnvironmentId,
+  type GraceStorageHost,
+  type LinkedEnvironmentConfig,
+} from "@grace/client-runtime";
 import { isNonEmptyString, isRecord } from "./Catalog.ts";
 
 const REMOTE_ENV_STORAGE_KEY = "grace.web.remoteEnv.v1";
+const PROVISIONAL_PRIMARY_ENV_ID = "remote_primary";
+const PROVISIONAL_ENV_PREFIX = "remote_provisional_";
 
 export interface RemoteEnvCapabilities {
   readonly library: boolean;
@@ -38,15 +54,18 @@ export interface RemoteEnvConnection {
   readonly name: string;
   readonly token: string;
   readonly authKind: "bearer";
-  readonly environmentId?: string;
+  readonly environmentId?: EnvironmentId;
   readonly capabilities?: RemoteEnvCapabilities;
+  readonly envCapabilities?: EnvironmentCapabilities;
+  readonly addedAtMs?: number;
 }
 
 export interface ServerProbeResult {
   readonly serverUrl: string;
   readonly name: string;
-  readonly environmentId?: string;
+  readonly environmentId?: EnvironmentId;
   readonly capabilities: RemoteEnvCapabilities;
+  readonly envCapabilities?: EnvironmentCapabilities;
   readonly reachable: boolean;
 }
 
@@ -64,11 +83,7 @@ export interface PairHashResult {
   readonly error?: string;
 }
 
-const trimTrailingSlashes = (url: string): string => {
-  let end = url.length;
-  while (end > 0 && url.charCodeAt(end - 1) === 47) end -= 1;
-  return url.slice(0, end);
-};
+const trimTrailingSlashes = (url: string): string => normalizeBaseUrl(url);
 
 const isLocalOrPrivateHost = (hostname: string): boolean => {
   const host = hostname.toLowerCase().replace(/^\[|\]$/gu, "");
@@ -149,16 +164,82 @@ const removeStorage = (key: string): void => {
   }
 };
 
+const storageHost: GraceStorageHost = {
+  getItem: readStorage,
+  setItem: writeStorage,
+  removeItem: removeStorage,
+};
+
 const readBool = (value: unknown): boolean | undefined =>
   typeof value === "boolean" ? value : undefined;
 
-const parseServerCapabilities = (raw: unknown): RemoteEnvCapabilities => {
+export const toRemoteEnvCapabilities = (
+  caps: EnvironmentCapabilities,
+  existing?: RemoteEnvCapabilities,
+): RemoteEnvCapabilities => ({
+  library: caps.features.streaming,
+  scan: caps.features.scan,
+  onDemand: caps.features.acquisition,
+  sonicRadio: caps.features.sonicRadio,
+  devicePairing: existing?.devicePairing ?? caps.kind === "remote",
+  memories: existing?.memories ?? caps.kind === "remote",
+  stats: existing?.stats ?? caps.kind === "remote",
+});
+
+export const toEnvironmentCapabilities = (
+  envId: EnvironmentId,
+  name: string,
+  caps?: RemoteEnvCapabilities,
+  existing?: EnvironmentCapabilities,
+): EnvironmentCapabilities => {
+  if (existing !== undefined) {
+    return {
+      ...existing,
+      environmentId: envId,
+      name,
+    };
+  }
+  const source = caps ?? DEFAULT_REMOTE_CAPABILITIES;
+  return {
+    environmentId: envId,
+    name,
+    kind: "remote",
+    version: "1",
+    features: {
+      streaming: source.library,
+      transcode: true,
+      liveSync: true,
+      acquisition: source.onDemand,
+      sonicRadio: source.sonicRadio,
+      scan: source.scan,
+      openSubsonic: true,
+    },
+  };
+};
+
+const parseServerCapabilities = (
+  raw: unknown,
+  fallbackId = PROVISIONAL_PRIMARY_ENV_ID,
+  fallbackName = "Grace server",
+): {
+  readonly capabilities: RemoteEnvCapabilities;
+  readonly envCapabilities?: EnvironmentCapabilities;
+} => {
   if (!isRecord(raw)) {
-    return { ...DEFAULT_REMOTE_CAPABILITIES };
+    return { capabilities: { ...DEFAULT_REMOTE_CAPABILITIES } };
+  }
+  try {
+    const parsedEnvCaps = parseEnvironmentCapabilities(raw);
+    return {
+      capabilities: toRemoteEnvCapabilities(parsedEnvCaps),
+      envCapabilities: parsedEnvCaps,
+    };
+  } catch {
+    // Fall back to legacy capability fields.
   }
   const features = isRecord(raw.features) ? raw.features : raw;
   const auth = isRecord(raw.auth) ? raw.auth : raw;
-  return {
+  const capabilities: RemoteEnvCapabilities = {
     library:
       readBool(features.streaming) ?? readBool(features.library) ?? readBool(raw.library) ?? true,
     scan: readBool(features.scan) ?? readBool(raw.scan) ?? readBool(raw.libraryScan) ?? true,
@@ -184,14 +265,38 @@ const parseServerCapabilities = (raw: unknown): RemoteEnvCapabilities => {
     stats:
       readBool(features.stats) ?? readBool(raw.stats) ?? readBool(features.listeningStats) ?? true,
   };
+  const resolvedId = isNonEmptyString(raw.environmentId) ? raw.environmentId.trim() : fallbackId;
+  const resolvedName = isNonEmptyString(raw.name)
+    ? raw.name.trim()
+    : isNonEmptyString(raw.serverName)
+      ? raw.serverName.trim()
+      : fallbackName;
+  return {
+    capabilities,
+    envCapabilities: {
+      environmentId: resolvedId,
+      name: resolvedName,
+      kind: "remote",
+      version: isNonEmptyString(raw.version) ? raw.version : "1",
+      features: {
+        streaming: capabilities.library,
+        transcode: readBool(features.transcode) ?? true,
+        liveSync: readBool(features.liveSync) ?? true,
+        acquisition: capabilities.onDemand,
+        sonicRadio: capabilities.sonicRadio,
+        scan: capabilities.scan,
+        openSubsonic: readBool(features.openSubsonic) ?? true,
+      },
+    },
+  };
 };
 
 const parseCapabilitiesRecord = (raw: unknown): RemoteEnvCapabilities | undefined => {
   if (!isRecord(raw)) return undefined;
-  return parseServerCapabilities(raw);
+  return parseServerCapabilities(raw).capabilities;
 };
 
-const parseStoredConnection = (raw: string | null): RemoteEnvConnection | null => {
+const parseStoredLegacyConnection = (raw: string | null): RemoteEnvConnection | null => {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -200,7 +305,7 @@ const parseStoredConnection = (raw: string | null): RemoteEnvConnection | null =
       typeof parsed.serverUrl !== "string" ||
       !isNonEmptyString(parsed.name) ||
       !isNonEmptyString(parsed.token) ||
-      parsed.authKind !== "bearer"
+      (parsed.authKind !== undefined && parsed.authKind !== "bearer")
     ) {
       return null;
     }
@@ -218,17 +323,123 @@ const parseStoredConnection = (raw: string | null): RemoteEnvConnection | null =
   }
 };
 
-let currentConnection: RemoteEnvConnection | null = parseStoredConnection(
-  readStorage(REMOTE_ENV_STORAGE_KEY),
-);
+const configToConnection = (
+  config: LinkedEnvironmentConfig,
+  extraRemoteCaps?: RemoteEnvCapabilities,
+): RemoteEnvConnection => {
+  const envCaps = config.lastCapabilities;
+  const capabilities = envCaps
+    ? toRemoteEnvCapabilities(envCaps, extraRemoteCaps)
+    : (extraRemoteCaps ?? { ...DEFAULT_REMOTE_CAPABILITIES });
+  return {
+    serverUrl: trimTrailingSlashes(config.serverUrl),
+    name: config.name,
+    token: config.token ?? "",
+    authKind: config.authKind,
+    environmentId: config.id,
+    capabilities,
+    ...(envCaps !== undefined ? { envCapabilities: envCaps } : {}),
+    addedAtMs: config.addedAtMs,
+  };
+};
+
+const connectionToConfig = (
+  conn: RemoteEnvConnection,
+  fallbackId: EnvironmentId,
+  existing?: LinkedEnvironmentConfig,
+): LinkedEnvironmentConfig => {
+  const id = conn.environmentId || existing?.id || fallbackId;
+  const serverUrl = trimTrailingSlashes(conn.serverUrl);
+  const envCaps =
+    conn.envCapabilities ??
+    (conn.capabilities !== undefined
+      ? toEnvironmentCapabilities(id, conn.name, conn.capabilities, existing?.lastCapabilities)
+      : existing?.lastCapabilities);
+  return {
+    id,
+    name: conn.name,
+    serverUrl,
+    authKind: "bearer",
+    ...(conn.token ? { token: conn.token } : {}),
+    ...(envCaps !== undefined ? { lastCapabilities: envCaps } : {}),
+    addedAtMs: conn.addedAtMs ?? existing?.addedAtMs ?? Date.now(),
+  };
+};
+
+const allocateProvisionalEnvId = (
+  existing: ReadonlyArray<LinkedEnvironmentConfig>,
+): EnvironmentId => {
+  const ids = new Set(existing.map((item) => item.id));
+  if (!ids.has(PROVISIONAL_PRIMARY_ENV_ID)) return PROVISIONAL_PRIMARY_ENV_ID;
+  let index = 2;
+  while (ids.has(`${PROVISIONAL_ENV_PREFIX}${index}`)) {
+    index += 1;
+  }
+  return `${PROVISIONAL_ENV_PREFIX}${index}`;
+};
+
+const syncLegacyPrimaryStorage = (connections: ReadonlyArray<RemoteEnvConnection>): void => {
+  const primary = connections[0];
+  if (!primary || !primary.token) {
+    removeStorage(REMOTE_ENV_STORAGE_KEY);
+    return;
+  }
+  const legacyPayload: RemoteEnvConnection = {
+    serverUrl: primary.serverUrl,
+    name: primary.name,
+    token: primary.token,
+    authKind: "bearer",
+    ...(primary.environmentId !== undefined ? { environmentId: primary.environmentId } : {}),
+    ...(primary.capabilities !== undefined ? { capabilities: primary.capabilities } : {}),
+  };
+  writeStorage(REMOTE_ENV_STORAGE_KEY, JSON.stringify(legacyPayload));
+};
+
+const extraRemoteCapsById = new Map<EnvironmentId, RemoteEnvCapabilities>();
+let memoryConnections: Array<RemoteEnvConnection> = [];
 const connectionListeners = new Set<() => void>();
 
-const emitConnection = (next: RemoteEnvConnection | null): void => {
-  currentConnection = next;
+const emitConnections = (next: ReadonlyArray<RemoteEnvConnection>): void => {
+  memoryConnections = [...next];
   for (const listener of connectionListeners) {
     listener();
   }
 };
+
+const loadAndMigrateConnections = (): ReadonlyArray<RemoteEnvConnection> => {
+  if (typeof localStorage === "undefined") {
+    return memoryConnections;
+  }
+  const linked = readLinkedEnvironments(storageHost);
+  if (linked.length > 0) {
+    const connections = linked.map((cfg) =>
+      configToConnection(cfg, extraRemoteCapsById.get(cfg.id)),
+    );
+    memoryConnections = connections;
+    return connections;
+  }
+
+  const legacyRaw = readStorage(REMOTE_ENV_STORAGE_KEY);
+  const legacy = parseStoredLegacyConnection(legacyRaw);
+  if (legacy !== null) {
+    const envId = legacy.environmentId || PROVISIONAL_PRIMARY_ENV_ID;
+    if (legacy.capabilities !== undefined) {
+      extraRemoteCapsById.set(envId, legacy.capabilities);
+    }
+    const migrated = connectionToConfig(legacy, envId);
+    writeLinkedEnvironments(storageHost, [migrated]);
+    const connections = [configToConnection(migrated, legacy.capabilities)];
+    memoryConnections = connections;
+    return connections;
+  }
+
+  memoryConnections = [];
+  return [];
+};
+
+if (typeof localStorage !== "undefined") {
+  loadAndMigrateConnections();
+}
 
 export const subscribeRemoteConnection = (listener: () => void): (() => void) => {
   connectionListeners.add(listener);
@@ -237,29 +448,48 @@ export const subscribeRemoteConnection = (listener: () => void): (() => void) =>
   };
 };
 
-export const getRemoteConnection = (): RemoteEnvConnection | null => {
-  if (typeof localStorage !== "undefined") {
-    const raw = readStorage(REMOTE_ENV_STORAGE_KEY);
-    if (raw === null && currentConnection !== null) {
-      currentConnection = null;
-    } else if (raw !== null) {
-      const parsed = parseStoredConnection(raw);
-      if (parsed !== null && parsed.token !== currentConnection?.token) {
-        currentConnection = parsed;
-      } else if (parsed === null && currentConnection !== null) {
-        currentConnection = null;
+export const getRemoteConnections = (): ReadonlyArray<RemoteEnvConnection> =>
+  loadAndMigrateConnections();
+
+export const getRemoteConnection = (): RemoteEnvConnection | null =>
+  getRemoteConnections()[0] ?? null;
+
+export const getRemoteConnectionById = (envId: EnvironmentId): RemoteEnvConnection | null => {
+  if (!envId || envId === LOCAL_ENVIRONMENT_ID) return null;
+  return getRemoteConnections().find((conn) => conn.environmentId === envId) ?? null;
+};
+
+export const findRemoteConnectionForUrl = (url: string): RemoteEnvConnection | null => {
+  const trimmed = url.trim();
+  if (!/^https?:\/\//iu.test(trimmed)) return null;
+  const connections = getRemoteConnections();
+  let best: RemoteEnvConnection | null = null;
+  for (const conn of connections) {
+    if (!conn.serverUrl) continue;
+    if (
+      trimmed === conn.serverUrl ||
+      trimmed.startsWith(`${conn.serverUrl}/`) ||
+      trimmed.startsWith(`${conn.serverUrl}?`)
+    ) {
+      if (best === null || conn.serverUrl.length > best.serverUrl.length) {
+        best = conn;
       }
     }
   }
-  return currentConnection;
+  return best;
 };
 
-export const hasRemoteConnection = (): boolean => getRemoteConnection() !== null;
+export const hasRemoteConnection = (): boolean => getRemoteConnections().length > 0;
 
 export const getRemoteServerUrl = (): string => getRemoteConnection()?.serverUrl ?? "";
 
 export const getAuthHeaders = (): Record<string, string> => {
   const conn = getRemoteConnection();
+  return conn?.token ? { Authorization: `Bearer ${conn.token}` } : {};
+};
+
+export const getAuthHeadersForEnv = (envId: EnvironmentId): Record<string, string> => {
+  const conn = getRemoteConnectionById(envId);
   return conn?.token ? { Authorization: `Bearer ${conn.token}` } : {};
 };
 
@@ -269,6 +499,14 @@ export const resolveRemoteApiUrl = (path: string): string => {
   if (!base) return path;
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
   return `${base}${normalizedPath}`;
+};
+
+export const resolveEnvApiUrl = (envId: EnvironmentId, path: string): string => {
+  if (/^https?:\/\//iu.test(path)) return path;
+  const conn = getRemoteConnectionById(envId);
+  if (!conn?.serverUrl) return path;
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  return `${conn.serverUrl}${normalizedPath}`;
 };
 
 export const resolveRemoteWsUrl = (ticket?: string): string => {
@@ -285,26 +523,192 @@ export const resolveRemoteWsUrl = (ticket?: string): string => {
   return url.href;
 };
 
-const saveRemoteConnection = (connection: RemoteEnvConnection): void => {
-  const normalized: RemoteEnvConnection = {
-    ...connection,
-    serverUrl: trimTrailingSlashes(connection.serverUrl),
-  };
-  writeStorage(REMOTE_ENV_STORAGE_KEY, JSON.stringify(normalized));
-  emitConnection(normalized);
+export const resolveEnvWsUrl = (envId: EnvironmentId, ticket?: string): string => {
+  const conn = getRemoteConnectionById(envId);
+  const base = conn?.serverUrl ?? "";
+  if (base) {
+    const url = new URL("/api/ws", `${base}/`);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    if (ticket) url.searchParams.set("ticket", ticket);
+    return url.href;
+  }
+  const url = new URL("/api/ws", location.href);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  if (ticket) url.searchParams.set("ticket", ticket);
+  return url.href;
 };
 
-export const disconnectRemote = (): void => {
-  const existing = getRemoteConnection();
-  removeStorage(REMOTE_ENV_STORAGE_KEY);
-  emitConnection(null);
-  if (existing && typeof fetch === "function") {
-    const base = existing.serverUrl;
+export const upsertRemoteConnection = (conn: RemoteEnvConnection): RemoteEnvConnection => {
+  const cleanUrl = trimTrailingSlashes(conn.serverUrl);
+  const existingConnections = getRemoteConnections();
+  const existingConfigs = existingConnections.map((item) =>
+    connectionToConfig(item, item.environmentId ?? PROVISIONAL_PRIMARY_ENV_ID),
+  );
+  const matched = existingConfigs.find(
+    (item) =>
+      (conn.environmentId !== undefined && item.id === conn.environmentId) ||
+      normalizeBaseUrl(item.serverUrl) === cleanUrl,
+  );
+  const targetId = conn.environmentId ?? matched?.id ?? allocateProvisionalEnvId(existingConfigs);
+  if (conn.capabilities !== undefined) {
+    extraRemoteCapsById.set(targetId, conn.capabilities);
+  }
+  const nextConfig = connectionToConfig(
+    { ...conn, serverUrl: cleanUrl, environmentId: targetId },
+    targetId,
+    matched,
+  );
+  const updatedConfigs = upsertLinkedEnvironment(existingConfigs, nextConfig);
+  if (typeof localStorage !== "undefined") {
+    writeLinkedEnvironments(storageHost, updatedConfigs);
+  }
+  const nextConnections = updatedConfigs.map((cfg) =>
+    configToConnection(cfg, extraRemoteCapsById.get(cfg.id)),
+  );
+  syncLegacyPrimaryStorage(nextConnections);
+  emitConnections(nextConnections);
+  return (
+    nextConnections.find((item) => item.environmentId === targetId) ?? {
+      ...conn,
+      serverUrl: cleanUrl,
+      environmentId: targetId,
+    }
+  );
+};
+
+export const removeRemoteConnection = (envId: EnvironmentId): void => {
+  if (!envId || envId === LOCAL_ENVIRONMENT_ID) return;
+  const existingConnections = getRemoteConnections();
+  const target = existingConnections.find((item) => item.environmentId === envId);
+  const existingConfigs = existingConnections.map((item) =>
+    connectionToConfig(item, item.environmentId ?? PROVISIONAL_PRIMARY_ENV_ID),
+  );
+  const updatedConfigs = removeLinkedEnvironment(existingConfigs, envId);
+  extraRemoteCapsById.delete(envId);
+
+  if (typeof localStorage !== "undefined") {
+    if (updatedConfigs.length === 0) {
+      removeStorage(STORAGE_KEY_LINKED_ENVIRONMENTS);
+    } else {
+      writeLinkedEnvironments(storageHost, updatedConfigs);
+    }
+  }
+
+  const nextConnections = updatedConfigs.map((cfg) =>
+    configToConnection(cfg, extraRemoteCapsById.get(cfg.id)),
+  );
+  syncLegacyPrimaryStorage(nextConnections);
+  emitConnections(nextConnections);
+
+  if (target?.token && typeof fetch === "function") {
+    const base = target.serverUrl;
     const url = base ? `${base}/api/auth/logout` : "/api/auth/logout";
     void fetch(url, {
       method: "POST",
-      headers: { Authorization: `Bearer ${existing.token}` },
+      headers: { Authorization: `Bearer ${target.token}` },
     }).catch(() => undefined);
+  }
+};
+
+export const renameRemoteConnection = (envId: EnvironmentId, name: string): void => {
+  const trimmed = name.trim();
+  if (!trimmed || !envId || envId === LOCAL_ENVIRONMENT_ID) return;
+  const existingConnections = getRemoteConnections();
+  const target = existingConnections.find((item) => item.environmentId === envId);
+  if (!target) return;
+  const existingConfigs = existingConnections.map((item) =>
+    connectionToConfig(item, item.environmentId ?? PROVISIONAL_PRIMARY_ENV_ID),
+  );
+  const updatedConfigs = existingConfigs.map((cfg) =>
+    cfg.id === envId
+      ? {
+          ...cfg,
+          name: trimmed,
+          ...(cfg.lastCapabilities !== undefined
+            ? { lastCapabilities: { ...cfg.lastCapabilities, name: trimmed } }
+            : {}),
+        }
+      : cfg,
+  );
+  if (typeof localStorage !== "undefined") {
+    writeLinkedEnvironments(storageHost, updatedConfigs);
+  }
+  const nextConnections = updatedConfigs.map((cfg) =>
+    configToConnection(cfg, extraRemoteCapsById.get(cfg.id)),
+  );
+  syncLegacyPrimaryStorage(nextConnections);
+  emitConnections(nextConnections);
+};
+
+export const updateRemoteConnectionCapabilities = (
+  envId: EnvironmentId,
+  nextId: EnvironmentId,
+  name: string,
+  caps: EnvironmentCapabilities,
+): void => {
+  if (!envId || envId === LOCAL_ENVIRONMENT_ID) return;
+  const existingConnections = getRemoteConnections();
+  const target = existingConnections.find((item) => item.environmentId === envId);
+  if (!target) return;
+
+  const collision =
+    nextId !== envId && existingConnections.some((item) => item.environmentId === nextId);
+  const resolvedId = collision ? envId : nextId;
+  const resolvedName = name.trim() || target.name;
+  const normalizedCaps: EnvironmentCapabilities = {
+    ...caps,
+    environmentId: resolvedId,
+    name: resolvedName,
+  };
+  const existingExtra = extraRemoteCapsById.get(envId);
+  if (resolvedId !== envId) {
+    extraRemoteCapsById.delete(envId);
+  }
+  extraRemoteCapsById.set(resolvedId, toRemoteEnvCapabilities(normalizedCaps, existingExtra));
+
+  const existingConfigs = existingConnections.map((item) =>
+    connectionToConfig(item, item.environmentId ?? PROVISIONAL_PRIMARY_ENV_ID),
+  );
+  const updatedConfigs = existingConfigs.map((cfg) =>
+    cfg.id === envId
+      ? {
+          ...cfg,
+          id: resolvedId,
+          name: resolvedName,
+          lastCapabilities: normalizedCaps,
+        }
+      : cfg,
+  );
+  if (typeof localStorage !== "undefined") {
+    writeLinkedEnvironments(storageHost, updatedConfigs);
+  }
+  const nextConnections = updatedConfigs.map((cfg) =>
+    configToConnection(cfg, extraRemoteCapsById.get(cfg.id)),
+  );
+  syncLegacyPrimaryStorage(nextConnections);
+  emitConnections(nextConnections);
+};
+
+export const disconnectRemote = (envId?: EnvironmentId): void => {
+  if (envId !== undefined) {
+    removeRemoteConnection(envId);
+    return;
+  }
+  const existing = getRemoteConnections();
+  extraRemoteCapsById.clear();
+  removeStorage(STORAGE_KEY_LINKED_ENVIRONMENTS);
+  removeStorage(REMOTE_ENV_STORAGE_KEY);
+  emitConnections([]);
+  if (typeof fetch === "function") {
+    for (const conn of existing) {
+      if (!conn.token) continue;
+      const base = conn.serverUrl;
+      const url = base ? `${base}/api/auth/logout` : "/api/auth/logout";
+      void fetch(url, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${conn.token}` },
+      }).catch(() => undefined);
+    }
   }
 };
 
@@ -320,23 +724,25 @@ export const probeServer = async (rawServerUrl?: string): Promise<ServerProbeRes
   const reachable =
     capRes !== null && (capRes.ok || capRes.status === 401 || capRes.status === 404);
 
+  const fallbackName = displayNameForServerUrl(serverUrl);
   const name =
     isRecord(capRaw) && isNonEmptyString(capRaw.name)
       ? capRaw.name.trim()
       : isRecord(capRaw) && isNonEmptyString(capRaw.serverName)
         ? capRaw.serverName.trim()
-        : displayNameForServerUrl(serverUrl);
+        : fallbackName;
   const environmentId =
     isRecord(capRaw) && isNonEmptyString(capRaw.environmentId)
       ? capRaw.environmentId.trim()
       : undefined;
-  const capabilities = parseServerCapabilities(capRaw);
+  const parsed = parseServerCapabilities(capRaw, environmentId ?? PROVISIONAL_PRIMARY_ENV_ID, name);
 
   return {
     serverUrl,
     name,
     ...(environmentId !== undefined ? { environmentId } : {}),
-    capabilities,
+    capabilities: parsed.capabilities,
+    ...(parsed.envCapabilities !== undefined ? { envCapabilities: parsed.envCapabilities } : {}),
     reachable,
   };
 };
@@ -374,9 +780,9 @@ export const connectWithPairCode = async (
     authKind: "bearer",
     ...(probe?.environmentId !== undefined ? { environmentId: probe.environmentId } : {}),
     capabilities: probe?.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
+    ...(probe?.envCapabilities !== undefined ? { envCapabilities: probe.envCapabilities } : {}),
   };
-  saveRemoteConnection(connection);
-  return connection;
+  return upsertRemoteConnection(connection);
 };
 
 export const completePairHashIfPresent = async (): Promise<PairHashResult> => {
@@ -476,9 +882,10 @@ export const pollPairingCode = async (
       authKind: "bearer",
       ...(probe?.environmentId !== undefined ? { environmentId: probe.environmentId } : {}),
       capabilities: probe?.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
+      ...(probe?.envCapabilities !== undefined ? { envCapabilities: probe.envCapabilities } : {}),
     };
-    saveRemoteConnection(connection);
-    return { status: "approved", connection };
+    const saved = upsertRemoteConnection(connection);
+    return { status: "approved", connection: saved };
   }
   return {
     status: "pending",
@@ -512,7 +919,7 @@ export const connectWithBearerToken = async (
     authKind: "bearer",
     ...(probe?.environmentId !== undefined ? { environmentId: probe.environmentId } : {}),
     capabilities: probe?.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
+    ...(probe?.envCapabilities !== undefined ? { envCapabilities: probe.envCapabilities } : {}),
   };
-  saveRemoteConnection(connection);
-  return connection;
+  return upsertRemoteConnection(connection);
 };

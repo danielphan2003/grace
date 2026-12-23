@@ -41,6 +41,7 @@ import {
   Minus,
   MoonStar,
   Palette,
+  Pencil,
   Plus,
   Radio,
   RefreshCw,
@@ -59,6 +60,9 @@ import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } fro
 import {
   gracePlayerStore as player,
   OFFLINE_POLICIES,
+  type EnvironmentCapabilities,
+  type EnvironmentConnectionStatus,
+  type EnvironmentId,
   type GracePlayerState,
   type ServerProbeResult,
 } from "../audio/GracePlayerStore.ts";
@@ -300,6 +304,25 @@ const formatCountdown = (remainingMs: number): string => {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 };
 
+const STATUS_LABELS: Readonly<Record<EnvironmentConnectionStatus, string>> = {
+  local: "Local",
+  connected: "Connected",
+  connecting: "Connecting",
+  offline: "Offline",
+  "auth-required": "Auth expired",
+  error: "Error",
+};
+
+const capabilityTagsFor = (caps: EnvironmentCapabilities): ReadonlyArray<string> => {
+  const tags: Array<string> = [];
+  if (caps.features.streaming) tags.push("Streaming");
+  if (caps.features.liveSync) tags.push("Live sync");
+  if (caps.features.acquisition) tags.push("Acquisition");
+  if (caps.features.sonicRadio) tags.push("Sonic radio");
+  if (caps.features.scan) tags.push("Scan");
+  return tags;
+};
+
 function EnvironmentsSection({
   state,
   initialOpen,
@@ -307,7 +330,9 @@ function EnvironmentsSection({
   state: GracePlayerState;
   initialOpen: boolean;
 }) {
-  const [open, setOpen] = useState(initialOpen || state.remoteStatus !== "connected");
+  const remoteEnvs = state.environments.filter((env) => env.kind === "remote");
+  const [open, setOpen] = useState(initialOpen || remoteEnvs.length === 0);
+  const [showAddForm, setShowAddForm] = useState(remoteEnvs.length === 0);
   const [serverUrlInput, setServerUrlInput] = useState(() => {
     if (state.remoteServerUrl) return state.remoteServerUrl;
     if (typeof window !== "undefined" && window.location?.origin?.startsWith("http")) {
@@ -322,8 +347,12 @@ function EnvironmentsSection({
   const [busyAction, setBusyAction] = useState<null | "probe" | "pair" | "code" | "token">(null);
   const [envError, setEnvError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [syncingIds, setSyncingIds] = useState<ReadonlySet<EnvironmentId>>(() => new Set());
+  const [renamingId, setRenamingId] = useState<EnvironmentId | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const prevRemoteCountRef = useRef(remoteEnvs.length);
 
   const pairingSession = state.pairingSession;
   const autoProbedUrlRef = useRef<string | null>(null);
@@ -336,9 +365,20 @@ function EnvironmentsSection({
     return () => window.clearInterval(timer);
   }, [pairingSession]);
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- discover server name and capabilities once when opening Environments while unlinked
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- collapse or reveal add-environment form when remote environment count changes
   useEffect(() => {
-    if (!open || state.remoteStatus === "connected" || state.remoteStatus === "connecting") return;
+    const prev = prevRemoteCountRef.current;
+    prevRemoteCountRef.current = remoteEnvs.length;
+    if (remoteEnvs.length === 0) {
+      setShowAddForm(true);
+    } else if (remoteEnvs.length > prev) {
+      setShowAddForm(false);
+    }
+  }, [remoteEnvs.length]);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- discover server name and capabilities once when opening Add Environment form
+  useEffect(() => {
+    if (!open || !showAddForm || remoteEnvs.length > 0) return;
     const candidate = serverUrlInput.trim();
     if (!candidate || autoProbedUrlRef.current === candidate) return;
     autoProbedUrlRef.current = candidate;
@@ -354,16 +394,15 @@ function EnvironmentsSection({
     return () => {
       cancelled = true;
     };
-  }, [open, state.remoteStatus, serverUrlInput]);
+  }, [open, showAddForm, remoteEnvs.length, serverUrlInput]);
 
+  const connectedRemoteCount = remoteEnvs.filter((env) => env.status === "connected").length;
   const envValue =
-    state.remoteStatus === "connected"
-      ? (state.remoteName ?? "Connected")
-      : state.remoteStatus === "connecting"
-        ? "Connecting…"
-        : state.remoteStatus === "auth_error"
-          ? "Session expired"
-          : `${state.localTrackCount} local`;
+    remoteEnvs.length === 0
+      ? `${state.localTrackCount} local`
+      : remoteEnvs.length === 1
+        ? remoteEnvs[0]!.name
+        : `${connectedRemoteCount}/${remoteEnvs.length} servers`;
 
   const handleProbe = async (): Promise<ServerProbeResult | null> => {
     setBusyAction("probe");
@@ -404,6 +443,7 @@ function EnvironmentsSection({
       await player.connectWithPairCode(serverUrlInput, codeInput);
       setCodeInput("");
       setConnectForm(null);
+      setShowAddForm(false);
     } catch (err) {
       setEnvError(err instanceof Error ? err.message : "Invalid or expired pairing code.");
     } finally {
@@ -419,10 +459,24 @@ function EnvironmentsSection({
       await player.connectWithToken(serverUrlInput, tokenInput);
       setTokenInput("");
       setConnectForm(null);
+      setShowAddForm(false);
     } catch (err) {
       setEnvError(err instanceof Error ? err.message : "Token rejected.");
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handleSyncEnv = async (envId: EnvironmentId) => {
+    setSyncingIds((prev) => new Set(prev).add(envId));
+    try {
+      await player.syncEnvironment(envId);
+    } finally {
+      setSyncingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(envId);
+        return next;
+      });
     }
   };
 
@@ -503,38 +557,141 @@ function EnvironmentsSection({
             />
           </div>
 
-          <div className="env-card">
-            <div className="env-card-head">
-              <span className="env-icon">
-                <Server />
-              </span>
-              <span className="meta">
-                <strong>Remote server</strong>
-                <small>
-                  {state.remoteStatus === "connected"
-                    ? `Connected to ${state.remoteName ?? "Grace server"}`
-                    : state.remoteStatus === "connecting"
-                      ? `Connecting to ${state.remoteName ?? "Grace server"}…`
-                      : state.remoteStatus === "auth_error"
-                        ? "Session expired: reconnect below"
-                        : "Not connected"}
-                </small>
-              </span>
-            </div>
-
-            {state.remoteStatus === "connected" || state.remoteStatus === "connecting" ? (
-              <div className="env-connected-actions">
-                {state.remoteServerUrl && (
-                  <small className="setting-hint truncate">{state.remoteServerUrl}</small>
-                )}
-                <div className="choices">
-                  <button type="button" onClick={() => player.disconnectRemote()}>
-                    <LogOut />
-                    Disconnect
-                  </button>
+          {remoteEnvs.map((env) => {
+            const capTags = capabilityTagsFor(env.capabilities);
+            const isSyncing = syncingIds.has(env.id);
+            const isRenaming = renamingId === env.id;
+            return (
+              <div className="env-card" key={env.id}>
+                <div className="env-card-head">
+                  <span className="env-icon">
+                    <Server />
+                  </span>
+                  <span className="meta">
+                    <span className="env-card-title-row">
+                      <strong className="truncate">{env.name}</strong>
+                      <span className={`env-status-pill status-${env.status}`}>
+                        {STATUS_LABELS[env.status]}
+                      </span>
+                    </span>
+                    <small className="truncate">
+                      {env.trackCount} {env.trackCount === 1 ? "song" : "songs"}
+                      {env.serverUrl ? ` · ${env.serverUrl}` : ""}
+                    </small>
+                  </span>
                 </div>
+
+                {env.error && (
+                  <small className="env-error" role="alert">
+                    {env.error}
+                  </small>
+                )}
+
+                {capTags.length > 0 && (
+                  <div className="env-caps" aria-label="Server capabilities">
+                    {capTags.map((tag) => (
+                      <span className="env-cap-tag" key={tag}>
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {isRenaming ? (
+                  <form
+                    className="env-rename-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (renameDraft.trim()) {
+                        player.renameEnvironment(env.id, renameDraft);
+                      }
+                      setRenamingId(null);
+                    }}
+                  >
+                    <input
+                      type="text"
+                      aria-label={`Rename ${env.name}`}
+                      value={renameDraft}
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="button glass primary"
+                      disabled={!renameDraft.trim()}
+                    >
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      className="button glass"
+                      onClick={() => setRenamingId(null)}
+                    >
+                      Cancel
+                    </button>
+                  </form>
+                ) : (
+                  <div className="choices">
+                    <button
+                      type="button"
+                      disabled={isSyncing}
+                      onClick={() => void handleSyncEnv(env.id)}
+                    >
+                      <RefreshCw />
+                      {isSyncing ? "Syncing…" : "Sync"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRenamingId(env.id);
+                        setRenameDraft(env.name);
+                      }}
+                    >
+                      <Pencil />
+                      Rename
+                    </button>
+                    <button type="button" onClick={() => player.removeEnvironment(env.id)}>
+                      <LogOut />
+                      {remoteEnvs.length === 1 ? "Disconnect" : "Remove"}
+                    </button>
+                  </div>
+                )}
               </div>
-            ) : (
+            );
+          })}
+
+          {remoteEnvs.length > 0 && (
+            <button
+              type="button"
+              className="env-add-toggle"
+              aria-expanded={showAddForm}
+              onClick={() => {
+                setShowAddForm((prev) => !prev);
+                setEnvError(null);
+              }}
+            >
+              <Plus />
+              Add environment
+            </button>
+          )}
+
+          {showAddForm && (
+            <div className="env-card">
+              <div className="env-card-head">
+                <span className="env-icon">
+                  <Server />
+                </span>
+                <span className="meta">
+                  <strong>
+                    {remoteEnvs.length === 0 ? "Remote server" : "Connect another server"}
+                  </strong>
+                  <small>
+                    {remoteEnvs.length === 0
+                      ? "Not connected"
+                      : "Combine libraries and features across Grace servers"}
+                  </small>
+                </span>
+              </div>
+
               <div className="env-connect-form">
                 <div className="env-url-row">
                   <input
@@ -656,8 +813,8 @@ function EnvironmentsSection({
                   </small>
                 )}
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       )}
     </div>

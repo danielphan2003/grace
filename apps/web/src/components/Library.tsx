@@ -1,4 +1,8 @@
-import { foldSearchText } from "@grace/client-runtime";
+import {
+  filterTracksByEnvironment,
+  foldSearchText,
+  LOCAL_ENVIRONMENT_ID,
+} from "@grace/client-runtime";
 import type { MusicMemory, Track, TrackId } from "@grace/contracts";
 import {
   ArrowDownWideNarrow,
@@ -82,7 +86,18 @@ const albumKey = (track: Track) => track.artist + "\0" + track.album;
 const tie = (a: Track, b: Track) => (a.id === b.id ? 0 : a.id < b.id ? -1 : 1);
 const newest = (a: Track, b: Track) => b.updatedAtMs - a.updatedAtMs || tie(a, b);
 function libraryRows({ state, tab, sort, group, query }: Props, searching: boolean) {
-  const { tracks, favoriteIds, pinned, recentTrackIds, searchIndex } = state;
+  const {
+    tracks,
+    favoriteIds,
+    pinned,
+    recentTrackIds,
+    searchIndex,
+    environmentFilter,
+    trackEnvironments,
+  } = state;
+  const envTracks = group
+    ? tracks
+    : filterTracksByEnvironment(tracks, trackEnvironments, environmentFilter);
   if (group?.kind === "album") {
     const key = albumKey(group.track);
     return tracks
@@ -95,7 +110,7 @@ function libraryRows({ state, tab, sort, group, query }: Props, searching: boole
       );
   }
   if (searching && !query.trim()) {
-    const byId = new Map(tracks.map((t) => [t.id, t]));
+    const byId = new Map(envTracks.map((t) => [t.id, t]));
     return recentTrackIds.map((id) => byId.get(id)).filter((t) => t !== undefined);
   }
   const albums = !searching && !group && tab === "Albums";
@@ -111,7 +126,7 @@ function libraryRows({ state, tab, sort, group, query }: Props, searching: boole
     );
   } else if (searching) {
     const terms = query.trim().normalize("NFC").toLowerCase().split(/\s+/u);
-    rows = tracks.filter((t) => {
+    rows = envTracks.filter((t) => {
       const text = [t.title, t.album, formatTrackArtist(t), ...trackArtists(t)]
         .join(" ")
         .normalize("NFC")
@@ -121,17 +136,17 @@ function libraryRows({ state, tab, sort, group, query }: Props, searching: boole
     });
   } else if (albums) {
     const byAlbum = new Map<string, Track>();
-    for (const track of tracks) {
+    for (const track of envTracks) {
       const key = albumKey(track);
       const existing = byAlbum.get(key);
       if (!existing || newest(track, existing) < 0) byAlbum.set(key, track);
     }
     rows = [...byAlbum.values()];
-  } else if (tab === "Songs") rows = [...tracks];
+  } else if (tab === "Songs") rows = [...envTracks];
   else if (tab === "Memories") rows = [];
   else if (tab === "Offline") {
-    rows = tracks.filter((t) => pinned.has(t.id) || state.pinning.has(t.id));
-  } else rows = tracks.filter((t) => favoriteIds.has(t.id));
+    rows = envTracks.filter((t) => pinned.has(t.id) || state.pinning.has(t.id));
+  } else rows = envTracks.filter((t) => favoriteIds.has(t.id));
   const isFavoritesTab = !searching && !group && tab === "Favorites";
   const favoriteOrder = isFavoritesTab
     ? new Map([...favoriteIds].map((id, idx) => [id, idx]))
@@ -307,16 +322,24 @@ export function Library(props: Props) {
   const memoriesTab = root && tab === "Memories";
   const recent = searching && !query.trim();
   const list = libraryRows(props, searching);
-  const sortedMemories = memoriesTab ? sortMemories(state.memories, sort) : [];
+  const filteredMemories =
+    memoriesTab && state.environmentFilter !== "all"
+      ? state.memories.filter((memory) => {
+          const memEnvId = player.getMemoryEnvironmentId(memory.id);
+          return (
+            memEnvId === state.environmentFilter ||
+            (state.environmentFilter === LOCAL_ENVIRONMENT_ID && memory.id.startsWith("local_mem_"))
+          );
+        })
+      : state.memories;
+  const sortedMemories = memoriesTab ? sortMemories(filteredMemories, sort) : [];
   const tracksById = memoriesTab ? new Map(state.tracks.map((t) => [t.id, t])) : null;
   const selected = new Set(selection);
   const view = group
     ? group.kind === "artist"
       ? "artist:" + (group.artist ?? trackArtists(group.track)[0] ?? group.track.artist)
       : group.kind + group.track.id
-    : searching
-      ? "search"
-      : tab;
+    : (searching ? "search" : tab) + ":" + state.environmentFilter;
   const name = group
     ? group.kind === "album"
       ? group.track.album
@@ -437,6 +460,8 @@ export function Library(props: Props) {
     "Pin songs or pick an offline policy to listen without a connection."
   ) : tab === "Favorites" ? (
     "Tap the heart on any song to save it here."
+  ) : state.environmentFilter !== "all" ? (
+    "No songs in this environment."
   ) : (
     "No songs yet."
   );
@@ -531,6 +556,30 @@ export function Library(props: Props) {
           ))}
         </div>
       )}
+      {root && state.environments.length > 1 && (
+        <div className="env-filter-row" role="group" aria-label="Filter by environment">
+          <button
+            type="button"
+            className="env-pill"
+            aria-pressed={state.environmentFilter === "all"}
+            onClick={() => player.setEnvironmentFilter("all")}
+          >
+            All
+          </button>
+          {state.environments.map((env) => (
+            <button
+              key={env.id}
+              type="button"
+              className="env-pill"
+              aria-pressed={state.environmentFilter === env.id}
+              onClick={() => player.setEnvironmentFilter(env.id)}
+            >
+              <span className={`env-status-dot status-${env.status}`} aria-hidden="true" />
+              <span className="truncate">{env.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
       {!!selection.length && (
         <div className="choices selection">
           <button onClick={back}>Cancel</button>
@@ -597,7 +646,7 @@ export function Library(props: Props) {
         </div>
       ) : (
         <WindowedList
-          reset={JSON.stringify([sort, searching ? query : ""])}
+          reset={JSON.stringify([sort, searching ? query : "", state.environmentFilter])}
           tracks={list}
           className={
             "library" + (albums ? " albums" : "") + (state.currentTrack ? " with-mini" : "")
@@ -664,9 +713,14 @@ export function Library(props: Props) {
             </div>
           }
           renderRow={(t, i) => {
+            const unavailable = state.unavailableTrackIds.has(t.id);
             if (albums)
               return (
-                <button key={albumKey(t)} className="tile" onClick={() => onAlbum(t)}>
+                <button
+                  key={albumKey(t)}
+                  className={"tile" + (unavailable ? " unavailable" : "")}
+                  onClick={() => onAlbum(t)}
+                >
                   <CoverArt track={t} size={160} />
                   <span className="meta">
                     <strong>{t.album}</strong>
@@ -682,7 +736,11 @@ export function Library(props: Props) {
               ? undefined
               : createLongPressHandlers((el) => onSong(t, el));
             return (
-              <div className={"row" + (current ? " active" : "")} key={t.id} data-index={i}>
+              <div
+                className={"row" + (current ? " active" : "") + (unavailable ? " unavailable" : "")}
+                key={t.id}
+                data-index={i}
+              >
                 <button
                   className="entry"
                   aria-current={current || undefined}
@@ -700,6 +758,7 @@ export function Library(props: Props) {
                     <small>{pinning ? "Saving…" : formatTrackArtist(t)}</small>
                   </span>
                   <span className="end">
+                    {unavailable && <span className="env-offline-badge">Offline</span>}
                     {pinned && <CheckCircle2 className="pinned" aria-label="Pinned offline" />}
                     <span className="duration">
                       <time>{t.durationMs ? formatDuration(t.durationMs) : "--:--"}</time>

@@ -7,9 +7,16 @@ import {
   isSyncCursor,
   parseLibraryStats,
   parseSyncDeltaResponse,
+  scopedStorageKey,
+  type EnvironmentId,
 } from "@grace/client-runtime";
 import type { LibraryStats, SyncDeltaResponse, Track, TrackId } from "@grace/contracts";
-import { getAuthHeaders, resolveRemoteApiUrl } from "./webAuth.ts";
+import {
+  getAuthHeaders,
+  getAuthHeadersForEnv,
+  resolveEnvApiUrl,
+  resolveRemoteApiUrl,
+} from "./webAuth.ts";
 
 export { audioRevisionOf, isInt, isNonEmptyString, isRecord };
 
@@ -20,6 +27,38 @@ const CURSOR_META_STORAGE_KEY = "grace.catalogCursorMeta.v1";
 const IDB_NAME = "grace-catalog-meta-v1";
 const IDB_STORE = "meta";
 const IDB_CURSOR_KEY = "cursor";
+
+interface CatalogStorageKeys {
+  readonly cacheKey: string;
+  readonly cursorStorageKey: string;
+  readonly cursorMetaStorageKey: string;
+  readonly idbCursorKey: string;
+}
+
+const storageKeysFor = (envId?: EnvironmentId, isPrimary = true): CatalogStorageKeys => {
+  if (envId && !isPrimary) {
+    const encoded = encodeURIComponent(envId);
+    return {
+      cacheKey: `/.grace/catalog/${encoded}`,
+      cursorStorageKey: scopedStorageKey(envId, "catalogCursor.v1"),
+      cursorMetaStorageKey: scopedStorageKey(envId, "catalogCursorMeta.v1"),
+      idbCursorKey: `cursor:${encoded}`,
+    };
+  }
+  return {
+    cacheKey: key,
+    cursorStorageKey: CURSOR_STORAGE_KEY,
+    cursorMetaStorageKey: CURSOR_META_STORAGE_KEY,
+    idbCursorKey: IDB_CURSOR_KEY,
+  };
+};
+
+export interface CatalogOptions {
+  readonly envId?: EnvironmentId;
+  readonly isPrimary?: boolean;
+  readonly getAuthHeaders?: () => Record<string, string>;
+  readonly resolveApiUrl?: (path: string) => string;
+}
 
 interface PersistedCursorRecord {
   readonly cursor: number;
@@ -55,15 +94,15 @@ const parsePersistedCursorRecord = (raw: unknown): PersistedCursorRecord | null 
   return null;
 };
 
-const readLocalStorageCursorRecord = (): PersistedCursorRecord | null => {
+const readLocalStorageCursorRecord = (keys: CatalogStorageKeys): PersistedCursorRecord | null => {
   try {
     if (typeof localStorage === "undefined") return null;
-    const rawMeta = localStorage.getItem(CURSOR_META_STORAGE_KEY);
+    const rawMeta = localStorage.getItem(keys.cursorMetaStorageKey);
     if (rawMeta !== null) {
       const parsed = parsePersistedCursorRecord(JSON.parse(rawMeta) as unknown);
       if (parsed !== null) return parsed;
     }
-    const raw = localStorage.getItem(CURSOR_STORAGE_KEY);
+    const raw = localStorage.getItem(keys.cursorStorageKey);
     if (raw === null) return null;
     const parsed = Number(raw);
     return isSyncCursor(parsed) ? { cursor: parsed } : null;
@@ -72,12 +111,16 @@ const readLocalStorageCursorRecord = (): PersistedCursorRecord | null => {
   }
 };
 
-const writeLocalStorageCursorRecord = (cursor: number, snapshotGeneration: string | null): void => {
+const writeLocalStorageCursorRecord = (
+  keys: CatalogStorageKeys,
+  cursor: number,
+  snapshotGeneration: string | null,
+): void => {
   try {
     if (typeof localStorage === "undefined") return;
-    localStorage.setItem(CURSOR_STORAGE_KEY, String(cursor));
+    localStorage.setItem(keys.cursorStorageKey, String(cursor));
     localStorage.setItem(
-      CURSOR_META_STORAGE_KEY,
+      keys.cursorMetaStorageKey,
       JSON.stringify({
         cursor,
         ...(snapshotGeneration !== null ? { snapshotGeneration } : {}),
@@ -112,13 +155,15 @@ const openMetaDb = (): Promise<IDBDatabase | null> => {
   });
 };
 
-const readIdbCursorRecord = async (): Promise<PersistedCursorRecord | null> => {
+const readIdbCursorRecord = async (
+  idbKey = IDB_CURSOR_KEY,
+): Promise<PersistedCursorRecord | null> => {
   const db = await openMetaDb();
   if (db === null) return null;
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(IDB_STORE, "readonly");
-      const req = tx.objectStore(IDB_STORE).get(IDB_CURSOR_KEY);
+      const req = tx.objectStore(IDB_STORE).get(idbKey);
       req.addEventListener(
         "success",
         () => {
@@ -146,6 +191,7 @@ const readIdbCursorRecord = async (): Promise<PersistedCursorRecord | null> => {
 const writeIdbCursorRecord = async (
   cursor: number,
   snapshotGeneration: string | null,
+  idbKey = IDB_CURSOR_KEY,
 ): Promise<void> => {
   const db = await openMetaDb();
   if (db === null) return;
@@ -154,7 +200,7 @@ const writeIdbCursorRecord = async (
       const tx = db.transaction(IDB_STORE, "readwrite");
       const value: PersistedCursorRecord =
         snapshotGeneration !== null ? { cursor, snapshotGeneration } : { cursor };
-      tx.objectStore(IDB_STORE).put(value, IDB_CURSOR_KEY);
+      tx.objectStore(IDB_STORE).put(value, idbKey);
       tx.addEventListener(
         "complete",
         () => {
@@ -208,8 +254,44 @@ export class Catalog {
   private pending = Promise.resolve();
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly publish: (tracks: Track[], stats: LibraryStats | null) => void;
-  constructor(publish: (tracks: Track[], stats: LibraryStats | null) => void) {
+  private envId: EnvironmentId | undefined;
+  private isPrimary: boolean;
+  private storageKeys: CatalogStorageKeys;
+  private readonly getAuthHeadersFn: (() => Record<string, string>) | undefined;
+  private readonly resolveApiUrlFn: ((path: string) => string) | undefined;
+
+  constructor(
+    publish: (tracks: Track[], stats: LibraryStats | null) => void,
+    options?: CatalogOptions,
+  ) {
     this.publish = publish;
+    this.envId = options?.envId;
+    this.isPrimary = options?.isPrimary ?? true;
+    this.storageKeys = storageKeysFor(this.envId, this.isPrimary);
+    this.getAuthHeadersFn = options?.getAuthHeaders;
+    this.resolveApiUrlFn = options?.resolveApiUrl;
+  }
+
+  rebindEnvId(nextEnvId: EnvironmentId, isPrimary: boolean): void {
+    this.envId = nextEnvId;
+    this.isPrimary = isPrimary;
+    this.storageKeys = storageKeysFor(nextEnvId, isPrimary);
+    if (this.sortedTracks.length > 0) {
+      this.snapshotDirty = true;
+      this.schedulePersist();
+    }
+  }
+
+  private resolveAuthHeaders(): Record<string, string> {
+    if (this.getAuthHeadersFn) return this.getAuthHeadersFn();
+    if (this.envId) return getAuthHeadersForEnv(this.envId);
+    return getAuthHeaders();
+  }
+
+  private resolveApi(path: string): string {
+    if (this.resolveApiUrlFn) return this.resolveApiUrlFn(path);
+    if (this.envId) return resolveEnvApiUrl(this.envId, path);
+    return resolveRemoteApiUrl(path);
   }
   private clearPersistTimer(): void {
     if (this.persistTimer !== undefined) {
@@ -233,10 +315,11 @@ export class Catalog {
   restore(): Promise<void> {
     this.pending = this.pending.then(async () => {
       try {
+        const keys = this.storageKeys;
         const [saved, lsRecord, idbRecord] = await Promise.all([
-          caches.open(storage).then((cache) => cache.match(key)),
-          Promise.resolve(readLocalStorageCursorRecord()),
-          readIdbCursorRecord(),
+          caches.open(storage).then((cache) => cache.match(keys.cacheKey)),
+          Promise.resolve(readLocalStorageCursorRecord(keys)),
+          readIdbCursorRecord(keys.idbCursorKey),
         ]);
         if (!saved) return;
         const snapshot = parseSyncDeltaResponse(await saved.json()) as PersistedCatalogSnapshot;
@@ -338,12 +421,12 @@ export class Catalog {
   }
   private async update() {
     if (document.hidden) return;
-    const authHeaders = getAuthHeaders();
+    const authHeaders = this.resolveAuthHeaders();
     const init = Object.keys(authHeaders).length > 0 ? { headers: authHeaders } : undefined;
     const res =
       init !== undefined
-        ? await fetch(resolveRemoteApiUrl("/api/stats"), init)
-        : await fetch(resolveRemoteApiUrl("/api/stats"));
+        ? await fetch(this.resolveApi("/api/stats"), init)
+        : await fetch(this.resolveApi("/api/stats"));
     if (!res.ok) throw new Error(res.status === 401 ? "Unauthorized" : "Library unavailable");
     const stats = parseLibraryStats(await res.json());
     const reset =
@@ -354,7 +437,7 @@ export class Catalog {
     let tracksChanged = reset;
     while (cursor < stats.syncCursor) {
       if (document.hidden) return;
-      const syncUrl = resolveRemoteApiUrl(`/api/sync?cursor=${cursor}&limit=200`);
+      const syncUrl = this.resolveApi(`/api/sync?cursor=${cursor}&limit=200`);
       const response = init !== undefined ? await fetch(syncUrl, init) : await fetch(syncUrl);
       if (!response.ok)
         throw new Error(response.status === 401 ? "Unauthorized" : "Catalog unavailable");
@@ -396,8 +479,8 @@ export class Catalog {
     }
   }
   private async persistCursor(cursor: number, snapshotGeneration: string | null) {
-    writeLocalStorageCursorRecord(cursor, snapshotGeneration);
-    await writeIdbCursorRecord(cursor, snapshotGeneration);
+    writeLocalStorageCursorRecord(this.storageKeys, cursor, snapshotGeneration);
+    await writeIdbCursorRecord(cursor, snapshotGeneration, this.storageKeys.idbCursorKey);
   }
   private async flushPersistBody(): Promise<boolean> {
     this.clearPersistTimer();
@@ -416,7 +499,7 @@ export class Catalog {
     try {
       const cache = await caches.open(storage);
       await cache.put(
-        key,
+        this.storageKeys.cacheKey,
         Response.json({
           fromCursor: 0,
           cursor,

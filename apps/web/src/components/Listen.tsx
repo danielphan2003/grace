@@ -26,7 +26,7 @@ import {
   type PointerEvent,
 } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
-import { resolveRemoteApiUrl } from "../audio/webAuth.ts";
+import { resolveEnvApiUrl, resolveRemoteApiUrl } from "../audio/webAuth.ts";
 import { getWebPlayerPrefsSnapshot, subscribeWebPlayerPrefs } from "../audio/webHost.ts";
 import { formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
@@ -233,9 +233,13 @@ function Timeline({
                     >
                       {candidate.thumbnailUrl && (
                         <img
-                          src={resolveRemoteApiUrl(
-                            `/api/discovery/cover?url=${encodeURIComponent(candidate.thumbnailUrl)}`,
-                          )}
+                          src={(() => {
+                            const coverPath = `/api/discovery/cover?url=${encodeURIComponent(candidate.thumbnailUrl)}`;
+                            const acqEnvId = player.getEnvIdForCapability("acquisition");
+                            return acqEnvId
+                              ? resolveEnvApiUrl(acqEnvId, coverPath)
+                              : resolveRemoteApiUrl(coverPath);
+                          })()}
                           alt=""
                           loading="lazy"
                         />

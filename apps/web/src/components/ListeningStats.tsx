@@ -3,8 +3,7 @@ import type { ListeningStatsRange, ListeningStatsResponse } from "@grace/contrac
 import { ArrowLeft, Download } from "lucide-react";
 import { useSyncExternalStore } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
-import { webApiClient } from "../audio/webHost.ts";
-import { resolveRemoteApiUrl } from "../audio/webAuth.ts";
+import { resolveEnvApiUrl, resolveRemoteApiUrl } from "../audio/webAuth.ts";
 import { CoverArt } from "./CoverArt.tsx";
 
 const RANGES: ReadonlyArray<{ readonly id: ListeningStatsRange; readonly label: string }> = [
@@ -59,7 +58,8 @@ export function loadListeningStats(range: ListeningStatsRange = statsSnapshot.ra
     error: null,
   });
   const tzOffsetMin = -new Date().getTimezoneOffset();
-  void webApiClient
+  void player
+    .getApiForCapability("streaming")
     .getListeningStats(range, tzOffsetMin, controller.signal)
     .then((data) => {
       if (controller.signal.aborted) return;
@@ -154,7 +154,12 @@ export function ListeningStats({
 
           <a
             className="menu-item stats-export"
-            href={resolveRemoteApiUrl("/api/history/export")}
+            href={(() => {
+              const envId = player.getEnvIdForCapability("streaming");
+              return envId
+                ? resolveEnvApiUrl(envId, "/api/history/export")
+                : resolveRemoteApiUrl("/api/history/export");
+            })()}
             download={`grace-listens-${range}.json`}
           >
             <Download />

@@ -198,7 +198,7 @@ internal class PillLayout(context: Context) : FrameLayout(context) {
  */
 internal class ToolbarSearch(
   private val toolbar: Toolbar,
-  private val palette: AndroidNavigationChrome.Palette,
+  private var palette: AndroidNavigationChrome.Palette,
   private val hint: String,
   private val onText: (String) -> Unit,
   private val onSubmit: (String) -> Unit,
@@ -226,35 +226,47 @@ internal class ToolbarSearch(
   var isBackGestureActive = false
     private set
 
+  private fun applyPaletteColors(target: AndroidNavigationChrome.Palette) {
+    val muted = target.headerMuted
+    val fill = splitSegmentColor(target)
+    back.setImageDrawable(tintedGlyphDrawable(context, GLYPH_ARROW_BACK, target.headerFg, 20f))
+    back.background = RippleDrawable(
+      ColorStateList.valueOf((target.headerFg and 0x00FFFFFF) or 0x1F000000),
+      GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(fill)
+      },
+      GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(Color.WHITE)
+      },
+    )
+    pillShape.setColor(fill)
+    glyph.setImageDrawable(tintedGlyphDrawable(context, GLYPH_SEARCH, muted, 20f))
+    field.setTextColor(target.headerFg)
+    field.setHintTextColor(muted)
+    clear.setImageDrawable(tintedGlyphDrawable(context, GLYPH_CLOSE, muted, 20f))
+    pill.invalidate()
+  }
+
+  fun updatePalette(next: AndroidNavigationChrome.Palette) {
+    if (palette == next) return
+    palette = next
+    applyPaletteColors(next)
+  }
+
   init {
-    val muted = palette.headerMuted
     back.apply {
-      setImageDrawable(tintedGlyphDrawable(context, GLYPH_ARROW_BACK, palette.headerFg, 20f))
       scaleType = ImageView.ScaleType.CENTER
       contentDescription = "Close search"
-      background = RippleDrawable(
-        ColorStateList.valueOf((palette.headerFg and 0x00FFFFFF) or 0x1F000000),
-        GradientDrawable().apply {
-          shape = GradientDrawable.OVAL
-          setColor(splitSegmentColor(palette))
-        },
-        GradientDrawable().apply {
-          shape = GradientDrawable.OVAL
-          setColor(Color.WHITE)
-        },
-      )
       setOnClickListener { close() }
     }
-    pillShape.setColor(splitSegmentColor(palette))
     pillShape.cornerRadius = context.dp(20f).toFloat()
     pill.shape = pillShape
-    glyph.setImageDrawable(tintedGlyphDrawable(context, GLYPH_SEARCH, muted, 20f))
     field.apply {
       background = null
       setPadding(0, 0, 0, 0)
       this.hint = this@ToolbarSearch.hint
-      setTextColor(palette.headerFg)
-      setHintTextColor(muted)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
       isSingleLine = true
       imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_FULLSCREEN
@@ -276,13 +288,13 @@ internal class ToolbarSearch(
       }
     }
     clear.apply {
-      setImageDrawable(tintedGlyphDrawable(context, GLYPH_CLOSE, muted, 20f))
       scaleType = ImageView.ScaleType.CENTER
       contentDescription = "Clear search"
       alpha = 0f
       visibility = View.INVISIBLE
       setOnClickListener { field.setText("") }
     }
+    applyPaletteColors(palette)
     val glyphSize = context.dp(20f)
     pill.addView(
       glyph,

@@ -41,6 +41,7 @@ private constructor(
   private var lastSignature: String? = null
   private var lastTitleSignature: String? = null
   private var dirty = false
+  private var pendingApply = false
   private var wasShown = false
   private var searchBack: OnBackPressedCallback? = null
 
@@ -52,14 +53,15 @@ private constructor(
 
   private val visibilityListener = ViewTreeObserver.OnPreDrawListener {
     val shown = isHostFragmentVisible()
-    if (shown && !wasShown) {
+    if (shown && (!wasShown || pendingApply)) {
       wasShown = true
       val current = configuredToolbar
       if (current == null || activeOwnerByToolbar[current] !== this) {
         lastSignature = null
         lastTitleSignature = null
-        scheduleApply()
       }
+      pendingApply = false
+      scheduleApply()
     } else if (!shown && wasShown) {
       wasShown = false
       val current = configuredToolbar
@@ -217,9 +219,10 @@ private constructor(
     }
   }
 
-  private fun openSearch(toolbar: Toolbar, segment: View, palette: AndroidNavigationChrome.Palette) {
+  private fun openSearch(toolbar: Toolbar, segment: View) {
     if (searchByToolbar[toolbar]?.isOpen == true) return
     val activity = runCatching { AndroidHost.activity as? ComponentActivity }.getOrNull() ?: return
+    val palette = AndroidNavigationChrome.paletteFor(toolbar.context)
     lateinit var opened: ToolbarSearch
     opened = ToolbarSearch(
       toolbar = toolbar,
@@ -262,6 +265,9 @@ private constructor(
     searchBack = null
     onSearchActiveChanged?.callAndForget(false)
     AndroidNavigationChrome.setSearchActive(false)
+    if (pendingApply || lastSignature == null) {
+      scheduleApply()
+    }
   }
 
   private fun dismissSearch(toolbar: Toolbar) {
@@ -272,6 +278,9 @@ private constructor(
     searchBack = null
     onSearchActiveChanged?.callAndForget(false)
     AndroidNavigationChrome.setSearchActive(false)
+    if (pendingApply || lastSignature == null) {
+      scheduleApply()
+    }
   }
 
   private fun clearToolbar() {
@@ -300,16 +309,29 @@ private constructor(
   }
 
   private fun applyToToolbar() {
-    if (!isHostFragmentVisible()) return
     val toolbar = findHostingToolbar() ?: return
-    if (searchByToolbar[toolbar]?.isOpen == true) return
+    val visible = isHostFragmentVisible()
+    val ownsToolbar = activeOwnerByToolbar[toolbar] === this
+    if (!visible && !ownsToolbar) {
+      wasShown = false
+      pendingApply = true
+      return
+    }
+    val palette = AndroidNavigationChrome.paletteFor(toolbar.context)
+    val openSearch = searchByToolbar[toolbar]
+    if (openSearch?.isOpen == true) {
+      styleToolbar(toolbar, palette)
+      openSearch.updatePalette(palette)
+      pendingApply = true
+      return
+    }
     if (configuredToolbar != null && configuredToolbar !== toolbar) {
       clearToolbar()
     }
     configuredToolbar = toolbar
-    wasShown = true
+    wasShown = visible
+    pendingApply = false
     activeOwnerByToolbar[toolbar] = this
-    val palette = AndroidNavigationChrome.paletteFor(toolbar.context)
 
     val titleSig = buildString {
       append(palette.headerBg).append('|').append(palette.headerFg).append('|')
@@ -355,7 +377,7 @@ private constructor(
     val searchText = searchPlaceholder
     if (searchText != null) {
       tintedGlyphDrawable(context, GLYPH_SEARCH, iconTint)?.let { icon ->
-        group.addIcon(icon, searchText) { segment -> openSearch(toolbar, segment, palette) }
+        group.addIcon(icon, searchText) { segment -> openSearch(toolbar, segment) }
       }
     }
 

@@ -84,9 +84,11 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
   }
 
   override fun setAndroidNavigationStyle(configJson: String) {
-    GraceUIKitHelpers.applyPaletteFromConfigJson(configJson)
-    val activity = runCatching { AndroidHost.activity }.getOrNull()
-    AndroidNavigationChrome.applyNavigationConfig(configJson, activity)
+    mainHandler.post {
+      val activity = runCatching { AndroidHost.activity }.getOrNull()
+      AndroidNavigationChrome.applyNavigationConfig(configJson, activity)
+      GraceUIKitHelpers.applyPaletteFromConfigJson(configJson)
+    }
   }
 
   override fun setAppearanceMode(mode: String) {

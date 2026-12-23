@@ -12,15 +12,17 @@ export interface GraceAbortSignal {
 export interface GraceHttpRequestInit {
   readonly method?: string;
   readonly headers?: Record<string, string>;
-  readonly body?: string;
+  readonly body?: string | Uint8Array<ArrayBuffer>;
   readonly signal?: GraceAbortSignal;
 }
 
 export interface GraceHttpResponse {
   readonly ok: boolean;
   readonly status: number;
+  readonly headers?: Readonly<Record<string, string>>;
   readonly json: () => Promise<unknown>;
   readonly text: () => Promise<string>;
+  readonly arrayBuffer?: () => Promise<ArrayBuffer>;
 }
 
 export type GraceFetchFn = (

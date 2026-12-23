@@ -2,11 +2,24 @@ import type { EnvironmentCapabilities, Track, TrackId } from "@grace/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { filterTracksByEnvironment } from "./environmentRegistry.ts";
 import {
+  base64UrlToBytes,
+  buildRelayVirtualServerUrl,
+  bytesToBase64Url,
+  decryptRelayFrame,
+  deriveRelayKeys,
+  encodeLengthPrefixedFrame,
   encodeTrackRef,
+  encryptRelayFrame,
+  generateRelayKey,
   LOCAL_ENVIRONMENT_ID,
+  RELAY_HEADER_CLIENT_AUTH,
   scopedStorageKey,
   STORAGE_KEY_LINKED_ENVIRONMENTS,
-} from "./environments.ts";
+  utf8Decode,
+  utf8Encode,
+  type RelayConfig,
+  type RelayHttpRequestEnvelope,
+} from "./index.ts";
 import type {
   GraceAudioHost,
   GraceAudioSnapshot,
@@ -178,7 +191,7 @@ describe("GraceClientStore", () => {
       audio: hostWithExtras,
       fetch: async (url, init) => {
         if (url.includes("/api/auth/mobile-exchange")) {
-          exchangeBody = JSON.parse(init?.body ?? "{}") as Record<string, unknown>;
+          exchangeBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
           return jsonResponse({ token: "tok_test", user: { id: "danie" } });
         }
         if (url.includes("/api/sync?")) {
@@ -808,7 +821,7 @@ describe("GraceClientStore", () => {
             });
           }
           if (url.endsWith("/api/queue") && init?.method === "PUT") {
-            const body = JSON.parse(init.body ?? "{}");
+            const body = JSON.parse(String(init.body ?? "{}"));
             putQueues.push(body);
             return jsonResponse({
               userId: "usr_1",
@@ -1946,7 +1959,9 @@ describe("GraceClientStore", () => {
           });
         }
         if (url.endsWith("/api/memories") && init?.method === "POST") {
-          const body = JSON.parse(init.body ?? "{}") as { readonly recognizedTitle: string };
+          const body = JSON.parse(String(init.body ?? "{}")) as {
+            readonly recognizedTitle: string;
+          };
           return jsonResponse({
             id: "mem_b_1",
             userId: "usr_1",
@@ -2318,6 +2333,207 @@ describe("GraceClientStore", () => {
     expect(store.getSnapshot().localTrackCount).toBe(1);
     expect(store.getSnapshot().tracks.map((t) => t.id)).toEqual(["local_keep"]);
     expect(store.getSnapshot().environments.map((e) => e.id)).toEqual([LOCAL_ENVIRONMENT_ID]);
+    store.dispose();
+  });
+
+  it("pairs, probes, syncs, and receives encrypted live WS events for a relayed environment", async () => {
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    const e2eeKey = generateRelayKey((len) => new Uint8Array(len).fill(0x2a));
+    const relay: RelayConfig = {
+      relayUrl: "https://relay.c-137.me",
+      nodeId: "node_supercomputer",
+      e2eeKey,
+    };
+    const keys = deriveRelayKeys(e2eeKey);
+    const virtualUrl = buildRelayVirtualServerUrl(relay.nodeId);
+    const tunneledPaths: Array<string> = [];
+    const wsUrls: Array<string> = [];
+    const wsSentFrames: Array<string> = [];
+    const wsMessageListeners: Array<(ev: { readonly data?: unknown }) => void> = [];
+
+    const encodeTunnelJson = (status: number, body: unknown): Uint8Array<ArrayBuffer> => {
+      const rand = (len: number) => new Uint8Array(len).fill(0x17);
+      const head = encodeLengthPrefixedFrame(
+        encryptRelayFrame(
+          keys.encKey,
+          utf8Encode(JSON.stringify({ status, headers: { "content-type": "application/json" } })),
+          "res-head",
+          undefined,
+          rand,
+        ),
+      );
+      const chunk0 = encodeLengthPrefixedFrame(
+        encryptRelayFrame(
+          keys.encKey,
+          utf8Encode(JSON.stringify(body)),
+          "res-chunk:0",
+          undefined,
+          rand,
+        ),
+      );
+      const eof = encodeLengthPrefixedFrame(
+        encryptRelayFrame(keys.encKey, new Uint8Array(0), "res-chunk:1", undefined, rand),
+      );
+      const out = new Uint8Array(head.length + chunk0.length + eof.length);
+      out.set(head, 0);
+      out.set(chunk0, head.length);
+      out.set(eof, head.length + chunk0.length);
+      return out;
+    };
+
+    const relayedTrack: Track = {
+      ...sampleTrack,
+      id: "trk_relayed_1" as TrackId,
+      title: "Relayed Note",
+      coverHash: "cov_relay",
+    };
+    let serverCursor = 1;
+
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      createWebSocket: (url) => {
+        wsUrls.push(url);
+        return {
+          readyState: 1,
+          addEventListener: (type, listener) => {
+            if (type === "message") wsMessageListeners.push(listener);
+          },
+          send: (data: string | Uint8Array) => {
+            wsSentFrames.push(String(data));
+          },
+          close: () => {},
+        };
+      },
+      fetch: async (url, init) => {
+        if (url !== "https://relay.c-137.me/api/relay/tunnel/node_supercomputer") {
+          throw new Error(`Unexpected direct fetch to ${url}`);
+        }
+        expect(init?.headers?.[RELAY_HEADER_CLIENT_AUTH]).toBe(keys.clientAuthProof);
+        const envelope = JSON.parse(
+          utf8Decode(decryptRelayFrame(keys.encKey, init?.body as Uint8Array, "req")),
+        ) as RelayHttpRequestEnvelope;
+        tunneledPaths.push(`${envelope.method} ${envelope.path}`);
+
+        let payload: Uint8Array<ArrayBuffer>;
+        if (envelope.path === "/api/auth/mobile-exchange") {
+          payload = encodeTunnelJson(200, { token: "tok_relayed", user: { id: "danie" } });
+        } else if (envelope.path === "/api/capabilities") {
+          payload = encodeTunnelJson(200, {
+            environmentId: "env_super",
+            name: "supercomputer",
+            kind: "remote",
+            version: "1.0.0",
+            features: {
+              streaming: true,
+              transcode: true,
+              liveSync: true,
+              acquisition: true,
+              sonicRadio: false,
+              scan: true,
+              openSubsonic: true,
+            },
+            relay: {
+              relayUrl: relay.relayUrl,
+              nodeId: relay.nodeId,
+            },
+          });
+        } else if (envelope.path.startsWith("/api/sync?")) {
+          payload = encodeTunnelJson(200, {
+            fromCursor: 0,
+            cursor: serverCursor,
+            hasMore: false,
+            upsertedTracks:
+              serverCursor === 1
+                ? [relayedTrack]
+                : [relayedTrack, { ...relayedTrack, id: "trk_relayed_2", title: "Relayed Two" }],
+            removedTrackIds: [],
+          });
+        } else if (envelope.path === "/api/favorites") {
+          payload = encodeTunnelJson(200, { trackIds: ["trk_relayed_1"], favoritedAtMs: {} });
+        } else if (envelope.path.startsWith("/api/history")) {
+          payload = encodeTunnelJson(200, { entries: [] });
+        } else if (envelope.path === "/api/stats") {
+          payload = encodeTunnelJson(200, {
+            trackCount: serverCursor,
+            albumCount: 1,
+            artistCount: 1,
+            memoryCount: 0,
+            syncCursor: serverCursor,
+          });
+        } else if (envelope.path === "/api/auth/ws-ticket") {
+          payload = encodeTunnelJson(200, { ticket: "tkt_relay_ws" });
+        } else if (envelope.path === "/api/queue") {
+          payload = encodeTunnelJson(404, { error: "empty" });
+        } else {
+          payload = encodeTunnelJson(404, { error: "not found" });
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({}),
+          text: async () => "",
+          arrayBuffer: async () => payload.buffer,
+        };
+      },
+    });
+
+    const probed = await store.probeServer("", relay);
+    expect(probed.reachable).toBe(true);
+    expect(probed.environmentId).toBe("env_super");
+    expect(probed.capabilities.relay).toEqual({
+      relayUrl: "https://relay.c-137.me",
+      nodeId: "node_supercomputer",
+    });
+
+    const summary = await store.addEnvironmentWithPairCode(virtualUrl, "PAIR-R1", "Phone", relay);
+    expect(summary.id).toBe("env_super");
+    expect(summary.isRelayed).toBe(true);
+    expect(summary.relayUrl).toBe("https://relay.c-137.me");
+    expect(store.getLinkedEnvironments()).toHaveLength(1);
+    expect(store.getLinkedEnvironments()[0]?.relay).toEqual(relay);
+
+    await vi.waitFor(() => {
+      expect(wsUrls.length).toBeGreaterThanOrEqual(1);
+      expect(wsSentFrames.length).toBeGreaterThanOrEqual(1);
+      expect(wsMessageListeners.length).toBeGreaterThanOrEqual(1);
+    });
+
+    expect(tunneledPaths).toContain("POST /api/auth/mobile-exchange");
+    expect(tunneledPaths).toContain("GET /api/capabilities");
+    expect(tunneledPaths).toContain("POST /api/auth/ws-ticket");
+    expect(store.getSnapshot().tracks.map((t) => t.id)).toEqual(["trk_relayed_1"]);
+
+    expect(wsUrls[0]).toBe(
+      `wss://relay.c-137.me/api/relay/client/node_supercomputer?auth=${keys.clientAuthProof}`,
+    );
+    const firstWsRaw = wsSentFrames[0]!;
+    const authPayload = JSON.parse(
+      utf8Decode(decryptRelayFrame(keys.encKey, base64UrlToBytes(firstWsRaw), "ws-c2n")),
+    ) as { readonly type: string; readonly ticket: string };
+    expect(authPayload).toEqual({ type: "auth", ticket: "tkt_relay_ws" });
+
+    serverCursor = 2;
+    const encryptedUpdate = encryptRelayFrame(
+      keys.encKey,
+      utf8Encode(JSON.stringify({ _tag: "LibraryUpdated", syncCursor: 2 })),
+      "ws-n2c",
+      undefined,
+      (len) => new Uint8Array(len).fill(0x55),
+    );
+    for (const listener of wsMessageListeners) {
+      listener({ data: bytesToBase64Url(encryptedUpdate) });
+    }
+
+    await vi.waitFor(() => {
+      expect(store.getSnapshot().tracks.map((t) => t.id)).toEqual([
+        "trk_relayed_1",
+        "trk_relayed_2",
+      ]);
+    });
+
     store.dispose();
   });
 });

@@ -232,12 +232,19 @@ export const EnvironmentFeatures = Schema.Struct({
 });
 export interface EnvironmentFeatures extends Schema.Schema.Type<typeof EnvironmentFeatures> {}
 
+export const RelayEndpointInfo = Schema.Struct({
+  relayUrl: Schema.String,
+  nodeId: Schema.String,
+});
+export interface RelayEndpointInfo extends Schema.Schema.Type<typeof RelayEndpointInfo> {}
+
 export const EnvironmentCapabilities = Schema.Struct({
   environmentId: Schema.String,
   name: Schema.String,
   kind: Schema.Literals(["local", "remote"]),
   version: Schema.String,
   features: EnvironmentFeatures,
+  relay: Schema.optional(RelayEndpointInfo),
 });
 export interface EnvironmentCapabilities extends Schema.Schema.Type<
   typeof EnvironmentCapabilities

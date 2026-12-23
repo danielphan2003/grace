@@ -328,6 +328,20 @@ export const parseEnvironmentCapabilities = (raw: unknown): EnvironmentCapabilit
   ) {
     throw new Error("Invalid capabilities payload");
   }
+  let relay: { readonly relayUrl: string; readonly nodeId: string } | undefined;
+  if (raw.relay !== undefined) {
+    if (
+      !isRecord(raw.relay) ||
+      !isNonEmptyString(raw.relay.relayUrl) ||
+      !isNonEmptyString(raw.relay.nodeId)
+    ) {
+      throw new Error("Invalid capabilities payload");
+    }
+    relay = {
+      relayUrl: raw.relay.relayUrl,
+      nodeId: raw.relay.nodeId,
+    };
+  }
   return {
     environmentId: raw.environmentId,
     name: raw.name,
@@ -342,6 +356,7 @@ export const parseEnvironmentCapabilities = (raw: unknown): EnvironmentCapabilit
       scan: raw.features.scan,
       openSubsonic: raw.features.openSubsonic,
     },
+    ...(relay !== undefined ? { relay } : {}),
   };
 };
 

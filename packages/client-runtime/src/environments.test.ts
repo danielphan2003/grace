@@ -3,6 +3,7 @@ import { TrackId, UserId } from "@grace/contracts";
 
 import {
   encodeTrackRef,
+  generateRelayKey,
   GraceApiClient,
   LOCAL_ENVIRONMENT_CAPABILITIES,
   LOCAL_ENVIRONMENT_ID,
@@ -90,6 +91,15 @@ describe("@grace/client-runtime environments", () => {
     const remote = makeCapabilities();
     expect(parseEnvironmentCapabilities(remote)).toEqual(remote);
 
+    const relayed = {
+      ...remote,
+      relay: {
+        relayUrl: "https://relay.c-137.me",
+        nodeId: "node_home",
+      },
+    };
+    expect(parseEnvironmentCapabilities(relayed)).toEqual(relayed);
+
     const invalidInputs: Array<unknown> = [
       null,
       undefined,
@@ -101,6 +111,8 @@ describe("@grace/client-runtime environments", () => {
       { ...remote, version: "" },
       { ...remote, features: null },
       { ...remote, features: { ...remote.features, streaming: "yes" } },
+      { ...remote, relay: { relayUrl: "", nodeId: "node_home" } },
+      { ...remote, relay: { relayUrl: "https://relay.c-137.me", nodeId: "" } },
       {
         ...remote,
         features: {
@@ -302,12 +314,18 @@ describe("@grace/client-runtime environments", () => {
     expect(readEnvironmentFilter(storage)).toBe("all");
 
     const caps = makeCapabilities();
+    const relayKey = generateRelayKey((len) => new Uint8Array(len).fill(3));
     const valid: LinkedEnvironmentConfig = {
       id: "env_1",
       name: "Home",
       serverUrl: "https://grace.c-137.me",
       authKind: "bearer",
       token: "grc_access_tok",
+      relay: {
+        relayUrl: "https://relay.c-137.me",
+        nodeId: "node_1",
+        e2eeKey: relayKey,
+      },
       lastCapabilities: caps,
       addedAtMs: FIXED_TS_MS,
     };
@@ -331,6 +349,14 @@ describe("@grace/client-runtime environments", () => {
           serverUrl: "https://a.com",
           authKind: "bearer",
           addedAtMs: -5,
+        },
+        {
+          id: "x3",
+          name: "BadRelay",
+          serverUrl: "https://grace-relay.local/node_bad",
+          authKind: "bearer",
+          relay: { relayUrl: "https://relay.c-137.me", nodeId: "node_bad", e2eeKey: "bad" },
+          addedAtMs: FIXED_TS_MS,
         },
         {
           id: "env_ok_stale_caps",

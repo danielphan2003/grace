@@ -1,6 +1,7 @@
 import type { EnvironmentCapabilities, EnvironmentFeatures } from "@grace/contracts";
 import type { GraceStorageHost } from "./host.ts";
 import { parseEnvironmentCapabilities } from "./parsers.ts";
+import { normalizeRelayConfig, type RelayConfig } from "./relayTransport.ts";
 
 export type { EnvironmentCapabilities, EnvironmentFeatures };
 
@@ -42,6 +43,7 @@ export interface LinkedEnvironmentConfig {
   readonly serverUrl: string;
   readonly authKind: EnvironmentAuthKind;
   readonly token?: string;
+  readonly relay?: RelayConfig;
   readonly lastCapabilities?: EnvironmentCapabilities;
   readonly addedAtMs: number;
 }
@@ -175,12 +177,19 @@ export function readLinkedEnvironments(
       }
     }
 
+    let relay: RelayConfig | undefined;
+    if (entry.relay !== undefined) {
+      relay = normalizeRelayConfig(entry.relay);
+      if (relay === undefined) continue;
+    }
+
     configs.push({
       id: entry.id,
       name: entry.name,
       serverUrl,
       authKind: entry.authKind,
       ...(isNonEmptyString(entry.token) ? { token: entry.token } : {}),
+      ...(relay !== undefined ? { relay } : {}),
       ...(lastCapabilities !== undefined ? { lastCapabilities } : {}),
       addedAtMs: entry.addedAtMs,
     });

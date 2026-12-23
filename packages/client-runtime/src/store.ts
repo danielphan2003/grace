@@ -82,6 +82,13 @@ import {
   writeStoredShuffleConfig,
 } from "./prefs.ts";
 import { nextReconnectDelayMs } from "./reconnect.ts";
+import {
+  buildRelayVirtualServerUrl,
+  createRelayGraceFetch,
+  createRelayWebSocket,
+  normalizeRelayConfig,
+  type RelayConfig,
+} from "./relayTransport.ts";
 import { foldSearchText } from "./search.ts";
 
 const DEFAULT_GRACE_SERVER_URL = "https://grace.c-137.me";
@@ -126,6 +133,7 @@ export interface ServerProbeResult {
 
 interface RemoteEnvSession {
   config: LinkedEnvironmentConfig;
+  fetch: GraceFetchFn;
   readonly api: GraceApiClient;
   status: EnvironmentConnectionStatus;
   capabilities: EnvironmentCapabilities;
@@ -362,7 +370,12 @@ export class GraceClientStore {
 
     const httpHost: GraceHttpHost = {
       getConnection: () => this.connection,
-      fetch: this.fetchFn,
+      fetch: (input, init) => {
+        const primary = this.primaryRemoteEnvId
+          ? this.remoteSessions.get(this.primaryRemoteEnvId)
+          : undefined;
+        return (primary?.fetch ?? this.fetchFn)(input, init);
+      },
     };
     this.api = new GraceApiClient(httpHost);
 
@@ -724,14 +737,20 @@ export class GraceClientStore {
           scopedStorageKey(config.id, "favoriteTimestamps.v1"),
         );
 
+    const normalizedRelay = config.relay ? normalizeRelayConfig(config.relay) : undefined;
+    const sessionFetch = normalizedRelay
+      ? createRelayGraceFetch(normalizedRelay, this.fetchFn)
+      : this.fetchFn;
+
     const session: RemoteEnvSession = {
-      config,
+      config: normalizedRelay ? { ...config, relay: normalizedRelay } : config,
+      fetch: sessionFetch,
       api: new GraceApiClient({
         getConnection: () =>
           session.config.token
             ? { serverUrl: session.config.serverUrl, token: session.config.token }
             : null,
-        fetch: this.fetchFn,
+        fetch: (input, init) => session.fetch(input, init),
       }),
       status: config.token ? "connecting" : "auth-required",
       capabilities: config.lastCapabilities ?? defaultRemoteCapabilities(config.id, config.name),
@@ -908,6 +927,7 @@ export class GraceClientStore {
         id: LOCAL_ENVIRONMENT_ID,
         name: "Local",
         kind: "local",
+        isRelayed: false,
         status: "local",
         capabilities: LOCAL_ENVIRONMENT_CAPABILITIES,
         trackCount: this.localTracks.length,
@@ -922,6 +942,8 @@ export class GraceClientStore {
         name: session.config.name,
         kind: "remote",
         serverUrl: session.config.serverUrl,
+        isRelayed: Boolean(session.config.relay),
+        ...(session.config.relay ? { relayUrl: session.config.relay.relayUrl } : {}),
         status: session.status,
         capabilities: session.capabilities,
         trackCount: session.tracks.length,
@@ -1040,6 +1062,10 @@ export class GraceClientStore {
   }
 
   getSnapshot = (): GraceClientSnapshot => this.state;
+
+  getLinkedEnvironments(): ReadonlyArray<LinkedEnvironmentConfig> {
+    return [...this.remoteSessions.values()].map((session) => session.config);
+  }
 
   getClockSnapshot = (): PlaybackClockSnapshot => this.clock.getClockSnapshot();
 
@@ -1263,12 +1289,30 @@ export class GraceClientStore {
     return null;
   }
 
-  async probeServer(serverUrl: string): Promise<ServerProbeResult> {
-    const cleanUrl = normalizeGraceServerUrl(serverUrl);
+  async probeServer(serverUrl: string, relay?: RelayConfig): Promise<ServerProbeResult> {
+    const normalizedRelay = relay !== undefined ? normalizeRelayConfig(relay) : undefined;
+    const rawClean = normalizeGraceServerUrl(serverUrl);
+    const cleanUrl =
+      rawClean.length > 0
+        ? rawClean
+        : normalizedRelay
+          ? buildRelayVirtualServerUrl(normalizedRelay.nodeId)
+          : "";
     const fallbackName = displayNameForServerUrl(cleanUrl);
     const fallbackId = PROVISIONAL_PRIMARY_ENV_ID;
+    if (relay !== undefined && !normalizedRelay) {
+      return {
+        serverUrl: cleanUrl,
+        name: fallbackName,
+        capabilities: defaultRemoteCapabilities(fallbackId, fallbackName),
+        reachable: false,
+      };
+    }
+    const fetchToUse = normalizedRelay
+      ? createRelayGraceFetch(normalizedRelay, this.fetchFn)
+      : this.fetchFn;
     try {
-      const res = await this.fetchFn(`${cleanUrl}/api/capabilities`);
+      const res = await fetchToUse(`${cleanUrl}/api/capabilities`);
       const reachable = res.ok || res.status === 401 || res.status === 403 || res.status === 404;
       if (res.ok) {
         try {
@@ -1308,9 +1352,21 @@ export class GraceClientStore {
       readonly name?: string;
       readonly environmentId?: EnvironmentId;
       readonly capabilities?: EnvironmentCapabilities;
+      readonly relay?: RelayConfig;
     },
   ): Promise<EnvironmentSummary> {
-    const cleanUrl = normalizeGraceServerUrl(serverUrl);
+    const normalizedRelay =
+      opts?.relay !== undefined ? normalizeRelayConfig(opts.relay) : undefined;
+    if (opts?.relay !== undefined && !normalizedRelay) {
+      throw new Error("Invalid relay configuration.");
+    }
+    const rawClean = normalizeGraceServerUrl(serverUrl);
+    const cleanUrl =
+      rawClean.length > 0
+        ? rawClean
+        : normalizedRelay
+          ? buildRelayVirtualServerUrl(normalizedRelay.nodeId)
+          : "";
     const cleanToken = token.trim();
     if (!cleanUrl || !cleanToken) {
       throw new Error("Enter both server URL and API token.");
@@ -1320,7 +1376,10 @@ export class GraceClientStore {
     for (const session of this.remoteSessions.values()) {
       if (
         normalizeGraceServerUrl(session.config.serverUrl) === cleanUrl ||
-        (opts?.environmentId !== undefined && session.config.id === opts.environmentId)
+        (opts?.environmentId !== undefined && session.config.id === opts.environmentId) ||
+        (normalizedRelay !== undefined &&
+          session.config.relay?.relayUrl === normalizedRelay.relayUrl &&
+          session.config.relay?.nodeId === normalizedRelay.nodeId)
       ) {
         existingSession = session;
         break;
@@ -1331,13 +1390,23 @@ export class GraceClientStore {
     if (existingSession) {
       envId = existingSession.config.id;
       const nextCaps = opts?.capabilities ?? existingSession.capabilities;
+      const nextRelay =
+        normalizedRelay ??
+        (cleanUrl === normalizeGraceServerUrl(existingSession.config.serverUrl)
+          ? existingSession.config.relay
+          : undefined);
+      const { relay: _prevRelay, ...baseExisting } = existingSession.config;
       existingSession.config = {
-        ...existingSession.config,
+        ...baseExisting,
         serverUrl: cleanUrl,
         token: cleanToken,
         name: opts?.name ?? existingSession.config.name,
+        ...(nextRelay ? { relay: nextRelay } : {}),
         ...(opts?.capabilities ? { lastCapabilities: opts.capabilities } : {}),
       };
+      existingSession.fetch = nextRelay
+        ? createRelayGraceFetch(nextRelay, this.fetchFn)
+        : this.fetchFn;
       existingSession.capabilities = nextCaps;
       if (opts?.capabilities) existingSession.capabilitiesProbed = true;
       if (opts?.name) existingSession.customName = true;
@@ -1346,7 +1415,7 @@ export class GraceClientStore {
     } else {
       let probe: ServerProbeResult | null = null;
       if (!opts?.environmentId && !opts?.capabilities) {
-        probe = await this.probeServer(cleanUrl).catch(() => null);
+        probe = await this.probeServer(cleanUrl, normalizedRelay).catch(() => null);
       }
       envId =
         opts?.environmentId ??
@@ -1363,6 +1432,7 @@ export class GraceClientStore {
         serverUrl: cleanUrl,
         authKind: "bearer",
         token: cleanToken,
+        ...(normalizedRelay ? { relay: normalizedRelay } : {}),
         ...(opts?.capabilities || probe?.environmentId ? { lastCapabilities: capabilities } : {}),
         addedAtMs: Date.now(),
       };
@@ -1399,6 +1469,8 @@ export class GraceClientStore {
       name: resolvedSession?.config.name ?? displayNameForServerUrl(cleanUrl),
       kind: "remote",
       serverUrl: cleanUrl,
+      isRelayed: Boolean(resolvedSession?.config.relay),
+      ...(resolvedSession?.config.relay ? { relayUrl: resolvedSession.config.relay.relayUrl } : {}),
       status: resolvedSession?.status ?? "connecting",
       capabilities:
         resolvedSession?.capabilities ??
@@ -1413,10 +1485,31 @@ export class GraceClientStore {
     serverUrl: string,
     code: string,
     label?: string,
+    relay?: RelayConfig,
   ): Promise<EnvironmentSummary> {
-    const cleanUrl = normalizeGraceServerUrl(serverUrl);
-    const res = await this.api.exchangePairingCode(cleanUrl, code.trim(), label ?? "Grace");
-    return this.addEnvironment(cleanUrl, res.token);
+    const normalizedRelay = relay !== undefined ? normalizeRelayConfig(relay) : undefined;
+    if (relay !== undefined && !normalizedRelay) {
+      throw new Error("Invalid relay configuration.");
+    }
+    const rawClean = normalizeGraceServerUrl(serverUrl);
+    const cleanUrl =
+      rawClean.length > 0
+        ? rawClean
+        : normalizedRelay
+          ? buildRelayVirtualServerUrl(normalizedRelay.nodeId)
+          : "";
+    const pairApi = normalizedRelay
+      ? new GraceApiClient({
+          getConnection: () => null,
+          fetch: createRelayGraceFetch(normalizedRelay, this.fetchFn),
+        })
+      : this.api;
+    const res = await pairApi.exchangePairingCode(cleanUrl, code.trim(), label ?? "Grace");
+    return this.addEnvironment(
+      cleanUrl,
+      res.token,
+      normalizedRelay ? { relay: normalizedRelay } : undefined,
+    );
   }
 
   removeEnvironment(envId: EnvironmentId): void {
@@ -2518,7 +2611,9 @@ export class GraceClientStore {
       const ticket = await session.api.requestWsTicket();
       if (this.disposed || !this.remoteSessions.has(envId)) return;
 
-      const ws = this.createWebSocket(session.api.wsUrl(ticket));
+      const ws = session.config.relay
+        ? createRelayWebSocket(session.config.relay, this.createWebSocket, { ticket })
+        : this.createWebSocket(session.api.wsUrl(ticket));
       session.ws = ws;
       session.wsAttempt = 0;
       session.status = "connected";

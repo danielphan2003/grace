@@ -206,6 +206,31 @@ describe("@grace/contracts", () => {
       expect(capabilities.kind).toBe("remote");
       expect(capabilities.features.acquisition).toBe(true);
       expect(capabilities.features.sonicRadio).toBe(false);
+      expect(capabilities.relay).toBeUndefined();
+
+      const relayedCapabilities = yield* decodeEnvironmentCapabilities({
+        environmentId: "env_relay",
+        name: "supercomputer (relayed)",
+        kind: "remote",
+        version: "0.1.0",
+        features: {
+          streaming: true,
+          transcode: true,
+          liveSync: true,
+          acquisition: true,
+          sonicRadio: false,
+          scan: true,
+          openSubsonic: true,
+        },
+        relay: {
+          relayUrl: "https://relay.c-137.me",
+          nodeId: "node_supercomputer",
+        },
+      });
+      expect(relayedCapabilities.relay).toEqual({
+        relayUrl: "https://relay.c-137.me",
+        nodeId: "node_supercomputer",
+      });
 
       const baseHelloPayload = {
         _tag: "Hello",

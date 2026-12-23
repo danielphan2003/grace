@@ -21,6 +21,8 @@ export interface EnvironmentSummary {
   readonly name: string;
   readonly kind: EnvironmentKind;
   readonly serverUrl?: string;
+  readonly isRelayed?: boolean;
+  readonly relayUrl?: string;
   readonly status: EnvironmentConnectionStatus;
   readonly capabilities: EnvironmentCapabilities;
   readonly trackCount: number;

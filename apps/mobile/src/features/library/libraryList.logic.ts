@@ -86,7 +86,7 @@ export function getFilterableEnvironments(
   environments: ReadonlyArray<EnvironmentSummary>,
 ): ReadonlyArray<EnvironmentSummary> {
   return environments.filter(
-    (env) => env.kind === "remote" || (env.id === LOCAL_ENVIRONMENT_ID && env.trackCount > 0),
+    (env) => env.kind !== "local" || (env.id === LOCAL_ENVIRONMENT_ID && env.trackCount > 0),
   );
 }
 

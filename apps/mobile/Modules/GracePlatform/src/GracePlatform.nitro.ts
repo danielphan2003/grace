@@ -39,6 +39,7 @@ export declare class GracePlatform extends HybridObject {
   exitApp(): void;
   openBrowser(url: string): void;
   getDeviceName(): string;
+  setRelayConfigs(json: string): void;
 
   pickLocalAudioFolder(): Promise<string>;
   listLocalAudioFolders(): string[];

@@ -42,6 +42,8 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.margelo.nitro.app.graceplatform.RelayE2eeInterceptor
+import com.margelo.nitro.app.graceplatform.RelayE2eeRegistry
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.Promise
 import com.margelo.nitro.core.callAndForget
@@ -66,6 +68,7 @@ class GracePlaybackService : MediaSessionService() {
 
   override fun onCreate() {
     super.onCreate()
+    RelayE2eeRegistry.ensureLoaded(applicationContext)
     GraceAudioController.initContext(applicationContext)
     val player = GraceAudioController.ensurePlayer(applicationContext)
     val notifIcon = resources.getIdentifier("ic_notification", "drawable", packageName)
@@ -226,8 +229,15 @@ object GraceAudioController {
   @Volatile private var stateListener: Callback<(state: GraceAudioState) -> Unit>? = null
   @Volatile private var remoteCommandListener: Callback<(command: String) -> Unit>? = null
 
-  private fun originKey(url: HttpUrl): String =
-    "${url.scheme.lowercase()}://${url.host.lowercase()}:${url.port}"
+  private fun originKey(url: HttpUrl): String {
+    val base = "${url.scheme.lowercase()}://${url.host.lowercase()}:${url.port}"
+    return if (url.host.equals(RelayE2eeRegistry.VIRTUAL_HOST, ignoreCase = true)) {
+      val nodeId = url.pathSegments.firstOrNull().orEmpty()
+      "$base/$nodeId"
+    } else {
+      base
+    }
+  }
 
   private fun registerAuthHeader(url: String, header: String) {
     if (url.isBlank() || header.isBlank() || isLocalUri(url)) return
@@ -243,11 +253,14 @@ object GraceAudioController {
     }
   }
 
-  internal val httpClient: OkHttpClient = OkHttpClient.Builder()
+  private val baseHttpClient: OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(12, TimeUnit.SECONDS)
     .readTimeout(25, TimeUnit.SECONDS)
     .pingInterval(20, TimeUnit.SECONDS)
     .retryOnConnectionFailure(true)
+    .build()
+
+  internal val httpClient: OkHttpClient = baseHttpClient.newBuilder()
     .addInterceptor { chain ->
       val original = chain.request()
       val header = authHeadersByOrigin[originKey(original.url)]
@@ -258,10 +271,12 @@ object GraceAudioController {
       }
       chain.proceed(req)
     }
+    .addInterceptor(RelayE2eeInterceptor(baseHttpClient) { requireAppContext() })
     .build()
 
   fun initContext(context: Context) {
     appContext = context.applicationContext
+    RelayE2eeRegistry.ensureLoaded(appContext)
   }
 
   internal fun attachSession(context: Context, session: MediaSession) {

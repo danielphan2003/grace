@@ -62,9 +62,24 @@ export function createNativeOfflineHost(): GraceOfflineHost {
 export function createNitroWebSocket(url: string) {
   const socket = new NitroWebSocket(url);
   const subscriptions: Array<{ remove: () => void }> = [];
+  let readyState = 0;
+  subscriptions.push(
+    socket.addOnOpenedListener(() => {
+      readyState = 1;
+    }),
+    socket.addOnClosedListener(() => {
+      readyState = 3;
+    }),
+    socket.addOnErrorListener(() => {
+      readyState = 3;
+    }),
+  );
   return {
+    get readyState(): number {
+      return readyState;
+    },
     addEventListener: (
-      type: "message" | "close" | "error",
+      type: "message" | "close" | "error" | "open",
       listener: (event: { readonly data?: unknown }) => void,
     ) => {
       if (type === "message") {
@@ -73,21 +88,40 @@ export function createNitroWebSocket(url: string) {
             listener({ data });
           }),
         );
+      } else if (type === "open") {
+        subscriptions.push(
+          socket.addOnOpenedListener(() => {
+            readyState = 1;
+            listener({});
+          }),
+        );
       } else if (type === "close") {
         subscriptions.push(
           socket.addOnClosedListener(() => {
+            readyState = 3;
             listener({});
           }),
         );
       } else {
         subscriptions.push(
           socket.addOnErrorListener(() => {
+            readyState = 3;
             listener({});
           }),
         );
       }
     },
+    send: (data: string | Uint8Array) => {
+      if (typeof data === "string") {
+        void socket.send(data).catch(() => {});
+        return;
+      }
+      const copy = new Uint8Array(data.byteLength);
+      copy.set(data);
+      void socket.send(copy.buffer).catch(() => {});
+    },
     close: () => {
+      readyState = 3;
       for (const sub of subscriptions) sub.remove();
       subscriptions.length = 0;
       socket.close();

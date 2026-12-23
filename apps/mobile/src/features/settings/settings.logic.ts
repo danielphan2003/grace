@@ -121,8 +121,41 @@ export function formatServerHost(serverUrl: string): string {
   }
 }
 
+export function isRemoteEnvironment(env: EnvironmentSummary): boolean {
+  return env.kind !== "local";
+}
+
+export function isDesktopEnvironment(env: EnvironmentSummary): boolean {
+  return (env.kind as string) === "desktop" || (env.capabilities.kind as string) === "desktop";
+}
+
+export function formatEnvironmentTags(env: EnvironmentSummary): ReadonlyArray<string> {
+  const tags: string[] = [];
+  if (isDesktopEnvironment(env)) {
+    tags.push("Desktop");
+  }
+  if (env.isRelayed) {
+    tags.push("E2EE Relay");
+  }
+  return tags;
+}
+
+export function formatEnvironmentTitle(env: EnvironmentSummary): string {
+  return env.isPrimary ? `${env.name} (Primary)` : env.name;
+}
+
+export function formatEnvironmentSubtitle(env: EnvironmentSummary): string {
+  const host = env.isRelayed
+    ? `Relay ${formatServerHost(env.relayUrl ?? env.serverUrl ?? "")}`
+    : formatServerHost(env.serverUrl ?? "");
+  const statusText = formatEnvironmentStatus(env.status, env.error);
+  const capText = formatCapabilitySummary(env.capabilities.features);
+  const trackSummary = `${env.trackCount} ${env.trackCount === 1 ? "song" : "songs"}`;
+  return `${host} · ${statusText} · ${trackSummary}\n${capText}`;
+}
+
 export function formatEnvironmentsSummary(environments: ReadonlyArray<EnvironmentSummary>): string {
-  const remotes = environments.filter((env) => env.kind === "remote");
+  const remotes = environments.filter(isRemoteEnvironment);
   const local = environments.find((env) => env.kind === "local");
   const hasLocal = (local?.trackCount ?? 0) > 0;
   if (remotes.length === 0) {

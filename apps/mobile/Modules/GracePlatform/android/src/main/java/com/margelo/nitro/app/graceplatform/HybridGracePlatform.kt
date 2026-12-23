@@ -35,17 +35,23 @@ import org.json.JSONObject
 
 class HybridGracePlatform : HybridGracePlatformSpec() {
   private val random = SecureRandom()
-  private val http = OkHttpClient.Builder()
+  private val baseHttp = OkHttpClient.Builder()
     .connectTimeout(15, TimeUnit.SECONDS)
     .readTimeout(20, TimeUnit.SECONDS)
+    .build()
+  private val http = baseHttp.newBuilder()
+    .addInterceptor(RelayE2eeInterceptor(baseHttp) { context() })
     .build()
   private val downloadExecutor = Executors.newFixedThreadPool(4) { runnable ->
     Thread(runnable, "grace-offline-dl").apply { isDaemon = true }
   }
-  private val downloadHttp = OkHttpClient.Builder()
+  private val baseDownloadHttp = OkHttpClient.Builder()
     .connectTimeout(15, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
     .callTimeout(180, TimeUnit.SECONDS)
+    .build()
+  private val downloadHttp = baseDownloadHttp.newBuilder()
+    .addInterceptor(RelayE2eeInterceptor(baseDownloadHttp) { context() })
     .build()
 
   private fun context(): Context =
@@ -437,6 +443,10 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
     val model = Build.MODEL?.trim().orEmpty()
     return if (model.startsWith(manufacturer, ignoreCase = true)) model else "$manufacturer $model".trim()
+  }
+
+  override fun setRelayConfigs(json: String) {
+    RelayE2eeRegistry.setConfigsJson(json)
   }
 
   override fun pickLocalAudioFolder(): Promise<String> {

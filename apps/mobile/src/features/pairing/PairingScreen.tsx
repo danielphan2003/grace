@@ -17,12 +17,14 @@ import { getBrandMarkLoader } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
+import { formatServerHost } from "../settings/settings.logic.ts";
 import {
   canSubmitPairingCode,
   canSubmitToken,
   formatPairingCountdown,
   formatPairingError,
   normalizeServerUrl,
+  parseGracePairingUri,
   validateServerUrl,
 } from "./pairing.logic.ts";
 
@@ -62,6 +64,9 @@ export function PairingScreen(props?: {
   const pollingRef = useRef(false);
 
   const normalizedServer = normalizeServerUrl(serverUrl);
+  const detectedUri =
+    parseGracePairingUri(pairingCode, normalizedServer || undefined) ??
+    parseGracePairingUri(serverUrl);
   const canPair = canSubmitPairingCode(serverUrl, pairingCode, busy);
   const canConnectToken = canSubmitToken(serverUrl, token, busy);
   const remainingMs = quickConnect ? Math.max(0, quickConnect.expiresAtMs - nowMs) : 0;
@@ -152,6 +157,57 @@ export function PairingScreen(props?: {
 
   const handleExchangeCode = async () => {
     dismissKeyboard();
+    const parsedUri =
+      parseGracePairingUri(pairingCode, normalizedServer || undefined) ??
+      parseGracePairingUri(serverUrl);
+    if (parsedUri) {
+      setBusy(true);
+      setError(null);
+      try {
+        const deviceName = gracePlatform().getDeviceName() || "Android";
+        if (parsedUri.token && !parsedUri.code) {
+          if (isAddMode || parsedUri.relay) {
+            await store.addEnvironment(
+              parsedUri.serverUrl,
+              parsedUri.token,
+              parsedUri.relay ? { relay: parsedUri.relay } : undefined,
+            );
+            triggerHaptic("confirm");
+            if (isAddMode) onComplete?.();
+          } else {
+            await store.connectWithToken(parsedUri.serverUrl, parsedUri.token);
+            triggerHaptic("confirm");
+          }
+          return;
+        }
+        const pairCode = parsedUri.code ?? "";
+        if (isAddMode || parsedUri.relay) {
+          await store.addEnvironmentWithPairCode(
+            parsedUri.serverUrl,
+            pairCode,
+            deviceName,
+            parsedUri.relay,
+          );
+          triggerHaptic("confirm");
+          if (isAddMode) onComplete?.();
+        } else {
+          await store.pairWithCode(
+            parsedUri.serverUrl,
+            pairCode,
+            deviceName,
+            parsedUri.state ? { state: parsedUri.state } : undefined,
+          );
+          triggerHaptic("confirm");
+        }
+      } catch (err) {
+        triggerHaptic("reject");
+        setError(formatPairingError(err, "Pairing failed. Check the pairing link and try again."));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
     const urlError = validateServerUrl(serverUrl);
     const cleanCode = pairingCode.trim();
     if (urlError) {
@@ -333,17 +389,24 @@ export function PairingScreen(props?: {
               setPairingCode(change.text);
               if (error) setError(null);
             }}
-            placeholder="ABCD-1234"
+            placeholder="ABCD-1234 or pairing link"
             layout={{ height: 48, paddingHorizontal: 14 }}
             style={{
               background: theme.surfaceContainerLowest,
               cornerRadius: 16,
             }}
           />
+          {detectedUri ? (
+            <Text fontSize={13} color={theme.primary} numberOfLines={0}>
+              {detectedUri.relay
+                ? `E2EE Relay pairing link detected (${formatServerHost(detectedUri.relay.relayUrl)})`
+                : `Pairing link detected (${formatServerHost(detectedUri.serverUrl)})`}
+            </Text>
+          ) : null}
           <M3Button
             variant="tonal"
-            label="Pair with code"
-            icon="key"
+            label={detectedUri?.relay ? "Pair via E2EE Relay" : "Pair with code"}
+            icon={detectedUri?.relay ? "public" : "key"}
             enabled={canPair}
             onPress={() => void handleExchangeCode()}
           />

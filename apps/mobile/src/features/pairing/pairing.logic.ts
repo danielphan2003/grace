@@ -1,8 +1,138 @@
+import {
+  buildRelayVirtualServerUrl,
+  parseRelayPairingParams,
+  type RelayConfig,
+} from "@grace/client-runtime";
+
+export interface ParsedGracePairingUri {
+  readonly serverUrl: string;
+  readonly code?: string;
+  readonly token?: string;
+  readonly state?: string;
+  readonly relay?: RelayConfig;
+}
+
+function parseQueryParams(queryString: string): ReadonlyMap<string, string> {
+  const map = new Map<string, string>();
+  const trimmed = queryString.replace(/^[?#]/u, "").trim();
+  if (!trimmed) return map;
+  for (const part of trimmed.split("&")) {
+    if (!part) continue;
+    const eqIdx = part.indexOf("=");
+    const rawKey = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+    const rawVal = eqIdx >= 0 ? part.slice(eqIdx + 1) : "";
+    try {
+      const key = decodeURIComponent(rawKey.replace(/\+/gu, " ")).trim();
+      const val = decodeURIComponent(rawVal.replace(/\+/gu, " "));
+      if (key) map.set(key, val);
+    } catch {
+      // Ignore malformed percent-encoding.
+    }
+  }
+  return map;
+}
+
+function resolveRelayFromParams(params: ReadonlyMap<string, string>): {
+  readonly ok: boolean;
+  readonly relay?: RelayConfig;
+} {
+  const hasAnyRelayParam = params.has("relay") || params.has("node") || params.has("e2ee");
+  if (!hasAnyRelayParam) {
+    return { ok: true };
+  }
+  const relay = parseRelayPairingParams({
+    get: (name) => params.get(name) ?? null,
+  });
+  if (!relay) {
+    return { ok: false };
+  }
+  return { ok: true, relay };
+}
+
 export function normalizeServerUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/u, "");
   if (!trimmed) return "";
   if (/^https?:\/\//iu.test(trimmed)) return trimmed;
   return `https://${trimmed}`;
+}
+
+export function parseGracePairingUri(
+  raw: string,
+  fallbackServerUrl?: string,
+): ParsedGracePairingUri | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const customMatch = /^grace:\/\/([^/?#]+)(.*)$/iu.exec(trimmed);
+  if (customMatch) {
+    const host = customMatch[1]!.toLowerCase();
+    if (host !== "pair" && host !== "auth") return null;
+    const rest = customMatch[2] ?? "";
+    const hashIdx = rest.indexOf("#");
+    const withoutHash = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
+    const queryIdx = withoutHash.indexOf("?");
+    const queryPart = queryIdx >= 0 ? withoutHash.slice(queryIdx + 1) : "";
+    const params = parseQueryParams(queryPart);
+
+    const code = params.get("code")?.trim() || undefined;
+    const token = params.get("token")?.trim() || undefined;
+    const state = params.get("state")?.trim() || undefined;
+    if (!code && !token) return null;
+
+    const relayResult = resolveRelayFromParams(params);
+    if (!relayResult.ok) return null;
+
+    const rawServer = params.get("server")?.trim() ?? "";
+    const serverUrl = rawServer
+      ? normalizeServerUrl(rawServer)
+      : relayResult.relay
+        ? buildRelayVirtualServerUrl(relayResult.relay.nodeId)
+        : fallbackServerUrl
+          ? normalizeServerUrl(fallbackServerUrl)
+          : "";
+    if (!serverUrl) return null;
+
+    return {
+      serverUrl,
+      ...(code ? { code } : {}),
+      ...(token ? { token } : {}),
+      ...(state ? { state } : {}),
+      ...(relayResult.relay ? { relay: relayResult.relay } : {}),
+    };
+  }
+
+  const httpMatch = /^(https?:\/\/[^/?#]+)(?:[/?#](.*))?$/iu.exec(trimmed);
+  if (httpMatch) {
+    const origin = normalizeServerUrl(httpMatch[1]!);
+    const hashIdx = trimmed.indexOf("#");
+    if (hashIdx < 0) return null;
+    const hashPart = trimmed.slice(hashIdx + 1);
+    const hashParams = parseQueryParams(hashPart);
+    const code = hashParams.get("pair")?.trim() || hashParams.get("code")?.trim() || undefined;
+    const token = hashParams.get("token")?.trim() || undefined;
+    const state = hashParams.get("state")?.trim() || undefined;
+    if (!hashParams.has("pair") || (!code && !token)) return null;
+
+    const relayResult = resolveRelayFromParams(hashParams);
+    if (!relayResult.ok) return null;
+
+    const rawServer = hashParams.get("server")?.trim() ?? "";
+    const serverUrl = rawServer
+      ? normalizeServerUrl(rawServer)
+      : relayResult.relay
+        ? buildRelayVirtualServerUrl(relayResult.relay.nodeId)
+        : origin;
+
+    return {
+      serverUrl,
+      ...(code ? { code } : {}),
+      ...(token ? { token } : {}),
+      ...(state ? { state } : {}),
+      ...(relayResult.relay ? { relay: relayResult.relay } : {}),
+    };
+  }
+
+  return null;
 }
 
 export function validateServerUrl(raw: string): string | null {
@@ -92,7 +222,12 @@ export function formatPairingCountdown(remainingMs: number): string {
 }
 
 export function canSubmitPairingCode(serverUrl: string, code: string, busy: boolean): boolean {
-  return !busy && normalizeServerUrl(serverUrl).length > 0 && code.trim().length > 0;
+  if (busy) return false;
+  const fallback = normalizeServerUrl(serverUrl) || undefined;
+  if (parseGracePairingUri(code, fallback) !== null || parseGracePairingUri(serverUrl) !== null) {
+    return true;
+  }
+  return normalizeServerUrl(serverUrl).length > 0 && code.trim().length > 0;
 }
 
 export function canSubmitToken(serverUrl: string, token: string, busy: boolean): boolean {

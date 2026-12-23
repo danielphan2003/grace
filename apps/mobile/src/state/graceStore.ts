@@ -12,11 +12,13 @@ import {
   type GraceClientSnapshot,
   type GraceHttpResponse,
   type PlaybackClockSnapshot,
+  type RelayConfig,
   type SeekbarStylePref,
 } from "@grace/client-runtime";
 import type { AudioCodec, Track, TrackId } from "@grace/contracts";
 import type { ClockSubscriberDemand } from "@grace/domain";
 import type { ImageLoader } from "nitro-ui-renderer/hybrids";
+import { parseGracePairingUri } from "../features/pairing/pairing.logic.ts";
 import { platformFetch } from "../platform/globals.ts";
 import {
   createNativeAudioHost,
@@ -26,6 +28,7 @@ import {
   graceAudio,
   gracePlatform,
 } from "../platform/native.ts";
+import { setNativeRelayFetchConfigs } from "../platform/relayFetch.ts";
 import { coverArtHue, DEFAULT_GRACE_HUE } from "../ui/materialYou.logic.ts";
 import { useBlurredCoverLoader } from "../ui/RemoteImage.tsx";
 import type { GraceAppearancePref } from "../ui/theme.ts";
@@ -610,6 +613,7 @@ export function getGraceStore(): GraceClientStore {
         status: response.status,
         json: () => response.json(),
         text: () => response.text(),
+        arrayBuffer: () => response.arrayBuffer(),
       };
     },
     createWebSocket: createNitroWebSocket,
@@ -618,6 +622,20 @@ export function getGraceStore(): GraceClientStore {
   // Publish singleton before subscribing or triggering syncAll() so re-entrant
   // callers (such as offline policy reconciliation) never recurse into construction.
   storeInstance = store;
+
+  let lastSyncedRelayJson = "";
+  const syncNativeRelayConfigs = () => {
+    const relayConfigs: Array<RelayConfig> = [];
+    for (const env of store.getLinkedEnvironments()) {
+      if (env.relay) relayConfigs.push(env.relay);
+    }
+    const json = JSON.stringify(relayConfigs);
+    if (json === lastSyncedRelayJson) return;
+    lastSyncedRelayJson = json;
+    setNativeRelayFetchConfigs(relayConfigs);
+    gracePlatform().setRelayConfigs(json);
+  };
+  syncNativeRelayConfigs();
 
   // Apply saved playback speed, audio focus preference, and native appearance mode on startup.
   graceAudio().setPlaybackSpeed(readStoredSpeed());
@@ -659,6 +677,7 @@ export function getGraceStore(): GraceClientStore {
   syncArtworkHueFromSnapshot();
 
   store.subscribe(() => {
+    syncNativeRelayConfigs();
     const snap = store.getSnapshot();
     if (sleepMinutesState < 0 && sleepEndOfTrackId !== null) {
       const activeId = snap.currentTrack?.id ?? null;
@@ -717,31 +736,36 @@ export function getGraceStore(): GraceClientStore {
     syncArtworkHueFromSnapshot();
   });
 
-  // Handle grace://pair and grace://auth/callback deep links from Android intents.
+  // Handle grace://pair, grace://auth/callback, and web #pair= links from Android intents.
   gracePlatform().setOpenUrlListener((url) => {
-    const codeMatch = /[?&]code=([^&]+)/u.exec(url);
-    const tokenMatch = /[?&]token=([^&]+)/u.exec(url);
-    const serverMatch = /[?&]server=([^&]+)/u.exec(url);
-    const stateMatch = /[?&]state=([^&]+)/u.exec(url);
-    const server = serverMatch?.[1]
-      ? decodeURIComponent(serverMatch[1])
-      : store.getSnapshot().serverUrl;
-    if (tokenMatch?.[1]) {
-      const token = decodeURIComponent(tokenMatch[1]);
-      void store.connectWithToken(server, token).catch(() => {});
+    const parsed = parseGracePairingUri(url, store.getSnapshot().serverUrl);
+    if (!parsed) return;
+    if (parsed.token) {
+      if (parsed.relay) {
+        void store
+          .addEnvironment(parsed.serverUrl, parsed.token, { relay: parsed.relay })
+          .catch(() => {});
+      } else {
+        void store.connectWithToken(parsed.serverUrl, parsed.token).catch(() => {});
+      }
       return;
     }
-    if (codeMatch?.[1]) {
-      const code = decodeURIComponent(codeMatch[1]);
-      const state = stateMatch?.[1] ? decodeURIComponent(stateMatch[1]) : undefined;
-      void store
-        .pairWithCode(
-          server,
-          code,
-          gracePlatform().getDeviceName() || "Android",
-          state ? { state } : undefined,
-        )
-        .catch(() => {});
+    if (parsed.code) {
+      const deviceName = gracePlatform().getDeviceName() || "Android";
+      if (parsed.relay || store.getSnapshot().connected) {
+        void store
+          .addEnvironmentWithPairCode(parsed.serverUrl, parsed.code, deviceName, parsed.relay)
+          .catch(() => {});
+      } else {
+        void store
+          .pairWithCode(
+            parsed.serverUrl,
+            parsed.code,
+            deviceName,
+            parsed.state ? { state: parsed.state } : undefined,
+          )
+          .catch(() => {});
+      }
     }
   });
 

@@ -13,12 +13,17 @@ import {
   describeShuffleTier,
   filterSettingsEntries,
   formatCapabilitySummary,
-  formatEnvironmentsSummary,
   formatEnvironmentStatus,
+  formatEnvironmentSubtitle,
+  formatEnvironmentTags,
+  formatEnvironmentTitle,
+  formatEnvironmentsSummary,
   formatLocalFolderLabel,
   formatServerHost,
   formatSleepSummary,
   formatSpeedLabel,
+  isDesktopEnvironment,
+  isRemoteEnvironment,
   moveTierRule,
   removeTierRule,
   SEEKBAR_STYLE_OPTIONS,
@@ -346,5 +351,47 @@ describe("settings.logic", () => {
         "content://com.android.externalstorage.documents/tree/ABCD-1234%3AAudio",
       ),
     ).toBe("ABCD-1234/Audio");
+  });
+
+  it("identifies desktop nodes and formats relayed environment details", () => {
+    const desktopRelayed: EnvironmentSummary = {
+      id: "node-mac",
+      name: "Daniel's Mac",
+      kind: "desktop" as EnvironmentSummary["kind"],
+      serverUrl: "https://grace-relay.local/mac-1",
+      isRelayed: true,
+      relayUrl: "https://relay.c-137.me",
+      status: "connected",
+      capabilities: defaultRemoteCapabilities("node-mac", "Daniel's Mac"),
+      trackCount: 15,
+      isPrimary: true,
+      error: null,
+    };
+    const remoteRelayed: EnvironmentSummary = {
+      id: "node-home",
+      name: "Home",
+      kind: "remote",
+      serverUrl: "https://grace-relay.local/home-1",
+      isRelayed: true,
+      relayUrl: "https://relay.c-137.me",
+      status: "connected",
+      capabilities: {
+        ...defaultRemoteCapabilities("node-home", "Home"),
+        kind: "desktop" as EnvironmentSummary["kind"],
+      },
+      trackCount: 1,
+      isPrimary: false,
+      error: null,
+    };
+
+    expect(isRemoteEnvironment(desktopRelayed)).toBe(true);
+    expect(isDesktopEnvironment(desktopRelayed)).toBe(true);
+    expect(isDesktopEnvironment(remoteRelayed)).toBe(true);
+    expect(formatEnvironmentTags(desktopRelayed)).toEqual(["Desktop", "E2EE Relay"]);
+    expect(formatEnvironmentTitle(desktopRelayed)).toBe("Daniel's Mac (Primary)");
+    expect(formatEnvironmentSubtitle(desktopRelayed)).toBe(
+      "Relay relay.c-137.me · Connected · 15 songs\nStreaming · On Demand · Radio · Scan",
+    );
+    expect(formatEnvironmentsSummary([desktopRelayed])).toBe("Daniel's Mac");
   });
 });

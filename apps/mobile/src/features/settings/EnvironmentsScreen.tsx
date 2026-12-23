@@ -24,10 +24,11 @@ import {
 } from "../../ui/uikit.ts";
 import { requestPairingCode } from "./PairDeviceSheet.tsx";
 import {
-  formatCapabilitySummary,
-  formatEnvironmentStatus,
+  formatEnvironmentSubtitle,
+  formatEnvironmentTags,
+  formatEnvironmentTitle,
   formatLocalFolderLabel,
-  formatServerHost,
+  isRemoteEnvironment,
 } from "./settings.logic.ts";
 
 export function EnvironmentsScreen(props: { readonly navigation: RootNavigationProp }) {
@@ -43,7 +44,7 @@ export function EnvironmentsScreen(props: { readonly navigation: RootNavigationP
   const [renamingEnvId, setRenamingEnvId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
 
-  const remoteEnvironments = state.environments.filter((env) => env.kind === "remote");
+  const remoteEnvironments = state.environments.filter(isRemoteEnvironment);
 
   const handleAddLocalFolder = async () => {
     if (scanningLocal) return;
@@ -206,12 +207,9 @@ export function EnvironmentsScreen(props: { readonly navigation: RootNavigationP
           </View>
         ) : (
           remoteEnvironments.map((env) => {
-            const host = formatServerHost(env.serverUrl ?? "");
-            const statusText = formatEnvironmentStatus(env.status, env.error);
-            const capText = formatCapabilitySummary(env.capabilities.features);
-            const trackSummary = `${env.trackCount} ${env.trackCount === 1 ? "song" : "songs"}`;
-            const titleText = env.isPrimary ? `${env.name} (Primary)` : env.name;
-            const subtitleText = `${host} · ${statusText} · ${trackSummary}\n${capText}`;
+            const titleText = formatEnvironmentTitle(env);
+            const subtitleText = formatEnvironmentSubtitle(env);
+            const tags = formatEnvironmentTags(env);
 
             const menuActions: ReadonlyArray<NativeMenuAction> = [
               { id: "sync", title: "Sync now", icon: "sync" },
@@ -258,7 +256,7 @@ export function EnvironmentsScreen(props: { readonly navigation: RootNavigationP
             return (
               <View key={env.id}>
                 <GroupedRow
-                  icon="dns"
+                  icon={env.isRelayed ? "public" : "dns"}
                   title={titleText}
                   subtitle={subtitleText}
                   tint={env.status === "error" ? theme.danger : undefined}
@@ -282,6 +280,44 @@ export function EnvironmentsScreen(props: { readonly navigation: RootNavigationP
                     </ContextMenu>
                   }
                 />
+                {tags.length > 0 ? (
+                  <View
+                    layout={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      gap: 6,
+                      paddingLeft: 52,
+                      paddingRight: 16,
+                      paddingBottom: 12,
+                    }}
+                  >
+                    {tags.map((tag) => {
+                      const isRelayTag = tag === "E2EE Relay";
+                      return (
+                        <View
+                          key={tag}
+                          layout={{ paddingHorizontal: 10, paddingVertical: 4 }}
+                          style={{
+                            background: isRelayTag
+                              ? theme.primaryContainer
+                              : theme.secondaryContainer,
+                            cornerRadius: 999,
+                          }}
+                        >
+                          <Text
+                            fontSize={12}
+                            fontWeight="medium"
+                            color={
+                              isRelayTag ? theme.onPrimaryContainer : theme.onSecondaryContainer
+                            }
+                          >
+                            {tag}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </View>
+                ) : null}
                 {renamingEnvId === env.id ? (
                   <View layout={{ paddingHorizontal: 16, paddingBottom: 14, gap: 10 }}>
                     <TextInput

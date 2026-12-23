@@ -5,8 +5,11 @@ import {
   formatPairingCountdown,
   formatPairingError,
   normalizeServerUrl,
+  parseGracePairingUri,
   validateServerUrl,
 } from "./pairing.logic.ts";
+
+const TEST_KEY_32 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 describe("pairing.logic", () => {
   it("normalizes server URLs consistently", () => {
@@ -49,5 +52,69 @@ describe("pairing.logic", () => {
     expect(canSubmitPairingCode("https://grace.c-137.me", "ABCD", false)).toBe(true);
     expect(canSubmitPairingCode("https://grace.c-137.me", "ABCD", true)).toBe(false);
     expect(canSubmitToken("https://grace.c-137.me", "tok", false)).toBe(true);
+  });
+
+  it("parses direct and E2EE relayed pairing URIs", () => {
+    expect(
+      parseGracePairingUri(
+        "grace://pair?server=https%3A%2F%2Fgrace.c-137.me&code=ABCD-1234&state=s1",
+      ),
+    ).toEqual({
+      serverUrl: "https://grace.c-137.me",
+      code: "ABCD-1234",
+      state: "s1",
+    });
+
+    expect(
+      parseGracePairingUri(
+        `grace://pair?code=REL-1&relay=https%3A%2F%2Frelay.c-137.me%2F&node=mac-studio&e2ee=${TEST_KEY_32}`,
+      ),
+    ).toEqual({
+      serverUrl: "https://grace-relay.local/mac-studio",
+      code: "REL-1",
+      relay: {
+        relayUrl: "https://relay.c-137.me",
+        nodeId: "mac-studio",
+        e2eeKey: TEST_KEY_32,
+      },
+    });
+
+    expect(
+      parseGracePairingUri(
+        `https://grace.c-137.me/#pair=WEB-2&relay=https%3A%2F%2Frelay.c-137.me&node=desktop-1&e2ee=${TEST_KEY_32}`,
+      ),
+    ).toEqual({
+      serverUrl: "https://grace-relay.local/desktop-1",
+      code: "WEB-2",
+      relay: {
+        relayUrl: "https://relay.c-137.me",
+        nodeId: "desktop-1",
+        e2eeKey: TEST_KEY_32,
+      },
+    });
+
+    expect(parseGracePairingUri("https://grace.c-137.me/#pair=WEB-1")).toEqual({
+      serverUrl: "https://grace.c-137.me",
+      code: "WEB-1",
+    });
+
+    expect(
+      parseGracePairingUri("grace://auth/callback?server=https%3A%2F%2Fgrace.c-137.me&token=grc_1"),
+    ).toEqual({
+      serverUrl: "https://grace.c-137.me",
+      token: "grc_1",
+    });
+
+    expect(parseGracePairingUri("https://grace.c-137.me")).toBeNull();
+    expect(
+      parseGracePairingUri("grace://pair?code=BAD-1&relay=https%3A%2F%2Frelay.c-137.me&node=n1"),
+    ).toBeNull();
+    expect(
+      canSubmitPairingCode(
+        "",
+        `grace://pair?code=REL-1&relay=https%3A%2F%2Frelay.c-137.me&node=mac&e2ee=${TEST_KEY_32}`,
+        false,
+      ),
+    ).toBe(true);
   });
 });

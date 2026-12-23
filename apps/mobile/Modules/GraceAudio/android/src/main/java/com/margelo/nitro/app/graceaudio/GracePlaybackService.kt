@@ -48,6 +48,7 @@ import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.renderer.AndroidHost
 import java.io.File
 import java.io.InterruptedIOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
@@ -55,6 +56,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 import kotlin.math.pow
 import okhttp3.CacheControl
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 
 @OptIn(UnstableApi::class)
@@ -212,7 +215,7 @@ object GraceAudioController {
   private var stallRecoveryCount: Int = 0
   private var bufferingSinceUptimeMs: Long = 0L
 
-  @Volatile private var authHeader: String = ""
+  private val authHeadersByOrigin = ConcurrentHashMap<String, String>()
   @Volatile private var replayGainMode: String = "track"
   @Volatile private var repeatMode: Int = Player.REPEAT_MODE_OFF
   @Volatile private var playbackSpeed: Float = 1.0f
@@ -223,15 +226,32 @@ object GraceAudioController {
   @Volatile private var stateListener: Callback<(state: GraceAudioState) -> Unit>? = null
   @Volatile private var remoteCommandListener: Callback<(command: String) -> Unit>? = null
 
+  private fun originKey(url: HttpUrl): String =
+    "${url.scheme.lowercase()}://${url.host.lowercase()}:${url.port}"
+
+  private fun registerAuthHeader(url: String, header: String) {
+    if (url.isBlank() || header.isBlank() || isLocalUri(url)) return
+    val parsed = url.toHttpUrlOrNull() ?: return
+    authHeadersByOrigin[originKey(parsed)] = header
+  }
+
+  private fun registerTrackAuthHeaders(tracks: List<GraceAudioTrack>) {
+    for (track in tracks) {
+      if (track.authHeader.isBlank()) continue
+      registerAuthHeader(track.streamUrl, track.authHeader)
+      registerAuthHeader(track.coverUrl, track.authHeader)
+    }
+  }
+
   internal val httpClient: OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(12, TimeUnit.SECONDS)
     .readTimeout(25, TimeUnit.SECONDS)
     .pingInterval(20, TimeUnit.SECONDS)
     .retryOnConnectionFailure(true)
     .addInterceptor { chain ->
-      val header = authHeader
       val original = chain.request()
-      val req = if (header.isNotBlank() && original.header("Authorization") == null) {
+      val header = authHeadersByOrigin[originKey(original.url)]
+      val req = if (!header.isNullOrBlank() && original.header("Authorization") == null) {
         original.newBuilder().header("Authorization", header).build()
       } else {
         original
@@ -840,8 +860,7 @@ object GraceAudioController {
       }
       val p = ensurePlayer(ctx)
       val nextTracks = tracks.toList()
-      val nextAuth = nextTracks.firstOrNull { it.authHeader.isNotBlank() }?.authHeader
-      if (nextAuth != null) authHeader = nextAuth
+      registerTrackAuthHeaders(nextTracks)
       lastError = ""
 
       if (nextTracks.isEmpty()) {
@@ -883,7 +902,7 @@ object GraceAudioController {
       val ctx = requireAppContext() ?: return@post
       val p = ensurePlayer(ctx)
       val nextTracks = tracks.toList()
-      nextTracks.firstOrNull { it.authHeader.isNotBlank() }?.let { authHeader = it.authHeader }
+      registerTrackAuthHeaders(nextTracks)
 
       val activeIdx = p.currentMediaItemIndex
       val activeId = p.currentMediaItem?.mediaId
@@ -1178,13 +1197,13 @@ object GraceAudioController {
   }
 
   fun clearAuth() {
-    authHeader = ""
+    authHeadersByOrigin.clear()
     cancelPendingPrewarms()
   }
 
   fun prewarmUrl(url: String, header: String) {
     if (url.isBlank() || isLocalUri(url)) return
-    if (header.isNotBlank()) authHeader = header
+    registerAuthHeader(url, header)
     val ctx = requireAppContext() ?: return
     synchronized(prewarmLock) {
       if (!prewarmQueue.contains(url)) {

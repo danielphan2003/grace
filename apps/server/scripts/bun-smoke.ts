@@ -5,7 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeProcess from "node:process";
 
-const binaryPath = NodePath.resolve(import.meta.dirname, "../dist/grace-server");
+const binaryPath = NodePath.resolve(import.meta.dirname, "../dist/grace");
 if (!NodeFS.existsSync(binaryPath)) {
   console.error(`Missing compiled binary at ${binaryPath}. Run pnpm build:server first.`);
   NodeProcess.exit(1);
@@ -59,7 +59,7 @@ try {
   }
 
   if (healthJson === undefined) {
-    throw new Error("Compiled grace-server did not answer /api/health within 10s");
+    throw new Error("Compiled grace did not answer /api/health within 10s");
   }
   if (healthJson.runtime !== "bun") {
     throw new Error(`Expected runtime "bun", got ${String(healthJson.runtime)}`);

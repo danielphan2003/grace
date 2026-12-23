@@ -1,6 +1,6 @@
 # Grace
 
-Grace is Daniel's self-hosted music platform (`projects/grace/` inside `factory`, package scope `@grace/*`, Android ID `me.c137.grace`, server binary `grace-server`).
+Grace is Daniel's self-hosted music platform (`projects/grace/` inside `factory`, package scope `@grace/*`, Android ID `me.c137.grace`, CLI/server binary `grace`).
 
 ## Architecture
 
@@ -15,9 +15,9 @@ Grace is Daniel's self-hosted music platform (`projects/grace/` inside `factory`
 
 - `pnpm check` runs format check, lint, `knip`, typecheck across all workspaces, and unit tests.
 - `pnpm check:changed` runs format, lint, affected typechecks, and related tests for files changed against `rad/main` (or a ref passed as an argument).
-- `pnpm build:server` compiles the standalone Bun AOT binary to `apps/server/dist/grace-server`.
+- `pnpm build:server` compiles the standalone Bun AOT binary to `apps/server/dist/grace`.
 - `pnpm test:bun-smoke` verifies the compiled Bun AOT binary boots, enables WAL + incremental auto_vacuum + FTS5, and answers `/api/health` and `/api/stats`.
-- `pnpm test:e2e` runs the real-app Playwright vertical slice against the compiled `grace-server` binary and built `apps/web/dist` PWA.
+- `pnpm test:e2e` runs the real-app Playwright vertical slice against the compiled `grace` binary and built `apps/web/dist` PWA.
 - `pnpm build:android` (or `pnpm --filter @grace/mobile android:apk`) runs `nitro-ui prepare` and builds the `arm64-v8a` release APK with Gradle (JDK 21); set `GRACE_ANDROID_ABI=x86_64` for emulator QA. The local debug signature is replaced by the patchbay signer for distribution.
 - `pnpm visual web [screen]` runs deterministic web layout snapshot tests and stitches Light/Dark desktop/mobile contact sheets under `.visual/` (gitignored). Requires Python 3 with Pillow and DejaVu Sans, plus Chromium and ffmpeg.
 

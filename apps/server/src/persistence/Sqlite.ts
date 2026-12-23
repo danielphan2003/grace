@@ -89,7 +89,7 @@ const damagedDatabaseError = (dbPath: string, cause: SqlError.SqlError) =>
     reason: new SqlError.UnknownError({
       cause,
       operation: "open",
-      message: `The Grace database at ${dbPath} is damaged or is not a SQLite database, so grace-server cannot start. Stop grace-server, move that file and any -wal and -shm files beside it out of the folder or restore from backup, then start again.`,
+      message: `The Grace database at ${dbPath} is damaged or is not a SQLite database, so grace cannot start. Stop grace, move that file and any -wal and -shm files beside it out of the folder or restore from backup, then start again.`,
     }),
   });
 
@@ -213,7 +213,7 @@ export const makeLayer = (
 
       const spanAttributes = {
         "db.name": isFile ? path.basename(options.filename) : ":memory:",
-        "service.name": "grace-server",
+        "service.name": "grace",
       };
 
       const writer = yield* driver

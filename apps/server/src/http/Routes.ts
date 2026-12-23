@@ -814,7 +814,7 @@ const apiRoutes = Effect.gen(function* () {
       request,
       HealthResponse.make({
         status: "ok",
-        service: "grace-server",
+        service: "grace",
         version: config.version,
         runtime: runtimeKind(),
         sqliteWal: dbStatus.sqliteWal,

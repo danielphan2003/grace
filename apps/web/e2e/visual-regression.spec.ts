@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalFetch:off -- Playwright E2E visual and accessibility regression assertions against grace-server.
+// @effect-diagnostics nodeBuiltinImport:off globalFetch:off -- Playwright E2E visual and accessibility regression assertions against grace.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
@@ -10,7 +10,7 @@ import { chromium, type Browser } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 
 const graceDir = NodePath.resolve(import.meta.dirname, "../../..");
-const serverBin = NodePath.join(graceDir, "apps/server/dist/grace-server");
+const serverBin = NodePath.join(graceDir, "apps/server/dist/grace");
 const webDistDir = NodePath.join(graceDir, "apps/web/dist");
 const fixturesDir = NodePath.join(graceDir, "fixtures/tracks");
 
@@ -52,7 +52,7 @@ const artifactsReady =
   NodeFS.existsSync(serverBin) && NodeFS.existsSync(NodePath.join(webDistDir, "index.html"));
 
 describe.skipIf(!artifactsReady)(
-  "Web visual and accessibility regressions (skipIf: requires built grace-server and apps/web/dist)",
+  "Web visual and accessibility regressions (skipIf: requires built grace and apps/web/dist)",
   () => {
     let tempDir = "";
     let origin = "";
@@ -94,7 +94,7 @@ describe.skipIf(!artifactsReady)(
           }
         });
         serverChild!.once("exit", (code) => {
-          reject(new Error(`grace-server exited early (${String(code)}): ${output}`));
+          reject(new Error(`grace exited early (${String(code)}): ${output}`));
         });
         serverChild!.once("error", reject);
       });

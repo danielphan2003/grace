@@ -9,7 +9,7 @@ import * as NodeProcess from "node:process";
 import { chromium } from "playwright-core";
 
 const graceDir = NodePath.resolve(import.meta.dirname, "..");
-const serverBin = NodePath.join(graceDir, "apps/server/dist/grace-server");
+const serverBin = NodePath.join(graceDir, "apps/server/dist/grace");
 const webDistDir = NodePath.join(graceDir, "apps/web/dist");
 const fixturesDir = NodePath.join(graceDir, "fixtures/tracks");
 
@@ -92,7 +92,7 @@ const waitForServer = async () => {
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  throw new Error(`grace-server did not become healthy.\n${serverLogs}`);
+  throw new Error(`grace did not become healthy.\n${serverLogs}`);
 };
 
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
@@ -202,7 +202,7 @@ try {
     throw new Error(`Uncaught page errors: ${consoleErrors.join("; ")}`);
   }
 
-  console.log("Real-app Playwright E2E vertical slice passed on compiled grace-server.");
+  console.log("Real-app Playwright E2E vertical slice passed on compiled grace.");
 } finally {
   if (browser !== undefined) await browser.close();
   child.kill();

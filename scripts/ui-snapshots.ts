@@ -9,7 +9,7 @@ import * as NodeProcess from "node:process";
 import { chromium, type Page } from "playwright-core";
 
 const graceDir = NodePath.resolve(import.meta.dirname, "..");
-const serverBin = NodePath.join(graceDir, "apps/server/dist/grace-server");
+const serverBin = NodePath.join(graceDir, "apps/server/dist/grace");
 const webDistDir = NodePath.join(graceDir, "apps/web/dist");
 const fixturesDir = NodePath.join(graceDir, "fixtures/tracks");
 
@@ -729,7 +729,7 @@ const waitForServer = async () => {
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  throw new Error(`grace-server did not start.\n${serverLogs}`);
+  throw new Error(`grace did not start.\n${serverLogs}`);
 };
 
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;

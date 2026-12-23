@@ -41,7 +41,7 @@ describe("@grace/contracts", () => {
 
       const health = yield* decodeHealthResponse({
         status: "ok",
-        service: "grace-server",
+        service: "grace",
         version: "0.1.0",
         runtime: "bun",
         sqliteWal: true,

@@ -3656,7 +3656,7 @@ describe("@grace/server", () => {
                 Layer.provideMerge(BunServices.layer),
               );
 
-              // 1) `grace-server pair` issues a 6-char code redeemable via /api/auth/mobile-exchange.
+              // 1) `grace pair` issues a 6-char code redeemable via /api/auth/mobile-exchange.
               const pairCmd = Cli.parseCliArgs(["pair", "--user", "danie", "--role", "admin"]);
               expect(pairCmd._tag).toBe("Pair");
               if (pairCmd._tag !== "Pair") throw new Error("Expected Pair command");
@@ -3677,7 +3677,7 @@ describe("@grace/server", () => {
               };
               expect(exchangedBody.token.startsWith("grc_")).toBe(true);
 
-              // 2) `grace-server approve <CODE>` approves a pending device-code challenge.
+              // 2) `grace approve <CODE>` approves a pending device-code challenge.
               const challengeRes = yield* Effect.promise(() =>
                 webHandler.handler(
                   new Request("http://grace.local/api/auth/device-code", {
@@ -3708,7 +3708,7 @@ describe("@grace/server", () => {
               );
               expect(pollBody.status).toBe("approved");
 
-              // 3) `grace-server token create` mints a working grc_* Bearer token.
+              // 3) `grace token create` mints a working grc_* Bearer token.
               const tokenCmd = Cli.parseCliArgs([
                 "token",
                 "create",

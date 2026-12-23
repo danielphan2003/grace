@@ -17,7 +17,7 @@ import * as HttpConditional from "./HttpConditional.ts";
 import * as Routes from "./Routes.ts";
 
 const SUBSONIC_VERSION = "1.16.1";
-const SERVER_NAME = "grace-server";
+const SERVER_NAME = "grace";
 const SERVER_VERSION = "0.1.0";
 const COVER_CACHE_CONTROL = "private, max-age=31536000, immutable";
 const COVER_FALLBACK_CACHE_CONTROL = "private, max-age=60";

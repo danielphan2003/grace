@@ -211,7 +211,7 @@ export interface ScanSummary extends Schema.Schema.Type<typeof ScanSummary> {}
 
 export const HealthResponse = Schema.Struct({
   status: Schema.Literal("ok"),
-  service: Schema.Literal("grace-server"),
+  service: Schema.Literal("grace"),
   version: Schema.NonEmptyString,
   runtime: Schema.Literals(["bun", "node"]),
   sqliteWal: Schema.Boolean,

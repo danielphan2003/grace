@@ -51,7 +51,7 @@ def stitch(platform, labels):
 
 
 if args.platform == "web":
-    if not (root / "apps/server/dist/grace-server").exists():
+    if not (root / "apps/server/dist/grace").exists():
         subprocess.run(["pnpm", "build:server"], cwd=root, check=True)
     subprocess.run(["pnpm", "build:web"], cwd=root, check=True)
     subprocess.run(["node", "scripts/ui-snapshots.ts", str(out / "web"), screen], cwd=root, check=True)

@@ -881,7 +881,7 @@ function EnvironmentsSection({
                   <div className="env-pairing-box">
                     <small>
                       Approve this code on an existing Grace device or via{" "}
-                      <code>grace-server approve</code>:
+                      <code>grace approve</code>:
                     </small>
                     <strong className="pair-code-inline" dir="ltr">
                       {pairingSession.code}

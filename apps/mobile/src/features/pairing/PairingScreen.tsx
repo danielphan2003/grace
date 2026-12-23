@@ -335,7 +335,7 @@ export function PairingScreen(props?: {
           {quickConnect ? (
             <View layout={{ alignItems: "center", gap: 10, paddingVertical: 6 }}>
               <Text fontSize={13} color={theme.muted} textAlign="center">
-                Approve this code on Grace web or via grace-server approve
+                Approve this code on Grace web or via grace approve
               </Text>
               <View
                 layout={{ paddingHorizontal: 22, paddingVertical: 12 }}
@@ -367,7 +367,7 @@ export function PairingScreen(props?: {
             <>
               <Text fontSize={14} color={theme.muted} numberOfLines={0}>
                 Show a short code on this phone and approve it from another Grace device or via
-                grace-server approve.
+                grace approve.
               </Text>
               <M3Button
                 variant="filled"

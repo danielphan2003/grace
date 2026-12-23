@@ -161,18 +161,15 @@ describe("Grace E2EE Relay and Node", () => {
     }).pipe(Effect.provide(BunServices.layer)),
   );
 
-  it.effect("parses grace-server node and relay CLI options and formats startup banner", () =>
+  it.effect("parses grace serve and relay CLI options and formats startup banner", () =>
     Effect.sync(() => {
-      const nodeDefaults = Cli.parseCliArgs(["node"]);
-      expect(nodeDefaults._tag).toBe("Node");
-      if (nodeDefaults._tag !== "Node") throw new Error("Expected Node");
-      expect(nodeDefaults.host).toBe("127.0.0.1");
-      expect(nodeDefaults.port).toBe(3881);
-      expect(nodeDefaults.role).toBe("admin");
-      expect(nodeDefaults.pair).toBe(false);
+      const serveDefaults = Cli.parseCliArgs(["serve"]);
+      expect(serveDefaults._tag).toBe("Serve");
+      if (serveDefaults._tag !== "Serve") throw new Error("Expected Serve");
+      expect(serveDefaults.hasExplicitOptions).toBe(false);
 
-      const nodeCustom = Cli.parseCliArgs([
-        "node",
+      const serveCustom = Cli.parseCliArgs([
+        "serve",
         "--music-dir",
         "/tmp/music",
         "--data-dir",
@@ -192,15 +189,16 @@ describe("Grace E2EE Relay and Node", () => {
         "member",
         "--pair",
       ]);
-      expect(nodeCustom._tag).toBe("Node");
-      if (nodeCustom._tag !== "Node") throw new Error("Expected Node");
-      expect(nodeCustom.host).toBe("0.0.0.0");
-      expect(nodeCustom.port).toBe(3999);
-      expect(nodeCustom.name).toBe("Desk");
-      expect(nodeCustom.relayUrl).toBe("https://grace.c-137.me");
-      expect(nodeCustom.username).toBe("alice");
-      expect(nodeCustom.role).toBe("member");
-      expect(nodeCustom.pair).toBe(true);
+      expect(serveCustom._tag).toBe("Serve");
+      if (serveCustom._tag !== "Serve") throw new Error("Expected Serve");
+      const merged = Cli.mergeNodeConfig(undefined, serveCustom);
+      expect(merged.host).toBe("0.0.0.0");
+      expect(merged.port).toBe(3999);
+      expect(merged.name).toBe("Desk");
+      expect(merged.relayUrl).toBe("https://grace.c-137.me");
+      expect(merged.username).toBe("alice");
+      expect(merged.role).toBe("member");
+      expect(serveCustom.pair).toBe(true);
 
       const relayCmd = Cli.parseCliArgs(["relay", "--host", "0.0.0.0", "--port", "4000"]);
       expect(relayCmd).toEqual({ _tag: "Relay", host: "0.0.0.0", port: 4000 });

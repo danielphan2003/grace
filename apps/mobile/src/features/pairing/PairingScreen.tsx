@@ -12,7 +12,6 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
 import {
-  buildMobileLoginUrl,
   canSubmitPairingCode,
   canSubmitToken,
   formatPairingCountdown,
@@ -146,23 +145,6 @@ export function PairingScreen() {
     }
   };
 
-  const handleBrowserLogin = () => {
-    dismissKeyboard();
-    const urlError = validateServerUrl(serverUrl);
-    if (urlError) {
-      triggerHaptic("reject");
-      setError(urlError);
-      return;
-    }
-    const url = buildMobileLoginUrl(serverUrl);
-    if (!url) {
-      setError("Enter your Grace server URL first.");
-      return;
-    }
-    setError(null);
-    gracePlatform().openBrowser(url);
-  };
-
   const handleTokenConnect = async () => {
     dismissKeyboard();
     const urlError = validateServerUrl(serverUrl);
@@ -227,7 +209,7 @@ export function PairingScreen() {
           {quickConnect ? (
             <View layout={{ alignItems: "center", gap: 10, paddingVertical: 6 }}>
               <Text fontSize={13} color={theme.muted} textAlign="center">
-                Approve this code on your Grace web app
+                Approve this code on Grace web or via grace-server approve
               </Text>
               <View
                 layout={{ paddingHorizontal: 22, paddingVertical: 12 }}
@@ -258,7 +240,8 @@ export function PairingScreen() {
           ) : (
             <>
               <Text fontSize={14} color={theme.muted} numberOfLines={0}>
-                Show a short code on this phone and approve it from Grace on the web.
+                Show a short code on this phone and approve it from another Grace device or via
+                grace-server approve.
               </Text>
               <M3Button
                 variant="filled"
@@ -311,26 +294,20 @@ export function PairingScreen() {
       <View layout={{ gap: 10 }}>
         <M3Button
           variant="text"
-          label={showOther ? "Hide other sign-in options" : "Browser sign-in or API token"}
+          label={showOther ? "Hide API token sign-in" : "Connect with API token"}
           icon={showOther ? "keyboard_arrow_up" : "keyboard_arrow_down"}
           onPress={() => setShowOther((prev) => !prev)}
         />
         {showOther ? (
           <GroupedSection>
             <View layout={{ padding: 16, gap: 12 }}>
-              <M3Button
-                variant="outlined"
-                label="Sign in with browser"
-                icon="open_in_browser"
-                onPress={handleBrowserLogin}
-              />
               <TextInput
                 defaultValue={token}
                 onTextChanged={(change) => {
                   setToken(change.text);
                   if (error) setError(null);
                 }}
-                placeholder="Paste API token"
+                placeholder="Paste API token (grc_...)"
                 layout={{ height: 48, paddingHorizontal: 14 }}
                 style={{
                   background: theme.surfaceContainerLowest,

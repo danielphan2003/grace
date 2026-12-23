@@ -98,8 +98,3 @@ export function canSubmitPairingCode(serverUrl: string, code: string, busy: bool
 export function canSubmitToken(serverUrl: string, token: string, busy: boolean): boolean {
   return !busy && normalizeServerUrl(serverUrl).length > 0 && token.trim().length > 0;
 }
-
-export function buildMobileLoginUrl(serverUrl: string): string {
-  const normalized = normalizeServerUrl(serverUrl);
-  return normalized ? `${normalized}/api/auth/mobile-login` : "";
-}

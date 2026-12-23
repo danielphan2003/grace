@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
-  buildMobileLoginUrl,
   canSubmitPairingCode,
   canSubmitToken,
   formatPairingCountdown,
@@ -50,8 +49,5 @@ describe("pairing.logic", () => {
     expect(canSubmitPairingCode("https://grace.c-137.me", "ABCD", false)).toBe(true);
     expect(canSubmitPairingCode("https://grace.c-137.me", "ABCD", true)).toBe(false);
     expect(canSubmitToken("https://grace.c-137.me", "tok", false)).toBe(true);
-    expect(buildMobileLoginUrl("grace.c-137.me/")).toBe(
-      "https://grace.c-137.me/api/auth/mobile-login",
-    );
   });
 });

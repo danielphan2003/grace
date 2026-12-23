@@ -8,7 +8,7 @@ FROM ${BUN_IMAGE} AS bun
 FROM ${NODE_IMAGE} AS builder
 
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
-RUN corepack enable && corepack prepare pnpm@12.24.0 --activate
+RUN npm install -g pnpm@12.24.0
 
 WORKDIR /src
 

@@ -12,7 +12,7 @@ metadata:
 
 # Grace on Docker (`dcr.c-137.me/grace`)
 
-Deploys and operates the Grace lossless music server, bundled PWA, and CLI inside containers backed by the `dcr.c-137.me` OCI registry (`GET`/`HEAD` pulls are anonymous; pushes require registry login).
+Deploys and operates the Grace lossless music server, bundled PWA, and CLI inside containers backed by the `dcr.c-137.me` OCI registry (anonymous Bearer tokens allow unauthenticated `pull`; pushes require registry login).
 
 ## Pull and run standalone server
 
@@ -46,10 +46,12 @@ Key container environment defaults (already set in the image; override with `-e`
   - `GRACE_ENVIRONMENT_NAME="Home Server"`
   - `GRACE_DEV_USER=admin` for trusted localhost-only setups only; never set `GRACE_DEV_USER` when exposed beyond localhost or a private VPN.
 
-If bind-mounting a host directory to `/data` (instead of a named volume), ensure UID/GID `1000` owns it so SQLite WAL creation succeeds:
+If bind-mounting a host directory to `/data` (instead of a named volume), ensure UID/GID `1000` owns it so SQLite WAL creation succeeds (on rootless Podman, also pass `--userns=keep-id`, and `:Z` on SELinux hosts):
 
 ```sh
 mkdir -p ./grace-data && chown 1000:1000 ./grace-data
+# Rootless Podman on SELinux (Fedora/RHEL):
+podman run -d --name grace --userns=keep-id -p 3880:3880 -v ./grace-data:/data:Z -v "$HOME/Music:/music:ro,Z" dcr.c-137.me/grace:latest
 ```
 
 ## Docker Compose template
@@ -120,10 +122,11 @@ docker exec -it grace grace token create --data-dir /data --user admin --label "
 
 From the root of the Grace repository:
 
-1. Check registry availability (`200` anonymously):
+1. Check registry availability (`401` with Bearer auth challenge, `200` on anonymous pull token endpoint):
 
 ```sh
-curl -fsS -I https://dcr.c-137.me/v2/
+curl -sS -D - -o /dev/null https://dcr.c-137.me/v2/
+curl -fsS "https://dcr.c-137.me/auth/token?service=dcr.c-137.me&scope=repository:grace:pull" >/dev/null
 ```
 
 2. Log in via `--password-stdin` so credentials stay out of shell history and transcripts:
@@ -159,4 +162,4 @@ docker logs -n 100 grace
 
 - **Permission denied opening `/data/grace.sqlite`:** Ensure host bind mount is owned by UID/GID `1000` (`chown 1000:1000 <dir>`).
 - **`/` returns 404 JSON:** Confirm `GRACE_WEB_DIST_DIR=/usr/local/share/grace/web` exists inside the container (`docker exec grace ls /usr/local/share/grace/web/index.html`).
-- **`401 Unauthorized` pushing to `dcr.c-137.me`:** Anonymous requests are read-only (`GET`/`HEAD`); run `docker login dcr.c-137.me` first.
+- **`401 Unauthorized` pushing to `dcr.c-137.me`:** Anonymous tokens only allow `pull`; run `docker login dcr.c-137.me` first.

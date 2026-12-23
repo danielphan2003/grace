@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off -- External cover file storage on disk alongside the SQLite database.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
 import {
   AudioCodec,
   LibraryStats,
@@ -39,7 +43,9 @@ import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ServerConfig from "../config/ServerConfig.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as LyricsCodec from "./LyricsCodec.ts";
 import * as SearchText from "./SearchText.ts";
 import { normalizeArtists } from "../scanner/FlacParser.ts";
 
@@ -95,6 +101,11 @@ export interface CoverMeta {
   readonly hash: string;
   readonly mimeType: string;
   readonly sizeBytes: number;
+}
+
+export interface CompactStorageSummary {
+  readonly compressedLyrics: number;
+  readonly externalizedCovers: number;
 }
 
 export interface UserRecord extends UserIdentity {
@@ -247,6 +258,7 @@ export class LibraryStore extends Context.Service<
       LibraryStoreError
     >;
     readonly reclaimFreeSpace: () => Effect.Effect<void, LibraryStoreError>;
+    readonly compactStorage: () => Effect.Effect<CompactStorageSummary, LibraryStoreError>;
     readonly getCover: (
       hash: string,
     ) => Effect.Effect<Option.Option<CoverAsset>, LibraryStoreError>;
@@ -454,11 +466,105 @@ const decodeTrackIndexRows = Schema.decodeUnknownEffect(Schema.Array(TrackIndexR
 
 const LyricsCacheRow = Schema.Struct({
   document_json: Schema.String,
+  document_zblob: Schema.optional(Schema.NullOr(Schema.Uint8Array)),
   source_mtime_ms: Schema.optional(Schema.Number),
 });
 const decodeLyricsCacheRows = Schema.decodeUnknownEffect(Schema.Array(LyricsCacheRow));
+const LegacyLyricsRow = Schema.Struct({
+  track_id: Schema.String,
+  document_json: Schema.String,
+});
+const decodeLegacyLyricsRows = Schema.decodeUnknownEffect(Schema.Array(LegacyLyricsRow));
 const decodeLyricsJson = Schema.decodeUnknownEffect(Schema.fromJsonString(LyricsDocument));
-const encodeLyricsJson = Schema.encodeEffect(Schema.fromJsonString(LyricsDocument));
+
+const EMPTY_BLOB = new Uint8Array(0);
+const KNOWN_COVER_EXTS = [".avif", ".webp", ".jpg", ".png", ".gif"] as const;
+
+const coverFileExt = (mimeType: string): string => {
+  switch (mimeType.toLowerCase()) {
+    case "image/avif":
+      return ".avif";
+    case "image/webp":
+      return ".webp";
+    case "image/png":
+      return ".png";
+    case "image/gif":
+      return ".gif";
+    default:
+      return ".jpg";
+  }
+};
+
+const safeCoverHash = (hash: string): string => hash.replace(/[^a-zA-Z0-9_-]/g, "");
+
+const coverFilePath = (dir: string, hash: string, mimeType: string): string =>
+  NodePath.join(dir, `${safeCoverHash(hash)}${coverFileExt(mimeType)}`);
+
+const writeCoverFile = (
+  dir: string,
+  hash: string,
+  mimeType: string,
+  data: Uint8Array,
+  overwrite: boolean,
+): void => {
+  const safe = safeCoverHash(hash);
+  if (safe.length === 0) return;
+  NodeFS.mkdirSync(dir, { recursive: true });
+  const target = coverFilePath(dir, safe, mimeType);
+  if (!overwrite && NodeFS.existsSync(target)) {
+    return;
+  }
+  const tmp = `${target}.${process.pid}.${SecureRandom.uuidV4Unsafe()}.tmp`;
+  NodeFS.writeFileSync(tmp, data);
+  NodeFS.renameSync(tmp, target);
+  if (overwrite) {
+    const ext = coverFileExt(mimeType);
+    for (const candidateExt of KNOWN_COVER_EXTS) {
+      if (candidateExt === ext) continue;
+      const stale = NodePath.join(dir, `${safe}${candidateExt}`);
+      try {
+        NodeFS.unlinkSync(stale);
+      } catch {
+        // Ignore missing alternate-extension files.
+      }
+    }
+  }
+};
+
+const readCoverFile = (dir: string, hash: string, mimeType: string): Uint8Array | undefined => {
+  const safe = safeCoverHash(hash);
+  if (safe.length === 0) return undefined;
+  const primary = coverFilePath(dir, safe, mimeType);
+  try {
+    const buf = NodeFS.readFileSync(primary);
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  } catch {
+    // Fall through to check alternate extensions.
+  }
+  const primaryExt = coverFileExt(mimeType);
+  for (const ext of KNOWN_COVER_EXTS) {
+    if (ext === primaryExt) continue;
+    try {
+      const buf = NodeFS.readFileSync(NodePath.join(dir, `${safe}${ext}`));
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    } catch {
+      // Continue searching known cover extensions.
+    }
+  }
+  return undefined;
+};
+
+const deleteCoverFiles = (dir: string, hash: string): void => {
+  const safe = safeCoverHash(hash);
+  if (safe.length === 0) return;
+  for (const ext of KNOWN_COVER_EXTS) {
+    try {
+      NodeFS.unlinkSync(NodePath.join(dir, `${safe}${ext}`));
+    } catch {
+      // Ignore ENOENT.
+    }
+  }
+};
 
 const TrackIdArrayJson = Schema.fromJsonString(Schema.Array(TrackId));
 const decodeTrackIdsJson = Schema.decodeUnknownEffect(TrackIdArrayJson);
@@ -805,6 +911,12 @@ const MAX_TOKEN_TOUCH_CACHE = 4096;
 const make = Effect.gen(function* () {
   const writer = yield* SqlClient.SqlClient;
   const reader = yield* Sqlite.ReadOnlySql;
+  const configOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const dbPath = Option.isSome(configOpt) ? configOpt.value.dbPath : undefined;
+  const coversDir =
+    dbPath !== undefined && dbPath !== ":memory:" && !dbPath.startsWith("file::memory:")
+      ? NodePath.join(NodePath.dirname(dbPath), "covers")
+      : undefined;
   yield* writer`CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album)`;
   yield* writer`CREATE INDEX IF NOT EXISTS idx_tracks_lower_title_artist ON tracks(LOWER(title), LOWER(artist))`;
   const trackColumns = yield* writer<{ readonly name: string }>`PRAGMA table_info(tracks)`;
@@ -922,13 +1034,15 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const prepared = yield* Effect.forEach(items, (item) =>
       Effect.gen(function* () {
-        const lyricsJson =
-          item.lyrics !== undefined ? yield* encodeLyricsJson(item.lyrics.doc) : undefined;
+        const lyricsBlob =
+          item.lyrics !== undefined
+            ? yield* Effect.try(() => LyricsCodec.encodeCompactLyricsBlob(item.lyrics!.doc))
+            : undefined;
         const { track } = item.input;
         return {
           input: item.input,
           lyrics: item.lyrics,
-          lyricsJson,
+          lyricsBlob,
           searchText: SearchText.foldSearchText(`${track.title} ${track.artist} ${track.album}`),
         };
       }),
@@ -1012,15 +1126,16 @@ const make = Effect.gen(function* () {
           }
           if (!track.hasLyrics) {
             yield* writer`DELETE FROM lyrics_cache WHERE track_id = ${track.id}`;
-          } else if (entry.lyrics !== undefined && entry.lyricsJson !== undefined) {
+          } else if (entry.lyrics !== undefined && entry.lyricsBlob !== undefined) {
             const { doc, sourceMtimeMs } = entry.lyrics;
             yield* writer`
-                INSERT INTO lyrics_cache (track_id, format, language, document_json, source_mtime_ms)
-                VALUES (${doc.trackId}, ${doc.format}, ${doc.language ?? null}, ${entry.lyricsJson}, ${sourceMtimeMs})
+                INSERT INTO lyrics_cache (track_id, format, language, document_json, document_zblob, source_mtime_ms)
+                VALUES (${doc.trackId}, ${doc.format}, ${doc.language ?? null}, '', ${entry.lyricsBlob}, ${sourceMtimeMs})
                 ON CONFLICT(track_id) DO UPDATE SET
                   format = excluded.format,
                   language = excluded.language,
                   document_json = excluded.document_json,
+                  document_zblob = excluded.document_zblob,
                   source_mtime_ms = excluded.source_mtime_ms
               `;
           }
@@ -1229,14 +1344,15 @@ const make = Effect.gen(function* () {
     doc: LyricsDocument,
     sourceMtimeMs: number,
   ) {
-    const encoded = yield* encodeLyricsJson(doc);
+    const encoded = yield* Effect.try(() => LyricsCodec.encodeCompactLyricsBlob(doc));
     yield* writer`
-        INSERT INTO lyrics_cache (track_id, format, language, document_json, source_mtime_ms)
-        VALUES (${doc.trackId}, ${doc.format}, ${doc.language ?? null}, ${encoded}, ${sourceMtimeMs})
+        INSERT INTO lyrics_cache (track_id, format, language, document_json, document_zblob, source_mtime_ms)
+        VALUES (${doc.trackId}, ${doc.format}, ${doc.language ?? null}, '', ${encoded}, ${sourceMtimeMs})
         ON CONFLICT(track_id) DO UPDATE SET
           format = excluded.format,
           language = excluded.language,
           document_json = excluded.document_json,
+          document_zblob = excluded.document_zblob,
           source_mtime_ms = excluded.source_mtime_ms
       `;
   }, storeError("LibraryStore.upsertLyrics"));
@@ -1245,17 +1361,18 @@ const make = Effect.gen(function* () {
     doc: LyricsDocument,
     sourceMtimeMs: number,
   ) {
-    const encoded = yield* encodeLyricsJson(doc);
+    const encoded = yield* Effect.try(() => LyricsCodec.encodeCompactLyricsBlob(doc));
     const now = yield* Clock.currentTimeMillis;
     const cursor = yield* writer.withTransaction(
       Effect.gen(function* () {
         yield* writer`
-          INSERT INTO lyrics_cache (track_id, format, language, document_json, source_mtime_ms)
-          VALUES (${doc.trackId}, ${doc.format}, ${doc.language ?? null}, ${encoded}, ${sourceMtimeMs})
+          INSERT INTO lyrics_cache (track_id, format, language, document_json, document_zblob, source_mtime_ms)
+          VALUES (${doc.trackId}, ${doc.format}, ${doc.language ?? null}, '', ${encoded}, ${sourceMtimeMs})
           ON CONFLICT(track_id) DO UPDATE SET
             format = excluded.format,
             language = excluded.language,
             document_json = excluded.document_json,
+            document_zblob = excluded.document_zblob,
             source_mtime_ms = excluded.source_mtime_ms
         `;
         yield* writer`
@@ -1300,28 +1417,46 @@ const make = Effect.gen(function* () {
     }));
   }, storeError("LibraryStore.listTracksMissingLyrics"));
 
+  const decodeLyricsRow = (trackId: TrackId, row: typeof LyricsCacheRow.Type) =>
+    row.document_zblob !== undefined &&
+    row.document_zblob !== null &&
+    row.document_zblob.byteLength > 0
+      ? Effect.try(() => LyricsCodec.decodeCompactLyricsBlob(trackId, row.document_zblob!))
+      : decodeLyricsJson(row.document_json);
+
   const getLyrics = Effect.fn("LibraryStore.getLyrics")(function* (trackId: TrackId) {
     const rows = yield* reader`
-        SELECT document_json FROM lyrics_cache WHERE track_id = ${trackId} LIMIT 1
+        SELECT document_json, document_zblob FROM lyrics_cache WHERE track_id = ${trackId} LIMIT 1
       `.pipe(Effect.flatMap(decodeLyricsCacheRows));
     const row = rows[0];
     if (row === undefined) return Option.none();
-    return Option.some(yield* decodeLyricsJson(row.document_json));
+    return Option.some(yield* decodeLyricsRow(trackId, row));
   }, storeError("LibraryStore.getLyrics"));
 
   const getLyricsEntry = Effect.fn("LibraryStore.getLyricsEntry")(function* (trackId: TrackId) {
     const rows = yield* reader`
-        SELECT document_json, source_mtime_ms FROM lyrics_cache WHERE track_id = ${trackId} LIMIT 1
+        SELECT document_json, document_zblob, source_mtime_ms FROM lyrics_cache WHERE track_id = ${trackId} LIMIT 1
       `.pipe(Effect.flatMap(decodeLyricsCacheRows));
     const row = rows[0];
     if (row === undefined) return Option.none();
     return Option.some({
-      doc: yield* decodeLyricsJson(row.document_json),
+      doc: yield* decodeLyricsRow(trackId, row),
       sourceMtimeMs: row.source_mtime_ms ?? 0,
     });
   }, storeError("LibraryStore.getLyricsEntry"));
 
   const upsertCover = Effect.fn("LibraryStore.upsertCover")(function* (cover: CoverAsset) {
+    if (coversDir !== undefined) {
+      yield* Effect.try(() =>
+        writeCoverFile(coversDir, cover.hash, cover.mimeType, cover.data, false),
+      );
+      yield* writer`
+        INSERT INTO covers (hash, mime_type, data, size_bytes)
+        VALUES (${cover.hash}, ${cover.mimeType}, ${EMPTY_BLOB}, ${cover.sizeBytes})
+        ON CONFLICT(hash) DO NOTHING
+      `;
+      return;
+    }
     yield* writer`
         INSERT INTO covers (hash, mime_type, data, size_bytes)
         VALUES (${cover.hash}, ${cover.mimeType}, ${cover.data}, ${cover.sizeBytes})
@@ -1330,6 +1465,17 @@ const make = Effect.gen(function* () {
   }, storeError("LibraryStore.upsertCover"));
 
   const replaceCover = Effect.fn("LibraryStore.replaceCover")(function* (cover: CoverAsset) {
+    if (coversDir !== undefined) {
+      yield* Effect.try(() =>
+        writeCoverFile(coversDir, cover.hash, cover.mimeType, cover.data, true),
+      );
+      yield* writer`
+        UPDATE covers
+        SET mime_type = ${cover.mimeType}, data = ${EMPTY_BLOB}, size_bytes = ${cover.sizeBytes}
+        WHERE hash = ${cover.hash}
+      `;
+      return;
+    }
     yield* writer`
         UPDATE covers
         SET mime_type = ${cover.mimeType}, data = ${cover.data}, size_bytes = ${cover.sizeBytes}
@@ -1361,6 +1507,13 @@ const make = Effect.gen(function* () {
         DELETE FROM covers
         WHERE hash NOT IN (SELECT DISTINCT cover_hash FROM tracks WHERE cover_hash IS NOT NULL)
       `;
+    if (coversDir !== undefined) {
+      yield* Effect.sync(() => {
+        for (const orphan of orphans) {
+          deleteCoverFiles(coversDir, orphan.hash);
+        }
+      });
+    }
     return orphans.length;
   }, storeError("LibraryStore.deleteOrphanedCovers"));
 
@@ -1424,23 +1577,112 @@ const make = Effect.gen(function* () {
     yield* writer`PRAGMA incremental_vacuum`;
   }, storeError("LibraryStore.reclaimFreeSpace"));
 
+  const compactStorage = Effect.fn("LibraryStore.compactStorage")(function* () {
+    let compressedLyrics = 0;
+    while (true) {
+      const legacyRows = yield* reader`
+        SELECT track_id, document_json
+        FROM lyrics_cache
+        WHERE document_zblob IS NULL AND length(document_json) > 0
+        LIMIT 100
+      `.pipe(Effect.flatMap(decodeLegacyLyricsRows));
+      if (legacyRows.length === 0) break;
+      const encodedBatch: Array<{ readonly trackId: string; readonly blob: Uint8Array }> = [];
+      for (const row of legacyRows) {
+        const doc = yield* decodeLyricsJson(row.document_json);
+        const blob = yield* Effect.try(() => LyricsCodec.encodeCompactLyricsBlob(doc));
+        encodedBatch.push({ trackId: row.track_id, blob });
+      }
+      yield* writer.withTransaction(
+        Effect.gen(function* () {
+          for (const item of encodedBatch) {
+            yield* writer`
+              UPDATE lyrics_cache
+              SET document_zblob = ${item.blob}, document_json = ''
+              WHERE track_id = ${item.trackId}
+            `;
+          }
+        }),
+      );
+      compressedLyrics += encodedBatch.length;
+    }
+
+    let externalizedCovers = 0;
+    if (coversDir !== undefined) {
+      while (true) {
+        const legacyCovers = yield* reader`
+          SELECT hash, mime_type, data, size_bytes
+          FROM covers
+          WHERE length(data) > 0
+          LIMIT 50
+        `.pipe(Effect.flatMap(decodeCoverRows));
+        if (legacyCovers.length === 0) break;
+        yield* Effect.try(() => {
+          for (const row of legacyCovers) {
+            writeCoverFile(coversDir, row.hash, row.mime_type, row.data, true);
+          }
+        });
+        yield* writer.withTransaction(
+          Effect.gen(function* () {
+            for (const row of legacyCovers) {
+              const sizeBytes = row.size_bytes > 0 ? row.size_bytes : row.data.byteLength;
+              yield* writer`
+                UPDATE covers
+                SET data = ${EMPTY_BLOB}, size_bytes = ${sizeBytes}
+                WHERE hash = ${row.hash}
+              `;
+            }
+          }),
+        );
+        externalizedCovers += legacyCovers.length;
+      }
+    }
+
+    if (compressedLyrics > 0 || externalizedCovers > 0) {
+      yield* writer`PRAGMA incremental_vacuum`;
+      yield* writer`PRAGMA wal_checkpoint(TRUNCATE)`;
+    }
+    return { compressedLyrics, externalizedCovers };
+  }, storeError("LibraryStore.compactStorage"));
+
   const getCover = Effect.fn("LibraryStore.getCover")(function* (hash: string) {
     const rows = yield* reader`
         SELECT hash, mime_type, data, size_bytes FROM covers WHERE hash = ${hash} LIMIT 1
       `.pipe(Effect.flatMap(decodeCoverRows));
     const row = rows[0];
     if (row === undefined) return Option.none();
+    if (row.data.byteLength > 0) {
+      return Option.some({
+        hash: row.hash,
+        mimeType: row.mime_type,
+        data: row.data,
+        sizeBytes: row.size_bytes > 0 ? row.size_bytes : row.data.byteLength,
+      });
+    }
+    if (coversDir === undefined) {
+      return Option.none();
+    }
+    const fileData = yield* Effect.sync(() => readCoverFile(coversDir, row.hash, row.mime_type));
+    if (fileData === undefined) {
+      return Option.none();
+    }
     return Option.some({
       hash: row.hash,
       mimeType: row.mime_type,
-      data: row.data,
-      sizeBytes: row.size_bytes,
+      data: fileData,
+      sizeBytes: fileData.byteLength,
     });
   }, storeError("LibraryStore.getCover"));
 
   const getCoverMeta = Effect.fn("LibraryStore.getCoverMeta")(function* (hash: string) {
     const rows = yield* reader`
-        SELECT hash, mime_type, length(data) AS size_bytes FROM covers WHERE hash = ${hash} LIMIT 1
+        SELECT
+          hash,
+          mime_type,
+          CASE WHEN size_bytes > 0 THEN size_bytes ELSE length(data) END AS size_bytes
+        FROM covers
+        WHERE hash = ${hash}
+        LIMIT 1
       `.pipe(Effect.flatMap(decodeCoverMetaRows));
     const row = rows[0];
     if (row === undefined) return Option.none();
@@ -3274,6 +3516,7 @@ const make = Effect.gen(function* () {
     deleteOrphanedCovers,
     propagateAlbumCovers,
     reclaimFreeSpace,
+    compactStorage,
     getCover,
     getCoverMeta,
     syncDelta,

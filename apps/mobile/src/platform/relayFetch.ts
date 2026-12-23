@@ -50,30 +50,30 @@ export function setNativeRelayFetchConfigs(configs: ReadonlyArray<RelayConfig>):
   }
 }
 
+const IMAGE_ACCEPT_HEADER = "image/webp, image/jpeg";
+
 export async function fetchRemoteArrayBuffer(
   url: string,
   authHeader: string | null,
 ): Promise<ArrayBuffer> {
+  const headers: Record<string, string> = { Accept: IMAGE_ACCEPT_HEADER };
+  if (authHeader) {
+    headers.Authorization = authHeader;
+  }
   const virtual = parseRelayVirtualUrl(url);
   if (virtual !== null) {
     const entry = relayFetchByNodeId.get(virtual.nodeId);
     if (!entry) {
       throw new Error("Relay configuration unavailable");
     }
-    const response = await entry.fetch(
-      url,
-      authHeader ? { headers: { Authorization: authHeader } } : undefined,
-    );
+    const response = await entry.fetch(url, { headers });
     if (!response.ok) throw new Error(`Image request failed (${response.status})`);
     if (typeof response.arrayBuffer !== "function") {
       throw new Error("Relay image response missing arrayBuffer()");
     }
     return response.arrayBuffer();
   }
-  const response = await platformFetch(
-    url,
-    authHeader ? { headers: { Authorization: authHeader } } : undefined,
-  );
+  const response = await platformFetch(url, { headers });
   if (!response.ok) throw new Error(`Image request failed (${response.status})`);
   return response.arrayBuffer();
 }

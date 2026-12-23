@@ -134,8 +134,10 @@ export function RemoteImage({
   readonly layout?: ViewProps["layout"];
   readonly style?: ViewProps["style"];
 }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const showFallback = !url || failedUrl === url;
   const bucket = Math.round(size * 2.5) > 256 ? 384 : 160;
-  const fallbackKey = `${album}\0${artist}\0${album ? "" : title}\0${bucket}`;
+  const fallbackKey = showFallback ? `${album}\0${artist}\0${album ? "" : title}\0${bucket}` : null;
   const fallbackLoader = useManagedImageLoader(
     generatedLoaderPool,
     fallbackKey,
@@ -156,16 +158,21 @@ export function RemoteImage({
       new ImageLoader(
         async () => {
           const targetUrl = url ?? "";
-          if (targetUrl.startsWith("file://")) {
-            return gracePlatform().readLocalCover(targetUrl);
+          try {
+            if (targetUrl.startsWith("file://")) {
+              return await gracePlatform().readLocalCover(targetUrl);
+            }
+            return await fetchRemoteArrayBuffer(targetUrl, authHeader);
+          } catch (error) {
+            setFailedUrl(targetUrl);
+            throw error;
           }
-          return fetchRemoteArrayBuffer(targetUrl, authHeader);
         },
         { allowCaching: true },
       ),
   );
 
-  const fallbackImage = useEagerImage(fallbackLoader, eager);
+  const fallbackImage = useEagerImage(fallbackLoader, eager && showFallback);
   const remoteImage = useEagerImage(remoteLoader, eager);
 
   return (
@@ -197,7 +204,7 @@ export function RemoteImage({
         ...style,
       }}
     >
-      {fallbackImage ? (
+      {showFallback && fallbackImage && fallbackKey ? (
         <Image
           image={fallbackImage}
           recyclingKey={fallbackKey}
@@ -205,7 +212,7 @@ export function RemoteImage({
           layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
         />
       ) : null}
-      {remoteImage && url ? (
+      {remoteImage && url && !showFallback ? (
         <Image
           image={remoteImage}
           recyclingKey={url}

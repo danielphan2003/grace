@@ -129,6 +129,8 @@ const setupConnection = Effect.fn("Sqlite.setup")(function* (sql: SqlClient.SqlC
   yield* sql`PRAGMA synchronous = NORMAL;`;
   yield* sql`PRAGMA checkpoint_fullfsync = ON;`;
   yield* sql`PRAGMA temp_store = MEMORY;`;
+  yield* sql`PRAGMA cache_size = -16000;`;
+  yield* sql`PRAGMA mmap_size = 67108864;`;
   yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
 
   yield* Migrations.runMigrations().pipe(Effect.provideService(SqlClient.SqlClient, sql));
@@ -253,6 +255,8 @@ export const makeLayer = (
       if (isFile) {
         yield* reader`PRAGMA busy_timeout = 5000;`;
         yield* reader`PRAGMA temp_store = MEMORY;`;
+        yield* reader`PRAGMA cache_size = -16000;`;
+        yield* reader`PRAGMA mmap_size = 67108864;`;
       }
 
       const database = makeDatabaseService(writer, reader);

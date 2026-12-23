@@ -248,6 +248,32 @@ const serveEnvConfigLayer = Layer.effect(
   }),
 ).pipe(Layer.provide(ServerConfig.layer));
 
+const storageCompactionLayer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const store = yield* LibraryStore.LibraryStore;
+    yield* Effect.forkScoped(
+      store.compactStorage().pipe(
+        Effect.delay(Duration.seconds(3)),
+        Effect.tap((summary) =>
+          summary.compressedLyrics > 0 || summary.externalizedCovers > 0
+            ? Effect.log("Compacted library storage").pipe(
+                Effect.annotateLogs({
+                  compressedLyrics: summary.compressedLyrics,
+                  externalizedCovers: summary.externalizedCovers,
+                }),
+              )
+            : Effect.void,
+        ),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Background storage compaction failed").pipe(
+            Effect.annotateLogs({ cause: String(cause) }),
+          ),
+        ),
+      ),
+    );
+  }),
+).pipe(Layer.provide(Main.services));
+
 const makeServeAppLayer = (
   configLayer: Layer.Layer<ServerConfig.ServerConfig, Config.ConfigError>,
 ) =>
@@ -256,6 +282,7 @@ const makeServeAppLayer = (
       disableLogger: false,
     }),
     backgroundScanLayer,
+    storageCompactionLayer,
   ).pipe(
     Layer.provideMerge(httpServerLayer),
     Layer.provideMerge(sqliteLayer),
@@ -350,6 +377,7 @@ const makeNodeServeAppLayer = (
       disableLogger: false,
     }),
     backgroundScanLayer,
+    storageCompactionLayer,
     nodeBannerLayer,
   ).pipe(
     Layer.provideMerge(httpServerLayer),

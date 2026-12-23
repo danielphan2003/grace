@@ -1145,16 +1145,19 @@ const apiRoutes = Effect.gen(function* () {
     if (found.value.filePath.startsWith("youtube://")) {
       return json({ accepted: true, trackId: found.value.track.id }, 202);
     }
+    const { track } = found.value;
+    const coverHash = track.coverHash;
     const url = new URL(request.url, "http://grace.local");
     const transcode = MediaFiles.parseOpusTranscodeOptions(
       url.searchParams.get("format"),
       url.searchParams.get("bitrate"),
     );
-    const coverFormat = CoverVariants.selectCoverFormat(
-      HttpConditional.readHeaderValue(request.headers, "accept"),
-    );
-    const track = found.value.track;
-    const coverHash = track.coverHash;
+    const coverFormat =
+      coverHash !== undefined
+        ? CoverVariants.selectCoverFormat(
+            HttpConditional.readHeaderValue(request.headers, "accept"),
+          )
+        : "webp";
     const warmAudio =
       transcode !== undefined && track.codec !== transcode.format
         ? media
@@ -1170,18 +1173,28 @@ const apiRoutes = Effect.gen(function* () {
         : Effect.void;
     const warmCover =
       coverHash !== undefined
-        ? Effect.forEach(
-            [128, 1024] as const,
-            (width) =>
-              CoverVariants.getOrCreateVariant({
-                dbPath: config.dbPath,
-                hash: coverHash,
-                width,
-                format: coverFormat,
-                loadOriginal: store.getCover(coverHash),
-              }).pipe(Effect.ignore),
-            { concurrency: 2, discard: true },
-          )
+        ? Effect.gen(function* () {
+            const acceptHeader = HttpConditional.readHeaderValue(request.headers, "accept");
+            const meta = yield* store.getCoverMeta(coverHash);
+            const widths: ReadonlyArray<CoverVariants.CoverWidth> =
+              Option.isSome(meta) &&
+              meta.value.mimeType === "image/avif" &&
+              CoverVariants.acceptsCoverFormat(acceptHeader, "image/avif")
+                ? [128]
+                : [128, 1024];
+            yield* Effect.forEach(
+              widths,
+              (width) =>
+                CoverVariants.getOrCreateVariant({
+                  dbPath: config.dbPath,
+                  hash: coverHash,
+                  width,
+                  format: coverFormat,
+                  loadOriginal: store.getCover(coverHash),
+                }).pipe(Effect.ignore),
+              { concurrency: 2, discard: true },
+            );
+          }).pipe(Effect.ignore)
         : Effect.void;
     yield* Effect.all([warmCover, warmAudio], { concurrency: 2, discard: true }).pipe(
       Effect.ignore,
@@ -1279,8 +1292,16 @@ const apiRoutes = Effect.gen(function* () {
     const width: CoverVariants.CoverWidth | undefined = needsAvifFallback
       ? CoverVariants.CANONICAL_COVER_MAX_WIDTH
       : requestedWidth;
+    const canonicalAvifPassthrough =
+      width === CoverVariants.CANONICAL_COVER_MAX_WIDTH &&
+      meta.value.mimeType === "image/avif" &&
+      CoverVariants.acceptsCoverFormat(acceptHeader, "image/avif");
     const variantFormat =
-      width !== undefined ? CoverVariants.selectCoverFormat(acceptHeader) : undefined;
+      width !== undefined
+        ? canonicalAvifPassthrough
+          ? ("avif" as const)
+          : CoverVariants.selectCoverFormat(acceptHeader)
+        : undefined;
     const etag = CoverVariants.coverVariantEtag(meta.value.hash, width, variantFormat);
     const vary = width !== undefined || meta.value.mimeType === "image/avif" ? "Accept" : undefined;
 

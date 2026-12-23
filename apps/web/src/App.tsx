@@ -2,6 +2,7 @@ import type { Track, TrackId } from "@grace/contracts";
 import { Check, X } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player } from "./audio/GracePlayerStore.ts";
+import { completeOidcCallbackIfPresent } from "./audio/webAuth.ts";
 import { scheduleOnDemandSearch } from "./components/ExternalDiscovery.tsx";
 import { Library, filters, sorts, type Filter, type Sort } from "./components/Library.tsx";
 import { Listen, type Layer } from "./components/Listen.tsx";
@@ -28,7 +29,8 @@ interface Navigation {
   layer: Layer;
 }
 type Panel = { anchor: MenuAnchor } & (
-  | { kind: "sort" | "settings" | "pair" | "offline" | "stats" }
+  | { kind: "sort" | "pair" | "offline" | "stats" }
+  | { kind: "settings"; focusEnvironments?: boolean }
   | { kind: "song"; track: Track; selectable: boolean }
   | { kind: "memory"; track: Track }
 );
@@ -55,7 +57,11 @@ function syncNavigationSideEffects(next: Navigation): void {
   if (next.tab === "Memories" && !next.group && !next.search && !next.query.trim()) {
     player.ensureMemoriesLoaded();
   }
-  scheduleOnDemandSearch(next.query);
+  if (player.getSnapshot().remoteCapabilities.onDemand) {
+    scheduleOnDemandSearch(next.query);
+  } else {
+    scheduleOnDemandSearch("");
+  }
 }
 function initialNav(): Navigation {
   return {
@@ -125,14 +131,26 @@ export function App() {
     if (!next.length) back();
     else change({ selection: next }, !selection.length);
   };
-  const settings = (anchor: MenuAnchor) => setPanel({ kind: "settings", anchor });
+  const settings = (anchor: MenuAnchor, focusEnvironments = false) =>
+    setPanel(
+      focusEnvironments
+        ? { kind: "settings", anchor, focusEnvironments: true }
+        : { kind: "settings", anchor },
+    );
   const song = (item: Track, anchor: MenuAnchor, selectable = false) =>
     setPanel({ kind: "song", track: item, anchor, selectable });
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronize layers with the browser's Back and Forward history
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronize layers with the browser's Back and Forward history and complete OIDC PKCE callbacks
   useEffect(() => {
     const initial = initialNav();
     history.replaceState(initial, "");
     syncNavigationSideEffects(initial);
+    void completeOidcCallbackIfPresent().then((res) => {
+      if (res.handled && res.ok && res.connection) {
+        player.applyCompletedOidcConnection(res.connection);
+      } else if (res.handled && !res.ok && res.error) {
+        player.reportStatusMessage(res.error);
+      }
+    });
     const pop = (e: PopStateEvent) => {
       const next = e.state?.graceV2 ? (e.state as Navigation) : initialNav();
       setPanel(null);
@@ -238,7 +256,8 @@ export function App() {
         back={back}
         onSearch={startSearch}
         onAlbum={(item) => openGroup("album", item)}
-        onSettings={settings}
+        onSettings={(anchor) => settings(anchor)}
+        onConnectServer={(anchor) => settings(anchor, true)}
         onOfflinePolicy={(anchor) => setPanel({ kind: "offline", anchor })}
         onSort={(anchor) => setPanel({ kind: "sort", anchor })}
         onSong={(item, anchor) => song(item, anchor, true)}
@@ -308,6 +327,7 @@ export function App() {
           {panel.kind === "settings" ? (
             <Settings
               state={state}
+              focusEnvironments={Boolean(panel.focusEnvironments)}
               pair={() => {
                 loadMobileTokens();
                 setPanel({ kind: "pair", anchor: panel.anchor });

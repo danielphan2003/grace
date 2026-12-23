@@ -9,13 +9,17 @@ import {
   Circle,
   Download,
   Ellipsis,
+  FolderOpen,
   Heart,
   MapPin,
   Play,
+  RefreshCw,
   Search,
+  Server,
   Settings2,
   Shuffle,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { useRef, useState, type RefObject } from "react";
@@ -24,6 +28,7 @@ import {
   OFFLINE_POLICIES,
   type GracePlayerState,
 } from "../audio/GracePlayerStore.ts";
+import { LOCAL_AUDIO_ACCEPT, supportsDirectoryPicker } from "../audio/LocalLibrary.ts";
 import { ExternalDiscovery } from "./ExternalDiscovery.tsx";
 import { createLongPressHandlers } from "../lib/longPress.ts";
 import type { MenuAnchor } from "./Menu.tsx";
@@ -67,6 +72,7 @@ interface Props {
   onAlbum: (track: Track) => void;
   toggle: (id: TrackId) => void;
   onSettings: (anchor: HTMLElement) => void;
+  onConnectServer: (anchor: HTMLElement) => void;
   onOfflinePolicy: (anchor: HTMLElement) => void;
   onSort: (anchor: HTMLElement) => void;
   onSong: (track: Track, anchor: MenuAnchor) => void;
@@ -263,6 +269,7 @@ export function Library(props: Props) {
     onSearch,
     onSort,
     onSettings,
+    onConnectServer,
     onOfflinePolicy,
     onFilter,
     onAlbum,
@@ -333,6 +340,8 @@ export function Library(props: Props) {
     );
     back();
   };
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const searchBox = <SearchField input={props.input} query={query} onQuery={props.onQuery} />;
   const previous = (
     <button className="icon back" aria-label="Back to library" onClick={back}>
@@ -340,16 +349,86 @@ export function Library(props: Props) {
     </button>
   );
   const empty = !state.tracks.length ? (
-    <>
+    <div className="empty-onboarding">
       <h2>Your library is quiet</h2>
-      <button
-        className="button glass primary"
-        disabled={state.isScanning}
-        onClick={() => void player.triggerScan()}
-      >
-        Scan music folder
-      </button>
-    </>
+      <p className="empty-subtitle">
+        Import audio files from this device for instant offline playback, or connect your Grace
+        server.
+      </p>
+      <div className="onboarding-actions">
+        <button
+          type="button"
+          className="button glass primary"
+          onClick={() => fileInputRef.current?.click()}
+        >
+          <Upload />
+          Import music files
+        </button>
+        <button
+          type="button"
+          className="button glass"
+          onClick={() => {
+            if (supportsDirectoryPicker()) {
+              void player.pickLocalFolder();
+            } else {
+              folderInputRef.current?.click();
+            }
+          }}
+        >
+          <FolderOpen />
+          Add music folder
+        </button>
+        {state.remoteStatus !== "connected" && (
+          <button
+            type="button"
+            className="button glass"
+            onClick={(e) => onConnectServer(e.currentTarget)}
+          >
+            <Server />
+            Connect Grace server
+          </button>
+        )}
+        {state.remoteCapabilities.scan && (
+          <button
+            type="button"
+            className="button glass"
+            disabled={state.isScanning}
+            onClick={() => void player.triggerScan()}
+          >
+            <RefreshCw />
+            {state.isScanning ? "Scanning…" : "Scan music folder"}
+          </button>
+        )}
+      </div>
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept={LOCAL_AUDIO_ACCEPT}
+        hidden
+        onChange={(e) => {
+          const files = e.currentTarget.files;
+          if (files && files.length > 0) {
+            void player.importLocalFiles(files);
+          }
+          e.currentTarget.value = "";
+        }}
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        hidden
+        {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+        onChange={(e) => {
+          const files = e.currentTarget.files;
+          if (files && files.length > 0) {
+            void player.importLocalFiles(files);
+          }
+          e.currentTarget.value = "";
+        }}
+      />
+    </div>
   ) : recent ? (
     "No recently played songs."
   ) : searching ? (
@@ -685,7 +764,9 @@ export function Library(props: Props) {
                   <p>Saved songs stay on this device when the cache clears.</p>
                 </div>
               )}
-              {searching && <ExternalDiscovery query={query} state={state} onSong={onSong} />}
+              {searching && state.remoteCapabilities.onDemand && (
+                <ExternalDiscovery query={query} state={state} onSong={onSong} />
+              )}
             </>
           }
         />

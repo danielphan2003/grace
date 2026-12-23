@@ -2,6 +2,7 @@
 import { WEB_TRANSIENT_CACHE_DEFAULT_BYTES, DEFAULT_PREFETCH_BYTE_BUDGET } from "@grace/domain";
 import type { LyricsDocument, Track, TrackId } from "@grace/contracts";
 import { audioRevisionOf } from "./Catalog.ts";
+import { getAuthHeaders, resolveRemoteApiUrl } from "./webAuth.ts";
 
 const pinStore = "grace-pins-v1";
 const pinMetaStore = "grace-pins-meta-v1";
@@ -520,7 +521,12 @@ export class OpfsAudioCache {
         pinLyricsKey(track.id),
       );
       if (!existingLyrics) {
-        const lyricsRes = await fetch(`/api/tracks/${encodeURIComponent(track.id)}/lyrics`);
+        const authHeaders = getAuthHeaders();
+        const lyricsUrl = resolveRemoteApiUrl(`/api/tracks/${encodeURIComponent(track.id)}/lyrics`);
+        const lyricsRes =
+          Object.keys(authHeaders).length > 0
+            ? await fetch(lyricsUrl, { headers: authHeaders })
+            : await fetch(lyricsUrl);
         if (lyricsRes.ok && !lyricsRes.redirected) {
           const lyricsJson = await lyricsRes.text();
           await metaStorage.put(
@@ -534,7 +540,12 @@ export class OpfsAudioCache {
       const coverPath = pinCoverKey(track.coverHash);
       const existingCover = await matchCacheEntry(metaStorage, pinMetaStore, coverPath);
       if (!existingCover) {
-        const coverRes = await fetch(coverPath);
+        const authHeaders = getAuthHeaders();
+        const coverUrl = resolveRemoteApiUrl(coverPath);
+        const coverRes =
+          Object.keys(authHeaders).length > 0
+            ? await fetch(coverUrl, { headers: authHeaders })
+            : await fetch(coverUrl);
         if (coverRes.ok && !coverRes.redirected) {
           const coverBlob = await coverRes.blob();
           if (coverBlob.size > 0) {
@@ -625,9 +636,13 @@ export class OpfsAudioCache {
     const existing = await this.read(track.id);
     const matchesLosslessSize =
       existing !== null && (track.sizeBytes <= 0 || existing.byteLength === track.sizeBytes);
+    const streamPath = `/api/tracks/${encodeURIComponent(track.id)}/stream`;
+    const authHeaders = getAuthHeaders();
     const response = matchesLosslessSize
       ? new Response(existing)
-      : await fetch(`/api/tracks/${encodeURIComponent(track.id)}/stream`);
+      : Object.keys(authHeaders).length > 0
+        ? await fetch(resolveRemoteApiUrl(streamPath), { headers: authHeaders })
+        : await fetch(resolveRemoteApiUrl(streamPath));
     if (response.status !== 200 || response.redirected) throw new Error("Stream unavailable");
     const blob = await response.blob();
     if (!blob.size || (track.sizeBytes > 0 && blob.size !== track.sizeBytes))
@@ -842,7 +857,17 @@ export class OpfsAudioCache {
 
     const effectiveRevision = revision ?? this.knownTrackRevisions.get(trackId);
     const job = (async () => {
-      const response = await fetch(targetUrl, signal ? { signal } : undefined);
+      const authHeaders = getAuthHeaders();
+      const hasAuth = Object.keys(authHeaders).length > 0;
+      const resolvedUrl = resolveRemoteApiUrl(targetUrl);
+      const init: RequestInit | undefined =
+        signal || hasAuth
+          ? {
+              ...(signal ? { signal } : {}),
+              ...(hasAuth ? { headers: authHeaders } : {}),
+            }
+          : undefined;
+      const response = init ? await fetch(resolvedUrl, init) : await fetch(resolvedUrl);
       if (!response.ok) {
         throw new Error(`Stream fetch failed (${response.status})`);
       }
@@ -894,7 +919,13 @@ export class OpfsAudioCache {
     const hit = await this.read(track.id, targetUrl);
     if (hit) return hit;
     if (signal.aborted || getNetworkProfile() !== "lan-wifi") return null;
-    const response = await fetch(targetUrl, { signal });
+    const authHeaders = getAuthHeaders();
+    const hasAuth = Object.keys(authHeaders).length > 0;
+    const resolvedUrl = resolveRemoteApiUrl(targetUrl);
+    const response = await fetch(
+      resolvedUrl,
+      hasAuth ? { signal, headers: authHeaders } : { signal },
+    );
     const length = Number(response.headers.get("content-length"));
     if (!response.ok) {
       await response.body?.cancel();

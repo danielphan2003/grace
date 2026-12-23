@@ -20,6 +20,12 @@ import type {
   WsServerMessage,
 } from "@grace/contracts";
 import { shouldKeepLiveConnection } from "@grace/domain";
+import {
+  getAuthHeaders,
+  hasRemoteConnection,
+  resolveRemoteApiUrl,
+  resolveRemoteWsUrl,
+} from "./webAuth.ts";
 
 export { parsePlaybackQueueState };
 
@@ -36,6 +42,7 @@ const isNavigatorOnline = (): boolean =>
 
 export interface LiveSyncReceivers {
   status: (value: "live" | "offline") => void;
+  onAuthState?: (state: "authenticated" | "unlinked" | "auth_error") => void;
   isPlaying?: () => boolean;
   getCursor?: () => number | Promise<number>;
   onCursor?: (cursor: number) => Promise<void> | void;
@@ -75,6 +82,7 @@ export class LiveSync {
   private running = false;
   private controller = new AbortController();
   private authenticated = true;
+  private ticketInFlight = false;
   private pendingPublish: QueuePublishPayload | null = null;
   private bootstrapWsFavoritesSeen = false;
   private bootstrapWsHistoryEntries: Array<ListeningHistoryEntry> = [];
@@ -88,6 +96,35 @@ export class LiveSync {
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       window.addEventListener("online", this.onOnline);
       window.addEventListener("offline", this.onOffline);
+    }
+  }
+  private fetchApi(path: string, init: RequestInit = {}): Promise<Response> {
+    const url = resolveRemoteApiUrl(path);
+    const authHeaders = getAuthHeaders();
+    if (Object.keys(authHeaders).length === 0) {
+      return fetch(url, init);
+    }
+    const headers = new Headers(init.headers);
+    for (const [k, v] of Object.entries(authHeaders)) {
+      if (!headers.has(k)) headers.set(k, v);
+    }
+    return fetch(url, { ...init, headers });
+  }
+  private handleUnauthorized(): void {
+    this.authenticated = false;
+    this.receive.onAuthState?.(hasRemoteConnection() ? "auth_error" : "unlinked");
+    this.closeSocket();
+  }
+  resetForEnvironmentChange(authenticated = true): void {
+    this.closeSocket();
+    this.cursor = 0;
+    this.cursorInitialized = false;
+    this.targetCursor = 0;
+    this.attempts = 0;
+    this.pendingPublish = null;
+    this.authenticated = authenticated;
+    if (authenticated) {
+      this.reconcile();
     }
   }
   private readonly onOnline = () => {
@@ -122,6 +159,7 @@ export class LiveSync {
     this.hiddenTimer = undefined;
     clearTimeout(this.retry);
     this.retry = undefined;
+    this.ticketInFlight = false;
     this.controller.abort();
     const socket = this.socket;
     this.socket = null;
@@ -136,7 +174,7 @@ export class LiveSync {
     this.closeSocket();
   }
   reconcile = () => {
-    if (!this.authenticated) {
+    if (!this.authenticated || typeof WebSocket === "undefined") {
       this.closeSocket();
       return;
     }
@@ -163,12 +201,73 @@ export class LiveSync {
     }
     clearTimeout(this.hiddenTimer);
     this.hiddenTimer = undefined;
-    if (this.socket) return;
+    if (this.socket || this.ticketInFlight) return;
     clearTimeout(this.retry);
     this.retry = undefined;
     this.controller = new AbortController();
-    const url = new URL("/api/ws", location.href);
-    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    if (hasRemoteConnection()) {
+      void this.connectWithWsTicket();
+      return;
+    }
+    this.openWebSocket(resolveRemoteWsUrl());
+  };
+  private async connectWithWsTicket(): Promise<void> {
+    this.ticketInFlight = true;
+    const { signal } = this.controller;
+    try {
+      const res = await this.fetchApi("/api/auth/ws-ticket", { method: "POST", signal });
+      if (signal.aborted || !this.authenticated || !hasRemoteConnection()) return;
+      if (res.status === 401 || res.status === 403) {
+        this.handleUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        if (this.enabled() && isNavigatorOnline() && !this.socket && !this.retry) {
+          this.retry = setTimeout(this.reconcile, jitteredReconnectDelayMs(this.attempts++));
+        }
+        return;
+      }
+      const body = (await res.json().catch(() => null)) as unknown;
+      const ticket = isRecord(body) && typeof body.ticket === "string" ? body.ticket : null;
+      if (!ticket) {
+        if (this.enabled() && isNavigatorOnline() && !this.socket && !this.retry) {
+          this.retry = setTimeout(this.reconcile, jitteredReconnectDelayMs(this.attempts++));
+        }
+        return;
+      }
+      this.openWebSocket(resolveRemoteWsUrl(ticket));
+    } catch {
+      if (!signal.aborted && this.enabled() && isNavigatorOnline() && !this.socket && !this.retry) {
+        this.retry = setTimeout(this.reconcile, jitteredReconnectDelayMs(this.attempts++));
+      }
+    } finally {
+      this.ticketInFlight = false;
+    }
+  }
+  private async verifyCookieSessionBeforeRetry(signal: AbortSignal): Promise<void> {
+    try {
+      const res = await fetch("/api/me", { signal });
+      if (signal.aborted) return;
+      const contentType = res.headers?.get?.("content-type") ?? "";
+      if (
+        res.status === 401 ||
+        res.status === 403 ||
+        res.status === 404 ||
+        contentType.includes("text/html")
+      ) {
+        this.handleUnauthorized();
+        return;
+      }
+    } catch {
+      if (signal.aborted) return;
+    }
+    if (this.enabled() && isNavigatorOnline() && !this.socket && !this.retry) {
+      this.retry = setTimeout(this.reconcile, jitteredReconnectDelayMs(this.attempts++));
+    }
+  }
+  private openWebSocket(url: string | URL): void {
+    let hadHello = false;
+    const controller = this.controller;
     const socket = new WebSocket(url);
     this.socket = socket;
     socket.addEventListener("message", (event) => {
@@ -181,7 +280,9 @@ export class LiveSync {
       }
       switch (frame._tag) {
         case "Hello": {
+          hadHello = true;
           this.attempts = 0;
+          this.receive.onAuthState?.("authenticated");
           this.receive.status("live");
           const pending = this.pendingPublish;
           if (pending !== null && socket.readyState === WebSocket.OPEN) {
@@ -239,11 +340,16 @@ export class LiveSync {
       clearTimeout(this.hiddenTimer);
       this.hiddenTimer = undefined;
       this.receive.status("offline");
-      if (this.enabled() && isNavigatorOnline())
-        this.retry = setTimeout(this.reconcile, jitteredReconnectDelayMs(this.attempts++));
+      if (this.enabled() && isNavigatorOnline()) {
+        if (!hadHello && !hasRemoteConnection() && typeof fetch === "function") {
+          void this.verifyCookieSessionBeforeRetry(controller.signal);
+        } else {
+          this.retry = setTimeout(this.reconcile, jitteredReconnectDelayMs(this.attempts++));
+        }
+      }
     });
     socket.addEventListener("error", () => socket.close());
-  };
+  }
   private async replayThenSyncCursor(remoteCursor: number, socket: WebSocket) {
     try {
       await this.receive.replayPendingFavorites?.();
@@ -287,10 +393,9 @@ export class LiveSync {
     }
   }
   private async bootstrapColdStart(signal: AbortSignal): Promise<number | null> {
-    const firstSyncRes = await fetch("/api/sync?cursor=0&limit=200", { signal });
+    const firstSyncRes = await this.fetchApi("/api/sync?cursor=0&limit=200", { signal });
     if (firstSyncRes.status === 401) {
-      this.authenticated = false;
-      this.reconcile();
+      this.handleUnauthorized();
       return null;
     }
     if (!firstSyncRes.ok) {
@@ -326,7 +431,7 @@ export class LiveSync {
 
     const fetchOptionalQueue = async (): Promise<Response | null> => {
       try {
-        return await fetch("/api/queue", { signal });
+        return await this.fetchApi("/api/queue", { signal });
       } catch (error) {
         if (signal.aborted) throw error;
         return null;
@@ -336,10 +441,9 @@ export class LiveSync {
     const fetchRemainingSyncPages = async () => {
       let more = firstPage.hasMore;
       while (more && !signal.aborted) {
-        const nextRes = await fetch(`/api/sync?cursor=${cursor}&limit=200`, { signal });
+        const nextRes = await this.fetchApi(`/api/sync?cursor=${cursor}&limit=200`, { signal });
         if (nextRes.status === 401) {
-          this.authenticated = false;
-          this.reconcile();
+          this.handleUnauthorized();
           return false;
         }
         if (!nextRes.ok) throw new Error("Sync unavailable");
@@ -367,16 +471,15 @@ export class LiveSync {
     };
 
     const [favRes, histRes, queueRes, syncOk] = await Promise.all([
-      fetch("/api/favorites", { signal }),
-      fetch("/api/history?limit=24", { signal }),
+      this.fetchApi("/api/favorites", { signal }),
+      this.fetchApi("/api/history?limit=24", { signal }),
       fetchOptionalQueue(),
       fetchRemainingSyncPages(),
     ]);
     if (!syncOk || signal.aborted) return null;
 
     if (favRes.status === 401 || histRes.status === 401 || queueRes?.status === 401) {
-      this.authenticated = false;
-      this.reconcile();
+      this.handleUnauthorized();
       return null;
     }
     if (!favRes.ok || !histRes.ok) {
@@ -489,10 +592,11 @@ export class LiveSync {
           } = { full: null, patch: null };
 
           while (more && !signal.aborted) {
-            const response = await fetch(`/api/sync/events?cursor=${cursor}&limit=200`, { signal });
+            const response = await this.fetchApi(`/api/sync/events?cursor=${cursor}&limit=200`, {
+              signal,
+            });
             if (response.status === 401) {
-              this.authenticated = false;
-              this.reconcile();
+              this.handleUnauthorized();
               return;
             }
             if (!response.ok) throw new Error("Sync unavailable");
@@ -630,7 +734,7 @@ export class LiveSync {
     const url = message._tag === "UpdatePlaybackState" ? "/api/queue/state" : "/api/queue";
     const method = message._tag === "UpdatePlaybackState" ? "PATCH" : "PUT";
     try {
-      const response = await fetch(url, {
+      const response = await this.fetchApi(url, {
         method,
         headers: { "content-type": "application/json" },
         body: JSON.stringify(message.input),
@@ -638,8 +742,7 @@ export class LiveSync {
       });
       if (response.status === 401) {
         if (this.pendingPublish === message) this.pendingPublish = null;
-        this.authenticated = false;
-        this.reconcile();
+        this.handleUnauthorized();
         return;
       }
       if (response.status === 409) {

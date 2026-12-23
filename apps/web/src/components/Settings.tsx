@@ -1,3 +1,4 @@
+// @effect-diagnostics globalDate:off -- device pairing countdown ticks against browser Date.now().
 import {
   appendTierRule,
   ARTWORK_POSITION_OPTIONS,
@@ -25,13 +26,17 @@ import {
   ChevronDown,
   Disc3,
   Download,
+  FolderOpen,
   Gauge,
+  HardDrive,
   Headphones,
   Heart,
   Image as ImageIcon,
+  KeyRound,
   ListChecks,
   ListEnd,
   ListPlus,
+  LogOut,
   MessageSquareText,
   Minus,
   MoonStar,
@@ -39,21 +44,29 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  Server,
   Shuffle,
   Signal,
   SlidersHorizontal,
   Smartphone,
   Trash2,
+  Upload,
   UserRound,
   Volume2,
   type LucideIcon,
 } from "lucide-react";
-import { useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   gracePlayerStore as player,
   OFFLINE_POLICIES,
   type GracePlayerState,
+  type ServerProbeResult,
 } from "../audio/GracePlayerStore.ts";
+import {
+  isLocalTrackId,
+  LOCAL_AUDIO_ACCEPT,
+  supportsDirectoryPicker,
+} from "../audio/LocalLibrary.ts";
 import {
   getWebPlayerPrefsSnapshot,
   setWebArtworkStyle,
@@ -279,13 +292,341 @@ function ShuffleSetting({ state }: { state: GracePlayerState }) {
   );
 }
 
+const formatCountdown = (remainingMs: number): string => {
+  if (remainingMs <= 0) return "Expired";
+  const totalSec = Math.ceil(remainingMs / 1_000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+};
+
+function EnvironmentsSection({
+  state,
+  initialOpen,
+}: {
+  state: GracePlayerState;
+  initialOpen: boolean;
+}) {
+  const [open, setOpen] = useState(initialOpen || state.remoteStatus !== "connected");
+  const [serverUrlInput, setServerUrlInput] = useState(() => {
+    if (state.remoteServerUrl) return state.remoteServerUrl;
+    if (typeof window !== "undefined" && window.location?.origin?.startsWith("http")) {
+      return window.location.origin;
+    }
+    return "";
+  });
+  const [tokenInput, setTokenInput] = useState("");
+  const [showTokenForm, setShowTokenForm] = useState(false);
+  const [probe, setProbe] = useState<ServerProbeResult | null>(null);
+  const [busyAction, setBusyAction] = useState<null | "probe" | "oidc" | "pair" | "token">(null);
+  const [envError, setEnvError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+
+  const pairingSession = state.pairingSession;
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- tick pairing countdown timer while a device pairing code is active
+  useEffect(() => {
+    if (pairingSession === null) return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [pairingSession]);
+
+  const envValue =
+    state.remoteStatus === "connected"
+      ? (state.remoteName ?? "Connected")
+      : state.remoteStatus === "connecting"
+        ? "Connecting…"
+        : state.remoteStatus === "auth_error"
+          ? "Session expired"
+          : `${state.localTrackCount} local`;
+
+  const handleProbe = async (): Promise<ServerProbeResult | null> => {
+    setBusyAction("probe");
+    setEnvError(null);
+    try {
+      const result = await player.probeRemoteServer(serverUrlInput);
+      setProbe(result);
+      if (!result.reachable) {
+        setEnvError("Could not reach a Grace server at that URL.");
+      }
+      return result;
+    } catch (err) {
+      setEnvError(err instanceof Error ? err.message : "Invalid server URL.");
+      return null;
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleOidc = async () => {
+    setBusyAction("oidc");
+    setEnvError(null);
+    try {
+      await player.startOidcSignIn(serverUrlInput);
+    } catch (err) {
+      setEnvError(err instanceof Error ? err.message : "OIDC sign-in failed.");
+      setBusyAction(null);
+    }
+  };
+
+  const handlePairCode = async () => {
+    setBusyAction("pair");
+    setEnvError(null);
+    try {
+      setNowMs(Date.now());
+      await player.connectWithPairingCode(serverUrlInput);
+    } catch (err) {
+      setEnvError(err instanceof Error ? err.message : "Could not start pairing.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleTokenConnect = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setBusyAction("token");
+    setEnvError(null);
+    try {
+      await player.connectWithToken(serverUrlInput, tokenInput);
+      setTokenInput("");
+      setShowTokenForm(false);
+    } catch (err) {
+      setEnvError(err instanceof Error ? err.message : "Token rejected.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const pairingRemainingMs =
+    pairingSession !== null ? Math.max(0, pairingSession.expiresAtMs - nowMs) : 0;
+
+  return (
+    <div className="env-section">
+      <button className="menu-item" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Server />
+        Environments
+        <span className="value">
+          <span className="truncate">{envValue}</span>
+          <ChevronDown />
+        </span>
+      </button>
+      {open && (
+        <div className="env-body">
+          <div className="env-card">
+            <div className="env-card-head">
+              <span className="env-icon">
+                <HardDrive />
+              </span>
+              <span className="meta">
+                <strong>Local library</strong>
+                <small>
+                  {state.localTrackCount} {state.localTrackCount === 1 ? "song" : "songs"} stored on
+                  this device
+                </small>
+              </span>
+            </div>
+            <div className="choices">
+              <button type="button" onClick={() => fileInputRef.current?.click()}>
+                <Upload />
+                Import files
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (supportsDirectoryPicker()) {
+                    void player.pickLocalFolder();
+                  } else {
+                    folderInputRef.current?.click();
+                  }
+                }}
+              >
+                <FolderOpen />
+                Add folder
+              </button>
+            </div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept={LOCAL_AUDIO_ACCEPT}
+              hidden
+              onChange={(e) => {
+                const files = e.currentTarget.files;
+                if (files && files.length > 0) {
+                  void player.importLocalFiles(files);
+                }
+                e.currentTarget.value = "";
+              }}
+            />
+            <input
+              ref={folderInputRef}
+              type="file"
+              multiple
+              hidden
+              {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+              onChange={(e) => {
+                const files = e.currentTarget.files;
+                if (files && files.length > 0) {
+                  void player.importLocalFiles(files);
+                }
+                e.currentTarget.value = "";
+              }}
+            />
+          </div>
+
+          <div className="env-card">
+            <div className="env-card-head">
+              <span className="env-icon">
+                <Server />
+              </span>
+              <span className="meta">
+                <strong>Remote server</strong>
+                <small>
+                  {state.remoteStatus === "connected"
+                    ? `Connected to ${state.remoteName ?? "Grace server"}`
+                    : state.remoteStatus === "connecting"
+                      ? `Connecting to ${state.remoteName ?? "Grace server"}…`
+                      : state.remoteStatus === "auth_error"
+                        ? "Session expired: reconnect below"
+                        : "Not connected"}
+                </small>
+              </span>
+            </div>
+
+            {state.remoteStatus === "connected" || state.remoteStatus === "connecting" ? (
+              <div className="env-connected-actions">
+                {state.remoteServerUrl && (
+                  <small className="setting-hint truncate">{state.remoteServerUrl}</small>
+                )}
+                <div className="choices">
+                  <button type="button" onClick={() => player.disconnectRemote()}>
+                    <LogOut />
+                    Disconnect
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="env-connect-form">
+                <div className="env-url-row">
+                  <input
+                    type="url"
+                    aria-label="Grace server URL"
+                    placeholder="https://grace.example.com"
+                    value={serverUrlInput}
+                    onChange={(e) => {
+                      setServerUrlInput(e.target.value);
+                      setProbe(null);
+                      setEnvError(null);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="button glass"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleProbe()}
+                  >
+                    {busyAction === "probe" ? "Checking…" : "Check"}
+                  </button>
+                </div>
+
+                {probe && probe.reachable && (
+                  <small className="setting-hint">
+                    {probe.name}
+                    {probe.oidc.enabled ? " · OIDC sign-in available" : ""}
+                  </small>
+                )}
+
+                {pairingSession !== null ? (
+                  <div className="env-pairing-box">
+                    <small>Approve this code on an existing Grace device:</small>
+                    <strong className="pair-code-inline" dir="ltr">
+                      {pairingSession.code}
+                    </strong>
+                    <small>Expires in {formatCountdown(pairingRemainingMs)}</small>
+                    <div className="choices">
+                      <button type="button" onClick={() => player.cancelPairingCode()}>
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="choices">
+                    {probe?.oidc.enabled && (
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleOidc()}
+                      >
+                        {busyAction === "oidc" ? "Redirecting…" : "Sign in with OIDC"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => void handlePairCode()}
+                    >
+                      <Smartphone />
+                      {busyAction === "pair" ? "Requesting…" : "Pair with code"}
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={showTokenForm}
+                      onClick={() => {
+                        setShowTokenForm(!showTokenForm);
+                        setEnvError(null);
+                      }}
+                    >
+                      <KeyRound />
+                      Connect with token
+                    </button>
+                  </div>
+                )}
+
+                {showTokenForm && pairingSession === null && (
+                  <form className="env-token-form" onSubmit={(e) => void handleTokenConnect(e)}>
+                    <input
+                      type="password"
+                      aria-label="Bearer token"
+                      placeholder="Paste bearer token (grc_...)"
+                      value={tokenInput}
+                      onChange={(e) => setTokenInput(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="button glass primary"
+                      disabled={busyAction !== null || !tokenInput.trim()}
+                    >
+                      {busyAction === "token" ? "Connecting…" : "Connect"}
+                    </button>
+                  </form>
+                )}
+
+                {envError && (
+                  <small className="env-error" role="alert">
+                    {envError}
+                  </small>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function Settings({
   state,
+  focusEnvironments = false,
   pair,
   onOfflinePolicy,
   onStats,
 }: {
   state: GracePlayerState;
+  focusEnvironments?: boolean;
   pair: () => void;
   onOfflinePolicy: () => void;
   onStats: () => void;
@@ -323,6 +664,7 @@ export function Settings({
           <small>{quality}</small>
         </span>
       </div>
+      <EnvironmentsSection state={state} initialOpen={focusEnvironments} />
       <div className="menu-item">
         <Gauge />
         Speed
@@ -400,33 +742,37 @@ export function Settings({
           onChange={(v) => player.setVolume(v)}
         />
       </Setting>
-      <Setting
-        icon={Signal}
-        name="Cellular"
-        value={state.cellularLossless ? "Lossless" : "Opus 160"}
-      >
-        <button
-          aria-pressed={!state.cellularLossless}
-          onClick={() => player.setCellularLossless(false)}
-        >
-          Opus 160
-        </button>
-        <button
-          aria-pressed={state.cellularLossless}
-          onClick={() => player.setCellularLossless(true)}
-        >
-          Lossless
-        </button>
-      </Setting>
-      <button className="menu-item" onClick={onOfflinePolicy}>
-        <Download />
-        Offline downloads
-        <span className="value truncate">
-          {state.offlineProgress.active && state.offlineProgress.total > 0
-            ? `${state.offlineProgress.completed} / ${state.offlineProgress.total}`
-            : activePolicy.label}
-        </span>
-      </button>
+      {(state.remoteCapabilities.library || state.pinned.size > 0) && (
+        <>
+          <Setting
+            icon={Signal}
+            name="Cellular"
+            value={state.cellularLossless ? "Lossless" : "Opus 160"}
+          >
+            <button
+              aria-pressed={!state.cellularLossless}
+              onClick={() => player.setCellularLossless(false)}
+            >
+              Opus 160
+            </button>
+            <button
+              aria-pressed={state.cellularLossless}
+              onClick={() => player.setCellularLossless(true)}
+            >
+              Lossless
+            </button>
+          </Setting>
+          <button className="menu-item" onClick={onOfflinePolicy}>
+            <Download />
+            Offline downloads
+            <span className="value truncate">
+              {state.offlineProgress.active && state.offlineProgress.total > 0
+                ? `${state.offlineProgress.completed} / ${state.offlineProgress.total}`
+                : activePolicy.label}
+            </span>
+          </button>
+        </>
+      )}
       <Setting icon={MessageSquareText} name="Lyrics" value={prefs.fontSizePx + " px"}>
         <button
           aria-pressed={prefs.showBackgroundVoices}
@@ -501,22 +847,28 @@ export function Settings({
           </button>
         ))}
       </Setting>
-      <button
-        className="menu-item"
-        disabled={state.isScanning}
-        onClick={() => void player.triggerScan()}
-      >
-        <RefreshCw />
-        {state.isScanning ? "Scanning…" : "Scan music folder"}
-      </button>
-      <button className="menu-item" onClick={onStats}>
-        <BarChart3 />
-        Listening stats
-      </button>
-      <button className="menu-item" onClick={pair}>
-        <Smartphone />
-        Device approval
-      </button>
+      {state.remoteCapabilities.scan && (
+        <button
+          className="menu-item"
+          disabled={state.isScanning}
+          onClick={() => void player.triggerScan()}
+        >
+          <RefreshCw />
+          {state.isScanning ? "Scanning…" : "Scan music folder"}
+        </button>
+      )}
+      {state.remoteCapabilities.stats && (
+        <button className="menu-item" onClick={onStats}>
+          <BarChart3 />
+          Listening stats
+        </button>
+      )}
+      {state.remoteCapabilities.devicePairing && (
+        <button className="menu-item" onClick={pair}>
+          <Smartphone />
+          Device approval
+        </button>
+      )}
     </div>
   );
 }
@@ -536,6 +888,7 @@ export function SongActions({
   close: () => void;
   select: (() => void) | undefined;
 }) {
+  const isLocal = isLocalTrackId(track.id);
   const pinned = state.pinned.has(track.id);
   const pending = state.pinning.has(track.id);
   const favorite = state.favoriteIds.has(track.id);
@@ -550,16 +903,18 @@ export function SongActions({
           <small>{artistDisplay}</small>
         </span>
       </div>
-      <button
-        className="menu-item"
-        onClick={() => {
-          void player.startSonicRadio(track);
-          close();
-        }}
-      >
-        <Radio />
-        Start sonic radio
-      </button>
+      {!isLocal && state.remoteCapabilities.sonicRadio && (
+        <button
+          className="menu-item"
+          onClick={() => {
+            void player.startSonicRadio(track);
+            close();
+          }}
+        >
+          <Radio />
+          Start sonic radio
+        </button>
+      )}
       <button
         className="menu-item"
         onClick={() => {
@@ -584,19 +939,33 @@ export function SongActions({
         <BookmarkPlus />
         Save memory
       </button>
-      <button
-        className="menu-item"
-        aria-pressed={pinned}
-        disabled={pending}
-        aria-label={
-          pending ? "Downloading " + track.title : pinned ? "Remove offline pin" : "Pin offline"
-        }
-        onClick={() => void player.togglePin(track)}
-      >
-        <Download />
-        {pending ? "Downloading…" : "Keep offline"}
-        <span className="toggle" />
-      </button>
+      {!isLocal && (
+        <button
+          className="menu-item"
+          aria-pressed={pinned}
+          disabled={pending}
+          aria-label={
+            pending ? "Downloading " + track.title : pinned ? "Remove offline pin" : "Pin offline"
+          }
+          onClick={() => void player.togglePin(track)}
+        >
+          <Download />
+          {pending ? "Downloading…" : "Keep offline"}
+          <span className="toggle" />
+        </button>
+      )}
+      {isLocal && (
+        <button
+          className="menu-item"
+          onClick={() => {
+            void player.removeLocalTrack(track.id);
+            close();
+          }}
+        >
+          <Trash2 />
+          Remove from local library
+        </button>
+      )}
       <button
         className="menu-item"
         aria-pressed={favorite}

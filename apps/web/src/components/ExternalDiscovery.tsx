@@ -8,6 +8,7 @@ import {
   type OnDemandCatalogSong,
 } from "../audio/GracePlayerStore.ts";
 import { webApiClient } from "../audio/webHost.ts";
+import { resolveRemoteApiUrl } from "../audio/webAuth.ts";
 import { formatDuration } from "../lib/format.ts";
 import { createLongPressHandlers } from "../lib/longPress.ts";
 import type { MenuAnchor } from "./Menu.tsx";
@@ -149,7 +150,9 @@ export function ExternalDiscovery({ query, state, onSong }: Props) {
                 <span className="external-thumb" aria-hidden="true">
                   {thumbUrl ? (
                     <img
-                      src={`/api/discovery/cover?url=${encodeURIComponent(thumbUrl)}`}
+                      src={resolveRemoteApiUrl(
+                        `/api/discovery/cover?url=${encodeURIComponent(thumbUrl)}`,
+                      )}
                       alt=""
                       loading="lazy"
                     />

@@ -23,7 +23,35 @@ import {
   type OnDemandUpgradeJobResponse,
   type OnDemandYoutubeCandidate,
 } from "@grace/client-runtime";
-import { browserStorageHost, webApiClient } from "./webHost.ts";
+import {
+  browserStorageHost,
+  fetchWithRemoteAuth,
+  resolveCoverArtSrc,
+  webApiClient,
+} from "./webHost.ts";
+import {
+  isLocalCoverHash,
+  isLocalTrackId,
+  localLibrary,
+  pickLocalDirectoryFiles,
+  type LocalFileInput,
+} from "./LocalLibrary.ts";
+import {
+  connectWithBearerToken,
+  DEFAULT_REMOTE_CAPABILITIES,
+  disconnectRemote as clearRemoteConnection,
+  getRemoteConnection,
+  hasRemoteConnection,
+  LOCAL_ONLY_CAPABILITIES,
+  pollPairingCode,
+  probeServer,
+  requestPairingCode,
+  resolveRemoteApiUrl,
+  startOidcSignIn as beginOidcSignIn,
+  type RemoteEnvCapabilities,
+  type RemoteEnvConnection,
+  type ServerProbeResult,
+} from "./webAuth.ts";
 
 export {
   OFFLINE_POLICIES,
@@ -33,6 +61,9 @@ export {
   type OnDemandCatalogSong,
   type OnDemandEntry,
   type OnDemandYoutubeCandidate,
+  type RemoteEnvCapabilities,
+  type RemoteEnvConnection,
+  type ServerProbeResult,
 };
 import type {
   CreateMusicMemoryInput,
@@ -228,7 +259,7 @@ export const computeDesiredPolicyPins = (
   recentLimit = 25,
 ): Set<TrackId> => {
   if (policy === "custom") return new Set();
-  const valid = new Set(tracks.map((t) => t.id));
+  const valid = new Set(tracks.filter((t) => !isLocalTrackId(t.id)).map((t) => t.id));
   const desired = new Set<TrackId>();
   if (policy === "favorites" || policy === "favorites_recent") {
     for (const id of favoriteIds) {
@@ -403,6 +434,17 @@ export interface GracePlayerState {
   readonly offlinePolicy: OfflinePolicy;
   readonly offlineProgress: OfflineProgress;
   readonly searchIndex: ReadonlyMap<TrackId, string>;
+  readonly localTrackCount: number;
+  readonly remoteStatus: "unlinked" | "connecting" | "connected" | "auth_error";
+  readonly remoteName: string | null;
+  readonly remoteServerUrl: string;
+  readonly remoteCapabilities: RemoteEnvCapabilities;
+  readonly pairingSession: {
+    readonly serverUrl: string;
+    readonly code: string;
+    readonly secret: string;
+    readonly expiresAtMs: number;
+  } | null;
 }
 
 export class GracePlayerStore {
@@ -434,6 +476,7 @@ export class GracePlayerStore {
   readonly lyricsClock = this.clock.subscribeClock("lyrics");
   private readonly sync = new LiveSync({
     status: (wsStatus) => this.setState({ wsStatus }),
+    onAuthState: (authState) => this.handleSyncAuthState(authState),
     isPlaying: () => this.state.audio.isPlaying,
     getCursor: async () => {
       await this.catalog.ready();
@@ -481,6 +524,19 @@ export class GracePlayerStore {
   private lyricsVisible = false;
   private memoriesLoaded = false;
   private initialized = false;
+  private remoteExplicitlyUnlinked = false;
+  private localTracks: ReadonlyArray<Track> = [];
+  private remoteTracks: ReadonlyArray<Track> = [];
+  private remoteFavoriteIds = new Set<TrackId>();
+  private remoteFavoriteAddedAtMs = new Map<TrackId, number>();
+  private localFavoriteIds = new Set<TrackId>();
+  private localFavoriteAddedAtMs = new Map<TrackId, number>();
+  private localMemories: ReadonlyArray<MusicMemory> = [];
+  private remoteMemories: ReadonlyArray<MusicMemory> = [];
+  private localHistoryEntries: ReadonlyArray<ListeningHistoryEntry> = [];
+  private remoteHistoryEntries: ReadonlyArray<ListeningHistoryEntry> = [];
+  private pairingPollTimer: ReturnType<typeof setInterval> | null = null;
+  private pairingPollGeneration = 0;
   private state: GracePlayerState;
   constructor() {
     this.engine = new WebAudioEngine(
@@ -496,6 +552,10 @@ export class GracePlayerStore {
           });
         }
       },
+      {
+        readLocalAudio: (track) => localLibrary.readAudioBlob(track.id),
+        resolveCoverUrl: (track) => resolveCoverArtSrc(track.coverHash, 512),
+      },
     );
 
     const persistedSync = readPersistedSyncState();
@@ -505,7 +565,10 @@ export class GracePlayerStore {
       this.historyPositions = new Map(
         persistedSync.recentHistory.map((item) => [item.trackId, item.lastPositionMs]),
       );
+      this.remoteFavoriteIds = new Set(persistedSync.favoriteIds);
     }
+
+    const initialRemoteConn = getRemoteConnection();
 
     this.state = {
       tracks: [],
@@ -539,13 +602,19 @@ export class GracePlayerStore {
       cachedBytes: 0,
       cachedTrackIds: new Set<TrackId>(),
       cacheStorageMode: this.cache.getStorageMode(),
-      wsStatus: "connecting",
+      wsStatus: initialRemoteConn !== null ? "connecting" : "offline",
       queueRevision: 0,
       statusMessage: null,
       cellularLossless: readPersistedCellularLossless(),
       offlinePolicy: readPersistedOfflinePolicy(),
       offlineProgress: IDLE_OFFLINE_PROGRESS,
       searchIndex: new Map<TrackId, string>(),
+      localTrackCount: 0,
+      remoteStatus: initialRemoteConn !== null ? "connecting" : "unlinked",
+      remoteName: initialRemoteConn?.name ?? null,
+      remoteServerUrl: initialRemoteConn?.serverUrl ?? "",
+      remoteCapabilities: initialRemoteConn?.capabilities ?? LOCAL_ONLY_CAPABILITIES,
+      pairingSession: null,
     };
   }
 
@@ -817,6 +886,7 @@ export class GracePlayerStore {
       onSeek: (ms) => this.seekTo(ms),
     });
     this.restoreSleepTimer();
+    void this.hydrateLocalLibrary();
     this.catalog.restore();
     void this.hydrateCache();
     this.sync.reconcile();
@@ -1315,7 +1385,7 @@ export class GracePlayerStore {
       try {
         while (true) {
           const targetRev = this.pendingQueueSyncRevision;
-          const res = await fetch("/api/queue");
+          const res = await fetchWithRemoteAuth("/api/queue");
           if (!res.ok) return;
           const raw = (await res.json()) as unknown;
           const queue = parsePlaybackQueueState(raw);
@@ -1350,7 +1420,12 @@ export class GracePlayerStore {
   }
 
   private syncQueueToServer(index: number, isPlaying: boolean) {
-    if (this.state.queue.some((track) => isOnDemandTrackId(track.id))) return;
+    if (
+      this.remoteExplicitlyUnlinked ||
+      this.state.queue.some((track) => isOnDemandTrackId(track.id) || isLocalTrackId(track.id))
+    ) {
+      return;
+    }
     const positionMs = this.engine.getPositionMs();
     if (this.isQueueMembershipSynced()) {
       this.sync.publish({
@@ -1419,17 +1494,39 @@ export class GracePlayerStore {
   private persistSyncState(): void {
     writePersistedSyncState({
       cursor: this.userSyncCursor,
-      favoriteIds: [...this.state.favoriteIds],
-      recentHistory: this.state.recentTrackIds.map((trackId) => ({
-        trackId,
-        lastPositionMs: this.historyPositions.get(trackId) ?? 0,
+      favoriteIds: [...this.remoteFavoriteIds].filter((id) => !isLocalTrackId(id)),
+      recentHistory: this.remoteHistoryEntries.map((entry) => ({
+        trackId: entry.trackId,
+        lastPositionMs: this.historyPositions.get(entry.trackId) ?? entry.lastPositionMs,
       })),
     });
   }
 
+  private recomputeRecentTrackIds(): ReadonlyArray<TrackId> {
+    const combined = [...this.localHistoryEntries, ...this.remoteHistoryEntries].sort(
+      (a, b) => b.lastPlayedAtMs - a.lastPlayedAtMs,
+    );
+    const seen = new Set<TrackId>();
+    const recent: Array<TrackId> = [];
+    for (const entry of combined) {
+      if (!seen.has(entry.trackId)) {
+        seen.add(entry.trackId);
+        recent.push(entry.trackId);
+        if (recent.length >= 24) break;
+      }
+    }
+    return recent;
+  }
+
   private applyHistorySnapshot(entries: ReadonlyArray<ListeningHistoryEntry>): void {
-    this.historyPositions = new Map(entries.map((entry) => [entry.trackId, entry.lastPositionMs]));
-    this.setState({ recentTrackIds: entries.slice(0, 24).map((entry) => entry.trackId) });
+    this.remoteHistoryEntries = entries.slice(0, 24);
+    for (const entry of this.remoteHistoryEntries) {
+      this.historyPositions.set(entry.trackId, entry.lastPositionMs);
+    }
+    for (const entry of this.localHistoryEntries) {
+      this.historyPositions.set(entry.trackId, entry.lastPositionMs);
+    }
+    this.setState({ recentTrackIds: this.recomputeRecentTrackIds() });
     this.persistSyncState();
   }
 
@@ -1439,32 +1536,95 @@ export class GracePlayerStore {
 
   private applyHistoryEntries(entries: ReadonlyArray<ListeningHistoryEntry>): void {
     if (entries.length === 0) return;
+    const remoteById = new Map<TrackId, ListeningHistoryEntry>();
     for (const entry of entries) {
       this.historyPositions.set(entry.trackId, entry.lastPositionMs);
+      remoteById.set(entry.trackId, entry);
     }
+    const mergedRemote: Array<ListeningHistoryEntry> = [];
     const seen = new Set<TrackId>();
-    const recentTrackIds: Array<TrackId> = [];
-    for (let i = entries.length - 1; i >= 0 && recentTrackIds.length < 24; i -= 1) {
-      const id = entries[i]!.trackId;
-      if (!seen.has(id)) {
-        seen.add(id);
-        recentTrackIds.push(id);
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i]!;
+      if (!seen.has(entry.trackId)) {
+        seen.add(entry.trackId);
+        mergedRemote.push(entry);
       }
     }
-    for (const id of this.state.recentTrackIds) {
-      if (recentTrackIds.length >= 24) break;
-      if (!seen.has(id)) {
-        seen.add(id);
-        recentTrackIds.push(id);
+    for (const entry of this.remoteHistoryEntries) {
+      if (mergedRemote.length >= 24) break;
+      if (!seen.has(entry.trackId)) {
+        seen.add(entry.trackId);
+        mergedRemote.push(entry);
       }
     }
-    this.setState({ recentTrackIds });
+    this.remoteHistoryEntries = mergedRemote;
+    this.setState({ recentTrackIds: this.recomputeRecentTrackIds() });
+    this.persistSyncState();
+  }
+
+  private recomputeMergedFavorites(
+    remoteIdsInput?: ReadonlySet<TrackId>,
+    remoteAddedInput?: ReadonlyMap<TrackId, number>,
+  ): {
+    readonly favoriteIds: Set<TrackId>;
+    readonly favoriteAddedAtMs: Map<TrackId, number>;
+  } {
+    const remoteIds = remoteIdsInput ?? this.remoteFavoriteIds;
+    const overlaidRemote = this.overlayPendingFavorites(remoteIds);
+    const favoriteIds = new Set<TrackId>(this.localFavoriteIds);
+    for (const id of overlaidRemote) {
+      if (!isLocalTrackId(id)) favoriteIds.add(id);
+    }
+
+    const addedSource = remoteAddedInput ?? this.remoteFavoriteAddedAtMs;
+    const favoriteAddedAtMs = new Map<TrackId, number>();
+    for (const [id, ts] of this.localFavoriteAddedAtMs) {
+      if (favoriteIds.has(id)) favoriteAddedAtMs.set(id, ts);
+    }
+    for (const [id, ts] of addedSource) {
+      if (favoriteIds.has(id) && !isLocalTrackId(id)) favoriteAddedAtMs.set(id, ts);
+    }
+    for (const [id, mutation] of this.pendingFavorites) {
+      if (mutation.favorited && favoriteIds.has(id) && !favoriteAddedAtMs.has(id)) {
+        favoriteAddedAtMs.set(id, mutation.updatedAtMs);
+      }
+    }
+    return { favoriteIds, favoriteAddedAtMs };
+  }
+
+  private applyFavorites(
+    trackIds: ReadonlyArray<TrackId>,
+    favoritedAtMs?: Readonly<Record<string, number>>,
+  ): void {
+    this.remoteFavoriteIds = new Set(trackIds.filter((id) => !isLocalTrackId(id)));
+    if (favoritedAtMs !== undefined) {
+      const entries = Object.entries(favoritedAtMs);
+      if (entries.length > 0) {
+        const nextRemoteTimestamps = new Map<TrackId, number>();
+        for (const [id, ts] of entries) {
+          const trackId = id as TrackId;
+          if (!isLocalTrackId(trackId) && Number.isFinite(ts) && ts > 0) {
+            nextRemoteTimestamps.set(trackId, Math.round(ts));
+          }
+        }
+        this.remoteFavoriteAddedAtMs = nextRemoteTimestamps;
+      }
+    } else {
+      for (const [id, ts] of this.state.favoriteAddedAtMs) {
+        if (!isLocalTrackId(id) && !this.remoteFavoriteAddedAtMs.has(id)) {
+          this.remoteFavoriteAddedAtMs.set(id, ts);
+        }
+      }
+    }
+    const { favoriteIds, favoriteAddedAtMs } = this.recomputeMergedFavorites();
+    writeStoredFavoriteTimestamps(browserStorageHost, favoriteAddedAtMs);
+    this.setState({ favoriteIds, favoriteAddedAtMs });
     this.persistSyncState();
   }
 
   private overlayPendingFavorites(serverIds: Iterable<TrackId>): Set<TrackId> {
     const added = [...this.pendingFavorites.entries()]
-      .filter(([, mutation]) => mutation.favorited)
+      .filter(([trackId, mutation]) => mutation.favorited && !isLocalTrackId(trackId))
       .sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs)
       .map(([trackId]) => trackId);
     const removed = new Set<TrackId>();
@@ -1480,35 +1640,6 @@ export class GracePlayerStore {
 
   private persistPendingFavorites(): void {
     writePersistedPendingFavorites(this.pendingFavorites);
-  }
-
-  private applyFavorites(
-    trackIds: ReadonlyArray<TrackId>,
-    favoritedAtMs?: Readonly<Record<string, number>>,
-  ): void {
-    const nextFavoriteIds = this.overlayPendingFavorites(trackIds);
-    let nextTimestamps = this.state.favoriteAddedAtMs;
-    if (favoritedAtMs !== undefined) {
-      const entries = Object.entries(favoritedAtMs);
-      if (entries.length > 0) {
-        const merged = new Map<TrackId, number>();
-        for (const [id, ts] of entries) {
-          const trackId = id as TrackId;
-          if (nextFavoriteIds.has(trackId) && Number.isFinite(ts) && ts > 0) {
-            merged.set(trackId, Math.round(ts));
-          }
-        }
-        for (const [id, mutation] of this.pendingFavorites) {
-          if (mutation.favorited && nextFavoriteIds.has(id) && !merged.has(id)) {
-            merged.set(id, mutation.updatedAtMs);
-          }
-        }
-        nextTimestamps = merged;
-        writeStoredFavoriteTimestamps(browserStorageHost, nextTimestamps);
-      }
-    }
-    this.setState({ favoriteIds: nextFavoriteIds, favoriteAddedAtMs: nextTimestamps });
-    this.persistSyncState();
   }
 
   private enqueueFavoriteMutation(trackId: TrackId, task: () => Promise<void>): Promise<void> {
@@ -1572,14 +1703,20 @@ export class GracePlayerStore {
             return;
           }
           try {
-            if (isOnDemandTrackId(trackId) && !this.state.tracks.some((t) => t.id === trackId)) {
+            if (
+              isLocalTrackId(trackId) ||
+              (isOnDemandTrackId(trackId) && !this.state.tracks.some((t) => t.id === trackId))
+            ) {
               this.pendingFavorites.delete(trackId);
               this.persistPendingFavorites();
               return;
             }
-            const res = await fetch(`/api/tracks/${encodeURIComponent(trackId)}/favorite`, {
-              method: mutation.favorited ? "PUT" : "DELETE",
-            });
+            const res = await fetchWithRemoteAuth(
+              `/api/tracks/${encodeURIComponent(trackId)}/favorite`,
+              {
+                method: mutation.favorited ? "PUT" : "DELETE",
+              },
+            );
             if ((this.favoriteSeqByTrack.get(trackId) ?? 0) !== seq) {
               return;
             }
@@ -1655,16 +1792,40 @@ export class GracePlayerStore {
   private recordPlay(trackId: TrackId, positionMs: number): void {
     const pos = Math.max(0, Math.floor(positionMs));
     this.historyPositions.set(trackId, pos);
+    if (isLocalTrackId(trackId)) {
+      const nowMs = Date.now();
+      const existing = this.localHistoryEntries.find((entry) => entry.trackId === trackId);
+      const entry: ListeningHistoryEntry = {
+        trackId,
+        lastPlayedAtMs: nowMs,
+        lastPositionMs: pos,
+        playCount: (existing?.playCount ?? 0) + 1,
+      };
+      this.localHistoryEntries = [
+        entry,
+        ...this.localHistoryEntries.filter((item) => item.trackId !== trackId),
+      ].slice(0, 48);
+      this.setState({ recentTrackIds: this.recomputeRecentTrackIds() });
+      void localLibrary.recordLocalPlay(trackId, pos, nowMs).catch(() => undefined);
+      return;
+    }
     const nextRecent: Array<TrackId> = [
       trackId,
       ...this.state.recentTrackIds.filter((id) => id !== trackId),
     ].slice(0, 24);
+    this.remoteHistoryEntries = [
+      { trackId, lastPlayedAtMs: Date.now(), lastPositionMs: pos, playCount: 1 },
+      ...this.remoteHistoryEntries.filter((entry) => entry.trackId !== trackId),
+    ].slice(0, 24);
     this.setState({ recentTrackIds: nextRecent });
     this.persistSyncState();
-    void webApiClient.recordPlay(trackId, pos).catch(() => undefined);
+    if (!this.remoteExplicitlyUnlinked) {
+      void webApiClient.recordPlay(trackId, pos).catch(() => undefined);
+    }
   }
 
   async refreshFavorites(): Promise<void> {
+    if (this.remoteExplicitlyUnlinked) return;
     await this.replayPendingFavorites();
     try {
       const seqSnapshot = new Map(this.favoriteSeqByTrack);
@@ -1676,6 +1837,21 @@ export class GracePlayerStore {
   }
 
   async toggleFavorite(trackId: TrackId): Promise<void> {
+    if (isLocalTrackId(trackId)) {
+      const shouldFavorite = !this.localFavoriteIds.has(trackId);
+      const nowMs = Date.now();
+      if (shouldFavorite) {
+        this.localFavoriteIds.add(trackId);
+        this.localFavoriteAddedAtMs.set(trackId, nowMs);
+      } else {
+        this.localFavoriteIds.delete(trackId);
+        this.localFavoriteAddedAtMs.delete(trackId);
+      }
+      const { favoriteIds, favoriteAddedAtMs } = this.recomputeMergedFavorites();
+      this.setState({ favoriteIds, favoriteAddedAtMs });
+      await localLibrary.setLocalFavorite(trackId, shouldFavorite, nowMs).catch(() => undefined);
+      return;
+    }
     if (isOnDemandTrackId(trackId)) {
       const entry = this.state.onDemand[trackId];
       if (entry?.upgradedTrack !== undefined) {
@@ -1727,14 +1903,21 @@ export class GracePlayerStore {
     if (!shouldFavorite) {
       next.delete(trackId);
     }
+    if (shouldFavorite) this.remoteFavoriteIds.add(trackId);
+    else this.remoteFavoriteIds.delete(trackId);
     const seq = (this.favoriteSeqByTrack.get(trackId) ?? 0) + 1;
     this.favoriteSeqByTrack.set(trackId, seq);
     const updatedAtMs = Date.now();
     this.pendingFavorites.set(trackId, { favorited: shouldFavorite, updatedAtMs });
     this.persistPendingFavorites();
     const nextTimestamps = new Map(this.state.favoriteAddedAtMs);
-    if (shouldFavorite) nextTimestamps.set(trackId, updatedAtMs);
-    else nextTimestamps.delete(trackId);
+    if (shouldFavorite) {
+      nextTimestamps.set(trackId, updatedAtMs);
+      this.remoteFavoriteAddedAtMs.set(trackId, updatedAtMs);
+    } else {
+      nextTimestamps.delete(trackId);
+      this.remoteFavoriteAddedAtMs.delete(trackId);
+    }
     writeStoredFavoriteTimestamps(browserStorageHost, nextTimestamps);
     this.setState({ favoriteIds: next, favoriteAddedAtMs: nextTimestamps });
     this.persistSyncState();
@@ -1751,9 +1934,12 @@ export class GracePlayerStore {
         return;
       }
       try {
-        const res = await fetch(`/api/tracks/${encodeURIComponent(trackId)}/favorite`, {
-          method: shouldFavorite ? "PUT" : "DELETE",
-        });
+        const res = await fetchWithRemoteAuth(
+          `/api/tracks/${encodeURIComponent(trackId)}/favorite`,
+          {
+            method: shouldFavorite ? "PUT" : "DELETE",
+          },
+        );
         if (this.favoriteSeqByTrack.get(trackId) !== seq) {
           return;
         }
@@ -1779,21 +1965,34 @@ export class GracePlayerStore {
   }
 
   private readonly catalog = new Catalog((tracks, stats) => {
-    const searchIndex = buildSearchIndex(tracks);
-    this.setState({ tracks, stats, searchIndex, statusMessage: null });
-    this.reconcileQueueWithCatalog(tracks);
-    void this.reconcileCachedRevisions(tracks);
-    if (this.state.offlinePolicy !== "custom") {
-      void this.reconcileOfflinePolicy();
-    }
-    if (this.pendingRemoteQueue && tracks.length) {
+    this.remoteTracks = tracks;
+    this.publishMergedTracks(
+      stats !== null ? { stats, statusMessage: null } : { statusMessage: null },
+    );
+    if (this.pendingRemoteQueue && this.state.tracks.length > 0) {
       const pending = this.pendingRemoteQueue;
       this.pendingRemoteQueue = null;
       if (pending.revision >= this.state.queueRevision) {
-        this.applyRemoteQueue(pending, tracks, true);
+        this.applyRemoteQueue(pending, this.state.tracks, true);
       }
     }
   });
+
+  private publishMergedTracks(extraPatch: Partial<GracePlayerState> = {}): void {
+    const merged = [...this.localTracks, ...this.remoteTracks];
+    const searchIndex = buildSearchIndex(merged);
+    this.setState({
+      tracks: merged,
+      localTrackCount: this.localTracks.length,
+      searchIndex,
+      ...extraPatch,
+    });
+    this.reconcileQueueWithCatalog(merged);
+    void this.reconcileCachedRevisions(merged);
+    if (this.state.offlinePolicy !== "custom") {
+      void this.reconcileOfflinePolicy();
+    }
+  }
 
   private reconcileQueueWithCatalog(tracks: ReadonlyArray<Track>): void {
     const queue = this.state.queue;
@@ -1909,10 +2108,13 @@ export class GracePlayerStore {
     }
   }
   private async refreshLibrary() {
+    if (this.remoteExplicitlyUnlinked) return;
     try {
       await this.catalog.refresh();
     } catch {
-      this.setState({ statusMessage: "Server unreachable. Only cached songs can play." });
+      if (hasRemoteConnection() || this.state.remoteStatus === "connected") {
+        this.setState({ statusMessage: "Server unreachable. Only cached songs can play." });
+      }
     }
   }
 
@@ -1933,6 +2135,13 @@ export class GracePlayerStore {
   }
 
   private async loadLyricsFor(track: Track, force = false, allowNetwork = true): Promise<void> {
+    if (isLocalTrackId(track.id)) {
+      const doc = await localLibrary.readLyrics(track.id).catch(() => null);
+      if (this.state.currentTrack?.id === track.id) {
+        this.setState({ lyrics: doc, lyricsStatus: doc !== null ? "ready" : "absent" });
+      }
+      return;
+    }
     if (!track.hasLyrics) {
       this.lyricsCache.set(track.id, { updatedAtMs: track.updatedAtMs, doc: null });
       if (this.state.currentTrack?.id === track.id) {
@@ -2091,15 +2300,23 @@ export class GracePlayerStore {
     if (typeof Image !== "undefined") {
       const seen = new Set<string>();
       for (const neighbor of neighbors) {
-        if (neighbor?.coverHash && !seen.has(neighbor.coverHash)) {
+        if (
+          neighbor?.coverHash &&
+          !isLocalCoverHash(neighbor.coverHash) &&
+          !seen.has(neighbor.coverHash)
+        ) {
           seen.add(neighbor.coverHash);
-          const img = new Image();
-          img.decoding = "async";
-          img.src = `/api/covers/${encodeURIComponent(neighbor.coverHash)}?w=1024`;
+          const resolved = resolveCoverArtSrc(neighbor.coverHash, 1024);
+          if (resolved !== undefined) {
+            const img = new Image();
+            img.decoding = "async";
+            img.src = resolved;
+          }
         }
       }
     }
     if (
+      !this.remoteExplicitlyUnlinked &&
       typeof navigator !== "undefined" &&
       navigator.onLine !== false &&
       getNetworkProfile() === "cellular" &&
@@ -2109,6 +2326,7 @@ export class GracePlayerStore {
         if (
           next &&
           next.id !== current?.id &&
+          !isLocalTrackId(next.id) &&
           !this.state.pinned.has(next.id) &&
           !this.cache.isCached(next.id)
         ) {
@@ -2195,7 +2413,9 @@ export class GracePlayerStore {
   getOnDemandCoverUrl(trackId: string | undefined): string | undefined {
     if (trackId === undefined) return undefined;
     const raw = this.state.onDemand[trackId]?.artworkUrl;
-    return raw ? `/api/discovery/cover?url=${encodeURIComponent(raw)}` : undefined;
+    return raw
+      ? resolveRemoteApiUrl(`/api/discovery/cover?url=${encodeURIComponent(raw)}`)
+      : undefined;
   }
 
   private updateOnDemand(trackId: TrackId, patch: Partial<OnDemandEntry>): void {
@@ -2953,6 +3173,10 @@ export class GracePlayerStore {
     this.setState({ statusMessage: null });
   }
 
+  reportStatusMessage(statusMessage: string): void {
+    this.setState({ statusMessage });
+  }
+
   private parseMusicMemory(raw: unknown): MusicMemory | null {
     if (
       !isRecord(raw) ||
@@ -2984,6 +3208,13 @@ export class GracePlayerStore {
   }
 
   async loadMemories(): Promise<void> {
+    const localMemories = await localLibrary.loadLocalMemories().catch(() => []);
+    this.localMemories = localMemories;
+    if (this.remoteExplicitlyUnlinked) {
+      this.memoriesLoaded = true;
+      this.setState({ memories: [...this.localMemories] });
+      return;
+    }
     try {
       const rawMemories = await webApiClient.getMemories();
       const memories: Array<MusicMemory> = [];
@@ -2991,20 +3222,48 @@ export class GracePlayerStore {
         const parsed = this.parseMusicMemory(item);
         if (parsed !== null) memories.push(parsed);
       }
+      this.remoteMemories = memories;
       this.memoriesLoaded = true;
-      this.setState({ memories });
+      const seen = new Set<MemoryId>();
+      const combined: Array<MusicMemory> = [];
+      for (const item of [...this.localMemories, ...this.remoteMemories]) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          combined.push(item);
+        }
+      }
+      this.setState({ memories: combined });
     } catch {
-      // Offline or unauthenticated; keep existing state.
+      this.setState({ memories: [...this.localMemories, ...this.remoteMemories] });
     }
   }
 
   async saveMemory(input: CreateMusicMemoryInput): Promise<MusicMemory | null> {
+    if (
+      this.remoteExplicitlyUnlinked ||
+      (input.trackId !== undefined && isLocalTrackId(input.trackId)) ||
+      (this.initialized && this.state.remoteStatus === "unlinked")
+    ) {
+      try {
+        const localSaved = await localLibrary.saveLocalMemory(input);
+        this.localMemories = [localSaved, ...this.localMemories];
+        this.setState({
+          memories: [localSaved, ...this.state.memories.filter((m) => m.id !== localSaved.id)],
+          statusMessage: `Saved local memory for ${localSaved.recognizedTitle}.`,
+        });
+        return localSaved;
+      } catch {
+        this.setState({ statusMessage: "Could not save memory." });
+        return null;
+      }
+    }
     try {
       const created = this.parseMusicMemory(await webApiClient.createMemory(input));
       if (created === null) {
         this.setState({ statusMessage: "Could not save memory." });
         return null;
       }
+      this.remoteMemories = [created, ...this.remoteMemories.filter((m) => m.id !== created.id)];
       this.setState({
         memories: [created, ...this.state.memories.filter((m) => m.id !== created.id)],
         statusMessage: `Saved memory for ${created.recognizedTitle}.`,
@@ -3017,8 +3276,20 @@ export class GracePlayerStore {
   }
 
   async deleteMemory(id: MemoryId): Promise<boolean> {
+    if (id.startsWith("local_mem_")) {
+      const removed = await localLibrary.deleteLocalMemory(id).catch(() => false);
+      if (removed) {
+        this.localMemories = this.localMemories.filter((m) => m.id !== id);
+        this.setState({
+          memories: this.state.memories.filter((m) => m.id !== id),
+          statusMessage: "Memory deleted.",
+        });
+      }
+      return removed;
+    }
     try {
       await webApiClient.deleteMemory(id);
+      this.remoteMemories = this.remoteMemories.filter((m) => m.id !== id);
       this.setState({
         memories: this.state.memories.filter((m) => m.id !== id),
         statusMessage: "Memory deleted.",
@@ -3075,6 +3346,271 @@ export class GracePlayerStore {
     } catch {
       this.setState({ statusMessage: "Sonic radio requires a connection to Grace." });
     }
+  }
+
+  private async hydrateLocalLibrary(): Promise<void> {
+    const [localTracks, localFavs, localMemories, localHistory] = await Promise.all([
+      localLibrary.loadTracks().catch(() => []),
+      localLibrary.loadLocalFavorites().catch(() => ({
+        trackIds: [] as ReadonlyArray<TrackId>,
+        addedAtMs: new Map<TrackId, number>(),
+      })),
+      localLibrary.loadLocalMemories().catch(() => []),
+      localLibrary.loadLocalHistory().catch(() => []),
+    ]);
+
+    if (
+      localTracks.length === 0 &&
+      localFavs.trackIds.length === 0 &&
+      localMemories.length === 0 &&
+      localHistory.length === 0
+    ) {
+      return;
+    }
+
+    this.localTracks = localTracks;
+    this.localFavoriteIds = new Set(localFavs.trackIds);
+    this.localFavoriteAddedAtMs = new Map(localFavs.addedAtMs);
+    this.localMemories = localMemories;
+    this.localHistoryEntries = localHistory;
+    for (const entry of localHistory) {
+      if (!this.historyPositions.has(entry.trackId)) {
+        this.historyPositions.set(entry.trackId, entry.lastPositionMs);
+      }
+    }
+
+    const { favoriteIds, favoriteAddedAtMs } = this.recomputeMergedFavorites();
+    const seenMemIds = new Set<MemoryId>();
+    const combinedMemories: Array<MusicMemory> = [];
+    for (const item of [...this.localMemories, ...this.remoteMemories]) {
+      if (!seenMemIds.has(item.id)) {
+        seenMemIds.add(item.id);
+        combinedMemories.push(item);
+      }
+    }
+    const merged = [...this.localTracks, ...this.remoteTracks];
+    this.setState({
+      tracks: merged,
+      localTrackCount: this.localTracks.length,
+      searchIndex: buildSearchIndex(merged),
+      favoriteIds,
+      favoriteAddedAtMs,
+      memories: combinedMemories,
+      recentTrackIds: this.recomputeRecentTrackIds(),
+    });
+  }
+
+  private handleSyncAuthState(authState: "authenticated" | "unlinked" | "auth_error"): void {
+    const conn = getRemoteConnection();
+    if (authState === "authenticated") {
+      this.remoteExplicitlyUnlinked = false;
+      this.setState({
+        remoteStatus: "connected",
+        remoteName: conn?.name ?? this.state.remoteName ?? "This server",
+        remoteServerUrl: conn?.serverUrl ?? "",
+        remoteCapabilities: conn?.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
+      });
+      return;
+    }
+
+    if (authState === "auth_error") {
+      this.remoteExplicitlyUnlinked = false;
+      this.setState({
+        remoteStatus: "auth_error",
+        wsStatus: "offline",
+        statusMessage: "Remote server session expired. Reconnect in Settings.",
+      });
+      return;
+    }
+
+    // Unlinked cookie-less static/public visit: settle quietly in local-only mode.
+    this.remoteExplicitlyUnlinked = true;
+    this.setState({
+      remoteStatus: "unlinked",
+      remoteName: null,
+      remoteServerUrl: "",
+      remoteCapabilities: LOCAL_ONLY_CAPABILITIES,
+      wsStatus: "offline",
+    });
+  }
+
+  async importLocalFiles(input: FileList | ReadonlyArray<File | LocalFileInput>): Promise<number> {
+    this.setState({ statusMessage: "Importing local music..." });
+    try {
+      const result = await localLibrary.importFiles(input);
+      this.localTracks = await localLibrary.loadTracks();
+      const count = result.importedTracks.length;
+      const summary =
+        count > 0
+          ? `Added ${count} ${count === 1 ? "song" : "songs"} to local library.`
+          : result.updatedLyricsCount > 0
+            ? `Added lyrics for ${result.updatedLyricsCount} ${result.updatedLyricsCount === 1 ? "song" : "songs"}.`
+            : "No supported audio files found.";
+      this.publishMergedTracks({ statusMessage: summary });
+      return count;
+    } catch (err) {
+      this.setState({
+        statusMessage: err instanceof Error ? err.message : "Could not import local audio.",
+      });
+      return 0;
+    }
+  }
+
+  async pickLocalFolder(): Promise<number> {
+    try {
+      const files = await pickLocalDirectoryFiles();
+      if (files === null) return 0;
+      if (files.length === 0) {
+        this.setState({ statusMessage: "No audio files found in that folder." });
+        return 0;
+      }
+      return await this.importLocalFiles(files);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return 0;
+      }
+      this.setState({
+        statusMessage: err instanceof Error ? err.message : "Could not open folder.",
+      });
+      return 0;
+    }
+  }
+
+  async removeLocalTrack(trackId: TrackId): Promise<void> {
+    if (!isLocalTrackId(trackId)) return;
+    await localLibrary.removeTrack(trackId);
+    if (this.localFavoriteIds.delete(trackId)) {
+      this.localFavoriteAddedAtMs.delete(trackId);
+      await localLibrary.setLocalFavorite(trackId, false).catch(() => undefined);
+    }
+    this.localTracks = await localLibrary.loadTracks();
+    const { favoriteIds, favoriteAddedAtMs } = this.recomputeMergedFavorites();
+    this.publishMergedTracks({
+      favoriteIds,
+      favoriteAddedAtMs,
+      statusMessage: "Removed from local library.",
+    });
+  }
+
+  probeRemoteServer(rawServerUrl?: string): Promise<ServerProbeResult> {
+    return probeServer(rawServerUrl);
+  }
+
+  async startOidcSignIn(rawServerUrl?: string): Promise<string> {
+    return beginOidcSignIn(rawServerUrl);
+  }
+
+  applyCompletedOidcConnection(connection: RemoteEnvConnection): void {
+    this.handleRemoteConnected(connection);
+  }
+
+  async connectWithToken(rawServerUrl: string | undefined, token: string): Promise<void> {
+    const conn = await connectWithBearerToken(rawServerUrl, token);
+    this.handleRemoteConnected(conn);
+  }
+
+  private stopPairingPoll(): void {
+    this.pairingPollGeneration += 1;
+    if (this.pairingPollTimer !== null) {
+      clearInterval(this.pairingPollTimer);
+      this.pairingPollTimer = null;
+    }
+  }
+
+  cancelPairingCode(): void {
+    this.stopPairingPoll();
+    if (this.state.pairingSession !== null) {
+      this.setState({ pairingSession: null });
+    }
+  }
+
+  async connectWithPairingCode(rawServerUrl?: string): Promise<void> {
+    this.stopPairingPoll();
+    const challenge = await requestPairingCode(rawServerUrl);
+    const generation = this.pairingPollGeneration;
+    this.setState({ pairingSession: challenge });
+
+    const runPoll = async () => {
+      if (this.pairingPollGeneration !== generation) return;
+      if (Date.now() >= challenge.expiresAtMs) {
+        this.stopPairingPoll();
+        this.setState({ pairingSession: null, statusMessage: "Pairing code expired." });
+        return;
+      }
+      try {
+        const res = await pollPairingCode(challenge.serverUrl, challenge.secret);
+        if (this.pairingPollGeneration !== generation) return;
+        if (res.status === "approved") {
+          this.stopPairingPoll();
+          this.setState({ pairingSession: null });
+          this.handleRemoteConnected(res.connection);
+        } else if (res.status === "expired") {
+          this.stopPairingPoll();
+          this.setState({ pairingSession: null, statusMessage: "Pairing code expired." });
+        }
+      } catch {
+        // Retry on next poll interval.
+      }
+    };
+
+    this.pairingPollTimer = setInterval(() => {
+      void runPoll();
+    }, 2_000);
+  }
+
+  private handleRemoteConnected(connection: RemoteEnvConnection): void {
+    this.stopPairingPoll();
+    this.remoteExplicitlyUnlinked = false;
+    this.userSyncCursor = 0;
+    this.setState({
+      pairingSession: null,
+      remoteStatus: "connecting",
+      remoteName: connection.name,
+      remoteServerUrl: connection.serverUrl,
+      remoteCapabilities: connection.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
+      wsStatus: "connecting",
+      statusMessage: `Connected to ${connection.name}.`,
+    });
+    this.sync.resetForEnvironmentChange(true);
+    void this.refreshLibrary();
+    void this.loadMemories();
+  }
+
+  disconnectRemote(): void {
+    this.stopPairingPoll();
+    clearRemoteConnection();
+    this.remoteExplicitlyUnlinked = true;
+    this.userSyncCursor = 0;
+    this.queueMembershipRevision = 0;
+    this.syncedQueueTrackIds = [];
+    this.pendingRemoteQueue = null;
+    this.pendingFavorites.clear();
+    this.persistPendingFavorites();
+    this.remoteTracks = [];
+    this.remoteFavoriteIds.clear();
+    this.remoteFavoriteAddedAtMs.clear();
+    this.remoteMemories = [];
+    this.remoteHistoryEntries = [];
+    this.sync.resetForEnvironmentChange(false);
+    void this.catalog.resetCursor();
+
+    const { favoriteIds, favoriteAddedAtMs } = this.recomputeMergedFavorites();
+    this.setState({
+      stats: null,
+      pairingSession: null,
+      remoteStatus: "unlinked",
+      remoteName: null,
+      remoteServerUrl: "",
+      remoteCapabilities: LOCAL_ONLY_CAPABILITIES,
+      wsStatus: "offline",
+      favoriteIds,
+      favoriteAddedAtMs,
+      memories: [...this.localMemories],
+      recentTrackIds: this.recomputeRecentTrackIds(),
+      statusMessage: "Disconnected from remote server.",
+    });
+    this.persistSyncState();
+    this.publishMergedTracks();
   }
 }
 

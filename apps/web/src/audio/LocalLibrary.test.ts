@@ -1,0 +1,778 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import type { TrackId } from "@grace/contracts";
+import {
+  extractAudioMetadata,
+  isLocalCoverHash,
+  isLocalTrackId,
+  LOCAL_AUDIO_ACCEPT,
+  LocalLibrary,
+  parseFilenameMetadata,
+  parseFlacTags,
+  parseId3v2Tags,
+  parseLocalLyricsDocument,
+  parseMp4Tags,
+  pickLocalDirectoryFiles,
+  supportsDirectoryPicker,
+} from "./LocalLibrary.ts";
+
+const FIXED_NOW_MS = 1_700_000_000_000;
+
+const utf8 = new TextEncoder();
+
+function concatBytes(...chunks: ReadonlyArray<Uint8Array>): Uint8Array {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+
+function uint32BE(n: number): Uint8Array {
+  const b = new Uint8Array(4);
+  b[0] = (n >>> 24) & 0xff;
+  b[1] = (n >>> 16) & 0xff;
+  b[2] = (n >>> 8) & 0xff;
+  b[3] = n & 0xff;
+  return b;
+}
+
+function uint32LE(n: number): Uint8Array {
+  const b = new Uint8Array(4);
+  b[0] = n & 0xff;
+  b[1] = (n >>> 8) & 0xff;
+  b[2] = (n >>> 16) & 0xff;
+  b[3] = (n >>> 24) & 0xff;
+  return b;
+}
+
+function uint16BE(n: number): Uint8Array {
+  return new Uint8Array([(n >>> 8) & 0xff, n & 0xff]);
+}
+
+function uint16LE(n: number): Uint8Array {
+  return new Uint8Array([n & 0xff, (n >>> 8) & 0xff]);
+}
+
+function synchsafe32(n: number): Uint8Array {
+  return new Uint8Array([(n >>> 21) & 0x7f, (n >>> 14) & 0x7f, (n >>> 7) & 0x7f, n & 0x7f]);
+}
+
+function buildFlacFile(options: {
+  readonly sampleRate?: number;
+  readonly bitDepth?: number;
+  readonly totalSamples?: number;
+  readonly comments?: ReadonlyArray<string>;
+  readonly coverBytes?: Uint8Array;
+  readonly coverMime?: string;
+}): Uint8Array {
+  const sampleRate = options.sampleRate ?? 44_100;
+  const bitDepth = options.bitDepth ?? 16;
+  const totalSamples = options.totalSamples ?? 44_100 * 12; // 12s
+
+  // STREAMINFO is 34 bytes.
+  const streamInfo = new Uint8Array(34);
+  streamInfo[10] = (sampleRate >> 12) & 0xff;
+  streamInfo[11] = (sampleRate >> 4) & 0xff;
+  streamInfo[12] = ((sampleRate & 0x0f) << 4) | (1 << 1) | ((bitDepth - 1) >> 4);
+  streamInfo[13] = (((bitDepth - 1) & 0x0f) << 4) | Math.floor(totalSamples / 2 ** 32);
+  streamInfo.set(uint32BE(totalSamples >>> 0), 14);
+
+  const blocks: Array<{ readonly type: number; readonly payload: Uint8Array }> = [
+    { type: 0, payload: streamInfo },
+  ];
+
+  if (options.comments !== undefined && options.comments.length > 0) {
+    const vendor = utf8.encode("libFLAC");
+    const commentChunks: Array<Uint8Array> = [
+      uint32LE(vendor.length),
+      vendor,
+      uint32LE(options.comments.length),
+    ];
+    for (const c of options.comments) {
+      const encoded = utf8.encode(c);
+      commentChunks.push(uint32LE(encoded.length), encoded);
+    }
+    blocks.push({ type: 4, payload: concatBytes(...commentChunks) });
+  }
+
+  if (options.coverBytes !== undefined) {
+    const mime = utf8.encode(options.coverMime ?? "image/png");
+    const desc = utf8.encode("Front Cover");
+    const picture = concatBytes(
+      uint32BE(3), // Front cover
+      uint32BE(mime.length),
+      mime,
+      uint32BE(desc.length),
+      desc,
+      uint32BE(32),
+      uint32BE(32),
+      uint32BE(24),
+      uint32BE(0),
+      uint32BE(options.coverBytes.length),
+      options.coverBytes,
+    );
+    blocks.push({ type: 6, payload: picture });
+  }
+
+  const encodedBlocks: Array<Uint8Array> = [utf8.encode("fLaC")];
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i]!;
+    const isLast = i === blocks.length - 1;
+    const len = block.payload.length;
+    const header = new Uint8Array([
+      (isLast ? 0x80 : 0x00) | (block.type & 0x7f),
+      (len >>> 16) & 0xff,
+      (len >>> 8) & 0xff,
+      len & 0xff,
+    ]);
+    encodedBlocks.push(header, block.payload);
+  }
+  encodedBlocks.push(new Uint8Array([0xff, 0xf8, 0x00, 0x00]));
+  return concatBytes(...encodedBlocks);
+}
+
+function buildId3v23Frame(id: string, payload: Uint8Array): Uint8Array {
+  return concatBytes(utf8.encode(id), uint32BE(payload.length), new Uint8Array([0, 0]), payload);
+}
+
+function buildId3v24Frame(id: string, payload: Uint8Array): Uint8Array {
+  return concatBytes(utf8.encode(id), synchsafe32(payload.length), new Uint8Array([0, 0]), payload);
+}
+
+function buildTextFramePayload(text: string, encoding: 0 | 3 = 3): Uint8Array {
+  return concatBytes(new Uint8Array([encoding]), utf8.encode(text));
+}
+
+function buildMp3WithId3(options: {
+  readonly version: 3 | 4;
+  readonly frames: ReadonlyArray<Uint8Array>;
+  readonly audioBytesLength?: number;
+}): Uint8Array {
+  const body = concatBytes(...options.frames);
+  const header = concatBytes(
+    utf8.encode("ID3"),
+    new Uint8Array([options.version, 0, 0]),
+    synchsafe32(body.length),
+  );
+  // Add a fake MPEG1 Layer3 128kbps 44.1kHz frame header right after ID3.
+  const mpegFrame = new Uint8Array(options.audioBytesLength ?? 1600);
+  mpegFrame[0] = 0xff;
+  mpegFrame[1] = 0xfb; // MPEG1 Layer 3
+  mpegFrame[2] = 0x90; // 128 kbps (index 9), 44100 Hz (index 0)
+  mpegFrame[3] = 0x00;
+  return concatBytes(header, body, mpegFrame);
+}
+
+function mp4Atom(type: string, ...payloads: ReadonlyArray<Uint8Array>): Uint8Array {
+  const body = concatBytes(...payloads);
+  const tagBytes = new Uint8Array(4);
+  for (let i = 0; i < 4; i += 1) {
+    tagBytes[i] = type.charCodeAt(i) & 0xff;
+  }
+  return concatBytes(uint32BE(8 + body.length), tagBytes, body);
+}
+
+function buildM4aFile(options: {
+  readonly durationSec?: number;
+  readonly timescale?: number;
+  readonly title?: string;
+  readonly artist?: string;
+  readonly album?: string;
+  readonly albumArtist?: string;
+  readonly trackNumber?: number;
+  readonly trackTotal?: number;
+  readonly discNumber?: number;
+  readonly year?: string;
+  readonly coverBytes?: Uint8Array;
+  readonly coverType?: "png" | "jpeg";
+}): Uint8Array {
+  const timescale = options.timescale ?? 1000;
+  const durationUnits = Math.round((options.durationSec ?? 25) * timescale);
+  const mvhdPayload = new Uint8Array(96);
+  mvhdPayload.set(uint32BE(timescale), 12);
+  mvhdPayload.set(uint32BE(durationUnits), 16);
+  const mvhd = mp4Atom("mvhd", mvhdPayload);
+
+  const ilstChildren: Array<Uint8Array> = [];
+  const addTextItem = (tag: string, value: string | undefined) => {
+    if (!value) return;
+    const data = mp4Atom("data", uint32BE(1), uint32BE(0), utf8.encode(value));
+    ilstChildren.push(mp4Atom(tag, data));
+  };
+  addTextItem("\u00a9nam", options.title);
+  addTextItem("\u00a9ART", options.artist);
+  addTextItem("\u00a9alb", options.album);
+  addTextItem("aART", options.albumArtist);
+  addTextItem("\u00a9day", options.year);
+
+  if (options.trackNumber !== undefined) {
+    const buf = new Uint8Array(8);
+    buf.set(uint16BE(options.trackNumber), 2);
+    buf.set(uint16BE(options.trackTotal ?? 10), 4);
+    ilstChildren.push(mp4Atom("trkn", mp4Atom("data", uint32BE(0), uint32BE(0), buf)));
+  }
+  if (options.discNumber !== undefined) {
+    const buf = new Uint8Array(6);
+    buf.set(uint16BE(options.discNumber), 2);
+    buf.set(uint16BE(2), 4);
+    ilstChildren.push(mp4Atom("disk", mp4Atom("data", uint32BE(0), uint32BE(0), buf)));
+  }
+  if (options.coverBytes !== undefined) {
+    const typeFlag = options.coverType === "png" ? 14 : 13;
+    ilstChildren.push(
+      mp4Atom("covr", mp4Atom("data", uint32BE(typeFlag), uint32BE(0), options.coverBytes)),
+    );
+  }
+
+  const ilst = mp4Atom("ilst", ...ilstChildren);
+  const meta = mp4Atom("meta", new Uint8Array(4), ilst); // FullBox version+flags
+  const udta = mp4Atom("udta", meta);
+  const moov = mp4Atom("moov", mvhd, udta);
+  const ftyp = mp4Atom("ftyp", utf8.encode("M4A "), uint32BE(0), utf8.encode("M4A isom"));
+  return concatBytes(ftyp, moov);
+}
+
+function buildWavFile(sampleRate = 48_000, bitsPerSample = 24, channels = 2, dataBytes = 288_000) {
+  const byteRate = (sampleRate * channels * bitsPerSample) / 8;
+  const blockAlign = (channels * bitsPerSample) / 8;
+  const fmt = concatBytes(
+    utf8.encode("fmt "),
+    uint32LE(16),
+    uint16LE(1),
+    uint16LE(channels),
+    uint32LE(sampleRate),
+    uint32LE(byteRate),
+    uint16LE(blockAlign),
+    uint16LE(bitsPerSample),
+  );
+  const data = concatBytes(utf8.encode("data"), uint32LE(dataBytes), new Uint8Array(16));
+  const riffBody = concatBytes(utf8.encode("WAVE"), fmt, data);
+  return concatBytes(utf8.encode("RIFF"), uint32LE(riffBody.length), riffBody);
+}
+
+function createFakeFile(name: string, bytes: Uint8Array | string, type = ""): File {
+  const rawBytes = typeof bytes === "string" ? utf8.encode(bytes) : bytes;
+  const ab = rawBytes.buffer.slice(
+    rawBytes.byteOffset,
+    rawBytes.byteOffset + rawBytes.byteLength,
+  ) as ArrayBuffer;
+  return {
+    name,
+    type,
+    size: rawBytes.byteLength,
+    lastModified: FIXED_NOW_MS,
+    arrayBuffer: async () => ab.slice(0),
+    text: async () => (typeof bytes === "string" ? bytes : new TextDecoder().decode(rawBytes)),
+  } as unknown as File;
+}
+
+class MemoryStorage {
+  private readonly store = new Map<string, string>();
+  getItem(key: string): string | null {
+    return this.store.get(key) ?? null;
+  }
+  setItem(key: string, value: string): void {
+    this.store.set(key, value);
+  }
+  removeItem(key: string): void {
+    this.store.delete(key);
+  }
+}
+
+class MemoryOpfsDir {
+  readonly kind = "directory" as const;
+  readonly name: string;
+  readonly files = new Map<string, Uint8Array>();
+  readonly dirs = new Map<string, MemoryOpfsDir>();
+
+  constructor(name: string) {
+    this.name = name;
+  }
+
+  async getDirectoryHandle(name: string, opts?: { readonly create?: boolean }) {
+    const existing = this.dirs.get(name);
+    if (existing) return existing;
+    if (!opts?.create) throw new Error("Not found");
+    const next = new MemoryOpfsDir(name);
+    this.dirs.set(name, next);
+    return next;
+  }
+
+  async getFileHandle(name: string, opts?: { readonly create?: boolean }) {
+    if (!this.files.has(name) && !opts?.create) throw new Error("Not found");
+    const files = this.files;
+    return {
+      kind: "file" as const,
+      name,
+      async getFile() {
+        const bytes = files.get(name) ?? new Uint8Array();
+        return new Blob([bytes.slice()]) as unknown as File;
+      },
+      async createWritable() {
+        return {
+          async write(data: BufferSource | Blob | string) {
+            if (data instanceof ArrayBuffer) {
+              files.set(name, new Uint8Array(data.slice(0)));
+            } else if (ArrayBuffer.isView(data)) {
+              files.set(
+                name,
+                new Uint8Array(
+                  data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
+                ),
+              );
+            } else if (typeof data === "string") {
+              files.set(name, utf8.encode(data));
+            }
+          },
+          async close() {},
+        };
+      },
+    };
+  }
+
+  async removeEntry(name: string) {
+    this.files.delete(name);
+    this.dirs.delete(name);
+  }
+
+  async *entries(): AsyncIterable<[string, { readonly kind: string; readonly name: string }]> {
+    for (const name of this.files.keys()) {
+      yield [name, await this.getFileHandle(name)];
+    }
+    for (const [name, dir] of this.dirs) {
+      yield [name, dir];
+    }
+  }
+}
+
+class MemoryIndexedDbFactory {
+  private readonly dbs = new Map<
+    string,
+    Map<string, { readonly keyPath: string; readonly records: Map<string, unknown> }>
+  >();
+
+  open(name: string): IDBOpenDBRequest {
+    let stores = this.dbs.get(name);
+    const needsUpgrade = stores === undefined;
+    if (!stores) {
+      stores = new Map();
+      this.dbs.set(name, stores);
+    }
+
+    const db = {
+      objectStoreNames: {
+        contains: (storeName: string) => stores!.has(storeName),
+      },
+      createObjectStore: (storeName: string, options?: { readonly keyPath?: string }) => {
+        const keyPath = options?.keyPath ?? "id";
+        if (!stores!.has(storeName)) {
+          stores!.set(storeName, { keyPath, records: new Map() });
+        }
+        return {};
+      },
+      transaction: (storeName: string) => {
+        const txListeners = new Map<string, Array<() => void>>();
+        const emitTx = (ev: string) => {
+          for (const fn of txListeners.get(ev) ?? []) fn();
+        };
+        const store = stores!.get(storeName);
+        return {
+          addEventListener: (ev: string, fn: () => void) => {
+            const list = txListeners.get(ev) ?? [];
+            list.push(fn);
+            txListeners.set(ev, list);
+          },
+          objectStore: () => ({
+            get: (key: string) => {
+              const req = {
+                result: undefined as unknown,
+                addEventListener: (ev: string, fn: () => void) => {
+                  if (ev === "success") {
+                    queueMicrotask(() => {
+                      req.result = store?.records.get(key);
+                      fn();
+                      emitTx("complete");
+                    });
+                  }
+                },
+              };
+              return req;
+            },
+            getAll: () => {
+              const req = {
+                result: [] as Array<unknown>,
+                addEventListener: (ev: string, fn: () => void) => {
+                  if (ev === "success") {
+                    queueMicrotask(() => {
+                      req.result = store ? [...store.records.values()] : [];
+                      fn();
+                      emitTx("complete");
+                    });
+                  }
+                },
+              };
+              return req;
+            },
+            put: (value: Record<string, unknown>) => {
+              if (store) {
+                const key = String(value[store.keyPath]);
+                store.records.set(key, value);
+              }
+              queueMicrotask(() => emitTx("complete"));
+            },
+            delete: (key: string) => {
+              store?.records.delete(String(key));
+              queueMicrotask(() => emitTx("complete"));
+            },
+          }),
+        };
+      },
+      close: () => {},
+    };
+
+    const listeners = new Map<string, Array<() => void>>();
+    const request = {
+      result: db,
+      addEventListener: (ev: string, fn: () => void) => {
+        const list = listeners.get(ev) ?? [];
+        list.push(fn);
+        listeners.set(ev, list);
+      },
+    } as unknown as IDBOpenDBRequest;
+
+    queueMicrotask(() => {
+      if (needsUpgrade) {
+        for (const fn of listeners.get("upgradeneeded") ?? []) fn();
+      }
+      for (const fn of listeners.get("success") ?? []) fn();
+    });
+
+    return request;
+  }
+}
+
+beforeEach(() => {
+  vi.stubGlobal("localStorage", new MemoryStorage());
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("LocalLibrary metadata parsers", () => {
+  it("extracts FLAC STREAMINFO, VORBIS_COMMENT, and PICTURE cover art", () => {
+    const coverPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+    const flac = buildFlacFile({
+      sampleRate: 96_000,
+      bitDepth: 24,
+      totalSamples: 96_000 * 185,
+      comments: [
+        "TITLE=Digital Love",
+        "ARTIST=Daft Punk",
+        "ALBUM=Discovery",
+        "ALBUMARTIST=Daft Punk",
+        "TRACKNUMBER=03/14",
+        "DISCNUMBER=1/1",
+        "DATE=2001",
+        "GENRE=Electronic",
+        "REPLAYGAIN_TRACK_GAIN=-5.25 dB",
+        "REPLAYGAIN_TRACK_PEAK=0.98",
+      ],
+      coverBytes: coverPng,
+      coverMime: "image/png",
+    });
+
+    const meta = parseFlacTags(flac);
+    expect(meta).not.toBeNull();
+    expect(meta?.codec).toBe("flac");
+    expect(meta?.title).toBe("Digital Love");
+    expect(meta?.artist).toBe("Daft Punk");
+    expect(meta?.album).toBe("Discovery");
+    expect(meta?.albumArtist).toBe("Daft Punk");
+    expect(meta?.trackNumber).toBe(3);
+    expect(meta?.discNumber).toBe(1);
+    expect(meta?.year).toBe("2001");
+    expect(meta?.genre).toBe("Electronic");
+    expect(meta?.sampleRateHz).toBe(96_000);
+    expect(meta?.bitDepth).toBe(24);
+    expect(meta?.durationMs).toBe(185_000);
+    expect(meta?.replayGainTrackDb).toBe(-5.25);
+    expect(meta?.replayGainTrackPeak).toBe(0.98);
+    expect(meta?.cover?.mimeType).toBe("image/png");
+    expect(meta?.cover?.data).toEqual(coverPng);
+  });
+
+  it("extracts ID3v2.3 frames including APIC, TLEN, and USLT lyrics", () => {
+    const coverJpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 9, 8, 7]);
+    const apicPayload = concatBytes(
+      new Uint8Array([0]), // latin1 encoding
+      utf8.encode("image/jpeg\0"),
+      new Uint8Array([3]), // cover front
+      utf8.encode("cover\0"),
+      coverJpg,
+    );
+    const usltPayload = concatBytes(
+      new Uint8Array([3]), // utf-8
+      utf8.encode("eng"),
+      new Uint8Array([0]), // empty descriptor
+      utf8.encode("[00:01.00]Hello world"),
+    );
+
+    const mp3 = buildMp3WithId3({
+      version: 3,
+      frames: [
+        buildId3v23Frame("TIT2", buildTextFramePayload("Midnight City")),
+        buildId3v23Frame("TPE1", buildTextFramePayload("M83")),
+        buildId3v23Frame("TALB", buildTextFramePayload("Hurry Up, We're Dreaming")),
+        buildId3v23Frame("TPE2", buildTextFramePayload("M83")),
+        buildId3v23Frame("TRCK", buildTextFramePayload("4/22")),
+        buildId3v23Frame("TPOS", buildTextFramePayload("1/2")),
+        buildId3v23Frame("TYER", buildTextFramePayload("2011")),
+        buildId3v23Frame("TCON", buildTextFramePayload("Synthpop")),
+        buildId3v23Frame("TLEN", buildTextFramePayload("244000")),
+        buildId3v23Frame("USLT", usltPayload),
+        buildId3v23Frame("APIC", apicPayload),
+      ],
+    });
+
+    const meta = parseId3v2Tags(mp3);
+    expect(meta).not.toBeNull();
+    expect(meta?.title).toBe("Midnight City");
+    expect(meta?.artist).toBe("M83");
+    expect(meta?.album).toBe("Hurry Up, We're Dreaming");
+    expect(meta?.albumArtist).toBe("M83");
+    expect(meta?.trackNumber).toBe(4);
+    expect(meta?.discNumber).toBe(1);
+    expect(meta?.year).toBe("2011");
+    expect(meta?.genre).toBe("Synthpop");
+    expect(meta?.durationMs).toBe(244_000);
+    expect(meta?.embeddedLyrics).toBe("[00:01.00]Hello world");
+    expect(meta?.cover?.mimeType).toBe("image/jpeg");
+    expect(meta?.cover?.data).toEqual(coverJpg);
+  });
+
+  it("extracts ID3v2.4 frames with synchsafe frame sizes and TDRC", () => {
+    const mp3 = buildMp3WithId3({
+      version: 4,
+      frames: [
+        buildId3v24Frame("TIT2", buildTextFramePayload("Nautilus")),
+        buildId3v24Frame("TPE1", buildTextFramePayload("Anna Meredith")),
+        buildId3v24Frame("TDRC", buildTextFramePayload("2016-03-04")),
+      ],
+    });
+
+    const meta = parseId3v2Tags(mp3);
+    expect(meta?.title).toBe("Nautilus");
+    expect(meta?.artist).toBe("Anna Meredith");
+    expect(meta?.year).toBe("2016-03-04");
+    expect(meta?.durationMs).toBeGreaterThan(0);
+  });
+
+  it("extracts MP4/M4A moov/mvhd duration and ilst tags + covr", () => {
+    const coverPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+    const m4a = buildM4aFile({
+      durationSec: 192,
+      title: "Motion Sickness",
+      artist: "Phoebe Bridgers",
+      album: "Stranger in the Alps",
+      albumArtist: "Phoebe Bridgers",
+      trackNumber: 2,
+      discNumber: 1,
+      year: "2017",
+      coverBytes: coverPng,
+      coverType: "png",
+    });
+
+    const meta = parseMp4Tags(m4a);
+    expect(meta).not.toBeNull();
+    expect(meta?.title).toBe("Motion Sickness");
+    expect(meta?.artist).toBe("Phoebe Bridgers");
+    expect(meta?.album).toBe("Stranger in the Alps");
+    expect(meta?.albumArtist).toBe("Phoebe Bridgers");
+    expect(meta?.trackNumber).toBe(2);
+    expect(meta?.discNumber).toBe(1);
+    expect(meta?.year).toBe("2017");
+    expect(meta?.durationMs).toBe(192_000);
+    expect(meta?.cover?.mimeType).toBe("image/png");
+    expect(meta?.cover?.data).toEqual(coverPng);
+  });
+
+  it("extracts WAV header metadata and falls back to filename patterns when tags are absent", () => {
+    const wav = buildWavFile(48_000, 24, 2, 288_000);
+    const meta = extractAudioMetadata(
+      wav,
+      "07Boards of Canada - Roygbiv.mp3",
+      "wav",
+      "Music/Geogaddi/07 - Boards of Canada - Roygbiv.wav",
+    );
+    expect(meta.sampleRateHz).toBe(48_000);
+    expect(meta.bitDepth).toBe(24);
+    expect(meta.durationMs).toBe(1_000);
+
+    expect(parseFilenameMetadata("Daft Punk - Harder Better Faster.mp3")).toEqual({
+      artist: "Daft Punk",
+      title: "Harder Better Faster",
+    });
+    expect(parseFilenameMetadata("04 - Weird Fishes.flac")).toEqual({
+      trackNumber: 4,
+      title: "Weird Fishes",
+    });
+  });
+
+  it("parses LRC, enhanced LRC, and TTML sidecar lyrics", () => {
+    const tid = "local_abc" as TrackId;
+    const lrc = parseLocalLyricsDocument(
+      tid,
+      "[00:05.50]First line\n[00:10.00]Second line",
+      ".lrc",
+    );
+    expect(lrc?.format).toBe("lrc");
+    expect(lrc?.lines.map((l) => [l.startMs, l.text])).toEqual([
+      [5_500, "First line"],
+      [10_000, "Second line"],
+    ]);
+
+    const ttml = parseLocalLyricsDocument(
+      tid,
+      `<tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="00:01.00" end="00:04.00">Hello <span begin="00:01.50" end="00:02.00">again</span></p></div></body></tt>`,
+      ".ttml",
+    );
+    expect(ttml?.format).toBe("ttml");
+    expect(ttml?.lines[0]?.startMs).toBe(1_000);
+    expect(ttml?.lines[0]?.words.length).toBeGreaterThan(0);
+  });
+});
+
+describe("LocalLibrary storage and import", () => {
+  it("imports audio files and matched sidecar lyrics with IDB fallback when OPFS is absent", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const lib = new LocalLibrary();
+    const cover = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 5, 6, 7, 8]);
+    const flacBytes = buildFlacFile({
+      comments: ["TITLE=Starlight", "ARTIST=Muse", "ALBUM=Black Holes"],
+      coverBytes: cover,
+    });
+    const flacFile = createFakeFile("01 - Starlight.flac", flacBytes, "audio/flac");
+    const lrcFile = createFakeFile("01 - Starlight.lrc", "[00:02.00]Far away\n");
+    const ignored = createFakeFile("notes.txt", "ignore me", "text/plain");
+
+    const result = await lib.importFiles([flacFile, lrcFile, ignored], FIXED_NOW_MS);
+    expect(result.skippedCount).toBe(1);
+    expect(result.importedTracks).toHaveLength(1);
+
+    const track = result.importedTracks[0]!;
+    expect(isLocalTrackId(track.id)).toBe(true);
+    expect(isLocalCoverHash(track.coverHash!)).toBe(true);
+    expect(track.hasLyrics).toBe(true);
+    expect(track.lyricsFormat).toBe("lrc");
+    expect(track.title).toBe("Starlight");
+
+    const audioBlob = await lib.readAudioBlob(track.id);
+    expect(audioBlob).not.toBeNull();
+    expect(new Uint8Array(await audioBlob!.arrayBuffer())).toEqual(flacBytes);
+
+    const coverBlob = await lib.readCoverBlob(track.coverHash!);
+    expect(coverBlob).not.toBeNull();
+    expect(new Uint8Array(await coverBlob!.arrayBuffer())).toEqual(cover);
+
+    const lyrics = await lib.readLyrics(track.id);
+    expect(lyrics?.lines[0]?.text).toBe("Far away");
+
+    // Verify reloads from IndexedDB.
+    const reloaded = new LocalLibrary();
+    const loadedTracks = await reloaded.loadTracks();
+    expect(loadedTracks).toHaveLength(1);
+    expect(loadedTracks[0]?.id).toBe(track.id);
+    const reloadedAudio = await reloaded.readAudioBlob(track.id);
+    expect(reloadedAudio?.size).toBe(flacBytes.byteLength);
+
+    await reloaded.removeTrack(track.id);
+    expect(await reloaded.loadTracks()).toHaveLength(0);
+    expect(await reloaded.readAudioBlob(track.id)).toBeNull();
+    expect(await reloaded.readCoverBlob(track.coverHash!)).toBeNull();
+  });
+
+  it("stores audio in OPFS when navigator.storage.getDirectory is available", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const rootDir = new MemoryOpfsDir("root");
+    vi.stubGlobal("navigator", {
+      storage: {
+        getDirectory: async () => rootDir,
+      },
+    });
+    const lib = new LocalLibrary();
+    const mp3 = buildMp3WithId3({
+      version: 3,
+      frames: [buildId3v23Frame("TIT2", buildTextFramePayload("OPFS Track"))],
+    });
+    const res = await lib.importFiles([createFakeFile("opfs.mp3", mp3)], FIXED_NOW_MS);
+    const track = res.importedTracks[0]!;
+    const audioDir = rootDir.dirs.get("grace-local-audio-v1");
+    expect(audioDir).toBeDefined();
+    expect(audioDir!.files.size).toBe(1);
+    const blob = await lib.readAudioBlob(track.id);
+    expect(blob?.size).toBe(mp3.byteLength);
+  });
+
+  it("persists local_favorites, local_memories, and local_history", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const lib = new LocalLibrary();
+    const tid = "local_track_1" as TrackId;
+
+    await lib.setLocalFavorite(tid, true, FIXED_NOW_MS);
+    const favs = await lib.loadLocalFavorites();
+    expect(favs.trackIds).toEqual([tid]);
+    expect(favs.addedAtMs.get(tid)).toBe(FIXED_NOW_MS);
+
+    await lib.setLocalFavorite(tid, false, FIXED_NOW_MS + 1000);
+    expect((await lib.loadLocalFavorites()).trackIds).toEqual([]);
+
+    const saved = await lib.saveLocalMemory(
+      {
+        trackId: tid,
+        recognizedTitle: "Song A",
+        recognizedArtist: "Artist A",
+        placeLabel: "Home",
+      },
+      FIXED_NOW_MS,
+    );
+    expect(saved.id.startsWith("local_mem_")).toBe(true);
+    expect(await lib.loadLocalMemories()).toHaveLength(1);
+    expect(await lib.deleteLocalMemory(saved.id)).toBe(true);
+    expect(await lib.loadLocalMemories()).toHaveLength(0);
+
+    const entry = await lib.recordLocalPlay(tid, 12_345, FIXED_NOW_MS);
+    expect(entry).toEqual({
+      trackId: tid,
+      lastPlayedAtMs: FIXED_NOW_MS,
+      lastPositionMs: 12_345,
+      playCount: 1,
+    });
+    expect(await lib.loadLocalHistory()).toHaveLength(1);
+  });
+
+  it("supports directory picker detection and traversal", async () => {
+    expect(LOCAL_AUDIO_ACCEPT).toContain(".flac");
+    expect(supportsDirectoryPicker()).toBe(false);
+    expect(await pickLocalDirectoryFiles()).toBeNull();
+
+    const dir = new MemoryOpfsDir("Music");
+    const sub = await dir.getDirectoryHandle("Album", { create: true });
+    const writable = await (
+      await sub.getFileHandle("song.flac", { create: true })
+    ).createWritable();
+    await writable.write(utf8.encode("abc"));
+    vi.stubGlobal("window", {
+      showDirectoryPicker: async () => dir,
+    });
+
+    expect(supportsDirectoryPicker()).toBe(true);
+    const picked = await pickLocalDirectoryFiles();
+    expect(picked).toHaveLength(1);
+    expect(picked![0]?.relativePath).toBe("Music/Album/song.flac");
+  });
+});

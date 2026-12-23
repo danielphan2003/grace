@@ -2641,6 +2641,129 @@ svg {
   gap: 8px;
   padding-top: 4px;
 }
+.empty-onboarding {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  max-width: 400px;
+  margin: 0 auto;
+  padding: 12px 6px;
+}
+.empty-subtitle {
+  margin: 0;
+  color: var(--quiet);
+  font-size: 0.9375rem;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+.onboarding-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  padding-top: 4px;
+}
+.onboarding-actions .button {
+  min-height: 44px;
+  padding: 0 16px;
+  gap: 8px;
+}
+.env-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.env-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 2px 6px 8px;
+}
+.env-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 16px;
+  background: var(--faint);
+}
+.env-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.env-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--tone);
+  flex: none;
+}
+.env-card .choices {
+  padding: 0;
+  justify-content: flex-start;
+  gap: 6px;
+}
+.env-connect-form,
+.env-connected-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.env-url-row,
+.env-token-form {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.env-url-row input,
+.env-token-form input {
+  box-sizing: border-box;
+  flex: 1;
+  min-width: 0;
+  min-height: 38px;
+  border: 1px solid color-mix(in srgb, var(--ink) 16%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--base) 70%, transparent);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: max(14px, 0.875rem);
+  padding: 6px 10px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.env-url-row input:focus-visible,
+.env-token-form input:focus-visible {
+  outline: 2px solid var(--tone);
+  outline-offset: 1px;
+}
+.env-url-row .button,
+.env-token-form .button {
+  min-height: 38px;
+  padding: 0 12px;
+  flex: none;
+}
+.env-pairing-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--base) 60%, transparent);
+  text-align: center;
+}
+.env-error {
+  color: #e5534b;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
 @media (hover: hover) and (pointer: fine) {
   button:not(
       .glass,

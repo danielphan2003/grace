@@ -1,7 +1,8 @@
 // @effect-diagnostics globalFetch:off globalDate:off -- Pair mobile calls same-origin /api/tokens and /api/auth/pair endpoints and ticks pairing countdown in browser UI.
 import { Check, Copy, KeyRound, Smartphone, Trash2 } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { webApiClient } from "../audio/webHost.ts";
+import { fetchWithRemoteAuth, webApiClient } from "../audio/webHost.ts";
+import { getRemoteServerUrl } from "../audio/webAuth.ts";
 import { pairingQr } from "./pairingQr.ts";
 
 interface SettingRowProps {
@@ -75,7 +76,7 @@ export function loadMobileTokens(): void {
   tokensController?.abort();
   const controller = new AbortController();
   tokensController = controller;
-  void fetch("/api/tokens", { signal: controller.signal })
+  void fetchWithRemoteAuth("/api/tokens", { signal: controller.signal })
     .then((res) => (res.ok ? res.json() : null))
     .then((data: { readonly tokens?: ReadonlyArray<ApiTokenRecord> } | null) => {
       if (!controller.signal.aborted && data !== null && Array.isArray(data.tokens)) {
@@ -102,7 +103,8 @@ export function PairMobile() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const serverUrl = typeof window !== "undefined" ? window.location.origin : "";
+  const serverUrl =
+    getRemoteServerUrl() || (typeof window !== "undefined" ? window.location.origin : "");
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronize the pairing deadline with browser visibility.
   useEffect(() => {
@@ -181,7 +183,7 @@ export function PairMobile() {
     setError(null);
     setCopiedKey(null);
     try {
-      const res = await fetch("/api/tokens", {
+      const res = await fetchWithRemoteAuth("/api/tokens", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ label: label.trim() || "Mobile device" }),
@@ -215,7 +217,9 @@ export function PairMobile() {
 
   const handleRevoke = async (id: string) => {
     try {
-      const res = await fetch(`/api/tokens/${encodeURIComponent(id)}`, { method: "DELETE" });
+      const res = await fetchWithRemoteAuth(`/api/tokens/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
       if (res.ok) {
         setMobileTokens(mobileTokensSnapshot.filter((item) => item.id !== id));
         setConfirmRevokeId(null);

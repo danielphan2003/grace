@@ -26,6 +26,7 @@ import {
   type PointerEvent,
 } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
+import { resolveRemoteApiUrl } from "../audio/webAuth.ts";
 import { getWebPlayerPrefsSnapshot, subscribeWebPlayerPrefs } from "../audio/webHost.ts";
 import { formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
@@ -232,7 +233,9 @@ function Timeline({
                     >
                       {candidate.thumbnailUrl && (
                         <img
-                          src={`/api/discovery/cover?url=${encodeURIComponent(candidate.thumbnailUrl)}`}
+                          src={resolveRemoteApiUrl(
+                            `/api/discovery/cover?url=${encodeURIComponent(candidate.thumbnailUrl)}`,
+                          )}
                           alt=""
                           loading="lazy"
                         />

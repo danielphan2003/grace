@@ -4,6 +4,7 @@ import { ArrowLeft, Download } from "lucide-react";
 import { useSyncExternalStore } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { webApiClient } from "../audio/webHost.ts";
+import { resolveRemoteApiUrl } from "../audio/webAuth.ts";
 import { CoverArt } from "./CoverArt.tsx";
 
 const RANGES: ReadonlyArray<{ readonly id: ListeningStatsRange; readonly label: string }> = [
@@ -153,7 +154,7 @@ export function ListeningStats({
 
           <a
             className="menu-item stats-export"
-            href="/api/history/export"
+            href={resolveRemoteApiUrl("/api/history/export")}
             download={`grace-listens-${range}.json`}
           >
             <Download />

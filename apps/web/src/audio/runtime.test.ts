@@ -4,6 +4,8 @@ import { isPrivateOrLocalOrigin, OpfsAudioCache } from "./OpfsCache.ts";
 import { audioRevisionOf, Catalog } from "./Catalog.ts";
 import { jitteredReconnectDelayMs, LiveSync } from "./LiveSync.ts";
 import { computeDesiredPolicyPins, GracePlayerStore } from "./GracePlayerStore.ts";
+import { disconnectRemote, getRemoteConnection } from "./webAuth.ts";
+import { webApiClient } from "./webHost.ts";
 import { WebAudioEngine } from "./WebAudioEngine.ts";
 import { PlaybackClock } from "./PlaybackClock.ts";
 
@@ -6584,5 +6586,392 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
       recentFav.id,
       libTrack.id,
     ]);
+  });
+
+  it("boots into unlinked local-only mode on 401 without error banners or retry loops", async () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => void localMap.set(k, v),
+      removeItem: (k: string) => void localMap.delete(k),
+    });
+    vi.stubGlobal("document", { hidden: false, addEventListener: vi.fn() });
+    vi.stubGlobal("window", {
+      location: { href: "https://grace.public.test/", origin: "https://grace.public.test" },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("location", {
+      href: "https://grace.public.test/",
+      origin: "https://grace.public.test",
+      protocol: "https:",
+    });
+    vi.stubGlobal("caches", {
+      open: async () => ({
+        keys: async () => [],
+        match: async () => undefined,
+        put: async () => undefined,
+        delete: async () => false,
+      }),
+      match: async () => undefined,
+    });
+
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    const meCalls: Array<string> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        meCalls.push(input);
+        if (input === "/api/me") {
+          return new Response("Unauthorized", { status: 401 });
+        }
+        return new Response("Not found", { status: 404 });
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+
+    // Unauthenticated WS handshake fails and closes before Hello.
+    sockets[0]!.emit("close", {});
+    await vi.waitFor(() => expect(meCalls).toContain("/api/me"));
+    await Promise.resolve();
+
+    const snap = store.getSnapshot();
+    expect(snap.remoteStatus).toBe("unlinked");
+    expect(snap.wsStatus).toBe("offline");
+    expect(snap.statusMessage).toBeNull();
+    expect(snap.remoteCapabilities.scan).toBe(false);
+    expect(snap.remoteCapabilities.onDemand).toBe(false);
+    expect(sockets).toHaveLength(1);
+    unsub();
+  });
+
+  it("connects with bearer token using ws-ticket and preserves local tracks on disconnect", async () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => void localMap.set(k, v),
+      removeItem: (k: string) => void localMap.delete(k),
+    });
+    vi.stubGlobal("document", { hidden: false, addEventListener: vi.fn() });
+    vi.stubGlobal("window", {
+      location: { href: "https://pwa.example.com/", origin: "https://pwa.example.com" },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("location", {
+      href: "https://pwa.example.com/",
+      origin: "https://pwa.example.com",
+      protocol: "https:",
+    });
+    vi.stubGlobal("caches", {
+      open: async () => ({
+        keys: async () => [],
+        match: async () => undefined,
+        put: async () => undefined,
+        delete: async () => false,
+      }),
+      match: async () => undefined,
+    });
+
+    const wsUrls: Array<string> = [];
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      emit: (event: string, data: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor(url: string | URL) {
+        wsUrls.push(String(url));
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    const authHeadersSeen: Array<string | null> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        if (url === "https://home.example.com/api/me") {
+          authHeadersSeen.push(headers.get("Authorization"));
+          if (headers.get("Authorization") !== "Bearer grc_testtoken") {
+            return new Response("Unauthorized", { status: 401 });
+          }
+          return Response.json({
+            id: "u1",
+            username: "danie",
+            displayName: "Daniel",
+            role: "admin",
+          });
+        }
+        if (url === "https://home.example.com/api/capabilities") {
+          return Response.json({
+            name: "Home Grace",
+            scan: true,
+            onDemand: false,
+            sonicRadio: true,
+            devicePairing: true,
+            memories: true,
+            stats: true,
+          });
+        }
+        if (url === "https://home.example.com/api/auth/oidc-config") {
+          return Response.json({ enabled: false });
+        }
+        if (url === "https://home.example.com/api/auth/ws-ticket") {
+          authHeadersSeen.push(headers.get("Authorization"));
+          return Response.json({ ticket: "ticket_123" });
+        }
+        if (url === "https://home.example.com/api/stats") {
+          return Response.json({
+            trackCount: 1,
+            albumCount: 1,
+            artistCount: 1,
+            memoryCount: 0,
+            syncCursor: 1,
+          });
+        }
+        if (url === "https://home.example.com/api/sync?cursor=0&limit=200") {
+          return Response.json({
+            fromCursor: 0,
+            cursor: 1,
+            serverMaxCursor: 1,
+            hasMore: false,
+            upsertedTracks: [track],
+            removedTrackIds: [],
+          });
+        }
+        if (url === "https://home.example.com/api/favorites") {
+          return Response.json({ trackIds: [] });
+        }
+        if (url === "https://home.example.com/api/history?limit=24") {
+          return Response.json({ entries: [] });
+        }
+        if (url === "https://home.example.com/api/memories") {
+          return Response.json({ memories: [] });
+        }
+        if (url === "/api/me") {
+          return new Response("Unauthorized", { status: 401 });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    await vi.waitFor(() => expect(store.getSnapshot().remoteStatus).toBe("unlinked"));
+
+    await store.connectWithToken("https://home.example.com", "grc_testtoken");
+    await vi.waitFor(() =>
+      expect(wsUrls).toContain("wss://home.example.com/api/ws?ticket=ticket_123"),
+    );
+
+    const ws = sockets.at(-1)!;
+    ws.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 0,
+          updatedAtMs: 0,
+        },
+      }),
+    });
+
+    await vi.waitFor(() => expect(store.getSnapshot().tracks.map((t) => t.id)).toEqual([track.id]));
+    expect(store.getSnapshot().remoteName).toBe("Home Grace");
+    expect(store.getSnapshot().remoteCapabilities.onDemand).toBe(false);
+    expect(authHeadersSeen.every((h) => h === "Bearer grc_testtoken")).toBe(true);
+    expect(getRemoteConnection()?.token).toBe("grc_testtoken");
+
+    // Verify GraceApiClient routes to the remote server URL with bearer auth.
+    await webApiClient.getFavoritesWithTimestamps();
+
+    store.disconnectRemote();
+    expect(getRemoteConnection()).toBeNull();
+    expect(store.getSnapshot().remoteStatus).toBe("unlinked");
+    expect(store.getSnapshot().tracks).toEqual([]);
+    disconnectRemote();
+    unsub();
+  });
+
+  it("imports, plays, favorites, and remembers local tracks completely offline without remote API calls", async () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => void localMap.set(k, v),
+      removeItem: (k: string) => void localMap.delete(k),
+    });
+    vi.stubGlobal("document", { hidden: false, addEventListener: vi.fn() });
+    vi.stubGlobal("window", {
+      location: { href: "https://grace.local/", origin: "https://grace.local" },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("location", {
+      href: "https://grace.local/",
+      origin: "https://grace.local",
+      protocol: "https:",
+    });
+    vi.stubGlobal("navigator", { onLine: false });
+    vi.stubGlobal("caches", {
+      open: async () => ({
+        keys: async () => [],
+        match: async () => undefined,
+        put: async () => undefined,
+        delete: async () => false,
+      }),
+      match: async () => undefined,
+    });
+
+    class MockAudioContext {
+      sampleRate = 48_000;
+      currentTime = 0;
+      state: "running" | "suspended" = "running";
+      destination = {};
+      createGain() {
+        return {
+          gain: { setTargetAtTime: vi.fn() },
+          connect: vi.fn(),
+        };
+      }
+      createBufferSource() {
+        return {
+          buffer: null,
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 4, length: 16, numberOfChannels: 2 };
+      }
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", MockAudioContext);
+
+    const fetchSpy = vi.fn(async () => new Response("Offline", { status: 503 }));
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+
+    const mp3Bytes = new Uint8Array(64);
+    mp3Bytes[0] = 0xff;
+    mp3Bytes[1] = 0xfb;
+    mp3Bytes[2] = 0x90;
+    const localAudio = {
+      name: "Offline Artist - Calm Track.mp3",
+      type: "audio/mpeg",
+      size: mp3Bytes.byteLength,
+      lastModified: 1_700_000_000_000,
+      arrayBuffer: async () => mp3Bytes.buffer.slice(0),
+      text: async () => "",
+    } as unknown as File;
+    const localLrc = {
+      name: "Offline Artist - Calm Track.lrc",
+      type: "text/plain",
+      size: 20,
+      lastModified: 1_700_000_000_000,
+      arrayBuffer: async () => new TextEncoder().encode("[00:01.00]Offline lyric\n").buffer,
+      text: async () => "[00:01.00]Offline lyric\n",
+    } as unknown as File;
+
+    const addedCount = await store.importLocalFiles([localAudio, localLrc]);
+    expect(addedCount).toBe(1);
+    const localTrack = store.getSnapshot().tracks[0]!;
+    expect(localTrack.id.startsWith("local_")).toBe(true);
+    expect(localTrack.artist).toBe("Offline Artist");
+    expect(localTrack.title).toBe("Calm Track");
+    expect(localTrack.hasLyrics).toBe(true);
+
+    await store.playFromList([localTrack], 0, "Songs");
+    expect(store.getSnapshot().audio.isPlaying).toBe(true);
+
+    store.ensureLyricsLoaded();
+    await vi.waitFor(() => expect(store.getSnapshot().lyricsStatus).toBe("ready"));
+    expect(store.getSnapshot().lyrics?.lines[0]?.text).toBe("Offline lyric");
+
+    await store.toggleFavorite(localTrack.id);
+    expect(store.getSnapshot().favoriteIds.has(localTrack.id)).toBe(true);
+
+    const mem = await store.saveMemory({
+      trackId: localTrack.id,
+      recognizedTitle: localTrack.title,
+      recognizedArtist: localTrack.artist,
+      note: "Train ride",
+    });
+    expect(mem?.id.startsWith("local_mem_")).toBe(true);
+    expect(store.getSnapshot().memories).toHaveLength(1);
+
+    // Zero remote HTTP calls should have been attempted for local operations.
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Disconnecting remote environment preserves imported local tracks and favorites.
+    store.disconnectRemote();
+    expect(store.getSnapshot().tracks.map((t) => t.id)).toEqual([localTrack.id]);
+    expect(store.getSnapshot().favoriteIds.has(localTrack.id)).toBe(true);
+
+    await store.removeLocalTrack(localTrack.id);
+    expect(store.getSnapshot().tracks).toEqual([]);
+    unsub();
   });
 });

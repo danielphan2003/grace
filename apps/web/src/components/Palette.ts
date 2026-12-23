@@ -1,5 +1,6 @@
 import type { Track } from "@grace/contracts";
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { resolveCoverArtSrc, subscribeCoverUrls } from "../audio/webHost.ts";
 import { sky } from "./CoverArt.tsx";
 
 // Vote by chroma in hue bins. Neutrals, shadows and transparent borders
@@ -30,10 +31,13 @@ function swatch(cover: HTMLImageElement) {
 
 export function usePalette(track: Track | undefined, fallbackSrc?: string) {
   const hash = track?.coverHash;
-  const src = hash ? "/api/covers/" + encodeURIComponent(hash) + "?w=128" : fallbackSrc;
+  const resolvedCover = useSyncExternalStore(subscribeCoverUrls, () =>
+    resolveCoverArtSrc(hash, 128),
+  );
+  const src = hash ? resolvedCover : fallbackSrc;
   const key = hash ?? fallbackSrc;
   const [sample, setSample] = useState<{ key: string; hue: number }>();
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- sample the same-origin cover after browser decoding and discard stale loads on track changes
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- sample the cover after browser decoding and discard stale loads on track changes
   useEffect(() => {
     if (!src || !key) return;
     const image = new Image();

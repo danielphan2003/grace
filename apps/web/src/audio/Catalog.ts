@@ -9,6 +9,7 @@ import {
   parseSyncDeltaResponse,
 } from "@grace/client-runtime";
 import type { LibraryStats, SyncDeltaResponse, Track, TrackId } from "@grace/contracts";
+import { getAuthHeaders, resolveRemoteApiUrl } from "./webAuth.ts";
 
 export { audioRevisionOf, isInt, isNonEmptyString, isRecord };
 
@@ -337,8 +338,13 @@ export class Catalog {
   }
   private async update() {
     if (document.hidden) return;
-    const res = await fetch("/api/stats");
-    if (!res.ok) throw new Error("Library unavailable");
+    const authHeaders = getAuthHeaders();
+    const init = Object.keys(authHeaders).length > 0 ? { headers: authHeaders } : undefined;
+    const res =
+      init !== undefined
+        ? await fetch(resolveRemoteApiUrl("/api/stats"), init)
+        : await fetch(resolveRemoteApiUrl("/api/stats"));
+    if (!res.ok) throw new Error(res.status === 401 ? "Unauthorized" : "Library unavailable");
     const stats = parseLibraryStats(await res.json());
     const reset =
       stats.syncCursor < this.cursor ||
@@ -348,8 +354,10 @@ export class Catalog {
     let tracksChanged = reset;
     while (cursor < stats.syncCursor) {
       if (document.hidden) return;
-      const response = await fetch(`/api/sync?cursor=${cursor}&limit=200`);
-      if (!response.ok) throw new Error("Catalog unavailable");
+      const syncUrl = resolveRemoteApiUrl(`/api/sync?cursor=${cursor}&limit=200`);
+      const response = init !== undefined ? await fetch(syncUrl, init) : await fetch(syncUrl);
+      if (!response.ok)
+        throw new Error(response.status === 401 ? "Unauthorized" : "Catalog unavailable");
       const page = parseSyncDeltaResponse(await response.json());
       if (
         page.fromCursor !== cursor ||

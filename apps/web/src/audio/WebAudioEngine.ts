@@ -3,7 +3,10 @@ import { DEFAULT_PREFETCH_BYTE_BUDGET } from "@grace/domain";
 import type { Track, TrackId } from "@grace/contracts";
 
 import { audioRevisionOf } from "./Catalog.ts";
+import { isLocalTrackId } from "./LocalLibrary.ts";
 import { getNetworkProfile, isPrivateOrLocalOrigin, type OpfsAudioCache } from "./OpfsCache.ts";
+import { hasRemoteConnection } from "./webAuth.ts";
+import { fetchWithRemoteAuth } from "./webHost.ts";
 
 export type ReplayGainMode = "track" | "album" | "off";
 
@@ -56,6 +59,11 @@ const codecMimeType = (track: Track, isOpus: boolean): string => {
   }
 };
 
+export interface WebAudioEngineOptions {
+  readonly readLocalAudio?: (track: Track) => Promise<Blob | null>;
+  readonly resolveCoverUrl?: (track: Track) => string | undefined;
+}
+
 export class WebAudioEngine {
   private readonly cache: OpfsAudioCache;
   private readonly onSnapshot: (snapshot: AudioEngineSnapshot) => void;
@@ -63,6 +71,8 @@ export class WebAudioEngine {
   private readonly getStreamUrl: (track: Track) => string;
   private readonly getLookaheadUrl: ((track: Track) => string) | undefined;
   private readonly onTranscodeFallback: (() => void) | undefined;
+  private readonly readLocalAudio: ((track: Track) => Promise<Blob | null>) | undefined;
+  private readonly resolveCoverUrl: ((track: Track) => string | undefined) | undefined;
 
   private ctx: AudioContext | null = null;
   private gainNode: GainNode | null = null;
@@ -213,6 +223,7 @@ export class WebAudioEngine {
       `/api/tracks/${encodeURIComponent(track.id)}/stream`,
     getLookaheadUrl?: (track: Track) => string,
     onTranscodeFallback?: () => void,
+    options?: WebAudioEngineOptions,
   ) {
     this.cache = cache;
     this.onSnapshot = onSnapshot;
@@ -220,6 +231,8 @@ export class WebAudioEngine {
     this.getStreamUrl = getStreamUrl;
     this.getLookaheadUrl = getLookaheadUrl;
     this.onTranscodeFallback = onTranscodeFallback;
+    this.readLocalAudio = options?.readLocalAudio;
+    this.resolveCoverUrl = options?.resolveCoverUrl;
   }
 
   clearError(): void {
@@ -259,15 +272,20 @@ export class WebAudioEngine {
       navigator.mediaSession.metadata = null;
       return;
     }
+    const coverSrc =
+      this.resolveCoverUrl?.(track) ??
+      (track.coverHash !== undefined && !isLocalTrackId(track.id)
+        ? `/api/covers/${encodeURIComponent(track.coverHash)}?w=512`
+        : undefined);
     navigator.mediaSession.metadata = new MediaMetadata({
       title: track.title,
       artist: track.artist,
       album: track.album,
       artwork:
-        track.coverHash !== undefined
+        coverSrc !== undefined
           ? [
               {
-                src: `/api/covers/${encodeURIComponent(track.coverHash)}?w=512`,
+                src: coverSrc,
                 sizes: "512x512",
               },
             ]
@@ -485,19 +503,41 @@ export class WebAudioEngine {
     let objectUrl = preloaded?.objectUrl ?? null;
     try {
       if (audio === null) {
-        const streamUrl = this.getStreamUrl(track);
-        const cached = await this.cache.read(track.id, streamUrl);
-        if (this.playGeneration !== gen) return;
-        audio = new Audio();
-        audio.preload = "auto";
-        if (cached !== null) {
-          const isOpus = streamUrl.includes("format=opus") && !this.cache.isCached(track.id);
-          objectUrl = URL.createObjectURL(
-            new Blob([cached], { type: codecMimeType(track, isOpus) }),
-          );
+        if (isLocalTrackId(track.id)) {
+          const localBlob = (await this.readLocalAudio?.(track)) ?? null;
+          if (this.playGeneration !== gen) return;
+          if (localBlob === null) {
+            throw new Error("Local audio file not found.");
+          }
+          audio = new Audio();
+          audio.preload = "auto";
+          objectUrl = URL.createObjectURL(localBlob);
           audio.src = objectUrl;
         } else {
-          audio.src = streamUrl;
+          const streamUrl = this.getStreamUrl(track);
+          const cached = await this.cache.read(track.id, streamUrl);
+          if (this.playGeneration !== gen) return;
+          audio = new Audio();
+          audio.preload = "auto";
+          if (cached !== null) {
+            const isOpus = streamUrl.includes("format=opus") && !this.cache.isCached(track.id);
+            objectUrl = URL.createObjectURL(
+              new Blob([cached], { type: codecMimeType(track, isOpus) }),
+            );
+            audio.src = objectUrl;
+          } else if (hasRemoteConnection()) {
+            const res = await fetchWithRemoteAuth(streamUrl);
+            if (this.playGeneration !== gen) return;
+            if (!res.ok) {
+              throw new Error(`Stream fetch failed (${res.status})`);
+            }
+            const blob = await res.blob();
+            if (this.playGeneration !== gen) return;
+            objectUrl = URL.createObjectURL(blob);
+            audio.src = objectUrl;
+          } else {
+            audio.src = streamUrl;
+          }
         }
       } else {
         audio.preload = "auto";
@@ -672,12 +712,22 @@ export class WebAudioEngine {
         decoded = armed;
       } else {
         if (gen !== this.playGeneration) return;
-        const raw = await this.cache.fetchAndCache(
-          track.id,
-          loadController.signal,
-          this.getStreamUrl(track),
-          this.onTranscodeFallback,
-        );
+        let raw: ArrayBuffer;
+        if (isLocalTrackId(track.id)) {
+          const localBlob = (await this.readLocalAudio?.(track)) ?? null;
+          if (gen !== this.playGeneration) return;
+          if (localBlob === null) {
+            throw new Error("Local audio file not found.");
+          }
+          raw = await localBlob.arrayBuffer();
+        } else {
+          raw = await this.cache.fetchAndCache(
+            track.id,
+            loadController.signal,
+            this.getStreamUrl(track),
+            this.onTranscodeFallback,
+          );
+        }
         if (gen !== this.playGeneration) return;
         decoded = await ctx.decodeAudioData(raw);
       }
@@ -773,9 +823,28 @@ export class WebAudioEngine {
   }
 
   private async preloadNextMedia(track: Track, signal: AbortSignal): Promise<void> {
+    if (isLocalTrackId(track.id)) {
+      const localBlob = (await this.readLocalAudio?.(track)) ?? null;
+      if (signal.aborted || localBlob === null) return;
+      const audio = new Audio();
+      audio.preload = "auto";
+      const objectUrl = URL.createObjectURL(localBlob);
+      audio.src = objectUrl;
+      if (signal.aborted) {
+        this.disposeMedia({ audio, objectUrl });
+        return;
+      }
+      this.nextMedia = { trackId: track.id, audio, objectUrl };
+      this.scheduleMediaCommitTimer();
+      this.emit();
+      return;
+    }
     const streamUrl = this.resolveLookaheadStreamUrl(track);
     const cached = await this.cache.read(track.id, streamUrl);
     if (signal.aborted) return;
+    if (hasRemoteConnection() && cached === null) {
+      return;
+    }
     if (
       cached === null &&
       (getNetworkProfile() !== "lan-wifi" ||
@@ -829,13 +898,17 @@ export class WebAudioEngine {
       track.durationMs > 0 && (track.durationMs / 1000) * estimatedSampleRate * 2 * 4 <= budget;
     const controller = new AbortController();
     this.lookahead = controller;
-    void this.cache
-      .lookAhead(
-        track,
-        controller.signal,
-        this.resolveLookaheadStreamUrl(track),
-        this.onTranscodeFallback,
-      )
+    const rawPromise = isLocalTrackId(track.id)
+      ? (this.readLocalAudio?.(track) ?? Promise.resolve(null)).then((blob) =>
+          blob ? blob.arrayBuffer() : null,
+        )
+      : this.cache.lookAhead(
+          track,
+          controller.signal,
+          this.resolveLookaheadStreamUrl(track),
+          this.onTranscodeFallback,
+        );
+    void rawPromise
       .then(async (raw) => {
         if (!raw || controller.signal.aborted) {
           this.scheduleIdleSuspend();

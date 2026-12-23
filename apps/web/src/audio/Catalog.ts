@@ -14,6 +14,7 @@ import type { LibraryStats, SyncDeltaResponse, Track, TrackId } from "@grace/con
 import {
   getAuthHeaders,
   getAuthHeadersForEnv,
+  getFetchForEnv,
   resolveEnvApiUrl,
   resolveRemoteApiUrl,
 } from "./webAuth.ts";
@@ -58,6 +59,7 @@ export interface CatalogOptions {
   readonly isPrimary?: boolean;
   readonly getAuthHeaders?: () => Record<string, string>;
   readonly resolveApiUrl?: (path: string) => string;
+  readonly getFetch?: () => typeof globalThis.fetch;
 }
 
 interface PersistedCursorRecord {
@@ -259,6 +261,7 @@ export class Catalog {
   private storageKeys: CatalogStorageKeys;
   private readonly getAuthHeadersFn: (() => Record<string, string>) | undefined;
   private readonly resolveApiUrlFn: ((path: string) => string) | undefined;
+  private readonly getFetchFn: (() => typeof globalThis.fetch) | undefined;
 
   constructor(
     publish: (tracks: Track[], stats: LibraryStats | null) => void,
@@ -270,6 +273,7 @@ export class Catalog {
     this.storageKeys = storageKeysFor(this.envId, this.isPrimary);
     this.getAuthHeadersFn = options?.getAuthHeaders;
     this.resolveApiUrlFn = options?.resolveApiUrl;
+    this.getFetchFn = options?.getFetch;
   }
 
   rebindEnvId(nextEnvId: EnvironmentId, isPrimary: boolean): void {
@@ -292,6 +296,11 @@ export class Catalog {
     if (this.resolveApiUrlFn) return this.resolveApiUrlFn(path);
     if (this.envId) return resolveEnvApiUrl(this.envId, path);
     return resolveRemoteApiUrl(path);
+  }
+  private resolveFetch(): typeof globalThis.fetch {
+    if (this.getFetchFn) return this.getFetchFn();
+    if (this.envId) return getFetchForEnv(this.envId);
+    return globalThis.fetch;
   }
   private clearPersistTimer(): void {
     if (this.persistTimer !== undefined) {
@@ -422,11 +431,12 @@ export class Catalog {
   private async update() {
     if (document.hidden) return;
     const authHeaders = this.resolveAuthHeaders();
+    const fetchFn = this.resolveFetch();
     const init = Object.keys(authHeaders).length > 0 ? { headers: authHeaders } : undefined;
     const res =
       init !== undefined
-        ? await fetch(this.resolveApi("/api/stats"), init)
-        : await fetch(this.resolveApi("/api/stats"));
+        ? await fetchFn(this.resolveApi("/api/stats"), init)
+        : await fetchFn(this.resolveApi("/api/stats"));
     if (!res.ok) throw new Error(res.status === 401 ? "Unauthorized" : "Library unavailable");
     const stats = parseLibraryStats(await res.json());
     const reset =
@@ -438,7 +448,7 @@ export class Catalog {
     while (cursor < stats.syncCursor) {
       if (document.hidden) return;
       const syncUrl = this.resolveApi(`/api/sync?cursor=${cursor}&limit=200`);
-      const response = init !== undefined ? await fetch(syncUrl, init) : await fetch(syncUrl);
+      const response = init !== undefined ? await fetchFn(syncUrl, init) : await fetchFn(syncUrl);
       if (!response.ok)
         throw new Error(response.status === 401 ? "Unauthorized" : "Catalog unavailable");
       const page = parseSyncDeltaResponse(await response.json());

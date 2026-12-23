@@ -5,6 +5,7 @@ import {
   describeShuffleTier,
   formatLyricsOffsetMs,
   moveTierRule,
+  normalizeRelayConfig,
   removeTierRule,
   SEEKBAR_STYLE_OPTIONS,
   SHUFFLE_MODE_OPTIONS,
@@ -13,6 +14,7 @@ import {
   SHUFFLE_WINDOW_OPTIONS,
   summarizeShuffleConfig,
   updateTierRule,
+  type RelayConfig,
 } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import { DEFAULT_SHUFFLE_TIERS } from "@grace/domain";
@@ -33,12 +35,15 @@ import {
   Heart,
   Image as ImageIcon,
   KeyRound,
+  Link2,
   ListChecks,
   ListEnd,
   ListPlus,
+  Lock,
   LogOut,
   MessageSquareText,
   Minus,
+  Monitor,
   MoonStar,
   Palette,
   Pencil,
@@ -78,6 +83,7 @@ import {
   setWebTapArtworkSideToSeek,
   subscribeWebPlayerPrefs,
 } from "../audio/webHost.ts";
+import { parsePairingLink } from "../audio/webAuth.ts";
 import { initialMode, setAppearance } from "../lib/appearance.ts";
 import { formatSampleRate } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
@@ -323,6 +329,14 @@ const capabilityTagsFor = (caps: EnvironmentCapabilities): ReadonlyArray<string>
   return tags;
 };
 
+const formatRelayHost = (relayUrl: string): string => {
+  try {
+    return new URL(relayUrl).host;
+  } catch {
+    return relayUrl;
+  }
+};
+
 function EnvironmentsSection({
   state,
   initialOpen,
@@ -330,7 +344,7 @@ function EnvironmentsSection({
   state: GracePlayerState;
   initialOpen: boolean;
 }) {
-  const remoteEnvs = state.environments.filter((env) => env.kind === "remote");
+  const remoteEnvs = state.environments.filter((env) => env.kind !== "local");
   const [open, setOpen] = useState(initialOpen || remoteEnvs.length === 0);
   const [showAddForm, setShowAddForm] = useState(remoteEnvs.length === 0);
   const [serverUrlInput, setServerUrlInput] = useState(() => {
@@ -342,9 +356,16 @@ function EnvironmentsSection({
   });
   const [tokenInput, setTokenInput] = useState("");
   const [codeInput, setCodeInput] = useState("");
-  const [connectForm, setConnectForm] = useState<null | "code" | "token">(null);
+  const [linkInput, setLinkInput] = useState("");
+  const [showRelayFields, setShowRelayFields] = useState(false);
+  const [relayUrlInput, setRelayUrlInput] = useState("");
+  const [nodeIdInput, setNodeIdInput] = useState("");
+  const [e2eeKeyInput, setE2eeKeyInput] = useState("");
+  const [connectForm, setConnectForm] = useState<null | "link" | "code" | "token">(null);
   const [probe, setProbe] = useState<ServerProbeResult | null>(null);
-  const [busyAction, setBusyAction] = useState<null | "probe" | "pair" | "code" | "token">(null);
+  const [busyAction, setBusyAction] = useState<null | "probe" | "pair" | "link" | "code" | "token">(
+    null,
+  );
   const [envError, setEnvError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [syncingIds, setSyncingIds] = useState<ReadonlySet<EnvironmentId>>(() => new Set());
@@ -380,7 +401,12 @@ function EnvironmentsSection({
   useEffect(() => {
     if (!open || !showAddForm || remoteEnvs.length > 0) return;
     const candidate = serverUrlInput.trim();
-    if (!candidate || autoProbedUrlRef.current === candidate) return;
+    if (
+      !candidate ||
+      candidate.includes("grace-relay.local") ||
+      autoProbedUrlRef.current === candidate
+    )
+      return;
     autoProbedUrlRef.current = candidate;
     let cancelled = false;
     void player
@@ -404,11 +430,67 @@ function EnvironmentsSection({
         ? remoteEnvs[0]!.name
         : `${connectedRemoteCount}/${remoteEnvs.length} servers`;
 
+  const buildRelayFromInputs = (): RelayConfig | undefined => {
+    const relayUrl = relayUrlInput.trim();
+    const nodeId = nodeIdInput.trim();
+    const e2eeKey = e2eeKeyInput.trim();
+    if (!relayUrl && !nodeId && !e2eeKey) return undefined;
+    if (!relayUrl || !nodeId || !e2eeKey) {
+      throw new Error("Enter Relay URL, Node ID, and E2EE Key (or clear all relay fields).");
+    }
+    const normalized = normalizeRelayConfig({ relayUrl, nodeId, e2eeKey });
+    if (normalized === undefined) {
+      throw new Error("Invalid E2EE relay configuration.");
+    }
+    return normalized;
+  };
+
+  const resetFormAfterConnect = () => {
+    setCodeInput("");
+    setLinkInput("");
+    setTokenInput("");
+    setRelayUrlInput("");
+    setNodeIdInput("");
+    setE2eeKeyInput("");
+    setShowRelayFields(false);
+    setConnectForm(null);
+    setShowAddForm(false);
+  };
+
+  const connectFromPairingLink = async (rawLink: string) => {
+    setBusyAction("link");
+    setEnvError(null);
+    try {
+      await player.connectWithPairingLink(rawLink);
+      resetFormAfterConnect();
+    } catch (err) {
+      setEnvError(err instanceof Error ? err.message : "Could not connect with pairing link.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const tryApplyPastedPairingLink = (rawValue: string): boolean => {
+    const parsed = parsePairingLink(rawValue);
+    if (parsed === null) return false;
+    setServerUrlInput(parsed.serverUrl);
+    setCodeInput(parsed.code);
+    if (parsed.relay !== undefined) {
+      setRelayUrlInput(parsed.relay.relayUrl);
+      setNodeIdInput(parsed.relay.nodeId);
+      setE2eeKeyInput(parsed.relay.e2eeKey);
+      setShowRelayFields(true);
+    }
+    void connectFromPairingLink(rawValue);
+    return true;
+  };
+
   const handleProbe = async (): Promise<ServerProbeResult | null> => {
     setBusyAction("probe");
     setEnvError(null);
     try {
-      const result = await player.probeRemoteServer(serverUrlInput);
+      const relay = buildRelayFromInputs();
+      const result = await player.probeRemoteServer(serverUrlInput, relay);
       setProbe(result);
       if (!result.reachable) {
         setEnvError("Could not reach a Grace server at that URL.");
@@ -426,8 +508,9 @@ function EnvironmentsSection({
     setBusyAction("pair");
     setEnvError(null);
     try {
+      const relay = buildRelayFromInputs();
       setNowMs(Date.now());
-      await player.connectWithPairingCode(serverUrlInput);
+      await player.connectWithPairingCode(serverUrlInput, relay);
     } catch (err) {
       setEnvError(err instanceof Error ? err.message : "Could not start pairing.");
     } finally {
@@ -435,15 +518,24 @@ function EnvironmentsSection({
     }
   };
 
+  const handleLinkConnect = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    await connectFromPairingLink(linkInput);
+  };
+
   const handleCodeConnect = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setBusyAction("code");
     setEnvError(null);
     try {
-      await player.connectWithPairCode(serverUrlInput, codeInput);
-      setCodeInput("");
-      setConnectForm(null);
-      setShowAddForm(false);
+      const parsed = parsePairingLink(codeInput);
+      if (parsed !== null) {
+        await player.connectWithPairCode(parsed.serverUrl, parsed.code, parsed.relay);
+      } else {
+        const relay = buildRelayFromInputs();
+        await player.connectWithPairCode(serverUrlInput, codeInput, relay);
+      }
+      resetFormAfterConnect();
     } catch (err) {
       setEnvError(err instanceof Error ? err.message : "Invalid or expired pairing code.");
     } finally {
@@ -456,10 +548,9 @@ function EnvironmentsSection({
     setBusyAction("token");
     setEnvError(null);
     try {
-      await player.connectWithToken(serverUrlInput, tokenInput);
-      setTokenInput("");
-      setConnectForm(null);
-      setShowAddForm(false);
+      const relay = buildRelayFromInputs();
+      await player.connectWithToken(serverUrlInput, tokenInput, relay);
+      resetFormAfterConnect();
     } catch (err) {
       setEnvError(err instanceof Error ? err.message : "Token rejected.");
     } finally {
@@ -561,22 +652,36 @@ function EnvironmentsSection({
             const capTags = capabilityTagsFor(env.capabilities);
             const isSyncing = syncingIds.has(env.id);
             const isRenaming = renamingId === env.id;
+            const isDesktop = (env.kind as string) === "desktop";
+            const metadataOrigin =
+              env.isRelayed && env.relayUrl
+                ? ` · via ${formatRelayHost(env.relayUrl)}`
+                : env.serverUrl
+                  ? ` · ${env.serverUrl}`
+                  : "";
             return (
               <div className="env-card" key={env.id}>
                 <div className="env-card-head">
-                  <span className="env-icon">
-                    <Server />
-                  </span>
+                  <span className="env-icon">{isDesktop ? <Monitor /> : <Server />}</span>
                   <span className="meta">
                     <span className="env-card-title-row">
                       <strong className="truncate">{env.name}</strong>
-                      <span className={`env-status-pill status-${env.status}`}>
-                        {STATUS_LABELS[env.status]}
+                      <span className="env-card-badges">
+                        {isDesktop && <span className="env-kind-pill">Desktop</span>}
+                        {env.isRelayed && (
+                          <span className="env-relay-pill">
+                            <Lock />
+                            E2EE Relay
+                          </span>
+                        )}
+                        <span className={`env-status-pill status-${env.status}`}>
+                          {STATUS_LABELS[env.status]}
+                        </span>
                       </span>
                     </span>
                     <small className="truncate">
                       {env.trackCount} {env.trackCount === 1 ? "song" : "songs"}
-                      {env.serverUrl ? ` · ${env.serverUrl}` : ""}
+                      {metadataOrigin}
                     </small>
                   </span>
                 </div>
@@ -695,14 +800,21 @@ function EnvironmentsSection({
               <div className="env-connect-form">
                 <div className="env-url-row">
                   <input
-                    type="url"
+                    type="text"
+                    inputMode="url"
                     aria-label="Grace server URL"
-                    placeholder="https://grace.example.com"
+                    placeholder="https://grace.example.com or pairing link"
                     value={serverUrlInput}
                     onChange={(e) => {
-                      setServerUrlInput(e.target.value);
+                      const next = e.target.value;
+                      setServerUrlInput(next);
                       setProbe(null);
                       setEnvError(null);
+                      try {
+                        tryApplyPastedPairingLink(next);
+                      } catch (err) {
+                        setEnvError(err instanceof Error ? err.message : "Invalid pairing link.");
+                      }
                     }}
                   />
                   <button
@@ -717,6 +829,52 @@ function EnvironmentsSection({
 
                 {probe && probe.reachable && (
                   <small className="setting-hint">Server ready: {probe.name}</small>
+                )}
+
+                <button
+                  type="button"
+                  className="env-relay-toggle"
+                  aria-expanded={showRelayFields}
+                  onClick={() => setShowRelayFields((prev) => !prev)}
+                >
+                  <Lock />
+                  <span>E2EE Relay (optional)</span>
+                  <ChevronDown />
+                </button>
+
+                {showRelayFields && (
+                  <div className="env-relay-fields">
+                    <input
+                      type="url"
+                      aria-label="Relay URL"
+                      placeholder="Relay URL (e.g. https://grace.c-137.me)"
+                      value={relayUrlInput}
+                      onChange={(e) => {
+                        setRelayUrlInput(e.target.value);
+                        setEnvError(null);
+                      }}
+                    />
+                    <input
+                      type="text"
+                      aria-label="Node ID"
+                      placeholder="Node ID (e.g. node_desktop)"
+                      value={nodeIdInput}
+                      onChange={(e) => {
+                        setNodeIdInput(e.target.value);
+                        setEnvError(null);
+                      }}
+                    />
+                    <input
+                      type="password"
+                      aria-label="E2EE Key"
+                      placeholder="E2EE Key (base64url)"
+                      value={e2eeKeyInput}
+                      onChange={(e) => {
+                        setE2eeKeyInput(e.target.value);
+                        setEnvError(null);
+                      }}
+                    />
+                  </div>
                 )}
 
                 {pairingSession !== null ? (
@@ -737,6 +895,17 @@ function EnvironmentsSection({
                   </div>
                 ) : (
                   <div className="choices">
+                    <button
+                      type="button"
+                      aria-pressed={connectForm === "link"}
+                      onClick={() => {
+                        setConnectForm(connectForm === "link" ? null : "link");
+                        setEnvError(null);
+                      }}
+                    >
+                      <Link2 />
+                      Paste pairing link
+                    </button>
                     <button
                       type="button"
                       disabled={busyAction !== null}
@@ -769,14 +938,45 @@ function EnvironmentsSection({
                   </div>
                 )}
 
+                {connectForm === "link" && pairingSession === null && (
+                  <form className="env-token-form" onSubmit={(e) => void handleLinkConnect(e)}>
+                    <input
+                      type="text"
+                      aria-label="Pairing link"
+                      placeholder="Paste https://.../#pair=... or grace://pair?..."
+                      value={linkInput}
+                      onChange={(e) => {
+                        setLinkInput(e.target.value);
+                        setEnvError(null);
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      className="button glass primary"
+                      disabled={busyAction !== null || !linkInput.trim()}
+                    >
+                      {busyAction === "link" ? "Linking…" : "Link"}
+                    </button>
+                  </form>
+                )}
+
                 {connectForm === "code" && pairingSession === null && (
                   <form className="env-token-form" onSubmit={(e) => void handleCodeConnect(e)}>
                     <input
                       type="text"
                       aria-label="Pairing code"
-                      placeholder="Enter pairing code (e.g. ABC-DEF)"
+                      placeholder="Pairing code (e.g. ABC-DEF) or link"
                       value={codeInput}
-                      onChange={(e) => setCodeInput(e.target.value)}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setCodeInput(next);
+                        setEnvError(null);
+                        try {
+                          tryApplyPastedPairingLink(next);
+                        } catch (err) {
+                          setEnvError(err instanceof Error ? err.message : "Invalid pairing link.");
+                        }
+                      }}
                     />
                     <button
                       type="submit"

@@ -40,12 +40,14 @@ import {
   type OnDemandEntry,
   type OnDemandUpgradeJobResponse,
   type OnDemandYoutubeCandidate,
+  type RelayConfig,
   type TrackOrigin,
 } from "@grace/client-runtime";
 import {
   browserStorageHost,
   createEnvApiClient,
   fetchWithEnvAuth,
+  fetchWithRemoteAuth,
   resolveCoverArtSrc,
   webApiClient,
 } from "./webHost.ts";
@@ -62,10 +64,12 @@ import {
   DEFAULT_REMOTE_CAPABILITIES,
   disconnectRemote as clearRemoteConnection,
   getAuthHeadersForEnv,
+  getFetchForEnv,
   getRemoteConnectionById,
   getRemoteConnections,
   hasRemoteConnection,
   LOCAL_ONLY_CAPABILITIES,
+  parsePairingLink,
   pollPairingCode,
   probeServer,
   removeRemoteConnection,
@@ -452,6 +456,7 @@ interface WebRemoteSession {
   isPrimary: boolean;
   serverUrl: string;
   name: string;
+  relay?: RelayConfig;
   status: EnvironmentConnectionStatus;
   wsStatus: "connecting" | "live" | "offline";
   capabilities: EnvironmentCapabilities;
@@ -531,6 +536,7 @@ export interface GracePlayerState {
     readonly code: string;
     readonly secret: string;
     readonly expiresAtMs: number;
+    readonly relay?: RelayConfig;
   } | null;
 }
 
@@ -614,6 +620,9 @@ export class GracePlayerStore {
           return localLibrary.readAudioBlob(localId);
         },
         fetchStream: (track, streamUrl) => {
+          if (track.id.startsWith("od_") || track.id.startsWith("yt_")) {
+            return fetchWithRemoteAuth(streamUrl);
+          }
           const origin = this.getTrackOrigin(track.id);
           return fetchWithEnvAuth(origin.environmentId, streamUrl);
         },
@@ -652,29 +661,47 @@ export class GracePlayerStore {
         id: LOCAL_ENVIRONMENT_ID,
         name: "Local",
         kind: "local",
+        isRelayed: false,
         status: "local",
         capabilities: LOCAL_ENVIRONMENT_CAPABILITIES,
         trackCount: 0,
         isPrimary: true,
         error: null,
       },
-      ...initialConnections.map((conn, idx) => {
-        const envId = conn.environmentId ?? `remote_${idx}`;
-        const caps =
-          conn.envCapabilities ?? toEnvironmentCapabilities(envId, conn.name, conn.capabilities);
-        return {
-          id: envId,
-          name: conn.name,
-          kind: "remote" as const,
-          serverUrl: conn.serverUrl,
-          status: "connecting" as const,
-          capabilities: caps,
-          trackCount: 0,
-          isPrimary: idx === 0,
-          error: null,
-        };
-      }),
     ];
+    for (const [idx, conn] of initialConnections.entries()) {
+      const envId = conn.environmentId ?? `remote_${idx}`;
+      const caps =
+        conn.envCapabilities ?? toEnvironmentCapabilities(envId, conn.name, conn.capabilities);
+      const summary: EnvironmentSummary =
+        conn.relay !== undefined
+          ? {
+              id: envId,
+              name: conn.name,
+              kind: caps.kind,
+              serverUrl: conn.serverUrl,
+              isRelayed: true,
+              relayUrl: conn.relay.relayUrl,
+              status: "connecting",
+              capabilities: caps,
+              trackCount: 0,
+              isPrimary: idx === 0,
+              error: null,
+            }
+          : {
+              id: envId,
+              name: conn.name,
+              kind: caps.kind,
+              serverUrl: conn.serverUrl,
+              isRelayed: false,
+              status: "connecting",
+              capabilities: caps,
+              trackCount: 0,
+              isPrimary: idx === 0,
+              error: null,
+            };
+      initialEnvironments.push(summary);
+    }
 
     const initialFavIds = new Set<TrackId>(persistedPrimarySync?.favoriteIds ?? []);
     for (const [trackId, mut] of persistedPrimaryPendingFavs) {
@@ -887,6 +914,9 @@ export class GracePlayerStore {
       isPrimary,
       serverUrl,
       name,
+      ...(isCookieSession || options.connection.relay === undefined
+        ? {}
+        : { relay: options.connection.relay }),
       status: isCookieSession ? "connecting" : "connecting",
       wsStatus: "connecting",
       capabilities,
@@ -938,12 +968,18 @@ export class GracePlayerStore {
         getAuthHeaders: () => (session.isCookieSession ? {} : getAuthHeadersForEnv(session.id)),
         resolveApiUrl: (path) =>
           session.isCookieSession ? path : resolveEnvApiUrl(session.id, path),
+        getFetch: () => (session.isCookieSession ? globalThis.fetch : getFetchForEnv(session.id)),
       },
     );
 
     session.sync = new LiveSync({
       hasConnection: () => !session.isCookieSession && getRemoteConnectionById(session.id) !== null,
       getAuthHeaders: () => (session.isCookieSession ? {} : getAuthHeadersForEnv(session.id)),
+      getFetch: () => (session.isCookieSession ? globalThis.fetch : getFetchForEnv(session.id)),
+      getRelayConfig: () =>
+        session.isCookieSession
+          ? undefined
+          : (getRemoteConnectionById(session.id)?.relay ?? session.relay),
       resolveApiUrl: (path) =>
         session.isCookieSession ? path : resolveEnvApiUrl(session.id, path),
       resolveWsUrl: (ticket) => {
@@ -1068,7 +1104,7 @@ export class GracePlayerStore {
   private async probeSessionCapabilities(session: WebRemoteSession): Promise<void> {
     if (session.isCookieSession || session.capabilitiesProbed) return;
     try {
-      const probe = await probeServer(session.serverUrl);
+      const probe = await probeServer(session.serverUrl, session.relay);
       if (!this.sessions.has(session.id)) return;
       if (probe.reachable && probe.envCapabilities !== undefined) {
         this.applySessionCapabilities(session, probe.envCapabilities, probe.environmentId);
@@ -1095,6 +1131,7 @@ export class GracePlayerStore {
         id: LOCAL_ENVIRONMENT_ID,
         name: "Local",
         kind: "local",
+        isRelayed: false,
         status: "local",
         capabilities: LOCAL_ENVIRONMENT_CAPABILITIES,
         trackCount: this.localTracks.length,
@@ -1104,11 +1141,15 @@ export class GracePlayerStore {
     ];
     for (const session of this.sessions.values()) {
       if (session.isCookieSession && session.status !== "connected") continue;
+      const conn = session.isCookieSession ? null : getRemoteConnectionById(session.id);
+      const relay = conn?.relay ?? session.relay;
       list.push({
         id: session.id,
         name: session.name,
-        kind: "remote",
+        kind: session.capabilities.kind,
         ...(session.serverUrl ? { serverUrl: session.serverUrl } : {}),
+        isRelayed: Boolean(relay),
+        ...(relay !== undefined ? { relayUrl: relay.relayUrl } : {}),
         status: session.status,
         capabilities: session.capabilities,
         trackCount: session.tracks.length,
@@ -4385,21 +4426,37 @@ export class GracePlayerStore {
     this.recomputeMergedState({ statusMessage: "Removed from local library." });
   }
 
-  probeRemoteServer(rawServerUrl?: string): Promise<ServerProbeResult> {
-    return probeServer(rawServerUrl);
+  probeRemoteServer(rawServerUrl?: string, relay?: RelayConfig): Promise<ServerProbeResult> {
+    return probeServer(rawServerUrl, relay);
   }
 
-  async connectWithPairCode(rawServerUrl: string | undefined, code: string): Promise<void> {
-    const conn = await exchangePairCode(rawServerUrl, code);
+  async connectWithPairCode(
+    rawServerUrl: string | undefined,
+    code: string,
+    relay?: RelayConfig,
+  ): Promise<void> {
+    const conn = await exchangePairCode(rawServerUrl, code, undefined, relay);
     this.handleRemoteConnected(conn);
+  }
+
+  async connectWithPairingLink(rawLink: string): Promise<void> {
+    const parsed = parsePairingLink(rawLink);
+    if (parsed === null) {
+      throw new Error("Enter a valid Grace pairing link.");
+    }
+    await this.connectWithPairCode(parsed.serverUrl, parsed.code, parsed.relay);
   }
 
   applyCompletedPairConnection(connection: RemoteEnvConnection): void {
     this.handleRemoteConnected(connection);
   }
 
-  async connectWithToken(rawServerUrl: string | undefined, token: string): Promise<void> {
-    const conn = await connectWithBearerToken(rawServerUrl, token);
+  async connectWithToken(
+    rawServerUrl: string | undefined,
+    token: string,
+    relay?: RelayConfig,
+  ): Promise<void> {
+    const conn = await connectWithBearerToken(rawServerUrl, token, relay);
     this.handleRemoteConnected(conn);
   }
 
@@ -4418,9 +4475,9 @@ export class GracePlayerStore {
     }
   }
 
-  async connectWithPairingCode(rawServerUrl?: string): Promise<void> {
+  async connectWithPairingCode(rawServerUrl?: string, relay?: RelayConfig): Promise<void> {
     this.stopPairingPoll();
-    const challenge = await requestPairingCode(rawServerUrl);
+    const challenge = await requestPairingCode(rawServerUrl, undefined, relay);
     const generation = this.pairingPollGeneration;
     this.setState({ pairingSession: challenge });
 
@@ -4432,7 +4489,7 @@ export class GracePlayerStore {
         return;
       }
       try {
-        const res = await pollPairingCode(challenge.serverUrl, challenge.secret);
+        const res = await pollPairingCode(challenge.serverUrl, challenge.secret, challenge.relay);
         if (this.pairingPollGeneration !== generation) return;
         if (res.status === "approved") {
           this.stopPairingPoll();
@@ -4473,6 +4530,11 @@ export class GracePlayerStore {
       existing.isPrimary = isPrimary;
       existing.serverUrl = connection.serverUrl;
       existing.name = connection.name;
+      if (connection.relay !== undefined) {
+        existing.relay = connection.relay;
+      } else {
+        delete existing.relay;
+      }
       existing.status = "connecting";
       existing.wsStatus = "connecting";
       existing.error = null;

@@ -1,8 +1,12 @@
 // @effect-diagnostics globalFetch:off globalDate:off -- browser auth and multi-environment server connection storage for Grace Web.
 import {
+  buildRelayVirtualServerUrl,
+  createRelayWebFetch,
   LOCAL_ENVIRONMENT_ID,
+  normalizeRelayConfig,
   normalizeServerUrl as normalizeBaseUrl,
   parseEnvironmentCapabilities,
+  parseRelayPairingParams,
   readLinkedEnvironments,
   removeLinkedEnvironment,
   STORAGE_KEY_LINKED_ENVIRONMENTS,
@@ -12,6 +16,7 @@ import {
   type EnvironmentId,
   type GraceStorageHost,
   type LinkedEnvironmentConfig,
+  type RelayConfig,
 } from "@grace/client-runtime";
 import { isNonEmptyString, isRecord } from "./Catalog.ts";
 
@@ -55,9 +60,16 @@ export interface RemoteEnvConnection {
   readonly token: string;
   readonly authKind: "bearer";
   readonly environmentId?: EnvironmentId;
+  readonly relay?: RelayConfig;
   readonly capabilities?: RemoteEnvCapabilities;
   readonly envCapabilities?: EnvironmentCapabilities;
   readonly addedAtMs?: number;
+}
+
+export interface ParsedPairingLink {
+  readonly serverUrl: string;
+  readonly code: string;
+  readonly relay?: RelayConfig;
 }
 
 export interface ServerProbeResult {
@@ -74,6 +86,7 @@ export interface PairingCodeChallenge {
   readonly code: string;
   readonly secret: string;
   readonly expiresAtMs: number;
+  readonly relay?: RelayConfig;
 }
 
 export interface PairHashResult {
@@ -176,15 +189,18 @@ const readBool = (value: unknown): boolean | undefined =>
 export const toRemoteEnvCapabilities = (
   caps: EnvironmentCapabilities,
   existing?: RemoteEnvCapabilities,
-): RemoteEnvCapabilities => ({
-  library: caps.features.streaming,
-  scan: caps.features.scan,
-  onDemand: caps.features.acquisition,
-  sonicRadio: caps.features.sonicRadio,
-  devicePairing: existing?.devicePairing ?? caps.kind === "remote",
-  memories: existing?.memories ?? caps.kind === "remote",
-  stats: existing?.stats ?? caps.kind === "remote",
-});
+): RemoteEnvCapabilities => {
+  const isRemoteLike = caps.kind !== "local";
+  return {
+    library: caps.features.streaming,
+    scan: caps.features.scan,
+    onDemand: caps.features.acquisition,
+    sonicRadio: caps.features.sonicRadio,
+    devicePairing: existing?.devicePairing ?? isRemoteLike,
+    memories: existing?.memories ?? isRemoteLike,
+    stats: existing?.stats ?? isRemoteLike,
+  };
+};
 
 export const toEnvironmentCapabilities = (
   envId: EnvironmentId,
@@ -271,12 +287,24 @@ const parseServerCapabilities = (
     : isNonEmptyString(raw.serverName)
       ? raw.serverName.trim()
       : fallbackName;
+  const resolvedKind =
+    raw.kind === "desktop"
+      ? ("desktop" as unknown as EnvironmentCapabilities["kind"])
+      : raw.kind === "local"
+        ? "local"
+        : "remote";
+  const resolvedRelay =
+    isRecord(raw.relay) &&
+    isNonEmptyString(raw.relay.relayUrl) &&
+    isNonEmptyString(raw.relay.nodeId)
+      ? { relayUrl: raw.relay.relayUrl, nodeId: raw.relay.nodeId }
+      : undefined;
   return {
     capabilities,
     envCapabilities: {
       environmentId: resolvedId,
       name: resolvedName,
-      kind: "remote",
+      kind: resolvedKind,
       version: isNonEmptyString(raw.version) ? raw.version : "1",
       features: {
         streaming: capabilities.library,
@@ -287,6 +315,7 @@ const parseServerCapabilities = (
         scan: capabilities.scan,
         openSubsonic: readBool(features.openSubsonic) ?? true,
       },
+      ...(resolvedRelay !== undefined ? { relay: resolvedRelay } : {}),
     },
   };
 };
@@ -331,12 +360,14 @@ const configToConnection = (
   const capabilities = envCaps
     ? toRemoteEnvCapabilities(envCaps, extraRemoteCaps)
     : (extraRemoteCaps ?? { ...DEFAULT_REMOTE_CAPABILITIES });
+  const relay = config.relay !== undefined ? normalizeRelayConfig(config.relay) : undefined;
   return {
     serverUrl: trimTrailingSlashes(config.serverUrl),
     name: config.name,
     token: config.token ?? "",
     authKind: config.authKind,
     environmentId: config.id,
+    ...(relay !== undefined ? { relay } : {}),
     capabilities,
     ...(envCaps !== undefined ? { envCapabilities: envCaps } : {}),
     addedAtMs: config.addedAtMs,
@@ -350,6 +381,7 @@ const connectionToConfig = (
 ): LinkedEnvironmentConfig => {
   const id = conn.environmentId || existing?.id || fallbackId;
   const serverUrl = trimTrailingSlashes(conn.serverUrl);
+  const relay = conn.relay !== undefined ? normalizeRelayConfig(conn.relay) : undefined;
   const envCaps =
     conn.envCapabilities ??
     (conn.capabilities !== undefined
@@ -361,6 +393,7 @@ const connectionToConfig = (
     serverUrl,
     authKind: "bearer",
     ...(conn.token ? { token: conn.token } : {}),
+    ...(relay !== undefined ? { relay } : {}),
     ...(envCaps !== undefined ? { lastCapabilities: envCaps } : {}),
     addedAtMs: conn.addedAtMs ?? existing?.addedAtMs ?? Date.now(),
   };
@@ -390,9 +423,48 @@ const syncLegacyPrimaryStorage = (connections: ReadonlyArray<RemoteEnvConnection
     token: primary.token,
     authKind: "bearer",
     ...(primary.environmentId !== undefined ? { environmentId: primary.environmentId } : {}),
+    ...(primary.relay !== undefined ? { relay: primary.relay } : {}),
     ...(primary.capabilities !== undefined ? { capabilities: primary.capabilities } : {}),
   };
   writeStorage(REMOTE_ENV_STORAGE_KEY, JSON.stringify(legacyPayload));
+};
+
+const restoreDesktopCapabilitiesFromRaw = (
+  configs: ReadonlyArray<LinkedEnvironmentConfig>,
+): ReadonlyArray<LinkedEnvironmentConfig> => {
+  const raw = readStorage(STORAGE_KEY_LINKED_ENVIRONMENTS);
+  if (!raw) return configs;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    return configs;
+  }
+  if (!Array.isArray(parsed)) return configs;
+  const desktopCapsById = new Map<EnvironmentId, EnvironmentCapabilities>();
+  for (const entry of parsed) {
+    if (
+      isRecord(entry) &&
+      isNonEmptyString(entry.id) &&
+      isRecord(entry.lastCapabilities) &&
+      entry.lastCapabilities.kind === "desktop"
+    ) {
+      const recovered = parseServerCapabilities(
+        entry.lastCapabilities,
+        entry.id,
+        isNonEmptyString(entry.name) ? entry.name : "Grace server",
+      ).envCapabilities;
+      if (recovered !== undefined) {
+        desktopCapsById.set(entry.id, recovered);
+      }
+    }
+  }
+  if (desktopCapsById.size === 0) return configs;
+  return configs.map((cfg) => {
+    const recovered = desktopCapsById.get(cfg.id);
+    if (recovered === undefined || cfg.lastCapabilities !== undefined) return cfg;
+    return { ...cfg, lastCapabilities: recovered };
+  });
 };
 
 const extraRemoteCapsById = new Map<EnvironmentId, RemoteEnvCapabilities>();
@@ -410,7 +482,7 @@ const loadAndMigrateConnections = (): ReadonlyArray<RemoteEnvConnection> => {
   if (typeof localStorage === "undefined") {
     return memoryConnections;
   }
-  const linked = readLinkedEnvironments(storageHost);
+  const linked = restoreDesktopCapabilitiesFromRaw(readLinkedEnvironments(storageHost));
   if (linked.length > 0) {
     const connections = linked.map((cfg) =>
       configToConnection(cfg, extraRemoteCapsById.get(cfg.id)),
@@ -538,6 +610,42 @@ export const resolveEnvWsUrl = (envId: EnvironmentId, ticket?: string): string =
   return url.href;
 };
 
+const dynamicGlobalFetch: typeof globalThis.fetch = (input, init) => globalThis.fetch(input, init);
+const relayFetchCache = new Map<string, typeof globalThis.fetch>();
+
+const getFetchForRelay = (relay: RelayConfig | undefined): typeof globalThis.fetch => {
+  if (relay === undefined) return globalThis.fetch;
+  const key = `${relay.relayUrl}\0${relay.nodeId}\0${relay.e2eeKey}`;
+  const cached = relayFetchCache.get(key);
+  if (cached !== undefined) return cached;
+  const created = createRelayWebFetch(relay, dynamicGlobalFetch);
+  relayFetchCache.set(key, created);
+  return created;
+};
+
+export const getFetchForEnv = (envId?: EnvironmentId): typeof globalThis.fetch => {
+  if (!envId || envId === LOCAL_ENVIRONMENT_ID) return globalThis.fetch;
+  const conn = getRemoteConnectionById(envId);
+  return getFetchForRelay(conn?.relay);
+};
+
+const resolveValidatedRelay = (relay?: RelayConfig): RelayConfig | undefined => {
+  if (relay === undefined) return undefined;
+  const normalized = normalizeRelayConfig(relay);
+  if (normalized === undefined) {
+    throw new Error("Invalid relay configuration.");
+  }
+  return normalized;
+};
+
+const resolveAuthServerUrl = (rawServerUrl?: string, relay?: RelayConfig): string => {
+  const trimmed = (rawServerUrl ?? "").trim();
+  if (!trimmed && relay !== undefined) {
+    return buildRelayVirtualServerUrl(relay.nodeId);
+  }
+  return normalizeServerUrl(rawServerUrl);
+};
+
 const upsertRemoteConnection = (conn: RemoteEnvConnection): RemoteEnvConnection => {
   const cleanUrl = trimTrailingSlashes(conn.serverUrl);
   const existingConnections = getRemoteConnections();
@@ -547,7 +655,11 @@ const upsertRemoteConnection = (conn: RemoteEnvConnection): RemoteEnvConnection 
   const matched = existingConfigs.find(
     (item) =>
       (conn.environmentId !== undefined && item.id === conn.environmentId) ||
-      normalizeBaseUrl(item.serverUrl) === cleanUrl,
+      normalizeBaseUrl(item.serverUrl) === cleanUrl ||
+      (conn.relay !== undefined &&
+        item.relay !== undefined &&
+        item.relay.relayUrl === conn.relay.relayUrl &&
+        item.relay.nodeId === conn.relay.nodeId),
   );
   const targetId = conn.environmentId ?? matched?.id ?? allocateProvisionalEnvId(existingConfigs);
   if (conn.capabilities !== undefined) {
@@ -603,7 +715,8 @@ export const removeRemoteConnection = (envId: EnvironmentId): void => {
   if (target?.token && typeof fetch === "function") {
     const base = target.serverUrl;
     const url = base ? `${base}/api/auth/logout` : "/api/auth/logout";
-    void fetch(url, {
+    const fetchFn = getFetchForRelay(target.relay);
+    void fetchFn(url, {
       method: "POST",
       headers: { Authorization: `Bearer ${target.token}` },
     }).catch(() => undefined);
@@ -628,6 +741,7 @@ export const renameRemoteConnection = (envId: EnvironmentId, name: string): void
         serverUrl: cfg.serverUrl,
         authKind: cfg.authKind,
         ...(cfg.token !== undefined ? { token: cfg.token } : {}),
+        ...(cfg.relay !== undefined ? { relay: cfg.relay } : {}),
         ...(cfg.lastCapabilities !== undefined
           ? { lastCapabilities: { ...cfg.lastCapabilities, name: trimmed } }
           : {}),
@@ -685,6 +799,7 @@ export const updateRemoteConnectionCapabilities = (
         serverUrl: cfg.serverUrl,
         authKind: cfg.authKind,
         ...(cfg.token !== undefined ? { token: cfg.token } : {}),
+        ...(cfg.relay !== undefined ? { relay: cfg.relay } : {}),
         lastCapabilities: normalizedCaps,
         addedAtMs: cfg.addedAtMs,
       });
@@ -717,7 +832,8 @@ export const disconnectRemote = (envId?: EnvironmentId): void => {
       if (!conn.token) continue;
       const base = conn.serverUrl;
       const url = base ? `${base}/api/auth/logout` : "/api/auth/logout";
-      void fetch(url, {
+      const fetchFn = getFetchForRelay(conn.relay);
+      void fetchFn(url, {
         method: "POST",
         headers: { Authorization: `Bearer ${conn.token}` },
       }).catch(() => undefined);
@@ -725,9 +841,111 @@ export const disconnectRemote = (envId?: EnvironmentId): void => {
   }
 };
 
-export const probeServer = async (rawServerUrl?: string): Promise<ServerProbeResult> => {
-  const serverUrl = normalizeServerUrl(rawServerUrl);
-  const capRes = await fetch(`${serverUrl}/api/capabilities`).catch(() => null);
+export const parsePairingLink = (rawInput: string): ParsedPairingLink | null => {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+
+  const hasAnyRelayParam = (params: URLSearchParams): boolean =>
+    Boolean(
+      params.get("relay")?.trim() || params.get("node")?.trim() || params.get("e2ee")?.trim(),
+    );
+
+  const extractRelay = (params: URLSearchParams): RelayConfig | undefined => {
+    const relay = parseRelayPairingParams(params);
+    if (hasAnyRelayParam(params) && relay === undefined) {
+      throw new Error("Invalid relay pairing parameters.");
+    }
+    return relay;
+  };
+
+  if (/^grace:\/\/pair(?:[/?#]|$)/iu.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error("Enter a valid Grace pairing link.");
+    }
+    const params = parsed.searchParams;
+    const code = (params.get("code") ?? params.get("pair") ?? "").trim();
+    if (!code) {
+      throw new Error("Pairing link is missing a pairing code.");
+    }
+    const relay = extractRelay(params);
+    const serverParam = params.get("server")?.trim();
+    const serverUrl = serverParam
+      ? normalizeServerUrl(serverParam)
+      : relay !== undefined
+        ? buildRelayVirtualServerUrl(relay.nodeId)
+        : normalizeServerUrl(undefined);
+    return {
+      serverUrl,
+      code,
+      ...(relay !== undefined ? { relay } : {}),
+    };
+  }
+
+  if (trimmed.startsWith("#")) {
+    const params = new URLSearchParams(trimmed.slice(1));
+    const code = (params.get("pair") ?? params.get("code") ?? "").trim();
+    if (!code) return null;
+    const relay = extractRelay(params);
+    const serverParam = params.get("server")?.trim();
+    const serverUrl = serverParam
+      ? normalizeServerUrl(serverParam)
+      : relay !== undefined
+        ? buildRelayVirtualServerUrl(relay.nodeId)
+        : normalizeServerUrl(undefined);
+    return {
+      serverUrl,
+      code,
+      ...(relay !== undefined ? { relay } : {}),
+    };
+  }
+
+  if (/^https?:\/\//iu.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    const hashRaw = parsed.hash.replace(/^#/u, "");
+    const hashParams = hashRaw ? new URLSearchParams(hashRaw) : null;
+    const hashCode = (hashParams?.get("pair") ?? hashParams?.get("code") ?? "").trim();
+    const queryCode = (
+      parsed.searchParams.get("pair") ??
+      parsed.searchParams.get("code") ??
+      ""
+    ).trim();
+    const activeParams = hashCode ? hashParams! : queryCode ? parsed.searchParams : null;
+    const code = hashCode || queryCode;
+    if (!activeParams || !code) return null;
+
+    const relay = extractRelay(activeParams);
+    const serverParam = activeParams.get("server")?.trim();
+    const serverUrl = serverParam
+      ? normalizeServerUrl(serverParam)
+      : relay !== undefined
+        ? buildRelayVirtualServerUrl(relay.nodeId)
+        : trimTrailingSlashes(parsed.origin);
+    return {
+      serverUrl,
+      code,
+      ...(relay !== undefined ? { relay } : {}),
+    };
+  }
+
+  return null;
+};
+
+export const probeServer = async (
+  rawServerUrl?: string,
+  relay?: RelayConfig,
+): Promise<ServerProbeResult> => {
+  const normalizedRelay = resolveValidatedRelay(relay);
+  const serverUrl = resolveAuthServerUrl(rawServerUrl, normalizedRelay);
+  const fetchFn = getFetchForRelay(normalizedRelay);
+  const capRes = await fetchFn(`${serverUrl}/api/capabilities`).catch(() => null);
 
   let capRaw: unknown = null;
   if (capRes !== null && capRes.ok) {
@@ -764,13 +982,16 @@ export const connectWithPairCode = async (
   rawServerUrl: string | undefined,
   rawCode: string,
   label = "Grace Web",
+  relay?: RelayConfig,
 ): Promise<RemoteEnvConnection> => {
-  const serverUrl = normalizeServerUrl(rawServerUrl);
+  const normalizedRelay = resolveValidatedRelay(relay);
+  const serverUrl = resolveAuthServerUrl(rawServerUrl, normalizedRelay);
   const code = rawCode.trim();
   if (!code) {
     throw new Error("Enter a pairing code.");
   }
-  const res = await fetch(`${serverUrl}/api/auth/mobile-exchange`, {
+  const fetchFn = getFetchForRelay(normalizedRelay);
+  const res = await fetchFn(`${serverUrl}/api/auth/mobile-exchange`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ code, label }),
@@ -785,13 +1006,14 @@ export const connectWithPairCode = async (
   if (!isRecord(raw) || !isNonEmptyString(raw.token)) {
     throw new Error("Server returned an invalid pairing response.");
   }
-  const probe = await probeServer(serverUrl).catch(() => null);
+  const probe = await probeServer(serverUrl, normalizedRelay).catch(() => null);
   const connection: RemoteEnvConnection = {
     serverUrl,
     name: probe?.name ?? displayNameForServerUrl(serverUrl),
     token: raw.token,
     authKind: "bearer",
     ...(probe?.environmentId !== undefined ? { environmentId: probe.environmentId } : {}),
+    ...(normalizedRelay !== undefined ? { relay: normalizedRelay } : {}),
     capabilities: probe?.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
     ...(probe?.envCapabilities !== undefined ? { envCapabilities: probe.envCapabilities } : {}),
   };
@@ -811,6 +1033,10 @@ export const completePairHashIfPresent = async (): Promise<PairHashResult> => {
     return { handled: false, ok: false };
   }
   const serverParam = params.get("server")?.trim() || undefined;
+  const hasAnyRelayParam = Boolean(
+    params.get("relay")?.trim() || params.get("node")?.trim() || params.get("e2ee")?.trim(),
+  );
+  const relay = parseRelayPairingParams(params);
 
   if (typeof window.history?.replaceState === "function") {
     window.history.replaceState(
@@ -820,8 +1046,16 @@ export const completePairHashIfPresent = async (): Promise<PairHashResult> => {
     );
   }
 
+  if (hasAnyRelayParam && relay === undefined) {
+    return {
+      handled: true,
+      ok: false,
+      error: "Invalid relay pairing parameters.",
+    };
+  }
+
   try {
-    const connection = await connectWithPairCode(serverParam, code);
+    const connection = await connectWithPairCode(serverParam, code, undefined, relay);
     return { handled: true, ok: true, connection };
   } catch (err) {
     return {
@@ -835,9 +1069,12 @@ export const completePairHashIfPresent = async (): Promise<PairHashResult> => {
 export const requestPairingCode = async (
   rawServerUrl?: string,
   label = "Grace Web",
+  relay?: RelayConfig,
 ): Promise<PairingCodeChallenge> => {
-  const serverUrl = normalizeServerUrl(rawServerUrl);
-  const res = await fetch(`${serverUrl}/api/auth/device-code`, {
+  const normalizedRelay = resolveValidatedRelay(relay);
+  const serverUrl = resolveAuthServerUrl(rawServerUrl, normalizedRelay);
+  const fetchFn = getFetchForRelay(normalizedRelay);
+  const res = await fetchFn(`${serverUrl}/api/auth/device-code`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ label }),
@@ -859,6 +1096,7 @@ export const requestPairingCode = async (
     code: raw.code,
     secret: raw.secret,
     expiresAtMs: raw.expiresAtMs,
+    ...(normalizedRelay !== undefined ? { relay: normalizedRelay } : {}),
   };
 };
 
@@ -870,9 +1108,12 @@ export type PairingPollResult =
 export const pollPairingCode = async (
   serverUrl: string,
   secret: string,
+  relay?: RelayConfig,
 ): Promise<PairingPollResult> => {
-  const cleanUrl = normalizeServerUrl(serverUrl);
-  const res = await fetch(`${cleanUrl}/api/auth/device-code/poll`, {
+  const normalizedRelay = resolveValidatedRelay(relay);
+  const cleanUrl = resolveAuthServerUrl(serverUrl, normalizedRelay);
+  const fetchFn = getFetchForRelay(normalizedRelay);
+  const res = await fetchFn(`${cleanUrl}/api/auth/device-code/poll`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ secret }),
@@ -887,13 +1128,14 @@ export const pollPairingCode = async (
   if (!isRecord(raw)) return { status: "expired" };
   if (raw.status === "expired") return { status: "expired" };
   if (raw.status === "approved" && isNonEmptyString(raw.token)) {
-    const probe = await probeServer(cleanUrl).catch(() => null);
+    const probe = await probeServer(cleanUrl, normalizedRelay).catch(() => null);
     const connection: RemoteEnvConnection = {
       serverUrl: cleanUrl,
       name: probe?.name ?? displayNameForServerUrl(cleanUrl),
       token: raw.token,
       authKind: "bearer",
       ...(probe?.environmentId !== undefined ? { environmentId: probe.environmentId } : {}),
+      ...(normalizedRelay !== undefined ? { relay: normalizedRelay } : {}),
       capabilities: probe?.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
       ...(probe?.envCapabilities !== undefined ? { envCapabilities: probe.envCapabilities } : {}),
     };
@@ -909,13 +1151,16 @@ export const pollPairingCode = async (
 export const connectWithBearerToken = async (
   rawServerUrl: string | undefined,
   rawToken: string,
+  relay?: RelayConfig,
 ): Promise<RemoteEnvConnection> => {
-  const serverUrl = normalizeServerUrl(rawServerUrl);
+  const normalizedRelay = resolveValidatedRelay(relay);
+  const serverUrl = resolveAuthServerUrl(rawServerUrl, normalizedRelay);
   const token = rawToken.trim();
   if (!token) {
     throw new Error("Enter a bearer token.");
   }
-  const meRes = await fetch(`${serverUrl}/api/me`, {
+  const fetchFn = getFetchForRelay(normalizedRelay);
+  const meRes = await fetchFn(`${serverUrl}/api/me`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (meRes.status === 401 || meRes.status === 403) {
@@ -924,13 +1169,14 @@ export const connectWithBearerToken = async (
   if (!meRes.ok) {
     throw new Error(`Server returned HTTP ${meRes.status}.`);
   }
-  const probe = await probeServer(serverUrl).catch(() => null);
+  const probe = await probeServer(serverUrl, normalizedRelay).catch(() => null);
   const connection: RemoteEnvConnection = {
     serverUrl,
     name: probe?.name ?? displayNameForServerUrl(serverUrl),
     token,
     authKind: "bearer",
     ...(probe?.environmentId !== undefined ? { environmentId: probe.environmentId } : {}),
+    ...(normalizedRelay !== undefined ? { relay: normalizedRelay } : {}),
     capabilities: probe?.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
     ...(probe?.envCapabilities !== undefined ? { envCapabilities: probe.envCapabilities } : {}),
   };

@@ -7,6 +7,8 @@ import {
   findRemoteConnectionForUrl,
   getAuthHeaders,
   getAuthHeadersForEnv,
+  getFetchForEnv,
+  getRemoteConnection,
   getRemoteConnectionById,
   resolveEnvApiUrl,
   resolveRemoteApiUrl,
@@ -213,23 +215,31 @@ const resolvePinTarget = (
 const resolveEnvFetchTarget = (
   path: string,
   envId?: EnvironmentId,
-): { readonly url: string; readonly headers: Record<string, string> } => {
+): {
+  readonly url: string;
+  readonly headers: Record<string, string>;
+  readonly fetchFn: typeof globalThis.fetch;
+} => {
   if (/^https?:\/\//iu.test(path)) {
     const conn = findRemoteConnectionForUrl(path);
     return {
       url: path,
       headers: conn?.token ? { Authorization: `Bearer ${conn.token}` } : {},
+      fetchFn: getFetchForEnv(conn?.environmentId),
     };
   }
   if (envId && envId !== LOCAL_ENVIRONMENT_ID && getRemoteConnectionById(envId) !== null) {
     return {
       url: resolveEnvApiUrl(envId, path),
       headers: getAuthHeadersForEnv(envId),
+      fetchFn: getFetchForEnv(envId),
     };
   }
+  const primaryConn = getRemoteConnection();
   return {
     url: resolveRemoteApiUrl(path),
     headers: getAuthHeaders(),
+    fetchFn: getFetchForEnv(primaryConn?.environmentId),
   };
 };
 
@@ -601,8 +611,8 @@ export class OpfsAudioCache {
         );
         const lyricsRes =
           Object.keys(target.headers).length > 0
-            ? await fetch(target.url, { headers: target.headers })
-            : await fetch(target.url);
+            ? await target.fetchFn(target.url, { headers: target.headers })
+            : await target.fetchFn(target.url);
         if (lyricsRes.ok && !lyricsRes.redirected) {
           const lyricsJson = await lyricsRes.text();
           await metaStorage.put(
@@ -619,8 +629,8 @@ export class OpfsAudioCache {
         const target = resolveEnvFetchTarget(coverPath, environmentId);
         const coverRes =
           Object.keys(target.headers).length > 0
-            ? await fetch(target.url, { headers: target.headers })
-            : await fetch(target.url);
+            ? await target.fetchFn(target.url, { headers: target.headers })
+            : await target.fetchFn(target.url);
         if (coverRes.ok && !coverRes.redirected) {
           const coverBlob = await coverRes.blob();
           if (coverBlob.size > 0) {
@@ -719,8 +729,8 @@ export class OpfsAudioCache {
     const response = matchesLosslessSize
       ? new Response(existing)
       : Object.keys(streamTarget.headers).length > 0
-        ? await fetch(streamTarget.url, { headers: streamTarget.headers })
-        : await fetch(streamTarget.url);
+        ? await streamTarget.fetchFn(streamTarget.url, { headers: streamTarget.headers })
+        : await streamTarget.fetchFn(streamTarget.url);
     if (response.status !== 200 || response.redirected) throw new Error("Stream unavailable");
     const blob = await response.blob();
     if (!blob.size || (track.sizeBytes > 0 && blob.size !== track.sizeBytes))
@@ -947,7 +957,9 @@ export class OpfsAudioCache {
               ...(hasAuth ? { headers: target.headers } : {}),
             }
           : undefined;
-      const response = init ? await fetch(target.url, init) : await fetch(target.url);
+      const response = init
+        ? await target.fetchFn(target.url, init)
+        : await target.fetchFn(target.url);
       if (!response.ok) {
         throw new Error(`Stream fetch failed (${response.status})`);
       }
@@ -1001,7 +1013,7 @@ export class OpfsAudioCache {
     if (signal.aborted || getNetworkProfile() !== "lan-wifi") return null;
     const target = resolveEnvFetchTarget(targetUrl);
     const hasAuth = Object.keys(target.headers).length > 0;
-    const response = await fetch(
+    const response = await target.fetchFn(
       target.url,
       hasAuth ? { signal, headers: target.headers } : { signal },
     );

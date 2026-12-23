@@ -1,5 +1,6 @@
 // @effect-diagnostics globalFetch:off globalTimers:off globalRandom:off -- visibility controls browser sockets, catch-up requests, jittered retry timers.
 import {
+  createRelayWebSocket,
   isRecord,
   parseFavoritesWithTimestamps,
   parseListeningHistoryResponse,
@@ -10,6 +11,9 @@ import {
   parseWsServerMessage,
   type EnvironmentCapabilities,
   type EnvironmentId,
+  type RelayClientWebSocket,
+  type RelayConfig,
+  type RelayWebSocketLike,
 } from "@grace/client-runtime";
 import type {
   ListeningHistoryEntry,
@@ -25,6 +29,7 @@ import { shouldKeepLiveConnection } from "@grace/domain";
 import {
   getAuthHeaders,
   getAuthHeadersForEnv,
+  getFetchForEnv,
   getRemoteConnectionById,
   hasRemoteConnection,
   resolveEnvApiUrl,
@@ -36,6 +41,8 @@ import {
 export { parsePlaybackQueueState };
 
 const HIDDEN_GRACE_MS = 5_000;
+const wsOpenReadyState = (): number =>
+  typeof WebSocket !== "undefined" && typeof WebSocket.OPEN === "number" ? WebSocket.OPEN : 1;
 
 export const jitteredReconnectDelayMs = (attempt: number, randomUnit = Math.random()): number => {
   const base = Math.min(60_000, 1_000 * 2 ** Math.min(Math.max(0, attempt), 6));
@@ -50,6 +57,8 @@ export interface LiveSyncReceivers {
   readonly envId?: EnvironmentId;
   readonly hasConnection?: () => boolean;
   readonly getAuthHeaders?: () => Record<string, string>;
+  readonly getFetch?: () => typeof globalThis.fetch;
+  readonly getRelayConfig?: () => RelayConfig | undefined;
   readonly resolveApiUrl?: (path: string) => string;
   readonly resolveWsUrl?: (ticket?: string) => string;
   readonly onEnvironmentId?: (environmentId: EnvironmentId) => void;
@@ -87,7 +96,7 @@ export type QueuePublishPayload =
   | { readonly _tag: "UpdatePlaybackState"; readonly input: UpdatePlaybackStateInput };
 
 export class LiveSync {
-  private socket: WebSocket | null = null;
+  private socket: WebSocket | RelayClientWebSocket | null = null;
   private retry: ReturnType<typeof setTimeout> | undefined;
   private hiddenTimer: ReturnType<typeof setTimeout> | undefined;
   private attempts = 0;
@@ -134,17 +143,28 @@ export class LiveSync {
     if (this.receive.envId) return getAuthHeadersForEnv(this.receive.envId);
     return getAuthHeaders();
   }
+  private resolveFetch(): typeof globalThis.fetch {
+    if (this.receive.getFetch) return this.receive.getFetch();
+    if (this.receive.envId) return getFetchForEnv(this.receive.envId);
+    return globalThis.fetch;
+  }
+  private resolveRelay(): RelayConfig | undefined {
+    if (this.receive.getRelayConfig) return this.receive.getRelayConfig();
+    if (this.receive.envId) return getRemoteConnectionById(this.receive.envId)?.relay;
+    return undefined;
+  }
   private fetchApi(path: string, init: RequestInit = {}): Promise<Response> {
     const url = this.resolveApi(path);
     const authHeaders = this.resolveAuthHeaders();
+    const fetchFn = this.resolveFetch();
     if (Object.keys(authHeaders).length === 0) {
-      return fetch(url, init);
+      return fetchFn(url, init);
     }
     const headers = new Headers(init.headers);
     for (const [k, v] of Object.entries(authHeaders)) {
       if (!headers.has(k)) headers.set(k, v);
     }
-    return fetch(url, { ...init, headers });
+    return fetchFn(url, { ...init, headers });
   }
   private handleUnauthorized(): void {
     this.authenticated = false;
@@ -172,7 +192,7 @@ export class LiveSync {
     } else if (this.receive.hasPendingFavorites?.() && this.receive.replayPendingFavorites) {
       void this.receive.replayPendingFavorites().catch(() => undefined);
     }
-    if (this.pendingPublish !== null && this.socket?.readyState !== WebSocket.OPEN) {
+    if (this.pendingPublish !== null && this.socket?.readyState !== wsOpenReadyState()) {
       void this.flushPendingPublish(this.pendingPublish);
     }
     this.reconcile();
@@ -271,7 +291,7 @@ export class LiveSync {
         }
         return;
       }
-      this.openWebSocket(this.resolveWs(ticket));
+      this.openWebSocket(this.resolveWs(ticket), ticket);
     } catch {
       if (!signal.aborted && this.enabled() && isNavigatorOnline() && !this.socket && !this.retry) {
         this.retry = setTimeout(this.reconcile, jitteredReconnectDelayMs(this.attempts++));
@@ -282,7 +302,8 @@ export class LiveSync {
   }
   private async verifyCookieSessionBeforeRetry(signal: AbortSignal): Promise<void> {
     try {
-      const res = await fetch(this.resolveApi("/api/me"), { signal });
+      const fetchFn = this.resolveFetch();
+      const res = await fetchFn(this.resolveApi("/api/me"), { signal });
       if (signal.aborted) return;
       const contentType = res.headers?.get?.("content-type") ?? "";
       if (
@@ -301,16 +322,66 @@ export class LiveSync {
       this.retry = setTimeout(this.reconcile, jitteredReconnectDelayMs(this.attempts++));
     }
   }
-  private openWebSocket(url: string | URL): void {
+  private openWebSocket(url: string | URL, ticket?: string): void {
     let hadHello = false;
     const controller = this.controller;
-    const socket = new WebSocket(url);
+    const relay = this.resolveRelay();
+    const socket =
+      relay !== undefined
+        ? createRelayWebSocket(
+            relay,
+            (wsUrl): RelayWebSocketLike => {
+              const rawWs = new WebSocket(wsUrl);
+              rawWs.binaryType = "arraybuffer";
+              return {
+                get readyState() {
+                  return rawWs.readyState;
+                },
+                addEventListener: (type, listener) => {
+                  rawWs.addEventListener(type, (event) => {
+                    listener({ data: "data" in event ? (event as MessageEvent).data : undefined });
+                  });
+                },
+                close: () => {
+                  rawWs.close();
+                },
+                send: (data) => {
+                  rawWs.send(typeof data === "string" ? data : new Uint8Array(data));
+                },
+              };
+            },
+            ticket !== undefined ? { ticket } : undefined,
+          )
+        : new WebSocket(url);
     this.socket = socket;
     socket.addEventListener("message", (event) => {
       if (this.socket !== socket || typeof event.data !== "string") return;
       let frame: WsServerMessage;
       try {
-        frame = parseWsServerMessage(JSON.parse(event.data));
+        const rawFrame = JSON.parse(event.data) as unknown;
+        if (
+          isRecord(rawFrame) &&
+          rawFrame._tag === "Hello" &&
+          isRecord(rawFrame.capabilities) &&
+          rawFrame.capabilities.kind === "desktop"
+        ) {
+          const normalized = parseWsServerMessage({
+            ...rawFrame,
+            capabilities: { ...rawFrame.capabilities, kind: "remote" },
+          });
+          frame =
+            normalized._tag === "Hello" && normalized.capabilities !== undefined
+              ? {
+                  ...normalized,
+                  capabilities: {
+                    ...normalized.capabilities,
+                    kind: "desktop" as unknown as EnvironmentCapabilities["kind"],
+                  },
+                }
+              : normalized;
+        } else {
+          frame = parseWsServerMessage(rawFrame);
+        }
       } catch {
         return;
       }
@@ -327,7 +398,7 @@ export class LiveSync {
           this.receive.onAuthState?.("authenticated");
           this.receive.status("live");
           const pending = this.pendingPublish;
-          if (pending !== null && socket.readyState === WebSocket.OPEN) {
+          if (pending !== null && socket.readyState === wsOpenReadyState()) {
             if (
               pending._tag === "UpdatePlaybackState" &&
               (frame.queue.membershipRevision ?? frame.queue.revision) !==
@@ -337,7 +408,7 @@ export class LiveSync {
               this.receive.queue(frame.queue);
             } else {
               this.pendingPublish = null;
-              socket.send(JSON.stringify(pending));
+              socket.send?.(JSON.stringify(pending));
             }
           } else {
             this.receive.queue(frame.queue);
@@ -392,7 +463,10 @@ export class LiveSync {
     });
     socket.addEventListener("error", () => socket.close());
   }
-  private async replayThenSyncCursor(remoteCursor: number, socket: WebSocket) {
+  private async replayThenSyncCursor(
+    remoteCursor: number,
+    socket: WebSocket | RelayClientWebSocket,
+  ) {
     try {
       await this.receive.replayPendingFavorites?.();
     } catch {
@@ -401,7 +475,10 @@ export class LiveSync {
     if (this.socket !== socket || this.controller.signal.aborted) return;
     await this.handleSyncCursor(remoteCursor, socket);
   }
-  private async replayThenApplyFavorites(trackIds: ReadonlyArray<TrackId>, socket: WebSocket) {
+  private async replayThenApplyFavorites(
+    trackIds: ReadonlyArray<TrackId>,
+    socket: WebSocket | RelayClientWebSocket,
+  ) {
     let replayed = false;
     try {
       replayed = (await this.receive.replayPendingFavorites?.()) ?? false;
@@ -413,7 +490,7 @@ export class LiveSync {
       this.receive.favorites(trackIds);
     }
   }
-  private async handleSyncCursor(remoteCursor: number, socket: WebSocket) {
+  private async handleSyncCursor(remoteCursor: number, socket: WebSocket | RelayClientWebSocket) {
     const { signal } = this.controller;
     if (!this.cursorInitialized) {
       this.cursorInitialized = true;
@@ -766,7 +843,7 @@ export class LiveSync {
       if (
         this.targetCursor > this.cursor &&
         this.enabled() &&
-        this.socket?.readyState === WebSocket.OPEN
+        this.socket?.readyState === wsOpenReadyState()
       )
         void this.drain();
     }
@@ -825,9 +902,9 @@ export class LiveSync {
   publish(payload: UpdatePlaybackQueueInput | QueuePublishPayload) {
     const message: QueuePublishPayload =
       "_tag" in payload ? payload : { _tag: "UpdateQueue", input: payload };
-    if (this.socket?.readyState === WebSocket.OPEN) {
+    if (this.socket?.readyState === wsOpenReadyState()) {
       this.pendingPublish = null;
-      this.socket.send(JSON.stringify(message));
+      this.socket.send?.(JSON.stringify(message));
       return;
     }
     this.pendingPublish = message;

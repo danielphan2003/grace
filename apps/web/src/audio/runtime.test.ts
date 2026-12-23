@@ -1,16 +1,40 @@
 import type { LyricsDocument, PlaybackQueueState, Track, TrackId, UserId } from "@grace/contracts";
 import {
+  base64UrlToBytes,
+  buildRelayVirtualServerUrl,
+  bytesToBase64Url,
+  decryptRelayFrame,
+  deriveRelayKeys,
+  encodeLengthPrefixedFrame,
+  encryptRelayFrame,
   filterTracksByEnvironment,
+  generateRelayKey,
   readLinkedEnvironments,
+  RELAY_HEADER_CLIENT_AUTH,
   STORAGE_KEY_LINKED_ENVIRONMENTS,
+  utf8Decode,
+  utf8Encode,
+  type RelayHttpRequestEnvelope,
 } from "@grace/client-runtime";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { isPrivateOrLocalOrigin, OpfsAudioCache } from "./OpfsCache.ts";
 import { audioRevisionOf, Catalog } from "./Catalog.ts";
 import { jitteredReconnectDelayMs, LiveSync } from "./LiveSync.ts";
 import { computeDesiredPolicyPins, GracePlayerStore } from "./GracePlayerStore.ts";
-import { disconnectRemote, getRemoteConnection, getRemoteConnections } from "./webAuth.ts";
-import { browserStorageHost, webApiClient } from "./webHost.ts";
+import {
+  completePairHashIfPresent,
+  disconnectRemote,
+  getRemoteConnection,
+  getRemoteConnections,
+  parsePairingLink,
+  renameRemoteConnection,
+} from "./webAuth.ts";
+import {
+  browserStorageHost,
+  createEnvApiClient,
+  fetchWithEnvAuth,
+  webApiClient,
+} from "./webHost.ts";
 import { WebAudioEngine } from "./WebAudioEngine.ts";
 import { PlaybackClock } from "./PlaybackClock.ts";
 
@@ -7644,6 +7668,657 @@ describe("Multi-environment Web runtime (Wave 2A)", () => {
     // Clean up remaining storage
     store.removeEnvironment("env_alpha");
     await store.removeLocalTrack(store.getSnapshot().tracks[0]!.id);
+    unsub();
+  });
+});
+
+describe("E2EE Relay transport, pairing links, and desktop node UI state (Wave 2B)", () => {
+  const setupRelayGlobals = () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => void localMap.set(k, v),
+      removeItem: (k: string) => void localMap.delete(k),
+    });
+    vi.stubGlobal("document", { hidden: false, addEventListener: vi.fn() });
+    const historyState = { replaceState: vi.fn(), state: null };
+    const locObj = {
+      href: "https://grace.c-137.me/",
+      origin: "https://grace.c-137.me",
+      pathname: "/",
+      search: "",
+      hash: "",
+      protocol: "https:",
+    };
+    vi.stubGlobal("window", {
+      location: locObj,
+      history: historyState,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("location", locObj);
+    vi.stubGlobal("navigator", { onLine: true, maxTouchPoints: 0 });
+    const pinStores = new Map<string, Map<string, Response>>();
+    const getPinStore = (name: string) => {
+      let s = pinStores.get(name);
+      if (!s) {
+        s = new Map();
+        pinStores.set(name, s);
+      }
+      return s;
+    };
+    vi.stubGlobal("caches", {
+      open: async (name: string) => {
+        const s = getPinStore(name);
+        return {
+          keys: async () =>
+            [...s.keys()].map((path) => ({ url: new URL(path, "https://grace.c-137.me").href })),
+          match: async (key: string) => s.get(key)?.clone(),
+          put: async (key: string, value: Response) => {
+            s.set(key, value);
+          },
+          delete: async (key: string) => s.delete(key),
+        };
+      },
+      match: async (key: string, opts?: { readonly cacheName?: string }) =>
+        opts?.cacheName ? getPinStore(opts.cacheName).get(key)?.clone() : undefined,
+    });
+    class MockAudioContext {
+      sampleRate = 48_000;
+      currentTime = 0;
+      state: "running" | "suspended" = "running";
+      destination = {};
+      createGain() {
+        return { gain: { setTargetAtTime: vi.fn() }, connect: vi.fn() };
+      }
+      createBufferSource() {
+        return {
+          buffer: null,
+          playbackRate: { value: 1 },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      async decodeAudioData() {
+        return { duration: 4, length: 16, numberOfChannels: 2 };
+      }
+      async suspend() {}
+      async resume() {}
+    }
+    vi.stubGlobal("AudioContext", MockAudioContext);
+
+    const socketsByUrl = new Map<
+      string,
+      Array<{
+        readyState: number;
+        listeners: Map<string, Array<(e: unknown) => void>>;
+        send: ReturnType<typeof vi.fn>;
+        close: ReturnType<typeof vi.fn>;
+        emit: (event: string, data: unknown) => void;
+      }>
+    >();
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb(data);
+      }
+      constructor(url: string | URL) {
+        const key = String(url);
+        const list = socketsByUrl.get(key) ?? [];
+        list.push(this);
+        socketsByUrl.set(key, list);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    return { localMap, locObj, historyState, socketsByUrl };
+  };
+
+  it("parses Web #pair and grace://pair links with and without E2EE relay params", () => {
+    setupRelayGlobals();
+    const e2eeKey = generateRelayKey((len) => new Uint8Array(len).fill(0x3c));
+    const relayUrl = "https://grace.c-137.me";
+    const nodeId = "node_workstation";
+
+    const webRelayed = parsePairingLink(
+      `https://grace.c-137.me/#pair=PAIR-99&relay=${encodeURIComponent(relayUrl)}&node=${nodeId}&e2ee=${encodeURIComponent(e2eeKey)}`,
+    );
+    expect(webRelayed).toEqual({
+      serverUrl: buildRelayVirtualServerUrl(nodeId),
+      code: "PAIR-99",
+      relay: { relayUrl, nodeId, e2eeKey },
+    });
+
+    const webRelayedWithServer = parsePairingLink(
+      `https://grace.c-137.me/#pair=PAIR-88&server=${encodeURIComponent("https://custom.node.local/")}&relay=${encodeURIComponent(relayUrl)}&node=${nodeId}&e2ee=${encodeURIComponent(e2eeKey)}`,
+    );
+    expect(webRelayedWithServer).toEqual({
+      serverUrl: "https://custom.node.local",
+      code: "PAIR-88",
+      relay: { relayUrl, nodeId, e2eeKey },
+    });
+
+    const mobileRelayed = parsePairingLink(
+      `grace://pair?server=${encodeURIComponent(buildRelayVirtualServerUrl(nodeId))}&code=MOB-42&relay=${encodeURIComponent(relayUrl)}&node=${nodeId}&e2ee=${encodeURIComponent(e2eeKey)}`,
+    );
+    expect(mobileRelayed).toEqual({
+      serverUrl: buildRelayVirtualServerUrl(nodeId),
+      code: "MOB-42",
+      relay: { relayUrl, nodeId, e2eeKey },
+    });
+
+    const mobileDirect = parsePairingLink(
+      "grace://pair?server=https%3A%2F%2Fhome.c-137.me&code=DIR-01",
+    );
+    expect(mobileDirect).toEqual({
+      serverUrl: "https://home.c-137.me",
+      code: "DIR-01",
+    });
+
+    expect(parsePairingLink("https://grace.c-137.me")).toBeNull();
+    expect(() =>
+      parsePairingLink("grace://pair?code=BAD&relay=https%3A%2F%2Fgrace.c-137.me&node=n1"),
+    ).toThrow("Invalid relay pairing parameters.");
+  });
+
+  it("completes #pair hash with E2EE relay params via completePairHashIfPresent", async () => {
+    const { locObj, historyState } = setupRelayGlobals();
+    const e2eeKey = generateRelayKey((len) => new Uint8Array(len).fill(0x41));
+    const relayUrl = "https://grace.c-137.me";
+    const nodeId = "node_hash";
+    const keys = deriveRelayKeys(e2eeKey);
+    const rand = (len: number) => new Uint8Array(len).fill(0x11);
+
+    const encodeRelayJson = (status: number, body: unknown): Uint8Array<ArrayBuffer> => {
+      const head = encodeLengthPrefixedFrame(
+        encryptRelayFrame(
+          keys.encKey,
+          utf8Encode(JSON.stringify({ status, headers: { "content-type": "application/json" } })),
+          "res-head",
+          undefined,
+          rand,
+        ),
+      );
+      const chunk0 = encodeLengthPrefixedFrame(
+        encryptRelayFrame(
+          keys.encKey,
+          utf8Encode(JSON.stringify(body)),
+          "res-chunk:0",
+          undefined,
+          rand,
+        ),
+      );
+      const eof = encodeLengthPrefixedFrame(
+        encryptRelayFrame(keys.encKey, new Uint8Array(0), "res-chunk:1", undefined, rand),
+      );
+      const out = new Uint8Array(head.length + chunk0.length + eof.length);
+      out.set(head, 0);
+      out.set(chunk0, head.length);
+      out.set(eof, head.length + chunk0.length);
+      return out;
+    };
+
+    locObj.hash = `#pair=HASH-11&relay=${encodeURIComponent(relayUrl)}&node=${nodeId}&e2ee=${encodeURIComponent(e2eeKey)}`;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        expect(String(input)).toBe("https://grace.c-137.me/api/relay/tunnel/node_hash");
+        const envelope = JSON.parse(
+          utf8Decode(decryptRelayFrame(keys.encKey, init?.body as Uint8Array, "req")),
+        ) as RelayHttpRequestEnvelope;
+        if (envelope.path === "/api/auth/mobile-exchange") {
+          return new Response(encodeRelayJson(200, { token: "grc_hash_relayed" }));
+        }
+        if (envelope.path === "/api/capabilities") {
+          return new Response(
+            encodeRelayJson(200, {
+              environmentId: "env_hash_desk",
+              name: "Desktop Hash",
+              kind: "desktop",
+              version: "0.6.0",
+              features: {
+                streaming: true,
+                transcode: true,
+                liveSync: true,
+                acquisition: false,
+                sonicRadio: false,
+                scan: true,
+                openSubsonic: false,
+              },
+              relay: { relayUrl, nodeId },
+            }),
+          );
+        }
+        return new Response(encodeRelayJson(404, { error: "not found" }));
+      }),
+    );
+
+    const res = await completePairHashIfPresent();
+    expect(res.handled).toBe(true);
+    expect(res.ok).toBe(true);
+    expect(res.connection?.environmentId).toBe("env_hash_desk");
+    expect(res.connection?.relay).toEqual({ relayUrl, nodeId, e2eeKey });
+    expect(res.connection?.envCapabilities?.kind).toBe("desktop");
+    expect(historyState.replaceState).toHaveBeenCalledOnce();
+    disconnectRemote();
+  });
+
+  it("connects a relayed desktop node over E2EE tunnel, encrypts all payloads, and merges with direct/local libraries", async () => {
+    const { localMap, socketsByUrl } = setupRelayGlobals();
+    const e2eeKey = generateRelayKey((len) => new Uint8Array(len).fill(0x5b));
+    const relayUrl = "https://grace.c-137.me";
+    const nodeId = "node_workstation";
+    const keys = deriveRelayKeys(e2eeKey);
+    const rand = (len: number) => new Uint8Array(len).fill(0x19);
+
+    const encodeRelayResponse = (
+      status: number,
+      headers: Record<string, string>,
+      bodyBytes: Uint8Array,
+    ): Uint8Array<ArrayBuffer> => {
+      const head = encodeLengthPrefixedFrame(
+        encryptRelayFrame(
+          keys.encKey,
+          utf8Encode(JSON.stringify({ status, headers })),
+          "res-head",
+          undefined,
+          rand,
+        ),
+      );
+      const chunk0 = encodeLengthPrefixedFrame(
+        encryptRelayFrame(keys.encKey, bodyBytes, "res-chunk:0", undefined, rand),
+      );
+      const eof = encodeLengthPrefixedFrame(
+        encryptRelayFrame(keys.encKey, new Uint8Array(0), "res-chunk:1", undefined, rand),
+      );
+      const out = new Uint8Array(head.length + chunk0.length + eof.length);
+      out.set(head, 0);
+      out.set(chunk0, head.length);
+      out.set(eof, head.length + chunk0.length);
+      return out;
+    };
+
+    const encodeRelayJson = (status: number, body: unknown): Uint8Array<ArrayBuffer> =>
+      encodeRelayResponse(
+        status,
+        { "content-type": "application/json" },
+        utf8Encode(JSON.stringify(body)),
+      );
+
+    const directTrack: Track = {
+      ...track,
+      id: tid("trk_direct_1"),
+      title: "Direct Track",
+      artist: "Direct Artist",
+      album: "Direct Album",
+      durationMs: 140_000,
+    };
+
+    const desktopAudio = new Uint8Array(64);
+    desktopAudio[0] = 0xff;
+    desktopAudio[1] = 0xfb;
+    desktopAudio[2] = 0x90;
+
+    const desktopTrack: Track = {
+      ...track,
+      id: tid("trk_desk_1"),
+      title: "Desktop Lossless",
+      artist: "Workstation Artist",
+      album: "Home Studio",
+      durationMs: 175_000,
+      hasLyrics: true,
+      coverHash: "cov_desk_1",
+      sizeBytes: desktopAudio.byteLength,
+    };
+
+    const localAudioFile = {
+      name: "Local Demo.mp3",
+      type: "audio/mpeg",
+      size: 64,
+      lastModified: 1_700_000_000_000,
+      arrayBuffer: async () => desktopAudio.buffer.slice(0),
+      text: async () => "",
+    } as unknown as File;
+
+    const relayEnvelopeLogs: Array<{
+      readonly outerUrl: string;
+      readonly outerHeaders: Record<string, string>;
+      readonly innerMethod: string;
+      readonly innerPath: string;
+      readonly innerAuth: string | undefined;
+    }> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/me") return new Response("Unauthorized", { status: 401 });
+
+        if (url.startsWith("https://home.c-137.me")) {
+          if (url.endsWith("/api/capabilities")) {
+            return Response.json({
+              environmentId: "env_direct",
+              name: "Home Server",
+              kind: "remote",
+              version: "1.0.0",
+              features: {
+                streaming: true,
+                transcode: true,
+                liveSync: true,
+                acquisition: false,
+                sonicRadio: false,
+                scan: true,
+                openSubsonic: false,
+              },
+            });
+          }
+          if (url.endsWith("/api/me")) {
+            return Response.json({
+              id: "u1",
+              username: "danie",
+              displayName: "Danie",
+              role: "admin",
+            });
+          }
+          if (url.endsWith("/api/auth/ws-ticket")) return Response.json({ ticket: "ws_direct" });
+          if (url.endsWith("/api/stats")) {
+            return Response.json({
+              trackCount: 1,
+              albumCount: 1,
+              artistCount: 1,
+              memoryCount: 0,
+              syncCursor: 1,
+            });
+          }
+          if (url.includes("/api/sync?")) {
+            return Response.json({
+              fromCursor: 0,
+              cursor: 1,
+              serverMaxCursor: 1,
+              hasMore: false,
+              upsertedTracks: [directTrack],
+              removedTrackIds: [],
+            });
+          }
+          if (url.endsWith("/api/favorites")) return Response.json({ trackIds: [] });
+          if (url.endsWith("/api/history?limit=24")) return Response.json({ entries: [] });
+          if (url.endsWith("/api/memories")) return Response.json({ memories: [] });
+        }
+
+        if (url === `https://grace.c-137.me/api/relay/tunnel/${nodeId}`) {
+          const outerHeadersObj: Record<string, string> = {};
+          new Headers(init?.headers).forEach((v, k) => {
+            outerHeadersObj[k.toLowerCase()] = v;
+          });
+          // Verify cleartext Authorization and inner API paths never leak on the wire to the relay.
+          expect(outerHeadersObj.authorization).toBeUndefined();
+          expect(outerHeadersObj[RELAY_HEADER_CLIENT_AUTH]).toBe(keys.clientAuthProof);
+          expect(init?.body).toBeInstanceOf(Uint8Array);
+          const rawWire = utf8Decode(init?.body as Uint8Array);
+          expect(rawWire).not.toContain("grc_desktop_token");
+          expect(rawWire).not.toContain("/api/tracks");
+          expect(rawWire).not.toContain("/api/capabilities");
+          expect(rawWire).not.toContain("/api/sync");
+
+          const envelope = JSON.parse(
+            utf8Decode(decryptRelayFrame(keys.encKey, init?.body as Uint8Array, "req")),
+          ) as RelayHttpRequestEnvelope;
+
+          const innerAuth =
+            envelope.headers.authorization ?? envelope.headers.Authorization ?? undefined;
+          relayEnvelopeLogs.push({
+            outerUrl: url,
+            outerHeaders: outerHeadersObj,
+            innerMethod: envelope.method,
+            innerPath: envelope.path,
+            innerAuth,
+          });
+
+          if (envelope.path === "/api/auth/mobile-exchange") {
+            const parsedBody = JSON.parse(
+              utf8Decode(Uint8Array.from(atob(envelope.bodyBase64 ?? ""), (c) => c.charCodeAt(0))),
+            ) as { readonly code?: string };
+            if (parsedBody.code !== "DESK-01") {
+              return new Response(encodeRelayJson(401, { error: "bad code" }));
+            }
+            return new Response(encodeRelayJson(200, { token: "grc_desktop_token" }));
+          }
+          if (envelope.path === "/api/capabilities") {
+            return new Response(
+              encodeRelayJson(200, {
+                environmentId: "env_desktop",
+                name: "Workstation",
+                kind: "desktop",
+                version: "0.6.0",
+                features: {
+                  streaming: true,
+                  transcode: true,
+                  liveSync: true,
+                  acquisition: false,
+                  sonicRadio: false,
+                  scan: true,
+                  openSubsonic: false,
+                },
+                relay: { relayUrl, nodeId },
+              }),
+            );
+          }
+
+          expect(innerAuth).toBe("Bearer grc_desktop_token");
+
+          if (envelope.path === "/api/auth/ws-ticket") {
+            return new Response(encodeRelayJson(200, { ticket: "ws_desk_ticket" }));
+          }
+          if (envelope.path === "/api/stats") {
+            return new Response(
+              encodeRelayJson(200, {
+                trackCount: 1,
+                albumCount: 1,
+                artistCount: 1,
+                memoryCount: 0,
+                syncCursor: 1,
+              }),
+            );
+          }
+          if (envelope.path.startsWith("/api/sync?")) {
+            return new Response(
+              encodeRelayJson(200, {
+                fromCursor: 0,
+                cursor: 1,
+                serverMaxCursor: 1,
+                hasMore: false,
+                upsertedTracks: [desktopTrack],
+                removedTrackIds: [],
+              }),
+            );
+          }
+          if (envelope.path === "/api/favorites") {
+            return new Response(encodeRelayJson(200, { trackIds: [] }));
+          }
+          if (envelope.path.startsWith("/api/history")) {
+            return new Response(encodeRelayJson(200, { entries: [] }));
+          }
+          if (envelope.path === "/api/memories") {
+            return new Response(encodeRelayJson(200, { memories: [] }));
+          }
+          if (envelope.path === "/api/tracks/trk_desk_1/lyrics") {
+            return new Response(
+              encodeRelayJson(200, {
+                trackId: "trk_desk_1",
+                format: "lrc",
+                lines: [
+                  { voice: "lead", startMs: 0, endMs: 1000, text: "Relayed line", words: [] },
+                ],
+              }),
+            );
+          }
+          if (envelope.path === "/api/tracks/trk_desk_1/stream") {
+            return new Response(
+              encodeRelayResponse(200, { "content-type": "audio/mpeg" }, desktopAudio),
+            );
+          }
+          if (envelope.path.startsWith("/api/covers/cov_desk_1")) {
+            return new Response(
+              encodeRelayResponse(200, { "content-type": "image/png" }, new Uint8Array([1, 2, 3])),
+            );
+          }
+          if (envelope.path === "/api/auth/logout") {
+            return new Response(encodeRelayJson(200, { ok: true }));
+          }
+        }
+
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+
+    // 1. Local track
+    await store.importLocalFiles([localAudioFile]);
+
+    // 2. Direct remote server
+    await store.connectWithToken("https://home.c-137.me", "grc_direct");
+    await vi.waitFor(() =>
+      expect(socketsByUrl.has("wss://home.c-137.me/api/ws?ticket=ws_direct")).toBe(true),
+    );
+    socketsByUrl.get("wss://home.c-137.me/api/ws?ticket=ws_direct")![0]!.emit("message", {
+      data: JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Danie", role: "admin" },
+        syncCursor: 1,
+        environmentId: "env_direct",
+        queue: {
+          userId: "u1",
+          trackIds: [],
+          currentIndex: 0,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 0,
+          updatedAtMs: 0,
+        },
+      }),
+    });
+
+    // 3. Relayed desktop node via one-step pairing link
+    const pairingLink = `https://grace.c-137.me/#pair=DESK-01&relay=${encodeURIComponent(relayUrl)}&node=${nodeId}&e2ee=${encodeURIComponent(e2eeKey)}`;
+    await store.connectWithPairingLink(pairingLink);
+
+    const expectedRelayWsUrl = `wss://grace.c-137.me/api/relay/client/${nodeId}?auth=${keys.clientAuthProof}`;
+    await vi.waitFor(() => expect(socketsByUrl.has(expectedRelayWsUrl)).toBe(true));
+
+    const relayWs = socketsByUrl.get(expectedRelayWsUrl)![0]!;
+    expect(relayWs.send).toHaveBeenCalledOnce();
+    const sentAuthCipher = String(relayWs.send.mock.calls[0]?.[0]);
+    expect(sentAuthCipher).not.toContain("ws_desk_ticket");
+    const decryptedWsAuth = JSON.parse(
+      utf8Decode(decryptRelayFrame(keys.encKey, base64UrlToBytes(sentAuthCipher), "ws-c2n")),
+    ) as { readonly type: string; readonly ticket: string };
+    expect(decryptedWsAuth).toEqual({ type: "auth", ticket: "ws_desk_ticket" });
+
+    // Deliver encrypted Hello with kind: "desktop"
+    const encryptedHello = encryptRelayFrame(
+      keys.encKey,
+      utf8Encode(
+        JSON.stringify({
+          _tag: "Hello",
+          user: { id: "u1", username: "danie", displayName: "Danie", role: "admin" },
+          syncCursor: 1,
+          environmentId: "env_desktop",
+          capabilities: {
+            environmentId: "env_desktop",
+            name: "Workstation",
+            kind: "desktop",
+            version: "0.6.0",
+            features: {
+              streaming: true,
+              transcode: true,
+              liveSync: true,
+              acquisition: false,
+              sonicRadio: false,
+              scan: true,
+              openSubsonic: false,
+            },
+            relay: { relayUrl, nodeId },
+          },
+          queue: {
+            userId: "u1",
+            trackIds: [],
+            currentIndex: 0,
+            positionMs: 0,
+            isPlaying: false,
+            revision: 0,
+            updatedAtMs: 0,
+          },
+        }),
+      ),
+      "ws-n2c",
+      undefined,
+      rand,
+    );
+    relayWs.emit("message", { data: bytesToBase64Url(encryptedHello) });
+
+    // Unified library contains local + direct + relayed desktop tracks
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(3));
+    const snap = store.getSnapshot();
+    const desktopSummary = snap.environments.find((e) => e.id === "env_desktop");
+    expect(desktopSummary).toBeDefined();
+    expect(desktopSummary?.kind as string).toBe("desktop");
+    expect(desktopSummary?.isRelayed).toBe(true);
+    expect(desktopSummary?.relayUrl).toBe("https://grace.c-137.me");
+    expect(desktopSummary?.status).toBe("connected");
+
+    const desktopFiltered = filterTracksByEnvironment(
+      snap.tracks,
+      snap.trackEnvironments,
+      "env_desktop",
+    );
+    expect(desktopFiltered.map((t) => t.id)).toEqual([tid("env_desktop:trk_desk_1")]);
+
+    // Verify fetchWithEnvAuth, createEnvApiClient, and OpfsCache pin all tunnel through E2EE relay
+    const lyricsRes = await fetchWithEnvAuth("env_desktop", "/api/tracks/trk_desk_1/lyrics");
+    expect(lyricsRes.ok).toBe(true);
+    const clientLyrics = await createEnvApiClient("env_desktop").getLyrics(tid("trk_desk_1"));
+    expect(clientLyrics?.lines[0]?.text).toBe("Relayed line");
+
+    await store.togglePin(desktopFiltered[0]!);
+    await vi.waitFor(() =>
+      expect(store.getSnapshot().pinned.has(tid("env_desktop:trk_desk_1"))).toBe(true),
+    );
+    expect(relayEnvelopeLogs.some((e) => e.innerPath === "/api/tracks/trk_desk_1/stream")).toBe(
+      true,
+    );
+    expect(relayEnvelopeLogs.some((e) => e.innerPath === "/api/covers/cov_desk_1?w=1024")).toBe(
+      true,
+    );
+
+    // Verify relay and kind: "desktop" persist across rename and store reload
+    renameRemoteConnection("env_desktop", "Studio Desktop");
+    const reloaded = new GracePlayerStore();
+    const reloadedSummary = reloaded.getSnapshot().environments.find((e) => e.id === "env_desktop");
+    expect(reloadedSummary?.name).toBe("Studio Desktop");
+    expect(reloadedSummary?.kind as string).toBe("desktop");
+    expect(reloadedSummary?.isRelayed).toBe(true);
+    expect(reloadedSummary?.relayUrl).toBe("https://grace.c-137.me");
+    expect(localMap.get(STORAGE_KEY_LINKED_ENVIRONMENTS)).toContain("node_workstation");
+
+    store.removeEnvironment("env_desktop");
+    store.removeEnvironment("env_direct");
+    await store.removeLocalTrack(snap.tracks.find((t) => t.id.startsWith("local_"))!.id);
     unsub();
   });
 });

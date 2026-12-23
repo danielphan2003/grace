@@ -20,6 +20,7 @@ import {
   findRemoteConnectionForUrl,
   getAuthHeaders,
   getAuthHeadersForEnv,
+  getFetchForEnv,
   getRemoteConnection,
   getRemoteConnectionById,
   getRemoteConnections,
@@ -73,14 +74,15 @@ const mergeRequestAuthHeaders = (
 export const fetchWithRemoteAuth = (path: string, init?: RequestInit): Promise<Response> => {
   const url = resolveRemoteApiUrl(path);
   const isAbsolute = /^https?:\/\//iu.test(path);
-  const matchedConn = isAbsolute ? findRemoteConnectionForUrl(path) : null;
+  const conn = isAbsolute ? findRemoteConnectionForUrl(path) : getRemoteConnection();
   const authHeaders: Record<string, string> = isAbsolute
-    ? matchedConn?.token
-      ? { Authorization: `Bearer ${matchedConn.token}` }
+    ? conn?.token
+      ? { Authorization: `Bearer ${conn.token}` }
       : {}
     : getAuthHeaders();
   const nextInit = mergeRequestAuthHeaders(authHeaders, init);
-  return nextInit !== undefined ? globalThis.fetch(url, nextInit) : globalThis.fetch(url);
+  const fetchFn = getFetchForEnv(conn?.environmentId);
+  return nextInit !== undefined ? fetchFn(url, nextInit) : fetchFn(url);
 };
 
 export const fetchWithEnvAuth = (
@@ -91,13 +93,20 @@ export const fetchWithEnvAuth = (
   if (!envId || envId === LOCAL_ENVIRONMENT_ID) {
     return fetchWithRemoteAuth(path, init);
   }
-  const url = resolveEnvApiUrl(envId, path);
-  const authHeaders = getAuthHeadersForEnv(envId);
+  const targetEnvId = /^https?:\/\//iu.test(path)
+    ? (findRemoteConnectionForUrl(path)?.environmentId ?? envId)
+    : envId;
+  const url = resolveEnvApiUrl(targetEnvId, path);
+  const authHeaders = getAuthHeadersForEnv(targetEnvId);
   const nextInit = mergeRequestAuthHeaders(authHeaders, init);
-  return nextInit !== undefined ? globalThis.fetch(url, nextInit) : globalThis.fetch(url);
+  const fetchFn = getFetchForEnv(targetEnvId);
+  return nextInit !== undefined ? fetchFn(url, nextInit) : fetchFn(url);
 };
 
-const makeHttpHost = (getConnectionFn: GraceHttpHost["getConnection"]): GraceHttpHost => ({
+const makeHttpHost = (
+  getConnectionFn: GraceHttpHost["getConnection"],
+  getFetchFn: () => typeof globalThis.fetch,
+): GraceHttpHost => ({
   getConnection: getConnectionFn,
   async fetch(input: string, init?: GraceHttpRequestInit): Promise<GraceHttpResponse> {
     const fetchInit: RequestInit | undefined =
@@ -109,10 +118,8 @@ const makeHttpHost = (getConnectionFn: GraceHttpHost["getConnection"]): GraceHtt
             ...(init.body !== undefined ? { body: init.body } : {}),
             ...(init.signal !== undefined ? { signal: init.signal as AbortSignal } : {}),
           };
-    const res =
-      fetchInit !== undefined
-        ? await globalThis.fetch(input, fetchInit)
-        : await globalThis.fetch(input);
+    const fetchFn = getFetchFn();
+    const res = fetchInit !== undefined ? await fetchFn(input, fetchInit) : await fetchFn(input);
     return {
       ok: res.ok,
       status: res.status,
@@ -125,19 +132,25 @@ const makeHttpHost = (getConnectionFn: GraceHttpHost["getConnection"]): GraceHtt
   },
 });
 
-const browserHttpHost: GraceHttpHost = makeHttpHost(() => {
-  const conn = getRemoteConnection();
-  return { serverUrl: conn?.serverUrl ?? "", token: conn?.token ?? "" };
-});
+const browserHttpHost: GraceHttpHost = makeHttpHost(
+  () => {
+    const conn = getRemoteConnection();
+    return { serverUrl: conn?.serverUrl ?? "", token: conn?.token ?? "" };
+  },
+  () => getFetchForEnv(getRemoteConnection()?.environmentId),
+);
 
 export const webApiClient = new GraceApiClient(browserHttpHost);
 
 export const createEnvApiClient = (envId: EnvironmentId): GraceApiClient =>
   new GraceApiClient(
-    makeHttpHost(() => {
-      const conn = getRemoteConnectionById(envId);
-      return { serverUrl: conn?.serverUrl ?? "", token: conn?.token ?? "" };
-    }),
+    makeHttpHost(
+      () => {
+        const conn = getRemoteConnectionById(envId);
+        return { serverUrl: conn?.serverUrl ?? "", token: conn?.token ?? "" };
+      },
+      () => getFetchForEnv(envId),
+    ),
   );
 
 // Authenticated remote & local cover object-URL cache for <img> / CSS backgrounds.

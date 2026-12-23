@@ -2833,15 +2833,80 @@ svg {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
 }
+.env-card-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.env-kind-pill,
+.env-relay-pill,
 .env-status-pill {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 0.6875rem;
   font-weight: 700;
   padding: 2px 8px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--ink) 10%, transparent);
   color: var(--quiet);
+}
+.env-kind-pill {
+  background: color-mix(in srgb, var(--tone) 14%, transparent);
+  color: var(--tone);
+}
+.env-relay-pill {
+  background: color-mix(in srgb, #388bfd 16%, transparent);
+  color: light-dark(#0969da, #79c0ff);
+  --icon-size: 11px;
+}
+.env-relay-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 10px;
+  font-size: 0.78rem;
+  font-weight: 640;
+  color: var(--quiet);
+  align-self: flex-start;
+  --icon-size: 14px;
+}
+.env-relay-toggle svg:last-child {
+  transition: transform 160ms var(--ease-out);
+}
+.env-relay-toggle[aria-expanded="true"] svg:last-child {
+  transform: rotate(180deg);
+}
+.env-relay-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.env-relay-fields input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  border: 1px solid color-mix(in srgb, var(--ink) 16%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--base) 70%, transparent);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: max(14px, 0.875rem);
+  padding: 5px 10px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.env-relay-fields input:focus-visible {
+  outline: 2px solid var(--tone);
+  outline-offset: 1px;
 }
 .env-status-pill.status-connected {
   background: color-mix(in srgb, #3fb950 18%, transparent);

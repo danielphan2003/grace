@@ -76,12 +76,12 @@ function getMobileTokensSnapshot(): ReadonlyArray<ApiTokenRecord> {
 function resolvePairingTargetEnvId(): string | undefined {
   const envs = player.getSnapshot().environments;
   const connectedPrimary = envs.find(
-    (env) => env.kind === "remote" && env.isPrimary && env.status === "connected",
+    (env) => env.kind !== "local" && env.isPrimary && env.status === "connected",
   );
   if (connectedPrimary) return connectedPrimary.id;
-  const anyConnected = envs.find((env) => env.kind === "remote" && env.status === "connected");
+  const anyConnected = envs.find((env) => env.kind !== "local" && env.status === "connected");
   if (anyConnected) return anyConnected.id;
-  return envs.find((env) => env.kind === "remote" && env.isPrimary)?.id;
+  return envs.find((env) => env.kind !== "local" && env.isPrimary)?.id;
 }
 
 export function loadMobileTokens(): void {

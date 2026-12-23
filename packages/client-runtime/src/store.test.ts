@@ -2648,4 +2648,150 @@ describe("GraceClientStore", () => {
     unsubStore();
     store.dispose();
   });
+
+  it("halts PlaybackClock wakeups, closes LiveSync after grace, and defers lyrics/prev-prewarm while backgrounded", async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = makeMemoryStorage();
+      const audio = makeFakeAudio();
+      const trackA: Track = { ...sampleTrack, id: "trk_a" as TrackId, title: "Alpha" };
+      const trackB: Track = { ...sampleTrack, id: "trk_b" as TrackId, title: "Beta" };
+      const trackC: Track = { ...sampleTrack, id: "trk_c" as TrackId, title: "Gamma" };
+
+      let wsConnectCount = 0;
+      let wsCloseCount = 0;
+      let lyricsFetches = 0;
+      let syncFetches = 0;
+      const prewarmedPaths: Array<string> = [];
+
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        liveHiddenGraceMs: 5_000,
+        createWebSocket: () => {
+          wsConnectCount += 1;
+          const handlers = new Map<string, Array<(e: { readonly data?: unknown }) => void>>();
+          return {
+            addEventListener: (type, listener) => {
+              const list = handlers.get(type) ?? [];
+              list.push(listener);
+              handlers.set(type, list);
+            },
+            close: () => {
+              wsCloseCount += 1;
+              for (const fn of handlers.get("close") ?? []) fn({});
+            },
+          };
+        },
+        fetch: async (url) => {
+          if (url.includes("/api/ws/ticket")) return jsonResponse({ ticket: "tkt_1" });
+          if (url.includes("/api/lyrics")) {
+            lyricsFetches += 1;
+            return jsonResponse({
+              trackId: trackB.id,
+              format: "synced",
+              lines: [{ startMs: 0, endMs: 4_000, text: "Line one", words: [] }],
+            });
+          }
+          if (url.includes("/prewarm")) {
+            prewarmedPaths.push(url);
+            return jsonResponse({ ok: true });
+          }
+          if (url.includes("/api/sync?")) {
+            syncFetches += 1;
+            return jsonResponse({
+              fromCursor: 0,
+              cursor: 1,
+              hasMore: false,
+              upsertedTracks: [trackA, trackB, trackC],
+              removedTrackIds: [],
+            });
+          }
+          if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+          if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+          if (url.includes("/api/stats")) {
+            return jsonResponse({
+              trackCount: 3,
+              albumCount: 1,
+              artistCount: 1,
+              memoryCount: 0,
+              syncCursor: 1,
+            });
+          }
+          if (url.includes("/api/queue")) return jsonResponse({ ok: true, revision: 1 });
+          return jsonResponse({}, 404);
+        },
+      });
+
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
+      await store.connectLive();
+      expect(wsConnectCount).toBe(1);
+
+      store.playQueue([trackA, trackB, trackC], 1, "Songs", true);
+      audio.emitSnapshot({
+        isPlaying: true,
+        isBuffering: false,
+        positionMs: 12_950,
+        durationMs: trackB.durationMs,
+        currentIndex: 1,
+        activeTrackId: trackB.id,
+        error: null,
+      });
+
+      // Lyrics panel is closed, so remote lyrics must not have been fetched yet.
+      expect(lyricsFetches).toBe(0);
+
+      let timelineTicks = 0;
+      let noneTicks = 0;
+      const unsubTimeline = store.clock.subscribeClock("timeline")(() => {
+        timelineTicks += 1;
+      });
+      const unsubNone = store.clock.subscribeClock("none")(() => {
+        noneTicks += 1;
+      });
+
+      // Background the app: PlaybackClock must stop firing completely even while playing.
+      store.setAppVisible(false);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(timelineTicks).toBe(0);
+      expect(noneTicks).toBe(0);
+      // LiveSync socket should have been closed after the 5s hidden grace window and not reconnected.
+      expect(wsCloseCount).toBe(1);
+      expect(wsConnectCount).toBe(1);
+
+      // Background track transition must not fetch lyrics and must skip previous-track prewarm.
+      prewarmedPaths.length = 0;
+      audio.emitSnapshot({
+        isPlaying: true,
+        isBuffering: false,
+        positionMs: 0,
+        durationMs: trackC.durationMs,
+        currentIndex: 2,
+        activeTrackId: trackC.id,
+        error: null,
+      });
+      expect(lyricsFetches).toBe(0);
+      expect(prewarmedPaths.some((u) => u.includes("trk_b"))).toBe(false);
+
+      // Returning to foreground reconnects LiveSync, runs catch-up sync, and resumes timeline ticks.
+      const syncBefore = syncFetches;
+      store.setAppVisible(true);
+      await vi.advanceTimersByTimeAsync(2_200);
+      expect(wsConnectCount).toBe(2);
+      expect(syncFetches).toBeGreaterThan(syncBefore);
+      expect(timelineTicks).toBeGreaterThan(0);
+      expect(noneTicks).toBe(0);
+
+      // Opening lyrics while visible triggers the deferred lyrics fetch.
+      store.setLyricsVisible(true);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(lyricsFetches).toBe(1);
+
+      unsubTimeline();
+      unsubNone();
+      store.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -170,7 +170,7 @@ internal class GraceStyledSeekbarView(
   }
 
   private val isEffectivelyVisible: Boolean
-    get() = attached && windowVisible && visibility == VISIBLE && isShown
+    get() = attached && windowVisible && visibility == VISIBLE && isShown && alpha > 0.001f
 
   init {
     isFocusable = true
@@ -353,15 +353,9 @@ internal class GraceStyledSeekbarView(
     }
   }
 
-  private fun needsAnimationFrame(): Boolean {
-    if (!isEffectivelyVisible) return false
-    val animEnabled = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
-    if (!animEnabled) return false
-    if (pendingWavyRestoreAtMs > 0L) return true
-    if (style == GraceSeekbarStyle.Wavy && isPlaying && dragVal == null && wavyHeightFracSpring.value > 0.02f) {
-      return true
-    }
-    return !trackHeightSpring.isSettled ||
+  private fun hasActiveSprings(): Boolean =
+    pendingWavyRestoreAtMs > 0L ||
+      !trackHeightSpring.isSettled ||
       !thumbRadiusSpring.isSettled ||
       !standardThumbWidthSpring.isSettled ||
       !wavyHeightFracSpring.isSettled ||
@@ -370,6 +364,15 @@ internal class GraceStyledSeekbarView(
       !liquidScaleXSpring.isSettled ||
       !liquidScaleYSpring.isSettled ||
       !liquidVelSpring.isSettled
+
+  private fun needsAnimationFrame(): Boolean {
+    if (!isEffectivelyVisible) return false
+    val animEnabled = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
+    if (!animEnabled) return false
+    if (style == GraceSeekbarStyle.Wavy && isPlaying && dragVal == null && wavyHeightFracSpring.value > 0.02f) {
+      return true
+    }
+    return hasActiveSprings()
   }
 
   private fun ensureFrameLoop() {
@@ -391,6 +394,16 @@ internal class GraceStyledSeekbarView(
   private fun onFrame(frameTimeNanos: Long) {
     if (!isEffectivelyVisible) {
       lastFrameNanos = 0L
+      return
+    }
+    val springsActive = hasActiveSprings()
+    // When all springs are settled and only the slow steady-state wave drift is running,
+    // cap redraws to ~60fps (~16ms) instead of redrawing every 8.3ms on 120Hz displays.
+    if (!springsActive && lastFrameNanos != 0L && (frameTimeNanos - lastFrameNanos) < 15_500_000L) {
+      if (needsAnimationFrame()) {
+        frameScheduled = true
+        choreographer.postFrameCallback(frameCallback)
+      }
       return
     }
     val dtSec = if (lastFrameNanos == 0L) 0.016f else ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)

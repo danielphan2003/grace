@@ -773,6 +773,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       }
       const cover = coverLayerRef.current;
       if (cover) {
+        cover.setHidden(frame.coverOpacity <= 0.001);
         cover.opacity = frame.coverOpacity;
         cover.setScale(frame.coverScale, frame.coverScale, 1);
       }
@@ -1031,6 +1032,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       playerCardRef.current?.setHidden(!isOpen);
       expandedBgRef.current?.setHidden(!isOpen);
       expandedChromeRef.current?.setHidden(!isOpen);
+      coverLayerRef.current?.setHidden(subSurfaceProgressRef.current >= 0.999);
       miniPillRef.current?.setHidden(miniShouldHide);
       hideHeroArtwork();
       applyArtworkMorph(immersiveBlendRef.current);
@@ -2439,6 +2441,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           trackId={track.id}
           durationMs={durationMs}
           isPlaying={state.audio.isPlaying}
+          active={expanded && tab === "cover"}
           codecBadge={codecBadge}
           onCodecPress={isOnDemand ? openAudioSource : undefined}
           error={state.audio.error}

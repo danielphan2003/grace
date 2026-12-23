@@ -66,11 +66,13 @@ class MainActivity : NitroActivity() {
   override fun onStart() {
     super.onStart()
     GraceAudioController.setUiActive(true)
+    HybridGracePlatform.handleVisibilityChanged(true)
     GraceUIKitHelpers.onActivityStarted()
   }
 
   override fun onStop() {
     GraceAudioController.setUiActive(false)
+    HybridGracePlatform.handleVisibilityChanged(false)
     super.onStop()
   }
 

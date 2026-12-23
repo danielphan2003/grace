@@ -629,6 +629,12 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     backPressListener = listener
   }
 
+  override fun setAppVisibilityListener(listener: Callback<(visible: Boolean) -> Unit>?) {
+    visibilityListener = listener
+  }
+
+  override fun isAppVisible(): Boolean = appVisible
+
   override fun exitApp() {
     currentActivityRef?.get()?.runOnUiThread {
       currentActivityRef?.get()?.moveTaskToBack(true)
@@ -952,6 +958,8 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     @Volatile private var pendingUrl: String? = null
     @Volatile private var urlListener: Callback<(url: String) -> Unit>? = null
     @Volatile private var backPressListener: Callback<() -> Unit>? = null
+    @Volatile private var visibilityListener: Callback<(visible: Boolean) -> Unit>? = null
+    @Volatile private var appVisible: Boolean = true
     @Volatile private var pendingFolderPick: Promise<String>? = null
 
     override fun constructor(): HybridGracePlatform = HybridGracePlatform()
@@ -1219,9 +1227,16 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       return true
     }
 
+    fun handleVisibilityChanged(visible: Boolean) {
+      if (appVisible == visible) return
+      appVisible = visible
+      visibilityListener?.callAndForget(visible)
+    }
+
     fun clearJsListeners() {
       urlListener = null
       backPressListener = null
+      visibilityListener = null
       resolvePendingFolderPick("")
     }
 

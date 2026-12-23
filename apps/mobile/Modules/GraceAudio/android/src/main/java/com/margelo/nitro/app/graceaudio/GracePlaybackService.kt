@@ -181,6 +181,7 @@ object GraceAudioController {
 
   private val RETRY_DELAYS_MS = longArrayOf(400L, 1_200L, 2_500L)
   private const val BUFFER_STALL_TIMEOUT_MS = 10_000L
+  private const val POSITION_TICK_MS = 1_000L
   private const val MAX_CONSECUTIVE_ERROR_SKIPS = 5
   private const val PREWARM_BYTES = 256L * 1024L
 
@@ -197,7 +198,7 @@ object GraceAudioController {
   private var streamCache: SimpleCache? = null
   private var activeSession: MediaSession? = null
   private var lastOffloadAllowed: Boolean? = null
-  private var offloadDisabledAfterStall: Boolean = false
+  private var offloadDisabledTrackId: String? = null
   private var offloadedPlayback: Boolean = false
   private var sleepingForOffload: Boolean = false
   private var lastWakeMode: Int = C.WAKE_MODE_NONE
@@ -256,7 +257,6 @@ object GraceAudioController {
   private val baseHttpClient: OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(12, TimeUnit.SECONDS)
     .readTimeout(25, TimeUnit.SECONDS)
-    .pingInterval(20, TimeUnit.SECONDS)
     .retryOnConnectionFailure(true)
     .build()
 
@@ -301,6 +301,7 @@ object GraceAudioController {
         p.release()
         player = null
         lastOffloadAllowed = null
+        offloadDisabledTrackId = null
         offloadedPlayback = false
         sleepingForOffload = false
         lastWakeMode = C.WAKE_MODE_NONE
@@ -354,7 +355,7 @@ object GraceAudioController {
       val p = player
       if (uiActive && p != null && p.isPlaying) {
         publishState()
-        mainHandler.postDelayed(this, 250L)
+        mainHandler.postDelayed(this, POSITION_TICK_MS)
       }
     }
   }
@@ -367,14 +368,16 @@ object GraceAudioController {
       if (active && p != null) {
         publishState()
         if (p.isPlaying) {
-          mainHandler.postDelayed(positionTicker, 250L)
+          mainHandler.postDelayed(positionTicker, POSITION_TICK_MS)
         }
       }
     }
   }
 
   private fun applyOffloadPreference(p: ExoPlayer) {
-    val allowOffload = !offloadDisabledAfterStall && kotlin.math.abs(playbackSpeed - 1.0f) < 0.001f
+    val activeTrackId = currentTracks.getOrNull(p.currentMediaItemIndex)?.id
+    val disabledForTrack = offloadDisabledTrackId != null && offloadDisabledTrackId == activeTrackId
+    val allowOffload = !disabledForTrack && kotlin.math.abs(playbackSpeed - 1.0f) < 0.001f
     if (lastOffloadAllowed == allowOffload) return
     lastOffloadAllowed = allowOffload
     val offloadPrefs = TrackSelectionParameters.AudioOffloadPreferences.Builder()
@@ -385,7 +388,7 @@ object GraceAudioController {
           TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
         },
       )
-      .setIsGaplessSupportRequired(allowOffload)
+      .setIsGaplessSupportRequired(false)
       .build()
     p.trackSelectionParameters = p.trackSelectionParameters
       .buildUpon()
@@ -527,9 +530,9 @@ object GraceAudioController {
         return@Runnable
       }
       stallRecoveryCount += 1
-      // If a track transition or stream stalled in buffering, fall back out of DSP offload,
-      // evict any poisoned partial stream cache span, and re-prepare cleanly.
-      offloadDisabledAfterStall = true
+      // If a track transition or stream stalled in buffering, fall back out of DSP offload for
+      // this track, evict any poisoned partial stream cache span, and re-prepare cleanly.
+      offloadDisabledTrackId = currentTracks.getOrNull(trackedIndex)?.id ?: ""
       applyOffloadPreference(current)
       val activeUri = currentTracks.getOrNull(trackedIndex)?.streamUrl.orEmpty()
       if (activeUri.isNotBlank() && !isLocalUri(activeUri)) {
@@ -612,7 +615,7 @@ object GraceAudioController {
     val mediaSourceFactory = DefaultMediaSourceFactory(dsFactory)
     // Match OG Grace's proven LoadControl: fast start (250ms/500ms) and safe memory envelope for lossless FLAC.
     val loadControl = DefaultLoadControl.Builder()
-      .setBufferDurationsMs(30_000, 90_000, 250, 500)
+      .setBufferDurationsMs(30_000, 120_000, 250, 500)
       .setBackBuffer(15_000, true)
       .build()
     val attrs = buildMusicAudioAttributes()
@@ -654,7 +657,7 @@ object GraceAudioController {
           consecutiveErrorSkips = 0
           hadPlaybackError = false
           lastError = ""
-          if (uiActive) mainHandler.postDelayed(positionTicker, 250L)
+          if (uiActive) mainHandler.postDelayed(positionTicker, POSITION_TICK_MS)
         }
         publishState()
       }
@@ -732,9 +735,10 @@ object GraceAudioController {
           code == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
           code == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
 
-        if (isDecoderOrAudioError && !offloadDisabledAfterStall) {
-          // Vendor DSP offload can reject heterogeneous codec/sample-rate transitions; disable offload and retry immediately.
-          offloadDisabledAfterStall = true
+        val failedTrackId = currentTracks.getOrNull(idx)?.id ?: ""
+        if (isDecoderOrAudioError && offloadDisabledTrackId != failedTrackId) {
+          // Vendor DSP offload can reject heterogeneous codec/sample-rate transitions; disable offload for this track and retry immediately.
+          offloadDisabledTrackId = failedTrackId
           applyOffloadPreference(created)
         }
 
@@ -894,6 +898,7 @@ object GraceAudioController {
           }
         } else {
           cancelPendingPrewarms()
+          offloadDisabledTrackId = null
           currentTracks = nextTracks
           val items = nextTracks.map(::buildMediaItem)
           p.setMediaItems(items, clamped, safePos)

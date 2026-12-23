@@ -31,6 +31,10 @@ export class ServerConfig extends Context.Service<
     readonly oidcClientId?: Option.Option<string>;
     readonly oidcRedirectUri?: string;
     readonly oidcScope?: string;
+    readonly environmentName?: string;
+    readonly webOidcClientId?: Option.Option<string>;
+    readonly webOidcIssuer?: Option.Option<string>;
+    readonly webOidcRedirectUri?: Option.Option<string>;
   }
 >()("@grace/server/config/ServerConfig") {}
 
@@ -79,6 +83,15 @@ const make = Effect.gen(function* () {
   const oidcScope = yield* Config.String("GRACE_OIDC_SCOPE").pipe(
     Config.withDefault("openid profile email groups_name"),
   );
+  const environmentName = yield* Config.String("GRACE_ENVIRONMENT_NAME").pipe(
+    Config.withDefault("Grace"),
+  );
+  const webOidcClientId = yield* Config.String("GRACE_WEB_OIDC_CLIENT_ID").pipe(Config.option);
+  const webOidcIssuerRaw = yield* Config.String("GRACE_WEB_OIDC_ISSUER").pipe(Config.option);
+  const webOidcIssuer = Option.orElse(webOidcIssuerRaw, () => oidcIssuer);
+  const webOidcRedirectUri = yield* Config.String("GRACE_WEB_OIDC_REDIRECT_URI").pipe(
+    Config.option,
+  );
 
   return ServerConfig.of({
     host,
@@ -105,6 +118,10 @@ const make = Effect.gen(function* () {
     oidcClientId,
     oidcRedirectUri,
     oidcScope,
+    environmentName,
+    webOidcClientId,
+    webOidcIssuer,
+    webOidcRedirectUri,
   });
 });
 

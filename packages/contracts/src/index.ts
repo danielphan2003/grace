@@ -221,6 +221,28 @@ export const HealthResponse = Schema.Struct({
 });
 export interface HealthResponse extends Schema.Schema.Type<typeof HealthResponse> {}
 
+export const EnvironmentFeatures = Schema.Struct({
+  streaming: Schema.Boolean,
+  transcode: Schema.Boolean,
+  liveSync: Schema.Boolean,
+  acquisition: Schema.Boolean,
+  sonicRadio: Schema.Boolean,
+  scan: Schema.Boolean,
+  openSubsonic: Schema.Boolean,
+});
+export interface EnvironmentFeatures extends Schema.Schema.Type<typeof EnvironmentFeatures> {}
+
+export const EnvironmentCapabilities = Schema.Struct({
+  environmentId: Schema.String,
+  name: Schema.String,
+  kind: Schema.Literals(["local", "remote"]),
+  version: Schema.String,
+  features: EnvironmentFeatures,
+});
+export interface EnvironmentCapabilities extends Schema.Schema.Type<
+  typeof EnvironmentCapabilities
+> {}
+
 export const TrackSearchResponse = Schema.Struct({
   query: Schema.String,
   tracks: Schema.Array(Track),
@@ -492,6 +514,8 @@ export const WsServerMessage = Schema.TaggedUnion({
     user: UserIdentity,
     syncCursor: SyncCursor,
     queue: PlaybackQueueState,
+    environmentId: Schema.optional(Schema.String),
+    capabilities: Schema.optional(EnvironmentCapabilities),
   },
   QueueUpdated: {
     queue: PlaybackQueueState,
@@ -527,6 +551,7 @@ export type WsClientMessage = typeof WsClientMessage.Type;
 
 export const decodeTrack = Schema.decodeUnknownEffect(Track);
 export const decodeHealthResponse = Schema.decodeUnknownEffect(HealthResponse);
+export const decodeEnvironmentCapabilities = Schema.decodeUnknownEffect(EnvironmentCapabilities);
 export const decodeLibraryStats = Schema.decodeUnknownEffect(LibraryStats);
 export const decodeLyricsDocument = Schema.decodeUnknownEffect(LyricsDocument);
 export const decodeMusicMemory = Schema.decodeUnknownEffect(MusicMemory);

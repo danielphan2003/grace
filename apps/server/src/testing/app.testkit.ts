@@ -31,6 +31,14 @@ export interface TestAppOptions {
   readonly subsonicServicePassword?: Option.Option<string> | undefined;
   readonly acquisitionUrl?: Option.Option<string> | undefined;
   readonly importUrl?: Option.Option<string> | undefined;
+  readonly environmentName?: string | undefined;
+  readonly oidcIssuer?: Option.Option<string> | undefined;
+  readonly oidcClientId?: Option.Option<string> | undefined;
+  readonly oidcRedirectUri?: string | undefined;
+  readonly oidcScope?: string | undefined;
+  readonly webOidcClientId?: Option.Option<string> | undefined;
+  readonly webOidcIssuer?: Option.Option<string> | undefined;
+  readonly webOidcRedirectUri?: Option.Option<string> | undefined;
 }
 
 const makeTestConfigLayer = (options: TestAppOptions = {}) =>
@@ -53,6 +61,16 @@ const makeTestConfigLayer = (options: TestAppOptions = {}) =>
     subsonicServicePassword: options.subsonicServicePassword ?? Option.none(),
     acquisitionUrl: options.acquisitionUrl ?? Option.none(),
     importUrl: options.importUrl ?? Option.none(),
+    ...(options.environmentName !== undefined ? { environmentName: options.environmentName } : {}),
+    ...(options.oidcIssuer !== undefined ? { oidcIssuer: options.oidcIssuer } : {}),
+    ...(options.oidcClientId !== undefined ? { oidcClientId: options.oidcClientId } : {}),
+    ...(options.oidcRedirectUri !== undefined ? { oidcRedirectUri: options.oidcRedirectUri } : {}),
+    ...(options.oidcScope !== undefined ? { oidcScope: options.oidcScope } : {}),
+    ...(options.webOidcClientId !== undefined ? { webOidcClientId: options.webOidcClientId } : {}),
+    ...(options.webOidcIssuer !== undefined ? { webOidcIssuer: options.webOidcIssuer } : {}),
+    ...(options.webOidcRedirectUri !== undefined
+      ? { webOidcRedirectUri: options.webOidcRedirectUri }
+      : {}),
   });
 
 const makeMemorySqliteLayer = () =>

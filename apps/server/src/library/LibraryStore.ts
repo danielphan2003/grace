@@ -36,6 +36,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -167,6 +168,7 @@ export interface BatchTrackUpsertItem {
 export class LibraryStore extends Context.Service<
   LibraryStore,
   {
+    readonly environmentId: string;
     readonly upsertTrack: (input: UpsertTrackInput) => Effect.Effect<SyncCursor, LibraryStoreError>;
     readonly upsertTrackBatch: (
       items: ReadonlyArray<BatchTrackUpsertItem>,
@@ -816,6 +818,21 @@ const make = Effect.gen(function* () {
     SET membership_revision = revision
     WHERE membership_revision = 0
   `;
+  const envMetaRows = yield* reader<{ readonly value: string }>`
+    SELECT value FROM server_meta WHERE key = 'environment_id'
+  `;
+  let environmentId = envMetaRows[0]?.value?.trim();
+  if (environmentId === undefined || environmentId.length === 0) {
+    const candidate = `env_${SecureRandom.uuidV4Unsafe()}`;
+    yield* writer`
+      INSERT OR IGNORE INTO server_meta (key, value)
+      VALUES ('environment_id', ${candidate})
+    `;
+    const confirmedEnvRows = yield* writer<{ readonly value: string }>`
+      SELECT value FROM server_meta WHERE key = 'environment_id'
+    `;
+    environmentId = confirmedEnvRows[0]?.value?.trim() || candidate;
+  }
   let cachedStats: LibraryStats | undefined = undefined;
   let statsGeneration = 0;
   let userMutationEpoch = 0;
@@ -3166,6 +3183,7 @@ const make = Effect.gen(function* () {
   }, storeError("LibraryStore.stats"));
 
   return LibraryStore.of({
+    environmentId,
     upsertTrack,
     upsertTrackBatch,
     searchTracks,

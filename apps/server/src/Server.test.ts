@@ -11,6 +11,7 @@ import {
   decodeDeviceCodeApproveResponse,
   decodeDeviceCodePollResponse,
   decodeDeviceCodeResponse,
+  decodeEnvironmentCapabilities,
   decodeHealthResponse,
   decodeLibraryStats,
   decodeListeningHistoryResponse,
@@ -2482,6 +2483,10 @@ describe("@grace/server", () => {
           if (hello._tag === "Hello") {
             expect(hello.queue.revision).toBe(1);
             expect(hello.queue.membershipRevision).toBe(1);
+            expect(hello.environmentId).toMatch(/^env_[0-9a-f-]+$/u);
+            expect(hello.capabilities?.environmentId).toBe(hello.environmentId);
+            expect(hello.capabilities?.kind).toBe("remote");
+            expect(hello.capabilities?.features.streaming).toBe(true);
           }
 
           const rawUpdated = JSON.parse(wsResults[1]!) as Record<string, unknown>;
@@ -3471,5 +3476,236 @@ describe("@grace/server", () => {
         ),
         Effect.provide(BunServices.layer),
       ),
+  );
+
+  it.effect(
+    "serves public /api/capabilities, web OIDC config, and /api/* CORS headers while persisting environment_id across restarts",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-env-caps-" });
+        const dbPath = path.join(dir, "grace.sqlite");
+
+        const buildFileServerLayer = (overrides?: {
+          readonly environmentName?: string;
+          readonly acquisitionUrl?: Option.Option<string>;
+          readonly audioMuseUrl?: Option.Option<string>;
+          readonly oidcIssuer?: Option.Option<string>;
+          readonly oidcClientId?: Option.Option<string>;
+          readonly webOidcClientId?: Option.Option<string>;
+          readonly webOidcIssuer?: Option.Option<string>;
+          readonly webOidcRedirectUri?: Option.Option<string>;
+        }) =>
+          Main.router.pipe(
+            Layer.provideMerge(
+              Sqlite.makeLayer(
+                { open: (options) => SqliteClient.make(options) },
+                { filename: dbPath, backgroundMaintenance: false },
+              ),
+            ),
+            Layer.provideMerge(Reactivity.layer),
+            Layer.provideMerge(
+              Layer.succeed(ServerConfig.ServerConfig, {
+                host: "127.0.0.1",
+                port: 0,
+                unixSocket: Option.none(),
+                dbPath,
+                musicDir: FIXTURES_TRACKS_DIR,
+                webDistDir: Option.none(),
+                version: "0.1.0",
+                trustProxyAuth: true,
+                adminGroups: ["admins"],
+                devUser: Option.none(),
+                scanOnStart: false,
+                scanIntervalSec: 0,
+                audioMuseUrl: overrides?.audioMuseUrl ?? Option.none(),
+                audioMuseApiToken: Option.none(),
+                subsonicServiceUser: Option.none(),
+                subsonicServicePassword: Option.none(),
+                acquisitionUrl: overrides?.acquisitionUrl ?? Option.none(),
+                importUrl: Option.none(),
+                environmentName: overrides?.environmentName ?? "Grace",
+                oidcIssuer: overrides?.oidcIssuer ?? Option.none(),
+                oidcClientId: overrides?.oidcClientId ?? Option.none(),
+                oidcRedirectUri: "grace://auth/callback",
+                oidcScope: "openid profile email groups_name",
+                webOidcClientId: overrides?.webOidcClientId ?? Option.none(),
+                webOidcIssuer: overrides?.webOidcIssuer ?? Option.none(),
+                webOidcRedirectUri: overrides?.webOidcRedirectUri ?? Option.none(),
+              }),
+            ),
+            Layer.provideMerge(Layer.merge(HttpServer.layerServices, BunServices.layer)),
+          );
+
+        // First boot: verify unauthenticated /api/capabilities, CORS preflight/response headers, and web OIDC config.
+        let firstEnvironmentId = "";
+        yield* Effect.acquireUseRelease(
+          Effect.sync(() =>
+            HttpRouter.toWebHandler(
+              buildFileServerLayer({
+                environmentName: "supercomputer",
+                acquisitionUrl: Option.some("http://acquisition:5031"),
+                audioMuseUrl: Option.none(),
+                oidcIssuer: Option.some("https://login.c-137.me/oauth2/openid/grace-mobile"),
+                oidcClientId: Option.some("grace-mobile"),
+                webOidcClientId: Option.some("grace-web"),
+                webOidcIssuer: Option.some("https://login.c-137.me/oauth2/openid/grace-web"),
+                webOidcRedirectUri: Option.some("https://grace.c-137.me/auth/callback"),
+              }),
+            ),
+          ),
+          (webHandler) =>
+            Effect.gen(function* () {
+              // Unauthenticated /api/capabilities works and has CORS headers.
+              const capsRes = yield* Effect.promise(() =>
+                webHandler.handler(new Request("http://grace.local/api/capabilities")),
+              );
+              expect(capsRes.status).toBe(200);
+              expect(capsRes.headers.get("access-control-allow-origin")).toBe("*");
+              expect(capsRes.headers.get("access-control-allow-methods")).toBe(
+                "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+              );
+              expect(capsRes.headers.get("access-control-allow-headers")).toBe(
+                "Authorization, Content-Type, Accept, Range",
+              );
+              expect(capsRes.headers.get("access-control-expose-headers")).toBe(
+                "Content-Range, Content-Length, Accept-Ranges, ETag",
+              );
+              expect(capsRes.headers.get("access-control-max-age")).toBe("86400");
+              expect(capsRes.headers.get("access-control-allow-credentials")).toBeNull();
+
+              const caps = yield* decodeEnvironmentCapabilities(
+                yield* Effect.promise(() => capsRes.json()),
+              );
+              expect(caps.environmentId).toMatch(/^env_[0-9a-f-]+$/u);
+              firstEnvironmentId = caps.environmentId;
+              expect(caps.name).toBe("supercomputer");
+              expect(caps.kind).toBe("remote");
+              expect(caps.version).toBe("0.1.0");
+              expect(caps.features).toEqual({
+                streaming: true,
+                transcode: true,
+                liveSync: true,
+                acquisition: true,
+                sonicRadio: false,
+                scan: true,
+                openSubsonic: true,
+              });
+
+              // OPTIONS /api/* preflight returns 204 with exact CORS headers and no credentials.
+              const preflightRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request("http://grace.local/api/tracks", {
+                    method: "OPTIONS",
+                    headers: {
+                      origin: "https://other.example",
+                      "access-control-request-method": "GET",
+                      "access-control-request-headers": "Authorization, Range",
+                    },
+                  }),
+                ),
+              );
+              expect(preflightRes.status).toBe(204);
+              expect(preflightRes.headers.get("access-control-allow-origin")).toBe("*");
+              expect(preflightRes.headers.get("access-control-allow-methods")).toBe(
+                "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+              );
+              expect(preflightRes.headers.get("access-control-allow-headers")).toBe(
+                "Authorization, Content-Type, Accept, Range",
+              );
+              expect(preflightRes.headers.get("access-control-expose-headers")).toBe(
+                "Content-Range, Content-Length, Accept-Ranges, ETag",
+              );
+              expect(preflightRes.headers.get("access-control-max-age")).toBe("86400");
+              expect(preflightRes.headers.get("access-control-allow-credentials")).toBeNull();
+
+              // Unauthenticated /api/me returns 401 JSON with CORS headers.
+              const unauthRes = yield* Effect.promise(() =>
+                webHandler.handler(new Request("http://grace.local/api/me")),
+              );
+              expect(unauthRes.status).toBe(401);
+              expect(unauthRes.headers.get("access-control-allow-origin")).toBe("*");
+              expect(unauthRes.headers.get("access-control-allow-credentials")).toBeNull();
+
+              // Non-/api/* routes (e.g. /rest/ping.view) do not receive /api/* CORS headers.
+              const restRes = yield* Effect.promise(() =>
+                webHandler.handler(new Request("http://grace.local/rest/ping.view?f=json")),
+              );
+              expect(restRes.headers.get("access-control-allow-origin")).toBeNull();
+
+              // /api/auth/oidc-config preserves mobile fields and includes web config.
+              const oidcRes = yield* Effect.promise(() =>
+                webHandler.handler(new Request("http://grace.local/api/auth/oidc-config")),
+              );
+              expect(oidcRes.status).toBe(200);
+              expect(oidcRes.headers.get("access-control-allow-origin")).toBe("*");
+              const oidcJson = yield* Effect.promise(() => oidcRes.json());
+              expect(oidcJson).toEqual({
+                enabled: true,
+                issuer: "https://login.c-137.me/oauth2/openid/grace-mobile",
+                clientId: "grace-mobile",
+                redirectUri: "grace://auth/callback",
+                scope: "openid profile email groups_name",
+                web: {
+                  issuer: "https://login.c-137.me/oauth2/openid/grace-web",
+                  clientId: "grace-web",
+                  redirectUri: "https://grace.c-137.me/auth/callback",
+                  scope: "openid profile email groups_name",
+                },
+              });
+            }),
+          (webHandler) => Effect.promise(() => webHandler.dispose()),
+        );
+
+        // Second boot against the same SQLite file: environmentId must persist; test webOidcIssuer fallback.
+        yield* Effect.acquireUseRelease(
+          Effect.sync(() =>
+            HttpRouter.toWebHandler(
+              buildFileServerLayer({
+                environmentName: "Grace",
+                acquisitionUrl: Option.none(),
+                audioMuseUrl: Option.some("http://audiomuse:8000"),
+                oidcIssuer: Option.some("https://login.c-137.me/oauth2/openid/grace-mobile"),
+                oidcClientId: Option.some("grace-mobile"),
+                webOidcClientId: Option.some("grace-web"),
+                webOidcIssuer: Option.none(),
+                webOidcRedirectUri: Option.none(),
+              }),
+            ),
+          ),
+          (webHandler) =>
+            Effect.gen(function* () {
+              const capsRes = yield* Effect.promise(() =>
+                webHandler.handler(new Request("http://grace.local/api/capabilities")),
+              );
+              expect(capsRes.status).toBe(200);
+              const caps = yield* decodeEnvironmentCapabilities(
+                yield* Effect.promise(() => capsRes.json()),
+              );
+              expect(caps.environmentId).toBe(firstEnvironmentId);
+              expect(caps.features.acquisition).toBe(false);
+              expect(caps.features.sonicRadio).toBe(true);
+
+              const oidcRes = yield* Effect.promise(() =>
+                webHandler.handler(new Request("http://grace.local/api/auth/oidc-config")),
+              );
+              expect(oidcRes.status).toBe(200);
+              const oidcJson = (yield* Effect.promise(() => oidcRes.json())) as {
+                readonly web?: {
+                  readonly issuer: string;
+                  readonly clientId: string;
+                  readonly redirectUri: string;
+                };
+              };
+              expect(oidcJson.web?.issuer).toBe(
+                "https://login.c-137.me/oauth2/openid/grace-mobile",
+              );
+              expect(oidcJson.web?.clientId).toBe("grace-web");
+              expect(oidcJson.web?.redirectUri).toBe("http://grace.local/auth/callback");
+            }),
+          (webHandler) => Effect.promise(() => webHandler.dispose()),
+        );
+      }).pipe(Effect.provide(BunServices.layer)),
   );
 });

@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 
 import {
   decodeDurableEvent,
+  decodeEnvironmentCapabilities,
   decodeHealthResponse,
   decodeLyricsDocument,
   decodeMutationEnvelope,
@@ -180,6 +181,68 @@ describe("@grace/contracts", () => {
       });
       if (queueEvent._tag === "QueueChanged") {
         expect(queueEvent.queue.revision).toBe(3);
+      }
+    }),
+  );
+
+  it.effect("decodes EnvironmentCapabilities and Hello frames with and without capabilities", () =>
+    Effect.gen(function* () {
+      const capabilities = yield* decodeEnvironmentCapabilities({
+        environmentId: "env_1234",
+        name: "supercomputer",
+        kind: "remote",
+        version: "0.1.0",
+        features: {
+          streaming: true,
+          transcode: true,
+          liveSync: true,
+          acquisition: true,
+          sonicRadio: false,
+          scan: true,
+          openSubsonic: true,
+        },
+      });
+      expect(capabilities.environmentId).toBe("env_1234");
+      expect(capabilities.kind).toBe("remote");
+      expect(capabilities.features.acquisition).toBe(true);
+      expect(capabilities.features.sonicRadio).toBe(false);
+
+      const baseHelloPayload = {
+        _tag: "Hello",
+        user: {
+          id: "usr_01",
+          username: "danie",
+          displayName: "Daniel",
+          role: "admin",
+        },
+        syncCursor: 4,
+        queue: {
+          userId: "usr_01",
+          trackIds: [],
+          currentIndex: -1,
+          positionMs: 0,
+          isPlaying: false,
+          revision: 1,
+          updatedAtMs: 1_796_880_000_000,
+        },
+      };
+
+      const legacyHello = yield* decodeWsServerMessage(baseHelloPayload);
+      expect(legacyHello._tag).toBe("Hello");
+      if (legacyHello._tag === "Hello") {
+        expect(legacyHello.environmentId).toBeUndefined();
+        expect(legacyHello.capabilities).toBeUndefined();
+      }
+
+      const fullHello = yield* decodeWsServerMessage({
+        ...baseHelloPayload,
+        environmentId: "env_1234",
+        capabilities,
+      });
+      expect(fullHello._tag).toBe("Hello");
+      if (fullHello._tag === "Hello") {
+        expect(fullHello.environmentId).toBe("env_1234");
+        expect(fullHello.capabilities?.name).toBe("supercomputer");
       }
     }),
   );

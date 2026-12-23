@@ -14,6 +14,7 @@ import {
   DeviceCodeApproveResponse,
   DeviceCodePollResponse,
   DeviceCodeResponse,
+  EnvironmentCapabilities,
   HealthResponse,
   LibraryStats,
   ListeningHistoryResponse,
@@ -33,10 +34,12 @@ import {
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
@@ -61,6 +64,19 @@ import * as SyncHub from "../sync/SyncHub.ts";
 import * as HttpConditional from "./HttpConditional.ts";
 
 const runtimeKind = (): "bun" | "node" => ("Bun" in globalThis ? "bun" : "node");
+
+const API_CORS_HEADERS: Readonly<Record<string, string>> = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+  "access-control-allow-headers": "Authorization, Content-Type, Accept, Range",
+  "access-control-expose-headers": "Content-Range, Content-Length, Accept-Ranges, ETag",
+  "access-control-max-age": "86400",
+};
+
+const isApiRequestPath = (rawUrl: string): boolean => {
+  const pathname = new URL(rawUrl, "http://grace.local").pathname;
+  return pathname === "/api" || pathname.startsWith("/api/");
+};
 
 const json = (body: unknown, status = 200) => HttpServerResponse.jsonUnsafe(body, { status });
 
@@ -203,6 +219,24 @@ const apiRoutes = Effect.gen(function* () {
   const path = yield* Path.Path;
   const acquisitionBaseUrl = Option.getOrUndefined(config.acquisitionUrl ?? Option.none());
   const importBaseUrl = Option.getOrUndefined(config.importUrl ?? Option.none());
+  const acquisitionEnabled = (acquisitionBaseUrl?.trim().length ?? 0) > 0;
+  const sonicRadioEnabled = (Option.getOrUndefined(config.audioMuseUrl)?.trim().length ?? 0) > 0;
+  const environmentName = (config.environmentName ?? "Grace").trim() || "Grace";
+  const serverCapabilities = EnvironmentCapabilities.make({
+    environmentId: store.environmentId,
+    name: environmentName,
+    kind: "remote",
+    version: config.version,
+    features: {
+      streaming: true,
+      transcode: true,
+      liveSync: true,
+      acquisition: acquisitionEnabled,
+      sonicRadio: sonicRadioEnabled,
+      scan: true,
+      openSubsonic: true,
+    },
+  });
 
   const acquisitionJson = Effect.fn("Routes.acquisitionJson")(function* (
     request: HttpServerRequest.HttpServerRequest,
@@ -1369,6 +1403,8 @@ const apiRoutes = Effect.gen(function* () {
             user,
             syncCursor,
             queue,
+            environmentId: store.environmentId,
+            capabilities: serverCapabilities,
           }),
         );
 
@@ -1895,23 +1931,51 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
-  const oidcConfig = Effect.sync(() => {
+  const capabilities = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    return yield* HttpConditional.jsonResponse(request, serverCapabilities);
+  });
+
+  const oidcConfig = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
     const issuer = Option.getOrUndefined(config.oidcIssuer ?? Option.none())?.trim();
     const clientId = Option.getOrUndefined(config.oidcClientId ?? Option.none())?.trim();
+    const scope = config.oidcScope ?? "openid profile email groups_name";
+    const webClientId = Option.getOrUndefined(config.webOidcClientId ?? Option.none())?.trim();
+    const webIssuer =
+      Option.getOrUndefined(config.webOidcIssuer ?? Option.none())?.trim() || issuer;
+    const webRedirectUri =
+      Option.getOrUndefined(config.webOidcRedirectUri ?? Option.none())?.trim() ||
+      `${resolveRequestOrigin(request)}/auth/callback`;
+    const web =
+      webClientId && webIssuer
+        ? {
+            issuer: webIssuer,
+            clientId: webClientId,
+            redirectUri: webRedirectUri,
+            scope,
+          }
+        : undefined;
+
     if (!issuer || !clientId) {
-      return json({ enabled: false });
+      return yield* HttpConditional.jsonResponse(
+        request,
+        web !== undefined ? { enabled: false, web } : { enabled: false },
+      );
     }
-    return json({
+    return yield* HttpConditional.jsonResponse(request, {
       enabled: true,
       issuer,
       clientId,
       redirectUri: config.oidcRedirectUri ?? "grace://auth/callback",
-      scope: config.oidcScope ?? "openid profile email groups_name",
+      scope,
+      ...(web !== undefined ? { web } : {}),
     });
   });
 
   const routes = [
     HttpRouter.route("GET", "/api/health", health),
+    HttpRouter.route("GET", "/api/capabilities", capabilities),
     HttpRouter.route("GET", "/api/me", me),
     HttpRouter.route("GET", "/api/auth/oidc-config", oidcConfig),
     HttpRouter.route("GET", "/api/auth/mobile-login", mobileLogin),
@@ -2127,4 +2191,24 @@ const apiRoutes = Effect.gen(function* () {
   return routes;
 });
 
-export const layer = HttpRouter.addAll(apiRoutes);
+const apiCorsMiddleware = HttpRouter.middleware(
+  (httpApp) =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      if (!isApiRequestPath(request.url)) {
+        return yield* httpApp;
+      }
+      if (request.method === "OPTIONS") {
+        return HttpServerResponse.empty({
+          status: 204,
+          headers: API_CORS_HEADERS,
+        });
+      }
+      return yield* HttpEffect.withPreResponseHandler(httpApp, (_req, response) =>
+        Effect.succeed(HttpServerResponse.setHeaders(response, API_CORS_HEADERS)),
+      );
+    }),
+  { global: true },
+);
+
+export const layer = Layer.mergeAll(HttpRouter.addAll(apiRoutes), apiCorsMiddleware);

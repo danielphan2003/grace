@@ -1,4 +1,5 @@
 import type {
+  EnvironmentCapabilities,
   LibraryStats,
   ListeningHistoryEntry,
   ListeningHistoryResponse,
@@ -10,7 +11,6 @@ import type {
   TrackId,
   WsServerMessage,
 } from "@grace/contracts";
-import type { EnvironmentCapabilities } from "./environments.ts";
 
 const AUDIO_CODECS = new Set(["flac", "opus", "aac", "mp3", "alac", "wav"]);
 

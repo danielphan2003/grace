@@ -1,29 +1,14 @@
+import type { EnvironmentCapabilities, EnvironmentFeatures } from "@grace/contracts";
 import type { GraceStorageHost } from "./host.ts";
 import { parseEnvironmentCapabilities } from "./parsers.ts";
+
+export type { EnvironmentCapabilities, EnvironmentFeatures };
 
 export type EnvironmentId = string;
 
 export const LOCAL_ENVIRONMENT_ID = "local" as const;
 
-export type EnvironmentKind = "local" | "remote";
-
-export interface EnvironmentFeatures {
-  readonly streaming: boolean;
-  readonly transcode: boolean;
-  readonly liveSync: boolean;
-  readonly acquisition: boolean;
-  readonly sonicRadio: boolean;
-  readonly scan: boolean;
-  readonly openSubsonic: boolean;
-}
-
-export interface EnvironmentCapabilities {
-  readonly environmentId: EnvironmentId;
-  readonly name: string;
-  readonly kind: EnvironmentKind;
-  readonly version: string;
-  readonly features: EnvironmentFeatures;
-}
+export type EnvironmentKind = EnvironmentCapabilities["kind"];
 
 export const LOCAL_ENVIRONMENT_CAPABILITIES: EnvironmentCapabilities = {
   environmentId: LOCAL_ENVIRONMENT_ID,

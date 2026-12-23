@@ -1,4 +1,4 @@
-const CACHE_NAME = "grace-shell-v7";
+const CACHE_NAME = "grace-shell-v8";
 const PIN_META_STORE = "grace-pins-meta-v1";
 const COVER_CACHE = "grace-covers-v1";
 const MAX_COVER_ENTRIES = 200;

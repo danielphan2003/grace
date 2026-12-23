@@ -325,6 +325,7 @@ function EnvironmentsSection({
   const folderInputRef = useRef<HTMLInputElement>(null);
 
   const pairingSession = state.pairingSession;
+  const autoProbedUrlRef = useRef<string | null>(null);
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- tick pairing countdown timer while a device pairing code is active
   useEffect(() => {
     if (pairingSession === null) return;
@@ -333,6 +334,26 @@ function EnvironmentsSection({
     }, 1_000);
     return () => window.clearInterval(timer);
   }, [pairingSession]);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- discover same-origin OIDC/capabilities once when opening Environments while unlinked
+  useEffect(() => {
+    if (!open || state.remoteStatus === "connected" || state.remoteStatus === "connecting") return;
+    const candidate = serverUrlInput.trim();
+    if (!candidate || autoProbedUrlRef.current === candidate) return;
+    autoProbedUrlRef.current = candidate;
+    let cancelled = false;
+    void player
+      .probeRemoteServer(candidate)
+      .then((result) => {
+        if (!cancelled && result.reachable) {
+          setProbe(result);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, state.remoteStatus, serverUrlInput]);
 
   const envValue =
     state.remoteStatus === "connected"

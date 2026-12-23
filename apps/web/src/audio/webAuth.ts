@@ -183,9 +183,11 @@ const parseServerCapabilities = (
   const features = isRecord(raw.features) ? raw.features : raw;
   const auth = isRecord(raw.auth) ? raw.auth : raw;
   return {
-    library: readBool(features.library) ?? readBool(raw.library) ?? true,
+    library:
+      readBool(features.streaming) ?? readBool(features.library) ?? readBool(raw.library) ?? true,
     scan: readBool(features.scan) ?? readBool(raw.scan) ?? readBool(raw.libraryScan) ?? true,
     onDemand:
+      readBool(features.acquisition) ??
       readBool(features.onDemand) ??
       readBool(raw.onDemand) ??
       readBool(features.discovery) ??
@@ -337,7 +339,36 @@ export const disconnectRemote = (): void => {
 };
 
 const parseOidcConfig = (raw: unknown): ServerOidcConfig => {
-  if (!isRecord(raw) || raw.enabled !== true) {
+  if (!isRecord(raw)) {
+    return { enabled: false };
+  }
+  const webBlock = isRecord(raw.web) ? raw.web : undefined;
+  if (webBlock !== undefined) {
+    const issuer = isNonEmptyString(webBlock.issuer)
+      ? webBlock.issuer.trim()
+      : isNonEmptyString(raw.issuer)
+        ? raw.issuer.trim()
+        : undefined;
+    const clientId = isNonEmptyString(webBlock.clientId) ? webBlock.clientId.trim() : undefined;
+    const redirectUri = isNonEmptyString(webBlock.redirectUri)
+      ? webBlock.redirectUri.trim()
+      : undefined;
+    const scope = isNonEmptyString(webBlock.scope)
+      ? webBlock.scope.trim()
+      : isNonEmptyString(raw.scope)
+        ? raw.scope.trim()
+        : undefined;
+    if (issuer && clientId) {
+      return {
+        enabled: true,
+        issuer,
+        clientId,
+        ...(redirectUri !== undefined ? { redirectUri } : {}),
+        ...(scope !== undefined ? { scope } : {}),
+      };
+    }
+  }
+  if (raw.enabled !== true) {
     return { enabled: false };
   }
   const issuer = isNonEmptyString(raw.issuer) ? raw.issuer.trim() : undefined;
@@ -352,6 +383,14 @@ const parseOidcConfig = (raw: unknown): ServerOidcConfig => {
       ? raw.redirectUri.trim()
       : undefined;
   const scope = isNonEmptyString(raw.scope) ? raw.scope.trim() : undefined;
+  // Do not treat a mobile-only OIDC payload (e.g. grace://auth/callback without a web block) as web OIDC.
+  if (
+    !isNonEmptyString(raw.webClientId) &&
+    redirectUri !== undefined &&
+    !/^https?:\/\//iu.test(redirectUri)
+  ) {
+    return { enabled: false };
+  }
   if (!issuer || !clientId) {
     return { enabled: false };
   }
@@ -504,7 +543,7 @@ export interface OidcCallbackResult {
 
 const cleanCallbackUrl = (): void => {
   if (typeof window !== "undefined" && typeof window.history?.replaceState === "function") {
-    window.history.replaceState(null, "", "/");
+    window.history.replaceState(window.history.state, "", "/");
   }
 };
 

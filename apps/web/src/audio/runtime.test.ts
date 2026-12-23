@@ -6974,4 +6974,74 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     expect(store.getSnapshot().tracks).toEqual([]);
     unsub();
   });
+
+  it("probeRemoteServer maps Grace server capabilities and prefers web OIDC config over mobile", async () => {
+    const store = new GracePlayerStore();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input === "https://grace.c-137.me/api/capabilities") {
+          return Response.json({
+            environmentId: "env_supercomputer",
+            name: "supercomputer",
+            kind: "remote",
+            version: "0.5.16",
+            features: {
+              streaming: true,
+              transcode: true,
+              liveSync: true,
+              acquisition: false,
+              sonicRadio: false,
+              scan: true,
+              openSubsonic: true,
+            },
+          });
+        }
+        if (input === "https://grace.c-137.me/api/auth/oidc-config") {
+          return Response.json({
+            enabled: true,
+            issuer: "https://login.c-137.me/oauth2/openid/grace-mobile",
+            clientId: "grace-mobile",
+            redirectUri: "grace://auth/callback",
+            scope: "openid profile email groups_name",
+            web: {
+              issuer: "https://login.c-137.me/oauth2/openid/grace-web",
+              clientId: "grace-web",
+              redirectUri: "https://grace.c-137.me/auth/callback",
+              scope: "openid profile email groups_name",
+            },
+          });
+        }
+        if (input === "https://mobile-only.example/api/capabilities") {
+          return new Response(null, { status: 404 });
+        }
+        if (input === "https://mobile-only.example/api/auth/oidc-config") {
+          return Response.json({
+            enabled: true,
+            issuer: "https://login.example/oauth2/openid/grace-mobile",
+            clientId: "grace-mobile",
+            redirectUri: "grace://auth/callback",
+            scope: "openid",
+          });
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+
+    const probed = await store.probeRemoteServer("https://grace.c-137.me/");
+    expect(probed.reachable).toBe(true);
+    expect(probed.environmentId).toBe("env_supercomputer");
+    expect(probed.name).toBe("supercomputer");
+    expect(probed.capabilities.onDemand).toBe(false);
+    expect(probed.capabilities.sonicRadio).toBe(false);
+    expect(probed.capabilities.scan).toBe(true);
+    expect(probed.oidc.enabled).toBe(true);
+    expect(probed.oidc.clientId).toBe("grace-web");
+    expect(probed.oidc.issuer).toBe("https://login.c-137.me/oauth2/openid/grace-web");
+    expect(probed.oidc.redirectUri).toBe("https://grace.c-137.me/auth/callback");
+
+    const mobileOnly = await store.probeRemoteServer("https://mobile-only.example");
+    expect(mobileOnly.reachable).toBe(true);
+    expect(mobileOnly.oidc.enabled).toBe(false);
+  });
 });

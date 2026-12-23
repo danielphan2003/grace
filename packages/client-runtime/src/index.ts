@@ -1,7 +1,5 @@
 export {
   GraceApiClient,
-  type OidcConfig,
-  type OidcWebConfig,
   type OnDemandMatchResponse,
   type OnDemandUpgradeJobResponse,
   type SaveOnDemandPayload,

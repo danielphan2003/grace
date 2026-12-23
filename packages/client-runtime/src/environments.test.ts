@@ -257,7 +257,7 @@ describe("@grace/client-runtime environments", () => {
       id: "env_2",
       name: "Studio",
       serverUrl: "https://studio.example.com",
-      authKind: "oidc",
+      authKind: "bearer",
       addedAtMs: FIXED_TS_MS + 1_000,
     };
 
@@ -269,7 +269,7 @@ describe("@grace/client-runtime environments", () => {
       id: "env_home_new",
       name: "Home Renamed",
       serverUrl: "https://grace.c-137.me/",
-      authKind: "oidc",
+      authKind: "bearer",
       token: "tok_2",
       addedAtMs: FIXED_TS_MS + 2_000,
     });
@@ -278,7 +278,7 @@ describe("@grace/client-runtime environments", () => {
       id: "env_home_new",
       name: "Home Renamed",
       serverUrl: "https://grace.c-137.me",
-      authKind: "oidc",
+      authKind: "bearer",
       token: "tok_2",
       addedAtMs: FIXED_TS_MS + 2_000,
     });
@@ -306,10 +306,8 @@ describe("@grace/client-runtime environments", () => {
       id: "env_1",
       name: "Home",
       serverUrl: "https://grace.c-137.me",
-      authKind: "oidc",
-      token: "access_tok",
-      refreshToken: "refresh_tok",
-      tokenExpiresAtMs: FIXED_TS_MS + 60_000,
+      authKind: "bearer",
+      token: "grc_access_tok",
       lastCapabilities: caps,
       addedAtMs: FIXED_TS_MS,
     };
@@ -365,7 +363,7 @@ describe("@grace/client-runtime environments", () => {
     expect(readLinkedEnvironments(brokenJsonStorage)).toEqual([]);
   });
 
-  it("fetches capabilities and oidc config (with and without web block) via GraceApiClient", async () => {
+  it("fetches capabilities via GraceApiClient", async () => {
     const calls: Array<{ readonly url: string; readonly init: GraceHttpRequestInit | undefined }> =
       [];
     const caps = makeCapabilities();
@@ -387,59 +385,7 @@ describe("@grace/client-runtime environments", () => {
     expect(calls[0]?.init?.headers?.Authorization).toBe("Bearer secret-tok");
     expect(calls[0]?.init?.signal).toBe(signal);
 
-    nextPayload = { enabled: false };
-    expect(await api.getOidcConfig()).toEqual({ enabled: false });
-    expect(calls[1]?.url).toBe("https://grace.c-137.me/api/auth/oidc-config");
-
-    nextPayload = {
-      enabled: true,
-      issuer: "https://id.c-137.me",
-      clientId: "grace-mobile",
-      redirectUri: "grace://auth/callback",
-      scope: "openid profile email",
-      web: {
-        issuer: "https://id.c-137.me",
-        clientId: "grace-web",
-        redirectUri: "https://grace.c-137.me/auth/callback",
-        scope: "openid profile email groups_name",
-      },
-    };
-    const oidcWithWeb = await api.getOidcConfig();
-    expect(oidcWithWeb).toEqual({
-      enabled: true,
-      issuer: "https://id.c-137.me",
-      clientId: "grace-mobile",
-      redirectUri: "grace://auth/callback",
-      scope: "openid profile email",
-      web: {
-        issuer: "https://id.c-137.me",
-        clientId: "grace-web",
-        redirectUri: "https://grace.c-137.me/auth/callback",
-        scope: "openid profile email groups_name",
-      },
-    });
-
-    nextPayload = {
-      enabled: true,
-      issuer: "https://id.c-137.me",
-      clientId: "grace-mobile",
-      redirectUri: "grace://auth/callback",
-      scope: "openid profile",
-      web: { issuer: "https://id.c-137.me" },
-    };
-    const oidcMalformedWeb = await api.getOidcConfig("https://other.c-137.me///", signal);
-    expect(calls[3]?.url).toBe("https://other.c-137.me/api/auth/oidc-config");
-    expect(calls[3]?.init?.signal).toBe(signal);
-    expect(oidcMalformedWeb).toEqual({
-      enabled: true,
-      issuer: "https://id.c-137.me",
-      clientId: "grace-mobile",
-      redirectUri: "grace://auth/callback",
-      scope: "openid profile",
-    });
-
     nextPayload = { invalid: true };
     await expect(api.getCapabilities()).rejects.toThrow("Invalid capabilities payload");
-    await expect(api.getOidcConfig()).rejects.toThrow("Invalid OIDC config response");
   });
 });

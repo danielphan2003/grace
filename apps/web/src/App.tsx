@@ -2,7 +2,7 @@ import type { Track, TrackId } from "@grace/contracts";
 import { Check, X } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player } from "./audio/GracePlayerStore.ts";
-import { completeOidcCallbackIfPresent } from "./audio/webAuth.ts";
+import { completePairHashIfPresent } from "./audio/webAuth.ts";
 import { scheduleOnDemandSearch } from "./components/ExternalDiscovery.tsx";
 import { Library, filters, sorts, type Filter, type Sort } from "./components/Library.tsx";
 import { Listen, type Layer } from "./components/Listen.tsx";
@@ -139,14 +139,14 @@ export function App() {
     );
   const song = (item: Track, anchor: MenuAnchor, selectable = false) =>
     setPanel({ kind: "song", track: item, anchor, selectable });
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronize layers with the browser's Back and Forward history and complete OIDC PKCE callbacks
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronize layers with the browser's Back and Forward history and redeem #pair=... links
   useEffect(() => {
     const initial = initialNav();
     history.replaceState(initial, "");
     syncNavigationSideEffects(initial);
-    void completeOidcCallbackIfPresent().then((res) => {
+    void completePairHashIfPresent().then((res) => {
       if (res.handled && res.ok && res.connection) {
-        player.applyCompletedOidcConnection(res.connection);
+        player.applyCompletedPairConnection(res.connection);
       } else if (res.handled && !res.ok && res.error) {
         player.reportStatusMessage(res.error);
       }

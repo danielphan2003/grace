@@ -26,7 +26,7 @@ export const LOCAL_ENVIRONMENT_CAPABILITIES: EnvironmentCapabilities = {
   },
 };
 
-export type EnvironmentAuthKind = "bearer" | "oidc";
+export type EnvironmentAuthKind = "bearer";
 
 export type EnvironmentConnectionStatus =
   | "local"
@@ -42,8 +42,6 @@ export interface LinkedEnvironmentConfig {
   readonly serverUrl: string;
   readonly authKind: EnvironmentAuthKind;
   readonly token?: string;
-  readonly refreshToken?: string;
-  readonly tokenExpiresAtMs?: number;
   readonly lastCapabilities?: EnvironmentCapabilities;
   readonly addedAtMs: number;
 }
@@ -132,8 +130,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0;
 
-const isEnvironmentAuthKind = (value: unknown): value is EnvironmentAuthKind =>
-  value === "bearer" || value === "oidc";
+const isEnvironmentAuthKind = (value: unknown): value is EnvironmentAuthKind => value === "bearer";
 
 export function readLinkedEnvironments(
   storage: GraceStorageHost,
@@ -184,12 +181,6 @@ export function readLinkedEnvironments(
       serverUrl,
       authKind: entry.authKind,
       ...(isNonEmptyString(entry.token) ? { token: entry.token } : {}),
-      ...(isNonEmptyString(entry.refreshToken) ? { refreshToken: entry.refreshToken } : {}),
-      ...(typeof entry.tokenExpiresAtMs === "number" &&
-      Number.isFinite(entry.tokenExpiresAtMs) &&
-      entry.tokenExpiresAtMs >= 0
-        ? { tokenExpiresAtMs: entry.tokenExpiresAtMs }
-        : {}),
       ...(lastCapabilities !== undefined ? { lastCapabilities } : {}),
       addedAtMs: entry.addedAtMs,
     });

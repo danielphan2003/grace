@@ -38,6 +38,7 @@ import {
 } from "./LocalLibrary.ts";
 import {
   connectWithBearerToken,
+  connectWithPairCode as exchangePairCode,
   DEFAULT_REMOTE_CAPABILITIES,
   disconnectRemote as clearRemoteConnection,
   getRemoteConnection,
@@ -47,7 +48,6 @@ import {
   probeServer,
   requestPairingCode,
   resolveRemoteApiUrl,
-  startOidcSignIn as beginOidcSignIn,
   type RemoteEnvCapabilities,
   type RemoteEnvConnection,
   type ServerProbeResult,
@@ -3496,11 +3496,12 @@ export class GracePlayerStore {
     return probeServer(rawServerUrl);
   }
 
-  async startOidcSignIn(rawServerUrl?: string): Promise<string> {
-    return beginOidcSignIn(rawServerUrl);
+  async connectWithPairCode(rawServerUrl: string | undefined, code: string): Promise<void> {
+    const conn = await exchangePairCode(rawServerUrl, code);
+    this.handleRemoteConnected(conn);
   }
 
-  applyCompletedOidcConnection(connection: RemoteEnvConnection): void {
+  applyCompletedPairConnection(connection: RemoteEnvConnection): void {
     this.handleRemoteConnected(connection);
   }
 

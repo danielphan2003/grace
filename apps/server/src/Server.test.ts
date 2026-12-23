@@ -52,6 +52,7 @@ import * as HttpServer from "effect/http/HttpServer";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as AuthService from "./auth/AuthService.ts";
+import * as Cli from "./cli.ts";
 import * as ServerConfig from "./config/ServerConfig.ts";
 import * as AudioMuseClient from "./library/AudioMuseClient.ts";
 import * as CoverVariants from "./library/CoverVariants.ts";
@@ -3478,8 +3479,8 @@ describe("@grace/server", () => {
       ),
   );
 
-  it.effect(
-    "serves public /api/capabilities, web OIDC config, and /api/* CORS headers while persisting environment_id across restarts",
+  it.live(
+    "serves public /api/capabilities, /api/* CORS headers, and CLI pairing bootstrap while persisting environment_id across restarts",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -3491,11 +3492,7 @@ describe("@grace/server", () => {
           readonly environmentName?: string;
           readonly acquisitionUrl?: Option.Option<string>;
           readonly audioMuseUrl?: Option.Option<string>;
-          readonly oidcIssuer?: Option.Option<string>;
-          readonly oidcClientId?: Option.Option<string>;
-          readonly webOidcClientId?: Option.Option<string>;
-          readonly webOidcIssuer?: Option.Option<string>;
-          readonly webOidcRedirectUri?: Option.Option<string>;
+          readonly publicOrigin?: Option.Option<string>;
         }) =>
           Main.router.pipe(
             Layer.provideMerge(
@@ -3514,7 +3511,7 @@ describe("@grace/server", () => {
                 musicDir: FIXTURES_TRACKS_DIR,
                 webDistDir: Option.none(),
                 version: "0.1.0",
-                trustProxyAuth: true,
+                trustProxyAuth: false,
                 adminGroups: ["admins"],
                 devUser: Option.none(),
                 scanOnStart: false,
@@ -3526,19 +3523,13 @@ describe("@grace/server", () => {
                 acquisitionUrl: overrides?.acquisitionUrl ?? Option.none(),
                 importUrl: Option.none(),
                 environmentName: overrides?.environmentName ?? "Grace",
-                oidcIssuer: overrides?.oidcIssuer ?? Option.none(),
-                oidcClientId: overrides?.oidcClientId ?? Option.none(),
-                oidcRedirectUri: "grace://auth/callback",
-                oidcScope: "openid profile email groups_name",
-                webOidcClientId: overrides?.webOidcClientId ?? Option.none(),
-                webOidcIssuer: overrides?.webOidcIssuer ?? Option.none(),
-                webOidcRedirectUri: overrides?.webOidcRedirectUri ?? Option.none(),
+                publicOrigin: overrides?.publicOrigin ?? Option.none(),
               }),
             ),
             Layer.provideMerge(Layer.merge(HttpServer.layerServices, BunServices.layer)),
           );
 
-        // First boot: verify unauthenticated /api/capabilities, CORS preflight/response headers, and web OIDC config.
+        // First boot: verify unauthenticated /api/capabilities, CORS preflight/response headers, and CLI bootstrap pairing.
         let firstEnvironmentId = "";
         yield* Effect.acquireUseRelease(
           Effect.sync(() =>
@@ -3547,11 +3538,7 @@ describe("@grace/server", () => {
                 environmentName: "supercomputer",
                 acquisitionUrl: Option.some("http://acquisition:5031"),
                 audioMuseUrl: Option.none(),
-                oidcIssuer: Option.some("https://login.c-137.me/oauth2/openid/grace-mobile"),
-                oidcClientId: Option.some("grace-mobile"),
-                webOidcClientId: Option.some("grace-web"),
-                webOidcIssuer: Option.some("https://login.c-137.me/oauth2/openid/grace-web"),
-                webOidcRedirectUri: Option.some("https://grace.c-137.me/auth/callback"),
+                publicOrigin: Option.some("https://grace.c-137.me"),
               }),
             ),
           ),
@@ -3634,31 +3621,117 @@ describe("@grace/server", () => {
               );
               expect(restRes.headers.get("access-control-allow-origin")).toBeNull();
 
-              // /api/auth/oidc-config preserves mobile fields and includes web config.
-              const oidcRes = yield* Effect.promise(() =>
-                webHandler.handler(new Request("http://grace.local/api/auth/oidc-config")),
+              // CLI bootstrap against the same SQLite DB: pair, approve, and token create.
+              const cliLayer = AuthService.layer.pipe(
+                Layer.provideMerge(LibraryStore.layer),
+                Layer.provideMerge(
+                  Sqlite.makeLayer(
+                    { open: (options) => SqliteClient.make(options) },
+                    { filename: dbPath, backgroundMaintenance: false },
+                  ),
+                ),
+                Layer.provideMerge(Reactivity.layer),
+                Layer.provideMerge(
+                  Layer.succeed(ServerConfig.ServerConfig, {
+                    host: "127.0.0.1",
+                    port: 0,
+                    unixSocket: Option.none(),
+                    dbPath,
+                    musicDir: FIXTURES_TRACKS_DIR,
+                    webDistDir: Option.none(),
+                    version: "0.1.0",
+                    trustProxyAuth: false,
+                    adminGroups: ["admins"],
+                    devUser: Option.none(),
+                    scanOnStart: false,
+                    scanIntervalSec: 0,
+                    audioMuseUrl: Option.none(),
+                    audioMuseApiToken: Option.none(),
+                    subsonicServiceUser: Option.none(),
+                    subsonicServicePassword: Option.none(),
+                    environmentName: "supercomputer",
+                    publicOrigin: Option.some("https://grace.c-137.me"),
+                  }),
+                ),
+                Layer.provideMerge(BunServices.layer),
               );
-              expect(oidcRes.status).toBe(200);
-              expect(oidcRes.headers.get("access-control-allow-origin")).toBe("*");
-              const oidcJson = yield* Effect.promise(() => oidcRes.json());
-              expect(oidcJson).toEqual({
-                enabled: true,
-                issuer: "https://login.c-137.me/oauth2/openid/grace-mobile",
-                clientId: "grace-mobile",
-                redirectUri: "grace://auth/callback",
-                scope: "openid profile email groups_name",
-                web: {
-                  issuer: "https://login.c-137.me/oauth2/openid/grace-web",
-                  clientId: "grace-web",
-                  redirectUri: "https://grace.c-137.me/auth/callback",
-                  scope: "openid profile email groups_name",
-                },
-              });
+
+              // 1) `grace-server pair` issues a 6-char code redeemable via /api/auth/mobile-exchange.
+              const pairCmd = Cli.parseCliArgs(["pair", "--user", "danie", "--role", "admin"]);
+              expect(pairCmd._tag).toBe("Pair");
+              if (pairCmd._tag !== "Pair") throw new Error("Expected Pair command");
+              const pairRes = yield* Cli.runCliCommand(pairCmd).pipe(Effect.provide(cliLayer));
+              expect(pairRes.output).toContain(`https://grace.c-137.me/#pair=${pairRes.code}`);
+              const exchangedRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request("http://grace.local/api/auth/mobile-exchange", {
+                    method: "POST",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ code: pairRes.code, label: "CLI Web" }),
+                  }),
+                ),
+              );
+              expect(exchangedRes.status).toBe(200);
+              const exchangedBody = (yield* Effect.promise(() => exchangedRes.json())) as {
+                readonly token: string;
+              };
+              expect(exchangedBody.token.startsWith("grc_")).toBe(true);
+
+              // 2) `grace-server approve <CODE>` approves a pending device-code challenge.
+              const challengeRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request("http://grace.local/api/auth/device-code", {
+                    method: "POST",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ label: "New Browser" }),
+                  }),
+                ),
+              );
+              const challenge = yield* decodeDeviceCodeResponse(
+                yield* Effect.promise(() => challengeRes.json()),
+              );
+              const approveCmd = Cli.parseCliArgs(["approve", challenge.code, "--user", "danie"]);
+              if (approveCmd._tag !== "Approve") throw new Error("Expected Approve command");
+              yield* Cli.runCliCommand(approveCmd).pipe(Effect.provide(cliLayer));
+              const pollRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request("http://grace.local/api/auth/device-code/poll", {
+                    method: "POST",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ secret: challenge.secret }),
+                  }),
+                ),
+              );
+              expect(pollRes.status).toBe(200);
+              const pollBody = yield* decodeDeviceCodePollResponse(
+                yield* Effect.promise(() => pollRes.json()),
+              );
+              expect(pollBody.status).toBe("approved");
+
+              // 3) `grace-server token create` mints a working grc_* Bearer token.
+              const tokenCmd = Cli.parseCliArgs([
+                "token",
+                "create",
+                "--user",
+                "danie",
+                "--label",
+                "Direct CLI",
+              ]);
+              if (tokenCmd._tag !== "TokenCreate") throw new Error("Expected TokenCreate command");
+              const tokenRes = yield* Cli.runCliCommand(tokenCmd).pipe(Effect.provide(cliLayer));
+              const meRes = yield* Effect.promise(() =>
+                webHandler.handler(
+                  new Request("http://grace.local/api/me", {
+                    headers: { Authorization: `Bearer ${tokenRes.token}` },
+                  }),
+                ),
+              );
+              expect(meRes.status).toBe(200);
             }),
           (webHandler) => Effect.promise(() => webHandler.dispose()),
         );
 
-        // Second boot against the same SQLite file: environmentId must persist; test webOidcIssuer fallback.
+        // Second boot against the same SQLite file: environmentId must persist across restarts.
         yield* Effect.acquireUseRelease(
           Effect.sync(() =>
             HttpRouter.toWebHandler(
@@ -3666,11 +3739,6 @@ describe("@grace/server", () => {
                 environmentName: "Grace",
                 acquisitionUrl: Option.none(),
                 audioMuseUrl: Option.some("http://audiomuse:8000"),
-                oidcIssuer: Option.some("https://login.c-137.me/oauth2/openid/grace-mobile"),
-                oidcClientId: Option.some("grace-mobile"),
-                webOidcClientId: Option.some("grace-web"),
-                webOidcIssuer: Option.none(),
-                webOidcRedirectUri: Option.none(),
               }),
             ),
           ),
@@ -3686,23 +3754,6 @@ describe("@grace/server", () => {
               expect(caps.environmentId).toBe(firstEnvironmentId);
               expect(caps.features.acquisition).toBe(false);
               expect(caps.features.sonicRadio).toBe(true);
-
-              const oidcRes = yield* Effect.promise(() =>
-                webHandler.handler(new Request("http://grace.local/api/auth/oidc-config")),
-              );
-              expect(oidcRes.status).toBe(200);
-              const oidcJson = (yield* Effect.promise(() => oidcRes.json())) as {
-                readonly web?: {
-                  readonly issuer: string;
-                  readonly clientId: string;
-                  readonly redirectUri: string;
-                };
-              };
-              expect(oidcJson.web?.issuer).toBe(
-                "https://login.c-137.me/oauth2/openid/grace-mobile",
-              );
-              expect(oidcJson.web?.clientId).toBe("grace-web");
-              expect(oidcJson.web?.redirectUri).toBe("http://grace.local/auth/callback");
             }),
           (webHandler) => Effect.promise(() => webHandler.dispose()),
         );

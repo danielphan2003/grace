@@ -316,9 +316,10 @@ function EnvironmentsSection({
     return "";
   });
   const [tokenInput, setTokenInput] = useState("");
-  const [showTokenForm, setShowTokenForm] = useState(false);
+  const [codeInput, setCodeInput] = useState("");
+  const [connectForm, setConnectForm] = useState<null | "code" | "token">(null);
   const [probe, setProbe] = useState<ServerProbeResult | null>(null);
-  const [busyAction, setBusyAction] = useState<null | "probe" | "oidc" | "pair" | "token">(null);
+  const [busyAction, setBusyAction] = useState<null | "probe" | "pair" | "code" | "token">(null);
   const [envError, setEnvError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -335,7 +336,7 @@ function EnvironmentsSection({
     return () => window.clearInterval(timer);
   }, [pairingSession]);
 
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- discover same-origin OIDC/capabilities once when opening Environments while unlinked
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- discover server name and capabilities once when opening Environments while unlinked
   useEffect(() => {
     if (!open || state.remoteStatus === "connected" || state.remoteStatus === "connecting") return;
     const candidate = serverUrlInput.trim();
@@ -382,17 +383,6 @@ function EnvironmentsSection({
     }
   };
 
-  const handleOidc = async () => {
-    setBusyAction("oidc");
-    setEnvError(null);
-    try {
-      await player.startOidcSignIn(serverUrlInput);
-    } catch (err) {
-      setEnvError(err instanceof Error ? err.message : "OIDC sign-in failed.");
-      setBusyAction(null);
-    }
-  };
-
   const handlePairCode = async () => {
     setBusyAction("pair");
     setEnvError(null);
@@ -406,6 +396,21 @@ function EnvironmentsSection({
     }
   };
 
+  const handleCodeConnect = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setBusyAction("code");
+    setEnvError(null);
+    try {
+      await player.connectWithPairCode(serverUrlInput, codeInput);
+      setCodeInput("");
+      setConnectForm(null);
+    } catch (err) {
+      setEnvError(err instanceof Error ? err.message : "Invalid or expired pairing code.");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleTokenConnect = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setBusyAction("token");
@@ -413,7 +418,7 @@ function EnvironmentsSection({
     try {
       await player.connectWithToken(serverUrlInput, tokenInput);
       setTokenInput("");
-      setShowTokenForm(false);
+      setConnectForm(null);
     } catch (err) {
       setEnvError(err instanceof Error ? err.message : "Token rejected.");
     } finally {
@@ -554,15 +559,15 @@ function EnvironmentsSection({
                 </div>
 
                 {probe && probe.reachable && (
-                  <small className="setting-hint">
-                    {probe.name}
-                    {probe.oidc.enabled ? " · OIDC sign-in available" : ""}
-                  </small>
+                  <small className="setting-hint">Server ready: {probe.name}</small>
                 )}
 
                 {pairingSession !== null ? (
                   <div className="env-pairing-box">
-                    <small>Approve this code on an existing Grace device:</small>
+                    <small>
+                      Approve this code on an existing Grace device or via{" "}
+                      <code>grace-server approve</code>:
+                    </small>
                     <strong className="pair-code-inline" dir="ltr">
                       {pairingSession.code}
                     </strong>
@@ -575,15 +580,6 @@ function EnvironmentsSection({
                   </div>
                 ) : (
                   <div className="choices">
-                    {probe?.oidc.enabled && (
-                      <button
-                        type="button"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleOidc()}
-                      >
-                        {busyAction === "oidc" ? "Redirecting…" : "Sign in with OIDC"}
-                      </button>
-                    )}
                     <button
                       type="button"
                       disabled={busyAction !== null}
@@ -594,9 +590,19 @@ function EnvironmentsSection({
                     </button>
                     <button
                       type="button"
-                      aria-pressed={showTokenForm}
+                      aria-pressed={connectForm === "code"}
                       onClick={() => {
-                        setShowTokenForm(!showTokenForm);
+                        setConnectForm(connectForm === "code" ? null : "code");
+                        setEnvError(null);
+                      }}
+                    >
+                      Enter code
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={connectForm === "token"}
+                      onClick={() => {
+                        setConnectForm(connectForm === "token" ? null : "token");
                         setEnvError(null);
                       }}
                     >
@@ -606,7 +612,26 @@ function EnvironmentsSection({
                   </div>
                 )}
 
-                {showTokenForm && pairingSession === null && (
+                {connectForm === "code" && pairingSession === null && (
+                  <form className="env-token-form" onSubmit={(e) => void handleCodeConnect(e)}>
+                    <input
+                      type="text"
+                      aria-label="Pairing code"
+                      placeholder="Enter pairing code (e.g. ABC-DEF)"
+                      value={codeInput}
+                      onChange={(e) => setCodeInput(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="button glass primary"
+                      disabled={busyAction !== null || !codeInput.trim()}
+                    >
+                      {busyAction === "code" ? "Pairing…" : "Pair"}
+                    </button>
+                  </form>
+                )}
+
+                {connectForm === "token" && pairingSession === null && (
                   <form className="env-token-form" onSubmit={(e) => void handleTokenConnect(e)}>
                     <input
                       type="password"

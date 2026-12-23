@@ -45,22 +45,6 @@ import {
   parseTrack,
 } from "./parsers.ts";
 
-export interface OidcWebConfig {
-  readonly issuer: string;
-  readonly clientId: string;
-  readonly redirectUri: string;
-  readonly scope: string;
-}
-
-export interface OidcConfig {
-  readonly enabled: boolean;
-  readonly issuer?: string;
-  readonly clientId?: string;
-  readonly redirectUri?: string;
-  readonly scope?: string;
-  readonly web?: OidcWebConfig;
-}
-
 export interface OnDemandMatchResponse {
   readonly best: OnDemandYoutubeCandidate | null;
   readonly candidates: ReadonlyArray<OnDemandYoutubeCandidate>;
@@ -464,52 +448,6 @@ export class GraceApiClient {
     return parseEnvironmentCapabilities(
       await this.requestJson("/api/capabilities", signal ? { signal } : undefined),
     );
-  }
-
-  async getOidcConfig(signal?: GraceAbortSignal): Promise<OidcConfig>;
-  async getOidcConfig(serverUrl: string, signal?: GraceAbortSignal): Promise<OidcConfig>;
-  async getOidcConfig(
-    serverUrlOrSignal?: string | GraceAbortSignal,
-    maybeSignal?: GraceAbortSignal,
-  ): Promise<OidcConfig> {
-    let raw: unknown;
-    if (typeof serverUrlOrSignal === "string") {
-      const clean = trimTrailingSlashes(serverUrlOrSignal);
-      const res = await this.host.fetch(
-        `${clean}/api/auth/oidc-config`,
-        maybeSignal ? { signal: maybeSignal } : undefined,
-      );
-      raw = await parseJsonBody(res, "OIDC config fetch failed");
-    } else {
-      raw = await this.requestJson(
-        "/api/auth/oidc-config",
-        serverUrlOrSignal ? { signal: serverUrlOrSignal } : undefined,
-      );
-    }
-    if (!isRecord(raw) || typeof raw.enabled !== "boolean") {
-      throw new Error("Invalid OIDC config response");
-    }
-    const web =
-      isRecord(raw.web) &&
-      isNonEmptyString(raw.web.issuer) &&
-      isNonEmptyString(raw.web.clientId) &&
-      isNonEmptyString(raw.web.redirectUri) &&
-      isNonEmptyString(raw.web.scope)
-        ? {
-            issuer: raw.web.issuer,
-            clientId: raw.web.clientId,
-            redirectUri: raw.web.redirectUri,
-            scope: raw.web.scope,
-          }
-        : undefined;
-    return {
-      enabled: raw.enabled,
-      ...(isNonEmptyString(raw.issuer) ? { issuer: raw.issuer } : {}),
-      ...(isNonEmptyString(raw.clientId) ? { clientId: raw.clientId } : {}),
-      ...(isNonEmptyString(raw.redirectUri) ? { redirectUri: raw.redirectUri } : {}),
-      ...(isNonEmptyString(raw.scope) ? { scope: raw.scope } : {}),
-      ...(web !== undefined ? { web } : {}),
-    };
   }
 
   async getStats(): Promise<LibraryStats> {

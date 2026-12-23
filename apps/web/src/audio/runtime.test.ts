@@ -6763,9 +6763,6 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
             stats: true,
           });
         }
-        if (url === "https://home.example.com/api/auth/oidc-config") {
-          return Response.json({ enabled: false });
-        }
         if (url === "https://home.example.com/api/auth/ws-ticket") {
           authHeadersSeen.push(headers.get("Authorization"));
           return Response.json({ ticket: "ticket_123" });
@@ -6975,11 +6972,12 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     unsub();
   });
 
-  it("probeRemoteServer maps Grace server capabilities and prefers web OIDC config over mobile", async () => {
+  it("probeRemoteServer maps Grace server capabilities and connectWithPairCode exchanges code for grc_* token", async () => {
+    setupRound8Env();
     const store = new GracePlayerStore();
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: string) => {
+      vi.fn(async (input: string, init?: RequestInit) => {
         if (input === "https://grace.c-137.me/api/capabilities") {
           return Response.json({
             environmentId: "env_supercomputer",
@@ -6997,32 +6995,37 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
             },
           });
         }
-        if (input === "https://grace.c-137.me/api/auth/oidc-config") {
+        if (input === "https://grace.c-137.me/api/auth/mobile-exchange") {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as { code?: string };
+          if (parsed.code === "ABC-DEF") {
+            return Response.json({ token: "grc_exchanged_token_123" });
+          }
+          return Response.json({ error: "invalid" }, { status: 401 });
+        }
+        if (input === "https://grace.c-137.me/api/auth/ws-ticket") {
+          return Response.json({ ticket: "ticket_abc" });
+        }
+        if (input === "https://grace.c-137.me/api/stats") {
           return Response.json({
-            enabled: true,
-            issuer: "https://login.c-137.me/oauth2/openid/grace-mobile",
-            clientId: "grace-mobile",
-            redirectUri: "grace://auth/callback",
-            scope: "openid profile email groups_name",
-            web: {
-              issuer: "https://login.c-137.me/oauth2/openid/grace-web",
-              clientId: "grace-web",
-              redirectUri: "https://grace.c-137.me/auth/callback",
-              scope: "openid profile email groups_name",
-            },
+            trackCount: 0,
+            albumCount: 0,
+            artistCount: 0,
+            memoryCount: 0,
+            syncCursor: 0,
           });
         }
-        if (input === "https://mobile-only.example/api/capabilities") {
-          return new Response(null, { status: 404 });
-        }
-        if (input === "https://mobile-only.example/api/auth/oidc-config") {
+        if (input.startsWith("https://grace.c-137.me/api/sync")) {
           return Response.json({
-            enabled: true,
-            issuer: "https://login.example/oauth2/openid/grace-mobile",
-            clientId: "grace-mobile",
-            redirectUri: "grace://auth/callback",
-            scope: "openid",
+            fromCursor: 0,
+            cursor: 0,
+            serverMaxCursor: 0,
+            hasMore: false,
+            upsertedTracks: [],
+            removedTrackIds: [],
           });
+        }
+        if (input === "https://grace.c-137.me/api/memories") {
+          return Response.json({ memories: [] });
         }
         return new Response(null, { status: 404 });
       }),
@@ -7035,13 +7038,12 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     expect(probed.capabilities.onDemand).toBe(false);
     expect(probed.capabilities.sonicRadio).toBe(false);
     expect(probed.capabilities.scan).toBe(true);
-    expect(probed.oidc.enabled).toBe(true);
-    expect(probed.oidc.clientId).toBe("grace-web");
-    expect(probed.oidc.issuer).toBe("https://login.c-137.me/oauth2/openid/grace-web");
-    expect(probed.oidc.redirectUri).toBe("https://grace.c-137.me/auth/callback");
 
-    const mobileOnly = await store.probeRemoteServer("https://mobile-only.example");
-    expect(mobileOnly.reachable).toBe(true);
-    expect(mobileOnly.oidc.enabled).toBe(false);
+    await store.connectWithPairCode("https://grace.c-137.me", "ABC-DEF");
+    expect(store.getSnapshot().remoteName).toBe("supercomputer");
+    expect(store.getSnapshot().remoteServerUrl).toBe("https://grace.c-137.me");
+    expect(store.getSnapshot().remoteCapabilities.onDemand).toBe(false);
+    expect(localStorage.getItem("grace.web.remoteEnv.v1")).toContain("grc_exchanged_token_123");
+    store.disconnectRemote();
   });
 });

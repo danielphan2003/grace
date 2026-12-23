@@ -1936,48 +1936,10 @@ const apiRoutes = Effect.gen(function* () {
     return yield* HttpConditional.jsonResponse(request, serverCapabilities);
   });
 
-  const oidcConfig = Effect.gen(function* () {
-    const request = yield* HttpServerRequest.HttpServerRequest;
-    const issuer = Option.getOrUndefined(config.oidcIssuer ?? Option.none())?.trim();
-    const clientId = Option.getOrUndefined(config.oidcClientId ?? Option.none())?.trim();
-    const scope = config.oidcScope ?? "openid profile email groups_name";
-    const webClientId = Option.getOrUndefined(config.webOidcClientId ?? Option.none())?.trim();
-    const webIssuer =
-      Option.getOrUndefined(config.webOidcIssuer ?? Option.none())?.trim() || issuer;
-    const webRedirectUri =
-      Option.getOrUndefined(config.webOidcRedirectUri ?? Option.none())?.trim() ||
-      `${resolveRequestOrigin(request)}/auth/callback`;
-    const web =
-      webClientId && webIssuer
-        ? {
-            issuer: webIssuer,
-            clientId: webClientId,
-            redirectUri: webRedirectUri,
-            scope,
-          }
-        : undefined;
-
-    if (!issuer || !clientId) {
-      return yield* HttpConditional.jsonResponse(
-        request,
-        web !== undefined ? { enabled: false, web } : { enabled: false },
-      );
-    }
-    return yield* HttpConditional.jsonResponse(request, {
-      enabled: true,
-      issuer,
-      clientId,
-      redirectUri: config.oidcRedirectUri ?? "grace://auth/callback",
-      scope,
-      ...(web !== undefined ? { web } : {}),
-    });
-  });
-
   const routes = [
     HttpRouter.route("GET", "/api/health", health),
     HttpRouter.route("GET", "/api/capabilities", capabilities),
     HttpRouter.route("GET", "/api/me", me),
-    HttpRouter.route("GET", "/api/auth/oidc-config", oidcConfig),
     HttpRouter.route("GET", "/api/auth/mobile-login", mobileLogin),
     HttpRouter.route("POST", "/api/auth/mobile-exchange", mobileExchange),
     HttpRouter.route("POST", "/api/auth/logout", logout),

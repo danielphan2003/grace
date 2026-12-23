@@ -2,7 +2,6 @@
 import { isNonEmptyString, isRecord } from "./Catalog.ts";
 
 const REMOTE_ENV_STORAGE_KEY = "grace.web.remoteEnv.v1";
-const OIDC_PKCE_SESSION_KEY = "grace.web.oidcPkce.v1";
 
 export interface RemoteEnvCapabilities {
   readonly library: boolean;
@@ -12,7 +11,6 @@ export interface RemoteEnvCapabilities {
   readonly devicePairing: boolean;
   readonly memories: boolean;
   readonly stats: boolean;
-  readonly oidc: boolean;
 }
 
 export const LOCAL_ONLY_CAPABILITIES: RemoteEnvCapabilities = {
@@ -23,7 +21,6 @@ export const LOCAL_ONLY_CAPABILITIES: RemoteEnvCapabilities = {
   devicePairing: false,
   memories: false,
   stats: false,
-  oidc: false,
 };
 
 export const DEFAULT_REMOTE_CAPABILITIES: RemoteEnvCapabilities = {
@@ -34,26 +31,15 @@ export const DEFAULT_REMOTE_CAPABILITIES: RemoteEnvCapabilities = {
   devicePairing: true,
   memories: true,
   stats: true,
-  oidc: false,
 };
 
 export interface RemoteEnvConnection {
   readonly serverUrl: string;
   readonly name: string;
   readonly token: string;
-  readonly refreshToken?: string;
-  readonly tokenExpiresAtMs?: number;
-  readonly authKind: "bearer" | "oidc";
+  readonly authKind: "bearer";
   readonly environmentId?: string;
   readonly capabilities?: RemoteEnvCapabilities;
-}
-
-export interface ServerOidcConfig {
-  readonly enabled: boolean;
-  readonly issuer?: string;
-  readonly clientId?: string;
-  readonly redirectUri?: string;
-  readonly scope?: string;
 }
 
 export interface ServerProbeResult {
@@ -61,7 +47,6 @@ export interface ServerProbeResult {
   readonly name: string;
   readonly environmentId?: string;
   readonly capabilities: RemoteEnvCapabilities;
-  readonly oidc: ServerOidcConfig;
   readonly reachable: boolean;
 }
 
@@ -72,17 +57,11 @@ export interface PairingCodeChallenge {
   readonly expiresAtMs: number;
 }
 
-interface PendingOidcPkce {
-  readonly serverUrl: string;
-  readonly name: string;
-  readonly environmentId?: string;
-  readonly capabilities: RemoteEnvCapabilities;
-  readonly issuer: string;
-  readonly clientId: string;
-  readonly tokenEndpoint: string;
-  readonly redirectUri: string;
-  readonly codeVerifier: string;
-  readonly state: string;
+export interface PairHashResult {
+  readonly handled: boolean;
+  readonly ok: boolean;
+  readonly connection?: RemoteEnvConnection;
+  readonly error?: string;
 }
 
 const trimTrailingSlashes = (url: string): string => {
@@ -173,12 +152,9 @@ const removeStorage = (key: string): void => {
 const readBool = (value: unknown): boolean | undefined =>
   typeof value === "boolean" ? value : undefined;
 
-const parseServerCapabilities = (
-  raw: unknown,
-  oidcEnabledFallback = false,
-): RemoteEnvCapabilities => {
+const parseServerCapabilities = (raw: unknown): RemoteEnvCapabilities => {
   if (!isRecord(raw)) {
-    return { ...DEFAULT_REMOTE_CAPABILITIES, oidc: oidcEnabledFallback };
+    return { ...DEFAULT_REMOTE_CAPABILITIES };
   }
   const features = isRecord(raw.features) ? raw.features : raw;
   const auth = isRecord(raw.auth) ? raw.auth : raw;
@@ -207,14 +183,12 @@ const parseServerCapabilities = (
     memories: readBool(features.memories) ?? readBool(raw.memories) ?? true,
     stats:
       readBool(features.stats) ?? readBool(raw.stats) ?? readBool(features.listeningStats) ?? true,
-    oidc:
-      readBool(auth.oidc) ?? readBool(raw.oidc) ?? readBool(raw.oidcEnabled) ?? oidcEnabledFallback,
   };
 };
 
 const parseCapabilitiesRecord = (raw: unknown): RemoteEnvCapabilities | undefined => {
   if (!isRecord(raw)) return undefined;
-  return parseServerCapabilities(raw, readBool(raw.oidc) ?? false);
+  return parseServerCapabilities(raw);
 };
 
 const parseStoredConnection = (raw: string | null): RemoteEnvConnection | null => {
@@ -226,7 +200,7 @@ const parseStoredConnection = (raw: string | null): RemoteEnvConnection | null =
       typeof parsed.serverUrl !== "string" ||
       !isNonEmptyString(parsed.name) ||
       !isNonEmptyString(parsed.token) ||
-      (parsed.authKind !== "bearer" && parsed.authKind !== "oidc")
+      parsed.authKind !== "bearer"
     ) {
       return null;
     }
@@ -235,11 +209,7 @@ const parseStoredConnection = (raw: string | null): RemoteEnvConnection | null =
       serverUrl: trimTrailingSlashes(parsed.serverUrl),
       name: parsed.name,
       token: parsed.token,
-      authKind: parsed.authKind,
-      ...(isNonEmptyString(parsed.refreshToken) ? { refreshToken: parsed.refreshToken } : {}),
-      ...(typeof parsed.tokenExpiresAtMs === "number" && Number.isFinite(parsed.tokenExpiresAtMs)
-        ? { tokenExpiresAtMs: parsed.tokenExpiresAtMs }
-        : {}),
+      authKind: "bearer",
       ...(isNonEmptyString(parsed.environmentId) ? { environmentId: parsed.environmentId } : {}),
       ...(capabilities !== undefined ? { capabilities } : {}),
     };
@@ -338,84 +308,9 @@ export const disconnectRemote = (): void => {
   }
 };
 
-const parseOidcConfig = (raw: unknown): ServerOidcConfig => {
-  if (!isRecord(raw)) {
-    return { enabled: false };
-  }
-  const webBlock = isRecord(raw.web) ? raw.web : undefined;
-  if (webBlock !== undefined) {
-    const issuer = isNonEmptyString(webBlock.issuer)
-      ? webBlock.issuer.trim()
-      : isNonEmptyString(raw.issuer)
-        ? raw.issuer.trim()
-        : undefined;
-    const clientId = isNonEmptyString(webBlock.clientId) ? webBlock.clientId.trim() : undefined;
-    const redirectUri = isNonEmptyString(webBlock.redirectUri)
-      ? webBlock.redirectUri.trim()
-      : undefined;
-    const scope = isNonEmptyString(webBlock.scope)
-      ? webBlock.scope.trim()
-      : isNonEmptyString(raw.scope)
-        ? raw.scope.trim()
-        : undefined;
-    if (issuer && clientId) {
-      return {
-        enabled: true,
-        issuer,
-        clientId,
-        ...(redirectUri !== undefined ? { redirectUri } : {}),
-        ...(scope !== undefined ? { scope } : {}),
-      };
-    }
-  }
-  if (raw.enabled !== true) {
-    return { enabled: false };
-  }
-  const issuer = isNonEmptyString(raw.issuer) ? raw.issuer.trim() : undefined;
-  const clientId = isNonEmptyString(raw.webClientId)
-    ? raw.webClientId.trim()
-    : isNonEmptyString(raw.clientId)
-      ? raw.clientId.trim()
-      : undefined;
-  const redirectUri = isNonEmptyString(raw.webRedirectUri)
-    ? raw.webRedirectUri.trim()
-    : isNonEmptyString(raw.redirectUri)
-      ? raw.redirectUri.trim()
-      : undefined;
-  const scope = isNonEmptyString(raw.scope) ? raw.scope.trim() : undefined;
-  // Do not treat a mobile-only OIDC payload (e.g. grace://auth/callback without a web block) as web OIDC.
-  if (
-    !isNonEmptyString(raw.webClientId) &&
-    redirectUri !== undefined &&
-    !/^https?:\/\//iu.test(redirectUri)
-  ) {
-    return { enabled: false };
-  }
-  if (!issuer || !clientId) {
-    return { enabled: false };
-  }
-  return {
-    enabled: true,
-    issuer,
-    clientId,
-    ...(redirectUri !== undefined ? { redirectUri } : {}),
-    ...(scope !== undefined ? { scope } : {}),
-  };
-};
-
 export const probeServer = async (rawServerUrl?: string): Promise<ServerProbeResult> => {
   const serverUrl = normalizeServerUrl(rawServerUrl);
-  const apiBase = serverUrl;
-  const [capRes, oidcRes] = await Promise.all([
-    fetch(`${apiBase}/api/capabilities`).catch(() => null),
-    fetch(`${apiBase}/api/auth/oidc-config`).catch(() => null),
-  ]);
-
-  let oidc: ServerOidcConfig = { enabled: false };
-  if (oidcRes !== null && oidcRes.ok) {
-    const oidcRaw = (await oidcRes.json().catch(() => null)) as unknown;
-    oidc = parseOidcConfig(oidcRaw);
-  }
+  const capRes = await fetch(`${serverUrl}/api/capabilities`).catch(() => null);
 
   let capRaw: unknown = null;
   if (capRes !== null && capRes.ok) {
@@ -423,8 +318,7 @@ export const probeServer = async (rawServerUrl?: string): Promise<ServerProbeRes
   }
 
   const reachable =
-    (capRes !== null && (capRes.ok || capRes.status === 401 || capRes.status === 404)) ||
-    (oidcRes !== null && (oidcRes.ok || oidcRes.status === 401));
+    capRes !== null && (capRes.ok || capRes.status === 401 || capRes.status === 404);
 
   const name =
     isRecord(capRaw) && isNonEmptyString(capRaw.name)
@@ -436,249 +330,85 @@ export const probeServer = async (rawServerUrl?: string): Promise<ServerProbeRes
     isRecord(capRaw) && isNonEmptyString(capRaw.environmentId)
       ? capRaw.environmentId.trim()
       : undefined;
-  const capabilities = parseServerCapabilities(capRaw, oidc.enabled);
+  const capabilities = parseServerCapabilities(capRaw);
 
   return {
     serverUrl,
     name,
     ...(environmentId !== undefined ? { environmentId } : {}),
     capabilities,
-    oidc,
     reachable,
   };
 };
 
-const toBase64Url = (bytes: Uint8Array): string => {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]!);
+export const connectWithPairCode = async (
+  rawServerUrl: string | undefined,
+  rawCode: string,
+  label = "Grace Web",
+): Promise<RemoteEnvConnection> => {
+  const serverUrl = normalizeServerUrl(rawServerUrl);
+  const code = rawCode.trim();
+  if (!code) {
+    throw new Error("Enter a pairing code.");
   }
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-};
-
-const generateRandomBase64Url = (byteLength: number): string => {
-  const bytes = new Uint8Array(byteLength);
-  crypto.getRandomValues(bytes);
-  return toBase64Url(bytes);
-};
-
-const computeS256CodeChallenge = async (verifier: string): Promise<string> => {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
-  return toBase64Url(new Uint8Array(digest));
-};
-
-const webRedirectUri = (serverRedirectUri?: string): string => {
-  if (serverRedirectUri && /^https?:\/\//iu.test(serverRedirectUri)) {
-    return serverRedirectUri;
+  const res = await fetch(`${serverUrl}/api/auth/mobile-exchange`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code, label }),
+  });
+  if (res.status === 401 || res.status === 403) {
+    throw new Error("Pairing code is invalid or expired.");
   }
-  if (typeof window !== "undefined" && window.location?.origin) {
-    return `${trimTrailingSlashes(window.location.origin)}/auth/callback`;
+  if (!res.ok) {
+    throw new Error(`Pairing failed (HTTP ${res.status}).`);
   }
-  return "/auth/callback";
-};
-
-export const startOidcSignIn = async (rawServerUrl?: string): Promise<string> => {
-  const probe = await probeServer(rawServerUrl);
-  if (!probe.oidc.enabled || !probe.oidc.issuer || !probe.oidc.clientId) {
-    throw new Error("This server does not have web OIDC sign-in configured.");
+  const raw = (await res.json()) as unknown;
+  if (!isRecord(raw) || !isNonEmptyString(raw.token)) {
+    throw new Error("Server returned an invalid pairing response.");
   }
-
-  const issuerBase = trimTrailingSlashes(probe.oidc.issuer);
-  const discoveryRes = await fetch(`${issuerBase}/.well-known/openid-configuration`);
-  if (!discoveryRes.ok) {
-    throw new Error(`Could not load OIDC discovery metadata (${discoveryRes.status}).`);
-  }
-  const discovery = (await discoveryRes.json()) as unknown;
-  if (
-    !isRecord(discovery) ||
-    !isNonEmptyString(discovery.authorization_endpoint) ||
-    !isNonEmptyString(discovery.token_endpoint)
-  ) {
-    throw new Error("OIDC discovery document is missing authorization or token endpoints.");
-  }
-
-  const codeVerifier = generateRandomBase64Url(48);
-  const codeChallenge = await computeS256CodeChallenge(codeVerifier);
-  const state = generateRandomBase64Url(24);
-  const redirectUri = webRedirectUri(probe.oidc.redirectUri);
-
-  const pending: PendingOidcPkce = {
-    serverUrl: probe.serverUrl,
-    name: probe.name,
-    ...(probe.environmentId !== undefined ? { environmentId: probe.environmentId } : {}),
-    capabilities: probe.capabilities,
-    issuer: issuerBase,
-    clientId: probe.oidc.clientId,
-    tokenEndpoint: discovery.token_endpoint,
-    redirectUri,
-    codeVerifier,
-    state,
+  const probe = await probeServer(serverUrl).catch(() => null);
+  const connection: RemoteEnvConnection = {
+    serverUrl,
+    name: probe?.name ?? displayNameForServerUrl(serverUrl),
+    token: raw.token,
+    authKind: "bearer",
+    ...(probe?.environmentId !== undefined ? { environmentId: probe.environmentId } : {}),
+    capabilities: probe?.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
   };
-
-  if (typeof sessionStorage !== "undefined") {
-    sessionStorage.setItem(OIDC_PKCE_SESSION_KEY, JSON.stringify(pending));
-  }
-
-  const authUrl = new URL(discovery.authorization_endpoint);
-  authUrl.searchParams.set("response_type", "code");
-  authUrl.searchParams.set("client_id", probe.oidc.clientId);
-  authUrl.searchParams.set("redirect_uri", redirectUri);
-  authUrl.searchParams.set("scope", probe.oidc.scope ?? "openid profile email groups_name");
-  authUrl.searchParams.set("state", state);
-  authUrl.searchParams.set("code_challenge", codeChallenge);
-  authUrl.searchParams.set("code_challenge_method", "S256");
-
-  if (typeof window !== "undefined" && typeof window.location?.assign === "function") {
-    window.location.assign(authUrl.toString());
-  }
-  return authUrl.toString();
+  saveRemoteConnection(connection);
+  return connection;
 };
 
-export interface OidcCallbackResult {
-  readonly handled: boolean;
-  readonly ok: boolean;
-  readonly connection?: RemoteEnvConnection;
-  readonly error?: string;
-}
-
-const cleanCallbackUrl = (): void => {
-  if (typeof window !== "undefined" && typeof window.history?.replaceState === "function") {
-    window.history.replaceState(window.history.state, "", "/");
-  }
-};
-
-export const completeOidcCallbackIfPresent = async (): Promise<OidcCallbackResult> => {
-  if (typeof window === "undefined" || !window.location) {
+export const completePairHashIfPresent = async (): Promise<PairHashResult> => {
+  if (typeof window === "undefined" || !window.location?.hash) {
     return { handled: false, ok: false };
   }
-  const url = new URL(window.location.href);
-  const isCallbackPath = url.pathname === "/auth/callback" || url.pathname === "/auth/callback/";
-  const code = url.searchParams.get("code");
-  const state = url.searchParams.get("state");
-  const oidcError = url.searchParams.get("error");
-  const oidcErrorDesc = url.searchParams.get("error_description");
+  const rawHash = window.location.hash.replace(/^#/u, "");
+  if (!rawHash) return { handled: false, ok: false };
 
-  if (!isCallbackPath && !code) {
+  const params = new URLSearchParams(rawHash);
+  const code = params.get("pair")?.trim();
+  if (!code) {
     return { handled: false, ok: false };
   }
+  const serverParam = params.get("server")?.trim() || undefined;
 
-  let pendingRaw: string | null = null;
-  try {
-    pendingRaw =
-      typeof sessionStorage !== "undefined" ? sessionStorage.getItem(OIDC_PKCE_SESSION_KEY) : null;
-  } catch {
-    pendingRaw = null;
-  }
-
-  if (oidcError) {
-    if (typeof sessionStorage !== "undefined") {
-      try {
-        sessionStorage.removeItem(OIDC_PKCE_SESSION_KEY);
-      } catch {
-        // Ignore storage errors.
-      }
-    }
-    cleanCallbackUrl();
-    return {
-      handled: true,
-      ok: false,
-      error: oidcErrorDesc ? `${oidcError}: ${oidcErrorDesc}` : oidcError,
-    };
-  }
-
-  if (!code || !state || !pendingRaw) {
-    if (isCallbackPath) cleanCallbackUrl();
-    return {
-      handled: isCallbackPath,
-      ok: false,
-      ...(isCallbackPath ? { error: "Missing OIDC sign-in session." } : {}),
-    };
-  }
-
-  let pending: PendingOidcPkce | null = null;
-  try {
-    const parsed = JSON.parse(pendingRaw) as unknown;
-    if (
-      isRecord(parsed) &&
-      typeof parsed.serverUrl === "string" &&
-      isNonEmptyString(parsed.name) &&
-      isNonEmptyString(parsed.clientId) &&
-      isNonEmptyString(parsed.tokenEndpoint) &&
-      isNonEmptyString(parsed.redirectUri) &&
-      isNonEmptyString(parsed.codeVerifier) &&
-      isNonEmptyString(parsed.state)
-    ) {
-      pending = parsed as unknown as PendingOidcPkce;
-    }
-  } catch {
-    pending = null;
+  if (typeof window.history?.replaceState === "function") {
+    window.history.replaceState(
+      window.history.state,
+      "",
+      `${window.location.pathname}${window.location.search}`,
+    );
   }
 
   try {
-    sessionStorage.removeItem(OIDC_PKCE_SESSION_KEY);
-  } catch {
-    // Ignore storage errors.
-  }
-
-  if (pending === null || pending.state !== state) {
-    cleanCallbackUrl();
-    return { handled: true, ok: false, error: "OIDC state mismatch. Please try signing in again." };
-  }
-
-  try {
-    const body = new URLSearchParams({
-      grant_type: "authorization_code",
-      code,
-      redirect_uri: pending.redirectUri,
-      client_id: pending.clientId,
-      code_verifier: pending.codeVerifier,
-    });
-    const tokenRes = await fetch(pending.tokenEndpoint, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: body.toString(),
-    });
-    if (!tokenRes.ok) {
-      cleanCallbackUrl();
-      return {
-        handled: true,
-        ok: false,
-        error: `OIDC token exchange failed (${tokenRes.status}).`,
-      };
-    }
-    const tokenJson = (await tokenRes.json()) as unknown;
-    if (!isRecord(tokenJson) || !isNonEmptyString(tokenJson.access_token)) {
-      cleanCallbackUrl();
-      return { handled: true, ok: false, error: "OIDC provider did not return an access token." };
-    }
-
-    const expiresInSec =
-      typeof tokenJson.expires_in === "number" && Number.isFinite(tokenJson.expires_in)
-        ? tokenJson.expires_in
-        : undefined;
-    const connection: RemoteEnvConnection = {
-      serverUrl: pending.serverUrl,
-      name: pending.name,
-      token: tokenJson.access_token,
-      authKind: "oidc",
-      ...(isNonEmptyString(tokenJson.refresh_token)
-        ? { refreshToken: tokenJson.refresh_token }
-        : {}),
-      ...(expiresInSec !== undefined
-        ? { tokenExpiresAtMs: Date.now() + expiresInSec * 1_000 }
-        : {}),
-      ...(pending.environmentId !== undefined ? { environmentId: pending.environmentId } : {}),
-      capabilities: pending.capabilities,
-    };
-    saveRemoteConnection(connection);
-    cleanCallbackUrl();
+    const connection = await connectWithPairCode(serverParam, code);
     return { handled: true, ok: true, connection };
   } catch (err) {
-    cleanCallbackUrl();
     return {
       handled: true,
       ok: false,
-      error: err instanceof Error ? err.message : "OIDC sign-in failed.",
+      error: err instanceof Error ? err.message : "Pairing link failed.",
     };
   }
 };

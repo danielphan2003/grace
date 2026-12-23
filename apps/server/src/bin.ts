@@ -13,7 +13,10 @@ import * as Reactivity from "effect/reactivity/Reactivity";
 
 import * as LosslessUpgrader from "./acquisition/LosslessUpgrader.ts";
 import * as LyricsEnricher from "./acquisition/LyricsEnricher.ts";
+import * as AuthService from "./auth/AuthService.ts";
+import * as Cli from "./cli.ts";
 import * as ServerConfig from "./config/ServerConfig.ts";
+import * as LibraryStore from "./library/LibraryStore.ts";
 import * as Main from "./Main.ts";
 import * as Sqlite from "./persistence/Sqlite.ts";
 import * as LibraryScanner from "./scanner/LibraryScanner.ts";
@@ -167,6 +170,24 @@ const backgroundScanLayer = Layer.effectDiscard(
   }),
 ).pipe(Layer.provide(Main.services));
 
+const cliSqliteLayer = Layer.unwrap(
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    return Sqlite.makeLayer(bunSqliteDriver, {
+      filename: config.dbPath,
+      backgroundMaintenance: false,
+    });
+  }),
+);
+
+const cliLayer = AuthService.layer.pipe(
+  Layer.provideMerge(LibraryStore.layer),
+  Layer.provideMerge(cliSqliteLayer),
+  Layer.provideMerge(Reactivity.layer),
+  Layer.provideMerge(ServerConfig.layer),
+  Layer.provideMerge(BunServices.layer),
+);
+
 const appLayer = Layer.mergeAll(
   HttpRouter.serve(Main.router, {
     disableLogger: false,
@@ -180,7 +201,32 @@ const appLayer = Layer.mergeAll(
   Layer.provideMerge(BunServices.layer),
 );
 
-Layer.launch(appLayer).pipe(
-  Effect.tapCause((cause) => Effect.logError("grace-server stopped", cause)),
-  BunRuntime.runMain,
-);
+let cliCommand: Cli.CliCommand;
+try {
+  cliCommand = Cli.parseCliArgs(process.argv.slice(2));
+} catch (error) {
+  process.stderr.write(
+    `${error instanceof Error ? error.message : String(error)}\n\n${Cli.CLI_USAGE}\n`,
+  );
+  process.exit(2);
+}
+
+if (cliCommand._tag === "Help") {
+  process.stdout.write(`${Cli.CLI_USAGE}\n`);
+} else if (cliCommand._tag === "Serve") {
+  Layer.launch(appLayer).pipe(
+    Effect.tapCause((cause) => Effect.logError("grace-server stopped", cause)),
+    BunRuntime.runMain,
+  );
+} else {
+  const command = cliCommand;
+  Cli.runCliCommand(command).pipe(
+    Effect.tap((result) =>
+      Effect.sync(() => {
+        process.stdout.write(`${result.output}\n`);
+      }),
+    ),
+    Effect.provide(cliLayer),
+    BunRuntime.runMain,
+  );
+}

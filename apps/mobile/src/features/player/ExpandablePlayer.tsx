@@ -2467,17 +2467,30 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             icon="shuffle"
             checked={state.shuffle}
             checkable
-            contentDescription={state.shuffle ? "Shuffle on" : "Shuffle off"}
+            contentDescription={
+              state.shuffleBypassedTiering
+                ? "Shuffle on without tiering. Long press to reshuffle without tiering"
+                : state.shuffle
+                  ? "Shuffle on. Long press to shuffle without tiering"
+                  : "Shuffle off. Long press to shuffle without tiering"
+            }
             onPress={() => {
               triggerHaptic("selection");
               store.toggleShuffle();
+            }}
+            onLongPress={() => {
+              store.toggleShuffle({ ignoreTiering: true });
             }}
           />
           <View
             isUserInteractionEnabled={false}
             layout={{ width: 5, height: 5 }}
             style={{
-              background: state.shuffle ? theme.primary : undefined,
+              background: state.shuffle
+                ? state.shuffleBypassedTiering
+                  ? theme.muted
+                  : theme.primary
+                : undefined,
               cornerRadius: 3,
               opacity: state.shuffle ? 1 : 0,
             }}

@@ -27,6 +27,7 @@ import {
   decodeSimilarTracksResponse,
   decodeSyncDeltaResponse,
   decodeSyncEventsResponse,
+  decodeTelemetrySyncResponse,
   decodeTrackSearchResponse,
   decodeUserIdentity,
   decodeWsServerMessage,
@@ -3758,5 +3759,152 @@ describe("@grace/server", () => {
           (webHandler) => Effect.promise(() => webHandler.dispose()),
         );
       }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "persists cross-platform playback telemetry idempotently and returns synced events with incremental sinceMs",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(testHttpLayer)),
+        (webHandler) =>
+          Effect.gen(function* () {
+            const scanRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
+            );
+            expect(scanRes.status).toBe(200);
+
+            const syncRes = yield* Effect.promise(() =>
+              webHandler.handler(new Request("http://grace.local/api/sync?cursor=0")),
+            );
+            const delta = yield* decodeSyncDeltaResponse(
+              yield* Effect.promise(() => syncRes.json()),
+            );
+            const songA = delta.upsertedTracks[0];
+            const songB = delta.upsertedTracks[1] ?? songA;
+            expect(songA).toBeDefined();
+            if (!songA || !songB) return;
+
+            const batch = {
+              events: [
+                {
+                  eventId: "mob_1",
+                  trackId: songA.id,
+                  title: songA.title,
+                  artist: songA.artist,
+                  album: songA.album,
+                  durationMs: 180_000,
+                  startedAtMs: 1_780_000_000_000,
+                  endedAtMs: 1_780_000_175_000,
+                  tzOffsetMin: 420,
+                  playedMs: 175_000,
+                  endedPositionMs: 175_000,
+                  completionRatio: 0.97,
+                  songZone: "ending",
+                  audioFlow: "outro",
+                  outcome: "completed",
+                  skipSource: "none",
+                  playTrigger: "manual_pick",
+                  platform: "mobile",
+                  queueLength: 10,
+                  queueIndex: 0,
+                  sessionSkipStreak: 0,
+                  sessionTrackIndex: 0,
+                  inactivityGapMs: 0,
+                  volumeStart: 0.5,
+                  volumeEnd: 0.65,
+                  volumeDelta: 0.15,
+                  volumeFluctuation: 0.15,
+                  volumeDeltaOpening: 0.1,
+                  volumeDeltaClimax: 0.05,
+                  volumeArtifactCount: 0,
+                },
+                {
+                  eventId: "web_1",
+                  trackId: songB.id,
+                  title: songB.title,
+                  artist: songB.artist,
+                  album: songB.album,
+                  durationMs: 180_000,
+                  startedAtMs: 1_780_000_200_000,
+                  endedAtMs: 1_780_000_220_000,
+                  tzOffsetMin: 420,
+                  playedMs: 20_000,
+                  endedPositionMs: 20_000,
+                  completionRatio: 0.11,
+                  songZone: "opening",
+                  audioFlow: "intro",
+                  outcome: "skipped",
+                  skipSource: "in_app",
+                  playTrigger: "auto_tiered_shuffle",
+                  platform: "web",
+                  queueLength: 10,
+                  queueIndex: 1,
+                  sessionSkipStreak: 0,
+                  sessionTrackIndex: 1,
+                  inactivityGapMs: 86_400_000,
+                  volumeArtifactCount: 1,
+                },
+              ],
+            };
+
+            // First upload inserts both events; duplicate replay is idempotent (0 newly inserted).
+            const post1 = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/telemetry/events", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(batch),
+                }),
+              ),
+            );
+            expect(post1.status).toBe(200);
+            const post1Json = (yield* Effect.promise(() => post1.json())) as {
+              inserted: number;
+            };
+            expect(post1Json.inserted).toBe(2);
+
+            const post2 = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/telemetry/events", {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(batch),
+                }),
+              ),
+            );
+            expect(post2.status).toBe(200);
+            const post2Json = (yield* Effect.promise(() => post2.json())) as {
+              inserted: number;
+            };
+            expect(post2Json.inserted).toBe(0);
+
+            const getRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request("http://grace.local/api/telemetry/events?limit=50&includeTaste=1"),
+              ),
+            );
+            expect(getRes.status).toBe(200);
+            const synced = yield* decodeTelemetrySyncResponse(
+              yield* Effect.promise(() => getRes.json()),
+            );
+            expect(synced.events).toHaveLength(2);
+            expect(synced.events.map((e) => e.platform).sort()).toEqual(["mobile", "web"]);
+
+            // Incremental sinceMs returns only events strictly newer than sinceMs.
+            const deltaRes = yield* Effect.promise(() =>
+              webHandler.handler(
+                new Request(
+                  "http://grace.local/api/telemetry/events?sinceMs=1780000175000&limit=50",
+                ),
+              ),
+            );
+            const deltaSynced = yield* decodeTelemetrySyncResponse(
+              yield* Effect.promise(() => deltaRes.json()),
+            );
+            expect(deltaSynced.events).toHaveLength(1);
+            expect(deltaSynced.events[0]?.eventId).toBe("web_1");
+          }),
+        (webHandler) => Effect.promise(() => webHandler.dispose()),
+      ),
   );
 });

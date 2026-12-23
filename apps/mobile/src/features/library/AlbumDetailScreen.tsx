@@ -100,10 +100,16 @@ export function AlbumDetailScreen(props: {
             variant="tonal"
             label="Shuffle"
             icon="shuffle"
+            contentDescription="Shuffle album. Long press to ignore tiering"
             enabled={albumTracks.length > 0}
             onPress={() => {
               triggerHaptic("selection");
               store.playShuffledQueue(albumTracks, props.album.trim() || "Album", true);
+            }}
+            onLongPress={() => {
+              store.playShuffledQueue(albumTracks, props.album.trim() || "Album", true, {
+                ignoreTiering: true,
+              });
             }}
             layout={{ flex: 1 }}
           />

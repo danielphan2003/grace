@@ -98,6 +98,17 @@ function formatListenDuration(ms: number): string {
   return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
 }
 
+function formatPercent(ratio: number): string {
+  return `${Math.round(Math.max(0, Math.min(1, ratio)) * 100)}%`;
+}
+
+function formatLabel(value: string): string {
+  return value
+    .split("_")
+    .map((part) => (part.length > 0 ? part[0]!.toUpperCase() + part.slice(1) : part))
+    .join(" ");
+}
+
 export function ListeningStatsSheet(props: { readonly navigation: RootNavigationProp }) {
   const store = getGraceStore();
   const state = useGraceState();
@@ -106,6 +117,18 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
     subscribeListeningStats,
     getListeningStatsSnapshot,
   );
+
+  // Re-evaluate report whenever telemetryRevision increments.
+  const skipReport = state.telemetryRevision >= 0 ? store.getSkipFrequencyReport() : null;
+  const activePlatforms = skipReport ? skipReport.byPlatform.filter((p) => p.plays > 0) : [];
+  const topDayparts = skipReport
+    ? [...skipReport.byDaypart]
+        .filter((d) => d.plays > 0)
+        .sort((a, b) => b.skipRate - a.skipRate || b.plays - a.plays)
+        .slice(0, 3)
+    : [];
+  const topSources = skipReport ? skipReport.bySkipSource.slice(0, 3) : [];
+  const topFlow = skipReport?.byAudioFlow[0] ?? null;
 
   const rangeIdx = Math.max(
     0,
@@ -275,6 +298,90 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
             </GroupedSection>
           ) : null}
         </>
+      ) : null}
+
+      {skipReport ? (
+        <GroupedSection title="Skip intelligence (ML)">
+          {skipReport.totalEvents === 0 ? (
+            <View layout={{ padding: 16 }}>
+              <Text fontSize={13} color={theme.muted}>
+                Play or skip a few songs to train the on-device skip model across mobile, desktop,
+                and web.
+              </Text>
+            </View>
+          ) : (
+            <>
+              <GroupedRow
+                icon="skip_next"
+                title="Skip frequency"
+                subtitle={`${skipReport.totalSkips} skips in ${skipReport.totalEvents} plays · ~${skipReport.expectedSkipsPerTen.toFixed(1)} per 10 songs`}
+                detail={formatPercent(skipReport.overallSkipRate)}
+              />
+              <GroupedRow
+                icon="speed"
+                title="Typical skip point"
+                subtitle={
+                  topFlow
+                    ? `${formatLabel(skipReport.expectedSkipZone)} zone · ${formatLabel(topFlow.flow)} flow (${formatPercent(topFlow.share)})`
+                    : `${formatLabel(skipReport.expectedSkipZone)} zone`
+                }
+                detail={`${skipReport.expectedSkipPercent}% in`}
+              />
+              <GroupedRow
+                icon="auto_awesome"
+                title="Right now (predicted)"
+                subtitle={
+                  skipReport.modelAccuracy !== null
+                    ? `Model accuracy ${formatPercent(skipReport.modelAccuracy)} · avg 1 skip every ${skipReport.meanTracksBetweenSkips} songs`
+                    : `Warming up on-device model (${skipReport.totalEvents} samples)`
+                }
+                detail={formatPercent(skipReport.currentContextSkipRate)}
+              />
+              {activePlatforms.length > 0 ? (
+                <GroupedRow
+                  icon="smartphone"
+                  title="By platform"
+                  subtitle={activePlatforms
+                    .map(
+                      (p) =>
+                        `${formatLabel(p.key)} ${formatPercent(p.skipRate)} (${p.skips}/${p.plays})`,
+                    )
+                    .join(" · ")}
+                />
+              ) : null}
+              {topDayparts.length > 0 ? (
+                <GroupedRow
+                  icon="bedtime"
+                  title="Peak skip times"
+                  subtitle={topDayparts
+                    .map((d) => `${formatLabel(d.key)} ${formatPercent(d.skipRate)}`)
+                    .join(" · ")}
+                />
+              ) : null}
+              {topSources.length > 0 ? (
+                <GroupedRow
+                  icon="tune"
+                  title="Skip sources"
+                  subtitle={topSources
+                    .map((s) => `${formatLabel(s.source)} ${formatPercent(s.share)}`)
+                    .join(" · ")}
+                />
+              ) : null}
+              <GroupedRow
+                icon="playlist_play"
+                title="Manual vs auto plays"
+                subtitle={`Manual ${formatPercent(skipReport.manualVsAuto.manualSkipRate)} (${skipReport.manualVsAuto.manualPlays}) · Auto ${formatPercent(skipReport.manualVsAuto.autoSkipRate)} (${skipReport.manualVsAuto.autoPlays})`}
+              />
+              {skipReport.volumeProfile.sampleCount > 0 ? (
+                <GroupedRow
+                  icon="graphic_eq"
+                  title="Volume reaction"
+                  subtitle={`Avg delta ${skipReport.volumeProfile.meanDelta >= 0 ? "+" : ""}${Math.round(skipReport.volumeProfile.meanDelta * 100)}%${skipReport.volumeProfile.filteredArtifacts > 0 ? ` · ${skipReport.volumeProfile.filteredArtifacts} key-hold artifacts filtered` : ""}`}
+                />
+              ) : null}
+            </>
+          )}
+        </GroupedSection>
       ) : null}
 
       <GroupedSection title="Library & Storage">

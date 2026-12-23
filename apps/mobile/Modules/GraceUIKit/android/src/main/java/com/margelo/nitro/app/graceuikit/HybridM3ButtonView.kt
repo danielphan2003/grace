@@ -33,6 +33,7 @@ private constructor(
   private var defaultIconPaddingPx: Int = 0
   private var dirty = true
   private var onPressListener: Callback<() -> Unit>? = null
+  private var onLongPressListener: Callback<() -> Unit>? = null
 
   override var variant: String = "filled"
     set(value) {
@@ -105,6 +106,11 @@ private constructor(
 
   override fun setOnPress(listener: Callback<() -> Unit>?) {
     onPressListener = listener
+  }
+
+  override fun setOnLongPress(listener: Callback<() -> Unit>?) {
+    onLongPressListener = listener
+    button?.isLongClickable = listener != null
   }
 
   override fun afterUpdate() {
@@ -243,6 +249,13 @@ private constructor(
       insetBottom = 0
       setOnClickListener {
         onPressListener?.callAndForget()
+      }
+      isLongClickable = onLongPressListener != null
+      setOnLongClickListener {
+        val cb = onLongPressListener ?: return@setOnLongClickListener false
+        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+        cb.callAndForget()
+        true
       }
     }
     defaultIconPaddingPx = created.iconPadding.takeIf { it > 0 } ?: GraceUIKitHelpers.dp(ctx, 8f)

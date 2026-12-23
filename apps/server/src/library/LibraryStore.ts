@@ -16,8 +16,15 @@ import {
   MutationReceipt,
   PlayEventEntry,
   PlayEventSource,
+  PlaybackAudioFlow,
+  PlaybackOutcome,
+  PlaybackPlatform,
   PlaybackQueueState,
   PlaybackQueueStatePatch,
+  PlaybackSkipSource,
+  PlaybackSongZone,
+  PlaybackTelemetryEvent,
+  PlaybackTrigger,
   type RecordPlayInput,
   SyncCursor,
   SyncDeltaResponse,
@@ -401,6 +408,14 @@ export class LibraryStore extends Context.Service<
       userId: UserId,
       limit?: number,
     ) => Effect.Effect<ReadonlyArray<PlayEventEntry>, LibraryStoreError>;
+    readonly recordPlaybackTelemetry: (
+      userId: UserId,
+      events: ReadonlyArray<PlaybackTelemetryEvent>,
+    ) => Effect.Effect<{ readonly inserted: number }, LibraryStoreError>;
+    readonly listPlaybackTelemetry: (
+      userId: UserId,
+      options?: { readonly sinceMs?: number; readonly limit?: number },
+    ) => Effect.Effect<ReadonlyArray<PlaybackTelemetryEvent>, LibraryStoreError>;
     readonly getUserTasteProfile: (
       userId: UserId,
       recentWindowMs?: number,
@@ -2978,6 +2993,168 @@ const make = Effect.gen(function* () {
     });
   }, storeError("LibraryStore.getListeningStats"));
 
+  const TelemetryRow = Schema.Struct({
+    event_id: Schema.String,
+    track_id: Schema.NullOr(Schema.String),
+    title: Schema.String,
+    artist: Schema.String,
+    album: Schema.String,
+    duration_ms: Schema.Int,
+    started_at_ms: Schema.Int,
+    ended_at_ms: Schema.Int,
+    tz_offset_min: Schema.Int,
+    played_ms: Schema.Int,
+    ended_position_ms: Schema.Int,
+    completion_ratio: Schema.Finite,
+    song_zone: PlaybackSongZone,
+    audio_flow: PlaybackAudioFlow,
+    outcome: PlaybackOutcome,
+    skip_source: PlaybackSkipSource,
+    play_trigger: PlaybackTrigger,
+    platform: PlaybackPlatform,
+    queue_length: Schema.Int,
+    queue_index: Schema.Int,
+    session_skip_streak: Schema.Int,
+    session_track_index: Schema.Int,
+    inactivity_gap_ms: Schema.Int,
+    volume_start: Schema.NullOr(Schema.Finite),
+    volume_end: Schema.NullOr(Schema.Finite),
+    volume_delta: Schema.NullOr(Schema.Finite),
+    volume_fluctuation: Schema.NullOr(Schema.Finite),
+    volume_delta_opening: Schema.NullOr(Schema.Finite),
+    volume_delta_climax: Schema.NullOr(Schema.Finite),
+    volume_artifact_count: Schema.Int,
+    audio_muse_affinity: Schema.NullOr(Schema.Finite),
+  });
+  const decodeTelemetryRows = Schema.decodeUnknownEffect(Schema.Array(TelemetryRow));
+
+  const recordPlaybackTelemetry = Effect.fn("LibraryStore.recordPlaybackTelemetry")(function* (
+    userId: UserId,
+    events: ReadonlyArray<PlaybackTelemetryEvent>,
+  ) {
+    if (events.length === 0) return { inserted: 0 };
+    const batch = events.slice(0, 200);
+    let inserted = 0;
+    yield* writer.withTransaction(
+      Effect.gen(function* () {
+        for (const ev of batch) {
+          const rows = yield* writer<{ readonly event_id: string }>`
+            INSERT OR IGNORE INTO playback_telemetry (
+              user_id, event_id, track_id, title, artist, album, duration_ms,
+              started_at_ms, ended_at_ms, tz_offset_min, played_ms, ended_position_ms,
+              completion_ratio, song_zone, audio_flow, outcome, skip_source, play_trigger,
+              platform, queue_length, queue_index, session_skip_streak, session_track_index,
+              inactivity_gap_ms, volume_start, volume_end, volume_delta, volume_fluctuation,
+              volume_delta_opening, volume_delta_climax, volume_artifact_count, audio_muse_affinity
+            )
+            VALUES (
+              ${userId},
+              ${ev.eventId},
+              ${ev.trackId ?? null},
+              ${ev.title},
+              ${ev.artist},
+              ${ev.album},
+              ${ev.durationMs},
+              ${ev.startedAtMs},
+              ${ev.endedAtMs},
+              ${ev.tzOffsetMin},
+              ${ev.playedMs},
+              ${ev.endedPositionMs},
+              ${ev.completionRatio},
+              ${ev.songZone},
+              ${ev.audioFlow},
+              ${ev.outcome},
+              ${ev.skipSource},
+              ${ev.playTrigger},
+              ${ev.platform},
+              ${ev.queueLength},
+              ${ev.queueIndex},
+              ${ev.sessionSkipStreak},
+              ${ev.sessionTrackIndex},
+              ${ev.inactivityGapMs},
+              ${ev.volumeStart ?? null},
+              ${ev.volumeEnd ?? null},
+              ${ev.volumeDelta ?? null},
+              ${ev.volumeFluctuation ?? null},
+              ${ev.volumeDeltaOpening ?? null},
+              ${ev.volumeDeltaClimax ?? null},
+              ${ev.volumeArtifactCount},
+              ${ev.audioMuseAffinity ?? null}
+            )
+            RETURNING event_id
+          `;
+          if (rows.length > 0) inserted += 1;
+        }
+      }),
+    );
+    return { inserted };
+  }, storeError("LibraryStore.recordPlaybackTelemetry"));
+
+  const listPlaybackTelemetry = Effect.fn("LibraryStore.listPlaybackTelemetry")(function* (
+    userId: UserId,
+    options?: { readonly sinceMs?: number; readonly limit?: number },
+  ) {
+    const limit = Math.max(1, Math.min(options?.limit ?? 1_500, 5_000));
+    const sinceMs = options?.sinceMs ?? 0;
+    const rows = yield* reader`
+      SELECT
+        event_id, track_id, title, artist, album, duration_ms,
+        started_at_ms, ended_at_ms, tz_offset_min, played_ms, ended_position_ms,
+        completion_ratio, song_zone, audio_flow, outcome, skip_source, play_trigger,
+        platform, queue_length, queue_index, session_skip_streak, session_track_index,
+        inactivity_gap_ms, volume_start, volume_end, volume_delta, volume_fluctuation,
+        volume_delta_opening, volume_delta_climax, volume_artifact_count, audio_muse_affinity
+      FROM playback_telemetry
+      WHERE user_id = ${userId} AND ended_at_ms > ${sinceMs}
+      ORDER BY ended_at_ms DESC, id DESC
+      LIMIT ${limit}
+    `.pipe(Effect.flatMap(decodeTelemetryRows));
+
+    return rows
+      .map((row) =>
+        PlaybackTelemetryEvent.make({
+          eventId: row.event_id,
+          ...(row.track_id !== null ? { trackId: TrackId.make(row.track_id) } : {}),
+          title: row.title,
+          artist: row.artist,
+          album: row.album,
+          durationMs: row.duration_ms,
+          startedAtMs: row.started_at_ms,
+          endedAtMs: row.ended_at_ms,
+          tzOffsetMin: row.tz_offset_min,
+          playedMs: row.played_ms,
+          endedPositionMs: row.ended_position_ms,
+          completionRatio: row.completion_ratio,
+          songZone: row.song_zone,
+          audioFlow: row.audio_flow,
+          outcome: row.outcome,
+          skipSource: row.skip_source,
+          playTrigger: row.play_trigger,
+          platform: row.platform,
+          queueLength: row.queue_length,
+          queueIndex: row.queue_index,
+          sessionSkipStreak: row.session_skip_streak,
+          sessionTrackIndex: row.session_track_index,
+          inactivityGapMs: row.inactivity_gap_ms,
+          ...(row.volume_start !== null ? { volumeStart: row.volume_start } : {}),
+          ...(row.volume_end !== null ? { volumeEnd: row.volume_end } : {}),
+          ...(row.volume_delta !== null ? { volumeDelta: row.volume_delta } : {}),
+          ...(row.volume_fluctuation !== null ? { volumeFluctuation: row.volume_fluctuation } : {}),
+          ...(row.volume_delta_opening !== null
+            ? { volumeDeltaOpening: row.volume_delta_opening }
+            : {}),
+          ...(row.volume_delta_climax !== null
+            ? { volumeDeltaClimax: row.volume_delta_climax }
+            : {}),
+          volumeArtifactCount: row.volume_artifact_count,
+          ...(row.audio_muse_affinity !== null
+            ? { audioMuseAffinity: row.audio_muse_affinity }
+            : {}),
+        }),
+      )
+      .reverse();
+  }, storeError("LibraryStore.listPlaybackTelemetry"));
+
   const getUserTasteProfile = Effect.fn("LibraryStore.getUserTasteProfile")(function* (
     userId: UserId,
     recentWindowMs = 6 * 3_600_000,
@@ -3552,6 +3729,8 @@ const make = Effect.gen(function* () {
     listHistory,
     getListeningStats,
     exportPlayEvents,
+    recordPlaybackTelemetry,
+    listPlaybackTelemetry,
     getUserTasteProfile,
     applyMutation,
     listSyncEvents,

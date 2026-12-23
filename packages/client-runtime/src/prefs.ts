@@ -177,8 +177,9 @@ export function describeShuffleTier(tier: ShuffleTierRule): string {
 }
 
 export function summarizeShuffleConfig(config: ShuffleConfig): string {
+  const mlSuffix = config.smartSkipAvoidance === false ? " · Skip ML off" : "";
   if (config.mode === "classic") {
-    return "Uniform random order across the whole queue";
+    return `Uniform random order across the whole queue${mlSuffix}`;
   }
   const tiers = config.tiers.length > 0 ? config.tiers : DEFAULT_SHUFFLE_TIERS;
   const labels = tiers.map((tier) => {
@@ -187,7 +188,7 @@ export function summarizeShuffleConfig(config: ShuffleConfig): string {
     const win = tier.withinWeeks !== null ? ` (${tier.withinWeeks}w)` : "";
     return `${ord} ${src}${win}`;
   });
-  return `${tiers.length} ${tiers.length === 1 ? "tier" : "tiers"} · ${labels.join(" · ")}`;
+  return `${tiers.length} ${tiers.length === 1 ? "tier" : "tiers"} · ${labels.join(" · ")}${mlSuffix}`;
 }
 
 export function updateTierRule(
@@ -282,13 +283,16 @@ export function shuffleTracksWithConfig<T extends Track>(
     readonly favoriteAddedAtMs: ReadonlyMap<TrackId, number>;
     readonly seed: number;
     readonly nowMs: number;
+    readonly ignoreTiering?: boolean;
+    readonly skipScoreByTrackId?: ReadonlyMap<TrackId, number>;
+    readonly tasteBoostByTrackId?: ReadonlyMap<TrackId, number>;
   },
 ): ReadonlyArray<T> {
   if (tracks.length <= 1) return tracks;
-  if (options.config.mode === "tiered") {
-    return applyTieredShuffle(tracks, options);
+  if (options.ignoreTiering === true) {
+    return deterministicShuffle(tracks, options.seed);
   }
-  return deterministicShuffle(tracks, options.seed);
+  return applyTieredShuffle(tracks, options);
 }
 
 function readJsonFromStorage(storage: GraceStorageHost, key: string): unknown {

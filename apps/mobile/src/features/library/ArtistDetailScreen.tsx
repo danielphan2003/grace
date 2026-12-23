@@ -55,10 +55,16 @@ export function ArtistDetailScreen(props: {
             variant="tonal"
             label="Shuffle"
             icon="shuffle"
+            contentDescription="Shuffle artist. Long press to ignore tiering"
             enabled={artistTracks.length > 0}
             onPress={() => {
               triggerHaptic("selection");
               store.playShuffledQueue(artistTracks, props.artist.trim() || "Artist", true);
+            }}
+            onLongPress={() => {
+              store.playShuffledQueue(artistTracks, props.artist.trim() || "Artist", true, {
+                ignoreTiering: true,
+              });
             }}
             layout={{ flex: 1 }}
           />

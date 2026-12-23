@@ -17,6 +17,7 @@ import Migration0012 from "./Migrations/012_DevicePairCodes.ts";
 import Migration0013 from "./Migrations/013_ServerMeta.ts";
 import Migration0014 from "./Migrations/014_CompactSyncEvents.ts";
 import Migration0015 from "./Migrations/015_CompressedLyrics.ts";
+import Migration0016 from "./Migrations/016_PlaybackTelemetry.ts";
 
 const migrationEntries = [
   [1, "InitialLibrary", Migration0001],
@@ -34,6 +35,7 @@ const migrationEntries = [
   [13, "ServerMeta", Migration0013],
   [14, "CompactSyncEvents", Migration0014],
   [15, "CompressedLyrics", Migration0015],
+  [16, "PlaybackTelemetry", Migration0016],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

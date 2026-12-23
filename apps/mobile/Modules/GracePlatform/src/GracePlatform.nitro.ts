@@ -55,6 +55,8 @@ export declare class GracePlatform extends HybridObject {
   setOpenUrlListener(listener?: (url: string) => void): void;
   setBackPressListener(listener?: () => void): void;
   setAppVisibilityListener(listener?: (visible: boolean) => void): void;
+  getMediaVolume(): number;
+  setMediaVolumeListener(listener?: (volume: number) => void): void;
   isAppVisible(): boolean;
   exitApp(): void;
   openBrowser(url: string): void;

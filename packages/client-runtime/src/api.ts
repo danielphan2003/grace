@@ -10,10 +10,12 @@ import type {
   MusicMemory,
   PlaybackQueueState,
   PlaybackQueueStatePatch,
+  PlaybackTelemetryEvent,
   ScanSummary,
   SimilarTracksSource,
   SyncDeltaResponse,
   SyncEventsResponse,
+  TelemetrySyncResponse,
   Track,
   TrackId,
   UpdatePlaybackQueueInput,
@@ -761,5 +763,55 @@ export class GraceApiClient {
 
   async triggerScan(): Promise<ScanSummary> {
     return (await this.requestJson("/api/scan", { method: "POST" })) as ScanSummary;
+  }
+
+  async recordPlaybackTelemetry(
+    events: ReadonlyArray<PlaybackTelemetryEvent>,
+  ): Promise<{ readonly inserted: number }> {
+    if (events.length === 0) return { inserted: 0 };
+    const raw = await this.requestJson("/api/telemetry/events", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ events }),
+    });
+    const inserted =
+      isRecord(raw) && typeof raw.inserted === "number" && Number.isFinite(raw.inserted)
+        ? Math.max(0, Math.round(raw.inserted))
+        : 0;
+    return { inserted };
+  }
+
+  async getPlaybackTelemetry(options?: {
+    readonly sinceMs?: number;
+    readonly limit?: number;
+    readonly includeTaste?: boolean;
+  }): Promise<TelemetrySyncResponse> {
+    const params: Array<string> = [];
+    if (typeof options?.sinceMs === "number" && options.sinceMs > 0) {
+      params.push(`sinceMs=${Math.round(options.sinceMs)}`);
+    }
+    if (typeof options?.limit === "number" && options.limit > 0) {
+      params.push(`limit=${Math.round(options.limit)}`);
+    }
+    if (options?.includeTaste) {
+      params.push("includeTaste=1");
+    }
+    const qs = params.length > 0 ? `?${params.join("&")}` : "";
+    const raw = await this.requestJson(`/api/telemetry/events${qs}`);
+    if (!isRecord(raw) || !Array.isArray(raw.events)) {
+      return { events: [] };
+    }
+    const tasteAffinities: Record<string, number> = {};
+    if (isRecord(raw.tasteAffinities)) {
+      for (const [key, value] of Object.entries(raw.tasteAffinities)) {
+        if (typeof value === "number" && Number.isFinite(value)) {
+          tasteAffinities[key] = value;
+        }
+      }
+    }
+    return {
+      events: raw.events as ReadonlyArray<PlaybackTelemetryEvent>,
+      ...(Object.keys(tasteAffinities).length > 0 ? { tasteAffinities } : {}),
+    };
   }
 }

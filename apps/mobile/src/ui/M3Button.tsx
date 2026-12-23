@@ -27,6 +27,7 @@ interface NativeM3ButtonProps extends SharedViewProps {
   readonly disabled: boolean;
   readonly contentDescription: string;
   readonly onPress?: () => void;
+  readonly onLongPress?: () => void;
 }
 
 declare module "nitro-ui-renderer" {
@@ -64,6 +65,9 @@ const NativeM3Button = registerView("M3ButtonView", () => new M3ButtonView(), {
   onPress: (view, onPress) => {
     view.setOnPress(onPress);
   },
+  onLongPress: (view, onLongPress) => {
+    view.setOnLongPress(onLongPress);
+  },
 });
 
 const DEFAULT_HEIGHT_BY_VARIANT: Record<M3ButtonVariant, number> = {
@@ -91,6 +95,7 @@ export function M3Button(props: {
   readonly enabled?: boolean;
   readonly contentDescription?: string;
   readonly onPress?: () => void;
+  readonly onLongPress?: () => void;
   readonly layout?: ViewProps["layout"];
 }) {
   const variant = props.variant ?? "filled";
@@ -111,6 +116,7 @@ export function M3Button(props: {
       disabled={props.enabled === false}
       contentDescription={props.contentDescription ?? props.label ?? ""}
       onPress={props.onPress}
+      onLongPress={props.onLongPress}
       layout={{
         minHeight: defaultHeight,
         flexShrink: 0,

@@ -21,6 +21,12 @@ export interface ShuffleTierRule {
 export interface ShuffleConfig {
   readonly mode: ShuffleMode;
   readonly tiers: ReadonlyArray<ShuffleTierRule>;
+  /**
+   * When enabled (default `true` in tiered mode), randomized tiers softly weight
+   * tracks using the on-device Skip Intelligence ML model and AudioMuse taste
+   * affinity. Bypassed temporarily when long-pressing Shuffle.
+   */
+  readonly smartSkipAvoidance?: boolean;
 }
 
 export const DEFAULT_SHUFFLE_TIERS: ReadonlyArray<ShuffleTierRule> = [
@@ -31,6 +37,7 @@ export const DEFAULT_SHUFFLE_TIERS: ReadonlyArray<ShuffleTierRule> = [
 export const DEFAULT_SHUFFLE_CONFIG: ShuffleConfig = {
   mode: "classic",
   tiers: DEFAULT_SHUFFLE_TIERS,
+  smartSkipAvoidance: true,
 };
 
 export interface IsoWeekInfo {
@@ -109,9 +116,11 @@ export function sanitizeShuffleConfig(raw: unknown): ShuffleConfig {
         : `tier_${i + 1}_${source}_${order}_${withinWeeks ?? "all"}`;
     tiers.push({ id, source, order, withinWeeks });
   }
+  const hasSmartSkip = typeof rec.smartSkipAvoidance === "boolean";
   return {
     mode,
     tiers: tiers.length > 0 ? tiers : DEFAULT_SHUFFLE_TIERS,
+    ...(hasSmartSkip ? { smartSkipAvoidance: rec.smartSkipAvoidance as boolean } : {}),
   };
 }
 
@@ -126,19 +135,64 @@ export interface TieredShuffleOptions {
   readonly favoriteAddedAtMs: ReadonlyMap<TrackId, number>;
   readonly seed: number;
   readonly nowMs: number;
+  /** Temporary one-shot bypass (e.g., long-press Shuffle): ignores tiers and ML weights. */
+  readonly ignoreTiering?: boolean;
+  /** Optional predicted skip probabilities `[0, 1]` from on-device SkipIntelligenceModel. */
+  readonly skipScoreByTrackId?: ReadonlyMap<TrackId, number>;
+  /** Optional positive taste/AudioMuse/dormancy boost `[0, 1]` per track. */
+  readonly tasteBoostByTrackId?: ReadonlyMap<TrackId, number>;
+}
+
+function weightedDeterministicShuffle<T extends ShuffleTrackLike>(
+  tracks: ReadonlyArray<T>,
+  seed: number,
+  skipScoreByTrackId?: ReadonlyMap<TrackId, number>,
+  tasteBoostByTrackId?: ReadonlyMap<TrackId, number>,
+): Array<T> {
+  if (
+    tracks.length <= 1 ||
+    ((!skipScoreByTrackId || skipScoreByTrackId.size === 0) &&
+      (!tasteBoostByTrackId || tasteBoostByTrackId.size === 0))
+  ) {
+    return deterministicShuffle(tracks, seed);
+  }
+  // Efraimidis-Spirakis weighted reservoir key: u^(1 / weight), higher key plays earlier.
+  let state = seed >>> 0 || 0x9e3779b9;
+  const nextU = (): number => {
+    state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+    // Map to (0, 1) open interval to avoid log(0).
+    return (state + 0.5) / 4_294_967_296;
+  };
+  const keyed = tracks.map((track) => {
+    const pSkip = skipScoreByTrackId?.get(track.id) ?? 0.25;
+    const taste = tasteBoostByTrackId?.get(track.id) ?? 0;
+    const weight = Math.max(0.12, Math.min(2.0, 1 - 0.78 * pSkip + 0.45 * taste));
+    const key = Math.log(nextU()) / weight;
+    return { track, key };
+  });
+  keyed.sort((a, b) => b.key - a.key);
+  return keyed.map((entry) => entry.track);
 }
 
 /**
  * Orders a track list using either classic deterministic shuffle or user-configured
- * preference tiers with ISO week-of-year bucketing and ordering.
+ * preference tiers with ISO week-of-year bucketing, optional on-device skip-ML
+ * weighting, and one-shot tiering bypass (long-press Shuffle).
  */
 export function applyTieredShuffle<T extends ShuffleTrackLike>(
   tracks: ReadonlyArray<T>,
   options: TieredShuffleOptions,
 ): Array<T> {
   if (tracks.length <= 1) return [...tracks];
-  if (options.config.mode === "classic") {
+  if (options.ignoreTiering === true) {
     return deterministicShuffle(tracks, options.seed);
+  }
+  const useSmartWeights = options.config.smartSkipAvoidance !== false;
+  const skipMap = useSmartWeights ? options.skipScoreByTrackId : undefined;
+  const tasteMap = useSmartWeights ? options.tasteBoostByTrackId : undefined;
+
+  if (options.config.mode === "classic") {
+    return weightedDeterministicShuffle(tracks, options.seed, skipMap, tasteMap);
   }
 
   const tiers = options.config.tiers.length > 0 ? options.config.tiers : DEFAULT_SHUFFLE_TIERS;
@@ -196,9 +250,11 @@ export function applyTieredShuffle<T extends ShuffleTrackLike>(
         ordered.push(item.track);
       }
     } else {
-      const shuffled = deterministicShuffle(
+      const shuffled = weightedDeterministicShuffle(
         candidates.map((c) => c.track),
         options.seed + (tierIdx + 1) * 7919,
+        skipMap,
+        tasteMap,
       );
       for (const track of shuffled) {
         claimed.add(track.id);
@@ -209,7 +265,9 @@ export function applyTieredShuffle<T extends ShuffleTrackLike>(
 
   const remaining = tracks.filter((t) => !claimed.has(t.id));
   if (remaining.length > 0) {
-    ordered.push(...deterministicShuffle(remaining, options.seed + 99_991));
+    ordered.push(
+      ...weightedDeterministicShuffle(remaining, options.seed + 99_991, skipMap, tasteMap),
+    );
   }
 
   return ordered;

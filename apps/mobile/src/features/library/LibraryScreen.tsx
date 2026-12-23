@@ -396,6 +396,10 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
               triggerHaptic("impact");
               store.playShuffledQueue(visibleTracks, filter, true);
             }}
+            onLongPress={() => {
+              triggerHaptic("impact");
+              store.playShuffledQueue(visibleTracks, filter, true, { ignoreTiering: true });
+            }}
             layout={{
               flexDirection: "row",
               alignItems: "center",

@@ -1,11 +1,14 @@
 package com.margelo.nitro.app.graceplatform
 
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.net.ConnectivityManager
 import android.net.Uri
@@ -633,6 +636,12 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     visibilityListener = listener
   }
 
+  override fun getMediaVolume(): Double = readNormalizedMediaVolume(context())
+
+  override fun setMediaVolumeListener(listener: Callback<(volume: Double) -> Unit>?) {
+    updateMediaVolumeListener(context(), listener)
+  }
+
   override fun isAppVisible(): Boolean = appVisible
 
   override fun exitApp() {
@@ -959,8 +968,64 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     @Volatile private var urlListener: Callback<(url: String) -> Unit>? = null
     @Volatile private var backPressListener: Callback<() -> Unit>? = null
     @Volatile private var visibilityListener: Callback<(visible: Boolean) -> Unit>? = null
+    @Volatile private var mediaVolumeListener: Callback<(volume: Double) -> Unit>? = null
+    @Volatile private var mediaVolumeReceiver: BroadcastReceiver? = null
+    private val mediaVolumeLock = Any()
     @Volatile private var appVisible: Boolean = true
     @Volatile private var pendingFolderPick: Promise<String>? = null
+
+    private fun readNormalizedMediaVolume(ctx: Context): Double {
+      val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return -1.0
+      val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+      if (max <= 0) return -1.0
+      val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, max)
+      return cur.toDouble() / max.toDouble()
+    }
+
+    private fun unregisterMediaVolumeReceiverLocked(ctx: Context?) {
+      val existing = mediaVolumeReceiver ?: return
+      mediaVolumeReceiver = null
+      if (ctx != null) {
+        runCatching { ctx.unregisterReceiver(existing) }
+      }
+    }
+
+    private fun updateMediaVolumeListener(
+      ctx: Context,
+      listener: Callback<(volume: Double) -> Unit>?,
+    ) {
+      synchronized(mediaVolumeLock) {
+        mediaVolumeListener = listener
+        if (listener == null) {
+          unregisterMediaVolumeReceiverLocked(ctx)
+          return
+        }
+        if (mediaVolumeReceiver == null) {
+          val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+              if (intent?.action != "android.media.VOLUME_CHANGED_ACTION") return
+              val streamType = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1)
+              if (streamType != AudioManager.STREAM_MUSIC) return
+              val cb = mediaVolumeListener ?: return
+              val appCtx = context?.applicationContext ?: appContext ?: return
+              val vol = readNormalizedMediaVolume(appCtx)
+              if (vol >= 0.0) {
+                cb.callAndForget(vol)
+              }
+            }
+          }
+          val filter = IntentFilter("android.media.VOLUME_CHANGED_ACTION")
+          runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+              ctx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+              ctx.registerReceiver(receiver, filter)
+            }
+            mediaVolumeReceiver = receiver
+          }
+        }
+      }
+    }
 
     override fun constructor(): HybridGracePlatform = HybridGracePlatform()
 
@@ -1237,6 +1302,10 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       urlListener = null
       backPressListener = null
       visibilityListener = null
+      synchronized(mediaVolumeLock) {
+        mediaVolumeListener = null
+        unregisterMediaVolumeReceiverLocked(appContext)
+      }
       resolvePendingFolderPick("")
     }
 

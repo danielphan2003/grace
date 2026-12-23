@@ -124,5 +124,47 @@ describe("shuffle", () => {
       mode: "tiered",
       tiers: DEFAULT_SHUFFLE_CONFIG.tiers,
     });
+    expect(sanitizeShuffleConfig({ mode: "tiered", tiers: [], smartSkipAvoidance: false })).toEqual(
+      {
+        mode: "tiered",
+        tiers: DEFAULT_SHUFFLE_CONFIG.tiers,
+        smartSkipAvoidance: false,
+      },
+    );
+  });
+
+  it("ignores tiering and smart weighting when ignoreTiering is set", () => {
+    const now = Date.UTC(2026, 6, 15, 12, 0, 0);
+    const favA = { id: "fav_a" as TrackId, updatedAtMs: now - 1_000 };
+    const favB = { id: "fav_b" as TrackId, updatedAtMs: now - 2_000 };
+    const libA = { id: "lib_a" as TrackId, updatedAtMs: now - 3_000 };
+    const libB = { id: "lib_b" as TrackId, updatedAtMs: now - 4_000 };
+    const tracks = [libA, favA, libB, favB];
+    const favIds = new Set<TrackId>([favA.id, favB.id]);
+    const favAdded = new Map<TrackId, number>([
+      [favA.id, now - 1_000],
+      [favB.id, now - 2_000],
+    ]);
+
+    let sawLibFirst = false;
+    for (let seed = 1; seed <= 20; seed += 1) {
+      const bypassed = applyTieredShuffle(tracks, {
+        config: { mode: "tiered", tiers: DEFAULT_SHUFFLE_CONFIG.tiers },
+        favoriteIds: favIds,
+        favoriteAddedAtMs: favAdded,
+        seed,
+        nowMs: now,
+        ignoreTiering: true,
+        skipScoreByTrackId: new Map([
+          [libA.id, 0.99],
+          [libB.id, 0.99],
+        ]),
+      });
+      if (bypassed[0]!.id === libA.id || bypassed[0]!.id === libB.id) {
+        sawLibFirst = true;
+        break;
+      }
+    }
+    expect(sawLibFirst).toBe(true);
   });
 });

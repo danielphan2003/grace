@@ -306,9 +306,14 @@ function ShuffleSettings() {
             </Text>
             {shuffleConfig.mode === "tiered" ? (
               <Text fontSize={12} color={theme.tertiaryText} numberOfLines={2}>
-                Week windows group favorites by calendar week, starting on Monday.
+                Week windows group favorites by calendar week, starting on Monday. Long-press any
+                Shuffle button to ignore tiering once.
               </Text>
-            ) : null}
+            ) : (
+              <Text fontSize={12} color={theme.tertiaryText} numberOfLines={2}>
+                Long-press any Shuffle button for a pure uniform shuffle.
+              </Text>
+            )}
           </View>
           <M3ButtonGroup
             items={SHUFFLE_MODE_OPTIONS.map((o) => ({
@@ -498,6 +503,31 @@ function ShuffleSettings() {
           </View>
         ) : null}
       </View>
+      <GroupedRow
+        icon="auto_awesome"
+        title="Skip-aware shuffle (ML)"
+        subtitle="On-device model down-weights tracks you skip at this time and on this device"
+        onPress={() => {
+          triggerHaptic("selection");
+          store.updateShuffleConfig({
+            ...shuffleConfig,
+            smartSkipAvoidance: shuffleConfig.smartSkipAvoidance === false,
+          });
+        }}
+        accessory={
+          <M3Switch
+            checked={shuffleConfig.smartSkipAvoidance !== false}
+            contentDescription="Skip-aware shuffle"
+            onCheckedChange={(enabled) => {
+              triggerHaptic("selection");
+              store.updateShuffleConfig({
+                ...shuffleConfig,
+                smartSkipAvoidance: enabled,
+              });
+            }}
+          />
+        }
+      />
     </GroupedSection>
   );
 }

@@ -413,6 +413,100 @@ export const ListeningStatsResponse = Schema.Struct({
 });
 export interface ListeningStatsResponse extends Schema.Schema.Type<typeof ListeningStatsResponse> {}
 
+export const PlaybackPlatform = Schema.Literals(["web", "desktop", "mobile"]);
+export type PlaybackPlatform = typeof PlaybackPlatform.Type;
+
+export const PlaybackOutcome = Schema.Literals(["completed", "skipped", "switched", "interrupted"]);
+export type PlaybackOutcome = typeof PlaybackOutcome.Type;
+
+export const PlaybackSongZone = Schema.Literals(["opening", "early", "middle", "late", "ending"]);
+export type PlaybackSongZone = typeof PlaybackSongZone.Type;
+
+export const PlaybackAudioFlow = Schema.Literals([
+  "silent",
+  "intro",
+  "verse",
+  "chorus",
+  "climax",
+  "outro",
+  "instrumental",
+  "unknown",
+]);
+export type PlaybackAudioFlow = typeof PlaybackAudioFlow.Type;
+
+export const PlaybackSkipSource = Schema.Literals([
+  "none",
+  "in_app",
+  "notification",
+  "lockscreen",
+  "volume_key",
+  "media_key",
+  "other_device",
+  "auto",
+  "unknown",
+]);
+export type PlaybackSkipSource = typeof PlaybackSkipSource.Type;
+
+export const PlaybackTrigger = Schema.Literals([
+  "manual_pick",
+  "manual_search",
+  "manual_replay",
+  "auto_queue",
+  "auto_shuffle",
+  "auto_tiered_shuffle",
+  "auto_repeat",
+  "unknown",
+]);
+export type PlaybackTrigger = typeof PlaybackTrigger.Type;
+
+export const PlaybackTelemetryEvent = Schema.Struct({
+  eventId: Schema.NonEmptyString,
+  trackId: Schema.optionalKey(TrackId),
+  title: Schema.String,
+  artist: Schema.String,
+  album: Schema.String,
+  durationMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  startedAtMs: Schema.Int,
+  endedAtMs: Schema.Int,
+  tzOffsetMin: Schema.Int,
+  playedMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  endedPositionMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  completionRatio: Schema.Finite,
+  songZone: PlaybackSongZone,
+  audioFlow: PlaybackAudioFlow,
+  outcome: PlaybackOutcome,
+  skipSource: PlaybackSkipSource,
+  playTrigger: PlaybackTrigger,
+  platform: PlaybackPlatform,
+  queueLength: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  queueIndex: Schema.Int,
+  sessionSkipStreak: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  sessionTrackIndex: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  inactivityGapMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  volumeStart: Schema.optionalKey(Schema.Finite),
+  volumeEnd: Schema.optionalKey(Schema.Finite),
+  volumeDelta: Schema.optionalKey(Schema.Finite),
+  volumeFluctuation: Schema.optionalKey(Schema.Finite),
+  volumeDeltaOpening: Schema.optionalKey(Schema.Finite),
+  volumeDeltaClimax: Schema.optionalKey(Schema.Finite),
+  volumeArtifactCount: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  audioMuseAffinity: Schema.optionalKey(Schema.Finite),
+});
+export interface PlaybackTelemetryEvent extends Schema.Schema.Type<typeof PlaybackTelemetryEvent> {}
+
+export const RecordTelemetryBatchInput = Schema.Struct({
+  events: Schema.Array(PlaybackTelemetryEvent),
+});
+export interface RecordTelemetryBatchInput extends Schema.Schema.Type<
+  typeof RecordTelemetryBatchInput
+> {}
+
+export const TelemetrySyncResponse = Schema.Struct({
+  events: Schema.Array(PlaybackTelemetryEvent),
+  tasteAffinities: Schema.optionalKey(Schema.Record(Schema.String, Schema.Finite)),
+});
+export interface TelemetrySyncResponse extends Schema.Schema.Type<typeof TelemetrySyncResponse> {}
+
 export const FavoriteMutation = Schema.TaggedUnion({
   SetFavorite: {
     trackId: TrackId,
@@ -579,6 +673,10 @@ export const decodeSyncDeltaResponse = Schema.decodeUnknownEffect(SyncDeltaRespo
 export const decodeRecordPlayInput = Schema.decodeUnknownEffect(RecordPlayInput);
 export const decodeListeningHistoryResponse = Schema.decodeUnknownEffect(ListeningHistoryResponse);
 export const decodeListeningStatsResponse = Schema.decodeUnknownEffect(ListeningStatsResponse);
+export const decodePlaybackTelemetryEvent = Schema.decodeUnknownEffect(PlaybackTelemetryEvent);
+export const decodeRecordTelemetryBatchInput =
+  Schema.decodeUnknownEffect(RecordTelemetryBatchInput);
+export const decodeTelemetrySyncResponse = Schema.decodeUnknownEffect(TelemetrySyncResponse);
 export const decodeFavoriteMutation = Schema.decodeUnknownEffect(FavoriteMutation);
 export const decodeQueueMutation = Schema.decodeUnknownEffect(QueueMutation);
 export const decodeSyncMutation = Schema.decodeUnknownEffect(SyncMutation);

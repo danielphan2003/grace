@@ -29,6 +29,7 @@ import { gracePlayerStore as player, type GracePlayerState } from "../audio/Grac
 import { resolveEnvApiUrl, resolveRemoteApiUrl } from "../audio/webAuth.ts";
 import { getWebPlayerPrefsSnapshot, subscribeWebPlayerPrefs } from "../audio/webHost.ts";
 import { formatDuration } from "../lib/format.ts";
+import { createLongPressHandlers } from "../lib/longPress.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { KaraokeLyrics } from "./KaraokeLyrics.tsx";
 import { formatTrackArtist, trackArtists } from "./Library.tsx";
@@ -747,8 +748,15 @@ export function Listen(props: Props) {
         <div className="transport">
           <button
             className="icon"
-            aria-label="Shuffle"
+            aria-label={
+              state.shuffleBypassedTiering
+                ? "Shuffle on without tiering"
+                : "Shuffle (hold or right-click to ignore tiering)"
+            }
+            title="Shuffle (hold or right-click to ignore tiering)"
             aria-pressed={state.shuffle}
+            data-bypass-tiering={state.shuffleBypassedTiering ? "true" : undefined}
+            {...createLongPressHandlers(() => player.toggleShuffle({ ignoreTiering: true }))}
             onClick={() => player.toggleShuffle()}
           >
             <Shuffle />

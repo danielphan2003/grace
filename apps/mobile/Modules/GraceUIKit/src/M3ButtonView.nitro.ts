@@ -18,4 +18,5 @@ export declare class M3ButtonView extends View {
   disabled: boolean;
   contentDescription: string;
   setOnPress(listener?: () => void): void;
+  setOnLongPress(listener?: () => void): void;
 }

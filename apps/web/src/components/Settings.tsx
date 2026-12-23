@@ -883,7 +883,24 @@ function PlaybackView({ state, onBack }: { state: GracePlayerState; onBack: () =
               </button>
             ))}
           </div>
-          <small className="setting-hint">{summarizeShuffleConfig(shuffleConfig)}</small>
+          <small className="setting-hint">
+            {summarizeShuffleConfig(shuffleConfig)} · Hold or right-click Shuffle to ignore tiering
+            once.
+          </small>
+          <div className="choices settings-pills">
+            <button
+              type="button"
+              aria-pressed={shuffleConfig.smartSkipAvoidance !== false}
+              onClick={() =>
+                player.updateShuffleConfig({
+                  ...shuffleConfig,
+                  smartSkipAvoidance: shuffleConfig.smartSkipAvoidance === false,
+                })
+              }
+            >
+              Skip-aware shuffle (ML): {shuffleConfig.smartSkipAvoidance === false ? "Off" : "On"}
+            </button>
+          </div>
           {shuffleConfig.mode === "tiered" && (
             <div className="shuffle-tiers">
               {tiers.map((tier, idx) => (

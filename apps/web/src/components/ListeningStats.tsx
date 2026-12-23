@@ -84,6 +84,17 @@ function formatListenDuration(ms: number): string {
   return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
 }
 
+function formatPercent(ratio: number): string {
+  return `${Math.round(Math.max(0, Math.min(1, ratio)) * 100)}%`;
+}
+
+function formatLabel(value: string): string {
+  return value
+    .split("_")
+    .map((part) => (part.length > 0 ? part[0]!.toUpperCase() + part.slice(1) : part))
+    .join(" ");
+}
+
 export function ListeningStats({
   state,
   close,
@@ -99,6 +110,16 @@ export function ListeningStats({
   );
 
   const tracksById = new Map(state.tracks.map((t) => [t.id, t]));
+  const skipReport = state.telemetryRevision >= 0 ? player.getSkipFrequencyReport() : null;
+  const activePlatforms = skipReport ? skipReport.byPlatform.filter((p) => p.plays > 0) : [];
+  const topDayparts = skipReport
+    ? [...skipReport.byDaypart]
+        .filter((d) => d.plays > 0)
+        .sort((a, b) => b.skipRate - a.skipRate || b.plays - a.plays)
+        .slice(0, 3)
+    : [];
+  const topSources = skipReport ? skipReport.bySkipSource.slice(0, 3) : [];
+  const topFlow = skipReport?.byAudioFlow[0] ?? null;
 
   return (
     <div className="stats-panel">
@@ -214,6 +235,109 @@ export function ListeningStats({
           )}
         </>
       ) : null}
+
+      {skipReport && (
+        <div className="stats-section">
+          <h2>Skip intelligence (ML)</h2>
+          {skipReport.totalEvents === 0 ? (
+            <p className="stats-note">
+              Play or skip a few songs to train the on-device skip model across web, desktop, and
+              mobile.
+            </p>
+          ) : (
+            <>
+              <div className="stats-grid">
+                <div className="stats-card">
+                  <strong>{formatPercent(skipReport.overallSkipRate)}</strong>
+                  <small>Skip rate ({skipReport.expectedSkipsPerTen.toFixed(1)}/10)</small>
+                </div>
+                <div className="stats-card">
+                  <strong>{skipReport.expectedSkipPercent}%</strong>
+                  <small>
+                    {formatLabel(skipReport.expectedSkipZone)} zone
+                    {topFlow ? ` · ${formatLabel(topFlow.flow)}` : ""}
+                  </small>
+                </div>
+                <div className="stats-card">
+                  <strong>{formatPercent(skipReport.currentContextSkipRate)}</strong>
+                  <small>Predicted right now</small>
+                </div>
+                <div className="stats-card">
+                  <strong>
+                    {skipReport.modelAccuracy !== null
+                      ? formatPercent(skipReport.modelAccuracy)
+                      : `${skipReport.totalEvents}`}
+                  </strong>
+                  <small>
+                    {skipReport.modelAccuracy !== null
+                      ? `Accuracy (${skipReport.totalEvents} samples)`
+                      : "Samples collected"}
+                  </small>
+                </div>
+              </div>
+
+              {activePlatforms.length > 0 && (
+                <div className="stats-artist-row">
+                  <span>By platform</span>
+                  <small>
+                    {activePlatforms
+                      .map(
+                        (p) =>
+                          `${formatLabel(p.key)} ${formatPercent(p.skipRate)} (${p.skips}/${p.plays})`,
+                      )
+                      .join(" · ")}
+                  </small>
+                </div>
+              )}
+
+              {topDayparts.length > 0 && (
+                <div className="stats-artist-row">
+                  <span>Peak skip times</span>
+                  <small>
+                    {topDayparts
+                      .map((d) => `${formatLabel(d.key)} ${formatPercent(d.skipRate)}`)
+                      .join(" · ")}
+                  </small>
+                </div>
+              )}
+
+              {topSources.length > 0 && (
+                <div className="stats-artist-row">
+                  <span>Skip sources</span>
+                  <small>
+                    {topSources
+                      .map((s) => `${formatLabel(s.source)} ${formatPercent(s.share)}`)
+                      .join(" · ")}
+                  </small>
+                </div>
+              )}
+
+              <div className="stats-artist-row">
+                <span>Manual vs auto</span>
+                <small>
+                  Manual {formatPercent(skipReport.manualVsAuto.manualSkipRate)} (
+                  {skipReport.manualVsAuto.manualPlays}) · Auto{" "}
+                  {formatPercent(skipReport.manualVsAuto.autoSkipRate)} (
+                  {skipReport.manualVsAuto.autoPlays})
+                </small>
+              </div>
+
+              {skipReport.volumeProfile.sampleCount > 0 && (
+                <div className="stats-artist-row">
+                  <span>Volume reaction</span>
+                  <small>
+                    Avg delta {skipReport.volumeProfile.meanDelta >= 0 ? "+" : ""}
+                    {Math.round(skipReport.volumeProfile.meanDelta * 100)}%
+                    {skipReport.volumeProfile.filteredArtifacts > 0
+                      ? ` · ${skipReport.volumeProfile.filteredArtifacts} key-hold filtered`
+                      : ""}
+                  </small>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

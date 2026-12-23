@@ -2684,8 +2684,8 @@ describe("GraceClientStore", () => {
           };
         },
         fetch: async (url) => {
-          if (url.includes("/api/ws/ticket")) return jsonResponse({ ticket: "tkt_1" });
-          if (url.includes("/api/lyrics")) {
+          if (url.includes("/api/auth/ws-ticket")) return jsonResponse({ ticket: "tkt_1" });
+          if (url.includes("/lyrics")) {
             lyricsFetches += 1;
             return jsonResponse({
               trackId: trackB.id,
@@ -2793,5 +2793,190 @@ describe("GraceClientStore", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("long-press shuffle temporarily ignores tiering without mutating persisted shuffleConfig", () => {
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      fetch: async () => jsonResponse({}, 404),
+    });
+
+    const tracks: Array<Track> = Array.from({ length: 12 }, (_, idx) => ({
+      ...sampleTrack,
+      id: `trk_tier_${idx}` as TrackId,
+      title: `Track ${idx}`,
+    }));
+
+    // Persist tiered shuffle favoring favorites first.
+    store.updateShuffleConfig({
+      mode: "tiered",
+      tiers: [
+        { id: "favs", source: "favorites", order: "random", withinWeeks: null },
+        { id: "rest", source: "library", order: "random", withinWeeks: null },
+      ],
+      smartSkipAvoidance: true,
+    });
+    // Seed connection + favorites in storage so reloaded store loads them into the primary session.
+    storage.setItem(
+      "grace.connection.v1",
+      JSON.stringify({ serverUrl: "https://grace.c-137.me", token: "tok_tier" }),
+    );
+    storage.setItem(
+      "grace.favorites.v1",
+      JSON.stringify(["trk_tier_0", "trk_tier_1", "trk_tier_2"]),
+    );
+    const reloaded = new GraceClientStore({
+      storage,
+      audio: makeFakeAudio().host,
+      fetch: async () => jsonResponse({}, 404),
+    });
+    expect(reloaded.getSnapshot().shuffleConfig.mode).toBe("tiered");
+
+    // Normal shuffle respects tiering: top 3 tracks are the 3 favorites.
+    reloaded.playShuffledQueue(tracks, "Library", true);
+    const tieredTop3 = new Set(
+      reloaded
+        .getSnapshot()
+        .queue.slice(0, 3)
+        .map((t) => t.id),
+    );
+    expect(tieredTop3).toEqual(new Set(["trk_tier_0", "trk_tier_1", "trk_tier_2"]));
+    expect(reloaded.getSnapshot().shuffleBypassedTiering).toBe(false);
+
+    // Long-press shuffle ignores tiering for this one shuffle without changing shuffleConfig.
+    reloaded.playShuffledQueue(tracks, "Library", true, { ignoreTiering: true });
+    expect(reloaded.getSnapshot().shuffle).toBe(true);
+    expect(reloaded.getSnapshot().shuffleBypassedTiering).toBe(true);
+    expect(reloaded.getSnapshot().statusMessage).toBe("Shuffled without tiering");
+    expect(reloaded.getSnapshot().shuffleConfig.mode).toBe("tiered");
+
+    // Long-press toggleShuffle while shuffle is already on keeps shuffle on and stays bypassed.
+    reloaded.toggleShuffle({ ignoreTiering: true });
+    expect(reloaded.getSnapshot().shuffle).toBe(true);
+    expect(reloaded.getSnapshot().shuffleBypassedTiering).toBe(true);
+
+    // Normal toggle off clears bypass, and next normal shuffle restores tiering.
+    reloaded.toggleShuffle();
+    expect(reloaded.getSnapshot().shuffle).toBe(false);
+    expect(reloaded.getSnapshot().shuffleBypassedTiering).toBe(false);
+    reloaded.playShuffledQueue(tracks, "Library", true);
+    const restoredTop3 = new Set(
+      reloaded
+        .getSnapshot()
+        .queue.slice(0, 3)
+        .map((t) => t.id),
+    );
+    expect(restoredTop3).toEqual(new Set(["trk_tier_0", "trk_tier_1", "trk_tier_2"]));
+
+    store.dispose();
+    reloaded.dispose();
+  });
+
+  it("collects playback telemetry, filters Keysh volume artifacts, trains skip ML, and syncs with server", async () => {
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    const uploadedBatches: Array<unknown> = [];
+
+    const trackA: Track = { ...sampleTrack, id: "trk_ml_a" as TrackId, title: "Always Skipped" };
+    const trackB: Track = { ...sampleTrack, id: "trk_ml_b" as TrackId, title: "Always Finished" };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      platform: "mobile",
+      fetch: async (url, init) => {
+        if (url.includes("/api/telemetry/events") && init?.method === "POST") {
+          uploadedBatches.push(JSON.parse(String(init.body)));
+          return jsonResponse({ inserted: 2 });
+        }
+        if (url.includes("/api/telemetry/events")) {
+          return jsonResponse({
+            events: [
+              {
+                eventId: "desktop_remote_1",
+                trackId: trackA.id,
+                title: trackA.title,
+                artist: trackA.artist,
+                album: trackA.album,
+                durationMs: trackA.durationMs,
+                startedAtMs: 1_780_000_000_000,
+                endedAtMs: 1_780_000_020_000,
+                tzOffsetMin: 420,
+                playedMs: 20_000,
+                endedPositionMs: 20_000,
+                completionRatio: 0.1,
+                songZone: "opening",
+                audioFlow: "intro",
+                outcome: "skipped",
+                skipSource: "media_key",
+                playTrigger: "auto_shuffle",
+                platform: "desktop",
+                queueLength: 20,
+                queueIndex: 1,
+                sessionSkipStreak: 0,
+                sessionTrackIndex: 1,
+                inactivityGapMs: 0,
+                volumeArtifactCount: 0,
+              },
+            ],
+            tasteAffinities: { [trackB.id]: 0.92 },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_ml" });
+    store.recordVolumeSample(0.6);
+    store.playQueue([trackA, trackB], 0, "Songs", true);
+
+    // Simulate playing trackA for 15s, a Keysh-style volume bump right before notification skip.
+    audio.emitSnapshot({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 15_000,
+      durationMs: trackA.durationMs,
+      currentIndex: 0,
+      activeTrackId: trackA.id,
+      error: null,
+    });
+    store.recordVolumeSample(0.66);
+    store.next("notification");
+
+    // Simulate trackB completing naturally.
+    audio.emitSnapshot({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 195_000,
+      durationMs: trackB.durationMs,
+      currentIndex: 1,
+      activeTrackId: trackB.id,
+      error: null,
+    });
+    store.playQueue([trackA], 0, "Songs", true);
+
+    const beforeSync = store.getSkipFrequencyReport();
+    expect(beforeSync.totalEvents).toBe(2);
+    expect(beforeSync.totalSkips).toBe(1);
+    expect(beforeSync.totalCompleted).toBe(1);
+    expect(beforeSync.byPlatform.find((p) => p.key === "mobile")?.plays).toBe(2);
+    expect(beforeSync.volumeProfile.filteredArtifacts).toBeGreaterThanOrEqual(1);
+
+    const synced = await store.syncPlaybackTelemetry(true);
+    expect(synced).toBe(true);
+    expect(uploadedBatches.length).toBeGreaterThan(0);
+
+    const afterSync = store.getSkipFrequencyReport();
+    expect(afterSync.totalEvents).toBe(3);
+    expect(afterSync.byPlatform.find((p) => p.key === "desktop")?.skips).toBe(1);
+
+    const predA = store.predictTrackSkip(trackA);
+    const predB = store.predictTrackSkip(trackB);
+    expect(predA.skipProbability).toBeGreaterThan(predB.skipProbability);
+
+    store.dispose();
   });
 });

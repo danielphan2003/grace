@@ -647,6 +647,14 @@ export function getGraceStore(): GraceClientStore {
   setAppVisibleState(initialVisible);
   store.setAppVisible(initialVisible);
 
+  const initialVol = gracePlatform().getMediaVolume();
+  if (Number.isFinite(initialVol) && initialVol >= 0) {
+    store.recordVolumeSample(initialVol);
+  }
+  gracePlatform().setMediaVolumeListener((volume) => {
+    store.recordVolumeSample(volume);
+  });
+
   const cachedLocalJson = gracePlatform().getItem(STORAGE_LOCAL_TRACKS_V1);
   if (cachedLocalJson) {
     const cachedRecords = parseScannedLocalTracksJson(cachedLocalJson);
@@ -812,7 +820,7 @@ function setAppVisibleState(visible: boolean): void {
   }
 }
 
-export function useAppVisible(): boolean {
+function useAppVisible(): boolean {
   return useSyncExternalStore(
     (cb) => {
       appVisibleListeners.add(cb);

@@ -237,10 +237,12 @@ function ShuffleRow({
   tracks,
   tab,
   shuffle,
+  shuffleIgnoreTiering,
 }: {
   tracks: readonly Track[];
   tab: Filter;
   shuffle: () => void;
+  shuffleIgnoreTiering: () => void;
 }) {
   const totalMs = tracks.reduce((n, t) => n + Math.max(0, t.durationMs), 0);
   const minutes = Math.round(totalMs / 60000);
@@ -250,8 +252,14 @@ function ShuffleRow({
       : minutes < 60
         ? minutes + " min"
         : Math.floor(minutes / 60) + " hr" + (minutes % 60 ? " " + (minutes % 60) + " min" : "");
+  const longPress = createLongPressHandlers(() => shuffleIgnoreTiering());
   return (
-    <button className="shuffle-row" onClick={shuffle}>
+    <button
+      className="shuffle-row"
+      title="Shuffle (hold or right-click to ignore tiering)"
+      {...longPress}
+      onClick={shuffle}
+    >
       <span className="stack">
         <CoverArt track={tracks[1] ?? tracks[0]} />
         <CoverArt track={tracks[0]} />
@@ -347,15 +355,18 @@ export function Library(props: Props) {
     : searching
       ? "Search"
       : tab;
-  const shuffle = () => {
+  const shuffle = (ignoreTiering = false) => {
     if (!list.length) return;
     void player.playFromList(
       list,
       crypto.getRandomValues(new Uint32Array(1))[0]! % list.length,
       name,
       true,
+      0,
+      ignoreTiering ? { ignoreTiering: true } : undefined,
     );
   };
+  const albumShuffleLongPress = createLongPressHandlers(() => shuffle(true));
   const add = (play: boolean) => {
     player.addTracksToQueue(
       list.filter((t) => selected.has(t.id)),
@@ -737,14 +748,25 @@ export function Library(props: Props) {
                       <Play fill="currentColor" />
                       Play album
                     </button>
-                    <button className="button glass" aria-label="Shuffle album" onClick={shuffle}>
+                    <button
+                      className="button glass"
+                      aria-label="Shuffle album"
+                      title="Shuffle album (hold or right-click to ignore tiering)"
+                      {...albumShuffleLongPress}
+                      onClick={() => shuffle(false)}
+                    >
                       <Shuffle />
                       <span>Shuffle</span>
                     </button>
                   </div>
                 </div>
               ) : root && !albums && !selection.length ? (
-                <ShuffleRow tracks={list} tab={tab} shuffle={shuffle} />
+                <ShuffleRow
+                  tracks={list}
+                  tab={tab}
+                  shuffle={() => shuffle(false)}
+                  shuffleIgnoreTiering={() => shuffle(true)}
+                />
               ) : null}
             </div>
           }

@@ -7,8 +7,12 @@ import type {
   ListeningStatsResponse,
   LyricsDocument,
   MusicMemory,
+  PlaybackOutcome,
+  PlaybackPlatform,
   PlaybackQueueState,
   PlaybackQueueStatePatch,
+  PlaybackSkipSource,
+  PlaybackTrigger,
   ScanSummary,
   Track,
   TrackId,
@@ -18,6 +22,8 @@ import {
   shouldKeepLiveConnection,
   type DomainRepeatMode,
   type ShuffleConfig,
+  type SkipFrequencyReport,
+  type TrackSkipPrediction,
 } from "@grace/domain";
 import { GraceApiClient, type SimilarTracksResponse } from "./api.ts";
 import { PlaybackClock, type PlaybackClockSnapshot } from "./clock.ts";
@@ -95,6 +101,7 @@ import {
   type RelayConfig,
 } from "./relayTransport.ts";
 import { foldSearchText } from "./search.ts";
+import { PlaybackTelemetryEngine } from "./telemetry.ts";
 
 const DEFAULT_GRACE_SERVER_URL = "https://grace.c-137.me";
 
@@ -152,6 +159,7 @@ interface RemoteEnvSession {
   memories: ReadonlyArray<MusicMemory>;
   stats: LibraryStats | null;
   ws: ReturnType<NonNullable<GraceClientStoreOptions["createWebSocket"]>> | null;
+  wsConnectPromise: Promise<void> | null;
   wsReconnectTimer: unknown;
   wsAttempt: number;
 }
@@ -175,7 +183,9 @@ export interface GraceClientSnapshot {
   readonly currentTrack: Track | null;
   readonly audio: GraceAudioSnapshot;
   readonly shuffle: boolean;
+  readonly shuffleBypassedTiering: boolean;
   readonly shuffleConfig: ShuffleConfig;
+  readonly telemetryRevision: number;
   readonly repeatMode: DomainRepeatMode;
   readonly replayGainMode: ReplayGainMode;
   readonly cellularLossless: boolean;
@@ -213,6 +223,8 @@ export interface GraceClientStoreOptions {
   readonly defaultServerUrl?: string;
   /** Grace period before closing LiveSync WebSockets after app backgrounding (default 15_000ms). */
   readonly liveHiddenGraceMs?: number;
+  /** Client platform label for cross-platform skip intelligence telemetry (default "mobile"). */
+  readonly platform?: PlaybackPlatform;
 }
 
 const normalizeOnDemandId = (id: string): TrackId =>
@@ -382,6 +394,11 @@ export class GraceClientStore {
   private inFlightQueueStatePushCount = 0;
   private applyingRemoteQueue = false;
   private upgradeRequestGen = new Map<string, number>();
+  private readonly telemetry: PlaybackTelemetryEngine;
+  private lastKnownVolume: number | null = null;
+  private pendingSkipSource: PlaybackSkipSource | null = null;
+  private telemetrySyncInFlight: Promise<boolean> | null = null;
+  private telemetryFlushTimer: unknown = undefined;
 
   constructor(options: GraceClientStoreOptions) {
     this.storage = options.storage;
@@ -517,6 +534,11 @@ export class GraceClientStore {
 
     const initialMerged = this.buildMergedSnapshotFields(pinned);
     const savedTracks = initialMerged.tracks;
+    this.telemetry = new PlaybackTelemetryEngine({
+      storage: this.storage,
+      platform: options.platform ?? "mobile",
+      favoriteIds: initialMerged.favoriteIds,
+    });
 
     const savedPlayback = readJson<{
       readonly queueIds?: ReadonlyArray<string>;
@@ -670,7 +692,9 @@ export class GraceClientStore {
       currentTrack: initialCurrentTrack,
       audio: initialAudio,
       shuffle: restoredShuffle,
+      shuffleBypassedTiering: false,
       shuffleConfig: savedShuffleConfig,
+      telemetryRevision: this.telemetry.getRevision(),
       repeatMode: restoredRepeat,
       replayGainMode,
       cellularLossless,
@@ -708,6 +732,14 @@ export class GraceClientStore {
     if (hasLiveNativePlayback) {
       if (initialCurrentTrack) {
         this.maybeLoadLyricsForTrack(initialCurrentTrack);
+        if (initialAudio.isPlaying) {
+          this.beginTelemetryForTrack(
+            initialCurrentTrack,
+            "auto_queue",
+            initialQueue.length,
+            initialIndex,
+          );
+        }
       }
       if (initialIndex !== restoredIndex) {
         this.persistPlayback();
@@ -731,8 +763,8 @@ export class GraceClientStore {
     });
     this.unsubRemote =
       this.audio.subscribeRemoteCommand?.((command) => {
-        if (command === "next") this.next();
-        else if (command === "previous") this.previous();
+        if (command === "next") this.next("notification");
+        else if (command === "previous") this.previous("notification");
         else if (command === "toggleFavorite" && this.state.currentTrack) {
           void this.toggleFavorite(this.state.currentTrack.id);
         }
@@ -793,6 +825,7 @@ export class GraceClientStore {
       memories: [],
       stats: null,
       ws: null,
+      wsConnectPromise: null,
       wsReconnectTimer: undefined,
       wsAttempt: 0,
     };
@@ -1265,6 +1298,8 @@ export class GraceClientStore {
     this.pushQueueTimer = undefined;
     clearTimeout(this.pushQueueStateTimer);
     this.pushQueueStateTimer = undefined;
+    clearTimeout(this.telemetryFlushTimer);
+    this.telemetryFlushTimer = undefined;
     for (const timer of this.upgradeTimers.values()) clearInterval(timer);
     this.upgradeTimers.clear();
   }
@@ -1278,6 +1313,7 @@ export class GraceClientStore {
   private handleAudioSnapshot(snapshot: GraceAudioSnapshot): void {
     this.latestAudioPositionMs = snapshot.positionMs;
     this.latestAudioAnchorNowMs = Date.now();
+    this.telemetry.updatePosition(snapshot.positionMs);
     const prevAudio = this.state.audio;
     const prevTrackId = this.state.currentTrack?.id ?? null;
     let nextIndex = this.state.queueIndex;
@@ -1356,6 +1392,22 @@ export class GraceClientStore {
     }
 
     if (trackChanged && nextTrack) {
+      if (prevTrackId && this.telemetry.getActiveTrackId() === prevTrackId) {
+        const source = this.pendingSkipSource ?? "auto";
+        this.finishActiveTelemetry(source, undefined, prevAudio.positionMs);
+      }
+      this.pendingSkipSource = null;
+      if (this.telemetry.getActiveTrackId() !== nextTrack.id) {
+        const autoTrigger: PlaybackTrigger =
+          this.state.repeatMode === "one"
+            ? "auto_repeat"
+            : this.state.shuffle
+              ? this.state.shuffleBypassedTiering || this.state.shuffleConfig.mode !== "tiered"
+                ? "auto_shuffle"
+                : "auto_tiered_shuffle"
+              : "auto_queue";
+        this.beginTelemetryForTrack(nextTrack, autoTrigger, this.state.queue.length, nextIndex);
+      }
       this.persistPlayback();
       this.maybeLoadLyricsForTrack(nextTrack);
       if (snapshot.isPlaying) {
@@ -1363,6 +1415,14 @@ export class GraceClientStore {
       }
       this.schedulePushQueueState();
     } else if (playingChanged) {
+      if (snapshot.isPlaying && nextTrack && this.telemetry.getActiveTrackId() !== nextTrack.id) {
+        this.beginTelemetryForTrack(
+          nextTrack,
+          "manual_pick",
+          this.state.queue.length,
+          this.state.queueIndex,
+        );
+      }
       if (snapshot.isPlaying) {
         this.prewarmAdjacentTracks();
       }
@@ -2596,6 +2656,9 @@ export class GraceClientStore {
       this.nativeQueueLoaded = true;
       this.persistPlayback();
       if (nextTrack && nextTrack.id !== prevTrackId) {
+        if (prevTrackId && this.telemetry.getActiveTrackId() === prevTrackId) {
+          this.finishActiveTelemetry("other_device", undefined, this.getInterpolatedPositionMs());
+        }
         this.maybeLoadLyricsForTrack(nextTrack);
       }
     } finally {
@@ -2656,6 +2719,9 @@ export class GraceClientStore {
       }
       this.persistPlayback();
       if (nextTrack && nextTrack.id !== prevTrackId) {
+        if (prevTrackId && this.telemetry.getActiveTrackId() === prevTrackId) {
+          this.finishActiveTelemetry("other_device", undefined, this.getInterpolatedPositionMs());
+        }
         this.maybeLoadLyricsForTrack(nextTrack);
       }
     } finally {
@@ -2773,6 +2839,9 @@ export class GraceClientStore {
       if (remoteQueue) {
         this.applyRemoteQueue(remoteQueue, byId);
       }
+      if (isPrimary) {
+        void this.syncPlaybackTelemetry(true);
+      }
       void this.reconcilePinRevisions(activeEnvId, byId);
 
       if (!session.ws && this.createWebSocket && !this.disposed) {
@@ -2821,8 +2890,9 @@ export class GraceClientStore {
 
   private async connectLiveForEnvironment(envId: EnvironmentId): Promise<void> {
     const session = this.remoteSessions.get(envId);
+    if (!session) return;
+    if (session.wsConnectPromise) return session.wsConnectPromise;
     if (
-      !session ||
       !shouldKeepLiveConnection({
         appVisible: this.appVisible,
         authenticated: Boolean(session.config.token),
@@ -2836,108 +2906,119 @@ export class GraceClientStore {
     const wasOffline = session.status === "offline" || session.status === "error";
     this.disconnectLiveForEnvironment(envId);
 
-    try {
-      const ticket = await session.api.requestWsTicket();
-      if (this.disposed || !this.remoteSessions.has(envId)) return;
+    let run: Promise<void> | null = null;
+    run = (async () => {
+      try {
+        const ticket = await session.api.requestWsTicket();
+        if (this.disposed || !this.appVisible || !this.remoteSessions.has(envId)) return;
 
-      const ws = session.config.relay
-        ? createRelayWebSocket(session.config.relay, this.createWebSocket, { ticket })
-        : this.createWebSocket(session.api.wsUrl(ticket));
-      session.ws = ws;
-      session.wsAttempt = 0;
-      session.status = "connected";
-      session.error = null;
-      this.emitMergedState();
+        const ws = session.config.relay
+          ? createRelayWebSocket(session.config.relay, this.createWebSocket!, { ticket })
+          : this.createWebSocket!(session.api.wsUrl(ticket));
+        session.ws = ws;
+        session.wsAttempt = 0;
+        session.status = "connected";
+        session.error = null;
+        this.emitMergedState();
 
-      if (wasOffline) {
-        void this.syncEnvironment(session.config.id);
-      }
+        if (wasOffline) {
+          void this.syncEnvironment(session.config.id);
+        }
 
-      ws.addEventListener("message", (event) => {
-        try {
-          const msg = parseWsServerMessage(JSON.parse(String(event.data)));
-          const activeId = session.config.id;
-          if (msg._tag === "Hello") {
-            if (msg.capabilities) {
-              session.capabilities = msg.capabilities;
-              session.capabilitiesProbed = true;
-              if (msg.capabilities.environmentId !== activeId && isProvisionalEnvId(activeId)) {
+        ws.addEventListener("message", (event) => {
+          try {
+            const msg = parseWsServerMessage(JSON.parse(String(event.data)));
+            const activeId = session.config.id;
+            if (msg._tag === "Hello") {
+              if (msg.capabilities) {
+                session.capabilities = msg.capabilities;
+                session.capabilitiesProbed = true;
+                if (msg.capabilities.environmentId !== activeId && isProvisionalEnvId(activeId)) {
+                  this.upgradeEnvironmentId(
+                    activeId,
+                    msg.capabilities.environmentId,
+                    msg.capabilities.name,
+                    msg.capabilities,
+                  );
+                } else {
+                  session.config = { ...session.config, lastCapabilities: msg.capabilities };
+                  this.persistLinkedEnvironments();
+                }
+                this.emitMergedState();
+              } else if (
+                msg.environmentId &&
+                msg.environmentId !== activeId &&
+                isProvisionalEnvId(activeId)
+              ) {
                 this.upgradeEnvironmentId(
                   activeId,
-                  msg.capabilities.environmentId,
-                  msg.capabilities.name,
-                  msg.capabilities,
+                  msg.environmentId,
+                  session.config.name,
+                  session.capabilities,
                 );
+                this.emitMergedState();
+              }
+              if (session.config.id === this.primaryRemoteEnvId) {
+                this.applyRemoteQueue(msg.queue);
+              }
+            } else if (msg._tag === "LibraryUpdated") {
+              void this.syncEnvironment(session.config.id);
+            } else if (msg._tag === "FavoritesUpdated") {
+              const merged = this.mergePendingFavoritesForEnv(session.config.id, msg.trackIds);
+              session.favoriteIds = merged;
+              this.persistSessionFavorites(session.config.id, session);
+              this.emitMergedState();
+            } else if (msg._tag === "FavoriteToggled") {
+              const nextIds = new Set(session.favoriteIds);
+              if (msg.favorite) {
+                nextIds.add(msg.trackId);
+                if (msg.updatedAtMs > 0) {
+                  session.favoriteAddedAtMs.set(msg.trackId, msg.updatedAtMs);
+                }
               } else {
-                session.config = { ...session.config, lastCapabilities: msg.capabilities };
-                this.persistLinkedEnvironments();
+                nextIds.delete(msg.trackId);
+                session.favoriteAddedAtMs.delete(msg.trackId);
               }
+              session.favoriteIds = this.mergePendingFavoritesForEnv(session.config.id, [
+                ...nextIds,
+              ]);
+              this.persistSessionFavorites(session.config.id, session);
               this.emitMergedState();
-            } else if (
-              msg.environmentId &&
-              msg.environmentId !== activeId &&
-              isProvisionalEnvId(activeId)
-            ) {
-              this.upgradeEnvironmentId(
-                activeId,
-                msg.environmentId,
-                session.config.name,
-                session.capabilities,
-              );
-              this.emitMergedState();
-            }
-            if (session.config.id === this.primaryRemoteEnvId) {
-              this.applyRemoteQueue(msg.queue);
-            }
-          } else if (msg._tag === "LibraryUpdated") {
-            void this.syncEnvironment(session.config.id);
-          } else if (msg._tag === "FavoritesUpdated") {
-            const merged = this.mergePendingFavoritesForEnv(session.config.id, msg.trackIds);
-            session.favoriteIds = merged;
-            this.persistSessionFavorites(session.config.id, session);
-            this.emitMergedState();
-          } else if (msg._tag === "FavoriteToggled") {
-            const nextIds = new Set(session.favoriteIds);
-            if (msg.favorite) {
-              nextIds.add(msg.trackId);
-              if (msg.updatedAtMs > 0) {
-                session.favoriteAddedAtMs.set(msg.trackId, msg.updatedAtMs);
+            } else if (msg._tag === "QueueUpdated") {
+              if (session.config.id === this.primaryRemoteEnvId) {
+                this.applyRemoteQueue(msg.queue);
               }
-            } else {
-              nextIds.delete(msg.trackId);
-              session.favoriteAddedAtMs.delete(msg.trackId);
+            } else if (msg._tag === "QueueStateUpdated") {
+              if (session.config.id === this.primaryRemoteEnvId) {
+                this.applyRemoteQueueState(msg.state);
+              }
             }
-            session.favoriteIds = this.mergePendingFavoritesForEnv(session.config.id, [...nextIds]);
-            this.persistSessionFavorites(session.config.id, session);
-            this.emitMergedState();
-          } else if (msg._tag === "QueueUpdated") {
-            if (session.config.id === this.primaryRemoteEnvId) {
-              this.applyRemoteQueue(msg.queue);
-            }
-          } else if (msg._tag === "QueueStateUpdated") {
-            if (session.config.id === this.primaryRemoteEnvId) {
-              this.applyRemoteQueueState(msg.state);
-            }
+          } catch {
+            // Ignore malformed WS frame.
           }
-        } catch {
-          // Ignore malformed WS frame.
-        }
-      });
+        });
 
-      const onDisconnect = () => {
-        if (session.ws !== ws || this.disposed) return;
-        session.ws = null;
-        session.status = "offline";
+        const onDisconnect = () => {
+          if (session.ws !== ws || this.disposed) return;
+          session.ws = null;
+          session.status = "offline";
+          this.emitMergedState();
+          this.scheduleLiveReconnect(session.config.id);
+        };
+        ws.addEventListener("close", onDisconnect);
+        ws.addEventListener("error", onDisconnect);
+      } catch (error) {
+        session.status = isAuthError(error) ? "auth-required" : "offline";
         this.emitMergedState();
         this.scheduleLiveReconnect(session.config.id);
-      };
-      ws.addEventListener("close", onDisconnect);
-      ws.addEventListener("error", onDisconnect);
-    } catch (error) {
-      session.status = isAuthError(error) ? "auth-required" : "offline";
-      this.emitMergedState();
-      this.scheduleLiveReconnect(session.config.id);
-    }
+      } finally {
+        if (session.wsConnectPromise === run) {
+          session.wsConnectPromise = null;
+        }
+      }
+    })();
+    session.wsConnectPromise = run;
+    return run;
   }
 
   async connectLive(): Promise<void> {
@@ -2968,16 +3049,131 @@ export class GraceClientStore {
     }
   }
 
+  recordVolumeSample(volume: number): void {
+    if (!Number.isFinite(volume)) return;
+    const clamped = Math.max(0, Math.min(1, volume));
+    this.lastKnownVolume = clamped;
+    this.telemetry.recordVolumeSample(clamped, this.getInterpolatedPositionMs());
+  }
+
+  getSkipFrequencyReport(): SkipFrequencyReport {
+    return this.telemetry.getFrequencyReport({
+      queueLength: this.state.queue.length,
+      favoriteIds: this.state.favoriteIds,
+    });
+  }
+
+  predictTrackSkip(track: Track): TrackSkipPrediction {
+    return this.telemetry.predictTrack(track, {
+      queueLength: this.state.queue.length,
+      favoriteIds: this.state.favoriteIds,
+    });
+  }
+
+  async syncPlaybackTelemetry(includeTaste = true): Promise<boolean> {
+    const primaryEnvId = this.primaryRemoteEnvId;
+    const primary = primaryEnvId ? this.remoteSessions.get(primaryEnvId) : undefined;
+    if (!primary || !primary.config.token) return false;
+    if (this.telemetrySyncInFlight) return this.telemetrySyncInFlight;
+    const promise = this.telemetry
+      .syncWithServer(primary.api, {
+        favoriteIds: this.state.favoriteIds,
+        includeTaste,
+        mapRemoteTrackId: (rawId) =>
+          scopedTrackIdForEnvironment(primary.config.id, rawId, this.primaryRemoteEnvId),
+      })
+      .then((changed) => {
+        if (changed) {
+          this.emit({ telemetryRevision: this.telemetry.getRevision() });
+        }
+        return changed;
+      })
+      .catch(() => false)
+      .finally(() => {
+        if (this.telemetrySyncInFlight === promise) {
+          this.telemetrySyncInFlight = null;
+        }
+      });
+    this.telemetrySyncInFlight = promise;
+    return promise;
+  }
+
+  private scheduleTelemetryFlush(): void {
+    if (this.disposed || !this.hasAnyRemoteConnection()) return;
+    if (this.telemetryFlushTimer !== undefined) return;
+    this.telemetryFlushTimer = setTimeout(() => {
+      this.telemetryFlushTimer = undefined;
+      if (!this.disposed) {
+        void this.syncPlaybackTelemetry(false);
+      }
+    }, 3_000);
+  }
+
+  private beginTelemetryForTrack(
+    track: Track,
+    trigger: PlaybackTrigger,
+    queueLength: number,
+    queueIndex: number,
+  ): void {
+    const origin = this.getTrackOrigin(track.id);
+    this.telemetry.beginTrack({
+      track,
+      rawTrackId: origin.rawTrackId,
+      trigger,
+      queueLength,
+      queueIndex,
+      initialVolume: this.lastKnownVolume,
+    });
+  }
+
+  private finishActiveTelemetry(
+    skipSource: PlaybackSkipSource,
+    outcome?: PlaybackOutcome,
+    endedPositionMs?: number,
+  ): void {
+    const activeId = this.telemetry.getActiveTrackId();
+    if (!activeId) return;
+    const current = this.state.currentTrack;
+    const pos = endedPositionMs ?? this.getInterpolatedPositionMs();
+    const ev = this.telemetry.finishTrack({
+      ...(outcome !== undefined ? { outcome } : {}),
+      skipSource,
+      endedPositionMs: pos,
+      ...(current && current.id === activeId && this.state.audio.durationMs > 0
+        ? { durationMs: this.state.audio.durationMs }
+        : {}),
+      lyrics: current && current.id === activeId ? this.state.lyrics : null,
+      isFavorite: this.state.favoriteIds.has(activeId),
+    });
+    if (ev !== null) {
+      this.emit({ telemetryRevision: this.telemetry.getRevision() });
+      this.scheduleTelemetryFlush();
+    }
+  }
+
   private shuffleTracksWithConfig(
     tracks: ReadonlyArray<Track>,
     seed: number,
+    options?: { readonly ignoreTiering?: boolean },
   ): ReadonlyArray<Track> {
+    const ignoreTiering = options?.ignoreTiering === true;
+    const useSmartSkip = !ignoreTiering && this.state.shuffleConfig.smartSkipAvoidance !== false;
+    const scores = useSmartSkip
+      ? this.telemetry.scoreTracksForShuffle(tracks, { favoriteIds: this.state.favoriteIds })
+      : null;
     return shuffleTracksWithConfig(tracks, {
       config: this.state.shuffleConfig,
       favoriteIds: this.state.favoriteIds,
       favoriteAddedAtMs: this.state.favoriteAddedAtMs,
       seed,
       nowMs: Date.now(),
+      ignoreTiering,
+      ...(scores
+        ? {
+            skipScoreByTrackId: scores.skipScoreByTrackId,
+            tasteBoostByTrackId: scores.tasteBoostByTrackId,
+          }
+        : {}),
     });
   }
 
@@ -2999,8 +3195,12 @@ export class GraceClientStore {
     startIndex: number,
     sourceLabel = "Library",
     autoPlay = true,
+    options?: { readonly trigger?: PlaybackTrigger },
   ): void {
     if (tracks.length === 0) return;
+    if (this.telemetry.getActiveTrackId() !== null) {
+      this.finishActiveTelemetry("in_app");
+    }
     const clampedIndex = Math.max(0, Math.min(tracks.length - 1, startIndex));
     this.unshuffledQueue = tracks;
     let effectiveQueue = tracks;
@@ -3016,6 +3216,7 @@ export class GraceClientStore {
 
     const currentTrack = effectiveQueue[effectiveIndex] ?? null;
     this.lastRecordedTrackId = null;
+    this.pendingSkipSource = null;
     this.pendingTrackGuard = currentTrack
       ? {
           trackId: currentTrack.id,
@@ -3028,7 +3229,19 @@ export class GraceClientStore {
       queueIndex: effectiveIndex,
       queueSourceLabel: sourceLabel,
       currentTrack,
+      shuffleBypassedTiering: false,
     });
+
+    if (currentTrack && autoPlay) {
+      const trigger: PlaybackTrigger =
+        options?.trigger ??
+        (sourceLabel.startsWith("Radio")
+          ? "auto_queue"
+          : sourceLabel === "Search" || sourceLabel === "On Demand"
+            ? "manual_search"
+            : "manual_pick");
+      this.beginTelemetryForTrack(currentTrack, trigger, effectiveQueue.length, effectiveIndex);
+    }
 
     const refs = effectiveQueue.map((t) => this.toAudioTrackRef(t));
     this.audio.setQueue(refs, effectiveIndex, 0, autoPlay);
@@ -3041,13 +3254,25 @@ export class GraceClientStore {
     }
   }
 
-  playShuffledQueue(tracks: ReadonlyArray<Track>, sourceLabel = "Library", autoPlay = true): void {
+  playShuffledQueue(
+    tracks: ReadonlyArray<Track>,
+    sourceLabel = "Library",
+    autoPlay = true,
+    options?: { readonly ignoreTiering?: boolean },
+  ): void {
     if (tracks.length === 0) return;
+    if (this.telemetry.getActiveTrackId() !== null) {
+      this.finishActiveTelemetry("in_app");
+    }
+    const ignoreTiering = options?.ignoreTiering === true;
     this.shuffleSeed += 1;
     this.unshuffledQueue = tracks;
-    const effectiveQueue = this.shuffleTracksWithConfig(tracks, this.shuffleSeed);
+    const effectiveQueue = this.shuffleTracksWithConfig(tracks, this.shuffleSeed, {
+      ignoreTiering,
+    });
     const currentTrack = effectiveQueue[0] ?? null;
     this.lastRecordedTrackId = null;
+    this.pendingSkipSource = null;
     this.pendingTrackGuard = currentTrack
       ? {
           trackId: currentTrack.id,
@@ -3057,11 +3282,21 @@ export class GraceClientStore {
       : null;
     this.emit({
       shuffle: true,
+      shuffleBypassedTiering: ignoreTiering,
       queue: effectiveQueue,
       queueIndex: 0,
       queueSourceLabel: sourceLabel,
       currentTrack,
+      ...(ignoreTiering ? { statusMessage: "Shuffled without tiering" } : {}),
     });
+
+    if (currentTrack && autoPlay) {
+      const trigger: PlaybackTrigger =
+        ignoreTiering || this.state.shuffleConfig.mode !== "tiered"
+          ? "auto_shuffle"
+          : "auto_tiered_shuffle";
+      this.beginTelemetryForTrack(currentTrack, trigger, effectiveQueue.length, 0);
+    }
 
     const refs = effectiveQueue.map((t) => this.toAudioTrackRef(t));
     this.audio.setQueue(refs, 0, 0, autoPlay);
@@ -3123,9 +3358,13 @@ export class GraceClientStore {
     if (this.state.audio.isPlaying) this.prewarmAdjacentTracks();
   }
 
-  jumpToQueueIndex(index: number): void {
+  jumpToQueueIndex(index: number, skipSource: PlaybackSkipSource = "in_app"): void {
     if (index < 0 || index >= this.state.queue.length) return;
     const currentTrack = this.state.queue[index] ?? null;
+    if (this.telemetry.getActiveTrackId() !== null) {
+      this.finishActiveTelemetry(skipSource);
+    }
+    this.pendingSkipSource = null;
     this.pendingTrackGuard = currentTrack
       ? {
           trackId: currentTrack.id,
@@ -3134,6 +3373,9 @@ export class GraceClientStore {
         }
       : null;
     this.emit({ queueIndex: index, currentTrack });
+    if (currentTrack) {
+      this.beginTelemetryForTrack(currentTrack, "manual_pick", this.state.queue.length, index);
+    }
     if (this.audio.seekToIndex && this.nativeQueueLoaded) {
       this.audio.seekToIndex(index, 0, true);
     } else {
@@ -3420,10 +3662,14 @@ export class GraceClientStore {
     this.schedulePushQueueState();
   }
 
-  next(): void {
+  next(skipSource: PlaybackSkipSource = "in_app"): void {
     if (this.state.queue.length === 0) return;
     if (this.state.queueIndex + 1 < this.state.queue.length) {
       const target = this.state.queue[this.state.queueIndex + 1];
+      if (this.telemetry.getActiveTrackId() !== null) {
+        this.finishActiveTelemetry(skipSource);
+      }
+      this.pendingSkipSource = skipSource;
       if (target) {
         this.pendingTrackGuard = {
           trackId: target.id,
@@ -3433,15 +3679,29 @@ export class GraceClientStore {
       }
       this.audio.next();
     } else if (this.state.repeatMode === "all" && this.state.queue.length > 0) {
-      this.jumpToQueueIndex(0);
+      this.jumpToQueueIndex(0, skipSource);
     }
   }
 
-  previous(): void {
+  previous(skipSource: PlaybackSkipSource = "in_app"): void {
     if (this.latestAudioPositionMs > 3_000) {
+      const current = this.state.currentTrack;
+      if (current && this.latestAudioPositionMs > 15_000) {
+        this.finishActiveTelemetry(skipSource);
+        this.beginTelemetryForTrack(
+          current,
+          "manual_replay",
+          this.state.queue.length,
+          this.state.queueIndex,
+        );
+      }
       this.audio.seek(0);
     } else if (this.state.queueIndex > 0) {
       const target = this.state.queue[this.state.queueIndex - 1];
+      if (this.telemetry.getActiveTrackId() !== null) {
+        this.finishActiveTelemetry(skipSource);
+      }
+      this.pendingSkipSource = skipSource;
       if (target) {
         this.pendingTrackGuard = {
           trackId: target.id,
@@ -3451,25 +3711,35 @@ export class GraceClientStore {
       }
       this.audio.previous();
     } else if (this.state.repeatMode === "all" && this.state.queue.length > 1) {
-      this.jumpToQueueIndex(this.state.queue.length - 1);
+      this.jumpToQueueIndex(this.state.queue.length - 1, skipSource);
     } else {
       this.audio.seek(0);
     }
   }
 
-  toggleShuffle(): void {
-    const nextShuffle = !this.state.shuffle;
+  toggleShuffle(options?: { readonly ignoreTiering?: boolean }): void {
+    const ignoreTiering = options?.ignoreTiering === true;
+    const nextShuffle = ignoreTiering ? true : !this.state.shuffle;
     this.shuffleSeed += 1;
     const current = this.state.currentTrack;
     if (!current || this.state.queue.length <= 1) {
-      this.emit({ shuffle: nextShuffle });
+      this.emit({
+        shuffle: nextShuffle,
+        shuffleBypassedTiering: ignoreTiering,
+        ...(ignoreTiering ? { statusMessage: "Shuffled without tiering" } : {}),
+      });
       return;
     }
     let nextQueue: ReadonlyArray<Track>;
     let nextIndex: number;
     if (nextShuffle) {
-      const rest = this.state.queue.filter((t) => t.id !== current.id);
-      nextQueue = [current, ...this.shuffleTracksWithConfig(rest, this.shuffleSeed)];
+      const base =
+        ignoreTiering && this.unshuffledQueue.length > 0 ? this.unshuffledQueue : this.state.queue;
+      const rest = base.filter((t) => t.id !== current.id);
+      nextQueue = [
+        current,
+        ...this.shuffleTracksWithConfig(rest, this.shuffleSeed, { ignoreTiering }),
+      ];
       nextIndex = 0;
     } else {
       const base = this.unshuffledQueue.length > 0 ? this.unshuffledQueue : this.state.queue;
@@ -3479,7 +3749,13 @@ export class GraceClientStore {
         base.findIndex((t) => t.id === current.id),
       );
     }
-    this.emit({ shuffle: nextShuffle, queue: nextQueue, queueIndex: nextIndex });
+    this.emit({
+      shuffle: nextShuffle,
+      shuffleBypassedTiering: ignoreTiering,
+      queue: nextQueue,
+      queueIndex: nextIndex,
+      ...(ignoreTiering ? { statusMessage: "Shuffled without tiering" } : {}),
+    });
     this.syncUpcomingAudioQueue(nextQueue, nextIndex);
     this.persistPlayback();
     this.schedulePushQueue();
@@ -3493,6 +3769,10 @@ export class GraceClientStore {
       this.shuffleSeed += 1;
       const base = this.unshuffledQueue.length > 0 ? this.unshuffledQueue : this.state.queue;
       const rest = base.filter((t) => t.id !== current.id);
+      const scores =
+        sanitized.smartSkipAvoidance !== false
+          ? this.telemetry.scoreTracksForShuffle(rest, { favoriteIds: this.state.favoriteIds })
+          : null;
       const nextQueue = [
         current,
         ...applyTieredShuffle(rest, {
@@ -3501,16 +3781,27 @@ export class GraceClientStore {
           favoriteAddedAtMs: this.state.favoriteAddedAtMs,
           seed: this.shuffleSeed,
           nowMs: Date.now(),
+          ...(scores
+            ? {
+                skipScoreByTrackId: scores.skipScoreByTrackId,
+                tasteBoostByTrackId: scores.tasteBoostByTrackId,
+              }
+            : {}),
         }),
       ];
-      this.emit({ shuffleConfig: sanitized, queue: nextQueue, queueIndex: 0 });
+      this.emit({
+        shuffleConfig: sanitized,
+        shuffleBypassedTiering: false,
+        queue: nextQueue,
+        queueIndex: 0,
+      });
       this.syncUpcomingAudioQueue(nextQueue, 0);
       this.persistPlayback();
       this.schedulePushQueue();
       if (this.state.audio.isPlaying) this.prewarmAdjacentTracks();
       return;
     }
-    this.emit({ shuffleConfig: sanitized });
+    this.emit({ shuffleConfig: sanitized, shuffleBypassedTiering: false });
   }
 
   cycleRepeatMode(): void {

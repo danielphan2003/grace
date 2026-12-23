@@ -213,6 +213,13 @@ export {
   type ServerProbeResult,
 } from "./store.ts";
 export {
+  PlaybackTelemetryEngine,
+  STORAGE_PLAYBACK_TELEMETRY,
+  STORAGE_PLAYBACK_TELEMETRY_OUTBOX,
+  STORAGE_TASTE_AFFINITIES,
+  type FinishTrackOptions,
+} from "./telemetry.ts";
+export {
   buildSongTintedThemeTokens,
   DEFAULT_GRACE_THEME_ID,
   GRACE_BUILT_IN_THEMES,

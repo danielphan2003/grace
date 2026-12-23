@@ -270,8 +270,12 @@ describe("GraceClientStore", () => {
     expect(store.getSnapshot().tracks).toHaveLength(1);
     expect(store.getSnapshot().favoriteIds.has("trk_1" as TrackId)).toBe(true);
 
-    // Unfavorite sends DELETE, re-favorite sends PUT
+    // Unfavorite sends DELETE, re-favorite sends PUT, and reuses memoized searchIndex/tracks.
+    const indexBeforeFav = store.getSnapshot().searchIndex;
+    const tracksBeforeFav = store.getSnapshot().tracks;
     await store.toggleFavorite("trk_1" as TrackId);
+    expect(store.getSnapshot().searchIndex).toBe(indexBeforeFav);
+    expect(store.getSnapshot().tracks).toBe(tracksBeforeFav);
     await store.toggleFavorite("trk_1" as TrackId);
     expect(favoriteMethods).toEqual(["DELETE", "PUT"]);
 

@@ -14,6 +14,7 @@ import * as Path from "effect/Path";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
 import * as Reactivity from "effect/reactivity/Reactivity";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "./config/ServerConfig.ts";
 import * as HttpConditional from "./http/HttpConditional.ts";
@@ -706,5 +707,47 @@ describe("@grace/server transfer budgets", () => {
           (webHandler) => Effect.promise(() => webHandler.dispose()),
         );
       }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it.effect(
+    "compacts superseded sync_events rows and supports 1000-track cold-start sync pages",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const user = yield* store.upsertUser({
+          username: "compact-user",
+          displayName: "Compact User",
+          role: "admin",
+        });
+
+        // Upsert the same 10 tracks 3 times each -> sync_events must hold only 10 TrackUpserted rows.
+        for (let pass = 0; pass < 3; pass += 1) {
+          yield* seedTracks(10);
+        }
+        const trackEventRows = yield* sql<{ readonly cnt: number }>`
+          SELECT COUNT(*) AS cnt
+          FROM sync_events
+          WHERE event_tag IN ('TrackUpserted', 'TrackRemoved')
+        `;
+        expect(trackEventRows[0]?.cnt).toBe(10);
+
+        // Toggle favorites 5 times -> sync_events keeps only 1 FavoritesChanged row per user.
+        const trackId = TrackId.make("trk_0001");
+        for (let i = 0; i < 5; i += 1) {
+          yield* store.setFavorite(user.id, trackId, i % 2 === 0);
+        }
+        const favEventRows = yield* sql<{ readonly cnt: number }>`
+          SELECT COUNT(*) AS cnt
+          FROM sync_events
+          WHERE user_id = ${user.id} AND event_tag = 'FavoritesChanged'
+        `;
+        expect(favEventRows[0]?.cnt).toBe(1);
+
+        // Cold-start syncDelta honors limit=1000 cleanly in a single page.
+        const delta = yield* store.syncDelta(0, 1000, user.id);
+        expect(delta.hasMore).toBe(false);
+        expect(delta.upsertedTracks).toHaveLength(10);
+      }).pipe(Effect.provide(makeTestServicesLayer())),
   );
 });

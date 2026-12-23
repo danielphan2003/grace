@@ -328,6 +328,16 @@ export class GraceClientStore {
   private trackOrigins: ReadonlyMap<TrackId, TrackOrigin> = new Map();
   private localDuplicateMap: ReadonlyMap<TrackId, TrackId> = new Map();
   private onDemandOrigins = new Map<TrackId, EnvironmentId>();
+  private cachedTrackIndexKey: {
+    readonly localTracks: ReadonlyArray<Track>;
+    readonly primaryRemoteEnvId: EnvironmentId | null;
+    readonly pinnedTrackIds: ReadonlySet<TrackId>;
+    readonly sessionSig: ReadonlyArray<
+      readonly [EnvironmentId, EnvironmentConnectionStatus, ReadonlyArray<Track>]
+    >;
+    readonly sortedTracks: ReadonlyArray<Track>;
+    readonly searchIndex: ReadonlyMap<TrackId, string>;
+  } | null = null;
 
   private listeners = new Set<() => void>();
   private state: GraceClientSnapshot;
@@ -920,7 +930,44 @@ export class GraceClientStore {
     this.trackOrigins = combinedOrigins;
     this.localDuplicateMap = merged.localDuplicateMap;
 
-    const sortedTracks = [...merged.tracks].sort((a, b) => a.title.localeCompare(b.title));
+    const currentSig: Array<
+      readonly [EnvironmentId, EnvironmentConnectionStatus, ReadonlyArray<Track>]
+    > = [];
+    for (const session of this.remoteSessions.values()) {
+      currentSig.push([session.config.id, session.status, session.tracks]);
+    }
+
+    const prevCache = this.cachedTrackIndexKey;
+    const canReuseTrackIndex =
+      prevCache !== null &&
+      prevCache.localTracks === this.localTracks &&
+      prevCache.primaryRemoteEnvId === this.primaryRemoteEnvId &&
+      prevCache.pinnedTrackIds === pinnedTrackIds &&
+      prevCache.sessionSig.length === currentSig.length &&
+      prevCache.sessionSig.every(
+        (entry, idx) =>
+          entry[0] === currentSig[idx]![0] &&
+          entry[1] === currentSig[idx]![1] &&
+          entry[2] === currentSig[idx]![2],
+      );
+
+    let sortedTracks: ReadonlyArray<Track>;
+    let searchIndex: ReadonlyMap<TrackId, string>;
+    if (canReuseTrackIndex) {
+      sortedTracks = prevCache.sortedTracks;
+      searchIndex = prevCache.searchIndex;
+    } else {
+      sortedTracks = [...merged.tracks].sort((a, b) => a.title.localeCompare(b.title));
+      searchIndex = indexTracks(sortedTracks);
+      this.cachedTrackIndexKey = {
+        localTracks: this.localTracks,
+        primaryRemoteEnvId: this.primaryRemoteEnvId,
+        pinnedTrackIds,
+        sessionSig: currentSig,
+        sortedTracks,
+        searchIndex,
+      };
+    }
 
     const environments: Array<EnvironmentSummary> = [
       {
@@ -958,7 +1005,7 @@ export class GraceClientStore {
 
     return {
       tracks: sortedTracks,
-      searchIndex: indexTracks(sortedTracks),
+      searchIndex,
       favoriteIds: mergedFavs,
       favoriteAddedAtMs: merged.favoriteAddedAtMs,
       memories: merged.memories,
@@ -2501,8 +2548,9 @@ export class GraceClientStore {
       let cursor = session.syncCursor;
       let hasMore = true;
       let pages = 0;
-      while (hasMore && pages < 50) {
-        const delta = await session.api.syncDelta(cursor, 200);
+      while (hasMore && pages < 500) {
+        const pageLimit = cursor === 0 ? 1000 : 200;
+        const delta = await session.api.syncDelta(cursor, pageLimit);
         for (const track of delta.upsertedTracks) byId.set(track.id, track);
         for (const removedId of delta.removedTrackIds) byId.delete(removedId);
         cursor = delta.cursor;
@@ -2665,6 +2713,20 @@ export class GraceClientStore {
           } else if (msg._tag === "FavoritesUpdated") {
             const merged = this.mergePendingFavoritesForEnv(session.config.id, msg.trackIds);
             session.favoriteIds = merged;
+            this.persistSessionFavorites(session.config.id, session);
+            this.emitMergedState();
+          } else if (msg._tag === "FavoriteToggled") {
+            const nextIds = new Set(session.favoriteIds);
+            if (msg.favorite) {
+              nextIds.add(msg.trackId);
+              if (msg.updatedAtMs > 0) {
+                session.favoriteAddedAtMs.set(msg.trackId, msg.updatedAtMs);
+              }
+            } else {
+              nextIds.delete(msg.trackId);
+              session.favoriteAddedAtMs.delete(msg.trackId);
+            }
+            session.favoriteIds = this.mergePendingFavoritesForEnv(session.config.id, [...nextIds]);
             this.persistSessionFavorites(session.config.id, session);
             this.emitMergedState();
           } else if (msg._tag === "QueueUpdated") {

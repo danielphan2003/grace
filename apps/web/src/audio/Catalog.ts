@@ -447,7 +447,8 @@ export class Catalog {
     let tracksChanged = reset;
     while (cursor < stats.syncCursor) {
       if (document.hidden) return;
-      const syncUrl = this.resolveApi(`/api/sync?cursor=${cursor}&limit=200`);
+      const pageLimit = cursor === 0 ? 1000 : 200;
+      const syncUrl = this.resolveApi(`/api/sync?cursor=${cursor}&limit=${pageLimit}`);
       const response = init !== undefined ? await fetchFn(syncUrl, init) : await fetchFn(syncUrl);
       if (!response.ok)
         throw new Error(response.status === 401 ? "Unauthorized" : "Catalog unavailable");

@@ -150,6 +150,13 @@ export interface UserTasteProfile {
 export interface AppliedMutationResult {
   readonly receipt: MutationReceipt;
   readonly favoriteTrackIds?: ReadonlyArray<TrackId> | undefined;
+  readonly favoriteDelta?:
+    | {
+        readonly trackId: TrackId;
+        readonly favorite: boolean;
+        readonly updatedAtMs: number;
+      }
+    | undefined;
   readonly queue?: PlaybackQueueState | undefined;
   readonly queueStatePatch?: PlaybackQueueStatePatch | undefined;
   readonly historyEntry?: ListeningHistoryEntry | undefined;
@@ -1030,6 +1037,11 @@ const make = Effect.gen(function* () {
             dirtyArtists.add(prev.artist);
           }
 
+          yield* writer`
+            DELETE FROM sync_events
+            WHERE entity_id = ${track.id}
+              AND event_tag IN ('TrackUpserted', 'TrackRemoved')
+          `;
           const cursorRows = yield* writer`
               INSERT INTO sync_events (event_tag, entity_id, created_at_ms)
               VALUES ('TrackUpserted', ${track.id}, ${now})
@@ -1183,6 +1195,11 @@ const make = Effect.gen(function* () {
           for (const prevArtist of prevArtistRows) {
             dirtyArtists.add(prevArtist.artist);
           }
+          yield* writer`
+            DELETE FROM sync_events
+            WHERE entity_id = ${id}
+              AND event_tag IN ('TrackUpserted', 'TrackRemoved')
+          `;
           const cursorRows = yield* writer`
               INSERT INTO sync_events (event_tag, entity_id, created_at_ms)
               VALUES ('TrackRemoved', ${id}, ${now})
@@ -1245,6 +1262,11 @@ const make = Effect.gen(function* () {
           UPDATE tracks
           SET has_lyrics = 1, lyrics_format = ${doc.format}, updated_at_ms = ${now}
           WHERE id = ${doc.trackId}
+        `;
+        yield* writer`
+          DELETE FROM sync_events
+          WHERE entity_id = ${doc.trackId}
+            AND event_tag IN ('TrackUpserted', 'TrackRemoved')
         `;
         const cursorRows = yield* writer`
           INSERT INTO sync_events (event_tag, entity_id, created_at_ms)
@@ -1377,6 +1399,11 @@ const make = Effect.gen(function* () {
                 updated_at_ms = ${now}
             WHERE id = ${row.id}
           `;
+          yield* writer`
+            DELETE FROM sync_events
+            WHERE entity_id = ${row.id}
+              AND event_tag IN ('TrackUpserted', 'TrackRemoved')
+          `;
           const cursorRows = yield* writer`
             INSERT INTO sync_events (event_tag, entity_id, created_at_ms)
             VALUES ('TrackUpserted', ${row.id}, ${now})
@@ -1430,7 +1457,7 @@ const make = Effect.gen(function* () {
     userId?: UserId,
   ) {
     const safeFrom = Math.max(0, Math.floor(fromCursor));
-    const clampedLimit = Math.max(1, Math.min(limit, 200));
+    const clampedLimit = Math.max(1, Math.min(limit, 2000));
     // Capture the upper cursor boundary first and constrain the event page to
     // cursor <= boundary so concurrent inserts after the boundary can never be
     // skipped when a cold-start client advances to serverMaxCursor.
@@ -1758,6 +1785,11 @@ const make = Effect.gen(function* () {
       updatedAtMs: now,
     });
     const payload = yield* encodeQueueJson(nextQueue);
+    yield* writer`
+      DELETE FROM sync_events
+      WHERE user_id = ${userId}
+        AND event_tag IN ('QueueChanged', 'QueueStateChanged')
+    `;
     const cursorRows = yield* writer`
       INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
       VALUES ('QueueChanged', ${userId}, ${userId}, ${payload}, ${now})
@@ -1824,6 +1856,11 @@ const make = Effect.gen(function* () {
     });
     const statePatch = toQueueStatePatch(saved);
     const payload = yield* encodeQueueStatePatchJson(statePatch);
+    yield* writer`
+      DELETE FROM sync_events
+      WHERE user_id = ${userId}
+        AND event_tag = 'QueueStateChanged'
+    `;
     const cursorRows = yield* writer`
       INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
       VALUES ('QueueStateChanged', ${userId}, ${userId}, ${payload}, ${now})
@@ -2001,6 +2038,11 @@ const make = Effect.gen(function* () {
         const ids = rows.map((row) => TrackId.make(row.track_id));
         const payload = yield* encodeTrackIdsJson(ids);
         yield* writer`
+          DELETE FROM sync_events
+          WHERE user_id = ${userId}
+            AND event_tag = 'FavoritesChanged'
+        `;
+        yield* writer`
           INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
           VALUES ('FavoritesChanged', ${userId}, ${userId}, ${payload}, ${now})
         `;
@@ -2050,6 +2092,11 @@ const make = Effect.gen(function* () {
           `;
             const list = rows.map((row) => TrackId.make(row.track_id));
             const payload = yield* encodeTrackIdsJson(list);
+            yield* writer`
+              DELETE FROM sync_events
+              WHERE user_id = ${userId}
+                AND event_tag = 'FavoritesChanged'
+            `;
             yield* writer`
             INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
             VALUES ('FavoritesChanged', ${userId}, ${userId}, ${payload}, ${now})
@@ -2470,6 +2517,12 @@ const make = Effect.gen(function* () {
           playCount: row?.play_count ?? 1,
         });
         const payload = yield* encodeHistoryEntryJson(entry);
+        yield* writer`
+          DELETE FROM sync_events
+          WHERE user_id = ${userId}
+            AND event_tag = 'HistoryChanged'
+            AND entity_id = ${entry.trackId}
+        `;
         const cursorRows = yield* writer`
           INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
           VALUES ('HistoryChanged', ${entry.trackId}, ${userId}, ${payload}, ${now})
@@ -2833,6 +2886,11 @@ const make = Effect.gen(function* () {
           `;
           const trackIds = favRows.map((r) => TrackId.make(r.track_id));
           const payload = yield* encodeTrackIdsJson(trackIds);
+          yield* writer`
+            DELETE FROM sync_events
+            WHERE user_id = ${userId}
+              AND event_tag = 'FavoritesChanged'
+          `;
           const cursorRows = yield* writer`
             INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
             VALUES ('FavoritesChanged', ${userId}, ${userId}, ${payload}, ${now})
@@ -2850,6 +2908,11 @@ const make = Effect.gen(function* () {
               cursor,
             }),
             favoriteTrackIds: trackIds,
+            favoriteDelta: {
+              trackId,
+              favorite,
+              updatedAtMs: now,
+            },
           } satisfies AppliedMutationResult;
         }
 
@@ -2918,6 +2981,12 @@ const make = Effect.gen(function* () {
           playCount: histRow?.play_count ?? 1,
         });
         const payload = yield* encodeHistoryEntryJson(entry);
+        yield* writer`
+          DELETE FROM sync_events
+          WHERE user_id = ${userId}
+            AND event_tag = 'HistoryChanged'
+            AND entity_id = ${entry.trackId}
+        `;
         const cursorRows = yield* writer`
           INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
           VALUES ('HistoryChanged', ${entry.trackId}, ${userId}, ${payload}, ${now})

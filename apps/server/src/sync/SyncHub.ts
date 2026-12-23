@@ -27,6 +27,13 @@ export type HubEvent =
       readonly trackIds: ReadonlyArray<TrackId>;
     }
   | {
+      readonly _tag: "FavoriteToggled";
+      readonly userId: UserId;
+      readonly trackId: TrackId;
+      readonly favorite: boolean;
+      readonly updatedAtMs: number;
+    }
+  | {
       readonly _tag: "HistoryUpdated";
       readonly userId: UserId;
       readonly entry: ListeningHistoryEntry;
@@ -41,6 +48,12 @@ export class SyncHub extends Context.Service<
     readonly publishFavorites: (
       userId: UserId,
       trackIds: ReadonlyArray<TrackId>,
+    ) => Effect.Effect<void>;
+    readonly publishFavoriteToggled: (
+      userId: UserId,
+      trackId: TrackId,
+      favorite: boolean,
+      updatedAtMs: number,
     ) => Effect.Effect<void>;
     readonly publishHistory: (userId: UserId, entry: ListeningHistoryEntry) => Effect.Effect<void>;
     readonly streamForUser: (userId: UserId) => Stream.Stream<WsServerMessage>;
@@ -86,6 +99,21 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const publishFavoriteToggled = Effect.fn("SyncHub.publishFavoriteToggled")(function* (
+    userId: UserId,
+    trackId: TrackId,
+    favorite: boolean,
+    updatedAtMs: number,
+  ) {
+    yield* PubSub.publish(pubsub, {
+      _tag: "FavoriteToggled",
+      userId,
+      trackId,
+      favorite,
+      updatedAtMs,
+    });
+  });
+
   const publishHistory = Effect.fn("SyncHub.publishHistory")(function* (
     userId: UserId,
     entry: ListeningHistoryEntry,
@@ -107,6 +135,13 @@ const make = Effect.gen(function* () {
         if (event._tag === "FavoritesUpdated") {
           return WsServerMessage.cases.FavoritesUpdated.make({ trackIds: event.trackIds });
         }
+        if (event._tag === "FavoriteToggled") {
+          return WsServerMessage.cases.FavoriteToggled.make({
+            trackId: event.trackId,
+            favorite: event.favorite,
+            updatedAtMs: event.updatedAtMs,
+          });
+        }
         if (event._tag === "HistoryUpdated") {
           return WsServerMessage.cases.HistoryUpdated.make({ entry: event.entry });
         }
@@ -122,6 +157,7 @@ const make = Effect.gen(function* () {
     publishQueueState,
     publishLibrary,
     publishFavorites,
+    publishFavoriteToggled,
     publishHistory,
     streamForUser,
   });

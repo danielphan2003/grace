@@ -391,6 +391,15 @@ export const parseWsServerMessage = (raw: unknown): WsServerMessage => {
         throw new Error("Invalid FavoritesUpdated frame");
       }
       return raw as unknown as WsServerMessage;
+    case "FavoriteToggled":
+      if (
+        !isNonEmptyString(raw.trackId) ||
+        typeof raw.favorite !== "boolean" ||
+        !isInt(raw.updatedAtMs)
+      ) {
+        throw new Error("Invalid FavoriteToggled frame");
+      }
+      return raw as unknown as WsServerMessage;
     case "HistoryUpdated":
       parseListeningHistoryEntry(raw.entry);
       return raw as unknown as WsServerMessage;

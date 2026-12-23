@@ -597,6 +597,16 @@ export class GracePlayerStore {
   private readonly historyPositions = new Map<TrackId, number>();
   private pairingPollTimer: ReturnType<typeof setInterval> | null = null;
   private pairingPollGeneration = 0;
+  private cachedSearchIndexState: {
+    readonly localTracks: ReadonlyArray<Track>;
+    readonly primaryRemoteEnvId: EnvironmentId | null;
+    readonly pinned: ReadonlySet<TrackId>;
+    readonly sessionSig: ReadonlyArray<
+      readonly [EnvironmentId, EnvironmentConnectionStatus, ReadonlyArray<Track>]
+    >;
+    readonly tracks: ReadonlyArray<Track>;
+    readonly searchIndex: ReadonlyMap<TrackId, string>;
+  } | null = null;
   private state: GracePlayerState;
 
   constructor() {
@@ -1028,6 +1038,22 @@ export class GracePlayerStore {
       flushLibrary: () => session.catalog.flushPersist(),
       favorites: (trackIds, favoritedAtMs) =>
         this.applySessionFavorites(session, trackIds, favoritedAtMs),
+      favoriteToggled: (trackId, favorite, updatedAtMs) => {
+        if (session.pendingFavorites.has(trackId)) return;
+        const nextIds = new Set(session.favoriteIds);
+        if (favorite) {
+          nextIds.add(trackId);
+          if (updatedAtMs > 0) {
+            session.favoriteAddedAtMs.set(trackId, updatedAtMs);
+          }
+        } else {
+          nextIds.delete(trackId);
+          session.favoriteAddedAtMs.delete(trackId);
+        }
+        session.favoriteIds = nextIds;
+        this.persistSessionSyncState(session);
+        this.recomputeMergedState();
+      },
       hasPendingFavorites: () => session.pendingFavorites.size > 0,
       replayPendingFavorites: () => this.replaySessionPendingFavorites(session),
       historyEntry: (entry) => this.applySessionHistoryEntries(session, [entry]),
@@ -2748,7 +2774,37 @@ export class GracePlayerStore {
     const remoteCapabilities = this.computeMergedRemoteCapabilities();
     const remoteStatus = this.computeLegacyRemoteStatus(primarySession);
     const wsStatus = this.computeGlobalWsStatus();
-    const searchIndex = buildSearchIndex(merged.tracks);
+    const sessionSig = slices.slice(1).map((s) => [s.environmentId, s.status, s.tracks] as const);
+    const prevSearch = this.cachedSearchIndexState;
+    const canReuseSearch =
+      prevSearch !== null &&
+      prevSearch.localTracks === this.localTracks &&
+      prevSearch.primaryRemoteEnvId === primaryRemoteEnvId &&
+      prevSearch.pinned === this.state.pinned &&
+      prevSearch.sessionSig.length === sessionSig.length &&
+      prevSearch.sessionSig.every(
+        (entry, idx) =>
+          entry[0] === sessionSig[idx]![0] &&
+          entry[1] === sessionSig[idx]![1] &&
+          entry[2] === sessionSig[idx]![2],
+      );
+    let finalTracks: ReadonlyArray<Track>;
+    let searchIndex: ReadonlyMap<TrackId, string>;
+    if (canReuseSearch) {
+      finalTracks = prevSearch.tracks;
+      searchIndex = prevSearch.searchIndex;
+    } else {
+      finalTracks = merged.tracks;
+      searchIndex = buildSearchIndex(merged.tracks);
+      this.cachedSearchIndexState = {
+        localTracks: this.localTracks,
+        primaryRemoteEnvId,
+        pinned: this.state.pinned,
+        sessionSig,
+        tracks: finalTracks,
+        searchIndex,
+      };
+    }
 
     const currentFilter = this.state.environmentFilter;
     const validFilter =
@@ -2759,7 +2815,7 @@ export class GracePlayerStore {
         : "all";
 
     this.setState({
-      tracks: merged.tracks,
+      tracks: finalTracks,
       localTrackCount: this.localTracks.length,
       searchIndex,
       favoriteIds: mergedFavIds,

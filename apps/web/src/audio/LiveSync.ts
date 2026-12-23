@@ -82,6 +82,7 @@ export interface LiveSyncReceivers {
     trackIds: ReadonlyArray<TrackId>,
     favoritedAtMs?: Readonly<Record<string, number>>,
   ) => void;
+  favoriteToggled?: (trackId: TrackId, favorite: boolean, updatedAtMs: number) => void;
   hasPendingFavorites?: () => boolean;
   replayPendingFavorites?: () => Promise<boolean>;
   historyEntry: (entry: ListeningHistoryEntry) => void;
@@ -410,6 +411,10 @@ export class LiveSync {
           } else {
             this.receive.favorites(frame.trackIds);
           }
+          break;
+        case "FavoriteToggled":
+          this.bootstrapWsFavoritesSeen = true;
+          this.receive.favoriteToggled?.(frame.trackId, frame.favorite, frame.updatedAtMs);
           break;
         case "HistoryUpdated":
           if (this.running) {

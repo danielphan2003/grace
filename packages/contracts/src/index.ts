@@ -536,6 +536,11 @@ export const WsServerMessage = Schema.TaggedUnion({
   FavoritesUpdated: {
     trackIds: Schema.Array(TrackId),
   },
+  FavoriteToggled: {
+    trackId: TrackId,
+    favorite: Schema.Boolean,
+    updatedAtMs: Schema.Int,
+  },
   HistoryUpdated: {
     entry: ListeningHistoryEntry,
   },

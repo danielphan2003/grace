@@ -796,7 +796,7 @@ const apiRoutes = Effect.gen(function* () {
 
     if (favorite) {
       const trackIds = yield* store.setFavorite(user.id, trackId, true);
-      yield* hub.publishFavorites(user.id, trackIds);
+      yield* hub.publishFavoriteToggled(user.id, trackId, true, now);
       return json({ track, trackIds }, 200);
     }
     return json({ track }, 200);
@@ -928,7 +928,14 @@ const apiRoutes = Effect.gen(function* () {
     const envelope = yield* decodeMutationEnvelope(rawBody);
     const result = yield* store.applyMutation(user.id, envelope);
     if (result.receipt.applied) {
-      if (result.favoriteTrackIds !== undefined) {
+      if (result.favoriteDelta !== undefined) {
+        yield* hub.publishFavoriteToggled(
+          user.id,
+          result.favoriteDelta.trackId,
+          result.favoriteDelta.favorite,
+          result.favoriteDelta.updatedAtMs,
+        );
+      } else if (result.favoriteTrackIds !== undefined) {
         yield* hub.publishFavorites(user.id, result.favoriteTrackIds);
       }
       if (result.queueStatePatch !== undefined) {
@@ -1521,6 +1528,7 @@ const apiRoutes = Effect.gen(function* () {
           return json({ error: "track not found" }, 404);
         }
       }
+      const now = yield* Clock.currentTimeMillis;
       const trackIds = yield* store.setFavorite(user.id, trackId, favorite);
       const entries = yield* store.listFavoriteEntries(user.id);
       const favoritedAtMs: Record<string, number> = {};
@@ -1529,7 +1537,7 @@ const apiRoutes = Effect.gen(function* () {
           favoritedAtMs[entry.trackId] = entry.createdAtMs;
         }
       }
-      yield* hub.publishFavorites(user.id, trackIds);
+      yield* hub.publishFavoriteToggled(user.id, trackId, favorite, now);
       return yield* HttpConditional.jsonResponse(request, { trackIds, favoritedAtMs });
     },
     Effect.catchTags({

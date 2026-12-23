@@ -203,15 +203,19 @@ private constructor(
     toolbar.setSubtitleTextColor(palette.headerMuted)
     toolbar.navigationIcon?.mutate()?.setTint(palette.headerFg)
     (toolbar.parent as? View)?.setBackgroundColor(headerBg)
+    val currentTitle = toolbar.title?.toString()
+    val currentSubtitle = toolbar.subtitle?.toString()
+    val hasSubtitle = !currentSubtitle.isNullOrEmpty()
     for (i in 0 until toolbar.childCount) {
       val child = toolbar.getChildAt(i)
       if (child is TextView && child.tag != CUSTOM_TITLE_TAG) {
-        if (!toolbar.subtitle.isNullOrEmpty() && child.text == toolbar.subtitle) {
+        val childText = child.text?.toString()
+        if (hasSubtitle && childText == currentSubtitle) {
           child.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
           child.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
           child.setTextColor(palette.headerMuted)
-        } else if (child.text == toolbar.title) {
-          child.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (toolbar.subtitle.isNullOrEmpty()) 21f else 18f)
+        } else if (childText == currentTitle) {
+          child.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (hasSubtitle) 18f else 21f)
           child.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
           child.setTextColor(palette.headerFg)
         }

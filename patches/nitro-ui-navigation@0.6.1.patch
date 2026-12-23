@@ -4230,7 +4230,7 @@ index effd689d515c635b6acb4899d56199d7b12f768f..83fe821e7cf10a468dcfc890c49ebc0b
    }
  
    fun updateHeader(
-@@ -43,29 +163,172 @@ internal class NavigationStackScreenView(context: Context, val content: View) :
+@@ -43,29 +163,173 @@ internal class NavigationStackScreenView(context: Context, val content: View) :
      canGoBack: Boolean,
      onBack: View.OnClickListener?,
    ): Boolean {
@@ -4352,20 +4352,21 @@ index effd689d515c635b6acb4899d56199d7b12f768f..83fe821e7cf10a468dcfc890c49ebc0b
 +  }
 +
 +  private fun styleToolbarTextViews(fg: Int, muted: Int) {
-+    // Match apps/mobile's Material TopAppBar typography: 20sp single-line, 18sp + 12sp with subtitle.
-+    val currentTitle = toolbar.title
-+    val currentSubtitle = toolbar.subtitle
++    // Match Grace's Material TopAppBar typography: 21sp medium single-line, 18sp medium + 12.5sp with subtitle.
++    val currentTitle = toolbar.title?.toString()
++    val currentSubtitle = toolbar.subtitle?.toString()
 +    val hasSubtitle = !currentSubtitle.isNullOrEmpty()
 +    for (i in 0 until toolbar.childCount) {
 +      val child = toolbar.getChildAt(i)
 +      if (child is TextView && child.tag != "t3_custom_title") {
-+        if (hasSubtitle && child.text == currentSubtitle) {
-+          child.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
++        val childText = child.text?.toString()
++        if (hasSubtitle && childText == currentSubtitle) {
++          child.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
 +          child.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
 +          child.setTextColor(muted)
-+        } else if (child.text == currentTitle) {
-+          child.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (hasSubtitle) 18f else 20f)
-+          child.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
++        } else if (childText == currentTitle) {
++          child.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (hasSubtitle) 18f else 21f)
++          child.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 +          child.setTextColor(fg)
 +        }
 +      }
@@ -4414,7 +4415,7 @@ index effd689d515c635b6acb4899d56199d7b12f768f..83fe821e7cf10a468dcfc890c49ebc0b
    private fun headerTitle(title: String, tint: Int?): CharSequence {
      if (tint == null) return title
      val styled = SpannableString(title)
-@@ -74,8 +343,22 @@ internal class NavigationStackScreenView(context: Context, val content: View) :
+@@ -74,8 +344,22 @@ internal class NavigationStackScreenView(context: Context, val content: View) :
    }
  
    private fun updatePadding() {

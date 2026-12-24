@@ -1,6 +1,6 @@
 import * as NodeZlib from "node:zlib";
 import { describe, expect, it } from "vite-plus/test";
-import { extractYoutubeTakeoutZip } from "./takeoutZip.ts";
+import { extractYoutubeTakeoutZip, readShazamExport } from "./takeoutZip.ts";
 
 function buildZip(entries: ReadonlyArray<{ name: string; content: string; deflate?: boolean }>) {
   const localParts: Array<Uint8Array<ArrayBuffer>> = [];
@@ -126,4 +126,17 @@ describe("extractYoutubeTakeoutZip", () => {
       },
     ]);
   });
+});
+
+it("reads only SyncedSongs.csv from a Shazam ZIP and accepts the CSV directly", async () => {
+  const csv = "artist,title,status,date,longitude,latitude";
+  const archive = buildZip([
+    { name: "other.csv", content: "ignored" },
+    { name: "data/SyncedSongs.csv", content: csv, deflate: true },
+  ]);
+  expect(await readShazamExport(new File([archive], "data.zip"))).toBe(csv);
+  expect(await readShazamExport(new File([csv], "SyncedSongs.csv"))).toBe(csv);
+  await expect(readShazamExport(new File([buildZip([])], "data.zip"))).rejects.toThrow(
+    "SyncedSongs.csv",
+  );
 });

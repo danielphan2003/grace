@@ -117,6 +117,49 @@ export const CreateMusicMemoryInput = Schema.Struct({
 });
 export interface CreateMusicMemoryInput extends Schema.Schema.Type<typeof CreateMusicMemoryInput> {}
 
+export const ShazamImportInput = Schema.Struct({
+  csv: Schema.NonEmptyString,
+});
+export interface ShazamImportInput extends Schema.Schema.Type<typeof ShazamImportInput> {}
+
+export const ShazamImportReport = Schema.Struct({
+  rows: Schema.Int,
+  invalid: Schema.Int,
+  duplicates: Schema.Int,
+  matched: Schema.Int,
+  withLocation: Schema.Int,
+  existing: Schema.Int,
+  pending: Schema.Int,
+  imported: Schema.Int,
+});
+export interface ShazamImportReport extends Schema.Schema.Type<typeof ShazamImportReport> {}
+
+export const IdentifySongInput = Schema.Struct({
+  audioBase64: Schema.NonEmptyString,
+  mimeType: Schema.NonEmptyString,
+  saveMemory: Schema.optionalKey(Schema.Boolean),
+});
+export interface IdentifySongInput extends Schema.Schema.Type<typeof IdentifySongInput> {}
+
+export const IdentifySongResponse = Schema.Struct({
+  song: Schema.NullOr(
+    Schema.Struct({
+      title: Schema.NonEmptyString,
+      artist: Schema.NonEmptyString,
+      providerId: Schema.NonEmptyString,
+      album: Schema.optionalKey(Schema.String),
+      durationMs: Schema.optionalKey(Schema.Int),
+      artworkUrl: Schema.optionalKey(Schema.String),
+      isrc: Schema.optionalKey(Schema.String),
+      confidence: Schema.optionalKey(Schema.Number),
+      externalId: Schema.optionalKey(Schema.String),
+    }),
+  ),
+  track: Schema.optionalKey(Track),
+  memory: Schema.optionalKey(MusicMemory),
+});
+export interface IdentifySongResponse extends Schema.Schema.Type<typeof IdentifySongResponse> {}
+
 export const MusicMemoriesResponse = Schema.Struct({
   memories: Schema.Array(MusicMemory),
 });
@@ -329,6 +372,7 @@ export const EnvironmentFeatures = Schema.Struct({
   transcode: Schema.Boolean,
   liveSync: Schema.Boolean,
   acquisition: Schema.Boolean,
+  recognition: Schema.optionalKey(Schema.Boolean),
   sonicRadio: Schema.Boolean,
   scan: Schema.Boolean,
   openSubsonic: Schema.Boolean,

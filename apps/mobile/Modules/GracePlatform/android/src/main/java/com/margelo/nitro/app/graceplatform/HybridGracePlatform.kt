@@ -676,6 +676,13 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     RelayE2eeRegistry.setConfigsJson(json)
   }
 
+  override fun captureSong(): Promise<String> {
+    val activity = currentActivityRef?.get() ?: return Promise.resolved("")
+    val promise = Promise<String>()
+    activity.runOnUiThread { SongCapture.request(activity, promise) }
+    return promise
+  }
+
   override fun pickLocalAudioFolder(): Promise<String> {
     val activity = currentActivityRef?.get() ?: return Promise.resolved("")
     val promise = Promise<String>()

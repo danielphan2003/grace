@@ -121,6 +121,7 @@ export function mergeEnvironmentCapabilities(
     liveSync,
     acquisition,
     sonicRadio,
+    ...(list.some((env) => env.features.recognition) && { recognition: true }),
     scan,
     openSubsonic,
   };

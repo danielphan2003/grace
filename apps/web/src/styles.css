@@ -2624,6 +2624,51 @@ svg {
 .danger {
   color: light-dark(#9c2727, #ffb7b7);
 }
+.listen-import,
+.listen-prompt {
+  display: grid;
+  gap: 8px;
+  padding: 8px 0;
+  font-size: 0.875rem;
+}
+.listen-import {
+  padding-inline: 10px;
+  max-width: 42ch;
+  line-height: 1.55;
+}
+.listen-actions {
+  display: flex;
+  gap: 6px 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 0.8125rem;
+  color: var(--softer);
+}
+.listen-actions button {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  padding: 7px 12px;
+  border-radius: 18px;
+  font-weight: 750;
+  color: var(--tone);
+  background: var(--faint);
+}
+.listen-actions button:first-child {
+  background: var(--tint);
+  color: var(--onmain);
+}
+.listen-actions svg {
+  width: 16px;
+  height: 16px;
+}
+.listen-result {
+  display: grid;
+  gap: 8px;
+  padding: 4px 0 8px 10px;
+  border-left: 2px solid var(--tone);
+  overflow-wrap: anywhere;
+}
 .memories-items {
   display: grid;
   gap: 10px;

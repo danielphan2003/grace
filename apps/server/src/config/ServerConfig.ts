@@ -2,6 +2,15 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import {
+  ProviderRegistry,
+  RemoteRecognitionProvider,
+  ShazamProvider,
+  AuddProvider,
+  AcoustIdProvider,
+  RecognitionService,
+} from "@grace/providers";
+import * as Redacted from "effect/Redacted";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -25,6 +34,7 @@ export const resolveBundledWebDistDir = (execPath = process.execPath): Option.Op
 export class ServerConfig extends Context.Service<
   ServerConfig,
   {
+    readonly recognition?: RecognitionService;
     readonly host: string;
     readonly port: number;
     readonly unixSocket: Option.Option<string>;
@@ -107,7 +117,18 @@ const make = Effect.gen(function* () {
   const relayDataDir = yield* Config.String("GRACE_RELAY_DATA_DIR").pipe(Config.option);
   const relayNodeId = yield* Config.String("GRACE_RELAY_NODE_ID").pipe(Config.option);
 
+  const audd = yield* Config.Redacted("GRACE_AUDD_TOKEN").pipe(Config.option);
+  const acoustId = yield* Config.Redacted("GRACE_ACOUSTID_TOKEN").pipe(Config.option);
+  const recognitionProviders = [
+    ...(Option.isSome(acquisitionUrl) ? [new RemoteRecognitionProvider(acquisitionUrl.value)] : []),
+    new ShazamProvider(),
+    new AuddProvider(Option.isSome(audd) ? Redacted.value(audd.value) : undefined),
+    new AcoustIdProvider(Option.isSome(acoustId) ? Redacted.value(acoustId.value) : undefined),
+  ];
+  const recognition = new RecognitionService(new ProviderRegistry("server", recognitionProviders));
+
   return ServerConfig.of({
+    recognition,
     host,
     port,
     unixSocket,

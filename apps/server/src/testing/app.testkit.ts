@@ -22,6 +22,7 @@ const bunSqliteDriver: Sqlite.SqliteDriver = {
 };
 
 export interface TestAppOptions {
+  readonly recognition?: ServerConfig.ServerConfig["Service"]["recognition"];
   readonly musicDir?: string | undefined;
   readonly trustProxyAuth?: boolean | undefined;
   readonly devUser?: Option.Option<string> | undefined;
@@ -43,6 +44,7 @@ export interface TestAppOptions {
 
 const makeTestConfigLayer = (options: TestAppOptions = {}) =>
   Layer.succeed(ServerConfig.ServerConfig, {
+    ...(options.recognition && { recognition: options.recognition }),
     host: "127.0.0.1",
     port: 0,
     unixSocket: Option.none(),

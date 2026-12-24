@@ -21,6 +21,7 @@ import {
   LyricsDocument,
   LyricsFormat,
   MemoryId,
+  type ShazamImportReport,
   MusicMemory,
   type MutationEnvelope,
   MutationReceipt,
@@ -67,6 +68,7 @@ import * as Sqlite from "../persistence/Sqlite.ts";
 import * as LyricsCodec from "./LyricsCodec.ts";
 import * as YoutubeMusicImport from "./YoutubeMusicImport.ts";
 import * as SearchText from "./SearchText.ts";
+import * as ShazamImport from "./ShazamImport.ts";
 import { normalizeArtists } from "../scanner/FlacParser.ts";
 
 export class LibraryStoreError extends Schema.TaggedError<LibraryStoreError>()(
@@ -446,6 +448,15 @@ export class LibraryStore extends Context.Service<
       ticketHash: string,
       nowMs: number,
     ) => Effect.Effect<Option.Option<UserIdentity>, LibraryStoreError>;
+    readonly matchSong: (
+      artist: string,
+      title: string,
+    ) => Effect.Effect<Option.Option<Track>, LibraryStoreError>;
+    readonly importShazam: (
+      userId: UserId,
+      data: ReturnType<typeof ShazamImport.parseShazam>,
+      commit: boolean,
+    ) => Effect.Effect<ShazamImportReport, LibraryStoreError>;
     readonly recordMemory: (memory: MusicMemory) => Effect.Effect<SyncCursor, LibraryStoreError>;
     readonly listMemories: (
       userId: string,
@@ -2385,6 +2396,81 @@ const make = Effect.gen(function* () {
     return result;
   }, storeError("LibraryStore.updatePlaybackState"));
 
+  const songCatalog = Effect.fn("LibraryStore.songCatalog")(function* (sql: SqlClient.SqlClient) {
+    const rows = yield* sql<{
+      id: string;
+      artist: string;
+      title: string;
+    }>`SELECT id, artist, title FROM tracks ORDER BY id`;
+    const catalog = new Map<string, TrackId>();
+    for (const row of rows) {
+      const key = ShazamImport.songKey(row.artist, row.title);
+      if (!catalog.has(key)) catalog.set(key, TrackId.make(row.id));
+    }
+    return catalog;
+  });
+
+  const matchSong = Effect.fn("LibraryStore.matchSong")(function* (artist: string, title: string) {
+    const catalog = yield* songCatalog(reader);
+    const id = catalog.get(ShazamImport.songKey(artist, title));
+    return id ? yield* getTrack(id) : Option.none<Track>();
+  }, storeError("LibraryStore.matchSong"));
+
+  const importShazam = Effect.fn("LibraryStore.importShazam")(function* (
+    userId: UserId,
+    data: ReturnType<typeof ShazamImport.parseShazam>,
+    commit: boolean,
+  ) {
+    const sql = commit ? writer : reader;
+    const run = Effect.gen(function* () {
+      const catalog = yield* songCatalog(sql);
+      const rows = yield* sql<{
+        id: string;
+      }>`SELECT id FROM music_memories WHERE user_id = ${userId}`;
+      const known = new Set(rows.map((row) => row.id));
+      const now = yield* Clock.currentTimeMillis;
+      let existing = 0;
+      let imported = 0;
+      let matched = 0;
+      let withLocation = 0;
+      for (const listen of data.listens) {
+        const id = ShazamImport.memoryId(userId, listen);
+        const trackId = catalog.get(listen.key);
+        if (trackId) matched++;
+        if (listen.placeLabel) withLocation++;
+        if (known.has(id)) {
+          existing++;
+          continue;
+        }
+        if (!commit) continue;
+        const inserted = yield* writer`
+          INSERT INTO music_memories (id,user_id,track_id,recognized_title,recognized_artist,heard_at_ms,place_label,source)
+          VALUES (${id},${userId},${trackId ?? null},${listen.title},${listen.artist},${listen.heardAtMs},${listen.placeLabel ?? null},'listen')
+          ON CONFLICT(id) DO NOTHING RETURNING id
+        `;
+        if (!inserted.length) {
+          existing++;
+          continue;
+        }
+        yield* writer`INSERT INTO sync_events (event_tag,entity_id,created_at_ms) VALUES ('MemoryRecorded',${id},${now})`;
+        imported++;
+      }
+      return {
+        rows: data.rows,
+        invalid: data.invalid,
+        duplicates: data.duplicates,
+        matched,
+        withLocation,
+        existing,
+        pending: data.listens.length - existing - imported,
+        imported,
+      };
+    });
+    const report = yield* commit ? writer.withTransaction(run) : run;
+    if (report.imported) invalidateStats();
+    return report;
+  }, storeError("LibraryStore.importShazam"));
+
   const recordMemory = Effect.fn("LibraryStore.recordMemory")(function* (memory: MusicMemory) {
     const now = yield* Clock.currentTimeMillis;
     const cursor = yield* writer.withTransaction(
@@ -2544,18 +2630,46 @@ const make = Effect.gen(function* () {
           SELECT track_id, created_at_ms FROM favorite_tracks WHERE user_id = ${userId}
         `;
         const current = new Map(rows.map((row) => [row.track_id, row.created_at_ms]));
+        // Preserve native favorites added after this export's activity window.
+        let maxPlayAtMs = -Infinity;
+        for (const play of data.playHistory ?? []) {
+          if (play.playedAtMs > maxPlayAtMs) maxPlayAtMs = play.playedAtMs;
+        }
+        let maxFavoriteTs = -Infinity;
+        for (const ts of favorites.values()) {
+          if (ts > maxFavoriteTs) maxFavoriteTs = ts;
+        }
+        const exportedAtMs = Date.parse(data.exportedAt);
+        const activityCeilingMs =
+          Number.isFinite(maxPlayAtMs) && Number.isFinite(exportedAtMs)
+            ? Math.min(exportedAtMs, maxPlayAtMs)
+            : exportedAtMs;
+        const importCeilingMs = Math.max(
+          Number.isFinite(maxFavoriteTs) ? maxFavoriteTs : -Infinity,
+          Number.isFinite(activityCeilingMs) ? activityCeilingMs : -Infinity,
+        );
+        if (Number.isFinite(importCeilingMs)) {
+          for (const [id] of favorites) {
+            const existingTime = current.get(id);
+            if (existingTime !== undefined && existingTime > importCeilingMs) {
+              favorites.delete(id);
+            }
+          }
+        }
         // Undated CSV rows use the upload time as their base. A retry must not redate them.
         const isTakeoutPayload =
           !("source" in options.payload) || options.payload.source === "ytmusic-takeout-bundle";
         const undated =
           isTakeoutPayload && data.likedTracks.every((t) => t.addedAtMs === undefined);
         let previous = Infinity;
-        const unchanged = [...favorites].every(([id, timestamp]) => {
-          const existingTime = current.get(id);
-          if (existingTime === undefined || existingTime >= previous) return false;
-          previous = existingTime;
-          return undated || existingTime === timestamp;
-        });
+        const unchanged =
+          favorites.size === 0 ||
+          [...favorites].every(([id, timestamp]) => {
+            const existingTime = current.get(id);
+            if (existingTime === undefined || existingTime >= previous) return false;
+            previous = existingTime;
+            return undated || existingTime === timestamp;
+          });
         if (unchanged) favorites.clear();
       }
       if (favorites.size) {
@@ -4378,6 +4492,8 @@ const make = Effect.gen(function* () {
     pollDevicePairCode,
     createWsTicket,
     consumeWsTicket,
+    matchSong,
+    importShazam,
     recordMemory,
     listMemories,
     deleteMemory,

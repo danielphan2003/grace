@@ -1,5 +1,5 @@
 export type Environment = "server" | "desktop" | "mobile" | "web";
-export type Capability = "search" | "stream" | "download" | "lossless" | "p2p";
+export type Capability = "search" | "stream" | "download" | "lossless" | "p2p" | "recognize";
 export interface MusicProvider {
   readonly id: string;
   readonly name: string;
@@ -27,3 +27,28 @@ export class ProviderRegistry {
     }));
   }
 }
+
+export interface RecognizedSong {
+  readonly title: string;
+  readonly artist: string;
+  readonly album?: string;
+  readonly durationMs?: number;
+  readonly artworkUrl?: string;
+  readonly isrc?: string;
+  readonly confidence?: number;
+  readonly providerId: string;
+  readonly externalId?: string;
+}
+
+export interface SongRecognitionProvider extends MusicProvider {
+  recognize(clip: Uint8Array, mime: string): Promise<RecognizedSong | null>;
+}
+
+export {
+  ShazamProvider,
+  AuddProvider,
+  AcoustIdProvider,
+  RemoteRecognitionProvider,
+  RecognitionService,
+  supportsAudio,
+} from "./Recognition.ts";

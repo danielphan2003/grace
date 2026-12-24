@@ -4,7 +4,14 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 
-import { ProviderRegistry } from "@grace/providers";
+import {
+  AcoustIdProvider,
+  AuddProvider,
+  ProviderRegistry,
+  RecognitionService,
+  ShazamProvider,
+  supportsAudio,
+} from "@grace/providers";
 import { createSoulseekProvider } from "@grace/providers/soulseek";
 import { ToolManager } from "@grace/providers/tools";
 import { YoutubeProvider, type YoutubeSearchResult } from "@grace/providers/youtube";
@@ -109,7 +116,16 @@ const config = {
 
 const youtube = new YoutubeProvider();
 const soulseek = createSoulseekProvider(process.env, config.downloadsDir);
-const registry = new ProviderRegistry("server", soulseek ? [youtube, soulseek] : [youtube]);
+const recognitionProviders = [
+  new ShazamProvider(),
+  new AuddProvider(process.env.GRACE_AUDD_TOKEN),
+  new AcoustIdProvider(process.env.GRACE_ACOUSTID_TOKEN),
+];
+const registry = new ProviderRegistry(
+  "server",
+  soulseek ? [youtube, soulseek, ...recognitionProviders] : [youtube, ...recognitionProviders],
+);
+const recognition = new RecognitionService(registry);
 const tools = new ToolManager(defaultGraceDataDir());
 
 const optionalYtDlp = async () => {
@@ -999,13 +1015,16 @@ const parseByteRange = (
   return { start, end };
 };
 
-const readJsonBody = async (request: NodeHttp.IncomingMessage): Promise<unknown> => {
+const readJsonBody = async (
+  request: NodeHttp.IncomingMessage,
+  maxBytes = 16 * 1024,
+): Promise<unknown> => {
   const pieces: Array<Uint8Array> = [];
   let size = 0;
   for await (const part of request) {
     const chunk = part as Uint8Array;
     size += chunk.byteLength;
-    if (size > 16 * 1024) throw new Error("request too large");
+    if (size > maxBytes) throw new Error("request too large");
     pieces.push(chunk);
   }
   return JSON.parse(Buffer.concat(pieces).toString("utf8"));
@@ -1022,10 +1041,56 @@ const server = NodeHttp.createServer(async (request, response) => {
     if (request.method === "GET" && url.pathname === "/providers/status") {
       json(response, {
         providers: registry.status(),
+        recognitionAvailable: recognition.available,
         soulseekMode: soulseek?.mode ?? "disabled",
         tools: await tools.status(),
         ytDlpConfigured: !!(await optionalYtDlp()),
       });
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/recognition/identify") {
+      if (!recognition.available) {
+        json(response, { error: "recognition unavailable" }, 503);
+        return;
+      }
+      let body: { audioBase64?: unknown; mimeType?: unknown };
+      try {
+        body = (await readJsonBody(request, 7.5 * 1024 * 1024)) as {
+          audioBase64?: unknown;
+          mimeType?: unknown;
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        json(
+          response,
+          { error: msg === "request too large" ? "payload too large" : "invalid json" },
+          msg === "request too large" ? 413 : 400,
+        );
+        return;
+      }
+      const rawBase64 = typeof body.audioBase64 === "string" ? body.audioBase64 : "";
+      const rawMime = typeof body.mimeType === "string" ? body.mimeType : "";
+      const mime = rawMime.split(";")[0]?.trim().toLowerCase() ?? "";
+      if (!supportsAudio(mime)) {
+        json(response, { error: "unsupported audio format" }, 415);
+        return;
+      }
+      const audio = Buffer.from(rawBase64, "base64");
+      if (audio.length > 5 * 1024 * 1024) {
+        json(response, { error: "payload too large" }, 413);
+        return;
+      }
+      if (!audio.length || audio.toString("base64") !== rawBase64) {
+        json(response, { error: "invalid audio clip" }, 400);
+        return;
+      }
+      try {
+        const song = await recognition.identify(audio, mime);
+        json(response, { song });
+      } catch {
+        json(response, { error: "recognition unavailable" }, 503);
+      }
       return;
     }
 

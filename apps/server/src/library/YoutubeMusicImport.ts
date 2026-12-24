@@ -13,6 +13,8 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { csvRows } from "./Csv.ts";
+import { normalizeSongText as normalize } from "./SearchText.ts";
 import * as SearchText from "./SearchText.ts";
 
 class InvalidYoutubeMusicExport extends Schema.TaggedError<InvalidYoutubeMusicExport>()(
@@ -52,34 +54,6 @@ const PLAYLIST_CREATED_HEADERS = [
 ] as const;
 
 const ARTIST_HEADER_RE = /^(?:artist(?: name)?|tên nghệ sĩ|nghệ sĩ)(?: \d+)?$/u;
-
-function csvRows(content: string) {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let field = "";
-  let quoted = false;
-  const source = content.replace(/^\uFEFF/u, "");
-  for (let i = 0; i <= source.length; i++) {
-    const c = source[i];
-    if (quoted) {
-      if (c === '"' && source[i + 1] === '"') {
-        field += '"';
-        i++;
-      } else if (c === '"') quoted = false;
-      else field += c;
-    } else if (c === '"' && !field) quoted = true;
-    else if (c === "," || c === "\r" || c === "\n" || c === undefined) {
-      row.push(field.trim());
-      field = "";
-      if (c !== ",") {
-        if (row.some(Boolean)) rows.push(row);
-        row = [];
-      }
-    } else field += c;
-  }
-  if (quoted) throw new InvalidYoutubeMusicExport();
-  return rows;
-}
 
 function timestamp(value: string) {
   if (!value) return undefined;
@@ -202,7 +176,7 @@ export function parseTakeout(
       continue;
     }
 
-    const rows = csvRows(file.content);
+    const rows = csvRows(file.content, () => new InvalidYoutubeMusicExport());
     const header = rows[0]?.map(normalizeHeader) ?? [];
     const thirdRow = rows[2]?.map(normalizeHeader) ?? [];
     const hasInlineTrackTable =
@@ -389,6 +363,72 @@ export function parseTakeout(
   };
 }
 
+function fitMonotonicLikedTimestamps(
+  count: number,
+  observedMs: readonly (number | undefined)[],
+  ceilingMs: number,
+): number[] {
+  if (count <= 0) return [];
+  const blocks: Array<{ sum: number; count: number; indices: number[] }> = [];
+  for (let i = 0; i < count; i++) {
+    const obs = observedMs[i];
+    if (obs === undefined || !Number.isFinite(obs)) continue;
+    blocks.push({ sum: obs, count: 1, indices: [i] });
+    while (blocks.length >= 2) {
+      const prev = blocks[blocks.length - 2]!;
+      const last = blocks[blocks.length - 1]!;
+      if (prev.sum / prev.count >= last.sum / last.count) break;
+      blocks.pop();
+      prev.sum += last.sum;
+      prev.count += last.count;
+      prev.indices.push(...last.indices);
+    }
+  }
+
+  const fitted = new Map<number, number>();
+  for (const block of blocks) {
+    const avg = Math.trunc(block.sum / block.count);
+    for (const idx of block.indices) fitted.set(idx, avg);
+  }
+
+  const known = [...fitted.keys()].sort((a, b) => a - b);
+  const timestamps: number[] = new Array<number>(count);
+  if (known.length === 0) {
+    for (let i = 0; i < count; i++) timestamps[i] = ceilingMs - i * 1000;
+    return timestamps;
+  }
+
+  let cursor = 0;
+  for (let i = 0; i < count; i++) {
+    const exact = fitted.get(i);
+    if (exact !== undefined) {
+      timestamps[i] = exact;
+      while (cursor < known.length && known[cursor]! <= i) cursor++;
+      continue;
+    }
+    const rightIdx = cursor < known.length ? known[cursor] : undefined;
+    const leftIdx = cursor > 0 ? known[cursor - 1] : undefined;
+    if (leftIdx !== undefined && rightIdx !== undefined) {
+      const leftVal = fitted.get(leftIdx)!;
+      const rightVal = fitted.get(rightIdx)!;
+      const frac = (i - leftIdx) / (rightIdx - leftIdx);
+      timestamps[i] = Math.trunc(leftVal + frac * (rightVal - leftVal));
+    } else if (leftIdx !== undefined) {
+      timestamps[i] = fitted.get(leftIdx)! - (i - leftIdx) * 1000;
+    } else {
+      timestamps[i] = fitted.get(rightIdx!)! + (rightIdx! - i) * 1000;
+    }
+  }
+
+  let prev = ceilingMs + 1000;
+  for (let i = 0; i < count; i++) {
+    const next = Math.min(timestamps[i]!, prev - 1000);
+    timestamps[i] = next;
+    prev = next;
+  }
+  return timestamps;
+}
+
 function mergeTakeoutWithSnippet(
   takeout: YoutubeMusicExport,
   snippet: YoutubeMusicExport,
@@ -415,7 +455,9 @@ function mergeTakeoutWithSnippet(
     }
   }
   const historyEarliestByVideoId = new Map<string, number>();
+  let maxPlayAtMs = -Infinity;
   for (const play of takeout.playHistory ?? []) {
+    if (play.playedAtMs > maxPlayAtMs) maxPlayAtMs = play.playedAtMs;
     if (!play.videoId) continue;
     const existing = historyEarliestByVideoId.get(play.videoId);
     if (existing === undefined || play.playedAtMs < existing) {
@@ -449,22 +491,84 @@ function mergeTakeoutWithSnippet(
     };
   };
 
-  // Start with Snippet liked tracks (full metadata), backfill Takeout addedAtMs, then append any extra Takeout-only likes.
-  const mergedLikes: YoutubeMusicTrack[] = [];
-  const seenLikeKeys = new Set<string>();
-  const likeKey = (t: YoutubeMusicTrack) =>
-    t.videoId ? `v:${t.videoId}` : `m:${normalize(t.artists.join(", "))}\0${normalize(t.title)}`;
-  for (const track of snippet.likedTracks) {
+  // Preserve Snippet's authoritative newest-to-oldest Liked Music order using monotonic
+  // timestamp fitting, then append any Takeout-only tracks strictly below it.
+  const seenVideoIds = new Set<string>();
+  const seenMetaKeys = new Set<string>();
+  const metaKey = (t: YoutubeMusicTrack) => {
+    const title = normalize(t.title);
+    const artist = normalize(t.artists[0] ?? "");
+    return title && artist ? `${artist}\0${title}` : "";
+  };
+
+  const snippetOrdered: YoutubeMusicTrack[] = [];
+  const snippetObserved: Array<number | undefined> = [];
+  const sortedSnippetLikes = [...snippet.likedTracks].sort((a, b) => a.orderIndex - b.orderIndex);
+  let maxExplicitSnippetAddedAt = -Infinity;
+  for (const track of sortedSnippetLikes) {
+    if (track.addedAtMs !== undefined && track.addedAtMs > maxExplicitSnippetAddedAt) {
+      maxExplicitSnippetAddedAt = track.addedAtMs;
+    }
     const enriched = enrichFromSnippet(track);
-    seenLikeKeys.add(likeKey(enriched));
-    mergedLikes.push({ ...enriched, orderIndex: mergedLikes.length });
+    if (enriched.videoId) {
+      if (seenVideoIds.has(enriched.videoId)) continue;
+      seenVideoIds.add(enriched.videoId);
+    }
+    const mk = metaKey(enriched);
+    if (mk) seenMetaKeys.add(mk);
+    snippetOrdered.push(enriched);
+    snippetObserved.push(enriched.addedAtMs);
   }
+
+  const takeoutExtras: YoutubeMusicTrack[] = [];
   for (const track of takeout.likedTracks) {
     const enriched = enrichFromSnippet(track);
-    const k = likeKey(enriched);
-    if (seenLikeKeys.has(k)) continue;
-    seenLikeKeys.add(k);
-    mergedLikes.push({ ...enriched, orderIndex: mergedLikes.length });
+    if (enriched.videoId && seenVideoIds.has(enriched.videoId)) continue;
+    const mk = metaKey(enriched);
+    if (mk && seenMetaKeys.has(mk)) continue;
+    if (enriched.videoId) seenVideoIds.add(enriched.videoId);
+    if (mk) seenMetaKeys.add(mk);
+    takeoutExtras.push({ ...enriched, orderIndex: takeoutExtras.length });
+  }
+
+  const takeoutExportedMs = Date.parse(takeout.exportedAt);
+  const snippetExportedMs = Date.parse(snippet.exportedAt);
+  const exportedCeilingMs =
+    Number.isFinite(takeoutExportedMs) && Number.isFinite(snippetExportedMs)
+      ? Math.min(takeoutExportedMs, snippetExportedMs)
+      : Number.isFinite(takeoutExportedMs)
+        ? takeoutExportedMs
+        : snippetExportedMs;
+  const ceilingMs =
+    Number.isFinite(maxPlayAtMs) &&
+    maxPlayAtMs < exportedCeilingMs &&
+    maxExplicitSnippetAddedAt <= maxPlayAtMs
+      ? maxPlayAtMs
+      : exportedCeilingMs;
+
+  let mergedLikes: YoutubeMusicTrack[];
+  if (snippetOrdered.length > 0) {
+    const fittedTimestamps = fitMonotonicLikedTimestamps(
+      snippetOrdered.length,
+      snippetObserved,
+      ceilingMs,
+    );
+    mergedLikes = [];
+    for (let orderIndex = 0; orderIndex < snippetOrdered.length; orderIndex++) {
+      mergedLikes.push({
+        ...snippetOrdered[orderIndex]!,
+        addedAtMs: fittedTimestamps[orderIndex]!,
+        orderIndex,
+      });
+    }
+    let prev = fittedTimestamps[fittedTimestamps.length - 1] ?? ceilingMs;
+    for (const track of chronological(takeoutExtras, -1)) {
+      const next = Math.min(track.addedAtMs ?? prev - 1000, prev - 1000);
+      prev = next;
+      mergedLikes.push({ ...track, addedAtMs: next, orderIndex: mergedLikes.length });
+    }
+  } else {
+    mergedLikes = chronological(takeoutExtras, -1);
   }
 
   // Merge playlists: keep Snippet's complete metadata and enrich with Takeout timestamps/descriptions; append any Takeout-only playlists enriched from Snippet.
@@ -524,7 +628,7 @@ function mergeTakeoutWithSnippet(
     schemaVersion: 1,
     source: "ytmusic-takeout",
     exportedAt: takeout.exportedAt,
-    likedTracks: chronological(mergedLikes, -1),
+    likedTracks: mergedLikes,
     playlists: mergedPlaylists,
     ...(takeout.playHistory && takeout.playHistory.length > 0
       ? { playHistory: takeout.playHistory }
@@ -592,11 +696,6 @@ function isImportableMissingTrack(
   if (!title || title === track.videoId) return false;
   return track.artists.some((artist) => artist.trim().length > 0);
 }
-
-const normalize = (text: string) =>
-  SearchText.foldSearchText(text)
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim();
 
 const PAREN_NOISE_RE =
   /[([{][^)\]}]*(?:official|lyric|audio|video|m\/?v|remaster|visualizer|hd|4k|hq|prod\.?|feat\.?|ft\.?|cung voi|with |taylor'?s version|from ["'“”]|ost|single version|album version|explicit|clean|radio edit)[^)\]}]*[)\]}]/giu;

@@ -14,6 +14,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import com.margelo.nitro.app.graceaudio.GraceAudioController
 import com.margelo.nitro.app.graceplatform.HybridGracePlatform
+import com.margelo.nitro.app.graceplatform.SongCapture
 import com.margelo.nitro.app.graceuikit.GraceUIKitHelpers
 import com.margelo.nitro.navigation.AndroidNavigationChrome
 import com.margelo.nitroui.runtime.NitroActivity
@@ -71,6 +72,7 @@ class MainActivity : NitroActivity() {
   }
 
   override fun onStop() {
+    SongCapture.cancel(this)
     GraceAudioController.setUiActive(false)
     HybridGracePlatform.handleVisibilityChanged(false)
     super.onStop()
@@ -101,6 +103,11 @@ class MainActivity : NitroActivity() {
     @Suppress("DEPRECATION")
     super.onActivityResult(requestCode, resultCode, data)
     HybridGracePlatform.handleActivityResult(requestCode, resultCode, data)
+  }
+
+  override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    if (requestCode == SongCapture.PERMISSION) SongCapture.permissionResult(this)
   }
 
   private fun requestNotificationsPermissionIfNeeded() {

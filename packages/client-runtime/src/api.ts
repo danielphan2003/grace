@@ -6,6 +6,10 @@ import type {
   YoutubeMusicInput,
   YoutubeMusicReport,
   CreateMusicMemoryInput,
+  ShazamImportInput,
+  ShazamImportReport,
+  IdentifySongInput,
+  IdentifySongResponse,
   FederatedGlobalModelResponse,
   FederatedModelUpdateInput,
   HistoryMlPriorsResponse,
@@ -790,6 +794,32 @@ export class GraceApiClient {
       ...(track ? { track } : {}),
       ...(isNonEmptyString(raw.error) ? { error: raw.error } : {}),
     };
+  }
+
+  private async postMusicInput(path: string, input: ShazamImportInput | IdentifySongInput) {
+    return this.requestJson(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    });
+  }
+
+  async previewShazamImport(input: ShazamImportInput): Promise<ShazamImportReport> {
+    return (await this.postMusicInput(
+      "/api/memories/import/shazam/preview",
+      input,
+    )) as ShazamImportReport;
+  }
+
+  async commitShazamImport(input: ShazamImportInput): Promise<ShazamImportReport> {
+    return (await this.postMusicInput(
+      "/api/memories/import/shazam/commit",
+      input,
+    )) as ShazamImportReport;
+  }
+
+  async identifySong(input: IdentifySongInput): Promise<IdentifySongResponse> {
+    return (await this.postMusicInput("/api/recognition/identify", input)) as IdentifySongResponse;
   }
 
   async getMemories(): Promise<ReadonlyArray<MusicMemory>> {

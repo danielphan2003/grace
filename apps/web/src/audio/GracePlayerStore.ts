@@ -882,6 +882,20 @@ export class GracePlayerStore {
     return selectEnvironmentForCapability(this.state.environments, feature)?.id ?? null;
   }
 
+  getRecognitionTarget() {
+    const id = this.getEnvIdForCapability("recognition");
+    const session = id && this.sessions.get(id);
+    if (!session) return null;
+    return {
+      id: session.id,
+      api: session.api,
+      scopeTrack: (track: Track) => ({
+        ...track,
+        id: scopedTrackIdForEnvironment(session.id, track.id, this.getPrimaryRemoteEnvId()),
+      }),
+    };
+  }
+
   getImportTarget() {
     const session = this.getPrimaryRemoteSession();
     if (!session) return null;

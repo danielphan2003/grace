@@ -3576,6 +3576,7 @@ describe("@grace/server", () => {
                 transcode: true,
                 liveSync: true,
                 acquisition: true,
+                recognition: false,
                 sonicRadio: false,
                 scan: true,
                 openSubsonic: true,

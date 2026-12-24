@@ -8,6 +8,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "../testing/effectTest.ts";
 import { makeTestHttpLayer, testServicesLayer } from "../testing/app.testkit.ts";
 import * as LibraryStore from "./LibraryStore.ts";
@@ -883,6 +884,176 @@ describe("YouTube Music import", () => {
         const priorsAfter = yield* store.getHistoryMlPriors(user.id, 0);
         expect(priorsAfter.tracks[0]?.trackId).toBe(upgradedFlacId);
         expect(priorsAfter.tracks[0]?.plays).toBe(2);
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
+    "preserves Snippet Liked Music chronological order when merged with Takeout history and keeps newer native favorites above imports",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const user = yield* store.upsertUser({
+          username: "chrono",
+          displayName: "Chrono",
+          role: "member",
+        });
+
+        const seedTracks = [
+          { id: "trk_native", title: "Native Grace Fav", artist: "Artist N", path: "native.flac" },
+          {
+            id: "trk_recent",
+            title: "Newest Like",
+            artist: "Artist 1",
+            path: "youtube://vidRecent0001",
+          },
+          {
+            id: "trk_mid",
+            title: "Discovered Early Liked Late",
+            artist: "Artist 2",
+            path: "youtube://vidMid0000002",
+          },
+          {
+            id: "trk_old",
+            title: "Ancient Replayed Like",
+            artist: "Artist 3",
+            path: "youtube://vidOld0000003",
+          },
+          {
+            id: "trk_csv_only",
+            title: "Saved Album Track",
+            artist: "Artist 4",
+            path: "youtube://vidCsvOnly004",
+          },
+        ] as const;
+
+        for (const item of seedTracks) {
+          yield* store.upsertTrack({
+            track: Track.make({
+              id: TrackId.make(item.id),
+              title: item.title,
+              artist: item.artist,
+              album: "Album",
+              durationMs: 200_000,
+              sizeBytes: 1_000,
+              codec: "flac",
+              hasLyrics: false,
+              updatedAtMs: 1,
+            }),
+            filePath: item.path,
+          });
+        }
+
+        // Simulate a native Grace favorite created on Dec 20 (after YouTube Music history ended on Nov 22)
+        // AND a song previously mis-dated by an older broken import on Nov 17.
+        const nativeTs = Date.parse("2026-12-20T15:00:00Z");
+        yield* TestClock.setTime(Date.parse("2026-11-17T16:00:00Z"));
+        yield* store.setFavorite(user.id, TrackId.make("trk_old"), true);
+        yield* TestClock.setTime(nativeTs);
+        yield* store.setFavorite(user.id, TrackId.make("trk_native"), true);
+
+        const combinedInput = {
+          schemaVersion: 1 as const,
+          source: "ytmusic-takeout-bundle" as const,
+          exportedAt: "2026-12-24T08:00:00Z",
+          files: [
+            {
+              filename: "music library songs.csv",
+              content: [
+                "Mã video,Song Title,Album Title,Artist Name 1",
+                "vidCsvOnly004,Saved Album Track,Album,Artist 4",
+                "vidMid0000002,Discovered Early Liked Late,Album,Artist 2",
+              ].join("\n"),
+            },
+          ],
+          playHistory: [
+            // Newest like first played Nov 1
+            {
+              videoId: "vidRecent0001",
+              title: "Newest Like",
+              artists: ["Artist 1"],
+              playedAtMs: Date.parse("2026-11-01T22:00:00Z"),
+            },
+            // Second-newest like first played Oct 2 (earlier than index 0)
+            {
+              videoId: "vidMid0000002",
+              title: "Discovered Early Liked Late",
+              artists: ["Artist 2"],
+              playedAtMs: Date.parse("2026-10-02T09:00:00Z"),
+            },
+            // Ancient like replayed Nov 17 (newer than both index 0 and 1, must NOT jump ahead!)
+            {
+              videoId: "vidOld0000003",
+              title: "Ancient Replayed Like",
+              artists: ["Artist 3"],
+              playedAtMs: Date.parse("2026-11-17T16:00:00Z"),
+            },
+            // Takeout-only library track played Nov 20 (must stay strictly below Snippet likes!)
+            {
+              videoId: "vidCsvOnly004",
+              title: "Saved Album Track",
+              artists: ["Artist 4"],
+              playedAtMs: Date.parse("2026-11-20T07:00:00Z"),
+            },
+            // Latest YouTube Music activity Nov 22
+            {
+              videoId: "vidRecent0001",
+              title: "Newest Like",
+              artists: ["Artist 1"],
+              playedAtMs: Date.parse("2026-11-22T04:00:00Z"),
+            },
+          ],
+          snippetExport: {
+            schemaVersion: 1 as const,
+            source: "ytmusic-snippet" as const,
+            exportedAt: "2026-12-24T07:53:00Z",
+            likedTracks: [
+              {
+                videoId: "vidRecent0001",
+                title: "Newest Like",
+                artists: ["Artist 1"],
+                orderIndex: 0,
+              },
+              {
+                videoId: "vidMid0000002",
+                title: "Discovered Early Liked Late",
+                artists: ["Artist 2"],
+                orderIndex: 1,
+              },
+              {
+                videoId: "vidOld0000003",
+                title: "Ancient Replayed Like",
+                artists: ["Artist 3"],
+                orderIndex: 2,
+              },
+            ],
+            playlists: [],
+          },
+        };
+
+        const merged = yield* readInput(combinedInput, Date.parse("2026-12-24T08:00:00Z"));
+        yield* store.importYoutubeMusic(user.id, merged, {
+          payload: combinedInput,
+          importLiked: true,
+          importHistory: false,
+          selectedPlaylists: [],
+          playlistCollisionMode: "merge",
+        });
+
+        const entries = yield* store.listFavoriteEntries(user.id);
+        expect(entries.map((e) => e.trackId)).toEqual([
+          TrackId.make("trk_native"),
+          TrackId.make("trk_recent"),
+          TrackId.make("trk_mid"),
+          TrackId.make("trk_old"),
+          TrackId.make("trk_csv_only"),
+        ]);
+        // Native favorite timestamp was preserved untouched.
+        expect(entries[0]?.createdAtMs).toBe(nativeTs);
+        // Every imported favorite sits strictly below the Nov 22 YouTube activity ceiling and in exact order.
+        for (let i = 1; i < entries.length; i++) {
+          expect(entries[i]!.createdAtMs).toBeLessThan(entries[i - 1]!.createdAtMs);
+        }
+        expect(entries[1]!.createdAtMs).toBeLessThanOrEqual(Date.parse("2026-11-22T04:00:00Z"));
       }).pipe(Effect.provide(testServicesLayer)),
   );
 });

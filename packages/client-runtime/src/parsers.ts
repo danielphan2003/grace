@@ -360,6 +360,9 @@ export const parseEnvironmentCapabilities = (raw: unknown): EnvironmentCapabilit
       liveSync: raw.features.liveSync,
       acquisition: raw.features.acquisition,
       sonicRadio: raw.features.sonicRadio,
+      ...(typeof raw.features.recognition === "boolean" && {
+        recognition: raw.features.recognition,
+      }),
       scan: raw.features.scan,
       openSubsonic: raw.features.openSubsonic,
     },

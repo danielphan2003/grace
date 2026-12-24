@@ -24,6 +24,8 @@ import {
   LibraryStats,
   ListeningHistoryResponse,
   type ListeningStatsRange,
+  IdentifySongInput,
+  ShazamImportInput,
   MemoryId,
   type MetadataCandidate,
   MobilePairResponse,
@@ -38,6 +40,8 @@ import {
   WsServerMessage,
   WsTicketResponse,
 } from "@grace/contracts";
+import * as ByteSize from "effect/ByteSize";
+import * as Semaphore from "effect/Semaphore";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -63,6 +67,8 @@ import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as AudioMuseClient from "../library/AudioMuseClient.ts";
 import * as CoverVariants from "../library/CoverVariants.ts";
+import * as ShazamImport from "../library/ShazamImport.ts";
+import * as Recognition from "../library/Recognition.ts";
 import * as YoutubeMusicImport from "../library/YoutubeMusicImport.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as MediaFiles from "../library/MediaFiles.ts";
@@ -129,6 +135,7 @@ export const buildServerCapabilities = (
       transcode: true,
       liveSync: true,
       acquisition: acquisitionEnabled,
+      recognition: config.recognition?.available ?? false,
       sonicRadio: sonicRadioEnabled,
       scan: true,
       openSubsonic: isDesktopNode ? hasSubsonicServiceUser : true,
@@ -145,6 +152,8 @@ const isApiRequestPath = (rawUrl: string): boolean => {
 const json = (body: unknown, status = 200) => HttpServerResponse.jsonUnsafe(body, { status });
 
 const encodeWsServerMessage = Schema.encodeEffect(Schema.fromJsonString(WsServerMessage));
+const decodeShazamInput = Schema.decodeUnknownEffect(ShazamImportInput);
+const decodeIdentifyInput = Schema.decodeUnknownEffect(IdentifySongInput);
 const decodeYoutubeMusicInput = Schema.decodeUnknownEffect(YoutubeMusicInput);
 const decodeYoutubeMusicCommit = Schema.decodeUnknownEffect(YoutubeMusicCommit);
 const decodeWsClientMessageJson = Schema.decodeUnknownEffect(
@@ -2053,6 +2062,60 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const memoryErrors = {
+    UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+    HttpServerError: (error: import("effect/http/HttpServerError").HttpServerError) =>
+      Effect.succeed(
+        error.reason._tag === "RequestParseError" && error.reason.reason === "BodyTooLarge"
+          ? json({ error: "payload too large" }, 413)
+          : json({ error: "invalid request" }, 400),
+      ),
+    SchemaError: () => Effect.succeed(json({ error: "invalid payload" }, 400)),
+    LibraryStoreError: () => Effect.succeed(json({ error: "memories unavailable" }, 503)),
+  };
+  const importShazam = Effect.fn("Routes.importShazam")(
+    function* (commit: boolean) {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const user = yield* auth.authenticateRequest(request);
+      const input = yield* decodeShazamInput(yield* request.json);
+      const data = yield* Effect.try({
+        try: () => ShazamImport.parseShazam(input.csv),
+        catch: () => new ShazamImport.InvalidShazamExport(),
+      });
+      return json(yield* store.importShazam(user.id, data, commit));
+    },
+    Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.mebibytes(8)),
+    Effect.catchTags({
+      ...memoryErrors,
+      InvalidShazamExport: () => Effect.succeed(json({ error: "invalid SyncedSongs.csv" }, 400)),
+    }),
+  );
+
+  const recognitionSlots = yield* Semaphore.make(2);
+  const identifySong = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const result = yield* recognitionSlots.withPermitsIfAvailable(1)(
+      Effect.gen(function* () {
+        const input = yield* decodeIdentifyInput(yield* request.json);
+        return yield* Recognition.identify(config.recognition, store, user.id, input);
+      }),
+    );
+    return Option.isSome(result) ? json(result.value) : json({ error: "recognition busy" }, 429);
+  }).pipe(
+    Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.mebibytes(7)),
+    Effect.catchTags({
+      ...memoryErrors,
+      RecognitionError: ({ status }) =>
+        Effect.succeed(
+          json(
+            { error: status === 503 ? "recognition unavailable" : "invalid audio clip" },
+            status,
+          ),
+        ),
+    }),
+  );
+
   const createMemory = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
@@ -2303,6 +2366,9 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("POST", "/api/tracks/:id/metadata/apply", applyTrackMetadata),
     HttpRouter.route("GET", "/api/memories", listMemories),
     HttpRouter.route("POST", "/api/memories", createMemory),
+    HttpRouter.route("POST", "/api/memories/import/shazam/preview", importShazam(false)),
+    HttpRouter.route("POST", "/api/memories/import/shazam/commit", importShazam(true)),
+    HttpRouter.route("POST", "/api/recognition/identify", identifySong),
     HttpRouter.route("DELETE", "/api/memories/:id", deleteMemory),
     HttpRouter.route("POST", "/api/library/import/ytmusic/preview", importYoutubeMusic(false)),
     HttpRouter.route("POST", "/api/library/import/ytmusic/commit", importYoutubeMusic(true)),

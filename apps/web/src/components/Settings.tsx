@@ -80,10 +80,12 @@ import { initialMode, setAppearance } from "../lib/appearance.ts";
 import { formatSampleRate } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { formatTrackArtist, trackArtists } from "./Library.tsx";
+import { ShazamImport } from "./ShazamImport.tsx";
 import { YoutubeMusicImportModal } from "./YoutubeMusicImportModal.tsx";
 import { Scrubber } from "./ui/Scrubber.tsx";
 
 type SettingsView =
+  | "shazam"
   | "ytmusic"
   | "main"
   | "environments"
@@ -1164,6 +1166,18 @@ export function Settings({
   const playerPrefs = useSyncExternalStore(subscribeWebPlayerPrefs, getWebPlayerPrefsSnapshot);
 
   const target = player.getImportTarget();
+  if (view === "shazam" && target) {
+    return (
+      <div className="settings">
+        <SubViewHeader title="Import from Shazam" onBack={() => setView("main")} />
+        <ShazamImport
+          key={target.id}
+          api={target.api}
+          serverName={state.environments.find((env) => env.id === target.id)?.name ?? "Grace"}
+        />
+      </div>
+    );
+  }
   if (view === "ytmusic" && target) {
     return (
       <div className="settings">
@@ -1373,6 +1387,18 @@ export function Settings({
         >
           <Upload />
           Import from YouTube Music
+          <span className="value">
+            <ChevronRight />
+          </span>
+        </button>
+      )}
+      {target && state.remoteCapabilities.memories && (
+        <button
+          type="button"
+          className="menu-item settings-nav-row"
+          onClick={() => setView("shazam")}
+        >
+          <Upload /> Import from Shazam{" "}
           <span className="value">
             <ChevronRight />
           </span>

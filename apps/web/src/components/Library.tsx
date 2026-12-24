@@ -34,6 +34,7 @@ import {
   type GracePlayerState,
 } from "../audio/GracePlayerStore.ts";
 import { LOCAL_AUDIO_ACCEPT, supportsDirectoryPicker } from "../audio/LocalLibrary.ts";
+import { IdentifySong } from "./IdentifySong.tsx";
 import { ExternalDiscovery } from "./ExternalDiscovery.tsx";
 import { createLongPressHandlers } from "../lib/longPress.ts";
 import type { MenuAnchor } from "./Menu.tsx";
@@ -378,7 +379,11 @@ export function Library(props: Props) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
-  const isEmptyLibrary = !state.tracks.length && !group && !searching;
+  const recognition = state.effectiveCapabilities.recognition
+    ? player.getRecognitionTarget()
+    : null;
+  const isEmptyLibrary = !state.tracks.length && !group && !searching && !memoriesTab;
+
   const searchBox = <SearchField input={props.input} query={query} onQuery={props.onQuery} />;
   const previous = (
     <button className="icon back" aria-label="Back to library" onClick={back}>
@@ -460,7 +465,7 @@ export function Library(props: Props) {
         </button>
       </div>
       {!isEmptyLibrary && !mobile && !group && searchBox}
-      {!isEmptyLibrary && root && (
+      {(!isEmptyLibrary || recognition || state.memories.length > 0) && root && (
         <div className="tabs" role="tablist" aria-label="Library views">
           {filters.map((value, i) => (
             <button
@@ -642,6 +647,13 @@ export function Library(props: Props) {
           aria-labelledby="tab-Memories"
           className={"library scroll memories-list" + (state.currentTrack ? " with-mini" : "")}
         >
+          {recognition && (
+            <IdentifySong
+              key={recognition.id}
+              target={recognition}
+              onSearch={state.remoteCapabilities.onDemand ? props.onQuery : undefined}
+            />
+          )}
           {!sortedMemories.length ? (
             <div className="empty">
               Choose Save memory in a song’s menu to remember where and when it found you.

@@ -45,9 +45,7 @@ async function readZipEntries(blob: Blob): Promise<Array<ZipCentralEntry>> {
     }
   }
   if (eocdPos < 0) {
-    throw new Error(
-      "Could not find ZIP directory header. Make sure you chose a Takeout .zip file.",
-    );
+    throw new Error("Could not find ZIP directory header. Choose a valid .zip file.");
   }
 
   let entryCount = tailView.getUint16(eocdPos + 10, true);
@@ -131,7 +129,11 @@ async function readZipEntries(blob: Blob): Promise<Array<ZipCentralEntry>> {
   return entries;
 }
 
-async function readZipEntryText(blob: Blob, entry: ZipCentralEntry): Promise<string> {
+async function readZipEntryText(
+  blob: Blob,
+  entry: ZipCentralEntry,
+  limit = Infinity,
+): Promise<string> {
   const localHeaderBuf = await blob
     .slice(entry.localHeaderOffset, entry.localHeaderOffset + 30)
     .arrayBuffer();
@@ -144,6 +146,8 @@ async function readZipEntryText(blob: Blob, entry: ZipCentralEntry): Promise<str
   const dataStart = entry.localHeaderOffset + 30 + localNameLen + localExtraLen;
   const dataSlice = blob.slice(dataStart, dataStart + entry.compressedSize);
 
+  if (entry.uncompressedSize > limit || entry.compressedSize > limit)
+    throw new Error("CSV is too large.");
   if (entry.method === 0) {
     return dataSlice.text();
   }
@@ -154,9 +158,32 @@ async function readZipEntryText(blob: Blob, entry: ZipCentralEntry): Promise<str
       );
     }
     const stream = dataSlice.stream().pipeThrough(new DecompressionStream("deflate-raw"));
-    return new Response(stream).text();
+    if (!Number.isFinite(limit)) return new Response(stream).text();
+    let remaining = limit;
+    const bounded = stream.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          remaining -= chunk.byteLength;
+          if (remaining < 0) throw new Error("CSV is too large.");
+          controller.enqueue(chunk);
+        },
+      }),
+    );
+    return new Response(bounded).text();
   }
   throw new Error(`Unsupported ZIP compression method (${entry.method}) for ${entry.name}`);
+}
+
+export async function readShazamExport(file: File) {
+  const limit = 5 * 1024 * 1024;
+  if (/\.csv$/iu.test(file.name)) {
+    if (file.size > limit) throw new Error("CSV is too large.");
+    return file.text();
+  }
+  const entries = await readZipEntries(file);
+  const entry = entries.find((item) => /(?:^|\/)SyncedSongs\.csv$/iu.test(item.name));
+  if (!entry) throw new Error("Choose a Shazam archive containing SyncedSongs.csv.");
+  return readZipEntryText(file, entry, limit);
 }
 
 export interface ExtractedTakeoutArchive {

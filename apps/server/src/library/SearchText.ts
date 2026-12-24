@@ -27,3 +27,8 @@ export const buildFtsPrefixQuery = (query: string): string => {
   if (tokens.length === 0) return "";
   return tokens.map((token) => `"${token}"*`).join(" AND ");
 };
+
+export const normalizeSongText = (text: string) =>
+  foldSearchText(text)
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();

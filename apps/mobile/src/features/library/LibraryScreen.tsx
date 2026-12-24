@@ -13,6 +13,7 @@ import {
   View,
 } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
+import { gracePlatform } from "../../platform/native.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
 import {
   getGraceStore,
@@ -116,6 +117,64 @@ type LibraryListTypes = {
     readonly height: number;
   };
 };
+
+function IdentifySong() {
+  const store = getGraceStore();
+  const theme = useTheme();
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  async function capture() {
+    const api = store.getApiForCapability("recognition");
+    if (!api || busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const audioBase64 = await gracePlatform().captureSong();
+      if (!audioBase64) return;
+      if (audioBase64 === "denied" || audioBase64 === "error") {
+        setMessage("Check microphone access and try again.");
+        return;
+      }
+      setMessage("Identifying song...");
+      const { song } = await api.identifySong({
+        audioBase64,
+        mimeType: "audio/mp4",
+        saveMemory: true,
+      });
+      if (song) {
+        setMessage("Saved " + song.title + " by " + song.artist);
+        await store.loadMemories();
+      } else setMessage("No match. Try closer to the music.");
+    } catch {
+      setMessage("Could not identify this clip. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <View
+      layout={{
+        marginHorizontal: CONTENT_GUTTER,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+      }}
+    >
+      <M3Button
+        variant="text"
+        label="Identify and save"
+        icon="music_note"
+        enabled={!busy}
+        onPress={() => void capture()}
+      />
+      {message ? (
+        <Text fontSize={13} color={theme.muted} numberOfLines={2} layout={{ flex: 1 }}>
+          {message}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
 
 export function LibraryScreen(props: { readonly navigation: RootNavigationProp }) {
   const store = getGraceStore();
@@ -966,6 +1025,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           </ScrollView>
         ) : null}
 
+        {filter === "Memories" && state.effectiveCapabilities.recognition ? <IdentifySong /> : null}
         {state.syncStatus === "offline" || state.syncStatus === "error" ? (
           <View
             layout={{

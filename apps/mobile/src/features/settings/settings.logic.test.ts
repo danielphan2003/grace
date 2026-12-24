@@ -5,12 +5,14 @@ import {
   LOCAL_ENVIRONMENT_ID,
   type EnvironmentSummary,
 } from "@grace/client-runtime";
-import { DEFAULT_SHUFFLE_CONFIG, DEFAULT_SHUFFLE_TIERS, type ShuffleTierRule } from "@grace/domain";
+import {
+  DEFAULT_PLAYBACK_ML_SETTINGS,
+  DEFAULT_SHUFFLE_CONFIG,
+  DEFAULT_SHUFFLE_TIERS,
+} from "@grace/domain";
 import { describe, expect, it } from "vite-plus/test";
 import {
-  appendTierRule,
   ARTWORK_POSITION_OPTIONS,
-  describeShuffleTier,
   filterSettingsEntries,
   formatCapabilitySummary,
   formatEnvironmentStatus,
@@ -24,19 +26,21 @@ import {
   formatSpeedLabel,
   isDesktopEnvironment,
   isRemoteEnvironment,
-  moveTierRule,
-  removeTierRule,
-  SEEKBAR_STYLE_OPTIONS,
-  SHUFFLE_WINDOW_OPTIONS,
-  SPEED_STEPS,
   lyricsSizeIndex,
+  resolveShufflePreset,
+  SEEKBAR_STYLE_OPTIONS,
+  SHUFFLE_PRESET_OPTIONS,
+  shufflePresetLabel,
+  shufflePresetToSettings,
+  SPEED_STEPS,
   summarizeAppearance,
+  summarizeIntelligenceBrief,
   summarizeLyricsBrief,
   summarizeLyricsPrefs,
+  summarizeNowPlayingBrief,
   summarizePlaybackBrief,
-  summarizePlaybackSettings,
   summarizeShuffleConfig,
-  updateTierRule,
+  summarizeShufflePreset,
 } from "./settings.logic.ts";
 
 describe("settings.logic", () => {
@@ -44,13 +48,20 @@ describe("settings.logic", () => {
     expect(SPEED_STEPS).toEqual([0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2]);
   });
 
-  it("summarizes actual playback, artwork position and theme selections", () => {
-    expect(summarizePlaybackSettings(false, "classic", "normal")).toBe(
-      "Auto · Classic shuffle\nArtwork position · Normal",
+  it("summarizes playback, now playing, intelligence, and theme selections", () => {
+    expect(summarizePlaybackBrief(false)).toBe("Auto");
+    expect(summarizePlaybackBrief(true, 1.25)).toBe("Lossless · 1.25x");
+    expect(summarizeNowPlayingBrief("normal", "waveform")).toBe("Normal · Waveform");
+    expect(summarizeNowPlayingBrief("immersive", "wavy")).toBe("Immersive · Wavy");
+    expect(summarizeIntelligenceBrief(DEFAULT_SHUFFLE_CONFIG, DEFAULT_PLAYBACK_ML_SETTINGS)).toBe(
+      "Smart",
     );
-    expect(summarizePlaybackSettings(true, "tiered", "auto")).toBe(
-      "Lossless · Tiered shuffle\nArtwork position · Auto",
-    );
+    expect(
+      summarizeIntelligenceBrief(
+        { mode: "tiered", tiers: DEFAULT_SHUFFLE_TIERS, smartSkipAvoidance: false },
+        { smartShuffle: false, smartSuggestions: false },
+      ),
+    ).toBe("Recent favorites · Suggestions off");
     expect(summarizeAppearance("system")).toBe("System");
     expect(summarizeAppearance("dark")).toBe("Dark");
   });
@@ -95,196 +106,69 @@ describe("settings.logic", () => {
     ]);
   });
 
-  it("exposes ISO week window options and describes shuffle tiers", () => {
-    expect(SHUFFLE_WINDOW_OPTIONS.map((o) => o.shortLabel)).toEqual([
-      "1w",
-      "2w",
-      "4w",
-      "8w",
-      "All",
-    ]);
-    expect(SHUFFLE_WINDOW_OPTIONS.map((o) => ({ weeks: o.weeks, label: o.label }))).toEqual([
-      { weeks: 1, label: "1 week" },
-      { weeks: 2, label: "2 weeks" },
-      { weeks: 4, label: "4 weeks" },
-      { weeks: 8, label: "8 weeks" },
-      { weeks: null, label: "All time" },
+  it("maps opinionated 3-mode shuffle presets cleanly back and forth", () => {
+    expect(SHUFFLE_PRESET_OPTIONS.map((o) => o.preset)).toEqual([
+      "smart",
+      "recent_favorites",
+      "random",
     ]);
 
-    expect(
-      describeShuffleTier({
-        id: "t1",
-        source: "favorites",
-        order: "random",
-        withinWeeks: 1,
-      }),
-    ).toBe("Randomized favorites · within 1 ISO week");
+    for (const preset of ["smart", "recent_favorites", "random"] as const) {
+      const converted = shufflePresetToSettings(preset);
+      expect(
+        resolveShufflePreset(converted.shuffleConfig, { smartShuffle: converted.smartShuffle }),
+      ).toBe(preset);
+      expect(
+        summarizeShuffleConfig(converted.shuffleConfig, { smartShuffle: converted.smartShuffle }),
+      ).toBe(summarizeShufflePreset(preset));
+    }
 
-    expect(
-      describeShuffleTier({
-        id: "t2",
-        source: "favorites",
-        order: "recent",
-        withinWeeks: null,
-      }),
-    ).toBe("Chronological favorites · recent first");
-
-    expect(
-      describeShuffleTier({
-        id: "t3",
-        source: "favorites",
-        order: "recent",
-        withinWeeks: 4,
-      }),
-    ).toBe("Chronological favorites · recent first (4 ISO weeks)");
-
-    expect(
-      describeShuffleTier({
-        id: "t4",
-        source: "library",
-        order: "random",
-        withinWeeks: null,
-      }),
-    ).toBe("Randomized library");
-  });
-
-  it("summarizes classic and tiered shuffle configs", () => {
-    expect(summarizeShuffleConfig(DEFAULT_SHUFFLE_CONFIG)).toBe(
-      "Uniform random order across the whole queue",
+    expect(shufflePresetLabel("smart")).toBe("Smart");
+    expect(shufflePresetLabel("recent_favorites")).toBe("Recent favorites");
+    expect(shufflePresetLabel("random")).toBe("Random");
+    expect(resolveShufflePreset(DEFAULT_SHUFFLE_CONFIG, DEFAULT_PLAYBACK_ML_SETTINGS)).toBe(
+      "smart",
     );
-    expect(
-      summarizeShuffleConfig({
-        mode: "tiered",
-        tiers: DEFAULT_SHUFFLE_TIERS,
-      }),
-    ).toBe("2 tiers · Random Favorites (1w) · Random Library");
-    expect(
-      summarizeShuffleConfig({
-        mode: "tiered",
-        tiers: [
-          { id: "a", source: "favorites", order: "recent", withinWeeks: 2 },
-          { id: "b", source: "favorites", order: "random", withinWeeks: null },
-          { id: "c", source: "library", order: "random", withinWeeks: null },
-        ],
-      }),
-    ).toBe("3 tiers · Recent Favorites (2w) · Random Favorites · Random Library");
   });
 
-  it("mutates shuffle tier rules immutably without leaving an empty list", () => {
-    const initial: ReadonlyArray<ShuffleTierRule> = [
-      { id: "tier_1", source: "favorites", order: "random", withinWeeks: 1 },
-      { id: "tier_2", source: "library", order: "random", withinWeeks: null },
-    ];
-
-    // updateTierRule updates fields and clears withinWeeks when switching to library
-    const updatedOrder = updateTierRule(initial, 0, { order: "recent", withinWeeks: 2 });
-    expect(updatedOrder[0]).toEqual({
-      id: "tier_1",
-      source: "favorites",
-      order: "recent",
-      withinWeeks: 2,
-    });
-    expect(initial[0]?.order).toBe("random");
-
-    const switchedToLibrary = updateTierRule(updatedOrder, 0, { source: "library" });
-    expect(switchedToLibrary[0]).toEqual({
-      id: "tier_1",
-      source: "library",
-      order: "recent",
-      withinWeeks: null,
-    });
-    expect(updateTierRule(initial, -1, { order: "recent" })).toEqual(initial);
-
-    // moveTierRule swaps adjacent tiers and ignores out-of-bounds moves
-    const movedDown = moveTierRule(initial, 0, 1);
-    expect(movedDown.map((t) => t.id)).toEqual(["tier_2", "tier_1"]);
-    expect(moveTierRule(movedDown, 0, -1).map((t) => t.id)).toEqual(["tier_2", "tier_1"]);
-    expect(moveTierRule(movedDown, 1, 1).map((t) => t.id)).toEqual(["tier_2", "tier_1"]);
-    expect(initial.map((t) => t.id)).toEqual(["tier_1", "tier_2"]);
-
-    // appendTierRule picks sensible defaults and unique IDs
-    const appended = appendTierRule(initial);
-    expect(appended).toHaveLength(3);
-    expect(appended[2]).toEqual({
-      id: "tier_3",
-      source: "favorites",
-      order: "random",
-      withinWeeks: 4,
-    });
-    const appendedAgain = appendTierRule(appended);
-    expect(appendedAgain[3]?.id).toBe("tier_4");
-
-    const favOnly: ReadonlyArray<ShuffleTierRule> = [
-      { id: "tier_1", source: "favorites", order: "recent", withinWeeks: 1 },
-    ];
-    expect(appendTierRule(favOnly)[1]).toMatchObject({
-      source: "library",
-      order: "random",
-      withinWeeks: null,
-    });
-
-    const libOnly: ReadonlyArray<ShuffleTierRule> = [
-      { id: "tier_1", source: "library", order: "random", withinWeeks: null },
-    ];
-    expect(appendTierRule(libOnly)[1]).toMatchObject({
-      source: "favorites",
-      order: "random",
-      withinWeeks: 1,
-    });
-
-    // removeTierRule removes when > 1, refuses when only 1 tier remains
-    const trimmed = removeTierRule(appended, 1);
-    expect(trimmed.map((t) => t.id)).toEqual(["tier_1", "tier_3"]);
-    const single = removeTierRule(trimmed, 0);
-    expect(single.map((t) => t.id)).toEqual(["tier_3"]);
-    const stillSingle = removeTierRule(single, 0);
-    expect(stillSingle).toHaveLength(1);
-    expect(stillSingle[0]?.id).toBe("tier_3");
-  });
-
-  it("formats compact Settings details and filters entries by query and section", () => {
+  it("formats compact Settings details and filters entries by query", () => {
     expect(formatServerHost("https://grace.c-137.me/")).toBe("grace.c-137.me");
     expect(formatServerHost("http://127.0.0.1:41236")).toBe("127.0.0.1:41236");
     expect(formatServerHost("")).toBe("Not paired");
-    expect(summarizePlaybackBrief(false, "normal")).toBe("Auto · Normal");
-    expect(summarizePlaybackBrief(true, "immersive")).toBe("Lossless · Immersive");
     expect(summarizeLyricsBrief(DEFAULT_LYRICS_PREFS)).toBe("Syllables · Standard");
 
     const sample = [
       {
-        id: "playback",
-        section: "experience" as const,
-        title: "Playback & Now Playing",
-        detail: "Auto · Normal",
-        keywords: "shuffle seekbar waveform audio",
+        id: "now-playing",
+        section: "listening" as const,
+        title: "Now Playing",
+        detail: "Normal · Waveform",
+        keywords: "artwork seekbar waveform immersive",
       },
       {
         id: "offline",
-        section: "library" as const,
-        title: "Offline downloads",
+        section: "appearance" as const,
+        title: "Downloads & Storage",
         detail: "12 songs",
-        keywords: "pinned cache storage",
+        keywords: "downloads pinned cache queue storage",
       },
       {
-        id: "server",
-        section: "server" as const,
-        title: "Server",
+        id: "environments",
+        section: "connections" as const,
+        title: "Environments",
         detail: "grace.c-137.me",
-        keywords: "host url sync",
+        keywords: "host url sync disconnect",
       },
     ];
 
-    expect(filterSettingsEntries(sample, "", "all").map((e) => e.id)).toEqual([
-      "playback",
+    expect(filterSettingsEntries(sample, "").map((e) => e.id)).toEqual([
+      "now-playing",
       "offline",
-      "server",
+      "environments",
     ]);
-    expect(filterSettingsEntries(sample, "", "library").map((e) => e.id)).toEqual(["offline"]);
-    expect(filterSettingsEntries(sample, "waveform", "all").map((e) => e.id)).toEqual(["playback"]);
-    expect(filterSettingsEntries(sample, "grace.c-137", "server").map((e) => e.id)).toEqual([
-      "server",
-    ]);
-    expect(filterSettingsEntries(sample, "waveform", "server")).toEqual([]);
+    expect(filterSettingsEntries(sample, "waveform").map((e) => e.id)).toEqual(["now-playing"]);
+    expect(filterSettingsEntries(sample, "grace.c-137").map((e) => e.id)).toEqual(["environments"]);
+    expect(filterSettingsEntries(sample, "nonexistent")).toEqual([]);
   });
 
   it("formats multi-environment summaries, statuses, capabilities, and SAF folder labels", () => {

@@ -11,6 +11,9 @@ export declare class GraceListHostView extends View {
   disableOverscroll: boolean;
   reorderable: boolean;
   reorderMinIndex: number;
+  refreshEnabled: boolean;
+  refreshing: boolean;
   setOnUserDragStart(listener: (() => void) | undefined): void;
   setOnReorder(listener: ((fromIndex: number, toIndex: number) => void) | undefined): void;
+  setOnRefresh(listener: (() => void) | undefined): void;
 }

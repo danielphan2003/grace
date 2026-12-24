@@ -4,20 +4,25 @@ import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.ViewTreeObserver
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ScrollView
 import androidx.core.view.ScrollingView
 import androidx.core.widget.NestedScrollView
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.loadingindicator.LoadingIndicator
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.renderer.AndroidHost
@@ -25,6 +30,7 @@ import com.margelo.nitro.renderer.NativeView
 import com.margelo.nitro.renderer.ViewOperations
 import com.margelo.nitro.renderer.ViewState
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -41,6 +47,8 @@ private constructor(
   override var disableOverscroll: Boolean by host::disableOverscroll
   override var reorderable: Boolean by host::reorderable
   override var reorderMinIndex: Double by host::reorderMinIndex
+  override var refreshEnabled: Boolean by host::refreshEnabled
+  override var refreshing: Boolean by host::refreshing
 
   override fun setOnUserDragStart(listener: Callback<() -> Unit>?) {
     host.onUserDragStart = listener
@@ -48,6 +56,10 @@ private constructor(
 
   override fun setOnReorder(listener: Callback<(Double, Double) -> Unit>?) {
     host.onReorder = listener
+  }
+
+  override fun setOnRefresh(listener: Callback<() -> Unit>?) {
+    host.onRefresh = listener
   }
 
   companion object : HybridGraceListHostViewSpec.Companion {
@@ -70,8 +82,37 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
   private var userScrollWindowUntilMs = 0L
   private val fadeOutRunnable = Runnable { startScrollbarFadeOut() }
 
+  // Native Material 3 Expressive pull-to-refresh state
+  private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+  private val pillSizePx = GraceUIKitHelpers.dp(context, 44f)
+  private val triggerPullPx = GraceUIKitHelpers.dp(context, 64f).toFloat()
+  private val restingPullPx = GraceUIKitHelpers.dp(context, 64f).toFloat()
+  private val maxPullPx = GraceUIKitHelpers.dp(context, 116f).toFloat()
+  private val pullEaseOut = PathInterpolator(0.23f, 1f, 0.32f, 1f)
+  private val refreshPillBg = GradientDrawable().apply { shape = GradientDrawable.OVAL }
+  private var refreshPill: FrameLayout? = null
+  private var refreshIndicator: LoadingIndicator? = null
+  private var builtRefreshThemeGen = -1
+  private var pullOffset = 0f
+  private var pullAnimator: ValueAnimator? = null
+  private var isPulling = false
+  private var activePointerId = MotionEvent.INVALID_POINTER_ID
+  private var downX = 0f
+  private var downY = 0f
+  private var pullStartY = 0f
+  private var crossedTrigger = false
+  private var awaitingRefreshAck = false
+  private val refreshAckTimeoutRunnable = Runnable {
+    if (awaitingRefreshAck && !refreshing && !isPulling) {
+      awaitingRefreshAck = false
+      animatePullTo(0f, 180L)
+    }
+  }
+
   init {
     setWillNotDraw(false)
+    clipChildren = true
+    clipToPadding = true
   }
   private val scrollListener = object : RecyclerView.OnScrollListener() {
     override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
@@ -116,6 +157,7 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
 
   var onUserDragStart: Callback<() -> Unit>? = null
   var onReorder: Callback<(Double, Double) -> Unit>? = null
+  var onRefresh: Callback<() -> Unit>? = null
   var showScrollBar = true
     set(value) {
       if (field == value) return
@@ -141,6 +183,269 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
       field = value
       bindReorder()
     }
+  var refreshEnabled = false
+    set(value) {
+      if (field == value) return
+      field = value
+      if (!value) {
+        isPulling = false
+        awaitingRefreshAck = false
+        removeCallbacks(refreshAckTimeoutRunnable)
+        animatePullTo(0f, 180L)
+      } else if (refreshing) {
+        ensureRefreshPill()
+        animatePullTo(restingPullPx, 220L)
+      }
+    }
+  var refreshing = false
+    set(value) {
+      val changed = field != value
+      field = value
+      removeCallbacks(refreshAckTimeoutRunnable)
+      awaitingRefreshAck = false
+      if (!changed) return
+      if (value) {
+        if (refreshEnabled) {
+          ensureRefreshPill()
+          animatePullTo(restingPullPx, 220L)
+        }
+      } else if (!isPulling) {
+        animatePullTo(0f, 180L)
+      }
+    }
+
+  override fun onViewAdded(child: View) {
+    super.onViewAdded(child)
+    val pill = refreshPill
+    if (pill != null && child !== pill) {
+      pill.bringToFront()
+      if (pullOffset > 0.5f) {
+        child.translationY = pullOffset * 0.88f
+      }
+    }
+  }
+
+  override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+    if (!refreshEnabled || refreshing || scrollable == null) {
+      return super.onInterceptTouchEvent(ev)
+    }
+    when (ev.actionMasked) {
+      MotionEvent.ACTION_DOWN -> {
+        activePointerId = ev.getPointerId(0)
+        downX = ev.x
+        downY = ev.y
+        isPulling = false
+        crossedTrigger = false
+      }
+      MotionEvent.ACTION_MOVE -> {
+        if (isPulling) return true
+        val idx = ev.findPointerIndex(activePointerId)
+        if (idx < 0) return false
+        val dx = ev.getX(idx) - downX
+        val dy = ev.getY(idx) - downY
+        val view = scrollable ?: return false
+        if (!view.canScrollVertically(-1) && dy > touchSlop && dy > abs(dx) * 1.35f) {
+          pullAnimator?.cancel()
+          pullAnimator = null
+          removeCallbacks(refreshAckTimeoutRunnable)
+          awaitingRefreshAck = false
+          isPulling = true
+          crossedTrigger = false
+          pullStartY = ev.getY(idx) - pullOffset
+          ensureRefreshPill()
+          parent?.requestDisallowInterceptTouchEvent(true)
+          return true
+        }
+      }
+      MotionEvent.ACTION_POINTER_UP -> {
+        onSecondaryPointerUp(ev)
+      }
+      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+        isPulling = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+      }
+    }
+    return super.onInterceptTouchEvent(ev)
+  }
+
+  override fun onTouchEvent(ev: MotionEvent): Boolean {
+    if (!isPulling) return super.onTouchEvent(ev)
+    when (ev.actionMasked) {
+      MotionEvent.ACTION_MOVE -> {
+        val idx = ev.findPointerIndex(activePointerId)
+        if (idx < 0) return true
+        val rawDy = (ev.getY(idx) - pullStartY).coerceAtLeast(0f)
+        val damped = maxPullPx * (1f - exp((-rawDy / (maxPullPx * 1.15f)).toDouble()).toFloat())
+        if (!crossedTrigger && damped >= triggerPullPx) {
+          crossedTrigger = true
+          performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        } else if (crossedTrigger && damped < triggerPullPx * 0.85f) {
+          crossedTrigger = false
+        }
+        pullOffset = damped
+        applyPullVisuals()
+        return true
+      }
+      MotionEvent.ACTION_POINTER_UP -> {
+        onSecondaryPointerUp(ev)
+        return true
+      }
+      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+        val shouldTrigger = ev.actionMasked == MotionEvent.ACTION_UP && pullOffset >= triggerPullPx
+        isPulling = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        parent?.requestDisallowInterceptTouchEvent(false)
+        if (shouldTrigger) {
+          awaitingRefreshAck = true
+          animatePullTo(restingPullPx, 220L)
+          removeCallbacks(refreshAckTimeoutRunnable)
+          postDelayed(refreshAckTimeoutRunnable, 450L)
+          onRefresh?.callAndForget()
+        } else {
+          animatePullTo(0f, 180L)
+        }
+        return true
+      }
+    }
+    return super.onTouchEvent(ev)
+  }
+
+  private fun onSecondaryPointerUp(ev: MotionEvent) {
+    val liftedIndex = ev.actionIndex
+    val liftedId = ev.getPointerId(liftedIndex)
+    if (liftedId != activePointerId) return
+    val nextIndex = if (liftedIndex == 0) 1 else 0
+    if (nextIndex < ev.pointerCount) {
+      val prevY = ev.getY(liftedIndex)
+      val nextY = ev.getY(nextIndex)
+      activePointerId = ev.getPointerId(nextIndex)
+      downY += (nextY - prevY)
+      pullStartY += (nextY - prevY)
+    } else {
+      activePointerId = MotionEvent.INVALID_POINTER_ID
+    }
+  }
+
+  private fun ensureRefreshPill() {
+    val currentGen = GraceUIKitHelpers.themeGeneration
+    if (refreshPill != null && builtRefreshThemeGen == currentGen) {
+      applyRefreshPillColors()
+      return
+    }
+    refreshPill?.let { removeView(it) }
+    val themedCtx = GraceUIKitHelpers.themedContext()
+    val pill = FrameLayout(themedCtx).apply {
+      background = refreshPillBg
+      elevation = GraceUIKitHelpers.dp(context, 3f).toFloat()
+      outlineProvider = ViewOutlineProvider.BACKGROUND
+      clipToOutline = true
+      visibility = View.GONE
+      alpha = 0f
+      importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+    val indicator = LoadingIndicator(themedCtx).apply {
+      setIndicatorSize(GraceUIKitHelpers.dp(themedCtx, 30f))
+      contentDescription = "Refreshing library"
+      importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+    pill.addView(
+      indicator,
+      FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT,
+        Gravity.CENTER,
+      ),
+    )
+    addView(
+      pill,
+      FrameLayout.LayoutParams(pillSizePx, pillSizePx, Gravity.TOP or Gravity.CENTER_HORIZONTAL),
+    )
+    refreshPill = pill
+    refreshIndicator = indicator
+    builtRefreshThemeGen = currentGen
+    applyRefreshPillColors()
+    layoutRefreshPill()
+    applyPullVisuals()
+  }
+
+  override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+    super.onLayout(changed, left, top, right, bottom)
+    layoutRefreshPill()
+  }
+
+  private fun layoutRefreshPill() {
+    val pill = refreshPill ?: return
+    val hostW = width
+    if (hostW <= 0) return
+    val spec = MeasureSpec.makeMeasureSpec(pillSizePx, MeasureSpec.EXACTLY)
+    pill.measure(spec, spec)
+    val pillLeft = (hostW - pillSizePx) / 2
+    pill.layout(pillLeft, 0, pillLeft + pillSizePx, pillSizePx)
+  }
+
+  private fun applyRefreshPillColors() {
+    val palette = GraceUIKitHelpers.activePalette
+    val bgColor = palette?.primaryContainer ?: 0xFFE8DEF8.toInt()
+    val fgColor = palette?.onPrimaryContainer ?: 0xFF21005D.toInt()
+    refreshPillBg.setColor(bgColor)
+    refreshIndicator?.setIndicatorColor(fgColor)
+    refreshPill?.invalidate()
+  }
+
+  private fun animatePullTo(target: Float, durationMs: Long) {
+    pullAnimator?.cancel()
+    pullAnimator = null
+    if (!ValueAnimator.areAnimatorsEnabled() || abs(pullOffset - target) < 0.5f) {
+      pullOffset = target
+      applyPullVisuals()
+      return
+    }
+    pullAnimator = ValueAnimator.ofFloat(pullOffset, target).apply {
+      duration = durationMs
+      interpolator = pullEaseOut
+      addUpdateListener {
+        pullOffset = it.animatedValue as Float
+        applyPullVisuals()
+      }
+      start()
+    }
+  }
+
+  private fun applyPullVisuals() {
+    val contentY = if (pullOffset <= 0.5f) 0f else pullOffset * 0.88f
+    for (index in 0 until childCount) {
+      val child = getChildAt(index)
+      if (child !== refreshPill) {
+        child.translationY = contentY
+      }
+    }
+    val pill = refreshPill ?: return
+    val active = refreshing || awaitingRefreshAck
+    if (pullOffset <= 0.5f && !active && !isPulling) {
+      pill.visibility = View.GONE
+      pill.alpha = 0f
+      pill.scaleX = 0.78f
+      pill.scaleY = 0.78f
+      pill.translationY = -pillSizePx * 0.45f
+      refreshIndicator?.rotation = 0f
+      return
+    }
+    if (pill.visibility != View.VISIBLE) {
+      pill.visibility = View.VISIBLE
+      pill.bringToFront()
+    }
+    val progress = (pullOffset / triggerPullPx).coerceIn(0f, 1f)
+    val overPull = ((pullOffset - triggerPullPx) / (maxPullPx - triggerPullPx).coerceAtLeast(1f))
+      .coerceIn(0f, 1f)
+    val scale = if (active && !isPulling) 1f else (0.78f + 0.22f * progress + 0.05f * overPull)
+    val alphaValue = if (active && !isPulling) 1f else (progress * 1.45f).coerceIn(0f, 1f)
+    val pocketTop = (contentY - pillSizePx) * 0.5f
+    pill.translationY = pocketTop.coerceAtLeast(-pillSizePx * 0.45f)
+    pill.scaleX = scale
+    pill.scaleY = scale
+    pill.alpha = alphaValue
+    refreshIndicator?.rotation = if (isPulling) (progress * 60f + overPull * 24f) else 0f
+  }
 
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
@@ -151,6 +456,11 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
   }
 
   override fun onDetachedFromWindow() {
+    removeCallbacks(refreshAckTimeoutRunnable)
+    pullAnimator?.cancel()
+    pullAnimator = null
+    isPulling = false
+    awaitingRefreshAck = false
     viewTreeObserver.removeOnScrollChangedListener(this)
     viewTreeObserver.removeOnGlobalLayoutListener(this)
     GraceUIKitHelpers.unregisterThemeListener(this)
@@ -162,7 +472,9 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
   // Nitro can mount or replace the RecyclerView inside a list shell or a refresh wrapper.
   private fun findScrollable(group: ViewGroup): View? {
     for (index in 0 until group.childCount) {
-      when (val child = group.getChildAt(index)) {
+      val child = group.getChildAt(index)
+      if (child === refreshPill) continue
+      when (child) {
         is RecyclerView, is ScrollView, is NestedScrollView -> return child
         is ViewGroup -> findScrollable(child)?.let { return it }
       }
@@ -216,6 +528,13 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
   }
 
   override fun refreshTheme() {
+    if (refreshPill != null) {
+      if (builtRefreshThemeGen != GraceUIKitHelpers.themeGeneration) {
+        ensureRefreshPill()
+      } else {
+        applyRefreshPillColors()
+      }
+    }
     val view = scrollable ?: return
     view.overScrollMode = if (disableOverscroll) OVER_SCROLL_NEVER else OVER_SCROLL_IF_CONTENT_SCROLLS
     // GraceListHost draws the themed Material 3 overlay scrollbar in dispatchDraw so programmatically

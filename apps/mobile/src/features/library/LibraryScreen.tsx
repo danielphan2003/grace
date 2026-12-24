@@ -1031,20 +1031,21 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           </View>
         ) : null}
 
-        <GraceListHost showScrollBar={listItems.length > 12} layout={{ flex: 1 }}>
+        <GraceListHost
+          showScrollBar={listItems.length > 12}
+          refreshEnabled
+          refreshing={state.syncStatus === "syncing"}
+          onRefresh={() => {
+            triggerHaptic("selection");
+            void store.syncAll();
+          }}
+          layout={{ flex: 1 }}
+        >
           <List
             dataSource={dataSource}
             renderers={renderers}
             anchorItem={{ type: "top", key: `top:${filter}`, alignment: 0 }}
             contentPadding={{ top: 4 }}
-            refreshControl={{
-              refreshing: state.syncStatus === "syncing",
-              onRefresh: () => {
-                triggerHaptic("selection");
-                void store.syncAll();
-              },
-              tintColor: theme.primary,
-            }}
             layout={{ flex: 1 }}
           />
         </GraceListHost>

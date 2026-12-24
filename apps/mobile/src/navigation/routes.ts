@@ -13,6 +13,8 @@ export type RootStackParamList = {
   SettingsEnvironments: undefined;
   AddEnvironment: undefined;
   SettingsPlayback: undefined;
+  SettingsNowPlaying: undefined;
+  SettingsIntelligence: undefined;
   SettingsLyrics: undefined;
   SettingsAppearance: undefined;
   PlaybackSettings: undefined;

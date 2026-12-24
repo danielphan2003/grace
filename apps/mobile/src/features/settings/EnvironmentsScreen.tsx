@@ -7,6 +7,7 @@ import {
   pickAndScanLocalAudioFolder,
   refreshLocalAudioLibrary,
   removeLocalAudioFolderAndRescan,
+  setLocalModeDismissed,
   useGraceState,
 } from "../../state/graceStore.ts";
 import { ContextMenu } from "../../ui/ContextMenu.tsx";
@@ -370,6 +371,63 @@ export function EnvironmentsScreen(props: { readonly navigation: RootNavigationP
           props.navigation.navigate("AddEnvironment");
         }}
       />
+
+      {state.effectiveCapabilities.streaming || state.connected ? (
+        <GroupedSection title="Library & Devices">
+          {state.effectiveCapabilities.streaming && state.connected ? (
+            <GroupedRow
+              icon="refresh"
+              title="Refresh library"
+              detail={state.syncStatus === "syncing" ? "Syncing..." : undefined}
+              onPress={() => {
+                if (state.syncStatus === "syncing") return;
+                triggerHaptic("selection");
+                void store.syncAll();
+              }}
+            />
+          ) : null}
+          {state.effectiveCapabilities.streaming ? (
+            <GroupedRow
+              icon="qr_code_2"
+              title="Pair another device"
+              chevron
+              onPress={() => {
+                triggerHaptic("selection");
+                requestPairingCode();
+                props.navigation.navigate("PairDevice");
+              }}
+            />
+          ) : null}
+          {state.connected ? (
+            <GroupedRow
+              icon="logout"
+              title="Disconnect"
+              tint={theme.danger}
+              onPress={() => {
+                showNativeMenu(
+                  "Disconnect server?",
+                  [
+                    {
+                      id: "disconnect",
+                      title: "Disconnect",
+                      subtitle: "You will need to pair again to reconnect",
+                      icon: "logout",
+                      destructive: true,
+                    },
+                  ],
+                  (actionId) => {
+                    if (actionId === "disconnect") {
+                      triggerHaptic("impact");
+                      setLocalModeDismissed(false);
+                      store.disconnect();
+                    }
+                  },
+                );
+              }}
+            />
+          ) : null}
+        </GroupedSection>
+      ) : null}
     </ScrollPage>
   );
 }

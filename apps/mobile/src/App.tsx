@@ -21,7 +21,9 @@ import { RefetchMetadataSheet } from "./features/settings/RefetchMetadataSheet.t
 import { SaveMemorySheet } from "./features/settings/SaveMemorySheet.tsx";
 import { SettingsScreen } from "./features/settings/SettingsScreen.tsx";
 import {
+  SettingsIntelligenceScreen,
   SettingsLyricsScreen,
+  SettingsNowPlayingScreen,
   SettingsPlaybackScreen,
 } from "./features/settings/SettingsSubScreens.tsx";
 import { createSheetStackNavigator } from "./navigation/createSheetStackNavigator.tsx";
@@ -157,9 +159,23 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
 
             <RootStack.Screen
               name="SettingsPlayback"
-              options={{ presentation: "card", headerShown: true, title: "Playback & Now Playing" }}
+              options={{ presentation: "card", headerShown: true, title: "Playback" }}
             >
               {() => <SettingsPlaybackScreen />}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="SettingsNowPlaying"
+              options={{ presentation: "card", headerShown: true, title: "Now Playing" }}
+            >
+              {() => <SettingsNowPlayingScreen />}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="SettingsIntelligence"
+              options={{ presentation: "card", headerShown: true, title: "Intelligence" }}
+            >
+              {() => <SettingsIntelligenceScreen />}
             </RootStack.Screen>
 
             <RootStack.Screen
@@ -178,7 +194,7 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
 
             <RootStack.Screen
               name="OfflinePolicy"
-              options={{ presentation: "card", headerShown: true, title: "Offline downloads" }}
+              options={{ presentation: "card", headerShown: true, title: "Downloads & Storage" }}
             >
               {() => <OfflinePolicySheet />}
             </RootStack.Screen>

@@ -7,10 +7,6 @@ import {
   deterministicShuffle,
   sanitizeShuffleConfig,
   type ShuffleConfig,
-  type ShuffleMode,
-  type ShuffleTierOrder,
-  type ShuffleTierRule,
-  type ShuffleTierSource,
 } from "@grace/domain";
 import type { GraceStorageHost } from "./host.ts";
 import { type LyricsDisplayPrefs, parseLyricsPrefs } from "./parsers.ts";
@@ -33,41 +29,83 @@ export const LYRICS_OFFSET_STEP_MS = 100;
 
 export const SPEED_STEPS = [0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2] as const;
 
-export const SHUFFLE_MODE_OPTIONS: ReadonlyArray<{
-  readonly mode: ShuffleMode;
+export type ShufflePreset = "smart" | "recent_favorites" | "random";
+
+export const SHUFFLE_PRESET_OPTIONS: ReadonlyArray<{
+  readonly preset: ShufflePreset;
   readonly label: string;
+  readonly summary: string;
 }> = [
-  { mode: "classic", label: "Classic" },
-  { mode: "tiered", label: "Tiered" },
+  {
+    preset: "smart",
+    label: "Smart",
+    summary: "On-device ML ranks tracks by taste, context, and skip risk",
+  },
+  {
+    preset: "recent_favorites",
+    label: "Recent favorites",
+    summary: "Plays recently favorited songs first, then shuffles the rest",
+  },
+  {
+    preset: "random",
+    label: "Random",
+    summary: "Pure uniform shuffle across the whole queue",
+  },
 ];
 
-export const SHUFFLE_SOURCE_OPTIONS: ReadonlyArray<{
-  readonly source: ShuffleTierSource;
-  readonly label: string;
-}> = [
-  { source: "favorites", label: "Favorites" },
-  { source: "library", label: "Library" },
-];
+export function resolveShufflePreset(
+  config: ShuffleConfig,
+  mlSettings?: Pick<PlaybackMlSettings, "smartShuffle">,
+): ShufflePreset {
+  if (config.mode === "tiered") return "recent_favorites";
+  if (config.smartSkipAvoidance !== false && mlSettings?.smartShuffle !== false) {
+    return "smart";
+  }
+  return "random";
+}
 
-export const SHUFFLE_ORDER_OPTIONS: ReadonlyArray<{
-  readonly order: ShuffleTierOrder;
-  readonly label: string;
-}> = [
-  { order: "random", label: "Random" },
-  { order: "recent", label: "Recent first" },
-];
+export function shufflePresetToSettings(preset: ShufflePreset): {
+  readonly shuffleConfig: ShuffleConfig;
+  readonly smartShuffle: boolean;
+} {
+  switch (preset) {
+    case "smart":
+      return {
+        shuffleConfig: {
+          mode: "classic",
+          tiers: DEFAULT_SHUFFLE_TIERS,
+          smartSkipAvoidance: true,
+        },
+        smartShuffle: true,
+      };
+    case "recent_favorites":
+      return {
+        shuffleConfig: {
+          mode: "tiered",
+          tiers: DEFAULT_SHUFFLE_TIERS,
+          smartSkipAvoidance: false,
+        },
+        smartShuffle: false,
+      };
+    case "random":
+      return {
+        shuffleConfig: {
+          mode: "classic",
+          tiers: DEFAULT_SHUFFLE_TIERS,
+          smartSkipAvoidance: false,
+        },
+        smartShuffle: false,
+      };
+  }
+}
 
-export const SHUFFLE_WINDOW_OPTIONS: ReadonlyArray<{
-  readonly weeks: number | null;
-  readonly label: string;
-  readonly shortLabel: string;
-}> = [
-  { weeks: 1, label: "1 week", shortLabel: "1w" },
-  { weeks: 2, label: "2 weeks", shortLabel: "2w" },
-  { weeks: 4, label: "4 weeks", shortLabel: "4w" },
-  { weeks: 8, label: "8 weeks", shortLabel: "8w" },
-  { weeks: null, label: "All time", shortLabel: "All" },
-];
+export function shufflePresetLabel(preset: ShufflePreset): string {
+  return SHUFFLE_PRESET_OPTIONS.find((option) => option.preset === preset)!.label;
+}
+
+export function summarizeShufflePreset(preset: ShufflePreset): string {
+  return SHUFFLE_PRESET_OPTIONS.find((option) => option.preset === preset)!.summary;
+}
 
 export const SLEEP_OPTIONS: ReadonlyArray<{ readonly minutes: number; readonly label: string }> = [
   { minutes: 0, label: "None" },
@@ -163,106 +201,11 @@ export function resolveEffectiveArtworkStyle(
   return (hash & 1) === 1 ? "immersive" : "normal";
 }
 
-export function describeShuffleTier(tier: ShuffleTierRule): string {
-  const sourceLabel = tier.source === "favorites" ? "favorites" : "library";
-  const base =
-    tier.order === "recent"
-      ? `Chronological ${sourceLabel} · recent first`
-      : `Randomized ${sourceLabel}`;
-  if (tier.withinWeeks === null) {
-    return base;
-  }
-  const unit = tier.withinWeeks === 1 ? "ISO week" : "ISO weeks";
-  return tier.order === "recent"
-    ? `${base} (${tier.withinWeeks} ${unit})`
-    : `${base} · within ${tier.withinWeeks} ${unit}`;
-}
-
-export function summarizeShuffleConfig(config: ShuffleConfig): string {
-  const mlSuffix = config.smartSkipAvoidance === false ? " · Skip ML off" : "";
-  if (config.mode === "classic") {
-    return `Uniform random order across the whole queue${mlSuffix}`;
-  }
-  const tiers = config.tiers.length > 0 ? config.tiers : DEFAULT_SHUFFLE_TIERS;
-  const labels = tiers.map((tier) => {
-    const src = tier.source === "favorites" ? "Favorites" : "Library";
-    const ord = tier.order === "recent" ? "Recent" : "Random";
-    const win = tier.withinWeeks !== null ? ` (${tier.withinWeeks}w)` : "";
-    return `${ord} ${src}${win}`;
-  });
-  return `${tiers.length} ${tiers.length === 1 ? "tier" : "tiers"} · ${labels.join(" · ")}${mlSuffix}`;
-}
-
-export function updateTierRule(
-  tiers: ReadonlyArray<ShuffleTierRule>,
-  index: number,
-  patch: Partial<Omit<ShuffleTierRule, "id">>,
-): ReadonlyArray<ShuffleTierRule> {
-  if (index < 0 || index >= tiers.length) return [...tiers];
-  return tiers.map((tier, idx) => {
-    if (idx !== index) return tier;
-    const nextSource = patch.source ?? tier.source;
-    const nextWithinWeeks =
-      patch.withinWeeks !== undefined
-        ? patch.withinWeeks
-        : nextSource === "library" && patch.source === "library"
-          ? null
-          : tier.withinWeeks;
-    return {
-      ...tier,
-      ...patch,
-      source: nextSource,
-      withinWeeks: nextWithinWeeks,
-    };
-  });
-}
-
-export function moveTierRule(
-  tiers: ReadonlyArray<ShuffleTierRule>,
-  index: number,
-  direction: -1 | 1,
-): ReadonlyArray<ShuffleTierRule> {
-  const target = index + direction;
-  if (index < 0 || index >= tiers.length || target < 0 || target >= tiers.length) {
-    return [...tiers];
-  }
-  const next = [...tiers];
-  const current = next[index]!;
-  next[index] = next[target]!;
-  next[target] = current;
-  return next;
-}
-
-export function removeTierRule(
-  tiers: ReadonlyArray<ShuffleTierRule>,
-  index: number,
-): ReadonlyArray<ShuffleTierRule> {
-  if (tiers.length <= 1 || index < 0 || index >= tiers.length) {
-    return [...tiers];
-  }
-  return tiers.filter((_, idx) => idx !== index);
-}
-
-export function appendTierRule(
-  tiers: ReadonlyArray<ShuffleTierRule>,
-): ReadonlyArray<ShuffleTierRule> {
-  const usedIds = new Set(tiers.map((tier) => tier.id));
-  let suffix = tiers.length + 1;
-  let id = `tier_${suffix}`;
-  while (usedIds.has(id)) {
-    suffix += 1;
-    id = `tier_${suffix}`;
-  }
-
-  let nextRule: ShuffleTierRule;
-  if (!tiers.some((tier) => tier.source === "favorites")) {
-    nextRule = { id, source: "favorites", order: "random", withinWeeks: 1 };
-  } else if (!tiers.some((tier) => tier.source === "library")) {
-    nextRule = { id, source: "library", order: "random", withinWeeks: null };
-  } else {
-    nextRule = { id, source: "favorites", order: "random", withinWeeks: 4 };
-  }
-  return [...tiers, nextRule];
+export function summarizeShuffleConfig(
+  config: ShuffleConfig,
+  mlSettings?: Pick<PlaybackMlSettings, "smartShuffle">,
+): string {
+  return summarizeShufflePreset(resolveShufflePreset(config, mlSettings));
 }
 
 export function clampLyricsOffsetMs(offsetMs: number): number {

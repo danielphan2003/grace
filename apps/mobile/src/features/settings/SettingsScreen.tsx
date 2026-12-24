@@ -3,22 +3,21 @@ import type { GraceClientSnapshot } from "@grace/client-runtime";
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
-import { getGraceStore, setLocalModeDismissed } from "../../state/graceStore.ts";
+import { getGraceStore } from "../../state/graceStore.ts";
 import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import type { MaterialIconName } from "../../ui/MaterialIcon.tsx";
-import { NavigationBar, type NavBarMenuItem } from "../../ui/NavigationBar.tsx";
+import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { showNativeMenu, triggerHaptic } from "../../ui/uikit.ts";
 import { loadListeningStats } from "./ListeningStatsSheet.tsx";
-import { requestPairingCode } from "./PairDeviceSheet.tsx";
 import {
   filterSettingsEntries,
   formatEnvironmentsSummary,
   type SettingsSearchEntry,
-  type SettingsSectionId,
   summarizeAppearance,
+  summarizeIntelligenceBrief,
   summarizeLyricsBrief,
+  summarizeNowPlayingBrief,
   summarizePlaybackBrief,
 } from "./settings.logic.ts";
 
@@ -29,79 +28,22 @@ function useSettingsValue<T>(select: (state: GraceClientSnapshot) => T): T {
 
 interface SettingsRowSpec extends SettingsSearchEntry {
   readonly icon: MaterialIconName;
-  readonly chevron?: boolean;
-  readonly destructive?: boolean;
-  readonly onPress?: () => void;
+  readonly onPress: () => void;
 }
-
-const SECTION_FILTERS: ReadonlyArray<{
-  readonly id: SettingsSectionId;
-  readonly title: string;
-}> = [
-  { id: "all", title: "All sections" },
-  { id: "experience", title: "Playback & Display" },
-  { id: "library", title: "Library & Devices" },
-  { id: "server", title: "Environments" },
-];
 
 export function SettingsScreen(props: { readonly navigation: RootNavigationProp }) {
   const { navigation } = props;
   const theme = useTheme();
-  const store = getGraceStore();
   const lyricsPrefs = useSettingsValue((state) => state.lyricsPrefs);
   const cellularLossless = useSettingsValue((state) => state.cellularLossless);
+  const shuffleConfig = useSettingsValue((state) => state.shuffleConfig);
+  const mlSettings = useSettingsValue((state) => state.mlSettings);
   const downloaded = useSettingsValue((state) => state.pinnedTrackIds.size);
-  const queued = useSettingsValue((state) => state.queue.length);
-  const connected = useSettingsValue((state) => state.connected);
   const environments = useSettingsValue((state) => state.environments);
   const canStreaming = useSettingsValue((state) => state.effectiveCapabilities.streaming);
-  const syncing = useSettingsValue((state) => state.syncStatus === "syncing");
-  const { appearance, artworkStyle } = useAppPrefs();
+  const { appearance, artworkStyle, seekbarStyle, speed } = useAppPrefs();
 
-  const [cacheStatus, setCacheStatus] = useState("256 MB max");
   const [query, setQuery] = useState("");
-  const [sectionFilter, setSectionFilter] = useState<SettingsSectionId>("all");
-
-  const handleRefresh = () => {
-    if (syncing) return;
-    triggerHaptic("selection");
-    void store.syncAll();
-  };
-
-  const handleClearCache = () => {
-    triggerHaptic("selection");
-    void store.clearStreamCache().then(
-      () => setCacheStatus("Cleared"),
-      () => setCacheStatus("Failed"),
-    );
-  };
-
-  const handleClearQueue = () => {
-    triggerHaptic("selection");
-    store.clearQueue();
-  };
-
-  const handleDisconnect = () => {
-    showNativeMenu(
-      "Disconnect server?",
-      [
-        {
-          id: "disconnect",
-          title: "Disconnect",
-          subtitle: "You will need to pair again to reconnect",
-          icon: "logout",
-          destructive: true,
-        },
-      ],
-      (actionId) => {
-        if (actionId === "disconnect") {
-          triggerHaptic("impact");
-          setLocalModeDismissed(false);
-          store.disconnect();
-        }
-      },
-    );
-  };
 
   const envSummary = useMemo(() => formatEnvironmentsSummary(environments), [environments]);
   const envKeywords = useMemo(
@@ -117,201 +59,111 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
     const rows: SettingsRowSpec[] = [
       {
         id: "playback",
-        section: "experience",
+        section: "listening",
         icon: "headphones",
-        title: "Playback & Now Playing",
-        detail: summarizePlaybackBrief(cellularLossless, artworkStyle),
-        keywords: "quality lossless shuffle artwork seekbar waveform immersive",
-        chevron: true,
+        title: "Playback",
+        detail: summarizePlaybackBrief(cellularLossless, speed),
+        keywords:
+          "quality lossless normalization replaygain speed sleep timer audio focus volume skip",
         onPress: () => navigation.navigate("SettingsPlayback"),
       },
       {
+        id: "now-playing",
+        section: "listening",
+        icon: "album",
+        title: "Now Playing",
+        detail: summarizeNowPlayingBrief(artworkStyle, seekbarStyle),
+        keywords: "artwork immersive normal auto seekbar waveform wavy slim liquid tap seek",
+        onPress: () => navigation.navigate("SettingsNowPlaying"),
+      },
+      {
         id: "lyrics",
-        section: "experience",
+        section: "listening",
         icon: "lyrics",
         title: "Lyrics",
         detail: summarizeLyricsBrief(lyricsPrefs),
-        keywords: "syllable sync font size alignment center left timing offset delay",
-        chevron: true,
+        keywords: "syllable sync font size alignment center left timing offset delay translation",
         onPress: () => navigation.navigate("SettingsLyrics"),
       },
       {
+        id: "intelligence",
+        section: "listening",
+        icon: "auto_awesome",
+        title: "Intelligence",
+        detail: summarizeIntelligenceBrief(shuffleConfig, mlSettings),
+        keywords:
+          "shuffle smart recent favorites random ml machine learning suggestions auto skip federated privacy",
+        onPress: () => navigation.navigate("SettingsIntelligence"),
+      },
+      {
         id: "appearance",
-        section: "experience",
+        section: "appearance",
         icon: "contrast",
         title: "Appearance",
         detail: summarizeAppearance(appearance),
         keywords: "theme dark light system material colors dynamic",
-        chevron: true,
         onPress: () => navigation.navigate("SettingsAppearance"),
+      },
+      {
+        id: "storage",
+        section: "appearance",
+        icon: "offline_pin",
+        title: "Downloads & Storage",
+        detail:
+          downloaded > 0
+            ? `${downloaded} ${downloaded === 1 ? "song" : "songs"}`
+            : "Cache & offline",
+        keywords: "downloads pinned offline policy storage cache clear queue buffer",
+        onPress: () => navigation.navigate("OfflinePolicy"),
       },
     ];
 
-    if (canStreaming || downloaded > 0) {
-      rows.push({
-        id: "offline",
-        section: "library",
-        icon: "offline_pin",
-        title: "Offline downloads",
-        detail: `${downloaded} ${downloaded === 1 ? "song" : "songs"}`,
-        keywords: "downloads pinned offline policy storage",
-        chevron: true,
-        onPress: () => navigation.navigate("OfflinePolicy"),
-      });
-    }
-
     if (canStreaming) {
-      rows.push(
-        {
-          id: "stats",
-          section: "library",
-          icon: "bar_chart",
-          title: "Listening stats",
-          keywords: "history top tracks artists plays",
-          chevron: true,
-          onPress: () => {
-            loadListeningStats();
-            navigation.navigate("ListeningStats");
-          },
+      rows.push({
+        id: "stats",
+        section: "appearance",
+        icon: "bar_chart",
+        title: "Listening stats",
+        keywords: "history top tracks artists plays",
+        onPress: () => {
+          loadListeningStats();
+          navigation.navigate("ListeningStats");
         },
-        {
-          id: "pair",
-          section: "library",
-          icon: "qr_code_2",
-          title: "Pair another device",
-          keywords: "qr code link phone tablet connect",
-          chevron: true,
-          onPress: () => {
-            requestPairingCode();
-            navigation.navigate("PairDevice");
-          },
-        },
-      );
+      });
     }
 
     rows.push({
       id: "environments",
-      section: "server",
+      section: "connections",
       icon: "dns",
       title: "Environments",
       detail: envSummary,
-      keywords: `server host local folders multi environment ${envKeywords}`,
-      chevron: true,
+      keywords: `server host local folders multi environment pair qr refresh sync disconnect logout ${envKeywords}`,
       onPress: () => navigation.navigate("SettingsEnvironments"),
     });
-
-    if (canStreaming && connected) {
-      rows.push({
-        id: "refresh",
-        section: "server",
-        icon: "refresh",
-        title: "Refresh library",
-        detail: syncing ? "Syncing..." : undefined,
-        keywords: "sync reload tracks scan",
-        onPress: handleRefresh,
-      });
-    }
-
-    rows.push({
-      id: "cache",
-      section: "server",
-      icon: "cleaning_services",
-      title: "Clear cache",
-      detail: cacheStatus,
-      keywords: "audio stream buffer storage clear",
-      onPress: handleClearCache,
-    });
-
-    if (queued > 0) {
-      rows.push({
-        id: "clear-queue",
-        section: "server",
-        icon: "clear_all",
-        title: "Clear queue",
-        detail: `${queued} ${queued === 1 ? "song" : "songs"}`,
-        keywords: "up next playback queue reset",
-        onPress: handleClearQueue,
-      });
-    }
-
-    if (connected) {
-      rows.push({
-        id: "disconnect",
-        section: "server",
-        icon: "logout",
-        title: "Disconnect",
-        keywords: "sign out logout unpair server",
-        destructive: true,
-        onPress: handleDisconnect,
-      });
-    }
 
     return rows;
   }, [
     cellularLossless,
+    speed,
     artworkStyle,
+    seekbarStyle,
     lyricsPrefs,
+    shuffleConfig,
+    mlSettings,
     appearance,
-    canStreaming,
     downloaded,
-    connected,
+    canStreaming,
     envSummary,
     envKeywords,
-    syncing,
-    cacheStatus,
-    queued,
     navigation,
   ]);
 
-  const filtered = useMemo(
-    () => filterSettingsEntries(entries, query, sectionFilter),
-    [entries, query, sectionFilter],
-  );
+  const filtered = useMemo(() => filterSettingsEntries(entries, query), [entries, query]);
 
-  const experienceRows = filtered.filter((row) => row.section === "experience");
-  const libraryRows = filtered.filter((row) => row.section === "library");
-  const serverRows = filtered.filter((row) => row.section === "server" && !row.destructive);
-  const destructiveRows = filtered.filter((row) => row.destructive);
-
-  const navFilters = useMemo(
-    () =>
-      SECTION_FILTERS.map((item) => ({
-        id: item.id,
-        title: item.title,
-        group: "section",
-        on: sectionFilter === item.id,
-      })),
-    [sectionFilter],
-  );
-
-  const quickMenuItems = useMemo((): ReadonlyArray<NavBarMenuItem> => {
-    const items: NavBarMenuItem[] = [];
-    if (canStreaming && connected) {
-      items.push({
-        id: "refresh",
-        title: syncing ? "Syncing library..." : "Refresh library",
-        icon: "refresh",
-        disabled: syncing,
-        onPress: handleRefresh,
-      });
-    }
-    items.push({
-      id: "clear-cache",
-      title: "Clear audio cache",
-      icon: "cleaning_services",
-      onPress: handleClearCache,
-    });
-    if (queued > 0) {
-      items.push({
-        id: "clear-queue",
-        title: "Clear queue",
-        icon: "clear_all",
-        disabled: false,
-        onPress: handleClearQueue,
-      });
-    }
-    return items;
-  }, [canStreaming, connected, syncing, queued]);
+  const listeningRows = filtered.filter((row) => row.section === "listening");
+  const appearanceRows = filtered.filter((row) => row.section === "appearance");
+  const connectionRows = filtered.filter((row) => row.section === "connections");
 
   const renderRow = (row: SettingsRowSpec) => (
     <GroupedRow
@@ -319,8 +171,7 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
       icon={row.icon}
       title={row.title}
       detail={row.detail}
-      chevron={row.chevron}
-      tint={row.destructive ? theme.danger : undefined}
+      chevron
       onPress={row.onPress}
     />
   );
@@ -333,37 +184,18 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
           placeholder: "Search settings",
           onChange: setQuery,
         }}
-        filters={{
-          title: "Filter settings",
-          items: navFilters,
-          onSelect: (id) => {
-            const next = SECTION_FILTERS.find((item) => item.id === id)?.id;
-            if (next) {
-              triggerHaptic("selection");
-              setSectionFilter(next);
-            }
-          },
-        }}
-        menu={{
-          title: "Actions",
-          items: quickMenuItems,
-        }}
       />
 
-      {experienceRows.length > 0 ? (
-        <GroupedSection>{experienceRows.map(renderRow)}</GroupedSection>
+      {listeningRows.length > 0 ? (
+        <GroupedSection title="Listening">{listeningRows.map(renderRow)}</GroupedSection>
       ) : null}
 
-      {libraryRows.length > 0 ? (
-        <GroupedSection>{libraryRows.map(renderRow)}</GroupedSection>
+      {appearanceRows.length > 0 ? (
+        <GroupedSection title="Appearance & Data">{appearanceRows.map(renderRow)}</GroupedSection>
       ) : null}
 
-      {serverRows.length > 0 ? (
-        <GroupedSection title="Environments">{serverRows.map(renderRow)}</GroupedSection>
-      ) : null}
-
-      {destructiveRows.length > 0 ? (
-        <GroupedSection>{destructiveRows.map(renderRow)}</GroupedSection>
+      {connectionRows.length > 0 ? (
+        <GroupedSection title="Connections">{connectionRows.map(renderRow)}</GroupedSection>
       ) : null}
 
       {filtered.length === 0 ? (
@@ -372,7 +204,7 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
             No matching settings
           </Text>
           <Text fontSize={13} color={theme.muted} textAlign="center">
-            Try a different search term or section filter.
+            Try a different search term.
           </Text>
         </View>
       ) : null}

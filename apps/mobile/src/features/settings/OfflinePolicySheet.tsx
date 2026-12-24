@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Text, View } from "nitro-ui-renderer";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
 import {
@@ -20,34 +21,39 @@ export function OfflinePolicySheet() {
   const theme = useTheme();
   const progress = useOfflineReconcileProgress();
   const { offlinePolicy, setOfflinePolicy } = useAppPrefs();
+  const [cacheStatus, setCacheStatus] = useState("256 MB max");
+
+  const canDownload = state.effectiveCapabilities.streaming || state.pinnedTrackIds.size > 0;
 
   return (
     <ScrollPage gap={20}>
-      <GroupedSection
-        title="Auto-download policy"
-        footer={`${state.pinnedTrackIds.size} ${state.pinnedTrackIds.size === 1 ? "song" : "songs"} currently saved offline on this device.`}
-      >
-        {OFFLINE_POLICIES.map((option) => {
-          const selected = option.id === offlinePolicy;
-          return (
-            <GroupedRow
-              key={option.id}
-              title={option.label}
-              subtitle={option.summary}
-              selected={selected}
-              accessory={
-                selected ? (
-                  <MaterialIcon name="check" size={20} color={theme.onSecondaryContainer} />
-                ) : undefined
-              }
-              onPress={() => {
-                triggerHaptic("selection");
-                setOfflinePolicy(option.id);
-              }}
-            />
-          );
-        })}
-      </GroupedSection>
+      {canDownload ? (
+        <GroupedSection
+          title="Auto-download policy"
+          footer={`${state.pinnedTrackIds.size} ${state.pinnedTrackIds.size === 1 ? "song" : "songs"} currently saved offline on this device.`}
+        >
+          {OFFLINE_POLICIES.map((option) => {
+            const selected = option.id === offlinePolicy;
+            return (
+              <GroupedRow
+                key={option.id}
+                title={option.label}
+                subtitle={option.summary}
+                selected={selected}
+                accessory={
+                  selected ? (
+                    <MaterialIcon name="check" size={20} color={theme.onSecondaryContainer} />
+                  ) : undefined
+                }
+                onPress={() => {
+                  triggerHaptic("selection");
+                  setOfflinePolicy(option.id);
+                }}
+              />
+            );
+          })}
+        </GroupedSection>
+      ) : null}
 
       {progress.active && progress.total > 0 ? (
         <GroupedSection title="Download progress">
@@ -60,33 +66,61 @@ export function OfflinePolicySheet() {
         </GroupedSection>
       ) : null}
 
-      <M3Button
-        variant="outlined"
-        label="Clear all offline downloads"
-        icon="cleaning_services"
-        enabled={state.pinnedTrackIds.size > 0}
-        onPress={() => {
-          showNativeMenu(
-            "Clear all offline downloads?",
-            [
-              {
-                id: "clear",
-                title: "Remove all downloaded songs",
-                subtitle: "Songs remain available when online",
-                icon: "cleaning_services",
-                destructive: true,
+      <GroupedSection title="Storage">
+        <GroupedRow
+          icon="cleaning_services"
+          title="Clear audio cache"
+          detail={cacheStatus}
+          onPress={() => {
+            triggerHaptic("selection");
+            void store.clearStreamCache().then(
+              () => setCacheStatus("Cleared"),
+              () => setCacheStatus("Failed"),
+            );
+          }}
+        />
+        {state.queue.length > 0 ? (
+          <GroupedRow
+            icon="clear_all"
+            title="Clear playback queue"
+            detail={`${state.queue.length} ${state.queue.length === 1 ? "song" : "songs"}`}
+            onPress={() => {
+              triggerHaptic("selection");
+              store.clearQueue();
+            }}
+          />
+        ) : null}
+      </GroupedSection>
+
+      {canDownload ? (
+        <M3Button
+          variant="outlined"
+          label="Clear all offline downloads"
+          icon="cleaning_services"
+          enabled={state.pinnedTrackIds.size > 0}
+          onPress={() => {
+            showNativeMenu(
+              "Clear all offline downloads?",
+              [
+                {
+                  id: "clear",
+                  title: "Remove all downloaded songs",
+                  subtitle: "Songs remain available when online",
+                  icon: "cleaning_services",
+                  destructive: true,
+                },
+              ],
+              (actionId) => {
+                if (actionId === "clear") {
+                  triggerHaptic("impact");
+                  setOfflinePolicy("custom");
+                  void store.clearOfflinePins();
+                }
               },
-            ],
-            (actionId) => {
-              if (actionId === "clear") {
-                triggerHaptic("impact");
-                setOfflinePolicy("custom");
-                void store.clearOfflinePins();
-              }
-            },
-          );
-        }}
-      />
+            );
+          }}
+        />
+      ) : null}
     </ScrollPage>
   );
 }

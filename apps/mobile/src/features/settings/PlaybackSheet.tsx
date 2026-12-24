@@ -1,7 +1,8 @@
+import { View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { SheetHeader } from "../../ui/SheetHeader.tsx";
-import { PlaybackSettingsContent } from "./PlaybackSettingsContent.tsx";
+import { NowPlayingSettingsContent, PlaybackSettingsContent } from "./PlaybackSettingsContent.tsx";
 
 export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }) {
   return (
@@ -11,7 +12,10 @@ export function PlaybackSheet(props: { readonly navigation: RootNavigationProp }
         <SheetHeader title="Playback & Now Playing" onClose={() => props.navigation.goBack()} />
       }
     >
-      <PlaybackSettingsContent />
+      <View layout={{ gap: 20 }}>
+        <PlaybackSettingsContent />
+        <NowPlayingSettingsContent />
+      </View>
     </ScrollPage>
   );
 }

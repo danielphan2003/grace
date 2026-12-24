@@ -1,32 +1,24 @@
 // @effect-diagnostics globalDate:off -- device pairing countdown ticks against browser Date.now().
 import {
-  appendTierRule,
   ARTWORK_POSITION_OPTIONS,
-  describeShuffleTier,
   formatLyricsOffsetMs,
   LYRICS_ALIGNMENT_OPTIONS,
   LYRICS_OFFSET_MAX_MS,
   LYRICS_OFFSET_MIN_MS,
   LYRICS_OFFSET_STEP_MS,
   LYRICS_SIZE_OPTIONS,
-  moveTierRule,
-  removeTierRule,
+  resolveShufflePreset,
   SEEKBAR_STYLE_OPTIONS,
-  SHUFFLE_MODE_OPTIONS,
-  SHUFFLE_ORDER_OPTIONS,
-  SHUFFLE_SOURCE_OPTIONS,
-  SHUFFLE_WINDOW_OPTIONS,
+  SHUFFLE_PRESET_OPTIONS,
+  shufflePresetLabel,
+  shufflePresetToSettings,
   SLEEP_OPTIONS,
   SPEED_STEPS,
-  summarizeShuffleConfig,
-  updateTierRule,
+  summarizeShufflePreset,
   type RelayConfig,
 } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
-import { DEFAULT_SHUFFLE_TIERS } from "@grace/domain";
 import {
-  ArrowDown,
-  ArrowUp,
   BarChart3,
   BookmarkPlus,
   Check,
@@ -55,6 +47,7 @@ import {
   Server,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Trash2,
   Upload,
   UserRound,
@@ -90,7 +83,14 @@ import { formatTrackArtist, trackArtists } from "./Library.tsx";
 import { YoutubeMusicImportModal } from "./YoutubeMusicImportModal.tsx";
 import { Scrubber } from "./ui/Scrubber.tsx";
 
-type SettingsView = "ytmusic" | "main" | "environments" | "playback" | "lyrics";
+type SettingsView =
+  | "ytmusic"
+  | "main"
+  | "environments"
+  | "playback"
+  | "nowPlaying"
+  | "intelligence"
+  | "lyrics";
 
 function Setting({
   icon: Icon,
@@ -723,14 +723,10 @@ function EnvironmentsView({ state, onBack }: { state: GracePlayerState; onBack: 
 }
 
 function PlaybackView({ state, onBack }: { state: GracePlayerState; onBack: () => void }) {
-  const playerPrefs = useSyncExternalStore(subscribeWebPlayerPrefs, getWebPlayerPrefsSnapshot);
-  const { audio, shuffleConfig } = state;
+  const { audio } = state;
   const volume = Math.round(audio.volume * 100) + "%";
   const rate = audio.playbackRate;
   const normEnabled = audio.replayGainMode !== "off";
-  const tiers = shuffleConfig.tiers.length > 0 ? shuffleConfig.tiers : DEFAULT_SHUFFLE_TIERS;
-  const setTiers = (nextTiers: typeof tiers) =>
-    player.updateShuffleConfig({ ...shuffleConfig, tiers: nextTiers });
   const activeSleepMinutes =
     state.sleepTimerMode === "end-of-track"
       ? -1
@@ -746,7 +742,7 @@ function PlaybackView({ state, onBack }: { state: GracePlayerState; onBack: () =
 
   return (
     <div className="settings-subview">
-      <SubViewHeader title="Playback & Now Playing" onBack={onBack} />
+      <SubViewHeader title="Playback" onBack={onBack} />
 
       <div className="settings-group">
         <div className="settings-control-block">
@@ -864,187 +860,19 @@ function PlaybackView({ state, onBack }: { state: GracePlayerState; onBack: () =
             ))}
           </div>
         </div>
+      </div>
+    </div>
+  );
+}
 
-        <div className="settings-control-block">
-          <div className="settings-control-head">
-            <span>Shuffle</span>
-            <strong>
-              {SHUFFLE_MODE_OPTIONS.find((o) => o.mode === shuffleConfig.mode)?.label ?? "Classic"}
-            </strong>
-          </div>
-          <div className="choices settings-pills">
-            {SHUFFLE_MODE_OPTIONS.map((option) => (
-              <button
-                key={option.mode}
-                type="button"
-                aria-pressed={shuffleConfig.mode === option.mode}
-                onClick={() => player.updateShuffleConfig({ ...shuffleConfig, mode: option.mode })}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
-          <small className="setting-hint">
-            {summarizeShuffleConfig(shuffleConfig)} · Hold or right-click Shuffle to ignore tiering
-            once.
-          </small>
-          <div className="choices settings-pills">
-            <button
-              type="button"
-              aria-pressed={state.mlSettings.smartShuffle}
-              onClick={() => player.setMlSettings({ smartShuffle: !state.mlSettings.smartShuffle })}
-            >
-              Smart shuffle (ML): {state.mlSettings.smartShuffle ? "On" : "Off"}
-            </button>
-            <button
-              type="button"
-              aria-pressed={state.mlSettings.smartSuggestions}
-              onClick={() =>
-                player.setMlSettings({ smartSuggestions: !state.mlSettings.smartSuggestions })
-              }
-            >
-              Suggestions (ML): {state.mlSettings.smartSuggestions ? "On" : "Off"}
-            </button>
-            <button
-              type="button"
-              aria-pressed={state.mlSettings.autoSkipHighRisk}
-              onClick={() =>
-                player.setMlSettings({ autoSkipHighRisk: !state.mlSettings.autoSkipHighRisk })
-              }
-            >
-              Auto-skip high-risk: {state.mlSettings.autoSkipHighRisk ? "On" : "Off"}
-            </button>
-          </div>
-          <div className="choices settings-pills">
-            {(
-              [
-                { mode: "local_only", label: "Local only" },
-                { mode: "dp_balanced", label: "Federated DP" },
-                { mode: "dp_strict", label: "Federated DP (Strict)" },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.mode}
-                type="button"
-                aria-pressed={state.mlSettings.federatedPrivacyMode === opt.mode}
-                onClick={() => player.setMlSettings({ federatedPrivacyMode: opt.mode })}
-              >
-                {opt.label}
-              </button>
-            ))}
-            {state.mlSettings.federatedPrivacyMode !== "local_only" && (
-              <button type="button" onClick={() => void player.syncFederatedMl()}>
-                Sync weights
-              </button>
-            )}
-            <button type="button" onClick={() => player.resetLocalMlData()}>
-              Reset local ML
-            </button>
-          </div>
-          <small className="setting-hint">
-            Skip, shuffle, and suggestion models train 100% offline on this device. Raw plays never
-            leave the app; federated mode exchanges only clipped DP weight deltas (round{" "}
-            {player.getMlStatus().federatedRound}, {player.getMlStatus().localEventCount} local
-            samples).
-          </small>
-          {shuffleConfig.mode === "tiered" && (
-            <div className="shuffle-tiers">
-              {tiers.map((tier, idx) => (
-                <div key={tier.id} className="shuffle-tier-card">
-                  <div className="shuffle-tier-head">
-                    <span className="meta">
-                      <strong>Tier {idx + 1}</strong>
-                      <small>{describeShuffleTier(tier)}</small>
-                    </span>
-                    <div className="shuffle-tier-actions">
-                      <button
-                        type="button"
-                        className="icon"
-                        aria-label={`Move tier ${idx + 1} up`}
-                        disabled={idx === 0}
-                        onClick={() => setTiers(moveTierRule(tiers, idx, -1))}
-                      >
-                        <ArrowUp />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon"
-                        aria-label={`Move tier ${idx + 1} down`}
-                        disabled={idx === tiers.length - 1}
-                        onClick={() => setTiers(moveTierRule(tiers, idx, 1))}
-                      >
-                        <ArrowDown />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon"
-                        aria-label={`Remove tier ${idx + 1}`}
-                        disabled={tiers.length <= 1}
-                        onClick={() => setTiers(removeTierRule(tiers, idx))}
-                      >
-                        <Trash2 />
-                      </button>
-                    </div>
-                  </div>
-                  <div className="choices">
-                    {SHUFFLE_SOURCE_OPTIONS.map((option) => (
-                      <button
-                        key={option.source}
-                        type="button"
-                        aria-pressed={tier.source === option.source}
-                        onClick={() =>
-                          setTiers(updateTierRule(tiers, idx, { source: option.source }))
-                        }
-                      >
-                        {option.label}
-                      </button>
-                    ))}
-                    {SHUFFLE_ORDER_OPTIONS.map((option) => (
-                      <button
-                        key={option.order}
-                        type="button"
-                        aria-pressed={tier.order === option.order}
-                        onClick={() =>
-                          setTiers(updateTierRule(tiers, idx, { order: option.order }))
-                        }
-                      >
-                        {option.label}
-                      </button>
-                    ))}
-                  </div>
-                  {tier.source === "favorites" && (
-                    <div className="choices">
-                      {SHUFFLE_WINDOW_OPTIONS.map((option) => (
-                        <button
-                          key={option.shortLabel}
-                          type="button"
-                          aria-label={`Tier ${idx + 1} window: ${option.label}`}
-                          aria-pressed={tier.withinWeeks === option.weeks}
-                          onClick={() =>
-                            setTiers(updateTierRule(tiers, idx, { withinWeeks: option.weeks }))
-                          }
-                        >
-                          {option.shortLabel}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ))}
-              <div className="choices">
-                <button type="button" onClick={() => setTiers(appendTierRule(tiers))}>
-                  Add tier
-                </button>
-                <button type="button" onClick={() => setTiers(DEFAULT_SHUFFLE_TIERS)}>
-                  Reset defaults
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
+function NowPlayingView({ onBack }: { onBack: () => void }) {
+  const playerPrefs = useSyncExternalStore(subscribeWebPlayerPrefs, getWebPlayerPrefsSnapshot);
 
-        <div className="settings-divider" />
+  return (
+    <div className="settings-subview">
+      <SubViewHeader title="Now Playing" onBack={onBack} />
 
+      <div className="settings-group">
         <div className="settings-control-block">
           <div className="settings-control-head">
             <span>Artwork position</span>
@@ -1100,6 +928,109 @@ function PlaybackView({ state, onBack }: { state: GracePlayerState; onBack: () =
           checked={playerPrefs.tapArtworkSideToSeek}
           onChange={(next) => setWebTapArtworkSideToSeek(next)}
         />
+      </div>
+    </div>
+  );
+}
+
+function IntelligenceView({ state, onBack }: { state: GracePlayerState; onBack: () => void }) {
+  const activePreset = resolveShufflePreset(state.shuffleConfig, state.mlSettings);
+  const mlStatus = player.getMlStatus();
+
+  return (
+    <div className="settings-subview">
+      <SubViewHeader title="Intelligence" onBack={onBack} />
+
+      <div className="settings-group">
+        <div className="settings-control-block">
+          <div className="settings-control-head">
+            <span>Shuffle mode</span>
+            <strong>{shufflePresetLabel(activePreset)}</strong>
+          </div>
+          <div className="choices settings-pills">
+            {SHUFFLE_PRESET_OPTIONS.map((option) => (
+              <button
+                key={option.preset}
+                type="button"
+                aria-pressed={activePreset === option.preset}
+                onClick={() => {
+                  const next = shufflePresetToSettings(option.preset);
+                  player.updateShuffleConfig(next.shuffleConfig);
+                  player.setMlSettings({ smartShuffle: next.smartShuffle });
+                }}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+          <small className="setting-hint">
+            {summarizeShufflePreset(activePreset)} · Hold or right-click Shuffle for a pure random
+            shuffle once.
+          </small>
+        </div>
+
+        <div className="settings-divider" />
+
+        <SwitchRow
+          label="Context suggestions"
+          subtitle="Suggest songs for right now and rerank sonic radio offline"
+          checked={state.mlSettings.smartSuggestions}
+          onChange={(next) => player.setMlSettings({ smartSuggestions: next })}
+        />
+        <SwitchRow
+          label="Auto-skip high-risk tracks"
+          subtitle={`Skip auto-queued tracks above ${Math.round(state.mlSettings.autoSkipThreshold * 100)}% predicted skip chance`}
+          checked={state.mlSettings.autoSkipHighRisk}
+          onChange={(next) => player.setMlSettings({ autoSkipHighRisk: next })}
+        />
+
+        <div className="settings-divider" />
+
+        <div className="settings-control-block">
+          <div className="settings-control-head">
+            <span>Federated privacy</span>
+            <strong>
+              {state.mlSettings.federatedPrivacyMode === "local_only"
+                ? "Local only"
+                : state.mlSettings.federatedPrivacyMode === "dp_strict"
+                  ? "DP Strict"
+                  : "DP Balanced"}
+            </strong>
+          </div>
+          <div className="choices settings-pills">
+            {(
+              [
+                { mode: "local_only", label: "Local only" },
+                { mode: "dp_balanced", label: "DP Balanced" },
+                { mode: "dp_strict", label: "DP Strict" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.mode}
+                type="button"
+                aria-pressed={state.mlSettings.federatedPrivacyMode === opt.mode}
+                onClick={() => player.setMlSettings({ federatedPrivacyMode: opt.mode })}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <div className="choices settings-pills">
+            {state.mlSettings.federatedPrivacyMode !== "local_only" && (
+              <button type="button" onClick={() => void player.syncFederatedMl()}>
+                Sync weights
+              </button>
+            )}
+            <button type="button" onClick={() => player.resetLocalMlData()}>
+              Reset local ML
+            </button>
+          </div>
+          <small className="setting-hint">
+            Models train 100% offline on this device. Raw plays never leave the app; federated mode
+            exchanges only clipped DP weight deltas (round {mlStatus.federatedRound},{" "}
+            {mlStatus.localEventCount} local samples).
+          </small>
+        </div>
       </div>
     </div>
   );
@@ -1265,6 +1196,20 @@ export function Settings({
       </div>
     );
   }
+  if (view === "nowPlaying") {
+    return (
+      <div className="settings">
+        <NowPlayingView onBack={() => setView("main")} />
+      </div>
+    );
+  }
+  if (view === "intelligence") {
+    return (
+      <div className="settings">
+        <IntelligenceView state={state} onBack={() => setView("main")} />
+      </div>
+    );
+  }
   if (view === "lyrics") {
     return (
       <div className="settings">
@@ -1289,7 +1234,14 @@ export function Settings({
     ARTWORK_POSITION_OPTIONS.find((option) => option.style === playerPrefs.artworkStyle)?.label ??
     "Normal";
   const playbackSummary =
-    audio.playbackRate !== 1 ? `${audio.playbackRate}× · ${artworkLabel}` : artworkLabel;
+    audio.playbackRate !== 1
+      ? `${audio.playbackRate}×`
+      : state.cellularLossless
+        ? "Lossless"
+        : "Auto";
+  const intelligenceSummary = shufflePresetLabel(
+    resolveShufflePreset(state.shuffleConfig, state.mlSettings),
+  );
 
   const lyricsSummary =
     state.lyricsOffsetMs !== 0
@@ -1352,6 +1304,32 @@ export function Settings({
         Playback
         <span className="value">
           <span className="truncate">{playbackSummary}</span>
+          <ChevronRight />
+        </span>
+      </button>
+
+      <button
+        type="button"
+        className="menu-item settings-nav-row"
+        onClick={() => setView("nowPlaying")}
+      >
+        <Disc3 />
+        Now Playing
+        <span className="value">
+          <span className="truncate">{artworkLabel}</span>
+          <ChevronRight />
+        </span>
+      </button>
+
+      <button
+        type="button"
+        className="menu-item settings-nav-row"
+        onClick={() => setView("intelligence")}
+      >
+        <Sparkles />
+        Intelligence
+        <span className="value">
+          <span className="truncate">{intelligenceSummary}</span>
           <ChevronRight />
         </span>
       </button>

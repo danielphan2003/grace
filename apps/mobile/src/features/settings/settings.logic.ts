@@ -1,46 +1,42 @@
 import {
-  appendTierRule,
   ARTWORK_POSITION_OPTIONS,
-  describeShuffleTier,
   LYRICS_ALIGNMENT_OPTIONS,
   LYRICS_SIZE_OPTIONS,
-  moveTierRule,
-  removeTierRule,
+  resolveShufflePreset,
   SEEKBAR_STYLE_OPTIONS,
-  SHUFFLE_MODE_OPTIONS,
-  SHUFFLE_ORDER_OPTIONS,
-  SHUFFLE_SOURCE_OPTIONS,
-  SHUFFLE_WINDOW_OPTIONS,
+  SHUFFLE_PRESET_OPTIONS,
+  shufflePresetLabel,
+  shufflePresetToSettings,
   SLEEP_OPTIONS,
   SPEED_STEPS,
   summarizeShuffleConfig,
-  updateTierRule,
+  summarizeShufflePreset,
   type ArtworkStylePref,
   type EnvironmentConnectionStatus,
   type EnvironmentFeatures,
   type EnvironmentSummary,
   type LyricsDisplayPrefs,
+  type SeekbarStylePref,
+  type ShufflePreset,
 } from "@grace/client-runtime";
-import type { ShuffleMode } from "@grace/domain";
+import type { PlaybackMlSettings } from "@grace/contracts";
+import type { ShuffleConfig } from "@grace/domain";
 import type { GraceAppearancePref } from "../../ui/theme.ts";
 
 export {
-  appendTierRule,
   ARTWORK_POSITION_OPTIONS,
-  describeShuffleTier,
   LYRICS_ALIGNMENT_OPTIONS,
   LYRICS_SIZE_OPTIONS,
-  moveTierRule,
-  removeTierRule,
+  resolveShufflePreset,
   SEEKBAR_STYLE_OPTIONS,
-  SHUFFLE_MODE_OPTIONS,
-  SHUFFLE_ORDER_OPTIONS,
-  SHUFFLE_SOURCE_OPTIONS,
-  SHUFFLE_WINDOW_OPTIONS,
+  SHUFFLE_PRESET_OPTIONS,
+  shufflePresetLabel,
+  shufflePresetToSettings,
   SLEEP_OPTIONS,
   SPEED_STEPS,
   summarizeShuffleConfig,
-  updateTierRule,
+  summarizeShufflePreset,
+  type ShufflePreset,
 };
 
 export const STREAM_QUALITY_OPTIONS = [
@@ -74,17 +70,6 @@ export function summarizeLyricsPrefs(prefs: LyricsDisplayPrefs): string {
   return `${sync} · ${size} · ${prefs.centerText ? "Center" : "Left"}`;
 }
 
-export function summarizePlaybackSettings(
-  cellularLossless: boolean,
-  shuffleMode: ShuffleMode,
-  artworkStyle: ArtworkStylePref,
-): string {
-  const quality = STREAM_QUALITY_OPTIONS[cellularLossless ? 1 : 0].label;
-  const shuffle = SHUFFLE_MODE_OPTIONS.find((option) => option.mode === shuffleMode)!.label;
-  const position = ARTWORK_POSITION_OPTIONS.find((option) => option.style === artworkStyle)!.label;
-  return `${quality} · ${shuffle} shuffle\nArtwork position · ${position}`;
-}
-
 export function summarizeAppearance(appearance: GraceAppearancePref): string {
   return APPEARANCE_OPTIONS.find((option) => option.pref === appearance)!.label;
 }
@@ -100,11 +85,11 @@ export function formatSleepSummary(minutes: number): string {
   return `${minutes} min`;
 }
 
-export type SettingsSectionId = "all" | "experience" | "library" | "server";
+export type SettingsSectionId = "listening" | "appearance" | "connections";
 
 export interface SettingsSearchEntry {
   readonly id: string;
-  readonly section: Exclude<SettingsSectionId, "all">;
+  readonly section: SettingsSectionId;
   readonly title: string;
   readonly detail?: string;
   readonly keywords: string;
@@ -225,13 +210,27 @@ export function formatLocalFolderLabel(treeUri: string): string {
   return segment || "Music folder";
 }
 
-export function summarizePlaybackBrief(
-  cellularLossless: boolean,
-  artworkStyle: ArtworkStylePref,
-): string {
+export function summarizePlaybackBrief(cellularLossless: boolean, speed = 1): string {
   const quality = STREAM_QUALITY_OPTIONS[cellularLossless ? 1 : 0].label;
+  return Math.abs(speed - 1) >= 0.01 ? `${quality} · ${formatSpeedLabel(speed)}` : quality;
+}
+
+export function summarizeNowPlayingBrief(
+  artworkStyle: ArtworkStylePref,
+  seekbarStyle: SeekbarStylePref,
+): string {
   const position = ARTWORK_POSITION_OPTIONS.find((option) => option.style === artworkStyle)!.label;
-  return `${quality} · ${position}`;
+  const seekbar = SEEKBAR_STYLE_OPTIONS.find((option) => option.style === seekbarStyle)!.label;
+  return `${position} · ${seekbar}`;
+}
+
+export function summarizeIntelligenceBrief(
+  shuffleConfig: ShuffleConfig,
+  mlSettings: Pick<PlaybackMlSettings, "smartShuffle" | "smartSuggestions">,
+): string {
+  const preset = resolveShufflePreset(shuffleConfig, mlSettings);
+  const label = shufflePresetLabel(preset);
+  return mlSettings.smartSuggestions ? label : `${label} · Suggestions off`;
 }
 
 export function summarizeLyricsBrief(prefs: LyricsDisplayPrefs): string {
@@ -243,12 +242,10 @@ export function summarizeLyricsBrief(prefs: LyricsDisplayPrefs): string {
 export function filterSettingsEntries<T extends SettingsSearchEntry>(
   entries: ReadonlyArray<T>,
   query: string,
-  section: SettingsSectionId,
 ): ReadonlyArray<T> {
   const needle = query.trim().toLowerCase();
+  if (!needle) return entries;
   return entries.filter((entry) => {
-    if (section !== "all" && entry.section !== section) return false;
-    if (!needle) return true;
     const haystack = `${entry.title} ${entry.detail ?? ""} ${entry.keywords}`.toLowerCase();
     return haystack.includes(needle);
   });

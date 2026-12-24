@@ -9,8 +9,11 @@ interface NativeProps extends SharedViewProps {
   readonly disableOverscroll: boolean;
   readonly reorderable: boolean;
   readonly reorderMinIndex: number;
+  readonly refreshEnabled: boolean;
+  readonly refreshing: boolean;
   readonly onUserDragStart?: () => void;
   readonly onReorder?: (fromIndex: number, toIndex: number) => void;
+  readonly onRefresh?: () => void;
 }
 
 declare module "nitro-ui-renderer" {
@@ -33,11 +36,20 @@ const NativeGraceListHost = registerView("GraceListHostView", () => new GraceLis
   reorderMinIndex: (view, index) => {
     view.reorderMinIndex = index;
   },
+  refreshEnabled: (view, value) => {
+    view.refreshEnabled = value;
+  },
+  refreshing: (view, value) => {
+    view.refreshing = value;
+  },
   onUserDragStart: (view, listener) => {
     view.setOnUserDragStart(listener);
   },
   onReorder: (view, listener) => {
     view.setOnReorder(listener);
+  },
+  onRefresh: (view, listener) => {
+    view.setOnRefresh(listener);
   },
 });
 
@@ -46,8 +58,11 @@ export function GraceListHost(props: {
   readonly disableOverscroll?: boolean;
   readonly reorderable?: boolean;
   readonly reorderMinIndex?: number;
+  readonly refreshEnabled?: boolean;
+  readonly refreshing?: boolean;
   readonly onUserDragStart?: () => void;
   readonly onReorder?: (fromIndex: number, toIndex: number) => void;
+  readonly onRefresh?: () => void;
   readonly layout?: LayoutStyle;
   readonly style?: ViewStyle;
   readonly children?: React.ReactNode;
@@ -59,6 +74,8 @@ export function GraceListHost(props: {
       disableOverscroll={props.disableOverscroll ?? false}
       reorderable={props.reorderable ?? false}
       reorderMinIndex={props.reorderMinIndex ?? 0}
+      refreshEnabled={props.refreshEnabled ?? false}
+      refreshing={props.refreshing ?? false}
     />
   );
 }

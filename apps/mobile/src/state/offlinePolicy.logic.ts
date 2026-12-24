@@ -4,6 +4,18 @@ export type OfflinePolicyId = "custom" | "favorites" | "recent" | "favorites_and
 
 const RECENT_OFFLINE_LIMIT = 25;
 
+/**
+ * Unupgraded YouTube on-demand tracks (`od_*` / `yt_*`, including environment-scoped
+ * `env_...::od_*` IDs) are skipped by automatic offline policies until the server
+ * upgrades them to a library FLAC (`trk_*`), preventing repeated failed YouTube
+ * stream requests during background reconciliation.
+ */
+function isUnupgradedOnDemandId(id: string): boolean {
+  const sep = id.indexOf("::");
+  const raw = sep >= 0 ? id.slice(sep + 2) : id;
+  return raw.startsWith("od_") || raw.startsWith("yt_");
+}
+
 export function computeDesiredOfflineTrackIds(
   policy: OfflinePolicyId,
   tracks: ReadonlyArray<Track>,
@@ -11,7 +23,13 @@ export function computeDesiredOfflineTrackIds(
   recentTrackIds: ReadonlyArray<TrackId>,
 ): ReadonlyArray<TrackId> {
   if (policy === "custom") return [];
-  const trackIds = new Set<TrackId>(tracks.map((t) => t.id));
+  const trackIds = new Set<TrackId>();
+  for (let i = 0; i < tracks.length; i += 1) {
+    const id = tracks[i]!.id;
+    if (!isUnupgradedOnDemandId(id)) {
+      trackIds.add(id);
+    }
+  }
   const desired = new Set<TrackId>();
   if (policy === "favorites" || policy === "favorites_and_recent") {
     for (const id of favoriteIds) {

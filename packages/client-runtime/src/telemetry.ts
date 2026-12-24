@@ -80,6 +80,7 @@ export interface FinishTrackOptions {
   readonly lyrics?: LyricsDocument | null;
   readonly audioEnergyRatio?: number;
   readonly isFavorite?: boolean;
+  readonly favoriteAddedAtMs?: number | undefined;
   readonly nowMs?: number;
 }
 
@@ -199,12 +200,13 @@ export class PlaybackTelemetryEngine {
     readonly storage: GraceStorageHost;
     readonly platform: PlaybackPlatform;
     readonly favoriteIds?: ReadonlySet<TrackId>;
+    readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
   }) {
     this.storage = options.storage;
     this.platform = options.platform;
     this.settings = readStoredMlSettings(options.storage);
     this.model = createPlaybackMlSuite();
-    this.loadFromStorage(options.favoriteIds);
+    this.loadFromStorage(options.favoriteIds, options.favoriteAddedAtMs);
   }
 
   getPlatform(): PlaybackPlatform {
@@ -482,7 +484,7 @@ export class PlaybackTelemetryEngine {
     };
 
     // Train all 3 models immediately offline on-device.
-    this.appendLocalEvent(event, options.isFavorite ?? false);
+    this.appendLocalEvent(event, options.isFavorite ?? false, options.favoriteAddedAtMs);
 
     if (isSkipOutcome(outcome)) {
       this.sessionSkipStreak += 1;
@@ -507,6 +509,7 @@ export class PlaybackTelemetryEngine {
     readonly nowMs?: number | undefined;
     readonly queueLength?: number | undefined;
     readonly favoriteIds?: ReadonlySet<TrackId> | undefined;
+    readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number> | undefined;
   }): SkipModelContext {
     const nowMs = options?.nowMs ?? Date.now();
     return {
@@ -519,6 +522,9 @@ export class PlaybackTelemetryEngine {
       previousArtist: this.lastArtist,
       previousAlbum: this.lastAlbum,
       ...(options?.favoriteIds !== undefined ? { favoriteIds: options.favoriteIds } : {}),
+      ...(options?.favoriteAddedAtMs !== undefined
+        ? { favoriteAddedAtMs: options.favoriteAddedAtMs }
+        : {}),
       tasteAffinities: this.tasteAffinities,
     };
   }
@@ -529,6 +535,7 @@ export class PlaybackTelemetryEngine {
       readonly nowMs?: number;
       readonly queueLength?: number;
       readonly favoriteIds?: ReadonlySet<TrackId>;
+      readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
     },
   ): TrackSkipPrediction {
     return predictTrackSkip(this.model, track, this.buildContext(options));
@@ -541,6 +548,7 @@ export class PlaybackTelemetryEngine {
       readonly nowMs?: number;
       readonly queueLength?: number;
       readonly favoriteIds?: ReadonlySet<TrackId>;
+      readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
     },
   ): AutoSkipDecision {
     return evaluateAutoSkip({
@@ -559,6 +567,7 @@ export class PlaybackTelemetryEngine {
       readonly nowMs?: number;
       readonly queueLength?: number;
       readonly favoriteIds?: ReadonlySet<TrackId>;
+      readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
     },
   ): TrackSkipPrediction {
     return this.predictTrackSkip(track, options);
@@ -568,6 +577,7 @@ export class PlaybackTelemetryEngine {
     readonly nowMs?: number;
     readonly queueLength?: number;
     readonly favoriteIds?: ReadonlySet<TrackId>;
+    readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
   }): SkipFrequencyReport {
     return this.getSkipFrequencyReport(options);
   }
@@ -577,6 +587,7 @@ export class PlaybackTelemetryEngine {
     options?: {
       readonly nowMs?: number;
       readonly favoriteIds?: ReadonlySet<TrackId>;
+      readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
     },
   ): {
     readonly skipScoreByTrackId: Map<TrackId, number>;
@@ -598,6 +609,7 @@ export class PlaybackTelemetryEngine {
     options?: {
       readonly nowMs?: number;
       readonly favoriteIds?: ReadonlySet<TrackId>;
+      readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
     },
   ): {
     readonly skipScoreByTrackId: Map<TrackId, number>;
@@ -611,6 +623,7 @@ export class PlaybackTelemetryEngine {
         nowMs: options?.nowMs,
         queueLength: tracks.length,
         favoriteIds: options?.favoriteIds,
+        favoriteAddedAtMs: options?.favoriteAddedAtMs,
       }),
     );
   }
@@ -621,6 +634,7 @@ export class PlaybackTelemetryEngine {
       readonly limit?: number;
       readonly excludeTrackIds?: ReadonlySet<TrackId>;
       readonly favoriteIds?: ReadonlySet<TrackId>;
+      readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
       readonly nowMs?: number;
     },
   ): Array<TrackSuggestion<T>> {
@@ -632,6 +646,7 @@ export class PlaybackTelemetryEngine {
         nowMs: options?.nowMs,
         queueLength: tracks.length,
         favoriteIds: options?.favoriteIds,
+        favoriteAddedAtMs: options?.favoriteAddedAtMs,
       }),
       {
         limit: options?.limit ?? 8,
@@ -647,6 +662,7 @@ export class PlaybackTelemetryEngine {
     candidates: ReadonlyArray<T>,
     options?: {
       readonly favoriteIds?: ReadonlySet<TrackId>;
+      readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
       readonly nowMs?: number;
     },
   ): Array<T> {
@@ -669,6 +685,7 @@ export class PlaybackTelemetryEngine {
         nowMs: options?.nowMs,
         queueLength: candidates.length,
         favoriteIds: options?.favoriteIds,
+        favoriteAddedAtMs: options?.favoriteAddedAtMs,
       }),
     );
   }
@@ -681,6 +698,7 @@ export class PlaybackTelemetryEngine {
   async hydrateFromHistoryPriors(
     api: GraceApiClient,
     favoriteIds?: ReadonlySet<TrackId>,
+    favoriteAddedAtMs?: ReadonlyMap<TrackId, number>,
   ): Promise<boolean> {
     if (this.priorsHydrationInFlight) return this.priorsHydrationInFlight;
     const run = (async () => {
@@ -690,11 +708,14 @@ export class PlaybackTelemetryEngine {
         if (!priors || typeof priors.totalPlays !== "number" || priors.totalPlays <= 0) {
           return false;
         }
+        const hadSilencePriors = this.historyPriors?.silenceOnsetByHour !== undefined;
+        const hasSilencePriors = priors.silenceOnsetByHour !== undefined;
         const unchanged =
           this.historyPriors !== null &&
           this.historyPriors.totalPlays === priors.totalPlays &&
           this.historyPriors.latestPlayAtMs === priors.latestPlayAtMs &&
-          this.historyPriors.tracks.length === priors.tracks.length;
+          this.historyPriors.tracks.length === priors.tracks.length &&
+          (!hasSilencePriors || hadSilencePriors);
         if (unchanged) return false;
         this.historyPriors = priors;
         this.persistHistoryPriors();
@@ -706,6 +727,7 @@ export class PlaybackTelemetryEngine {
         }
         this.model = fitPlaybackMlSuite(this.events, {
           ...(favoriteIds !== undefined ? { favoriteIds } : {}),
+          ...(favoriteAddedAtMs !== undefined ? { favoriteAddedAtMs } : {}),
           globalModel: this.globalModel,
           historyPriors: this.historyPriors,
         });
@@ -838,12 +860,17 @@ export class PlaybackTelemetryEngine {
     this.revision += 1;
   }
 
-  private appendLocalEvent(event: PlaybackTelemetryEvent, isFavorite: boolean): void {
+  private appendLocalEvent(
+    event: PlaybackTelemetryEvent,
+    isFavorite: boolean,
+    favoriteAddedAtMs?: number,
+  ): void {
     if (this.eventIds.has(event.eventId)) return;
     this.eventIds.add(event.eventId);
     this.events.push(event);
     observePlaybackTelemetry(this.model, event, {
       isFavorite,
+      favoriteAddedAtMs,
       previousArtist: this.lastArtist,
       previousAlbum: this.lastAlbum,
     });
@@ -855,7 +882,10 @@ export class PlaybackTelemetryEngine {
     this.persistLocalEvents();
   }
 
-  private loadFromStorage(favoriteIds?: ReadonlySet<TrackId>): void {
+  private loadFromStorage(
+    favoriteIds?: ReadonlySet<TrackId>,
+    favoriteAddedAtMs?: ReadonlyMap<TrackId, number>,
+  ): void {
     try {
       const rawFed = this.storage.getItem(STORAGE_FEDERATED_MODEL);
       if (rawFed) {
@@ -941,6 +971,7 @@ export class PlaybackTelemetryEngine {
     // Reconstruct on-device ML suite offline from federated anchor + history priors + local events.
     this.model = fitPlaybackMlSuite(this.events, {
       ...(favoriteIds !== undefined ? { favoriteIds } : {}),
+      ...(favoriteAddedAtMs !== undefined ? { favoriteAddedAtMs } : {}),
       globalModel: this.globalModel,
       historyPriors: this.historyPriors,
     });

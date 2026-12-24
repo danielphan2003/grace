@@ -5,7 +5,10 @@ import {
   applyFederatedGlobalModel,
   buildSkipFrequencyReport,
   classifyDaypart,
+  classifySkipIntent,
   classifySongZone,
+  computeFavoriteComfortSignal,
+  computePreSilenceProximity,
   createDefaultFederatedWeights,
   createFederatedModelUpdate,
   createPlaybackMlSuite,
@@ -547,5 +550,443 @@ describe("Playback ML Suite (Skip, Shuffle, Suggest) and Federated Learning", ()
       const single = predictTrackSkip(suite, item.track, context);
       expect(item.skipProbability).toBeCloseTo(single.skipProbability, 12);
     }
+  });
+
+  it("separates temporary fatigue skips from dislike skips and escalates on 3 consecutive skips", () => {
+    const dayMs = 86_400_000;
+    const hourMs = 3_600_000;
+    const baseMs = Date.UTC(2026, 10, 1, 12, 0, 0);
+    const favId = "trk_beloved" as TrackId;
+    const favSet = new Set<TrackId>([favId]);
+    const favAdded = new Map<TrackId, number>([[favId, baseMs - 60 * dayMs]]);
+    const belovedTrack = {
+      id: favId,
+      title: "Beloved Comfort Song",
+      artist: "Comfort Artist",
+      album: "Comfort Album",
+      durationMs: 210_000,
+    };
+
+    const suite = createPlaybackMlSuite();
+    // Build clear positive affinity across 5 completions.
+    for (let i = 0; i < 5; i += 1) {
+      observePlaybackTelemetry(
+        suite,
+        makeEvent({
+          eventId: `beloved_done_${i}`,
+          trackId: favId,
+          title: belovedTrack.title,
+          artist: belovedTrack.artist,
+          album: belovedTrack.album,
+          startedAtMs: baseMs + i * dayMs,
+          endedAtMs: baseMs + i * dayMs + 205_000,
+          endedPositionMs: 205_000,
+          completionRatio: 0.98,
+          outcome: "completed",
+          playTrigger: "manual_pick",
+        }),
+        { isFavorite: true, favoriteAddedAtMs: favAdded.get(favId) },
+      );
+    }
+
+    const beforeSkipMs = baseMs + 5 * dayMs + 4 * hourMs;
+    const predBefore = predictTrackSkip(suite, belovedTrack, {
+      nowMs: beforeSkipMs,
+      tzOffsetMin: 0,
+      platform: "mobile",
+      favoriteIds: favSet,
+      favoriteAddedAtMs: favAdded,
+    });
+
+    // Skip once 4h after last completion: automatically classified as a fatigue skip.
+    observePlaybackTelemetry(
+      suite,
+      makeEvent({
+        eventId: "beloved_fatigue_1",
+        trackId: favId,
+        title: belovedTrack.title,
+        artist: belovedTrack.artist,
+        album: belovedTrack.album,
+        startedAtMs: beforeSkipMs,
+        endedAtMs: beforeSkipMs + 15_000,
+        endedPositionMs: 15_000,
+        completionRatio: 0.07,
+        outcome: "skipped",
+        skipSource: "in_app",
+        playTrigger: "auto_shuffle",
+      }),
+      { isFavorite: true, favoriteAddedAtMs: favAdded.get(favId) },
+    );
+
+    const tsAfterOne = suite.trackStats.get(String(favId))!;
+    expect(tsAfterOne.fatigueSkips).toBe(1);
+    expect(tsAfterOne.dislikeSkips).toBe(0);
+
+    // 2h later: active fatigue cooldown elevates skipProbability and explains cooldown.
+    const predCooling = predictTrackSkip(suite, belovedTrack, {
+      nowMs: beforeSkipMs + 2 * hourMs,
+      tzOffsetMin: 0,
+      platform: "mobile",
+      favoriteIds: favSet,
+      favoriteAddedAtMs: favAdded,
+    });
+    expect(predCooling.skipProbability).toBeGreaterThan(predBefore.skipProbability + 0.35);
+    expect(predCooling.reasons).toContain("Cooling down after a recent skip");
+
+    // 7 days later: cooldown expired without poisoning long-term affinity.
+    const predRebound = predictTrackSkip(suite, belovedTrack, {
+      nowMs: beforeSkipMs + 7 * dayMs,
+      tzOffsetMin: 0,
+      platform: "mobile",
+      favoriteIds: favSet,
+      favoriteAddedAtMs: favAdded,
+    });
+    expect(predRebound.skipProbability).toBeLessThan(predBefore.skipProbability + 0.08);
+    expect(predRebound.reasons).not.toContain("Cooling down after a recent skip");
+
+    // 2nd consecutive skip extends cooldown; 3rd consecutive skip escalates to a dislike skip.
+    observePlaybackTelemetry(
+      suite,
+      makeEvent({
+        eventId: "beloved_fatigue_2",
+        trackId: favId,
+        title: belovedTrack.title,
+        artist: belovedTrack.artist,
+        album: belovedTrack.album,
+        startedAtMs: beforeSkipMs + 8 * dayMs,
+        endedAtMs: beforeSkipMs + 8 * dayMs + 12_000,
+        endedPositionMs: 12_000,
+        completionRatio: 0.06,
+        outcome: "skipped",
+        skipSource: "in_app",
+        playTrigger: "auto_shuffle",
+      }),
+      { isFavorite: true, favoriteAddedAtMs: favAdded.get(favId) },
+    );
+    expect(suite.trackStats.get(String(favId))!.fatigueSkips).toBe(2);
+    expect(suite.trackStats.get(String(favId))!.dislikeSkips).toBe(0);
+
+    observePlaybackTelemetry(
+      suite,
+      makeEvent({
+        eventId: "beloved_dislike_3",
+        trackId: favId,
+        title: belovedTrack.title,
+        artist: belovedTrack.artist,
+        album: belovedTrack.album,
+        startedAtMs: beforeSkipMs + 15 * dayMs,
+        endedAtMs: beforeSkipMs + 15 * dayMs + 10_000,
+        endedPositionMs: 10_000,
+        completionRatio: 0.05,
+        outcome: "skipped",
+        skipSource: "in_app",
+        playTrigger: "auto_shuffle",
+      }),
+      { isFavorite: true, favoriteAddedAtMs: favAdded.get(favId) },
+    );
+    expect(suite.trackStats.get(String(favId))!.dislikeSkips).toBe(3);
+    const predEscalated = predictTrackSkip(suite, belovedTrack, {
+      nowMs: beforeSkipMs + 25 * dayMs,
+      tzOffsetMin: 0,
+      platform: "mobile",
+      favoriteIds: favSet,
+      favoriteAddedAtMs: favAdded,
+    });
+    expect(predEscalated.skipProbability).toBeGreaterThan(predRebound.skipProbability + 0.05);
+
+    // Completing the track clears consecutiveSkips and any active fatigue cooldown.
+    expect(
+      classifySkipIntent({
+        completed: 5,
+        plays: 7,
+        dislikeSkips: 1,
+        consecutiveSkips: 2,
+        isFavorite: true,
+        completionRatio: 0.1,
+        hoursSinceLastCompleted: 2,
+        recentExposure: 2,
+      }),
+    ).toBe("dislike");
+    observePlaybackTelemetry(
+      suite,
+      makeEvent({
+        eventId: "beloved_reset",
+        trackId: favId,
+        title: belovedTrack.title,
+        artist: belovedTrack.artist,
+        album: belovedTrack.album,
+        startedAtMs: beforeSkipMs + 26 * dayMs,
+        endedAtMs: beforeSkipMs + 26 * dayMs + 205_000,
+        endedPositionMs: 205_000,
+        completionRatio: 0.98,
+        outcome: "completed",
+        playTrigger: "manual_pick",
+      }),
+      { isFavorite: true, favoriteAddedAtMs: favAdded.get(favId) },
+    );
+    expect(suite.trackStats.get(String(favId))!.consecutiveSkips).toBe(0);
+    expect(suite.trackStats.get(String(favId))!.fatigueCooldownUntilMs).toBe(0);
+  });
+
+  it("applies time-decayed Heart comfort floor and passive interaction budget without saturation leaks", () => {
+    const dayMs = 86_400_000;
+    const hourMs = 3_600_000;
+    const nowMs = Date.UTC(2026, 11, 20, 15, 0, 0);
+
+    // Time-decayed Heart signal: honeymoon (1.0) -> 7d -> 21d -> enduring 0.42 comfort floor.
+    expect(computeFavoriteComfortSignal(false, nowMs, nowMs)).toBe(0);
+    const day0 = computeFavoriteComfortSignal(true, nowMs, nowMs);
+    const day7 = computeFavoriteComfortSignal(true, nowMs - 7 * dayMs, nowMs);
+    const day21 = computeFavoriteComfortSignal(true, nowMs - 21 * dayMs, nowMs);
+    const day365 = computeFavoriteComfortSignal(true, nowMs - 365 * dayMs, nowMs);
+    expect(day0).toBeCloseTo(1.0, 4);
+    expect(day7).toBeGreaterThan(day21);
+    expect(day21).toBeGreaterThan(day365);
+    expect(day365).toBeGreaterThanOrEqual(0.42);
+    expect(day365).toBeLessThan(0.43);
+
+    const freshFav = {
+      id: "trk_fresh_fav" as TrackId,
+      title: "Fresh Favorite",
+      artist: "Artist Fresh",
+      album: "Album Fresh",
+      durationMs: 200_000,
+    };
+    const oldFav = {
+      id: "trk_old_fav" as TrackId,
+      title: "Old Favorite",
+      artist: "Artist Old",
+      album: "Album Old",
+      durationMs: 200_000,
+    };
+    const nonFav = {
+      id: "trk_non_fav" as TrackId,
+      title: "Non Favorite",
+      artist: "Artist Plain",
+      album: "Album Plain",
+      durationMs: 200_000,
+    };
+    const justPlayed = {
+      id: "trk_just_played" as TrackId,
+      title: "Just Played",
+      artist: "Artist Recent",
+      album: "Album Recent",
+      durationMs: 200_000,
+    };
+    const sweetSpot = {
+      id: "trk_sweet_spot" as TrackId,
+      title: "Return Sweet Spot",
+      artist: "Artist Return",
+      album: "Album Return",
+      durationMs: 200_000,
+    };
+
+    const suite = fitPlaybackMlSuite([], {
+      historyPriors: {
+        totalPlays: 50,
+        earliestPlayAtMs: nowMs - 100 * dayMs,
+        latestPlayAtMs: nowMs - 10 * 60_000,
+        daypartPlays: [0, 0, 10, 10, 10, 20, 0, 0],
+        dayOfWeekPlays: [7, 7, 7, 7, 7, 7, 8],
+        quarterPlays: [12, 12, 13, 13],
+        tracks: [
+          {
+            trackId: freshFav.id,
+            plays: 5,
+            firstPlayedAtMs: nowMs - 10 * dayMs,
+            lastPlayedAtMs: nowMs - 4 * dayMs,
+            daypartPlays: [0, 0, 0, 0, 0, 5, 0, 0],
+            recentExposure: 0.2,
+            recentMomentum: 3.0,
+          },
+          {
+            trackId: oldFav.id,
+            plays: 5,
+            firstPlayedAtMs: nowMs - 400 * dayMs,
+            lastPlayedAtMs: nowMs - 4 * dayMs,
+            daypartPlays: [0, 0, 0, 0, 0, 5, 0, 0],
+            recentExposure: 0.2,
+            recentMomentum: 3.0,
+          },
+          {
+            trackId: nonFav.id,
+            plays: 5,
+            firstPlayedAtMs: nowMs - 400 * dayMs,
+            lastPlayedAtMs: nowMs - 4 * dayMs,
+            daypartPlays: [0, 0, 0, 0, 0, 5, 0, 0],
+            recentExposure: 0.2,
+            recentMomentum: 3.0,
+          },
+          {
+            trackId: justPlayed.id,
+            plays: 8,
+            firstPlayedAtMs: nowMs - 60 * dayMs,
+            lastPlayedAtMs: nowMs - 15 * 60_000,
+            daypartPlays: [0, 0, 0, 0, 0, 8, 0, 0],
+            recentExposure: 4.5,
+            recentMomentum: 3.0,
+          },
+          {
+            trackId: sweetSpot.id,
+            plays: 8,
+            firstPlayedAtMs: nowMs - 60 * dayMs,
+            lastPlayedAtMs: nowMs - 4 * dayMs,
+            daypartPlays: [0, 0, 0, 0, 0, 8, 0, 0],
+            recentExposure: 0.05,
+            recentMomentum: 3.0,
+          },
+        ],
+        artists: [],
+      },
+    });
+
+    const favoriteIds = new Set<TrackId>([freshFav.id, oldFav.id, justPlayed.id, sweetSpot.id]);
+    const favoriteAddedAtMs = new Map<TrackId, number>([
+      [freshFav.id, nowMs - 1 * dayMs],
+      [oldFav.id, nowMs - 365 * dayMs],
+      [justPlayed.id, nowMs - 90 * dayMs],
+      [sweetSpot.id, nowMs - 90 * dayMs],
+    ]);
+
+    const context = {
+      nowMs,
+      tzOffsetMin: 0,
+      platform: "mobile" as const,
+      favoriteIds,
+      favoriteAddedAtMs,
+    };
+
+    // Cold-start Smart Shuffle works from hydrated historyPriors with zero local events.
+    const shuffle = scoreTracksForSmartShuffle(
+      suite,
+      [freshFav, oldFav, nonFav, justPlayed, sweetSpot],
+      context,
+    );
+    expect(shuffle.shuffleScoreByTrackId.size).toBe(5);
+    expect(shuffle.shuffleScoreByTrackId.get(sweetSpot.id)!).toBeGreaterThan(
+      shuffle.shuffleScoreByTrackId.get(justPlayed.id)!,
+    );
+
+    const suggestions = suggestTracksForContext(
+      suite,
+      [freshFav, oldFav, nonFav, justPlayed, sweetSpot],
+      context,
+      { limit: 5 },
+    );
+    const byId = new Map(suggestions.map((s) => [s.track.id, s]));
+    expect(byId.get(freshFav.id)!.score).toBeGreaterThan(byId.get(oldFav.id)!.score);
+    expect(byId.get(oldFav.id)!.score).toBeGreaterThan(byId.get(nonFav.id)!.score);
+    expect(byId.get(sweetSpot.id)!.score).toBeGreaterThan(byId.get(justPlayed.id)!.score + 0.15);
+    expect(byId.get(freshFav.id)!.tag).toBe("Fresh favorite");
+
+    // Suppressing a track played <4h ago holds in a direct head-to-head.
+    const recencyPair = suggestTracksForContext(suite, [justPlayed, sweetSpot], context, {
+      limit: 2,
+    });
+    expect(recencyPair[0]?.track.id).toBe(sweetSpot.id);
+    expect(hourMs).toBe(3_600_000);
+  });
+
+  it("learns personal pre-silence window and taste purely from 5h-16h silence gaps at any arbitrary hour", () => {
+    const dayMs = 86_400_000;
+    const hourMs = 3_600_000;
+    const startDay = Date.UTC(2026, 9, 1, 0, 0, 0);
+
+    const windDownTrack = {
+      id: "trk_winddown" as TrackId,
+      title: "Upbeat Pop Winddown",
+      artist: "Pop Artist",
+      album: "Pop Album",
+      durationMs: 195_000,
+    };
+    const activeTrack = {
+      id: "trk_active" as TrackId,
+      title: "Morning Track",
+      artist: "Morning Artist",
+      album: "Morning Album",
+      durationMs: 195_000,
+    };
+
+    const suite = createPlaybackMlSuite();
+    // Simulate a shift-worker listener who is awake 22:30 -> 14:18 (listening every ~4h)
+    // and has their single daily 8h silence gap from 14:18 -> 22:30 local (tz=0),
+    // proving zero hardcoded night/sleep clock assumptions.
+    for (let day = 0; day < 7; day += 1) {
+      const dayBase = startDay + day * dayMs;
+      for (const awakeHour of [2, 6, 10]) {
+        observePlaybackTelemetry(
+          suite,
+          makeEvent({
+            eventId: `awake_${day}_${awakeHour}`,
+            trackId: activeTrack.id,
+            title: activeTrack.title,
+            artist: activeTrack.artist,
+            album: activeTrack.album,
+            startedAtMs: dayBase + awakeHour * hourMs + 30 * 60_000,
+            endedAtMs: dayBase + awakeHour * hourMs + 33 * 60_000,
+            tzOffsetMin: 0,
+            outcome: "completed",
+          }),
+        );
+      }
+      // 14:15 play right before the daily 8h silence gap (14:18 -> 22:30).
+      observePlaybackTelemetry(
+        suite,
+        makeEvent({
+          eventId: `presil_${day}`,
+          trackId: windDownTrack.id,
+          title: windDownTrack.title,
+          artist: windDownTrack.artist,
+          album: windDownTrack.album,
+          startedAtMs: dayBase + 14 * hourMs + 15 * 60_000,
+          endedAtMs: dayBase + 14 * hourMs + 18 * 60_000,
+          tzOffsetMin: 0,
+          outcome: "completed",
+        }),
+      );
+      // 22:30 resume after 8h+ silence gap -> triggers silence-gap attribution.
+      observePlaybackTelemetry(
+        suite,
+        makeEvent({
+          eventId: `wake_${day}`,
+          trackId: activeTrack.id,
+          title: activeTrack.title,
+          artist: activeTrack.artist,
+          album: activeTrack.album,
+          startedAtMs: dayBase + 22 * hourMs + 30 * 60_000,
+          endedAtMs: dayBase + 22 * hourMs + 33 * 60_000,
+          tzOffsetMin: 0,
+          outcome: "completed",
+        }),
+      );
+    }
+
+    expect(suite.silenceGapWeight).toBeGreaterThanOrEqual(6);
+    expect(suite.trackStats.get(String(windDownTrack.id))?.preSilencePlays).toBeGreaterThanOrEqual(
+      6,
+    );
+    expect(
+      computePreSilenceProximity(suite.silenceOnsetByHour, suite.silenceGapWeight, 14),
+    ).toBeGreaterThan(0.6);
+    expect(computePreSilenceProximity(suite.silenceOnsetByHour, suite.silenceGapWeight, 9)).toBe(0);
+
+    // Evaluate 4 days later at 14:00 (inside personal pre-silence window): windDownTrack wins with tag.
+    const atWindDown = suggestTracksForContext(
+      suite,
+      [activeTrack, windDownTrack],
+      { nowMs: startDay + 11 * dayMs + 14 * hourMs, tzOffsetMin: 0, platform: "mobile" },
+      { limit: 2 },
+    );
+    expect(atWindDown[0]?.track.id).toBe(windDownTrack.id);
+    expect(atWindDown[0]?.tag).toBe("Before you wind down");
+
+    // Outside the learned window (09:00): no pre-silence tag or boost.
+    const atMorning = suggestTracksForContext(
+      suite,
+      [activeTrack, windDownTrack],
+      { nowMs: startDay + 11 * dayMs + 9 * hourMs, tzOffsetMin: 0, platform: "mobile" },
+      { limit: 2 },
+    );
+    expect(atMorning[0]?.tag).not.toBe("Before you wind down");
   });
 });

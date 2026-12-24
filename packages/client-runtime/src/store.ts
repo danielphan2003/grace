@@ -589,6 +589,7 @@ export class GraceClientStore {
       storage: this.storage,
       platform: options.platform ?? "mobile",
       favoriteIds: initialMerged.favoriteIds,
+      favoriteAddedAtMs: initialMerged.favoriteAddedAtMs,
     });
 
     const savedPlayback = readJson<{
@@ -1561,6 +1562,7 @@ export class GraceClientStore {
         const autoSkip = this.telemetry.evaluateAutoSkip(nextTrack, autoTrigger, {
           queueLength: this.state.queue.length,
           favoriteIds: this.state.favoriteIds,
+          favoriteAddedAtMs: this.state.favoriteAddedAtMs,
         });
         const hasAnotherTrack = nextIndex + 1 < this.state.queue.length;
         if (autoSkip.shouldAutoSkip && hasAnotherTrack) {
@@ -3372,6 +3374,7 @@ export class GraceClientStore {
     return this.telemetry.predictTrack(track, {
       queueLength: this.state.queue.length,
       favoriteIds: this.state.favoriteIds,
+      favoriteAddedAtMs: this.state.favoriteAddedAtMs,
     });
   }
 
@@ -3408,6 +3411,7 @@ export class GraceClientStore {
       limit,
       excludeTrackIds: exclude,
       favoriteIds: this.state.favoriteIds,
+      favoriteAddedAtMs: this.state.favoriteAddedAtMs,
     });
   }
 
@@ -3445,6 +3449,7 @@ export class GraceClientStore {
     const updated = await this.telemetry.hydrateFromHistoryPriors(
       primary.api,
       this.state.favoriteIds,
+      this.state.favoriteAddedAtMs,
     );
     if (updated) {
       this.emit({ telemetryRevision: this.telemetry.getRevision() });
@@ -3517,6 +3522,7 @@ export class GraceClientStore {
       endedPositionMs: pos,
       lyrics: current && current.id === activeId ? this.state.lyrics : null,
       isFavorite: this.state.favoriteIds.has(activeId),
+      favoriteAddedAtMs: this.state.favoriteAddedAtMs.get(activeId),
     });
     if (ev !== null) {
       this.emit({ telemetryRevision: this.telemetry.getRevision() });
@@ -3535,7 +3541,10 @@ export class GraceClientStore {
       this.state.mlSettings.smartShuffle &&
       this.state.shuffleConfig.smartSkipAvoidance !== false;
     const scores = useSmartShuffle
-      ? this.telemetry.scoreTracksForShuffle(tracks, { favoriteIds: this.state.favoriteIds })
+      ? this.telemetry.scoreTracksForShuffle(tracks, {
+          favoriteIds: this.state.favoriteIds,
+          favoriteAddedAtMs: this.state.favoriteAddedAtMs,
+        })
       : null;
     return shuffleTracksWithConfig(tracks, {
       config: this.state.shuffleConfig,
@@ -3973,6 +3982,7 @@ export class GraceClientStore {
       const candidates = res.tracks.filter((t) => t.id !== seed.id);
       const reranked = this.telemetry.rerankRadioCandidates(seed, candidates, {
         favoriteIds: this.state.favoriteIds,
+        favoriteAddedAtMs: this.state.favoriteAddedAtMs,
       });
       const unique = [seed, ...reranked];
       this.playQueue(unique, 0, `Radio · ${seed.title}`, true);
@@ -4162,7 +4172,10 @@ export class GraceClientStore {
       const rest = base.filter((t) => t.id !== current.id);
       const scores =
         sanitized.smartSkipAvoidance !== false && this.state.mlSettings.smartShuffle
-          ? this.telemetry.scoreTracksForShuffle(rest, { favoriteIds: this.state.favoriteIds })
+          ? this.telemetry.scoreTracksForShuffle(rest, {
+              favoriteIds: this.state.favoriteIds,
+              favoriteAddedAtMs: this.state.favoriteAddedAtMs,
+            })
           : null;
       const nextQueue = [
         current,

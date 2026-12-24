@@ -22,26 +22,27 @@ const makeTrack = (id: string, title: string): Track => ({
 });
 
 describe("mobile offlinePolicy.logic", () => {
-  it("changes signature when an on-demand favorite is replaced in-place by a FLAC track with the same count", () => {
+  it("skips unupgraded od_* tracks until they upgrade to a library FLAC track and updates the signature", () => {
     const keepTrack = makeTrack("trk_keep", "Moral of the Story");
     const beforeTrack = makeTrack("od_6795697687", "Stop The Wedding!");
+    const scopedOdTrack = makeTrack("env_home::od_yt_abc123", "Scoped Pending");
     const afterTrack = makeTrack("trk_044c8497846fa57a", "Stop The Wedding!");
 
     const beforeDesired = computeDesiredOfflineTrackIds(
       "favorites",
-      [keepTrack, beforeTrack],
-      new Set([keepTrack.id, beforeTrack.id]),
+      [keepTrack, beforeTrack, scopedOdTrack],
+      new Set([keepTrack.id, beforeTrack.id, scopedOdTrack.id]),
       [],
     );
     const afterDesired = computeDesiredOfflineTrackIds(
       "favorites",
-      [keepTrack, afterTrack],
-      new Set([keepTrack.id, afterTrack.id]),
+      [keepTrack, afterTrack, scopedOdTrack],
+      new Set([keepTrack.id, afterTrack.id, scopedOdTrack.id]),
       [],
     );
 
-    expect(beforeDesired).toHaveLength(2);
-    expect(afterDesired).toHaveLength(2);
+    expect(beforeDesired).toEqual([keepTrack.id]);
+    expect(afterDesired).toEqual([keepTrack.id, afterTrack.id]);
     expect(computeOfflinePolicySignature("favorites", afterDesired)).not.toBe(
       computeOfflinePolicySignature("favorites", beforeDesired),
     );

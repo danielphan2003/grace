@@ -7,6 +7,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -17,9 +18,11 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSourceBitmapLoader
@@ -461,10 +464,47 @@ object GraceAudioController {
     }
   }
 
+  private fun selectedAudioMimeType(p: ExoPlayer): String? {
+    for (group in p.currentTracks.groups) {
+      if (group.type != C.TRACK_TYPE_AUDIO || !group.isSelected) continue
+      for (i in 0 until group.length) {
+        if (group.isTrackSelected(i)) {
+          group.getTrackFormat(i).sampleMimeType?.let { return it }
+        }
+      }
+    }
+    return p.audioFormat?.sampleMimeType
+  }
+
+  private fun isAacMimeType(normalized: String): Boolean =
+    normalized == MimeTypes.AUDIO_AAC ||
+      normalized.startsWith("audio/aac") ||
+      normalized.startsWith("audio/mp4a")
+
+  private fun isOffloadSafeMimeType(mime: String?): Boolean {
+    if (mime == null) return false
+    val normalized = mime.lowercase()
+    val aac = isAacMimeType(normalized)
+    // Pixel AOC AudioDecode firmware asserts after ~64.5s of AAC-LC compress-offload playback
+    // (decodebuffer_valid_bytes_ <= kDecodeBufferSize); the AOC watchdog reset tore down the
+    // CHRE/Bluetooth offload transport and the kernel later panicked on an ACPM IPC timeout.
+    // Opus offload sessions in the same crash log ran cleanly for 53-315s, so keep only AAC on
+    // the PCM decode path on Google Tensor devices.
+    if (aac && Build.MANUFACTURER.equals("Google", ignoreCase = true)) return false
+    if (aac) return true
+    return normalized == MimeTypes.AUDIO_OPUS ||
+      normalized == MimeTypes.AUDIO_MPEG ||
+      normalized == MimeTypes.AUDIO_MPEG_L1 ||
+      normalized == MimeTypes.AUDIO_MPEG_L2
+  }
+
   private fun applyOffloadPreference(p: ExoPlayer) {
     val activeTrackId = currentTracks.getOrNull(p.currentMediaItemIndex)?.id
     val disabledForTrack = offloadDisabledTrackId != null && offloadDisabledTrackId == activeTrackId
-    val allowOffload = !disabledForTrack && kotlin.math.abs(playbackSpeed - 1.0f) < 0.001f
+    val allowOffload =
+      !disabledForTrack &&
+        kotlin.math.abs(playbackSpeed - 1.0f) < 0.001f &&
+        isOffloadSafeMimeType(selectedAudioMimeType(p))
     if (lastOffloadAllowed == allowOffload) return
     lastOffloadAllowed = allowOffload
     val offloadPrefs = TrackSelectionParameters.AudioOffloadPreferences.Builder()
@@ -754,10 +794,15 @@ object GraceAudioController {
         updateVolumeSkipPlaybackState(created)
       }
 
+      override fun onTracksChanged(tracks: Tracks) {
+        applyOffloadPreference(created)
+      }
+
       override fun onPlaybackStateChanged(playbackState: Int) {
         updateVolumeSkipPlaybackState(created)
         when (playbackState) {
           Player.STATE_READY -> {
+            applyOffloadPreference(created)
             cancelAutoRetry()
             cancelStallWatchdog()
             stallRecoveryCount = 0

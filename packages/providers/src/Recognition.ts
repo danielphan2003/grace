@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetch:off -- Bun providers run bounded media tools and HTTPS lookups outside the Effect runtime.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -154,6 +155,105 @@ export class ShazamProvider extends Recognizer {
       ...(string(track.isrc) && { isrc: string(track.isrc) }),
       ...(string(track.key) && { externalId: string(track.key) }),
     });
+  }
+}
+
+export class AcrCloudProvider extends Recognizer {
+  readonly id = "acrcloud";
+  readonly name = "ACRCloud";
+  readonly #host: string;
+  readonly #accessKey: string;
+  readonly #accessSecret: string;
+  private readonly request: Request;
+  private readonly now: () => number;
+
+  constructor(
+    host = "",
+    accessKey = "",
+    accessSecret = "",
+    request: Request = fetch,
+    now: () => number = Date.now,
+  ) {
+    super();
+    this.#host = host
+      .trim()
+      .replace(/^https?:\/\//iu, "")
+      .replace(/\/+$/u, "");
+    this.#accessKey = accessKey.trim();
+    this.#accessSecret = accessSecret.trim();
+    this.request = request;
+    this.now = now;
+  }
+
+  health() {
+    return {
+      state: this.#host && this.#accessKey && this.#accessSecret ? "ready" : "disabled",
+    };
+  }
+
+  async recognize(clip: Uint8Array, mime: string) {
+    if (!this.#host || !this.#accessKey || !this.#accessSecret) return null;
+    const timestamp = String(Math.floor(this.now() / 1000));
+    const stringToSign = ["POST", "/v1/identify", this.#accessKey, "audio", "1", timestamp].join(
+      "\n",
+    );
+    const signature = NodeCrypto.createHmac("sha1", this.#accessSecret)
+      .update(stringToSign)
+      .digest("base64");
+    const form = new FormData();
+    form.set("access_key", this.#accessKey);
+    form.set("data_type", "audio");
+    form.set("signature_version", "1");
+    form.set("signature", signature);
+    form.set("sample_bytes", String(clip.byteLength));
+    form.set("timestamp", timestamp);
+    const extension =
+      mime === "audio/mp4" || mime === "audio/m4a" || mime === "audio/x-m4a"
+        ? "m4a"
+        : (formats.get(mime) ?? "bin");
+    form.set("sample", new Blob([Uint8Array.from(clip)], { type: mime }), "sample." + extension);
+    const response = await this.request(`https://${this.#host}/v1/identify`, {
+      method: "POST",
+      body: form,
+      redirect: "error",
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!response.ok) throw new Error("Recognition lookup failed");
+    const data = object(await response.json());
+    const status = object(data.status);
+    if (Number(status.code) !== 0) {
+      if (Number(status.code) === 1001) return null;
+      throw new Error("Recognition lookup rejected");
+    }
+    const metadata = object(data.metadata);
+    const matches = [...list(metadata.music), ...list(metadata.humming)].sort((a, b) => {
+      const scoreA = Number(a.score);
+      const scoreB = Number(b.score);
+      return (Number.isFinite(scoreB) ? scoreB : 0) - (Number.isFinite(scoreA) ? scoreA : 0);
+    });
+    for (const match of matches) {
+      const title = string(match.title);
+      const artist = list(match.artists)
+        .map((item) => string(item.name))
+        .filter(Boolean)
+        .join(", ");
+      if (!title || !artist) continue;
+      const album = string(object(match.album).name);
+      const isrc = string(object(match.external_ids).isrc) || string(match.isrc);
+      const rawScore = Number(match.score);
+      const confidence = Number.isFinite(rawScore)
+        ? rawScore > 1
+          ? Math.min(100, rawScore) / 100
+          : Math.max(0, rawScore)
+        : undefined;
+      return this.song(title, artist, {
+        ...(album && { album }),
+        ...(isrc && { isrc }),
+        ...(confidence !== undefined && { confidence }),
+        ...(string(match.acrid) && { externalId: string(match.acrid) }),
+      });
+    }
+    return null;
   }
 }
 

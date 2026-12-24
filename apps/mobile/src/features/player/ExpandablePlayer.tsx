@@ -585,8 +585,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     const immersiveH = Math.min(Math.round(g.winH * 0.64), Math.round(g.winW * 1.7));
     const coverArtTop = topInset + 12 + (g.isUltraShort ? 4 : g.isCompact ? 2 : 6);
     const miniThumbRect: HeroArtworkRect = {
-      x: MINI_INSET + MINI_THUMB_PAD_LEFT + 1,
-      y: g.miniTop + MINI_THUMB_PAD_TOP + 1,
+      x: MINI_INSET + MINI_THUMB_PAD_LEFT,
+      y: g.miniTop + MINI_THUMB_PAD_TOP,
       width: MINI_THUMB_SIZE,
       height: MINI_THUMB_SIZE,
       cornerRadius: 13,

@@ -51,13 +51,26 @@ export function MemoryDetailScreen(props: {
             size={156}
             cornerRadius={20}
           />
-          <View layout={{ alignItems: "center", gap: 4 }}>
-            <Text fontSize={20} fontWeight="bold" color={theme.foreground} textAlign="center">
-              {memory.recognizedTitle}
-            </Text>
-            <Text fontSize={14} color={theme.muted} textAlign="center">
-              {memory.recognizedArtist}
-            </Text>
+          <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <View layout={{ flex: 1, alignItems: "center", gap: 4 }}>
+              <Text fontSize={20} fontWeight="bold" color={theme.foreground} textAlign="center">
+                {memory.recognizedTitle}
+              </Text>
+              <Text fontSize={14} color={theme.muted} textAlign="center">
+                {memory.recognizedArtist}
+              </Text>
+            </View>
+            <M3Button
+              variant="iconTonal"
+              icon="search"
+              contentDescription="Search for this song"
+              onPress={() => {
+                triggerHaptic("selection");
+                props.navigation.navigate("Search", {
+                  initialQuery: `${memory.recognizedTitle} ${memory.recognizedArtist}`.trim(),
+                });
+              }}
+            />
           </View>
 
           {memory.placeLabel ? (

@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/recognize_root"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/bg_recognize_notification"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingLeft="16dp"
+    android:paddingTop="14dp"
+    android:paddingRight="8dp"
+    android:paddingBottom="14dp">
+
+  <ImageView
+      android:layout_width="24dp"
+      android:layout_height="24dp"
+      android:contentDescription="@null"
+      android:src="@drawable/ic_recognize_tile"
+      android:tint="#FFFFFFFF" />
+
+  <LinearLayout
+      android:layout_width="0dp"
+      android:layout_height="wrap_content"
+      android:layout_marginLeft="12dp"
+      android:layout_weight="1"
+      android:orientation="vertical">
+
+    <TextView
+        android:id="@+id/recognize_title"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:text="Listening for music"
+        android:textColor="#FFFFFFFF"
+        android:textSize="15sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/recognize_status"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:ellipsize="end"
+        android:maxLines="2"
+        android:text="Tap Pause or Turn off"
+        android:textColor="#B3FFFFFF"
+        android:textSize="12sp" />
+  </LinearLayout>
+
+  <TextView
+      android:id="@+id/recognize_pause"
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:background="?android:attr/selectableItemBackgroundBorderless"
+      android:clickable="true"
+      android:focusable="true"
+      android:paddingLeft="12dp"
+      android:paddingTop="10dp"
+      android:paddingRight="12dp"
+      android:paddingBottom="10dp"
+      android:text="Pause"
+      android:textColor="#FFFFFFFF"
+      android:textSize="13sp"
+      android:textStyle="bold" />
+
+  <TextView
+      android:id="@+id/recognize_stop"
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:background="?android:attr/selectableItemBackgroundBorderless"
+      android:clickable="true"
+      android:focusable="true"
+      android:paddingLeft="12dp"
+      android:paddingTop="10dp"
+      android:paddingRight="12dp"
+      android:paddingBottom="10dp"
+      android:text="Turn off"
+      android:textColor="#FFFF6B6B"
+      android:textSize="13sp"
+      android:textStyle="bold" />
+</LinearLayout>

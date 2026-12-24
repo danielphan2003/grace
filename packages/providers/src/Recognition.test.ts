@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
+import * as NodeCrypto from "node:crypto";
 import {
   AcoustIdProvider,
+  AcrCloudProvider,
   AuddProvider,
   ProviderRegistry,
   RecognitionService,
@@ -16,13 +18,14 @@ const chain = (...providers: MusicProvider[]) =>
 
 test("optional providers are disabled without credentials and filtered by environment", async () => {
   const providers = [
+    new AcrCloudProvider(),
     new AuddProvider("  "),
     new AcoustIdProvider("", async () => {
       throw new Error("unexpected tool");
     }),
   ];
   const service = chain(...providers);
-  expect(service.status().map((p) => p.state)).toEqual(["disabled", "disabled"]);
+  expect(service.status().map((p) => p.state)).toEqual(["disabled", "disabled", "disabled"]);
   expect(service.available).toBe(false);
   expect(new ProviderRegistry("web", providers).active).toHaveLength(0);
   await expect(service.identify(clip, mime)).rejects.toThrow("unavailable");
@@ -88,6 +91,65 @@ test("a Shazam miss falls through to AudD multipart upload", async () => {
     title: "Song",
     album: "Live",
     providerId: "audd",
+  });
+});
+
+test("a Shazam miss falls through to ACRCloud humming with a signed upload", async () => {
+  const timestamp = 1_700_000_000;
+  const service = chain(
+    new ShazamProvider(async () => ({ matches: [] })),
+    new AcrCloudProvider(
+      "identify.example.com",
+      "access-key",
+      "access-secret",
+      (url, init) => {
+        expect(url).toBe("https://identify.example.com/v1/identify");
+        expect(init.method).toBe("POST");
+        expect(init.redirect).toBe("error");
+        const form = init.body as FormData;
+        expect(form.get("access_key")).toBe("access-key");
+        expect(form.get("data_type")).toBe("audio");
+        expect(form.get("signature_version")).toBe("1");
+        expect(form.get("timestamp")).toBe(String(timestamp));
+        expect(form.get("sample_bytes")).toBe(String(clip.length));
+        const expectedSignature = NodeCrypto.createHmac("sha1", "access-secret")
+          .update(
+            ["POST", "/v1/identify", "access-key", "audio", "1", String(timestamp)].join("\n"),
+          )
+          .digest("base64");
+        expect(form.get("signature")).toBe(expectedSignature);
+        const sample = form.get("sample") as File;
+        expect(sample.type).toBe(mime);
+        expect(sample.size).toBe(clip.length);
+        return Promise.resolve(
+          Response.json({
+            status: { code: 0, msg: "Success", version: "1.0" },
+            metadata: {
+              humming: [
+                {
+                  title: "As Long As You Love Me",
+                  artists: [{ name: "Backstreet Boys" }],
+                  album: { name: "Beautiful" },
+                  external_ids: { isrc: "USJAY9700001" },
+                  acrid: "2167d4c8d51d2944881be2fc128372f6",
+                  score: "0.88",
+                },
+              ],
+            },
+          }),
+        );
+      },
+      () => timestamp * 1000,
+    ),
+  );
+  expect(await service.identify(clip, mime)).toEqual({
+    title: "As Long As You Love Me",
+    artist: "Backstreet Boys",
+    album: "Beautiful",
+    isrc: "USJAY9700001",
+    confidence: 0.88,
+    externalId: "2167d4c8d51d2944881be2fc128372f6",
+    providerId: "acrcloud",
   });
 });
 

@@ -42,8 +42,22 @@ export const identify = Effect.fn("Recognition.identify")(function* (
   });
   if (!song) return IdentifySongResponse.make({ song: null });
   const track = Option.getOrUndefined(yield* store.matchSong(song.artist, song.title));
-  const memory = input.saveMemory
-    ? MusicMemory.make({
+  let memory: MusicMemory | undefined;
+  if (input.saveMemory) {
+    const existing = yield* store
+      .listMemories(userId)
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<MusicMemory>));
+    const duplicate = existing.find(
+      (item) =>
+        item.source === "listen" &&
+        item.recognizedTitle.toLowerCase() === song.title.toLowerCase() &&
+        item.recognizedArtist.toLowerCase() === song.artist.toLowerCase() &&
+        Math.abs(heardAtMs - item.heardAtMs) <= 5 * 60_000,
+    );
+    if (duplicate) {
+      memory = duplicate;
+    } else {
+      memory = MusicMemory.make({
         id: MemoryId.make("mem_" + NodeCrypto.randomUUID()),
         userId,
         recognizedTitle: song.title,
@@ -51,8 +65,9 @@ export const identify = Effect.fn("Recognition.identify")(function* (
         heardAtMs,
         source: "listen",
         ...(track && { trackId: track.id }),
-      })
-    : undefined;
-  if (memory) yield* store.recordMemory(memory);
+      });
+      yield* store.recordMemory(memory);
+    }
+  }
   return IdentifySongResponse.make({ song, ...(track && { track }), ...(memory && { memory }) });
 });

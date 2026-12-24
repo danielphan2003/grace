@@ -6,6 +6,7 @@ import {
   ProviderRegistry,
   RemoteRecognitionProvider,
   ShazamProvider,
+  AcrCloudProvider,
   AuddProvider,
   AcoustIdProvider,
   RecognitionService,
@@ -119,9 +120,23 @@ const make = Effect.gen(function* () {
 
   const audd = yield* Config.Redacted("GRACE_AUDD_TOKEN").pipe(Config.option);
   const acoustId = yield* Config.Redacted("GRACE_ACOUSTID_TOKEN").pipe(Config.option);
+  const acrHost = yield* Config.String("GRACE_ACRCLOUD_HOST").pipe(Config.option);
+  const acrAccessKey = yield* Config.Redacted("GRACE_ACRCLOUD_ACCESS_KEY").pipe(Config.option);
+  const acrAccessSecret = yield* Config.Redacted("GRACE_ACRCLOUD_ACCESS_SECRET").pipe(
+    Config.option,
+  );
+  const acrCloud =
+    Option.isSome(acrHost) && Option.isSome(acrAccessKey) && Option.isSome(acrAccessSecret)
+      ? new AcrCloudProvider(
+          acrHost.value,
+          Redacted.value(acrAccessKey.value),
+          Redacted.value(acrAccessSecret.value),
+        )
+      : new AcrCloudProvider();
   const recognitionProviders = [
     ...(Option.isSome(acquisitionUrl) ? [new RemoteRecognitionProvider(acquisitionUrl.value)] : []),
     new ShazamProvider(),
+    acrCloud,
     new AuddProvider(Option.isSome(audd) ? Redacted.value(audd.value) : undefined),
     new AcoustIdProvider(Option.isSome(acoustId) ? Redacted.value(acoustId.value) : undefined),
   ];

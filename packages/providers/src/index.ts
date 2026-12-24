@@ -46,6 +46,7 @@ export interface SongRecognitionProvider extends MusicProvider {
 
 export {
   ShazamProvider,
+  AcrCloudProvider,
   AuddProvider,
   AcoustIdProvider,
   RemoteRecognitionProvider,

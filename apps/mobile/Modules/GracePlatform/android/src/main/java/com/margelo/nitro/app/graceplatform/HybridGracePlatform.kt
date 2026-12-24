@@ -711,10 +711,14 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   }
 
   override fun captureSong(): Promise<String> {
-    val activity = currentActivityRef?.get() ?: return Promise.resolved("")
-    val promise = Promise<String>()
-    activity.runOnUiThread { SongCapture.request(activity, promise) }
-    return promise
+    runCatching {
+      val ctx = context()
+      val launch = Intent()
+        .setClassName(ctx.packageName, "me.c137.grace.RecognizeTileActivity")
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+      ctx.startActivity(launch)
+    }
+    return Promise.resolved("")
   }
 
   override fun pickLocalAudioFolder(): Promise<String> {

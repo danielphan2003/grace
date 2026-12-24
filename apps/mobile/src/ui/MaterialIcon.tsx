@@ -61,6 +61,7 @@ const MATERIAL_ICONS = {
   forward_10: "\ue056",
   graphic_eq: "\ue1b8",
   headphones: "\uf01f",
+  hearing: "\ue023",
   key: "\ue73c",
   keyboard_arrow_down: "\ue313",
   keyboard_arrow_up: "\ue316",

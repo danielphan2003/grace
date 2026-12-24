@@ -55,6 +55,39 @@ function formatSourceLabel(source: MetadataCandidateSource): string {
   }
 }
 
+function artworkSizeFromUrl(url: string): number | null {
+  const match = /(?:^|[^\d])(\d{2,5})x(\d{2,5})(?:[^\d]|$)/iu.exec(url);
+  if (!match) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  return Math.min(width, height);
+}
+
+function describeCoverArt(candidate: MetadataCandidate): {
+  readonly label: string;
+  readonly tone: "high" | "warn";
+} {
+  if (!candidate.artworkUrl) {
+    return { label: "No cover art", tone: "warn" };
+  }
+  const pixels =
+    artworkSizeFromUrl(candidate.artworkUrl) ??
+    (candidate.source === "itunes" ? 1200 : candidate.source === "deezer" ? 1000 : null);
+  if (pixels === null) {
+    return { label: "Cover art included", tone: "high" };
+  }
+  if (pixels >= 1000) {
+    return { label: `High-res cover (${pixels}px)`, tone: "high" };
+  }
+  if (pixels >= 500) {
+    return { label: `Standard cover (${pixels}px)`, tone: "high" };
+  }
+  return { label: `Low-res cover (${pixels}px)`, tone: "warn" };
+}
+
 export function RefetchMetadataModal({ track, close }: { track: Track; close: () => void }) {
   const [query, setQuery] = useState(() => `${track.artist} ${track.title}`.trim());
   const [response, setResponse] = useState<TrackMetadataCandidatesResponse | null>(null);
@@ -121,6 +154,7 @@ export function RefetchMetadataModal({ track, close }: { track: Track; close: ()
 
   const candidates = response?.candidates ?? [];
   const bestCandidate = candidates[0] ?? null;
+  const currentHasCover = response ? Boolean(response.current.coverHash) : Boolean(track.coverHash);
 
   return (
     <div className="metadata-modal">
@@ -134,6 +168,9 @@ export function RefetchMetadataModal({ track, close }: { track: Track; close: ()
             {response?.current.isCompilation && (
               <span className="metadata-badge compilation">Compilation</span>
             )}
+            <span className={`metadata-badge ${currentHasCover ? "cover-high" : "cover-warn"}`}>
+              {currentHasCover ? "Cover art on file" : "No cover art (generated placeholder)"}
+            </span>
           </small>
         </span>
       </div>
@@ -203,6 +240,7 @@ export function RefetchMetadataModal({ track, close }: { track: Track; close: ()
             ]
               .filter(Boolean)
               .join(" · ");
+            const coverInfo = describeCoverArt(candidate);
             return (
               <button
                 key={candidate.id}
@@ -227,6 +265,9 @@ export function RefetchMetadataModal({ track, close }: { track: Track; close: ()
                     </span>
                     <span className="metadata-badge source">
                       {formatSourceLabel(candidate.source)}
+                    </span>
+                    <span className={`metadata-badge cover-${coverInfo.tone}`}>
+                      {coverInfo.label}
                     </span>
                     {candidate.title.toLowerCase() !== track.title.toLowerCase() && (
                       <span className="metadata-title-diff truncate">{candidate.title}</span>

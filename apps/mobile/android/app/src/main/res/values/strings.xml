@@ -1,3 +1,15 @@
 <resources>
   <string name="recognize_tile">Recognize song</string>
+  <string name="recognize_tile_subtitle_listening">Listening</string>
+  <string name="recognize_tile_subtitle_paused">Paused</string>
+  <string name="recognize_notification_title_listening">Listening for music</string>
+  <string name="recognize_notification_title_paused">Recognition paused</string>
+  <string name="recognize_notification_text_listening">Grace is listening continuously. Tap Pause or Turn off.</string>
+  <string name="recognize_notification_text_paused">Tap Resume to continue listening.</string>
+  <string name="recognize_action_pause">Pause</string>
+  <string name="recognize_action_resume">Resume</string>
+  <string name="recognize_action_turn_off">Turn off</string>
+  <string name="recognize_result_saved">Saved to Memories</string>
+  <string name="recognize_error_pair_first">Open Grace to pair a server first</string>
+  <string name="recognize_error_network">Could not reach Grace. Still listening.</string>
 </resources>

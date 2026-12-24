@@ -46,6 +46,40 @@ function formatSourceLabel(source: MetadataCandidateSource): string {
   }
 }
 
+function artworkSizeFromUrl(url: string): number | null {
+  const match = /(?:^|[^\d])(\d{2,5})x(\d{2,5})(?:[^\d]|$)/iu.exec(url);
+  if (!match) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  return Math.min(width, height);
+}
+
+function describeCoverArt(candidate: MetadataCandidate): {
+  readonly label: string;
+  readonly missing: boolean;
+  readonly low: boolean;
+} {
+  if (!candidate.artworkUrl) {
+    return { label: "No cover art", missing: true, low: false };
+  }
+  const pixels =
+    artworkSizeFromUrl(candidate.artworkUrl) ??
+    (candidate.source === "itunes" ? 1200 : candidate.source === "deezer" ? 1000 : null);
+  if (pixels === null) {
+    return { label: "Cover art included", missing: false, low: false };
+  }
+  if (pixels >= 1000) {
+    return { label: `High-res cover (${pixels}px)`, missing: false, low: false };
+  }
+  if (pixels >= 500) {
+    return { label: `Standard cover (${pixels}px)`, missing: false, low: false };
+  }
+  return { label: `Low-res cover (${pixels}px)`, missing: false, low: true };
+}
+
 export function RefetchMetadataSheet(props: {
   readonly navigation: RootNavigationProp;
   readonly trackId: string;
@@ -139,6 +173,9 @@ export function RefetchMetadataSheet(props: {
   const candidates = response?.candidates ?? [];
   const bestCandidate = candidates[0] ?? null;
   const authHeader = track ? store.getAuthHeaderForTrack(track) : null;
+  const currentHasCover = response
+    ? Boolean(response.current.coverHash)
+    : Boolean(track?.coverHash);
 
   return (
     <ScrollPage
@@ -188,6 +225,21 @@ export function RefetchMetadataSheet(props: {
                   </Text>
                 </View>
               ) : null}
+            </View>
+            <View layout={{ flexDirection: "row", alignItems: "center", gap: 6, marginTop: 2 }}>
+              <MaterialIcon
+                name={currentHasCover ? "check" : "error_outline"}
+                size={14}
+                color={currentHasCover ? theme.primary : theme.onErrorContainer}
+              />
+              <Text
+                fontSize={12}
+                fontWeight="medium"
+                color={currentHasCover ? theme.primary : theme.onErrorContainer}
+                numberOfLines={1}
+              >
+                {currentHasCover ? "Cover art on file" : "No cover art (generated placeholder)"}
+              </Text>
             </View>
           </View>
         </View>
@@ -282,6 +334,7 @@ export function RefetchMetadataSheet(props: {
                   formatReleaseType(candidate.releaseType),
                   formatSourceLabel(candidate.source),
                 ].join(" · ");
+                const coverInfo = describeCoverArt(candidate);
 
                 return (
                   <Pressable
@@ -296,15 +349,29 @@ export function RefetchMetadataSheet(props: {
                       gap: 12,
                     }}
                   >
-                    <RemoteImage
-                      url={coverUrl}
-                      authHeader={authHeader}
-                      album={candidate.album}
-                      artist={candidate.artist}
-                      title={candidate.title}
-                      size={48}
-                      cornerRadius={10}
-                    />
+                    {candidate.artworkUrl ? (
+                      <RemoteImage
+                        url={coverUrl}
+                        authHeader={authHeader}
+                        album={candidate.album}
+                        artist={candidate.artist}
+                        title={candidate.title}
+                        size={64}
+                        cornerRadius={12}
+                      />
+                    ) : (
+                      <View
+                        layout={{
+                          width: 64,
+                          height: 64,
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                        style={{ background: theme.surfaceContainerHigh, cornerRadius: 12 }}
+                      >
+                        <MaterialIcon name="music_note" size={24} color={theme.muted} />
+                      </View>
+                    )}
                     <View layout={{ flex: 1, gap: 2 }}>
                       <Text
                         fontSize={15}
@@ -317,7 +384,14 @@ export function RefetchMetadataSheet(props: {
                       <Text fontSize={13} color={theme.muted} numberOfLines={1}>
                         {subtitleParts.join(" · ")}
                       </Text>
-                      <View layout={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <View
+                        layout={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 6,
+                          flexWrap: "wrap",
+                        }}
+                      >
                         <View
                           layout={{ paddingHorizontal: 7, paddingVertical: 2 }}
                           style={{ background: theme.secondaryContainer, cornerRadius: 999 }}
@@ -330,17 +404,39 @@ export function RefetchMetadataSheet(props: {
                             {badgeText}
                           </Text>
                         </View>
-                        {candidate.title.toLowerCase() !== track.title.toLowerCase() ? (
+                        <View
+                          layout={{ paddingHorizontal: 7, paddingVertical: 2 }}
+                          style={{
+                            background:
+                              coverInfo.missing || coverInfo.low
+                                ? theme.errorContainer
+                                : theme.primaryContainer,
+                            cornerRadius: 999,
+                          }}
+                        >
                           <Text
                             fontSize={11}
-                            color={theme.muted}
-                            numberOfLines={1}
-                            layout={{ flexShrink: 1 }}
+                            fontWeight="medium"
+                            color={
+                              coverInfo.missing || coverInfo.low
+                                ? theme.onErrorContainer
+                                : theme.onPrimaryContainer
+                            }
                           >
-                            {candidate.title}
+                            {coverInfo.label}
                           </Text>
-                        ) : null}
+                        </View>
                       </View>
+                      {candidate.title.toLowerCase() !== track.title.toLowerCase() ? (
+                        <Text
+                          fontSize={11}
+                          color={theme.muted}
+                          numberOfLines={1}
+                          layout={{ flexShrink: 1 }}
+                        >
+                          {candidate.title}
+                        </Text>
+                      ) : null}
                     </View>
                     {isApplying ? (
                       <M3LoadingIndicator size={20} contentDescription="Applying metadata" />

@@ -2990,6 +2990,14 @@ svg {
   background: color-mix(in srgb, #f5a524 22%, transparent);
   color: var(--ink);
 }
+.metadata-badge.cover-high {
+  background: color-mix(in srgb, #22c55e 22%, transparent);
+  color: var(--ink);
+}
+.metadata-badge.cover-warn {
+  background: color-mix(in srgb, #ef4444 20%, transparent);
+  color: var(--ink);
+}
 .metadata-title-diff {
   font-size: 0.74rem;
   color: var(--quiet);

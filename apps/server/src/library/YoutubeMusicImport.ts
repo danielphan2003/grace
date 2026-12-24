@@ -70,6 +70,7 @@ export function parseTakeout(
 ): YoutubeMusicExport {
   const playlists: YoutubeMusicExport["playlists"][number][] = [];
   const likes: YoutubeMusicTrack[] = [];
+  let hasLikedPlaylist = false;
   const songs: YoutubeMusicTrack[] = [];
   const byId = new Map<string, YoutubeMusicTrack>();
   for (const file of files) {
@@ -121,6 +122,7 @@ export function parseTakeout(
       /^(?:VL)?(?:LM|LL)$/u.test(externalId) ||
       /^liked (?:music|videos|songs)(?:-videos)?$/iu.test(name)
     ) {
+      hasLikedPlaylist = true;
       for (const track of tracks) likes.push(track);
     } else {
       playlists.push({
@@ -143,29 +145,15 @@ export function parseTakeout(
       ...(song.album && { album: song.album }),
     };
   };
-  const enrichedPlaylists = playlists.map((playlist) => {
-    const entry: {
-      externalId?: string;
-      name: string;
-      description?: string;
-      createdAtMs?: number;
-      orderIndex: number;
-      tracks: ReadonlyArray<YoutubeMusicTrack>;
-    } = {
-      name: playlist.name,
-      orderIndex: playlist.orderIndex,
-      tracks: playlist.tracks.map(enrich),
-    };
-    if (playlist.externalId !== undefined) entry.externalId = playlist.externalId;
-    if (playlist.description !== undefined) entry.description = playlist.description;
-    if (playlist.createdAtMs !== undefined) entry.createdAtMs = playlist.createdAtMs;
-    return entry;
-  });
+  const enrichedPlaylists = [];
+  for (const playlist of playlists) {
+    enrichedPlaylists.push({ ...playlist, tracks: playlist.tracks.map(enrich) });
+  }
   return {
     schemaVersion: 1,
     source: "ytmusic-takeout",
     exportedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
-    likedTracks: chronological(likes.length ? likes : songs, -1).map(enrich),
+    likedTracks: chronological(hasLikedPlaylist ? likes : songs, -1).map(enrich),
     playlists: enrichedPlaylists,
   };
 }
@@ -250,6 +238,8 @@ export function planImport(
     track.videoId
       ? `v:${track.videoId}`
       : `m:${normalize(track.artists.join(", "))}\0${normalize(track.title)}\0${normalize(track.album ?? "")}`;
+  const names = new Set<string>();
+  const byName = new Map(playlists.map((p, i) => [SearchText.foldSearchText(p.name), i]));
   const resolve = (rows: readonly YoutubeMusicTrack[]) => {
     const matches = [];
     for (const track of ordered(rows)) {
@@ -279,47 +269,49 @@ export function planImport(
     let id = root;
     for (let n = 2; keys.has(id); n++) id = root + "#" + n;
     keys.add(id);
+    // Assign names before filtering so a partial selection targets the same lists as preview.
+    let name = source.name;
+    for (let n = 2; names.has(SearchText.foldSearchText(name)); n++)
+      name = source.name + " (" + n + ")";
+    names.add(SearchText.foldSearchText(name));
     if (selected && !selected.has(id)) continue;
     const ids = resolve(source.tracks).map((m) => m.id);
-    const sameName = (name: string) =>
-      playlists.findIndex(
-        (p) => SearchText.foldSearchText(p.name) === SearchText.foldSearchText(name),
-      );
-    const index = sameName(source.name);
-    const collision = index !== -1;
-    let name = source.name;
-    const mode = options?.playlistCollisionMode;
+    let index = byName.get(SearchText.foldSearchText(name));
+    const collision = index !== undefined;
     if (options && ids.length) {
-      const target = playlists[index];
+      const mode = options.playlistCollisionMode;
       if (mode === "create_new") {
-        for (let n = 2; sameName(name) !== -1; n++) {
-          const prior = playlists[sameName(name)];
+        const baseName = name;
+        for (let n = 2; index !== undefined; n++) {
+          const prior = playlists[index];
           if (
             prior?.copyOf === id &&
             prior.trackIds.length === ids.length &&
             prior.trackIds.every((v, i) => v === ids[i])
           )
             break;
-          name = source.name + " (" + n + ")";
+          name = baseName + " (" + n + ")";
+          index = byName.get(SearchText.foldSearchText(name));
         }
-        if (sameName(name) === -1) playlists.push({ name, trackIds: ids, copyOf: id });
+      }
+      const target = index === undefined ? undefined : playlists[index];
+      const next = {
+        name,
+        trackIds: mode === "merge" ? [...new Set(ids)] : ids,
+        ...(mode === "create_new" && { copyOf: id }),
+        ...(source.description && { description: source.description }),
+        ...(source.createdAtMs !== undefined && { createdAtMs: source.createdAtMs }),
+      };
+      if (index === undefined) {
+        byName.set(SearchText.foldSearchText(name), playlists.length);
+        playlists.push(next);
+      } else if (mode === "replace") {
+        playlists[index] = next;
       } else if (target && mode === "merge") {
         const seen = new Set(target.trackIds);
-        const extra = ids.filter((v) => {
-          if (seen.has(v)) return false;
-          seen.add(v);
-          return true;
-        });
-        playlists[index] = { ...target, trackIds: [...target.trackIds, ...extra] };
-      } else {
-        const next = {
-          name,
-          trackIds: ids,
-          ...(source.description && { description: source.description }),
-          ...(source.createdAtMs !== undefined && { createdAtMs: source.createdAtMs }),
-        };
-        if (collision) playlists[index] = next;
-        else playlists.push(next);
+        const extra = next.trackIds.filter((v) => !seen.has(v));
+        if (extra.length)
+          playlists[index] = { ...target, trackIds: [...target.trackIds, ...extra] };
       }
     }
     sections.push({

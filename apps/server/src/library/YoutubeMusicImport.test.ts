@@ -74,6 +74,15 @@ describe("YouTube Music import", () => {
     expect(data.likedTracks).toEqual([
       { title: "Track, 1", album: "Album", artists: ["One", "Two"], orderIndex: 0 },
     ]);
+    expect(
+      parseTakeout(
+        [
+          { filename: "Liked Music.csv", content: header },
+          { filename: "Songs.csv", content: "Song Title,Artist Name 1\nSaved,Artist" },
+        ],
+        0,
+      ).likedTracks,
+    ).toEqual([]);
     expect(data.playlists[0]?.name).toBe("Road");
     expect(data.playlists[0]?.tracks.map((t) => t.videoId)).toEqual(["b", "a"]);
     expect(() => parseTakeout([{ filename: "x", content: 'Song Title\n"broken' }], 0)).toThrow();
@@ -173,6 +182,10 @@ describe("YouTube Music import", () => {
         expect(yield* store.listPlaylists(other.id)).toEqual([]);
         expect(yield* store.listFavorites(other.id)).toEqual([]);
 
+        const importedCursor = yield* store.getUserSyncCursor(user.id);
+        yield* store.importYoutubeMusic(user.id, data, options);
+        expect(yield* store.getUserSyncCursor(user.id)).toBe(importedCursor);
+
         const retry = (
           mode: YoutubeMusicCommit["playlistCollisionMode"],
           tracks: YoutubeMusicTrack[],
@@ -201,6 +214,35 @@ describe("YouTube Music import", () => {
         expect((yield* store.listPlaylists(user.id)).map((p) => [p.name, p.trackIds])).toEqual([
           ["Road", [TrackId.make("Second"), TrackId.make("Third"), TrackId.make("Second")]],
           ["Road (2)", [TrackId.make("First"), TrackId.make("Third")]],
+        ]);
+        const files = [
+          { filename: "Songs.csv", content: "Song Title,Artist Name 1\nSecond,Lea\nFirst,Lea" },
+        ] as const;
+        const csvOptions = { ...options, payload: files, selectedPlaylists: [] };
+        yield* store.importYoutubeMusic(other.id, parseTakeout(files, 10000), csvOptions);
+        const initial = yield* store.listFavoriteEntries(other.id);
+        expect(initial.map((e) => e.createdAtMs)).toEqual([10000, 9000]);
+        yield* store.importYoutubeMusic(other.id, parseTakeout(files, 20000), csvOptions);
+        expect(yield* store.listFavoriteEntries(other.id)).toEqual(initial);
+
+        const sameNames = {
+          ...data,
+          playlists: [
+            { externalId: "A", name: "Home", orderIndex: 0, tracks: [one, one] },
+            { externalId: "B", name: "Home", orderIndex: 1, tracks: [two] },
+          ],
+        };
+        const separate = {
+          ...options,
+          payload: sameNames,
+          importLiked: false,
+          selectedPlaylists: ["A", "B"],
+        };
+        yield* store.importYoutubeMusic(other.id, sameNames, separate);
+        yield* store.importYoutubeMusic(other.id, sameNames, separate);
+        expect(yield* store.listPlaylists(other.id)).toEqual([
+          { name: "Home", trackIds: [TrackId.make("First")] },
+          { name: "Home (2)", trackIds: [TrackId.make("Second")] },
         ]);
       }).pipe(Effect.provide(testServicesLayer)),
   );

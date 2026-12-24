@@ -133,7 +133,8 @@ export function YoutubeMusicImportModal({
           {csv ? (
             <p>
               Choose playlist and library songs CSVs together. Takeout can omit titles, artists and
-              dates. The browser snippet keeps richer details and the original order.
+              dates. The browser snippet keeps richer details and the original order. Without a
+              Liked Music playlist, Grace uses library songs as the favorites selection.
             </p>
           ) : (
             <>

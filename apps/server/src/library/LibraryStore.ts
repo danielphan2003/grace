@@ -2479,6 +2479,24 @@ const make = Effect.gen(function* () {
       if (!options) return { report };
       let snapshot;
       if (favorites.size) {
+        const rows = yield* writer<{ track_id: string; created_at_ms: number }>`
+          SELECT track_id, created_at_ms FROM favorite_tracks WHERE user_id = ${userId}
+        `;
+        const current = new Map(rows.map((row) => [row.track_id, row.created_at_ms]));
+        // Undated CSV rows use the upload time as their base. A retry must not redate them.
+        const undated =
+          Array.isArray(options.payload) &&
+          data.likedTracks.every((t) => t.addedAtMs === undefined);
+        let previous = Infinity;
+        const unchanged = [...favorites].every(([id, timestamp]) => {
+          const existingTime = current.get(id);
+          if (existingTime === undefined || existingTime >= previous) return false;
+          previous = existingTime;
+          return undated || existingTime === timestamp;
+        });
+        if (unchanged) favorites.clear();
+      }
+      if (favorites.size) {
         const entries = Array.from(favorites, ([track_id, created_at_ms]) => ({
           user_id: userId,
           track_id,

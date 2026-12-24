@@ -7,6 +7,10 @@ import {
   formatBytes,
   formatLyricsOffsetMs,
   generateWaveformBars,
+  GraceApiClient,
+  parseApplyTrackMetadataResponse,
+  parseMetadataCandidate,
+  parseTrackMetadataCandidatesResponse,
   planLookaheadPrefetch,
   readStoredShuffleConfig,
   resolveEffectiveArtworkStyle,
@@ -244,5 +248,99 @@ describe("@grace/client-runtime", () => {
       nowMs,
     });
     expect(ordered[0]?.id).toBe(tFav.id);
+  });
+
+  it("parses and requests track metadata candidates and apply responses", async () => {
+    const candidatePayload = {
+      id: "itunes:123",
+      source: "itunes",
+      title: "Midnight City",
+      artist: "M83",
+      album: "Hurry Up, We're Dreaming",
+      albumArtist: "M83",
+      releaseYear: 2011,
+      trackNumber: 2,
+      discNumber: 1,
+      durationMs: 243_000,
+      releaseType: "album",
+      isCompilation: false,
+      isDeluxe: false,
+      artworkUrl: "https://is1-ssl.mzstatic.com/image/thumb/x/1200x1200bb.jpg",
+      artworkThumbUrl: "https://is1-ssl.mzstatic.com/image/thumb/x/200x200bb.jpg",
+      score: 94.5,
+    };
+    const parsedCandidate = parseMetadataCandidate(candidatePayload);
+    expect(parsedCandidate.album).toBe("Hurry Up, We're Dreaming");
+
+    const candidatesPayload = {
+      trackId: "trk_meta_1",
+      query: "M83 Midnight City",
+      current: {
+        title: "Midnight City",
+        artist: "M83",
+        album: "Now That's What I Call Music! 41",
+        isCompilation: true,
+        compilationReason: "compilation-title-tier1",
+      },
+      candidates: [candidatePayload],
+    };
+    const parsedCandidates = parseTrackMetadataCandidatesResponse(candidatesPayload);
+    expect(parsedCandidates.current.isCompilation).toBe(true);
+    expect(parsedCandidates.candidates).toHaveLength(1);
+
+    const updatedTrack = makeTrack("trk_meta_1", 12_345_678);
+    const applyPayload = {
+      track: {
+        ...updatedTrack,
+        title: "Midnight City",
+        artist: "M83",
+        album: "Hurry Up, We're Dreaming",
+      },
+      cursor: 12,
+      retaggedOnDisk: true,
+      formatStatus: "retagged",
+      metadataVerifiedAt: 1_796_880_123_000,
+      metadataSource: "manual:itunes",
+    };
+    const parsedApply = parseApplyTrackMetadataResponse(applyPayload);
+    expect(parsedApply.retaggedOnDisk).toBe(true);
+    expect(parsedApply.formatStatus).toBe("retagged");
+
+    const requests: Array<{ url: string; method: string | undefined; body: unknown }> = [];
+    const api = new GraceApiClient({
+      getConnection: () => ({ serverUrl: "https://music.example.test", token: "tok_test" }),
+      fetch: async (url, init) => {
+        requests.push({ url, method: init?.method, body: init?.body });
+        if (url.endsWith("/metadata/candidates")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => candidatesPayload,
+            text: async () => JSON.stringify(candidatesPayload),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => applyPayload,
+          text: async () => JSON.stringify(applyPayload),
+        };
+      },
+    });
+
+    const fetched = await api.fetchTrackMetadataCandidates("trk_meta_1", { query: "M83 Midnight" });
+    expect(fetched.candidates[0]?.id).toBe("itunes:123");
+
+    const applied = await api.applyTrackMetadata("trk_meta_1", {
+      title: "Midnight City",
+      artist: "M83",
+      album: "Hurry Up, We're Dreaming",
+      source: "manual:itunes",
+    });
+    expect(applied.track.album).toBe("Hurry Up, We're Dreaming");
+    expect(requests.map((r) => r.url)).toEqual([
+      "https://music.example.test/api/tracks/trk_meta_1/metadata/candidates",
+      "https://music.example.test/api/tracks/trk_meta_1/metadata/apply",
+    ]);
   });
 });

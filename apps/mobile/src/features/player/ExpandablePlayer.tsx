@@ -148,6 +148,7 @@ interface ExpandablePlayerProps {
   readonly onOpenPlaybackSettings: () => void;
   readonly onOpenSaveMemory: (trackId: string) => void;
   readonly onOpenAudioSource: (trackId: string) => void;
+  readonly onOpenRefetchMetadata: (trackId: string) => void;
 }
 
 interface PlayerGeometry {
@@ -2169,12 +2170,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     isLocal: isLocalTrack,
     canRadio: state.effectiveCapabilities.sonicRadio,
     canMemory: state.connected,
+    canRefetchMetadata: !isLocalTrack && state.connected,
   });
 
   const handleTrackMenuSelect = (actionId: string) => {
     if (actionId === "favorite") void store.toggleFavorite(track.id);
     else if (actionId === "pin") void store.togglePinTrack(track);
     else if (actionId === "audio_source") openAudioSource();
+    else if (actionId === "refetch_metadata") props.onOpenRefetchMetadata(track.id);
     else if (actionId === "radio") void store.startSonicRadio(track);
     else if (actionId === "memory") props.onOpenSaveMemory(track.id);
     else if (actionId === "album") {

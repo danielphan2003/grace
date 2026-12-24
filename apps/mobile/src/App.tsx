@@ -17,6 +17,7 @@ import { ListeningStatsSheet } from "./features/settings/ListeningStatsSheet.tsx
 import { OfflinePolicySheet } from "./features/settings/OfflinePolicySheet.tsx";
 import { PairDeviceSheet } from "./features/settings/PairDeviceSheet.tsx";
 import { PlaybackSheet } from "./features/settings/PlaybackSheet.tsx";
+import { RefetchMetadataSheet } from "./features/settings/RefetchMetadataSheet.tsx";
 import { SaveMemorySheet } from "./features/settings/SaveMemorySheet.tsx";
 import { SettingsScreen } from "./features/settings/SettingsScreen.tsx";
 import {
@@ -67,6 +68,7 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
   const playbackDetent = sheetDetentFor(740, windowSize.height, 0.9);
   const memoryDetent = sheetDetentFor(470, windowSize.height, 0.84);
   const audioSourceDetent = sheetDetentFor(560, windowSize.height, 0.86);
+  const refetchMetadataDetent = sheetDetentFor(640, windowSize.height, 0.9);
 
   return (
     <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
@@ -234,6 +236,20 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
                 <AudioSourceSheet navigation={navigation} trackId={route.params.trackId} />
               )}
             </RootStack.Screen>
+
+            <RootStack.Screen
+              name="RefetchMetadata"
+              options={{
+                presentation: "formSheet",
+                sheetDetents: [refetchMetadataDetent, 1],
+                headerShown: false,
+                title: "Refetch song info",
+              }}
+            >
+              {({ navigation, route }) => (
+                <RefetchMetadataSheet navigation={navigation} trackId={route.params.trackId} />
+              )}
+            </RootStack.Screen>
           </RootStack.Navigator>
         </NavigationContainer>
       </View>
@@ -255,6 +271,9 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
         }}
         onOpenAudioSource={(trackId) => {
           navigateTo("AudioSource", { trackId });
+        }}
+        onOpenRefetchMetadata={(trackId) => {
+          navigateTo("RefetchMetadata", { trackId });
         }}
       />
     </View>

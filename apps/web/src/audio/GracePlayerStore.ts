@@ -106,6 +106,8 @@ export {
   type ServerProbeResult,
 };
 import type {
+  ApplyTrackMetadataRequest,
+  ApplyTrackMetadataResponse,
   CreateMusicMemoryInput,
   LibraryStats,
   ListeningHistoryEntry,
@@ -123,6 +125,8 @@ import type {
   SimilarTracksSource,
   Track,
   TrackId,
+  TrackMetadataCandidatesRequest,
+  TrackMetadataCandidatesResponse,
 } from "@grace/contracts";
 import {
   createPlaybackState,
@@ -3624,6 +3628,80 @@ export class GracePlayerStore {
       this.getEnvIdForCapability("acquisition") ??
       this.getPrimaryRemoteEnvId();
     return envId && getRemoteConnectionById(envId) !== null ? resolveEnvApiUrl(envId, path) : path;
+  }
+
+  getCandidateCoverUrl(trackId: TrackId, artworkUrl: string | undefined): string | undefined {
+    if (!artworkUrl) return undefined;
+    const origin = this.getTrackOrigin(trackId);
+    if (origin.environmentId === LOCAL_ENVIRONMENT_ID) return undefined;
+    const path = `/api/discovery/cover?url=${encodeURIComponent(artworkUrl)}`;
+    return getRemoteConnectionById(origin.environmentId) !== null
+      ? resolveEnvApiUrl(origin.environmentId, path)
+      : path;
+  }
+
+  async fetchTrackMetadataCandidates(
+    trackId: TrackId,
+    options?: TrackMetadataCandidatesRequest,
+    signal?: AbortSignal,
+  ): Promise<TrackMetadataCandidatesResponse> {
+    const origin = this.getTrackOrigin(trackId);
+    if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
+      throw new Error("Metadata refetch is only available for server library tracks.");
+    }
+    const session = this.sessions.get(origin.environmentId) ?? this.getPrimaryRemoteSession();
+    const api = session?.api ?? webApiClient;
+    return api.fetchTrackMetadataCandidates(origin.rawTrackId, options, signal);
+  }
+
+  async applyTrackMetadata(
+    trackId: TrackId,
+    input: ApplyTrackMetadataRequest,
+  ): Promise<ApplyTrackMetadataResponse> {
+    const origin = this.getTrackOrigin(trackId);
+    if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
+      throw new Error("Metadata refetch is only available for server library tracks.");
+    }
+    const session = this.sessions.get(origin.environmentId) ?? this.getPrimaryRemoteSession();
+    const api = session?.api ?? webApiClient;
+    const response = await api.applyTrackMetadata(origin.rawTrackId, input);
+    const updatedRaw = response.track;
+    const primaryEnvId = this.getPrimaryRemoteEnvId();
+    const scopedId = scopedTrackIdForEnvironment(origin.environmentId, updatedRaw.id, primaryEnvId);
+    const scopedTrack: Track =
+      scopedId === updatedRaw.id ? updatedRaw : { ...updatedRaw, id: scopedId };
+
+    if (session) {
+      await session.catalog.applyDelta([updatedRaw], [], response.cursor);
+      void this.refreshSessionLibrary(session);
+    }
+
+    const replaceTrack = (list: ReadonlyArray<Track>): ReadonlyArray<Track> => {
+      let changed = false;
+      const next = list.map((item) => {
+        if (item.id !== scopedTrack.id) return item;
+        changed = true;
+        return scopedTrack;
+      });
+      return changed ? next : list;
+    };
+
+    const nextQueue = replaceTrack(this.state.queue);
+    if (this.unshuffledQueue) {
+      this.unshuffledQueue = [...replaceTrack(this.unshuffledQueue)];
+    }
+    const nextCurrent =
+      this.state.currentTrack?.id === scopedTrack.id ? scopedTrack : this.state.currentTrack;
+
+    this.recomputeMergedState({
+      ...(nextQueue !== this.state.queue ? { queue: nextQueue } : {}),
+      ...(nextCurrent !== this.state.currentTrack ? { currentTrack: nextCurrent } : {}),
+      statusMessage: response.retaggedOnDisk
+        ? "Song info and audio tags updated."
+        : "Song info updated in library.",
+    });
+
+    return { ...response, track: scopedTrack };
   }
 
   private updateOnDemand(trackId: TrackId, patch: Partial<OnDemandEntry>): void {

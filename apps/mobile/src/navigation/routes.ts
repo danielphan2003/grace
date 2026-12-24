@@ -21,6 +21,7 @@ export type RootStackParamList = {
   PairDevice: { readonly envId?: string } | undefined;
   SaveMemory: { readonly trackId: string };
   AudioSource: { readonly trackId: string };
+  RefetchMetadata: { readonly trackId: string };
 };
 
 export type RootNavigationProp = StackNavigationProp<RootStackParamList>;

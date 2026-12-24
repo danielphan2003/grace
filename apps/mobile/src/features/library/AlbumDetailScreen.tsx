@@ -142,6 +142,9 @@ export function AlbumDetailScreen(props: {
                 props.navigation.navigate("ArtistDetail", { artist: track.artist })
               }
               onSaveMemory={() => props.navigation.navigate("SaveMemory", { trackId: track.id })}
+              onRefetchMetadata={() =>
+                props.navigation.navigate("RefetchMetadata", { trackId: track.id })
+              }
             />
           ))}
         </View>

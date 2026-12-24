@@ -15,13 +15,13 @@ export interface FlacCoverImage {
 
 export type FlacCoverEmbedStatus = "embedded" | "already_present" | "invalid";
 
-const normalizeCoverMime = (raw: string): string | null => {
+export const normalizeCoverMime = (raw: string): string | null => {
   const base = raw.split(";")[0]?.trim().toLowerCase() ?? "";
   if (base === "image/jpg") return "image/jpeg";
   return ALLOWED_COVER_MIMES.has(base) ? base : null;
 };
 
-const matchesImageMagic = (mimeType: string, data: Uint8Array): boolean => {
+export const matchesImageMagic = (mimeType: string, data: Uint8Array): boolean => {
   if (data.byteLength < 12) return false;
   if (mimeType === "image/jpeg") {
     return data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
@@ -106,7 +106,10 @@ const parseImageDimensions = (
   return { width: 0, height: 0 };
 };
 
-const buildPictureMetadataBlock = (image: FlacCoverImage): Uint8Array | null => {
+export const buildPictureMetadataBlock = (
+  image: FlacCoverImage,
+  isLast = true,
+): Uint8Array | null => {
   const mimeType = normalizeCoverMime(image.mimeType);
   if (mimeType === null) return null;
   if (image.data.byteLength === 0 || image.data.byteLength > MAX_COVER_IMAGE_BYTES) return null;
@@ -118,8 +121,8 @@ const buildPictureMetadataBlock = (image: FlacCoverImage): Uint8Array | null => 
   if (payloadLength > MAX_FLAC_METADATA_BLOCK_BYTES) return null;
 
   const block = Buffer.allocUnsafe(4 + payloadLength);
-  // Metadata block header: isLast=1 (0x80) | blockType=6 (PICTURE)
-  block[0] = 0x86;
+  // Metadata block header: isLast flag (0x80) | blockType=6 (PICTURE)
+  block[0] = (isLast ? 0x80 : 0x00) | 0x06;
   block[1] = (payloadLength >>> 16) & 0xff;
   block[2] = (payloadLength >>> 8) & 0xff;
   block[3] = payloadLength & 0xff;

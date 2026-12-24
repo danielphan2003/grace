@@ -131,6 +131,108 @@ export const SimilarTracksResponse = Schema.Struct({
 });
 export interface SimilarTracksResponse extends Schema.Schema.Type<typeof SimilarTracksResponse> {}
 
+export const MetadataReleaseType = Schema.Literals([
+  "album",
+  "ep",
+  "single",
+  "soundtrack",
+  "compilation",
+]);
+export type MetadataReleaseType = typeof MetadataReleaseType.Type;
+
+export const MetadataCandidateSource = Schema.Literals(["itunes", "deezer", "musicbrainz"]);
+export type MetadataCandidateSource = typeof MetadataCandidateSource.Type;
+
+export const MetadataCandidate = Schema.Struct({
+  id: Schema.NonEmptyString,
+  source: MetadataCandidateSource,
+  title: Schema.NonEmptyString,
+  artist: Schema.NonEmptyString,
+  album: Schema.NonEmptyString,
+  albumArtist: Schema.NonEmptyString,
+  releaseYear: Schema.optionalKey(Schema.Int),
+  trackNumber: Schema.optionalKey(Schema.Int),
+  discNumber: Schema.optionalKey(Schema.Int),
+  durationMs: Schema.optionalKey(Schema.Int),
+  releaseType: MetadataReleaseType,
+  isCompilation: Schema.Boolean,
+  isDeluxe: Schema.Boolean,
+  artworkUrl: Schema.optionalKey(Schema.NonEmptyString),
+  artworkThumbUrl: Schema.optionalKey(Schema.NonEmptyString),
+  score: Schema.Finite,
+});
+export interface MetadataCandidate extends Schema.Schema.Type<typeof MetadataCandidate> {}
+
+export const TrackMetadataCurrent = Schema.Struct({
+  title: Schema.NonEmptyString,
+  artist: Schema.NonEmptyString,
+  album: Schema.NonEmptyString,
+  trackNumber: Schema.optionalKey(Schema.Int),
+  discNumber: Schema.optionalKey(Schema.Int),
+  coverHash: Schema.optionalKey(Schema.NonEmptyString),
+  isCompilation: Schema.Boolean,
+  compilationReason: Schema.optionalKey(Schema.NonEmptyString),
+  metadataVerifiedAt: Schema.optionalKey(Schema.Int),
+  metadataSource: Schema.optionalKey(Schema.NonEmptyString),
+});
+export interface TrackMetadataCurrent extends Schema.Schema.Type<typeof TrackMetadataCurrent> {}
+
+export const TrackMetadataCandidatesRequest = Schema.Struct({
+  query: Schema.optionalKey(Schema.String),
+  title: Schema.optionalKey(Schema.String),
+  artist: Schema.optionalKey(Schema.String),
+  album: Schema.optionalKey(Schema.String),
+  limit: Schema.optionalKey(Schema.Int),
+});
+export interface TrackMetadataCandidatesRequest extends Schema.Schema.Type<
+  typeof TrackMetadataCandidatesRequest
+> {}
+
+export const TrackMetadataCandidatesResponse = Schema.Struct({
+  trackId: TrackId,
+  query: Schema.String,
+  current: TrackMetadataCurrent,
+  candidates: Schema.Array(MetadataCandidate),
+});
+export interface TrackMetadataCandidatesResponse extends Schema.Schema.Type<
+  typeof TrackMetadataCandidatesResponse
+> {}
+
+export const ApplyTrackMetadataRequest = Schema.Struct({
+  title: Schema.optionalKey(Schema.NonEmptyString),
+  artist: Schema.optionalKey(Schema.NonEmptyString),
+  album: Schema.NonEmptyString,
+  albumArtist: Schema.optionalKey(Schema.NonEmptyString),
+  releaseYear: Schema.optionalKey(Schema.Int),
+  trackNumber: Schema.optionalKey(Schema.Int),
+  discNumber: Schema.optionalKey(Schema.Int),
+  artworkUrl: Schema.optionalKey(Schema.NonEmptyString),
+  source: Schema.optionalKey(Schema.NonEmptyString),
+});
+export interface ApplyTrackMetadataRequest extends Schema.Schema.Type<
+  typeof ApplyTrackMetadataRequest
+> {}
+
+export const RetagFormatStatus = Schema.Literals([
+  "retagged",
+  "unsupported_format",
+  "virtual_track",
+  "importer_unavailable",
+]);
+export type RetagFormatStatus = typeof RetagFormatStatus.Type;
+
+export const ApplyTrackMetadataResponse = Schema.Struct({
+  track: Track,
+  cursor: SyncCursor,
+  retaggedOnDisk: Schema.Boolean,
+  formatStatus: RetagFormatStatus,
+  metadataVerifiedAt: Schema.optionalKey(Schema.Int),
+  metadataSource: Schema.NonEmptyString,
+});
+export interface ApplyTrackMetadataResponse extends Schema.Schema.Type<
+  typeof ApplyTrackMetadataResponse
+> {}
+
 export const UserRole = Schema.Literals(["admin", "member"]);
 export type UserRole = typeof UserRole.Type;
 
@@ -707,6 +809,17 @@ export const decodeMusicMemory = Schema.decodeUnknownEffect(MusicMemory);
 export const decodeCreateMusicMemoryInput = Schema.decodeUnknownEffect(CreateMusicMemoryInput);
 export const decodeMusicMemoriesResponse = Schema.decodeUnknownEffect(MusicMemoriesResponse);
 export const decodeSimilarTracksResponse = Schema.decodeUnknownEffect(SimilarTracksResponse);
+export const decodeTrackMetadataCandidatesRequest = Schema.decodeUnknownEffect(
+  TrackMetadataCandidatesRequest,
+);
+export const decodeTrackMetadataCandidatesResponse = Schema.decodeUnknownEffect(
+  TrackMetadataCandidatesResponse,
+);
+export const decodeApplyTrackMetadataRequest =
+  Schema.decodeUnknownEffect(ApplyTrackMetadataRequest);
+export const decodeApplyTrackMetadataResponse = Schema.decodeUnknownEffect(
+  ApplyTrackMetadataResponse,
+);
 export const decodePlaybackQueueState = Schema.decodeUnknownEffect(PlaybackQueueState);
 export const decodePlaybackQueueStatePatch = Schema.decodeUnknownEffect(PlaybackQueueStatePatch);
 export const decodeUpdatePlaybackQueueInput = Schema.decodeUnknownEffect(UpdatePlaybackQueueInput);

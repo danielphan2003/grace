@@ -469,6 +469,12 @@ export function SearchScreen(props: {
               trackId: track.id,
             });
           }}
+          onRefetchMetadata={() => {
+            dismissKeyboard();
+            props.navigation.navigate("RefetchMetadata", {
+              trackId: track.id,
+            });
+          }}
         />
       );
     },

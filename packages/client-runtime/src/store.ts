@@ -1,5 +1,7 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- shared Grace reactive client store managing multi-environment sync, playback, On Demand, lyrics, and offline pins.
 import type {
+  ApplyTrackMetadataRequest,
+  ApplyTrackMetadataResponse,
   EnvironmentCapabilities,
   EnvironmentFeatures,
   LibraryStats,
@@ -17,6 +19,8 @@ import type {
   ScanSummary,
   Track,
   TrackId,
+  TrackMetadataCandidatesRequest,
+  TrackMetadataCandidatesResponse,
 } from "@grace/contracts";
 import {
   applyTieredShuffle,
@@ -2137,6 +2141,98 @@ export class GraceClientStore {
   getAuthHeaderForTrack(track: Track): string | null {
     const api = this.getApiForTrack(track.id);
     return api?.getAuthHeader() ?? null;
+  }
+
+  getCandidateCoverUrlForTrack(trackId: TrackId, artworkUrl: string | undefined): string | null {
+    if (!artworkUrl) return null;
+    const api = this.getApiForTrack(trackId);
+    return api?.onDemandCoverUrl(artworkUrl) ?? null;
+  }
+
+  async fetchTrackMetadataCandidates(
+    trackId: TrackId,
+    options?: TrackMetadataCandidatesRequest,
+  ): Promise<TrackMetadataCandidatesResponse> {
+    const origin = this.getTrackOrigin(trackId);
+    if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
+      throw new Error("Metadata refetch is only available for server library tracks");
+    }
+    const session = this.remoteSessions.get(origin.environmentId);
+    if (!session) {
+      throw new Error("Server environment not found for this track");
+    }
+    return session.api.fetchTrackMetadataCandidates(origin.rawTrackId, options);
+  }
+
+  async applyTrackMetadata(
+    trackId: TrackId,
+    input: ApplyTrackMetadataRequest,
+  ): Promise<ApplyTrackMetadataResponse> {
+    const origin = this.getTrackOrigin(trackId);
+    if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
+      throw new Error("Metadata refetch is only available for server library tracks");
+    }
+    const session = this.remoteSessions.get(origin.environmentId);
+    if (!session) {
+      throw new Error("Server environment not found for this track");
+    }
+    const response = await session.api.applyTrackMetadata(origin.rawTrackId, input);
+    const updatedRaw = response.track;
+    const scopedId = scopedTrackIdForEnvironment(
+      origin.environmentId,
+      updatedRaw.id,
+      this.primaryRemoteEnvId,
+    );
+    const scopedTrack: Track =
+      scopedId === updatedRaw.id ? updatedRaw : { ...updatedRaw, id: scopedId };
+
+    const existingIdx = session.tracks.findIndex((t) => t.id === updatedRaw.id);
+    if (existingIdx >= 0) {
+      const nextTracks = [...session.tracks];
+      nextTracks[existingIdx] = updatedRaw;
+      nextTracks.sort((a, b) => a.title.localeCompare(b.title));
+      session.tracks = nextTracks;
+    } else {
+      session.tracks = [...session.tracks, updatedRaw].sort((a, b) =>
+        a.title.localeCompare(b.title),
+      );
+    }
+    if (response.cursor > session.syncCursor) {
+      session.syncCursor = response.cursor;
+    }
+    this.persistSessionCatalogAndCursor(origin.environmentId, session);
+
+    if (this.offline && this.state.pinnedTrackIds.has(scopedTrack.id) && this.offline.pinCover) {
+      const remoteCover = this.getRemoteCoverUrl(scopedTrack, 512);
+      if (remoteCover) {
+        await this.offline
+          .pinCover(scopedTrack.id, remoteCover, session.api.getAuthHeader() ?? "")
+          .catch(() => {});
+      }
+    }
+
+    const replaceTrack = (list: ReadonlyArray<Track>): ReadonlyArray<Track> => {
+      let changed = false;
+      const next = list.map((item) => {
+        if (item.id !== scopedTrack.id) return item;
+        changed = true;
+        return scopedTrack;
+      });
+      return changed ? next : list;
+    };
+
+    const nextQueue = replaceTrack(this.state.queue);
+    this.unshuffledQueue = replaceTrack(this.unshuffledQueue);
+    const nextCurrentTrack =
+      this.state.currentTrack?.id === scopedTrack.id ? scopedTrack : this.state.currentTrack;
+
+    this.emitMergedState({
+      ...(nextQueue !== this.state.queue ? { queue: nextQueue } : {}),
+      ...(nextCurrentTrack !== this.state.currentTrack ? { currentTrack: nextCurrentTrack } : {}),
+    });
+
+    void this.syncEnvironment(origin.environmentId);
+    return { ...response, track: scopedTrack };
   }
 
   getStreamUrlForTrack(track: Track): string | null {

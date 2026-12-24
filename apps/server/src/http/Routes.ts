@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
+  decodeApplyTrackMetadataRequest,
   decodeCreateMusicMemoryInput,
   decodeDeviceCodeApproveRequest,
   decodeDeviceCodePollRequest,
@@ -10,6 +11,7 @@ import {
   decodeMobileExchangeRequest,
   decodeMutationEnvelope,
   decodeRecordPlayInput,
+  decodeTrackMetadataCandidatesRequest,
   decodeUpdatePlaybackQueueInput,
   decodeUpdatePlaybackStateInput,
   DeviceCodeApproveResponse,
@@ -21,12 +23,14 @@ import {
   ListeningHistoryResponse,
   type ListeningStatsRange,
   MemoryId,
+  type MetadataCandidate,
   MobilePairResponse,
   MusicMemoriesResponse,
   MusicMemory,
   SimilarTracksResponse,
   Track,
   TrackId,
+  TrackMetadataCandidatesResponse,
   TrackSearchResponse,
   WsClientMessage,
   WsServerMessage,
@@ -48,6 +52,11 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import { renderCoverArtSvg } from "../../../../packages/client-runtime/src/coverArt.ts";
 import * as LosslessUpgrader from "../acquisition/LosslessUpgrader.ts";
 import * as LyricsEnricher from "../acquisition/LyricsEnricher.ts";
+import { detectCompilation } from "../acquisition/MetadataResolver.ts";
+import {
+  applyTrackMetadataToLibrary,
+  cleanupImportedTrackMetadata,
+} from "../acquisition/TrackMetadataService.ts";
 import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as AudioMuseClient from "../library/AudioMuseClient.ts";
@@ -633,6 +642,13 @@ const apiRoutes = Effect.gen(function* () {
     if (importedIndex === undefined) {
       return json({ error: "imported track was not indexed" }, 502);
     }
+    const cleaned = yield* cleanupImportedTrackMetadata(
+      { store, scanner, acquisitionBaseUrl, importBaseUrl },
+      importedIndex.id,
+    );
+    if (cleaned.cleaned && cleaned.cursor !== undefined) {
+      yield* hub.publishLibrary(cleaned.cursor);
+    }
     const upgradedTrack = yield* store.getTrack(importedIndex.id);
     if (Option.isNone(upgradedTrack)) {
       return json({ error: "imported track is unavailable" }, 502);
@@ -641,6 +657,7 @@ const apiRoutes = Effect.gen(function* () {
       ...(payload as Record<string, unknown>),
       indexedTracks: summary.indexedTracks,
       upgradedTrack: upgradedTrack.value,
+      metadataCleaned: cleaned.cleaned,
     });
   }).pipe(
     Effect.catchTags({
@@ -2023,6 +2040,156 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const trackMetadataCandidates = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
+    const params = yield* HttpRouter.params;
+    const rawId = params.id;
+    if (rawId === undefined || rawId.length === 0) {
+      return json({ error: "missing track id" }, 400);
+    }
+    const trackId = TrackId.make(rawId);
+    const trackOpt = yield* store.getTrack(trackId);
+    if (Option.isNone(trackOpt)) {
+      return json({ error: "track not found" }, 404);
+    }
+    const track = trackOpt.value;
+
+    const rawBody = yield* request.json.pipe(Effect.orElseSucceed(() => ({})));
+    const parsed = yield* decodeTrackMetadataCandidatesRequest(
+      typeof rawBody === "object" && rawBody !== null ? rawBody : {},
+    );
+
+    const verificationOpt = yield* store.getTrackMetadataVerification(trackId);
+    const verification = Option.getOrUndefined(verificationOpt);
+    const currentDetection = detectCompilation({
+      album: track.album,
+      artist: track.artist,
+    });
+
+    if (acquisitionBaseUrl === undefined) {
+      return json({ error: "acquisition unavailable" }, 503);
+    }
+
+    const queryTitle = parsed.title?.trim() || track.title;
+    const queryArtist = parsed.artist?.trim() || track.artist;
+    const queryAlbum = parsed.album?.trim() || track.album;
+    const customQuery = parsed.query?.trim() ?? "";
+
+    const upstream = yield* Effect.tryPromise({
+      try: () =>
+        fetch(new URL("/metadata/candidates", acquisitionBaseUrl), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            title: queryTitle,
+            artist: queryArtist,
+            album: queryAlbum,
+            durationMs: track.durationMs,
+            ...(customQuery.length > 0 ? { query: customQuery } : {}),
+            ...(parsed.limit !== undefined ? { limit: parsed.limit } : {}),
+          }),
+          redirect: "error",
+          signal: AbortSignal.timeout(15_000),
+        }),
+      catch: () => "acquisition_unreachable" as const,
+    }).pipe(Effect.option);
+    if (Option.isNone(upstream)) {
+      return json({ error: "acquisition unavailable" }, 503);
+    }
+    const payload = yield* Effect.tryPromise({
+      try: () =>
+        upstream.value.json() as Promise<{
+          query?: unknown;
+          candidates?: ReadonlyArray<MetadataCandidate>;
+          error?: unknown;
+        }>,
+      catch: () => "acquisition_invalid_response" as const,
+    }).pipe(Effect.option);
+    if (Option.isNone(payload)) {
+      return json({ error: "invalid provider response" }, 502);
+    }
+    if (!upstream.value.ok) {
+      return json(payload.value, upstream.value.status);
+    }
+
+    const effectiveQuery =
+      typeof payload.value.query === "string"
+        ? payload.value.query
+        : customQuery || `${queryArtist} ${queryTitle}`.trim();
+    const candidates = Array.isArray(payload.value.candidates) ? payload.value.candidates : [];
+
+    return yield* HttpConditional.jsonResponse(
+      request,
+      TrackMetadataCandidatesResponse.make({
+        trackId,
+        query: effectiveQuery,
+        current: {
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+          ...(track.trackNumber !== undefined ? { trackNumber: track.trackNumber } : {}),
+          ...(track.discNumber !== undefined ? { discNumber: track.discNumber } : {}),
+          ...(track.coverHash !== undefined ? { coverHash: track.coverHash } : {}),
+          isCompilation: currentDetection.isCompilation,
+          ...(currentDetection.reason !== null
+            ? { compilationReason: currentDetection.reason }
+            : {}),
+          ...(verification?.metadataVerifiedAt != null
+            ? { metadataVerifiedAt: verification.metadataVerifiedAt }
+            : {}),
+          ...(verification?.metadataSource != null && verification.metadataSource.length > 0
+            ? { metadataSource: verification.metadataSource }
+            : {}),
+        },
+        candidates,
+      }),
+    );
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      SchemaError: () => Effect.succeed(json({ error: "invalid metadata lookup payload" }, 400)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "library unavailable" }, 503)),
+    }),
+  );
+
+  const applyTrackMetadata = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
+    const params = yield* HttpRouter.params;
+    const rawId = params.id;
+    if (rawId === undefined || rawId.length === 0) {
+      return json({ error: "missing track id" }, 400);
+    }
+    const trackId = TrackId.make(rawId);
+    const rawBody = yield* request.json;
+    const parsed = yield* decodeApplyTrackMetadataRequest(rawBody);
+
+    const appliedOpt = yield* applyTrackMetadataToLibrary(
+      { store, scanner, acquisitionBaseUrl, importBaseUrl },
+      {
+        trackId,
+        input: parsed,
+        markVerified: true,
+        defaultSource: "manual",
+      },
+    );
+    if (Option.isNone(appliedOpt)) {
+      return json({ error: "track not found" }, 404);
+    }
+    yield* hub.publishLibrary(appliedOpt.value.cursor);
+    return yield* HttpConditional.jsonResponse(request, appliedOpt.value);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
+      SchemaError: () => Effect.succeed(json({ error: "invalid metadata apply payload" }, 400)),
+      LibraryScanError: () =>
+        Effect.succeed(json({ error: "library scan failed after metadata update" }, 500)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "library unavailable" }, 503)),
+    }),
+  );
+
   const capabilities = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     return yield* HttpConditional.jsonResponse(request, serverCapabilities);
@@ -2067,6 +2234,8 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("POST", "/api/tracks/:id/prewarm", prewarmTrack),
     HttpRouter.route("GET", "/api/tracks/:id/lyrics", trackLyrics),
     HttpRouter.route("GET", "/api/tracks/:id/similar", trackSimilar),
+    HttpRouter.route("POST", "/api/tracks/:id/metadata/candidates", trackMetadataCandidates),
+    HttpRouter.route("POST", "/api/tracks/:id/metadata/apply", applyTrackMetadata),
     HttpRouter.route("GET", "/api/memories", listMemories),
     HttpRouter.route("POST", "/api/memories", createMemory),
     HttpRouter.route("DELETE", "/api/memories/:id", deleteMemory),

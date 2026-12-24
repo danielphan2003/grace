@@ -144,6 +144,9 @@ export function ArtistDetailScreen(props: {
                 })
               }
               onSaveMemory={() => props.navigation.navigate("SaveMemory", { trackId: track.id })}
+              onRefetchMetadata={() =>
+                props.navigation.navigate("RefetchMetadata", { trackId: track.id })
+              }
             />
           ))
         )}

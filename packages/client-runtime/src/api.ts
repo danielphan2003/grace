@@ -1,5 +1,7 @@
 // @effect-diagnostics globalFetch:off -- shared Grace HTTP API client delegating transport to GraceHttpHost.
 import type {
+  ApplyTrackMetadataRequest,
+  ApplyTrackMetadataResponse,
   CreateMusicMemoryInput,
   FederatedGlobalModelResponse,
   FederatedModelUpdateInput,
@@ -18,6 +20,8 @@ import type {
   SyncEventsResponse,
   Track,
   TrackId,
+  TrackMetadataCandidatesRequest,
+  TrackMetadataCandidatesResponse,
   UpdatePlaybackQueueInput,
   UpdatePlaybackStateInput,
 } from "@grace/contracts";
@@ -35,6 +39,7 @@ import {
   type OnDemandCatalogSong,
   type OnDemandUpgradeStatus,
   type OnDemandYoutubeCandidate,
+  parseApplyTrackMetadataResponse,
   parseEnvironmentCapabilities,
   parseFavoritesResponse,
   parseFavoritesWithTimestamps,
@@ -45,6 +50,7 @@ import {
   parseSyncDeltaResponse,
   parseSyncEventsResponse,
   parseTrack,
+  parseTrackMetadataCandidatesResponse,
 } from "./parsers.ts";
 
 export interface OnDemandMatchResponse {
@@ -759,6 +765,38 @@ export class GraceApiClient {
     }
     const source: SimilarTracksSource = raw.source === "audiomuse" ? "audiomuse" : "fallback";
     return { source, tracks };
+  }
+
+  async fetchTrackMetadataCandidates(
+    trackId: string,
+    options?: TrackMetadataCandidatesRequest,
+    signal?: GraceAbortSignal,
+  ): Promise<TrackMetadataCandidatesResponse> {
+    const raw = await this.requestJson(
+      `/api/tracks/${encodeURIComponent(trackId)}/metadata/candidates`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(options ?? {}),
+        ...(signal ? { signal } : {}),
+      },
+    );
+    return parseTrackMetadataCandidatesResponse(raw);
+  }
+
+  async applyTrackMetadata(
+    trackId: string,
+    input: ApplyTrackMetadataRequest,
+  ): Promise<ApplyTrackMetadataResponse> {
+    const raw = await this.requestJson(
+      `/api/tracks/${encodeURIComponent(trackId)}/metadata/apply`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+      },
+    );
+    return parseApplyTrackMetadataResponse(raw);
   }
 
   async triggerScan(): Promise<ScanSummary> {

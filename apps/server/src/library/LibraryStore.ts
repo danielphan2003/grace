@@ -192,6 +192,25 @@ export interface BatchTrackUpsertItem {
     | undefined;
 }
 
+export interface TrackMetadataVerification {
+  readonly metadataVerifiedAt: number | null;
+  readonly metadataSource: string | null;
+}
+
+export interface ApplyTrackMetadataUpdateInput {
+  readonly id: TrackId;
+  readonly title: string;
+  readonly artist: string;
+  readonly artists: ReadonlyArray<string>;
+  readonly album: string;
+  readonly trackNumber?: number | undefined;
+  readonly discNumber?: number | undefined;
+  readonly coverHash?: string | undefined;
+  readonly verifiedAtMs: number | null;
+  readonly source: string;
+  readonly updatedAtMs: number;
+}
+
 export class LibraryStore extends Context.Service<
   LibraryStore,
   {
@@ -212,6 +231,19 @@ export class LibraryStore extends Context.Service<
     readonly getTrackFile: (
       id: TrackId,
     ) => Effect.Effect<Option.Option<TrackFileRecord>, LibraryStoreError>;
+    readonly getTrackMetadataVerification: (
+      id: TrackId,
+    ) => Effect.Effect<Option.Option<TrackMetadataVerification>, LibraryStoreError>;
+    readonly setTrackMetadataVerification: (
+      id: TrackId,
+      input: { readonly verifiedAtMs: number | null; readonly source: string },
+    ) => Effect.Effect<void, LibraryStoreError>;
+    readonly applyTrackMetadataUpdate: (
+      input: ApplyTrackMetadataUpdateInput,
+    ) => Effect.Effect<
+      Option.Option<{ readonly track: Track; readonly cursor: SyncCursor }>,
+      LibraryStoreError
+    >;
     readonly listTrackIndex: () => Effect.Effect<ReadonlyArray<TrackIndexEntry>, LibraryStoreError>;
     readonly removeTrackById: (id: TrackId) => Effect.Effect<SyncCursor, LibraryStoreError>;
     readonly removeTrackBatch: (
@@ -479,6 +511,14 @@ const TrackIndexRow = Schema.Struct({
   audio_updated_at_ms: Schema.NullOr(Schema.Int),
 });
 const decodeTrackIndexRows = Schema.decodeUnknownEffect(Schema.Array(TrackIndexRow));
+
+const TrackMetadataVerificationRow = Schema.Struct({
+  metadata_verified_at: Schema.NullOr(Schema.Int),
+  metadata_source: Schema.NullOr(Schema.String),
+});
+const decodeTrackMetadataVerificationRows = Schema.decodeUnknownEffect(
+  Schema.Array(TrackMetadataVerificationRow),
+);
 
 const LyricsCacheRow = Schema.Struct({
   document_json: Schema.String,
@@ -1282,6 +1322,143 @@ const make = Effect.gen(function* () {
       mtimeMs: row.mtime_ms,
     });
   }, storeError("LibraryStore.getTrackFile"));
+
+  const getTrackMetadataVerification = Effect.fn("LibraryStore.getTrackMetadataVerification")(
+    function* (id: TrackId) {
+      const rows = yield* reader`
+        SELECT metadata_verified_at, metadata_source FROM tracks WHERE id = ${id} LIMIT 1
+      `.pipe(Effect.flatMap(decodeTrackMetadataVerificationRows));
+      const row = rows[0];
+      if (row === undefined) return Option.none();
+      return Option.some({
+        metadataVerifiedAt: row.metadata_verified_at,
+        metadataSource: row.metadata_source,
+      });
+    },
+    storeError("LibraryStore.getTrackMetadataVerification"),
+  );
+
+  const setTrackMetadataVerification = Effect.fn("LibraryStore.setTrackMetadataVerification")(
+    function* (
+      id: TrackId,
+      input: { readonly verifiedAtMs: number | null; readonly source: string },
+    ) {
+      yield* writer`
+        UPDATE tracks
+        SET metadata_verified_at = ${input.verifiedAtMs},
+            metadata_source = ${input.source}
+        WHERE id = ${id}
+      `;
+    },
+    storeError("LibraryStore.setTrackMetadataVerification"),
+  );
+
+  const applyTrackMetadataUpdate = Effect.fn("LibraryStore.applyTrackMetadataUpdate")(function* (
+    input: ApplyTrackMetadataUpdateInput,
+  ) {
+    const normalizedTrackArtists = normalizeArtists(
+      input.artists.length > 0 ? input.artists : [input.artist],
+    );
+    const trackArtistList =
+      normalizedTrackArtists.length > 0 ? normalizedTrackArtists : [input.artist];
+    const artistsJson = encodeStringArrayJson(trackArtistList);
+    const searchText = SearchText.foldSearchText(`${input.title} ${input.artist} ${input.album}`);
+    const now = yield* Clock.currentTimeMillis;
+
+    const result = yield* writer.withTransaction(
+      Effect.gen(function* () {
+        const prevRows = yield* writer`
+          SELECT artist, album FROM tracks WHERE id = ${input.id} LIMIT 1
+        `.pipe(Effect.flatMap(decodeTrackGroupRows));
+        const prev = prevRows[0];
+        if (prev === undefined)
+          return Option.none<{ readonly track: Track; readonly cursor: SyncCursor }>();
+
+        const prevArtistRows = yield* writer`
+          SELECT artist FROM track_artists WHERE track_id = ${input.id}
+        `.pipe(Effect.flatMap(decodeTrackArtistNameRows));
+
+        if (input.coverHash !== undefined) {
+          yield* writer`
+            UPDATE tracks
+            SET title = ${input.title},
+                artist = ${input.artist},
+                artists_json = ${artistsJson},
+                album = ${input.album},
+                track_number = COALESCE(${input.trackNumber ?? null}, track_number),
+                disc_number = COALESCE(${input.discNumber ?? null}, disc_number),
+                cover_hash = ${input.coverHash},
+                cover_inherited = 0,
+                updated_at_ms = ${input.updatedAtMs},
+                metadata_verified_at = ${input.verifiedAtMs},
+                metadata_source = ${input.source},
+                search_text = ${searchText}
+            WHERE id = ${input.id}
+          `;
+        } else {
+          yield* writer`
+            UPDATE tracks
+            SET title = ${input.title},
+                artist = ${input.artist},
+                artists_json = ${artistsJson},
+                album = ${input.album},
+                track_number = COALESCE(${input.trackNumber ?? null}, track_number),
+                disc_number = COALESCE(${input.discNumber ?? null}, disc_number),
+                updated_at_ms = ${input.updatedAtMs},
+                metadata_verified_at = ${input.verifiedAtMs},
+                metadata_source = ${input.source},
+                search_text = ${searchText}
+            WHERE id = ${input.id}
+          `;
+        }
+
+        yield* writer`DELETE FROM track_artists WHERE track_id = ${input.id}`;
+        for (let i = 0; i < trackArtistList.length; i += 1) {
+          yield* writer`
+            INSERT OR IGNORE INTO track_artists (track_id, artist, position)
+            VALUES (${input.id}, ${trackArtistList[i]!}, ${i})
+          `;
+        }
+
+        yield* refreshAlbumSummary(input.artist, input.album);
+        if (prev.artist !== input.artist || prev.album !== input.album) {
+          yield* refreshAlbumSummary(prev.artist, prev.album);
+        }
+        const dirtyArtists = new Set<string>(trackArtistList);
+        for (const prevArtist of prevArtistRows) dirtyArtists.add(prevArtist.artist);
+        dirtyArtists.add(prev.artist);
+        for (const artist of dirtyArtists) {
+          yield* refreshArtistSummary(artist);
+        }
+
+        yield* writer`
+          DELETE FROM sync_events
+          WHERE entity_id = ${input.id}
+            AND event_tag IN ('TrackUpserted', 'TrackRemoved')
+        `;
+        const cursorRows = yield* writer`
+          INSERT INTO sync_events (event_tag, entity_id, created_at_ms)
+          VALUES ('TrackUpserted', ${input.id}, ${now})
+          RETURNING cursor
+        `.pipe(Effect.flatMap(decodeCursorRows));
+        const cursor = SyncCursor.make(cursorRows[0]?.cursor ?? 0);
+
+        const updatedRows = yield* writer
+          .unsafe(`SELECT ${TRACK_COLUMNS} FROM tracks WHERE id = ? LIMIT 1`, [input.id])
+          .pipe(Effect.flatMap(decodeTrackRows));
+        const updatedRow = updatedRows[0];
+        if (updatedRow === undefined) {
+          return Option.none<{ readonly track: Track; readonly cursor: SyncCursor }>();
+        }
+        return Option.some({ track: rowToTrack(updatedRow), cursor });
+      }),
+    );
+
+    if (Option.isSome(result)) {
+      invalidateStats();
+    }
+    return result;
+  }, storeError("LibraryStore.applyTrackMetadataUpdate"));
 
   const listTrackIndex = Effect.fn("LibraryStore.listTrackIndex")(function* () {
     const rows = yield* reader`
@@ -3651,6 +3828,9 @@ const make = Effect.gen(function* () {
     getTrack,
     getTracksByIds,
     getTrackFile,
+    getTrackMetadataVerification,
+    setTrackMetadataVerification,
+    applyTrackMetadataUpdate,
     listTrackIndex,
     removeTrackById,
     removeTrackBatch,

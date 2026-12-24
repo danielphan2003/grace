@@ -123,17 +123,30 @@ describe("libraryList.logic", () => {
       hasAlbum: true,
       hasArtist: false,
       includeQueueActions: true,
+      canRefetchMetadata: true,
     });
     expect(actions.map((a) => a.id)).toEqual([
       "play_next",
       "add_queue",
       "favorite",
       "pin",
+      "refetch_metadata",
       "radio",
       "memory",
       "album",
     ]);
     expect(actions.find((a) => a.id === "favorite")?.title).toBe("Remove from favorites");
+    expect(actions.find((a) => a.id === "refetch_metadata")?.title).toBe("Refetch song info");
+
+    const localActions = buildTrackMenuActions({
+      isFavorite: false,
+      isPinned: false,
+      hasAlbum: false,
+      hasArtist: false,
+      isLocal: true,
+      canRefetchMetadata: true,
+    });
+    expect(localActions.some((a) => a.id === "refetch_metadata")).toBe(false);
   });
 
   it("matches diacritics and accents across tracks, albums, and memories", () => {

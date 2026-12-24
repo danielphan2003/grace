@@ -12,6 +12,7 @@ import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import * as SyncHub from "../sync/SyncHub.ts";
 import * as DrainableWorker from "../util/DrainableWorker.ts";
 import * as LyricsEnricher from "./LyricsEnricher.ts";
+import { cleanupImportedTrackMetadata } from "./TrackMetadataService.ts";
 import { type UpgradeJob, UpgradeManager, type UpgradeRequest } from "./UpgradeManager.ts";
 
 const NO_MATCH_COOLDOWN_MS = 6 * 60 * 60_000;
@@ -77,6 +78,15 @@ export const layer = Layer.effect(
                   if (imported === undefined) {
                     yield* hub.publishLibrary(latestCursor);
                     return null;
+                  }
+
+                  // Best-effort automatic compilation cleanup before preserving fallback covers.
+                  const cleaned = yield* cleanupImportedTrackMetadata(
+                    { store, scanner, acquisitionBaseUrl, importBaseUrl },
+                    imported.id,
+                  );
+                  if (cleaned.cleaned && cleaned.cursor !== undefined) {
+                    latestCursor = cleaned.cursor;
                   }
 
                   // Preserve on-demand artwork when an imported Soulseek FLAC lacks an embedded picture.

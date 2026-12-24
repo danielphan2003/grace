@@ -10,6 +10,7 @@ import { ListeningStats, loadListeningStats } from "./components/ListeningStats.
 import { Menu, type MenuAnchor } from "./components/Menu.tsx";
 import { usePalette } from "./components/Palette.ts";
 import { PairMobile, loadMobileTokens } from "./components/PairMobile.tsx";
+import { RefetchMetadataModal } from "./components/RefetchMetadataModal.tsx";
 import {
   MemoryComposer,
   OfflinePolicyPicker,
@@ -33,6 +34,7 @@ type Panel = { anchor: MenuAnchor } & (
   | { kind: "settings"; focusEnvironments?: boolean }
   | { kind: "song"; track: Track; selectable: boolean }
   | { kind: "memory"; track: Track }
+  | { kind: "metadata"; track: Track }
 );
 const filterKey = "grace:library:filter",
   sortKey = "grace:library:sort";
@@ -312,21 +314,23 @@ export function App() {
           anchor={panel.anchor}
           close={close}
           compact={panel.kind === "sort"}
-          center={panel.kind === "pair"}
+          center={panel.kind === "pair" || panel.kind === "metadata"}
           title={
             panel.kind === "song"
               ? "Track actions"
               : panel.kind === "memory"
                 ? "Save memory"
-                : panel.kind === "sort"
-                  ? "Sort library"
-                  : panel.kind === "offline"
-                    ? "Offline downloads"
-                    : panel.kind === "stats"
-                      ? "Listening stats"
-                      : panel.kind === "pair"
-                        ? "Connect a device"
-                        : "Settings"
+                : panel.kind === "metadata"
+                  ? "Refetch song info"
+                  : panel.kind === "sort"
+                    ? "Sort library"
+                    : panel.kind === "offline"
+                      ? "Offline downloads"
+                      : panel.kind === "stats"
+                        ? "Listening stats"
+                        : panel.kind === "pair"
+                          ? "Connect a device"
+                          : "Settings"
           }
         >
           {panel.kind === "settings" ? (
@@ -355,6 +359,8 @@ export function App() {
             <PairMobile />
           ) : panel.kind === "memory" ? (
             <MemoryComposer track={panel.track} close={close} />
+          ) : panel.kind === "metadata" ? (
+            <RefetchMetadataModal track={panel.track} close={close} />
           ) : panel.kind === "song" ? (
             <SongActions
               state={state}
@@ -362,6 +368,9 @@ export function App() {
               close={close}
               onGroup={openGroup}
               onMemory={(item) => setPanel({ kind: "memory", track: item, anchor: panel.anchor })}
+              onRefetchMetadata={(item) =>
+                setPanel({ kind: "metadata", track: item, anchor: panel.anchor })
+              }
               select={panel.selectable ? () => toggle(panel.track.id) : undefined}
             />
           ) : (

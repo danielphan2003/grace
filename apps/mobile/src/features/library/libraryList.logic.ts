@@ -215,10 +215,12 @@ export function buildTrackMenuActions(options: {
   readonly isLocal?: boolean;
   readonly canRadio?: boolean;
   readonly canMemory?: boolean;
+  readonly canRefetchMetadata?: boolean;
 }): ReadonlyArray<NativeMenuAction> {
   const isLocal = options.isLocal ?? false;
   const canRadio = options.canRadio ?? true;
   const canMemory = options.canMemory ?? true;
+  const canRefetchMetadata = options.canRefetchMetadata ?? false;
   const actions: NativeMenuAction[] = [];
   if (options.includeQueueActions) {
     actions.push(
@@ -240,6 +242,9 @@ export function buildTrackMenuActions(options: {
   }
   if (options.isOnDemand) {
     actions.push({ id: "audio_source", title: "Audio source", icon: "tune" });
+  }
+  if (!isLocal && canRefetchMetadata) {
+    actions.push({ id: "refetch_metadata", title: "Refetch song info", icon: "refresh" });
   }
   if (canRadio) {
     actions.push({ id: "radio", title: "Start sonic radio", icon: "radio" });

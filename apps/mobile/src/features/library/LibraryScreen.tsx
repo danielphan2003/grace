@@ -615,6 +615,11 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
               trackId: track.id,
             })
           }
+          onRefetchMetadata={() =>
+            props.navigation.navigate("RefetchMetadata", {
+              trackId: track.id,
+            })
+          }
         />
       );
     },

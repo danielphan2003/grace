@@ -1,0 +1,227 @@
+import type {
+  MetadataCandidate,
+  MetadataCandidateSource,
+  MetadataReleaseType,
+  Track,
+  TrackMetadataCandidatesResponse,
+} from "@grace/contracts";
+import { Check, Loader2, Music2, Search, Sparkles } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
+import { CoverArt } from "./CoverArt.tsx";
+
+function formatReleaseType(type: MetadataReleaseType): string {
+  switch (type) {
+    case "album":
+      return "Album";
+    case "ep":
+      return "EP";
+    case "single":
+      return "Single";
+    case "soundtrack":
+      return "Soundtrack";
+    case "compilation":
+      return "Compilation";
+  }
+}
+
+function formatSourceLabel(source: MetadataCandidateSource): string {
+  switch (source) {
+    case "itunes":
+      return "iTunes";
+    case "deezer":
+      return "Deezer";
+    case "musicbrainz":
+      return "MusicBrainz";
+  }
+}
+
+export function RefetchMetadataModal({ track, close }: { track: Track; close: () => void }) {
+  const [query, setQuery] = useState(() => `${track.artist} ${track.title}`.trim());
+  const [response, setResponse] = useState<TrackMetadataCandidatesResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [applyingId, setApplyingId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const controllerRef = useRef<AbortController | null>(null);
+
+  const loadCandidates = async (customQuery?: string) => {
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    setLoading(true);
+    setError(null);
+    try {
+      const trimmed = customQuery?.trim();
+      const res = await player.fetchTrackMetadataCandidates(
+        track.id,
+        trimmed ? { query: trimmed } : undefined,
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      setResponse(res);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setError(err instanceof Error ? err.message : "Could not fetch song info.");
+    } finally {
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
+    }
+  };
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- fetch ranked canonical release candidates when modal opens
+  useEffect(() => {
+    void loadCandidates();
+    return () => {
+      controllerRef.current?.abort();
+    };
+  }, [track.id]);
+
+  const applyCandidate = async (candidate: MetadataCandidate) => {
+    if (applyingId !== null) return;
+    setApplyingId(candidate.id);
+    setError(null);
+    try {
+      await player.applyTrackMetadata(track.id, {
+        title: candidate.title,
+        artist: candidate.artist,
+        album: candidate.album,
+        albumArtist: candidate.albumArtist,
+        ...(candidate.releaseYear !== undefined ? { releaseYear: candidate.releaseYear } : {}),
+        ...(candidate.trackNumber !== undefined ? { trackNumber: candidate.trackNumber } : {}),
+        ...(candidate.discNumber !== undefined ? { discNumber: candidate.discNumber } : {}),
+        ...(candidate.artworkUrl ? { artworkUrl: candidate.artworkUrl } : {}),
+        source: `manual:${candidate.source}`,
+      });
+      close();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update song info.");
+      setApplyingId(null);
+    }
+  };
+
+  const candidates = response?.candidates ?? [];
+  const bestCandidate = candidates[0] ?? null;
+
+  return (
+    <div className="metadata-modal">
+      <div className="device metadata-current">
+        <CoverArt track={track} />
+        <span className="meta">
+          <strong>{track.title}</strong>
+          <small>{track.artist}</small>
+          <small className="metadata-current-album">
+            <span>{track.album}</span>
+            {response?.current.isCompilation && (
+              <span className="metadata-badge compilation">Compilation</span>
+            )}
+          </small>
+        </span>
+      </div>
+
+      <form
+        className="metadata-search"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void loadCandidates(query);
+        }}
+      >
+        <input
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Artist and song title..."
+          aria-label="Search query for song info"
+          disabled={applyingId !== null}
+        />
+        <button type="submit" className="metadata-btn" disabled={loading || applyingId !== null}>
+          <Search size={15} />
+          Search
+        </button>
+      </form>
+
+      {bestCandidate && (
+        <div className="metadata-quick-actions">
+          <button
+            type="button"
+            className="metadata-btn primary"
+            disabled={loading || applyingId !== null}
+            onClick={() => void applyCandidate(bestCandidate)}
+          >
+            {applyingId === bestCandidate.id ? (
+              <Loader2 size={15} className="spin" />
+            ) : (
+              <Sparkles size={15} />
+            )}
+            {applyingId === bestCandidate.id ? "Applying..." : "Auto-pick best"}
+          </button>
+        </div>
+      )}
+
+      {error && (
+        <p className="metadata-error" role="alert">
+          {error}
+        </p>
+      )}
+
+      <div className="metadata-candidates" role="list" aria-label="Canonical release candidates">
+        {loading ? (
+          <p className="metadata-empty">
+            <Loader2 size={16} className="spin" />
+            Searching official releases...
+          </p>
+        ) : candidates.length === 0 ? (
+          <p className="metadata-empty">
+            No matching releases found. Try refining the search query above.
+          </p>
+        ) : (
+          candidates.map((candidate) => {
+            const thumb = player.getCandidateCoverUrl(
+              track.id,
+              candidate.artworkThumbUrl ?? candidate.artworkUrl,
+            );
+            const isApplying = applyingId === candidate.id;
+            const subtitle = [
+              candidate.artist,
+              candidate.releaseYear !== undefined ? String(candidate.releaseYear) : "",
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            return (
+              <button
+                key={candidate.id}
+                type="button"
+                role="listitem"
+                className="metadata-candidate"
+                disabled={applyingId !== null}
+                onClick={() => void applyCandidate(candidate)}
+              >
+                <span className="metadata-thumb" aria-hidden="true">
+                  {thumb ? <img src={thumb} alt="" loading="lazy" /> : <Music2 size={18} />}
+                </span>
+                <span className="metadata-candidate-body">
+                  <strong className="truncate">{candidate.album}</strong>
+                  <small className="truncate">{subtitle}</small>
+                  <span className="metadata-badges">
+                    <span className="metadata-badge">
+                      {formatReleaseType(candidate.releaseType)}
+                    </span>
+                    <span className="metadata-badge source">
+                      {formatSourceLabel(candidate.source)}
+                    </span>
+                    {candidate.title.toLowerCase() !== track.title.toLowerCase() && (
+                      <span className="metadata-title-diff truncate">{candidate.title}</span>
+                    )}
+                  </span>
+                </span>
+                <span className="metadata-candidate-action" aria-hidden="true">
+                  {isApplying ? <Loader2 size={16} className="spin" /> : <Check size={16} />}
+                </span>
+              </button>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}

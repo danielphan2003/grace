@@ -1410,6 +1410,7 @@ export function SongActions({
   track,
   onGroup,
   onMemory,
+  onRefetchMetadata,
   close,
   select,
 }: {
@@ -1417,10 +1418,12 @@ export function SongActions({
   track: Track;
   onGroup: (kind: "album" | "artist", track: Track, artist?: string) => void;
   onMemory: (track: Track) => void;
+  onRefetchMetadata: (track: Track) => void;
   close: () => void;
   select: (() => void) | undefined;
 }) {
   const isLocal = isLocalTrackId(track.id);
+  const canRefetchMetadata = !isLocal && state.remoteStatus === "connected";
   const pinned = state.pinned.has(track.id);
   const pending = state.pinning.has(track.id);
   const favorite = state.favoriteIds.has(track.id);
@@ -1471,6 +1474,12 @@ export function SongActions({
         <BookmarkPlus />
         Save memory
       </button>
+      {canRefetchMetadata && (
+        <button className="menu-item" onClick={() => onRefetchMetadata(track)}>
+          <RefreshCw />
+          Refetch song info
+        </button>
+      )}
       {!isLocal && (
         <button
           className="menu-item"

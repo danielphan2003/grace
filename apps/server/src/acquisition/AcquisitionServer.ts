@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 
 import { isSafePeerUsername } from "./LibraryImporterResolve.ts";
 import { type LyricsLookupResult, lookupBestLyrics } from "./LyricsFetcher.ts";
+import { rankItunesCatalogResults, resolveMetadataCandidates } from "./MetadataResolver.ts";
 
 type YoutubeSearchResult = {
   readonly id: string;
@@ -42,6 +43,7 @@ const ALLOWED_COVER_HOSTS = [
   /^is\d+-ssl\.mzstatic\.com$/u,
   /^i\.ytimg\.com$/u,
   /^lh3\.googleusercontent\.com$/u,
+  /^(?:e-|c)?cdns?-images\.dzcdn\.net$/u,
 ];
 
 const UNWANTED_YT_TOKENS = [
@@ -336,7 +338,7 @@ const searchCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>>
   const endpoint = new URL("https://itunes.apple.com/search");
   endpoint.searchParams.set("media", "music");
   endpoint.searchParams.set("entity", "song");
-  endpoint.searchParams.set("limit", "16");
+  endpoint.searchParams.set("limit", "32");
   endpoint.searchParams.set("term", query);
 
   const response = await fetch(endpoint, {
@@ -348,46 +350,7 @@ const searchCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>>
   const payload = (await response.json()) as {
     results?: ReadonlyArray<Record<string, unknown>>;
   };
-  const seen = new Set<string>();
-  const songs: Array<CatalogSong> = [];
-  for (const item of payload.results ?? []) {
-    const trackId = item.trackId;
-    const title = typeof item.trackName === "string" ? item.trackName.trim() : "";
-    const artist = typeof item.artistName === "string" ? item.artistName.trim() : "";
-    if ((typeof trackId !== "number" && typeof trackId !== "string") || !title || !artist) {
-      continue;
-    }
-    const album =
-      typeof item.collectionName === "string" && item.collectionName.trim().length > 0
-        ? item.collectionName.trim()
-        : "Single";
-    const durationMs =
-      typeof item.trackTimeMillis === "number" && Number.isFinite(item.trackTimeMillis)
-        ? Math.max(0, Math.round(item.trackTimeMillis))
-        : 0;
-    const dedupeKey = `${normalizeMatchText(artist)}::${normalizeMatchText(title)}::${Math.round(durationMs / 4000)}`;
-    if (seen.has(dedupeKey)) continue;
-    seen.add(dedupeKey);
-
-    const rawArtwork = safeHttpsUrl(item.artworkUrl100) ?? safeHttpsUrl(item.artworkUrl60);
-    const artworkUrl = rawArtwork?.replace(/\/\d+x\d+bb\./u, "/600x600bb.");
-    const artworkThumbUrl = rawArtwork?.replace(/\/\d+x\d+bb\./u, "/120x120bb.");
-    const releaseDate = typeof item.releaseDate === "string" ? item.releaseDate : "";
-    const parsedYear = Number.parseInt(releaseDate.slice(0, 4), 10);
-
-    songs.push({
-      id: String(trackId),
-      title,
-      artist,
-      album,
-      durationMs,
-      ...(artworkUrl === undefined ? {} : { artworkUrl }),
-      ...(artworkThumbUrl === undefined ? {} : { artworkThumbUrl }),
-      ...(Number.isFinite(parsedYear) && parsedYear >= 1900 ? { releaseYear: parsedYear } : {}),
-    });
-    if (songs.length >= 8) break;
-  }
-  return songs;
+  return rankItunesCatalogResults(payload.results ?? [], query, 8);
 };
 
 const parseDurationTextMs = (raw: string | undefined): number => {
@@ -1443,6 +1406,50 @@ const server = NodeHttp.createServer(async (request, response) => {
         return;
       }
       json(response, { query, results: await searchCatalog(query) });
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/metadata/candidates") {
+      const body = (await readJsonBody(request)) as {
+        title?: unknown;
+        artist?: unknown;
+        album?: unknown;
+        albumArtist?: unknown;
+        durationMs?: unknown;
+        query?: unknown;
+        limit?: unknown;
+      };
+      const title = typeof body.title === "string" ? body.title.trim().slice(0, 200) : "";
+      const artist = typeof body.artist === "string" ? body.artist.trim().slice(0, 200) : "";
+      const album = typeof body.album === "string" ? body.album.trim().slice(0, 200) : "";
+      const albumArtist =
+        typeof body.albumArtist === "string" ? body.albumArtist.trim().slice(0, 200) : "";
+      const query =
+        typeof body.query === "string" ? body.query.trim().slice(0, MAX_QUERY_LENGTH) : "";
+      const durationMs =
+        typeof body.durationMs === "number" &&
+        Number.isFinite(body.durationMs) &&
+        body.durationMs > 0
+          ? Math.round(body.durationMs)
+          : undefined;
+      const limit =
+        typeof body.limit === "number" && Number.isInteger(body.limit) && body.limit > 0
+          ? Math.min(body.limit, 25)
+          : undefined;
+      if (query.length === 0 && title.length === 0 && artist.length === 0) {
+        json(response, { error: "invalid metadata query" }, 400);
+        return;
+      }
+      const result = await resolveMetadataCandidates({
+        ...(title ? { title } : {}),
+        ...(artist ? { artist } : {}),
+        ...(album ? { album } : {}),
+        ...(albumArtist ? { albumArtist } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(query ? { query } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      });
+      json(response, result);
       return;
     }
 

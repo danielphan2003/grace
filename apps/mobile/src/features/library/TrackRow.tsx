@@ -30,6 +30,7 @@ export const TrackRow = memo(function TrackRow(props: {
   readonly onOpenArtist?: () => void;
   readonly onSaveMemory?: () => void;
   readonly onOpenAudioSource?: () => void;
+  readonly onRefetchMetadata?: () => void;
 }) {
   const store = getGraceStore();
   const theme = useTheme();
@@ -59,6 +60,7 @@ export const TrackRow = memo(function TrackRow(props: {
       isLocal,
       canRadio: snap.effectiveCapabilities.sonicRadio,
       canMemory: snap.connected,
+      canRefetchMetadata: Boolean(props.onRefetchMetadata && !isLocal && snap.connected),
     });
   };
 
@@ -70,7 +72,8 @@ export const TrackRow = memo(function TrackRow(props: {
     else if (actionId === "audio_source") {
       void store.loadOnDemandCandidates(track);
       props.onOpenAudioSource?.();
-    } else if (actionId === "radio") void store.startSonicRadio(track);
+    } else if (actionId === "refetch_metadata") props.onRefetchMetadata?.();
+    else if (actionId === "radio") void store.startSonicRadio(track);
     else if (actionId === "memory") props.onSaveMemory?.();
     else if (actionId === "album") props.onOpenAlbum?.();
     else if (actionId === "artist") props.onOpenArtist?.();

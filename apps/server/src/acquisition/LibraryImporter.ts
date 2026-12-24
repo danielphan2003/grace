@@ -5,6 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 
+import { retagAudioFile, type TrackTagPatch } from "./AudioTagger.ts";
 import { embedFlacCoverInFile, MAX_COVER_IMAGE_BYTES } from "./FlacCoverEmbed.ts";
 import {
   resolveIncomingAudioSource,
@@ -51,7 +52,10 @@ const readBody = async (req: NodeHttp.IncomingMessage, maxBytes = 16 * 1024): Pr
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 };
 
-const resolveLibraryAudio = async (relativePath: string): Promise<string | null> => {
+const resolveLibraryAudio = async (
+  musicDir: string,
+  relativePath: string,
+): Promise<string | null> => {
   const normalized = relativePath.replaceAll("\\", "/");
   if (
     normalized.length === 0 ||
@@ -65,7 +69,7 @@ const resolveLibraryAudio = async (relativePath: string): Promise<string | null>
   if (!SUPPORTED_EXTENSIONS.has(ext)) return null;
   const parts = normalized.split("/");
   if (parts.some((part) => part === "" || part === "." || part === "..")) return null;
-  const musicRoot = await NodeFSP.realpath(config.musicDir);
+  const musicRoot = await NodeFSP.realpath(musicDir);
   const resolved = await NodeFSP.realpath(NodePath.join(musicRoot, ...parts)).catch(() => null);
   if (resolved === null || !resolved.startsWith(musicRoot + NodePath.sep)) return null;
   const stat = await NodeFSP.stat(resolved).catch(() => null);
@@ -123,17 +127,24 @@ const safeName = (value: string): string =>
     .trim()
     .slice(0, 100) || "Unknown";
 
-const resolveSource = (
-  peer: string,
-  filename: string,
-): Promise<{ readonly path: string; readonly ext: string } | null> =>
-  resolveIncomingAudioSource(config.incomingDir, peer, filename);
+const parseOptionalString = (value: unknown, maxLen = 400): string | undefined => {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= maxLen ? trimmed : undefined;
+};
 
-const applyReplayGain = async (filePath: string): Promise<boolean> => {
-  if (!config.rsgainPath) return false;
+const parseOptionalPositiveInt = (value: unknown, max = 100_000): number | undefined => {
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0 || value > max) {
+    return undefined;
+  }
+  return value;
+};
+
+const applyReplayGain = async (filePath: string, rsgainPath: string): Promise<boolean> => {
+  if (!rsgainPath) return false;
   return new Promise((resolve) => {
     const child = NodeChildProcess.spawn(
-      config.rsgainPath,
+      rsgainPath,
       ["custom", "-q", "-a", "-s", "i", "-c", "p", "-t", "-I", "4", filePath],
       {
         stdio: "ignore",
@@ -155,181 +166,300 @@ const applyReplayGain = async (filePath: string): Promise<boolean> => {
   });
 };
 
-const importer = NodeHttp.createServer(async (req, res) => {
-  if (req.method === "POST" && req.url === "/sidecar") {
-    try {
-      const body = (await readBody(req, MAX_SIDECAR_BYTES)) as {
-        relativePath?: unknown;
-        extension?: unknown;
-        content?: unknown;
-      };
-      if (
-        typeof body.relativePath !== "string" ||
-        typeof body.extension !== "string" ||
-        typeof body.content !== "string" ||
-        !SIDECAR_EXTENSIONS.has(body.extension) ||
-        body.content.trim().length === 0
-      ) {
-        reply(res, 400, { error: "invalid sidecar request" });
-        return;
-      }
-      const audioPath = await resolveLibraryAudio(body.relativePath);
-      if (audioPath === null) {
-        reply(res, 404, { error: "library audio file was not found" });
-        return;
-      }
-      const written = await writeSidecarFile(audioPath, body.extension, body.content);
-      if (written === null) {
-        reply(res, 200, { status: "skipped_higher_tier" });
-        return;
-      }
-      reply(res, 201, {
-        status: "written",
-        relativePath: NodePath.relative(config.musicDir, written),
-      });
-    } catch {
-      if (!res.headersSent) reply(res, 500, { error: "could not write lyrics sidecar" });
-      else res.destroy();
-    }
-    return;
-  }
-  if (req.method === "POST" && req.url === "/cover") {
-    try {
-      const body = (await readBody(req, MAX_COVER_BODY_BYTES)) as {
-        relativePath?: unknown;
-        mimeType?: unknown;
-        dataBase64?: unknown;
-      };
-      if (
-        typeof body.relativePath !== "string" ||
-        typeof body.mimeType !== "string" ||
-        typeof body.dataBase64 !== "string" ||
-        body.mimeType.trim().length === 0 ||
-        body.dataBase64.trim().length === 0
-      ) {
-        reply(res, 400, { error: "invalid cover request" });
-        return;
-      }
-      const audioPath = await resolveLibraryAudio(body.relativePath);
-      if (audioPath === null) {
-        reply(res, 404, { error: "library audio file was not found" });
-        return;
-      }
-      if (NodePath.extname(audioPath).toLowerCase() !== ".flac") {
-        reply(res, 200, {
-          status: "unsupported_format",
-          relativePath: NodePath.relative(config.musicDir, audioPath),
-        });
-        return;
-      }
-      const data = Buffer.from(body.dataBase64, "base64");
-      if (data.byteLength === 0 || data.byteLength > MAX_COVER_IMAGE_BYTES) {
-        reply(res, 400, { error: "invalid cover payload size" });
-        return;
-      }
-      const status = await embedFlacCoverInFile(audioPath, {
-        mimeType: body.mimeType,
-        data,
-      });
-      if (status === "invalid") {
-        reply(res, 400, { error: "invalid flac or cover image" });
-        return;
-      }
-      reply(res, status === "embedded" ? 201 : 200, {
-        status,
-        relativePath: NodePath.relative(config.musicDir, audioPath),
-      });
-    } catch {
-      if (!res.headersSent) reply(res, 500, { error: "could not embed cover art" });
-      else res.destroy();
-    }
-    return;
-  }
-  if (req.method !== "POST" || req.url !== "/import") {
-    reply(res, 404, { error: "not found" });
-    return;
-  }
-  try {
-    const body = (await readBody(req)) as {
-      peerUsername?: unknown;
-      filename?: unknown;
-      title?: unknown;
-      artist?: unknown;
-    };
-    if (
-      typeof body.peerUsername !== "string" ||
-      typeof body.filename !== "string" ||
-      typeof body.title !== "string" ||
-      typeof body.artist !== "string"
-    ) {
-      reply(res, 400, { error: "invalid import request" });
-      return;
-    }
-    const source = await resolveSource(body.peerUsername, body.filename);
-    if (source === null) {
-      reply(res, 404, { error: "completed audio file was not found" });
-      return;
-    }
+export interface LibraryImporterOptions {
+  readonly incomingDir: string;
+  readonly musicDir: string;
+  readonly rsgainPath: string;
+}
 
-    const artist = safeName(body.artist);
-    const title = safeName(body.title);
-    const identity = NodeCrypto.createHash("sha256")
-      .update(body.peerUsername)
-      .update("\0")
-      .update(body.filename)
-      .digest("hex")
-      .slice(0, 10);
-    const destinationDir = NodePath.join(config.musicDir, "Grace Inbox", artist);
-    await NodeFSP.mkdir(destinationDir, { recursive: true, mode: 0o755 });
-    const destination = NodePath.join(destinationDir, `${title} [${identity}]${source.ext}`);
-    const temporary = NodePath.join(
-      destinationDir,
-      `.${identity}-${NodeCrypto.randomUUID()}${source.ext}`,
-    );
-    try {
-      await NodeFSP.copyFile(source.path, temporary, NodeFSP.constants.COPYFILE_EXCL);
-      const replayGainApplied = await applyReplayGain(temporary);
-      const handle = await NodeFSP.open(temporary, "r+");
+export const createLibraryImporterServer = (
+  options: LibraryImporterOptions = config,
+): NodeHttp.Server =>
+  NodeHttp.createServer(async (req, res) => {
+    if (req.method === "POST" && req.url === "/sidecar") {
       try {
-        await handle.sync();
-      } finally {
-        await handle.close();
+        const body = (await readBody(req, MAX_SIDECAR_BYTES)) as {
+          relativePath?: unknown;
+          extension?: unknown;
+          content?: unknown;
+        };
+        if (
+          typeof body.relativePath !== "string" ||
+          typeof body.extension !== "string" ||
+          typeof body.content !== "string" ||
+          !SIDECAR_EXTENSIONS.has(body.extension) ||
+          body.content.trim().length === 0
+        ) {
+          reply(res, 400, { error: "invalid sidecar request" });
+          return;
+        }
+        const audioPath = await resolveLibraryAudio(options.musicDir, body.relativePath);
+        if (audioPath === null) {
+          reply(res, 404, { error: "library audio file was not found" });
+          return;
+        }
+        const written = await writeSidecarFile(audioPath, body.extension, body.content);
+        if (written === null) {
+          reply(res, 200, { status: "skipped_higher_tier" });
+          return;
+        }
+        reply(res, 201, {
+          status: "written",
+          relativePath: NodePath.relative(options.musicDir, written),
+        });
+      } catch {
+        if (!res.headersSent) reply(res, 500, { error: "could not write lyrics sidecar" });
+        else res.destroy();
       }
-      await NodeFSP.link(temporary, destination);
-      await NodeFSP.unlink(temporary);
-      reply(res, 201, {
-        status: "imported",
-        title,
-        artist,
-        replayGainApplied,
-        relativePath: NodePath.relative(config.musicDir, destination),
-      });
-    } catch (error) {
-      await NodeFSP.rm(temporary, { force: true });
-      if (
-        typeof error === "object" &&
-        error !== null &&
-        "code" in error &&
-        error.code === "EEXIST"
-      ) {
+      return;
+    }
+    if (req.method === "POST" && req.url === "/cover") {
+      try {
+        const body = (await readBody(req, MAX_COVER_BODY_BYTES)) as {
+          relativePath?: unknown;
+          mimeType?: unknown;
+          dataBase64?: unknown;
+        };
+        if (
+          typeof body.relativePath !== "string" ||
+          typeof body.mimeType !== "string" ||
+          typeof body.dataBase64 !== "string" ||
+          body.mimeType.trim().length === 0 ||
+          body.dataBase64.trim().length === 0
+        ) {
+          reply(res, 400, { error: "invalid cover request" });
+          return;
+        }
+        const audioPath = await resolveLibraryAudio(options.musicDir, body.relativePath);
+        if (audioPath === null) {
+          reply(res, 404, { error: "library audio file was not found" });
+          return;
+        }
+        if (NodePath.extname(audioPath).toLowerCase() !== ".flac") {
+          reply(res, 200, {
+            status: "unsupported_format",
+            relativePath: NodePath.relative(options.musicDir, audioPath),
+          });
+          return;
+        }
+        const data = Buffer.from(body.dataBase64, "base64");
+        if (data.byteLength === 0 || data.byteLength > MAX_COVER_IMAGE_BYTES) {
+          reply(res, 400, { error: "invalid cover payload size" });
+          return;
+        }
+        const status = await embedFlacCoverInFile(audioPath, {
+          mimeType: body.mimeType,
+          data,
+        });
+        if (status === "invalid") {
+          reply(res, 400, { error: "invalid flac or cover image" });
+          return;
+        }
+        reply(res, status === "embedded" ? 201 : 200, {
+          status,
+          relativePath: NodePath.relative(options.musicDir, audioPath),
+        });
+      } catch {
+        if (!res.headersSent) reply(res, 500, { error: "could not embed cover art" });
+        else res.destroy();
+      }
+      return;
+    }
+    if (req.method === "POST" && req.url === "/retag") {
+      try {
+        const body = (await readBody(req, MAX_COVER_BODY_BYTES)) as {
+          relativePath?: unknown;
+          title?: unknown;
+          artist?: unknown;
+          album?: unknown;
+          albumArtist?: unknown;
+          year?: unknown;
+          trackNumber?: unknown;
+          discNumber?: unknown;
+          clearCompilation?: unknown;
+          cover?: unknown;
+        };
+        if (typeof body.relativePath !== "string" || body.relativePath.trim().length === 0) {
+          reply(res, 400, { error: "invalid retag request" });
+          return;
+        }
+        const audioPath = await resolveLibraryAudio(options.musicDir, body.relativePath);
+        if (audioPath === null) {
+          reply(res, 404, { error: "library audio file was not found" });
+          return;
+        }
+
+        let cover: TrackTagPatch["cover"];
+        if (body.cover !== undefined && body.cover !== null) {
+          if (typeof body.cover !== "object") {
+            reply(res, 400, { error: "invalid cover payload" });
+            return;
+          }
+          const c = body.cover as { mimeType?: unknown; dataBase64?: unknown };
+          if (
+            typeof c.mimeType !== "string" ||
+            typeof c.dataBase64 !== "string" ||
+            c.mimeType.trim().length === 0 ||
+            c.dataBase64.trim().length === 0
+          ) {
+            reply(res, 400, { error: "invalid cover payload" });
+            return;
+          }
+          const data = Buffer.from(c.dataBase64, "base64");
+          if (data.byteLength === 0 || data.byteLength > MAX_COVER_IMAGE_BYTES) {
+            reply(res, 400, { error: "invalid cover payload size" });
+            return;
+          }
+          cover = { mimeType: c.mimeType, data };
+        }
+
+        const title = parseOptionalString(body.title);
+        const artist = parseOptionalString(body.artist);
+        const album = parseOptionalString(body.album);
+        const albumArtist = parseOptionalString(body.albumArtist);
+        const year =
+          typeof body.year === "number" &&
+          Number.isInteger(body.year) &&
+          body.year >= 1900 &&
+          body.year <= 2100
+            ? body.year
+            : undefined;
+        const trackNumber = parseOptionalPositiveInt(body.trackNumber, 999);
+        const discNumber = parseOptionalPositiveInt(body.discNumber, 99);
+        const clearCompilation = body.clearCompilation === true;
+
+        if (
+          title === undefined &&
+          artist === undefined &&
+          album === undefined &&
+          albumArtist === undefined &&
+          year === undefined &&
+          trackNumber === undefined &&
+          discNumber === undefined &&
+          !clearCompilation &&
+          cover === undefined
+        ) {
+          reply(res, 400, { error: "empty retag request" });
+          return;
+        }
+
+        const result = await retagAudioFile(audioPath, {
+          ...(title !== undefined ? { title } : {}),
+          ...(artist !== undefined ? { artist } : {}),
+          ...(album !== undefined ? { album } : {}),
+          ...(albumArtist !== undefined ? { albumArtist } : {}),
+          ...(year !== undefined ? { year } : {}),
+          ...(trackNumber !== undefined ? { trackNumber } : {}),
+          ...(discNumber !== undefined ? { discNumber } : {}),
+          ...(clearCompilation ? { clearCompilation: true } : {}),
+          ...(cover !== undefined ? { cover } : {}),
+        });
+
+        if (result.status === "invalid") {
+          reply(res, 400, { error: "invalid audio file or cover image", format: result.format });
+          return;
+        }
         reply(res, 200, {
-          status: "already_imported",
+          status: result.status,
+          format: result.format,
+          relativePath: NodePath.relative(options.musicDir, audioPath),
+        });
+      } catch {
+        if (!res.headersSent) reply(res, 500, { error: "could not retag audio file" });
+        else res.destroy();
+      }
+      return;
+    }
+    if (req.method !== "POST" || req.url !== "/import") {
+      reply(res, 404, { error: "not found" });
+      return;
+    }
+    try {
+      const body = (await readBody(req)) as {
+        peerUsername?: unknown;
+        filename?: unknown;
+        title?: unknown;
+        artist?: unknown;
+      };
+      if (
+        typeof body.peerUsername !== "string" ||
+        typeof body.filename !== "string" ||
+        typeof body.title !== "string" ||
+        typeof body.artist !== "string"
+      ) {
+        reply(res, 400, { error: "invalid import request" });
+        return;
+      }
+      const source = await resolveIncomingAudioSource(
+        options.incomingDir,
+        body.peerUsername,
+        body.filename,
+      );
+      if (source === null) {
+        reply(res, 404, { error: "completed audio file was not found" });
+        return;
+      }
+
+      const artist = safeName(body.artist);
+      const title = safeName(body.title);
+      const identity = NodeCrypto.createHash("sha256")
+        .update(body.peerUsername)
+        .update("\0")
+        .update(body.filename)
+        .digest("hex")
+        .slice(0, 10);
+      const destinationDir = NodePath.join(options.musicDir, "Grace Inbox", artist);
+      await NodeFSP.mkdir(destinationDir, { recursive: true, mode: 0o755 });
+      const destination = NodePath.join(destinationDir, `${title} [${identity}]${source.ext}`);
+      const temporary = NodePath.join(
+        destinationDir,
+        `.${identity}-${NodeCrypto.randomUUID()}${source.ext}`,
+      );
+      try {
+        await NodeFSP.copyFile(source.path, temporary, NodeFSP.constants.COPYFILE_EXCL);
+        const replayGainApplied = await applyReplayGain(temporary, options.rsgainPath);
+        const handle = await NodeFSP.open(temporary, "r+");
+        try {
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        await NodeFSP.link(temporary, destination);
+        await NodeFSP.unlink(temporary);
+        reply(res, 201, {
+          status: "imported",
           title,
           artist,
-          replayGainApplied: true,
-          relativePath: NodePath.relative(config.musicDir, destination),
+          replayGainApplied,
+          relativePath: NodePath.relative(options.musicDir, destination),
         });
-        return;
+      } catch (error) {
+        await NodeFSP.rm(temporary, { force: true });
+        if (
+          typeof error === "object" &&
+          error !== null &&
+          "code" in error &&
+          error.code === "EEXIST"
+        ) {
+          reply(res, 200, {
+            status: "already_imported",
+            title,
+            artist,
+            replayGainApplied: true,
+            relativePath: NodePath.relative(options.musicDir, destination),
+          });
+          return;
+        }
+        throw error;
       }
-      throw error;
+    } catch {
+      if (!res.headersSent) reply(res, 500, { error: "could not import audio" });
+      else res.destroy();
     }
-  } catch {
-    if (!res.headersSent) reply(res, 500, { error: "could not import audio" });
-    else res.destroy();
-  }
-});
+  });
 
 export function startLibraryImporter(): void {
+  const importer = createLibraryImporterServer(config);
   importer.listen(config.port, config.host);
   const shutdown = (): void => {
     importer.close();

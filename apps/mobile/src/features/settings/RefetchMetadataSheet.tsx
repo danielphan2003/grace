@@ -1,0 +1,356 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  MetadataCandidate,
+  MetadataCandidateSource,
+  MetadataReleaseType,
+  TrackId,
+  TrackMetadataCandidatesResponse,
+} from "@grace/contracts";
+import { Text, TextInput, View } from "nitro-ui-renderer";
+import type { RootNavigationProp } from "../../navigation/routes.ts";
+import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
+import { GroupedSection } from "../../ui/Grouped.tsx";
+import { M3Button } from "../../ui/M3Button.tsx";
+import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
+import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
+import { Pressable } from "../../ui/Pressable.tsx";
+import { RemoteImage } from "../../ui/RemoteImage.tsx";
+import { ScrollPage } from "../../ui/ScrollPage.tsx";
+import { SheetHeader } from "../../ui/SheetHeader.tsx";
+import { useTheme } from "../../ui/theme.ts";
+import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
+
+function formatReleaseType(type: MetadataReleaseType): string {
+  switch (type) {
+    case "album":
+      return "Album";
+    case "ep":
+      return "EP";
+    case "single":
+      return "Single";
+    case "soundtrack":
+      return "Soundtrack";
+    case "compilation":
+      return "Compilation";
+  }
+}
+
+function formatSourceLabel(source: MetadataCandidateSource): string {
+  switch (source) {
+    case "itunes":
+      return "iTunes";
+    case "deezer":
+      return "Deezer";
+    case "musicbrainz":
+      return "MusicBrainz";
+  }
+}
+
+export function RefetchMetadataSheet(props: {
+  readonly navigation: RootNavigationProp;
+  readonly trackId: string;
+}) {
+  const store = getGraceStore();
+  const state = useGraceState();
+  const theme = useTheme();
+
+  const track = useMemo(
+    () =>
+      (state.currentTrack?.id === props.trackId ? state.currentTrack : null) ??
+      state.queue.find((t) => t.id === props.trackId) ??
+      state.tracks.find((t) => t.id === props.trackId) ??
+      null,
+    [state.currentTrack, state.queue, state.tracks, props.trackId],
+  );
+
+  const [query, setQuery] = useState(() => (track ? `${track.artist} ${track.title}`.trim() : ""));
+  const [response, setResponse] = useState<TrackMetadataCandidatesResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [applyingId, setApplyingId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
+
+  const loadCandidates = useCallback(
+    async (customQuery?: string) => {
+      const seq = ++requestSeqRef.current;
+      setLoading(true);
+      setError(null);
+      try {
+        const trimmed = customQuery?.trim();
+        const res = await store.fetchTrackMetadataCandidates(
+          props.trackId as TrackId,
+          trimmed ? { query: trimmed } : undefined,
+        );
+        if (requestSeqRef.current !== seq) return;
+        setResponse(res);
+      } catch (err) {
+        if (requestSeqRef.current !== seq) return;
+        setError(err instanceof Error ? err.message : "Could not fetch song info");
+      } finally {
+        if (requestSeqRef.current === seq) {
+          setLoading(false);
+        }
+      }
+    },
+    [props.trackId, store],
+  );
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- fetches ranked metadata candidates when sheet opens for trackId
+  useEffect(() => {
+    void loadCandidates();
+  }, [loadCandidates]);
+
+  const handleSearch = () => {
+    dismissKeyboard();
+    triggerHaptic("selection");
+    void loadCandidates(query);
+  };
+
+  const handleApply = async (candidate: MetadataCandidate) => {
+    if (applyingId !== null) return;
+    dismissKeyboard();
+    setApplyingId(candidate.id);
+    setError(null);
+    triggerHaptic("selection");
+    try {
+      await store.applyTrackMetadata(props.trackId as TrackId, {
+        title: candidate.title,
+        artist: candidate.artist,
+        album: candidate.album,
+        albumArtist: candidate.albumArtist,
+        ...(candidate.releaseYear !== undefined ? { releaseYear: candidate.releaseYear } : {}),
+        ...(candidate.trackNumber !== undefined ? { trackNumber: candidate.trackNumber } : {}),
+        ...(candidate.discNumber !== undefined ? { discNumber: candidate.discNumber } : {}),
+        ...(candidate.artworkUrl ? { artworkUrl: candidate.artworkUrl } : {}),
+        source: `manual:${candidate.source}`,
+      });
+      triggerHaptic("confirm");
+      props.navigation.goBack();
+    } catch (err) {
+      triggerHaptic("reject");
+      setError(err instanceof Error ? err.message : "Could not update song info");
+      setApplyingId(null);
+    }
+  };
+
+  const candidates = response?.candidates ?? [];
+  const bestCandidate = candidates[0] ?? null;
+  const authHeader = track ? store.getAuthHeaderForTrack(track) : null;
+
+  return (
+    <ScrollPage
+      sheet
+      gap={14}
+      paddingTop={4}
+      paddingBottom={24}
+      header={<SheetHeader title="Refetch song info" onClose={() => props.navigation.goBack()} />}
+    >
+      {track ? (
+        <View
+          layout={{
+            flexDirection: "row",
+            alignItems: "center",
+            padding: 14,
+            gap: 12,
+          }}
+          style={{ background: theme.surfaceContainer, cornerRadius: 24 }}
+        >
+          <RemoteImage
+            url={store.getCoverUrlForTrack(track, 128)}
+            authHeader={authHeader}
+            album={track.album}
+            artist={track.artist}
+            title={track.title}
+            size={52}
+            cornerRadius={12}
+          />
+          <View layout={{ flex: 1, gap: 2 }}>
+            <Text fontSize={16} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
+              {track.title}
+            </Text>
+            <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+              {track.artist}
+            </Text>
+            <View layout={{ flexDirection: "row", alignItems: "center", gap: 6, marginTop: 2 }}>
+              <Text fontSize={12} color={theme.muted} numberOfLines={1} layout={{ flexShrink: 1 }}>
+                {track.album}
+              </Text>
+              {response?.current.isCompilation ? (
+                <View
+                  layout={{ paddingHorizontal: 8, paddingVertical: 2 }}
+                  style={{ background: theme.tertiaryContainer, cornerRadius: 999 }}
+                >
+                  <Text fontSize={11} fontWeight="semibold" color={theme.onTertiaryContainer}>
+                    Compilation
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          </View>
+        </View>
+      ) : (
+        <Text fontSize={15} color={theme.muted}>
+          Track not found.
+        </Text>
+      )}
+
+      {track ? (
+        <>
+          <GroupedSection title="Search query">
+            <View layout={{ padding: 14, gap: 10 }}>
+              <TextInput
+                defaultValue={query}
+                onTextChanged={(change) => {
+                  setQuery(change.text);
+                }}
+                placeholder="Artist and song title..."
+                layout={{ height: 46, paddingHorizontal: 14 }}
+                style={{ background: theme.surfaceContainerLowest, cornerRadius: 16 }}
+              />
+              <View layout={{ flexDirection: "row", gap: 10 }}>
+                <View layout={{ flex: 1 }}>
+                  <M3Button
+                    variant="tonal"
+                    icon="search"
+                    label={loading ? "Searching..." : "Search"}
+                    enabled={!loading && applyingId === null}
+                    onPress={handleSearch}
+                  />
+                </View>
+                {bestCandidate ? (
+                  <View layout={{ flex: 1 }}>
+                    <M3Button
+                      variant="filled"
+                      icon="auto_awesome"
+                      label={applyingId === bestCandidate.id ? "Applying..." : "Auto-pick best"}
+                      enabled={!loading && applyingId === null}
+                      onPress={() => void handleApply(bestCandidate)}
+                    />
+                  </View>
+                ) : null}
+              </View>
+            </View>
+          </GroupedSection>
+
+          {error ? (
+            <View
+              layout={{ padding: 14 }}
+              style={{ background: theme.errorContainer, cornerRadius: 20 }}
+            >
+              <Text fontSize={14} color={theme.onErrorContainer} numberOfLines={0}>
+                {error}
+              </Text>
+            </View>
+          ) : null}
+
+          <GroupedSection title="Canonical releases">
+            {loading ? (
+              <View
+                layout={{
+                  padding: 20,
+                  gap: 10,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <M3LoadingIndicator size={28} contentDescription="Searching releases" />
+                <Text fontSize={13} color={theme.muted}>
+                  Looking up official album releases...
+                </Text>
+              </View>
+            ) : candidates.length === 0 ? (
+              <View layout={{ padding: 18, gap: 8, alignItems: "center" }}>
+                <Text fontSize={14} color={theme.muted} textAlign="center">
+                  No matching releases found. Try refining the search query above.
+                </Text>
+              </View>
+            ) : (
+              candidates.map((candidate) => {
+                const isApplying = applyingId === candidate.id;
+                const coverUrl = store.getCandidateCoverUrlForTrack(
+                  props.trackId as TrackId,
+                  candidate.artworkThumbUrl ?? candidate.artworkUrl,
+                );
+                const subtitleParts = [
+                  candidate.artist,
+                  candidate.releaseYear !== undefined ? String(candidate.releaseYear) : "",
+                ].filter(Boolean);
+                const badgeText = [
+                  formatReleaseType(candidate.releaseType),
+                  formatSourceLabel(candidate.source),
+                ].join(" · ");
+
+                return (
+                  <Pressable
+                    key={candidate.id}
+                    onPress={() => void handleApply(candidate)}
+                    layout={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      minHeight: 72,
+                      paddingHorizontal: 14,
+                      paddingVertical: 10,
+                      gap: 12,
+                    }}
+                  >
+                    <RemoteImage
+                      url={coverUrl}
+                      authHeader={authHeader}
+                      album={candidate.album}
+                      artist={candidate.artist}
+                      title={candidate.title}
+                      size={48}
+                      cornerRadius={10}
+                    />
+                    <View layout={{ flex: 1, gap: 2 }}>
+                      <Text
+                        fontSize={15}
+                        fontWeight="semibold"
+                        color={theme.foreground}
+                        numberOfLines={1}
+                      >
+                        {candidate.album}
+                      </Text>
+                      <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                        {subtitleParts.join(" · ")}
+                      </Text>
+                      <View layout={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <View
+                          layout={{ paddingHorizontal: 7, paddingVertical: 2 }}
+                          style={{ background: theme.secondaryContainer, cornerRadius: 999 }}
+                        >
+                          <Text
+                            fontSize={11}
+                            fontWeight="medium"
+                            color={theme.onSecondaryContainer}
+                          >
+                            {badgeText}
+                          </Text>
+                        </View>
+                        {candidate.title.toLowerCase() !== track.title.toLowerCase() ? (
+                          <Text
+                            fontSize={11}
+                            color={theme.muted}
+                            numberOfLines={1}
+                            layout={{ flexShrink: 1 }}
+                          >
+                            {candidate.title}
+                          </Text>
+                        ) : null}
+                      </View>
+                    </View>
+                    {isApplying ? (
+                      <M3LoadingIndicator size={20} contentDescription="Applying metadata" />
+                    ) : (
+                      <MaterialIcon name="check" size={20} color={theme.muted} />
+                    )}
+                  </Pressable>
+                );
+              })
+            )}
+          </GroupedSection>
+        </>
+      ) : null}
+    </ScrollPage>
+  );
+}

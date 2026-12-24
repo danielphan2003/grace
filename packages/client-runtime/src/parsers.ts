@@ -1,14 +1,21 @@
 import type {
+  ApplyTrackMetadataResponse,
   EnvironmentCapabilities,
   LibraryStats,
   ListeningHistoryEntry,
   ListeningHistoryResponse,
+  MetadataCandidate,
+  MetadataCandidateSource,
+  MetadataReleaseType,
   PlaybackQueueState,
   PlaybackQueueStatePatch,
+  RetagFormatStatus,
   SyncDeltaResponse,
   SyncEventsResponse,
   Track,
   TrackId,
+  TrackMetadataCandidatesResponse,
+  TrackMetadataCurrent,
   WsServerMessage,
 } from "@grace/contracts";
 
@@ -462,4 +469,128 @@ export const parseSyncEventsResponse = (raw: unknown): SyncEventsResponse => {
     }
   }
   return raw as unknown as SyncEventsResponse;
+};
+
+const METADATA_RELEASE_TYPES = new Set<MetadataReleaseType>([
+  "album",
+  "ep",
+  "single",
+  "soundtrack",
+  "compilation",
+]);
+
+const METADATA_CANDIDATE_SOURCES = new Set<MetadataCandidateSource>([
+  "itunes",
+  "deezer",
+  "musicbrainz",
+]);
+
+const RETAG_FORMAT_STATUSES = new Set<RetagFormatStatus>([
+  "retagged",
+  "unsupported_format",
+  "virtual_track",
+  "importer_unavailable",
+]);
+
+export const parseMetadataCandidate = (raw: unknown): MetadataCandidate => {
+  if (
+    !isRecord(raw) ||
+    !isNonEmptyString(raw.id) ||
+    typeof raw.source !== "string" ||
+    !METADATA_CANDIDATE_SOURCES.has(raw.source as MetadataCandidateSource) ||
+    !isNonEmptyString(raw.title) ||
+    !isNonEmptyString(raw.artist) ||
+    !isNonEmptyString(raw.album) ||
+    !isNonEmptyString(raw.albumArtist) ||
+    typeof raw.releaseType !== "string" ||
+    !METADATA_RELEASE_TYPES.has(raw.releaseType as MetadataReleaseType) ||
+    typeof raw.isCompilation !== "boolean" ||
+    typeof raw.isDeluxe !== "boolean" ||
+    typeof raw.score !== "number" ||
+    !Number.isFinite(raw.score)
+  ) {
+    throw new Error("Invalid metadata candidate payload");
+  }
+  return {
+    id: raw.id,
+    source: raw.source as MetadataCandidateSource,
+    title: raw.title,
+    artist: raw.artist,
+    album: raw.album,
+    albumArtist: raw.albumArtist,
+    ...(isInt(raw.releaseYear) ? { releaseYear: raw.releaseYear } : {}),
+    ...(isInt(raw.trackNumber) ? { trackNumber: raw.trackNumber } : {}),
+    ...(isInt(raw.discNumber) ? { discNumber: raw.discNumber } : {}),
+    ...(isInt(raw.durationMs) ? { durationMs: raw.durationMs } : {}),
+    releaseType: raw.releaseType as MetadataReleaseType,
+    isCompilation: raw.isCompilation,
+    isDeluxe: raw.isDeluxe,
+    ...(isNonEmptyString(raw.artworkUrl) ? { artworkUrl: raw.artworkUrl } : {}),
+    ...(isNonEmptyString(raw.artworkThumbUrl) ? { artworkThumbUrl: raw.artworkThumbUrl } : {}),
+    score: raw.score,
+  };
+};
+
+export const parseTrackMetadataCandidatesResponse = (
+  raw: unknown,
+): TrackMetadataCandidatesResponse => {
+  if (
+    !isRecord(raw) ||
+    !isNonEmptyString(raw.trackId) ||
+    typeof raw.query !== "string" ||
+    !isRecord(raw.current) ||
+    !isNonEmptyString(raw.current.title) ||
+    !isNonEmptyString(raw.current.artist) ||
+    !isNonEmptyString(raw.current.album) ||
+    typeof raw.current.isCompilation !== "boolean" ||
+    !Array.isArray(raw.candidates)
+  ) {
+    throw new Error("Invalid track metadata candidates response");
+  }
+  const current: TrackMetadataCurrent = {
+    title: raw.current.title,
+    artist: raw.current.artist,
+    album: raw.current.album,
+    ...(isInt(raw.current.trackNumber) ? { trackNumber: raw.current.trackNumber } : {}),
+    ...(isInt(raw.current.discNumber) ? { discNumber: raw.current.discNumber } : {}),
+    ...(isNonEmptyString(raw.current.coverHash) ? { coverHash: raw.current.coverHash } : {}),
+    isCompilation: raw.current.isCompilation,
+    ...(isNonEmptyString(raw.current.compilationReason)
+      ? { compilationReason: raw.current.compilationReason }
+      : {}),
+    ...(isInt(raw.current.metadataVerifiedAt)
+      ? { metadataVerifiedAt: raw.current.metadataVerifiedAt }
+      : {}),
+    ...(isNonEmptyString(raw.current.metadataSource)
+      ? { metadataSource: raw.current.metadataSource }
+      : {}),
+  };
+  return {
+    trackId: raw.trackId as TrackId,
+    query: raw.query,
+    current,
+    candidates: raw.candidates.map(parseMetadataCandidate),
+  };
+};
+
+export const parseApplyTrackMetadataResponse = (raw: unknown): ApplyTrackMetadataResponse => {
+  if (
+    !isRecord(raw) ||
+    !isSyncCursor(raw.cursor) ||
+    typeof raw.retaggedOnDisk !== "boolean" ||
+    typeof raw.formatStatus !== "string" ||
+    !RETAG_FORMAT_STATUSES.has(raw.formatStatus as RetagFormatStatus) ||
+    !isNonEmptyString(raw.metadataSource)
+  ) {
+    throw new Error("Invalid apply track metadata response");
+  }
+  const track = parseTrack(raw.track);
+  return {
+    track,
+    cursor: raw.cursor as ApplyTrackMetadataResponse["cursor"],
+    retaggedOnDisk: raw.retaggedOnDisk,
+    formatStatus: raw.formatStatus as RetagFormatStatus,
+    ...(isInt(raw.metadataVerifiedAt) ? { metadataVerifiedAt: raw.metadataVerifiedAt } : {}),
+    metadataSource: raw.metadataSource,
+  };
 };

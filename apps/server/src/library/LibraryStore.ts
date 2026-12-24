@@ -11,6 +11,9 @@ import {
   FederatedGlobalModelResponse,
   type FederatedModelUpdateInput,
   FederatedModelWeights,
+  HistoryMlArtistPrior,
+  HistoryMlPriorsResponse,
+  HistoryMlTrackPrior,
   LibraryStats,
   ListeningHistoryEntry,
   type ListeningStatsRange,
@@ -44,6 +47,8 @@ import {
 import {
   aggregateFederatedUpdate,
   createDefaultFederatedWeights,
+  DAYPARTS,
+  decomposeLocalTime,
   FEDERATED_MODEL_VERSION,
   isCompatibleFederatedWeights,
 } from "../../../../packages/domain/src/playbackMl.ts";
@@ -463,6 +468,10 @@ export class LibraryStore extends Context.Service<
       userId: UserId,
       limit?: number,
     ) => Effect.Effect<ReadonlyArray<PlayEventEntry>, LibraryStoreError>;
+    readonly getHistoryMlPriors: (
+      userId: UserId,
+      tzOffsetMin?: number,
+    ) => Effect.Effect<HistoryMlPriorsResponse, LibraryStoreError>;
     readonly getFederatedModel: () => Effect.Effect<
       FederatedGlobalModelResponse,
       LibraryStoreError
@@ -2470,7 +2479,7 @@ const make = Effect.gen(function* () {
       const catalog = yield* sql<YoutubeMusicImport.CatalogRow>`
         SELECT id, title, artist, album, duration_ms, file_path FROM tracks ORDER BY id
       `;
-      const { report, favorites, playlists } = YoutubeMusicImport.planImport(
+      const { report, favorites, playlists, plays } = YoutubeMusicImport.planImport(
         data,
         catalog,
         existing,
@@ -2484,9 +2493,10 @@ const make = Effect.gen(function* () {
         `;
         const current = new Map(rows.map((row) => [row.track_id, row.created_at_ms]));
         // Undated CSV rows use the upload time as their base. A retry must not redate them.
+        const isTakeoutPayload =
+          !("source" in options.payload) || options.payload.source === "ytmusic-takeout-bundle";
         const undated =
-          Array.isArray(options.payload) &&
-          data.likedTracks.every((t) => t.addedAtMs === undefined);
+          isTakeoutPayload && data.likedTracks.every((t) => t.addedAtMs === undefined);
         let previous = Infinity;
         const unchanged = [...favorites].every(([id, timestamp]) => {
           const existingTime = current.get(id);
@@ -2523,6 +2533,99 @@ const make = Effect.gen(function* () {
         yield* writer`INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
           VALUES ('FavoritesChanged', ${userId}, ${userId}, ${payload}, ${now})`;
       }
+      let insertedPlays = 0;
+      if (plays.length > 0) {
+        let minPlayedAtMs = Infinity;
+        let maxPlayedAtMs = -Infinity;
+        for (const play of plays) {
+          if (play.playedAtMs < minPlayedAtMs) minPlayedAtMs = play.playedAtMs;
+          if (play.playedAtMs > maxPlayedAtMs) maxPlayedAtMs = play.playedAtMs;
+        }
+        const existingRows = yield* writer<{
+          played_at_ms: number;
+          track_id: string | null;
+          title: string;
+        }>`
+          SELECT played_at_ms, track_id, title
+          FROM play_events
+          WHERE user_id = ${userId}
+            AND played_at_ms >= ${minPlayedAtMs}
+            AND played_at_ms <= ${maxPlayedAtMs}
+        `;
+        const existingKeys = new Set<string>();
+        for (const row of existingRows) {
+          existingKeys.add(`${row.played_at_ms}\0${row.title.toLowerCase()}`);
+          if (row.track_id !== null) {
+            existingKeys.add(`${row.played_at_ms}\0id:${row.track_id}`);
+          }
+        }
+        const newPlays: Array<{
+          readonly user_id: UserId;
+          readonly track_id: TrackId | null;
+          readonly title: string;
+          readonly artist: string;
+          readonly album: string;
+          readonly duration_ms: number;
+          readonly played_at_ms: number;
+          readonly position_ms: number;
+          readonly source: PlayEventSource;
+        }> = [];
+        const matchedRollup = new Map<TrackId, { count: number; maxPlayedAtMs: number }>();
+        for (const play of plays) {
+          const titleKey = `${play.playedAtMs}\0${play.title.toLowerCase()}`;
+          const idKey = play.trackId ? `${play.playedAtMs}\0id:${play.trackId}` : null;
+          if (existingKeys.has(titleKey) || (idKey && existingKeys.has(idKey))) continue;
+          existingKeys.add(titleKey);
+          if (idKey) existingKeys.add(idKey);
+          newPlays.push({
+            user_id: userId,
+            track_id: play.trackId,
+            title: play.title,
+            artist: play.artist,
+            album: play.album,
+            duration_ms: play.durationMs,
+            played_at_ms: play.playedAtMs,
+            position_ms: 0,
+            source: "ytmusic_takeout",
+          });
+          if (play.trackId) {
+            const agg = matchedRollup.get(play.trackId);
+            if (agg) {
+              agg.count += 1;
+              if (play.playedAtMs > agg.maxPlayedAtMs) agg.maxPlayedAtMs = play.playedAtMs;
+            } else {
+              matchedRollup.set(play.trackId, { count: 1, maxPlayedAtMs: play.playedAtMs });
+            }
+          }
+        }
+        insertedPlays = newPlays.length;
+        for (let i = 0; i < newPlays.length; i += 400) {
+          const batch = newPlays.slice(i, i + 400);
+          if (!Arr.isArrayNonEmpty(batch)) continue;
+          yield* writer`INSERT INTO play_events ${writer.insert(batch)}`;
+        }
+        const historyRows = Array.from(matchedRollup, ([track_id, agg]) => ({
+          user_id: userId,
+          track_id,
+          last_played_at_ms: agg.maxPlayedAtMs,
+          last_position_ms: 0,
+          play_count: agg.count,
+        }));
+        for (let i = 0; i < historyRows.length; i += 250) {
+          const batch = historyRows.slice(i, i + 250);
+          if (!Arr.isArrayNonEmpty(batch)) continue;
+          yield* writer`
+            INSERT INTO listening_history ${writer.insert(batch)}
+            ON CONFLICT(user_id, track_id) DO UPDATE SET
+              last_played_at_ms = CASE
+                WHEN excluded.last_played_at_ms >= listening_history.last_played_at_ms
+                  THEN excluded.last_played_at_ms
+                ELSE listening_history.last_played_at_ms
+              END,
+              play_count = listening_history.play_count + excluded.play_count
+          `;
+        }
+      }
       const payload = yield* encodePlaylists(playlists);
       const changed = payload !== (yield* encodePlaylists(existing));
       if (changed) {
@@ -2532,7 +2635,14 @@ const make = Effect.gen(function* () {
         yield* writer`INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
           VALUES ('PlaylistsChanged', ${userId}, ${userId}, ${payload}, ${now})`;
       }
-      return { report, ...(snapshot && { favorites: snapshot }), ...(changed && { playlists }) };
+      const finalReport: YoutubeMusicReport = report.playHistory
+        ? { ...report, playHistory: { ...report.playHistory, inserted: insertedPlays } }
+        : report;
+      return {
+        report: finalReport,
+        ...(snapshot && { favorites: snapshot }),
+        ...(changed && { playlists }),
+      };
     });
     if (!options) return yield* run;
     const result = yield* writer.withTransaction(run);
@@ -3478,7 +3588,7 @@ const make = Effect.gen(function* () {
     userId: UserId,
     limit = 10_000,
   ) {
-    const clampedLimit = Math.max(1, Math.min(limit, 50_000));
+    const clampedLimit = Math.max(1, Math.min(limit, 100_000));
     const rows = yield* reader`
       SELECT
         p.id,
@@ -3510,6 +3620,115 @@ const make = Effect.gen(function* () {
       }),
     );
   }, storeError("LibraryStore.exportPlayEvents"));
+
+  const getHistoryMlPriors = Effect.fn("LibraryStore.getHistoryMlPriors")(function* (
+    userId: UserId,
+    tzOffsetMin = 0,
+  ) {
+    const clampedTz = Math.max(-840, Math.min(840, Math.trunc(tzOffsetMin)));
+    const rows = yield* reader<{
+      readonly track_id: string | null;
+      readonly artist: string;
+      readonly played_at_ms: number;
+    }>`
+      SELECT
+        p.track_id,
+        COALESCE(t.artist, p.artist) AS artist,
+        p.played_at_ms
+      FROM play_events p
+      LEFT JOIN tracks t ON t.id = p.track_id
+      WHERE p.user_id = ${userId} AND p.played_at_ms > 0
+    `;
+
+    const daypartIndex = new Map<string, number>(DAYPARTS.map((d, i) => [d, i]));
+    const daypartPlays = new Array<number>(DAYPARTS.length).fill(0);
+    const dayOfWeekPlays = new Array<number>(7).fill(0);
+    const quarterPlays = new Array<number>(4).fill(0);
+    const trackMap = new Map<
+      string,
+      { plays: number; firstPlayedAtMs: number; lastPlayedAtMs: number; daypartPlays: number[] }
+    >();
+    const artistMap = new Map<string, { artist: string; plays: number; lastPlayedAtMs: number }>();
+
+    let earliestPlayAtMs: number | null = null;
+    let latestPlayAtMs: number | null = null;
+
+    for (const row of rows) {
+      const ts = row.played_at_ms;
+      if (earliestPlayAtMs === null || ts < earliestPlayAtMs) earliestPlayAtMs = ts;
+      if (latestPlayAtMs === null || ts > latestPlayAtMs) latestPlayAtMs = ts;
+      const local = decomposeLocalTime(ts, clampedTz);
+      const dpIdx = daypartIndex.get(local.daypart) ?? 0;
+      daypartPlays[dpIdx] = (daypartPlays[dpIdx] ?? 0) + 1;
+      dayOfWeekPlays[local.dayOfWeek] = (dayOfWeekPlays[local.dayOfWeek] ?? 0) + 1;
+      quarterPlays[local.quarter - 1] = (quarterPlays[local.quarter - 1] ?? 0) + 1;
+
+      if (row.track_id !== null) {
+        let entry = trackMap.get(row.track_id);
+        if (!entry) {
+          entry = {
+            plays: 0,
+            firstPlayedAtMs: ts,
+            lastPlayedAtMs: ts,
+            daypartPlays: new Array<number>(DAYPARTS.length).fill(0),
+          };
+          trackMap.set(row.track_id, entry);
+        }
+        entry.plays += 1;
+        if (ts < entry.firstPlayedAtMs) entry.firstPlayedAtMs = ts;
+        if (ts > entry.lastPlayedAtMs) entry.lastPlayedAtMs = ts;
+        entry.daypartPlays[dpIdx] = (entry.daypartPlays[dpIdx] ?? 0) + 1;
+      }
+
+      const trimmedArtist = row.artist.trim();
+      if (trimmedArtist.length > 0) {
+        const artistKey = trimmedArtist.toLowerCase();
+        const existing = artistMap.get(artistKey);
+        if (existing) {
+          existing.plays += 1;
+          if (ts > existing.lastPlayedAtMs) existing.lastPlayedAtMs = ts;
+        } else {
+          artistMap.set(artistKey, {
+            artist: trimmedArtist,
+            plays: 1,
+            lastPlayedAtMs: ts,
+          });
+        }
+      }
+    }
+
+    const tracks = Array.from(trackMap, ([trackId, stat]) =>
+      HistoryMlTrackPrior.make({
+        trackId: TrackId.make(trackId),
+        plays: stat.plays,
+        firstPlayedAtMs: stat.firstPlayedAtMs,
+        lastPlayedAtMs: stat.lastPlayedAtMs,
+        daypartPlays: stat.daypartPlays,
+      }),
+    ).sort((a, b) => b.plays - a.plays || b.lastPlayedAtMs - a.lastPlayedAtMs);
+
+    const artists = Array.from(artistMap.values())
+      .sort((a, b) => b.plays - a.plays || b.lastPlayedAtMs - a.lastPlayedAtMs)
+      .slice(0, 500)
+      .map((stat) =>
+        HistoryMlArtistPrior.make({
+          artist: stat.artist,
+          plays: stat.plays,
+          lastPlayedAtMs: stat.lastPlayedAtMs,
+        }),
+      );
+
+    return HistoryMlPriorsResponse.make({
+      totalPlays: rows.length,
+      earliestPlayAtMs,
+      latestPlayAtMs,
+      daypartPlays,
+      dayOfWeekPlays,
+      quarterPlays,
+      tracks,
+      artists,
+    });
+  }, storeError("LibraryStore.getHistoryMlPriors"));
 
   const applyMutation = Effect.fn("LibraryStore.applyMutation")(function* (
     userId: UserId,
@@ -4013,6 +4232,7 @@ const make = Effect.gen(function* () {
     listHistory,
     getListeningStats,
     exportPlayEvents,
+    getHistoryMlPriors,
     getFederatedModel,
     submitFederatedModelUpdate,
     getUserTasteProfile,

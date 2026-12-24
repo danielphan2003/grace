@@ -1063,6 +1063,21 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const getHistoryMlPriors = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    const url = new URL(request.url, "http://grace.local");
+    const rawTz = Number.parseInt(url.searchParams.get("tzOffsetMin") ?? "0", 10);
+    const tzOffsetMin = Number.isFinite(rawTz) ? rawTz : 0;
+    const priors = yield* store.getHistoryMlPriors(user.id, tzOffsetMin);
+    return yield* conditionalJson(request, priors, `history-ml-priors-${user.id}-${tzOffsetMin}`);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "history priors unavailable" }, 503)),
+    }),
+  );
+
   const postHistoryPlay = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
@@ -2292,6 +2307,7 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("GET", "/api/history", getHistory),
     HttpRouter.route("GET", "/api/history/stats", getHistoryStats),
     HttpRouter.route("GET", "/api/history/export", exportHistory),
+    HttpRouter.route("GET", "/api/history/ml-priors", getHistoryMlPriors),
     HttpRouter.route("POST", "/api/history/play", postHistoryPlay),
     HttpRouter.route("GET", "/api/ml/federated/model", getFederatedModel),
     HttpRouter.route("POST", "/api/ml/federated/update", postFederatedModelUpdate),

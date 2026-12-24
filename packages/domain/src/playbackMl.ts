@@ -3,6 +3,7 @@ import type {
   FederatedModelUpdateInput,
   FederatedModelWeights,
   FederatedPrivacyMode,
+  HistoryMlPriorsResponse,
   LyricsDocument,
   PlaybackAudioFlow,
   PlaybackMlSettings,
@@ -1386,14 +1387,79 @@ export function observePlaybackTelemetry(
   updateEntity(model.albumStats, albumKey);
 }
 
+/**
+ * Seeds local statistical priors (play counts, dormancy recency, daypart/weekday/quarter
+ * distributions, and artist affinity counts) from server-side listening history such as a
+ * YouTube Music Takeout import. Never fabricates skip events or federated training deltas.
+ */
+export function hydratePlaybackMlPriors(
+  model: PlaybackMlSuite,
+  priors: HistoryMlPriorsResponse,
+): void {
+  if (priors.totalPlays <= 0) return;
+
+  for (let i = 0; i < DAYPARTS.length; i += 1) {
+    const dp = DAYPARTS[i]!;
+    const count = Math.max(0, Math.trunc(priors.daypartPlays[i] ?? 0));
+    if (count > 0) model.daypartStats[dp].plays += count;
+  }
+  for (let d = 0; d < 7; d += 1) {
+    const count = Math.max(0, Math.trunc(priors.dayOfWeekPlays[d] ?? 0));
+    const bucket = model.dayOfWeekStats[d];
+    if (bucket && count > 0) bucket.plays += count;
+  }
+  for (let q = 0; q < 4; q += 1) {
+    const count = Math.max(0, Math.trunc(priors.quarterPlays[q] ?? 0));
+    const bucket = model.quarterStats[q];
+    if (bucket && count > 0) bucket.plays += count;
+  }
+
+  for (const tp of priors.tracks) {
+    const plays = Math.max(0, Math.trunc(tp.plays));
+    if (plays <= 0) continue;
+    const trackKey = String(tp.trackId);
+    let ts = model.trackStats.get(trackKey);
+    if (!ts) {
+      ts = createTrackStats();
+      model.trackStats.set(trackKey, ts);
+    }
+    ts.plays += plays;
+    ts.completed += plays;
+    ts.completionSum += plays * 0.85;
+    ts.lastPlayedAtMs = Math.max(ts.lastPlayedAtMs, tp.lastPlayedAtMs);
+    for (let i = 0; i < DAYPARTS.length; i += 1) {
+      const dp = DAYPARTS[i]!;
+      const count = Math.max(0, Math.trunc(tp.daypartPlays[i] ?? 0));
+      if (count > 0) ts.daypartStats[dp].plays += count;
+    }
+  }
+
+  for (const ap of priors.artists) {
+    const plays = Math.max(0, Math.trunc(ap.plays));
+    if (plays <= 0) continue;
+    const artistKey = normalizeKey(ap.artist || "unknown");
+    let es = model.artistStats.get(artistKey);
+    if (!es) {
+      es = createEntityStats();
+      model.artistStats.set(artistKey, es);
+    }
+    es.plays += plays;
+    es.completionSum += plays * 0.85;
+  }
+}
+
 export function fitPlaybackMlSuite(
   events: ReadonlyArray<PlaybackTelemetryEvent>,
   options?: {
     readonly favoriteIds?: ReadonlySet<TrackId>;
     readonly globalModel?: FederatedGlobalModelResponse | null;
+    readonly historyPriors?: HistoryMlPriorsResponse | null;
   },
 ): PlaybackMlSuite {
   const model = createPlaybackMlSuite(options?.globalModel);
+  if (options?.historyPriors) {
+    hydratePlaybackMlPriors(model, options.historyPriors);
+  }
   const sorted = [...events].sort((a, b) => a.endedAtMs - b.endedAtMs);
   let prevArtist: string | null = null;
   let prevAlbum: string | null = null;

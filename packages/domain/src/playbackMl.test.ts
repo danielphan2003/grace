@@ -420,4 +420,53 @@ describe("Playback ML Suite (Skip, Shuffle, Suggest) and Federated Learning", ()
     expect(deviceB.trackStats.size).toBe(0);
     expect(deviceB.skipBias).toBeGreaterThan(initialGlobal.weights.skipBias);
   });
+
+  it("hydrates cold-start statistical priors from server play history without fabricating skips or federated deltas", () => {
+    const now = Date.UTC(2026, 11, 24, 14, 0, 0);
+    const priors = {
+      totalPlays: 120,
+      earliestPlayAtMs: now - 300 * 86_400_000,
+      latestPlayAtMs: now - 2 * 86_400_000,
+      daypartPlays: [10, 0, 20, 15, 10, 25, 30, 10],
+      dayOfWeekPlays: [15, 20, 20, 15, 20, 15, 15],
+      quarterPlays: [30, 30, 30, 30],
+      tracks: [
+        {
+          trackId: "trk_dormant" as TrackId,
+          plays: 42,
+          firstPlayedAtMs: now - 300 * 86_400_000,
+          lastPlayedAtMs: now - 45 * 86_400_000,
+          daypartPlays: [0, 0, 0, 0, 0, 22, 20, 0],
+        },
+      ],
+      artists: [{ artist: "Luna", plays: 60, lastPlayedAtMs: now - 2 * 86_400_000 }],
+    };
+
+    const suite = fitPlaybackMlSuite([], { historyPriors: priors });
+    expect(suite.pendingFederatedSamples).toBe(0);
+    expect(suite.totalSkips).toBe(0);
+    expect(suite.evalCount).toBe(0);
+    expect(suite.daypartStats.evening.plays).toBe(30);
+    expect(suite.trackStats.get("trk_dormant")?.plays).toBe(42);
+    expect(suite.trackStats.get("trk_dormant")?.skips).toBe(0);
+    expect(suite.trackStats.get("trk_dormant")?.lastPlayedAtMs).toBe(now - 45 * 86_400_000);
+    expect(suite.artistStats.get("luna")?.plays).toBe(60);
+
+    // Live local events layer cleanly on top of hydrated priors.
+    const withLive = fitPlaybackMlSuite(
+      [
+        makeEvent({
+          eventId: "live_1",
+          trackId: "trk_dormant" as TrackId,
+          artist: "Luna",
+          endedAtMs: now - 10_000,
+          outcome: "completed",
+        }),
+      ],
+      { historyPriors: priors },
+    );
+    expect(withLive.trackStats.get("trk_dormant")?.plays).toBe(43);
+    expect(withLive.trackStats.get("trk_dormant")?.lastPlayedAtMs).toBe(now - 10_000);
+    expect(withLive.pendingFederatedSamples).toBe(1);
+  });
 });

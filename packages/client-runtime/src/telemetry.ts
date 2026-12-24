@@ -2,6 +2,7 @@
 import type {
   FederatedGlobalModelResponse,
   FederatedPrivacyMode,
+  HistoryMlPriorsResponse,
   LyricsDocument,
   PlaybackMlSettings,
   PlaybackOutcome,
@@ -51,6 +52,8 @@ export const STORAGE_PLAYBACK_TELEMETRY = "grace.telemetry.local.v1";
 export const STORAGE_FEDERATED_MODEL = "grace.ml.federated.v2";
 /** Optional local-only sonic affinity cache from AudioMuse radio interactions. */
 export const STORAGE_TASTE_AFFINITIES = "grace.ml.taste.local.v1";
+/** Cached aggregated server play-history priors for offline cold-start ML hydration. */
+const STORAGE_HISTORY_PRIORS = "grace.ml.history_priors.v1";
 
 const MAX_LOCAL_EVENTS = 1_500;
 const MIN_EVENT_PLAYED_MS = 1_200;
@@ -178,6 +181,7 @@ export class PlaybackTelemetryEngine {
   private model: PlaybackMlSuite;
   private settings: PlaybackMlSettings;
   private globalModel: FederatedGlobalModelResponse | null = null;
+  private historyPriors: HistoryMlPriorsResponse | null = null;
   private lastFederatedSyncMs: number | null = null;
   private active: ActivePlaybackSession | null = null;
   private currentVolume: number | null = null;
@@ -188,6 +192,7 @@ export class PlaybackTelemetryEngine {
   private lastAlbum: string | null = null;
   private lastTrackEndedAtMs = new Map<string, number>();
   private syncInFlight: Promise<FederatedSyncResult> | null = null;
+  private priorsHydrationInFlight: Promise<boolean> | null = null;
   private revision = 0;
 
   constructor(options: {
@@ -669,6 +674,58 @@ export class PlaybackTelemetryEngine {
   }
 
   /**
+   * Hydrates cold-start local statistical priors from the user's own server play history
+   * (e.g. imported YouTube Music Takeout plays). Works even when federated learning is
+   * set to `local_only` because no data leaves the user's server.
+   */
+  async hydrateFromHistoryPriors(
+    api: GraceApiClient,
+    favoriteIds?: ReadonlySet<TrackId>,
+  ): Promise<boolean> {
+    if (this.priorsHydrationInFlight) return this.priorsHydrationInFlight;
+    const run = (async () => {
+      try {
+        const tzOffsetMin = getLocalTzOffsetMin(Date.now());
+        const priors = await api.getHistoryMlPriors(tzOffsetMin);
+        if (!priors || typeof priors.totalPlays !== "number" || priors.totalPlays <= 0) {
+          return false;
+        }
+        const unchanged =
+          this.historyPriors !== null &&
+          this.historyPriors.totalPlays === priors.totalPlays &&
+          this.historyPriors.latestPlayAtMs === priors.latestPlayAtMs &&
+          this.historyPriors.tracks.length === priors.tracks.length;
+        if (unchanged) return false;
+        this.historyPriors = priors;
+        this.persistHistoryPriors();
+        for (const tp of priors.tracks) {
+          const prev = this.lastTrackEndedAtMs.get(String(tp.trackId)) ?? 0;
+          if (tp.lastPlayedAtMs > prev) {
+            this.lastTrackEndedAtMs.set(String(tp.trackId), tp.lastPlayedAtMs);
+          }
+        }
+        this.model = fitPlaybackMlSuite(this.events, {
+          ...(favoriteIds !== undefined ? { favoriteIds } : {}),
+          globalModel: this.globalModel,
+          historyPriors: this.historyPriors,
+        });
+        this.revision += 1;
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    this.priorsHydrationInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.priorsHydrationInFlight === run) {
+        this.priorsHydrationInFlight = null;
+      }
+    }
+  }
+
+  /**
    * Privacy-preserving FedAvg sync: skips network in `local_only` mode, otherwise
    * pulls global weights and submits only clipped DP weight deltas.
    */
@@ -767,12 +824,14 @@ export class PlaybackTelemetryEngine {
     this.lastArtist = null;
     this.lastAlbum = null;
     this.globalModel = null;
+    this.historyPriors = null;
     this.lastFederatedSyncMs = null;
     this.model = createPlaybackMlSuite();
     try {
       this.storage.removeItem(STORAGE_PLAYBACK_TELEMETRY);
       this.storage.removeItem(STORAGE_FEDERATED_MODEL);
       this.storage.removeItem(STORAGE_TASTE_AFFINITIES);
+      this.storage.removeItem(STORAGE_HISTORY_PRIORS);
     } catch {
       // Ignore storage failures.
     }
@@ -853,11 +912,47 @@ export class PlaybackTelemetryEngine {
       // Ignore corrupt local event buffer.
     }
 
-    // Reconstruct on-device ML suite offline from federated anchor + local events.
+    try {
+      const rawPriors = this.storage.getItem(STORAGE_HISTORY_PRIORS);
+      if (rawPriors) {
+        const parsed = JSON.parse(rawPriors) as Partial<HistoryMlPriorsResponse>;
+        if (
+          parsed &&
+          typeof parsed.totalPlays === "number" &&
+          Array.isArray(parsed.tracks) &&
+          Array.isArray(parsed.artists) &&
+          Array.isArray(parsed.daypartPlays) &&
+          Array.isArray(parsed.dayOfWeekPlays) &&
+          Array.isArray(parsed.quarterPlays)
+        ) {
+          this.historyPriors = parsed as HistoryMlPriorsResponse;
+          for (const tp of this.historyPriors.tracks) {
+            const prev = this.lastTrackEndedAtMs.get(String(tp.trackId)) ?? 0;
+            if (tp.lastPlayedAtMs > prev) {
+              this.lastTrackEndedAtMs.set(String(tp.trackId), tp.lastPlayedAtMs);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt history priors cache.
+    }
+
+    // Reconstruct on-device ML suite offline from federated anchor + history priors + local events.
     this.model = fitPlaybackMlSuite(this.events, {
       ...(favoriteIds !== undefined ? { favoriteIds } : {}),
       globalModel: this.globalModel,
+      historyPriors: this.historyPriors,
     });
+  }
+
+  private persistHistoryPriors(): void {
+    if (!this.historyPriors) return;
+    try {
+      this.storage.setItem(STORAGE_HISTORY_PRIORS, JSON.stringify(this.historyPriors));
+    } catch {
+      // Ignore storage quota errors.
+    }
   }
 
   private persistLocalEvents(): void {

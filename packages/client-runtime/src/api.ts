@@ -8,6 +8,7 @@ import type {
   CreateMusicMemoryInput,
   FederatedGlobalModelResponse,
   FederatedModelUpdateInput,
+  HistoryMlPriorsResponse,
   LibraryStats,
   ListeningHistoryResponse,
   ListeningStatsRange,
@@ -528,9 +529,16 @@ export class GraceApiClient {
     });
     const counts = (v: unknown) =>
       isRecord(v) && Number.isInteger(v.matched) && Number.isInteger(v.unmatched);
+    const validPlayHistory =
+      raw !== null &&
+      isRecord(raw) &&
+      (raw.playHistory === undefined ||
+        (counts(raw.playHistory) &&
+          Number.isInteger((raw.playHistory as Record<string, unknown>).inserted)));
     if (
       !isRecord(raw) ||
       !counts(raw.likedTracks) ||
+      !validPlayHistory ||
       !Array.isArray(raw.playlists) ||
       !raw.playlists.every(
         (p) =>
@@ -597,6 +605,17 @@ export class GraceApiClient {
       `/api/history/stats${query}`,
       signal ? { signal } : undefined,
     )) as ListeningStatsResponse;
+  }
+
+  async getHistoryMlPriors(
+    tzOffsetMin: number,
+    signal?: GraceAbortSignal,
+  ): Promise<HistoryMlPriorsResponse> {
+    const query = buildQuery([["tzOffsetMin", Math.round(tzOffsetMin)]]);
+    return (await this.requestJson(
+      `/api/history/ml-priors${query}`,
+      signal ? { signal } : undefined,
+    )) as HistoryMlPriorsResponse;
   }
 
   async recordPlay(trackId: TrackId, positionMs: number): Promise<void> {

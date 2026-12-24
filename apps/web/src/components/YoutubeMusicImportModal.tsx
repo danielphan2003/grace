@@ -1,10 +1,24 @@
+// @effect-diagnostics globalDate:off -- browser UI month/year display and client Takeout bundle timestamp.
 import type { GraceApiClient } from "@grace/client-runtime";
-import type { YoutubeMusicCommit, YoutubeMusicInput, YoutubeMusicReport } from "@grace/contracts";
+import {
+  parseYoutubeMusicExport,
+  parseYoutubeWatchHistoryJson,
+  type YoutubeMusicCommit,
+  type YoutubeMusicInput,
+  type YoutubeMusicPlayEvent,
+  type YoutubeMusicReport,
+  type YoutubeMusicTakeoutFile,
+} from "@grace/contracts";
 import { youtubeMusicSnippet } from "@grace/domain";
-import { Check, Copy, FileUp, Heart, ListMusic } from "lucide-react";
+import { Check, Copy, FileUp, Heart, History, ListMusic } from "lucide-react";
 import { useState } from "react";
+import { extractYoutubeTakeoutZip } from "../lib/takeoutZip.ts";
 
 type Mode = YoutubeMusicCommit["playlistCollisionMode"];
+
+function formatMonthYear(ms: number): string {
+  return new Date(ms).toLocaleDateString(undefined, { month: "short", year: "numeric" });
+}
 
 export function YoutubeMusicImportModal({
   api,
@@ -15,10 +29,11 @@ export function YoutubeMusicImportModal({
   serverName: string;
   onComplete: () => Promise<void>;
 }) {
-  const [csv, setCsv] = useState(false);
+  const [takeout, setTakeout] = useState(false);
   const [paste, setPaste] = useState("");
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [statusNote, setStatusNote] = useState("");
   const [error, setError] = useState("");
   const [preview, setPreview] = useState<{
     payload: YoutubeMusicInput;
@@ -26,6 +41,7 @@ export function YoutubeMusicImportModal({
   }>();
   const [result, setResult] = useState<YoutubeMusicReport>();
   const [liked, setLiked] = useState(true);
+  const [importHistory, setImportHistory] = useState(true);
   const [selected, setSelected] = useState<string[]>([]);
   const [mode, setMode] = useState<Mode>("merge");
 
@@ -43,21 +59,59 @@ export function YoutubeMusicImportModal({
     if (busy) return;
     setBusy(true);
     setError("");
+    setStatusNote("");
     try {
       let payload: YoutubeMusicInput;
-      if (csv) {
-        const uploads = await Promise.all(
-          Array.from(files ?? [], async (file) => ({
-            filename: file.name,
-            content: await file.text(),
-          })),
-        );
-        const [first, ...rest] = uploads;
-        if (!first || uploads.some((file) => !/\.csv$/iu.test(file.filename)))
-          throw new Error("Choose Takeout CSV files.");
-        payload = [first, ...rest];
+      if (takeout) {
+        const picked = Array.from(files ?? []);
+        if (picked.length === 0) {
+          throw new Error("Choose a Google Takeout .zip archive or CSV/JSON files.");
+        }
+        const zipFile = picked.find((file) => /\.zip$/iu.test(file.name));
+        if (zipFile) {
+          if (picked.length > 1) {
+            throw new Error("Select a single Google Takeout .zip archive at a time.");
+          }
+          setStatusNote("Scanning Takeout archive locally...");
+          const extracted = await extractYoutubeTakeoutZip(zipFile);
+          payload = extracted.bundle;
+          setStatusNote(
+            `Found ${extracted.csvCount} CSV files and ${extracted.playHistoryCount.toLocaleString()} YouTube Music plays. Matching against library...`,
+          );
+        } else {
+          const csvFiles: Array<YoutubeMusicTakeoutFile> = [];
+          const playHistory: Array<YoutubeMusicPlayEvent> = [];
+          for (const file of picked) {
+            if (/\.csv$/iu.test(file.name)) {
+              csvFiles.push({ filename: file.name, content: await file.text() });
+            } else if (/\.json$/iu.test(file.name)) {
+              setStatusNote(`Filtering YouTube Music plays from ${file.name}...`);
+              for (const play of parseYoutubeWatchHistoryJson(await file.text())) {
+                playHistory.push(play);
+              }
+            } else {
+              throw new Error(
+                "Choose a Google Takeout .zip archive, playlist/library .csv files, or watch-history .json.",
+              );
+            }
+          }
+          if (playHistory.length > 0) {
+            payload = {
+              schemaVersion: 1,
+              source: "ytmusic-takeout-bundle",
+              exportedAt: new Date().toISOString(),
+              files: csvFiles,
+              playHistory,
+            };
+          } else {
+            const [first, ...rest] = csvFiles;
+            if (!first) {
+              throw new Error("Choose Takeout .zip, .csv, or watch-history .json files.");
+            }
+            payload = [first, ...rest];
+          }
+        }
       } else {
-        const { parseYoutubeMusicExport } = await import("@grace/contracts");
         try {
           const raw = files ? await files[0]?.text() : paste;
           payload = parseYoutubeMusicExport(JSON.parse(raw?.trim() ?? ""));
@@ -68,12 +122,14 @@ export function YoutubeMusicImportModal({
       const report = await api.previewYoutubeMusicImport(payload);
       setPreview({ payload, report });
       setLiked(report.likedTracks.matched > 0);
+      setImportHistory(Boolean(report.playHistory));
       setSelected(report.playlists.filter((p) => p.matched > 0).map((p) => p.id));
       setMode("merge");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not preview the export.");
     } finally {
       setBusy(false);
+      setStatusNote("");
     }
   }
 
@@ -81,10 +137,12 @@ export function YoutubeMusicImportModal({
     if (!preview || busy) return;
     setBusy(true);
     setError("");
+    setStatusNote("Importing selected items and listening history...");
     try {
       const summary = await api.commitYoutubeMusicImport({
         payload: preview.payload,
         importLiked: liked,
+        ...(preview.report.playHistory ? { importHistory } : {}),
         selectedPlaylists: selected,
         playlistCollisionMode: mode,
       });
@@ -96,11 +154,18 @@ export function YoutubeMusicImportModal({
       setError(cause instanceof Error ? cause.message : "Could not import the selection.");
     } finally {
       setBusy(false);
+      setStatusNote("");
     }
   }
 
   const report = result ?? preview?.report;
   const collision = report?.playlists.some((p) => p.collision && selected.includes(p.id));
+  const hasHistoryToImport = Boolean(report?.playHistory) && importHistory;
+  const historyRange =
+    report?.playHistory?.earliestAtMs !== undefined && report?.playHistory?.latestAtMs !== undefined
+      ? ` · ${formatMonthYear(report.playHistory.earliestAtMs)} to ${formatMonthYear(report.playHistory.latestAtMs)}`
+      : "";
+
   return (
     <div className="yt-import settings-subview" aria-busy={busy}>
       <p>
@@ -111,30 +176,30 @@ export function YoutubeMusicImportModal({
           <div className="yt-tabs" role="group" aria-label="Export method">
             <button
               disabled={busy}
-              aria-pressed={!csv}
+              aria-pressed={!takeout}
               onClick={() => {
-                setCsv(false);
+                setTakeout(false);
                 setError("");
               }}
             >
-              Browser Snippet<small>Recommended</small>
+              Browser Snippet<small>Fast playlists</small>
             </button>
             <button
               disabled={busy}
-              aria-pressed={csv}
+              aria-pressed={takeout}
               onClick={() => {
-                setCsv(true);
+                setTakeout(true);
                 setError("");
               }}
             >
-              Google Takeout CSV
+              Google Takeout<small>ZIP, CSV, history</small>
             </button>
           </div>
-          {csv ? (
+          {takeout ? (
             <p>
-              Choose playlist and library songs CSVs together. Takeout can omit titles, artists and
-              dates. The browser snippet keeps richer details and the original order. Without a
-              Liked Music playlist, Grace uses library songs as the favorites selection.
+              Drop your Google Takeout <strong>.zip</strong> directly (videos and non-music files
+              are skipped locally in your browser), or choose playlist CSVs, library songs CSV, and{" "}
+              <code>watch-history.json</code> / <code>nhật ký xem.json</code> together.
             </p>
           ) : (
             <>
@@ -177,12 +242,12 @@ export function YoutubeMusicImportModal({
             }}
           >
             <FileUp />
-            {csv ? "Choose or drop CSV files" : "Choose or drop a JSON file"}
+            {takeout ? "Choose or drop Takeout .zip, .csv, or .json" : "Choose or drop a JSON file"}
             <input
-              key={String(csv)}
+              key={String(takeout)}
               type="file"
-              multiple={csv}
-              accept={csv ? ".csv" : ".json"}
+              multiple={takeout}
+              accept={takeout ? ".zip,.csv,.json" : ".json"}
               disabled={busy}
               onChange={(e) => {
                 if (e.target.files?.length) void load(e.target.files);
@@ -190,7 +255,7 @@ export function YoutubeMusicImportModal({
               }}
             />
           </label>
-          {!csv && (
+          {!takeout && (
             <details>
               <summary>Paste JSON instead</summary>
               <textarea
@@ -217,11 +282,35 @@ export function YoutubeMusicImportModal({
               <strong>Import complete</strong>
               <br />
               {result.likedTracks.matched} liked tracks and{" "}
-              {result.playlists.filter((p) => p.matched).length} playlists imported.{" "}
+              {result.playlists.filter((p) => p.matched).length} playlists imported.
+              {result.playHistory
+                ? ` ${result.playHistory.inserted.toLocaleString()} listening history plays added.`
+                : ""}{" "}
               {result.unmatchedTracks.length} missing tracks skipped.
             </p>
           ) : (
-            <p>Select what to import. Only matched tracks will be added.</p>
+            <p>Select what to import. Only matched library tracks and playlists are linked.</p>
+          )}
+          {report.playHistory && (
+            <label className="yt-row" key="play-history">
+              <History />
+              <span>
+                YouTube Music Listening History
+                <small>
+                  {report.playHistory.matched.toLocaleString()} matched ·{" "}
+                  {report.playHistory.unmatched.toLocaleString()} unmatched{historyRange}
+                  {result ? ` · ${report.playHistory.inserted.toLocaleString()} added` : ""}
+                </small>
+              </span>
+              {!result && (
+                <input
+                  type="checkbox"
+                  disabled={busy}
+                  checked={importHistory}
+                  onChange={(e) => setImportHistory(e.target.checked)}
+                />
+              )}
+            </label>
           )}
           {[
             { ...report.likedTracks, name: "Liked Music", id: null, collision: false },
@@ -287,7 +376,7 @@ export function YoutubeMusicImportModal({
           {!result && (
             <button
               className="yt-action"
-              disabled={busy || (!liked && !selected.length)}
+              disabled={busy || (!liked && !selected.length && !hasHistoryToImport)}
               onClick={() => void commit()}
             >
               Commit import
@@ -305,7 +394,7 @@ export function YoutubeMusicImportModal({
           </button>
         </>
       )}
-      {busy && <p role="status">{preview ? "Importing…" : "Reading library…"}</p>}
+      {busy && <p role="status">{statusNote || (preview ? "Importing…" : "Reading library…")}</p>}
       {error && <p role="alert">{error}</p>}
     </div>
   );

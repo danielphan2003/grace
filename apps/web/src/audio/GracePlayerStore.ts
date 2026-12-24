@@ -3405,11 +3405,28 @@ export class GracePlayerStore {
     return result;
   }
 
+  async hydrateMlPriors(): Promise<boolean> {
+    const primary = this.remoteExplicitlyUnlinked ? null : this.getPrimaryRemoteSession();
+    if (!primary) return false;
+    const updated = await this.telemetry.hydrateFromHistoryPriors(
+      primary.api,
+      this.state.favoriteIds,
+    );
+    if (updated) {
+      this.setState({ telemetryRevision: this.telemetry.getRevision() });
+    }
+    return updated;
+  }
+
   async syncPlaybackTelemetry(_includeTaste = true): Promise<boolean> {
     if (this.telemetrySyncInFlight) return this.telemetrySyncInFlight;
-    const promise = this.syncFederatedMl()
-      .then((res) => res.pulled || res.uploaded)
-      .catch(() => false)
+    const promise = Promise.all([
+      this.hydrateMlPriors().catch(() => false),
+      this.syncFederatedMl()
+        .then((res) => res.pulled || res.uploaded)
+        .catch(() => false),
+    ])
+      .then(([hydrated, synced]) => hydrated || synced)
       .finally(() => {
         if (this.telemetrySyncInFlight === promise) {
           this.telemetrySyncInFlight = null;

@@ -1176,6 +1176,7 @@ export function Settings({
             await Promise.all([
               player.refreshFavorites(target.id),
               player.syncEnvironment(target.id),
+              player.hydrateMlPriors(),
             ]);
           }}
         />

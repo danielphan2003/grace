@@ -49,6 +49,7 @@ export {
   extractFederatedWeights,
   FEDERATED_MODEL_VERSION,
   fitPlaybackMlSuite,
+  hydratePlaybackMlPriors,
   inferAudioFlow,
   isCompatibleFederatedWeights,
   isManualTrigger,
@@ -86,4 +87,9 @@ export {
   type MutationEnvelope,
   type SyncCheckpoint,
 } from "./sync.ts";
+export {
+  isYoutubeMusicTakeoutCsvPath,
+  isYoutubeMusicTakeoutWatchHistoryPath,
+  parseYoutubeWatchHistoryJson,
+} from "@grace/contracts";
 export { youtubeMusicSnippet } from "./youtubeMusic.ts";

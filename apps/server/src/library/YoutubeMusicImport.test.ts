@@ -315,4 +315,249 @@ describe("YouTube Music import", () => {
       (web) => Effect.promise(() => web.dispose()),
     ),
   );
+
+  it("parses Vietnamese Takeout CSVs, manifest joins, collision suffixes, and watch history without shadowing library songs", () => {
+    const t1 = "2024-03-10T08:00:00+00:00";
+    const t2 = "2025-07-15T14:30:00+00:00";
+    const play1 = "2024-01-05T19:00:00.123Z";
+    const play2 = "2025-11-20T22:15:00.456Z";
+
+    const data = parseTakeout(
+      [
+        {
+          filename: "Takeout/YouTube và YouTube Music/danh sách phát/danh sách phát.csv",
+          content: [
+            "Mã nhận dạng danh sách phát,Nội dung mô tả gốc của danh sách phát,Tiêu đề gốc của danh sách phát,Dấu thời gian đã tạo danh sách phát",
+            `PLUSER1,Personal list,Liked Songs,${t1}`,
+            `PLDAN1,Weekly picks,Dan's Mix (Mar 20/22),${t1}`,
+            `PLCOLL1,,Added from Youtube,${t1}`,
+            `PLCOLL2,,Added From Youtube,${t2}`,
+          ].join("\n"),
+        },
+        {
+          filename:
+            "Takeout/YouTube và YouTube Music/music (library and uploads)/music library songs.csv",
+          content: [
+            "Mã video,Song Title,Album Title,Artist Name 1,Artist Name 2",
+            "vid1,Night Drive,Neon,Luna,Kai",
+            "vidEmpty,,,",
+          ].join("\n"),
+        },
+        {
+          filename:
+            "Takeout/YouTube và YouTube Music/danh sách phát/Video trong danh sách phát Liked Songs.csv",
+          content: [
+            "Mã video,Dấu thời gian đã tạo video trong danh sách phát",
+            `vidUserOnly,${t2}`,
+          ].join("\n"),
+        },
+        {
+          filename:
+            "Takeout/YouTube và YouTube Music/danh sách phát/Video trong danh sách phát Dan_s Mix (Mar 20_22).csv",
+          content: [
+            "Mã video,Dấu thời gian đã tạo video trong danh sách phát",
+            `vidHistOnly,${t1}`,
+            `vid1,${t2}`,
+          ].join("\n"),
+        },
+        {
+          filename:
+            "Takeout/YouTube và YouTube Music/danh sách phát/Video trong danh sách phát Added from Youtube.csv",
+          content: `Mã video,Dấu thời gian đã tạo video trong danh sách phát\nvid1,${t1}`,
+        },
+        {
+          filename:
+            "Takeout/YouTube và YouTube Music/danh sách phát/Video trong danh sách phát Added From Youtube(1).csv",
+          content: `Mã video,Dấu thời gian đã tạo video trong danh sách phát\nvidHistOnly,${t2}`,
+        },
+        {
+          filename: "Takeout/YouTube và YouTube Music/lịch sử/nhật ký xem.json",
+          content: JSON.stringify([
+            {
+              header: "YouTube Âm nhạc",
+              title: "Đã xem Night Drive",
+              titleUrl: "https://music.youtube.com/watch?v=vid1",
+              subtitles: [{ name: "Luna - Topic" }],
+              time: play1,
+            },
+            {
+              header: "YouTube Âm nhạc",
+              title: "Đã xem Starlight",
+              titleUrl: "https://music.youtube.com/watch?v=vidHistOnly",
+              subtitles: [{ name: "Nova - Topic" }],
+              time: play2,
+            },
+            {
+              header: "YouTube",
+              title: "Đã xem Random Gaming Video",
+              titleUrl: "https://www.youtube.com/watch?v=vidNotMusic",
+              subtitles: [{ name: "Gamer" }],
+              time: play2,
+            },
+          ]),
+        },
+      ],
+      Date.parse("2026-01-01T00:00:00Z"),
+    );
+
+    // User playlist PLUSER1 named "Liked Songs" must NOT shadow music library songs.csv.
+    expect(data.likedTracks.map((t) => t.videoId)).toEqual(["vid1", "vidEmpty"]);
+    expect(data.likedTracks[0]).toMatchObject({
+      title: "Night Drive",
+      artists: ["Luna", "Kai"],
+      album: "Neon",
+      addedAtMs: Date.parse(play1),
+    });
+    expect(data.likedTracks[1]?.title).toBe("vidEmpty");
+
+    // Playlist manifest joins un-sanitized titles, externalIds, descriptions, createdAtMs, and collision pairs.
+    expect(data.playlists.map((p) => [p.externalId, p.name])).toEqual([
+      ["PLUSER1", "Liked Songs"],
+      ["PLDAN1", "Dan's Mix (Mar 20/22)"],
+      ["PLCOLL1", "Added from Youtube"],
+      ["PLCOLL2", "Added From Youtube"],
+    ]);
+    expect(data.playlists[1]).toMatchObject({
+      description: "Weekly picks",
+      createdAtMs: Date.parse(t1),
+    });
+    // vidHistOnly was enriched from nhật ký xem.json with " - Topic" stripped.
+    expect(data.playlists[1]?.tracks[0]).toMatchObject({
+      videoId: "vidHistOnly",
+      title: "Starlight",
+      artists: ["Nova"],
+    });
+    // General YouTube entry was filtered out; only YouTube Music plays remain.
+    expect(data.playHistory).toHaveLength(2);
+    expect(data.playHistory?.map((p) => p.videoId)).toEqual(["vid1", "vidHistOnly"]);
+  });
+
+  it.effect(
+    "commits YouTube Music play history idempotently into play_events, listening_history, and /api/history/ml-priors",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(makeTestHttpLayer({ devUser: Option.none() }))),
+        (web) =>
+          Effect.gen(function* () {
+            const store = yield* LibraryStore.LibraryStore;
+            const user = yield* store.upsertUser({
+              username: "history_user",
+              displayName: "History User",
+              role: "member",
+            });
+            const track = Track.make({
+              id: TrackId.make("trk_night"),
+              title: "Night Drive",
+              artist: "Luna",
+              album: "Neon",
+              durationMs: 210_000,
+              sizeBytes: 1024,
+              codec: "flac",
+              hasLyrics: false,
+              updatedAtMs: 1,
+            });
+            yield* store.upsertTrack({ track, filePath: "youtube://vid1" });
+
+            const bundle = {
+              schemaVersion: 1 as const,
+              source: "ytmusic-takeout-bundle" as const,
+              exportedAt: "2026-01-01T00:00:00Z",
+              files: [],
+              playHistory: [
+                {
+                  videoId: "vid1",
+                  title: "Night Drive",
+                  artists: ["Luna"],
+                  playedAtMs: Date.parse("2025-05-01T10:00:00Z"),
+                },
+                {
+                  videoId: "vid1",
+                  title: "Night Drive",
+                  artists: ["Luna"],
+                  playedAtMs: Date.parse("2025-05-02T22:00:00Z"),
+                },
+                {
+                  videoId: "vid_missing",
+                  title: "Unmatched Song",
+                  artists: ["Ghost"],
+                  playedAtMs: Date.parse("2025-05-03T03:00:00Z"),
+                },
+              ],
+            };
+
+            const preview = yield* store.importYoutubeMusic(
+              user.id,
+              parseTakeout([], 0, bundle.playHistory),
+            );
+            expect(preview.report.playHistory).toEqual({
+              matched: 2,
+              unmatched: 1,
+              inserted: 0,
+              earliestAtMs: Date.parse("2025-05-01T10:00:00Z"),
+              latestAtMs: Date.parse("2025-05-03T03:00:00Z"),
+            });
+
+            const commitOptions: YoutubeMusicCommit = {
+              payload: bundle,
+              importLiked: false,
+              importHistory: true,
+              selectedPlaylists: [],
+              playlistCollisionMode: "merge",
+            };
+            const firstCommit = yield* store.importYoutubeMusic(
+              user.id,
+              parseTakeout([], 0, bundle.playHistory),
+              commitOptions,
+            );
+            expect(firstCommit.report.playHistory?.inserted).toBe(3);
+
+            // Second commit with identical payload must insert 0 duplicate rows.
+            const retryCommit = yield* store.importYoutubeMusic(
+              user.id,
+              parseTakeout([], 0, bundle.playHistory),
+              commitOptions,
+            );
+            expect(retryCommit.report.playHistory?.inserted).toBe(0);
+
+            const history = yield* store.listHistory(user.id, 10);
+            expect(history).toEqual([
+              {
+                trackId: TrackId.make("trk_night"),
+                lastPlayedAtMs: Date.parse("2025-05-02T22:00:00Z"),
+                lastPositionMs: 0,
+                playCount: 2,
+              },
+            ]);
+
+            const priors = yield* store.getHistoryMlPriors(user.id, 0);
+            expect(priors.totalPlays).toBe(3);
+            expect(priors.tracks).toHaveLength(1);
+            expect(priors.tracks[0]).toMatchObject({
+              trackId: TrackId.make("trk_night"),
+              plays: 2,
+              firstPlayedAtMs: Date.parse("2025-05-01T10:00:00Z"),
+              lastPlayedAtMs: Date.parse("2025-05-02T22:00:00Z"),
+            });
+            expect(priors.artists.map((a) => [a.artist, a.plays])).toEqual([
+              ["Luna", 2],
+              ["Ghost", 1],
+            ]);
+
+            // Verify HTTP endpoint auth + response shape too.
+            const unauth = yield* Effect.promise(() =>
+              web.handler(new Request("http://grace.local/api/history/ml-priors")),
+            );
+            expect(unauth.status).toBe(401);
+            const ok = yield* Effect.promise(() =>
+              web.handler(
+                new Request("http://grace.local/api/history/ml-priors?tzOffsetMin=420", {
+                  headers: { "Remote-User": "history_user" },
+                }),
+              ),
+            );
+            expect(ok.status).toBe(200);
+          }).pipe(Effect.provide(testServicesLayer)),
+        (web) => Effect.promise(() => web.dispose()),
+      ),
+  );
 });

@@ -3279,11 +3279,29 @@ export class GraceClientStore {
     return result;
   }
 
+  async hydrateMlPriors(): Promise<boolean> {
+    const primaryEnvId = this.primaryRemoteEnvId;
+    const primary = primaryEnvId ? this.remoteSessions.get(primaryEnvId) : undefined;
+    if (!primary || !primary.config.token) return false;
+    const updated = await this.telemetry.hydrateFromHistoryPriors(
+      primary.api,
+      this.state.favoriteIds,
+    );
+    if (updated) {
+      this.emit({ telemetryRevision: this.telemetry.getRevision() });
+    }
+    return updated;
+  }
+
   async syncPlaybackTelemetry(_includeTaste = true): Promise<boolean> {
     if (this.telemetrySyncInFlight) return this.telemetrySyncInFlight;
-    const promise = this.syncFederatedMl()
-      .then((res) => res.pulled || res.uploaded)
-      .catch(() => false)
+    const promise = Promise.all([
+      this.hydrateMlPriors().catch(() => false),
+      this.syncFederatedMl()
+        .then((res) => res.pulled || res.uploaded)
+        .catch(() => false),
+    ])
+      .then(([hydrated, synced]) => hydrated || synced)
       .finally(() => {
         if (this.telemetrySyncInFlight === promise) {
           this.telemetrySyncInFlight = null;

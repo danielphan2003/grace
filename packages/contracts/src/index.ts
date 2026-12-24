@@ -457,7 +457,12 @@ export interface RecordPlayInput extends Schema.Schema.Type<typeof RecordPlayInp
 export const ListeningStatsRange = Schema.Literals(["7d", "30d", "90d", "365d", "all"]);
 export type ListeningStatsRange = typeof ListeningStatsRange.Type;
 
-export const PlayEventSource = Schema.Literals(["grace", "subsonic", "backfill"]);
+export const PlayEventSource = Schema.Literals([
+  "grace",
+  "subsonic",
+  "backfill",
+  "ytmusic_takeout",
+]);
 export type PlayEventSource = typeof PlayEventSource.Type;
 
 export const TopTrackStat = Schema.Struct({
@@ -515,6 +520,37 @@ export const ListeningStatsResponse = Schema.Struct({
   recentPlays: Schema.Array(PlayEventEntry),
 });
 export interface ListeningStatsResponse extends Schema.Schema.Type<typeof ListeningStatsResponse> {}
+
+export const HistoryMlTrackPrior = Schema.Struct({
+  trackId: TrackId,
+  plays: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(1))),
+  firstPlayedAtMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  lastPlayedAtMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  /** Play counts per daypart in DAYPARTS order (8 buckets). */
+  daypartPlays: Schema.Array(Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0)))),
+});
+export interface HistoryMlTrackPrior extends Schema.Schema.Type<typeof HistoryMlTrackPrior> {}
+
+export const HistoryMlArtistPrior = Schema.Struct({
+  artist: Schema.String,
+  plays: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(1))),
+  lastPlayedAtMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+});
+export interface HistoryMlArtistPrior extends Schema.Schema.Type<typeof HistoryMlArtistPrior> {}
+
+export const HistoryMlPriorsResponse = Schema.Struct({
+  totalPlays: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  earliestPlayAtMs: Schema.NullOr(Schema.Int),
+  latestPlayAtMs: Schema.NullOr(Schema.Int),
+  daypartPlays: Schema.Array(Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0)))),
+  dayOfWeekPlays: Schema.Array(Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0)))),
+  quarterPlays: Schema.Array(Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0)))),
+  tracks: Schema.Array(HistoryMlTrackPrior),
+  artists: Schema.Array(HistoryMlArtistPrior),
+});
+export interface HistoryMlPriorsResponse extends Schema.Schema.Type<
+  typeof HistoryMlPriorsResponse
+> {}
 
 export const PlaybackPlatform = Schema.Literals(["web", "desktop", "mobile"]);
 export type PlaybackPlatform = typeof PlaybackPlatform.Type;
@@ -847,6 +883,7 @@ export const decodeSyncDeltaResponse = Schema.decodeUnknownEffect(SyncDeltaRespo
 export const decodeRecordPlayInput = Schema.decodeUnknownEffect(RecordPlayInput);
 export const decodeListeningHistoryResponse = Schema.decodeUnknownEffect(ListeningHistoryResponse);
 export const decodeListeningStatsResponse = Schema.decodeUnknownEffect(ListeningStatsResponse);
+export const decodeHistoryMlPriorsResponse = Schema.decodeUnknownEffect(HistoryMlPriorsResponse);
 export const decodePlaybackTelemetryEvent = Schema.decodeUnknownEffect(PlaybackTelemetryEvent);
 export const decodeFederatedModelWeights = Schema.decodeUnknownEffect(FederatedModelWeights);
 export const decodeFederatedModelUpdateInput =

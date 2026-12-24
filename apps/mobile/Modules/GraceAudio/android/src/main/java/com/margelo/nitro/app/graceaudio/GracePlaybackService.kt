@@ -224,11 +224,28 @@ object GraceAudioController {
   @Volatile private var repeatMode: Int = Player.REPEAT_MODE_OFF
   @Volatile private var playbackSpeed: Float = 1.0f
   @Volatile private var ignoreAudioFocus: Boolean = false
+  @Volatile private var volumeLongPressSkip: Boolean = true
   @Volatile private var uiActive: Boolean = false
   @Volatile private var lastError: String = ""
   @Volatile private var latestState: GraceAudioState = EMPTY_STATE
   @Volatile private var stateListener: Callback<(state: GraceAudioState) -> Unit>? = null
   @Volatile private var remoteCommandListener: Callback<(command: String) -> Unit>? = null
+
+  private val volumeSkipDetector = ScreenOffVolumeSkipDetector(
+    onSkipNext = { dispatchVolumeKeySkip("volumeNext") },
+    onSkipPrevious = { dispatchVolumeKeySkip("volumePrevious") },
+  )
+
+  private fun dispatchVolumeKeySkip(command: String) {
+    val listener = remoteCommandListener
+    if (listener != null) {
+      listener.callAndForget(command)
+    } else if (command == "volumeNext") {
+      next()
+    } else {
+      previous()
+    }
+  }
 
   private fun originKey(url: HttpUrl): String {
     val base = "${url.scheme.lowercase()}://${url.host.lowercase()}:${url.port}"
@@ -277,6 +294,7 @@ object GraceAudioController {
   fun initContext(context: Context) {
     appContext = context.applicationContext
     RelayE2eeRegistry.ensureLoaded(appContext)
+    volumeSkipDetector.setEnabled(appContext, volumeLongPressSkip)
   }
 
   internal fun attachSession(context: Context, session: MediaSession) {
@@ -295,6 +313,7 @@ object GraceAudioController {
     mainHandler.post {
       val p = player ?: return@post
       if (!p.isPlaying && activeSession == null) {
+        volumeSkipDetector.release()
         cancelAutoRetry()
         cancelStallWatchdog()
         mainHandler.removeCallbacks(positionTicker)
@@ -649,6 +668,7 @@ object GraceAudioController {
 
     created.addListener(object : Player.Listener {
       override fun onIsPlayingChanged(isPlaying: Boolean) {
+        volumeSkipDetector.setPlaying(requireAppContext(), isPlaying)
         mainHandler.removeCallbacks(positionTicker)
         if (isPlaying) {
           cancelAutoRetry()
@@ -1151,6 +1171,11 @@ object GraceAudioController {
     mainHandler.post {
       player?.setAudioAttributes(buildMusicAudioAttributes(), !ignore)
     }
+  }
+
+  fun setVolumeLongPressSkip(enabled: Boolean) {
+    volumeLongPressSkip = enabled
+    volumeSkipDetector.setEnabled(requireAppContext(), enabled)
   }
 
   fun updateTrackFavorite(trackId: String, favorite: Boolean) {

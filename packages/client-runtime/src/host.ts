@@ -92,7 +92,9 @@ export interface GraceAudioHost {
   readonly getLiveQueue?: () => ReadonlyArray<GraceAudioTrackRef>;
   readonly subscribe: (listener: (snapshot: GraceAudioSnapshot) => void) => () => void;
   readonly subscribeRemoteCommand?: (
-    listener: (command: "next" | "previous" | "toggleFavorite") => void,
+    listener: (
+      command: "next" | "previous" | "toggleFavorite" | "volumeNext" | "volumePrevious",
+    ) => void,
   ) => () => void;
 }
 

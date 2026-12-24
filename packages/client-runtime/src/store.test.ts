@@ -64,8 +64,16 @@ const makeFakeAudio = () => {
   let queue: ReadonlyArray<GraceAudioTrackRef> = [];
   const seeks: number[] = [];
   const listeners = new Set<(s: GraceAudioSnapshot) => void>();
+  const remoteListeners = new Set<
+    (cmd: "next" | "previous" | "toggleFavorite" | "volumeNext" | "volumePrevious") => void
+  >();
   const emit = () => {
     for (const l of listeners) l(snapshot);
+  };
+  const emitRemoteCommand = (
+    cmd: "next" | "previous" | "toggleFavorite" | "volumeNext" | "volumePrevious",
+  ) => {
+    for (const l of remoteListeners) l(cmd);
   };
   const emitSnapshot = (next: GraceAudioSnapshot) => {
     snapshot = next;
@@ -131,8 +139,14 @@ const makeFakeAudio = () => {
         listeners.delete(listener);
       };
     },
+    subscribeRemoteCommand: (listener) => {
+      remoteListeners.add(listener);
+      return () => {
+        remoteListeners.delete(listener);
+      };
+    },
   };
-  return { host, getQueue: () => queue, seeks, emitSnapshot };
+  return { host, getQueue: () => queue, seeks, emitSnapshot, emitRemoteCommand };
 };
 
 const sampleTrack: Track = {
@@ -2997,6 +3011,63 @@ describe("GraceClientStore", () => {
     const serializedUpload = JSON.stringify(uploadedUpdates[0]);
     expect(serializedUpload).not.toContain(trackA.id);
     expect(serializedUpload).not.toContain(trackA.title);
+
+    store.dispose();
+  });
+
+  it("handles native volumeNext and volumePrevious commands with volume_key skip trigger", () => {
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    const trackA: Track = {
+      ...sampleTrack,
+      id: "trk_vol_a" as TrackId,
+      title: "Pocket Track A",
+    };
+    const trackB: Track = {
+      ...sampleTrack,
+      id: "trk_vol_b" as TrackId,
+      title: "Pocket Track B",
+    };
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      fetch: async () => jsonResponse({}),
+    });
+
+    store.playQueue([trackA, trackB], 0, "Songs", true);
+    audio.emitSnapshot({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 14_000,
+      durationMs: trackA.durationMs,
+      currentIndex: 0,
+      activeTrackId: trackA.id,
+      error: null,
+    });
+    audio.emitRemoteCommand("volumeNext");
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackB.id);
+
+    audio.emitSnapshot({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 1_500,
+      durationMs: trackB.durationMs,
+      currentIndex: 1,
+      activeTrackId: trackB.id,
+      error: null,
+    });
+    audio.emitRemoteCommand("volumePrevious");
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackA.id);
+
+    const rawLog = storage.getItem("grace.telemetry.local.v1");
+    expect(rawLog).toBeTruthy();
+    const events = JSON.parse(rawLog ?? "[]") as ReadonlyArray<{
+      readonly trackId?: string;
+      readonly skipSource?: string;
+      readonly outcome?: string;
+    }>;
+    const firstSkip = events.find((e) => e.trackId === trackA.id && e.outcome === "skipped");
+    expect(firstSkip?.skipSource).toBe("volume_key");
 
     store.dispose();
   });

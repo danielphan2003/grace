@@ -773,6 +773,8 @@ export class GraceClientStore {
       this.audio.subscribeRemoteCommand?.((command) => {
         if (command === "next") this.next("notification");
         else if (command === "previous") this.previous("notification");
+        else if (command === "volumeNext") this.next("volume_key");
+        else if (command === "volumePrevious") this.previous("volume_key");
         else if (command === "toggleFavorite" && this.state.currentTrack) {
           void this.toggleFavorite(this.state.currentTrack.id);
         }

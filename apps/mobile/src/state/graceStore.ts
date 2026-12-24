@@ -85,6 +85,7 @@ const PREF_OFFLINE_POLICY_KEY = "grace.offline.policy.v1";
 const PREF_POLICY_PINS_KEY = "grace.offline.policy_pins.v1";
 const PREF_SPEED_KEY = "grace.playback.speed.v1";
 const PREF_IGNORE_AUDIO_FOCUS_KEY = "grace.playback.ignore_audio_focus.v1";
+const PREF_VOLUME_LONG_PRESS_SKIP_KEY = "grace.playback.volume_long_press_skip.v1";
 const STORAGE_LOCAL_TRACKS_V1 = "grace.mobile.localTracks.v1";
 
 export const DEFAULT_SERVER_URL = "https://grace.c-137.me";
@@ -310,6 +311,16 @@ export function readStoredIgnoreAudioFocus(): boolean {
 export function writeStoredIgnoreAudioFocus(ignore: boolean): void {
   gracePlatform().setItem(PREF_IGNORE_AUDIO_FOCUS_KEY, ignore ? "1" : "0");
   graceAudio().setIgnoreAudioFocus(ignore);
+}
+
+export function readStoredVolumeLongPressSkip(): boolean {
+  const saved = gracePlatform().getItem(PREF_VOLUME_LONG_PRESS_SKIP_KEY);
+  return saved === null || saved === undefined ? true : saved === "1";
+}
+
+export function writeStoredVolumeLongPressSkip(enabled: boolean): void {
+  gracePlatform().setItem(PREF_VOLUME_LONG_PRESS_SKIP_KEY, enabled ? "1" : "0");
+  graceAudio().setVolumeLongPressSkip(enabled);
 }
 
 export function readStoredArtworkStyle(): ArtworkStylePref {
@@ -641,6 +652,7 @@ export function getGraceStore(): GraceClientStore {
   graceAudio().setPlaybackSpeed(initialSpeed);
   store.setPlaybackRate(initialSpeed);
   graceAudio().setIgnoreAudioFocus(readStoredIgnoreAudioFocus());
+  graceAudio().setVolumeLongPressSkip(readStoredVolumeLongPressSkip());
   applyAppearanceMode(readStoredAppearance());
 
   const initialVisible = gracePlatform().isAppVisible();

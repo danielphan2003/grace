@@ -42,6 +42,9 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
 
   override fun setIgnoreAudioFocus(ignore: Boolean) = GraceAudioController.setIgnoreAudioFocus(ignore)
 
+  override fun setVolumeLongPressSkip(enabled: Boolean) =
+    GraceAudioController.setVolumeLongPressSkip(enabled)
+
   override fun updateTrackFavorite(trackId: String, favorite: Boolean) =
     GraceAudioController.updateTrackFavorite(trackId, favorite)
 

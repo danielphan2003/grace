@@ -45,11 +45,13 @@ export function PlaybackSettingsContent(): React.JSX.Element {
   const {
     speed,
     ignoreAudioFocus,
+    volumeLongPressSkip,
     artworkStyle,
     seekbarStyle,
     tapArtworkSideToSeek,
     setSpeed,
     setIgnoreAudioFocus,
+    setVolumeLongPressSkip,
     setArtworkStyle,
     setSeekbarStyle,
     setTapArtworkSideToSeek,
@@ -203,6 +205,32 @@ export function PlaybackSettingsContent(): React.JSX.Element {
             />
           }
         />
+        <GroupedRow
+          icon="skip_next"
+          title="Volume button track skip"
+          subtitle="Hold Volume Up or Down while playing with the screen off"
+          onPress={() => {
+            triggerHaptic("selection");
+            setVolumeLongPressSkip(!volumeLongPressSkip);
+          }}
+          accessory={
+            <M3Switch
+              checked={volumeLongPressSkip}
+              contentDescription="Volume button track skip"
+              onCheckedChange={(checked) => {
+                triggerHaptic("selection");
+                setVolumeLongPressSkip(checked);
+              }}
+            />
+          }
+        />
+        <View layout={{ paddingLeft: 52, paddingRight: 16, paddingBottom: 14 }}>
+          <Text fontSize={12} color={theme.muted} numberOfLines={0}>
+            Hold Volume Up for next track or Volume Down for previous while playing with the screen
+            off. Turn this off if you use Keysh or another volume-button remapper so skips do not
+            trigger twice.
+          </Text>
+        </View>
       </GroupedSection>
 
       <ShuffleSettings />

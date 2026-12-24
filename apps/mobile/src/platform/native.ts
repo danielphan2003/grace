@@ -176,7 +176,9 @@ function fromNativeTrack(track: GraceAudioTrack): GraceAudioTrackRef {
 export function createNativeAudioHost(): GraceAudioHost {
   const native = graceAudio();
   const stateListeners = new Set<(snapshot: GraceAudioSnapshot) => void>();
-  const remoteListeners = new Set<(command: "next" | "previous" | "toggleFavorite") => void>();
+  const remoteListeners = new Set<
+    (command: "next" | "previous" | "toggleFavorite" | "volumeNext" | "volumePrevious") => void
+  >();
 
   native.setStateListener((state) => {
     const snapshot = toAudioSnapshot(state);
@@ -184,7 +186,13 @@ export function createNativeAudioHost(): GraceAudioHost {
   });
 
   native.setRemoteCommandListener((command) => {
-    if (command === "next" || command === "previous" || command === "toggleFavorite") {
+    if (
+      command === "next" ||
+      command === "previous" ||
+      command === "toggleFavorite" ||
+      command === "volumeNext" ||
+      command === "volumePrevious"
+    ) {
       for (const listener of remoteListeners) listener(command);
     }
   });

@@ -9,6 +9,7 @@ import {
   readStoredSort,
   readStoredSpeed,
   readStoredTapArtworkSideToSeek,
+  readStoredVolumeLongPressSkip,
   reconcileOfflinePolicy,
   writeStoredAppearance,
   writeStoredArtworkStyle,
@@ -19,6 +20,7 @@ import {
   writeStoredSort,
   writeStoredSpeed,
   writeStoredTapArtworkSideToSeek,
+  writeStoredVolumeLongPressSkip,
   type ArtworkStylePref,
   type LibraryFilter,
   type LibrarySort,
@@ -35,6 +37,7 @@ export interface AppPrefsValue {
   readonly offlinePolicy: OfflinePolicyId;
   readonly speed: number;
   readonly ignoreAudioFocus: boolean;
+  readonly volumeLongPressSkip: boolean;
   readonly artworkStyle: ArtworkStylePref;
   readonly seekbarStyle: SeekbarStylePref;
   readonly tapArtworkSideToSeek: boolean;
@@ -44,6 +47,7 @@ export interface AppPrefsValue {
   readonly setOfflinePolicy: (next: OfflinePolicyId) => void;
   readonly setSpeed: (next: number) => void;
   readonly setIgnoreAudioFocus: (next: boolean) => void;
+  readonly setVolumeLongPressSkip: (next: boolean) => void;
   readonly setArtworkStyle: (next: ArtworkStylePref) => void;
   readonly setSeekbarStyle: (next: SeekbarStylePref) => void;
   readonly setTapArtworkSideToSeek: (next: boolean) => void;
@@ -59,6 +63,9 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
   const [speed, setSpeedState] = useState<number>(readStoredSpeed);
   const [ignoreAudioFocus, setIgnoreAudioFocusState] = useState<boolean>(
     readStoredIgnoreAudioFocus,
+  );
+  const [volumeLongPressSkip, setVolumeLongPressSkipState] = useState<boolean>(
+    readStoredVolumeLongPressSkip,
   );
   const [artworkStyle, setArtworkStyleState] = useState<ArtworkStylePref>(readStoredArtworkStyle);
   const [seekbarStyle, setSeekbarStyleState] = useState<SeekbarStylePref>(readStoredSeekbarStyle);
@@ -98,6 +105,11 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
     writeStoredIgnoreAudioFocus(next);
   }, []);
 
+  const setVolumeLongPressSkip = useCallback((next: boolean) => {
+    setVolumeLongPressSkipState(next);
+    writeStoredVolumeLongPressSkip(next);
+  }, []);
+
   const setArtworkStyle = useCallback((next: ArtworkStylePref) => {
     setArtworkStyleState(next);
     writeStoredArtworkStyle(next);
@@ -121,6 +133,7 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
       offlinePolicy,
       speed,
       ignoreAudioFocus,
+      volumeLongPressSkip,
       artworkStyle,
       seekbarStyle,
       tapArtworkSideToSeek,
@@ -130,6 +143,7 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
       setOfflinePolicy,
       setSpeed,
       setIgnoreAudioFocus,
+      setVolumeLongPressSkip,
       setArtworkStyle,
       setSeekbarStyle,
       setTapArtworkSideToSeek,
@@ -141,6 +155,7 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
       offlinePolicy,
       speed,
       ignoreAudioFocus,
+      volumeLongPressSkip,
       artworkStyle,
       seekbarStyle,
       tapArtworkSideToSeek,
@@ -150,6 +165,7 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
       setOfflinePolicy,
       setSpeed,
       setIgnoreAudioFocus,
+      setVolumeLongPressSkip,
       setArtworkStyle,
       setSeekbarStyle,
       setTapArtworkSideToSeek,

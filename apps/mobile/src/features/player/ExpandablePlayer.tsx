@@ -296,6 +296,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const heroArtImageRef = useRef<NativeViewHandle | null>(null);
   const miniSideViewportRef = useRef<NativeViewHandle | null>(null);
   const miniSideTrackRef = useRef<NativeViewHandle | null>(null);
+  const miniPrevPillRef = useRef<GraceGlassPillView | null>(null);
+  const miniNextPillRef = useRef<GraceGlassPillView | null>(null);
   const normalArtViewportRef = useRef<NativeViewHandle | null>(null);
   const coverArtStageRef = useRef<NativeViewHandle | null>(null);
   const normalPrevSlotRef = useRef<NativeViewHandle | null>(null);
@@ -403,9 +405,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   const applyMiniHorizontalOffset = useCallback((nextOffset: number, showNeighbors = true) => {
     miniTrackOffsetRef.current = nextOffset;
+    const g = geomRef.current;
+    const stride = Math.max(1, g.miniWidth + MINI_PEEK_GAP);
+    const dragProgress = clampUnit(Math.abs(nextOffset) / stride);
+
     const mini = miniPillRef.current;
     if (mini) {
       mini.setTranslation(nextOffset, 0, 0);
+      mini.opacity = showNeighbors ? 1 - 0.1 * dragProgress : 1;
     }
     const sideTrack = miniSideTrackRef.current;
     if (sideTrack) {
@@ -416,6 +423,24 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       const visible = showNeighbors && Math.abs(nextOffset) >= 0.5;
       sideViewport.setHidden(!visible);
       sideViewport.opacity = visible ? 1 : 0;
+    }
+    if (showNeighbors) {
+      const incomingScale = 0.94 + 0.06 * dragProgress;
+      const incomingOpacity = 0.72 + 0.28 * dragProgress;
+      const prevPill = miniPrevPillRef.current;
+      if (prevPill) {
+        const activePrev = nextOffset > 0;
+        const s = activePrev ? incomingScale : 0.94;
+        prevPill.setScale(s, s, 1);
+        prevPill.opacity = activePrev ? incomingOpacity : 0.72;
+      }
+      const nextPill = miniNextPillRef.current;
+      if (nextPill) {
+        const activeNext = nextOffset < 0;
+        const s = activeNext ? incomingScale : 0.94;
+        nextPill.setScale(s, s, 1);
+        nextPill.opacity = activeNext ? incomingOpacity : 0.72;
+      }
     }
   }, []);
 
@@ -1805,17 +1830,22 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             ? "none"
             : resolveMiniHorizontalCommit(t.x, v.vx, allowNext, allowPrev);
           if (action !== "none") {
+            const startOffset = miniTrackOffsetRef.current;
+            const stride = g.miniWidth + MINI_PEEK_GAP;
+            const remaining = Math.max(88, Math.min(stride, stride - Math.abs(startOffset)));
+            triggerHaptic("selection");
             switchTrackDirection(action);
             if (!areAnimatorsEnabled()) {
               applyMiniHorizontalOffset(0, false);
             } else {
-              const settleStart = action === "next" ? 120 : -120;
+              const settleStart = action === "next" ? remaining : -remaining;
               applyMiniHorizontalOffset(settleStart, false);
               stopMiniTrackSpringRef.current = startNativeSpring({
                 from: settleStart,
                 to: 0,
-                stiffness: 480,
-                dampingRatio: 1.0,
+                initialVelocity: Math.max(-1200, Math.min(1200, v.vx * 0.35)),
+                stiffness: 420,
+                dampingRatio: 0.82,
                 onFrame: (val) => {
                   applyMiniHorizontalOffset(val, false);
                 },
@@ -1833,8 +1863,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               stopMiniTrackSpringRef.current = startNativeSpring({
                 from: startOffset,
                 to: 0,
-                stiffness: 520,
-                dampingRatio: 1.0,
+                initialVelocity: Math.max(-900, Math.min(900, v.vx * 0.25)),
+                stiffness: 480,
+                dampingRatio: 0.78,
                 onFrame: (val) => {
                   applyMiniHorizontalOffset(val);
                 },
@@ -3216,7 +3247,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         </GraceGlassScope>
       </GraceGlassScope>
 
-      {/* Layer 3a: Side-by-side prev/next mini player peek cards (zero overlap with active pill) */}
+      {/* Layer 3a: MaterialGlass prev/next mini player peek pills (live backdrop refraction) */}
       <View
         ref={miniSideViewportRef}
         isUserInteractionEnabled={false}
@@ -3224,8 +3255,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           position: "absolute",
           left: 0,
           right: 0,
-          top: geom.miniTop,
-          height: MINI_HEIGHT,
+          top: geom.miniTop - 8,
+          height: MINI_HEIGHT + 16,
           overflow: "hidden",
         }}
       >
@@ -3234,13 +3265,15 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           isUserInteractionEnabled={false}
           layout={{
             position: "absolute",
-            top: 0,
+            top: 8,
             left: miniTrackRestLeft,
             width: miniStride * 3,
             height: MINI_HEIGHT,
           }}
         >
-          <View
+          <GraceGlassPill
+            seekFeedback={false}
+            ref={miniPrevPillRef}
             isUserInteractionEnabled={false}
             layout={{
               position: "absolute",
@@ -3255,12 +3288,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               paddingRight: MINI_THUMB_PAD_LEFT,
               gap: 12,
               overflow: "hidden",
-              borderWidth: 1,
-            }}
-            style={{
-              background: colorWithAlpha(theme.surfaceContainerHigh, theme.dark ? 0.94 : 0.96),
-              cornerRadius: 22,
-              borderColor: colorWithAlpha("#FFFFFF", theme.dark ? 0.18 : 0.65),
             }}
           >
             <View layout={{ flex: 1, alignItems: "flex-end", gap: 2 }}>
@@ -3287,10 +3314,12 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               size={MINI_THUMB_SIZE}
               cornerRadius={13}
             />
-          </View>
+          </GraceGlassPill>
 
           {adjacentMini.next ? (
-            <View
+            <GraceGlassPill
+              seekFeedback={false}
+              ref={miniNextPillRef}
               isUserInteractionEnabled={false}
               layout={{
                 position: "absolute",
@@ -3304,12 +3333,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                 paddingRight: 16,
                 gap: 12,
                 overflow: "hidden",
-                borderWidth: 1,
-              }}
-              style={{
-                background: colorWithAlpha(theme.surfaceContainerHigh, theme.dark ? 0.94 : 0.96),
-                cornerRadius: 22,
-                borderColor: colorWithAlpha("#FFFFFF", theme.dark ? 0.18 : 0.65),
               }}
             >
               <RemoteImage
@@ -3330,7 +3353,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                   {adjacentMini.next.artist}
                 </Text>
               </View>
-            </View>
+            </GraceGlassPill>
           ) : null}
         </View>
       </View>
@@ -3348,7 +3371,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           top: geom.miniTop,
           height: MINI_HEIGHT,
           overflow: "hidden",
-          borderWidth: 1,
         }}
       >
         <MiniProgressOverlay

@@ -189,6 +189,47 @@ test("rotates profiles, coalesces resolutions, skips failed hosts and binds web 
   expect(binding).toBe(videoId);
 });
 
+test("retries ANDROID_VR on a fresh session before falling back to the 1 MiB-limited iOS profile", async () => {
+  let androidAttempts = 0;
+  let iosCalls = 0;
+  const youtube = new YoutubeProvider((async (_input, init) => {
+    const body = JSON.parse(String(init?.body));
+    const client = body.context.client.clientName;
+    if (client === "ANDROID_VR") {
+      androidAttempts += 1;
+      if (androidAttempts === 1) {
+        return Response.json({ playabilityStatus: { status: "LOGIN_REQUIRED" } });
+      }
+      return Response.json({
+        streamingData: {
+          expiresInSeconds: "3600",
+          adaptiveFormats: [{ ...format, url: "https://test.googlevideo.com/play" }],
+        },
+      });
+    }
+    if (client === "iOS") {
+      iosCalls += 1;
+      return Response.json({
+        streamingData: {
+          expiresInSeconds: "3600",
+          adaptiveFormats: [
+            {
+              ...format,
+              mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+              url: "https://test.googlevideo.com/ios",
+            },
+          ],
+        },
+      });
+    }
+    return new Response(null, { status: 403 });
+  }) as typeof fetch);
+  const stream = await youtube.stream(videoId);
+  expect(stream?.clientName).toBe("ANDROID_VR");
+  expect(androidAttempts).toBe(2);
+  expect(iosCalls).toBe(0);
+});
+
 test("googlevideo consumes a synthetic audio-only UMP segment with a content-bound token", async () => {
   const formatId = { itag: 251 };
   const part = (type: number, bytes: Uint8Array) => [type, bytes.length, ...bytes];

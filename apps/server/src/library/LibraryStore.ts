@@ -2452,7 +2452,7 @@ const make = Effect.gen(function* () {
           existing++;
           continue;
         }
-        yield* writer`INSERT INTO sync_events (event_tag,entity_id,created_at_ms) VALUES ('MemoryRecorded',${id},${now})`;
+        yield* writer`INSERT INTO sync_events (event_tag,entity_id,user_id,created_at_ms) VALUES ('MemoryRecorded',${id},${userId},${now})`;
         imported++;
       }
       return {
@@ -2495,8 +2495,8 @@ const make = Effect.gen(function* () {
               source = excluded.source
           `;
         const cursorRows = yield* writer`
-            INSERT INTO sync_events (event_tag, entity_id, created_at_ms)
-            VALUES ('MemoryRecorded', ${memory.id}, ${now})
+            INSERT INTO sync_events (event_tag, entity_id, user_id, created_at_ms)
+            VALUES ('MemoryRecorded', ${memory.id}, ${memory.userId}, ${now})
             RETURNING cursor
           `.pipe(Effect.flatMap(decodeCursorRows));
         return SyncCursor.make(cursorRows[0]?.cursor ?? 0);
@@ -2534,13 +2534,29 @@ const make = Effect.gen(function* () {
     userId: string,
     memoryId: MemoryId,
   ) {
-    const existing = yield* writer<{ readonly id: string }>`
-      SELECT id FROM music_memories WHERE id = ${memoryId} AND user_id = ${userId} LIMIT 1
-    `;
-    if (existing.length === 0) return false;
-    yield* writer`
-      DELETE FROM music_memories WHERE id = ${memoryId} AND user_id = ${userId}
-    `;
+    const now = yield* Clock.currentTimeMillis;
+    const deleted = yield* writer.withTransaction(
+      Effect.gen(function* () {
+        const existing = yield* writer<{ readonly id: string }>`
+          SELECT id FROM music_memories WHERE id = ${memoryId} AND user_id = ${userId} LIMIT 1
+        `;
+        if (existing.length === 0) return false;
+        yield* writer`
+          DELETE FROM music_memories WHERE id = ${memoryId} AND user_id = ${userId}
+        `;
+        yield* writer`
+          DELETE FROM sync_events
+          WHERE entity_id = ${memoryId} AND (user_id = ${userId} OR user_id IS NULL)
+            AND event_tag IN ('MemoryRecorded', 'MemoryDeleted')
+        `;
+        yield* writer`
+          INSERT INTO sync_events (event_tag, entity_id, user_id, created_at_ms)
+          VALUES ('MemoryDeleted', ${memoryId}, ${userId}, ${now})
+        `;
+        return true;
+      }),
+    );
+    if (!deleted) return false;
     invalidateStats();
     return true;
   }, storeError("LibraryStore.deleteMemory"));
@@ -4328,6 +4344,10 @@ const make = Effect.gen(function* () {
       string,
       { readonly cursor: number; readonly tag: string }
     >();
+    const latestMemoryEventById = new Map<
+      string,
+      { readonly cursor: number; readonly tag: string }
+    >();
     const pendingQueueByUser = new Map<
       string,
       | {
@@ -4348,6 +4368,8 @@ const make = Effect.gen(function* () {
       cursor = row.cursor;
       if (row.event_tag === "TrackUpserted" || row.event_tag === "TrackRemoved") {
         latestTrackEventById.set(row.entity_id, { cursor: row.cursor, tag: row.event_tag });
+      } else if (row.event_tag === "MemoryRecorded" || row.event_tag === "MemoryDeleted") {
+        latestMemoryEventById.set(row.entity_id, { cursor: row.cursor, tag: row.event_tag });
       } else if (row.event_tag === "QueueChanged" && row.payload_json !== null) {
         const eventUserId = row.user_id ?? userId;
         const queue = yield* decodeQueueJson(row.payload_json);
@@ -4436,6 +4458,40 @@ const make = Effect.gen(function* () {
       }
     }
 
+    const memoryRecordIds: Array<string> = [];
+    for (const [memoryId, info] of latestMemoryEventById.entries()) {
+      if (info.tag === "MemoryRecorded") {
+        memoryRecordIds.push(memoryId);
+      }
+    }
+
+    const memoriesById = new Map<string, MusicMemory>();
+    if (memoryRecordIds.length > 0) {
+      const placeholders = memoryRecordIds.map(() => "?").join(", ");
+      const memoryRows = yield* reader
+        .unsafe(
+          `SELECT id, user_id, track_id, recognized_title, recognized_artist, heard_at_ms, place_label, note, source
+           FROM music_memories
+           WHERE user_id = ? AND id IN (${placeholders})`,
+          [userId, ...memoryRecordIds],
+        )
+        .pipe(Effect.flatMap(decodeMemoryRows));
+      for (const mRow of memoryRows) {
+        const memory = yield* decodeMusicMemory({
+          id: MemoryId.make(mRow.id),
+          userId: mRow.user_id,
+          ...(mRow.track_id !== null ? { trackId: mRow.track_id } : {}),
+          recognizedTitle: mRow.recognized_title,
+          recognizedArtist: mRow.recognized_artist,
+          heardAtMs: mRow.heard_at_ms,
+          ...(mRow.place_label !== null ? { placeLabel: mRow.place_label } : {}),
+          ...(mRow.note !== null ? { note: mRow.note } : {}),
+          source: mRow.source,
+        });
+        memoriesById.set(memory.id, memory);
+      }
+    }
+
     const events: Array<SyncEvent> = [];
     for (const row of page) {
       const evCursor = SyncCursor.make(row.cursor);
@@ -4452,6 +4508,22 @@ const make = Effect.gen(function* () {
             SyncEvent.cases.TrackRemoved.make({
               cursor: evCursor,
               trackId: TrackId.make(row.entity_id),
+            }),
+          );
+        }
+      } else if (row.event_tag === "MemoryRecorded") {
+        if (latestMemoryEventById.get(row.entity_id)?.cursor === row.cursor) {
+          const memory = memoriesById.get(row.entity_id);
+          if (memory !== undefined) {
+            events.push(SyncEvent.cases.MemoryRecorded.make({ cursor: evCursor, memory }));
+          }
+        }
+      } else if (row.event_tag === "MemoryDeleted") {
+        if (latestMemoryEventById.get(row.entity_id)?.cursor === row.cursor) {
+          events.push(
+            SyncEvent.cases.MemoryDeleted.make({
+              cursor: evCursor,
+              memoryId: MemoryId.make(row.entity_id),
             }),
           );
         }

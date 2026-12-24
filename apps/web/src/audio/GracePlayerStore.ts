@@ -1146,6 +1146,24 @@ export class GracePlayerStore {
       historyEntry: (entry) => this.applySessionHistoryEntries(session, [entry]),
       historyEntries: (entries) => this.applySessionHistoryEntries(session, entries),
       replaceHistory: (entries) => this.applySessionHistorySnapshot(session, entries),
+      memoryRecorded: (memory) => {
+        session.memories = [memory, ...session.memories.filter((m) => m.id !== memory.id)].sort(
+          (a, b) => b.heardAtMs - a.heardAtMs,
+        );
+        this.recomputeMergedState();
+      },
+      memoryDeleted: (memoryId) => {
+        const nextMemories = session.memories.filter((m) => m.id !== memoryId);
+        if (nextMemories.length !== session.memories.length) {
+          session.memories = nextMemories;
+          this.recomputeMergedState();
+        }
+      },
+      memoriesUpdated: (memories) => {
+        session.memories = [...memories].sort((a, b) => b.heardAtMs - a.heardAtMs);
+        session.memoriesLoaded = true;
+        this.recomputeMergedState();
+      },
       queue: (queue, force) => {
         if (session.isPrimary) {
           this.applyRemoteQueue(queue, undefined, force);
@@ -4675,7 +4693,8 @@ export class GracePlayerStore {
   }
 
   ensureMemoriesLoaded(): void {
-    if (this.memoriesLoaded) return;
+    const anyUnloaded = [...this.sessions.values()].some((s) => !s.memoriesLoaded);
+    if (this.memoriesLoaded && !anyUnloaded) return;
     void this.loadMemories();
   }
 

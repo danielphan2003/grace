@@ -524,6 +524,7 @@ const matchYoutubeForSong = async (
 
 const YT_FIRST_CHUNK_BYTES = 512 * 1024;
 const YT_STREAM_CHUNK_BYTES = 1024 * 1024;
+const YT_RANGE_PROBE_BYTES = 64 * 1024;
 
 const parseByteRangeHeader = (
   header: string | undefined,
@@ -635,6 +636,39 @@ const proxyDirectYoutubeStream = async (
         }
 
         const firstSliceEnd = Math.min(range.end, range.start + YT_FIRST_CHUNK_BYTES - 1);
+
+        // googlevideo client URLs can be capped to a leading window (the iOS client stops at
+        // 1 MiB). Probe the tail of the requested range before sending headers so we never
+        // commit to a URL that truncates mid-response or switch to another client's
+        // container and byte length halfway through.
+        const probeStart = Math.max(range.start, range.end - YT_RANGE_PROBE_BYTES + 1);
+        if (probeStart > firstSliceEnd) {
+          let probeOk = false;
+          try {
+            const probe = await fetch(resolved.url, {
+              redirect: "error",
+              headers: {
+                "user-agent": resolved.userAgent,
+                accept: "*/*",
+                range: `bytes=${probeStart}-${range.end}`,
+              },
+              signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(15_000)]),
+            });
+            const probeRange = (probe.headers.get("content-range") ?? "").toLowerCase();
+            probeOk =
+              probe.status === 206 &&
+              probe.body !== null &&
+              probeRange.startsWith(`bytes ${probeStart}-`);
+            void probe.body?.cancel().catch(() => {});
+          } catch {
+            if (clientAbort.signal.aborted) return true;
+          }
+          if (!probeOk) {
+            skipped.add(resolved.clientName);
+            continue;
+          }
+        }
+
         let firstUpstream: Response;
         try {
           firstUpstream = await fetch(resolved.url, {
@@ -693,15 +727,26 @@ const proxyDirectYoutubeStream = async (
         while (offset <= range.end && !clientAbort.signal.aborted && !response.writableEnded) {
           const sliceEnd = Math.min(range.end, offset + YT_STREAM_CHUNK_BYTES - 1);
           try {
-            const nextUpstream = await fetch(resolved.url, {
-              redirect: "error",
-              headers: {
-                "user-agent": resolved.userAgent,
-                accept: "*/*",
-                range: `bytes=${offset}-${sliceEnd}`,
-              },
-              signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(15_000)]),
-            });
+            const fetchSlice = () =>
+              fetch(resolved.url, {
+                redirect: "error",
+                headers: {
+                  "user-agent": resolved.userAgent,
+                  accept: "*/*",
+                  range: `bytes=${offset}-${sliceEnd}`,
+                },
+                signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(15_000)]),
+              });
+            let nextUpstream = await fetchSlice();
+            if (
+              (nextUpstream.status !== 200 && nextUpstream.status !== 206) ||
+              nextUpstream.body === null
+            ) {
+              void nextUpstream.body?.cancel().catch(() => {});
+              // Retry the same format once for a transient googlevideo blip. Never switch to
+              // another client here: headers and the container are already on the wire.
+              nextUpstream = await fetchSlice();
+            }
             if (
               (nextUpstream.status !== 200 && nextUpstream.status !== 206) ||
               nextUpstream.body === null

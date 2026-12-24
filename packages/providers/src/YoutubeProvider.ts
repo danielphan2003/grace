@@ -77,7 +77,8 @@ export class YoutubeProvider implements MusicProvider {
     void this.tokens.start();
   }
 
-  private client() {
+  private client(fresh = false) {
+    if (fresh) this.session = undefined;
     if (this.session) return this.session;
     Log.setLevel(Log.Level.NONE);
     Logger.getInstance().setLogLevels();
@@ -163,37 +164,44 @@ export class YoutubeProvider implements MusicProvider {
   }
 
   private async resolve(id: string, skipped: ReadonlySet<string>) {
-    const client = await this.client();
     for (const profile of profiles) {
       if (skipped.has(profile)) continue;
-      try {
-        const web = profile === "WEB" || profile === "YTMUSIC";
-        const token = web ? await this.tokens.mint(id) : undefined;
-        const info = await client.getBasicInfo(id, {
-          client: profile,
-          ...(token ? { po_token: token } : {}),
-        });
-        const format = audioFormats(info).find((f) => f.url || f.signature_cipher || f.cipher);
-        if (!format) continue;
-        const raw =
-          format.url && !new URL(format.url).searchParams.has("n")
-            ? format.url
-            : await format.decipher(await this.loadPlayer());
-        const url = mediaUrl(raw);
-        if (token) url.searchParams.set("pot", token);
-        const config = Constants.CLIENTS[profile];
-        return {
-          url: url.href,
-          contentType: format.mime_type.split(";")[0]!,
-          contentLength: format.content_length,
-          codec: format.mime_type.includes("opus") ? "opus" : "aac",
-          clientName: profile,
-          userAgent:
-            "USER_AGENT" in config ? config.USER_AGENT : client.session.context.client.userAgent,
-          expiresAt: Math.min(info.streaming_data!.expires.getTime(), Date.now() + 45 * 60_000),
-        };
-      } catch {
-        // A rejected client or unusable player response only rules out this profile.
+      // ANDROID_VR intermittently answers LOGIN_REQUIRED with an empty streaming_data on a
+      // cold session. Refresh the session once before falling back to a profile whose URL
+      // only serves the leading bytes of the file (IOS stops at 1 MiB).
+      const attempts = profile === "ANDROID_VR" ? 2 : 1;
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        const client = await this.client(attempt > 0);
+        try {
+          const web = profile === "WEB" || profile === "YTMUSIC";
+          const token = web ? await this.tokens.mint(id) : undefined;
+          const info = await client.getBasicInfo(id, {
+            client: profile,
+            ...(token ? { po_token: token } : {}),
+          });
+          const format = audioFormats(info).find((f) => f.url || f.signature_cipher || f.cipher);
+          if (!format) continue;
+          const raw =
+            format.url && !new URL(format.url).searchParams.has("n")
+              ? format.url
+              : await format.decipher(await this.loadPlayer());
+          const url = mediaUrl(raw);
+          if (token) url.searchParams.set("pot", token);
+          const config = Constants.CLIENTS[profile];
+          return {
+            url: url.href,
+            contentType: format.mime_type.split(";")[0]!,
+            contentLength: format.content_length,
+            codec: format.mime_type.includes("opus") ? "opus" : "aac",
+            clientName: profile,
+            userAgent:
+              "USER_AGENT" in config ? config.USER_AGENT : client.session.context.client.userAgent,
+            expiresAt: Math.min(info.streaming_data!.expires.getTime(), Date.now() + 45 * 60_000),
+          };
+        } catch {
+          // A rejected client or unusable player response only rules out this profile.
+          break;
+        }
       }
     }
     return null;

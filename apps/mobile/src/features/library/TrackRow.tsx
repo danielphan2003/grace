@@ -5,7 +5,6 @@ import { Text, View } from "nitro-ui-renderer";
 import { getGraceStore } from "../../state/graceStore.ts";
 import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { FavoriteHeartButton } from "../../ui/FavoriteHeartButton.tsx";
-import { M3Button } from "../../ui/M3Button.tsx";
 import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
@@ -211,21 +210,6 @@ export const TrackRow = memo(function TrackRow(props: {
               void store.toggleFavorite(track.id);
             }}
           />
-          <ContextMenu
-            opensOnTap
-            menuGravity="end"
-            title={track.title}
-            items={getMenuActions}
-            onSelect={handleMenuAction}
-          >
-            <M3Button
-              variant="icon"
-              icon="more_horiz"
-              iconSize={20}
-              contentDescription={`Options for ${track.title}`}
-              onPress={() => {}}
-            />
-          </ContextMenu>
         </View>
       </ContextMenu>
     </SwipeActions>

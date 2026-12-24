@@ -1098,6 +1098,17 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       return ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE).getString(key, null)
     }
 
+    fun readConnection(ctx: Context): Pair<String, String>? {
+      migrateLegacyComposeSessionIfNeeded(ctx)
+      val raw = readKvItem(ctx, KEY_CONNECTION) ?: return null
+      return runCatching {
+        val obj = JSONObject(raw)
+        val serverUrl = obj.optString("serverUrl", "").trim().trimEnd('/')
+        val token = obj.optString("token", "").trim()
+        if (serverUrl.isEmpty() || token.isEmpty()) null else serverUrl to token
+      }.getOrNull()
+    }
+
     private fun legacyComposeDigest(value: String): String {
       val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
       return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)

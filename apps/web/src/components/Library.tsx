@@ -13,7 +13,6 @@ import {
   ChevronRight,
   Circle,
   Download,
-  Ellipsis,
   FolderOpen,
   Heart,
   MapPin,
@@ -23,7 +22,6 @@ import {
   Settings2,
   Shuffle,
   Sparkles,
-  Trash2,
   Upload,
   X,
 } from "lucide-react";
@@ -82,6 +80,7 @@ interface Props {
   onOfflinePolicy: (anchor: HTMLElement) => void;
   onSort: (anchor: HTMLElement) => void;
   onSong: (track: Track, anchor: MenuAnchor) => void;
+  onMemory: (memory: MusicMemory, linked: Track | undefined, anchor: MenuAnchor) => void;
 }
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const albumKey = (track: Track) => track.artist + "\0" + track.album;
@@ -299,6 +298,7 @@ export function Library(props: Props) {
     onFilter,
     onAlbum,
     onSong,
+    onMemory,
     toggle,
   } = props;
   const searching = !group && (search || !!query);
@@ -344,6 +344,30 @@ export function Library(props: Props) {
       : state.memories;
   const sortedMemories = memoriesTab ? sortMemories(filteredMemories, sort) : [];
   const tracksById = memoriesTab ? new Map(state.tracks.map((t) => [t.id, t])) : null;
+  const tracksBySignature = memoriesTab
+    ? (() => {
+        const map = new Map<string, Track>();
+        for (const t of state.tracks) {
+          const sig = `${foldSearchText(t.title)}\0${foldSearchText(t.artist)}`;
+          if (!map.has(sig)) map.set(sig, t);
+        }
+        return map;
+      })()
+    : null;
+  const resolveMemoryTrack = (memory: MusicMemory): Track | undefined => {
+    if (memory.trackId !== undefined) {
+      const exact = tracksById?.get(memory.trackId);
+      if (exact) return exact;
+    }
+    return tracksBySignature?.get(
+      `${foldSearchText(memory.recognizedTitle)}\0${foldSearchText(memory.recognizedArtist)}`,
+    );
+  };
+  const playableMemoryTracks = memoriesTab
+    ? sortedMemories
+        .map((memory) => resolveMemoryTrack(memory))
+        .filter((track): track is Track => track !== undefined)
+    : [];
   const selected = new Set(selection);
   const view = group
     ? group.kind === "artist"
@@ -661,18 +685,38 @@ export function Library(props: Props) {
           ) : (
             <div className="memories-items">
               {sortedMemories.map((memory) => {
-                const linked =
-                  memory.trackId !== undefined ? tracksById?.get(memory.trackId) : undefined;
+                const linked = resolveMemoryTrack(memory);
                 const current = linked !== undefined && state.currentTrack?.id === linked.id;
+                const memoryMenu = createLongPressHandlers((anchor) =>
+                  onMemory(memory, linked, anchor),
+                );
                 return (
-                  <article className="memory-card" key={memory.id}>
+                  <article className={"memory-card" + (current ? " active" : "")} key={memory.id}>
                     <button
                       className="memory-main"
-                      disabled={!linked}
                       aria-current={current || undefined}
-                      onClick={() => {
-                        if (!linked) return;
-                        void player.playFromList([linked], 0, "Memories");
+                      aria-label={
+                        linked
+                          ? `Play ${memory.recognizedTitle} by ${memory.recognizedArtist}`
+                          : `Options for ${memory.recognizedTitle} by ${memory.recognizedArtist}`
+                      }
+                      {...memoryMenu}
+                      onClick={(e) => {
+                        if (linked) {
+                          const idx = playableMemoryTracks.findIndex((t) => t.id === linked.id);
+                          if (idx >= 0) {
+                            void player.playFromList(playableMemoryTracks, idx, "Memories");
+                          } else {
+                            void player.playFromList([linked], 0, "Memories");
+                          }
+                        } else if (state.remoteCapabilities.onDemand) {
+                          onSearch();
+                          props.onQuery(
+                            `${memory.recognizedTitle} ${memory.recognizedArtist}`.trim(),
+                          );
+                        } else {
+                          onMemory(memory, undefined, e.currentTarget);
+                        }
                       }}
                     >
                       <CoverArt track={linked} />
@@ -690,13 +734,9 @@ export function Library(props: Props) {
                         </span>
                         {memory.note && <span className="memory-note">{memory.note}</span>}
                       </span>
-                    </button>
-                    <button
-                      className="icon memory-delete"
-                      aria-label={"Delete memory for " + memory.recognizedTitle}
-                      onClick={() => void player.deleteMemory(memory.id)}
-                    >
-                      <Trash2 />
+                      {current && state.audio.isPlaying && (
+                        <AudioLines className="playing memory-playing" aria-label="Playing" />
+                      )}
                     </button>
                   </article>
                 );
@@ -881,28 +921,18 @@ export function Library(props: Props) {
                     {selected.has(t.id) ? <CheckCircle2 /> : <Circle />}
                   </button>
                 ) : (
-                  <>
-                    <button
-                      className="icon row-heart"
-                      aria-label={
-                        favorite
-                          ? "Remove " + t.title + " from favorites"
-                          : "Add " + t.title + " to favorites"
-                      }
-                      aria-pressed={favorite}
-                      onClick={() => void player.toggleFavorite(t.id)}
-                    >
-                      <Heart fill={favorite ? "currentColor" : "none"} />
-                    </button>
-                    <button
-                      className="icon"
-                      aria-label={"More actions for " + t.title + " by " + t.artist}
-                      aria-haspopup="dialog"
-                      onClick={(e) => onSong(t, e.currentTarget)}
-                    >
-                      <Ellipsis />
-                    </button>
-                  </>
+                  <button
+                    className="icon row-heart"
+                    aria-label={
+                      favorite
+                        ? "Remove " + t.title + " from favorites"
+                        : "Add " + t.title + " to favorites"
+                    }
+                    aria-pressed={favorite}
+                    onClick={() => void player.toggleFavorite(t.id)}
+                  >
+                    <Heart fill={favorite ? "currentColor" : "none"} />
+                  </button>
                 )}
               </div>
             );

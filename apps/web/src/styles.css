@@ -129,7 +129,15 @@ button:active:not(:disabled, .handle) {
   transition-duration: 100ms;
 }
 @media (prefers-reduced-motion: no-preference) {
-  button:active:not(:disabled, .entry, .handle, .shuffle-row, .menu-item, .verses button) {
+  button:active:not(
+      :disabled,
+      .entry,
+      .memory-main,
+      .handle,
+      .shuffle-row,
+      .menu-item,
+      .verses button
+    ) {
     scale: 0.97;
   }
 }
@@ -2669,27 +2677,45 @@ svg {
   border-left: 2px solid var(--tone);
   overflow-wrap: anywhere;
 }
+.memories-list {
+  min-width: 0;
+}
 .memories-items {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   padding-top: 6px;
+  min-width: 0;
 }
 .memory-card {
   display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 10px 6px 10px 10px;
+  align-items: stretch;
+  min-width: 0;
+  max-width: 100%;
   border-radius: 16px;
   background: var(--faint);
+  overflow: hidden;
+  transition: background-color 140ms;
+}
+.memory-card.active {
+  background-color: color-mix(in srgb, var(--tone) 10%, var(--faint));
+}
+@media (hover: hover) and (pointer: fine) {
+  .memory-card:hover {
+    background-color: color-mix(in srgb, var(--ink) 12%, transparent);
+  }
 }
 .memory-main {
   display: flex;
   align-items: flex-start;
+  justify-content: flex-start;
   gap: 12px;
   flex: 1;
+  width: 100%;
   min-width: 0;
+  padding: 12px;
   text-align: left;
-  border-radius: 12px;
+  border-radius: 16px;
 }
 .memory-main .grace-thumb {
   width: 47px;
@@ -2698,6 +2724,8 @@ svg {
 }
 .memory-main .meta {
   gap: 3px;
+  flex: 1 1 0%;
+  min-width: 0;
 }
 .memory-main[aria-current="true"] strong {
   color: var(--tone);
@@ -2706,8 +2734,9 @@ svg {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 10px;
+  gap: 4px 10px;
   margin-top: 2px;
+  max-width: 100%;
   font-size: 0.75rem;
   color: var(--softer);
   font-weight: 600;
@@ -2722,15 +2751,18 @@ svg {
 }
 .memory-note {
   margin-top: 4px;
+  max-width: 100%;
   font-size: 0.875rem;
   line-height: 1.45;
   color: var(--ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.memory-delete {
-  color: var(--quiet);
+.memory-playing {
+  --icon-size: 18px;
+  color: var(--tone);
   flex: none;
+  align-self: center;
 }
 .memory-form {
   display: grid;

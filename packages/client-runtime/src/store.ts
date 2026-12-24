@@ -85,6 +85,7 @@ import {
   type OnDemandCatalogSong,
   type OnDemandEntry,
   parseEnvironmentCapabilities,
+  parseMusicMemory,
   parseTrack,
   parseWsServerMessage,
 } from "./parsers.ts";
@@ -128,6 +129,7 @@ const STORAGE_CONNECTION = "grace.connection.v1";
 const STORAGE_CATALOG = "grace.catalog.v1";
 const STORAGE_CURSOR = "grace.cursor.v1";
 const STORAGE_FAVORITES = "grace.favorites.v1";
+const STORAGE_MEMORIES = "grace.memories.v1";
 const STORAGE_REPLAY_GAIN = "grace.replayGain.v1";
 const STORAGE_CELLULAR_LOSSLESS = "grace.cellular.lossless.v1";
 const STORAGE_PLAYBACK = "grace.playback.v1";
@@ -853,6 +855,19 @@ export class GraceClientStore {
           this.storage,
           scopedStorageKey(config.id, "favoriteTimestamps.v1"),
         );
+    const memoriesKey = isPrimary ? STORAGE_MEMORIES : scopedStorageKey(config.id, "memories.v1");
+    const savedMemoriesRaw = readJson<ReadonlyArray<unknown>>(this.storage, memoriesKey);
+    const savedMemories: Array<MusicMemory> = [];
+    if (Array.isArray(savedMemoriesRaw)) {
+      for (const item of savedMemoriesRaw) {
+        try {
+          savedMemories.push(parseMusicMemory(item));
+        } catch {
+          // Drop corrupted cached memory entry.
+        }
+      }
+      savedMemories.sort((a, b) => b.heardAtMs - a.heardAtMs);
+    }
 
     const normalizedRelay = config.relay ? normalizeRelayConfig(config.relay) : undefined;
     const sessionFetch = normalizedRelay
@@ -879,7 +894,7 @@ export class GraceClientStore {
       playlists: [],
       favoriteIds: new Set(savedFavs as ReadonlyArray<TrackId>),
       favoriteAddedAtMs: savedFavTimestamps,
-      memories: [],
+      memories: savedMemories,
       stats: null,
       ws: null,
       wsConnectPromise: null,
@@ -933,6 +948,12 @@ export class GraceClientStore {
       const catalogKey = isPrimary ? STORAGE_CATALOG : scopedStorageKey(envId, "catalog.v1");
       this.storage.setItem(catalogKey, JSON.stringify(session.tracks));
     }
+  }
+
+  private persistSessionMemories(envId: EnvironmentId, session: RemoteEnvSession): void {
+    const isPrimary = envId === this.primaryRemoteEnvId;
+    const memoriesKey = isPrimary ? STORAGE_MEMORIES : scopedStorageKey(envId, "memories.v1");
+    this.storage.setItem(memoriesKey, JSON.stringify(session.memories));
   }
 
   private persistSessionFavorites(envId: EnvironmentId, session: RemoteEnvSession): void {
@@ -3057,17 +3078,19 @@ export class GraceClientStore {
       }
 
       const isPrimary = activeEnvId === this.primaryRemoteEnvId;
-      const [serverFavoritesPayload, history, stats, remoteQueue] = await Promise.all([
-        session.api.getFavoritesWithTimestamps().catch(() => ({
-          trackIds: [...session.favoriteIds],
-          favoritedAtMs: Object.fromEntries(session.favoriteAddedAtMs.entries()),
-        })),
-        isPrimary
-          ? session.api.getHistory(24).catch(() => ({ entries: [] }))
-          : Promise.resolve({ entries: [] }),
-        session.api.getStats().catch(() => session.stats),
-        isPrimary ? session.api.getQueue().catch(() => null) : Promise.resolve(null),
-      ]);
+      const [serverFavoritesPayload, history, stats, remoteQueue, serverMemories] =
+        await Promise.all([
+          session.api.getFavoritesWithTimestamps().catch(() => ({
+            trackIds: [...session.favoriteIds],
+            favoritedAtMs: Object.fromEntries(session.favoriteAddedAtMs.entries()),
+          })),
+          isPrimary
+            ? session.api.getHistory(24).catch(() => ({ entries: [] }))
+            : Promise.resolve({ entries: [] }),
+          session.api.getStats().catch(() => session.stats),
+          isPrimary ? session.api.getQueue().catch(() => null) : Promise.resolve(null),
+          session.api.getMemories().catch(() => null),
+        ]);
 
       const mergedFavorites = this.mergePendingFavoritesForEnv(
         activeEnvId,
@@ -3090,6 +3113,9 @@ export class GraceClientStore {
       session.syncCursor = cursor;
       session.favoriteIds = mergedFavorites;
       session.favoriteAddedAtMs = nextFavTimestamps;
+      if (serverMemories !== null) {
+        session.memories = [...serverMemories].sort((a, b) => b.heardAtMs - a.heardAtMs);
+      }
       session.stats = stats;
       session.status = "connected";
       session.error = null;
@@ -3098,6 +3124,9 @@ export class GraceClientStore {
         this.persistSessionCatalogAndCursor(activeEnvId, session, catalogChanged);
       }
       this.persistSessionFavorites(activeEnvId, session);
+      if (serverMemories !== null) {
+        this.persistSessionMemories(activeEnvId, session);
+      }
 
       const recentIds = isPrimary ? history.entries.map((e) => e.trackId) : [];
       if (recentIds.length > 0) {
@@ -3290,6 +3319,24 @@ export class GraceClientStore {
                 ...nextIds,
               ]);
               this.persistSessionFavorites(session.config.id, session);
+              this.emitMergedState();
+            } else if (msg._tag === "MemoryRecorded") {
+              session.memories = [
+                msg.memory,
+                ...session.memories.filter((m) => m.id !== msg.memory.id),
+              ].sort((a, b) => b.heardAtMs - a.heardAtMs);
+              this.persistSessionMemories(session.config.id, session);
+              this.emitMergedState();
+            } else if (msg._tag === "MemoryDeleted") {
+              const nextMemories = session.memories.filter((m) => m.id !== msg.memoryId);
+              if (nextMemories.length !== session.memories.length) {
+                session.memories = nextMemories;
+                this.persistSessionMemories(session.config.id, session);
+                this.emitMergedState();
+              }
+            } else if (msg._tag === "MemoriesUpdated") {
+              session.memories = [...msg.memories].sort((a, b) => b.heardAtMs - a.heardAtMs);
+              this.persistSessionMemories(session.config.id, session);
               this.emitMergedState();
             } else if (msg._tag === "QueueUpdated") {
               if (session.config.id === this.primaryRemoteEnvId) {
@@ -3849,7 +3896,10 @@ export class GraceClientStore {
       [...this.remoteSessions.values()].map(async (session) => {
         if (!session.config.token) return;
         try {
-          session.memories = await session.api.getMemories();
+          session.memories = [...(await session.api.getMemories())].sort(
+            (a, b) => b.heardAtMs - a.heardAtMs,
+          );
+          this.persistSessionMemories(session.config.id, session);
           updated = true;
         } catch {
           // Keep cached memories when offline.
@@ -3884,7 +3934,10 @@ export class GraceClientStore {
         ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
         source: "playback",
       });
-      session.memories = [created, ...session.memories];
+      session.memories = [created, ...session.memories.filter((m) => m.id !== created.id)].sort(
+        (a, b) => b.heardAtMs - a.heardAtMs,
+      );
+      this.persistSessionMemories(targetEnvId, session);
       this.emitMergedState();
       return true;
     } catch (error) {
@@ -3910,11 +3963,13 @@ export class GraceClientStore {
 
     const prevSessionMemories = ownerSession.memories;
     ownerSession.memories = prevSessionMemories.filter((m) => m.id !== id);
+    this.persistSessionMemories(ownerSession.config.id, ownerSession);
     this.emitMergedState();
     try {
       await ownerSession.api.deleteMemory(id);
     } catch {
       ownerSession.memories = prevSessionMemories;
+      this.persistSessionMemories(ownerSession.config.id, ownerSession);
       this.emitMergedState();
     }
   }

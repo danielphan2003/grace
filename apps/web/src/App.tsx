@@ -1,4 +1,4 @@
-import type { Track, TrackId } from "@grace/contracts";
+import type { MusicMemory, Track, TrackId } from "@grace/contracts";
 import { Check, X } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player } from "./audio/GracePlayerStore.ts";
@@ -12,6 +12,7 @@ import { usePalette } from "./components/Palette.ts";
 import { PairMobile, loadMobileTokens } from "./components/PairMobile.tsx";
 import { RefetchMetadataModal } from "./components/RefetchMetadataModal.tsx";
 import {
+  MemoryActions,
   MemoryComposer,
   OfflinePolicyPicker,
   Settings,
@@ -33,6 +34,7 @@ type Panel = { anchor: MenuAnchor } & (
   | { kind: "sort" | "pair" | "offline" | "stats" }
   | { kind: "settings"; focusEnvironments?: boolean }
   | { kind: "song"; track: Track; selectable: boolean }
+  | { kind: "memoryActions"; memory: MusicMemory; track: Track | undefined }
   | { kind: "memory"; track: Track }
   | { kind: "metadata"; track: Track }
 );
@@ -267,6 +269,9 @@ export function App() {
         onOfflinePolicy={(anchor) => setPanel({ kind: "offline", anchor })}
         onSort={(anchor) => setPanel({ kind: "sort", anchor })}
         onSong={(item, anchor) => song(item, anchor, true)}
+        onMemory={(memory, linked, anchor) =>
+          setPanel({ kind: "memoryActions", memory, track: linked, anchor })
+        }
       />
       {track ? (
         <Listen
@@ -318,19 +323,21 @@ export function App() {
           title={
             panel.kind === "song"
               ? "Track actions"
-              : panel.kind === "memory"
-                ? "Save memory"
-                : panel.kind === "metadata"
-                  ? "Refetch song info"
-                  : panel.kind === "sort"
-                    ? "Sort library"
-                    : panel.kind === "offline"
-                      ? "Offline downloads"
-                      : panel.kind === "stats"
-                        ? "Listening stats"
-                        : panel.kind === "pair"
-                          ? "Connect a device"
-                          : "Settings"
+              : panel.kind === "memoryActions"
+                ? "Memory actions"
+                : panel.kind === "memory"
+                  ? "Save memory"
+                  : panel.kind === "metadata"
+                    ? "Refetch song info"
+                    : panel.kind === "sort"
+                      ? "Sort library"
+                      : panel.kind === "offline"
+                        ? "Offline downloads"
+                        : panel.kind === "stats"
+                          ? "Listening stats"
+                          : panel.kind === "pair"
+                            ? "Connect a device"
+                            : "Settings"
           }
         >
           {panel.kind === "settings" ? (
@@ -359,6 +366,18 @@ export function App() {
             <PairMobile />
           ) : panel.kind === "memory" ? (
             <MemoryComposer track={panel.track} close={close} />
+          ) : panel.kind === "memoryActions" ? (
+            <MemoryActions
+              state={state}
+              memory={panel.memory}
+              track={panel.track}
+              close={close}
+              onGroup={openGroup}
+              onSearch={(searchQuery) => {
+                close();
+                change({ search: true, query: searchQuery, selection: [], group: null });
+              }}
+            />
           ) : panel.kind === "metadata" ? (
             <RefetchMetadataModal track={panel.track} close={close} />
           ) : panel.kind === "song" ? (

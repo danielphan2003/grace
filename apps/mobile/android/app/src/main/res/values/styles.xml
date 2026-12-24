@@ -7,6 +7,12 @@
     <item name="android:enforceNavigationBarContrast">false</item>
   </style>
 
+  <style name="GraceTranslucentTheme" parent="@android:style/Theme.Translucent.NoTitleBar">
+    <item name="android:windowIsTranslucent">true</item>
+    <item name="android:windowBackground">@android:color/transparent</item>
+    <item name="android:windowAnimationStyle">@null</item>
+  </style>
+
   <style name="NitroUITheme" parent="Theme.Material3Expressive.DynamicColors.DayNight.NoActionBar">
     <item name="colorPrimary">#006A60</item>
     <item name="colorOnPrimary">#FFFFFF</item>

@@ -3005,6 +3005,44 @@ describe("@grace/server", () => {
             );
             expect(listDanie.memories.map((m) => m.id)).toEqual([created.id]);
 
+            // The recorded memory reaches danie's other devices through the event feed, never katt's.
+            const danieFeed = yield* decodeSyncEventsResponse(
+              yield* Effect.promise(async () =>
+                (
+                  await webHandler.handler(
+                    new Request("http://grace.local/api/sync/events?cursor=0", {
+                      headers: danieHeaders,
+                    }),
+                  )
+                ).json(),
+              ),
+            );
+            const danieMemoryEvents = danieFeed.events.filter(
+              (event) => event._tag === "MemoryRecorded" || event._tag === "MemoryDeleted",
+            );
+            expect(danieMemoryEvents).toHaveLength(1);
+            expect(danieMemoryEvents[0]?._tag).toBe("MemoryRecorded");
+            if (danieMemoryEvents[0]?._tag === "MemoryRecorded") {
+              expect(danieMemoryEvents[0].memory).toEqual(created);
+            }
+
+            const guestFeed = yield* decodeSyncEventsResponse(
+              yield* Effect.promise(async () =>
+                (
+                  await webHandler.handler(
+                    new Request("http://grace.local/api/sync/events?cursor=0", {
+                      headers: guestHeaders,
+                    }),
+                  )
+                ).json(),
+              ),
+            );
+            expect(
+              guestFeed.events.filter(
+                (event) => event._tag === "MemoryRecorded" || event._tag === "MemoryDeleted",
+              ),
+            ).toEqual([]);
+
             const listGuest = yield* decodeMusicMemoriesResponse(
               yield* Effect.promise(async () =>
                 (
@@ -3035,6 +3073,27 @@ describe("@grace/server", () => {
               ),
             );
             expect(danieDeleteRes.status).toBe(204);
+
+            // Deleting replaces the recorded event so a full replay from cursor 0 only reports the deletion.
+            const deletedFeed = yield* decodeSyncEventsResponse(
+              yield* Effect.promise(async () =>
+                (
+                  await webHandler.handler(
+                    new Request("http://grace.local/api/sync/events?cursor=0", {
+                      headers: danieHeaders,
+                    }),
+                  )
+                ).json(),
+              ),
+            );
+            const deletedMemoryEvents = deletedFeed.events.filter(
+              (event) => event._tag === "MemoryRecorded" || event._tag === "MemoryDeleted",
+            );
+            expect(deletedMemoryEvents).toHaveLength(1);
+            expect(deletedMemoryEvents[0]?._tag).toBe("MemoryDeleted");
+            if (deletedMemoryEvents[0]?._tag === "MemoryDeleted") {
+              expect(deletedMemoryEvents[0].memoryId).toBe(created.id);
+            }
 
             const afterDelete = yield* decodeMusicMemoriesResponse(
               yield* Effect.promise(async () =>

@@ -2082,7 +2082,12 @@ const apiRoutes = Effect.gen(function* () {
         try: () => ShazamImport.parseShazam(input.csv),
         catch: () => new ShazamImport.InvalidShazamExport(),
       });
-      return json(yield* store.importShazam(user.id, data, commit));
+      const report = yield* store.importShazam(user.id, data, commit);
+      if (commit && report.imported > 0) {
+        const memories = yield* store.listMemories(user.id);
+        yield* hub.publishMemoriesUpdated(user.id, memories);
+      }
+      return json(report);
     },
     Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.mebibytes(8)),
     Effect.catchTags({
@@ -2101,6 +2106,9 @@ const apiRoutes = Effect.gen(function* () {
         return yield* Recognition.identify(config.recognition, store, user.id, input);
       }),
     );
+    if (Option.isSome(result) && result.value.memory !== undefined) {
+      yield* hub.publishMemoryRecorded(user.id, result.value.memory);
+    }
     return Option.isSome(result) ? json(result.value) : json({ error: "recognition busy" }, 429);
   }).pipe(
     Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.mebibytes(7)),
@@ -2136,6 +2144,7 @@ const apiRoutes = Effect.gen(function* () {
       source: parsed.source ?? "playback",
     });
     yield* store.recordMemory(memory);
+    yield* hub.publishMemoryRecorded(user.id, memory);
     return yield* HttpConditional.jsonResponse(request, memory, 201);
   }).pipe(
     Effect.catchTags({
@@ -2154,10 +2163,12 @@ const apiRoutes = Effect.gen(function* () {
     if (rawId === undefined || rawId.length === 0) {
       return json({ error: "missing memory id" }, 400);
     }
-    const deleted = yield* store.deleteMemory(user.id, MemoryId.make(rawId));
+    const memoryId = MemoryId.make(rawId);
+    const deleted = yield* store.deleteMemory(user.id, memoryId);
     if (!deleted) {
       return json({ error: "memory not found" }, 404);
     }
+    yield* hub.publishMemoryDeleted(user.id, memoryId);
     return HttpServerResponse.empty({ status: 204 });
   }).pipe(
     Effect.catchTags({

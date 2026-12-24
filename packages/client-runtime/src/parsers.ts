@@ -4,9 +4,11 @@ import type {
   LibraryStats,
   ListeningHistoryEntry,
   ListeningHistoryResponse,
+  MemoryId,
   MetadataCandidate,
   MetadataCandidateSource,
   MetadataReleaseType,
+  MusicMemory,
   PlaybackQueueState,
   PlaybackQueueStatePatch,
   RetagFormatStatus,
@@ -261,6 +263,31 @@ export const parsePlaybackQueueStatePatch = (raw: unknown): PlaybackQueueStatePa
   return raw as unknown as PlaybackQueueStatePatch;
 };
 
+export const parseMusicMemory = (raw: unknown): MusicMemory => {
+  if (
+    !isRecord(raw) ||
+    !isNonEmptyString(raw.id) ||
+    !isNonEmptyString(raw.userId) ||
+    !isNonEmptyString(raw.recognizedTitle) ||
+    !isNonEmptyString(raw.recognizedArtist) ||
+    !isInt(raw.heardAtMs) ||
+    (raw.source !== "listen" && raw.source !== "playback")
+  ) {
+    throw new Error("Invalid memory payload");
+  }
+  return {
+    id: raw.id as MemoryId,
+    userId: raw.userId as MusicMemory["userId"],
+    ...(isNonEmptyString(raw.trackId) ? { trackId: raw.trackId as TrackId } : {}),
+    recognizedTitle: raw.recognizedTitle,
+    recognizedArtist: raw.recognizedArtist,
+    heardAtMs: raw.heardAtMs,
+    ...(isNonEmptyString(raw.placeLabel) ? { placeLabel: raw.placeLabel } : {}),
+    ...(typeof raw.note === "string" && raw.note.length > 0 ? { note: raw.note } : {}),
+    source: raw.source,
+  };
+};
+
 export const parseListeningHistoryEntry = (raw: unknown): ListeningHistoryEntry => {
   if (
     !isRecord(raw) ||
@@ -436,6 +463,18 @@ export const parseWsServerMessage = (raw: unknown): WsServerMessage => {
     case "HistoryUpdated":
       parseListeningHistoryEntry(raw.entry);
       return raw as unknown as WsServerMessage;
+    case "MemoryRecorded":
+      parseMusicMemory(raw.memory);
+      return raw as unknown as WsServerMessage;
+    case "MemoryDeleted":
+      if (!isNonEmptyString(raw.memoryId)) throw new Error("Invalid MemoryDeleted frame");
+      return raw as unknown as WsServerMessage;
+    case "MemoriesUpdated":
+      if (!Array.isArray(raw.memories)) throw new Error("Invalid MemoriesUpdated frame");
+      for (const memory of raw.memories) {
+        parseMusicMemory(memory);
+      }
+      return raw as unknown as WsServerMessage;
     case "Pong":
       if (!isInt(raw.serverTimeMs)) throw new Error("Invalid Pong frame");
       return raw as unknown as WsServerMessage;
@@ -467,9 +506,10 @@ export const parseSyncEventsResponse = (raw: unknown): SyncEventsResponse => {
         if (!isNonEmptyString(event.trackId)) throw new Error("Invalid TrackRemoved");
         break;
       case "MemoryRecorded":
-        if (!isRecord(event.memory) || !isNonEmptyString(event.memory.id)) {
-          throw new Error("Invalid MemoryRecorded");
-        }
+        parseMusicMemory(event.memory);
+        break;
+      case "MemoryDeleted":
+        if (!isNonEmptyString(event.memoryId)) throw new Error("Invalid MemoryDeleted");
         break;
       case "PlaylistsChanged":
         if (!isNonEmptyString(event.userId)) throw new Error("Invalid PlaylistsChanged");

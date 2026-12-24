@@ -192,9 +192,6 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
         awaitingRefreshAck = false
         removeCallbacks(refreshAckTimeoutRunnable)
         animatePullTo(0f, 180L)
-      } else if (refreshing) {
-        ensureRefreshPill()
-        animatePullTo(restingPullPx, 220L)
       }
     }
   var refreshing = false
@@ -202,10 +199,11 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
       val changed = field != value
       field = value
       removeCallbacks(refreshAckTimeoutRunnable)
+      val wasUserPull = isPulling || awaitingRefreshAck
       awaitingRefreshAck = false
       if (!changed) return
       if (value) {
-        if (refreshEnabled) {
+        if (refreshEnabled && wasUserPull) {
           ensureRefreshPill()
           animatePullTo(restingPullPx, 220L)
         }
@@ -219,9 +217,6 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
     val pill = refreshPill
     if (pill != null && child !== pill) {
       pill.bringToFront()
-      if (pullOffset > 0.5f) {
-        child.translationY = pullOffset * 0.88f
-      }
     }
   }
 
@@ -412,21 +407,14 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
   }
 
   private fun applyPullVisuals() {
-    val contentY = if (pullOffset <= 0.5f) 0f else pullOffset * 0.88f
-    for (index in 0 until childCount) {
-      val child = getChildAt(index)
-      if (child !== refreshPill) {
-        child.translationY = contentY
-      }
-    }
     val pill = refreshPill ?: return
     val active = refreshing || awaitingRefreshAck
     if (pullOffset <= 0.5f && !active && !isPulling) {
       pill.visibility = View.GONE
       pill.alpha = 0f
-      pill.scaleX = 0.78f
-      pill.scaleY = 0.78f
-      pill.translationY = -pillSizePx * 0.45f
+      pill.scaleX = 0.72f
+      pill.scaleY = 0.72f
+      pill.translationY = -pillSizePx.toFloat()
       refreshIndicator?.rotation = 0f
       return
     }
@@ -437,14 +425,19 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
     val progress = (pullOffset / triggerPullPx).coerceIn(0f, 1f)
     val overPull = ((pullOffset - triggerPullPx) / (maxPullPx - triggerPullPx).coerceAtLeast(1f))
       .coerceIn(0f, 1f)
-    val scale = if (active && !isPulling) 1f else (0.78f + 0.22f * progress + 0.05f * overPull)
+    val scale = if (active && !isPulling) 1f else (0.72f + 0.28f * progress + 0.06f * overPull)
     val alphaValue = if (active && !isPulling) 1f else (progress * 1.45f).coerceIn(0f, 1f)
-    val pocketTop = (contentY - pillSizePx) * 0.5f
-    pill.translationY = pocketTop.coerceAtLeast(-pillSizePx * 0.45f)
+    val restY = GraceUIKitHelpers.dp(context, 12f).toFloat()
+    val travel = if (active && !isPulling) {
+      restY
+    } else {
+      (-pillSizePx + (pillSizePx + restY) * progress + overPull * GraceUIKitHelpers.dp(context, 18f))
+    }
+    pill.translationY = travel
     pill.scaleX = scale
     pill.scaleY = scale
     pill.alpha = alphaValue
-    refreshIndicator?.rotation = if (isPulling) (progress * 60f + overPull * 24f) else 0f
+    refreshIndicator?.rotation = if (isPulling) (progress * 72f + overPull * 28f) else 0f
   }
 
   override fun onAttachedToWindow() {

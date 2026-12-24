@@ -3,15 +3,26 @@ import type { MouseEvent, PointerEvent } from "react";
 import type { MenuAnchor } from "../components/Menu.tsx";
 
 const HOLD_MS = 450;
-const MOVE_TOLERANCE_PX = 10;
+const MOVE_TOLERANCE_PX = 8;
 
 export function createLongPressHandlers(onLongPress: (anchor: MenuAnchor) => void) {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let startX = 0;
   let startY = 0;
   let fired = false;
+  let listeningScroll = false;
+
+  const stopScrollWatch = () => {
+    if (!listeningScroll) return;
+    listeningScroll = false;
+    if (typeof window !== "undefined") {
+      window.removeEventListener("scroll", cancel, true);
+      window.removeEventListener("wheel", cancel, true);
+    }
+  };
 
   const cancel = () => {
+    stopScrollWatch();
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
@@ -20,12 +31,22 @@ export function createLongPressHandlers(onLongPress: (anchor: MenuAnchor) => voi
 
   return {
     onPointerDown: (e: PointerEvent<HTMLElement>) => {
+      if (e.isPrimary === false) {
+        cancel();
+        return;
+      }
       if (e.pointerType === "mouse" && e.button !== 0) return;
       fired = false;
       startX = e.clientX;
       startY = e.clientY;
       cancel();
+      if (typeof window !== "undefined") {
+        listeningScroll = true;
+        window.addEventListener("scroll", cancel, { capture: true, passive: true });
+        window.addEventListener("wheel", cancel, { capture: true, passive: true });
+      }
       timer = setTimeout(() => {
+        stopScrollWatch();
         timer = null;
         fired = true;
         onLongPress({ x: startX, y: startY });
@@ -34,8 +55,8 @@ export function createLongPressHandlers(onLongPress: (anchor: MenuAnchor) => voi
     onPointerMove: (e: PointerEvent<HTMLElement>) => {
       if (timer === null) return;
       if (
-        Math.abs(e.clientX - startX) > MOVE_TOLERANCE_PX ||
-        Math.abs(e.clientY - startY) > MOVE_TOLERANCE_PX
+        e.isPrimary === false ||
+        Math.hypot(e.clientX - startX, e.clientY - startY) > MOVE_TOLERANCE_PX
       ) {
         cancel();
       }

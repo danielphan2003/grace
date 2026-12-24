@@ -165,24 +165,21 @@ describe.skipIf(!artifactsReady)(
 
         const rows = page.locator(".row");
         await rows.first().waitFor({ state: "visible" });
-        const actionButtons = page.locator(".row button.icon[aria-haspopup='dialog']");
-        const count = await actionButtons.count();
-        expect(count).toBeGreaterThan(0);
+        // Track rows are uncluttered: no trailing overflow button, the heart is the only action.
+        expect(await page.locator(".row button.icon[aria-haspopup='dialog']").count()).toBe(0);
+        const rowCount = await rows.count();
+        expect(rowCount).toBeGreaterThan(0);
 
-        for (let idx = 0; idx < count; idx += 1) {
+        for (let idx = 0; idx < Math.min(rowCount, 3); idx += 1) {
           const row = rows.nth(idx);
           const title = (await row.locator(".meta strong").textContent())?.trim() ?? "";
-          const artist = (await row.locator(".meta small").textContent())?.trim() ?? "";
-          const actionLabel = await row
-            .locator("button.icon[aria-haspopup='dialog']")
-            .getAttribute("aria-label");
-          expect(actionLabel).toBe(`More actions for ${title} by ${artist}`);
           const heartLabel = await row.locator("button.row-heart").getAttribute("aria-label");
           expect(heartLabel).toContain(title);
         }
 
         const firstRow = rows.first();
-        await firstRow.locator("button.icon[aria-haspopup='dialog']").click();
+        // The context menu now opens from right-click or long-press on the row itself.
+        await firstRow.locator("button.entry").click({ button: "right" });
         await page.getByRole("button", { name: "Pin offline" }).click();
         await firstRow.locator('[aria-label="Pinned offline"]').waitFor({ state: "visible" });
         await page

@@ -5,6 +5,7 @@
   <uses-permission android:name="android.permission.WAKE_LOCK" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
   <uses-permission android:name="android.permission.VIBRATE" />
 
@@ -40,6 +41,33 @@
         <data android:host="pair" android:scheme="grace" />
       </intent-filter>
     </activity>
+
+    <activity
+      android:name=".RecognizeTileActivity"
+      android:excludeFromRecents="true"
+      android:exported="false"
+      android:showWhenLocked="true"
+      android:taskAffinity=""
+      android:theme="@style/GraceTranslucentTheme" />
+
+    <service
+      android:name=".RecognizeForegroundService"
+      android:exported="false"
+      android:foregroundServiceType="microphone" />
+
+    <service
+      android:name=".RecognizeTileService"
+      android:exported="true"
+      android:icon="@drawable/ic_recognize_tile"
+      android:label="@string/recognize_tile"
+      android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+      <meta-data
+        android:name="android.service.quicksettings.ACTIVE_TILE"
+        android:value="true" />
+      <intent-filter>
+        <action android:name="android.service.quicksettings.action.QS_TILE" />
+      </intent-filter>
+    </service>
 
     <service
       android:name="com.margelo.nitro.app.graceaudio.GracePlaybackService"

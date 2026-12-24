@@ -1,6 +1,8 @@
 import {
   type LibraryPlaylist,
   type ListeningHistoryEntry,
+  type MemoryId,
+  type MusicMemory,
   type PlaybackQueueState,
   type PlaybackQueueStatePatch,
   type SyncCursor,
@@ -44,6 +46,21 @@ export type HubEvent =
       readonly _tag: "HistoryUpdated";
       readonly userId: UserId;
       readonly entry: ListeningHistoryEntry;
+    }
+  | {
+      readonly _tag: "MemoryRecorded";
+      readonly userId: UserId;
+      readonly memory: MusicMemory;
+    }
+  | {
+      readonly _tag: "MemoryDeleted";
+      readonly userId: UserId;
+      readonly memoryId: MemoryId;
+    }
+  | {
+      readonly _tag: "MemoriesUpdated";
+      readonly userId: UserId;
+      readonly memories: ReadonlyArray<MusicMemory>;
     };
 
 export class SyncHub extends Context.Service<
@@ -68,6 +85,12 @@ export class SyncHub extends Context.Service<
       updatedAtMs: number,
     ) => Effect.Effect<void>;
     readonly publishHistory: (userId: UserId, entry: ListeningHistoryEntry) => Effect.Effect<void>;
+    readonly publishMemoryRecorded: (userId: UserId, memory: MusicMemory) => Effect.Effect<void>;
+    readonly publishMemoryDeleted: (userId: UserId, memoryId: MemoryId) => Effect.Effect<void>;
+    readonly publishMemoriesUpdated: (
+      userId: UserId,
+      memories: ReadonlyArray<MusicMemory>,
+    ) => Effect.Effect<void>;
     readonly streamForUser: (userId: UserId) => Stream.Stream<WsServerMessage>;
   }
 >()("@grace/server/sync/SyncHub") {}
@@ -146,6 +169,39 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const publishMemoryRecorded = Effect.fn("SyncHub.publishMemoryRecorded")(function* (
+    userId: UserId,
+    memory: MusicMemory,
+  ) {
+    yield* PubSub.publish(pubsub, {
+      _tag: "MemoryRecorded",
+      userId,
+      memory,
+    });
+  });
+
+  const publishMemoryDeleted = Effect.fn("SyncHub.publishMemoryDeleted")(function* (
+    userId: UserId,
+    memoryId: MemoryId,
+  ) {
+    yield* PubSub.publish(pubsub, {
+      _tag: "MemoryDeleted",
+      userId,
+      memoryId,
+    });
+  });
+
+  const publishMemoriesUpdated = Effect.fn("SyncHub.publishMemoriesUpdated")(function* (
+    userId: UserId,
+    memories: ReadonlyArray<MusicMemory>,
+  ) {
+    yield* PubSub.publish(pubsub, {
+      _tag: "MemoriesUpdated",
+      userId,
+      memories,
+    });
+  });
+
   const streamForUser = (userId: UserId): Stream.Stream<WsServerMessage> =>
     Stream.fromPubSub(pubsub).pipe(
       Stream.filter((event) => event._tag === "LibraryUpdated" || event.userId === userId),
@@ -172,6 +228,15 @@ const make = Effect.gen(function* () {
         if (event._tag === "HistoryUpdated") {
           return WsServerMessage.cases.HistoryUpdated.make({ entry: event.entry });
         }
+        if (event._tag === "MemoryRecorded") {
+          return WsServerMessage.cases.MemoryRecorded.make({ memory: event.memory });
+        }
+        if (event._tag === "MemoryDeleted") {
+          return WsServerMessage.cases.MemoryDeleted.make({ memoryId: event.memoryId });
+        }
+        if (event._tag === "MemoriesUpdated") {
+          return WsServerMessage.cases.MemoriesUpdated.make({ memories: event.memories });
+        }
         if (event._tag === "QueueStateUpdated") {
           return WsServerMessage.cases.QueueStateUpdated.make({ state: event.state });
         }
@@ -187,6 +252,9 @@ const make = Effect.gen(function* () {
     publishFavorites,
     publishFavoriteToggled,
     publishHistory,
+    publishMemoryRecorded,
+    publishMemoryDeleted,
+    publishMemoriesUpdated,
     streamForUser,
   });
 });

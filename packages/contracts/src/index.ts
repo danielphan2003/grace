@@ -843,6 +843,10 @@ export const SyncEvent = Schema.TaggedUnion({
     cursor: SyncCursor,
     memory: MusicMemory,
   },
+  MemoryDeleted: {
+    cursor: SyncCursor,
+    memoryId: MemoryId,
+  },
   PlaylistsChanged: {
     cursor: SyncCursor,
     userId: UserId,
@@ -908,6 +912,15 @@ export const WsServerMessage = Schema.TaggedUnion({
   },
   HistoryUpdated: {
     entry: ListeningHistoryEntry,
+  },
+  MemoryRecorded: {
+    memory: MusicMemory,
+  },
+  MemoryDeleted: {
+    memoryId: MemoryId,
+  },
+  MemoriesUpdated: {
+    memories: Schema.Array(MusicMemory),
   },
   Pong: {
     serverTimeMs: Schema.Int,

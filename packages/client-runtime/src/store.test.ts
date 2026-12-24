@@ -948,6 +948,135 @@ describe("GraceClientStore", () => {
     }
   });
 
+  it("syncs Music Memories on connect and through live memory frames, and caches them for offline starts", async () => {
+    vi.useFakeTimers();
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    const wsMessageHandlers: Array<(event: { readonly data?: unknown }) => void> = [];
+    const serverMemories: Array<Record<string, unknown>> = [
+      {
+        id: "mem_old",
+        userId: "usr_1",
+        recognizedTitle: "Plastic Love",
+        recognizedArtist: "Mariya Takeuchi",
+        heardAtMs: 1_000,
+        source: "playback",
+      },
+    ];
+    const fetchOnline = async (url: string, init?: { readonly method?: string }) => {
+      if (url.includes("/api/auth/ws-ticket")) return jsonResponse({ ticket: "tkt_m" });
+      if (url.includes("/api/sync?")) {
+        return jsonResponse({
+          fromCursor: 0,
+          cursor: 1,
+          hasMore: false,
+          upsertedTracks: [sampleTrack],
+          removedTrackIds: [],
+        });
+      }
+      if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+      if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+      if (url.includes("/api/stats")) {
+        return jsonResponse({
+          trackCount: 1,
+          albumCount: 1,
+          artistCount: 1,
+          memoryCount: serverMemories.length,
+          syncCursor: 1,
+        });
+      }
+      if (url.endsWith("/api/memories")) return jsonResponse({ memories: serverMemories });
+      if (url.endsWith("/api/queue") && init?.method === "PUT") {
+        return jsonResponse({
+          userId: "usr_1",
+          revision: 2,
+          membershipRevision: 2,
+          updatedAtMs: 1,
+        });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    };
+
+    try {
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        createWebSocket: () => ({
+          addEventListener: (type, listener) => {
+            if (type === "message") wsMessageHandlers.push(listener);
+          },
+          close: () => {},
+        }),
+        fetch: fetchOnline,
+      });
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
+      await vi.advanceTimersByTimeAsync(20);
+
+      // Memories load on connect without waiting for the Memories tab.
+      expect(store.getSnapshot().memories.map((m) => m.id)).toEqual(["mem_old"]);
+      expect(storage.getItem("grace.memories.v1")).toContain("mem_old");
+
+      const emit = (frame: Record<string, unknown>) => {
+        for (const handler of wsMessageHandlers) {
+          handler({ data: JSON.stringify(frame) });
+        }
+      };
+
+      // A memory saved on another device arrives live and sorts above older memories.
+      emit({
+        _tag: "MemoryRecorded",
+        memory: {
+          id: "mem_new",
+          userId: "usr_1",
+          recognizedTitle: "Midnight Sun",
+          recognizedArtist: "Composer",
+          heardAtMs: 9_000,
+          source: "listen",
+          placeLabel: "Rooftop",
+        },
+      });
+      expect(store.getSnapshot().memories.map((m) => m.id)).toEqual(["mem_new", "mem_old"]);
+
+      emit({ _tag: "MemoryDeleted", memoryId: "mem_old" });
+      expect(store.getSnapshot().memories.map((m) => m.id)).toEqual(["mem_new"]);
+      expect(storage.getItem("grace.memories.v1")).not.toContain("mem_old");
+
+      // Deleting an unknown memory leaves the list and the cache untouched.
+      emit({ _tag: "MemoryDeleted", memoryId: "mem_missing" });
+      expect(store.getSnapshot().memories.map((m) => m.id)).toEqual(["mem_new"]);
+
+      // Bulk imports replace the whole list through MemoriesUpdated.
+      emit({
+        _tag: "MemoriesUpdated",
+        memories: [
+          {
+            id: "mem_imported",
+            userId: "usr_1",
+            recognizedTitle: "Imported",
+            recognizedArtist: "DJ",
+            heardAtMs: 5_000,
+            source: "listen",
+          },
+        ],
+      });
+      expect(store.getSnapshot().memories.map((m) => m.id)).toEqual(["mem_imported"]);
+      store.dispose();
+
+      // A cold start that cannot reach the server still shows the cached memories.
+      const offline = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        fetch: async () => {
+          throw new Error("offline");
+        },
+      });
+      expect(offline.getSnapshot().memories.map((m) => m.id)).toEqual(["mem_imported"]);
+      expect(offline.getSnapshot().memories[0]?.recognizedTitle).toBe("Imported");
+      offline.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("reattaches to live native playback without calling setQueue, prewarms adjacent tracks, and uses seekToIndex", async () => {
     const storage = makeMemoryStorage();
     const trackA: Track = { ...sampleTrack, id: "trk_a" as TrackId, title: "Alpha" };

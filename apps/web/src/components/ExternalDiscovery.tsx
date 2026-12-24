@@ -1,6 +1,6 @@
 // @effect-diagnostics globalTimers:off -- debounced UI integration with the shared GraceApiClient On Demand catalog endpoint
 import type { Track, TrackId } from "@grace/contracts";
-import { Ellipsis, Globe, Heart, Music2 } from "lucide-react";
+import { Globe, Heart, Music2 } from "lucide-react";
 import { useSyncExternalStore } from "react";
 import {
   gracePlayerStore as player,
@@ -187,14 +187,6 @@ export function ExternalDiscovery({ query, state, onSong }: Props) {
                 onClick={() => void player.toggleOnDemandFavorite(song)}
               >
                 <Heart fill={favorite ? "currentColor" : "none"} />
-              </button>
-              <button
-                className="icon"
-                aria-label={"More actions for " + song.title + " by " + song.artist}
-                aria-haspopup="dialog"
-                onClick={(e) => openMenu(e.currentTarget)}
-              >
-                <Ellipsis />
               </button>
             </div>
           </article>

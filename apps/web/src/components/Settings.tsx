@@ -17,7 +17,7 @@ import {
   summarizeShufflePreset,
   type RelayConfig,
 } from "@grace/client-runtime";
-import type { Track } from "@grace/contracts";
+import type { MusicMemory, Track } from "@grace/contracts";
 import {
   BarChart3,
   BookmarkPlus,
@@ -41,9 +41,11 @@ import {
   MoonStar,
   Palette,
   Pencil,
+  Play,
   Plus,
   Radio,
   RefreshCw,
+  Search,
   Server,
   SlidersHorizontal,
   Smartphone,
@@ -1591,6 +1593,147 @@ export function SongActions({
           Select multiple
         </button>
       )}
+    </>
+  );
+}
+
+export function MemoryActions({
+  state,
+  memory,
+  track,
+  onGroup,
+  onSearch,
+  close,
+}: {
+  state: GracePlayerState;
+  memory: MusicMemory;
+  track: Track | undefined;
+  onGroup: (kind: "album" | "artist", track: Track, artist?: string) => void;
+  onSearch: (query: string) => void;
+  close: () => void;
+}) {
+  const isLocal = track !== undefined && isLocalTrackId(track.id);
+  const pinned = track !== undefined && state.pinned.has(track.id);
+  const pending = track !== undefined && state.pinning.has(track.id);
+  const favorite = track !== undefined && state.favoriteIds.has(track.id);
+  const artists = track ? trackArtists(track) : [];
+  return (
+    <>
+      <div className="device">
+        <CoverArt track={track} />
+        <span className="meta">
+          <strong>{memory.recognizedTitle}</strong>
+          <small>{memory.recognizedArtist}</small>
+        </span>
+      </div>
+      {track ? (
+        <>
+          <button
+            className="menu-item"
+            onClick={() => {
+              void player.playFromList([track], 0, "Memories");
+              close();
+            }}
+          >
+            <Play />
+            Play
+          </button>
+          {!isLocal && state.remoteCapabilities.sonicRadio && (
+            <button
+              className="menu-item"
+              onClick={() => {
+                void player.startSonicRadio(track);
+                close();
+              }}
+            >
+              <Radio />
+              Start sonic radio
+            </button>
+          )}
+          <button
+            className="menu-item"
+            onClick={() => {
+              player.playNext(track);
+              close();
+            }}
+          >
+            <ListPlus />
+            Play next
+          </button>
+          <button
+            className="menu-item"
+            onClick={() => {
+              player.addToQueue(track);
+              close();
+            }}
+          >
+            <ListEnd />
+            Add to queue
+          </button>
+          {!isLocal && (
+            <button
+              className="menu-item"
+              aria-pressed={pinned}
+              disabled={pending}
+              aria-label={
+                pending
+                  ? "Downloading " + track.title
+                  : pinned
+                    ? "Remove offline pin"
+                    : "Pin offline"
+              }
+              onClick={() => void player.togglePin(track)}
+            >
+              <Download />
+              {pending ? "Downloading…" : "Keep offline"}
+              <span className="toggle" />
+            </button>
+          )}
+          <button
+            className="menu-item"
+            aria-pressed={favorite}
+            onClick={() => void player.toggleFavorite(track.id)}
+          >
+            <Heart fill={favorite ? "currentColor" : "none"} />
+            {favorite ? "Remove from favorites" : "Add to favorites"}
+          </button>
+          <button className="menu-item" onClick={() => onGroup("album", track)}>
+            <Disc3 />
+            View album<span className="value truncate">{track.album}</span>
+          </button>
+          {artists.map((artist) => (
+            <button
+              key={artist}
+              className="menu-item"
+              onClick={() => onGroup("artist", track, artist)}
+            >
+              <UserRound />
+              View artist<span className="value truncate">{artist}</span>
+            </button>
+          ))}
+        </>
+      ) : (
+        <button
+          className="menu-item"
+          onClick={() => {
+            onSearch(`${memory.recognizedTitle} ${memory.recognizedArtist}`.trim());
+            close();
+          }}
+        >
+          <Search />
+          Search for song
+        </button>
+      )}
+      <button
+        className="menu-item"
+        onClick={() => {
+          void player.deleteMemory(memory.id);
+          close();
+        }}
+      >
+        <Trash2 />
+        Delete memory
+      </button>
     </>
   );
 }

@@ -42,7 +42,7 @@ private class GraceGlassPill(context: Context) : NitroViewGroup(context), ThemeR
       updateClip()
       invalidate()
     }
-  private val press = GraceGlassPress(this, 0.015f) {
+  private val press = GraceGlassPress(this, 0.022f) {
     pressAmount = it
     updateClip()
   }
@@ -85,7 +85,7 @@ private class GraceGlassPill(context: Context) : NitroViewGroup(context), ThemeR
   }
 
   private fun updateClip() {
-    val cornerDp = if (seekFeedback) 20f else 22f - 6f * pressAmount
+    val cornerDp = if (seekFeedback) 20f else 24f - 8f * pressAmount
     radius = minOf(height / 2f, density * cornerDp)
     clip.rewind()
     clip.addRoundRect(0f, 0f, width.toFloat(), height.toFloat(), radius, radius, Path.Direction.CW)

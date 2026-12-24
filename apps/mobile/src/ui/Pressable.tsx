@@ -1,14 +1,34 @@
 import { type ReactNode, useLayoutEffect, useMemo, useRef } from "react";
+import { GracePressView } from "app-graceuikit";
 import { Platform } from "nitro-ui-core";
 import {
   GestureRecognizerState,
   LongPressGestureRecognizer,
+  registerView,
+  type SharedViewProps,
   TapGestureRecognizer,
-  View,
   type ViewProps,
+  viewPropsSetters,
 } from "nitro-ui-renderer";
 
 const ANDROID_LONG_PRESS_SECONDS = 0.4;
+
+interface NativeGracePressProps extends SharedViewProps {
+  readonly pressScale?: number;
+}
+
+declare module "nitro-ui-renderer" {
+  interface ViewDefinitionMap {
+    GracePressView: { view: GracePressView; props: NativeGracePressProps };
+  }
+}
+
+const NativeGracePress = registerView("GracePressView", () => new GracePressView(), {
+  ...viewPropsSetters,
+  pressScale: (view, value) => {
+    view.pressScale = value ?? 0.98;
+  },
+});
 
 interface PressHandlers {
   readonly onPress: () => void;
@@ -89,5 +109,10 @@ export function Pressable(
     return [tap, hold];
   }, [observesStart, observesLongPress, recognizersEnabled]);
 
-  return <View {...viewProps} gestureRecognizers={enabled ? gestureRecognizers : undefined} />;
+  return (
+    <NativeGracePress
+      {...(viewProps as unknown as SharedViewProps)}
+      gestureRecognizers={enabled ? gestureRecognizers : undefined}
+    />
+  );
 }

@@ -6,7 +6,7 @@ import android.view.View
 /** One spring for the silhouette and the view transform, independent of touch routing. */
 internal class GraceGlassPress(
   private val host: View,
-  private val swell: Float,
+  var swell: Float,
   private val updateShape: (Float) -> Unit,
 ) : Choreographer.FrameCallback {
   private val spring = SpringScalar(0f, stiffness = 720f, dampingRatio = 0.72f)

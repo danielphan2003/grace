@@ -1,5 +1,5 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { filterTracksByEnvironment } from "@grace/client-runtime";
+import { filterTracksByEnvironment, foldSearchText } from "@grace/client-runtime";
 import type { MusicMemory, Track } from "@grace/contracts";
 import {
   Image,
@@ -7,8 +7,6 @@ import {
   ListDataSource,
   type ListItem,
   type ListRenderers,
-  ScrollView,
-  ScrollViewContent,
   Text,
   View,
 } from "nitro-ui-renderer";
@@ -26,22 +24,19 @@ import {
   useGraceSelector,
   useOfflineReconcileProgress,
 } from "../../state/graceStore.ts";
+import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { GraceListHost } from "../../ui/GraceListHost.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
+import { M3ButtonGroup } from "../../ui/M3ButtonGroup.tsx";
 import { M3WavyProgress } from "../../ui/M3WavyProgress.tsx";
 import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
-import {
-  CONTENT_GUTTER,
-  MINI_PLAYER_HEIGHT,
-  useSafeAreaInsets,
-  useTheme,
-  useWindowSize,
-} from "../../ui/theme.ts";
-import { triggerHaptic } from "../../ui/uikit.ts";
+import { SwipeActions, type SwipeActionSpec } from "../../ui/SwipeActions.tsx";
+import { CONTENT_GUTTER, MINI_PLAYER_HEIGHT, useSafeAreaInsets, useTheme } from "../../ui/theme.ts";
+import { type NativeMenuAction, triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
 import { AlbumCard } from "./AlbumCard.tsx";
 import {
@@ -102,6 +97,10 @@ type LibraryListTypes = {
   };
   readonly memory: {
     readonly memory: MusicMemory;
+    readonly linkedTrack: Track | null;
+    readonly isActive: boolean;
+    readonly isPlaying: boolean;
+    readonly isFavorite: boolean;
     readonly themeKey: string;
   };
   readonly searchCatalog: {
@@ -179,15 +178,6 @@ function IdentifySong() {
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
-const OfflineTabDot = memo(function OfflineTabDot() {
-  const offlineProgress = useOfflineReconcileProgress();
-  const theme = useTheme();
-  if (!offlineProgress.active) return null;
-  return (
-    <View layout={{ width: 7, height: 7 }} style={{ background: theme.primary, cornerRadius: 4 }} />
-  );
-});
-
 const OfflineProgressBanner = memo(function OfflineProgressBanner() {
   const offlineProgress = useOfflineReconcileProgress();
   const theme = useTheme();
@@ -222,9 +212,9 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
   const { filter, sort, setFilter, setSort } = useAppPrefs();
   const theme = useTheme();
   const insets = useSafeAreaInsets();
-  const windowSize = useWindowSize();
   const blurredCover = useActiveBlurredCover();
   const [searchQuery, setSearchQuery] = useState("");
+  const [userRefreshing, setUserRefreshing] = useState(false);
   const trimmedSearch = searchQuery.trim();
   const hasSearch = trimmedSearch.length > 0;
 
@@ -255,7 +245,6 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
   );
 
   const activeTrackId = state.activeTrackId;
-  const narrow = windowSize.width < 385;
   const envStateKey = state.environments.map((e) => `${e.id}:${e.status}`).join(",");
   const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${theme.secondaryContainer}:${envStateKey}`;
 
@@ -406,11 +395,32 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           },
         });
       } else {
+        const tracksById = new Map<string, Track>();
+        const tracksBySignature = new Map<string, Track>();
+        for (const track of state.tracks) {
+          tracksById.set(track.id, track);
+          const sig = `${foldSearchText(track.title)}\0${foldSearchText(track.artist)}`;
+          if (!tracksBySignature.has(sig)) tracksBySignature.set(sig, track);
+        }
         for (const memory of visibleMemories) {
+          const linkedTrack =
+            (memory.trackId !== undefined ? tracksById.get(memory.trackId) : undefined) ??
+            tracksBySignature.get(
+              `${foldSearchText(memory.recognizedTitle)}\0${foldSearchText(memory.recognizedArtist)}`,
+            ) ??
+            null;
+          const isActive = linkedTrack !== null && linkedTrack.id === activeTrackId;
           rows.push({
             key: `mem:${memory.id}`,
             type: "memory",
-            data: { memory, themeKey },
+            data: {
+              memory,
+              linkedTrack,
+              isActive,
+              isPlaying: isActive && state.isPlaying,
+              isFavorite: linkedTrack !== null && state.favoriteIds.has(linkedTrack.id),
+              themeKey,
+            },
           });
         }
       }
@@ -555,7 +565,13 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           a.data.left === b.data.left &&
           a.data.right === b.data.right &&
           a.data.themeKey === b.data.themeKey,
-        memory: (a, b) => a.data.memory === b.data.memory && a.data.themeKey === b.data.themeKey,
+        memory: (a, b) =>
+          a.data.memory === b.data.memory &&
+          a.data.linkedTrack === b.data.linkedTrack &&
+          a.data.isActive === b.data.isActive &&
+          a.data.isPlaying === b.data.isPlaying &&
+          a.data.isFavorite === b.data.isFavorite &&
+          a.data.themeKey === b.data.themeKey,
         searchCatalog: (a, b) =>
           a.data.query === b.data.query && a.data.themeKey === b.data.themeKey,
         empty: (a, b) =>
@@ -828,38 +844,210 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         </View>
       ),
       memory: ({ item }) => {
-        const { memory } = item.data;
+        const { memory, linkedTrack, isActive, isPlaying, isFavorite } = item.data;
+        const coverUrl = linkedTrack ? store.getCoverUrlForTrack(linkedTrack, 128) : null;
+        const authHeader = linkedTrack ? store.getAuthHeaderForTrack(linkedTrack) : null;
+        const dateLabel = new Intl.DateTimeFormat(undefined, {
+          month: "short",
+          day: "numeric",
+          year: "numeric",
+        }).format(memory.heardAtMs);
+
+        const getMenuItems = (): ReadonlyArray<NativeMenuAction> => {
+          const actions: Array<NativeMenuAction> = [];
+          if (linkedTrack) {
+            actions.push(
+              { id: "play", title: "Play", icon: "play_arrow" },
+              { id: "playNext", title: "Play next", icon: "playlist_play" },
+              { id: "addQueue", title: "Add to queue", icon: "playlist_add" },
+              {
+                id: "favorite",
+                title: isFavorite ? "Remove from favorites" : "Add to favorites",
+                icon: isFavorite ? "favorite" : "favorite_border",
+              },
+            );
+            if (linkedTrack.album.trim()) {
+              actions.push({
+                id: "album",
+                title: "Go to album",
+                subtitle: linkedTrack.album,
+                icon: "album",
+              });
+            }
+            if (linkedTrack.artist.trim()) {
+              actions.push({
+                id: "artist",
+                title: "Go to artist",
+                subtitle: linkedTrack.artist,
+                icon: "person",
+              });
+            }
+          } else {
+            actions.push({
+              id: "search",
+              title: "Search for song",
+              icon: "search",
+            });
+          }
+          actions.push(
+            { id: "details", title: "Memory details", icon: "location_on" },
+            { id: "delete", title: "Delete memory", icon: "delete_outline", destructive: true },
+          );
+          return actions;
+        };
+
+        const handleMenuSelect = (actionId: string) => {
+          triggerHaptic("selection");
+          if (actionId === "play" && linkedTrack) {
+            void store.playQueue([linkedTrack], 0);
+          } else if (actionId === "playNext" && linkedTrack) {
+            store.playNext(linkedTrack);
+          } else if (actionId === "addQueue" && linkedTrack) {
+            store.addToQueue(linkedTrack);
+          } else if (actionId === "favorite" && linkedTrack) {
+            void store.toggleFavorite(linkedTrack.id);
+          } else if (actionId === "album" && linkedTrack) {
+            navigationRef.current.navigate("AlbumDetail", {
+              album: linkedTrack.album,
+              artist: linkedTrack.artist,
+              seedTrackId: linkedTrack.id,
+            });
+          } else if (actionId === "artist" && linkedTrack) {
+            navigationRef.current.navigate("ArtistDetail", { artist: linkedTrack.artist });
+          } else if (actionId === "search") {
+            navigationRef.current.navigate("Search", {
+              initialQuery: `${memory.recognizedTitle} ${memory.recognizedArtist}`.trim(),
+            });
+          } else if (actionId === "details") {
+            navigationRef.current.navigate("MemoryDetail", { memoryId: memory.id });
+          } else if (actionId === "delete") {
+            triggerHaptic("impact");
+            void store.deleteMemory(memory.id);
+          }
+        };
+
+        // Swiping left reveals Delete (index 0); swiping right queues the linked track (index 1).
+        const swipeActions: Array<SwipeActionSpec> = [
+          {
+            id: "delete",
+            title: "Delete",
+            accessibilityLabel: `Delete memory for ${memory.recognizedTitle}`,
+            icon: "delete_outline",
+            tone: "danger",
+            fullSwipe: "dismiss",
+          },
+        ];
+        if (linkedTrack) {
+          swipeActions.push({
+            id: "playNext",
+            title: "Play next",
+            accessibilityLabel: `Play ${memory.recognizedTitle} next`,
+            icon: "playlist_play",
+            tone: "primary",
+            fullSwipe: "close",
+          });
+        }
+
         return (
           <View layout={{ paddingHorizontal: CONTENT_GUTTER, paddingBottom: 10 }}>
-            <Pressable
-              onPress={() => {
-                triggerHaptic("selection");
-                navigationRef.current.navigate("MemoryDetail", { memoryId: memory.id });
-              }}
-              layout={{ padding: 16, gap: 6 }}
-              style={{
-                background: colorWithAlpha(theme.surfaceContainer, theme.dark ? 0.65 : 0.78),
-                cornerRadius: 18,
+            <SwipeActions
+              actions={swipeActions}
+              resetKey={memory.id}
+              onAction={(actionId) => {
+                if (actionId === "delete") {
+                  triggerHaptic("impact");
+                  void store.deleteMemory(memory.id);
+                } else if (actionId === "playNext" && linkedTrack) {
+                  triggerHaptic("selection");
+                  store.playNext(linkedTrack);
+                }
               }}
             >
-              <View layout={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <MaterialIcon name="location_on" size={16} color={theme.primary} />
-                <Text fontSize={13} fontWeight="semibold" color={theme.primary} numberOfLines={1}>
-                  {memory.placeLabel || "Listening memory"}
-                </Text>
-              </View>
-              <Text fontSize={16} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
-                {memory.recognizedTitle}
-              </Text>
-              <Text fontSize={13} color={theme.muted} numberOfLines={1}>
-                {memory.recognizedArtist}
-              </Text>
-              {memory.note ? (
-                <Text fontSize={14} color={theme.foreground} numberOfLines={2}>
-                  {memory.note}
-                </Text>
-              ) : null}
-            </Pressable>
+              <ContextMenu
+                title={memory.recognizedTitle}
+                items={getMenuItems}
+                onSelect={handleMenuSelect}
+              >
+                <Pressable
+                  onPress={() => {
+                    triggerHaptic("selection");
+                    if (linkedTrack) {
+                      void store.playQueue([linkedTrack], 0);
+                    } else {
+                      navigationRef.current.navigate("MemoryDetail", { memoryId: memory.id });
+                    }
+                  }}
+                  layout={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 12,
+                    padding: 12,
+                  }}
+                  style={{
+                    background: isActive
+                      ? colorWithAlpha(theme.primaryContainer, theme.dark ? 0.42 : 0.6)
+                      : colorWithAlpha(theme.surfaceContainer, theme.dark ? 0.65 : 0.78),
+                    cornerRadius: 18,
+                  }}
+                >
+                  <RemoteImage
+                    url={coverUrl}
+                    authHeader={authHeader}
+                    album={linkedTrack?.album ?? ""}
+                    artist={memory.recognizedArtist}
+                    title={memory.recognizedTitle}
+                    size={52}
+                    cornerRadius={12}
+                  />
+                  <View layout={{ flex: 1, gap: 3 }}>
+                    <View layout={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      {isActive && isPlaying ? (
+                        <MaterialIcon name="graphic_eq" size={15} color={theme.primary} />
+                      ) : null}
+                      <Text
+                        fontSize={15}
+                        fontWeight="bold"
+                        color={isActive ? theme.primary : theme.foreground}
+                        numberOfLines={1}
+                        layout={{ flex: 1 }}
+                      >
+                        {memory.recognizedTitle}
+                      </Text>
+                    </View>
+                    <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+                      {memory.recognizedArtist}
+                    </Text>
+                    <View layout={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <Text fontSize={12} color={theme.muted} numberOfLines={1}>
+                        {dateLabel}
+                      </Text>
+                      {memory.placeLabel ? (
+                        <>
+                          <Text fontSize={12} color={theme.muted}>
+                            ·
+                          </Text>
+                          <MaterialIcon name="location_on" size={13} color={theme.primary} />
+                          <Text
+                            fontSize={12}
+                            fontWeight="semibold"
+                            color={theme.primary}
+                            numberOfLines={1}
+                            layout={{ flex: 1 }}
+                          >
+                            {memory.placeLabel}
+                          </Text>
+                        </>
+                      ) : null}
+                    </View>
+                    {memory.note ? (
+                      <Text fontSize={13} color={theme.foreground} numberOfLines={2}>
+                        {memory.note}
+                      </Text>
+                    ) : null}
+                  </View>
+                </Pressable>
+              </ContextMenu>
+            </SwipeActions>
           </View>
         );
       },
@@ -964,7 +1152,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
       <NavigationBar
         title="Library"
-        subtitle={state.syncStatus === "syncing" ? "Syncing..." : undefined}
+        subtitle={userRefreshing ? "Syncing..." : undefined}
         search={{
           placeholder: "Search library",
           onChange: setSearchQuery,
@@ -1010,125 +1198,35 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           paddingTop: 10,
         }}
       >
-        <ScrollView
-          showsHorizontalScrollIndicator={false}
-          showsVerticalScrollIndicator={false}
-          layout={{ flex: 0, flexDirection: "row", width: "100%", height: 58, marginBottom: 4 }}
-        >
-          <ScrollViewContent
-            layout={{
-              flexDirection: "row",
-              flexShrink: 0,
-              alignItems: "flex-start",
-              paddingHorizontal: CONTENT_GUTTER,
-              paddingTop: 2,
-              gap: 6,
-            }}
-          >
-            {LIBRARY_FILTERS.map((item) => {
-              const active = item === filter;
-              return (
-                <View key={item} layout={{ alignItems: "center", gap: 5 }}>
-                  <Pressable
-                    onPress={() => {
-                      triggerHaptic("selection");
-                      setFilter(item);
-                    }}
-                    layout={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      minWidth: 48,
-                      minHeight: 48,
-                      paddingHorizontal: narrow ? 12 : 14,
-                      gap: 6,
-                    }}
-                    style={{
-                      background: active
-                        ? theme.secondaryContainer
-                        : colorWithAlpha(theme.surfaceContainer, theme.dark ? 0.6 : 0.72),
-                      cornerRadius: 24,
-                    }}
-                  >
-                    <Text
-                      fontSize={narrow ? 13 : 14}
-                      fontWeight={active ? "bold" : "semibold"}
-                      color={active ? theme.onSecondaryContainer : theme.muted}
-                      numberOfLines={1}
-                    >
-                      {item}
-                    </Text>
-                    {item === "Offline" ? <OfflineTabDot /> : null}
-                  </Pressable>
-                  <View
-                    isUserInteractionEnabled={false}
-                    layout={{ width: 22, height: 2.5 }}
-                    style={{
-                      background: active ? theme.primary : undefined,
-                      cornerRadius: 2,
-                      opacity: active ? 0.9 : 0,
-                    }}
-                  />
-                </View>
-              );
-            })}
-          </ScrollViewContent>
-        </ScrollView>
+        <M3ButtonGroup
+          scrollable
+          items={LIBRARY_FILTERS.map((item) => ({ label: item }))}
+          selectedIndex={Math.max(0, LIBRARY_FILTERS.indexOf(filter))}
+          onSelect={(index) => {
+            const picked = LIBRARY_FILTERS[index];
+            if (!picked) return;
+            triggerHaptic("selection");
+            setFilter(picked);
+          }}
+          layout={{ marginHorizontal: CONTENT_GUTTER, marginBottom: 8 }}
+        />
 
         {showEnvPills ? (
-          <ScrollView
-            showsHorizontalScrollIndicator={false}
-            showsVerticalScrollIndicator={false}
-            layout={{ flex: 0, flexDirection: "row", width: "100%", height: 40, marginBottom: 4 }}
-          >
-            <ScrollViewContent
-              layout={{
-                flexDirection: "row",
-                flexShrink: 0,
-                alignItems: "center",
-                paddingHorizontal: CONTENT_GUTTER,
-                gap: 6,
-              }}
-            >
-              {[
-                { id: "all", label: "All" },
-                ...filterableEnvs.map((env) => ({ id: env.id, label: env.name })),
-              ].map((pill) => {
-                const selected = pill.id === activeEnvFilter;
-                return (
-                  <Pressable
-                    key={pill.id}
-                    onPress={() => {
-                      triggerHaptic("selection");
-                      store.setEnvironmentFilter(pill.id);
-                    }}
-                    layout={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      minHeight: 34,
-                      paddingHorizontal: 12,
-                    }}
-                    style={{
-                      background: selected
-                        ? theme.primaryContainer
-                        : colorWithAlpha(theme.surfaceContainer, theme.dark ? 0.52 : 0.65),
-                      cornerRadius: 17,
-                    }}
-                  >
-                    <Text
-                      fontSize={12}
-                      fontWeight={selected ? "bold" : "medium"}
-                      color={selected ? theme.onPrimaryContainer : theme.muted}
-                      numberOfLines={1}
-                    >
-                      {pill.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollViewContent>
-          </ScrollView>
+          <M3ButtonGroup
+            scrollable
+            items={[{ label: "All" }, ...filterableEnvs.map((env) => ({ label: env.name }))]}
+            selectedIndex={Math.max(
+              0,
+              [{ id: "all" }, ...filterableEnvs].findIndex((env) => env.id === activeEnvFilter),
+            )}
+            onSelect={(index) => {
+              const picked = [{ id: "all" }, ...filterableEnvs][index];
+              if (!picked) return;
+              triggerHaptic("selection");
+              store.setEnvironmentFilter(picked.id);
+            }}
+            layout={{ marginHorizontal: CONTENT_GUTTER, marginBottom: 8 }}
+          />
         ) : null}
 
         {filter === "Memories" && state.canRecognition ? <IdentifySong /> : null}
@@ -1178,10 +1276,13 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         <GraceListHost
           showScrollBar={listItems.length > 12}
           refreshEnabled
-          refreshing={state.syncStatus === "syncing"}
+          refreshing={userRefreshing}
           onRefresh={() => {
             triggerHaptic("selection");
-            void store.syncAll();
+            setUserRefreshing(true);
+            void store.syncAll().finally(() => {
+              setUserRefreshing(false);
+            });
           }}
           layout={{ flex: 1 }}
         >

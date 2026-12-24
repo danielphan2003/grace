@@ -4,6 +4,7 @@ import {
   isRecord,
   parseFavoritesWithTimestamps,
   parseListeningHistoryResponse,
+  parseMusicMemory,
   parsePlaybackQueueState,
   parsePlaybackQueueStatePatch,
   parseSyncDeltaResponse,
@@ -18,6 +19,8 @@ import {
 import type {
   LibraryPlaylist,
   ListeningHistoryEntry,
+  MemoryId,
+  MusicMemory,
   PlaybackQueueState,
   PlaybackQueueStatePatch,
   Track,
@@ -90,6 +93,9 @@ export interface LiveSyncReceivers {
   historyEntry: (entry: ListeningHistoryEntry) => void;
   historyEntries?: (entries: ReadonlyArray<ListeningHistoryEntry>) => void;
   replaceHistory?: (entries: ReadonlyArray<ListeningHistoryEntry>) => void;
+  memoryRecorded?: (memory: MusicMemory) => void;
+  memoryDeleted?: (memoryId: MemoryId) => void;
+  memoriesUpdated?: (memories: ReadonlyArray<MusicMemory>) => void;
   queue: (value: PlaybackQueueState, force?: boolean) => void;
   queueState?: (patch: PlaybackQueueStatePatch) => void;
 }
@@ -428,6 +434,15 @@ export class LiveSync {
           }
           this.receive.historyEntry(frame.entry);
           break;
+        case "MemoryRecorded":
+          this.receive.memoryRecorded?.(frame.memory);
+          break;
+        case "MemoryDeleted":
+          this.receive.memoryDeleted?.(frame.memoryId);
+          break;
+        case "MemoriesUpdated":
+          this.receive.memoriesUpdated?.(frame.memories);
+          break;
         case "LibraryUpdated":
           void this.handleSyncCursor(frame.syncCursor, socket);
           break;
@@ -546,6 +561,16 @@ export class LiveSync {
       }
     };
 
+    const fetchOptionalMemories = async (): Promise<Response | null> => {
+      if (!this.receive.memoriesUpdated) return null;
+      try {
+        return await this.fetchApi("/api/memories", { signal });
+      } catch (error) {
+        if (signal.aborted) throw error;
+        return null;
+      }
+    };
+
     const fetchRemainingSyncPages = async () => {
       let more = firstPage.hasMore;
       while (more && !signal.aborted) {
@@ -578,15 +603,21 @@ export class LiveSync {
       return !signal.aborted;
     };
 
-    const [favRes, histRes, queueRes, syncOk] = await Promise.all([
+    const [favRes, histRes, queueRes, memoriesRes, syncOk] = await Promise.all([
       this.fetchApi("/api/favorites", { signal }),
       this.fetchApi("/api/history?limit=24", { signal }),
       fetchOptionalQueue(),
+      fetchOptionalMemories(),
       fetchRemainingSyncPages(),
     ]);
     if (!syncOk || signal.aborted) return null;
 
-    if (favRes.status === 401 || histRes.status === 401 || queueRes?.status === 401) {
+    if (
+      favRes.status === 401 ||
+      histRes.status === 401 ||
+      queueRes?.status === 401 ||
+      memoriesRes?.status === 401
+    ) {
       this.handleUnauthorized();
       return null;
     }
@@ -594,11 +625,14 @@ export class LiveSync {
       throw new Error("Sync unavailable");
     }
 
-    const [favRaw, histRaw, queueRaw] = await Promise.all([
+    const [favRaw, histRaw, queueRaw, memoriesRaw] = await Promise.all([
       favRes.json() as Promise<unknown>,
       histRes.json() as Promise<unknown>,
       queueRes !== null && queueRes.ok
         ? (queueRes.json() as Promise<unknown>).catch(() => null)
+        : Promise.resolve(null),
+      memoriesRes !== null && memoriesRes.ok
+        ? (memoriesRes.json() as Promise<unknown>).catch(() => null)
         : Promise.resolve(null),
     ]);
     const favoritesSnapshot = parseFavoritesWithTimestamps(favRaw);
@@ -610,6 +644,18 @@ export class LiveSync {
       } catch {
         queueSnapshot = null;
       }
+    }
+    let memoriesSnapshot: ReadonlyArray<MusicMemory> | null = null;
+    if (isRecord(memoriesRaw) && Array.isArray(memoriesRaw.memories)) {
+      const parsedMemories: Array<MusicMemory> = [];
+      for (const item of memoriesRaw.memories) {
+        try {
+          parsedMemories.push(parseMusicMemory(item));
+        } catch {
+          // Ignore malformed memory entry.
+        }
+      }
+      memoriesSnapshot = parsedMemories;
     }
     if (signal.aborted) return null;
 
@@ -669,6 +715,10 @@ export class LiveSync {
       this.receive.queue(queueSnapshot);
     }
 
+    if (memoriesSnapshot !== null) {
+      this.receive.memoriesUpdated?.(memoriesSnapshot);
+    }
+
     return commitCursor;
   }
 
@@ -692,6 +742,8 @@ export class LiveSync {
           let cursor = startCursor;
           const upsertedMap = new Map<TrackId, Track>();
           const removedSet = new Set<TrackId>();
+          const recordedMemories = new Map<MemoryId, MusicMemory>();
+          const deletedMemoryIds = new Set<MemoryId>();
           let latestFavorites: ReadonlyArray<TrackId> | null = null;
           const historyEntries: Array<ListeningHistoryEntry> = [];
           const queueUpdate: {
@@ -763,6 +815,12 @@ export class LiveSync {
                   }
                   break;
                 case "MemoryRecorded":
+                  deletedMemoryIds.delete(event.memory.id);
+                  recordedMemories.set(event.memory.id, event.memory);
+                  break;
+                case "MemoryDeleted":
+                  recordedMemories.delete(event.memoryId);
+                  deletedMemoryIds.add(event.memoryId);
                   break;
               }
             }
@@ -812,6 +870,12 @@ export class LiveSync {
             this.receive.queue(queueUpdate.full);
           } else if (queueUpdate.patch !== null) {
             this.receive.queueState?.(queueUpdate.patch);
+          }
+          for (const memoryId of deletedMemoryIds) {
+            this.receive.memoryDeleted?.(memoryId);
+          }
+          for (const memory of recordedMemories.values()) {
+            this.receive.memoryRecorded?.(memory);
           }
         }
 

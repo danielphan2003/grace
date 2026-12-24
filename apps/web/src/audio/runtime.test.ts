@@ -7520,6 +7520,27 @@ describe("Multi-environment Web runtime (Wave 2A)", () => {
       }),
     });
 
+    // Memories saved or deleted on the server reach the web client through live frames.
+    const betaSocket = socketsByUrl.get("wss://beta.c-137.me/api/ws?ticket=ws_beta")![0]!;
+    betaSocket.emit("message", {
+      data: JSON.stringify({
+        _tag: "MemoryRecorded",
+        memory: {
+          id: "mem_live",
+          userId: "u1",
+          recognizedTitle: "Live Recognition",
+          recognizedArtist: "Street Band",
+          heardAtMs: 5_000,
+          source: "listen",
+        },
+      }),
+    });
+    expect(store.getSnapshot().memories.map((m) => m.id)).toEqual(["mem_live"]);
+    betaSocket.emit("message", {
+      data: JSON.stringify({ _tag: "MemoryDeleted", memoryId: "mem_live" }),
+    });
+    expect(store.getSnapshot().memories).toEqual([]);
+
     // Fix track IDs so all 7 tracks (1 local + 2 alpha + 4 beta) appear without collision.
     await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(7));
     const snap = store.getSnapshot();

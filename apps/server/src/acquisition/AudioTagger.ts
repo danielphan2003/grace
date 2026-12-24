@@ -556,7 +556,58 @@ const buildUpdatedId3v24Tag = (
     added.push(apic);
   }
 
-  const kept = existingFrames.filter((frame) => !dropIds.has(frame.id));
+  const COMPILATION_TXXX_DESCRIPTIONS = new Set(["COMPILATION", "TCMP", "ITUNESCOMPILATION"]);
+
+  const readId3TxxxDescription = (payload: Uint8Array): string | null => {
+    if (payload.byteLength < 2) return null;
+    const encoding = payload[0];
+    if (encoding === 0 || encoding === 3) {
+      const end = payload.indexOf(0, 1);
+      const slice = payload.subarray(1, end === -1 ? payload.byteLength : end);
+      return Buffer.from(slice).toString(encoding === 3 ? "utf8" : "latin1");
+    }
+    if (encoding === 1 || encoding === 2) {
+      let end = payload.byteLength;
+      for (let i = 1; i + 1 < payload.byteLength; i += 2) {
+        if (payload[i] === 0 && payload[i + 1] === 0) {
+          end = i;
+          break;
+        }
+      }
+      let slice = payload.subarray(1, end);
+      let littleEndian = false;
+      if (encoding === 1 && slice.byteLength >= 2) {
+        if (slice[0] === 0xff && slice[1] === 0xfe) {
+          littleEndian = true;
+          slice = slice.subarray(2);
+        } else if (slice[0] === 0xfe && slice[1] === 0xff) {
+          littleEndian = false;
+          slice = slice.subarray(2);
+        }
+      }
+      if (littleEndian) {
+        return Buffer.from(slice).toString("utf16le");
+      }
+      const swapped = Buffer.allocUnsafe(slice.byteLength - (slice.byteLength % 2));
+      for (let i = 0; i + 1 < slice.byteLength; i += 2) {
+        swapped[i] = slice[i + 1]!;
+        swapped[i + 1] = slice[i]!;
+      }
+      return swapped.toString("utf16le");
+    }
+    return null;
+  };
+
+  const kept = existingFrames.filter((frame) => {
+    if (dropIds.has(frame.id)) return false;
+    if (patch.clearCompilation && frame.id === "TXXX") {
+      const desc = readId3TxxxDescription(frame.body)?.trim().toUpperCase();
+      if (desc !== undefined && COMPILATION_TXXX_DESCRIPTIONS.has(desc)) {
+        return false;
+      }
+    }
+    return true;
+  });
   return serializeId3v24Tag([...kept, ...added]);
 };
 
@@ -669,10 +720,46 @@ const retagMp3File = async (
   }
 };
 
+const sniffAudioContainer = async (filePath: string): Promise<"flac" | "mp3" | null> => {
+  let handle: NodeFSP.FileHandle | null = null;
+  try {
+    handle = await NodeFSP.open(filePath, "r");
+    const header = Buffer.alloc(4);
+    const { bytesRead } = await handle.read(header, 0, 4, 0);
+    if (
+      bytesRead >= 4 &&
+      header[0] === 0x66 &&
+      header[1] === 0x4c &&
+      header[2] === 0x61 &&
+      header[3] === 0x43
+    ) {
+      return "flac";
+    }
+    if (bytesRead >= 3 && header[0] === 0x49 && header[1] === 0x44 && header[2] === 0x33) {
+      return "mp3";
+    }
+    if (bytesRead >= 2 && header[0] === 0xff && ((header[1] ?? 0) & 0xe0) === 0xe0) {
+      return "mp3";
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+};
+
 export const retagAudioFile = async (
   filePath: string,
   patch: TrackTagPatch,
 ): Promise<RetagResult> => {
+  const sniffed = await sniffAudioContainer(filePath);
+  if (sniffed === "flac") {
+    return { status: await retagFlacFile(filePath, patch), format: "flac" };
+  }
+  if (sniffed === "mp3") {
+    return { status: await retagMp3File(filePath, patch), format: "mp3" };
+  }
   const ext = NodePath.extname(filePath).toLowerCase();
   const format = ext.startsWith(".") ? ext.slice(1) : ext;
   if (ext === ".flac") {

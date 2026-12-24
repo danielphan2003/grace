@@ -426,6 +426,9 @@ const searchYoutube = async (
   return results;
 };
 
+const hasNormalizedPhrase = (haystack: string, phrase: string): boolean =>
+  haystack.length > 0 && phrase.length > 0 && ` ${haystack} `.includes(` ${phrase} `);
+
 const scoreYoutubeCandidate = (
   candidate: YoutubeSearchResult,
   artist: string,
@@ -435,11 +438,11 @@ const scoreYoutubeCandidate = (
   let score = 0;
   const hayTitle = candidate.title.toLowerCase();
   const hayChannel = candidate.channel.toLowerCase();
-  const wantedTitle = title.toLowerCase();
   const normArtist = normalizeMatchText(artist);
   const normTitle = normalizeMatchText(title);
   const normCandTitle = normalizeMatchText(candidate.title);
   const normCandChannel = normalizeMatchText(candidate.channel);
+  const normWanted = [normTitle, normArtist].filter(Boolean).join(" ");
 
   if (normTitle.length > 0 && normCandTitle.includes(normTitle)) score += 35;
   if (
@@ -460,7 +463,12 @@ const scoreYoutubeCandidate = (
   }
 
   for (const token of UNWANTED_YT_TOKENS) {
-    if ((hayTitle.includes(token) || hayChannel.includes(token)) && !wantedTitle.includes(token)) {
+    const normToken = normalizeMatchText(token);
+    if (
+      (hasNormalizedPhrase(normCandTitle, normToken) ||
+        hasNormalizedPhrase(normCandChannel, normToken)) &&
+      !hasNormalizedPhrase(normWanted, normToken)
+    ) {
       score -= 35;
     }
   }
@@ -873,10 +881,19 @@ const downloadYoutubeAudio = async (id: string): Promise<CachedAudio> => {
   }
 };
 
+const ALLOWED_COVER_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+  "image/avif",
+]);
+
 const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
   const parsed = new URL(rawUrl);
   if (
     parsed.protocol !== "https:" ||
+    parsed.port !== "" ||
     !ALLOWED_COVER_HOSTS.some((pattern) => pattern.test(parsed.hostname))
   ) {
     throw new Error("disallowed cover host");
@@ -896,8 +913,10 @@ const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
     redirect: "error",
   });
   if (!response.ok) throw new Error("cover fetch failed");
-  const contentType = response.headers.get("content-type") ?? "";
-  if (!contentType.startsWith("image/")) throw new Error("invalid cover content type");
+  const rawContentType = response.headers.get("content-type") ?? "";
+  const mediaType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!ALLOWED_COVER_MIME_TYPES.has(mediaType)) throw new Error("invalid cover content type");
+  const contentType = mediaType === "image/jpg" ? "image/jpeg" : mediaType;
   const data = Buffer.from(await response.arrayBuffer());
   if (data.byteLength === 0 || data.byteLength > MAX_COVER_BYTES) {
     throw new Error("cover size out of bounds");

@@ -2136,7 +2136,11 @@ export class GraceClientStore {
       );
     }
     const localCover = this.offline?.getLocalCoverUri?.(track.id) ?? null;
-    if (localCover) return localCover;
+    if (localCover) {
+      return track.coverHash && !localCover.includes("?")
+        ? `${localCover}?v=${encodeURIComponent(track.coverHash)}`
+        : localCover;
+    }
     const customCover = this.localCoverUriResolver?.(track.id) ?? null;
     if (customCover) return customCover;
 

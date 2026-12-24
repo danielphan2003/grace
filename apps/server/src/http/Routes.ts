@@ -387,6 +387,7 @@ const apiRoutes = Effect.gen(function* () {
       headers: {
         "content-type": upstream.value.headers.get("content-type") ?? "image/jpeg",
         "cache-control": "public, max-age=86400",
+        "x-content-type-options": "nosniff",
       },
     });
   }).pipe(
@@ -2191,7 +2192,8 @@ const apiRoutes = Effect.gen(function* () {
 
   const applyTrackMetadata = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    yield* auth.authenticateRequest(request);
+    const user = yield* auth.authenticateRequest(request);
+    yield* auth.requireAdmin(user);
     const params = yield* HttpRouter.params;
     const rawId = params.id;
     if (rawId === undefined || rawId.length === 0) {
@@ -2218,6 +2220,7 @@ const apiRoutes = Effect.gen(function* () {
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      ForbiddenError: () => Effect.succeed(json({ error: "forbidden" }, 403)),
       HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
       SchemaError: () => Effect.succeed(json({ error: "invalid metadata apply payload" }, 400)),
       LibraryScanError: () =>

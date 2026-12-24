@@ -211,6 +211,9 @@ const tokensOf = (value: string): ReadonlyArray<string> =>
     .split(" ")
     .filter((token) => token.length >= 2);
 
+const hasNormalizedPhrase = (haystack: string, phrase: string): boolean =>
+  haystack.length > 0 && phrase.length > 0 && ` ${haystack} `.includes(` ${phrase} `);
+
 const extensionOf = (filename: string): string => {
   const normalized = filename.replaceAll("\\", "/");
   const dot = normalized.lastIndexOf(".");
@@ -335,8 +338,11 @@ const scoreSoulseekCandidate = (
   const matchedTitleTokens = titleTokens.filter((token) => normalizedPath.includes(token));
   if (matchedTitleTokens.length < Math.ceil(titleTokens.length * 0.6)) return null;
 
+  const wantedContext = [wantedTitle, normalize(artist), normalize(context.album ?? "")]
+    .filter(Boolean)
+    .join(" ");
   for (const bad of UNWANTED_TOKENS) {
-    if (normalizedPath.includes(bad) && !wantedTitle.includes(bad)) {
+    if (hasNormalizedPhrase(normalizedPath, bad) && !hasNormalizedPhrase(wantedContext, bad)) {
       return null;
     }
   }

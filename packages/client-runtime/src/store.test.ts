@@ -700,7 +700,12 @@ describe("GraceClientStore", () => {
     // Calling pinTrack again for an already-pinned track must not redownload or unpin.
     await store.pinTrack(trackWithCover);
     expect(pinCount).toBe(1);
-    expect(store.getTrackCoverUrl(trackWithCover, 512)).toBe("file:///offline_covers/trk_1.img");
+    expect(store.getTrackCoverUrl(trackWithCover, 512)).toBe(
+      "file:///offline_covers/trk_1.img?v=cov_abc",
+    );
+    expect(store.getTrackCoverUrl({ ...trackWithCover, coverHash: "cov_2" }, 512)).toBe(
+      "file:///offline_covers/trk_1.img?v=cov_2",
+    );
 
     // Offline lyrics fallback serves cached lyrics when network throws.
     store.playQueue([trackWithCover], 0, "Library", false);

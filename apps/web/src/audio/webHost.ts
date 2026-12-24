@@ -270,6 +270,54 @@ export const resolveCoverArtSrc = (
   return undefined;
 };
 
+export const resolveDiscoveryCoverSrc = (
+  artworkUrl: string | undefined,
+  envId?: EnvironmentId,
+): string | undefined => {
+  if (!artworkUrl) return undefined;
+  const path = `/api/discovery/cover?url=${encodeURIComponent(artworkUrl)}`;
+  const targetConn =
+    envId !== undefined && envId !== LOCAL_ENVIRONMENT_ID
+      ? (getRemoteConnectionById(envId) ?? (hasRemoteConnection() ? null : getRemoteConnection()))
+      : getRemoteConnection();
+
+  if (targetConn === null) {
+    return path;
+  }
+
+  const cacheKey = `${targetConn.serverUrl}|discovery|${artworkUrl}`;
+  const cached = remoteCoverUrlCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  if (
+    !remoteCoverInflight.has(cacheKey) &&
+    typeof fetch === "function" &&
+    typeof URL !== "undefined" &&
+    typeof URL.createObjectURL === "function"
+  ) {
+    remoteCoverInflight.add(cacheKey);
+    const epoch = remoteCoverEpoch;
+    const serverUrl = targetConn.serverUrl;
+    const targetEnvId = targetConn.environmentId;
+    void fetchWithEnvAuth(targetEnvId, path)
+      .then(async (res) => {
+        if (!res.ok) return;
+        const blob = await res.blob();
+        if (epoch !== remoteCoverEpoch || blob.size === 0) return;
+        const activeConn = getRemoteConnections().find((c) => c.serverUrl === serverUrl);
+        if (!activeConn) return;
+        const objUrl = URL.createObjectURL(blob);
+        remoteCoverUrlCache.set(cacheKey, objUrl);
+        emitCoverUrls();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        remoteCoverInflight.delete(cacheKey);
+      });
+  }
+  return undefined;
+};
+
 export interface WebPlayerPrefs {
   readonly artworkStyle: ArtworkStylePref;
   readonly seekbarStyle: SeekbarStylePref;

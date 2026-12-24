@@ -110,7 +110,8 @@ export function parseTakeout(
       tracks.push(track);
       if (videoId && artists.length) byId.set(videoId, track);
     }
-    const name = meta("title", "playlist title") || file.filename.replace(/\.csv$/iu, "");
+    const rawName = meta("title", "playlist title") || file.filename.replace(/\.csv$/iu, "");
+    const name = rawName.trim() || "Imported Playlist";
     const externalId = meta("playlist id");
     const description = meta("description", "playlist description");
     const createdAtMs = timestamp(meta("time created", "playlist create timestamp"));
@@ -239,17 +240,28 @@ export function planImport(
 ) {
   const match = matcher(catalog);
   const unmatchedTracks: YoutubeMusicTrack[] = [];
+  const unmatchedKeys = new Set<string>();
   const playlists = [...existing];
   const sections: YoutubeMusicReport["playlists"][number][] = [];
   const favorites = new Map<TrackId, number>();
   const selected = options && new Set(options.selectedPlaylists);
   const keys = new Set<string>();
+  const unmatchedKey = (track: YoutubeMusicTrack) =>
+    track.videoId
+      ? `v:${track.videoId}`
+      : `m:${normalize(track.artists.join(", "))}\0${normalize(track.title)}\0${normalize(track.album ?? "")}`;
   const resolve = (rows: readonly YoutubeMusicTrack[]) => {
     const matches = [];
     for (const track of ordered(rows)) {
       const id = match(track);
       if (id) matches.push({ id, track });
-      else unmatchedTracks.push(track);
+      else {
+        const uk = unmatchedKey(track);
+        if (!unmatchedKeys.has(uk)) {
+          unmatchedKeys.add(uk);
+          unmatchedTracks.push(track);
+        }
+      }
     }
     return matches;
   };

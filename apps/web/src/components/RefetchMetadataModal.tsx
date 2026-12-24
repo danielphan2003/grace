@@ -1,3 +1,4 @@
+import type { EnvironmentId } from "@grace/client-runtime";
 import type {
   MetadataCandidate,
   MetadataCandidateSource,
@@ -6,9 +7,27 @@ import type {
   TrackMetadataCandidatesResponse,
 } from "@grace/contracts";
 import { Check, Loader2, Music2, Search, Sparkles } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
+import { resolveDiscoveryCoverSrc, subscribeCoverUrls } from "../audio/webHost.ts";
 import { CoverArt } from "./CoverArt.tsx";
+
+function CandidateThumb({
+  artworkUrl,
+  envId,
+}: {
+  readonly artworkUrl: string | undefined;
+  readonly envId: EnvironmentId | undefined;
+}) {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const src = useSyncExternalStore(subscribeCoverUrls, () =>
+    resolveDiscoveryCoverSrc(artworkUrl, envId),
+  );
+  if (!src || failedSrc === src) {
+    return <Music2 size={18} />;
+  }
+  return <img src={src} alt="" loading="lazy" onError={() => setFailedSrc(src)} />;
+}
 
 function formatReleaseType(type: MetadataReleaseType): string {
   switch (type) {
@@ -176,10 +195,7 @@ export function RefetchMetadataModal({ track, close }: { track: Track; close: ()
           </p>
         ) : (
           candidates.map((candidate) => {
-            const thumb = player.getCandidateCoverUrl(
-              track.id,
-              candidate.artworkThumbUrl ?? candidate.artworkUrl,
-            );
+            const envId = player.getTrackEnvironmentId(track.id);
             const isApplying = applyingId === candidate.id;
             const subtitle = [
               candidate.artist,
@@ -197,7 +213,10 @@ export function RefetchMetadataModal({ track, close }: { track: Track; close: ()
                 onClick={() => void applyCandidate(candidate)}
               >
                 <span className="metadata-thumb" aria-hidden="true">
-                  {thumb ? <img src={thumb} alt="" loading="lazy" /> : <Music2 size={18} />}
+                  <CandidateThumb
+                    artworkUrl={candidate.artworkThumbUrl ?? candidate.artworkUrl}
+                    envId={envId}
+                  />
                 </span>
                 <span className="metadata-candidate-body">
                   <strong className="truncate">{candidate.album}</strong>

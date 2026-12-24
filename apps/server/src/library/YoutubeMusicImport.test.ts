@@ -244,6 +244,31 @@ describe("YouTube Music import", () => {
           expect(yield* Effect.promise(() => commit.json())).toEqual(
             yield* Effect.promise(() => preview.json()),
           );
+
+          // Unnamed CSV falls back to "Imported Playlist" and duplicate missing tracks are deduplicated.
+          const unnamed = parseTakeout([{ filename: ".csv", content: header + "\nx," }], 0);
+          expect(unnamed.playlists[0]?.name).toBe("Imported Playlist");
+
+          const dupMissing: YoutubeMusicExport = {
+            schemaVersion: 1,
+            source: "ytmusic-snippet",
+            exportedAt: last,
+            likedTracks: [{ title: "Missing", artists: ["Ghost"], videoId: "m1", orderIndex: 0 }],
+            playlists: [
+              {
+                externalId: "PL_DUP",
+                name: "Dup",
+                orderIndex: 0,
+                tracks: [{ title: "Missing", artists: ["Ghost"], videoId: "m1", orderIndex: 0 }],
+              },
+            ],
+          };
+          const dupPreview = yield* post("preview", dupMissing);
+          expect(dupPreview.status).toBe(200);
+          const dupBody = (yield* Effect.promise(() => dupPreview.json())) as {
+            unmatchedTracks: ReadonlyArray<{ videoId?: string }>;
+          };
+          expect(dupBody.unmatchedTracks.length).toBe(1);
         }),
       (web) => Effect.promise(() => web.dispose()),
     ),

@@ -120,13 +120,17 @@ const writeSidecarFile = async (
   }
 };
 
-const safeName = (value: string): string =>
-  value
+const safeName = (value: string): string => {
+  const cleaned = value
     .normalize("NFKC")
     .replace(/\p{Cc}|\/|[\\:*?"<>|]/gu, " ")
     .replace(/\s+/gu, " ")
     .trim()
-    .slice(0, 100) || "Unknown";
+    .replace(/^\.+|\.+$/gu, "")
+    .trim()
+    .slice(0, 100);
+  return cleaned || "Unknown";
+};
 
 const parseOptionalString = (value: unknown, maxLen = 400): string | undefined => {
   if (typeof value !== "string") return undefined;
@@ -231,6 +235,26 @@ export const upgradeLibraryAudio = async (
   }
 };
 
+const isFlacMagic = async (filePath: string): Promise<boolean> => {
+  let handle: NodeFSP.FileHandle | null = null;
+  try {
+    handle = await NodeFSP.open(filePath, "r");
+    const header = Buffer.alloc(4);
+    const { bytesRead } = await handle.read(header, 0, 4, 0);
+    return (
+      bytesRead >= 4 &&
+      header[0] === 0x66 &&
+      header[1] === 0x4c &&
+      header[2] === 0x61 &&
+      header[3] === 0x43
+    );
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+};
+
 export const createLibraryImporterServer = (
   options: LibraryImporterOptions = config,
 ): NodeHttp.Server =>
@@ -294,7 +318,9 @@ export const createLibraryImporterServer = (
           reply(res, 404, { error: "library audio file was not found" });
           return;
         }
-        if (NodePath.extname(audioPath).toLowerCase() !== ".flac") {
+        const isFlac =
+          (await isFlacMagic(audioPath)) || NodePath.extname(audioPath).toLowerCase() === ".flac";
+        if (!isFlac) {
           reply(res, 200, {
             status: "unsupported_format",
             relativePath: NodePath.relative(options.musicDir, audioPath),

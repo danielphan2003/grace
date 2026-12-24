@@ -102,6 +102,7 @@ export async function initializeBotGuard(fetchFunction: typeof fetch): Promise<T
       method: "POST",
       headers: getHeaders(),
       body: JSON.stringify([requestKey, answer]),
+      redirect: "error",
     });
     if (!response.ok) throw new Error("Integrity service unavailable");
     const [integrityToken, ttlSeconds] = (await response.json()) as [string | null, number];

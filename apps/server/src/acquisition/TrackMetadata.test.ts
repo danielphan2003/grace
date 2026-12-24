@@ -383,6 +383,38 @@ describe("@grace/server/acquisition/TrackMetadata", () => {
               }),
             (webHandler) => Effect.promise(() => webHandler.dispose()),
           );
+
+          // Non-admin members cannot rewrite shared on-disk track metadata.
+          const memberHttpLayer = makeTestHttpLayer({
+            musicDir,
+            devUser: Option.none(),
+            acquisitionUrl: Option.some(acquisitionUrl),
+            importUrl: Option.some(importUrl),
+          });
+          yield* Effect.acquireUseRelease(
+            Effect.sync(() => HttpRouter.toWebHandler(memberHttpLayer)),
+            (webHandler) =>
+              Effect.gen(function* () {
+                const forbiddenRes = yield* Effect.promise(() =>
+                  webHandler.handler(
+                    new Request("http://grace.local/api/tracks/trk_any/metadata/apply", {
+                      method: "POST",
+                      headers: {
+                        "content-type": "application/json",
+                        "Remote-User": "regular-member",
+                      },
+                      body: JSON.stringify({
+                        title: "Levitating",
+                        artist: "Dua Lipa",
+                        album: "Future Nostalgia",
+                      }),
+                    }),
+                  ),
+                );
+                expect(forbiddenRes.status).toBe(403);
+              }),
+            (webHandler) => Effect.promise(() => webHandler.dispose()),
+          );
         } finally {
           yield* Effect.promise(() => closeServer(acquisitionServer));
           yield* Effect.promise(() => closeServer(importerServer));

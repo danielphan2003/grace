@@ -750,4 +750,84 @@ describe("@grace/server/acquisition/UpgradeManager", () => {
       importer.close();
     }
   });
+
+  it("matches unwanted Soulseek tokens on word boundaries so Discovery, Alive, and Demons are not rejected", () => {
+    const discovery = rankSoulseekCandidates(
+      [
+        {
+          username: "peer1",
+          filename: "@@music\\Daft Punk\\Discovery\\01 One More Time.flac",
+          size: 32_000_000,
+          bitrate: 950,
+          length: 320,
+          hasFreeUploadSlot: true,
+        },
+        {
+          username: "peer2",
+          filename: "@@music\\Daft Punk\\One More Time (Cover).flac",
+          size: 32_000_000,
+          bitrate: 950,
+          length: 320,
+          hasFreeUploadSlot: true,
+        },
+      ],
+      "Daft Punk",
+      "One More Time",
+      320_000,
+      { album: "Discovery" },
+    );
+    expect(discovery.map((c) => c.result.username)).toEqual(["peer1"]);
+
+    const demons = rankSoulseekCandidates(
+      [
+        {
+          username: "peer3",
+          filename: "@@music\\Imagine Dragons\\Night Visions\\04 Demons.flac",
+          size: 24_000_000,
+          bitrate: 900,
+          length: 177,
+          hasFreeUploadSlot: true,
+        },
+        {
+          username: "peer4",
+          filename: "@@music\\Imagine Dragons\\Demons (Demo).flac",
+          size: 24_000_000,
+          bitrate: 900,
+          length: 177,
+          hasFreeUploadSlot: true,
+        },
+      ],
+      "Imagine Dragons",
+      "Demons",
+      177_000,
+      { album: "Night Visions" },
+    );
+    expect(demons.map((c) => c.result.username)).toEqual(["peer3"]);
+
+    const alive = rankSoulseekCandidates(
+      [
+        {
+          username: "peer5",
+          filename: "@@music\\Daft Punk\\Alive 2007\\01 Around the World.flac",
+          size: 30_000_000,
+          bitrate: 900,
+          length: 240,
+          hasFreeUploadSlot: true,
+        },
+        {
+          username: "peer6",
+          filename: "@@music\\Daft Punk\\Around the World (Live).flac",
+          size: 30_000_000,
+          bitrate: 900,
+          length: 240,
+          hasFreeUploadSlot: true,
+        },
+      ],
+      "Daft Punk",
+      "Around the World",
+      240_000,
+      { album: "Alive 2007" },
+    );
+    expect(alive.map((c) => c.result.username)).toEqual(["peer5"]);
+  });
 });

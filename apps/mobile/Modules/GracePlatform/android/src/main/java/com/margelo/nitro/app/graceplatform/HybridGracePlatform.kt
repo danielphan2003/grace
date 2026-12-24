@@ -348,6 +348,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
       if (file.exists()) file.delete()
       val base = hashedBaseName(trackId)
       File(offlineCoversDir(), "$base.cover").delete()
+      File(offlineCoversDir(), "$base.cover.url").delete()
       File(offlineLyricsDir(), "$base.json").delete()
     }
 
@@ -368,22 +369,28 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     Promise.parallel(downloadExecutor) {
       if (url.isBlank()) return@parallel ""
       val dir = offlineCoversDir()
-      val target = File(dir, "${hashedBaseName(trackId)}.cover")
-      if (target.isFile && target.length() > 0L) return@parallel "file://${target.absolutePath}"
-      val tmp = File(dir, "${hashedBaseName(trackId)}.${random.nextLong().toULong().toString(16)}.cover.part")
+      val base = hashedBaseName(trackId)
+      val target = File(dir, "$base.cover")
+      val urlMarker = File(dir, "$base.cover.url")
+      val existingUri = if (target.isFile && target.length() > 0L) "file://${target.absolutePath}" else ""
+      if (existingUri.isNotEmpty() && runCatching { urlMarker.readText(Charsets.UTF_8) }.getOrNull() == url) {
+        return@parallel existingUri
+      }
+      val tmp = File(dir, "$base.${random.nextLong().toULong().toString(16)}.cover.part")
       try {
         val reqBuilder = Request.Builder().url(url)
         if (authHeader.isNotBlank()) reqBuilder.header("Authorization", authHeader)
         http.newCall(reqBuilder.build()).execute().use { res ->
-          if (!res.isSuccessful) return@parallel ""
-          val body = res.body ?: return@parallel ""
+          if (!res.isSuccessful) return@parallel existingUri
+          val body = res.body ?: return@parallel existingUri
           val written = body.byteStream().use { input ->
             tmp.outputStream().use { output -> input.copyTo(output) }
           }
-          if (written <= 0L) return@parallel ""
+          if (written <= 0L) return@parallel existingUri
         }
         if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) return@parallel ""
+        if (!tmp.renameTo(target)) return@parallel existingUri
+        runCatching { urlMarker.writeText(url, Charsets.UTF_8) }
         "file://${target.absolutePath}"
       } finally {
         if (tmp.exists()) tmp.delete()

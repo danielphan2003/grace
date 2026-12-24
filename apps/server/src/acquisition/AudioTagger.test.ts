@@ -218,9 +218,100 @@ describe("@grace/server/acquisition/AudioTagger", () => {
         }),
       });
       expect(badPath.status).toBe(404);
+
+      // In-place MP3->FLAC upgraded files retain .mp3 extension but must retag and accept /cover via magic bytes.
+      const upgradedRelPath = "Vesper/Canonical/01-upgraded.mp3";
+      const upgradedAbsPath = NodePath.join(musicDir, upgradedRelPath);
+      await NodeFSP.mkdir(NodePath.dirname(upgradedAbsPath), { recursive: true });
+      await NodeFSP.copyFile(
+        NodePath.join(FIXTURES_TRACKS_DIR, "01-grace-note.flac"),
+        upgradedAbsPath,
+      );
+      const retaggedMagic = await retagAudioFile(upgradedAbsPath, {
+        album: "Upgraded Album",
+      });
+      expect(retaggedMagic).toEqual({ status: "retagged", format: "flac" });
+      const coverRes = await fetch(`${baseUrl}/cover`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          relativePath: upgradedRelPath,
+          mimeType: "image/png",
+          dataBase64: Buffer.from(coverBytes).toString("base64"),
+        }),
+      });
+      expect(coverRes.status).toBe(200);
+      const coverJson = (await coverRes.json()) as { status: string };
+      expect(coverJson.status).not.toBe("unsupported_format");
+
+      // safeName("..") must not escape Grace Inbox into musicDir root.
+      await NodeFSP.mkdir(NodePath.join(incomingDir, "peer"), { recursive: true });
+      await NodeFSP.copyFile(
+        NodePath.join(FIXTURES_TRACKS_DIR, "01-grace-note.flac"),
+        NodePath.join(incomingDir, "peer", "track.flac"),
+      );
+      const dotImportRes = await fetch(`${baseUrl}/import`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          peerUsername: "peer",
+          filename: "track.flac",
+          artist: "..",
+          title: "...",
+        }),
+      });
+      expect(dotImportRes.status).toBe(201);
+      const dotImportJson = (await dotImportRes.json()) as { relativePath: string };
+      expect(dotImportJson.relativePath.startsWith("Grace Inbox/Unknown/")).toBe(true);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await NodeFSP.rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("strips TXXX compilation frames on MP3 when clearCompilation is true while keeping other TXXX frames", () => {
+    const makeTxxx = (desc: string, val: string): Uint8Array => {
+      const descBytes = Buffer.from(desc, "utf8");
+      const valBytes = Buffer.from(val, "utf8");
+      const payload = Buffer.alloc(1 + descBytes.length + 1 + valBytes.length);
+      payload[0] = 3;
+      descBytes.copy(payload, 1);
+      payload[1 + descBytes.length] = 0;
+      valBytes.copy(payload, 1 + descBytes.length + 1);
+      const header = Buffer.alloc(10);
+      header.write("TXXX", 0, "ascii");
+      const size = payload.length;
+      header[4] = (size >> 21) & 0x7f;
+      header[5] = (size >> 14) & 0x7f;
+      header[6] = (size >> 7) & 0x7f;
+      header[7] = size & 0x7f;
+      return Buffer.concat([header, payload]);
+    };
+    const frames = Buffer.concat([
+      makeTxxx("COMPILATION", "1"),
+      makeTxxx("TCMP", "1"),
+      makeTxxx("CUSTOM_TAG", "keep-me"),
+    ]);
+    const id3Header = Buffer.alloc(10);
+    id3Header.write("ID3", 0, "ascii");
+    id3Header[3] = 4;
+    id3Header[4] = 0;
+    const tagSize = frames.length;
+    id3Header[6] = (tagSize >> 21) & 0x7f;
+    id3Header[7] = (tagSize >> 14) & 0x7f;
+    id3Header[8] = (tagSize >> 7) & 0x7f;
+    id3Header[9] = tagSize & 0x7f;
+    const mp3 = Buffer.concat([id3Header, frames, makeSyntheticMp3Frame()]);
+
+    const updated = retagMp3Bytes(mp3, {
+      album: "Real Album",
+      clearCompilation: true,
+    });
+    expect(updated.status).toBe("retagged");
+    const tagText = Buffer.from(updated.bytes!).toString("latin1");
+    expect(tagText).not.toContain("COMPILATION");
+    expect(tagText).not.toContain("TCMP");
+    expect(tagText).toContain("CUSTOM_TAG");
+    expect(tagText).toContain("keep-me");
   });
 });

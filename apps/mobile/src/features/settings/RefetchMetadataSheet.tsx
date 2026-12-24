@@ -95,10 +95,13 @@ export function RefetchMetadataSheet(props: {
     [props.trackId, store],
   );
 
+  const hasTrack = track !== null;
+
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- fetches ranked metadata candidates when sheet opens for trackId
   useEffect(() => {
+    if (!hasTrack) return;
     void loadCandidates();
-  }, [loadCandidates]);
+  }, [hasTrack, loadCandidates]);
 
   const handleSearch = () => {
     dismissKeyboard();

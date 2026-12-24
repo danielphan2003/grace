@@ -1241,7 +1241,12 @@ export function Settings({
           key={target.id}
           api={target.api}
           serverName={state.environments.find((env) => env.id === target.id)?.name ?? "Grace"}
-          onComplete={() => player.refreshFavorites(target.id)}
+          onComplete={async () => {
+            await Promise.all([
+              player.refreshFavorites(target.id),
+              player.syncEnvironment(target.id),
+            ]);
+          }}
         />
       </div>
     );

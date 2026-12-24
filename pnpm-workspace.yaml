@@ -5,6 +5,12 @@ packages:
   - "oxlint-plugin-grace"
 
 catalog:
+  "@jitl/quickjs-singlefile-cjs-release-sync": "0.32.0"
+  quickjs-emscripten-core: "0.32.0"
+  bgutils-js: "^4.0.3"
+  googlevideo: "^5.2.0"
+  slsk-client: "^2.0.2"
+  youtubei.js: "^18.3.0"
   "@effect/language-service": "^0.87.5"
   "@effect/platform-bun": "^4.2.1"
   "@effect/sql-sqlite-bun": "^4.2.1"

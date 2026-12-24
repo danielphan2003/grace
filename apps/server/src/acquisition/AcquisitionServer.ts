@@ -4,18 +4,14 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 
+import { ProviderRegistry } from "@grace/providers";
+import { createSoulseekProvider } from "@grace/providers/soulseek";
+import { ToolManager } from "@grace/providers/tools";
+import { YoutubeProvider, type YoutubeSearchResult } from "@grace/providers/youtube";
+import { defaultGraceDataDir } from "../cli/NodeConfig.ts";
 import { isSafePeerUsername } from "./LibraryImporterResolve.ts";
 import { type LyricsLookupResult, lookupBestLyrics } from "./LyricsFetcher.ts";
 import { rankItunesCatalogResults, resolveMetadataCandidates } from "./MetadataResolver.ts";
-
-type YoutubeSearchResult = {
-  readonly id: string;
-  readonly title: string;
-  readonly channel: string;
-  readonly durationMs: number;
-  readonly thumbnailUrl?: string;
-  readonly webpageUrl: string;
-};
 
 type CatalogSong = {
   readonly id: string;
@@ -87,33 +83,16 @@ type CachedCover = {
   readonly expiresAt: number;
 };
 
-type CachedDirectStream = {
-  readonly url: string;
-  readonly userAgent: string;
-  readonly contentType: string;
-  readonly codec: string;
-  readonly contentLength?: number;
-  readonly clientName: string;
-  readonly expiresAt: number;
-};
-
-const DIRECT_URL_CACHE_TTL_MS = 45 * 60_000;
-const VISITOR_DATA_TTL_MS = 30 * 60_000;
 const YT_SEARCH_CACHE_TTL_MS = 10 * 60_000;
 
 const youtubeAudioCache = new Map<string, CachedAudio>();
 const youtubeAudioInflight = new Map<string, Promise<CachedAudio>>();
 let youtubeAudioCacheBytes = 0;
 
-const youtubeDirectUrlCache = new Map<string, CachedDirectStream>();
-const youtubeDirectUrlInflight = new Map<string, Promise<CachedDirectStream | null>>();
 const youtubeSearchCache = new Map<
   string,
   { readonly results: ReadonlyArray<YoutubeSearchResult>; readonly expiresAt: number }
 >();
-let cachedVisitorData: { readonly value: string; readonly expiresAt: number } | null = null;
-let visitorDataInflight: Promise<string> | null = null;
-
 const coverCache = new Map<string, CachedCover>();
 let coverCacheBytes = 0;
 
@@ -125,10 +104,19 @@ const lyricsCache = new Map<
 const config = {
   host: process.env.GRACE_ACQUISITION_HOST ?? "127.0.0.1",
   port: Number.parseInt(process.env.GRACE_ACQUISITION_PORT ?? "5031", 10),
-  ytDlp: process.env.GRACE_YTDLP_PATH ?? "yt-dlp",
-  soulseekUrl: process.env.GRACE_SLSKR_URL ?? "http://127.0.0.1:5030",
-  soulseekToken: process.env.GRACE_SLSKR_TOKEN ?? "",
   downloadsDir: process.env.GRACE_SLSKR_DOWNLOADS_DIR ?? "/downloads/complete",
+};
+
+const youtube = new YoutubeProvider();
+const soulseek = createSoulseekProvider(process.env, config.downloadsDir);
+const registry = new ProviderRegistry("server", soulseek ? [youtube, soulseek] : [youtube]);
+const tools = new ToolManager(defaultGraceDataDir());
+
+const optionalYtDlp = async () => {
+  const path = process.env.GRACE_YTDLP_PATH?.trim();
+  if (!path) return undefined;
+  const executable = NodePath.resolve(path);
+  return (await NodeFSP.stat(executable).catch(() => null))?.isFile() ? executable : undefined;
 };
 
 const makePeerDownloadsReadable = async (peerUsername: string): Promise<void> => {
@@ -136,6 +124,7 @@ const makePeerDownloadsReadable = async (peerUsername: string): Promise<void> =>
     return;
   }
   const root = NodePath.join(config.downloadsDir, peerUsername);
+  if (!(await NodeFSP.lstat(root).catch(() => null))?.isDirectory()) return;
   const walk = async (dir: string, depth: number): Promise<void> => {
     if (depth > 8) return;
     await NodeFSP.chmod(dir, 0o755).catch(() => {});
@@ -353,131 +342,6 @@ const searchCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>>
   return rankItunesCatalogResults(payload.results ?? [], query, 8);
 };
 
-const parseDurationTextMs = (raw: string | undefined): number => {
-  if (!raw) return 0;
-  const parts = raw
-    .trim()
-    .split(":")
-    .map((p) => Number.parseInt(p, 10));
-  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
-  if (parts.length === 2) return (parts[0]! * 60 + parts[1]!) * 1000;
-  if (parts.length === 3) return (parts[0]! * 3600 + parts[1]! * 60 + parts[2]!) * 1000;
-  return 0;
-};
-
-const extractTextFromRuns = (node: unknown): string => {
-  if (typeof node !== "object" || node === null) return "";
-  const rec = node as { simpleText?: unknown; runs?: ReadonlyArray<{ text?: unknown }> };
-  if (typeof rec.simpleText === "string") return rec.simpleText;
-  if (Array.isArray(rec.runs)) {
-    return rec.runs
-      .map((r) => (typeof r?.text === "string" ? r.text : ""))
-      .join("")
-      .trim();
-  }
-  return "";
-};
-
-const collectVideoRenderers = (
-  node: unknown,
-  out: Array<Record<string, unknown>>,
-  limit: number,
-): void => {
-  if (out.length >= limit || node === null || typeof node !== "object") return;
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      if (out.length >= limit) break;
-      collectVideoRenderers(item, out, limit);
-    }
-    return;
-  }
-  const rec = node as Record<string, unknown>;
-  if (typeof rec.videoRenderer === "object" && rec.videoRenderer !== null) {
-    out.push(rec.videoRenderer as Record<string, unknown>);
-    return;
-  }
-  for (const value of Object.values(rec)) {
-    if (out.length >= limit) break;
-    if (typeof value === "object" && value !== null) {
-      collectVideoRenderers(value, out, limit);
-    }
-  }
-};
-
-const searchYoutubeInnerTube = async (
-  query: string,
-  limit: number,
-): Promise<ReadonlyArray<YoutubeSearchResult>> => {
-  const response = await fetch("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "user-agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
-      "x-youtube-client-name": "1",
-      "x-youtube-client-version": "2.20260707.00.00",
-    },
-    body: JSON.stringify({
-      context: {
-        client: {
-          clientName: "WEB",
-          clientVersion: "2.20260707.00.00",
-          hl: "en",
-          gl: "US",
-        },
-      },
-      query,
-      params: "EgIQAQ%3D%3D",
-    }),
-    signal: AbortSignal.timeout(6_000),
-    redirect: "error",
-  });
-  if (!response.ok) throw new Error("innertube search failed");
-  const payload = (await response.json()) as {
-    responseContext?: { visitorData?: unknown };
-  };
-  const searchVisitorData =
-    typeof payload.responseContext?.visitorData === "string"
-      ? payload.responseContext.visitorData
-      : "";
-  if (
-    searchVisitorData.length > 0 &&
-    (cachedVisitorData === null || cachedVisitorData.expiresAt <= Date.now())
-  ) {
-    cachedVisitorData = {
-      value: searchVisitorData,
-      expiresAt: Date.now() + VISITOR_DATA_TTL_MS,
-    };
-  }
-  const renderers: Array<Record<string, unknown>> = [];
-  collectVideoRenderers(payload, renderers, limit * 2);
-  const seen = new Set<string>();
-  const results: Array<YoutubeSearchResult> = [];
-  for (const r of renderers) {
-    const id = typeof r.videoId === "string" ? r.videoId : "";
-    if (!YOUTUBE_ID.test(id) || seen.has(id)) continue;
-    seen.add(id);
-    const title = extractTextFromRuns(r.title) || "Untitled";
-    const channel =
-      extractTextFromRuns(r.ownerText) || extractTextFromRuns(r.longBylineText) || "YouTube";
-    const durationMs = parseDurationTextMs(extractTextFromRuns(r.lengthText));
-    const thumbObj = r.thumbnail as
-      | { thumbnails?: ReadonlyArray<Record<string, unknown>> }
-      | undefined;
-    const thumbnailUrl = pickThumbnailUrl({ thumbnails: thumbObj?.thumbnails });
-    results.push({
-      id,
-      title,
-      channel,
-      durationMs,
-      ...(thumbnailUrl === undefined ? {} : { thumbnailUrl }),
-      webpageUrl: `https://www.youtube.com/watch?v=${id}`,
-    });
-    if (results.length >= limit) break;
-  }
-  return results;
-};
-
 const searchYoutube = async (
   query: string,
   limit = 8,
@@ -490,7 +354,7 @@ const searchYoutube = async (
     return cached.results;
   }
   try {
-    const fastResults = await searchYoutubeInnerTube(query, clamped);
+    const fastResults = await youtube.search(query, clamped);
     if (fastResults.length > 0) {
       if (youtubeSearchCache.size >= 128) {
         const oldest = youtubeSearchCache.keys().next().value;
@@ -503,10 +367,12 @@ const searchYoutube = async (
       return fastResults;
     }
   } catch {
-    // Fall back to yt-dlp below.
+    if (!(await optionalYtDlp())) throw new Error("Search unavailable");
   }
+  const executable = await optionalYtDlp();
+  if (!executable) return [];
   const output = await runBounded(
-    config.ytDlp,
+    executable,
     [
       "--dump-single-json",
       "--flat-playlist",
@@ -627,266 +493,9 @@ const matchYoutubeForSong = async (
   );
   const best = ranked[0] ?? null;
   if (best !== null) {
-    // Pre-resolve direct googlevideo.com URL so playback starts with near-zero TTFB.
-    void resolveDirectYoutubeStream(best.id).catch(() => {});
+    youtube.prefetch([best.id]);
   }
   return { best, candidates: ranked };
-};
-
-type InnerTubeClientProfile = {
-  readonly name: string;
-  readonly clientName: string;
-  readonly clientVersion: string;
-  readonly clientId: string;
-  readonly userAgent: string;
-  readonly clientContext: Readonly<Record<string, unknown>>;
-};
-
-// Tokenless high-speed clients modeled after Metrolist / InnerTubeX.
-const INNERTUBE_PROFILES: ReadonlyArray<InnerTubeClientProfile> = [
-  {
-    name: "VISIONOS",
-    clientName: "VISIONOS",
-    clientVersion: "1.02",
-    clientId: "101",
-    userAgent:
-      "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-    clientContext: {
-      clientName: "VISIONOS",
-      clientVersion: "1.02",
-      osName: "visionOS",
-      osVersion: "26.5.23O471",
-      deviceMake: "Apple",
-      deviceModel: "RealityDevice17,1",
-      hl: "en",
-      gl: "US",
-    },
-  },
-  {
-    name: "ANDROID_VR",
-    clientName: "ANDROID_VR",
-    clientVersion: "1.65.10",
-    clientId: "28",
-    userAgent:
-      "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-    clientContext: {
-      clientName: "ANDROID_VR",
-      clientVersion: "1.65.10",
-      osName: "Android",
-      osVersion: "12L",
-      deviceMake: "Oculus",
-      deviceModel: "Quest 3",
-      androidSdkVersion: 32,
-      userAgent:
-        "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-      hl: "en",
-      gl: "US",
-    },
-  },
-  {
-    name: "IOS",
-    clientName: "IOS",
-    clientVersion: "20.10.4",
-    clientId: "5",
-    userAgent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-    clientContext: {
-      clientName: "IOS",
-      clientVersion: "20.10.4",
-      deviceMake: "Apple",
-      deviceModel: "iPhone16,2",
-      osName: "iPhone",
-      osVersion: "18.3.2.22D82",
-      hl: "en",
-      gl: "US",
-    },
-  },
-];
-
-const getVisitorData = async (): Promise<string> => {
-  const now = Date.now();
-  if (cachedVisitorData !== null && cachedVisitorData.expiresAt > now) {
-    return cachedVisitorData.value;
-  }
-  if (visitorDataInflight !== null) return visitorDataInflight;
-  visitorDataInflight = (async (): Promise<string> => {
-    try {
-      const response = await fetch(
-        "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
-        {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "user-agent": INNERTUBE_PROFILES[1]!.userAgent,
-            "x-youtube-client-name": INNERTUBE_PROFILES[1]!.clientId,
-            "x-youtube-client-version": INNERTUBE_PROFILES[1]!.clientVersion,
-          },
-          body: JSON.stringify({
-            context: {
-              client: {
-                clientName: INNERTUBE_PROFILES[1]!.clientName,
-                clientVersion: INNERTUBE_PROFILES[1]!.clientVersion,
-                hl: "en",
-                gl: "US",
-              },
-            },
-          }),
-          signal: AbortSignal.timeout(5_000),
-          redirect: "error",
-        },
-      );
-      if (!response.ok) return "";
-      const payload = (await response.json()) as {
-        responseContext?: { visitorData?: unknown };
-      };
-      const value =
-        typeof payload.responseContext?.visitorData === "string"
-          ? payload.responseContext.visitorData
-          : "";
-      if (value.length > 0) {
-        cachedVisitorData = { value, expiresAt: Date.now() + VISITOR_DATA_TTL_MS };
-      }
-      return value;
-    } catch {
-      return "";
-    } finally {
-      visitorDataInflight = null;
-    }
-  })();
-  return visitorDataInflight;
-};
-
-const resolveDirectYoutubeStream = async (
-  id: string,
-  skipClients?: ReadonlySet<string>,
-): Promise<CachedDirectStream | null> => {
-  if (!YOUTUBE_ID.test(id)) return null;
-  const now = Date.now();
-  const cached = youtubeDirectUrlCache.get(id);
-  if (
-    cached !== undefined &&
-    cached.expiresAt > now &&
-    (skipClients === undefined || !skipClients.has(cached.clientName))
-  ) {
-    return cached;
-  }
-  if (skipClients === undefined) {
-    const inflight = youtubeDirectUrlInflight.get(id);
-    if (inflight !== undefined) return inflight;
-  }
-
-  const job = (async (): Promise<CachedDirectStream | null> => {
-    const visitorData = await getVisitorData();
-    for (const profile of INNERTUBE_PROFILES) {
-      if (skipClients?.has(profile.name)) continue;
-      try {
-        const response = await fetch(
-          "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-          {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "user-agent": profile.userAgent,
-              "x-youtube-client-name": profile.clientId,
-              "x-youtube-client-version": profile.clientVersion,
-            },
-            body: JSON.stringify({
-              context: {
-                client: {
-                  ...profile.clientContext,
-                  ...(visitorData.length > 0 ? { visitorData } : {}),
-                },
-              },
-              videoId: id,
-              contentCheckOk: true,
-              racyCheckOk: true,
-            }),
-            signal: AbortSignal.timeout(6_000),
-            redirect: "error",
-          },
-        );
-        if (!response.ok) continue;
-        const payload = (await response.json()) as {
-          playabilityStatus?: { status?: string };
-          streamingData?: {
-            adaptiveFormats?: ReadonlyArray<{
-              url?: unknown;
-              mimeType?: unknown;
-              bitrate?: unknown;
-              contentLength?: unknown;
-            }>;
-          };
-        };
-        if (payload.playabilityStatus?.status !== "OK") continue;
-        const formats = (payload.streamingData?.adaptiveFormats ?? [])
-          .filter(
-            (f) =>
-              typeof f.url === "string" &&
-              f.url.startsWith("https://") &&
-              typeof f.mimeType === "string" &&
-              f.mimeType.startsWith("audio/"),
-          )
-          .sort((a, b) => {
-            const aOpus = (a.mimeType as string).includes("opus") ? 1 : 0;
-            const bOpus = (b.mimeType as string).includes("opus") ? 1 : 0;
-            if (bOpus !== aOpus) return bOpus - aOpus;
-            const aRate = typeof a.bitrate === "number" ? a.bitrate : 0;
-            const bRate = typeof b.bitrate === "number" ? b.bitrate : 0;
-            return bRate - aRate;
-          });
-        const best = formats[0];
-        if (best === undefined) continue;
-        const rawMime = best.mimeType as string;
-        const isWebm = rawMime.includes("webm");
-        const contentType = isWebm
-          ? "audio/webm"
-          : rawMime.includes("mp4")
-            ? "audio/mp4"
-            : "audio/webm";
-        const codec = rawMime.includes("opus")
-          ? "opus"
-          : rawMime.includes("mp4a")
-            ? "aac"
-            : isWebm
-              ? "opus"
-              : "aac";
-        const parsedLen =
-          typeof best.contentLength === "string"
-            ? Number.parseInt(best.contentLength, 10)
-            : typeof best.contentLength === "number"
-              ? best.contentLength
-              : Number.NaN;
-        const entry: CachedDirectStream = {
-          url: best.url as string,
-          userAgent: profile.userAgent,
-          contentType,
-          codec,
-          ...(Number.isFinite(parsedLen) && parsedLen > 0 ? { contentLength: parsedLen } : {}),
-          clientName: profile.name,
-          expiresAt: Date.now() + DIRECT_URL_CACHE_TTL_MS,
-        };
-        if (youtubeDirectUrlCache.size >= 128) {
-          const oldest = youtubeDirectUrlCache.keys().next().value;
-          if (oldest !== undefined) youtubeDirectUrlCache.delete(oldest);
-        }
-        youtubeDirectUrlCache.set(id, entry);
-        return entry;
-      } catch {
-        continue;
-      }
-    }
-    return null;
-  })();
-
-  if (skipClients === undefined) {
-    youtubeDirectUrlInflight.set(id, job);
-  }
-  try {
-    return await job;
-  } finally {
-    if (skipClients === undefined) {
-      youtubeDirectUrlInflight.delete(id);
-    }
-  }
 };
 
 const YT_FIRST_CHUNK_BYTES = 512 * 1024;
@@ -980,9 +589,9 @@ const proxyDirectYoutubeStream = async (
   response.once("close", onClientClose);
 
   try {
-    for (let attempt = 0; attempt < INNERTUBE_PROFILES.length; attempt++) {
+    while (!clientAbort.signal.aborted) {
+      const resolved = await youtube.stream(id, skipped);
       if (clientAbort.signal.aborted) return true;
-      const resolved = await resolveDirectYoutubeStream(id, skipped.size > 0 ? skipped : undefined);
       if (resolved === null) return false;
 
       const total = resolved.contentLength;
@@ -1005,6 +614,7 @@ const proxyDirectYoutubeStream = async (
         let firstUpstream: Response;
         try {
           firstUpstream = await fetch(resolved.url, {
+            redirect: "error",
             headers: {
               "user-agent": resolved.userAgent,
               accept: "*/*",
@@ -1014,7 +624,6 @@ const proxyDirectYoutubeStream = async (
           });
         } catch {
           if (clientAbort.signal.aborted) return true;
-          youtubeDirectUrlCache.delete(id);
           skipped.add(resolved.clientName);
           continue;
         }
@@ -1026,7 +635,6 @@ const proxyDirectYoutubeStream = async (
           firstUpstream.body === null
         ) {
           void firstUpstream.body?.cancel().catch(() => {});
-          youtubeDirectUrlCache.delete(id);
           skipped.add(resolved.clientName);
           continue;
         }
@@ -1062,6 +670,7 @@ const proxyDirectYoutubeStream = async (
           const sliceEnd = Math.min(range.end, offset + YT_STREAM_CHUNK_BYTES - 1);
           try {
             const nextUpstream = await fetch(resolved.url, {
+              redirect: "error",
               headers: {
                 "user-agent": resolved.userAgent,
                 accept: "*/*",
@@ -1102,6 +711,7 @@ const proxyDirectYoutubeStream = async (
       }
       try {
         const upstream = await fetch(resolved.url, {
+          redirect: "error",
           headers,
           signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(30_000)]),
         });
@@ -1112,7 +722,6 @@ const proxyDirectYoutubeStream = async (
           upstream.body === null
         ) {
           void upstream.body?.cancel().catch(() => {});
-          youtubeDirectUrlCache.delete(id);
           skipped.add(resolved.clientName);
           continue;
         }
@@ -1135,11 +744,10 @@ const proxyDirectYoutubeStream = async (
         return true;
       } catch {
         if (clientAbort.signal.aborted) return true;
-        youtubeDirectUrlCache.delete(id);
         skipped.add(resolved.clientName);
       }
     }
-    return false;
+    return true;
   } finally {
     response.off("close", onClientClose);
   }
@@ -1223,21 +831,28 @@ const downloadYoutubeAudio = async (id: string): Promise<CachedAudio> => {
   if (inflight !== undefined) return inflight;
 
   const job = (async (): Promise<CachedAudio> => {
-    const data = await runBoundedBytes(
-      config.ytDlp,
-      [
-        "--no-warnings",
-        "--no-progress",
-        "--no-playlist",
-        "--format",
-        "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
-        "-o",
-        "-",
-        `https://www.youtube.com/watch?v=${id}`,
-      ],
-      90_000,
-      MAX_AUDIO_BYTES,
-    );
+    const data = await youtube
+      .download(id, MAX_AUDIO_BYTES)
+      .then((bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))
+      .catch(async () => {
+        const executable = await optionalYtDlp();
+        if (!executable) throw new Error("Audio unavailable");
+        return runBoundedBytes(
+          executable,
+          [
+            "--no-warnings",
+            "--no-progress",
+            "--no-playlist",
+            "--format",
+            "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
+            "-o",
+            "-",
+            `https://www.youtube.com/watch?v=${id}`,
+          ],
+          90_000,
+          MAX_AUDIO_BYTES,
+        );
+      });
     if (data.byteLength === 0) throw new Error("empty audio stream");
     const detected = detectAudioFormat(data);
     const entry: CachedAudio = {
@@ -1377,25 +992,21 @@ const readJsonBody = async (request: NodeHttp.IncomingMessage): Promise<unknown>
   return JSON.parse(Buffer.concat(pieces).toString("utf8"));
 };
 
-const soulseek = async (path: string, init: RequestInit = {}): Promise<Response> =>
-  fetch(new URL(path, config.soulseekUrl), {
-    ...init,
-    headers: {
-      accept: "application/json",
-      authorization: `Bearer ${config.soulseekToken}`,
-      origin: config.soulseekUrl,
-      ...(init.body === undefined ? {} : { "content-type": "application/json" }),
-      ...init.headers,
-    },
-    signal: AbortSignal.timeout(8_000),
-    redirect: "error",
-  });
-
 const server = NodeHttp.createServer(async (request, response) => {
   const url = new URL(request.url ?? "/", "http://acquisition.local");
   try {
     if (request.method === "GET" && url.pathname === "/health") {
       json(response, { status: "ok", service: "grace-acquisition" });
+      return;
+    }
+
+    if (request.method === "GET" && url.pathname === "/providers/status") {
+      json(response, {
+        providers: registry.status(),
+        soulseekMode: soulseek?.mode ?? "disabled",
+        tools: await tools.status(),
+        ytDlpConfigured: !!(await optionalYtDlp()),
+      });
       return;
     }
 
@@ -1570,6 +1181,13 @@ const server = NodeHttp.createServer(async (request, response) => {
       return;
     }
 
+    if (!soulseek) {
+      if (url.pathname.startsWith("/soulseek/"))
+        json(response, { error: "Soulseek disabled" }, 503);
+      else json(response, { error: "not found" }, 404);
+      return;
+    }
+
     if (request.method === "POST" && url.pathname === "/soulseek/searches") {
       const body = (await readJsonBody(request)) as { query?: unknown };
       const query = typeof body.query === "string" ? body.query.trim() : "";
@@ -1577,10 +1195,7 @@ const server = NodeHttp.createServer(async (request, response) => {
         json(response, { error: "invalid query" }, 400);
         return;
       }
-      const upstream = await soulseek("/api/v0/searches", {
-        method: "POST",
-        body: JSON.stringify({ query, target: "global" }),
-      });
+      const upstream = await soulseek.search(query);
       const payload: unknown = await upstream.json();
       json(response, payload, upstream.status);
       return;
@@ -1588,14 +1203,14 @@ const server = NodeHttp.createServer(async (request, response) => {
 
     const soulseekSearch = /^\/soulseek\/searches\/([A-Za-z0-9._-]{1,160})$/u.exec(url.pathname);
     if (request.method === "GET" && soulseekSearch !== null) {
-      const upstream = await soulseek(`/api/v0/searches/${encodeURIComponent(soulseekSearch[1]!)}`);
+      const upstream = await soulseek.searchStatus(soulseekSearch[1]!);
       const payload: unknown = await upstream.json();
       json(response, payload, upstream.status);
       return;
     }
 
     if (request.method === "GET" && url.pathname === "/soulseek/transfers") {
-      const upstream = await soulseek("/api/v0/transfers");
+      const upstream = await soulseek.status();
       const payload: unknown = await upstream.json();
       for (const peer of extractCompletedDownloadPeers(payload)) {
         await makePeerDownloadsReadable(peer);
@@ -1620,14 +1235,7 @@ const server = NodeHttp.createServer(async (request, response) => {
         json(response, { error: "invalid transfer target" }, 400);
         return;
       }
-      const upstream = await soulseek("/api/v0/transfers", {
-        method: "POST",
-        body: JSON.stringify({
-          direction: "download",
-          peer_username: body.peerUsername,
-          filename: body.filename,
-        }),
-      });
+      const upstream = await soulseek.download(body.peerUsername, body.filename);
       const payload: unknown = await upstream.json();
       if (typeof payload === "object" && payload !== null) {
         const record = payload as {
@@ -1655,7 +1263,7 @@ const server = NodeHttp.createServer(async (request, response) => {
 
     const transferId = /^\/soulseek\/transfers\/([A-Za-z0-9._-]{1,160})$/u.exec(url.pathname);
     if (request.method === "GET" && transferId !== null) {
-      const upstream = await soulseek(`/api/v0/transfers/${encodeURIComponent(transferId[1]!)}`);
+      const upstream = await soulseek.status(transferId[1]!);
       const payload: unknown = await upstream.json();
       if (typeof payload === "object" && payload !== null) {
         const record = payload as {
@@ -1705,10 +1313,12 @@ const server = NodeHttp.createServer(async (request, response) => {
 
 export function startAcquisitionServer(): void {
   server.listen(config.port, config.host, () => {
-    void getVisitorData().catch(() => {});
+    youtube.start();
   });
 
   const shutdown = (): void => {
+    youtube.tokens.dispose();
+    soulseek?.dispose();
     server.close();
   };
   process.once("SIGINT", shutdown);

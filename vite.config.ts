@@ -4,6 +4,7 @@ import { defineConfig } from "vite-plus";
 export default defineConfig({
   test: {
     environment: "node",
+    exclude: ["packages/providers/src/**/*.test.ts"],
     include: [
       "packages/*/src/**/*.test.ts",
       "apps/mobile/src/**/*.test.ts",

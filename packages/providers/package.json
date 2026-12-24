@@ -1,0 +1,28 @@
+{
+  "name": "@grace/providers",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./youtube": "./src/YoutubeProvider.ts",
+    "./soulseek": "./src/SoulseekProvider.ts",
+    "./tools": "./src/ToolManager.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test src"
+  },
+  "dependencies": {
+    "@jitl/quickjs-singlefile-cjs-release-sync": "catalog:",
+    "bgutils-js": "catalog:",
+    "googlevideo": "catalog:",
+    "quickjs-emscripten-core": "catalog:",
+    "slsk-client": "catalog:",
+    "youtubei.js": "catalog:"
+  },
+  "devDependencies": {
+    "@types/bun": "catalog:",
+    "@types/node": "catalog:"
+  }
+}

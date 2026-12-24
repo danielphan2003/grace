@@ -16,6 +16,7 @@ export interface ChangePlan {
 const PACKAGE_PREFIXES: ReadonlyArray<{ readonly prefix: string; readonly name: string }> = [
   { prefix: "packages/contracts/", name: "@grace/contracts" },
   { prefix: "packages/client-runtime/", name: "@grace/client-runtime" },
+  { prefix: "packages/providers/", name: "@grace/providers" },
   { prefix: "apps/server/", name: "@grace/server" },
   { prefix: "apps/web/", name: "@grace/web" },
   { prefix: "apps/mobile/", name: "@grace/mobile" },
@@ -23,6 +24,7 @@ const PACKAGE_PREFIXES: ReadonlyArray<{ readonly prefix: string; readonly name: 
 ];
 
 const REVERSE_DEPENDENTS: Readonly<Record<string, ReadonlyArray<string>>> = {
+  "@grace/providers": ["@grace/server"],
   "@grace/contracts": ["@grace/client-runtime", "@grace/mobile", "@grace/server", "@grace/web"],
   "@grace/client-runtime": ["@grace/mobile", "@grace/web"],
 };
@@ -31,6 +33,7 @@ const PACKAGE_TEST_ROOTS: Readonly<Record<string, string>> = {
   "@grace/contracts": "packages/contracts/src",
   "@grace/client-runtime": "packages/client-runtime/src",
   "@grace/mobile": "apps/mobile/src",
+  "@grace/providers": "packages/providers/src",
   "@grace/server": "apps/server/src",
 };
 
@@ -204,13 +207,17 @@ const main = () => {
     runCmd("pnpm", [...filterArgs, "typecheck"], graceDir);
   }
   if (plan.testTargets.length > 0) {
-    const bunServerTargets = plan.testTargets.filter((target) => target === "apps/server/src");
-    const vpTargets = plan.testTargets.filter((target) => target !== "apps/server/src");
+    const bunPackages = ["@grace/server", "@grace/providers"].filter((pkg) =>
+      plan.testTargets.includes(PACKAGE_TEST_ROOTS[pkg]!),
+    );
+    const vpTargets = plan.testTargets.filter(
+      (target) => !bunPackages.some((pkg) => PACKAGE_TEST_ROOTS[pkg] === target),
+    );
     if (vpTargets.length > 0) {
       runCmd("pnpm", ["exec", "vp", "test", "run", ...vpTargets], graceDir);
     }
-    if (bunServerTargets.length > 0) {
-      runCmd("pnpm", ["--filter", "@grace/server", "test"], graceDir);
+    for (const pkg of bunPackages) {
+      runCmd("pnpm", ["--filter", pkg, "test"], graceDir);
     }
   }
   console.log("check:changed: all affected checks passed.");

@@ -23,6 +23,12 @@ describe("scripts/check-changed", () => {
     expect(plan.testTargets).toEqual(["apps/server/src"]);
   });
 
+  it("checks providers and their server consumer together", () => {
+    const plan = buildChangePlan(["packages/providers/src/YoutubeProvider.ts"]);
+    expect(plan.typecheckPackages).toEqual(["@grace/providers", "@grace/server"]);
+    expect(plan.testTargets).toEqual(["apps/server/src", "packages/providers/src"]);
+  });
+
   it("falls back to full check when shared lint rules or root config change", () => {
     expect(buildChangePlan(["vite.config.ts"]).fullRun).toBe(true);
     expect(buildChangePlan(["oxlint-plugin-grace/rules/no-em-dash-copy.ts"]).fullRun).toBe(true);

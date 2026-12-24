@@ -47,12 +47,27 @@ Mint a device pairing code inside the running container:
 docker exec -it grace grace pair --data-dir /data --origin http://localhost:3880
 ```
 
+## Acquisition providers
+
+Run `grace _acquisition` on a private interface. The default listener is `127.0.0.1:5031`. Its `GET /providers/status` endpoint reports capabilities, PO-token readiness, the selected Soulseek mode and installed tool versions. The acquisition listener has no authentication.
+
+YouTube search and audio use native fetch, YouTube.js and googlevideo. Direct audio supports byte ranges. SABR audio is assembled into a bounded, seekable cache. BgUtils starts in the background and refreshes before its integrity token expires. Downloaded player and challenge scripts run inside embedded QuickJS with a minimal DOM. If WebAssembly, network access or an integrity grant is unavailable, status reports `degraded`. Cold tokens can start playback but some streams require a warm token to finish. Python and external tools are optional. Only an existing file explicitly selected by `GRACE_YTDLP_PATH` enables the last-resort fallback.
+
+Set `GRACE_SLSK_MODE` to select Soulseek behavior.
+
+- `auto` (default) selects slskr when both `GRACE_SLSKR_URL` and `GRACE_SLSKR_TOKEN` are set. Without a URL it selects native mode if both `SLSK_USERNAME` and `SLSK_PASSWORD` are set. Missing credentials disable Soulseek.
+- `native` logs in on first use with the Soulseek credentials and accepts peer connections on TCP 2234. **Setting `GRACE_MUSIC_DIR` in this process shares its non-hidden files with peers.** Use a read-only mount containing only files you intend to share. The index skips symlinks. Set `GRACE_SLSKR_DOWNLOADS_DIR` to a separate writable directory visible to the importer (default `/downloads/complete`).
+- `slskr` uses the configured HTTP service and bearer token. Grace does not start a sidecar.
+
+The `@grace/providers/tools` API installs optional single-file releases under `$GRACE_DATA_DIR/tools/<toolId>/<version>/`. Use a trusted HTTPS release directory containing the asset and its `SHA2-256SUMS` manifest. The manager checks the digest and runs `--version` before switching `current`. Rollback verifies and reactivates `previous`. Installation and rollback are local operations. For a managed yt-dlp release set `GRACE_YTDLP_PATH` to `$GRACE_DATA_DIR/tools/yt-dlp/current/yt-dlp`.
+
 ## Build from source
 
 Requires Node `>= 26`, `pnpm@12.24.0`, and Bun `1.5.0`:
 
 ```sh
 pnpm install --frozen-lockfile --ignore-scripts
+pnpm --filter @grace/mobile prepare:native
 pnpm check
 pnpm build:web
 pnpm build:server

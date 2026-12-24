@@ -19,6 +19,7 @@ COPY oxlint-plugin-grace/package.json ./oxlint-plugin-grace/
 COPY packages/contracts/package.json ./packages/contracts/
 COPY packages/client-runtime/package.json ./packages/client-runtime/
 COPY packages/domain/package.json ./packages/domain/
+COPY packages/providers/package.json ./packages/providers/
 COPY apps/server/package.json ./apps/server/
 COPY apps/web/package.json ./apps/web/
 COPY apps/mobile/package.json ./apps/mobile/

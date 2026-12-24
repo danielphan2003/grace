@@ -1,0 +1,272 @@
+// @effect-diagnostics globalFetch:off globalDate:off globalTimers:off -- Portable acquisition uses web APIs without an Effect runtime.
+import { base64ToU8 } from "bgutils-js/utils";
+import { SabrStream } from "googlevideo/sabr-stream";
+import { buildSabrFormat, EnabledTrackTypes, Logger } from "googlevideo/utils";
+import { Constants, Innertube, Log, Platform, Player, YTNodes } from "youtubei.js";
+
+import { evaluatePlayer, initializeBotGuard } from "./BotGuard.ts";
+import type { MusicProvider } from "./index.ts";
+import { PoTokenMinter } from "./PoTokenMinter.ts";
+
+const timedFetch = ((input, init) => {
+  const timeout = AbortSignal.timeout(8_000);
+  const signal = init?.signal ? AbortSignal.any([timeout, init.signal]) : timeout;
+  return fetch(input, { ...init, signal });
+}) as typeof fetch;
+const sharedMinter = new PoTokenMinter(() => initializeBotGuard(timedFetch));
+const profiles = ["ANDROID_VR", "IOS", "TV_EMBEDDED", "YTMUSIC", "WEB"] as const;
+type Profile = (typeof profiles)[number];
+type Info = Awaited<ReturnType<Innertube["getBasicInfo"]>>;
+
+function mediaUrl(raw: string) {
+  const url = new URL(raw);
+  if (url.protocol !== "https:" || !url.hostname.endsWith(".googlevideo.com"))
+    throw new Error("Invalid media host");
+  return url;
+}
+
+function audioFormats(info: Info) {
+  return (info.streaming_data?.adaptive_formats ?? [])
+    .filter(
+      (format) =>
+        format.has_audio && !format.has_video && !format.drm_families?.length && !format.is_dubbed,
+    )
+    .sort((a, b) => b.bitrate - a.bitrate);
+}
+
+export interface YoutubeSearchResult {
+  readonly id: string;
+  readonly title: string;
+  readonly channel: string;
+  readonly durationMs: number;
+  readonly thumbnailUrl?: string;
+  readonly webpageUrl: string;
+}
+
+interface DirectStream {
+  url: string;
+  contentLength: number | undefined;
+  contentType: string;
+  codec: string;
+  clientName: Profile;
+  userAgent: string;
+  expiresAt: number;
+}
+
+export class YoutubeProvider implements MusicProvider {
+  readonly id = "youtube";
+  readonly name = "YouTube";
+  readonly supportedEnvironments = ["server", "desktop", "mobile", "web"] as const;
+  readonly capabilities = ["search", "stream", "download"] as const;
+  readonly tokens: PoTokenMinter;
+  private readonly request: typeof fetch;
+  private session: Promise<Innertube> | undefined;
+  private player: Promise<Player> | undefined;
+  private readonly direct = new Map<string, Promise<DirectStream | null>>();
+
+  constructor(request = timedFetch, tokens = sharedMinter) {
+    this.request = request;
+    this.tokens = tokens;
+  }
+
+  health() {
+    return { state: this.tokens.state, poTokenWarm: this.tokens.warm };
+  }
+
+  start() {
+    void this.tokens.start();
+  }
+
+  private client() {
+    if (this.session) return this.session;
+    Log.setLevel(Log.Level.NONE);
+    Logger.getInstance().setLogLevels();
+    Platform.shim.eval = (data) => evaluatePlayer(data.output);
+    return (this.session = Innertube.create({
+      fetch: this.request,
+      retrieve_player: false,
+      generate_session_locally: true,
+      retrieve_innertube_config: false,
+      enable_session_cache: false,
+    }).catch((error) => {
+      this.session = undefined;
+      throw error;
+    }));
+  }
+
+  private async loadPlayer() {
+    const client = await this.client();
+    client.session.player = await (this.player ??= Player.create(undefined, this.request).catch(
+      (error) => {
+        this.player = undefined;
+        throw error;
+      },
+    ));
+    return client.session.player;
+  }
+
+  async search(query: string, limit = 8): Promise<YoutubeSearchResult[]> {
+    const search = await (await this.client()).search(query, { type: "video" });
+    const results: YoutubeSearchResult[] = [];
+    for (const video of search.videos) {
+      let id, title, channel, thumbnailUrl, duration;
+      if (video.is(YTNodes.Video)) {
+        id = video.video_id;
+        title = video.title.toString();
+        channel = video.author.name;
+        thumbnailUrl = video.best_thumbnail?.url;
+        duration = video.duration.seconds;
+      } else if (video.is(YTNodes.LockupView) && video.content_type === "VIDEO") {
+        id = video.content_id;
+        title = video.metadata?.title?.toString();
+        channel = video.metadata?.metadata?.metadata_rows[0]?.metadata_parts?.[0]?.text?.toString();
+        if (video.content_image?.is(YTNodes.ThumbnailView))
+          thumbnailUrl = video.content_image.image[0]?.url;
+        duration = video.duration.seconds;
+      }
+      if (!id || !/^[\w-]{11}$/u.test(id) || !title) continue;
+      results.push({
+        id,
+        title,
+        channel: channel ?? "YouTube",
+        durationMs: duration && Number.isFinite(duration) ? duration * 1000 : 0,
+        webpageUrl: `https://www.youtube.com/watch?v=${id}`,
+        ...(thumbnailUrl?.startsWith("https://") ? { thumbnailUrl } : {}),
+      });
+      if (results.length >= limit) break;
+    }
+    return results;
+  }
+
+  prefetch(ids: readonly string[]) {
+    this.tokens.prefetch(ids);
+    for (const id of ids.slice(0, 3)) void this.stream(id).catch(() => {});
+  }
+
+  async stream(id: string, skipped: ReadonlySet<string> = new Set()): Promise<DirectStream | null> {
+    const previous = this.direct.get(id);
+    if (previous) {
+      const cached = await previous;
+      if (cached && cached.expiresAt > Date.now() && !skipped.has(cached.clientName)) return cached;
+      if (!cached) return null;
+    }
+    const pending = this.resolve(id, skipped);
+    if (this.direct.size >= 128) this.direct.delete(this.direct.keys().next().value!);
+    this.direct.set(id, pending);
+    let result: DirectStream | null = null;
+    try {
+      result = await pending;
+      return result;
+    } finally {
+      if (!result && this.direct.get(id) === pending) this.direct.delete(id);
+    }
+  }
+
+  private async resolve(id: string, skipped: ReadonlySet<string>) {
+    const client = await this.client();
+    for (const profile of profiles) {
+      if (skipped.has(profile)) continue;
+      try {
+        const web = profile === "WEB" || profile === "YTMUSIC";
+        const token = web ? await this.tokens.mint(id) : undefined;
+        const info = await client.getBasicInfo(id, {
+          client: profile,
+          ...(token ? { po_token: token } : {}),
+        });
+        const format = audioFormats(info).find((f) => f.url || f.signature_cipher || f.cipher);
+        if (!format) continue;
+        const raw =
+          format.url && !new URL(format.url).searchParams.has("n")
+            ? format.url
+            : await format.decipher(await this.loadPlayer());
+        const url = mediaUrl(raw);
+        if (token) url.searchParams.set("pot", token);
+        const config = Constants.CLIENTS[profile];
+        return {
+          url: url.href,
+          contentType: format.mime_type.split(";")[0]!,
+          contentLength: format.content_length,
+          codec: format.mime_type.includes("opus") ? "opus" : "aac",
+          clientName: profile,
+          userAgent:
+            "USER_AGENT" in config ? config.USER_AGENT : client.session.context.client.userAgent,
+          expiresAt: Math.min(info.streaming_data!.expires.getTime(), Date.now() + 45 * 60_000),
+        };
+      } catch {
+        // A rejected client or unusable player response only rules out this profile.
+      }
+    }
+    return null;
+  }
+
+  // SABR has no HTTP byte ranges. Assemble bounded audio for Grace's seekable cache.
+  async download(id: string, maxBytes: number): Promise<Uint8Array> {
+    const client = await this.client();
+    for (const profile of ["WEB", "YTMUSIC"] as const) {
+      try {
+        const token = await this.tokens.mint(id);
+        const info = await client.getBasicInfo(id, { client: profile, po_token: token });
+        const raw = info.streaming_data?.server_abr_streaming_url;
+        const config =
+          info.player_config?.media_common_config.media_ustreamer_request_config
+            ?.video_playback_ustreamer_config;
+        if (!raw || !config) continue;
+        const url = mediaUrl(raw);
+        const formats = audioFormats(info).map(buildSabrFormat);
+        const audio = formats[0];
+        if (!audio || (audio.contentLength ?? 0) > maxBytes) continue;
+        const sabr = new SabrStream({
+          videoId: id,
+          serverAbrStreamingUrl: url.searchParams.has("n")
+            ? await (await this.loadPlayer()).decipher(raw)
+            : raw,
+          videoPlaybackUstreamerConfig: config,
+          formats,
+          poToken: token,
+          clientInfo: {
+            clientName: profile === "WEB" ? 1 : 67,
+            clientVersion: Constants.CLIENTS[profile].VERSION,
+          },
+          callbacks: { onMintPoToken: async () => base64ToU8(await this.tokens.mint(id, true)) },
+          fetchFunction: ((input, init) => {
+            const target = mediaUrl(input instanceof Request ? input.url : String(input));
+            return this.request(target, { ...init, redirect: "error" });
+          }) as typeof fetch,
+        });
+        const { audioStream } = sabr.start({
+          enabledTrackTypes: EnabledTrackTypes.AUDIO_ONLY,
+          audioFormat: audio,
+          isPostLiveDvr: false,
+          maxRetries: 1,
+        });
+        const reader = audioStream.getReader();
+        const deadline = setTimeout(() => void sabr.abort(), 90_000);
+        try {
+          const chunks: Uint8Array[] = [];
+          let size = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            size += value.byteLength;
+            if (size > maxBytes) throw new Error("Audio exceeds limit");
+            chunks.push(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+          }
+          if (!size) continue;
+          const data = new Uint8Array(size);
+          let offset = 0;
+          for (const chunk of chunks) {
+            data.set(chunk, offset);
+            offset += chunk.length;
+          }
+          return data;
+        } finally {
+          clearTimeout(deadline);
+          await reader.cancel().catch(() => {});
+        }
+      } catch {
+        // A second web profile may have usable streaming data.
+      }
+    }
+    throw new Error("Audio unavailable");
+  }
+}

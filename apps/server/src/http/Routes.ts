@@ -1591,7 +1591,12 @@ const apiRoutes = Effect.gen(function* () {
       const options = commit ? yield* decodeYoutubeMusicCommit(body) : undefined;
       const payload = options?.payload ?? (yield* decodeYoutubeMusicInput(body));
       const data = yield* YoutubeMusicImport.readInput(payload, yield* Clock.currentTimeMillis);
-      const result = yield* store.importYoutubeMusic(user.id, data, options);
+      const result = yield* store.importYoutubeMusic(user.id, data, options, {
+        acquisitionAvailable: acquisitionBaseUrl !== undefined,
+      });
+      if (result.libraryCursor !== undefined) {
+        yield* hub.publishLibrary(result.libraryCursor);
+      }
       if (result.favorites)
         yield* hub.publishFavorites(
           user.id,
@@ -1599,6 +1604,12 @@ const apiRoutes = Effect.gen(function* () {
           result.favorites.favoritedAtMs,
         );
       if (result.playlists) yield* hub.publishPlaylists(user.id, result.playlists);
+      if (result.createdTracks && result.createdTracks.length > 0 && losslessUpgrader.available) {
+        // Seed a small initial batch; periodic sweepSavedOnDemand handles the rest safely.
+        for (const track of result.createdTracks.slice(0, 5)) {
+          yield* losslessUpgrader.enqueueSavedTrack(track);
+        }
+      }
       return json(result.report);
     },
     Effect.catchTags({

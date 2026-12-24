@@ -236,6 +236,9 @@ export const layer = Layer.effect(
                       for (const updated of swapped.updatedFavorites) {
                         yield* hub.publishFavorites(updated.userId, updated.trackIds);
                       }
+                      for (const updated of swapped.updatedPlaylists) {
+                        yield* hub.publishPlaylists(updated.userId, updated.playlists);
+                      }
                     }
                   }
                   yield* hub.publishLibrary(latestCursor);

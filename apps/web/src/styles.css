@@ -3423,8 +3423,8 @@ svg {
   cursor: pointer;
 }
 .yt-import :is(button, select, textarea, .yt-file) {
-  border-radius: 14px;
-  min-height: 44px;
+  border-radius: 12px;
+  min-height: 38px;
   padding: 8px 12px;
   font: inherit;
 }
@@ -3441,8 +3441,38 @@ svg {
 .yt-tabs {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  border-radius: 16px;
+  gap: 4px;
+  border-radius: 999px;
   padding: 3px;
+}
+.yt-tabs button {
+  min-height: 32px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.yt-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+.yt-link-btn {
+  min-height: auto !important;
+  padding: 2px 4px !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  color: var(--tone) !important;
+  font-size: 0.75rem !important;
+  font-weight: 500 !important;
 }
 .yt-import small {
   display: block;
@@ -3474,7 +3504,7 @@ svg {
 .yt-import :is(.yt-action, [aria-pressed="true"]) {
   background: var(--tone);
   color: var(--base);
-  font-weight: 650;
+  font-weight: 600;
 }
 .yt-import :disabled {
   opacity: 0.55;
@@ -3483,6 +3513,8 @@ svg {
   position: relative;
   border: 1px dashed var(--softer);
   background: var(--mist);
+  min-height: 44px;
+  cursor: pointer;
 }
 .yt-file input {
   position: absolute;

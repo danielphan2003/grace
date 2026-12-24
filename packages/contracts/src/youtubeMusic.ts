@@ -53,6 +53,7 @@ export const YoutubeMusicTakeoutBundle = Schema.Struct({
   exportedAt: Schema.NonEmptyString,
   files: Schema.Array(YoutubeMusicTakeoutFile),
   playHistory: Schema.optionalKey(Schema.Array(YoutubeMusicPlayEvent)),
+  snippetExport: Schema.optionalKey(YoutubeMusicExport),
 });
 export interface YoutubeMusicTakeoutBundle extends Schema.Schema.Type<
   typeof YoutubeMusicTakeoutBundle
@@ -75,7 +76,11 @@ export const YoutubeMusicCommit = Schema.Struct({
 });
 export interface YoutubeMusicCommit extends Schema.Schema.Type<typeof YoutubeMusicCommit> {}
 
-const Counts = Schema.Struct({ matched: Natural, unmatched: Natural });
+const Counts = Schema.Struct({
+  matched: Natural,
+  unmatched: Natural,
+  importableMissing: Schema.optionalKey(Natural),
+});
 export const YoutubeMusicReport = Schema.Struct({
   likedTracks: Counts,
   playlists: Schema.Array(
@@ -88,7 +93,8 @@ export const YoutubeMusicReport = Schema.Struct({
   ),
   playHistory: Schema.optionalKey(
     Schema.Struct({
-      ...Counts.fields,
+      matched: Natural,
+      unmatched: Natural,
       inserted: Natural,
       earliestAtMs: Schema.optionalKey(Natural),
       latestAtMs: Schema.optionalKey(Natural),
@@ -96,6 +102,8 @@ export const YoutubeMusicReport = Schema.Struct({
   ),
   unmatchedTracks: Schema.Array(YoutubeMusicTrack),
   acquisitionCandidates: Schema.optionalKey(Schema.Array(YoutubeMusicTrack)),
+  acquisitionAvailable: Schema.optionalKey(Schema.Boolean),
+  createdTracks: Schema.optionalKey(Natural),
 });
 export interface YoutubeMusicReport extends Schema.Schema.Type<typeof YoutubeMusicReport> {}
 export const parseYoutubeMusicExport = Schema.decodeUnknownSync(YoutubeMusicExport);

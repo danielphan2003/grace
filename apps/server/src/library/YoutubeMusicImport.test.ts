@@ -11,7 +11,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import { describe, expect, it } from "../testing/effectTest.ts";
 import { makeTestHttpLayer, testServicesLayer } from "../testing/app.testkit.ts";
 import * as LibraryStore from "./LibraryStore.ts";
-import { parseTakeout } from "./YoutubeMusicImport.ts";
+import { parseTakeout, readInput } from "./YoutubeMusicImport.ts";
 
 const first = "2025-01-02T03:04:05Z";
 const last = "2025-01-03T03:04:05Z";
@@ -559,5 +559,330 @@ describe("YouTube Music import", () => {
           }).pipe(Effect.provide(testServicesLayer)),
         (web) => Effect.promise(() => web.dispose()),
       ),
+  );
+
+  it.effect(
+    "matches parenthetical artist aliases, multi-artist permutations, localized suffixes, and 10s duration tolerance",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const user = yield* store.upsertUser({
+          username: "matcher_user",
+          displayName: "Matcher User",
+          role: "member",
+        });
+        const tracks = [
+          {
+            id: "trk_taeyeon",
+            title: "I",
+            artist: "TAEYEON (태연)",
+            album: "I - EP",
+            durationMs: 206_045,
+          },
+          {
+            id: "trk_jay",
+            title: "紅塵客棧",
+            artist: "Jay Chou (周杰倫)",
+            album: "Opus 12",
+            durationMs: 274_067,
+          },
+          {
+            id: "trk_hero",
+            title: "A Real Hero",
+            artist: "Electric Youth, COLLEGE",
+            album: "Drive",
+            durationMs: 267_693,
+          },
+          {
+            id: "trk_med",
+            title: "Medicine",
+            artist: "Daughter",
+            album: "Wild Youth",
+            durationMs: 267_160,
+          },
+          {
+            id: "trk_espresso",
+            title: "Espresso",
+            artist: "Sabrina Carpenter",
+            album: "Short n' Sweet",
+            durationMs: 175_459,
+          },
+        ];
+        for (const t of tracks) {
+          yield* store.upsertTrack({
+            track: Track.make({
+              id: TrackId.make(t.id),
+              title: t.title,
+              artist: t.artist,
+              album: t.album,
+              durationMs: t.durationMs,
+              sizeBytes: 1024,
+              codec: "flac",
+              hasLyrics: false,
+              updatedAtMs: 1,
+            }),
+            filePath: `${t.id}.flac`,
+          });
+        }
+
+        const payload: YoutubeMusicExport = {
+          schemaVersion: 1,
+          source: "ytmusic-snippet",
+          exportedAt: "2026-12-24T00:00:00Z",
+          likedTracks: [
+            {
+              videoId: "vid_taeyeon1",
+              title: "I (cùng với Verbal Jint)",
+              artists: ["TAEYEON"],
+              durationMs: 207_000,
+              orderIndex: 0,
+            },
+            {
+              videoId: "vid_jaychou1",
+              title: "紅塵客棧",
+              artists: ["周杰倫"],
+              durationMs: 275_000,
+              orderIndex: 1,
+            },
+            {
+              videoId: "vid_hero1234",
+              title: "A Real Hero",
+              artists: ["College & Electric Youth"],
+              durationMs: 268_000,
+              orderIndex: 2,
+            },
+            {
+              videoId: "vid_med12345",
+              title: "Medicine",
+              artists: ["Daughter"],
+              durationMs: 259_000, // 8.16s diff: allowed on exact title + artist
+              orderIndex: 3,
+            },
+            {
+              videoId: "vid_espr1234",
+              title: "Espresso (Espressooooo Version)",
+              artists: ["Sabrina Carpenter"],
+              durationMs: 296_000, // 120s diff: must NOT falsely match
+              orderIndex: 4,
+            },
+          ],
+          playlists: [],
+        };
+
+        const preview = yield* store.importYoutubeMusic(user.id, payload);
+        expect(preview.report.likedTracks.matched).toBe(4);
+        expect(preview.report.likedTracks.unmatched).toBe(1);
+        expect(preview.report.unmatchedTracks[0]?.title).toBe("Espresso (Espressooooo Version)");
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
+    "creates playable on-demand youtube:// tracks for missing songs, merges Takeout + Snippet, and transfers playlists + history on lossless upgrade",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const user = yield* store.upsertUser({
+          username: "ondemand_user",
+          displayName: "On Demand User",
+          role: "member",
+        });
+
+        const existingLocal = Track.make({
+          id: TrackId.make("trk_local_1"),
+          title: "Existing Local",
+          artist: "Local Artist",
+          album: "Album A",
+          durationMs: 200_000,
+          sizeBytes: 2048,
+          codec: "flac",
+          hasLyrics: false,
+          updatedAtMs: 1,
+        });
+        yield* store.upsertTrack({ track: existingLocal, filePath: "local1.flac" });
+
+        const snippetExport: YoutubeMusicExport = {
+          schemaVersion: 1,
+          source: "ytmusic-snippet",
+          exportedAt: "2026-12-24T00:00:00Z",
+          likedTracks: [
+            {
+              videoId: "dQw4w9WgXcQ",
+              title: "Never Gonna Give You Up",
+              artists: ["Rick Astley"],
+              album: "Whenever You Need Somebody",
+              durationMs: 213_000,
+              orderIndex: 0,
+            },
+          ],
+          playlists: [
+            {
+              externalId: "PL_OST",
+              name: "Chinese OSTs",
+              orderIndex: 0,
+              tracks: [
+                {
+                  videoId: "AbCdEf12345",
+                  title: "故梦",
+                  artists: ["双笙"],
+                  durationMs: 245_000,
+                  orderIndex: 0,
+                },
+                {
+                  videoId: "dQw4w9WgXcQ",
+                  title: "Never Gonna Give You Up",
+                  artists: ["Rick Astley"],
+                  durationMs: 213_000,
+                  orderIndex: 1,
+                },
+              ],
+            },
+          ],
+        };
+
+        // Combined Takeout + Snippet bundle: Takeout provides playlist timestamps + play history, Snippet provides metadata.
+        const combinedInput = {
+          schemaVersion: 1 as const,
+          source: "ytmusic-takeout-bundle" as const,
+          exportedAt: "2026-12-24T01:00:00Z",
+          files: [
+            {
+              filename: "danh sách phát.csv",
+              content: [
+                "Mã nhận dạng danh sách phát,Tiêu đề gốc của danh sách phát,Dấu thời gian đã tạo danh sách phát",
+                "PL_OST,Chinese OSTs,2024-01-01 00:00:00 UTC",
+              ].join("\n"),
+            },
+            {
+              filename: "Video trong danh sách phát Chinese OSTs.csv",
+              content: [
+                "Mã video,Dấu thời gian đã tạo video trong danh sách phát",
+                "AbCdEf12345,2024-02-01 00:00:00 UTC",
+                "dQw4w9WgXcQ,2024-02-02 00:00:00 UTC",
+              ].join("\n"),
+            },
+            {
+              filename: "Video trong danh sách phát UnresolvedOnly.csv",
+              content: [
+                "Mã video,Dấu thời gian đã tạo video trong danh sách phát",
+                "ZyXwVu98765,2024-03-01 00:00:00 UTC",
+              ].join("\n"),
+            },
+          ],
+          playHistory: [
+            {
+              videoId: "AbCdEf12345",
+              title: "故梦",
+              artists: ["双笙"],
+              playedAtMs: Date.parse("2025-06-01T12:00:00Z"),
+            },
+            {
+              videoId: "AbCdEf12345",
+              title: "故梦",
+              artists: ["双笙"],
+              playedAtMs: Date.parse("2025-06-02T12:00:00Z"),
+            },
+          ],
+          snippetExport,
+        };
+
+        const mergedData = yield* readInput(combinedInput, Date.parse("2026-12-24T01:00:00Z"));
+        const preview = yield* store.importYoutubeMusic(user.id, mergedData, undefined, {
+          acquisitionAvailable: true,
+        });
+        expect(preview.report.acquisitionAvailable).toBe(true);
+        expect(preview.report.likedTracks).toEqual({
+          matched: 0,
+          unmatched: 1,
+          importableMissing: 1,
+        });
+        const ostPreview = preview.report.playlists.find((p) => p.name === "Chinese OSTs");
+        expect(ostPreview).toMatchObject({ matched: 0, unmatched: 2, importableMissing: 2 });
+        // Titleless Takeout-only playlist track must NOT be marked importable.
+        const unresolvedPreview = preview.report.playlists.find((p) => p.name === "UnresolvedOnly");
+        expect(unresolvedPreview).toMatchObject({ matched: 0, unmatched: 1 });
+        expect(unresolvedPreview?.importableMissing).toBeUndefined();
+
+        // Commit with queueMissingForAcquisition: true creates od_yt_<videoId> tracks, links playlists, likes, and play history!
+        const commitOptions: YoutubeMusicCommit = {
+          payload: combinedInput,
+          importLiked: true,
+          importHistory: true,
+          selectedPlaylists: ["PL_OST", "UnresolvedOnly"],
+          playlistCollisionMode: "merge",
+          queueMissingForAcquisition: true,
+        };
+        const committed = yield* store.importYoutubeMusic(user.id, mergedData, commitOptions, {
+          acquisitionAvailable: true,
+        });
+        expect(committed.report.createdTracks).toBe(2);
+        expect(committed.libraryCursor).toBeDefined();
+        expect(committed.report.likedTracks.matched).toBe(1);
+        expect(committed.report.playHistory?.matched).toBe(2);
+        expect(committed.report.playHistory?.inserted).toBe(2);
+
+        const odOstId = TrackId.make("od_yt_AbCdEf12345");
+        const odRickId = TrackId.make("od_yt_dQw4w9WgXcQ");
+        const odFile = yield* store.getTrackFile(odOstId);
+        expect(odFile._tag).toBe("Some");
+        if (odFile._tag === "Some") {
+          expect(odFile.value.filePath).toBe("youtube://AbCdEf12345");
+        }
+        // Titleless track must NOT have been created.
+        const missingFile = yield* store.getTrackFile(TrackId.make("od_yt_ZyXwVu98765"));
+        expect(missingFile._tag).toBe("None");
+
+        const playlistsBeforeUpgrade = yield* store.listPlaylists(user.id);
+        expect(playlistsBeforeUpgrade).toHaveLength(1);
+        expect(playlistsBeforeUpgrade[0]?.name).toBe("Chinese OSTs");
+        expect(playlistsBeforeUpgrade[0]?.trackIds).toEqual([odOstId, odRickId]);
+
+        // Retry must be idempotent (0 new tracks created, 0 duplicate history).
+        const retry = yield* store.importYoutubeMusic(user.id, mergedData, commitOptions, {
+          acquisitionAvailable: true,
+        });
+        expect(retry.report.createdTracks).toBeUndefined();
+        expect(retry.report.playHistory?.inserted).toBe(0);
+
+        // Now simulate LosslessUpgrader upgrading od_yt_AbCdEf12345 to a real local FLAC track!
+        const upgradedFlacId = TrackId.make("trk_flac_ost");
+        yield* store.upsertTrack({
+          track: Track.make({
+            id: upgradedFlacId,
+            title: "故梦",
+            artist: "双笙",
+            album: "故梦",
+            durationMs: 245_000,
+            sizeBytes: 30_000_000,
+            codec: "flac",
+            hasLyrics: false,
+            updatedAtMs: 2,
+          }),
+          filePath: "ost/gumeng.flac",
+        });
+
+        const swapped = yield* store.transferFavoritesAndRemoveTrack(odOstId, upgradedFlacId);
+        expect(swapped.updatedPlaylists).toHaveLength(1);
+        expect(swapped.updatedPlaylists[0]?.playlists[0]?.trackIds).toEqual([
+          upgradedFlacId,
+          odRickId,
+        ]);
+
+        const playlistsAfterUpgrade = yield* store.listPlaylists(user.id);
+        expect(playlistsAfterUpgrade[0]?.trackIds).toEqual([upgradedFlacId, odRickId]);
+
+        // Verify listening_history and ML priors followed the upgraded FLAC track!
+        const historyAfter = yield* store.listHistory(user.id, 10);
+        expect(historyAfter).toEqual([
+          {
+            trackId: upgradedFlacId,
+            lastPlayedAtMs: Date.parse("2025-06-02T12:00:00Z"),
+            lastPositionMs: 0,
+            playCount: 2,
+          },
+        ]);
+        const priorsAfter = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(priorsAfter.tracks[0]?.trackId).toBe(upgradedFlacId);
+        expect(priorsAfter.tracks[0]?.plays).toBe(2);
+      }).pipe(Effect.provide(testServicesLayer)),
   );
 });

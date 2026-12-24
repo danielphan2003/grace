@@ -270,6 +270,10 @@ export class LibraryStore extends Context.Service<
           readonly userId: UserId;
           readonly trackIds: ReadonlyArray<TrackId>;
         }>;
+        readonly updatedPlaylists: ReadonlyArray<{
+          readonly userId: UserId;
+          readonly playlists: ReadonlyArray<LibraryPlaylist>;
+        }>;
       },
       LibraryStoreError
     >;
@@ -362,11 +366,14 @@ export class LibraryStore extends Context.Service<
       userId: UserId,
       data: YoutubeMusicExport,
       options?: YoutubeMusicCommit,
+      importOptions?: { readonly acquisitionAvailable?: boolean },
     ) => Effect.Effect<
       {
         report: YoutubeMusicReport;
         favorites?: { trackIds: readonly TrackId[]; favoritedAtMs: Record<string, number> };
         playlists?: readonly LibraryPlaylist[];
+        libraryCursor?: SyncCursor;
+        createdTracks?: readonly Track[];
       },
       LibraryStoreError
     >;
@@ -2471,8 +2478,49 @@ const make = Effect.gen(function* () {
     userId: UserId,
     data: YoutubeMusicExport,
     options?: YoutubeMusicCommit,
+    importOptions?: { readonly acquisitionAvailable?: boolean },
   ) {
     const now = yield* Clock.currentTimeMillis;
+    const acquisitionAvailable = importOptions?.acquisitionAvailable ?? false;
+    let libraryCursor: SyncCursor | undefined;
+    const createdTracks: Track[] = [];
+    if (options?.queueMissingForAcquisition && acquisitionAvailable) {
+      const preCatalog = yield* writer<YoutubeMusicImport.CatalogRow>`
+        SELECT id, title, artist, album, duration_ms, file_path FROM tracks ORDER BY id
+      `;
+      const missingSpecs = YoutubeMusicImport.collectMissingTracksToCreate(
+        data,
+        preCatalog,
+        options,
+      );
+      if (missingSpecs.length > 0) {
+        const batchItems: BatchTrackUpsertItem[] = [];
+        for (const spec of missingSpecs) {
+          const track = Track.make({
+            id: spec.trackId,
+            title: spec.title,
+            artist: spec.artist,
+            artists: [...spec.artists],
+            album: spec.album,
+            durationMs: spec.durationMs,
+            sizeBytes: 0,
+            bitrateKbps: 160,
+            codec: "opus",
+            hasLyrics: true,
+            updatedAtMs: now,
+          });
+          createdTracks.push(track);
+          batchItems.push({
+            input: {
+              track,
+              filePath: `youtube://${spec.videoId}`,
+              mtimeMs: now,
+            },
+          });
+        }
+        libraryCursor = yield* upsertTrackBatch(batchItems);
+      }
+    }
     const sql = options ? writer : reader;
     const run = Effect.gen(function* () {
       const existing = yield* readPlaylists(sql, userId);
@@ -2484,6 +2532,10 @@ const make = Effect.gen(function* () {
         catalog,
         existing,
         options,
+        {
+          acquisitionAvailable,
+          ...(createdTracks.length > 0 ? { createdTracks: createdTracks.length } : {}),
+        },
       );
       if (!options) return { report };
       let snapshot;
@@ -2642,6 +2694,8 @@ const make = Effect.gen(function* () {
         report: finalReport,
         ...(snapshot && { favorites: snapshot }),
         ...(changed && { playlists }),
+        ...(libraryCursor !== undefined && { libraryCursor }),
+        ...(createdTracks.length > 0 && { createdTracks }),
       };
     });
     if (!options) return yield* run;
@@ -2722,7 +2776,7 @@ const make = Effect.gen(function* () {
   const transferFavoritesAndRemoveTrack = Effect.fn("LibraryStore.transferFavoritesAndRemoveTrack")(
     function* (fromTrackId: TrackId, toTrackId: TrackId) {
       const now = yield* Clock.currentTimeMillis;
-      const affectedUsers = yield* writer.withTransaction(
+      const { affectedUsers, updatedPlaylists } = yield* writer.withTransaction(
         Effect.gen(function* () {
           const userRows = yield* writer<{ readonly user_id: string }>`
           SELECT user_id
@@ -2738,7 +2792,106 @@ const make = Effect.gen(function* () {
             ON CONFLICT(user_id, track_id) DO NOTHING
           `;
           }
-          return userRows.map((row) => UserId.make(row.user_id));
+
+          // Reassign historical play_events to the upgraded track.
+          yield* writer`
+            UPDATE play_events
+            SET track_id = ${toTrackId}
+            WHERE track_id = ${fromTrackId}
+          `;
+
+          // Merge listening_history rollups from the virtual track into the upgraded track.
+          const historyRows = yield* writer<{
+            readonly user_id: string;
+            readonly last_played_at_ms: number;
+            readonly last_position_ms: number;
+            readonly play_count: number;
+          }>`
+            SELECT user_id, last_played_at_ms, last_position_ms, play_count
+            FROM listening_history
+            WHERE track_id = ${fromTrackId}
+          `;
+          for (const row of historyRows) {
+            yield* writer`
+              INSERT INTO listening_history (
+                user_id, track_id, last_played_at_ms, last_position_ms, play_count
+              )
+              VALUES (
+                ${row.user_id}, ${toTrackId}, ${row.last_played_at_ms}, ${row.last_position_ms}, ${row.play_count}
+              )
+              ON CONFLICT(user_id, track_id) DO UPDATE SET
+                last_played_at_ms = CASE
+                  WHEN excluded.last_played_at_ms >= listening_history.last_played_at_ms
+                    THEN excluded.last_played_at_ms
+                  ELSE listening_history.last_played_at_ms
+                END,
+                last_position_ms = CASE
+                  WHEN excluded.last_played_at_ms >= listening_history.last_played_at_ms
+                    THEN excluded.last_position_ms
+                  ELSE listening_history.last_position_ms
+                END,
+                play_count = listening_history.play_count + excluded.play_count
+            `;
+          }
+          if (historyRows.length > 0) {
+            yield* writer`DELETE FROM listening_history WHERE track_id = ${fromTrackId}`;
+          }
+
+          // Rewrite user playlists that reference the virtual track, deduplicating in place.
+          const playlistMetaRows = yield* writer<{ readonly key: string; readonly value: string }>`
+            SELECT key, value
+            FROM server_meta
+            WHERE key LIKE 'playlists:%'
+          `;
+          const changedPlaylists: Array<{
+            readonly userId: UserId;
+            readonly playlists: ReadonlyArray<LibraryPlaylist>;
+          }> = [];
+          for (const metaRow of playlistMetaRows) {
+            if (!metaRow.value.includes(fromTrackId)) continue;
+            const parsed = yield* decodePlaylists(metaRow.value);
+            let playlistModified = false;
+            const rewritten: LibraryPlaylist[] = [];
+            for (const playlist of parsed) {
+              if (!playlist.trackIds.includes(fromTrackId)) {
+                rewritten.push(playlist);
+                continue;
+              }
+              playlistModified = true;
+              const nextTrackIds: TrackId[] = [];
+              const seen = new Set<TrackId>();
+              for (const id of playlist.trackIds) {
+                const mapped = id === fromTrackId ? toTrackId : id;
+                if (seen.has(mapped)) continue;
+                seen.add(mapped);
+                nextTrackIds.push(mapped);
+              }
+              rewritten.push({ ...playlist, trackIds: nextTrackIds });
+            }
+            if (!playlistModified) continue;
+            const playlistUserId = UserId.make(metaRow.key.slice("playlists:".length));
+            const encoded = yield* encodePlaylists(rewritten);
+            yield* writer`
+              INSERT INTO server_meta (key, value)
+              VALUES (${metaRow.key}, ${encoded})
+              ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            `;
+            yield* writer`
+              DELETE FROM sync_events
+              WHERE user_id = ${playlistUserId}
+                AND event_tag = 'PlaylistsChanged'
+            `;
+            yield* writer`
+              INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
+              VALUES ('PlaylistsChanged', ${playlistUserId}, ${playlistUserId}, ${encoded}, ${now})
+            `;
+            changedPlaylists.push({ userId: playlistUserId, playlists: rewritten });
+          }
+
+          return {
+            affectedUsers: userRows.map((row) => UserId.make(row.user_id)),
+            updatedPlaylists: changedPlaylists,
+          };
         }),
       );
 
@@ -2773,7 +2926,7 @@ const make = Effect.gen(function* () {
         updatedFavorites.push({ userId, trackIds: ids });
       }
       invalidateStats();
-      return { cursor, updatedFavorites };
+      return { cursor, updatedFavorites, updatedPlaylists };
     },
     storeError("LibraryStore.transferFavoritesAndRemoveTrack"),
   );

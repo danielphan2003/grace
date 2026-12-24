@@ -389,15 +389,165 @@ export function parseTakeout(
   };
 }
 
+function mergeTakeoutWithSnippet(
+  takeout: YoutubeMusicExport,
+  snippet: YoutubeMusicExport,
+): YoutubeMusicExport {
+  const snippetByVideoId = new Map<string, YoutubeMusicTrack>();
+  for (const track of snippet.likedTracks) {
+    if (track.videoId) snippetByVideoId.set(track.videoId, track);
+  }
+  for (const playlist of snippet.playlists) {
+    for (const track of playlist.tracks) {
+      if (track.videoId && !snippetByVideoId.has(track.videoId)) {
+        snippetByVideoId.set(track.videoId, track);
+      }
+    }
+  }
+
+  const takeoutDatesByVideoId = new Map<string, number>();
+  for (const track of takeout.likedTracks) {
+    if (track.videoId && track.addedAtMs !== undefined) {
+      const existing = takeoutDatesByVideoId.get(track.videoId);
+      if (existing === undefined || track.addedAtMs < existing) {
+        takeoutDatesByVideoId.set(track.videoId, track.addedAtMs);
+      }
+    }
+  }
+  const historyEarliestByVideoId = new Map<string, number>();
+  for (const play of takeout.playHistory ?? []) {
+    if (!play.videoId) continue;
+    const existing = historyEarliestByVideoId.get(play.videoId);
+    if (existing === undefined || play.playedAtMs < existing) {
+      historyEarliestByVideoId.set(play.videoId, play.playedAtMs);
+    }
+  }
+
+  const enrichFromSnippet = (track: YoutubeMusicTrack): YoutubeMusicTrack => {
+    const ref = track.videoId ? snippetByVideoId.get(track.videoId) : undefined;
+    const fallbackAddedAt =
+      track.addedAtMs ??
+      (track.videoId ? takeoutDatesByVideoId.get(track.videoId) : undefined) ??
+      (track.videoId ? historyEarliestByVideoId.get(track.videoId) : undefined);
+    if (!ref) {
+      return fallbackAddedAt !== undefined && track.addedAtMs === undefined
+        ? { ...track, addedAtMs: fallbackAddedAt }
+        : track;
+    }
+    const useRefTitle = !track.artists.length || track.title === track.videoId;
+    return {
+      ...track,
+      title: useRefTitle ? ref.title : track.title,
+      artists: track.artists.length ? track.artists : ref.artists,
+      ...(track.album ? { album: track.album } : ref.album ? { album: ref.album } : {}),
+      ...(track.durationMs !== undefined
+        ? { durationMs: track.durationMs }
+        : ref.durationMs !== undefined
+          ? { durationMs: ref.durationMs }
+          : {}),
+      ...(fallbackAddedAt !== undefined ? { addedAtMs: fallbackAddedAt } : {}),
+    };
+  };
+
+  // Start with Snippet liked tracks (full metadata), backfill Takeout addedAtMs, then append any extra Takeout-only likes.
+  const mergedLikes: YoutubeMusicTrack[] = [];
+  const seenLikeKeys = new Set<string>();
+  const likeKey = (t: YoutubeMusicTrack) =>
+    t.videoId ? `v:${t.videoId}` : `m:${normalize(t.artists.join(", "))}\0${normalize(t.title)}`;
+  for (const track of snippet.likedTracks) {
+    const enriched = enrichFromSnippet(track);
+    seenLikeKeys.add(likeKey(enriched));
+    mergedLikes.push({ ...enriched, orderIndex: mergedLikes.length });
+  }
+  for (const track of takeout.likedTracks) {
+    const enriched = enrichFromSnippet(track);
+    const k = likeKey(enriched);
+    if (seenLikeKeys.has(k)) continue;
+    seenLikeKeys.add(k);
+    mergedLikes.push({ ...enriched, orderIndex: mergedLikes.length });
+  }
+
+  // Merge playlists: keep Snippet's complete metadata and enrich with Takeout timestamps/descriptions; append any Takeout-only playlists enriched from Snippet.
+  const takeoutByExternalId = new Map<string, YoutubeMusicExport["playlists"][number]>();
+  const takeoutByName = new Map<string, YoutubeMusicExport["playlists"][number]>();
+  for (const playlist of takeout.playlists) {
+    if (playlist.externalId) takeoutByExternalId.set(playlist.externalId, playlist);
+    const folded = SearchText.foldSearchText(playlist.name);
+    if (!takeoutByName.has(folded)) takeoutByName.set(folded, playlist);
+  }
+  const usedTakeoutPlaylists = new Set<YoutubeMusicExport["playlists"][number]>();
+  const mergedPlaylists: YoutubeMusicExport["playlists"][number][] = [];
+  for (const playlist of snippet.playlists) {
+    const matchTakeout =
+      (playlist.externalId ? takeoutByExternalId.get(playlist.externalId) : undefined) ??
+      takeoutByName.get(SearchText.foldSearchText(playlist.name));
+    const perPlaylistDates = new Map<string, number>();
+    if (matchTakeout) {
+      usedTakeoutPlaylists.add(matchTakeout);
+      for (const t of matchTakeout.tracks) {
+        if (t.videoId && t.addedAtMs !== undefined && !perPlaylistDates.has(t.videoId)) {
+          perPlaylistDates.set(t.videoId, t.addedAtMs);
+        }
+      }
+    }
+    const mergedTracks: YoutubeMusicTrack[] = [];
+    for (const track of playlist.tracks) {
+      const addedAtMs =
+        track.addedAtMs ?? (track.videoId ? perPlaylistDates.get(track.videoId) : undefined);
+      mergedTracks.push({
+        ...track,
+        ...(addedAtMs !== undefined ? { addedAtMs } : {}),
+        orderIndex: mergedTracks.length,
+      });
+    }
+    const description = playlist.description || matchTakeout?.description;
+    const createdAtMs = playlist.createdAtMs ?? matchTakeout?.createdAtMs;
+    mergedPlaylists.push({
+      ...(playlist.externalId ? { externalId: playlist.externalId } : {}),
+      name: playlist.name,
+      ...(description ? { description } : {}),
+      ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+      orderIndex: mergedPlaylists.length,
+      tracks: mergedTracks,
+    });
+  }
+  for (const playlist of takeout.playlists) {
+    if (usedTakeoutPlaylists.has(playlist)) continue;
+    mergedPlaylists.push({
+      ...playlist,
+      orderIndex: mergedPlaylists.length,
+      tracks: playlist.tracks.map(enrichFromSnippet),
+    });
+  }
+
+  return {
+    schemaVersion: 1,
+    source: "ytmusic-takeout",
+    exportedAt: takeout.exportedAt,
+    likedTracks: chronological(mergedLikes, -1),
+    playlists: mergedPlaylists,
+    ...(takeout.playHistory && takeout.playHistory.length > 0
+      ? { playHistory: takeout.playHistory }
+      : {}),
+  };
+}
+
 export const readInput = (input: YoutubeMusicInput, now: number) =>
   Effect.try({
     try: () => {
-      const data: YoutubeMusicExport =
-        "source" in input
-          ? input.source === "ytmusic-takeout-bundle"
-            ? parseTakeout(input.files, now, input.playHistory)
-            : input
-          : parseTakeout(input, now);
+      let data: YoutubeMusicExport;
+      if ("source" in input) {
+        if (input.source === "ytmusic-takeout-bundle") {
+          const parsedTakeout = parseTakeout(input.files, now, input.playHistory);
+          data = input.snippetExport
+            ? mergeTakeoutWithSnippet(parsedTakeout, input.snippetExport)
+            : parsedTakeout;
+        } else {
+          data = input;
+        }
+      } else {
+        data = parseTakeout(input, now);
+      }
       if (!Number.isFinite(Date.parse(data.exportedAt))) throw new InvalidYoutubeMusicExport();
       return data;
     },
@@ -422,36 +572,139 @@ export interface ResolvedYoutubeMusicPlay {
   readonly playedAtMs: number;
 }
 
+export interface MissingOnDemandTrackSpec {
+  readonly trackId: TrackId;
+  readonly videoId: string;
+  readonly title: string;
+  readonly artist: string;
+  readonly artists: readonly string[];
+  readonly album: string;
+  readonly durationMs: number;
+}
+
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/u;
+
+function isImportableMissingTrack(
+  track: YoutubeMusicTrack,
+): track is YoutubeMusicTrack & { readonly videoId: string } {
+  if (!track.videoId || !YOUTUBE_VIDEO_ID_RE.test(track.videoId)) return false;
+  const title = track.title.trim();
+  if (!title || title === track.videoId) return false;
+  return track.artists.some((artist) => artist.trim().length > 0);
+}
+
 const normalize = (text: string) =>
   SearchText.foldSearchText(text)
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
-const key = (artist: string, title: string) => normalize(artist) + "\n" + normalize(title);
+
+const PAREN_NOISE_RE =
+  /[([{][^)\]}]*(?:official|lyric|audio|video|m\/?v|remaster|visualizer|hd|4k|hq|prod\.?|feat\.?|ft\.?|cung voi|with |taylor'?s version|from ["'“”]|ost|single version|album version|explicit|clean|radio edit)[^)\]}]*[)\]}]/giu;
+const FEAT_TAIL_RE = /\s+(?:feat\.?|ft\.?|featuring|cung voi)\s+.*$/iu;
+const ARTIST_SPLIT_RE = /\s*(?:,|&|\/|;|\bfeat\.?\b|\bft\.?\b|\bx\b|\bwith\b|·|、)\s*/iu;
+const PAREN_ALIAS_RE = /\(([^)]+)\)/gu;
+
+function cleanTitle(text: string): string {
+  const folded = SearchText.foldSearchText(text);
+  return normalize(folded.replace(PAREN_NOISE_RE, " ").replace(FEAT_TAIL_RE, " "));
+}
+
+function artistAliases(raw: string | readonly string[]): string[] {
+  const out = new Set<string>();
+  const items: string[] = [];
+  if (typeof raw === "string") {
+    items.push(raw);
+  } else {
+    for (const entry of raw) items.push(entry);
+    if (raw.length > 1) items.push(raw.join(", "));
+  }
+  for (const item of items) {
+    const full = normalize(item);
+    if (full) out.add(full);
+    for (const match of item.matchAll(PAREN_ALIAS_RE)) {
+      const inner = normalize(match[1] ?? "");
+      if (inner) out.add(inner);
+    }
+    const withoutParen = item.replace(/\([^)]*\)/gu, " ");
+    const stripped = normalize(withoutParen);
+    if (stripped) out.add(stripped);
+    for (const part of withoutParen.split(ARTIST_SPLIT_RE)) {
+      const token = normalize(part);
+      if (token) out.add(token);
+    }
+  }
+  return [...out];
+}
+
+const key = (artist: string, title: string) => artist + "\n" + title;
 
 function matcher(catalog: ReadonlyArray<CatalogRow>) {
   const videos = new Map<string, string>();
-  const metadata = new Map<string, CatalogRow[]>();
+  const exactIndex = new Map<string, CatalogRow[]>();
+  const cleanIndex = new Map<string, CatalogRow[]>();
   for (const row of catalog) {
     if (row.file_path.startsWith("youtube://")) videos.set(row.file_path.slice(10), row.id);
-    const k = key(row.artist, row.title);
-    const group = metadata.get(k) ?? [];
-    group.push(row);
-    metadata.set(k, group);
+    const exactTitle = normalize(row.title);
+    const cleanedTitle = cleanTitle(row.title);
+    const aliases = artistAliases(row.artist);
+    for (const alias of aliases) {
+      if (exactTitle) {
+        const k = key(alias, exactTitle);
+        const group = exactIndex.get(k);
+        if (group) group.push(row);
+        else exactIndex.set(k, [row]);
+      }
+      if (cleanedTitle) {
+        const k = key(alias, cleanedTitle);
+        const group = cleanIndex.get(k);
+        if (group) group.push(row);
+        else cleanIndex.set(k, [row]);
+      }
+    }
   }
+
   return (track: YoutubeMusicTrack) => {
     const video = track.videoId && videos.get(track.videoId);
     if (video) return TrackId.make(video);
-    if (!normalize(track.title)) return;
+    const exactTitle = normalize(track.title);
+    if (!exactTitle) return;
+    const aliases = artistAliases(track.artists);
+    if (aliases.length === 0) return;
+
     let best: CatalogRow | undefined;
     let score = Infinity;
-    for (const artist of [track.artists.join(", "), ...track.artists]) {
-      if (!normalize(artist)) continue;
-      for (const row of metadata.get(key(artist, track.title)) ?? []) {
+    const albumNorm = track.album ? normalize(track.album) : "";
+
+    // Pass 1: exact normalized title + any artist alias (proportional 4% tolerance, 5s..10s).
+    for (const alias of aliases) {
+      for (const row of exactIndex.get(key(alias, exactTitle)) ?? []) {
         const diff =
           track.durationMs && row.duration_ms ? Math.abs(track.durationMs - row.duration_ms) : 0;
-        if (diff > 3000) continue;
-        const rank =
-          diff + (track.album && normalize(track.album) !== normalize(row.album) ? 4000 : 0);
+        const maxDiff = row.duration_ms
+          ? Math.min(10_000, Math.max(5_000, Math.round(row.duration_ms * 0.04)))
+          : 5_000;
+        if (diff > maxDiff) continue;
+        const rank = diff + (albumNorm && albumNorm !== normalize(row.album) ? 4_000 : 0);
+        if (rank < score) {
+          best = row;
+          score = rank;
+        }
+      }
+    }
+    if (best) return TrackId.make(best.id);
+
+    // Pass 2: cleaned title (stripping official/remaster/feat suffixes) + tighter 3% tolerance (4s..6s).
+    const cleanedTitle = cleanTitle(track.title);
+    if (!cleanedTitle) return;
+    for (const alias of aliases) {
+      for (const row of cleanIndex.get(key(alias, cleanedTitle)) ?? []) {
+        const diff =
+          track.durationMs && row.duration_ms ? Math.abs(track.durationMs - row.duration_ms) : 0;
+        const maxDiff = row.duration_ms
+          ? Math.min(6_000, Math.max(4_000, Math.round(row.duration_ms * 0.03)))
+          : 4_000;
+        if (diff > maxDiff) continue;
+        const rank = diff + (albumNorm && albumNorm !== normalize(row.album) ? 4_000 : 0) + 1_000;
         if (rank < score) {
           best = row;
           score = rank;
@@ -465,11 +718,59 @@ function matcher(catalog: ReadonlyArray<CatalogRow>) {
 const ordered = <T extends { orderIndex: number }>(items: readonly T[]) =>
   [...items].sort((a, b) => a.orderIndex - b.orderIndex);
 
+export function collectMissingTracksToCreate(
+  data: YoutubeMusicExport,
+  catalog: readonly CatalogRow[],
+  options: YoutubeMusicCommit,
+): MissingOnDemandTrackSpec[] {
+  const match = matcher(catalog);
+  const existingIds = new Set(catalog.map((row) => row.id));
+  const selected = new Set(options.selectedPlaylists);
+  const specs: MissingOnDemandTrackSpec[] = [];
+  const seenVideoIds = new Set<string>();
+
+  const consider = (rows: readonly YoutubeMusicTrack[]) => {
+    for (const track of ordered(rows)) {
+      if (match(track)) continue;
+      if (!isImportableMissingTrack(track)) continue;
+      if (seenVideoIds.has(track.videoId)) continue;
+      const trackId = TrackId.make(`od_yt_${track.videoId}`);
+      if (existingIds.has(trackId)) continue;
+      seenVideoIds.add(track.videoId);
+      const artists = track.artists.map((a) => a.trim()).filter((a) => a.length > 0);
+      specs.push({
+        trackId,
+        videoId: track.videoId,
+        title: track.title.trim(),
+        artist: artists.join(", "),
+        artists,
+        album: track.album?.trim() || "On Demand",
+        durationMs: track.durationMs ?? 0,
+      });
+    }
+  };
+
+  if (options.importLiked) {
+    consider(data.likedTracks);
+  }
+  const keys = new Set<string>();
+  for (const source of ordered(data.playlists)) {
+    const root = source.externalId ?? source.name;
+    let id = root;
+    for (let n = 2; keys.has(id); n++) id = root + "#" + n;
+    keys.add(id);
+    if (!selected.has(id)) continue;
+    consider(source.tracks);
+  }
+  return specs;
+}
+
 export function planImport(
   data: YoutubeMusicExport,
   catalog: readonly CatalogRow[],
   existing: readonly LibraryPlaylist[],
   options?: YoutubeMusicCommit,
+  meta?: { readonly acquisitionAvailable?: boolean; readonly createdTracks?: number },
 ) {
   const match = matcher(catalog);
   const catalogById = new Map(catalog.map((row) => [row.id, row]));
@@ -488,10 +789,12 @@ export function planImport(
   const byName = new Map(playlists.map((p, i) => [SearchText.foldSearchText(p.name), i]));
   const resolve = (rows: readonly YoutubeMusicTrack[]) => {
     const matches = [];
+    let importableMissing = 0;
     for (const track of ordered(rows)) {
       const id = match(track);
       if (id) matches.push({ id, track });
       else {
+        if (isImportableMissingTrack(track)) importableMissing += 1;
         const uk = unmatchedKey(track);
         if (!unmatchedKeys.has(uk)) {
           unmatchedKeys.add(uk);
@@ -499,13 +802,13 @@ export function planImport(
         }
       }
     }
-    return matches;
+    return { matches, importableMissing };
   };
   const liked = options?.importLiked === false ? [] : data.likedTracks;
-  const matched = resolve(liked);
+  const likedResolved = resolve(liked);
   const base = Date.parse(data.exportedAt);
   let previous = Infinity;
-  for (const { id, track } of matched) {
+  for (const { id, track } of likedResolved.matches) {
     if (favorites.has(id)) continue;
     previous = Math.min(previous - 1, track.addedAtMs ?? base - track.orderIndex * 1000);
     favorites.set(id, previous);
@@ -521,7 +824,8 @@ export function planImport(
       name = source.name + " (" + n + ")";
     names.add(SearchText.foldSearchText(name));
     if (selected && !selected.has(id)) continue;
-    const ids = resolve(source.tracks).map((m) => m.id);
+    const resolved = resolve(source.tracks);
+    const ids = resolved.matches.map((m) => m.id);
     let index = byName.get(SearchText.foldSearchText(name));
     const collision = index !== undefined;
     if (options && ids.length) {
@@ -566,6 +870,7 @@ export function planImport(
       collision,
       matched: ids.length,
       unmatched: source.tracks.length - ids.length,
+      ...(resolved.importableMissing > 0 && { importableMissing: resolved.importableMissing }),
     });
   }
 
@@ -619,11 +924,21 @@ export function planImport(
   }
 
   const report: YoutubeMusicReport = {
-    likedTracks: { matched: matched.length, unmatched: liked.length - matched.length },
+    likedTracks: {
+      matched: likedResolved.matches.length,
+      unmatched: liked.length - likedResolved.matches.length,
+      ...(likedResolved.importableMissing > 0 && {
+        importableMissing: likedResolved.importableMissing,
+      }),
+    },
     playlists: sections,
     ...(playHistorySummary && { playHistory: playHistorySummary }),
     unmatchedTracks,
     ...(options?.queueMissingForAcquisition && { acquisitionCandidates: unmatchedTracks }),
+    ...(meta?.acquisitionAvailable !== undefined && {
+      acquisitionAvailable: meta.acquisitionAvailable,
+    }),
+    ...(meta?.createdTracks !== undefined && { createdTracks: meta.createdTracks }),
   };
   return { report, favorites, playlists, plays };
 }

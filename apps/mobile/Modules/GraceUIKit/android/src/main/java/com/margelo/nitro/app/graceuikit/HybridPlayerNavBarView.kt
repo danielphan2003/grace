@@ -85,7 +85,16 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
   private var scrubbing = false
   private var pressCenter = 0f
   private var pressProgress = 0f
-  private var pressAnimation: ValueAnimator? = null
+  private val corner get() = height / 2f + (dpf(16f) - height / 2f) * pressProgress
+  private val press = GraceGlassPress(this, 0.028f) {
+    pressProgress = it
+    invalidateOutline()
+  }
+  private val glass = GraceGlassSurface(this) {
+    val p = GraceUIKitHelpers.activePalette
+    pill(0, width / 2f, height / 2f, width.toFloat(), height.toFloat(), corner,
+      p?.surfaceContainerHigh ?: Color.DKGRAY, if (p?.dark == true) 0.80f else 0.76f)
+  }
   private var tooltipHost: ViewGroup? = null
   private val tooltip = TextView(context).apply {
     setSingleLine()
@@ -106,7 +115,7 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
   private val pillOutline = object : ViewOutlineProvider() {
     override fun getOutline(view: View, outline: Outline) {
       if (view.width <= 0 || view.height <= 0) return
-      outline.setRoundRect(0, 0, view.width, view.height, view.height / 2f)
+      outline.setRoundRect(0, 0, view.width, view.height, corner)
     }
   }
 
@@ -180,8 +189,7 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
     endPress()
     hideTooltip()
     animation?.cancel()
-    pressAnimation?.cancel()
-    pressProgress = 0f
+    press.reset()
     progress = 1f
     super.onDetachedFromWindow()
   }
@@ -247,28 +255,11 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
   override fun onDraw(canvas: Canvas) {
     super.onDraw(canvas)
     val p = GraceUIKitHelpers.activePalette ?: return
-    val w = width.toFloat()
-    val h = height.toFloat()
-    val radius = h / 2f
+    if (!glass.draw(canvas)) drawFallback(canvas, p)
 
-    // Floating M3E translucent pill container + delicate specular glass rim.
-    containerFillPaint.color = GraceUIKitHelpers.withAlpha(
-      p.surfaceContainerHigh,
-      if (p.dark) 0.93f else 0.96f,
-    )
-    canvas.drawRoundRect(0f, 0f, w, h, radius, radius, containerFillPaint)
-
-    val stroke = dpf(1f)
-    containerStrokePaint.strokeWidth = stroke
-    containerStrokePaint.color = GraceUIKitHelpers.withAlpha(
-      if (p.dark) Color.WHITE else p.onSurface,
-      if (p.dark) 0.14f else 0.10f,
-    )
-    val inset = stroke / 2f
-    canvas.drawRoundRect(inset, inset, w - inset, h - inset, radius - inset, radius - inset, containerStrokePaint)
-
-    val y = h / 2f
+    val y = height / 2f
     val activeIndicatorColor = p.secondaryContainer
+
     // Smoothly glide the active capsule when switching directly between two active tabs.
     if (outgoing in items.indices && selected in items.indices && outgoing != selected) {
       val glideX = center(outgoing) + (center(selected) - center(outgoing)) * progress
@@ -300,6 +291,27 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
     }
   }
 
+  private fun drawFallback(canvas: Canvas, p: ActivePalette) {
+    val w = width.toFloat()
+    val h = height.toFloat()
+    val radius = corner
+    // Floating M3E translucent pill container + delicate specular glass rim.
+    containerFillPaint.color = GraceUIKitHelpers.withAlpha(
+      p.surfaceContainerHigh,
+      if (p.dark) 0.93f else 0.96f,
+    )
+    canvas.drawRoundRect(0f, 0f, w, h, radius, radius, containerFillPaint)
+
+    val stroke = dpf(1f)
+    containerStrokePaint.strokeWidth = stroke
+    containerStrokePaint.color = GraceUIKitHelpers.withAlpha(
+      if (p.dark) Color.WHITE else p.onSurface,
+      if (p.dark) 0.14f else 0.10f,
+    )
+    val inset = stroke / 2f
+    canvas.drawRoundRect(inset, inset, w - inset, h - inset, radius - inset, radius - inset, containerStrokePaint)
+  }
+
   private fun select(index: Int) {
     if (index == selected) {
       performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -320,8 +332,7 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
         downX = event.x
         hovered = indexAt(downX)
         pressCenter = center(hovered)
-        animatePress(1f)
-        animate().scaleX(0.97f).scaleY(0.97f).setDuration(130L).setInterpolator(easing).start()
+        press.setPressed(true)
         parent?.requestDisallowInterceptTouchEvent(true)
         postDelayed(showOnHold, ViewConfiguration.getLongPressTimeout().toLong())
         invalidate()
@@ -346,7 +357,7 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
       MotionEvent.ACTION_UP -> {
         val target = hovered
         if (tooltipHost != null) postDelayed(hideLabel, if (scrubbing) 250L else 900L)
-        endPress()
+        endPress(cancelled = false)
         getChildAt(target)?.performClick()
       }
       MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
@@ -357,25 +368,11 @@ private class PlayerNavBar(context: Context) : FrameLayout(context), ThemeRefres
     return true
   }
 
-  private fun animatePress(target: Float) {
-    pressAnimation?.cancel()
-    pressAnimation = ValueAnimator.ofFloat(pressProgress, target).apply {
-      duration = 150L
-      interpolator = easing
-      addUpdateListener {
-        pressProgress = it.animatedValue as Float
-        invalidate()
-      }
-      start()
-    }
-  }
-
-  private fun endPress() {
+  private fun endPress(cancelled: Boolean = true) {
     removeCallbacks(showOnHold)
     if (hovered >= 0) {
       parent?.requestDisallowInterceptTouchEvent(false)
-      animatePress(0f)
-      animate().scaleX(1f).scaleY(1f).setDuration(170L).setInterpolator(easing).start()
+      press.setPressed(false, cancelled)
     }
     hovered = -1
     scrubbing = false

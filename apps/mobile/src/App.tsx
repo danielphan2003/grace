@@ -35,6 +35,7 @@ import {
   useGraceState,
   useLocalModeDismissed,
 } from "./state/graceStore.ts";
+import { GraceGlassScope } from "./ui/GraceGlass.ts";
 import { type NativeViewHandle } from "./ui/Motion.ts";
 import { ThemeProvider, useTheme, useWindowSize } from "./ui/theme.ts";
 
@@ -73,7 +74,11 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
   const refetchMetadataDetent = sheetDetentFor(640, windowSize.height, 0.9);
 
   return (
-    <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
+    <GraceGlassScope
+      includeParent={false}
+      layout={{ flex: 1 }}
+      style={{ background: theme.screen }}
+    >
       <View ref={navHostRef} layout={{ flex: 1 }}>
         <NavigationContainer
           ref={navRef}
@@ -292,7 +297,7 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
           navigateTo("RefetchMetadata", { trackId });
         }}
       />
-    </View>
+    </GraceGlassScope>
   );
 });
 

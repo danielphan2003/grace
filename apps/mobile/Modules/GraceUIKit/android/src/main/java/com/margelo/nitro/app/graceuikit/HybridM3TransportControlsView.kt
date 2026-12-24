@@ -185,6 +185,7 @@ private class ExpressiveTransportGroup(context: Context) : ViewGroup(context) {
   private val playButton: ExpressiveControlButton
   private val nextButton: ExpressiveControlButton
 
+  private val glass = GraceGlassSurface(this) { configureGlass(this) }
   private var attached = false
   private var windowVisible = true
   private var frameScheduled = false
@@ -391,6 +392,33 @@ private class ExpressiveTransportGroup(context: Context) : ViewGroup(context) {
     playButton.scaleY = playScaleSpring.value
     nextButton.scaleX = nextScaleSpring.value
     nextButton.scaleY = nextScaleSpring.value
+    invalidate()
+  }
+
+  private fun configureGlass(geometry: GlassGeometry) {
+    val dark = GraceUIKitHelpers.activePalette?.dark ?: GraceUIKitHelpers.resolvedDark()
+    val side = if (dark) 0.83f else 0.78f
+    prevButton.addLens(geometry, 0, secondaryContainer, side)
+    playButton.addLens(geometry, 1, primaryColor, 0.86f, merge(prevButton, playButton))
+    nextButton.addLens(geometry, 2, secondaryContainer, side, merge(playButton, nextButton))
+  }
+
+  // The width springs already displace neighboring buttons. Bridge just the
+  // pressed pair. A smooth union spans a gap when its radius exceeds twice the gap.
+  private fun merge(a: View, b: View): Float {
+    if (!a.isEnabled || !b.isEnabled) return 0f
+    val amount = ((1f - min(a.scaleX, b.scaleX)) / 0.025f).coerceIn(0f, 1f)
+    val gap = b.left - a.right + (a.width * (1f - a.scaleX) + b.width * (1f - b.scaleX)) / 2f
+    return (2f * gap + dp(5f)) * amount
+  }
+
+  override fun dispatchDraw(canvas: Canvas) {
+    if (!glass.draw(canvas)) {
+      prevButton.drawContainer(canvas)
+      playButton.drawContainer(canvas)
+      nextButton.drawContainer(canvas)
+    }
+    super.dispatchDraw(canvas)
   }
 
   private fun layoutButtons(w: Int, h: Int) {
@@ -543,7 +571,7 @@ private class ExpressiveControlButton(
     shape = GradientDrawable.RECTANGLE
     setColor(Color.WHITE)
   }
-  private val rippleDrawable = RippleDrawable(ColorStateList.valueOf(Color.TRANSPARENT), bgShape, maskShape)
+  private val rippleDrawable = RippleDrawable(ColorStateList.valueOf(Color.TRANSPARENT), null, maskShape)
 
   private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
     typeface = GraceUIKitHelpers.iconTypeface(context)
@@ -570,6 +598,21 @@ private class ExpressiveControlButton(
     isClickable = true
     isFocusable = true
     background = rippleDrawable
+  }
+
+  fun addLens(geometry: GlassGeometry, index: Int, color: Int, strength: Float, merge: Float = 0f) {
+    geometry.pill(
+      index, left + width / 2f, top + height / 2f, width * scaleX, height * scaleY,
+      lastCornerPx * scaleX, color, if (isEnabled) strength else 0.38f, merge,
+    )
+  }
+
+  fun drawContainer(canvas: Canvas) {
+    val save = canvas.save()
+    canvas.translate(left.toFloat(), top.toFloat())
+    canvas.concat(matrix)
+    bgShape.draw(canvas)
+    canvas.restoreToCount(save)
   }
 
   fun setTonalStroke(onSecondaryContainer: Int, isDark: Boolean) {
@@ -618,6 +661,7 @@ private class ExpressiveControlButton(
 
   override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
     super.onSizeChanged(w, h, oldw, oldh)
+    bgShape.setBounds(0, 0, w, h)
     if (w > 0 && h > 0 && lastCornerPx > 0f) {
       val clamped = lastCornerPx.coerceAtMost(min(w, h) / 2f)
       bgShape.cornerRadius = clamped

@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isOnDemandTrackId, LOCAL_ENVIRONMENT_ID } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
+import type { GraceGlassPillView, GraceGlassScopeView } from "app-graceuikit";
 import {
   GestureRecognizerState,
   Image,
@@ -23,6 +24,7 @@ import {
 } from "../../state/graceStore.ts";
 import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { FavoriteHeartButton } from "../../ui/FavoriteHeartButton.tsx";
+import { GraceGlassScope, GraceGlassPill } from "../../ui/GraceGlass.ts";
 import { GraceListHost } from "../../ui/GraceListHost.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
@@ -249,7 +251,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     displayedArtworkStyle === "immersive" && tab === "cover" && !geom.isUltraShort;
 
   const overlayRootRef = useRef<NativeViewHandle | null>(null);
-  const playerCardRef = useRef<NativeViewHandle | null>(null);
+  const playerCardRef = useRef<GraceGlassScopeView | null>(null);
   const expandedBgRef = useRef<NativeViewHandle | null>(null);
   const coverBlurredBgRef = useRef<NativeViewHandle | null>(null);
   const immersiveGroupRef = useRef<NativeViewHandle | null>(null);
@@ -261,11 +263,11 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const immersivePrevSlotRef = useRef<NativeViewHandle | null>(null);
   const immersiveCurrentSlotRef = useRef<NativeViewHandle | null>(null);
   const immersiveNextSlotRef = useRef<NativeViewHandle | null>(null);
-  const expandedChromeRef = useRef<NativeViewHandle | null>(null);
+  const expandedChromeRef = useRef<GraceGlassScopeView | null>(null);
   const coverLayerRef = useRef<NativeViewHandle | null>(null);
   const subSurfaceRef = useRef<NativeViewHandle | null>(null);
   const subHeaderThumbRef = useRef<NativeViewHandle | null>(null);
-  const miniPillRef = useRef<NativeViewHandle | null>(null);
+  const miniPillRef = useRef<GraceGlassPillView | null>(null);
   const miniThumbRef = useRef<NativeViewHandle | null>(null);
   const heroArtRef = useRef<NativeViewHandle | null>(null);
   const heroArtImageRef = useRef<NativeViewHandle | null>(null);
@@ -1008,7 +1010,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       const mini = miniPillRef.current;
       if (mini) {
         mini.setTranslation(0, -g.miniTop * p, 0);
-        mini.setScale(1, 1, 1);
         mini.opacity = frame.miniAlpha;
       }
       if (p > 0.001) {
@@ -2212,7 +2213,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   const coverBody = (
     <>
-      <View
+      <GraceGlassScope
+        includeParent
         gestureRecognizers={expanded && tab === "cover" ? coverPanRecognizers : undefined}
         layout={{
           width: geom.winW,
@@ -2338,17 +2340,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               alignItems: "center",
             }}
           >
-            <View
+            <GraceGlassPill
+              seekFeedback
               layout={{
                 flexDirection: "row",
                 alignItems: "center",
                 paddingHorizontal: 14,
                 paddingVertical: 8,
                 gap: 6,
-              }}
-              style={{
-                background: colorWithAlpha("#000000", 0.72),
-                cornerRadius: 20,
               }}
             >
               <MaterialIcon
@@ -2359,10 +2358,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               <Text fontSize={14} fontWeight="bold" color="#FFFFFF">
                 {`${formatClock(tapSeekFeedback.targetMs)} (${tapSeekFeedback.deltaSec > 0 ? "+" : ""}${tapSeekFeedback.deltaSec}s)`}
               </Text>
-            </View>
+            </GraceGlassPill>
           </View>
         ) : null}
-      </View>
+      </GraceGlassScope>
 
       <View
         layout={{
@@ -2684,7 +2683,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
     >
       {/* Unified Now Playing surface */}
-      <View
+      <GraceGlassScope
+        includeParent={false}
         ref={playerCardRef}
         isUserInteractionEnabled={expanded}
         layout={{
@@ -3012,7 +3012,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         </View>
 
         {/* Layer 2: Expanded Now Playing chrome (permanently mounted Cover + animated glassy Queue/Lyrics + persistent bottom PlayerNavBar) */}
-        <View
+        <GraceGlassScope
+          includeParent
           ref={expandedChromeRef}
           isUserInteractionEnabled={expanded}
           gestureRecognizers={
@@ -3191,8 +3192,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               height: PLAYER_NAV_BAR_HEIGHT,
             }}
           />
-        </View>
-      </View>
+        </GraceGlassScope>
+      </GraceGlassScope>
 
       {/* Layer 3a: Side-by-side prev/next mini player peek cards (zero overlap with active pill) */}
       <View
@@ -3314,7 +3315,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       </View>
 
       {/* Layer 3b: Floating glass Mini Player pill (slides as one cohesive card) */}
-      <View
+      <GraceGlassPill
+        seekFeedback={false}
         ref={miniPillRef}
         isUserInteractionEnabled={!expanded && !props.miniHidden}
         gestureRecognizers={!expanded && !props.miniHidden ? miniPanRecognizers : undefined}
@@ -3326,11 +3328,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           height: MINI_HEIGHT,
           overflow: "hidden",
           borderWidth: 1,
-        }}
-        style={{
-          background: colorWithAlpha(theme.secondaryContainer, theme.dark ? 0.94 : 0.96),
-          cornerRadius: 22,
-          borderColor: colorWithAlpha("#FFFFFF", theme.dark ? 0.22 : 0.72),
         }}
       >
         <MiniProgressOverlay
@@ -3384,7 +3381,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
               >
                 {track.title}
               </Text>
-              <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+              <Text fontSize={13} color={theme.onSecondaryContainer} numberOfLines={1}>
                 {track.artist}
               </Text>
             </View>
@@ -3416,7 +3413,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             )}
           </View>
         </View>
-      </View>
+      </GraceGlassPill>
 
       {/* Layer 4: Shared-element Hero Artwork flight layer (Mini <-> Expanded and Cover <-> Queue/Lyrics) */}
       <View

@@ -1,4 +1,6 @@
 export { ContextMenuView } from "./ContextMenuView.nitro";
+export { GraceGlassPillView } from "./GraceGlassPillView.nitro";
+export { GraceGlassScopeView } from "./GraceGlassScopeView.nitro";
 export { GraceListHostView } from "./GraceListHostView.nitro";
 export { GraceUIKit, type GraceMenuItem } from "./GraceUIKit.nitro";
 export { KeyboardInsetView } from "./KeyboardInsetView.nitro";

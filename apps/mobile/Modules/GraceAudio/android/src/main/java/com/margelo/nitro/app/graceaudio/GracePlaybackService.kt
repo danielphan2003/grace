@@ -70,7 +70,7 @@ class GracePlaybackService : MediaSessionService() {
     super.onCreate()
     RelayE2eeRegistry.ensureLoaded(applicationContext)
     GraceAudioController.initContext(applicationContext)
-    val player = GraceAudioController.ensurePlayer(applicationContext)
+    val sessionPlayer = GraceAudioController.ensureSessionPlayer(applicationContext)
     val notifIcon = resources.getIdentifier("ic_notification", "drawable", packageName)
     if (notifIcon != 0) {
       val provider = DefaultMediaNotificationProvider.Builder(this).build().apply {
@@ -86,7 +86,7 @@ class GracePlaybackService : MediaSessionService() {
       .build()
 
     val favoriteCommand = SessionCommand(ACTION_TOGGLE_FAVORITE, Bundle.EMPTY)
-    val builder = MediaSession.Builder(this, player)
+    val builder = MediaSession.Builder(this, sessionPlayer)
       .setBitmapLoader(bitmapLoader)
       .setCallback(object : MediaSession.Callback {
         override fun onConnect(
@@ -184,6 +184,13 @@ object GraceAudioController {
   private const val POSITION_TICK_MS = 1_000L
   private const val MAX_CONSECUTIVE_ERROR_SKIPS = 5
   private const val PREWARM_BYTES = 256L * 1024L
+  private const val VOLUME_KEY_JS_FALLBACK_DELAY_MS = 180L
+  private const val VOLUME_KEY_DEDUP_WINDOW_MS = 3_000L
+
+  private data class VolumeKeyFallbackDedup(
+    val command: String,
+    val expiresAtUptimeMs: Long,
+  )
 
   private val mainHandler = Handler(Looper.getMainLooper())
   private val cacheIoExecutor = Executors.newSingleThreadExecutor()
@@ -195,8 +202,12 @@ object GraceAudioController {
   @Volatile private var activePrewarmCancel: AtomicBoolean? = null
   @Volatile private var appContext: Context? = null
   private var player: ExoPlayer? = null
+  private var sessionPlayer: ScreenOffVolumeForwardingPlayer? = null
   private var streamCache: SimpleCache? = null
   private var activeSession: MediaSession? = null
+  private var transportCommandSeq: Long = 0L
+  private var pendingVolumeKeyDedup: VolumeKeyFallbackDedup? = null
+  private var volumeKeyFallbackRunnable: Runnable? = null
   private var lastOffloadAllowed: Boolean? = null
   private var offloadDisabledTrackId: String? = null
   private var offloadedPlayback: Boolean = false
@@ -236,14 +247,65 @@ object GraceAudioController {
     onSkipPrevious = { dispatchVolumeKeySkip("volumePrevious") },
   )
 
+  private fun isVolumeSkipPlaybackActive(p: Player): Boolean =
+    p.isPlaying || (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING)
+
+  private fun updateVolumeSkipPlaybackState(p: Player) {
+    volumeSkipDetector.setPlaybackActive(requireAppContext(), isVolumeSkipPlaybackActive(p))
+  }
+
+  private fun consumeVolumeKeyDedup(command: String): Boolean {
+    val dedup = pendingVolumeKeyDedup ?: return false
+    val now = SystemClock.uptimeMillis()
+    if (now > dedup.expiresAtUptimeMs) {
+      pendingVolumeKeyDedup = null
+      return false
+    }
+    if (dedup.command != command) return false
+    pendingVolumeKeyDedup = null
+    return true
+  }
+
   private fun dispatchVolumeKeySkip(command: String) {
+    volumeKeyFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+    volumeKeyFallbackRunnable = null
     val listener = remoteCommandListener
-    if (listener != null) {
-      listener.callAndForget(command)
-    } else if (command == "volumeNext") {
-      next()
+    if (listener == null) {
+      executeNativeVolumeKeySkip(command)
+      return
+    }
+    val startSeq = transportCommandSeq
+    listener.callAndForget(command)
+    val fallback = Runnable {
+      volumeKeyFallbackRunnable = null
+      if (transportCommandSeq != startSeq) return@Runnable
+      pendingVolumeKeyDedup = VolumeKeyFallbackDedup(
+        command = command,
+        expiresAtUptimeMs = SystemClock.uptimeMillis() + VOLUME_KEY_DEDUP_WINDOW_MS,
+      )
+      executeNativeVolumeKeySkip(command)
+    }
+    volumeKeyFallbackRunnable = fallback
+    mainHandler.postDelayed(fallback, VOLUME_KEY_JS_FALLBACK_DELAY_MS)
+  }
+
+  private fun executeNativeVolumeKeySkip(command: String) {
+    val ctx = requireAppContext() ?: return
+    val p = ensurePlayer(ctx)
+    if (!ensurePlayerMediaItems(p)) return
+    if (command == "volumeNext") {
+      skipNextOnPlayer(p)
     } else {
-      previous()
+      if (p.currentPosition > 3_000L) {
+        cancelAutoRetry()
+        p.seekTo(0L)
+        if (p.playbackState == Player.STATE_IDLE && p.mediaItemCount > 0) {
+          p.prepare()
+        }
+        publishState()
+      } else {
+        skipPreviousOnPlayer(p)
+      }
     }
   }
 
@@ -300,12 +362,14 @@ object GraceAudioController {
   internal fun attachSession(context: Context, session: MediaSession) {
     appContext = context.applicationContext
     activeSession = session
+    volumeSkipDetector.sync(appContext)
     refreshNotificationLayout()
   }
 
   internal fun detachSession(session: MediaSession?) {
     if (activeSession === session) {
       activeSession = null
+      volumeSkipDetector.sync(requireAppContext())
     }
   }
 
@@ -313,7 +377,11 @@ object GraceAudioController {
     mainHandler.post {
       val p = player ?: return@post
       if (!p.isPlaying && activeSession == null) {
+        volumeKeyFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        volumeKeyFallbackRunnable = null
+        pendingVolumeKeyDedup = null
         volumeSkipDetector.release()
+        sessionPlayer = null
         cancelAutoRetry()
         cancelStallWatchdog()
         mainHandler.removeCallbacks(positionTicker)
@@ -668,7 +736,7 @@ object GraceAudioController {
 
     created.addListener(object : Player.Listener {
       override fun onIsPlayingChanged(isPlaying: Boolean) {
-        volumeSkipDetector.setPlaying(requireAppContext(), isPlaying)
+        updateVolumeSkipPlaybackState(created)
         mainHandler.removeCallbacks(positionTicker)
         if (isPlaying) {
           cancelAutoRetry()
@@ -682,7 +750,12 @@ object GraceAudioController {
         publishState()
       }
 
+      override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+        updateVolumeSkipPlaybackState(created)
+      }
+
       override fun onPlaybackStateChanged(playbackState: Int) {
+        updateVolumeSkipPlaybackState(created)
         when (playbackState) {
           Player.STATE_READY -> {
             cancelAutoRetry()
@@ -815,7 +888,28 @@ object GraceAudioController {
       }
     })
     player = created
+    ensureSessionPlayer(ctx)
     return created
+  }
+
+  fun ensureSessionPlayer(context: Context): Player {
+    val ctx = context.applicationContext
+    appContext = ctx
+    val exo = ensurePlayer(ctx)
+    sessionPlayer?.let { return it }
+    val wrapper = ScreenOffVolumeForwardingPlayer(
+      player = exo,
+      onRemoteVolumeAdjust = { direction ->
+        volumeSkipDetector.onRemoteVolumeAdjust(requireAppContext(), direction)
+      },
+      onRemoteMuteChange = { muted ->
+        volumeSkipDetector.onRemoteMuteChange(requireAppContext(), muted)
+      },
+    )
+    sessionPlayer = wrapper
+    volumeSkipDetector.attachPlayer(ctx, wrapper)
+    updateVolumeSkipPlaybackState(exo)
+    return wrapper
   }
 
   private fun ensureServiceStarted(preferForeground: Boolean) {
@@ -887,6 +981,8 @@ object GraceAudioController {
     autoPlay: Boolean,
   ) {
     mainHandler.post {
+      transportCommandSeq += 1L
+      pendingVolumeKeyDedup = null
       val ctx = requireAppContext() ?: return@post
       mainHandler.removeCallbacks(positionTicker)
       cancelAutoRetry()
@@ -985,10 +1081,21 @@ object GraceAudioController {
 
   fun seekToIndex(index: Int, positionMs: Long, autoPlay: Boolean) {
     mainHandler.post {
+      transportCommandSeq += 1L
       val ctx = requireAppContext() ?: return@post
       val p = ensurePlayer(ctx)
       if (!ensurePlayerMediaItems(p)) return@post
       if (index !in 0 until p.mediaItemCount) return@post
+      if (
+        positionMs <= 0L &&
+        p.currentMediaItemIndex == index &&
+        ((index == 0 && consumeVolumeKeyDedup("volumeNext")) ||
+          (index == p.mediaItemCount - 1 && consumeVolumeKeyDedup("volumePrevious")))
+      ) {
+        publishState()
+        return@post
+      }
+      pendingVolumeKeyDedup = null
       cancelAutoRetry()
       cancelStallWatchdog()
       stallRecoveryCount = 0
@@ -1052,6 +1159,11 @@ object GraceAudioController {
 
   fun seek(positionMs: Long) {
     mainHandler.post {
+      transportCommandSeq += 1L
+      if (positionMs <= 0L && consumeVolumeKeyDedup("volumePrevious")) {
+        publishState()
+        return@post
+      }
       val p = player ?: return@post
       cancelAutoRetry()
       p.seekTo(positionMs.coerceAtLeast(0L))
@@ -1062,64 +1174,23 @@ object GraceAudioController {
     }
   }
 
-  fun next() {
-    mainHandler.post {
-      val ctx = requireAppContext() ?: return@post
-      val p = ensurePlayer(ctx)
-      if (!ensurePlayerMediaItems(p)) return@post
-      val hadError =
-        hadPlaybackError ||
-        retryPendingPlay ||
-        retryRunnable != null ||
-        retryNetworkCallback != null ||
-        lastError.isNotEmpty() ||
-        p.playbackState == Player.STATE_IDLE ||
-        p.playerError != null
-      cancelAutoRetry()
-      cancelStallWatchdog()
-      stallRecoveryCount = 0
-      consecutiveErrorSkips = 0
-      hadPlaybackError = false
-      lastError = ""
-      if (p.hasNextMediaItem()) {
-        p.seekToNextMediaItem()
-        if (p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED) {
-          p.prepare()
-        }
-        if (hadError || p.playWhenReady) {
-          ensureServiceStarted(true)
-          p.playWhenReady = true
-          p.play()
-        }
-      }
-      publishState()
-    }
-  }
-
-  fun previous() {
-    mainHandler.post {
-      val ctx = requireAppContext() ?: return@post
-      val p = ensurePlayer(ctx)
-      if (!ensurePlayerMediaItems(p)) return@post
-      val hadError =
-        hadPlaybackError ||
-        retryPendingPlay ||
-        retryRunnable != null ||
-        retryNetworkCallback != null ||
-        lastError.isNotEmpty() ||
-        p.playbackState == Player.STATE_IDLE ||
-        p.playerError != null
-      cancelAutoRetry()
-      cancelStallWatchdog()
-      stallRecoveryCount = 0
-      consecutiveErrorSkips = 0
-      hadPlaybackError = false
-      lastError = ""
-      if (p.hasPreviousMediaItem()) {
-        p.seekToPreviousMediaItem()
-      } else {
-        p.seekTo(0L)
-      }
+  private fun skipNextOnPlayer(p: ExoPlayer) {
+    val hadError =
+      hadPlaybackError ||
+      retryPendingPlay ||
+      retryRunnable != null ||
+      retryNetworkCallback != null ||
+      lastError.isNotEmpty() ||
+      p.playbackState == Player.STATE_IDLE ||
+      p.playerError != null
+    cancelAutoRetry()
+    cancelStallWatchdog()
+    stallRecoveryCount = 0
+    consecutiveErrorSkips = 0
+    hadPlaybackError = false
+    lastError = ""
+    if (p.hasNextMediaItem()) {
+      p.seekToNextMediaItem()
       if (p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED) {
         p.prepare()
       }
@@ -1128,7 +1199,66 @@ object GraceAudioController {
         p.playWhenReady = true
         p.play()
       }
-      publishState()
+    }
+    publishState()
+  }
+
+  private fun skipPreviousOnPlayer(p: ExoPlayer) {
+    val hadError =
+      hadPlaybackError ||
+      retryPendingPlay ||
+      retryRunnable != null ||
+      retryNetworkCallback != null ||
+      lastError.isNotEmpty() ||
+      p.playbackState == Player.STATE_IDLE ||
+      p.playerError != null
+    cancelAutoRetry()
+    cancelStallWatchdog()
+    stallRecoveryCount = 0
+    consecutiveErrorSkips = 0
+    hadPlaybackError = false
+    lastError = ""
+    if (p.hasPreviousMediaItem()) {
+      p.seekToPreviousMediaItem()
+    } else {
+      p.seekTo(0L)
+    }
+    if (p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED) {
+      p.prepare()
+    }
+    if (hadError || p.playWhenReady) {
+      ensureServiceStarted(true)
+      p.playWhenReady = true
+      p.play()
+    }
+    publishState()
+  }
+
+  fun next() {
+    mainHandler.post {
+      transportCommandSeq += 1L
+      if (consumeVolumeKeyDedup("volumeNext")) {
+        publishState()
+        return@post
+      }
+      val ctx = requireAppContext() ?: return@post
+      val p = ensurePlayer(ctx)
+      if (!ensurePlayerMediaItems(p)) return@post
+      skipNextOnPlayer(p)
+    }
+  }
+
+  fun previous() {
+    mainHandler.post {
+      transportCommandSeq += 1L
+      if (consumeVolumeKeyDedup("volumePrevious")) {
+        publishState()
+        return@post
+      }
+      val ctx = requireAppContext() ?: return@post
+      val p = ensurePlayer(ctx)
+      if (!ensurePlayerMediaItems(p)) return@post
+      skipPreviousOnPlayer(p)
     }
   }
 

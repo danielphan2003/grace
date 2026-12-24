@@ -60,4 +60,5 @@ dependencies {
   val runtime = project(":runtime")
   implementation(runtime)
   implementation("androidx.core:core-ktx:1.17.0")
+  testImplementation("junit:junit:4.13.2")
 }

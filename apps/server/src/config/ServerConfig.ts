@@ -73,7 +73,7 @@ const make = Effect.gen(function* () {
   const musicDir = yield* Config.String("GRACE_MUSIC_DIR").pipe(Config.withDefault("./music"));
   const configuredWebDistDir = yield* Config.String("GRACE_WEB_DIST_DIR").pipe(Config.option);
   const webDistDir = Option.orElse(configuredWebDistDir, () => resolveBundledWebDistDir());
-  const version = yield* Config.String("GRACE_VERSION").pipe(Config.withDefault("0.1.0"));
+  const version = yield* Config.String("GRACE_VERSION").pipe(Config.withDefault("0.2.0"));
   const trustProxyAuth = yield* Config.Boolean("GRACE_TRUST_PROXY_AUTH").pipe(
     Config.withDefault(false),
   );

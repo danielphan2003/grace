@@ -2,7 +2,7 @@
 # Install a prebuilt Grace CLI + PWA release tarball from GitHub Releases.
 #
 #   curl -fsSL https://raw.githubusercontent.com/danielphan2003/grace/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/danielphan2003/grace/main/install.sh | sh -s -- --version v0.1.0
+#   curl -fsSL https://raw.githubusercontent.com/danielphan2003/grace/main/install.sh | sh -s -- --version v0.2.0
 set -eu
 
 REPO="${GRACE_REPO:-danielphan2003/grace}"

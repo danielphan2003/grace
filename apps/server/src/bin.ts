@@ -490,7 +490,7 @@ function runMainCli(): void {
   if (cliCommand._tag === "Help") {
     process.stdout.write(`${Cli.CLI_USAGE}\n`);
   } else if (cliCommand._tag === "Version") {
-    process.stdout.write(`grace ${process.env.GRACE_VERSION ?? "0.1.0"}\n`);
+    process.stdout.write(`grace ${process.env.GRACE_VERSION ?? "0.2.0"}\n`);
   } else if (cliCommand._tag === "Serve") {
     if (shouldUseEnvServe(cliCommand)) {
       Layer.launch(makeServeAppLayer(serveEnvConfigLayer)).pipe(

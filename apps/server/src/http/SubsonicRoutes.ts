@@ -18,7 +18,7 @@ import * as Routes from "./Routes.ts";
 
 const SUBSONIC_VERSION = "1.16.1";
 const SERVER_NAME = "grace";
-const SERVER_VERSION = "0.1.0";
+const SERVER_VERSION = "0.2.0";
 const COVER_CACHE_CONTROL = "private, max-age=31536000, immutable";
 const COVER_FALLBACK_CACHE_CONTROL = "private, max-age=60";
 const SUBSONIC_RESPONSE_CACHE_CONTROL = "private, no-cache";

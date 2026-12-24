@@ -143,7 +143,7 @@ docker login dcr.c-137.me -u <push-user> --password-stdin < /path/to/password-fi
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   -t dcr.c-137.me/grace:latest \
-  -t dcr.c-137.me/grace:v0.1.0 \
+  -t dcr.c-137.me/grace:v0.2.0 \
   --push .
 
 # Single-arch Docker / Podman:

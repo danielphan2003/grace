@@ -989,4 +989,135 @@ describe("Playback ML Suite (Skip, Shuffle, Suggest) and Federated Learning", ()
     );
     expect(atMorning[0]?.tag).not.toBe("Before you wind down");
   });
+
+  it("never auto-skips tracks with only imported history priors, zero local skips, or a single fatigue skip", () => {
+    const dayMs = 86_400_000;
+    const nowMs = Date.UTC(2026, 11, 24, 10, 0, 0);
+    const takeoutTrack = {
+      id: "trk_takeout_only" as TrackId,
+      title: "Old Takeout Song",
+      artist: "Takeout Artist",
+      album: "Takeout Album",
+      durationMs: 210_000,
+    };
+    const otherBadTrack = {
+      id: "trk_local_bad" as TrackId,
+      title: "Local Bad Song",
+      artist: "Bad Artist",
+      album: "Bad Album",
+      durationMs: 210_000,
+    };
+
+    // Hydrate a large YouTube Takeout history (50,000 plays) so daypartStats & trackStats have
+    // huge priorPlays, then simulate a burst of skips on OTHER tracks in the same session.
+    const suite = fitPlaybackMlSuite([], {
+      historyPriors: {
+        totalPlays: 50_000,
+        earliestPlayAtMs: nowMs - 700 * dayMs,
+        latestPlayAtMs: nowMs - 2 * dayMs,
+        daypartPlays: [5_000, 1_000, 8_000, 8_000, 8_000, 8_000, 8_000, 4_000],
+        dayOfWeekPlays: [7_000, 7_000, 7_000, 7_000, 7_000, 7_000, 8_000],
+        quarterPlays: [12_500, 12_500, 12_500, 12_500],
+        tracks: [
+          {
+            trackId: takeoutTrack.id,
+            plays: 25,
+            firstPlayedAtMs: nowMs - 500 * dayMs,
+            lastPlayedAtMs: nowMs - 120 * dayMs,
+            daypartPlays: [0, 0, 5, 5, 5, 5, 5, 0],
+          },
+        ],
+        artists: [{ artist: takeoutTrack.artist, plays: 100, lastPlayedAtMs: nowMs - 120 * dayMs }],
+      },
+    });
+
+    for (let i = 0; i < 15; i += 1) {
+      observePlaybackTelemetry(
+        suite,
+        makeEvent({
+          eventId: `burst_skip_${i}`,
+          trackId: otherBadTrack.id,
+          title: otherBadTrack.title,
+          artist: otherBadTrack.artist,
+          album: otherBadTrack.album,
+          endedAtMs: nowMs - 600_000 + i * 20_000,
+          endedPositionMs: 10_000,
+          completionRatio: 0.05,
+          outcome: "skipped",
+          skipSource: "in_app",
+          playTrigger: "auto_shuffle",
+          platform: "mobile",
+          tzOffsetMin: 0,
+        }),
+      );
+    }
+
+    const enabled = {
+      ...DEFAULT_PLAYBACK_ML_SETTINGS,
+      autoSkipHighRisk: true,
+      autoSkipThreshold: 0.7,
+    };
+    const context = {
+      nowMs,
+      tzOffsetMin: 0,
+      platform: "mobile" as const,
+      queueLength: 500,
+    };
+
+    // Imported Takeout track with zero local skips must have low confidence and NEVER auto-skip.
+    const takeoutPred = predictTrackSkip(suite, takeoutTrack, context);
+    expect(takeoutPred.confidence).toBeLessThan(0.55);
+    expect(
+      evaluateAutoSkip({
+        model: suite,
+        track: takeoutTrack,
+        context,
+        trigger: "auto_shuffle",
+        settings: enabled,
+        consecutiveAutoSkips: 0,
+      }).shouldAutoSkip,
+    ).toBe(false);
+
+    // Even a single fatigue skip on the Takeout track must NOT trigger auto-skip.
+    observePlaybackTelemetry(
+      suite,
+      makeEvent({
+        eventId: "takeout_fatigue_1",
+        trackId: takeoutTrack.id,
+        title: takeoutTrack.title,
+        artist: takeoutTrack.artist,
+        album: takeoutTrack.album,
+        endedAtMs: nowMs - 30_000,
+        endedPositionMs: 15_000,
+        completionRatio: 0.07,
+        outcome: "skipped",
+        skipSource: "in_app",
+        playTrigger: "auto_shuffle",
+        platform: "mobile",
+        tzOffsetMin: 0,
+      }),
+    );
+    expect(
+      evaluateAutoSkip({
+        model: suite,
+        track: takeoutTrack,
+        context,
+        trigger: "auto_shuffle",
+        settings: enabled,
+        consecutiveAutoSkips: 0,
+      }).shouldAutoSkip,
+    ).toBe(false);
+
+    // Meanwhile the genuinely disliked local track STILL auto-skips cleanly.
+    expect(
+      evaluateAutoSkip({
+        model: suite,
+        track: otherBadTrack,
+        context,
+        trigger: "auto_shuffle",
+        settings: enabled,
+        consecutiveAutoSkips: 0,
+      }).shouldAutoSkip,
+    ).toBe(true);
+  });
 });

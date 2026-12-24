@@ -20,7 +20,7 @@ const MS_PER_MINUTE = 60_000;
 const MS_PER_DAY = 86_400_000;
 const TWO_PI = Math.PI * 2;
 
-export const FEDERATED_MODEL_VERSION = 2;
+export const FEDERATED_MODEL_VERSION = 3;
 export const SKIP_FEATURE_COUNT = 48;
 export const SHUFFLE_FEATURE_COUNT = 32;
 export const SUGGESTION_FEATURE_COUNT = 32;
@@ -478,10 +478,12 @@ function computeFatigueCooldownPenalty(ts: TrackStats | undefined, nowMs: number
 interface CounterPair {
   plays: number;
   skips: number;
+  priorPlays: number;
 }
 
 interface TrackStats {
   plays: number;
+  priorPlays: number;
   skips: number;
   fatigueSkips: number;
   dislikeSkips: number;
@@ -514,6 +516,7 @@ interface TrackStats {
 
 interface EntityStats {
   plays: number;
+  priorPlays: number;
   skips: number;
   completionSum: number;
   manualPlays: number;
@@ -546,28 +549,29 @@ function emptyFlowCounts(): Record<PlaybackAudioFlow, number> {
 
 function emptyPlatformStats(): Record<PlaybackPlatform, CounterPair> {
   return {
-    web: { plays: 0, skips: 0 },
-    desktop: { plays: 0, skips: 0 },
-    mobile: { plays: 0, skips: 0 },
+    web: { plays: 0, skips: 0, priorPlays: 0 },
+    desktop: { plays: 0, skips: 0, priorPlays: 0 },
+    mobile: { plays: 0, skips: 0, priorPlays: 0 },
   };
 }
 
 function emptyDaypartStats(): Record<Daypart, CounterPair> {
   return {
-    late_night: { plays: 0, skips: 0 },
-    dawn: { plays: 0, skips: 0 },
-    morning: { plays: 0, skips: 0 },
-    brunch: { plays: 0, skips: 0 },
-    lunch: { plays: 0, skips: 0 },
-    afternoon: { plays: 0, skips: 0 },
-    evening: { plays: 0, skips: 0 },
-    night: { plays: 0, skips: 0 },
+    late_night: { plays: 0, skips: 0, priorPlays: 0 },
+    dawn: { plays: 0, skips: 0, priorPlays: 0 },
+    morning: { plays: 0, skips: 0, priorPlays: 0 },
+    brunch: { plays: 0, skips: 0, priorPlays: 0 },
+    lunch: { plays: 0, skips: 0, priorPlays: 0 },
+    afternoon: { plays: 0, skips: 0, priorPlays: 0 },
+    evening: { plays: 0, skips: 0, priorPlays: 0 },
+    night: { plays: 0, skips: 0, priorPlays: 0 },
   };
 }
 
 function createTrackStats(): TrackStats {
   return {
     plays: 0,
+    priorPlays: 0,
     skips: 0,
     fatigueSkips: 0,
     dislikeSkips: 0,
@@ -602,6 +606,7 @@ function createTrackStats(): TrackStats {
 function createEntityStats(): EntityStats {
   return {
     plays: 0,
+    priorPlays: 0,
     skips: 0,
     completionSum: 0,
     manualPlays: 0,
@@ -976,8 +981,8 @@ export function createPlaybackMlSuite(
     globalSkipRatioSum: 0,
     platformStats: emptyPlatformStats(),
     daypartStats: emptyDaypartStats(),
-    dayOfWeekStats: Array.from({ length: 7 }, () => ({ plays: 0, skips: 0 })),
-    quarterStats: Array.from({ length: 4 }, () => ({ plays: 0, skips: 0 })),
+    dayOfWeekStats: Array.from({ length: 7 }, () => ({ plays: 0, skips: 0, priorPlays: 0 })),
+    quarterStats: Array.from({ length: 4 }, () => ({ plays: 0, skips: 0, priorPlays: 0 })),
     trackStats: new Map(),
     artistStats: new Map(),
     albumStats: new Map(),
@@ -1055,7 +1060,8 @@ function buildSkipFeatureVector(model: PlaybackMlSuite, input: RawFeatureInput):
   const platformCounter = model.platformStats[input.platform];
   const platformPrior = smoothedRate(platformCounter.skips, platformCounter.plays, globalPrior, 4);
   const daypartCounter = model.daypartStats[time.daypart];
-  const daypartPrior = smoothedRate(daypartCounter.skips, daypartCounter.plays, globalPrior, 4);
+  const localDaypartPlays = Math.max(0, daypartCounter.plays - daypartCounter.priorPlays);
+  const daypartPrior = smoothedRate(daypartCounter.skips, localDaypartPlays, globalPrior, 4);
 
   const ts = model.trackStats.get(input.trackKey);
   const as = model.artistStats.get(input.artistKey);
@@ -1067,8 +1073,11 @@ function buildSkipFeatureVector(model: PlaybackMlSuite, input: RawFeatureInput):
     ? smoothedRate(trackPlatCounter.skips, trackPlatCounter.plays, platformPrior, 2)
     : platformPrior;
   const trackDaypartCounter = ts?.daypartStats[time.daypart];
+  const localTrackDpPlays = trackDaypartCounter
+    ? Math.max(0, trackDaypartCounter.plays - trackDaypartCounter.priorPlays)
+    : 0;
   const trackDaypartRate = trackDaypartCounter
-    ? smoothedRate(trackDaypartCounter.skips, trackDaypartCounter.plays, daypartPrior, 2)
+    ? smoothedRate(trackDaypartCounter.skips, localTrackDpPlays, daypartPrior, 2)
     : daypartPrior;
 
   const artistRate = as ? smoothedRate(as.skips, as.plays, globalPrior, 4) : globalPrior;
@@ -1234,16 +1243,39 @@ function updateAdaGradFedProx(params: {
   readonly lr: number;
   readonly l2: number;
   readonly fedProxMu: number;
+  readonly contextStartIndex?: number;
+  readonly contextL2?: number;
+  readonly contextWeightCap?: number;
 }): void {
-  const { weights, gradSq, anchor, features, error, sampleWeight, lr, l2, fedProxMu } = params;
+  const {
+    weights,
+    gradSq,
+    anchor,
+    features,
+    error,
+    sampleWeight,
+    lr,
+    l2,
+    fedProxMu,
+    contextStartIndex,
+    contextL2,
+    contextWeightCap,
+  } = params;
   for (let i = 0; i < weights.length; i += 1) {
     const xi = features[i]!;
     if (xi === 0 && fedProxMu === 0) continue;
     const wi = weights[i]!;
     const anchorW = anchor[i] ?? 0;
-    const g = error * xi * sampleWeight + l2 * wi + fedProxMu * (wi - anchorW);
+    const isContext = contextStartIndex !== undefined && i >= contextStartIndex;
+    const effectiveL2 = isContext && contextL2 !== undefined ? contextL2 : l2;
+    const g = error * xi * sampleWeight + effectiveL2 * wi + fedProxMu * (wi - anchorW);
     gradSq[i] = gradSq[i]! + g * g;
-    weights[i] = clampWeight(wi - (lr / Math.sqrt(gradSq[i]! + 1e-8)) * g);
+    const nextW = wi - (lr / Math.sqrt(gradSq[i]! + 1e-8)) * g;
+    if (isContext && contextWeightCap !== undefined && Number.isFinite(nextW)) {
+      weights[i] = Math.max(-contextWeightCap, Math.min(contextWeightCap, nextW));
+    } else {
+      weights[i] = clampWeight(nextW);
+    }
   }
 }
 
@@ -1382,6 +1414,10 @@ export function observePlaybackTelemetry(
       lr: 0.24,
       l2: 0.003,
       fedProxMu,
+      // Collinear platform/daypart/calendar indicators cannot stack spurious global skip bias.
+      contextStartIndex: 22,
+      contextL2: 0.04,
+      contextWeightCap: 0.45,
     });
     const biasG =
       errSkip * skipWeight + fedProxMu * (model.skipBias - model.federatedAnchor.skipBias);
@@ -1713,17 +1749,26 @@ export function hydratePlaybackMlPriors(
   for (let i = 0; i < DAYPARTS.length; i += 1) {
     const dp = DAYPARTS[i]!;
     const count = Math.max(0, Math.trunc(priors.daypartPlays[i] ?? 0));
-    if (count > 0) model.daypartStats[dp].plays += count;
+    if (count > 0) {
+      model.daypartStats[dp].plays += count;
+      model.daypartStats[dp].priorPlays += count;
+    }
   }
   for (let d = 0; d < 7; d += 1) {
     const count = Math.max(0, Math.trunc(priors.dayOfWeekPlays[d] ?? 0));
     const bucket = model.dayOfWeekStats[d];
-    if (bucket && count > 0) bucket.plays += count;
+    if (bucket && count > 0) {
+      bucket.plays += count;
+      bucket.priorPlays += count;
+    }
   }
   for (let q = 0; q < 4; q += 1) {
     const count = Math.max(0, Math.trunc(priors.quarterPlays[q] ?? 0));
     const bucket = model.quarterStats[q];
-    if (bucket && count > 0) bucket.plays += count;
+    if (bucket && count > 0) {
+      bucket.plays += count;
+      bucket.priorPlays += count;
+    }
   }
 
   for (const tp of priors.tracks) {
@@ -1736,6 +1781,7 @@ export function hydratePlaybackMlPriors(
       model.trackStats.set(trackKey, ts);
     }
     ts.plays += plays;
+    ts.priorPlays += plays;
     ts.completed += plays;
     ts.completionSum += plays * 0.85;
     ts.lastPlayedAtMs = Math.max(ts.lastPlayedAtMs, tp.lastPlayedAtMs);
@@ -1776,7 +1822,10 @@ export function hydratePlaybackMlPriors(
     for (let i = 0; i < DAYPARTS.length; i += 1) {
       const dp = DAYPARTS[i]!;
       const count = Math.max(0, Math.trunc(tp.daypartPlays[i] ?? 0));
-      if (count > 0) ts.daypartStats[dp].plays += count;
+      if (count > 0) {
+        ts.daypartStats[dp].plays += count;
+        ts.daypartStats[dp].priorPlays += count;
+      }
     }
   }
 
@@ -1790,6 +1839,7 @@ export function hydratePlaybackMlPriors(
       model.artistStats.set(artistKey, es);
     }
     es.plays += plays;
+    es.priorPlays += plays;
     es.completionSum += plays * 0.85;
     if (
       typeof ap.preSilencePlays === "number" &&
@@ -1960,9 +2010,13 @@ export function predictTrackSkip(
       ? (ts.skipRatioSum + artistMeanSkipRatio * 2) / (ts.skips + 2)
       : artistMeanSkipRatio;
 
+  // Only local playback observations (where skip outcomes are observable) count toward
+  // skip-prediction confidence; skip-blind imported history priors must never unlock auto-skip.
+  const localTrackPlays = ts ? Math.max(0, ts.plays - ts.priorPlays) : 0;
+  const localArtistPlays = as ? Math.max(0, as.plays - as.priorPlays) : 0;
   const evidence =
-    (ts?.plays ?? 0) * 2 +
-    (as?.plays ?? 0) * 0.5 +
+    localTrackPlays * 2 +
+    localArtistPlays * 0.5 +
     model.totalEvents * 0.05 +
     (model.federatedRound > 0 ? 1.5 : 0);
   const confidence = Math.min(1, evidence / 12);
@@ -2046,6 +2100,24 @@ export function evaluateAutoSkip(params: {
       reason: null,
     };
   }
+  // Never auto-skip tracks without direct, verified local dislike-skip evidence on this track
+  // (protects newly imported Takeout/history tracks, unplayed tracks, and single fatigue skips).
+  const ts = params.model.trackStats.get(String(params.track.id));
+  const localTrackPlays = ts ? Math.max(0, ts.plays - ts.priorPlays) : 0;
+  const hasDirectDislikeEvidence =
+    ts !== undefined &&
+    localTrackPlays >= 2 &&
+    ts.dislikeSkips >= 2 &&
+    ts.dislikeSkips / localTrackPlays >= 0.5 &&
+    (ts.consecutiveSkips >= 1 || ts.dislikeSkips / Math.max(1, ts.plays) >= 0.5);
+  if (!hasDirectDislikeEvidence) {
+    return {
+      shouldAutoSkip: false,
+      skipProbability: pred.skipProbability,
+      confidence: pred.confidence,
+      reason: null,
+    };
+  }
   const threshold = Math.max(0.65, Math.min(0.96, params.settings.autoSkipThreshold));
   if (pred.confidence >= 0.55 && pred.skipProbability >= threshold) {
     return {
@@ -2115,7 +2187,8 @@ function prepareBatchScoringContext(
   const platformPrior = smoothedRate(platformCounter.skips, platformCounter.plays, globalPrior, 4);
   const logitPlatformPrior = logit(platformPrior);
   const daypartCounter = model.daypartStats[time.daypart];
-  const daypartPrior = smoothedRate(daypartCounter.skips, daypartCounter.plays, globalPrior, 4);
+  const localDaypartPlays = Math.max(0, daypartCounter.plays - daypartCounter.priorPlays);
+  const daypartPrior = smoothedRate(daypartCounter.skips, localDaypartPlays, globalPrior, 4);
   const logitDaypartPrior = logit(daypartPrior);
   const globalCompletion = smoothedMean(model.totalCompleted, model.totalEvents, 0.72, 6);
   const prevArtist = context.previousArtist ? normalizeKey(context.previousArtist) : null;
@@ -2303,8 +2376,11 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
       ? smoothedRate(trackPlatCounter.skips, trackPlatCounter.plays, platformPrior, 2)
       : platformPrior;
     const trackDaypartCounter = ts?.daypartStats[time.daypart];
+    const localTrackDpPlays = trackDaypartCounter
+      ? Math.max(0, trackDaypartCounter.plays - trackDaypartCounter.priorPlays)
+      : 0;
     const trackDaypartRate = trackDaypartCounter
-      ? smoothedRate(trackDaypartCounter.skips, trackDaypartCounter.plays, daypartPrior, 2)
+      ? smoothedRate(trackDaypartCounter.skips, localTrackDpPlays, daypartPrior, 2)
       : daypartPrior;
     const artistRate = as ? smoothedRate(as.skips, as.plays, globalPrior, 4) : globalPrior;
     const artistPlatCounter = as?.platformStats[platform];
@@ -2487,7 +2563,9 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
       continue;
     }
 
-    const evidence = (ts?.plays ?? 0) * 2 + (as?.plays ?? 0) * 0.5 + modelBaseEvidence;
+    const localTrackPlays = ts ? Math.max(0, ts.plays - ts.priorPlays) : 0;
+    const localArtistPlays = as ? Math.max(0, as.plays - as.priorPlays) : 0;
+    const evidence = localTrackPlays * 2 + localArtistPlays * 0.5 + modelBaseEvidence;
     candidates.push({
       track,
       artistKey,
@@ -2694,8 +2772,11 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
       ? smoothedRate(trackPlatCounter.skips, trackPlatCounter.plays, platformPrior, 2)
       : platformPrior;
     const trackDaypartCounter = ts?.daypartStats[time.daypart];
+    const localTrackDpPlays = trackDaypartCounter
+      ? Math.max(0, trackDaypartCounter.plays - trackDaypartCounter.priorPlays)
+      : 0;
     const trackDaypartRate = trackDaypartCounter
-      ? smoothedRate(trackDaypartCounter.skips, trackDaypartCounter.plays, daypartPrior, 2)
+      ? smoothedRate(trackDaypartCounter.skips, localTrackDpPlays, daypartPrior, 2)
       : daypartPrior;
     const artistRate = as ? smoothedRate(as.skips, as.plays, globalPrior, 4) : globalPrior;
     const artistPlatCounter = as?.platformStats[platform];

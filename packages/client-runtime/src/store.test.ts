@@ -1,4 +1,5 @@
 import type { EnvironmentCapabilities, Track, TrackId } from "@grace/contracts";
+import { FEDERATED_MODEL_VERSION } from "@grace/domain";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { filterTracksByEnvironment } from "./environmentRegistry.ts";
 import {
@@ -2916,13 +2917,13 @@ describe("GraceClientStore", () => {
           uploadedUpdates.push(body);
           globalRound += 1;
           return jsonResponse({
-            modelVersion: 2,
+            modelVersion: FEDERATED_MODEL_VERSION,
             round: globalRound,
             totalSamples: 6,
             contributorUpdates: 1,
             updatedAtMs: 1_780_000_100_000,
             weights: {
-              modelVersion: 2,
+              modelVersion: FEDERATED_MODEL_VERSION,
               skipWeights: Array.from({ length: 48 }, () => 0),
               skipBias: -0.2,
               shuffleWeights: Array.from({ length: 32 }, () => 0),
@@ -2937,13 +2938,13 @@ describe("GraceClientStore", () => {
         }
         if (url.includes("/api/ml/federated/model")) {
           return jsonResponse({
-            modelVersion: 2,
+            modelVersion: FEDERATED_MODEL_VERSION,
             round: globalRound,
             totalSamples: 0,
             contributorUpdates: 0,
             updatedAtMs: 1_780_000_000_000,
             weights: {
-              modelVersion: 2,
+              modelVersion: FEDERATED_MODEL_VERSION,
               skipWeights: Array.from({ length: 48 }, () => 0),
               skipBias: -0.35,
               shuffleWeights: Array.from({ length: 32 }, () => 0),

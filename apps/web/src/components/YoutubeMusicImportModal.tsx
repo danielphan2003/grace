@@ -47,9 +47,8 @@ export function YoutubeMusicImportModal({
   serverName: string;
   onComplete: () => Promise<void>;
 }) {
-  const [takeout, setTakeout] = useState(false);
-  const [paste, setPaste] = useState("");
   const [copied, setCopied] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [statusNote, setStatusNote] = useState("");
   const [error, setError] = useState("");
@@ -69,97 +68,88 @@ export function YoutubeMusicImportModal({
       setCopied(true);
       setError("");
     } catch {
-      setError("Clipboard unavailable. Open Review snippet and copy the code manually.");
+      setError("Clipboard unavailable. Select and copy the snippet below.");
     }
   }
 
-  async function load(files?: FileList) {
+  async function load(files: FileList) {
     if (busy) return;
     setBusy(true);
     setError("");
     setStatusNote("");
     try {
+      const picked = Array.from(files);
+      if (picked.length === 0) {
+        throw new Error("Choose a Takeout .zip, browser snippet .json, or .csv files.");
+      }
       let payload: YoutubeMusicInput;
-      if (takeout) {
-        const picked = Array.from(files ?? []);
-        if (picked.length === 0) {
-          throw new Error("Choose a Google Takeout .zip archive or CSV/JSON files.");
-        }
-        const zipFiles = picked.filter((file) => /\.zip$/iu.test(file.name));
-        if (zipFiles.length > 1) {
-          throw new Error("Select a single Google Takeout .zip archive at a time.");
-        }
-        const zipFile = zipFiles[0];
-        if (zipFile) {
-          const otherFiles = picked.filter((file) => file !== zipFile);
-          let snippetExport: YoutubeMusicExport | undefined;
-          for (const extra of otherFiles) {
-            if (!/\.json$/iu.test(extra.name)) {
-              throw new Error(
-                "Drop a Takeout .zip alone, or alongside a Grace Browser Snippet .json file.",
-              );
-            }
-            const parsedSnippet = tryParseSnippetExport(await extra.text());
-            if (!parsedSnippet) {
-              throw new Error(
-                `${extra.name} is not a Grace Browser Snippet JSON export. Drop the Takeout .zip alone or with your snippet JSON.`,
-              );
-            }
-            snippetExport = parsedSnippet;
+      const zipFiles = picked.filter((file) => /\.zip$/iu.test(file.name));
+      if (zipFiles.length > 1) {
+        throw new Error("Drop a single Google Takeout .zip archive at a time.");
+      }
+      const zipFile = zipFiles[0];
+      if (zipFile) {
+        const otherFiles = picked.filter((file) => file !== zipFile);
+        let snippetExport: YoutubeMusicExport | undefined;
+        for (const extra of otherFiles) {
+          if (!/\.json$/iu.test(extra.name)) {
+            throw new Error(
+              "Drop a Takeout .zip alone, or alongside a browser snippet .json file.",
+            );
           }
-          setStatusNote("Scanning Takeout archive locally...");
-          const extracted = await extractYoutubeTakeoutZip(zipFile);
-          payload = snippetExport ? { ...extracted.bundle, snippetExport } : extracted.bundle;
-          setStatusNote(
-            `Found ${extracted.csvCount} CSV files and ${extracted.playHistoryCount.toLocaleString()} YouTube Music plays${snippetExport ? " + Browser Snippet metadata" : ""}. Matching against library...`,
-          );
-        } else {
-          const csvFiles: Array<YoutubeMusicTakeoutFile> = [];
-          const playHistory: Array<YoutubeMusicPlayEvent> = [];
-          let snippetExport: YoutubeMusicExport | undefined;
-          for (const file of picked) {
-            if (/\.csv$/iu.test(file.name)) {
-              csvFiles.push({ filename: file.name, content: await file.text() });
-            } else if (/\.json$/iu.test(file.name)) {
-              const rawText = await file.text();
-              const parsedSnippet = tryParseSnippetExport(rawText);
-              if (parsedSnippet) {
-                snippetExport = parsedSnippet;
-              } else {
-                setStatusNote(`Filtering YouTube Music plays from ${file.name}...`);
-                for (const play of parseYoutubeWatchHistoryJson(rawText)) {
-                  playHistory.push(play);
-                }
-              }
-            } else {
-              throw new Error(
-                "Choose a Google Takeout .zip archive, playlist/library .csv files, or watch-history / snippet .json.",
-              );
-            }
+          const parsedSnippet = tryParseSnippetExport(await extra.text());
+          if (!parsedSnippet) {
+            throw new Error(
+              `${extra.name} is not a Grace browser snippet export. Drop the Takeout .zip alone or with your snippet .json.`,
+            );
           }
-          if (playHistory.length > 0 || snippetExport) {
-            payload = {
-              schemaVersion: 1,
-              source: "ytmusic-takeout-bundle",
-              exportedAt: new Date().toISOString(),
-              files: csvFiles,
-              ...(playHistory.length > 0 ? { playHistory } : {}),
-              ...(snippetExport ? { snippetExport } : {}),
-            };
-          } else {
-            const [first, ...rest] = csvFiles;
-            if (!first) {
-              throw new Error("Choose Takeout .zip, .csv, or watch-history .json files.");
-            }
-            payload = [first, ...rest];
-          }
+          snippetExport = parsedSnippet;
         }
+        setStatusNote("Scanning Takeout archive locally...");
+        const extracted = await extractYoutubeTakeoutZip(zipFile);
+        payload = snippetExport ? { ...extracted.bundle, snippetExport } : extracted.bundle;
+        setStatusNote(
+          `Found ${extracted.csvCount} CSV files and ${extracted.playHistoryCount.toLocaleString()} YouTube Music plays${snippetExport ? " + browser snippet metadata" : ""}. Matching against library...`,
+        );
       } else {
-        try {
-          const raw = files ? await files[0]?.text() : paste;
-          payload = parseYoutubeMusicExport(JSON.parse(raw?.trim() ?? ""));
-        } catch {
-          throw new Error("Choose or paste the JSON file downloaded by Grace Export.");
+        const csvFiles: Array<YoutubeMusicTakeoutFile> = [];
+        const playHistory: Array<YoutubeMusicPlayEvent> = [];
+        let snippetExport: YoutubeMusicExport | undefined;
+        for (const file of picked) {
+          if (/\.csv$/iu.test(file.name)) {
+            csvFiles.push({ filename: file.name, content: await file.text() });
+          } else if (/\.json$/iu.test(file.name)) {
+            const rawText = await file.text();
+            const parsedSnippet = tryParseSnippetExport(rawText);
+            if (parsedSnippet) {
+              snippetExport = parsedSnippet;
+            } else {
+              setStatusNote(`Filtering YouTube Music plays from ${file.name}...`);
+              for (const play of parseYoutubeWatchHistoryJson(rawText)) {
+                playHistory.push(play);
+              }
+            }
+          } else {
+            throw new Error("Unsupported file. Drop .zip, .json, or .csv files.");
+          }
+        }
+        if (snippetExport && csvFiles.length === 0 && playHistory.length === 0) {
+          payload = snippetExport;
+        } else if (playHistory.length > 0 || snippetExport) {
+          payload = {
+            schemaVersion: 1,
+            source: "ytmusic-takeout-bundle",
+            exportedAt: new Date().toISOString(),
+            files: csvFiles,
+            ...(playHistory.length > 0 ? { playHistory } : {}),
+            ...(snippetExport ? { snippetExport } : {}),
+          };
+        } else {
+          const [first, ...rest] = csvFiles;
+          if (!first) {
+            throw new Error("No YouTube Music export data found in the selected files.");
+          }
+          payload = [first, ...rest];
         }
       }
       const report = await api.previewYoutubeMusicImport(payload);
@@ -201,7 +191,6 @@ export function YoutubeMusicImportModal({
       });
       setResult(summary);
       setPreview(undefined);
-      setPaste("");
       await onComplete();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not import the selection.");
@@ -242,83 +231,62 @@ export function YoutubeMusicImportModal({
       </p>
       {!report && (
         <>
-          <div className="yt-tabs" role="group" aria-label="Export method">
-            <button
-              type="button"
-              disabled={busy}
-              aria-pressed={!takeout}
-              onClick={() => {
-                setTakeout(false);
-                setError("");
-              }}
-            >
-              Browser Snippet
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              aria-pressed={takeout}
-              onClick={() => {
-                setTakeout(true);
-                setError("");
-              }}
-            >
-              Google Takeout
-            </button>
-          </div>
-          {takeout ? (
+          <p>
+            Drop a Google Takeout <strong>.zip</strong>, a browser snippet <strong>.json</strong>,
+            or both together. Videos are skipped locally in your browser.
+          </p>
+          <details className="yt-snippet">
+            <summary>Browser snippet (optional, for playlist metadata and like order)</summary>
             <p>
-              Drop your Google Takeout <strong>.zip</strong> directly (videos are skipped locally in
-              your browser). Drop your <strong>Browser Snippet .json</strong> alongside it to fill
-              in playlist titles and artists.
+              Run this in the developer console at{" "}
+              <a href="https://music.youtube.com" target="_blank" rel="noreferrer">
+                music.youtube.com
+              </a>
+              , then drop the downloaded JSON below. Your cookies stay on YouTube Music.
             </p>
-          ) : (
-            <>
-              <ol>
-                <li>
-                  Sign in at{" "}
-                  <a href="https://music.youtube.com" target="_blank" rel="noreferrer">
-                    music.youtube.com
-                  </a>
-                  .
-                </li>
-                <li>
-                  Review and copy the snippet. Run it in that tab’s developer console. Your cookies
-                  stay on YouTube Music.
-                </li>
-                <li>Wait for the download, then open the JSON file here.</li>
-              </ol>
-              <button disabled={busy} className="yt-action" onClick={() => void copy()}>
-                {copied ? <Check /> : <Copy />}
-                {copied ? "Copied" : "Copy Snippet"}
-              </button>
-              <details>
-                <summary>Review snippet</summary>
-                <textarea
-                  aria-label="Export code"
-                  readOnly
-                  value={youtubeMusicSnippet}
-                  rows={8}
-                  onFocus={(event) => event.target.select()}
-                />
-              </details>
-            </>
-          )}
+            <button type="button" disabled={busy} className="yt-action" onClick={() => void copy()}>
+              {copied ? <Check /> : <Copy />}
+              {copied ? "Copied" : "Copy snippet"}
+            </button>
+            <textarea
+              aria-label="Export code"
+              readOnly
+              value={youtubeMusicSnippet}
+              rows={6}
+              onFocus={(event) => event.target.select()}
+            />
+          </details>
           <label
             className="yt-file"
-            onDragOver={(e) => e.preventDefault()}
+            data-dragging={dragging ? "true" : undefined}
+            onDragEnter={(e) => {
+              e.preventDefault();
+              setDragging(true);
+            }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!dragging) setDragging(true);
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setDragging(false);
+              }
+            }}
             onDrop={(e) => {
               e.preventDefault();
+              setDragging(false);
               if (e.dataTransfer.files.length) void load(e.dataTransfer.files);
             }}
           >
             <FileUp />
-            {takeout ? "Choose or drop .zip, .json, or .csv" : "Choose or drop a JSON file"}
+            <span>
+              <strong>Choose or drop files</strong>
+              <small>.zip, .json, or .csv</small>
+            </span>
             <input
-              key={String(takeout)}
               type="file"
-              multiple={takeout}
-              accept={takeout ? ".zip,.csv,.json" : ".json"}
+              multiple
+              accept=".zip,.csv,.json"
               disabled={busy}
               onChange={(e) => {
                 if (e.target.files?.length) void load(e.target.files);
@@ -326,24 +294,6 @@ export function YoutubeMusicImportModal({
               }}
             />
           </label>
-          {!takeout && (
-            <details>
-              <summary>Paste JSON instead</summary>
-              <textarea
-                aria-label="Export JSON"
-                rows={4}
-                value={paste}
-                onChange={(e) => setPaste(e.target.value)}
-              />
-              <button
-                className="yt-action"
-                disabled={busy || !paste.trim()}
-                onClick={() => void load()}
-              >
-                Preview import
-              </button>
-            </details>
-          )}
         </>
       )}
       {report && (

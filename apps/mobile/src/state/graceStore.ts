@@ -417,9 +417,9 @@ export function useOfflineReconcileProgress(): OfflineReconcileProgress {
 
 /**
  * Reconciles automatic offline downloads for the active OfflinePolicy
- * (Favorites, Recent, Favorites & recent). Supports both local library tracks
- * and saved YouTube on-demand (`od_*`) tracks without rejecting sizeBytes === 0,
- * and continues past single-track failures instead of aborting the batch.
+ * (Favorites, Recent, Favorites & recent). Skips unupgraded YouTube on-demand
+ * (`od_*`) tracks until they upgrade to library tracks, and continues past
+ * single-track failures instead of aborting the batch.
  */
 export async function reconcileOfflinePolicy(
   policy: OfflinePolicyId,

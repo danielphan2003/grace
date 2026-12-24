@@ -572,6 +572,18 @@ export const HistoryMlTrackPrior = Schema.Struct({
   lastPlayedAtMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
   /** Play counts per daypart in DAYPARTS order (8 buckets). */
   daypartPlays: Schema.Array(Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0)))),
+  /** Short-term 36h EWMA exposure evaluated at `latestPlayAtMs` for passive overplay pacing. */
+  recentExposure: Schema.optional(
+    Schema.Finite.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  ),
+  /** 30-day EWMA play momentum evaluated at `latestPlayAtMs`. */
+  recentMomentum: Schema.optional(
+    Schema.Finite.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  ),
+  /** Recency-weighted plays in the 90 minutes preceding a personal daily silence gap. */
+  preSilencePlays: Schema.optional(
+    Schema.Finite.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  ),
 });
 export interface HistoryMlTrackPrior extends Schema.Schema.Type<typeof HistoryMlTrackPrior> {}
 
@@ -579,6 +591,10 @@ export const HistoryMlArtistPrior = Schema.Struct({
   artist: Schema.String,
   plays: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(1))),
   lastPlayedAtMs: Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  /** Recency-weighted plays in the 90 minutes preceding a personal daily silence gap. */
+  preSilencePlays: Schema.optional(
+    Schema.Finite.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  ),
 });
 export interface HistoryMlArtistPrior extends Schema.Schema.Type<typeof HistoryMlArtistPrior> {}
 
@@ -591,6 +607,18 @@ export const HistoryMlPriorsResponse = Schema.Struct({
   quarterPlays: Schema.Array(Schema.Int.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0)))),
   tracks: Schema.Array(HistoryMlTrackPrior),
   artists: Schema.Array(HistoryMlArtistPrior),
+  /** 24-bin recency-weighted local-hour density of daily silence-gap onsets (learned, never hardcoded). */
+  silenceOnsetByHour: Schema.optional(
+    Schema.Array(Schema.Finite.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0)))),
+  ),
+  /** Sum of recency weights across observed daily silence gaps (confidence gate). */
+  silenceGapWeight: Schema.optional(
+    Schema.Finite.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  ),
+  /** Sum of recency-weighted plays in the 90m window before daily silence gaps. */
+  totalPreSilencePlays: Schema.optional(
+    Schema.Finite.pipe(Schema.check(Schema.isGreaterThanOrEqualTo(0))),
+  ),
 });
 export interface HistoryMlPriorsResponse extends Schema.Schema.Type<
   typeof HistoryMlPriorsResponse

@@ -331,6 +331,12 @@ const writePersistedPolicyPins = (pins: ReadonlySet<TrackId>): void => {
   }
 };
 
+const isUnupgradedOnDemandId = (id: string): boolean => {
+  const sep = id.indexOf("::");
+  const raw = sep >= 0 ? id.slice(sep + 2) : id;
+  return isOnDemandTrackId(raw);
+};
+
 export const computeDesiredPolicyPins = (
   policy: OfflinePolicy,
   tracks: ReadonlyArray<Track>,
@@ -339,7 +345,9 @@ export const computeDesiredPolicyPins = (
   recentLimit = 25,
 ): Set<TrackId> => {
   if (policy === "custom") return new Set();
-  const valid = new Set(tracks.filter((t) => !isLocalTrackId(t.id)).map((t) => t.id));
+  const valid = new Set(
+    tracks.filter((t) => !isLocalTrackId(t.id) && !isUnupgradedOnDemandId(t.id)).map((t) => t.id),
+  );
   const desired = new Set<TrackId>();
   if (policy === "favorites" || policy === "favorites_recent") {
     for (const id of favoriteIds) {
@@ -765,10 +773,12 @@ export class GracePlayerStore {
       }
     }
 
+    const initialFavTimestamps = readStoredFavoriteTimestamps(browserStorageHost);
     this.telemetry = new PlaybackTelemetryEngine({
       storage: browserStorageHost,
       platform: detectWebPlatform(),
       favoriteIds: initialFavIds,
+      favoriteAddedAtMs: initialFavTimestamps,
     });
 
     this.state = {
@@ -782,7 +792,7 @@ export class GracePlayerStore {
       queueSourceLabel: "Library",
       currentTrack: null,
       favoriteIds: initialFavIds,
-      favoriteAddedAtMs: readStoredFavoriteTimestamps(browserStorageHost),
+      favoriteAddedAtMs: initialFavTimestamps,
       recentTrackIds: persistedPrimarySync?.recentHistory.map((item) => item.trackId) ?? [],
       memories: [],
       lyrics: null,
@@ -3354,6 +3364,7 @@ export class GracePlayerStore {
     return this.telemetry.predictTrack(track, {
       queueLength: this.state.queue.length,
       favoriteIds: this.state.favoriteIds,
+      favoriteAddedAtMs: this.state.favoriteAddedAtMs,
     });
   }
 
@@ -3390,6 +3401,7 @@ export class GracePlayerStore {
       limit,
       excludeTrackIds: exclude,
       favoriteIds: this.state.favoriteIds,
+      favoriteAddedAtMs: this.state.favoriteAddedAtMs,
     });
   }
 
@@ -3425,6 +3437,7 @@ export class GracePlayerStore {
     const updated = await this.telemetry.hydrateFromHistoryPriors(
       primary.api,
       this.state.favoriteIds,
+      this.state.favoriteAddedAtMs,
     );
     if (updated) {
       this.setState({ telemetryRevision: this.telemetry.getRevision() });
@@ -3494,6 +3507,7 @@ export class GracePlayerStore {
       endedPositionMs: pos,
       lyrics: current && current.id === activeId ? this.state.lyrics : null,
       isFavorite: this.state.favoriteIds.has(activeId),
+      favoriteAddedAtMs: this.state.favoriteAddedAtMs.get(activeId),
     });
     if (ev !== null) {
       this.setState({ telemetryRevision: this.telemetry.getRevision() });
@@ -3535,6 +3549,7 @@ export class GracePlayerStore {
       const autoSkip = this.telemetry.evaluateAutoSkip(track, trigger, {
         queueLength: this.state.queue.length,
         favoriteIds: this.state.favoriteIds,
+        favoriteAddedAtMs: this.state.favoriteAddedAtMs,
       });
       if (autoSkip.shouldAutoSkip) {
         this.beginTelemetryForTrack(track, trigger, this.state.queue.length, index);
@@ -3579,7 +3594,10 @@ export class GracePlayerStore {
       this.state.mlSettings.smartShuffle &&
       this.state.shuffleConfig.smartSkipAvoidance !== false;
     const scores = useSmartShuffle
-      ? this.telemetry.scoreTracksForShuffle(tracks, { favoriteIds: this.state.favoriteIds })
+      ? this.telemetry.scoreTracksForShuffle(tracks, {
+          favoriteIds: this.state.favoriteIds,
+          favoriteAddedAtMs: this.state.favoriteAddedAtMs,
+        })
       : null;
     return shuffleTracksWithConfig(tracks, {
       config: this.state.shuffleConfig,
@@ -4355,7 +4373,10 @@ export class GracePlayerStore {
       const rest = base.filter((t) => t.id !== current.id);
       const scores =
         sanitized.smartSkipAvoidance !== false && this.state.mlSettings.smartShuffle
-          ? this.telemetry.scoreTracksForShuffle(rest, { favoriteIds: this.state.favoriteIds })
+          ? this.telemetry.scoreTracksForShuffle(rest, {
+              favoriteIds: this.state.favoriteIds,
+              favoriteAddedAtMs: this.state.favoriteAddedAtMs,
+            })
           : null;
       const nextQueue = [
         current,
@@ -4825,6 +4846,7 @@ export class GracePlayerStore {
 
       const reranked = this.telemetry.rerankRadioCandidates(seed, similar, {
         favoriteIds: this.state.favoriteIds,
+        favoriteAddedAtMs: this.state.favoriteAddedAtMs,
       });
       const radioList: ReadonlyArray<Track> = [seed, ...reranked];
       const label = `Sonic radio: ${seed.title}`;

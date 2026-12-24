@@ -3905,25 +3905,52 @@ const make = Effect.gen(function* () {
       FROM play_events p
       LEFT JOIN tracks t ON t.id = p.track_id
       WHERE p.user_id = ${userId} AND p.played_at_ms > 0
+      ORDER BY p.played_at_ms ASC
     `;
+
+    const MS_PER_HOUR = 3_600_000;
+    const MS_PER_DAY = 86_400_000;
+    const PRE_SILENCE_WINDOW_MS = 90 * 60_000;
+    const EXPOSURE_TAU_HOURS = 36;
+    const MOMENTUM_TAU_HOURS = 30 * 24;
+    const SILENCE_AGE_TAU_DAYS = 60;
 
     const daypartIndex = new Map<string, number>(DAYPARTS.map((d, i) => [d, i]));
     const daypartPlays = new Array<number>(DAYPARTS.length).fill(0);
     const dayOfWeekPlays = new Array<number>(7).fill(0);
     const quarterPlays = new Array<number>(4).fill(0);
+    const silenceOnsetByHour = new Array<number>(24).fill(0);
     const trackMap = new Map<
       string,
-      { plays: number; firstPlayedAtMs: number; lastPlayedAtMs: number; daypartPlays: number[] }
+      {
+        plays: number;
+        firstPlayedAtMs: number;
+        lastPlayedAtMs: number;
+        daypartPlays: number[];
+        recentExposure: number;
+        recentMomentum: number;
+        preSilencePlays: number;
+      }
     >();
-    const artistMap = new Map<string, { artist: string; plays: number; lastPlayedAtMs: number }>();
+    const artistMap = new Map<
+      string,
+      { artist: string; plays: number; lastPlayedAtMs: number; preSilencePlays: number }
+    >();
 
-    let earliestPlayAtMs: number | null = null;
-    let latestPlayAtMs: number | null = null;
+    const earliestPlayAtMs: number | null = rows.length > 0 ? rows[0]!.played_at_ms : null;
+    const latestPlayAtMs: number | null =
+      rows.length > 0 ? rows[rows.length - 1]!.played_at_ms : null;
 
-    for (const row of rows) {
+    // Track the longest qualifying silence gap (5h-16h) per local day bucket so brief
+    // daytime pauses do not dilute personal daily sleep/silence onset patterns.
+    const dayLongestGap = new Map<
+      string,
+      { readonly gapHours: number; readonly endIdx: number; readonly onsetTs: number }
+    >();
+
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i]!;
       const ts = row.played_at_ms;
-      if (earliestPlayAtMs === null || ts < earliestPlayAtMs) earliestPlayAtMs = ts;
-      if (latestPlayAtMs === null || ts > latestPlayAtMs) latestPlayAtMs = ts;
       const local = decomposeLocalTime(ts, clampedTz);
       const dpIdx = daypartIndex.get(local.daypart) ?? 0;
       daypartPlays[dpIdx] = (daypartPlays[dpIdx] ?? 0) + 1;
@@ -3938,9 +3965,20 @@ const make = Effect.gen(function* () {
             firstPlayedAtMs: ts,
             lastPlayedAtMs: ts,
             daypartPlays: new Array<number>(DAYPARTS.length).fill(0),
+            recentExposure: 0,
+            recentMomentum: 0,
+            preSilencePlays: 0,
           };
           trackMap.set(row.track_id, entry);
         }
+        const dtHours =
+          entry.plays > 0 && ts > entry.lastPlayedAtMs
+            ? (ts - entry.lastPlayedAtMs) / MS_PER_HOUR
+            : 0;
+        entry.recentExposure =
+          entry.plays > 0 ? entry.recentExposure * Math.exp(-dtHours / EXPOSURE_TAU_HOURS) + 1 : 1;
+        entry.recentMomentum =
+          entry.plays > 0 ? entry.recentMomentum * Math.exp(-dtHours / MOMENTUM_TAU_HOURS) + 1 : 1;
         entry.plays += 1;
         if (ts < entry.firstPlayedAtMs) entry.firstPlayedAtMs = ts;
         if (ts > entry.lastPlayedAtMs) entry.lastPlayedAtMs = ts;
@@ -3959,20 +3997,73 @@ const make = Effect.gen(function* () {
             artist: trimmedArtist,
             plays: 1,
             lastPlayedAtMs: ts,
+            preSilencePlays: 0,
           });
+        }
+      }
+
+      if (i + 1 < rows.length) {
+        const nextTs = rows[i + 1]!.played_at_ms;
+        const gapHours = (nextTs - ts) / MS_PER_HOUR;
+        if (gapHours >= 5 && gapHours <= 16) {
+          // Shift by 6h so late-night gaps stay grouped with the evening that preceded them.
+          const shifted = decomposeLocalTime(ts - 6 * MS_PER_HOUR, clampedTz);
+          const dayKey = `${shifted.year}-${shifted.month}-${shifted.dayOfMonth}`;
+          const prev = dayLongestGap.get(dayKey);
+          if (!prev || gapHours > prev.gapHours) {
+            dayLongestGap.set(dayKey, { gapHours, endIdx: i, onsetTs: ts });
+          }
         }
       }
     }
 
-    const tracks = Array.from(trackMap, ([trackId, stat]) =>
-      HistoryMlTrackPrior.make({
+    const refTs = latestPlayAtMs ?? 0;
+    let silenceGapWeight = 0;
+    let totalPreSilencePlays = 0;
+    for (const gap of dayLongestGap.values()) {
+      const ageDays = refTs > gap.onsetTs ? (refTs - gap.onsetTs) / MS_PER_DAY : 0;
+      const weight = Math.exp(-ageDays / SILENCE_AGE_TAU_DAYS);
+      const localOnset = decomposeLocalTime(gap.onsetTs, clampedTz);
+      const h = ((localOnset.hour % 24) + 24) % 24;
+      silenceOnsetByHour[h] = (silenceOnsetByHour[h] ?? 0) + 0.6 * weight;
+      silenceOnsetByHour[(h + 23) % 24] = (silenceOnsetByHour[(h + 23) % 24] ?? 0) + 0.2 * weight;
+      silenceOnsetByHour[(h + 1) % 24] = (silenceOnsetByHour[(h + 1) % 24] ?? 0) + 0.2 * weight;
+      silenceGapWeight += weight;
+
+      for (let j = gap.endIdx; j >= 0; j -= 1) {
+        const prevRow = rows[j]!;
+        if (gap.onsetTs - prevRow.played_at_ms > PRE_SILENCE_WINDOW_MS) break;
+        if (prevRow.track_id !== null) {
+          const entry = trackMap.get(prevRow.track_id);
+          if (entry) entry.preSilencePlays += weight;
+        }
+        const trimmedArtist = prevRow.artist.trim();
+        if (trimmedArtist.length > 0) {
+          const artistEntry = artistMap.get(trimmedArtist.toLowerCase());
+          if (artistEntry) artistEntry.preSilencePlays += weight;
+        }
+        totalPreSilencePlays += weight;
+      }
+    }
+
+    const round3 = (v: number): number => Math.round(v * 1000) / 1000;
+
+    const tracks = Array.from(trackMap, ([trackId, stat]) => {
+      const tailHours =
+        refTs > stat.lastPlayedAtMs ? (refTs - stat.lastPlayedAtMs) / MS_PER_HOUR : 0;
+      const decayedExposure = stat.recentExposure * Math.exp(-tailHours / EXPOSURE_TAU_HOURS);
+      const decayedMomentum = stat.recentMomentum * Math.exp(-tailHours / MOMENTUM_TAU_HOURS);
+      return HistoryMlTrackPrior.make({
         trackId: TrackId.make(trackId),
         plays: stat.plays,
         firstPlayedAtMs: stat.firstPlayedAtMs,
         lastPlayedAtMs: stat.lastPlayedAtMs,
         daypartPlays: stat.daypartPlays,
-      }),
-    ).sort((a, b) => b.plays - a.plays || b.lastPlayedAtMs - a.lastPlayedAtMs);
+        ...(decayedExposure >= 0.005 ? { recentExposure: round3(decayedExposure) } : {}),
+        ...(decayedMomentum >= 0.005 ? { recentMomentum: round3(decayedMomentum) } : {}),
+        ...(stat.preSilencePlays >= 0.005 ? { preSilencePlays: round3(stat.preSilencePlays) } : {}),
+      });
+    }).sort((a, b) => b.plays - a.plays || b.lastPlayedAtMs - a.lastPlayedAtMs);
 
     const artists = Array.from(artistMap.values())
       .sort((a, b) => b.plays - a.plays || b.lastPlayedAtMs - a.lastPlayedAtMs)
@@ -3982,6 +4073,9 @@ const make = Effect.gen(function* () {
           artist: stat.artist,
           plays: stat.plays,
           lastPlayedAtMs: stat.lastPlayedAtMs,
+          ...(stat.preSilencePlays >= 0.005
+            ? { preSilencePlays: round3(stat.preSilencePlays) }
+            : {}),
         }),
       );
 
@@ -3994,6 +4088,13 @@ const make = Effect.gen(function* () {
       quarterPlays,
       tracks,
       artists,
+      ...(silenceGapWeight > 0
+        ? {
+            silenceOnsetByHour: silenceOnsetByHour.map(round3),
+            silenceGapWeight: round3(silenceGapWeight),
+            totalPreSilencePlays: round3(totalPreSilencePlays),
+          }
+        : {}),
     });
   }, storeError("LibraryStore.getHistoryMlPriors"));
 

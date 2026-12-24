@@ -1056,4 +1056,107 @@ describe("YouTube Music import", () => {
         expect(entries[1]!.createdAtMs).toBeLessThanOrEqual(Date.parse("2026-11-22T04:00:00Z"));
       }).pipe(Effect.provide(testServicesLayer)),
   );
+
+  it.effect(
+    "computes personal silence-gap windows, pre-silence counts, exposure, and momentum in getHistoryMlPriors",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const user = yield* store.upsertUser({
+          username: "ml_priors_user",
+          displayName: "ML Priors User",
+          role: "member",
+        });
+        const dayMs = 86_400_000;
+        const hourMs = 3_600_000;
+        const startDay = Date.UTC(2026, 10, 1, 0, 0, 0);
+
+        const windTrack = Track.make({
+          id: TrackId.make("trk_priors_wind"),
+          title: "Winddown Song",
+          artist: "Wind Artist",
+          album: "Wind Album",
+          durationMs: 200_000,
+          codec: "flac",
+          sizeBytes: 1_000_000,
+          hasLyrics: false,
+          updatedAtMs: startDay,
+        });
+        const dayTrack = Track.make({
+          id: TrackId.make("trk_priors_day"),
+          title: "Daytime Song",
+          artist: "Day Artist",
+          album: "Day Album",
+          durationMs: 200_000,
+          codec: "flac",
+          sizeBytes: 1_000_000,
+          hasLyrics: false,
+          updatedAtMs: startDay,
+        });
+        yield* store.upsertTrack({ track: windTrack, filePath: "youtube://vid_wind_01" });
+        yield* store.upsertTrack({ track: dayTrack, filePath: "youtube://vid_day_002" });
+
+        // 5 consecutive days: awake plays every ~4h (03:00, 07:00, 11:00), pre-silence play at 15:10,
+        // then single daily 8h10m silence gap until 23:20.
+        const playHistory = [];
+        for (let d = 0; d < 5; d += 1) {
+          const dayBase = startDay + d * dayMs;
+          for (const awakeHour of [3, 7, 11]) {
+            playHistory.push({
+              videoId: "vid_day_002",
+              title: dayTrack.title,
+              artists: [dayTrack.artist],
+              playedAtMs: dayBase + awakeHour * hourMs,
+            });
+          }
+          playHistory.push(
+            {
+              videoId: "vid_wind_01",
+              title: windTrack.title,
+              artists: [windTrack.artist],
+              playedAtMs: dayBase + 15 * hourMs + 10 * 60_000,
+            },
+            {
+              videoId: "vid_day_002",
+              title: dayTrack.title,
+              artists: [dayTrack.artist],
+              playedAtMs: dayBase + 23 * hourMs + 20 * 60_000,
+            },
+          );
+        }
+        const bundle = {
+          schemaVersion: 1 as const,
+          source: "ytmusic-takeout-bundle" as const,
+          exportedAt: "2026-11-10T00:00:00Z",
+          files: [],
+          playHistory,
+        };
+        yield* store.importYoutubeMusic(user.id, parseTakeout([], 0, playHistory), {
+          payload: bundle,
+          importLiked: false,
+          importHistory: true,
+          selectedPlaylists: [],
+          playlistCollisionMode: "merge",
+        });
+
+        const priors = yield* store.getHistoryMlPriors(user.id, 0);
+        expect(priors.totalPlays).toBe(25);
+        expect(priors.silenceOnsetByHour).toHaveLength(24);
+        expect(priors.silenceGapWeight).toBeGreaterThan(4);
+        expect(priors.totalPreSilencePlays).toBeGreaterThan(4.5);
+        expect(priors.totalPreSilencePlays).toBeLessThanOrEqual(5);
+        // Peak silence onset is around hour 15 (15:10 local).
+        expect(priors.silenceOnsetByHour![15]!).toBeGreaterThan(priors.silenceOnsetByHour![10]!);
+
+        const windPrior = priors.tracks.find((t) => t.trackId === windTrack.id)!;
+        const dayPrior = priors.tracks.find((t) => t.trackId === dayTrack.id)!;
+        expect(windPrior.preSilencePlays).toBeGreaterThan(4.5);
+        expect(dayPrior.preSilencePlays ?? 0).toBe(0);
+        expect(windPrior.recentMomentum).toBeGreaterThan(0);
+        expect(dayPrior.recentExposure).toBeGreaterThan(0);
+
+        const windArtistPrior = priors.artists.find((a) => a.artist === "Wind Artist")!;
+        expect(windArtistPrior.preSilencePlays).toBeGreaterThan(4.5);
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
 });

@@ -6541,9 +6541,17 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
       { ...track, id: tid("b") },
       { ...track, id: tid("c") },
       { ...track, id: tid("d") },
+      { ...track, id: tid("od_yt_unupgraded") },
+      { ...track, id: tid("env_home::od_yt_scoped") },
     ];
-    const favorites = new Set([tid("a"), tid("c"), tid("missing")]);
-    const recent = [tid("d"), tid("b"), tid("c"), tid("missing")];
+    const favorites = new Set([
+      tid("a"),
+      tid("c"),
+      tid("od_yt_unupgraded"),
+      tid("env_home::od_yt_scoped"),
+      tid("missing"),
+    ]);
+    const recent = [tid("d"), tid("od_yt_unupgraded"), tid("b"), tid("c"), tid("missing")];
 
     expect([...computeDesiredPolicyPins("custom", tracks, favorites, recent)]).toEqual([]);
     expect([...computeDesiredPolicyPins("favorites", tracks, favorites, recent)]).toEqual([

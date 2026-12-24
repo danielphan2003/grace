@@ -367,6 +367,114 @@ export function isSkipOutcome(outcome: PlaybackOutcome): boolean {
   return outcome === "skipped" || outcome === "switched";
 }
 
+export type SkipIntent = "fatigue" | "dislike";
+
+const MS_PER_HOUR = 3_600_000;
+const EXPOSURE_TAU_HOURS = 36;
+const MOMENTUM_TAU_HOURS = 30 * 24;
+const PRE_SILENCE_WINDOW_MS = 90 * 60_000;
+const FAVORITE_COMFORT_FLOOR = 0.42;
+const FAVORITE_HONEYMOON_BOOST = 0.58;
+const FAVORITE_HONEYMOON_TAU_DAYS = 21;
+
+/**
+ * Time-decayed Heart comfort floor: freshly favorited tracks get a warm honeymoon
+ * boost (`1.00` on day 0, `~0.83` at 1 week, `~0.63` at 3 weeks) that decays smoothly
+ * into a steady `0.42` enduring comfort floor so older favorites stay familiar without
+ * locking out current rotation or overriding fatigue skips.
+ */
+export function computeFavoriteComfortSignal(
+  isFavorite: boolean,
+  favoriteAddedAtMs: number | undefined,
+  nowMs: number,
+): number {
+  if (!isFavorite) return 0;
+  if (
+    favoriteAddedAtMs === undefined ||
+    !Number.isFinite(favoriteAddedAtMs) ||
+    favoriteAddedAtMs <= 0
+  ) {
+    return 0.55;
+  }
+  const ageDays = Math.max(0, (nowMs - favoriteAddedAtMs) / MS_PER_DAY);
+  return (
+    FAVORITE_COMFORT_FLOOR +
+    FAVORITE_HONEYMOON_BOOST * Math.exp(-ageDays / FAVORITE_HONEYMOON_TAU_DAYS)
+  );
+}
+
+/**
+ * Classifies a skip automatically into a temporary fatigue skip (not right now /
+ * overplayed) vs a genuine dislike skip without requiring any Snooze or mode button.
+ * Three or more consecutive skips without an intervening completion always escalate
+ * to dislike so long-term taste still adapts when a listener moves on from a favorite.
+ */
+export function classifySkipIntent(input: {
+  readonly completed: number;
+  readonly plays: number;
+  readonly dislikeSkips: number;
+  readonly consecutiveSkips: number;
+  readonly isFavorite: boolean;
+  readonly completionRatio: number;
+  readonly hoursSinceLastCompleted: number;
+  readonly recentExposure: number;
+}): SkipIntent {
+  if (input.consecutiveSkips >= 2) return "dislike";
+
+  const completionRate = input.plays > 0 ? input.completed / input.plays : 0;
+  const hasPositiveAffinity =
+    (input.completed >= 3 && completionRate >= 0.65) ||
+    (input.isFavorite && input.completed >= 1 && input.dislikeSkips < 2) ||
+    (input.plays >= 6 && input.dislikeSkips === 0);
+
+  if (!hasPositiveAffinity) return "dislike";
+
+  if (
+    input.hoursSinceLastCompleted < 48 ||
+    input.recentExposure >= 1.5 ||
+    input.completionRatio >= 0.4 ||
+    (input.consecutiveSkips < 2 && (input.isFavorite || input.completed >= 5))
+  ) {
+    return "fatigue";
+  }
+  return "dislike";
+}
+
+/**
+ * Computes `[0, 1]` confidence-gated proximity to the listener's own personal
+ * daily silence onset (learned purely from 5h-16h inactivity gaps, with zero
+ * hardcoded sleep clock or timezone assumptions).
+ */
+export function computePreSilenceProximity(
+  silenceOnsetByHour: ArrayLike<number>,
+  silenceGapWeight: number,
+  localHour: number,
+): number {
+  if (
+    !Number.isFinite(silenceGapWeight) ||
+    silenceGapWeight < 1 ||
+    silenceOnsetByHour.length < 24
+  ) {
+    return 0;
+  }
+  const h = ((Math.floor(localHour) % 24) + 24) % 24;
+  const nextH = (h + 1) % 24;
+  const pNow =
+    (0.6 * (silenceOnsetByHour[h] ?? 0) + 0.4 * (silenceOnsetByHour[nextH] ?? 0)) /
+    silenceGapWeight;
+  const conf = Math.min(1, silenceGapWeight / 8);
+  return conf * Math.max(0, Math.min(1, (pNow * 24 - 0.85) / 1.4));
+}
+
+function computeFatigueCooldownPenalty(ts: TrackStats | undefined, nowMs: number): number {
+  if (!ts || ts.fatigueCooldownUntilMs <= 0 || ts.lastFatigueSkipAtMs <= 0) return 0;
+  if (nowMs <= ts.lastFatigueSkipAtMs) return 1;
+  const tau = Math.max(MS_PER_HOUR, ts.fatigueCooldownTauMs);
+  if (nowMs >= ts.fatigueCooldownUntilMs + tau * 2) return 0;
+  const elapsed = nowMs - ts.lastFatigueSkipAtMs;
+  return Math.max(0, Math.min(1, Math.exp(-elapsed / tau)));
+}
+
 interface CounterPair {
   plays: number;
   skips: number;
@@ -375,13 +483,23 @@ interface CounterPair {
 interface TrackStats {
   plays: number;
   skips: number;
+  fatigueSkips: number;
+  dislikeSkips: number;
+  consecutiveSkips: number;
+  lastFatigueSkipAtMs: number;
+  fatigueCooldownUntilMs: number;
+  fatigueCooldownTauMs: number;
   completed: number;
+  lastCompletedAtMs: number;
   completionSum: number;
   manualPlays: number;
   autoPlays: number;
   autoSkips: number;
   lastPlayedAtMs: number;
   totalPlayedMs: number;
+  recentExposure: number;
+  recentMomentum: number;
+  preSilencePlays: number;
   zoneSkips: Record<PlaybackSongZone, number>;
   flowSkips: Record<PlaybackAudioFlow, number>;
   skipRatioSum: number;
@@ -400,6 +518,7 @@ interface EntityStats {
   completionSum: number;
   manualPlays: number;
   autoPlays: number;
+  preSilencePlays: number;
   platformStats: Record<PlaybackPlatform, CounterPair>;
   zoneSkips: Record<PlaybackSongZone, number>;
   flowSkips: Record<PlaybackAudioFlow, number>;
@@ -450,13 +569,23 @@ function createTrackStats(): TrackStats {
   return {
     plays: 0,
     skips: 0,
+    fatigueSkips: 0,
+    dislikeSkips: 0,
+    consecutiveSkips: 0,
+    lastFatigueSkipAtMs: 0,
+    fatigueCooldownUntilMs: 0,
+    fatigueCooldownTauMs: 0,
     completed: 0,
+    lastCompletedAtMs: 0,
     completionSum: 0,
     manualPlays: 0,
     autoPlays: 0,
     autoSkips: 0,
     lastPlayedAtMs: 0,
     totalPlayedMs: 0,
+    recentExposure: 0,
+    recentMomentum: 0,
+    preSilencePlays: 0,
     zoneSkips: emptyZoneCounts(),
     flowSkips: emptyFlowCounts(),
     skipRatioSum: 0,
@@ -477,6 +606,7 @@ function createEntityStats(): EntityStats {
     completionSum: 0,
     manualPlays: 0,
     autoPlays: 0,
+    preSilencePlays: 0,
     platformStats: emptyPlatformStats(),
     zoneSkips: emptyZoneCounts(),
     flowSkips: emptyFlowCounts(),
@@ -496,6 +626,7 @@ export interface SkipModelContext {
   readonly previousArtist?: string | null;
   readonly previousAlbum?: string | null;
   readonly favoriteIds?: ReadonlySet<TrackId>;
+  readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
   readonly tasteAffinities?: ReadonlyMap<string, number>;
 }
 
@@ -506,6 +637,7 @@ export interface SkipTrackFeatureInput {
   readonly album: string;
   readonly durationMs: number;
   readonly isFavorite?: boolean;
+  readonly favoriteAddedAtMs?: number;
   readonly audioMuseAffinity?: number;
 }
 
@@ -654,6 +786,18 @@ export interface PlaybackMlSuite {
   readonly trackStats: Map<string, TrackStats>;
   readonly artistStats: Map<string, EntityStats>;
   readonly albumStats: Map<string, EntityStats>;
+  readonly silenceOnsetByHour: Float64Array;
+  silenceGapWeight: number;
+  totalPreSilencePlays: number;
+  priorsTotalPlays: number;
+  priorsLatestPlayAtMs: number;
+  lastObservedEventAtMs: number;
+  lastObservedTzOffsetMin: number;
+  readonly recentSessionBuffer: Array<{
+    readonly trackKey: string;
+    readonly artistKey: string;
+    readonly endedAtMs: number;
+  }>;
   volDeltaSum: number;
   volOpeningSum: number;
   volClimaxSum: number;
@@ -837,6 +981,14 @@ export function createPlaybackMlSuite(
     trackStats: new Map(),
     artistStats: new Map(),
     albumStats: new Map(),
+    silenceOnsetByHour: new Float64Array(24),
+    silenceGapWeight: 0,
+    totalPreSilencePlays: 0,
+    priorsTotalPlays: 0,
+    priorsLatestPlayAtMs: 0,
+    lastObservedEventAtMs: 0,
+    lastObservedTzOffsetMin: 0,
+    recentSessionBuffer: [],
     volDeltaSum: 0,
     volOpeningSum: 0,
     volClimaxSum: 0,
@@ -887,6 +1039,7 @@ interface RawFeatureInput {
   readonly sameArtist: boolean;
   readonly sameAlbum: boolean;
   readonly isFavorite: boolean;
+  readonly favoriteComfort: number;
   readonly audioMuseAffinity: number;
   readonly volumeDelta?: number | undefined;
   readonly volumeDeltaOpening?: number | undefined;
@@ -908,7 +1061,7 @@ function buildSkipFeatureVector(model: PlaybackMlSuite, input: RawFeatureInput):
   const as = model.artistStats.get(input.artistKey);
   const als = model.albumStats.get(input.albumKey);
 
-  const trackRate = ts ? smoothedRate(ts.skips, ts.plays, globalPrior, 3) : globalPrior;
+  const trackRate = ts ? smoothedRate(ts.dislikeSkips, ts.plays, globalPrior, 3) : globalPrior;
   const trackPlatCounter = ts?.platformStats[input.platform];
   const trackPlatRate = trackPlatCounter
     ? smoothedRate(trackPlatCounter.skips, trackPlatCounter.plays, platformPrior, 2)
@@ -961,7 +1114,7 @@ function buildSkipFeatureVector(model: PlaybackMlSuite, input: RawFeatureInput):
   x[16] = Math.min(1, Math.max(0, input.sessionTrackIndex) / 25);
   x[17] = input.sameArtist ? 1 : 0;
   x[18] = input.sameAlbum ? 1 : 0;
-  x[19] = input.isFavorite ? 1 : 0;
+  x[19] = input.favoriteComfort;
   x[20] = Math.min(1, Math.log1p(Math.max(0, input.durationMs) / 60_000) / Math.log(12));
   x[21] = Math.max(-1, Math.min(1, input.audioMuseAffinity));
 
@@ -1035,7 +1188,7 @@ function buildContextAffinityVector(model: PlaybackMlSuite, input: RawFeatureInp
   x[3] = trackPlatKeep - 0.5;
   x[4] = trackDpKeep - 0.5;
   x[5] = manualAffinity;
-  x[6] = input.isFavorite ? 1 : 0;
+  x[6] = input.favoriteComfort;
   x[7] = Math.max(-1, Math.min(1, volDelta * 2.5));
   x[8] = Math.max(-1, Math.min(1, volClimax * 2.5));
   x[9] = dormancyLog;
@@ -1123,6 +1276,7 @@ export function observePlaybackTelemetry(
   event: PlaybackTelemetryEvent,
   options?: {
     readonly isFavorite?: boolean;
+    readonly favoriteAddedAtMs?: number | undefined;
     readonly previousArtist?: string | null;
     readonly previousAlbum?: string | null;
   },
@@ -1133,6 +1287,12 @@ export function observePlaybackTelemetry(
   const prevArtist = options?.previousArtist ? normalizeKey(options.previousArtist) : null;
   const prevAlbum = options?.previousAlbum ? normalizeKey(options.previousAlbum) : null;
   const time = decomposeLocalTime(event.endedAtMs, event.tzOffsetMin);
+  const isFavorite = options?.isFavorite ?? false;
+  const favoriteComfort = computeFavoriteComfortSignal(
+    isFavorite,
+    options?.favoriteAddedAtMs,
+    event.endedAtMs,
+  );
 
   const featureInput: RawFeatureInput = {
     trackKey,
@@ -1148,7 +1308,8 @@ export function observePlaybackTelemetry(
     inactivityGapMs: event.inactivityGapMs,
     sameArtist: prevArtist !== null && prevArtist === artistKey,
     sameAlbum: prevAlbum !== null && prevAlbum === albumKey,
-    isFavorite: options?.isFavorite ?? false,
+    isFavorite,
+    favoriteComfort,
     audioMuseAffinity: event.audioMuseAffinity ?? 0,
     volumeDelta: event.volumeDelta,
     volumeDeltaOpening: event.volumeDeltaOpening,
@@ -1171,7 +1332,36 @@ export function observePlaybackTelemetry(
   const isAutoSystemSkip = skipped && event.skipSource === "auto";
   const fedProxMu = model.federatedRound > 0 ? 0.015 : 0.002;
 
-  // 1. Train Skip Predictor (binary skip classification)
+  const existingTs = model.trackStats.get(trackKey);
+  const decayedRecentExposure =
+    existingTs && existingTs.lastPlayedAtMs > 0 && event.endedAtMs >= existingTs.lastPlayedAtMs
+      ? existingTs.recentExposure *
+        Math.exp(
+          -(event.endedAtMs - existingTs.lastPlayedAtMs) / (EXPOSURE_TAU_HOURS * MS_PER_HOUR),
+        )
+      : (existingTs?.recentExposure ?? 0);
+  const hoursSinceLastCompleted =
+    existingTs &&
+    existingTs.lastCompletedAtMs > 0 &&
+    event.endedAtMs >= existingTs.lastCompletedAtMs
+      ? (event.endedAtMs - existingTs.lastCompletedAtMs) / MS_PER_HOUR
+      : Infinity;
+  const skipIntent: SkipIntent | null =
+    skipped && !isAutoSystemSkip
+      ? classifySkipIntent({
+          completed: existingTs?.completed ?? 0,
+          plays: existingTs?.plays ?? 0,
+          dislikeSkips: existingTs?.dislikeSkips ?? 0,
+          consecutiveSkips: existingTs?.consecutiveSkips ?? 0,
+          isFavorite,
+          completionRatio: clampedCompletion,
+          hoursSinceLastCompleted,
+          recentExposure: decayedRecentExposure,
+        })
+      : null;
+  const isFatigueSkip = skipIntent === "fatigue";
+
+  // 1. Train Skip Predictor (binary skip classification; damped on temporary fatigue skips)
   if ((skipped || completed) && !isAutoSystemSkip) {
     const ySkip = skipped ? 1 : 0;
     if (model.totalEvents >= 3) {
@@ -1180,7 +1370,7 @@ export function observePlaybackTelemetry(
       model.evalBrierSum += (predSkip - ySkip) ** 2;
     }
 
-    const skipWeight = skipped && event.completionRatio < 0.25 ? 1.2 : 1.0;
+    const skipWeight = isFatigueSkip ? 0.15 : skipped && event.completionRatio < 0.25 ? 1.2 : 1.0;
     const errSkip = predSkip - ySkip;
     updateAdaGradFedProx({
       weights: model.weights,
@@ -1213,14 +1403,16 @@ export function observePlaybackTelemetry(
         ? Math.min(0.14, event.volumeDelta * 0.7)
         : 0;
     const manualBonus = manual && !skipped ? 0.1 : 0;
+    const skipQualityPenalty = skipped ? (isFatigueSkip ? 0.04 : 0.18) : 0;
     const yQuality = Math.max(
       0,
-      Math.min(1, clampedCompletion * 0.8 + volBonus + manualBonus - (skipped ? 0.18 : 0)),
+      Math.min(1, clampedCompletion * 0.8 + volBonus + manualBonus - skipQualityPenalty),
     );
     if (model.totalEvents >= 3) {
       model.shuffleEvalCount += 1;
       model.shuffleMaeSum += Math.abs(predShuffle - yQuality);
     }
+    const shuffleSampleWeight = isFatigueSkip ? 0.2 : 1.0;
     const errShuffle = predShuffle - yQuality;
     updateAdaGradFedProx({
       weights: model.shuffleWeights,
@@ -1228,12 +1420,14 @@ export function observePlaybackTelemetry(
       anchor: model.federatedAnchor.shuffleWeights,
       features: xContext,
       error: errShuffle,
-      sampleWeight: 1.0,
+      sampleWeight: shuffleSampleWeight,
       lr: 0.2,
       l2: 0.003,
       fedProxMu,
     });
-    const sBiasG = errShuffle + fedProxMu * (model.shuffleBias - model.federatedAnchor.shuffleBias);
+    const sBiasG =
+      errShuffle * shuffleSampleWeight +
+      fedProxMu * (model.shuffleBias - model.federatedAnchor.shuffleBias);
     model.shuffleBiasGradSq += sBiasG * sBiasG;
     model.shuffleBias = clampWeight(
       model.shuffleBias - (0.2 / Math.sqrt(model.shuffleBiasGradSq + 1e-8)) * sBiasG,
@@ -1247,16 +1441,19 @@ export function observePlaybackTelemetry(
           ? event.volumeDelta !== undefined && event.volumeDelta > 0.04
             ? 0.94
             : 0.84
-          : skipped
-            ? clampedCompletion < 0.2
-              ? 0.02
-              : 0.12
-            : 0.45;
+          : isFatigueSkip
+            ? 0.42
+            : skipped
+              ? clampedCompletion < 0.2
+                ? 0.02
+                : 0.12
+              : 0.45;
     if (model.totalEvents >= 3 && (ySuggest >= 0.75 || ySuggest <= 0.2)) {
       model.suggestionEvalCount += 1;
       const expectedPos = ySuggest >= 0.5 ? 1 : 0;
       if ((predSuggest >= 0.5 ? 1 : 0) === expectedPos) model.suggestionEvalCorrect += 1;
     }
+    const suggestSampleWeight = isFatigueSkip ? 0.15 : manual ? 1.25 : 1.0;
     const errSuggest = predSuggest - ySuggest;
     updateAdaGradFedProx({
       weights: model.suggestionWeights,
@@ -1264,13 +1461,13 @@ export function observePlaybackTelemetry(
       anchor: model.federatedAnchor.suggestionWeights,
       features: xContext,
       error: errSuggest,
-      sampleWeight: manual ? 1.25 : 1.0,
+      sampleWeight: suggestSampleWeight,
       lr: 0.22,
       l2: 0.003,
       fedProxMu,
     });
     const sugBiasG =
-      errSuggest * (manual ? 1.25 : 1.0) +
+      errSuggest * suggestSampleWeight +
       fedProxMu * (model.suggestionBias - model.federatedAnchor.suggestionBias);
     model.suggestionBiasGradSq += sugBiasG * sugBiasG;
     model.suggestionBias = clampWeight(
@@ -1278,6 +1475,36 @@ export function observePlaybackTelemetry(
     );
 
     model.pendingFederatedSamples += 1;
+  }
+
+  // Learn personal daily silence-gap window & pre-silence taste online from 6h-16h inactivity gaps.
+  const eventStartMs = Math.min(event.startedAtMs, event.endedAtMs);
+  if (model.lastObservedEventAtMs > 0 && eventStartMs > model.lastObservedEventAtMs) {
+    const gapMs = eventStartMs - model.lastObservedEventAtMs;
+    if (gapMs >= 6 * MS_PER_HOUR && gapMs <= 16 * MS_PER_HOUR) {
+      const prevTime = decomposeLocalTime(
+        model.lastObservedEventAtMs,
+        model.lastObservedTzOffsetMin,
+      );
+      const h = ((Math.floor(prevTime.hourFloat) % 24) + 24) % 24;
+      const prevH = (h + 23) % 24;
+      const nextH = (h + 1) % 24;
+      model.silenceOnsetByHour[h] = (model.silenceOnsetByHour[h] ?? 0) + 0.6;
+      model.silenceOnsetByHour[prevH] = (model.silenceOnsetByHour[prevH] ?? 0) + 0.2;
+      model.silenceOnsetByHour[nextH] = (model.silenceOnsetByHour[nextH] ?? 0) + 0.2;
+      model.silenceGapWeight += 1;
+
+      for (const item of model.recentSessionBuffer) {
+        if (model.lastObservedEventAtMs - item.endedAtMs <= PRE_SILENCE_WINDOW_MS) {
+          const preTs = model.trackStats.get(item.trackKey);
+          if (preTs) preTs.preSilencePlays += 1;
+          const preAs = model.artistStats.get(item.artistKey);
+          if (preAs) preAs.preSilencePlays += 1;
+          model.totalPreSilencePlays += 1;
+        }
+      }
+      model.recentSessionBuffer.length = 0;
+    }
   }
 
   // Update strictly local-only priors & analytics counters
@@ -1331,6 +1558,16 @@ export function observePlaybackTelemetry(
     ts = createTrackStats();
     model.trackStats.set(trackKey, ts);
   }
+  if (ts.lastPlayedAtMs > 0 && event.endedAtMs > ts.lastPlayedAtMs) {
+    const dtHours = (event.endedAtMs - ts.lastPlayedAtMs) / MS_PER_HOUR;
+    ts.recentExposure *= Math.exp(-dtHours / EXPOSURE_TAU_HOURS);
+    ts.recentMomentum *= Math.exp(-dtHours / MOMENTUM_TAU_HOURS);
+  }
+  ts.recentExposure += Math.max(0.25, clampedCompletion);
+  if (!skipped) {
+    ts.recentMomentum += Math.max(0.35, clampedCompletion);
+  }
+
   ts.plays += 1;
   ts.completionSum += clampedCompletion;
   if (skipped) {
@@ -1338,19 +1575,48 @@ export function observePlaybackTelemetry(
     ts.zoneSkips[event.songZone] += 1;
     ts.flowSkips[event.audioFlow] += 1;
     ts.skipRatioSum += clampedCompletion;
+    if (!isAutoSystemSkip) {
+      ts.consecutiveSkips += 1;
+      if (isFatigueSkip) {
+        ts.fatigueSkips += 1;
+        ts.lastFatigueSkipAtMs = event.endedAtMs;
+        const cooldownTauMs = ts.consecutiveSkips >= 2 ? 72 * MS_PER_HOUR : 18 * MS_PER_HOUR;
+        ts.fatigueCooldownTauMs = cooldownTauMs;
+        ts.fatigueCooldownUntilMs = event.endedAtMs + Math.round(cooldownTauMs * 1.35);
+      } else {
+        // When a 3rd consecutive skip escalates from temporary fatigue to genuine dislike,
+        // promote the 2 prior consecutive fatigue skips in the streak so taste adapts promptly.
+        const promotedFatigue = ts.consecutiveSkips === 3 ? Math.min(2, ts.fatigueSkips) : 0;
+        ts.dislikeSkips += 1 + promotedFatigue;
+        if (ts.consecutiveSkips >= 3) {
+          ts.fatigueCooldownUntilMs = 0;
+          ts.lastFatigueSkipAtMs = 0;
+          ts.fatigueCooldownTauMs = 0;
+        }
+      }
+    }
+  } else if (completed || manual) {
+    ts.consecutiveSkips = 0;
+    ts.fatigueCooldownUntilMs = 0;
+    ts.lastFatigueSkipAtMs = 0;
+    ts.fatigueCooldownTauMs = 0;
   }
-  if (completed) ts.completed += 1;
+  if (completed) {
+    ts.completed += 1;
+    ts.lastCompletedAtMs = Math.max(ts.lastCompletedAtMs, event.endedAtMs);
+  }
+  const countsAsDislikeSkip = skipped && !isFatigueSkip;
   if (manual) ts.manualPlays += 1;
   else {
     ts.autoPlays += 1;
-    if (skipped) ts.autoSkips += 1;
+    if (countsAsDislikeSkip) ts.autoSkips += 1;
   }
   ts.lastPlayedAtMs = Math.max(ts.lastPlayedAtMs, event.endedAtMs);
   ts.totalPlayedMs += Math.max(0, event.playedMs);
   ts.platformStats[event.platform].plays += 1;
-  if (skipped) ts.platformStats[event.platform].skips += 1;
+  if (countsAsDislikeSkip) ts.platformStats[event.platform].skips += 1;
   ts.daypartStats[time.daypart].plays += 1;
-  if (skipped) ts.daypartStats[time.daypart].skips += 1;
+  if (countsAsDislikeSkip) ts.daypartStats[time.daypart].skips += 1;
   if (event.volumeDelta !== undefined && Number.isFinite(event.volumeDelta)) {
     ts.volSamples += 1;
     ts.volDeltaSum += event.volumeDelta;
@@ -1368,15 +1634,17 @@ export function observePlaybackTelemetry(
     es.plays += 1;
     es.completionSum += clampedCompletion;
     if (skipped) {
-      es.skips += 1;
       es.zoneSkips[event.songZone] += 1;
       es.flowSkips[event.audioFlow] += 1;
       es.skipRatioSum += clampedCompletion;
     }
+    if (countsAsDislikeSkip) {
+      es.skips += 1;
+    }
     if (manual) es.manualPlays += 1;
     else es.autoPlays += 1;
     es.platformStats[event.platform].plays += 1;
-    if (skipped) es.platformStats[event.platform].skips += 1;
+    if (countsAsDislikeSkip) es.platformStats[event.platform].skips += 1;
     if (event.volumeDelta !== undefined && Number.isFinite(event.volumeDelta)) {
       es.volSamples += 1;
       es.volDeltaSum += event.volumeDelta;
@@ -1385,6 +1653,21 @@ export function observePlaybackTelemetry(
 
   updateEntity(model.artistStats, artistKey);
   updateEntity(model.albumStats, albumKey);
+
+  if (!skipped) {
+    model.recentSessionBuffer.push({ trackKey, artistKey, endedAtMs: event.endedAtMs });
+    const cutoff = event.endedAtMs - PRE_SILENCE_WINDOW_MS;
+    while (
+      model.recentSessionBuffer.length > 40 ||
+      (model.recentSessionBuffer.length > 0 && model.recentSessionBuffer[0]!.endedAtMs < cutoff)
+    ) {
+      model.recentSessionBuffer.shift();
+    }
+  }
+  if (event.endedAtMs >= model.lastObservedEventAtMs) {
+    model.lastObservedEventAtMs = event.endedAtMs;
+    model.lastObservedTzOffsetMin = event.tzOffsetMin;
+  }
 }
 
 /**
@@ -1397,6 +1680,35 @@ export function hydratePlaybackMlPriors(
   priors: HistoryMlPriorsResponse,
 ): void {
   if (priors.totalPlays <= 0) return;
+
+  model.priorsTotalPlays += Math.max(0, Math.trunc(priors.totalPlays));
+  const refLatestMs = priors.latestPlayAtMs ?? 0;
+  if (refLatestMs > model.priorsLatestPlayAtMs) {
+    model.priorsLatestPlayAtMs = refLatestMs;
+  }
+
+  if (
+    priors.silenceOnsetByHour &&
+    priors.silenceOnsetByHour.length >= 24 &&
+    typeof priors.silenceGapWeight === "number" &&
+    Number.isFinite(priors.silenceGapWeight) &&
+    priors.silenceGapWeight > 0
+  ) {
+    for (let h = 0; h < 24; h += 1) {
+      const val = priors.silenceOnsetByHour[h] ?? 0;
+      if (Number.isFinite(val) && val > 0) {
+        model.silenceOnsetByHour[h] = (model.silenceOnsetByHour[h] ?? 0) + val;
+      }
+    }
+    model.silenceGapWeight += priors.silenceGapWeight;
+  }
+  if (
+    typeof priors.totalPreSilencePlays === "number" &&
+    Number.isFinite(priors.totalPreSilencePlays) &&
+    priors.totalPreSilencePlays > 0
+  ) {
+    model.totalPreSilencePlays += priors.totalPreSilencePlays;
+  }
 
   for (let i = 0; i < DAYPARTS.length; i += 1) {
     const dp = DAYPARTS[i]!;
@@ -1427,6 +1739,40 @@ export function hydratePlaybackMlPriors(
     ts.completed += plays;
     ts.completionSum += plays * 0.85;
     ts.lastPlayedAtMs = Math.max(ts.lastPlayedAtMs, tp.lastPlayedAtMs);
+    ts.lastCompletedAtMs = Math.max(ts.lastCompletedAtMs, tp.lastPlayedAtMs);
+
+    const gapFromLatestH =
+      refLatestMs > tp.lastPlayedAtMs ? (refLatestMs - tp.lastPlayedAtMs) / MS_PER_HOUR : 0;
+    if (
+      typeof tp.recentExposure === "number" &&
+      Number.isFinite(tp.recentExposure) &&
+      tp.recentExposure > 0
+    ) {
+      const atLastPlay =
+        gapFromLatestH <= EXPOSURE_TAU_HOURS * 8
+          ? tp.recentExposure * Math.exp(gapFromLatestH / EXPOSURE_TAU_HOURS)
+          : tp.recentExposure;
+      ts.recentExposure += atLastPlay;
+    }
+    if (
+      typeof tp.recentMomentum === "number" &&
+      Number.isFinite(tp.recentMomentum) &&
+      tp.recentMomentum > 0
+    ) {
+      const atLastPlay =
+        gapFromLatestH <= MOMENTUM_TAU_HOURS * 8
+          ? tp.recentMomentum * Math.exp(gapFromLatestH / MOMENTUM_TAU_HOURS)
+          : tp.recentMomentum;
+      ts.recentMomentum += atLastPlay;
+    }
+    if (
+      typeof tp.preSilencePlays === "number" &&
+      Number.isFinite(tp.preSilencePlays) &&
+      tp.preSilencePlays > 0
+    ) {
+      ts.preSilencePlays += tp.preSilencePlays;
+    }
+
     for (let i = 0; i < DAYPARTS.length; i += 1) {
       const dp = DAYPARTS[i]!;
       const count = Math.max(0, Math.trunc(tp.daypartPlays[i] ?? 0));
@@ -1445,6 +1791,13 @@ export function hydratePlaybackMlPriors(
     }
     es.plays += plays;
     es.completionSum += plays * 0.85;
+    if (
+      typeof ap.preSilencePlays === "number" &&
+      Number.isFinite(ap.preSilencePlays) &&
+      ap.preSilencePlays > 0
+    ) {
+      es.preSilencePlays += ap.preSilencePlays;
+    }
   }
 }
 
@@ -1452,6 +1805,7 @@ export function fitPlaybackMlSuite(
   events: ReadonlyArray<PlaybackTelemetryEvent>,
   options?: {
     readonly favoriteIds?: ReadonlySet<TrackId>;
+    readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
     readonly globalModel?: FederatedGlobalModelResponse | null;
     readonly historyPriors?: HistoryMlPriorsResponse | null;
   },
@@ -1467,6 +1821,8 @@ export function fitPlaybackMlSuite(
     observePlaybackTelemetry(model, event, {
       isFavorite:
         event.trackId !== undefined ? (options?.favoriteIds?.has(event.trackId) ?? false) : false,
+      favoriteAddedAtMs:
+        event.trackId !== undefined ? options?.favoriteAddedAtMs?.get(event.trackId) : undefined,
       previousArtist: prevArtist,
       previousAlbum: prevAlbum,
     });
@@ -1536,6 +1892,8 @@ export function predictTrackSkip(
   const prevArtist = context.previousArtist ? normalizeKey(context.previousArtist) : null;
   const prevAlbum = context.previousAlbum ? normalizeKey(context.previousAlbum) : null;
   const isFavorite = track.isFavorite ?? context.favoriteIds?.has(track.id) ?? false;
+  const favAddedAt = track.favoriteAddedAtMs ?? context.favoriteAddedAtMs?.get(track.id);
+  const favoriteComfort = computeFavoriteComfortSignal(isFavorite, favAddedAt, context.nowMs);
   const audioMuseAffinity = track.audioMuseAffinity ?? context.tasteAffinities?.get(trackKey) ?? 0;
 
   const ts = model.trackStats.get(trackKey);
@@ -1560,10 +1918,16 @@ export function predictTrackSkip(
     sameArtist: prevArtist !== null && prevArtist === artistKey,
     sameAlbum: prevAlbum !== null && prevAlbum === albumKey,
     isFavorite,
+    favoriteComfort,
     audioMuseAffinity,
   });
 
-  const skipProbability = sigmoid(dot(model.weights, x) + model.skipBias);
+  const baseSkipProbability = sigmoid(dot(model.weights, x) + model.skipBias);
+  const fatigueCooldown = computeFatigueCooldownPenalty(ts, context.nowMs);
+  const skipProbability = Math.min(
+    0.98,
+    baseSkipProbability + (1 - baseSkipProbability) * 0.65 * fatigueCooldown,
+  );
   const globalPrior = smoothedRate(model.totalSkips, model.totalEvents, 0.28, 6);
   const trackPlat = ts?.platformStats[context.platform];
   const platformSkipRate = trackPlat
@@ -1604,8 +1968,11 @@ export function predictTrackSkip(
   const confidence = Math.min(1, evidence / 12);
 
   const reasons: Array<string> = [];
-  if (ts && ts.skips >= 2 && ts.skips / Math.max(1, ts.plays) >= 0.5) {
-    reasons.push(`Skipped ${ts.skips}/${ts.plays} plays`);
+  if (fatigueCooldown >= 0.25) {
+    reasons.push("Cooling down after a recent skip");
+  }
+  if (ts && ts.dislikeSkips >= 2 && ts.dislikeSkips / Math.max(1, ts.plays) >= 0.5) {
+    reasons.push(`Skipped ${ts.dislikeSkips}/${ts.plays} plays`);
   }
   if (trackPlat && trackPlat.plays >= 2 && trackPlat.skips / trackPlat.plays >= 0.6) {
     reasons.push(`High skip rate on ${context.platform}`);
@@ -1729,6 +2096,9 @@ interface PreparedBatchContext {
   readonly baseSuggestDot: number;
   readonly baseShuffleDot: number;
   readonly queueLength: number;
+  readonly preSilenceProximity: number;
+  readonly denomAllPlays: number;
+  readonly denomPreSilencePlays: number;
 }
 
 function prepareBatchScoringContext(
@@ -1821,6 +2191,14 @@ function prepareBatchScoringContext(
     baseShuffleDot += wShuf[19 + dpIdx]!;
   }
 
+  const preSilenceProximity = computePreSilenceProximity(
+    model.silenceOnsetByHour,
+    model.silenceGapWeight,
+    time.hourFloat,
+  );
+  const denomAllPlays = Math.max(1, model.totalEvents + model.priorsTotalPlays);
+  const denomPreSilencePlays = Math.max(0, model.totalPreSilencePlays);
+
   return {
     time,
     daypartLabel,
@@ -1837,6 +2215,9 @@ function prepareBatchScoringContext(
     baseSuggestDot,
     baseShuffleDot,
     queueLength,
+    preSilenceProximity,
+    denomAllPlays,
+    denomPreSilencePlays,
   };
 }
 
@@ -1865,10 +2246,13 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
   const wShuf = model.shuffleWeights;
   const exclude = options?.excludeTrackIds;
   const favoriteIds = context.favoriteIds;
+  const favoriteAddedAtMap = context.favoriteAddedAtMs;
   const tasteAffinities = context.tasteAffinities;
   const platform = context.platform;
   const nowMs = context.nowMs;
   const modelBaseEvidence = model.totalEvents * 0.05 + (model.federatedRound > 0 ? 1.5 : 0);
+  const { preSilenceProximity, denomAllPlays, denomPreSilencePlays } = prep;
+  const basePreRate = denomPreSilencePlays / denomAllPlays;
 
   // Keep a small sorted candidate pool (with artist-diversity headroom) to avoid
   // sorting or constructing reason arrays for thousands of rejected tracks.
@@ -1883,6 +2267,9 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
     readonly confidence: number;
     readonly inactivityDays: number;
     readonly isFavorite: boolean;
+    readonly favoriteComfort: number;
+    readonly preSilenceLift: number;
+    readonly decayedMomentum: number;
     readonly audioMuseAffinity: number;
     readonly ts: TrackStats | undefined;
   }> = [];
@@ -1896,6 +2283,8 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
     const artistKey = normalizeKey(rawArtist);
     const albumKey = normalizeKey(`${rawArtist}\0${track.album || "unknown"}`);
     const isFavorite = track.isFavorite ?? favoriteIds?.has(track.id) ?? false;
+    const favAddedAt = track.favoriteAddedAtMs ?? favoriteAddedAtMap?.get(track.id);
+    const favoriteComfort = computeFavoriteComfortSignal(isFavorite, favAddedAt, nowMs);
     const audioMuseAffinity = track.audioMuseAffinity ?? tasteAffinities?.get(trackKey) ?? 0;
 
     const ts = model.trackStats.get(trackKey);
@@ -1903,8 +2292,12 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
     const als = model.albumStats.get(albumKey);
     const inactivityGapMs =
       ts && ts.lastPlayedAtMs > 0 && nowMs > ts.lastPlayedAtMs ? nowMs - ts.lastPlayedAtMs : 0;
+    const hoursSinceLastPlay =
+      ts && ts.lastPlayedAtMs > 0 && nowMs >= ts.lastPlayedAtMs
+        ? (nowMs - ts.lastPlayedAtMs) / MS_PER_HOUR
+        : Infinity;
 
-    const trackRate = ts ? smoothedRate(ts.skips, ts.plays, globalPrior, 3) : globalPrior;
+    const trackRate = ts ? smoothedRate(ts.dislikeSkips, ts.plays, globalPrior, 3) : globalPrior;
     const trackPlatCounter = ts?.platformStats[platform];
     const trackPlatRate = trackPlatCounter
       ? smoothedRate(trackPlatCounter.skips, trackPlatCounter.plays, platformPrior, 2)
@@ -1934,7 +2327,6 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
     const clampedVolClimax = Math.max(-1, Math.min(1, volClimax * 2.5));
     const sameArtistNum = prevArtist !== null && prevArtist === artistKey ? 1 : 0;
     const sameAlbumNum = prevAlbum !== null && prevAlbum === albumKey ? 1 : 0;
-    const isFavNum = isFavorite ? 1 : 0;
     const durNorm = Math.min(1, Math.log1p(Math.max(0, track.durationMs) / 60_000) * INV_LOG_12);
     const clampedAffinity = Math.max(-1, Math.min(1, audioMuseAffinity));
     const playsNorm = ts ? Math.min(1, Math.log1p(ts.plays) * INV_LOG_30) : 0;
@@ -1956,11 +2348,16 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
       wSkip[14]! * Math.min(1, Math.max(0, volFluct * 2)) +
       wSkip[17]! * sameArtistNum +
       wSkip[18]! * sameAlbumNum +
-      wSkip[19]! * isFavNum +
+      wSkip[19]! * favoriteComfort +
       wSkip[20]! * durNorm +
       wSkip[21]! * clampedAffinity +
       wSkip[47]! * playsNorm;
-    const skipProbability = sigmoid(skipDot);
+    const baseSkipProbability = sigmoid(skipDot);
+    const fatigueCooldown = computeFatigueCooldownPenalty(ts, nowMs);
+    const skipProbability = Math.min(
+      0.98,
+      baseSkipProbability + (1 - baseSkipProbability) * 0.65 * fatigueCooldown,
+    );
 
     const trackCompletion = ts
       ? smoothedMean(ts.completionSum, ts.plays, globalCompletion, 3)
@@ -1994,7 +2391,7 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
       wSug[3]! * c3 +
       wSug[4]! * c4 +
       wSug[5]! * manualAffinity +
-      wSug[6]! * isFavNum +
+      wSug[6]! * favoriteComfort +
       wSug[7]! * clampedVolDelta +
       wSug[8]! * clampedVolClimax +
       wSug[9]! * dormancyLog +
@@ -2010,7 +2407,7 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
       wShuf[3]! * c3 +
       wShuf[4]! * c4 +
       wShuf[5]! * manualAffinity +
-      wShuf[6]! * isFavNum +
+      wShuf[6]! * favoriteComfort +
       wShuf[7]! * clampedVolDelta +
       wShuf[8]! * clampedVolClimax +
       wShuf[9]! * dormancyLog +
@@ -2022,12 +2419,68 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
     const suggestionScore = sigmoid(sugDot);
     const shuffleScore = sigmoid(shufDot);
     const explorationBonus = Math.min(0.14, 0.14 / Math.sqrt(1 + (ts?.plays ?? 0)));
+
+    // Passive Interaction Budget: <4h recency guard, 36h exposure saturation,
+    // 30d EWMA momentum, natural 1-14d return sweet spot, attenuated Heart floor,
+    // and personal silence-gap pre-silence taste boost.
+    const decayedExposure =
+      ts && Number.isFinite(hoursSinceLastPlay)
+        ? ts.recentExposure * Math.exp(-hoursSinceLastPlay / EXPOSURE_TAU_HOURS)
+        : 0;
+    const decayedMomentum =
+      ts && Number.isFinite(hoursSinceLastPlay)
+        ? ts.recentMomentum * Math.exp(-hoursSinceLastPlay / MOMENTUM_TAU_HOURS)
+        : 0;
+    const recencyPenalty = hoursSinceLastPlay < 4 ? 0.24 * Math.exp(-hoursSinceLastPlay / 1.5) : 0;
+    const exposurePenalty =
+      decayedExposure > 1 ? 0.11 * (1 - Math.exp(-(decayedExposure - 1) / 3)) : 0;
+    const fatiguePenalty = 0.28 * fatigueCooldown;
+    const momentumBoost =
+      decayedMomentum > 0 ? 0.12 * Math.min(1, Math.log1p(decayedMomentum) * INV_LOG_12) : 0;
+
+    const inactivityDaysRaw = inactivityGapMs / MS_PER_DAY;
+    const returnSweetSpot =
+      inactivityDaysRaw >= 0.5 && inactivityDaysRaw <= 45
+        ? 0.06 * Math.exp(-Math.pow((Math.log(inactivityDaysRaw) - Math.log(4)) / 1.15, 2))
+        : 0;
+    const effectiveFavComfort = favoriteComfort * (1 - 0.85 * fatigueCooldown);
+    const comfortFloorBoost = 0.07 * effectiveFavComfort;
+
+    let preSilenceLift = 0;
+    if (preSilenceProximity > 0.05 && denomPreSilencePlays >= 5) {
+      const trackPre = ts?.preSilencePlays ?? 0;
+      const artistPre = as?.preSilencePlays ?? 0;
+      if (trackPre > 0 || artistPre > 0) {
+        const trackRatio =
+          trackPre > 0
+            ? (trackPre + 0.5 * basePreRate) / (((ts?.plays ?? 0) + 2) * basePreRate + 0.5)
+            : 0;
+        const artistRatio =
+          artistPre > 0
+            ? (artistPre + 1.5 * basePreRate) / (((as?.plays ?? 0) + 6) * basePreRate + 1.5)
+            : 0;
+        const trackSignal =
+          trackPre > 0 ? Math.min(1, Math.log1p(Math.max(0, trackRatio - 0.8)) / Math.log(4)) : 0;
+        const artistSignal =
+          artistPre > 0 ? Math.min(1, Math.log1p(Math.max(0, artistRatio - 0.9)) / Math.log(4)) : 0;
+        preSilenceLift = Math.max(trackSignal, artistSignal * 0.65);
+      }
+    }
+    const preSilenceBoost = 0.14 * preSilenceProximity * preSilenceLift;
+
     const combined =
-      suggestionScore * 0.52 +
-      shuffleScore * 0.25 +
-      (1 - skipProbability) * 0.23 +
-      explorationBonus * 0.35 +
-      audioMuseAffinity * 0.18;
+      suggestionScore * 0.44 +
+      shuffleScore * 0.2 +
+      (1 - skipProbability) * 0.2 +
+      explorationBonus * 0.25 +
+      audioMuseAffinity * 0.14 +
+      momentumBoost +
+      returnSweetSpot +
+      comfortFloorBoost +
+      preSilenceBoost -
+      recencyPenalty -
+      exposurePenalty -
+      fatiguePenalty;
     const score = Math.max(0, Math.min(1, combined));
 
     if (candidates.length >= poolLimit && score < minPoolScore) {
@@ -2043,8 +2496,11 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
       shuffleScore,
       skipProbability,
       confidence: Math.min(1, evidence / 12),
-      inactivityDays: Math.round((inactivityGapMs / MS_PER_DAY) * 10) / 10,
+      inactivityDays: Math.round(inactivityDaysRaw * 10) / 10,
       isFavorite,
+      favoriteComfort,
+      preSilenceLift,
+      decayedMomentum,
       audioMuseAffinity,
       ts,
     });
@@ -2086,9 +2542,18 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
     const reasons: Array<string> = [];
     let tag = `${daypartLabel} fit`;
 
-    if (item.audioMuseAffinity >= 0.45) {
+    if (preSilenceProximity >= 0.4 && item.preSilenceLift >= 0.35) {
+      tag = "Before you wind down";
+      reasons.push("Often played before your daily break");
+    } else if (item.audioMuseAffinity >= 0.45) {
       tag = "Matches vibe";
       reasons.push("Matches sonic profile");
+    } else if (item.isFavorite && item.favoriteComfort >= 0.82) {
+      tag = "Fresh favorite";
+      reasons.push("Recently favorited");
+    } else if (item.decayedMomentum >= 2.5) {
+      tag = "In heavy rotation";
+      reasons.push("Played often recently");
     } else if (strongDaypartFit) {
       tag = `${daypartLabel} fit`;
       reasons.push(`Strong completion during ${daypartLabel.toLowerCase()}`);
@@ -2098,7 +2563,7 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
     } else if (item.inactivityDays >= 14 && item.skipProbability < 0.35) {
       tag = "Rediscovery";
       reasons.push(`Unplayed for ${Math.round(item.inactivityDays)}d`);
-    } else if (ts && ts.completed >= 2 && ts.skips === 0) {
+    } else if (ts && ts.completed >= 2 && ts.dislikeSkips === 0) {
       tag = "High completion";
       reasons.push(`Finished ${ts.completed}/${ts.plays} plays`);
     } else if (item.isFavorite) {
@@ -2181,7 +2646,10 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
   if (
     model.totalEvents === 0 &&
     model.federatedRound === 0 &&
-    (!context.tasteAffinities || context.tasteAffinities.size === 0)
+    model.priorsTotalPlays === 0 &&
+    model.trackStats.size === 0 &&
+    (!context.tasteAffinities || context.tasteAffinities.size === 0) &&
+    (!context.favoriteIds || context.favoriteIds.size === 0)
   ) {
     return { skipScoreByTrackId, shuffleScoreByTrackId, tasteBoostByTrackId };
   }
@@ -2189,9 +2657,12 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
   const prep = prepareBatchScoringContext(model, context, tracks.length, context.queueLength ?? 0);
   const { time, globalPrior, logitGlobalPrior, platformPrior, logitPlatformPrior } = prep;
   const { daypartPrior, logitDaypartPrior, globalCompletion, prevArtist, prevAlbum } = prep;
+  const { preSilenceProximity, denomAllPlays, denomPreSilencePlays } = prep;
+  const basePreRate = denomPreSilencePlays / denomAllPlays;
   const wSkip = model.weights;
   const wShuf = model.shuffleWeights;
   const favoriteIds = context.favoriteIds;
+  const favoriteAddedAtMap = context.favoriteAddedAtMs;
   const tasteAffinities = context.tasteAffinities;
   const platform = context.platform;
   const nowMs = context.nowMs;
@@ -2204,14 +2675,20 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
     const artistKey = normalizeKey(rawArtist);
     const albumKey = normalizeKey(`${rawArtist}\0${track.album || "unknown"}`);
     const isFavorite = track.isFavorite ?? favoriteIds?.has(track.id) ?? false;
+    const favAddedAt = track.favoriteAddedAtMs ?? favoriteAddedAtMap?.get(track.id);
+    const favoriteComfort = computeFavoriteComfortSignal(isFavorite, favAddedAt, nowMs);
     const affinity = track.audioMuseAffinity ?? tasteAffinities?.get(trackKey) ?? 0;
     const ts = model.trackStats.get(trackKey);
     const as = model.artistStats.get(artistKey);
     const als = model.albumStats.get(albumKey);
     const inactivityGapMs =
       ts && ts.lastPlayedAtMs > 0 && nowMs > ts.lastPlayedAtMs ? nowMs - ts.lastPlayedAtMs : 0;
+    const hoursSinceLastPlay =
+      ts && ts.lastPlayedAtMs > 0 && nowMs >= ts.lastPlayedAtMs
+        ? (nowMs - ts.lastPlayedAtMs) / MS_PER_HOUR
+        : Infinity;
 
-    const trackRate = ts ? smoothedRate(ts.skips, ts.plays, globalPrior, 3) : globalPrior;
+    const trackRate = ts ? smoothedRate(ts.dislikeSkips, ts.plays, globalPrior, 3) : globalPrior;
     const trackPlatCounter = ts?.platformStats[platform];
     const trackPlatRate = trackPlatCounter
       ? smoothedRate(trackPlatCounter.skips, trackPlatCounter.plays, platformPrior, 2)
@@ -2241,7 +2718,6 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
     const clampedVolClimax = Math.max(-1, Math.min(1, volClimax * 2.5));
     const sameArtistNum = prevArtist !== null && prevArtist === artistKey ? 1 : 0;
     const sameAlbumNum = prevAlbum !== null && prevAlbum === albumKey ? 1 : 0;
-    const isFavNum = isFavorite ? 1 : 0;
     const durNorm = Math.min(1, Math.log1p(Math.max(0, track.durationMs) / 60_000) * INV_LOG_12);
     const clampedAffinity = Math.max(-1, Math.min(1, affinity));
     const playsNorm = ts ? Math.min(1, Math.log1p(ts.plays) * INV_LOG_30) : 0;
@@ -2263,11 +2739,17 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
       wSkip[14]! * Math.min(1, Math.max(0, volFluct * 2)) +
       wSkip[17]! * sameArtistNum +
       wSkip[18]! * sameAlbumNum +
-      wSkip[19]! * isFavNum +
+      wSkip[19]! * favoriteComfort +
       wSkip[20]! * durNorm +
       wSkip[21]! * clampedAffinity +
       wSkip[47]! * playsNorm;
-    skipScoreByTrackId.set(track.id, sigmoid(skipDot));
+    const baseSkipProbability = sigmoid(skipDot);
+    const fatigueCooldown = computeFatigueCooldownPenalty(ts, nowMs);
+    const skipProbability = Math.min(
+      0.98,
+      baseSkipProbability + (1 - baseSkipProbability) * 0.65 * fatigueCooldown,
+    );
+    skipScoreByTrackId.set(track.id, skipProbability);
 
     const trackCompletion = ts
       ? smoothedMean(ts.completionSum, ts.plays, globalCompletion, 3)
@@ -2295,7 +2777,7 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
       wShuf[3]! * (trackPlatKeep - 0.5) +
       wShuf[4]! * (trackDpKeep - 0.5) +
       wShuf[5]! * manualAffinity +
-      wShuf[6]! * isFavNum +
+      wShuf[6]! * favoriteComfort +
       wShuf[7]! * clampedVolDelta +
       wShuf[8]! * clampedVolClimax +
       wShuf[9]! * dormancyLog +
@@ -2306,7 +2788,62 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
 
     const expectedQuality = sigmoid(shufDot);
     const ucbExploration = Math.min(0.18, 0.18 / Math.sqrt(1 + (ts?.plays ?? 0)));
-    shuffleScoreByTrackId.set(track.id, Math.max(0, Math.min(1, expectedQuality + ucbExploration)));
+
+    const decayedExposure =
+      ts && Number.isFinite(hoursSinceLastPlay)
+        ? ts.recentExposure * Math.exp(-hoursSinceLastPlay / EXPOSURE_TAU_HOURS)
+        : 0;
+    const decayedMomentum =
+      ts && Number.isFinite(hoursSinceLastPlay)
+        ? ts.recentMomentum * Math.exp(-hoursSinceLastPlay / MOMENTUM_TAU_HOURS)
+        : 0;
+    const recencyPenalty = hoursSinceLastPlay < 4 ? 0.22 * Math.exp(-hoursSinceLastPlay / 1.5) : 0;
+    const exposurePenalty =
+      decayedExposure > 1 ? 0.1 * (1 - Math.exp(-(decayedExposure - 1) / 3)) : 0;
+    const fatiguePenalty = 0.25 * fatigueCooldown;
+    const momentumBoost =
+      decayedMomentum > 0 ? 0.1 * Math.min(1, Math.log1p(decayedMomentum) * INV_LOG_12) : 0;
+    const effectiveFavComfort = favoriteComfort * (1 - 0.85 * fatigueCooldown);
+
+    let preSilenceLift = 0;
+    if (preSilenceProximity > 0.05 && denomPreSilencePlays >= 5) {
+      const trackPre = ts?.preSilencePlays ?? 0;
+      const artistPre = as?.preSilencePlays ?? 0;
+      if (trackPre > 0 || artistPre > 0) {
+        const trackRatio =
+          trackPre > 0
+            ? (trackPre + 0.5 * basePreRate) / (((ts?.plays ?? 0) + 2) * basePreRate + 0.5)
+            : 0;
+        const artistRatio =
+          artistPre > 0
+            ? (artistPre + 1.5 * basePreRate) / (((as?.plays ?? 0) + 6) * basePreRate + 1.5)
+            : 0;
+        const trackSignal =
+          trackPre > 0 ? Math.min(1, Math.log1p(Math.max(0, trackRatio - 0.8)) / Math.log(4)) : 0;
+        const artistSignal =
+          artistPre > 0 ? Math.min(1, Math.log1p(Math.max(0, artistRatio - 0.9)) / Math.log(4)) : 0;
+        preSilenceLift = Math.max(trackSignal, artistSignal * 0.65);
+      }
+    }
+    const preSilenceBoost = 0.12 * preSilenceProximity * preSilenceLift;
+
+    shuffleScoreByTrackId.set(
+      track.id,
+      Math.max(
+        0,
+        Math.min(
+          1,
+          expectedQuality +
+            ucbExploration +
+            momentumBoost +
+            0.05 * effectiveFavComfort +
+            preSilenceBoost -
+            recencyPenalty -
+            exposurePenalty -
+            fatiguePenalty,
+        ),
+      ),
+    );
 
     const inactivityDays = Math.round((inactivityGapMs / MS_PER_DAY) * 10) / 10;
     const dormancyBoost =
@@ -2314,7 +2851,10 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
         ? Math.min(0.25, Math.log1p(inactivityDays) / 16)
         : 0;
     const manualBoost = Math.min(0.25, Math.log1p(ts?.manualPlays ?? 0) / 8);
-    tasteBoostByTrackId.set(track.id, Math.min(1, affinity * 0.65 + dormancyBoost + manualBoost));
+    tasteBoostByTrackId.set(
+      track.id,
+      Math.min(1, affinity * 0.65 + dormancyBoost + manualBoost + preSilenceBoost),
+    );
   }
 
   return { skipScoreByTrackId, shuffleScoreByTrackId, tasteBoostByTrackId };
@@ -2344,6 +2884,7 @@ export function buildSkipFrequencyReport(
     sameArtist: false,
     sameAlbum: false,
     isFavorite: false,
+    favoriteComfort: 0,
     audioMuseAffinity: 0,
   });
   const currentContextSkipRate =

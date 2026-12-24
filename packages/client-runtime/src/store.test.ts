@@ -3174,4 +3174,112 @@ describe("GraceClientStore", () => {
 
     store.dispose();
   });
+
+  it("threads favoriteAddedAtMs into ML suggestions and refreshes cached history priors when silence priors arrive", async () => {
+    const dayMs = 86_400_000;
+    const nowMs = Date.UTC(2026, 11, 20, 15, 0, 0);
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    const freshTrack: Track = {
+      ...sampleTrack,
+      id: "trk_fav_fresh" as TrackId,
+      title: "Fresh Heart",
+      artist: "Artist One",
+    };
+    const olderTrack: Track = {
+      ...sampleTrack,
+      id: "trk_fav_old" as TrackId,
+      title: "Older Heart",
+      artist: "Artist Two",
+    };
+
+    try {
+      // Seed an older cached history-priors payload without silenceOnsetByHour.
+      storage.setItem(
+        "grace.ml.history_priors.v1",
+        JSON.stringify({
+          totalPlays: 20,
+          earliestPlayAtMs: nowMs - 90 * dayMs,
+          latestPlayAtMs: nowMs - 3 * dayMs,
+          daypartPlays: [0, 0, 5, 5, 5, 5, 0, 0],
+          dayOfWeekPlays: [3, 3, 3, 3, 3, 3, 2],
+          quarterPlays: [5, 5, 5, 5],
+          tracks: [],
+          artists: [],
+        }),
+      );
+
+      const silenceOnsetByHour = Array.from({ length: 24 }, (_, h) => (h === 22 ? 6 : 0));
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        fetch: async (url) => {
+          if (url.includes("/api/sync?")) {
+            return jsonResponse({
+              fromCursor: 0,
+              cursor: 1,
+              hasMore: false,
+              upsertedTracks: [olderTrack, freshTrack],
+              removedTrackIds: [],
+            });
+          }
+          if (url.includes("/api/favorites")) {
+            return jsonResponse({
+              trackIds: [freshTrack.id, olderTrack.id],
+              favoritedAtMs: {
+                [freshTrack.id]: nowMs - dayMs,
+                [olderTrack.id]: nowMs - 365 * dayMs,
+              },
+            });
+          }
+          if (url.includes("/api/history/ml-priors")) {
+            return jsonResponse({
+              totalPlays: 20,
+              earliestPlayAtMs: nowMs - 90 * dayMs,
+              latestPlayAtMs: nowMs - 3 * dayMs,
+              daypartPlays: [0, 0, 5, 5, 5, 5, 0, 0],
+              dayOfWeekPlays: [3, 3, 3, 3, 3, 3, 2],
+              quarterPlays: [5, 5, 5, 5],
+              tracks: [],
+              artists: [],
+              silenceOnsetByHour,
+              silenceGapWeight: 6,
+              totalPreSilencePlays: 6,
+            });
+          }
+          if (url.includes("/api/playlists")) return jsonResponse({ playlists: [] });
+          if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+          if (url.includes("/api/stats")) {
+            return jsonResponse({
+              trackCount: 2,
+              albumCount: 1,
+              artistCount: 2,
+              totalDurationMs: 400_000,
+              totalBytes: 20_000_000,
+              syncCursor: 1,
+            });
+          }
+          return jsonResponse({}, 404);
+        },
+      });
+
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_ml" });
+      await store.syncAll();
+
+      // Even with identical totalPlays/latestPlayAtMs/tracks.length, upgrading to silenceOnsetByHour triggers hydration.
+      const hydrated = await store.hydrateMlPriors();
+      expect(hydrated).toBe(true);
+
+      // Fresh favorite outranks year-old favorite in suggestions via time-decayed Heart comfort floor.
+      const suggestions = store.getSuggestions(2);
+      expect(suggestions[0]?.track.id).toBe(freshTrack.id);
+      expect(suggestions[0]?.score).toBeGreaterThan(suggestions[1]!.score);
+
+      store.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

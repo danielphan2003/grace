@@ -36,11 +36,29 @@ export interface UpgradeJob {
   readonly candidateIndex?: number;
   readonly candidateCount?: number;
   readonly upgradedTrack?: Track;
+  readonly verifiedQualityScore?: number;
+  readonly verifiedLossless?: boolean;
   readonly error?: string;
   readonly updatedAtMs: number;
 }
 
+export interface PeerReputation {
+  readonly measured_bytes_per_sec: number | null;
+  readonly success_count: number;
+  readonly failure_count: number;
+  readonly timeout_count: number;
+  readonly cooldown_until: number;
+}
+
+type PeerOutcome = "success" | "failure" | "timeout" | "rejected";
+
+export interface PeerHistory {
+  readonly load: () => Promise<ReadonlyMap<string, PeerReputation>>;
+  readonly record: (username: string, outcome: PeerOutcome, bytesPerSec?: number) => Promise<void>;
+}
+
 export interface UpgradeManagerTiming {
+  readonly peers?: PeerHistory;
   readonly searchPollMs?: number;
   readonly transferPollMs?: number;
   readonly stallZeroBytesTimeoutMs?: number;
@@ -104,11 +122,11 @@ interface SoulseekResult {
   readonly bitRate?: number | null;
   readonly length?: number | null;
   readonly hasFreeUploadSlot?: boolean;
+  readonly uploadSpeed?: number;
+  readonly queueLength?: number;
 }
 
-interface SoulseekPeerResponse {
-  readonly username?: string;
-  readonly hasFreeUploadSlot?: boolean;
+interface SoulseekPeerResponse extends SoulseekResult {
   readonly files?: ReadonlyArray<SoulseekResult>;
 }
 
@@ -136,6 +154,12 @@ export const flattenSoulseekPollPayload = (payload: {
           ...file,
           username: file.username ?? peer.username,
           ...(kbps === undefined ? {} : { bitrate: kbps }),
+          ...(peer.uploadSpeed === undefined
+            ? {}
+            : { uploadSpeed: file.uploadSpeed ?? peer.uploadSpeed }),
+          ...(peer.queueLength === undefined
+            ? {}
+            : { queueLength: file.queueLength ?? peer.queueLength }),
           ...(peer.hasFreeUploadSlot === undefined
             ? {}
             : { hasFreeUploadSlot: file.hasFreeUploadSlot ?? peer.hasFreeUploadSlot }),
@@ -194,21 +218,119 @@ const extensionOf = (filename: string): string => {
   return normalized.slice(dot).toLowerCase();
 };
 
+const directoryOf = (result: SoulseekResult) => {
+  const path = normalizeSlskPath(result.filename ?? "");
+  return path.slice(0, Math.max(0, path.lastIndexOf("/")));
+};
+
+const directoryKey = (result: SoulseekResult) =>
+  `${result.username?.toLowerCase()}\0${directoryOf(result)}`;
+
+interface AlbumMatches {
+  readonly tracks: ReadonlyMap<string, ReadonlyArray<SoulseekResult>>;
+  readonly coverage: ReadonlyMap<string, number>;
+}
+
+// Assign each remote file to at most one title. A suffix match on its own
+// could replace "Love" with "Endless Love" or count one file twice.
+const matchAlbum = (
+  results: ReadonlyArray<SoulseekResult>,
+  artist: string,
+  album: string,
+  titles: ReadonlyArray<string>,
+): AlbumMatches => {
+  const wanted = new Set<string>();
+  const ambiguous = new Set<string>();
+  for (const title of titles.map(normalize).filter(Boolean)) {
+    if (wanted.has(title)) ambiguous.add(title);
+    wanted.add(title);
+  }
+  const artistName = normalize(artist);
+  const albumName = normalize(album);
+  const tracks = new Map<string, Array<SoulseekResult>>();
+  const directories = new Map<string, Set<string>>();
+  for (const result of results) {
+    if (!result.username || !result.filename || !SUPPORTED_EXT_TIERS[extensionOf(result.filename)])
+      continue;
+    const directory = normalize(directoryOf(result));
+    const stem = normalize(baseFilenameOf(result.filename).replace(/\.[^.]+$/u, ""));
+    const numbered = stem.replace(/^\d{1,3} /u, "");
+    const artistPrefix = artistName + " ";
+    const named = numbered.startsWith(artistPrefix)
+      ? numbered.slice(artistPrefix.length)
+      : numbered;
+    const title = [stem, numbered, named].find((t) => wanted.has(t));
+    if (
+      !title ||
+      ambiguous.has(title) ||
+      !(
+        numbered.startsWith(artistPrefix) ||
+        (artistName && (" " + directory + " ").includes(" " + artistName + " ")) ||
+        (albumName && (" " + directory + " ").includes(" " + albumName + " "))
+      )
+    )
+      continue;
+    const matches = tracks.get(title) ?? [];
+    matches.push(result);
+    tracks.set(title, matches);
+    if (!directory) continue;
+    const key = directoryKey(result);
+    const found = directories.get(key) ?? new Set<string>();
+    found.add(title);
+    directories.set(key, found);
+  }
+  const coverage = new Map<string, number>();
+  if (wanted.size > 1) {
+    for (const [key, found] of directories) coverage.set(key, found.size / wanted.size);
+  }
+  return { tracks, coverage };
+};
+
+interface RankingContext {
+  readonly album?: string;
+  readonly titles?: ReadonlyArray<string>;
+  readonly matches?: AlbumMatches;
+  readonly peers?: ReadonlyMap<string, PeerReputation>;
+  readonly preferredDirectory?: string;
+}
+
+const peerScore = (result: SoulseekResult, history?: PeerReputation): number => {
+  const advertised = Math.max(0, result.uploadSpeed ?? 0);
+  const observed = history?.measured_bytes_per_sec;
+  const speed = observed ?? advertised;
+  // Unproven advertisements get limited weight. Penalize large discrepancies
+  // as well as slow absolute speeds, even when a peer claims a fast link.
+  const speedScore =
+    observed == null
+      ? Math.min(30, 5 * Math.log2(1 + speed / 100_000))
+      : Math.min(120, Math.max(-120, 35 * Math.log2(Math.max(1, speed) / 250_000))) -
+        (advertised > observed * 4 ? 40 : 0);
+  if (!history) return speedScore;
+  const losses = history.failure_count + 2 * history.timeout_count;
+  return (
+    speedScore + (30 * history.success_count - 200 * losses) / (history.success_count + losses + 2)
+  );
+};
+
 const scoreSoulseekCandidate = (
   result: SoulseekResult,
   artist: string,
   title: string,
   durationMs: number,
+  context: RankingContext = {},
+  coverage = 0,
 ): { readonly score: number; readonly codec: string } | null => {
   if (!result.username || !result.filename) return null;
   const ext = extensionOf(result.filename);
   const info = SUPPORTED_EXT_TIERS[ext];
   if (info === undefined) return null;
 
+  const history = context.peers?.get(result.username.toLowerCase());
+  if (history && history.cooldown_until > Date.now()) return null;
   const normalizedPath = normalize(result.filename);
   const wantedTitle = normalize(title);
   const titleTokens = tokensOf(title);
-  if (titleTokens.length === 0) return null;
+  if (titleTokens.length === 0 && !context.titles && !context.matches) return null;
 
   const matchedTitleTokens = titleTokens.filter((token) => normalizedPath.includes(token));
   if (matchedTitleTokens.length < Math.ceil(titleTokens.length * 0.6)) return null;
@@ -233,20 +355,39 @@ const scoreSoulseekCandidate = (
   const artistMatches = artistTokens.filter((token) => normalizedPath.includes(token)).length;
   const artistScore = artistTokens.length > 0 && artistMatches > 0 ? 60 : 0;
 
+  const kbps = Math.max(0, result.bitrate ?? result.bitRate ?? 0);
   let qualityScore = info.tier;
   if (info.tier >= 900) {
     // Prefer higher bit-depth / sample-rate lossless files (moderately larger size) without favoring bloated rips.
     const sizeMb = typeof result.size === "number" ? result.size / 1_000_000 : 0;
     if (sizeMb >= 25 && sizeMb <= 140) qualityScore += 40;
     else if (sizeMb >= 10 && sizeMb < 25) qualityScore += 20;
+    qualityScore += Math.min(30, kbps / 32);
   } else {
-    const kbps = typeof result.bitrate === "number" && result.bitrate > 0 ? result.bitrate : 128;
     qualityScore += Math.min(320, kbps);
   }
 
-  const slotScore = result.hasFreeUploadSlot === true ? 50 : 0;
-
-  return { score: qualityScore + durationScore + artistScore + slotScore, codec: info.codec };
+  const slotScore =
+    result.hasFreeUploadSlot === true
+      ? 50
+      : result.queueLength !== undefined && result.queueLength <= 2
+        ? 25
+        : 0;
+  const album = normalize(context.album ?? "");
+  const albumScore = album && normalize(directoryOf(result)).includes(album) ? 35 : 0;
+  const continuity = context.preferredDirectory === directoryKey(result) ? 100 : 0;
+  return {
+    score:
+      qualityScore +
+      durationScore +
+      artistScore +
+      slotScore +
+      peerScore(result, history) +
+      albumScore +
+      coverage * 160 +
+      continuity,
+    codec: info.codec,
+  };
 };
 
 export const rankSoulseekCandidates = (
@@ -254,6 +395,7 @@ export const rankSoulseekCandidates = (
   artist: string,
   title: string,
   durationMs: number,
+  context: RankingContext = {},
 ): ReadonlyArray<{
   readonly result: SoulseekResult;
   readonly score: number;
@@ -264,8 +406,13 @@ export const rankSoulseekCandidates = (
     readonly score: number;
     readonly codec: string;
   }> = [];
-  for (const result of results) {
-    const verdict = scoreSoulseekCandidate(result, artist, title, durationMs);
+  const matches =
+    context.matches ??
+    (context.titles ? matchAlbum(results, artist, context.album ?? "", context.titles) : undefined);
+  const candidates = matches ? (matches.tracks.get(normalize(title)) ?? []) : results;
+  for (const result of candidates) {
+    const coverage = matches?.coverage.get(directoryKey(result)) ?? 0;
+    const verdict = scoreSoulseekCandidate(result, artist, title, durationMs, context, coverage);
     if (verdict !== null) {
       scored.push({ result, score: verdict.score, codec: verdict.codec });
     }
@@ -290,7 +437,8 @@ const isTransferTerminalFailure = (status: string | undefined): boolean => {
     s.includes("denied") ||
     s.includes("error") ||
     s.includes("reject") ||
-    s.includes("timeout")
+    s.includes("timeout") ||
+    s.includes("timed out")
   );
 };
 
@@ -325,6 +473,15 @@ const extractTransferBytes = (
     ...(totalBytes === undefined ? {} : { totalBytes }),
     ...(progress === undefined ? {} : { progress }),
   };
+};
+
+// Transfer timestamps exclude time spent in the queue. Fall back to our
+// observation window when the backend only supplies byte counters.
+const observedSpeed = (payload: SoulseekTransferPayload, bytes: number, elapsedMs: number) => {
+  const start = parseOptionalTimestampMs(payload.started_at ?? payload.startedAt);
+  const end = parseOptionalTimestampMs(payload.updated_at ?? payload.endedAt);
+  const duration = start !== null && end !== null && end > start ? end - start : elapsedMs;
+  return duration > 0 && bytes > 0 ? (bytes * 1000) / duration : undefined;
 };
 
 const normalizeTransferEntry = (
@@ -401,7 +558,18 @@ export const extractTransfersList = (payload: unknown): ReadonlyArray<SoulseekTr
 const baseFilenameOf = (filename: string): string =>
   (filename.replaceAll("\\", "/").split("/").at(-1) ?? filename).trim().toLowerCase();
 
+interface AlbumSearch {
+  readonly matches: AlbumMatches;
+  preferredDirectory?: string;
+}
+
+interface LibraryUpgrade {
+  readonly filePath: string;
+  readonly search: AlbumSearch;
+}
+
 export class UpgradeManager {
+  private readonly peers: PeerHistory | undefined;
   private readonly jobs = new Map<string, UpgradeJob>();
   private readonly inflight = new Map<string, Promise<UpgradeJob>>();
   private readonly acquisitionBaseUrl: string;
@@ -438,6 +606,7 @@ export class UpgradeManager {
     ) => Promise<Track | null>,
     timing: UpgradeManagerTiming = {},
   ) {
+    this.peers = timing.peers;
     this.acquisitionBaseUrl = acquisitionBaseUrl;
     this.importerBaseUrl = importerBaseUrl;
     this.onImported = onImported;
@@ -454,14 +623,36 @@ export class UpgradeManager {
     return this.jobs.get(trackId);
   }
 
+  async upgradeAlbum(
+    tracks: ReadonlyArray<{ readonly request: UpgradeRequest; readonly filePath: string }>,
+    titles: ReadonlyArray<string>,
+  ): Promise<ReadonlyArray<UpgradeJob>> {
+    const first = tracks[0]?.request;
+    if (!first) return [];
+    const results = await this.search(`${first.artist} ${first.album}`);
+    const search: AlbumSearch = { matches: matchAlbum(results, first.artist, first.album, titles) };
+    const jobs: Array<UpgradeJob> = [];
+    for (const { request, filePath } of tracks) {
+      if (this.inflight.has(request.trackId)) continue;
+      this.startJob(request, { filePath, search });
+      const job = await this.inflight.get(request.trackId);
+      if (job) jobs.push(job);
+    }
+    return jobs;
+  }
+
   start(req: UpgradeRequest): UpgradeJob {
+    return this.startJob(req);
+  }
+
+  private startJob(req: UpgradeRequest, library?: LibraryUpgrade): UpgradeJob {
     const existing = this.jobs.get(req.trackId);
     if (
       existing !== undefined &&
       (existing.status === "searching" ||
         existing.status === "downloading" ||
         existing.status === "importing" ||
-        existing.status === "ready")
+        (existing.status === "ready" && !library))
     ) {
       return existing;
     }
@@ -472,7 +663,7 @@ export class UpgradeManager {
       updatedAtMs: Date.now(),
     };
     this.setJob(initial);
-    const promise = this.run(req)
+    const promise = this.run(req, library)
       .then(() => this.jobs.get(req.trackId) ?? initial)
       .finally(() => {
         if (this.inflight.get(req.trackId) === promise) {
@@ -513,88 +704,105 @@ export class UpgradeManager {
     const current = this.jobs.get(trackId);
     if (current === undefined) return;
     const next = { ...current, ...patch, updatedAtMs: Date.now() };
+    if (next.status === "ready") delete next.error;
     this.setJob(next);
     this.onJobUpdated?.(next);
   }
 
-  private async run(req: UpgradeRequest): Promise<void> {
-    try {
-      const existingTrack = await this.findExistingLibraryMatch(
-        req.artist,
-        req.title,
-        req.durationMs,
+  private async search(
+    query: string,
+    req?: UpgradeRequest,
+  ): Promise<ReadonlyArray<SoulseekResult>> {
+    const searchResponse = await fetch(new URL("/soulseek/searches", this.acquisitionBaseUrl), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query }),
+      signal: AbortSignal.timeout(10_000),
+      redirect: "error",
+    });
+    if (!searchResponse.ok) {
+      throw new Error("Soulseek search unavailable");
+    }
+    const searchPayload = (await searchResponse.json()) as { id?: string };
+    if (!searchPayload.id) {
+      throw new Error("Soulseek search did not start");
+    }
+
+    let results: ReadonlyArray<SoulseekResult> = [];
+
+    for (let attempt = 0; attempt < 8; attempt++) {
+      if (attempt > 0) await sleep(this.searchPollMs);
+      const pollResponse = await fetch(
+        new URL(
+          `/soulseek/searches/${encodeURIComponent(searchPayload.id)}`,
+          this.acquisitionBaseUrl,
+        ),
+        { signal: AbortSignal.timeout(8_000), redirect: "error" },
       );
-      if (existingTrack !== null) {
-        this.update(req.trackId, {
-          status: "ready",
-          selectedCodec: existingTrack.codec,
-          ...(existingTrack.bitrateKbps === undefined
-            ? {}
-            : { selectedBitrateKbps: existingTrack.bitrateKbps }),
-          upgradedTrack: existingTrack,
-        });
-        return;
-      }
-
-      const reusedTrack = await this.tryImportExistingTransfer(req);
-      if (reusedTrack !== null) {
-        return;
-      }
-      if (this.jobs.get(req.trackId)?.status !== "searching") {
-        this.update(req.trackId, { status: "searching" });
-      }
-
-      const searchResponse = await fetch(new URL("/soulseek/searches", this.acquisitionBaseUrl), {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ query: `${req.artist} ${req.title}` }),
-        signal: AbortSignal.timeout(10_000),
-        redirect: "error",
-      });
-      if (!searchResponse.ok) {
-        this.update(req.trackId, { status: "failed", error: "Soulseek search unavailable" });
-        return;
-      }
-      const searchPayload = (await searchResponse.json()) as { id?: string };
-      if (!searchPayload.id) {
-        this.update(req.trackId, { status: "failed", error: "Soulseek search did not start" });
-        return;
-      }
-
-      let ranked: ReadonlyArray<{
-        readonly result: SoulseekResult;
-        readonly score: number;
-        readonly codec: string;
-      }> = [];
-
-      for (let attempt = 0; attempt < 8; attempt++) {
-        await sleep(this.searchPollMs);
-        const pollResponse = await fetch(
-          new URL(
-            `/soulseek/searches/${encodeURIComponent(searchPayload.id)}`,
-            this.acquisitionBaseUrl,
-          ),
-          { signal: AbortSignal.timeout(8_000), redirect: "error" },
+      if (!pollResponse.ok) continue;
+      const pollPayload = (await pollResponse.json()) as {
+        results?: ReadonlyArray<SoulseekResult>;
+        responses?: ReadonlyArray<SoulseekPeerResponse>;
+        isComplete?: boolean;
+        status?: string;
+        state?: string;
+      };
+      results = flattenSoulseekPollPayload(pollPayload);
+      const hasStrongLossless =
+        req &&
+        rankSoulseekCandidates(results, req.artist, req.title, req.durationMs).some(
+          (c) => c.codec === "flac" && c.score >= 1080,
         );
-        if (!pollResponse.ok) continue;
-        const pollPayload = (await pollResponse.json()) as {
-          results?: ReadonlyArray<SoulseekResult>;
-          responses?: ReadonlyArray<SoulseekPeerResponse>;
-          isComplete?: boolean;
-          status?: string;
-          state?: string;
-        };
-        const flattened = flattenSoulseekPollPayload(pollPayload);
-        ranked = rankSoulseekCandidates(flattened, req.artist, req.title, req.durationMs);
-        const hasStrongLossless = ranked.some((c) => c.score >= 1080);
-        const stateText = (pollPayload.state ?? pollPayload.status ?? "").toLowerCase();
-        const complete =
-          pollPayload.isComplete === true || stateText === "completed" || stateText === "complete";
-        if (complete || (hasStrongLossless && attempt >= 1)) {
-          break;
+      const stateText = (pollPayload.state ?? pollPayload.status ?? "").toLowerCase();
+      const complete =
+        pollPayload.isComplete === true || stateText === "completed" || stateText === "complete";
+      if (complete || (hasStrongLossless && attempt >= 1)) {
+        break;
+      }
+    }
+
+    return results;
+  }
+
+  private async run(req: UpgradeRequest, library?: LibraryUpgrade): Promise<void> {
+    try {
+      if (!library) {
+        const existingTrack = await this.findExistingLibraryMatch(
+          req.artist,
+          req.title,
+          req.durationMs,
+        );
+        if (existingTrack !== null) {
+          this.update(req.trackId, {
+            status: "ready",
+            selectedCodec: existingTrack.codec,
+            ...(existingTrack.bitrateKbps === undefined
+              ? {}
+              : { selectedBitrateKbps: existingTrack.bitrateKbps }),
+            upgradedTrack: existingTrack,
+          });
+          return;
+        }
+
+        const reusedTrack = await this.tryImportExistingTransfer(req);
+        if (reusedTrack) {
+          return;
+        }
+        if (this.jobs.get(req.trackId)?.status !== "searching") {
+          this.update(req.trackId, { status: "searching" });
         }
       }
-
+      const results = library ? [] : await this.search(`${req.artist} ${req.title}`, req);
+      const ranked = rankSoulseekCandidates(results, req.artist, req.title, req.durationMs, {
+        album: req.album,
+        ...(library
+          ? {
+              matches: library.search.matches,
+              preferredDirectory: library.search.preferredDirectory ?? "",
+            }
+          : {}),
+        ...(this.peers ? { peers: await this.peers.load() } : {}),
+      });
       if (ranked.length === 0) {
         this.update(req.trackId, {
           status: "no_match",
@@ -603,7 +811,15 @@ export class UpgradeManager {
         return;
       }
 
-      const candidates = ranked.slice(0, 5);
+      const seenPeers = new Set<string>();
+      const candidates = ranked
+        .filter(({ result }) => {
+          const key = result.username!.toLowerCase();
+          if (seenPeers.has(key)) return false;
+          seenPeers.add(key);
+          return true;
+        })
+        .slice(0, 5);
       type WatchedTransfer = {
         readonly candidateIndex: number;
         readonly codec: string;
@@ -622,6 +838,7 @@ export class UpgradeManager {
         maxBytesSeen: number;
         consecutivePollFailures: number;
         completed: boolean;
+        speed: number | undefined;
         terminal: boolean;
       };
 
@@ -674,17 +891,34 @@ export class UpgradeManager {
                 redirect: "error",
               },
             );
-          } catch {
+          } catch (error) {
+            await this.peers?.record(
+              peer,
+              error instanceof Error && error.name === "TimeoutError" ? "timeout" : "failure",
+            );
             continue;
           }
-          if (!transferResponse.ok) continue;
+          if (!transferResponse.ok) {
+            await this.peers?.record(peer, "failure");
+            continue;
+          }
           const transferPayload = (await transferResponse.json()) as SoulseekTransferPayload;
-          if (transferPayload.id === undefined || transferPayload.id === null) continue;
+          if (transferPayload.id === undefined || transferPayload.id === null) {
+            await this.peers?.record(peer, "failure");
+            continue;
+          }
           const transferId = String(transferPayload.id);
           if (activeTransferIds.has(transferId)) continue;
           activeTransferIds.add(transferId);
 
           const initialStatus = transferPayload.status ?? transferPayload.state ?? "queued";
+          if (isTransferTerminalFailure(initialStatus)) {
+            await this.peers?.record(
+              peer,
+              /timeout|timed out/iu.test(initialStatus) ? "timeout" : "failure",
+            );
+            continue;
+          }
           const metrics = extractTransferBytes(transferPayload, expectedSize);
           const now = Date.now();
           const entry: WatchedTransfer = {
@@ -707,6 +941,7 @@ export class UpgradeManager {
             maxBytesSeen: metrics.bytesTransferred,
             consecutivePollFailures: 0,
             completed: isTransferCompleted(initialStatus),
+            speed: observedSpeed(transferPayload, metrics.bytesTransferred, 0),
             terminal: false,
           };
           watched.push(entry);
@@ -765,8 +1000,9 @@ export class UpgradeManager {
             readyToImport.filename,
             readyToImport.codec,
             readyToImport.bitrate,
+            { library, speed: readyToImport.speed },
           );
-          if (imported !== null) {
+          if (imported) {
             return;
           }
           readyToImport.terminal = true;
@@ -794,6 +1030,7 @@ export class UpgradeManager {
           break;
         }
         if (Date.now() - poolStartedAtMs >= this.maxTransferDurationMs) {
+          for (const item of active) await this.peers?.record(item.peer, "timeout");
           break;
         }
 
@@ -847,6 +1084,11 @@ export class UpgradeManager {
 
             if (isTransferCompleted(statusText)) {
               item.completed = true;
+              item.speed = observedSpeed(
+                statusPayload,
+                item.maxBytesSeen,
+                Date.now() - item.startedAtMs,
+              );
               foundCompletion = true;
               break;
             }
@@ -888,11 +1130,19 @@ export class UpgradeManager {
               if (repMetrics.progress !== undefined) item.progress = repMetrics.progress;
               if (isTransferCompleted(repStatus)) {
                 item.completed = true;
+                item.speed = observedSpeed(
+                  replacement,
+                  item.bytesTransferred,
+                  Date.now() - item.startedAtMs,
+                );
                 foundCompletion = true;
                 break;
               }
             } else {
               item.terminal = true;
+              const timedOut =
+                /timeout|timed out/iu.test(item.status) || !isTransferTerminalFailure(item.status);
+              await this.peers?.record(item.peer, timedOut ? "timeout" : "failure");
             }
           }
         }
@@ -905,7 +1155,8 @@ export class UpgradeManager {
       this.update(req.trackId, {
         status: "failed",
         error: downloadedAny
-          ? "Downloaded from Soulseek, but library import failed"
+          ? (this.jobs.get(req.trackId)?.error ??
+            "Downloaded from Soulseek, but library import failed")
           : "Could not complete download from Soulseek peers",
       });
     } catch {
@@ -933,7 +1184,9 @@ export class UpgradeManager {
     filename: string,
     codec: string,
     bitrate: number | undefined,
-  ): Promise<Track | null> {
+    options?: { readonly library: LibraryUpgrade | undefined; readonly speed: number | undefined },
+  ): Promise<boolean> {
+    const { library, speed } = options ?? {};
     // Ensure AcquisitionServer has marked this peer's completed files readable before importing.
     if (transferId !== undefined) {
       await fetch(
@@ -952,33 +1205,60 @@ export class UpgradeManager {
       transferStatus: "completed",
     });
 
-    const importResponse = await fetch(new URL("/import", this.importerBaseUrl), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        peerUsername: peer,
-        filename,
-        title: req.title,
-        artist: req.artist,
-      }),
-      signal: AbortSignal.timeout(30_000),
-      redirect: "error",
-    }).catch(() => null);
-    if (importResponse === null || !importResponse.ok) return null;
-
-    const importPayload = (await importResponse.json().catch(() => null)) as {
-      relativePath?: unknown;
-    } | null;
-    if (
-      importPayload === null ||
-      typeof importPayload.relativePath !== "string" ||
-      importPayload.relativePath.length === 0
-    ) {
-      return null;
+    const importResponse = await fetch(
+      new URL(library ? "/upgrade" : "/import", this.importerBaseUrl),
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          peerUsername: peer,
+          filename,
+          title: req.title,
+          artist: req.artist,
+          ...(library ? { relativePath: library.filePath } : { verifyAudio: true }),
+        }),
+        signal: AbortSignal.timeout(30_000),
+        redirect: "error",
+      },
+    ).catch(() => null);
+    const importPayload = (await importResponse?.json().catch(() => null)) as
+      | {
+          relativePath?: unknown;
+          status?: string;
+          reason?: string;
+          quality?: { codec: string; bitrateKbps: number; score: number; lossless: boolean };
+        }
+      | null
+      | undefined;
+    if (importPayload?.status === "rejected" || importPayload?.status === "skipped") {
+      if (importPayload.status === "rejected") await this.peers?.record(peer, "rejected", speed);
+      this.update(req.trackId, {
+        error: importPayload.reason ?? "Verification failed",
+        ...(importPayload.quality ? { verifiedQualityScore: importPayload.quality.score } : {}),
+      });
+      return false;
+    }
+    if (options) await this.peers?.record(peer, "success", speed);
+    if (!importResponse?.ok || !importPayload) return false;
+    if (library) {
+      const quality = importPayload.quality;
+      if (importPayload.status !== "upgraded" || !quality) return false;
+      library.search.preferredDirectory = directoryKey({ username: peer, filename });
+      this.update(req.trackId, {
+        status: "ready",
+        selectedCodec: quality.codec,
+        selectedBitrateKbps: quality.bitrateKbps,
+        verifiedQualityScore: quality.score,
+        verifiedLossless: quality.lossless,
+      });
+      return true;
+    }
+    if (typeof importPayload.relativePath !== "string" || importPayload.relativePath.length === 0) {
+      return false;
     }
 
     const track = await this.onImported(importPayload.relativePath, req.trackId, req.artworkUrl);
-    if (track === null) return null;
+    if (track === null) return false;
 
     this.update(req.trackId, {
       status: "ready",
@@ -986,20 +1266,20 @@ export class UpgradeManager {
       ...(track.bitrateKbps === undefined ? {} : { selectedBitrateKbps: track.bitrateKbps }),
       upgradedTrack: track,
     });
-    return track;
+    return true;
   }
 
-  private async tryImportExistingTransfer(req: UpgradeRequest): Promise<Track | null> {
+  private async tryImportExistingTransfer(req: UpgradeRequest): Promise<boolean> {
     const titleTokens = tokensOf(req.title);
     const artistTokens = tokensOf(req.artist);
     const hasDistinctiveTitle =
       titleTokens.length >= 2 || titleTokens.some((token) => !/^\d+$/u.test(token));
     if (!hasDistinctiveTitle || artistTokens.length === 0) {
-      return null;
+      return false;
     }
 
     const list = await this.fetchTransfersList();
-    if (list === null || list.length === 0) return null;
+    if (list === null || list.length === 0) return false;
 
     const candidates: Array<{
       readonly item: SoulseekTransferPayload;
@@ -1012,6 +1292,7 @@ export class UpgradeManager {
     }> = [];
     const seen = new Set<string>();
 
+    const peers = await this.peers?.load();
     for (const item of list) {
       if (!isTransferCompleted(item.status)) continue;
       const peer = item.peer_username ?? item.peerUsername;
@@ -1042,6 +1323,7 @@ export class UpgradeManager {
         req.artist,
         req.title,
         req.durationMs,
+        { album: req.album, ...(peers ? { peers } : {}) },
       );
       if (verdict === null || (verdict.codec !== "flac" && verdict.codec !== "wav")) {
         continue;
@@ -1069,7 +1351,11 @@ export class UpgradeManager {
 
     candidates.sort((a, b) => b.score - a.score || b.timestampMs - a.timestampMs);
 
-    for (const candidate of candidates.slice(0, 2)) {
+    const triedPeers = new Set<string>();
+    for (const candidate of candidates) {
+      if (triedPeers.size >= 2) break;
+      if (triedPeers.has(candidate.peer.toLowerCase())) continue;
+      triedPeers.add(candidate.peer.toLowerCase());
       const transferId =
         candidate.item.id !== undefined && candidate.item.id !== null
           ? String(candidate.item.id)
@@ -1082,11 +1368,9 @@ export class UpgradeManager {
         candidate.codec,
         candidate.bitrate,
       );
-      if (track !== null) {
-        return track;
-      }
+      if (track) return true;
     }
-    return null;
+    return false;
   }
 
   private selectReplacementTransfer(

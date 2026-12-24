@@ -5,6 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 
+import { improvesQuality, inspectAudio } from "../scanner/AudioQuality.ts";
 import { retagAudioFile, type TrackTagPatch } from "./AudioTagger.ts";
 import { embedFlacCoverInFile, MAX_COVER_IMAGE_BYTES } from "./FlacCoverEmbed.ts";
 import {
@@ -66,7 +67,7 @@ const resolveLibraryAudio = async (
     return null;
   }
   const ext = NodePath.extname(normalized).toLowerCase();
-  if (!SUPPORTED_EXTENSIONS.has(ext)) return null;
+  if (!SUPPORTED_EXTENSIONS.has(ext) && ext !== ".aac" && ext !== ".alac") return null;
   const parts = normalized.split("/");
   if (parts.some((part) => part === "" || part === "." || part === "..")) return null;
   const musicRoot = await NodeFSP.realpath(musicDir);
@@ -171,6 +172,64 @@ export interface LibraryImporterOptions {
   readonly musicDir: string;
   readonly rsgainPath: string;
 }
+
+const sameDuration = (a: number, b: number) =>
+  Math.abs(a - b) <= Math.min(8_000, Math.max(250, a * 0.05));
+
+export const upgradeLibraryAudio = async (
+  roots: { readonly musicDir: string; readonly incomingDir: string },
+  relativePath: string,
+  peer: string,
+  filename: string,
+) => {
+  const destination = await resolveLibraryAudio(roots.musicDir, relativePath);
+  if (
+    !destination ||
+    destination !== NodePath.join(await NodeFSP.realpath(roots.musicDir), relativePath)
+  ) {
+    return { status: "skipped", reason: "Library audio file was not found" } as const;
+  }
+  const source = await resolveIncomingAudioSource(roots.incomingDir, peer, filename);
+  if (!source) return { status: "rejected", reason: "Missing or invalid download" } as const;
+  const before = await NodeFSP.stat(destination);
+  const temporary = NodePath.join(
+    NodePath.dirname(destination),
+    `.upgrade-${NodeCrypto.randomUUID()}.part`,
+  );
+  try {
+    await NodeFSP.copyFile(source.path, temporary, NodeFSP.constants.COPYFILE_EXCL);
+    const candidate = await inspectAudio(temporary);
+    if (candidate === null) return { status: "rejected", reason: "Unverified audio" } as const;
+    const existing = await inspectAudio(destination);
+    if (existing === null)
+      return { status: "skipped", reason: "Unverified library audio" } as const;
+    if (!sameDuration(existing.durationMs, candidate.durationMs)) {
+      return { status: "rejected", reason: "Audio duration mismatch" } as const;
+    }
+    if (!improvesQuality(existing, candidate)) {
+      return {
+        status: "rejected",
+        reason: "Equal or lower audio quality",
+        quality: existing,
+      } as const;
+    }
+    const handle = await NodeFSP.open(temporary, "r");
+    try {
+      await handle.chmod(before.mode & 0o777);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    const current = await NodeFSP.lstat(destination);
+    if (current.ino !== before.ino || current.ctimeMs !== before.ctimeMs) {
+      return { status: "skipped", reason: "Library audio changed during verification" } as const;
+    }
+    await NodeFSP.rename(temporary, destination);
+    return { status: "upgraded", quality: candidate } as const;
+  } finally {
+    await NodeFSP.rm(temporary, { force: true });
+  }
+};
 
 export const createLibraryImporterServer = (
   options: LibraryImporterOptions = config,
@@ -370,6 +429,37 @@ export const createLibraryImporterServer = (
       }
       return;
     }
+    // Keep replacement separate from /import, which also accepts forwarded client requests.
+    if (req.method === "POST" && req.url === "/upgrade") {
+      try {
+        const body = (await readBody(req)) as {
+          peerUsername?: unknown;
+          filename?: unknown;
+          relativePath?: unknown;
+        };
+        if (
+          typeof body.peerUsername !== "string" ||
+          typeof body.filename !== "string" ||
+          typeof body.relativePath !== "string"
+        ) {
+          reply(res, 400, { error: "invalid upgrade request" });
+          return;
+        }
+        const result = await upgradeLibraryAudio(
+          options,
+          body.relativePath,
+          body.peerUsername,
+          body.filename,
+        );
+        reply(res, result.status === "upgraded" ? 201 : 422, {
+          ...result,
+          relativePath: body.relativePath,
+        });
+      } catch {
+        reply(res, 500, { error: "could not upgrade audio" });
+      }
+      return;
+    }
     if (req.method !== "POST" || req.url !== "/import") {
       reply(res, 404, { error: "not found" });
       return;
@@ -380,6 +470,7 @@ export const createLibraryImporterServer = (
         filename?: unknown;
         title?: unknown;
         artist?: unknown;
+        verifyAudio?: unknown;
       };
       if (
         typeof body.peerUsername !== "string" ||
@@ -417,6 +508,11 @@ export const createLibraryImporterServer = (
       );
       try {
         await NodeFSP.copyFile(source.path, temporary, NodeFSP.constants.COPYFILE_EXCL);
+        if (body.verifyAudio === true && (await inspectAudio(temporary)) === null) {
+          await NodeFSP.rm(temporary, { force: true });
+          reply(res, 422, { status: "rejected", reason: "Unverified audio" });
+          return;
+        }
         const replayGainApplied = await applyReplayGain(temporary, options.rsgainPath);
         const handle = await NodeFSP.open(temporary, "r+");
         try {

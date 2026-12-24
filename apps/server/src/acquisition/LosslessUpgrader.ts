@@ -5,6 +5,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
@@ -13,11 +14,53 @@ import * as SyncHub from "../sync/SyncHub.ts";
 import * as DrainableWorker from "../util/DrainableWorker.ts";
 import * as LyricsEnricher from "./LyricsEnricher.ts";
 import { cleanupImportedTrackMetadata } from "./TrackMetadataService.ts";
-import { type UpgradeJob, UpgradeManager, type UpgradeRequest } from "./UpgradeManager.ts";
+import {
+  type PeerHistory,
+  type PeerReputation,
+  type UpgradeJob,
+  UpgradeManager,
+  type UpgradeRequest,
+} from "./UpgradeManager.ts";
 
 const NO_MATCH_COOLDOWN_MS = 6 * 60 * 60_000;
 const FAILED_COOLDOWN_MS = 60 * 60_000;
 const DEFAULT_SWEEP_LIMIT = 10;
+
+export const makePeerHistory = (sql: SqlClient.SqlClient): PeerHistory => ({
+  load: async () => {
+    const rows = await Effect.runPromise(sql<PeerReputation & { readonly username: string }>`
+      SELECT username, measured_bytes_per_sec, success_count, failure_count, timeout_count, cooldown_until
+      FROM acquisition_peer_reputation
+    `);
+    return new Map(rows.map((row) => [row.username.toLowerCase(), row]));
+  },
+  record: async (username, outcome, speed) => {
+    const now = Date.now();
+    const cooldown =
+      outcome === "rejected"
+        ? now + 24 * 60 * 60_000
+        : outcome === "success"
+          ? 0
+          : now + FAILED_COOLDOWN_MS;
+    // Update counters and the 25% EWMA in one statement across concurrent jobs.
+    await Effect.runPromise(sql`
+      INSERT INTO acquisition_peer_reputation
+        (username, measured_bytes_per_sec, success_count, failure_count, timeout_count, last_seen_at, cooldown_until)
+      VALUES (${username}, ${speed ?? null}, ${Number(outcome === "success")},
+        ${Number(outcome === "failure" || outcome === "rejected")}, ${Number(outcome === "timeout")}, ${now}, ${cooldown})
+      ON CONFLICT(username) DO UPDATE SET
+        measured_bytes_per_sec = CASE
+          WHEN excluded.measured_bytes_per_sec IS NULL THEN measured_bytes_per_sec
+          WHEN measured_bytes_per_sec IS NULL THEN excluded.measured_bytes_per_sec
+          ELSE 0.75 * measured_bytes_per_sec + 0.25 * excluded.measured_bytes_per_sec END,
+        success_count = success_count + excluded.success_count,
+        failure_count = failure_count + excluded.failure_count,
+        timeout_count = timeout_count + excluded.timeout_count,
+        last_seen_at = excluded.last_seen_at,
+        cooldown_until = MAX(cooldown_until, excluded.cooldown_until)
+    `);
+  },
+});
 
 const normalizeText = (value: string): string =>
   value
@@ -37,6 +80,9 @@ export class LosslessUpgrader extends Context.Service<
     readonly sweepSavedOnDemand: (
       limit?: number,
     ) => Effect.Effect<{ readonly checked: number; readonly upgraded: number }>;
+    readonly sweepLibraryAlbums: (
+      limit?: number,
+    ) => Effect.Effect<{ readonly checked: number; readonly upgraded: number }>;
     readonly drain: Effect.Effect<void>;
   }
 >()("@grace/server/acquisition/LosslessUpgrader") {}
@@ -45,6 +91,7 @@ export const layer = Layer.effect(
   LosslessUpgrader,
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
+    const sql = yield* SqlClient.SqlClient;
     const store = yield* LibraryStore.LibraryStore;
     const scanner = yield* LibraryScanner.LibraryScanner;
     const hub = yield* SyncHub.SyncHub;
@@ -226,6 +273,7 @@ export const layer = Layer.effect(
                   return null;
                 }).pipe(Effect.orElseSucceed(() => null)),
               ),
+            { peers: makePeerHistory(sql) },
           )
         : undefined;
 
@@ -313,6 +361,101 @@ export const layer = Layer.effect(
       return { checked, upgraded };
     });
 
+    const sweepLibraryAlbums = Effect.fn("LosslessUpgrader.sweepLibraryAlbums")(
+      function* (limit = 1) {
+        if (!manager || limit <= 0) return { checked: 0, upgraded: 0 };
+        const now = yield* Clock.currentTimeMillis;
+        const albums = yield* sql<{
+          readonly artist: string;
+          readonly album: string;
+          readonly album_key: string;
+        }>`
+        WITH eligible AS (
+          SELECT artist, album, json_array(artist, album) AS album_key, MIN(updated_at_ms) AS oldest
+          FROM tracks
+          WHERE file_path NOT LIKE '%://%' AND codec NOT IN ('flac', 'wav', 'alac')
+          GROUP BY artist, album
+        )
+        SELECT e.artist, e.album, e.album_key FROM eligible e
+        LEFT JOIN album_upgrade_state s ON s.album_key = e.album_key
+        WHERE s.status IS NULL OR (s.status <> 'upgraded' AND
+          (s.last_attempted_at IS NULL OR s.last_attempted_at <= ${now - NO_MATCH_COOLDOWN_MS}))
+        ORDER BY s.last_attempted_at ASC, e.oldest ASC, e.album_key ASC
+        LIMIT ${limit}
+      `;
+        let upgraded = 0;
+        for (const { artist, album, album_key: key } of albums) {
+          const rows = yield* sql<{
+            readonly id: string;
+            readonly title: string;
+            readonly duration_ms: number;
+            readonly file_path: string;
+            readonly codec: string;
+          }>`
+          SELECT id, title, duration_ms, file_path, codec FROM tracks
+          WHERE artist = ${artist} AND album = ${album} AND file_path NOT LIKE '%://%'
+          ORDER BY disc_number, track_number, title
+        `;
+          const tracks = rows
+            .filter((row) => !["flac", "wav", "alac"].includes(row.codec))
+            .map((row) => ({
+              filePath: row.file_path,
+              request: {
+                trackId: row.id,
+                artist,
+                album,
+                title: row.title,
+                durationMs: row.duration_ms,
+              },
+            }));
+          if (!tracks.length) continue;
+          const attemptedAt = yield* Clock.currentTimeMillis;
+          yield* sql`
+          INSERT INTO album_upgrade_state (album_key, artist, album, last_attempted_at, attempt_count)
+          VALUES (${key}, ${artist}, ${album}, ${attemptedAt}, 1)
+          ON CONFLICT(album_key) DO UPDATE SET status = 'pending', last_attempted_at = excluded.last_attempted_at,
+            attempt_count = attempt_count + 1, notes = NULL
+        `;
+          const jobs = yield* Effect.tryPromise({
+            try: () =>
+              manager.upgradeAlbum(
+                tracks,
+                rows.map((row) => row.title),
+              ),
+            catch: () => null,
+          }).pipe(Effect.orElseSucceed(() => []));
+          const ready = jobs.filter((job) => job.status === "ready");
+          const complete =
+            ready.length === tracks.length && ready.every((job) => job.verifiedLossless);
+          const status = complete
+            ? "upgraded"
+            : ready.length
+              ? "pending"
+              : jobs.some((job) => job.verifiedQualityScore !== undefined)
+                ? "skipped_better"
+                : "exhausted";
+          const best = Math.max(0, ...jobs.map((job) => job.verifiedQualityScore ?? 0));
+          const notes =
+            jobs.find((job) => job.status !== "ready")?.error ??
+            (jobs.length
+              ? `${ready.length} of ${tracks.length} tracks improved`
+              : "Album search unavailable");
+          yield* sql`
+          UPDATE album_upgrade_state SET status = ${status}, best_quality_score = MAX(best_quality_score, ${best}),
+            notes = ${notes} WHERE album_key = ${key}
+        `;
+          if (ready.length > 0) {
+            const summary = yield* scanner.scanNow();
+            yield* hub.publishLibrary(summary.syncCursor);
+            upgraded += ready.length;
+          }
+        }
+        return { checked: albums.length, upgraded };
+      },
+      Effect.tapError(() => Effect.logWarning("Library album upgrade sweep failed")),
+      Effect.orElseSucceed(() => ({ checked: 0, upgraded: 0 })),
+    );
+
     return {
       available: manager !== undefined,
       start: (req) => {
@@ -323,6 +466,7 @@ export const layer = Layer.effect(
       get: (trackId) => manager?.get(trackId),
       enqueueSavedTrack,
       sweepSavedOnDemand,
+      sweepLibraryAlbums,
       drain: worker.drain,
     };
   }),

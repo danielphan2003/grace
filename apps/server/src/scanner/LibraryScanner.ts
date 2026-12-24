@@ -26,6 +26,7 @@ import * as AudioMuseClient from "../library/AudioMuseClient.ts";
 import * as CoverVariants from "../library/CoverVariants.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as DrainableWorker from "../util/DrainableWorker.ts";
+import { audioEncoding, audioFormats } from "./AudioQuality.ts";
 import * as FlacParser from "./FlacParser.ts";
 import * as LyricsParser from "./LyricsParser.ts";
 
@@ -82,6 +83,7 @@ const SCAN_STAT_CONCURRENCY = 8;
 const SCAN_BATCH_SIZE = 32;
 
 interface ProbedTrackMetadata {
+  readonly codec?: AudioCodec;
   readonly sampleRateHz: number | undefined;
   readonly bitDepth: number | undefined;
   readonly durationMs: number;
@@ -392,16 +394,6 @@ const probeWithFfprobe = async (absPath: string): Promise<ProbedTrackMetadata | 
   return picture !== undefined ? { ...probed.meta, picture } : probed.meta;
 };
 
-const MEDIABUNNY_AUDIO_FORMATS = [
-  Mediabunny.MP3,
-  Mediabunny.MP4,
-  Mediabunny.OGG,
-  Mediabunny.WAVE,
-  Mediabunny.ADTS,
-  Mediabunny.WEBM,
-  Mediabunny.MATROSKA,
-];
-
 const collectMediabunnyRawTags = (raw: Mediabunny.MetadataTags["raw"]): Map<string, string> => {
   const out = new Map<string, string>();
   if (raw === undefined) return out;
@@ -437,7 +429,7 @@ const probeWithMediabunny = async (
 ): Promise<ProbedTrackMetadata | undefined> => {
   const input = new Mediabunny.Input({
     source: new Mediabunny.FilePathSource(absPath),
-    formats: MEDIABUNNY_AUDIO_FORMATS,
+    formats: audioFormats,
   });
   try {
     const [durationSec, audioTrack, tags] = await Promise.all([
@@ -483,9 +475,12 @@ const probeWithMediabunny = async (
           : [],
     );
 
+    // In-place upgrades preserve the path (and track ID) across codec changes.
+    const encoding = audioTrack && (await audioEncoding(audioTrack, absPath));
     return {
+      ...(encoding ? { codec: encoding.codec } : {}),
       sampleRateHz,
-      bitDepth: undefined,
+      bitDepth: encoding?.bitDepth,
       durationMs,
       bitrateKbps,
       title: asNonEmptyString(tags.title) ?? rawTags.get("TITLE"),
@@ -1071,7 +1066,7 @@ const make = Effect.gen(function* () {
           ...(meta?.sampleRateHz !== undefined ? { sampleRateHz: meta.sampleRateHz } : {}),
           ...(meta?.bitDepth !== undefined ? { bitDepth: meta.bitDepth } : {}),
           ...(bitrateKbps !== undefined ? { bitrateKbps } : {}),
-          codec: file.codec,
+          codec: meta?.codec ?? file.codec,
           ...(meta?.replayGainTrackDb !== undefined
             ? { replayGainTrackDb: meta.replayGainTrackDb }
             : {}),

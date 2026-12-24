@@ -86,6 +86,7 @@ const backgroundScanLayer = Layer.effectDiscard(
     if (losslessUpgrader.available) {
       yield* Effect.forkScoped(
         losslessUpgrader.sweepSavedOnDemand().pipe(
+          Effect.andThen(losslessUpgrader.sweepLibraryAlbums()),
           Effect.catchCause(() => Effect.void),
           Effect.delay(Duration.seconds(15)),
           Effect.repeat(Schedule.spaced(Duration.hours(3))),

@@ -25,6 +25,67 @@ const startStubServer = (
 };
 
 describe("@grace/server/acquisition/UpgradeManager", () => {
+  it("admits missing bitrates with no bonus and distinguishes queue length from a free slot", () => {
+    const filename = "Artist/Album/Fire.mp3";
+    const results = flattenSoulseekPollPayload({
+      responses: [
+        { username: "unknown", files: [{ filename }] },
+        { username: "reported", files: [{ filename, bitRate: 64 }] },
+        { username: "queued", queueLength: 1, files: [{ filename }] },
+        { username: "free", hasFreeUploadSlot: true, files: [{ filename }] },
+      ],
+    });
+    const ranked = rankSoulseekCandidates(results, "Artist", "Fire", 0);
+    expect(ranked.map((c) => c.result.username)).toEqual(["reported", "free", "queued", "unknown"]);
+    expect(ranked[0]!.score - ranked[3]!.score).toBe(64);
+  });
+
+  it("favors measured speed, penalizes repeated failures and filters cooling peers", () => {
+    const history = {
+      measured_bytes_per_sec: 2_000_000,
+      success_count: 4,
+      failure_count: 0,
+      timeout_count: 0,
+      cooldown_until: 0,
+    };
+    const peers = new Map([
+      ["fast", history],
+      ["slow", { ...history, measured_bytes_per_sec: 20_000 }],
+      ["failing", { ...history, timeout_count: 5, failure_count: 8 }],
+      ["cooling", { ...history, cooldown_until: Number.MAX_SAFE_INTEGER }],
+    ]);
+    const results = flattenSoulseekPollPayload({
+      responses: ["fresh", "slow", "fast", "failing", "cooling"].map((username) => ({
+        username,
+        uploadSpeed: username === "fast" ? 1_000_000 : 10_000_000,
+        files: [{ filename: "Artist/Fire.flac" }],
+      })),
+    });
+    expect(results[0]?.uploadSpeed).toBe(10_000_000);
+    const ranked = rankSoulseekCandidates(results, "Artist", "Fire", 0, { peers });
+    expect(ranked.map((c) => c.result.username)).toEqual(["fast", "fresh", "failing", "slow"]);
+  });
+
+  it("rewards unique requested tracks in one album directory independent of duplicates", () => {
+    const ranked = rankSoulseekCandidates(
+      [
+        { username: "split", filename: "Artist/Other/Fire.flac", hasFreeUploadSlot: true },
+        { username: "split", filename: "Artist/Other/Fire.flac", hasFreeUploadSlot: true },
+        { username: "split", filename: "Artist/Elsewhere/Water.flac" },
+        { username: "full", filename: "Artist/Elements/01 Fire.flac" },
+        { username: "full", filename: "Artist/Elements/02 Water.flac" },
+        { username: "full", filename: "Artist/Elements/03 Wildfire.flac" },
+        { username: "full", filename: "Artist/Elements/04 Ring of Fire.flac" },
+      ],
+      "Artist",
+      "Fire",
+      0,
+      { album: "Elements", titles: ["Fire", "Water"] },
+    );
+    expect(ranked[0]?.result.username).toBe("full");
+    expect(ranked).toHaveLength(3);
+  });
+
   it("flattens nested slskR responses and prioritizes free-slot FLAC matches", () => {
     const flattened = flattenSoulseekPollPayload({
       responses: [
@@ -67,6 +128,52 @@ describe("@grace/server/acquisition/UpgradeManager", () => {
     expect(ranked[0]?.result.username).toBe("free_peer");
     expect(ranked[1]?.result.username).toBe("busy_peer");
     expect(ranked[0]!.score).toBeGreaterThan(ranked[1]!.score);
+  });
+
+  it("records terminal failures and timeouts once per peer without retrying duplicates", async () => {
+    const results = ["slow", "slow", "offline"].map((username) => ({
+      username,
+      filename: "Artist/Fire.flac",
+    }));
+    const outcomes: Array<string> = [];
+    const server = startStubServer(async (req) => {
+      const path = new URL(req.url).pathname;
+      if (path === "/soulseek/searches") return Response.json({ id: "test" });
+      if (path === "/soulseek/searches/test") return Response.json({ isComplete: true, results });
+      if (req.method === "GET") return Response.json([]);
+      const { peerUsername } = (await req.json()) as { peerUsername: string };
+      return Response.json({
+        id: peerUsername,
+        status: peerUsername === "slow" ? "timed out" : "denied",
+      });
+    });
+    try {
+      const manager = new UpgradeManager(
+        server.url,
+        server.url,
+        async () => null,
+        async () => null,
+        {
+          peers: {
+            load: async () => new Map(),
+            record: async (name, outcome) => {
+              outcomes.push(name + " " + outcome);
+            },
+          },
+        },
+      );
+      const job = await manager.startAndWait({
+        trackId: "od_fire",
+        title: "Fire",
+        artist: "Artist",
+        album: "Album",
+        durationMs: 2000,
+      });
+      expect(job.status).toBe("failed");
+      expect(outcomes).toEqual(["slow timeout", "offline failure"]);
+    } finally {
+      server.close();
+    }
   });
 
   it("reports download progress and adopts slskr auto-retried replacement transfers", async () => {

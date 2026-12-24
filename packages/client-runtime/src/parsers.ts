@@ -367,12 +367,27 @@ export const parseEnvironmentCapabilities = (raw: unknown): EnvironmentCapabilit
   };
 };
 
+function checkPlaylists(value: unknown) {
+  if (
+    !Array.isArray(value) ||
+    !value.every(
+      (p) =>
+        isRecord(p) &&
+        isNonEmptyString(p.name) &&
+        Array.isArray(p.trackIds) &&
+        p.trackIds.every(isNonEmptyString),
+    )
+  )
+    throw new Error("Invalid playlists");
+}
+
 export const parseWsServerMessage = (raw: unknown): WsServerMessage => {
   if (!isRecord(raw) || typeof raw._tag !== "string") {
     throw new Error("Invalid WS message");
   }
   switch (raw._tag) {
     case "Hello":
+      if (raw.playlists !== undefined) checkPlaylists(raw.playlists);
       if (!isRecord(raw.user) || !isNonEmptyString(raw.user.id) || !isSyncCursor(raw.syncCursor)) {
         throw new Error("Invalid Hello frame");
       }
@@ -393,7 +408,15 @@ export const parseWsServerMessage = (raw: unknown): WsServerMessage => {
     case "LibraryUpdated":
       if (!isSyncCursor(raw.syncCursor)) throw new Error("Invalid LibraryUpdated frame");
       return raw as unknown as WsServerMessage;
+    case "PlaylistsUpdated":
+      checkPlaylists(raw.playlists);
+      return raw as unknown as WsServerMessage;
     case "FavoritesUpdated":
+      if (
+        raw.favoritedAtMs !== undefined &&
+        (!isRecord(raw.favoritedAtMs) || !Object.values(raw.favoritedAtMs).every(isInt))
+      )
+        throw new Error("Invalid favorites timestamps");
       if (!Array.isArray(raw.trackIds) || !raw.trackIds.every(isNonEmptyString)) {
         throw new Error("Invalid FavoritesUpdated frame");
       }
@@ -444,6 +467,10 @@ export const parseSyncEventsResponse = (raw: unknown): SyncEventsResponse => {
         if (!isRecord(event.memory) || !isNonEmptyString(event.memory.id)) {
           throw new Error("Invalid MemoryRecorded");
         }
+        break;
+      case "PlaylistsChanged":
+        if (!isNonEmptyString(event.userId)) throw new Error("Invalid PlaylistsChanged");
+        checkPlaylists(event.playlists);
         break;
       case "FavoritesChanged":
         if (

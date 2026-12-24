@@ -3,6 +3,10 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import {
+  LibraryPlaylist,
+  type YoutubeMusicExport,
+  type YoutubeMusicCommit,
+  type YoutubeMusicReport,
   AudioCodec,
   FederatedGlobalModelResponse,
   type FederatedModelUpdateInput,
@@ -43,6 +47,7 @@ import {
   FEDERATED_MODEL_VERSION,
   isCompatibleFederatedWeights,
 } from "../../../../packages/domain/src/playbackMl.ts";
+import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -55,6 +60,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as LyricsCodec from "./LyricsCodec.ts";
+import * as YoutubeMusicImport from "./YoutubeMusicImport.ts";
 import * as SearchText from "./SearchText.ts";
 import { normalizeArtists } from "../scanner/FlacParser.ts";
 
@@ -344,6 +350,21 @@ export class LibraryStore extends Context.Service<
       userId: UserId,
       input: UpdatePlaybackStateInput,
     ) => Effect.Effect<UpdatePlaybackStateResult, LibraryStoreError>;
+    readonly listPlaylists: (
+      userId: UserId,
+    ) => Effect.Effect<readonly LibraryPlaylist[], LibraryStoreError>;
+    readonly importYoutubeMusic: (
+      userId: UserId,
+      data: YoutubeMusicExport,
+      options?: YoutubeMusicCommit,
+    ) => Effect.Effect<
+      {
+        report: YoutubeMusicReport;
+        favorites?: { trackIds: readonly TrackId[]; favoritedAtMs: Record<string, number> };
+        playlists?: readonly LibraryPlaylist[];
+      },
+      LibraryStoreError
+    >;
     readonly listFavorites: (
       userId: UserId,
     ) => Effect.Effect<ReadonlyArray<TrackId>, LibraryStoreError>;
@@ -622,6 +643,9 @@ const deleteCoverFiles = (dir: string, hash: string): void => {
   }
 };
 
+const PlaylistsJson = Schema.fromJsonString(Schema.Array(LibraryPlaylist));
+const decodePlaylists = Schema.decodeUnknownEffect(PlaylistsJson);
+const encodePlaylists = Schema.encodeEffect(PlaylistsJson);
 const TrackIdArrayJson = Schema.fromJsonString(Schema.Array(TrackId));
 const decodeTrackIdsJson = Schema.decodeUnknownEffect(TrackIdArrayJson);
 const encodeTrackIdsJson = Schema.encodeEffect(TrackIdArrayJson);
@@ -2419,6 +2443,85 @@ const make = Effect.gen(function* () {
     return true;
   }, storeError("LibraryStore.deleteMemory"));
 
+  // The metadata key and sync snapshot are both scoped to the authenticated user.
+  const readPlaylists = Effect.fn("LibraryStore.readPlaylists")(function* (
+    sql: SqlClient.SqlClient,
+    userId: UserId,
+  ) {
+    const [row] = yield* sql<{
+      value: string;
+    }>`SELECT value FROM server_meta WHERE key = ${"playlists:" + userId}`;
+    return row ? yield* decodePlaylists(row.value) : [];
+  });
+
+  const listPlaylists = Effect.fn("LibraryStore.listPlaylists")(function* (userId: UserId) {
+    return yield* readPlaylists(reader, userId);
+  }, storeError("LibraryStore.listPlaylists"));
+
+  const importYoutubeMusic = Effect.fn("LibraryStore.importYoutubeMusic")(function* (
+    userId: UserId,
+    data: YoutubeMusicExport,
+    options?: YoutubeMusicCommit,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const sql = options ? writer : reader;
+    const run = Effect.gen(function* () {
+      const existing = yield* readPlaylists(sql, userId);
+      const catalog = yield* sql<YoutubeMusicImport.CatalogRow>`
+        SELECT id, title, artist, album, duration_ms, file_path FROM tracks ORDER BY id
+      `;
+      const { report, favorites, playlists } = YoutubeMusicImport.planImport(
+        data,
+        catalog,
+        existing,
+        options,
+      );
+      if (!options) return { report };
+      let snapshot;
+      if (favorites.size) {
+        const entries = Array.from(favorites, ([track_id, created_at_ms]) => ({
+          user_id: userId,
+          track_id,
+          created_at_ms,
+        }));
+        for (let i = 0; i < entries.length; i += 250) {
+          const batch = entries.slice(i, i + 250);
+          if (!Arr.isArrayNonEmpty(batch)) continue;
+          yield* writer`
+            INSERT INTO favorite_tracks ${writer.insert(batch)}
+            ON CONFLICT(user_id, track_id) DO UPDATE SET created_at_ms = excluded.created_at_ms
+          `;
+        }
+        const rows = yield* writer<{ track_id: string; created_at_ms: number }>`
+          SELECT track_id, created_at_ms FROM favorite_tracks WHERE user_id = ${userId} ORDER BY created_at_ms DESC
+        `;
+        const trackIds = rows.map((row) => TrackId.make(row.track_id));
+        snapshot = {
+          trackIds,
+          favoritedAtMs: Object.fromEntries(rows.map((row) => [row.track_id, row.created_at_ms])),
+        };
+        const payload = yield* encodeTrackIdsJson(trackIds);
+        yield* writer`DELETE FROM sync_events WHERE user_id = ${userId} AND event_tag = 'FavoritesChanged'`;
+        yield* writer`INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
+          VALUES ('FavoritesChanged', ${userId}, ${userId}, ${payload}, ${now})`;
+      }
+      const payload = yield* encodePlaylists(playlists);
+      const changed = payload !== (yield* encodePlaylists(existing));
+      if (changed) {
+        yield* writer`INSERT INTO server_meta (key, value) VALUES (${"playlists:" + userId}, ${payload})
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value`;
+        yield* writer`DELETE FROM sync_events WHERE user_id = ${userId} AND event_tag = 'PlaylistsChanged'`;
+        yield* writer`INSERT INTO sync_events (event_tag, entity_id, user_id, payload_json, created_at_ms)
+          VALUES ('PlaylistsChanged', ${userId}, ${userId}, ${payload}, ${now})`;
+      }
+      return { report, ...(snapshot && { favorites: snapshot }), ...(changed && { playlists }) };
+    });
+    if (!options) return yield* run;
+    const result = yield* writer.withTransaction(run);
+    invalidateStats();
+    return result;
+  }, storeError("LibraryStore.importYoutubeMusic"));
+
   const listFavorites = Effect.fn("LibraryStore.listFavorites")(function* (userId: UserId) {
     const rows = yield* reader<{ readonly track_id: string }>`
       SELECT track_id
@@ -3747,6 +3850,14 @@ const make = Effect.gen(function* () {
             }),
           );
         }
+      } else if (row.event_tag === "PlaylistsChanged" && row.payload_json !== null) {
+        events.push(
+          SyncEvent.cases.PlaylistsChanged.make({
+            cursor: evCursor,
+            userId,
+            playlists: yield* decodePlaylists(row.payload_json),
+          }),
+        );
       } else if (row.event_tag === "FavoritesChanged" && row.payload_json !== null) {
         const eventUserId = row.user_id ?? userId;
         if (latestFavoritesCursorByUser.get(eventUserId) === row.cursor) {
@@ -3860,6 +3971,8 @@ const make = Effect.gen(function* () {
     getQueue,
     saveQueue,
     updatePlaybackState,
+    listPlaylists,
+    importYoutubeMusic,
     listFavorites,
     listFavoriteEntries,
     setFavorite,

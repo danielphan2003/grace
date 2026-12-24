@@ -86,3 +86,4 @@ export {
   type MutationEnvelope,
   type SyncCheckpoint,
 } from "./sync.ts";
+export { youtubeMusicSnippet } from "./youtubeMusic.ts";

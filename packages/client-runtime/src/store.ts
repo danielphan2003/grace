@@ -4,6 +4,7 @@ import type {
   ApplyTrackMetadataResponse,
   EnvironmentCapabilities,
   EnvironmentFeatures,
+  LibraryPlaylist,
   LibraryStats,
   ListeningStatsRange,
   ListeningStatsResponse,
@@ -164,6 +165,7 @@ interface RemoteEnvSession {
   error: string | null;
   tracks: ReadonlyArray<Track>;
   syncCursor: number;
+  playlists: readonly LibraryPlaylist[];
   favoriteIds: Set<TrackId>;
   favoriteAddedAtMs: Map<TrackId, number>;
   memories: ReadonlyArray<MusicMemory>;
@@ -181,6 +183,7 @@ export interface GraceClientSnapshot {
   readonly statusMessage: string | null;
   readonly tracks: ReadonlyArray<Track>;
   readonly stats: LibraryStats | null;
+  readonly playlists: readonly LibraryPlaylist[];
   readonly favoriteIds: ReadonlySet<TrackId>;
   readonly favoriteAddedAtMs: ReadonlyMap<TrackId, number>;
   readonly recentTrackIds: ReadonlyArray<TrackId>;
@@ -691,6 +694,7 @@ export class GraceClientStore {
       statusMessage: null,
       tracks: savedTracks,
       stats: initialMerged.stats,
+      playlists: initialMerged.playlists,
       favoriteIds: initialMerged.favoriteIds,
       favoriteAddedAtMs: initialMerged.favoriteAddedAtMs,
       recentTrackIds: savedRecent as ReadonlyArray<TrackId>,
@@ -834,6 +838,7 @@ export class GraceClientStore {
       error: null,
       tracks: savedTracks,
       syncCursor,
+      playlists: [],
       favoriteIds: new Set(savedFavs as ReadonlyArray<TrackId>),
       favoriteAddedAtMs: savedFavTimestamps,
       memories: [],
@@ -942,6 +947,7 @@ export class GraceClientStore {
   private buildMergedSnapshotFields(pinnedTrackIds: ReadonlySet<TrackId>): {
     readonly tracks: ReadonlyArray<Track>;
     readonly searchIndex: ReadonlyMap<TrackId, string>;
+    readonly playlists: readonly LibraryPlaylist[];
     readonly favoriteIds: ReadonlySet<TrackId>;
     readonly favoriteAddedAtMs: ReadonlyMap<TrackId, number>;
     readonly memories: ReadonlyArray<MusicMemory>;
@@ -1072,6 +1078,14 @@ export class GraceClientStore {
     return {
       tracks: sortedTracks,
       searchIndex,
+      playlists: [...this.remoteSessions.values()].flatMap((session) =>
+        session.playlists.map((list) => ({
+          ...list,
+          trackIds: list.trackIds.map((id) =>
+            scopedTrackIdForEnvironment(session.config.id, id, this.primaryRemoteEnvId),
+          ),
+        })),
+      ),
       favoriteIds: mergedFavs,
       favoriteAddedAtMs: merged.favoriteAddedAtMs,
       memories: merged.memories,
@@ -3048,6 +3062,7 @@ export class GraceClientStore {
             const msg = parseWsServerMessage(JSON.parse(String(event.data)));
             const activeId = session.config.id;
             if (msg._tag === "Hello") {
+              session.playlists = msg.playlists ?? [];
               if (msg.capabilities) {
                 session.capabilities = msg.capabilities;
                 session.capabilitiesProbed = true;
@@ -3081,7 +3096,16 @@ export class GraceClientStore {
               }
             } else if (msg._tag === "LibraryUpdated") {
               void this.syncEnvironment(session.config.id);
+            } else if (msg._tag === "PlaylistsUpdated") {
+              session.playlists = msg.playlists;
+              this.emitMergedState();
             } else if (msg._tag === "FavoritesUpdated") {
+              if (msg.favoritedAtMs) {
+                for (const id of msg.trackIds) {
+                  const ts = msg.favoritedAtMs[id];
+                  if (ts !== undefined) session.favoriteAddedAtMs.set(id, ts);
+                }
+              }
               const merged = this.mergePendingFavoritesForEnv(session.config.id, msg.trackIds);
               session.favoriteIds = merged;
               this.persistSessionFavorites(session.config.id, session);

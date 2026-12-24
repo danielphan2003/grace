@@ -1,4 +1,5 @@
 import {
+  type LibraryPlaylist,
   type ListeningHistoryEntry,
   type PlaybackQueueState,
   type PlaybackQueueStatePatch,
@@ -14,6 +15,11 @@ import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 
 export type HubEvent =
+  | {
+      readonly _tag: "PlaylistsUpdated";
+      readonly userId: UserId;
+      readonly playlists: readonly LibraryPlaylist[];
+    }
   | { readonly _tag: "QueueUpdated"; readonly userId: UserId; readonly queue: PlaybackQueueState }
   | {
       readonly _tag: "QueueStateUpdated";
@@ -23,6 +29,7 @@ export type HubEvent =
   | { readonly _tag: "LibraryUpdated"; readonly syncCursor: SyncCursor }
   | {
       readonly _tag: "FavoritesUpdated";
+      readonly favoritedAtMs?: Readonly<Record<string, number>>;
       readonly userId: UserId;
       readonly trackIds: ReadonlyArray<TrackId>;
     }
@@ -45,9 +52,14 @@ export class SyncHub extends Context.Service<
     readonly publishQueue: (queue: PlaybackQueueState) => Effect.Effect<void>;
     readonly publishQueueState: (state: PlaybackQueueStatePatch) => Effect.Effect<void>;
     readonly publishLibrary: (syncCursor: SyncCursor) => Effect.Effect<void>;
+    readonly publishPlaylists: (
+      userId: UserId,
+      playlists: readonly LibraryPlaylist[],
+    ) => Effect.Effect<void>;
     readonly publishFavorites: (
       userId: UserId,
       trackIds: ReadonlyArray<TrackId>,
+      favoritedAtMs?: Readonly<Record<string, number>>,
     ) => Effect.Effect<void>;
     readonly publishFavoriteToggled: (
       userId: UserId,
@@ -88,12 +100,21 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const publishPlaylists = Effect.fn("SyncHub.publishPlaylists")(function* (
+    userId: UserId,
+    playlists: readonly LibraryPlaylist[],
+  ) {
+    yield* PubSub.publish(pubsub, { _tag: "PlaylistsUpdated", userId, playlists });
+  });
+
   const publishFavorites = Effect.fn("SyncHub.publishFavorites")(function* (
     userId: UserId,
     trackIds: ReadonlyArray<TrackId>,
+    favoritedAtMs?: Readonly<Record<string, number>>,
   ) {
     yield* PubSub.publish(pubsub, {
       _tag: "FavoritesUpdated",
+      ...(favoritedAtMs && { favoritedAtMs }),
       userId,
       trackIds,
     });
@@ -132,8 +153,14 @@ const make = Effect.gen(function* () {
         if (event._tag === "LibraryUpdated") {
           return WsServerMessage.cases.LibraryUpdated.make({ syncCursor: event.syncCursor });
         }
+        if (event._tag === "PlaylistsUpdated") {
+          return WsServerMessage.cases.PlaylistsUpdated.make({ playlists: event.playlists });
+        }
         if (event._tag === "FavoritesUpdated") {
-          return WsServerMessage.cases.FavoritesUpdated.make({ trackIds: event.trackIds });
+          return WsServerMessage.cases.FavoritesUpdated.make({
+            trackIds: event.trackIds,
+            ...(event.favoritedAtMs && { favoritedAtMs: event.favoritedAtMs }),
+          });
         }
         if (event._tag === "FavoriteToggled") {
           return WsServerMessage.cases.FavoriteToggled.make({
@@ -156,6 +183,7 @@ const make = Effect.gen(function* () {
     publishQueue,
     publishQueueState,
     publishLibrary,
+    publishPlaylists,
     publishFavorites,
     publishFavoriteToggled,
     publishHistory,

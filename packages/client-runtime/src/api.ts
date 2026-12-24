@@ -2,6 +2,9 @@
 import type {
   ApplyTrackMetadataRequest,
   ApplyTrackMetadataResponse,
+  YoutubeMusicCommit,
+  YoutubeMusicInput,
+  YoutubeMusicReport,
   CreateMusicMemoryInput,
   FederatedGlobalModelResponse,
   FederatedModelUpdateInput,
@@ -512,6 +515,50 @@ export class GraceApiClient {
         body: JSON.stringify(input),
       }),
     );
+  }
+
+  private async youtubeMusicImport(
+    action: "preview" | "commit",
+    input: YoutubeMusicInput | YoutubeMusicCommit,
+  ): Promise<YoutubeMusicReport> {
+    const raw = await this.requestJson("/api/library/import/ytmusic/" + action, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    });
+    const counts = (v: unknown) =>
+      isRecord(v) && Number.isInteger(v.matched) && Number.isInteger(v.unmatched);
+    if (
+      !isRecord(raw) ||
+      !counts(raw.likedTracks) ||
+      !Array.isArray(raw.playlists) ||
+      !raw.playlists.every(
+        (p) =>
+          counts(p) &&
+          isNonEmptyString(p.id) &&
+          isNonEmptyString(p.name) &&
+          typeof p.collision === "boolean",
+      ) ||
+      !Array.isArray(raw.unmatchedTracks) ||
+      !raw.unmatchedTracks.every(
+        (track) =>
+          isRecord(track) &&
+          isNonEmptyString(track.title) &&
+          Array.isArray(track.artists) &&
+          track.artists.every(isNonEmptyString),
+      )
+    ) {
+      throw new Error("Invalid YouTube Music import report");
+    }
+    return raw as unknown as YoutubeMusicReport;
+  }
+
+  previewYoutubeMusicImport(payload: YoutubeMusicInput): Promise<YoutubeMusicReport> {
+    return this.youtubeMusicImport("preview", payload);
+  }
+
+  commitYoutubeMusicImport(input: YoutubeMusicCommit): Promise<YoutubeMusicReport> {
+    return this.youtubeMusicImport("commit", input);
   }
 
   async getFavorites(): Promise<ReadonlyArray<TrackId>> {

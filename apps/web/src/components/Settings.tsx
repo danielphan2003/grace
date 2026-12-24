@@ -87,9 +87,10 @@ import { initialMode, setAppearance } from "../lib/appearance.ts";
 import { formatSampleRate } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { formatTrackArtist, trackArtists } from "./Library.tsx";
+import { YoutubeMusicImportModal } from "./YoutubeMusicImportModal.tsx";
 import { Scrubber } from "./ui/Scrubber.tsx";
 
-type SettingsView = "main" | "environments" | "playback" | "lyrics";
+type SettingsView = "ytmusic" | "main" | "environments" | "playback" | "lyrics";
 
 function Setting({
   icon: Icon,
@@ -1231,6 +1232,20 @@ export function Settings({
   const [mode, select] = useState(initialMode);
   const playerPrefs = useSyncExternalStore(subscribeWebPlayerPrefs, getWebPlayerPrefsSnapshot);
 
+  const target = player.getImportTarget();
+  if (view === "ytmusic" && target) {
+    return (
+      <div className="settings">
+        <SubViewHeader title="Import from YouTube Music" onBack={() => setView("main")} />
+        <YoutubeMusicImportModal
+          key={target.id}
+          api={target.api}
+          serverName={state.environments.find((env) => env.id === target.id)?.name ?? "Grace"}
+          onComplete={() => player.refreshFavorites(target.id)}
+        />
+      </div>
+    );
+  }
   if (view === "environments") {
     return (
       <div className="settings">
@@ -1366,6 +1381,40 @@ export function Settings({
       </Setting>
 
       {hasExtraActions && <div className="settings-divider" />}
+      {target && state.remoteCapabilities.library && (
+        <button
+          type="button"
+          className="menu-item settings-nav-row"
+          onClick={() => setView("ytmusic")}
+        >
+          <Upload />
+          Import from YouTube Music
+          <span className="value">
+            <ChevronRight />
+          </span>
+        </button>
+      )}
+      {target && target.playlists.length > 0 && (
+        <Setting
+          icon={ListChecks}
+          name="Imported playlists"
+          value={String(target.playlists.length)}
+        >
+          {target.playlists.map((list) => (
+            <button
+              key={list.name}
+              type="button"
+              onClick={() => {
+                const tracks = new Map(state.tracks.map((track) => [track.id, track]));
+                const ordered = list.trackIds.flatMap((id) => tracks.get(id) ?? []);
+                void player.playFromList(ordered, 0, list.name);
+              }}
+            >
+              Play {list.name} ({list.trackIds.length})
+            </button>
+          ))}
+        </Setting>
+      )}
 
       {(state.remoteCapabilities.library || state.pinned.size > 0) && (
         <button type="button" className="menu-item" onClick={onOfflinePolicy}>

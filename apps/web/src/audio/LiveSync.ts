@@ -16,6 +16,7 @@ import {
   type RelayWebSocketLike,
 } from "@grace/client-runtime";
 import type {
+  LibraryPlaylist,
   ListeningHistoryEntry,
   PlaybackQueueState,
   PlaybackQueueStatePatch,
@@ -78,6 +79,7 @@ export interface LiveSyncReceivers {
     cursor: number,
   ) => Promise<void> | void;
   flushLibrary?: () => Promise<boolean> | Promise<void> | void;
+  playlists?: (value: readonly LibraryPlaylist[]) => void;
   favorites: (
     trackIds: ReadonlyArray<TrackId>,
     favoritedAtMs?: Readonly<Record<string, number>>,
@@ -365,6 +367,7 @@ export class LiveSync {
       }
       switch (frame._tag) {
         case "Hello": {
+          this.receive.playlists?.(frame.playlists ?? []);
           hadHello = true;
           this.attempts = 0;
           if (frame.environmentId !== undefined) {
@@ -404,12 +407,15 @@ export class LiveSync {
         case "QueueStateUpdated":
           this.receive.queueState?.(frame.state);
           break;
+        case "PlaylistsUpdated":
+          this.receive.playlists?.(frame.playlists);
+          break;
         case "FavoritesUpdated":
           this.bootstrapWsFavoritesSeen = true;
           if (this.receive.hasPendingFavorites?.() && this.receive.replayPendingFavorites) {
-            void this.replayThenApplyFavorites(frame.trackIds, socket);
+            void this.replayThenApplyFavorites(frame.trackIds, socket, frame.favoritedAtMs);
           } else {
-            this.receive.favorites(frame.trackIds);
+            this.receive.favorites(frame.trackIds, frame.favoritedAtMs);
           }
           break;
         case "FavoriteToggled":
@@ -460,6 +466,7 @@ export class LiveSync {
   private async replayThenApplyFavorites(
     trackIds: ReadonlyArray<TrackId>,
     socket: WebSocket | RelayClientWebSocket,
+    favoritedAtMs?: Readonly<Record<string, number>>,
   ) {
     let replayed = false;
     try {
@@ -469,7 +476,7 @@ export class LiveSync {
     }
     if (this.socket !== socket || this.controller.signal.aborted) return;
     if (!replayed) {
-      this.receive.favorites(trackIds);
+      this.receive.favorites(trackIds, favoritedAtMs);
     }
   }
   private async handleSyncCursor(remoteCursor: number, socket: WebSocket | RelayClientWebSocket) {
@@ -720,6 +727,9 @@ export class LiveSync {
                 case "TrackRemoved":
                   upsertedMap.delete(event.trackId);
                   removedSet.add(event.trackId);
+                  break;
+                case "PlaylistsChanged":
+                  this.receive.playlists?.(event.playlists);
                   break;
                 case "FavoritesChanged":
                   latestFavorites = event.trackIds;

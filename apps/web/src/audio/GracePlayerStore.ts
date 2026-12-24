@@ -108,6 +108,7 @@ export {
 import type {
   ApplyTrackMetadataRequest,
   ApplyTrackMetadataResponse,
+  LibraryPlaylist,
   CreateMusicMemoryInput,
   LibraryStats,
   ListeningHistoryEntry,
@@ -500,6 +501,7 @@ interface WebRemoteSession {
   error: string | null;
   tracks: ReadonlyArray<Track>;
   stats: LibraryStats | null;
+  playlists: readonly LibraryPlaylist[];
   favoriteIds: Set<TrackId>;
   favoriteAddedAtMs: Map<TrackId, number>;
   pendingFavorites: Map<TrackId, PendingFavoriteMutation>;
@@ -880,6 +882,12 @@ export class GracePlayerStore {
     return selectEnvironmentForCapability(this.state.environments, feature)?.id ?? null;
   }
 
+  getImportTarget() {
+    const session = this.getPrimaryRemoteSession();
+    if (!session) return null;
+    return { id: session.id, api: session.api, playlists: session.playlists };
+  }
+
   getApiForCapability(feature: keyof EnvironmentFeatures): GraceApiClient {
     const envId = this.getEnvIdForCapability(feature);
     if (envId !== null) {
@@ -987,6 +995,7 @@ export class GracePlayerStore {
       error: null,
       tracks: [],
       stats: null,
+      playlists: [],
       favoriteIds: new Set<TrackId>(persistedSync?.favoriteIds ?? []),
       favoriteAddedAtMs: new Map<TrackId, number>(),
       pendingFavorites,
@@ -1086,6 +1095,10 @@ export class GracePlayerStore {
       libraryDelta: (upserted, removedIds, cursor) =>
         session.catalog.applyDelta(upserted, removedIds, cursor),
       flushLibrary: () => session.catalog.flushPersist(),
+      playlists: (playlists) => {
+        session.playlists = playlists;
+        this.recomputeMergedState();
+      },
       favorites: (trackIds, favoritedAtMs) =>
         this.applySessionFavorites(session, trackIds, favoritedAtMs),
       favoriteToggled: (trackId, favorite, updatedAtMs) => {

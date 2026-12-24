@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 
+export * from "./youtubeMusic.ts";
 export const TrackId = Schema.NonEmptyString.pipe(Schema.brand("TrackId"));
 export type TrackId = typeof TrackId.Type;
 
@@ -712,6 +713,15 @@ export const MutationReceipt = Schema.Struct({
 });
 export interface MutationReceipt extends Schema.Schema.Type<typeof MutationReceipt> {}
 
+export const LibraryPlaylist = Schema.Struct({
+  name: Schema.NonEmptyString,
+  trackIds: Schema.Array(TrackId),
+  description: Schema.optionalKey(Schema.String),
+  createdAtMs: Schema.optionalKey(Schema.Int),
+  copyOf: Schema.optionalKey(Schema.String),
+});
+export interface LibraryPlaylist extends Schema.Schema.Type<typeof LibraryPlaylist> {}
+
 export const SyncEvent = Schema.TaggedUnion({
   TrackUpserted: {
     cursor: SyncCursor,
@@ -724,6 +734,11 @@ export const SyncEvent = Schema.TaggedUnion({
   MemoryRecorded: {
     cursor: SyncCursor,
     memory: MusicMemory,
+  },
+  PlaylistsChanged: {
+    cursor: SyncCursor,
+    userId: UserId,
+    playlists: Schema.Array(LibraryPlaylist),
   },
   FavoritesChanged: {
     cursor: SyncCursor,
@@ -757,6 +772,7 @@ export interface SyncEventsResponse extends Schema.Schema.Type<typeof SyncEvents
 
 export const WsServerMessage = Schema.TaggedUnion({
   Hello: {
+    playlists: Schema.optionalKey(Schema.Array(LibraryPlaylist)),
     user: UserIdentity,
     syncCursor: SyncCursor,
     queue: PlaybackQueueState,
@@ -772,7 +788,9 @@ export const WsServerMessage = Schema.TaggedUnion({
   LibraryUpdated: {
     syncCursor: SyncCursor,
   },
+  PlaylistsUpdated: { playlists: Schema.Array(LibraryPlaylist) },
   FavoritesUpdated: {
+    favoritedAtMs: Schema.optionalKey(Schema.Record(Schema.String, Schema.Int)),
     trackIds: Schema.Array(TrackId),
   },
   FavoriteToggled: {

@@ -3443,3 +3443,95 @@ svg {
     border: 1px solid ButtonText;
   }
 }
+
+.yt-import {
+  padding: 6px 4px;
+  gap: 12px;
+  font-size: 0.875rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+}
+.yt-import :is(ol, ul) {
+  padding-left: 1.5em;
+}
+.yt-import li + li {
+  margin-top: 6px;
+}
+.yt-import :is(a, summary) {
+  color: var(--tone);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.yt-import :is(button, select, textarea, .yt-file) {
+  border-radius: 14px;
+  min-height: 44px;
+  padding: 8px 12px;
+  font: inherit;
+}
+.yt-import :is(select, textarea, .yt-tabs) {
+  background: var(--surface);
+  color: var(--ink);
+}
+.yt-import textarea {
+  margin-top: 8px;
+  width: 100%;
+  resize: vertical;
+  font: 0.8rem/1.4 monospace;
+}
+.yt-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-radius: 16px;
+  padding: 3px;
+}
+.yt-import small {
+  display: block;
+  font-size: 0.75rem;
+  opacity: 0.85;
+}
+.yt-import :is(.yt-action, .yt-file, .yt-row) {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+.yt-import .yt-row {
+  justify-content: space-between;
+  border-bottom: 1px solid var(--faint);
+  padding-bottom: 10px;
+}
+.yt-row span {
+  flex: 1;
+}
+.yt-import svg,
+.yt-row input {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  accent-color: var(--tone);
+}
+.yt-import :is(.yt-action, [aria-pressed="true"]) {
+  background: var(--tone);
+  color: var(--base);
+  font-weight: 650;
+}
+.yt-import :disabled {
+  opacity: 0.55;
+}
+.yt-file {
+  position: relative;
+  border: 1px dashed var(--softer);
+  background: var(--mist);
+}
+.yt-file input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.yt-file:focus-within {
+  outline: 2px solid var(--tone);
+}

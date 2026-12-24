@@ -3,6 +3,8 @@ import * as NodeCrypto from "node:crypto";
 
 import {
   decodeApplyTrackMetadataRequest,
+  YoutubeMusicCommit,
+  YoutubeMusicInput,
   decodeCreateMusicMemoryInput,
   decodeDeviceCodeApproveRequest,
   decodeDeviceCodePollRequest,
@@ -61,6 +63,7 @@ import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
 import * as AudioMuseClient from "../library/AudioMuseClient.ts";
 import * as CoverVariants from "../library/CoverVariants.ts";
+import * as YoutubeMusicImport from "../library/YoutubeMusicImport.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as MediaFiles from "../library/MediaFiles.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -142,6 +145,8 @@ const isApiRequestPath = (rawUrl: string): boolean => {
 const json = (body: unknown, status = 200) => HttpServerResponse.jsonUnsafe(body, { status });
 
 const encodeWsServerMessage = Schema.encodeEffect(Schema.fromJsonString(WsServerMessage));
+const decodeYoutubeMusicInput = Schema.decodeUnknownEffect(YoutubeMusicInput);
+const decodeYoutubeMusicCommit = Schema.decodeUnknownEffect(YoutubeMusicCommit);
 const decodeWsClientMessageJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(WsClientMessage),
 );
@@ -1490,9 +1495,10 @@ const apiRoutes = Effect.gen(function* () {
     const user = url.searchParams.has("ticket")
       ? yield* auth.consumeWsTicket(url.searchParams.get("ticket") ?? "")
       : yield* auth.authenticateRequest(request);
-    const [syncCursor, queue] = yield* Effect.all([
+    const [syncCursor, queue, playlists] = yield* Effect.all([
       store.getUserSyncCursor(user.id),
       store.getQueue(user.id),
+      store.listPlaylists(user.id),
     ]);
     const socket = yield* request.upgrade;
 
@@ -1508,6 +1514,7 @@ const apiRoutes = Effect.gen(function* () {
 
         yield* send(
           WsServerMessage.cases.Hello.make({
+            playlists,
             user,
             syncCursor,
             queue,
@@ -1557,6 +1564,35 @@ const apiRoutes = Effect.gen(function* () {
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
       HttpServerError: () => Effect.succeed(json({ error: "websocket upgrade required" }, 426)),
       LibraryStoreError: () => Effect.succeed(json({ error: "sync unavailable" }, 503)),
+    }),
+  );
+
+  const importYoutubeMusic = Effect.fn("Routes.importYoutubeMusic")(
+    function* (commit: boolean) {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const user = yield* auth.authenticateRequest(request);
+      const body = yield* request.json;
+      const options = commit ? yield* decodeYoutubeMusicCommit(body) : undefined;
+      const payload = options?.payload ?? (yield* decodeYoutubeMusicInput(body));
+      const data = yield* YoutubeMusicImport.readInput(payload, yield* Clock.currentTimeMillis);
+      const result = yield* store.importYoutubeMusic(user.id, data, options);
+      if (result.favorites)
+        yield* hub.publishFavorites(
+          user.id,
+          result.favorites.trackIds,
+          result.favorites.favoritedAtMs,
+        );
+      if (result.playlists) yield* hub.publishPlaylists(user.id, result.playlists);
+      return json(result.report);
+    },
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      HttpServerError: () => Effect.succeed(json({ error: "invalid request" }, 400)),
+      SchemaError: () =>
+        Effect.succeed(json({ error: "invalid YouTube Music export or options" }, 400)),
+      InvalidYoutubeMusicExport: () =>
+        Effect.succeed(json({ error: "invalid YouTube Music file" }, 400)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "import unavailable" }, 503)),
     }),
   );
 
@@ -2239,6 +2275,8 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("GET", "/api/memories", listMemories),
     HttpRouter.route("POST", "/api/memories", createMemory),
     HttpRouter.route("DELETE", "/api/memories/:id", deleteMemory),
+    HttpRouter.route("POST", "/api/library/import/ytmusic/preview", importYoutubeMusic(false)),
+    HttpRouter.route("POST", "/api/library/import/ytmusic/commit", importYoutubeMusic(true)),
     HttpRouter.route("GET", "/api/favorites", getFavorites),
     HttpRouter.route("PUT", "/api/tracks/:id/favorite", toggleTrackFavorite(true)),
     HttpRouter.route("DELETE", "/api/tracks/:id/favorite", toggleTrackFavorite(false)),

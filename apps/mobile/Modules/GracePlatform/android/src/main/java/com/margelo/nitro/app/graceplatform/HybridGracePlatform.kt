@@ -132,11 +132,13 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     cachedPinIndex = snapshot
     val gen = pinIndexWriteGen.incrementAndGet()
     val ctx = context()
+    // Serialize under the lock: the background writer must not iterate a map that updatePinIndex
+    // can mutate in place between pinTrack/unpinTrack calls.
+    val obj = JSONObject()
+    for ((k, v) in snapshot) obj.put(k, v)
+    val payload = obj.toString()
     kvWriteExecutor.execute {
       if (pinIndexWriteGen.get() != gen) return@execute
-      val obj = JSONObject()
-      for ((k, v) in snapshot) obj.put(k, v)
-      val payload = obj.toString()
       val target = kvBlobFile(ctx, KEY_PIN_INDEX)
       val tmp = File(target.parentFile, "${target.name}.${System.nanoTime()}.part")
       try {

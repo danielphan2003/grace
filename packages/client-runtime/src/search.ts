@@ -6,8 +6,17 @@ const STROKE_FOLD_MAP: Readonly<Record<string, string>> = {
   ß: "ss",
 };
 
-export const foldSearchText = (input: string): string =>
-  input
+const NON_ASCII_OR_QUOTE_RE = /[^\x20-\x7e]/u;
+const MULTI_SPACE_RE = /\s{2,}/u;
+
+export const foldSearchText = (input: string): string => {
+  if (!NON_ASCII_OR_QUOTE_RE.test(input)) {
+    const trimmed = input.trim();
+    if (trimmed.length === 0) return "";
+    const lower = trimmed.toLowerCase();
+    return MULTI_SPACE_RE.test(lower) ? lower.replace(/\s+/gu, " ") : lower;
+  }
+  return input
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/gu, "")
     .toLowerCase()
@@ -16,6 +25,7 @@ export const foldSearchText = (input: string): string =>
     .replace(/[\u201c\u201d]/gu, '"')
     .replace(/\s+/gu, " ")
     .trim();
+};
 
 export const buildFtsPrefixQuery = (query: string): string => {
   const folded = foldSearchText(query);

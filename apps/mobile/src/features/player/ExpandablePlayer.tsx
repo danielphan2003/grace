@@ -17,9 +17,10 @@ import type { PlayerTab } from "../../navigation/routes.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
 import {
   getGraceStore,
+  shallowEqualRecord,
   useActiveBlurredCover,
   useGraceClock,
-  useGraceState,
+  useGraceSelector,
   useSleepTimer,
 } from "../../state/graceStore.ts";
 import { ContextMenu } from "../../ui/ContextMenu.tsx";
@@ -176,7 +177,29 @@ interface FrozenCarouselSnapshot {
 
 export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const store = getGraceStore();
-  const state = useGraceState();
+  const state = useGraceSelector((s) => {
+    const cur = s.currentTrack;
+    const onDemandEntry = cur ? s.onDemand[cur.id] : undefined;
+    const isFavorite = cur
+      ? s.favoriteIds.has(cur.id) ||
+        (onDemandEntry?.upgradedTrack ? s.favoriteIds.has(onDemandEntry.upgradedTrack.id) : false)
+      : false;
+    const isPinned = cur ? s.pinnedTrackIds.has(cur.id) : false;
+    return {
+      audio: s.audio,
+      repeatMode: s.repeatMode,
+      queueIndex: s.queueIndex,
+      queue: s.queue,
+      shuffle: s.shuffle,
+      shuffleBypassedTiering: s.shuffleBypassedTiering,
+      connected: s.connected,
+      effectiveCapabilities: s.effectiveCapabilities,
+      currentTrack: cur,
+      onDemandEntry,
+      isFavorite,
+      isPinned,
+    };
+  }, shallowEqualRecord);
   const { speed, artworkStyle, tapArtworkSideToSeek } = useAppPrefs();
   const sleepMinutes = useSleepTimer();
   const theme = useTheme();
@@ -2133,12 +2156,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const morphHeroCoverUrl = store.getCoverUrlForTrack(morphHeroTrack, 1024);
   const morphHeroAuthHeader = store.getAuthHeaderForTrack(morphHeroTrack);
   const isLocalTrack = store.getTrackOrigin(track.id).environmentId === LOCAL_ENVIRONMENT_ID;
-  const onDemandEntry = state.onDemand[track.id];
+  const onDemandEntry = state.onDemandEntry;
   const isOnDemand = isOnDemandTrackId(track.id) || onDemandEntry !== undefined;
-  const isFavorite =
-    state.favoriteIds.has(track.id) ||
-    (onDemandEntry?.upgradedTrack ? state.favoriteIds.has(onDemandEntry.upgradedTrack.id) : false);
-  const isPinned = state.pinnedTrackIds.has(track.id);
+  const isFavorite = state.isFavorite;
+  const isPinned = state.isPinned;
   const codecBadge = isOnDemand
     ? onDemandEntry?.upgradeStatus === "ready" && onDemandEntry.upgradeCodec
       ? `YouTube · ${onDemandEntry.upgradeCodec.toUpperCase()} ready`

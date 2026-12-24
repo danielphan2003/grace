@@ -282,12 +282,17 @@ export function writeStoredAppearance(appearance: GraceAppearancePref): void {
   gracePlatform().setItem(PREF_APPEARANCE_KEY, appearance);
 }
 
+let cachedOfflinePolicy: OfflinePolicyId | null = null;
+
 export function readStoredOfflinePolicy(): OfflinePolicyId {
+  if (cachedOfflinePolicy !== null) return cachedOfflinePolicy;
   const saved = gracePlatform().getItem(PREF_OFFLINE_POLICY_KEY);
-  return OFFLINE_POLICIES.find((p) => p.id === saved)?.id ?? "custom";
+  cachedOfflinePolicy = OFFLINE_POLICIES.find((p) => p.id === saved)?.id ?? "custom";
+  return cachedOfflinePolicy;
 }
 
 export function writeStoredOfflinePolicy(policy: OfflinePolicyId): void {
+  cachedOfflinePolicy = policy;
   gracePlatform().setItem(PREF_OFFLINE_POLICY_KEY, policy);
 }
 
@@ -449,9 +454,12 @@ export async function reconcileOfflinePolicy(
       if (!snap.connected) return;
 
       const byId = new Map<TrackId, Track>(snap.tracks.map((t) => [t.id, t]));
-      const remoteTracks = snap.tracks.filter(
-        (t) => store.getTrackOrigin(t.id).environmentId !== LOCAL_ENVIRONMENT_ID,
-      );
+      const remoteTracks =
+        snap.localTrackCount === 0
+          ? snap.tracks
+          : snap.tracks.filter(
+              (t) => store.getTrackOrigin(t.id).environmentId !== LOCAL_ENVIRONMENT_ID,
+            );
       const desiredIds = computeDesiredOfflineTrackIds(
         policy,
         remoteTracks,
@@ -472,7 +480,10 @@ export async function reconcileOfflinePolicy(
         failedPinCooldownUntil.delete(staleId);
         managedChanged = true;
       }
-      if (managedChanged) writePolicyManagedPins(managed);
+      if (managedChanged) {
+        writePolicyManagedPins(managed);
+        managedChanged = false;
+      }
 
       for (const unpinId of plan.unpinIds) {
         if (epoch !== reconcileEpoch) return;
@@ -501,8 +512,16 @@ export async function reconcileOfflinePolicy(
       }
 
       const activeDownloads = new Map<TrackId, string>();
-      const emitActiveProgress = () => {
+      let managedDirtyCount = 0;
+      let lastProgressEmitMs = 0;
+      let pendingProgressTimer: unknown = null;
+      const flushActiveProgress = () => {
+        if (pendingProgressTimer !== null) {
+          clearTimeout(pendingProgressTimer);
+          pendingProgressTimer = null;
+        }
         if (epoch !== reconcileEpoch) return;
+        lastProgressEmitMs = Date.now();
         setOfflineProgress({
           active: activeDownloads.size > 0,
           completed,
@@ -511,46 +530,78 @@ export async function reconcileOfflinePolicy(
           currentTitle: formatActiveDownloadTitle(activeDownloads),
         });
       };
+      const emitActiveProgress = (force = false) => {
+        if (epoch !== reconcileEpoch) return;
+        const now = Date.now();
+        if (force || lastProgressEmitMs === 0 || now - lastProgressEmitMs >= 250) {
+          flushActiveProgress();
+        } else if (pendingProgressTimer === null) {
+          pendingProgressTimer = setTimeout(flushActiveProgress, 250 - (now - lastProgressEmitMs));
+        }
+      };
 
-      await runBoundedPool(
-        runnableIds,
-        OFFLINE_DOWNLOAD_CONCURRENCY,
-        () => epoch === reconcileEpoch,
-        async (id) => {
-          const track = byId.get(id);
-          if (!track) return;
-          if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
-            failedPinCooldownUntil.delete(id);
-            managed.add(id);
-            writePolicyManagedPins(managed);
-            completed += 1;
-            emitActiveProgress();
-            return;
-          }
-          activeDownloads.set(id, track.title);
-          emitActiveProgress();
-          try {
-            await store.pinTrack(track);
-            if (epoch !== reconcileEpoch) return;
+      try {
+        await runBoundedPool(
+          runnableIds,
+          OFFLINE_DOWNLOAD_CONCURRENCY,
+          () => epoch === reconcileEpoch,
+          async (id) => {
+            const track = byId.get(id);
+            if (!track) return;
             if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
               failedPinCooldownUntil.delete(id);
-              managed.add(id);
-              writePolicyManagedPins(managed);
+              if (!managed.has(id)) {
+                managed.add(id);
+                managedDirtyCount += 1;
+                if (managedDirtyCount >= 10) {
+                  managedDirtyCount = 0;
+                  writePolicyManagedPins(managed);
+                }
+              }
               completed += 1;
-            } else {
+              emitActiveProgress();
+              return;
+            }
+            activeDownloads.set(id, track.title);
+            emitActiveProgress();
+            try {
+              await store.pinTrack(track);
+              if (epoch !== reconcileEpoch) return;
+              if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
+                failedPinCooldownUntil.delete(id);
+                if (!managed.has(id)) {
+                  managed.add(id);
+                  managedDirtyCount += 1;
+                  if (managedDirtyCount >= 10) {
+                    managedDirtyCount = 0;
+                    writePolicyManagedPins(managed);
+                  }
+                }
+                completed += 1;
+              } else {
+                failedPinCooldownUntil.set(id, Date.now() + FAILED_PIN_COOLDOWN_MS);
+                failed += 1;
+              }
+            } catch {
+              if (epoch !== reconcileEpoch) return;
               failedPinCooldownUntil.set(id, Date.now() + FAILED_PIN_COOLDOWN_MS);
               failed += 1;
+            } finally {
+              activeDownloads.delete(id);
+              emitActiveProgress(activeDownloads.size === 0);
             }
-          } catch {
-            if (epoch !== reconcileEpoch) return;
-            failedPinCooldownUntil.set(id, Date.now() + FAILED_PIN_COOLDOWN_MS);
-            failed += 1;
-          } finally {
-            activeDownloads.delete(id);
-            emitActiveProgress();
-          }
-        },
-      );
+          },
+        );
+      } finally {
+        if (pendingProgressTimer !== null) {
+          clearTimeout(pendingProgressTimer);
+          pendingProgressTimer = null;
+        }
+        if (managedDirtyCount > 0) {
+          managedDirtyCount = 0;
+          writePolicyManagedPins(managed);
+        }
+      }
 
       if (epoch !== reconcileEpoch) return;
       setOfflineProgress({ active: false, completed, total, failed, currentTitle: "" });
@@ -740,9 +791,12 @@ export function getGraceStore(): GraceClientStore {
         prevFavoriteIds = snap.favoriteIds;
         prevRecentTrackIds = snap.recentTrackIds;
         prevSyncCursor = syncCursor;
-        const remoteTracks = snap.tracks.filter(
-          (t) => store.getTrackOrigin(t.id).environmentId !== LOCAL_ENVIRONMENT_ID,
-        );
+        const remoteTracks =
+          snap.localTrackCount === 0
+            ? snap.tracks
+            : snap.tracks.filter(
+                (t) => store.getTrackOrigin(t.id).environmentId !== LOCAL_ENVIRONMENT_ID,
+              );
         const desiredIds = computeDesiredOfflineTrackIds(
           policy,
           remoteTracks,
@@ -804,6 +858,46 @@ export function getGraceStore(): GraceClientStore {
   }
 
   return store;
+}
+
+export function shallowEqualRecord<T extends object>(a: T, b: T): boolean {
+  if (Object.is(a, b)) return true;
+  const keysA = Object.keys(a) as Array<keyof T>;
+  const keysB = Object.keys(b) as Array<keyof T>;
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const key = keysA[i]!;
+    if (!Object.is(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+export function useGraceSelector<T>(
+  selector: (snapshot: GraceClientSnapshot) => T,
+  isEqual: (prev: T, next: T) => boolean = Object.is,
+): T {
+  const store = getGraceStore();
+  const selectorRef = useRef(selector);
+  const isEqualRef = useRef(isEqual);
+  selectorRef.current = selector;
+  isEqualRef.current = isEqual;
+
+  const cacheRef = useRef<{ snapshot: GraceClientSnapshot; selected: T } | null>(null);
+  const getSelected = (): T => {
+    const snap = store.getSnapshot();
+    const cached = cacheRef.current;
+    if (cached !== null && cached.snapshot === snap) {
+      return cached.selected;
+    }
+    const next = selectorRef.current(snap);
+    if (cached !== null && isEqualRef.current(cached.selected, next)) {
+      cached.snapshot = snap;
+      return cached.selected;
+    }
+    cacheRef.current = { snapshot: snap, selected: next };
+    return next;
+  };
+  return useSyncExternalStore(store.subscribe, getSelected);
 }
 
 export function useGraceState(): GraceClientSnapshot {
@@ -900,9 +994,8 @@ export function useActiveArtworkHue(): number {
 
 export function useActiveBlurredCover(): ImageLoader | null {
   const store = getGraceStore();
-  const state = useGraceState();
+  const track = useGraceSelector((s) => s.currentTrack);
   const appVisible = useAppVisible();
-  const track = state.currentTrack;
   const coverUrl = track ? (store.getCoverUrlForTrack(track, 128) ?? "") : "";
   const auth = track ? (store.getAuthHeaderForTrack(track) ?? "") : "";
   const liveKey = track

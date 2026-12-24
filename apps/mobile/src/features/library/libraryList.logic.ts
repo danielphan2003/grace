@@ -80,17 +80,24 @@ export function filterAndSortTracks(params: {
   readonly environmentFilter?: "all" | EnvironmentId;
   readonly trackEnvironments?: ReadonlyMap<TrackId, EnvironmentId>;
   readonly searchIndex?: ReadonlyMap<TrackId, string>;
+  readonly alreadySortedByTitle?: boolean;
 }): ReadonlyArray<Track> {
   const q = normalizeQuery(params.query);
   const envScoped =
     params.environmentFilter && params.environmentFilter !== "all" && params.trackEnvironments
       ? filterTracksByEnvironment(params.tracks, params.trackEnvironments, params.environmentFilter)
       : params.tracks;
-  const filtered = envScoped.filter((track) => {
-    if (params.filter === "Favorites" && !params.favoriteIds.has(track.id)) return false;
-    if (params.filter === "Offline" && !params.pinnedTrackIds.has(track.id)) return false;
-    return matchesTrackQuery(track, q, params.searchIndex);
-  });
+  const needsFilter = params.filter === "Favorites" || params.filter === "Offline" || q.length > 0;
+  const filtered = needsFilter
+    ? envScoped.filter((track) => {
+        if (params.filter === "Favorites" && !params.favoriteIds.has(track.id)) return false;
+        if (params.filter === "Offline" && !params.pinnedTrackIds.has(track.id)) return false;
+        return matchesTrackQuery(track, q, params.searchIndex);
+      })
+    : envScoped;
+  if (params.sort === "Title" && params.alreadySortedByTitle && params.filter !== "Favorites") {
+    return filtered;
+  }
   const favoriteOrder =
     params.filter === "Favorites"
       ? new Map([...params.favoriteIds].map((id, idx) => [id, idx]))

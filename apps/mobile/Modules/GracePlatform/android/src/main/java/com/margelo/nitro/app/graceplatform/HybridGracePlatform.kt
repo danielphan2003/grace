@@ -98,7 +98,13 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   @Synchronized
   private fun readPinIndex(): MutableMap<String, String> {
     cachedPinIndex?.let { return it }
-    val raw = prefs().getString(KEY_PIN_INDEX, null)
+    val ctx = context()
+    val blobFile = kvBlobFile(ctx, KEY_PIN_INDEX)
+    val raw = if (blobFile.isFile) {
+      runCatching { blobFile.readText(Charsets.UTF_8) }.getOrNull()
+    } else {
+      prefs().getString(KEY_PIN_INDEX, null)
+    }
     val out = mutableMapOf<String, String>()
     if (raw != null) {
       runCatching {
@@ -110,17 +116,43 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
           if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
         }
       }
+      if (!blobFile.isFile && raw.isNotEmpty()) {
+        writePinIndex(out)
+      }
     }
     cachedPinIndex = out
     return out
   }
 
+  private val pinIndexWriteGen = AtomicInteger(0)
+
   @Synchronized
   private fun writePinIndex(map: Map<String, String>) {
-    cachedPinIndex = HashMap(map)
-    val obj = JSONObject()
-    for ((k, v) in map) obj.put(k, v)
-    prefs().edit().putString(KEY_PIN_INDEX, obj.toString()).apply()
+    val snapshot = HashMap(map)
+    cachedPinIndex = snapshot
+    val gen = pinIndexWriteGen.incrementAndGet()
+    val ctx = context()
+    kvWriteExecutor.execute {
+      if (pinIndexWriteGen.get() != gen) return@execute
+      val obj = JSONObject()
+      for ((k, v) in snapshot) obj.put(k, v)
+      val payload = obj.toString()
+      val target = kvBlobFile(ctx, KEY_PIN_INDEX)
+      val tmp = File(target.parentFile, "${target.name}.${System.nanoTime()}.part")
+      try {
+        tmp.writeText(payload, Charsets.UTF_8)
+        if (target.exists()) target.delete()
+        tmp.renameTo(target)
+        val p = prefs()
+        if (p.contains(KEY_PIN_INDEX)) {
+          p.edit().remove(KEY_PIN_INDEX).apply()
+        }
+      } catch (_: Throwable) {
+        // Ignore transient write errors; latest value stays live in cachedPinIndex.
+      } finally {
+        if (tmp.exists()) tmp.delete()
+      }
+    }
   }
 
   @Synchronized

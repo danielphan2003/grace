@@ -469,4 +469,83 @@ describe("Playback ML Suite (Skip, Shuffle, Suggest) and Federated Learning", ()
     expect(withLive.trackStats.get("trk_dormant")?.lastPlayedAtMs).toBe(now - 10_000);
     expect(withLive.pendingFederatedSamples).toBe(1);
   });
+
+  it("batch-scores suggestions and smart shuffle identically to predictTrackSkip while enforcing maxPerArtist", () => {
+    const eveningTs = Date.UTC(2026, 6, 15, 13, 0, 0);
+    const events: Array<PlaybackTelemetryEvent> = [];
+    for (let i = 0; i < 6; i += 1) {
+      events.push(
+        makeEvent({
+          eventId: `batch_same_${i}`,
+          trackId: `trk_same_${i % 3}` as TrackId,
+          title: `Top Artist Track ${i % 3}`,
+          artist: "Dominant Artist",
+          endedAtMs: eveningTs + i * 60_000,
+          outcome: "completed",
+          playTrigger: "manual_pick",
+        }),
+      );
+    }
+    const suite = fitPlaybackMlSuite(events);
+    const context = {
+      nowMs: eveningTs + 900_000,
+      tzOffsetMin: 420,
+      platform: "mobile" as const,
+      queueLength: 5,
+    };
+    const candidates = [
+      {
+        id: "trk_same_0" as TrackId,
+        title: "A0",
+        artist: "Dominant Artist",
+        album: "Album A",
+        durationMs: 200_000,
+      },
+      {
+        id: "trk_same_1" as TrackId,
+        title: "A1",
+        artist: "Dominant Artist",
+        album: "Album A",
+        durationMs: 200_000,
+      },
+      {
+        id: "trk_same_2" as TrackId,
+        title: "A2",
+        artist: "Dominant Artist",
+        album: "Album A",
+        durationMs: 200_000,
+      },
+      {
+        id: "trk_other_0" as TrackId,
+        title: "B0",
+        artist: "Second Artist",
+        album: "Album B",
+        durationMs: 200_000,
+      },
+      {
+        id: "trk_other_1" as TrackId,
+        title: "C0",
+        artist: "Third Artist",
+        album: "Album C",
+        durationMs: 200_000,
+      },
+    ];
+
+    const shuffle = scoreTracksForSmartShuffle(suite, candidates, context);
+    for (const track of candidates) {
+      const single = predictTrackSkip(suite, track, context);
+      expect(shuffle.skipScoreByTrackId.get(track.id)).toBeCloseTo(single.skipProbability, 12);
+    }
+
+    const suggestions = suggestTracksForContext(suite, candidates, context, {
+      limit: 3,
+      maxPerArtist: 1,
+    });
+    expect(suggestions).toHaveLength(3);
+    expect(new Set(suggestions.map((item) => item.track.artist)).size).toBe(3);
+    for (const item of suggestions) {
+      const single = predictTrackSkip(suite, item.track, context);
+      expect(item.skipProbability).toBeCloseTo(single.skipProbability, 12);
+    }
+  });
 });

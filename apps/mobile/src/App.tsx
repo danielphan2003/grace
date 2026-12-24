@@ -32,7 +32,7 @@ import { AppPrefsProvider, useAppPrefs } from "./state/appPrefs.tsx";
 import {
   setLocalModeDismissed,
   useActiveArtworkHue,
-  useGraceState,
+  useGraceSelector,
   useLocalModeDismissed,
 } from "./state/graceStore.ts";
 import { GraceGlassScope } from "./ui/GraceGlass.ts";
@@ -340,11 +340,11 @@ const OnboardingNavigator = memo(function OnboardingNavigator() {
 });
 
 function AppShell() {
-  const state = useGraceState();
+  const hasLibrary = useGraceSelector((s) => s.connected || s.localTrackCount > 0);
   const localModeDismissed = useLocalModeDismissed();
   const { appearance } = useAppPrefs();
   const artworkHue = useActiveArtworkHue();
-  const showApp = state.connected || state.localTrackCount > 0 || localModeDismissed;
+  const showApp = hasLibrary || localModeDismissed;
 
   return (
     <ThemeProvider appearance={appearance} artworkHue={artworkHue}>

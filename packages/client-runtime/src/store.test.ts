@@ -3076,4 +3076,102 @@ describe("GraceClientStore", () => {
 
     store.dispose();
   });
+
+  it("keeps merged tracks and searchIndex stable across pinTrack/unpinTrack and no-op catalog syncs", async () => {
+    const baseStorage = makeMemoryStorage();
+    const setItemKeys: Array<string> = [];
+    const storage = {
+      getItem: (key: string) => baseStorage.getItem(key),
+      setItem: (key: string, value: string) => {
+        setItemKeys.push(key);
+        baseStorage.setItem(key, value);
+      },
+      removeItem: (key: string) => baseStorage.removeItem(key),
+    };
+    const audio = makeFakeAudio();
+    const pinnedIds = new Set<string>();
+    const trackA: Track = { ...sampleTrack, id: "trk_perf_a" as TrackId, title: "Alpha" };
+    const trackB: Track = { ...sampleTrack, id: "trk_perf_b" as TrackId, title: "Beta" };
+    let syncCall = 0;
+
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      offline: {
+        isTrackPinned: (id) => pinnedIds.has(id),
+        getLocalAudioUri: (id) => (pinnedIds.has(id) ? `file:///offline/${id}.audio` : null),
+        listPinnedTrackIds: () => [...pinnedIds],
+        pinTrack: async (ref) => {
+          pinnedIds.add(ref.id);
+        },
+        unpinTrack: async (id) => {
+          pinnedIds.delete(id);
+        },
+      },
+      fetch: async (url) => {
+        if (url.includes("/api/sync?")) {
+          syncCall += 1;
+          if (syncCall === 1) {
+            return jsonResponse({
+              fromCursor: 0,
+              cursor: 2,
+              hasMore: false,
+              upsertedTracks: [trackB, trackA],
+              removedTrackIds: [],
+            });
+          }
+          return jsonResponse({
+            fromCursor: 2,
+            cursor: 2,
+            hasMore: false,
+            upsertedTracks: [],
+            removedTrackIds: [],
+          });
+        }
+        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/playlists")) return jsonResponse({ playlists: [] });
+        if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+        if (url.includes("/api/stats")) {
+          return jsonResponse({
+            trackCount: 2,
+            albumCount: 1,
+            artistCount: 1,
+            totalDurationMs: 400_000,
+            totalBytes: 20_000_000,
+            syncCursor: 2,
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_perf" });
+    await store.syncAll();
+
+    const snapAfterInitialSync = store.getSnapshot();
+    expect(snapAfterInitialSync.tracks.map((t) => t.id)).toEqual([trackA.id, trackB.id]);
+
+    // Pinning and unpinning must not rebuild the merged track list or search index.
+    await store.pinTrack(trackA);
+    const snapAfterPin = store.getSnapshot();
+    expect(snapAfterPin.pinnedTrackIds.has(trackA.id)).toBe(true);
+    expect(snapAfterPin.tracks).toBe(snapAfterInitialSync.tracks);
+    expect(snapAfterPin.searchIndex).toBe(snapAfterInitialSync.searchIndex);
+
+    await store.unpinTrack(trackA.id);
+    const snapAfterUnpin = store.getSnapshot();
+    expect(snapAfterUnpin.pinnedTrackIds.has(trackA.id)).toBe(false);
+    expect(snapAfterUnpin.tracks).toBe(snapAfterInitialSync.tracks);
+    expect(snapAfterUnpin.searchIndex).toBe(snapAfterInitialSync.searchIndex);
+
+    // No-op delta sync must keep tracks/searchIndex identical and skip rewriting cached catalog JSON.
+    setItemKeys.length = 0;
+    await store.syncAll();
+    const snapAfterNoOpSync = store.getSnapshot();
+    expect(snapAfterNoOpSync.tracks).toBe(snapAfterInitialSync.tracks);
+    expect(snapAfterNoOpSync.searchIndex).toBe(snapAfterInitialSync.searchIndex);
+    expect(setItemKeys.some((key) => key.includes("catalog"))).toBe(false);
+
+    store.dispose();
+  });
 });

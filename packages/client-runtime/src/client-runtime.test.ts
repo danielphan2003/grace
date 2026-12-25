@@ -18,6 +18,7 @@ import {
   planLookaheadPrefetch,
   readStoredShuffleConfig,
   resolveEffectiveArtworkStyle,
+  resolveLyricTranslation,
   shuffleTracksWithConfig,
   writeStoredShuffleConfig,
   type GraceStorageHost,
@@ -437,5 +438,35 @@ describe("@grace/client-runtime", () => {
       "https://music.example.test/api/tracks/trk_meta_1/metadata/candidates",
       "https://music.example.test/api/tracks/trk_meta_1/metadata/apply",
     ]);
+  });
+
+  it("resolves lyric translations by preferred locale without leaking unrelated languages", () => {
+    const zhOnly = {
+      translations: { zh: "如果我离开三个月" },
+    };
+    expect(resolveLyricTranslation(zhOnly, ["en-US"])).toBeUndefined();
+    expect(resolveLyricTranslation(zhOnly, ["vi-VN"])).toBeUndefined();
+    expect(resolveLyricTranslation(zhOnly, ["zh-CN"])).toBe("如果我离开三个月");
+    expect(resolveLyricTranslation(zhOnly, ["zh-TW"])).toBe("如果我离开三个月");
+
+    const multiLang = {
+      translation: "Tell me your wish",
+      translations: {
+        en: "Tell me your wish",
+        "zh-hans": "说出你的愿望",
+        "zh-hant": "說出你的願望",
+        vi: "Hãy nói điều ước của bạn",
+      },
+    };
+    expect(resolveLyricTranslation(multiLang, ["en-US"])).toBe("Tell me your wish");
+    expect(resolveLyricTranslation(multiLang, ["zh-CN"])).toBe("说出你的愿望");
+    expect(resolveLyricTranslation(multiLang, ["zh-TW"])).toBe("說出你的願望");
+    expect(resolveLyricTranslation(multiLang, ["vi-VN"])).toBe("Hãy nói điều ước của bạn");
+    expect(resolveLyricTranslation(multiLang, ["ja-JP"])).toBeUndefined();
+
+    expect(resolveLyricTranslation({ translations: { und: "Untagged line" } }, ["en-US"])).toBe(
+      "Untagged line",
+    );
+    expect(resolveLyricTranslation({ translation: "Legacy line" }, ["en-US"])).toBe("Legacy line");
   });
 });

@@ -81,17 +81,32 @@ const isRomanizationType = (type: string | undefined): boolean => {
   return normalized === "pronunciation" || normalized === "transliteration";
 };
 
+const normalizeTranslationLangKey = (lang: string | undefined): string => {
+  const trimmed = lang?.trim().replace(/_/gu, "-").toLowerCase() ?? "";
+  return trimmed.length > 0 ? trimmed : "und";
+};
+
 const isEnglishLang = (lang: string | undefined): boolean =>
   lang !== undefined && /^en(?:$|-)/iu.test(lang.trim());
+
+const selectLegacyTranslation = (
+  translations: Readonly<Record<string, string>> | undefined,
+): string | undefined => {
+  if (translations === undefined) return undefined;
+  if (translations.en !== undefined) return translations.en;
+  for (const [lang, value] of Object.entries(translations)) {
+    if (isEnglishLang(lang)) return value;
+  }
+  return translations.und;
+};
 
 const parseItunesAuxData = (
   xml: string,
 ): {
-  readonly translations: Map<string, string>;
+  readonly translationsByKey: Map<string, Record<string, string>>;
   readonly transliterations: Map<string, string>;
 } => {
-  const translations = new Map<string, string>();
-  const englishTranslations = new Map<string, string>();
+  const translationsByKey = new Map<string, Record<string, string>>();
   const transliterations = new Map<string, string>();
   const fallbackRomanizations = new Map<string, string>();
 
@@ -111,33 +126,38 @@ const parseItunesAuxData = (
     const isTransliterationTag = tagKind === "transliteration";
     const isRomanization =
       isTransliterationTag || isRomanizationLang(lang) || isRomanizationType(type);
-    const target = isTransliterationTag
-      ? transliterations
-      : isRomanization
-        ? fallbackRomanizations
-        : isEnglishLang(lang)
-          ? englishTranslations
-          : translations;
+    const romanTarget = isTransliterationTag ? transliterations : fallbackRomanizations;
+    const langKey = normalizeTranslationLangKey(lang);
 
     for (const item of body.matchAll(textPattern)) {
       const textBody = item[2];
       if (textBody === undefined) continue;
       const attrs = item[1] ?? "";
       const key = readXmlAttr(attrs, "for");
-      if (key === undefined || target.has(key)) continue;
+      if (key === undefined) continue;
       const value = normalizeTokenText(stripTags(textBody));
-      if (value.length > 0) target.set(key, value);
+      if (value.length === 0) continue;
+
+      if (isRomanization) {
+        if (!romanTarget.has(key)) romanTarget.set(key, value);
+      } else {
+        let map = translationsByKey.get(key);
+        if (map === undefined) {
+          map = {};
+          translationsByKey.set(key, map);
+        }
+        if (map[langKey] === undefined) {
+          map[langKey] = value;
+        }
+      }
     }
   }
 
   for (const [key, value] of fallbackRomanizations) {
     if (!transliterations.has(key)) transliterations.set(key, value);
   }
-  for (const [key, value] of englishTranslations) {
-    translations.set(key, value);
-  }
 
-  return { translations, transliterations };
+  return { translationsByKey, transliterations };
 };
 
 const resolveVoice = (attrs: string): LyricVoice => {
@@ -633,7 +653,7 @@ export const parseTtmlLyrics = (
   const langMatch = /<tt\b[^>]*\bxml:lang="([^"]+)"/u.exec(xml);
   const language = langMatch?.[1]?.trim();
 
-  const { translations, transliterations } = parseItunesAuxData(xml);
+  const { translationsByKey, transliterations } = parseItunesAuxData(xml);
 
   const lines: Array<LyricLine> = [];
   const pPattern = /<p\b([^>]*)>([\s\S]*?)<\/p>/gu;
@@ -649,7 +669,7 @@ export const parseTtmlLyrics = (
     const leadTokens: Array<TimedToken> = [];
     const bgLines: Array<LyricLine> = [];
     let inlineRomanization: string | undefined;
-    let inlineTranslation: string | undefined;
+    const inlineTranslations: Record<string, string> = {};
     let lastSpanEnd = 0;
     let sawSpan = false;
 
@@ -669,8 +689,12 @@ export const parseTtmlLyrics = (
         continue;
       }
       if (spanRole === "x-translation") {
-        inlineTranslation =
-          inlineTranslation !== undefined ? `${inlineTranslation} ${spanText}` : spanText;
+        const spanLangKey = normalizeTranslationLangKey(
+          readXmlAttr(spanAttrs, "xml:lang") ?? readXmlAttr(spanAttrs, "lang"),
+        );
+        const existing = inlineTranslations[spanLangKey];
+        inlineTranslations[spanLangKey] =
+          existing !== undefined ? `${existing} ${spanText}` : spanText;
         continue;
       }
 
@@ -756,10 +780,18 @@ export const parseTtmlLyrics = (
       normalizeName(rawRomanization) !== normalizeName(lineText)
         ? rawRomanization
         : undefined;
-    const translation =
-      inlineTranslation ??
-      readXmlAttr(attrs, "grace:translation") ??
-      (itunesKey !== undefined ? translations.get(itunesKey) : undefined);
+    const attrTranslation = readXmlAttr(attrs, "grace:translation");
+    const keyedTranslations =
+      itunesKey !== undefined ? translationsByKey.get(itunesKey) : undefined;
+    const mergedTranslations: Record<string, string> = {
+      ...keyedTranslations,
+      ...(attrTranslation !== undefined && attrTranslation.length > 0
+        ? { und: attrTranslation }
+        : {}),
+      ...inlineTranslations,
+    };
+    const hasTranslations = Object.keys(mergedTranslations).length > 0;
+    const translation = selectLegacyTranslation(hasTranslations ? mergedTranslations : undefined);
 
     if (lineText.length > 0) {
       lines.push(
@@ -769,6 +801,7 @@ export const parseTtmlLyrics = (
           text: lineText,
           ...(romanization !== undefined && romanization.length > 0 ? { romanization } : {}),
           ...(translation !== undefined && translation.length > 0 ? { translation } : {}),
+          ...(hasTranslations ? { translations: mergedTranslations } : {}),
           voice,
           words: built.words,
         }),

@@ -781,7 +781,7 @@ const make = Effect.gen(function* () {
         : "folder:none";
     const embeddedPart = hasEmbeddedPicture ? "embedded:present" : "embedded:none";
     const digest = sha256Hex([sidecarPart, folderPart, embeddedPart].join("\0"));
-    const prefix = "v7:";
+    const prefix = "v8:";
     return `${prefix}${hasEmbeddedPicture ? "e1" : "e0"}:${digest}`;
   };
 
@@ -839,8 +839,8 @@ const make = Effect.gen(function* () {
         existing.sourceFingerprint !== undefined
       ) {
         let expectedFingerprint: string | undefined;
-        const embeddedPrefix = "v7:e1:";
-        const noEmbeddedPrefix = "v7:e0:";
+        const embeddedPrefix = "v8:e1:";
+        const noEmbeddedPrefix = "v8:e0:";
         if (existing.sourceFingerprint.startsWith(embeddedPrefix)) {
           expectedFingerprint = buildSourceFingerprint(sidecarStat, Option.none(), true);
         } else if (existing.sourceFingerprint.startsWith(noEmbeddedPrefix)) {

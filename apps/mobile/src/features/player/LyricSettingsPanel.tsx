@@ -17,6 +17,7 @@ import { LyricsSettingsContent } from "../settings/LyricsSettingsContent.tsx";
 
 export function LyricSettingsPanel(props: {
   readonly onClose: () => void;
+  readonly onRefetchLyrics?: () => void;
   readonly onDragDismissProgress?: (deltaY: number) => void;
   readonly onDragDismissEnd?: (deltaY: number, velocityY: number, cancelled: boolean) => void;
   readonly gestureHostRef?: RefObject<NativeViewHandle | null>;
@@ -130,7 +131,7 @@ export function LyricSettingsPanel(props: {
               paddingBottom: (props.bottomInset ?? 8) + 8,
             }}
           >
-            <LyricsSettingsContent compact />
+            <LyricsSettingsContent compact onRefetchLyrics={props.onRefetchLyrics} />
           </ScrollViewContent>
         </ScrollView>
       </GraceListHost>

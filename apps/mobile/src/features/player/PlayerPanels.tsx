@@ -1,6 +1,6 @@
 // @effect-diagnostics globalTimers:off -- uses a short UI timer for post-seek thumb hold.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { isLikelyInstrumentalTrack } from "@grace/client-runtime";
+import { isLikelyInstrumentalTrack, resolveLyricTranslation } from "@grace/client-runtime";
 import type { LyricLine, Track } from "@grace/contracts";
 import {
   List,
@@ -903,17 +903,20 @@ export function PlayerLyricsView(props: {
                 {line.romanization}
               </Text>
             ) : null}
-            {showTranslation && line.translation ? (
-              <Text
-                fontSize={Math.max(12, Math.round(lineFontSize * 0.62))}
-                lineHeight={Math.max(18, Math.round(lineFontSize * 0.88))}
-                textAlign={align}
-                color={theme.muted}
-                style={{ opacity: !isSynced || isActive ? 0.88 : inactiveOpacity }}
-              >
-                {line.translation}
-              </Text>
-            ) : null}
+            {(() => {
+              const translation = showTranslation ? resolveLyricTranslation(line) : undefined;
+              return translation ? (
+                <Text
+                  fontSize={Math.max(12, Math.round(lineFontSize * 0.62))}
+                  lineHeight={Math.max(18, Math.round(lineFontSize * 0.88))}
+                  textAlign={align}
+                  color={theme.muted}
+                  style={{ opacity: !isSynced || isActive ? 0.88 : inactiveOpacity }}
+                >
+                  {translation}
+                </Text>
+              ) : null;
+            })()}
           </Pressable>
         </View>
       );

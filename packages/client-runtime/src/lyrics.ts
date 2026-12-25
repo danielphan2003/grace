@@ -128,3 +128,106 @@ export const buildInitialLyricsQuery = (track: {
     .join(" ")
     .trim();
 };
+
+const normalizeLocaleTag = (locale: string): string =>
+  locale.trim().replace(/_/gu, "-").toLowerCase();
+
+const expandLocaleCandidates = (locale: string): ReadonlyArray<string> => {
+  const normalized = normalizeLocaleTag(locale);
+  if (normalized.length === 0) return [];
+  const parts = normalized.split("-").filter((part) => part.length > 0);
+  const candidates: Array<string> = [normalized];
+  const base = parts[0] ?? "";
+
+  if (base === "zh") {
+    const regionOrScript = parts[1];
+    if (regionOrScript === "cn" || regionOrScript === "sg") {
+      candidates.push("zh-hans");
+    } else if (regionOrScript === "tw" || regionOrScript === "hk" || regionOrScript === "mo") {
+      candidates.push("zh-hant");
+    } else if (regionOrScript === "hans") {
+      candidates.push("zh-cn");
+    } else if (regionOrScript === "hant") {
+      candidates.push("zh-tw");
+    }
+  }
+
+  if (parts.length > 2) {
+    candidates.push(`${parts[0]}-${parts[1]}`);
+  }
+  if (base.length > 0 && base !== normalized) {
+    candidates.push(base);
+  }
+  return candidates;
+};
+
+/**
+ * Returns the listener's preferred BCP-47 locales from the browser or runtime Intl environment.
+ */
+export const getPreferredTranslationLocales = (): ReadonlyArray<string> => {
+  const nav = (
+    globalThis as {
+      readonly navigator?: {
+        readonly languages?: ReadonlyArray<string>;
+        readonly language?: string;
+      };
+    }
+  ).navigator;
+  if (nav?.languages && nav.languages.length > 0) {
+    const filtered = nav.languages.filter(
+      (tag) => typeof tag === "string" && tag.trim().length > 0,
+    );
+    if (filtered.length > 0) return filtered;
+  }
+  if (typeof nav?.language === "string" && nav.language.trim().length > 0) {
+    return [nav.language];
+  }
+  try {
+    const intlLocale = Intl.DateTimeFormat().resolvedOptions().locale;
+    if (typeof intlLocale === "string" && intlLocale.trim().length > 0) {
+      return [intlLocale];
+    }
+  } catch {
+    // Fall back to English when Intl locale resolution is unavailable.
+  }
+  return ["en"];
+};
+
+/**
+ * Resolves the lyric line's translation matching the listener's preferred locales.
+ * Falls back to untagged translations (`und`) or legacy single-string `translation` when
+ * language-keyed `translations` are absent.
+ */
+export const resolveLyricTranslation = (
+  line: Pick<LyricLine, "translation" | "translations">,
+  preferredLocales?: ReadonlyArray<string>,
+): string | undefined => {
+  const map = line.translations;
+  if (map !== undefined && Object.keys(map).length > 0) {
+    const locales =
+      preferredLocales !== undefined && preferredLocales.length > 0
+        ? preferredLocales
+        : getPreferredTranslationLocales();
+    const normalizedMap = new Map<string, string>();
+    for (const [rawKey, value] of Object.entries(map)) {
+      if (value.length === 0) continue;
+      const key = normalizeLocaleTag(rawKey);
+      if (!normalizedMap.has(key)) normalizedMap.set(key, value);
+    }
+
+    for (const locale of locales) {
+      for (const candidate of expandLocaleCandidates(locale)) {
+        const direct = normalizedMap.get(candidate);
+        if (direct !== undefined) return direct;
+      }
+      const base = normalizeLocaleTag(locale).split("-")[0] ?? "";
+      if (base.length > 0) {
+        for (const [key, value] of normalizedMap) {
+          if (key === base || key.startsWith(`${base}-`)) return value;
+        }
+      }
+    }
+    return normalizedMap.get("und");
+  }
+  return line.translation;
+};

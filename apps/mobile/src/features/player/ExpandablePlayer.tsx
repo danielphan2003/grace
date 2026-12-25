@@ -3219,6 +3219,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                             onClose={() => {
                               animateLyricSettings(false);
                             }}
+                            onRefetchLyrics={
+                              !isLocalTrack && state.connected
+                                ? () => {
+                                    animateLyricSettings(false);
+                                    props.onOpenLyricsSearch(track.id);
+                                  }
+                                : undefined
+                            }
                             onDragDismissProgress={handleLyricSettingsDragProgress}
                             onDragDismissEnd={handleLyricSettingsDragEnd}
                             gestureHostRef={overlayRootRef}

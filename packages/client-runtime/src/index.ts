@@ -68,7 +68,9 @@ export type {
 export {
   buildInitialLyricsQuery,
   findActiveLyricPosition,
+  getPreferredTranslationLocales,
   isLikelyInstrumentalTrack,
+  resolveLyricTranslation,
   type ActiveLyricPosition,
 } from "./lyrics.ts";
 export {

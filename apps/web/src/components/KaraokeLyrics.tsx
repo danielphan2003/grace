@@ -1,6 +1,10 @@
-import { isLikelyInstrumentalTrack, LOCAL_ENVIRONMENT_ID } from "@grace/client-runtime";
+import {
+  isLikelyInstrumentalTrack,
+  LOCAL_ENVIRONMENT_ID,
+  resolveLyricTranslation,
+} from "@grace/client-runtime";
 import type { LyricLine, LyricWord } from "@grace/contracts";
-import { Check, Languages, Search } from "lucide-react";
+import { Check, Languages, RefreshCw, Search } from "lucide-react";
 import { Fragment, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { LyricsSearchModal } from "./LyricsSearchModal.tsx";
@@ -52,7 +56,11 @@ function Line({
           })
         : line.text}
       {prefs.showRomanization && line.romanization && <small>{line.romanization}</small>}
-      {prefs.showTranslation && line.translation && <small>{line.translation}</small>}
+      {prefs.showTranslation &&
+        (() => {
+          const translation = resolveLyricTranslation(line);
+          return translation ? <small>{translation}</small> : null;
+        })()}
     </>
   );
 }
@@ -67,11 +75,11 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const ref = useRef<HTMLButtonElement>(null);
   const instrumental = track ? isLikelyInstrumentalTrack(track) : false;
-  const canSearchLyrics =
+  const canRefetchLyrics =
     Boolean(track) &&
-    !instrumental &&
     state.remoteStatus === "connected" &&
     player.getTrackEnvironmentId(track!.id) !== LOCAL_ENVIRONMENT_ID;
+  const canSearchLyrics = canRefetchLyrics && !instrumental;
   const timed = !!lyrics && lyrics.format !== "plain";
   const words = lyrics?.lines[lineIndex]?.words;
   const hasSyllableParts = !!lyrics?.lines.some((line) =>
@@ -176,7 +184,7 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
         <h2>Lyrics</h2>
         <div className="choices">
           {timed && !follow && <button onClick={() => setFollow(true)}>Sync</button>}
-          {lyrics?.lines.some((l) => l.translation) && (
+          {lyrics?.lines.some((l) => resolveLyricTranslation(l)) && (
             <button
               aria-pressed={prefs.showTranslation}
               onClick={() => player.updateLyricsPrefs({ showTranslation: !prefs.showTranslation })}
@@ -205,6 +213,12 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
             >
               {prefs.syllableSync && <Check size={14} />}
               Syllables
+            </button>
+          )}
+          {canRefetchLyrics && (
+            <button onClick={() => setSearchOpen(true)}>
+              <RefreshCw size={14} />
+              Refetch
             </button>
           )}
         </div>

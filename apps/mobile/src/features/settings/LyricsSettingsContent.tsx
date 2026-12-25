@@ -31,7 +31,10 @@ const LYRIC_SWITCHES = [
   { key: "showBackgroundVoices", title: "Background vocals" },
 ] as const;
 
-export function LyricsSettingsContent(props: { readonly compact?: boolean }): React.JSX.Element {
+export function LyricsSettingsContent(props: {
+  readonly compact?: boolean;
+  readonly onRefetchLyrics?: () => void;
+}): React.JSX.Element {
   const theme = useTheme();
   const store = getGraceStore();
   const lyricsPrefs = useSyncExternalStore(store.subscribe, () => store.getSnapshot().lyricsPrefs);
@@ -156,6 +159,19 @@ export function LyricsSettingsContent(props: { readonly compact?: boolean }): Re
           </View>
         </View>
       </GroupedSection>
+      {props.onRefetchLyrics ? (
+        <GroupedSection>
+          <GroupedRow
+            icon="refresh"
+            title="Refetch lyrics"
+            chevron
+            onPress={() => {
+              triggerHaptic("selection");
+              props.onRefetchLyrics?.();
+            }}
+          />
+        </GroupedSection>
+      ) : null}
     </View>
   );
 }

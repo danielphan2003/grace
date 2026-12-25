@@ -77,6 +77,7 @@ export const LyricLine = Schema.Struct({
   text: Schema.String,
   romanization: Schema.optionalKey(Schema.String),
   translation: Schema.optionalKey(Schema.String),
+  translations: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
   voice: LyricVoice,
   words: Schema.Array(LyricWord),
 });

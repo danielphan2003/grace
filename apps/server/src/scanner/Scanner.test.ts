@@ -160,6 +160,37 @@ describe("@grace/server/scanner", () => {
     // Missing transliteration key falls back to *-Latn translation block.
     expect(doc.lines[2]?.romanization).toBe("ni mam soge");
 
+    const strayZhTtml = `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+  <head>
+    <metadata>
+      <itunes:iTunesMetadata>
+        <itunes:translations>
+          <itunes:translation xml:lang="zh">
+            <itunes:text for="L1">如果我离开三个月 然后我彻底关掉手机</itunes:text>
+          </itunes:translation>
+        </itunes:translations>
+      </itunes:iTunesMetadata>
+    </metadata>
+  </head>
+  <body>
+    <div>
+      <p begin="00:01.000" end="00:03.000" itunes:key="L1"><span begin="00:01.000" end="00:03.000">If I left for three months</span></p>
+      <p begin="00:03.000" end="00:05.000"><span begin="00:03.000" end="00:05.000">And I turned my phone off</span><span ttm:role="x-translation" xml:lang="zh-Hans">然后我彻底关掉手机</span></p>
+    </div>
+  </body>
+</tt>`;
+    const strayZhDoc = LyricsParser.parseTtmlLyrics(TrackId.make("trk_stray_zh"), strayZhTtml);
+    expect(strayZhDoc.lines).toHaveLength(2);
+    expect(strayZhDoc.lines[0]?.translation).toBeUndefined();
+    expect(strayZhDoc.lines[0]?.translations).toEqual({
+      zh: "如果我离开三个月 然后我彻底关掉手机",
+    });
+    expect(strayZhDoc.lines[1]?.translation).toBeUndefined();
+    expect(strayZhDoc.lines[1]?.translations).toEqual({
+      "zh-hans": "然后我彻底关掉手机",
+    });
+
     const amllKoreanTtml = `<?xml version="1.0" encoding="UTF-8"?>
 <tt xmlns="http://www.w3.org/ns/ttml" xmlns:amll="http://www.example.com/ns/amll">
   <body>

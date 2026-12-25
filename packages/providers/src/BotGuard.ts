@@ -11,7 +11,7 @@ const requestKey = "O43z0dpjhgX20SCx4KAo";
 let engine: Promise<QuickJSWASMModule> | undefined;
 
 // No host objects, filesystem, environment or network in the downloaded interpreter.
-async function sandbox() {
+async function createSandbox() {
   const module = await (engine ??= newQuickJSWASMModuleFromVariant(Promise.resolve(variant)));
   const vm = module.newContext();
   vm.runtime.setMemoryLimit(32 * 1024 * 1024);
@@ -24,30 +24,168 @@ async function sandbox() {
     vm.setProp(vm.global, name, fn);
     fn.dispose();
   }
-  function run(source: string) {
+  function evaluate(source: string) {
     const deadline = Date.now() + 1500;
     vm.runtime.setInterruptHandler(() => Date.now() > deadline);
     const value = vm.unwrapResult(vm.evalCode(source));
     try {
       vm.unwrapResult(vm.runtime.executePendingJobs(1000));
+      return value;
+    } catch (error) {
+      if (value.alive) value.dispose();
+      throw error;
+    }
+  }
+  function run(source: string) {
+    const value = evaluate(source);
+    try {
       return vm.dump(value);
     } finally {
       if (value.alive) value.dispose();
     }
   }
+  function runVoid(source: string) {
+    const value = evaluate(source);
+    if (value.alive) value.dispose();
+  }
   run(`
     globalThis.atob = text => decodeURIComponent(decodeBase64(encodeURIComponent(text)));
     globalThis.btoa = bytes => decodeURIComponent(encodeBase64(encodeURIComponent(bytes)));
   `);
-  return { run, dispose: () => vm.dispose() };
+  return { run, runVoid, dispose: () => vm.dispose() };
 }
 
-export async function evaluatePlayer(source: string) {
-  const vm = await sandbox();
+type Sandbox = Awaited<ReturnType<typeof createSandbox>>;
+
+const PLAYER_VM_CACHE_LIMIT = 2;
+const PLAYER_CALL_MARKER = '\nfunction process(n = "", sp = "", s = "") {';
+
+interface PlayerVmEntry {
+  readonly promise: Promise<Sandbox>;
+  active: number;
+  disposeRequested: boolean;
+  disposed: boolean;
+}
+
+const playerVms = new Map<string, PlayerVmEntry>();
+
+const hashPlayerSource = (source: string): string => {
+  let h1 = 0xdeadbeef ^ source.length;
+  let h2 = 0x41c6ce57 ^ source.length;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${source.length.toString(36)}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+};
+
+const splitPlayerSource = (
+  source: string,
+): { readonly base: string; readonly call: string | undefined } => {
+  const marker = source.lastIndexOf(PLAYER_CALL_MARKER);
+  if (marker < 0) return { base: source, call: undefined };
+  return { base: source.slice(0, marker), call: source.slice(marker + 1) };
+};
+
+const disposePlayerVm = (entry: PlayerVmEntry) => {
+  if (entry.disposed || entry.active > 0) return;
+  entry.disposed = true;
+  void entry.promise.then(
+    (vm) => vm.dispose(),
+    () => {},
+  );
+};
+
+const evictOverflowPlayerVms = () => {
+  while (playerVms.size > PLAYER_VM_CACHE_LIMIT) {
+    const oldestKey = playerVms.keys().next().value;
+    if (oldestKey === undefined) break;
+    const entry = playerVms.get(oldestKey);
+    playerVms.delete(oldestKey);
+    if (entry !== undefined) {
+      entry.disposeRequested = true;
+      disposePlayerVm(entry);
+    }
+  }
+};
+
+const createPlayerVm = async (baseSource: string): Promise<Sandbox> => {
+  const vm = await createSandbox();
   try {
-    return vm.run(`(function(){\n${source}\n})()`);
-  } finally {
+    vm.runVoid(`
+      globalThis.__graceExportedVars = (function() {
+        ${baseSource}
+        return typeof exportedVars !== "undefined" ? exportedVars : undefined;
+      })();
+    `);
+    return vm;
+  } catch (error) {
     vm.dispose();
+    throw error;
+  }
+};
+
+const acquirePlayerVm = async (key: string, baseSource: string) => {
+  let entry = playerVms.get(key);
+  if (entry !== undefined) {
+    playerVms.delete(key);
+    playerVms.set(key, entry);
+  } else {
+    const promise = createPlayerVm(baseSource);
+    const created: PlayerVmEntry = {
+      promise,
+      active: 0,
+      disposeRequested: false,
+      disposed: false,
+    };
+    entry = created;
+    playerVms.set(key, created);
+    void promise.catch(() => {
+      if (playerVms.get(key) === created) playerVms.delete(key);
+      created.disposeRequested = true;
+      disposePlayerVm(created);
+    });
+    evictOverflowPlayerVms();
+  }
+  entry.active += 1;
+  try {
+    const vm = await entry.promise;
+    return { entry, vm };
+  } catch (error) {
+    entry.active -= 1;
+    if (playerVms.get(key) === entry) playerVms.delete(key);
+    entry.disposeRequested = true;
+    disposePlayerVm(entry);
+    throw error;
+  }
+};
+
+const releasePlayerVm = (key: string, entry: PlayerVmEntry, failed: boolean) => {
+  if (failed) {
+    if (playerVms.get(key) === entry) playerVms.delete(key);
+    entry.disposeRequested = true;
+  }
+  entry.active -= 1;
+  if (entry.disposeRequested) disposePlayerVm(entry);
+};
+
+export async function evaluatePlayer(source: string) {
+  const { base, call } = splitPlayerSource(source);
+  const key = hashPlayerSource(base);
+  const { entry, vm } = await acquirePlayerVm(key, base);
+  try {
+    const result =
+      call === undefined
+        ? vm.run("globalThis.__graceExportedVars")
+        : vm.run(`(function(exportedVars){\n${call}\n})(globalThis.__graceExportedVars)`);
+    releasePlayerVm(key, entry, false);
+    return result;
+  } catch (error) {
+    releasePlayerVm(key, entry, true);
+    throw error;
   }
 }
 
@@ -83,7 +221,7 @@ export async function initializeBotGuard(fetchFunction: typeof fetch): Promise<T
     if (!response.ok) throw new Error("Interpreter unavailable");
     script = await response.text();
   }
-  const vm = await sandbox();
+  const vm = await createSandbox();
   try {
     vm.run(browserShim);
     vm.run(script);

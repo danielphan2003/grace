@@ -6,6 +6,7 @@ export interface EmbeddedPicture {
 export interface FlacMetadata {
   readonly sampleRateHz: number | undefined;
   readonly bitDepth: number | undefined;
+  readonly channels: number | undefined;
   readonly durationMs: number;
   readonly title: string | undefined;
   readonly artist: string | undefined;
@@ -94,21 +95,27 @@ export const parseFiniteFloat = (raw: string | undefined): number | undefined =>
 
 const parseStreamInfo = (
   block: Uint8Array,
-): { readonly sampleRateHz: number; readonly bitDepth: number; readonly durationMs: number } => {
+): {
+  readonly sampleRateHz: number;
+  readonly bitDepth: number;
+  readonly channels: number;
+  readonly durationMs: number;
+} => {
   if (block.length < 18) {
-    return { sampleRateHz: 0, bitDepth: 0, durationMs: 0 };
+    return { sampleRateHz: 0, bitDepth: 0, channels: 0, durationMs: 0 };
   }
   const b10 = block[10] ?? 0;
   const b11 = block[11] ?? 0;
   const b12 = block[12] ?? 0;
   const b13 = block[13] ?? 0;
   const sampleRateHz = (b10 << 12) | (b11 << 4) | (b12 >>> 4);
+  const channels = ((b12 >>> 1) & 0x07) + 1;
   const bitDepth = (((b12 & 0x01) << 4) | (b13 >>> 4)) + 1;
   const highSamples = BigInt(b13 & 0x0f);
   const lowSamples = BigInt(readUint32BE(block, 14));
   const totalSamples = Number((highSamples << 32n) | lowSamples);
   const durationMs = sampleRateHz > 0 ? Math.round((totalSamples / sampleRateHz) * 1_000) : 0;
-  return { sampleRateHz, bitDepth, durationMs };
+  return { sampleRateHz, bitDepth, channels, durationMs };
 };
 
 /**
@@ -179,45 +186,40 @@ const parsePictureBlock = (block: Uint8Array): EmbeddedPicture | undefined => {
   if (dataLen === 0 || pos + dataLen > block.length) return undefined;
   return {
     mimeType: mimeType || "image/jpeg",
-    data: block.slice(pos, pos + dataLen),
+    data: block.subarray(pos, pos + dataLen),
   };
 };
 
-export const parseFlacMetadata = (bytes: Uint8Array): FlacMetadata | undefined => {
-  if (bytes.length < 42 || !isFlacMagic(bytes)) {
-    return undefined;
-  }
+export interface FlacMetadataBlock {
+  readonly blockType: number;
+  readonly payload: Uint8Array;
+}
 
+export const parseFlacMetadataFromBlocks = (
+  blocks: ReadonlyArray<FlacMetadataBlock>,
+): FlacMetadata => {
   let sampleRateHz: number | undefined;
   let bitDepth: number | undefined;
+  let channels: number | undefined;
   let durationMs = 0;
   let tags = new Map<string, string>();
   let multiTags = new Map<string, Array<string>>();
   let picture: EmbeddedPicture | undefined;
 
-  let pos = 4;
-  while (pos + 4 <= bytes.length) {
-    const header = readFlacBlockHeader(bytes, pos);
-    if (header === undefined) break;
-    pos += 4;
-    if (pos + header.blockLength > bytes.length) break;
-    const block = bytes.subarray(pos, pos + header.blockLength);
-    pos += header.blockLength;
-
-    if (header.blockType === 0) {
-      const info = parseStreamInfo(block);
+  for (const { blockType, payload } of blocks) {
+    if (blockType === 0) {
+      const info = parseStreamInfo(payload);
       sampleRateHz = info.sampleRateHz > 0 ? info.sampleRateHz : undefined;
       bitDepth = info.bitDepth > 0 ? info.bitDepth : undefined;
+      channels = info.channels > 0 ? info.channels : undefined;
       durationMs = info.durationMs;
-    } else if (header.blockType === 4) {
-      const parsed = parseVorbisComments(block);
+    } else if (blockType === 4) {
+      const parsed = parseVorbisComments(payload);
       tags = parsed.first;
       multiTags = parsed.multi;
-    } else if (header.blockType === 6 && picture === undefined) {
-      picture = parsePictureBlock(block);
+    } else if (blockType === 6 && picture === undefined) {
+      picture = parsePictureBlock(payload);
     }
-
-    if (header.isLast) break;
   }
 
   const pluralArtists = multiTags.get("ARTISTS") ?? [];
@@ -232,6 +234,7 @@ export const parseFlacMetadata = (bytes: Uint8Array): FlacMetadata | undefined =
   return {
     sampleRateHz,
     bitDepth,
+    channels,
     durationMs,
     title: tags.get("TITLE"),
     artist: artists.length > 0 ? artists.join(", ") : undefined,
@@ -246,4 +249,27 @@ export const parseFlacMetadata = (bytes: Uint8Array): FlacMetadata | undefined =
     embeddedLyrics: tags.get("LYRICS") ?? tags.get("UNSYNCEDLYRICS"),
     picture,
   };
+};
+
+export const parseFlacMetadata = (bytes: Uint8Array): FlacMetadata | undefined => {
+  if (bytes.length < 42 || !isFlacMagic(bytes)) {
+    return undefined;
+  }
+
+  const blocks: Array<FlacMetadataBlock> = [];
+  let pos = 4;
+  while (pos + 4 <= bytes.length) {
+    const header = readFlacBlockHeader(bytes, pos);
+    if (header === undefined) break;
+    pos += 4;
+    if (pos + header.blockLength > bytes.length) break;
+    blocks.push({
+      blockType: header.blockType,
+      payload: bytes.subarray(pos, pos + header.blockLength),
+    });
+    pos += header.blockLength;
+    if (header.isLast) break;
+  }
+
+  return parseFlacMetadataFromBlocks(blocks);
 };

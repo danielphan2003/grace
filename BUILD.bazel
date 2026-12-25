@@ -1,0 +1,158 @@
+# Standalone Bazel workspace for Grace (generated from factory).
+load("@rules_kotlin//kotlin:core.bzl", "define_kt_toolchain")
+load("//tools/bazel:js_rules.bzl", "js_binary", "js_dist_dir", "js_test")
+
+define_kt_toolchain(
+    name = "kotlin_toolchain",
+    experimental_report_unused_deps = "warn",
+    experimental_strict_kotlin_deps = "off",
+    experimental_use_abi_jars = True,
+    jvm_target = "21",
+)
+
+# Grace music platform server, web PWA, Android app (see apps/mobile/android/BUILD.bazel), and JS/TS tests.
+
+exports_files([
+    "apps/mobile/Modules/GraceAudio/package.json",
+    "apps/mobile/Modules/GracePlatform/package.json",
+    "apps/mobile/Modules/GraceUIKit/package.json",
+    "apps/mobile/package.json",
+    "apps/server/package.json",
+    "apps/web/package.json",
+    "oxlint-plugin-grace/package.json",
+    "package.json",
+    "packages/client-runtime/package.json",
+    "packages/contracts/package.json",
+    "packages/domain/package.json",
+    "packages/providers/package.json",
+    "patches/nitro-ui-bundler@0.6.1.patch",
+    "patches/nitro-ui-cli@0.6.1.patch",
+    "patches/nitro-ui-dev@0.6.1.patch",
+    "patches/nitro-ui-navigation@0.6.1.patch",
+    "patches/nitro-ui-renderer@0.6.1.patch",
+    "patches/nitro-ui-runtime@0.6.1.patch",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+])
+
+filegroup(
+    name = "workspace_srcs",
+    srcs = glob(
+        [
+            "apps/mobile/Modules/*/package.json",
+            "apps/mobile/package.json",
+            "apps/mobile/src/**",
+            "apps/server/**",
+            "apps/web/**",
+            "fixtures/**",
+            "knip.jsonc",
+            "oxlint-plugin-grace/**",
+            "package.json",
+            "packages/**",
+            "patches/**",
+            "pnpm-lock.yaml",
+            "pnpm-workspace.yaml",
+            "scripts/**",
+            "tsconfig*.json",
+            "vite.config.ts",
+        ],
+        allow_empty = True,
+        exclude = [
+            "apps/mobile/.nitro/**",
+            "apps/mobile/Modules/*/nitrogen/**",
+            "apps/mobile/android/**",
+            "**/dist/**",
+            "**/node_modules/**",
+            "**/*.tsbuildinfo",
+        ],
+    ),
+)
+
+filegroup(
+    name = "mobile_native_srcs",
+    srcs = glob(
+        [
+            "apps/mobile/Modules/**",
+            "apps/mobile/app.json",
+            "apps/mobile/bundler/**",
+            "apps/mobile/package.json",
+            "apps/mobile/tsconfig.json",
+            "package.json",
+            "packages/*/package.json",
+            "patches/**",
+            "pnpm-lock.yaml",
+            "pnpm-workspace.yaml",
+            "tsconfig*.json",
+        ],
+        allow_empty = True,
+        exclude = [
+            "apps/mobile/Modules/*/nitrogen/**",
+            "**/build/**",
+            "**/node_modules/**",
+        ],
+    ),
+    visibility = ["//apps/mobile/android:__pkg__"],
+)
+
+filegroup(
+    name = "mobile_srcs",
+    srcs = [":mobile_native_srcs"] + glob(
+        [
+            "apps/mobile/src/**",
+            "packages/client-runtime/**",
+            "packages/contracts/**",
+            "packages/domain/**",
+        ],
+        allow_empty = True,
+        exclude = [
+            "**/dist/**",
+            "**/node_modules/**",
+            "**/*.tsbuildinfo",
+        ],
+    ),
+    visibility = ["//apps/mobile/android:__pkg__"],
+)
+
+js_binary(
+    name = "server",
+    srcs = [":workspace_srcs"],
+    out = "grace",
+    artifact_path = "apps/server/dist/grace",
+    build_cmd = "bun build --compile --bytecode --format=esm --minify --target=bun apps/server/src/bin.ts --outfile apps/server/dist/grace",
+    node_modules = "@grace_deps//:node_modules.tar",
+    visibility = ["//visibility:public"],
+)
+
+js_dist_dir(
+    name = "web",
+    srcs = [":workspace_srcs"],
+    build_cmd = "(cd apps/web && ../../node_modules/.bin/vp build)",
+    dist_path = "apps/web/dist",
+    node_modules = "@grace_deps//:node_modules.tar",
+    out_dir = "web_dist",
+    visibility = ["//visibility:public"],
+)
+
+js_test(
+    name = "unit_tests",
+    size = "medium",
+    srcs = [":workspace_srcs"],
+    node_modules = "@grace_deps//:node_modules.tar",
+    test_cmd = "./node_modules/.bin/vp test run",
+)
+
+js_test(
+    name = "provider_tests",
+    size = "small",
+    srcs = [":workspace_srcs"],
+    node_modules = "@grace_deps//:node_modules.tar",
+    test_cmd = "(cd packages/providers && bun test src)",
+)
+
+js_test(
+    name = "server_tests",
+    size = "medium",
+    srcs = [":workspace_srcs"],
+    node_modules = "@grace_deps//:node_modules.tar",
+    test_cmd = "(cd apps/server && bun test src)",
+)

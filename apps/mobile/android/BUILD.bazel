@@ -1,0 +1,271 @@
+# Grace Android app (apps/mobile/android) built with Bazel (no Gradle).
+# Build: bazel build -c opt --android_platforms=@rules_android//:arm64-v8a //apps/mobile/android:app
+# Test:  bazel test //apps/mobile/android:unit_tests //apps/mobile/android:jni_classes_test
+
+load("@rules_android//android:rules.bzl", "android_binary")
+load("@rules_cc//cc:defs.bzl", "cc_import")
+load("@rules_kotlin//kotlin:android.bzl", "kt_android_library", "kt_android_local_test")
+load("@rules_kotlin//kotlin:core.bzl", "kt_javac_options")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tools/bazel:nitro_android.bzl", "nitro_bundle", "nitro_cmake_native", "nitro_prepare")
+
+nitro_prepare(
+    name = "nitro_prepare",
+    srcs = ["//:mobile_native_srcs"],
+    app_dir = "apps/mobile",
+    node_modules = "@grace_deps//:node_modules.tar",
+    src_prefix = "",
+)
+
+filegroup(
+    name = "nitro_runtime_srcjar",
+    srcs = [":nitro_prepare"],
+    output_group = "runtime_srcjar",
+)
+
+filegroup(
+    name = "nitro_runtime_manifest",
+    srcs = [":nitro_prepare"],
+    output_group = "runtime_manifest",
+)
+
+filegroup(
+    name = "nitro_runtime_res",
+    srcs = [":nitro_prepare"],
+    output_group = "runtime_res",
+)
+
+filegroup(
+    name = "nitro_runtime_consumer_rules",
+    srcs = [":nitro_prepare"],
+    output_group = "runtime_consumer_rules",
+)
+
+filegroup(
+    name = "nitro_jni_classes",
+    srcs = [":nitro_prepare"],
+    output_group = "jni_classes",
+)
+
+nitro_bundle(
+    name = "nitro_bundle",
+    srcs = ["//:mobile_srcs"],
+    app_dir = "apps/mobile",
+    node_modules = "@grace_deps//:node_modules.tar",
+    prepared = ":nitro_prepare",
+    src_prefix = "",
+)
+
+filegroup(
+    name = "nitro_main_js",
+    srcs = [":nitro_bundle"],
+    output_group = "assets",
+)
+
+filegroup(
+    name = "nitro_framework_c",
+    srcs = [":nitro_bundle"],
+    output_group = "framework_c",
+)
+
+filegroup(
+    name = "nitro_bundle_res",
+    srcs = [":nitro_bundle"],
+    output_group = "res",
+)
+
+config_setting(
+    name = "android_x86_64",
+    constraint_values = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:android",
+    ],
+)
+
+nitro_cmake_native(
+    name = "nitro_native",
+    srcs = ["//:mobile_native_srcs"],
+    abi = select({
+        ":android_x86_64": "x86_64",
+        "//conditions:default": "arm64-v8a",
+    }),
+    api_level = 28,
+    app_dir = "apps/mobile",
+    fbjni_aar = "@fbjni_aar//file",
+    framework_c = ":nitro_framework_c",
+    node_modules = "@grace_deps//:node_modules.tar",
+    prepared = ":nitro_prepare",
+    src_prefix = "",
+)
+
+filegroup(
+    name = "nitro_runtime_so",
+    srcs = [":nitro_native"],
+    output_group = "runtime_so",
+)
+
+filegroup(
+    name = "nitro_cxx_shared_so",
+    srcs = [":nitro_native"],
+    output_group = "cxx_shared",
+)
+
+cc_import(
+    name = "nitro_runtime_native",
+    shared_library = ":nitro_runtime_so",
+)
+
+cc_import(
+    name = "nitro_cxx_shared_native",
+    shared_library = ":nitro_cxx_shared_so",
+)
+
+genrule(
+    name = "runtime_build_config",
+    outs = ["BuildConfig.java"],
+    cmd = """cat > $@ <<'JAVA'
+package com.margelo.nitroui.runtime;
+
+public final class BuildConfig {
+  public static final boolean DEBUG = false;
+  public static final String LIBRARY_PACKAGE_NAME = "com.margelo.nitroui.runtime";
+  public static final String BUILD_TYPE = "release";
+}
+JAVA
+""",
+)
+
+kt_javac_options(
+    name = "runtime_javac_options",
+    x_ep_disable_all_checks = True,
+)
+
+kt_android_library(
+    name = "runtime_lib",
+    srcs = [
+        ":nitro_runtime_srcjar",
+        ":runtime_build_config",
+    ],
+    assets = [":nitro_main_js"],
+    assets_dir = "assets",
+    custom_package = "com.margelo.nitroui.runtime",
+    javac_opts = ":runtime_javac_options",
+    manifest = ":nitro_runtime_manifest",
+    resource_files = [
+        ":nitro_bundle_res",
+        ":nitro_runtime_res",
+    ],
+    deps = [
+        "@maven//:androidx_activity_activity",
+        "@maven//:androidx_annotation_annotation",
+        "@maven//:androidx_appcompat_appcompat",
+        "@maven//:androidx_core_core_ktx",
+        "@maven//:androidx_core_core_splashscreen",
+        "@maven//:androidx_dynamicanimation_dynamicanimation",
+        "@maven//:androidx_exifinterface_exifinterface",
+        "@maven//:androidx_fragment_fragment_ktx",
+        "@maven//:androidx_media3_media3_datasource_okhttp",
+        "@maven//:androidx_media3_media3_exoplayer",
+        "@maven//:androidx_media3_media3_session",
+        "@maven//:androidx_recyclerview_recyclerview",
+        "@maven//:androidx_swiperefreshlayout_swiperefreshlayout",
+        "@maven//:androidx_transition_transition",
+        "@maven//:com_facebook_fbjni_fbjni",
+        "@maven//:com_facebook_soloader_nativeloader",
+        "@maven//:com_facebook_yoga_proguard_annotations",
+        "@maven//:com_google_android_material_material",
+        "@maven//:com_google_zxing_core",
+        "@maven//:com_squareup_okhttp3_okhttp",
+        "@maven//:dev_rikka_shizuku_api",
+        "@maven//:dev_rikka_shizuku_provider",
+        "@maven//:org_chromium_net_cronet_embedded",
+        "@maven//:org_jetbrains_kotlinx_kotlinx_coroutines_android",
+        "@maven//:org_jetbrains_kotlinx_kotlinx_serialization_json",
+    ],
+)
+
+kt_android_library(
+    name = "app_lib",
+    srcs = glob(["app/src/main/java/me/c137/grace/*.kt"]),
+    custom_package = "me.c137.grace",
+    manifest = "app/src/main/AndroidManifest.xml",
+    resource_files = glob(["app/src/main/res/**"]),
+    visibility = ["//visibility:public"],
+    deps = [
+        ":runtime_lib",
+        "@maven//:androidx_core_core_ktx",
+    ],
+)
+
+android_binary(
+    name = "app",
+    custom_package = "me.c137.grace",
+    manifest = "app/src/main/AndroidManifest.xml",
+    manifest_values = {
+        "applicationId": "me.c137.grace",
+        "minSdkVersion": "28",
+        "targetSdkVersion": "36",
+        "versionCode": "26122505",
+        "versionName": "0.5.43",
+    },
+    nocompress_extensions = [".js"],
+    proguard_specs = [
+        "app/proguard-rules.pro",
+        "proguard-android-optimize.txt",
+        ":nitro_runtime_consumer_rules",
+    ],
+    shrink_resources = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":app_lib",
+        ":nitro_cxx_shared_native",
+        ":nitro_runtime_native",
+    ],
+)
+
+sh_test(
+    name = "jni_classes_test",
+    size = "small",
+    srcs = ["verify_jni_classes.sh"],
+    args = [
+        "$(rootpath :app.apk)",
+        "$(rootpath :nitro_jni_classes)",
+    ],
+    data = [
+        ":app.apk",
+        ":nitro_jni_classes",
+    ],
+)
+
+kt_android_local_test(
+    name = "recognize_audio_engine_test",
+    size = "small",
+    srcs = ["app/src/test/java/me/c137/grace/RecognizeAudioEngineTest.kt"],
+    associates = [":app_lib"],
+    custom_package = "me.c137.grace",
+    test_class = "me.c137.grace.RecognizeAudioEngineTest",
+    deps = [
+        ":runtime_lib",
+        "@maven//:junit_junit",
+    ],
+)
+
+kt_android_local_test(
+    name = "volume_hold_skip_machine_test",
+    size = "small",
+    srcs = ["app/src/test/java/com/margelo/nitro/app/graceaudio/VolumeHoldSkipMachineTest.kt"],
+    custom_package = "me.c137.grace",
+    test_class = "com.margelo.nitro.app.graceaudio.VolumeHoldSkipMachineTest",
+    deps = [
+        ":runtime_lib",
+        "@maven//:junit_junit",
+    ],
+)
+
+test_suite(
+    name = "unit_tests",
+    tests = [
+        ":recognize_audio_engine_test",
+        ":volume_hold_skip_machine_test",
+    ],
+)

@@ -1,0 +1,190 @@
+module(
+    name = "grace",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_android", version = "0.8.1")
+bazel_dep(name = "rules_android_ndk", version = "0.1.5")
+bazel_dep(name = "rules_cc", version = "0.2.25")
+bazel_dep(name = "rules_java", version = "9.3.0")
+bazel_dep(name = "rules_jvm_external", version = "7.3")
+bazel_dep(name = "rules_kotlin", version = "2.4.21")
+bazel_dep(name = "rules_shell", version = "0.10.0")
+
+# Workaround: rules_android 0.8.1 requests gazelle 0.47.0 (requiring Go >= 1.24.12)
+# while still pinning go_sdk 1.22.4.
+bazel_dep(name = "rules_go", version = "0.62.0")
+
+go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
+go_sdk.download(version = "1.24.12")
+
+register_toolchains(
+    "//:kotlin_toolchain",
+)
+
+# The Android devShell supplies the pinned SDK and NDK through ANDROID_NDK_HOME.
+android_ndk_repository_extension = use_extension(
+    "@rules_android_ndk//:extension.bzl",
+    "android_ndk_repository_extension",
+)
+android_ndk_repository_extension.configure(api_level = 28)
+use_repo(android_ndk_repository_extension, "androidndk")
+
+register_toolchains("@androidndk//:all")
+
+remote_android_extensions = use_extension(
+    "@rules_android//bzlmod_extensions:android_extensions.bzl",
+    "remote_android_tools_extensions",
+)
+use_repo(remote_android_extensions, "android_tools")
+
+android_sdk_repository_extension = use_extension(
+    "@rules_android//rules/android_sdk_repository:rule.bzl",
+    "android_sdk_repository_extension",
+)
+use_repo(android_sdk_repository_extension, "androidsdk")
+
+register_toolchains("@androidsdk//:sdk-toolchain", "@androidsdk//:all")
+
+# Maven dependencies for Grace's Nitro UI Android app and native modules.
+maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
+maven.artifact(
+    artifact = "activity",
+    force_version = True,
+    group = "androidx.activity",
+    version = "1.10.1",
+)
+maven.artifact(
+    artifact = "collection-jvm",
+    force_version = True,
+    group = "androidx.collection",
+    version = "1.5.0",
+)
+maven.artifact(
+    artifact = "emoji2",
+    force_version = True,
+    group = "androidx.emoji2",
+    version = "1.3.0",
+)
+maven.artifact(
+    artifact = "lifecycle-common",
+    force_version = True,
+    group = "androidx.lifecycle",
+    version = "2.10.0",
+)
+maven.artifact(
+    artifact = "lifecycle-runtime",
+    force_version = True,
+    group = "androidx.lifecycle",
+    version = "2.10.0",
+)
+maven.artifact(
+    artifact = "lifecycle-viewmodel",
+    force_version = True,
+    group = "androidx.lifecycle",
+    version = "2.10.0",
+)
+maven.artifact(
+    artifact = "savedstate",
+    force_version = True,
+    group = "androidx.savedstate",
+    version = "1.4.0",
+)
+maven.artifact(
+    artifact = "savedstate-android",
+    force_version = True,
+    group = "androidx.savedstate",
+    version = "1.4.0",
+)
+maven.artifact(
+    artifact = "guava",
+    force_version = True,
+    group = "com.google.guava",
+    version = "33.3.1-android",
+)
+maven.install(
+    name = "maven",
+    aar_import_bzl_label = "@rules_android//rules:rules.bzl",
+    artifacts = [
+        "androidx.activity:activity:1.10.1",
+        "androidx.annotation:annotation:1.9.1",
+        "androidx.appcompat:appcompat:1.8.0",
+        "androidx.core:core-ktx:1.17.0",
+        "androidx.core:core-splashscreen:1.2.0",
+        "androidx.dynamicanimation:dynamicanimation:1.1.0",
+        "androidx.exifinterface:exifinterface:1.4.2",
+        "androidx.fragment:fragment-ktx:1.8.9",
+        "androidx.media3:media3-datasource-okhttp:1.9.1",
+        "androidx.media3:media3-exoplayer:1.9.1",
+        "androidx.media3:media3-session:1.9.1",
+        "androidx.recyclerview:recyclerview:1.4.0",
+        "androidx.swiperefreshlayout:swiperefreshlayout:1.2.0",
+        "androidx.transition:transition:1.7.0",
+        "com.facebook.fbjni:fbjni:0.7.0",
+        "com.facebook.soloader:nativeloader:0.10.5",
+        "com.facebook.yoga:proguard-annotations:1.19.0",
+        "com.google.android.material:material:1.14.0",
+        "com.google.zxing:core:3.5.3",
+        "com.squareup.okhttp3:okhttp:4.12.0",
+        "dev.rikka.shizuku:api:13.1.5",
+        "dev.rikka.shizuku:provider:13.1.5",
+        "junit:junit:4.13.2",
+        "org.chromium.net:cronet-embedded:143.7445.0",
+        "org.jetbrains.kotlin:kotlin-stdlib:2.4.21",
+        "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2",
+        "org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1",
+    ],
+    known_contributing_modules = ["protobuf"],
+    lock_file = "//:maven_install.json",
+    repositories = [
+        "https://maven.google.com",
+        "https://maven-central.storage-download.googleapis.com/maven2",
+        "https://repo1.maven.org/maven2",
+    ],
+    use_starlark_android_rules = True,
+)
+use_repo(maven, "maven")
+
+# Nix-pinned host tools and locked JS/TS dependencies for projects/.
+factory_tools = use_extension("//tools/bazel:tools.bzl", "factory_tools")
+use_repo(factory_tools, "factory_tools")
+
+js_deps = use_extension("//tools/bazel:js_deps.bzl", "js_deps")
+js_deps.pnpm_install(
+    name = "grace_deps",
+    manifests = [
+        "//:apps/mobile/Modules/GraceAudio/package.json",
+        "//:apps/mobile/Modules/GracePlatform/package.json",
+        "//:apps/mobile/Modules/GraceUIKit/package.json",
+        "//:apps/mobile/package.json",
+        "//:apps/server/package.json",
+        "//:apps/web/package.json",
+        "//:oxlint-plugin-grace/package.json",
+        "//:package.json",
+        "//:packages/client-runtime/package.json",
+        "//:packages/contracts/package.json",
+        "//:packages/domain/package.json",
+        "//:packages/providers/package.json",
+        "//:patches/nitro-ui-bundler@0.6.1.patch",
+        "//:patches/nitro-ui-cli@0.6.1.patch",
+        "//:patches/nitro-ui-dev@0.6.1.patch",
+        "//:patches/nitro-ui-navigation@0.6.1.patch",
+        "//:patches/nitro-ui-renderer@0.6.1.patch",
+        "//:patches/nitro-ui-runtime@0.6.1.patch",
+        "//:pnpm-lock.yaml",
+        "//:pnpm-workspace.yaml",
+    ],
+    root_prefix = "",
+)
+use_repo(js_deps, "grace_deps")
+
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+# Prefab headers and libfbjni.so for CMake find_package(fbjni) in nitro_cmake_native.
+http_file(
+    name = "fbjni_aar",
+    downloaded_file_path = "fbjni-0.7.0.aar",
+    sha256 = "7e319ae110ac5e5ef18904170aea5c3e753e915d196699d7fd39d36c8e1dfe36",
+    url = "https://repo1.maven.org/maven2/com/facebook/fbjni/fbjni/0.7.0/fbjni-0.7.0.aar",
+)

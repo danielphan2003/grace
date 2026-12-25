@@ -1,0 +1,7 @@
+ignore_directories([
+    "**/.direnv",
+    "**/.git",
+    "**/.jj",
+    "**/target",
+    "**/node_modules",
+])

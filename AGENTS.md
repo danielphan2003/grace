@@ -18,7 +18,7 @@ Grace is Daniel's self-hosted music platform (`projects/grace/` inside `factory`
 - `pnpm build:server` compiles the standalone Bun AOT binary to `apps/server/dist/grace`.
 - `pnpm test:bun-smoke` verifies the compiled Bun AOT binary boots, enables WAL + incremental auto_vacuum + FTS5, and answers `/api/health` and `/api/stats`.
 - `pnpm test:e2e` runs the real-app Playwright vertical slice against the compiled `grace` binary and built `apps/web/dist` PWA.
-- `pnpm build:android` (or `pnpm --filter @grace/mobile android:apk`) runs `nitro-ui prepare` and builds the `arm64-v8a` release APK with Gradle (JDK 21); set `GRACE_ANDROID_ABI=x86_64` for emulator QA. The local debug signature is replaced by the patchbay signer for distribution.
+- `pnpm build:android` (or `pnpm --filter @grace/mobile android:apk`) builds the `arm64-v8a` release APK with Bazel (`//projects/grace/apps/mobile/android:app` via `tools/bazel/nitro_android.bzl`, verifying JNI-required Nitro classes via `:jni_classes_test`); set `GRACE_ANDROID_ABI=x86_64` for emulator QA. The local debug signature is replaced by the patchbay signer for distribution. [publish-grace.sh](../../bootstrap/publish-grace.sh) synthesizes a self-contained Bazel root when mirroring to public `danielphan2003/grace`.
 - `pnpm visual web [screen]` runs deterministic web layout snapshot tests and stitches Light/Dark desktop/mobile contact sheets under `.visual/` (gitignored). Requires Python 3 with Pillow and DejaVu Sans, plus Chromium and ffmpeg.
 
 ## Engineering conventions (aligned with T3 Code)

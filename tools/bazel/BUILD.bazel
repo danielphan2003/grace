@@ -1,0 +1,7 @@
+# Shared Bazel helpers for factory projects (Nix tool wrappers, JS/TS, and Nitro Android rules).
+exports_files([
+    "js_deps.bzl",
+    "js_rules.bzl",
+    "nitro_android.bzl",
+    "tools.bzl",
+])

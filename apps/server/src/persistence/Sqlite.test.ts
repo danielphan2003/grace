@@ -87,4 +87,72 @@ describe("@grace/server/persistence/Sqlite", () => {
       }
     }).pipe(Effect.provide(baseLayer)),
   );
+
+  it.effect("preserves sqlite_stat1 across reopen and installs hot-query indexes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-stats-test-" });
+      const dbPath = path.join(dir, "grace.sqlite");
+      const openLayer = () =>
+        Sqlite.makeLayer(bunDriver, {
+          filename: dbPath,
+          backgroundMaintenance: false,
+        }).pipe(Layer.provide(baseLayer));
+
+      yield* Effect.gen(function* () {
+        const writer = yield* SqlClient.SqlClient;
+        yield* writer`
+          INSERT INTO tracks (
+            id, title, artist, album, duration_ms, size_bytes, codec,
+            has_lyrics, file_path, updated_at_ms
+          ) VALUES
+            ('trk_stats_1', 'One', 'Artist', 'Album', 1000, 100, 'flac', 0, 'one.flac', 1),
+            ('trk_stats_2', 'Two', 'Artist', 'Album', 1000, 100, 'flac', 0, 'two.flac', 2)
+        `;
+        yield* writer`ANALYZE`;
+        const indexes = yield* writer<{ readonly name: string }>`
+          SELECT name FROM sqlite_schema
+          WHERE type = 'index' AND name IN (
+            'idx_sync_events_user_cursor_order',
+            'idx_tracks_missing_lyrics_updated',
+            'idx_favorite_tracks_track',
+            'idx_play_events_track',
+            'idx_listening_history_track',
+            'idx_tracks_cover_hash',
+            'idx_lyrics_cache_missing_text'
+          )
+        `;
+        expect(new Set(indexes.map((row) => row.name))).toEqual(
+          new Set([
+            "idx_sync_events_user_cursor_order",
+            "idx_tracks_missing_lyrics_updated",
+            "idx_favorite_tracks_track",
+            "idx_play_events_track",
+            "idx_listening_history_track",
+            "idx_tracks_cover_hash",
+            "idx_lyrics_cache_missing_text",
+          ]),
+        );
+      }).pipe(Effect.provide(openLayer()));
+
+      const before = yield* Effect.gen(function* () {
+        const reader = yield* Sqlite.ReadOnlySql;
+        const rows = yield* reader<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM sqlite_stat1
+        `;
+        return rows[0]?.count ?? 0;
+      }).pipe(Effect.provide(openLayer()));
+      expect(before).toBeGreaterThan(0);
+      const after = yield* Effect.gen(function* () {
+        const reader = yield* Sqlite.ReadOnlySql;
+        const rows = yield* reader<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM sqlite_stat1
+        `;
+        return rows[0]?.count ?? 0;
+      }).pipe(Effect.provide(openLayer()));
+      expect(after).toBeGreaterThan(0);
+      expect(after).toBeGreaterThanOrEqual(before);
+    }).pipe(Effect.provide(baseLayer)),
+  );
 });

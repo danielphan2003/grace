@@ -26,7 +26,7 @@ Override version or install path:
 
 ```sh
 # Pin a release tag:
-curl -fsSL https://raw.githubusercontent.com/danielphan2003/grace/main/install.sh | sh -s -- --version v0.2.0
+curl -fsSL https://raw.githubusercontent.com/danielphan2003/grace/main/install.sh | sh -s -- --version v0.3.0
 
 # Custom prefix (installs <prefix>/bin/grace and <prefix>/share/grace/web):
 curl -fsSL https://raw.githubusercontent.com/danielphan2003/grace/main/install.sh | sh -s -- --prefix /usr/local

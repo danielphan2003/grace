@@ -1,6 +1,6 @@
 {
   "name": "@grace/root",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Grace self-hosted music platform (Bun AOT server, PWA web/desktop, native Android).",
   "license": "AGPL-3.0-only",

@@ -309,6 +309,14 @@ function decodeBase64(str: string): Uint8Array<ArrayBuffer> {
     throw new Error("Invalid base64 encoding");
   }
   const outLen = Math.floor((unpaddedLen * 3) / 4);
+  const NodeBuf = getNodeBuffer();
+  if (NodeBuf !== undefined) {
+    const decoded = NodeBuf.from(clean, "base64");
+    if (decoded.length !== outLen) {
+      throw new Error("Invalid base64 character");
+    }
+    return decoded as Uint8Array<ArrayBuffer>;
+  }
   const out = new Uint8Array(outLen);
   let outIdx = 0;
 
@@ -1233,51 +1241,88 @@ export function encodeLengthPrefixedFrame(frame: Uint8Array): Uint8Array<ArrayBu
 }
 
 export function createLengthPrefixedDecoder(): LengthPrefixedDecoder {
-  let buffer = new Uint8Array(0);
+  const chunks: Array<Uint8Array> = [];
+  const emptyChunk = new Uint8Array(0);
+  let head = 0;
+  let headOffset = 0;
+  let pending = 0;
+
+  const byteAt = (index: number): number => {
+    let remaining = index;
+    for (let i = head; i < chunks.length; i += 1) {
+      const start = i === head ? headOffset : 0;
+      const chunk = chunks[i]!;
+      const available = chunk.length - start;
+      if (remaining < available) return chunk[start + remaining]!;
+      remaining -= available;
+    }
+    return 0;
+  };
+
+  const consumeInto = (dest: Uint8Array | null, length: number): void => {
+    let written = 0;
+    while (written < length) {
+      const chunk = chunks[head]!;
+      const available = chunk.length - headOffset;
+      const take = Math.min(available, length - written);
+      if (dest !== null) {
+        dest.set(chunk.subarray(headOffset, headOffset + take), written);
+      }
+      written += take;
+      headOffset += take;
+      if (headOffset === chunk.length) {
+        chunks[head] = emptyChunk;
+        head += 1;
+        headOffset = 0;
+      }
+    }
+    pending -= length;
+  };
+
+  const compactChunks = (): void => {
+    if (head === chunks.length) {
+      chunks.length = 0;
+      head = 0;
+      headOffset = 0;
+      return;
+    }
+    if (head > 64 && head * 2 >= chunks.length) {
+      chunks.splice(0, head);
+      head = 0;
+    }
+  };
 
   return {
     get pendingBytes(): number {
-      return buffer.length;
+      return pending;
     },
     push(chunk: Uint8Array): ReadonlyArray<Uint8Array<ArrayBuffer>> {
       if (chunk.length > 0) {
-        const next = new Uint8Array(buffer.length + chunk.length);
-        next.set(buffer, 0);
-        next.set(chunk, buffer.length);
-        buffer = next;
+        chunks.push(chunk);
+        pending += chunk.length;
       }
 
       const frames: Array<Uint8Array<ArrayBuffer>> = [];
-      let offset = 0;
 
-      while (buffer.length - offset >= 4) {
+      while (true) {
+        if (pending < 4) break;
         const frameLen =
-          ((buffer[offset]! << 24) |
-            (buffer[offset + 1]! << 16) |
-            (buffer[offset + 2]! << 8) |
-            buffer[offset + 3]!) >>>
-          0;
+          ((byteAt(0) << 24) | (byteAt(1) << 16) | (byteAt(2) << 8) | byteAt(3)) >>> 0;
         if (frameLen > MAX_RELAY_FRAME_BYTES) {
           throw new Error("Relay stream frame exceeds maximum size");
         }
-        if (buffer.length - offset < 4 + frameLen) {
+        if (pending < 4 + frameLen) {
           break;
         }
+        consumeInto(null, 4);
         const frame = new Uint8Array(frameLen);
-        frame.set(buffer.subarray(offset + 4, offset + 4 + frameLen));
-        frames.push(frame);
-        offset += 4 + frameLen;
-      }
-
-      if (offset > 0) {
-        const remaining = buffer.length - offset;
-        const compacted = new Uint8Array(remaining);
-        if (remaining > 0) {
-          compacted.set(buffer.subarray(offset));
+        if (frameLen > 0) {
+          consumeInto(frame, frameLen);
         }
-        buffer = compacted;
+        frames.push(frame);
       }
 
+      compactChunks();
       return frames;
     },
   };

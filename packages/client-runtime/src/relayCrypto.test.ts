@@ -221,6 +221,72 @@ describe("relayCrypto", () => {
     expect(ctEqual(base64UrlToBytes(bytesToBase64Url(sample)), sample)).toBe(true);
   });
 
+  it("rejects invalid base64 input identically for base64 and base64url helpers", () => {
+    const decodeBoth = (input: string) => {
+      expect(() => base64ToBytes(input)).toThrow();
+      expect(() => base64UrlToBytes(input)).toThrow();
+    };
+    expect(() => base64ToBytes("YQ===")).toThrow("Invalid base64 encoding");
+    expect(() => base64UrlToBytes("YQ===")).toThrow("Invalid base64 encoding");
+    expect(() => base64ToBytes("A")).toThrow("Invalid base64 encoding");
+    expect(() => base64UrlToBytes("AAAAA")).toThrow("Invalid base64 encoding");
+    decodeBoth("YQ=A");
+    decodeBoth("Y Q==");
+    decodeBoth("YQ!!");
+    decodeBoth("éQ");
+    decodeBoth("YQ\u0000");
+    expect(base64ToBytes("  YQ==\n").length).toBe(1);
+    expect(base64UrlToBytes("-_8").length).toBe(2);
+    expect(ctEqual(base64ToBytes("+/8="), base64UrlToBytes("-_8"))).toBe(true);
+    expect(base64ToBytes("YR").length).toBe(1);
+  });
+
+  it("decodes length-prefixed frames across 1-byte and 1KB chunks and rejects oversized frames", () => {
+    const payloads: Array<Uint8Array> = [];
+    for (let i = 0; i < 32; i += 1) {
+      payloads.push(new Uint8Array(i === 0 ? 0 : 128 + i).fill(i & 0xff));
+    }
+    const encoded = payloads.map((payload) => encodeLengthPrefixedFrame(payload));
+    const totalLength = encoded.reduce((sum, part) => sum + part.length, 0);
+    const wire = new Uint8Array(totalLength);
+    let offset = 0;
+    for (const part of encoded) {
+      wire.set(part, offset);
+      offset += part.length;
+    }
+
+    const byteDecoder = createLengthPrefixedDecoder();
+    const oneByteFrames: Array<Uint8Array> = [];
+    for (let i = 0; i < wire.length; i += 1) {
+      for (const frame of byteDecoder.push(wire.subarray(i, i + 1))) {
+        oneByteFrames.push(frame);
+      }
+    }
+    expect(byteDecoder.pendingBytes).toBe(0);
+    expect(oneByteFrames).toHaveLength(payloads.length);
+    for (let i = 0; i < payloads.length; i += 1) {
+      expect(ctEqual(oneByteFrames[i]!, payloads[i]!)).toBe(true);
+    }
+
+    const chunkedDecoder = createLengthPrefixedDecoder();
+    const chunkedFrames: Array<Uint8Array> = [];
+    for (let i = 0; i < wire.length; i += 1024) {
+      for (const frame of chunkedDecoder.push(wire.subarray(i, Math.min(i + 1024, wire.length)))) {
+        chunkedFrames.push(frame);
+      }
+    }
+    expect(chunkedDecoder.pendingBytes).toBe(0);
+    expect(chunkedFrames).toHaveLength(payloads.length);
+    for (let i = 0; i < payloads.length; i += 1) {
+      expect(ctEqual(chunkedFrames[i]!, payloads[i]!)).toBe(true);
+    }
+
+    const emptyDecoder = createLengthPrefixedDecoder();
+    expect(emptyDecoder.push(new Uint8Array(0))).toEqual([]);
+    const oversized = new Uint8Array([0x7f, 0xff, 0xff, 0xff]);
+    expect(() => emptyDecoder.push(oversized)).toThrow("Relay stream frame exceeds maximum size");
+  });
+
   it("encrypts and decrypts v2 AES-256-GCM relay frames via WebCrypto and rejects tampering", async () => {
     const key = generateRelayKey((len) => new Uint8Array(len).fill(11));
     const { encKey } = deriveRelayKeys(key);

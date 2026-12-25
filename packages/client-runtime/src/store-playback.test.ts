@@ -696,6 +696,7 @@ describe("GraceClientStore playback", () => {
     audio.emitRemoteCommand("volumePrevious");
     expect(store.getSnapshot().currentTrack?.id).toBe(trackA.id);
 
+    store.flushPersistence();
     const rawLog = storage.getItem("grace.telemetry.local.v1");
     expect(rawLog).toBeTruthy();
     const events = JSON.parse(rawLog ?? "[]") as ReadonlyArray<{
@@ -706,6 +707,35 @@ describe("GraceClientStore playback", () => {
     const firstSkip = events.find((e) => e.trackId === trackA.id && e.outcome === "skipped");
     expect(firstSkip?.skipSource).toBe("volume_key");
 
+    store.dispose();
+  });
+
+  it("persists at most 200 non-on-demand queue ids for queue restore", () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      fetch: async () => jsonResponse({}),
+    });
+    const odTrack: Track = {
+      ...sampleTrack,
+      id: "od_persist_1" as TrackId,
+      codec: "opus",
+      sizeBytes: 0,
+    };
+    const tracks = Array.from({ length: 260 }, (_, i) => ({
+      ...sampleTrack,
+      id: `trk_persist_${i}` as TrackId,
+      title: `Persist ${i}`,
+    }));
+    store.playQueue([odTrack, ...tracks], 0, "Queue", false);
+    const saved = JSON.parse(storage.getItem("grace.playback.v1") ?? "{}") as {
+      readonly queueIds?: ReadonlyArray<string>;
+    };
+    expect(saved.queueIds).toHaveLength(200);
+    expect(saved.queueIds?.[0]).toBe("trk_persist_0");
+    expect(saved.queueIds).not.toContain("od_persist_1");
     store.dispose();
   });
 });

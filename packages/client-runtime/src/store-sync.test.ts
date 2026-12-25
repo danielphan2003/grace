@@ -8,6 +8,7 @@ import {
   deriveRelayKeys,
   encodeLengthPrefixedFrame,
   encryptRelayFrame,
+  foldSearchText,
   generateRelayKey,
   RELAY_HEADER_CLIENT_AUTH,
   utf8Decode,
@@ -27,6 +28,7 @@ import {
   makeSyncPayload,
   makeSyncResponse,
   makeCapabilitiesPayload,
+  makeCapabilitiesResponse,
   makeFakeAudio,
   sampleTrack,
 } from "./store-test-helpers.ts";
@@ -781,6 +783,375 @@ describe("GraceClientStore sync", () => {
       expect(lyricsFetches).toBe(1);
 
       unsubTimeline();
+      store.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("applies incremental track deltas in sorted order and updates searchIndex for changed tracks", async () => {
+    const storage = makeStorage({
+      "grace.connection.v1": JSON.stringify({
+        serverUrl: "https://grace.c-137.me",
+        token: "tok_incremental",
+      }),
+    });
+    const audio = makeFakeAudio();
+    const makeSyncTrack = (id: string, title: string): Track => ({
+      ...sampleTrack,
+      id: id as TrackId,
+      title,
+      artist: "Artist",
+      album: "Album",
+    });
+    const trackA = makeSyncTrack("trk_inc_a", "Alpha");
+    const trackB = makeSyncTrack("trk_inc_b", "Bravo");
+    const trackC = makeSyncTrack("trk_inc_c", "Charlie");
+    const trackD = makeSyncTrack("trk_inc_d", "Delta");
+    const trackE = makeSyncTrack("trk_inc_e", "Echo");
+    const trackF = makeSyncTrack("trk_inc_f", "Foxtrot");
+    const trackG = makeSyncTrack("trk_inc_g", "Golf");
+    let phase = 0;
+
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      fetch: async (url) => {
+        if (url.includes("/api/capabilities")) {
+          return makeCapabilitiesResponse("env_inc", "Incremental");
+        }
+        if (url.includes("/api/sync?")) {
+          if (phase === 0) {
+            return makeSyncResponse([trackC, trackA, trackE, trackB, trackD], { cursor: 1 });
+          }
+          if (phase === 1) {
+            return makeSyncResponse([trackF, { ...trackB, title: "Bravo Updated" }], {
+              fromCursor: 1,
+              cursor: 2,
+              removedTrackIds: [trackD.id],
+            });
+          }
+          if (phase === 2) {
+            return makeSyncResponse([trackG], {
+              fromCursor: 2,
+              cursor: 3,
+              removedTrackIds: [trackA.id],
+            });
+          }
+          return makeSyncResponse([], { fromCursor: 3, cursor: 3 });
+        }
+        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+        if (url.includes("/api/stats")) return makeStatsResponse();
+        if (url.includes("/api/memories")) return jsonResponse({ memories: [] });
+        if (url.includes("/api/queue")) return jsonResponse({}, 404);
+        return jsonResponse({}, 404);
+      },
+    });
+
+    await store.syncAll();
+    const envId = store.getSnapshot().primaryEnvironmentId!;
+    expect(envId).toBe("env_inc");
+    expect(store.getSnapshot().tracks.map((t) => t.id)).toEqual([
+      trackA.id,
+      trackB.id,
+      trackC.id,
+      trackD.id,
+      trackE.id,
+    ]);
+    const initialSearchIndex = store.getSnapshot().searchIndex;
+    expect(initialSearchIndex.get(trackB.id)).toBe(
+      foldSearchText(`${trackB.title} ${trackB.artist} ${trackB.album}`),
+    );
+
+    phase = 1;
+    await store.syncEnvironment(envId);
+    expect(store.getSnapshot().tracks.map((t) => t.id)).toEqual([
+      trackA.id,
+      trackB.id,
+      trackC.id,
+      trackE.id,
+      trackF.id,
+    ]);
+    expect(store.getSnapshot().searchIndex.get(trackB.id)).toBe(
+      foldSearchText("Bravo Updated Artist Album"),
+    );
+    expect(store.getSnapshot().searchIndex.get(trackD.id)).toBeUndefined();
+    expect(store.getSnapshot().searchIndex.get(trackF.id)).toBe(
+      foldSearchText(`${trackF.title} ${trackF.artist} ${trackF.album}`),
+    );
+    expect(store.getSnapshot().searchIndex.get(trackC.id)).toBe(
+      foldSearchText(`${trackC.title} ${trackC.artist} ${trackC.album}`),
+    );
+
+    phase = 2;
+    await store.syncEnvironment(envId);
+    expect(store.getSnapshot().tracks.map((t) => t.id)).toEqual([
+      trackB.id,
+      trackC.id,
+      trackE.id,
+      trackF.id,
+      trackG.id,
+    ]);
+    expect(store.getSnapshot().searchIndex.get(trackA.id)).toBeUndefined();
+
+    phase = 3;
+    await store.syncEnvironment(envId);
+    expect(store.getSnapshot().tracks.map((t) => t.id)).toEqual([
+      trackB.id,
+      trackC.id,
+      trackE.id,
+      trackF.id,
+      trackG.id,
+    ]);
+    store.dispose();
+  });
+
+  it("coalesces catalog persistence and flushes on demand, timer, and dispose", async () => {
+    vi.useFakeTimers();
+    try {
+      const baseStorage = makeStorage({
+        "grace.connection.v1": JSON.stringify({
+          serverUrl: "https://grace.c-137.me",
+          token: "tok_catalog",
+        }),
+      });
+      const writeKeys: Array<string> = [];
+      const storage = {
+        getItem: (key: string) => baseStorage.getItem(key),
+        setItem: (key: string, value: string) => {
+          writeKeys.push(key);
+          baseStorage.setItem(key, value);
+        },
+        removeItem: (key: string) => baseStorage.removeItem(key),
+      };
+      const audio = makeFakeAudio();
+      const trackA: Track = { ...sampleTrack, id: "trk_cat_a" as TrackId, title: "Catalog A" };
+      const trackB: Track = { ...sampleTrack, id: "trk_cat_b" as TrackId, title: "Catalog B" };
+      let phase = 0;
+
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        fetch: async (url) => {
+          if (url.includes("/api/capabilities")) {
+            return makeCapabilitiesResponse("env_cat", "Catalog");
+          }
+          if (url.includes("/api/sync?")) {
+            if (phase === 0) return makeSyncResponse([trackA], { cursor: 1 });
+            return makeSyncResponse([trackB], { fromCursor: 1, cursor: 2 });
+          }
+          if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+          if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+          if (url.includes("/api/stats")) return makeStatsResponse();
+          if (url.includes("/api/memories")) return jsonResponse({ memories: [] });
+          if (url.includes("/api/queue")) return jsonResponse({}, 404);
+          return jsonResponse({}, 404);
+        },
+      });
+
+      await store.syncAll();
+      const envId = store.getSnapshot().primaryEnvironmentId!;
+      expect(writeKeys.some((key) => key.includes("catalog"))).toBe(false);
+      store.flushPersistence();
+      expect(
+        JSON.parse(baseStorage.getItem("grace.catalog.v1") ?? "[]").map((t: Track) => t.id),
+      ).toEqual([trackA.id]);
+
+      writeKeys.length = 0;
+      phase = 1;
+      await store.syncEnvironment(envId);
+      expect(writeKeys.some((key) => key.includes("catalog"))).toBe(false);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(writeKeys.some((key) => key.includes("catalog"))).toBe(true);
+      expect(
+        JSON.parse(baseStorage.getItem("grace.catalog.v1") ?? "[]").map((t: Track) => t.id),
+      ).toEqual([trackA.id, trackB.id]);
+
+      writeKeys.length = 0;
+      phase = 1;
+      await store.syncEnvironment(envId);
+      expect(writeKeys.some((key) => key.includes("catalog"))).toBe(false);
+      store.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("updates favorites without rebuilding tracks, playlists, or environments", async () => {
+    const storage = makeStorage({
+      "grace.connection.v1": JSON.stringify({
+        serverUrl: "https://grace.c-137.me",
+        token: "tok_fav_only",
+      }),
+    });
+    const audio = makeFakeAudio();
+    const wsMessageHandlers: Array<(event: { readonly data?: unknown }) => void> = [];
+    const trackA: Track = { ...sampleTrack, id: "trk_fav_a" as TrackId, title: "Fav A" };
+    const trackB: Track = { ...sampleTrack, id: "trk_fav_b" as TrackId, title: "Fav B" };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      createWebSocket: () => ({
+        addEventListener: (type, listener) => {
+          if (type === "message") wsMessageHandlers.push(listener);
+        },
+        close: () => {},
+      }),
+      fetch: async (url) => {
+        if (url.includes("/api/capabilities")) {
+          return makeCapabilitiesResponse("env_fav", "Favorites");
+        }
+        if (url.includes("/api/auth/ws-ticket")) return jsonResponse({ ticket: "tkt_fav" });
+        if (url.includes("/api/sync?")) return makeSyncResponse([trackA, trackB], { cursor: 1 });
+        if (url.includes("/api/favorites")) {
+          return jsonResponse({ trackIds: [trackA.id], favoritedAtMs: { [trackA.id]: 1_000 } });
+        }
+        if (url.includes("/favorite")) return jsonResponse({ ok: true });
+        if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+        if (url.includes("/api/stats")) return makeStatsResponse({ trackCount: 2 });
+        if (url.includes("/api/memories")) return jsonResponse({ memories: [] });
+        if (url.includes("/api/queue")) return jsonResponse({}, 404);
+        return jsonResponse({}, 404);
+      },
+    });
+
+    await store.syncAll();
+    await store.connectLive();
+    const before = store.getSnapshot();
+    expect(before.favoriteIds.has(trackA.id)).toBe(true);
+    await store.toggleFavorite(trackB.id);
+    const afterToggle = store.getSnapshot();
+    expect(afterToggle.favoriteIds.has(trackB.id)).toBe(true);
+    expect(afterToggle.tracks).toBe(before.tracks);
+    expect(afterToggle.searchIndex).toBe(before.searchIndex);
+    expect(afterToggle.playlists).toBe(before.playlists);
+    expect(afterToggle.environments).toBe(before.environments);
+    expect(afterToggle.memories).toBe(before.memories);
+
+    for (const handler of wsMessageHandlers) {
+      handler({
+        data: JSON.stringify({
+          _tag: "FavoriteToggled",
+          trackId: trackA.id,
+          favorite: false,
+          updatedAtMs: 2_000,
+        }),
+      });
+    }
+    const afterWs = store.getSnapshot();
+    expect(afterWs.favoriteIds.has(trackA.id)).toBe(false);
+    expect(afterWs.favoriteIds.has(trackB.id)).toBe(true);
+    expect(afterWs.tracks).toBe(before.tracks);
+    expect(afterWs.searchIndex).toBe(before.searchIndex);
+    expect(afterWs.playlists).toBe(before.playlists);
+    expect(afterWs.environments).toBe(before.environments);
+    expect(afterWs.memories).toBe(before.memories);
+    store.dispose();
+  });
+
+  it("compares remote queue membership as a multiset while shuffle is active", async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = makeStorage({
+        "grace.connection.v1": JSON.stringify({
+          serverUrl: "https://grace.c-137.me",
+          token: "tok_queue_multi",
+        }),
+      });
+      const audio = makeFakeAudio();
+      const wsMessageHandlers: Array<(event: { readonly data?: unknown }) => void> = [];
+      const trackA: Track = { ...sampleTrack, id: "trk_qm_a" as TrackId, title: "Queue A" };
+      const trackB: Track = { ...sampleTrack, id: "trk_qm_b" as TrackId, title: "Queue B" };
+      const trackC: Track = { ...sampleTrack, id: "trk_qm_c" as TrackId, title: "Queue C" };
+
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        createWebSocket: () => ({
+          addEventListener: (type, listener) => {
+            if (type === "message") wsMessageHandlers.push(listener);
+          },
+          close: () => {},
+        }),
+        fetch: async (url, init) => {
+          if (url.includes("/api/capabilities")) {
+            return makeCapabilitiesResponse("env_qm", "Queue Multiset");
+          }
+          if (url.includes("/api/auth/ws-ticket")) return jsonResponse({ ticket: "tkt_qm" });
+          if (url.includes("/api/sync?")) {
+            return makeSyncResponse([trackA, trackB, trackC], { cursor: 1 });
+          }
+          if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+          if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+          if (url.includes("/api/stats")) return makeStatsResponse({ trackCount: 3 });
+          if (url.includes("/api/memories")) return jsonResponse({ memories: [] });
+          if (url.endsWith("/api/queue") && init?.method === "PUT") {
+            const body = JSON.parse(String(init.body ?? "{}")) as {
+              readonly trackIds: ReadonlyArray<TrackId>;
+              readonly currentIndex: number;
+              readonly positionMs: number;
+              readonly isPlaying: boolean;
+            };
+            return jsonResponse({
+              userId: "usr_1",
+              ...body,
+              revision: 1,
+              membershipRevision: 1,
+              updatedAtMs: 1_000,
+            });
+          }
+          if (url.includes("/api/queue")) return jsonResponse({}, 404);
+          return jsonResponse({}, 404);
+        },
+      });
+
+      await store.syncAll();
+      await store.connectLive();
+      store.playShuffledQueue([trackA, trackA, trackB], "Queue", true);
+      audio.emitSnapshot(
+        makeAudioSnapshot({
+          isPlaying: true,
+          positionMs: 1_000,
+          durationMs: trackA.durationMs,
+          currentIndex: 0,
+          activeTrackId: store.getSnapshot().queue[0]!.id,
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(350);
+      const beforeQueue = store.getSnapshot().queue;
+      expect(beforeQueue).toHaveLength(3);
+      expect(store.getSnapshot().shuffle).toBe(true);
+
+      const emitQueue = (revision: number, trackIds: ReadonlyArray<TrackId>) => {
+        for (const handler of wsMessageHandlers) {
+          handler({
+            data: JSON.stringify({
+              _tag: "QueueUpdated",
+              queue: {
+                userId: "usr_1",
+                trackIds,
+                currentIndex: 0,
+                positionMs: 1_000,
+                isPlaying: true,
+                revision,
+                membershipRevision: revision,
+                updatedAtMs: revision,
+              },
+            }),
+          });
+        }
+      };
+
+      // Same multiset in a different order must keep the shuffled local queue untouched.
+      emitQueue(5, [trackA.id, trackB.id, trackA.id]);
+      expect(store.getSnapshot().queue).toBe(beforeQueue);
+
+      // Different multiset replaces the queue.
+      emitQueue(6, [trackA.id, trackB.id, trackC.id]);
+      expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([trackA.id, trackB.id, trackC.id]);
+      expect(store.getSnapshot().shuffle).toBe(false);
       store.dispose();
     } finally {
       vi.useRealTimers();

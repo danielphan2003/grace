@@ -1,4 +1,6 @@
-// @effect-diagnostics globalDate:off -- offline client ML engine reads local wall clock/timezone for diurnal features and sync timestamps.
+// @effect-diagnostics globalDate:off globalTimers:off -- offline client ML engine reads local wall clock/timezone for diurnal features and coalesces telemetry persistence with a timer.
+declare function setTimeout(callback: () => void, ms: number): unknown;
+declare function clearTimeout(handle: unknown): void;
 import type {
   FederatedGlobalModelResponse,
   FederatedPrivacyMode,
@@ -179,6 +181,8 @@ export class PlaybackTelemetryEngine {
   private syncInFlight: Promise<FederatedSyncResult> | null = null;
   private priorsHydrationInFlight: Promise<boolean> | null = null;
   private revision = 0;
+  private eventsPersistDirty = false;
+  private eventsPersistTimer: unknown = undefined;
 
   constructor(options: {
     readonly storage: GraceStorageHost;
@@ -220,6 +224,16 @@ export class PlaybackTelemetryEngine {
 
   getEvents(): ReadonlyArray<PlaybackTelemetryEvent> {
     return this.events;
+  }
+
+  flush(): void {
+    if (this.eventsPersistTimer !== undefined) {
+      clearTimeout(this.eventsPersistTimer);
+      this.eventsPersistTimer = undefined;
+    }
+    if (!this.eventsPersistDirty) return;
+    this.eventsPersistDirty = false;
+    writeStorageValue(this.storage, STORAGE_PLAYBACK_TELEMETRY, this.events);
   }
 
   getMlStatus(): PlaybackMlStatus {
@@ -728,6 +742,11 @@ export class PlaybackTelemetryEngine {
   }
 
   resetLocalData(): void {
+    if (this.eventsPersistTimer !== undefined) {
+      clearTimeout(this.eventsPersistTimer);
+      this.eventsPersistTimer = undefined;
+    }
+    this.eventsPersistDirty = false;
     this.events.length = 0;
     this.eventIds.clear();
     this.tasteAffinities.clear();
@@ -772,7 +791,7 @@ export class PlaybackTelemetryEngine {
       for (const r of removed) this.eventIds.delete(r.eventId);
     }
     this.revision += 1;
-    this.persistLocalEvents();
+    this.scheduleLocalEventsPersist();
   }
 
   private loadFromStorage(
@@ -824,8 +843,13 @@ export class PlaybackTelemetryEngine {
     writeStorageValue(this.storage, STORAGE_HISTORY_PRIORS, this.historyPriors);
   }
 
-  private persistLocalEvents(): void {
-    writeStorageValue(this.storage, STORAGE_PLAYBACK_TELEMETRY, this.events);
+  private scheduleLocalEventsPersist(): void {
+    this.eventsPersistDirty = true;
+    if (this.eventsPersistTimer !== undefined) return;
+    this.eventsPersistTimer = setTimeout(() => {
+      this.eventsPersistTimer = undefined;
+      this.flush();
+    }, 500);
   }
 
   private persistFederatedState(): void {

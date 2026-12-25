@@ -4,8 +4,11 @@
   <string name="recognize_tile_subtitle_paused">Paused</string>
   <string name="recognize_notification_title_listening">Listening for music</string>
   <string name="recognize_notification_title_paused">Recognition paused</string>
-  <string name="recognize_notification_text_listening">Grace is listening continuously. Tap Pause or Turn off.</string>
-  <string name="recognize_notification_text_listening_internal">Listening to phone audio (with mic fallback). Tap Pause or Turn off.</string>
+  <string name="recognize_notification_text_listening_internal">Listening to phone audio. Tap Pause or Turn off.</string>
+  <string name="recognize_notification_text_listening_mic">Listening via microphone. Tap Pause or Turn off.</string>
+  <string name="recognize_notification_text_rate_limited">Rate limited, retrying shortly.</string>
+  <string name="recognize_source_internal">phone audio</string>
+  <string name="recognize_source_mic">microphone</string>
   <string name="recognize_notification_text_paused">Tap Resume to continue listening.</string>
   <string name="recognize_action_pause">Pause</string>
   <string name="recognize_action_resume">Resume</string>

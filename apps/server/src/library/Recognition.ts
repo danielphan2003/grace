@@ -7,7 +7,11 @@ import {
   MusicMemory,
   type UserId,
 } from "@grace/contracts";
-import { supportsAudio, type RecognitionService } from "@grace/providers";
+import {
+  RecognitionRateLimitedError,
+  supportsAudio,
+  type RecognitionService,
+} from "@grace/providers";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -16,9 +20,10 @@ import type { LibraryStore } from "./LibraryStore.ts";
 
 class RecognitionError extends Schema.TaggedError<RecognitionError>()("RecognitionError", {
   status: Schema.Int,
+  retryAfterSec: Schema.optional(Schema.Int),
 }) {
   override get message() {
-    return "Song recognition failed";
+    return this.status === 429 ? "Recognition rate limited" : "Song recognition failed";
   }
 }
 
@@ -38,7 +43,10 @@ export const identify = Effect.fn("Recognition.identify")(function* (
   const heardAtMs = yield* Clock.currentTimeMillis;
   const song = yield* Effect.tryPromise({
     try: () => service.identify(audio, mime),
-    catch: () => new RecognitionError({ status: 503 }),
+    catch: (error) =>
+      error instanceof RecognitionRateLimitedError
+        ? new RecognitionError({ status: 429, retryAfterSec: error.retryAfterSec })
+        : new RecognitionError({ status: 503 }),
   });
   if (!song) return IdentifySongResponse.make({ song: null });
   const track = Option.getOrUndefined(yield* store.matchSong(song.artist, song.title));

@@ -44,10 +44,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.Base64
-import kotlin.math.sqrt
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONObject
 
 /**
@@ -252,24 +251,44 @@ class RecognizeForegroundService : Service() {
   private sealed interface IdentifyOutcome {
     data class Match(val title: String, val artist: String) : IdentifyOutcome
     data object NoMatch : IdentifyOutcome
-    data object Busy : IdentifyOutcome
+    data class RateLimited(val retryAfterSec: Int?) : IdentifyOutcome
     data object Error : IdentifyOutcome
   }
 
-  private data class RecordedClip(val bytes: ByteArray, val mimeType: String)
-
   private val mainHandler = Handler(Looper.getMainLooper())
-  @Volatile private var worker: Thread? = null
-  @Volatile private var recorder: MediaRecorder? = null
-  @Volatile private var audioRecord: AudioRecord? = null
+  private val workerGeneration = AtomicLong(0L)
+  private val workerRef = AtomicReference<Thread?>(null)
+  private val recorderLock = Any()
+  private var activeMediaRecorder: MediaRecorder? = null
+  private var activeAudioRecord: AudioRecord? = null
   @Volatile private var mediaProjection: MediaProjection? = null
   private var projectionCallback: MediaProjection.Callback? = null
   @Volatile private var activeConnection: HttpURLConnection? = null
   @Volatile private var lastResultLabel: String? = null
-  private var lastMatchKey: String? = null
-  private var lastMatchAtMs = 0L
+  @Volatile private var activeCaptureSource: CaptureSource? = null
+  @Volatile private var rateLimitedShown = false
   private var notifiedNetworkError = false
   private var resultSequence = 0
+  private val captureSchedule = AdaptiveCaptureSchedule()
+  private val captureRouter = CaptureSessionRouter(
+    internalCapturer = {
+      val projection = mediaProjection
+      if (projection != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        recordInternalClip(projection, captureSchedule.currentRecordMs)
+      } else {
+        null
+      }
+    },
+    micCapturer = { recordMicClip(captureSchedule.currentRecordMs) },
+    isListening = {
+      sessionState == SessionState.LISTENING && workerRef.get() === Thread.currentThread()
+    },
+    isInternalPlaybackActive = {
+      getSystemService(AudioManager::class.java)?.isMusicActive == true
+    },
+    clockMs = { SystemClock.elapsedRealtime() },
+    internalReprobeCooldownMs = RecognizeAudioEngine.INTERNAL_REPROBE_COOLDOWN_MS,
+  )
 
   override fun onCreate() {
     super.onCreate()
@@ -290,8 +309,9 @@ class RecognizeForegroundService : Service() {
 
   override fun onDestroy() {
     setSessionState(SessionState.IDLE)
+    workerGeneration.incrementAndGet()
     RecognizeTileService.requestUpdate(this)
-    worker?.interrupt()
+    workerRef.getAndSet(null)?.interrupt()
     cleanupRecorder()
     releaseMediaProjection()
     super.onDestroy()
@@ -325,6 +345,8 @@ class RecognizeForegroundService : Service() {
           if (mediaProjection === projection) {
             mediaProjection = null
             projectionCallback = null
+            activeCaptureSource = CaptureSource.MICROPHONE
+            captureRouter.onProjectionRevoked()
             updateSessionNotification()
           }
         }
@@ -339,6 +361,7 @@ class RecognizeForegroundService : Service() {
     }
     mediaProjection = projection
     projectionCallback = callback
+    captureRouter.onProjectionAcquired()
   }
 
   private fun releaseMediaProjection() {
@@ -346,6 +369,7 @@ class RecognizeForegroundService : Service() {
     val callback = projectionCallback
     mediaProjection = null
     projectionCallback = null
+    captureRouter.onProjectionRevoked()
     if (projection != null) {
       if (callback != null) {
         runCatching { projection.unregisterCallback(callback) }
@@ -378,8 +402,10 @@ class RecognizeForegroundService : Service() {
       }
       SessionState.IDLE -> {
         lastResultLabel = null
-        lastMatchKey = null
-        lastMatchAtMs = 0L
+        activeCaptureSource = null
+        rateLimitedShown = false
+        captureSchedule.reset()
+        captureRouter.resetSession()
         notifiedNetworkError = false
         setSessionState(SessionState.LISTENING)
         if (!useProjection) {
@@ -400,6 +426,8 @@ class RecognizeForegroundService : Service() {
   private fun handlePause() {
     if (sessionState != SessionState.LISTENING) return
     setSessionState(SessionState.PAUSED)
+    activeConnection?.let { runCatching { it.disconnect() } }
+    activeConnection = null
     updateSessionNotification()
     RecognizeTileService.requestUpdate(this)
   }
@@ -415,8 +443,12 @@ class RecognizeForegroundService : Service() {
 
   private fun handleStop() {
     setSessionState(SessionState.IDLE)
+    activeCaptureSource = null
+    rateLimitedShown = false
+    captureSchedule.reset()
+    workerGeneration.incrementAndGet()
     RecognizeTileService.requestUpdate(this)
-    worker?.interrupt()
+    workerRef.getAndSet(null)?.interrupt()
     activeConnection?.let { runCatching { it.disconnect() } }
     activeConnection = null
     releaseMediaProjection()
@@ -424,8 +456,11 @@ class RecognizeForegroundService : Service() {
     stopSelf()
   }
 
-  private fun stopSessionFromWorker() {
+  private fun stopSessionFromWorker(generation: Long) {
+    if (workerGeneration.get() != generation) return
     setSessionState(SessionState.IDLE)
+    workerGeneration.incrementAndGet()
+    workerRef.getAndSet(null)
     RecognizeTileService.requestUpdate(this)
     releaseMediaProjection()
     stopForegroundCompat()
@@ -442,129 +477,247 @@ class RecognizeForegroundService : Service() {
   }
 
   private fun startWorker() {
-    val existing = worker
+    val existing = workerRef.get()
     if (existing != null && existing.isAlive) return
-    worker = Thread({ runWorker() }, "grace-recognize").apply {
+    val generation = workerGeneration.incrementAndGet()
+    val thread = Thread({ runWorker(generation) }, "grace-recognize").apply {
       isDaemon = true
-      start()
     }
+    workerRef.set(thread)
+    thread.start()
   }
 
-  private fun runWorker() {
+  private fun isCurrentWorker(generation: Long): Boolean =
+    workerGeneration.get() == generation && !Thread.currentThread().isInterrupted
+
+  private fun runWorker(generation: Long) {
     try {
-      while (sessionState != SessionState.IDLE) {
+      while (sessionState != SessionState.IDLE && isCurrentWorker(generation)) {
         if (sessionState == SessionState.PAUSED) {
           sleepQuietly(80)
           continue
         }
-        val connection = HybridGracePlatform.readConnection(applicationContext)
-        if (connection == null) {
-          postErrorNotification(getString(R.string.recognize_error_pair_first))
-          mainHandler.post { stopSessionFromWorker() }
-          return
-        }
-        val clip = recordClip()
-        if (clip == null) continue
-        if (sessionState != SessionState.LISTENING) continue
-        when (val outcome = identify(connection.first, connection.second, clip.bytes, clip.mimeType)) {
-          is IdentifyOutcome.Match -> {
-            notifiedNetworkError = false
-            handleMatch(outcome.title, outcome.artist)
+        val iterationOk = runCatching {
+          val connection = HybridGracePlatform.readConnection(applicationContext)
+          if (connection == null) {
+            if (isCurrentWorker(generation)) {
+              postErrorNotification(getString(R.string.recognize_error_pair_first))
+              mainHandler.post { stopSessionFromWorker(generation) }
+            }
+            return
           }
-          is IdentifyOutcome.NoMatch -> {
-            notifiedNetworkError = false
+          val nowMs = SystemClock.elapsedRealtime()
+          if (captureSchedule.isRateLimited(nowMs)) {
+            rateLimitedShown = true
+            sleepWhileListening(captureSchedule.rateLimitUntilMs - nowMs, generation)
+            if (isCurrentWorker(generation) &&
+              sessionState == SessionState.LISTENING &&
+              !captureSchedule.isRateLimited(SystemClock.elapsedRealtime())
+            ) {
+              rateLimitedShown = false
+              updateSessionNotification()
+            }
+            return@runCatching
           }
-          is IdentifyOutcome.Busy -> {
-            notifiedNetworkError = false
+          if (rateLimitedShown) {
+            rateLimitedShown = false
+            updateSessionNotification()
           }
-          is IdentifyOutcome.Error -> {
-            if (!notifiedNetworkError) {
-              postErrorNotification(getString(R.string.recognize_error_network))
-              notifiedNetworkError = true
+          val recordMs = captureSchedule.currentRecordMs
+          val intervalWaitMs = (captureSchedule.nextDelayMs(nowMs) - recordMs).coerceAtLeast(0L)
+          if (intervalWaitMs > 0L) {
+            sleepWhileListening(intervalWaitMs, generation)
+            return@runCatching
+          }
+          val cycle = runCatching { captureRouter.captureCycle() }
+            .onFailure { err -> Log.w(TAG, "Capture cycle failed; backing off", err) }
+            .getOrNull()
+          if (!isCurrentWorker(generation)) return@runCatching
+          val clip = cycle?.clip
+          if (cycle?.source != null && cycle.source != activeCaptureSource) {
+            activeCaptureSource = cycle.source
+            updateSessionNotification()
+          }
+          if (clip == null) {
+            if (sessionState == SessionState.LISTENING && isCurrentWorker(generation)) {
+              sleepWhileListening(NULL_CLIP_BACKOFF_MS, generation)
+            }
+            return@runCatching
+          }
+          if (sessionState != SessionState.LISTENING || !isCurrentWorker(generation)) return@runCatching
+
+          val preIdentifyWaitMs = captureSchedule.nextDelayMs(SystemClock.elapsedRealtime())
+          if (preIdentifyWaitMs > 0L) {
+            sleepWhileListening(preIdentifyWaitMs, generation)
+            if (sessionState != SessionState.LISTENING || !isCurrentWorker(generation)) return@runCatching
+          }
+
+          val outcome = runCatching {
+            identify(connection.first, connection.second, clip.bytes, clip.mimeType)
+          }.onFailure { err ->
+            Log.w(TAG, "Recognition request threw unexpectedly", err)
+          }.getOrDefault(IdentifyOutcome.Error)
+          val identifiedAtMs = SystemClock.elapsedRealtime()
+          if (sessionState != SessionState.LISTENING || !isCurrentWorker(generation)) return@runCatching
+
+          when (outcome) {
+            is IdentifyOutcome.Match -> {
+              captureSchedule.onMatch(identifiedAtMs)
+              val clearRateLimit = rateLimitedShown
+              rateLimitedShown = false
+              notifiedNetworkError = false
+              if (clearRateLimit) updateSessionNotification()
+              handleMatch(outcome.title, outcome.artist)
+            }
+            is IdentifyOutcome.NoMatch -> {
+              captureSchedule.onNoMatch(identifiedAtMs)
+              val clearRateLimit = rateLimitedShown
+              rateLimitedShown = false
+              notifiedNetworkError = false
+              if (clearRateLimit) updateSessionNotification()
+            }
+            is IdentifyOutcome.RateLimited -> {
+              captureSchedule.onRateLimited(identifiedAtMs, outcome.retryAfterSec)
+              rateLimitedShown = true
+              notifiedNetworkError = false
+              updateSessionNotification()
+            }
+            is IdentifyOutcome.Error -> {
+              captureSchedule.onNetworkError(identifiedAtMs)
+              val clearRateLimit = rateLimitedShown
+              rateLimitedShown = false
+              if (clearRateLimit) updateSessionNotification()
+              if (!notifiedNetworkError) {
+                postErrorNotification(getString(R.string.recognize_error_network))
+                notifiedNetworkError = true
+              }
             }
           }
-        }
-        sleepQuietly(350)
+        }.onFailure { err ->
+          Log.w(TAG, "Recognition worker iteration failed; retrying after backoff", err)
+          if (sessionState == SessionState.LISTENING && isCurrentWorker(generation)) {
+            sleepWhileListening(NULL_CLIP_BACKOFF_MS, generation)
+          }
+        }.isSuccess
+        if (!iterationOk && sessionState == SessionState.IDLE) break
       }
     } finally {
-      cleanupRecorder()
+      cleanupRecorder(expectedGeneration = generation)
+      workerRef.compareAndSet(Thread.currentThread(), null)
     }
   }
 
-  private fun recordClip(): RecordedClip? {
-    if (sessionState != SessionState.LISTENING) return null
-    val projection = mediaProjection
-    if (projection != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      val internal = recordInternalClip(projection)
-      if (internal != null) return internal
-      if (sessionState != SessionState.LISTENING) return null
-    }
-    return recordMicClip()
-  }
+  private data class InternalAudioRecord(
+    val record: AudioRecord,
+    val sampleRate: Int,
+    val bufferSize: Int,
+  )
 
-  private fun recordInternalClip(projection: MediaProjection): RecordedClip? {
+  private fun createInternalAudioRecord(projection: MediaProjection): InternalAudioRecord? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-    val sampleRate = 44_100
     val channelMask = AudioFormat.CHANNEL_IN_MONO
     val encoding = AudioFormat.ENCODING_PCM_16BIT
-    val minBuffer = AudioRecord.getMinBufferSize(sampleRate, channelMask, encoding)
-    if (minBuffer <= 0) return null
-    val bufferSize = maxOf(minBuffer * 2, sampleRate * 2 / 4)
-    val record = runCatching {
-      val config = AudioPlaybackCaptureConfiguration.Builder(projection)
-        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-        .addMatchingUsage(AudioAttributes.USAGE_GAME)
-        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-        .build()
-      val format = AudioFormat.Builder()
-        .setEncoding(encoding)
-        .setSampleRate(sampleRate)
-        .setChannelMask(channelMask)
-        .build()
-      AudioRecord.Builder()
-        .setAudioFormat(format)
-        .setBufferSizeInBytes(bufferSize)
-        .setAudioPlaybackCaptureConfig(config)
-        .build()
-    }.onFailure { err ->
-      Log.w(TAG, "AudioPlaybackCapture unavailable; falling back to mic", err)
-    }.getOrNull() ?: return null
-    if (record.state != AudioRecord.STATE_INITIALIZED) {
+    val candidateRates = intArrayOf(
+      RecognizeAudioEngine.INTERNAL_SAMPLE_RATE,
+      RecognizeAudioEngine.FALLBACK_SAMPLE_RATE,
+    )
+    for (sampleRate in candidateRates) {
+      val minBuffer = AudioRecord.getMinBufferSize(sampleRate, channelMask, encoding)
+      if (minBuffer <= 0) {
+        Log.w(TAG, "AudioRecord.getMinBufferSize invalid ($minBuffer) at ${sampleRate}Hz; trying next rate")
+        continue
+      }
+      val bufferSize = maxOf(minBuffer * 2, sampleRate * 2 / 4)
+      val record = runCatching {
+        val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+          .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+          .addMatchingUsage(AudioAttributes.USAGE_GAME)
+          .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+          .build()
+        val format = AudioFormat.Builder()
+          .setEncoding(encoding)
+          .setSampleRate(sampleRate)
+          .setChannelMask(channelMask)
+          .build()
+        AudioRecord.Builder()
+          .setAudioFormat(format)
+          .setBufferSizeInBytes(bufferSize)
+          .setAudioPlaybackCaptureConfig(config)
+          .build()
+      }.onFailure { err ->
+        Log.w(TAG, "AudioPlaybackCapture failed at ${sampleRate}Hz; trying next rate", err)
+      }.getOrNull() ?: continue
+      if (record.state != AudioRecord.STATE_INITIALIZED) {
+        Log.w(TAG, "AudioRecord not initialized at ${sampleRate}Hz; trying next rate")
+        runCatching { record.release() }
+        continue
+      }
+      return InternalAudioRecord(record = record, sampleRate = sampleRate, bufferSize = bufferSize)
+    }
+    Log.w(TAG, "AudioPlaybackCapture unavailable at all sample rates; falling back to mic")
+    return null
+  }
+
+  private fun recordInternalClip(projection: MediaProjection, recordMs: Int): RecordedClip? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+    val initialized = createInternalAudioRecord(projection) ?: return null
+    val record = initialized.record
+    val sampleRate = initialized.sampleRate
+    val bufferSize = initialized.bufferSize
+    val abortedBeforeStart = synchronized(recorderLock) {
+      if (sessionState != SessionState.LISTENING ||
+        workerRef.get() !== Thread.currentThread() ||
+        Thread.currentThread().isInterrupted
+      ) {
+        true
+      } else {
+        activeAudioRecord = record
+        false
+      }
+    }
+    if (abortedBeforeStart) {
       runCatching { record.release() }
       return null
     }
-    audioRecord = record
-    val out = ByteArrayOutputStream(sampleRate * 2 * (RECORD_MS / 1000))
+    val out = ByteArrayOutputStream(sampleRate * 2 * (recordMs / 1000).coerceAtLeast(1))
     val buf = ByteArray(bufferSize)
-    var sumSquares = 0.0
-    var sampleCount = 0L
     val startMs = SystemClock.elapsedRealtime()
-    val earlyCheckAt = startMs + EARLY_SILENCE_CHECK_MS
-    val deadline = startMs + RECORD_MS
-    var checkedEarlySilence = false
+    val deadline = startMs + recordMs
+    val evaluator = InternalCaptureEvaluator(
+      sampleRate = sampleRate,
+      channels = RecognizeAudioEngine.CHANNELS,
+      bitsPerSample = RecognizeAudioEngine.BITS_PER_SAMPLE,
+      recordMs = recordMs.toLong(),
+      startMs = startMs,
+    )
     var interrupted = false
+    var readError = false
     try {
       record.startRecording()
-      while (sessionState == SessionState.LISTENING && SystemClock.elapsedRealtime() < deadline) {
+      while (
+        sessionState == SessionState.LISTENING &&
+        workerRef.get() === Thread.currentThread() &&
+        SystemClock.elapsedRealtime() < deadline
+      ) {
         val read = record.read(buf, 0, buf.size)
-        if (read > 0) {
-          out.write(buf, 0, read)
-          val samples = read / 2
-          for (i in 0 until samples) {
-            val lo = buf[i * 2].toInt() and 0xFF
-            val hi = buf[i * 2 + 1].toInt()
-            val sample = ((hi shl 8) or lo).toShort().toDouble()
-            sumSquares += sample * sample
+        val nowMs = SystemClock.elapsedRealtime()
+        val decision = if (read > 0) {
+          val next = evaluator.onChunk(buf, read, nowMs)
+          if (next != CaptureDecision.OVER_BUDGET) {
+            out.write(buf, 0, read)
           }
-          sampleCount += samples
+          next
         } else if (read < 0) {
+          Log.w(TAG, "AudioRecord.read returned error $read; falling back to mic")
+          readError = true
           break
+        } else {
+          evaluator.onTick(nowMs)
         }
-        if (!checkedEarlySilence && SystemClock.elapsedRealtime() >= earlyCheckAt) {
-          checkedEarlySilence = true
-          if (sampleCount == 0L || sqrt(sumSquares / sampleCount) < INTERNAL_SILENCE_RMS) {
-            return null
-          }
+        when (decision) {
+          CaptureDecision.FALLBACK_SILENT, CaptureDecision.OVER_BUDGET -> return null
+          CaptureDecision.COMPLETE -> break
+          CaptureDecision.CONTINUE -> Unit
         }
         if (Thread.currentThread().isInterrupted) {
           interrupted = true
@@ -574,51 +727,71 @@ class RecognizeForegroundService : Service() {
     } catch (_: Throwable) {
       interrupted = true
     } finally {
-      runCatching { record.stop() }
-      audioRecord = null
-      runCatching { record.release() }
+      synchronized(recorderLock) {
+        if (activeAudioRecord === record) {
+          activeAudioRecord = null
+          runCatching { record.stop() }
+          runCatching { record.release() }
+        }
+      }
     }
-    if (interrupted || sessionState != SessionState.LISTENING || sampleCount == 0L) return null
-    val rms = sqrt(sumSquares / sampleCount)
-    // If internal playback is silent (nothing playing or app blocks capture), fall back to mic.
-    if (rms < INTERNAL_SILENCE_RMS) return null
-    val wav = wrapPcmAsWav(out.toByteArray(), sampleRate, 1, 16)
-    return if (wav.size <= MAX_AUDIO_BYTES) RecordedClip(wav, "audio/wav") else null
-  }
-
-  private fun wrapPcmAsWav(pcm: ByteArray, sampleRate: Int, channels: Int, bitsPerSample: Int): ByteArray {
-    val byteRate = sampleRate * channels * (bitsPerSample / 8)
-    val blockAlign = channels * (bitsPerSample / 8)
-    val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
-      put("RIFF".toByteArray(Charsets.US_ASCII))
-      putInt(36 + pcm.size)
-      put("WAVE".toByteArray(Charsets.US_ASCII))
-      put("fmt ".toByteArray(Charsets.US_ASCII))
-      putInt(16)
-      putShort(1)
-      putShort(channels.toShort())
-      putInt(sampleRate)
-      putInt(byteRate)
-      putShort(blockAlign.toShort())
-      putShort(bitsPerSample.toShort())
-      put("data".toByteArray(Charsets.US_ASCII))
-      putInt(pcm.size)
-    }.array()
-    return header + pcm
-  }
-
-  private fun recordMicClip(): RecordedClip? {
-    if (sessionState != SessionState.LISTENING) return null
-    val file = File.createTempFile("recognize-", ".m4a", cacheDir)
-    val mic = startRecorder(file)
-    if (mic == null) {
-      file.delete()
+    if (readError || interrupted || sessionState != SessionState.LISTENING || workerRef.get() !== Thread.currentThread()) {
       return null
     }
-    recorder = mic
-    val deadline = SystemClock.elapsedRealtime() + RECORD_MS
+    if (evaluator.finish(SystemClock.elapsedRealtime()) != CaptureDecision.COMPLETE) return null
+    val rawPcm = out.toByteArray()
+    val trimmedLength = minOf(evaluator.activePcmByteLength.toInt(), rawPcm.size)
+    if (trimmedLength <= 0) return null
+    val wav = wrapPcmAsWav(
+      rawPcm,
+      sampleRate,
+      RecognizeAudioEngine.CHANNELS,
+      RecognizeAudioEngine.BITS_PER_SAMPLE,
+      pcmLength = trimmedLength,
+    )
+    return if (wav.size <= RecognizeAudioEngine.MAX_AUDIO_BYTES) {
+      RecordedClip(wav, "audio/wav")
+    } else {
+      null
+    }
+  }
+
+  private fun recordMicClip(recordMs: Int): RecordedClip? {
+    if (sessionState != SessionState.LISTENING || workerRef.get() !== Thread.currentThread()) return null
+    val file = runCatching { File.createTempFile("recognize-", ".m4a", cacheDir) }
+      .onFailure { err -> Log.w(TAG, "Failed to create temp mic file", err) }
+      .getOrNull() ?: return null
+    val mic = startRecorder(file, recordMs)
+    if (mic == null) {
+      runCatching { file.delete() }
+      return null
+    }
+    val abortedBeforeStart = synchronized(recorderLock) {
+      if (sessionState != SessionState.LISTENING ||
+        workerRef.get() !== Thread.currentThread() ||
+        Thread.currentThread().isInterrupted
+      ) {
+        true
+      } else {
+        activeMediaRecorder = mic
+        false
+      }
+    }
+    if (abortedBeforeStart) {
+      runCatching { mic.stop() }
+      runCatching { mic.release() }
+      runCatching { file.delete() }
+      return null
+    }
+    val levelGate = MicLevelGate()
+    val deadline = SystemClock.elapsedRealtime() + recordMs
     var interrupted = false
-    while (sessionState == SessionState.LISTENING && SystemClock.elapsedRealtime() < deadline) {
+    while (
+      sessionState == SessionState.LISTENING &&
+      workerRef.get() === Thread.currentThread() &&
+      SystemClock.elapsedRealtime() < deadline
+    ) {
+      runCatching { mic.maxAmplitude }.getOrNull()?.let { levelGate.recordAmplitude(it) }
       try {
         Thread.sleep(50)
       } catch (_: InterruptedException) {
@@ -626,29 +799,41 @@ class RecognizeForegroundService : Service() {
         break
       }
     }
+    if (!interrupted && sessionState == SessionState.LISTENING && workerRef.get() === Thread.currentThread()) {
+      runCatching { mic.maxAmplitude }.getOrNull()?.let { levelGate.recordAmplitude(it) }
+    }
     val shouldKeep = !interrupted &&
       sessionState == SessionState.LISTENING &&
-      SystemClock.elapsedRealtime() >= deadline
-    val stopped = runCatching { mic.stop() }.isSuccess
-    recorder = null
-    runCatching { mic.release() }
+      workerRef.get() === Thread.currentThread() &&
+      SystemClock.elapsedRealtime() >= deadline &&
+      !levelGate.isSilent
+    val stopped = synchronized(recorderLock) {
+      if (activeMediaRecorder === mic) {
+        activeMediaRecorder = null
+        val ok = runCatching { mic.stop() }.isSuccess
+        runCatching { mic.release() }
+        ok
+      } else {
+        false
+      }
+    }
     if (!shouldKeep || !stopped) {
-      file.delete()
+      runCatching { file.delete() }
       return null
     }
     val bytes = runCatching { file.readBytes() }.getOrNull()
-    file.delete()
-    return if (bytes != null && bytes.isNotEmpty() && bytes.size <= MAX_AUDIO_BYTES) {
+    runCatching { file.delete() }
+    return if (bytes != null && bytes.isNotEmpty() && bytes.size <= RecognizeAudioEngine.MAX_AUDIO_BYTES) {
       RecordedClip(bytes, "audio/mp4")
     } else {
       null
     }
   }
 
-  private fun startRecorder(file: File): MediaRecorder? {
+  private fun startRecorder(file: File, recordMs: Int): MediaRecorder? {
     val sources = intArrayOf(
-      MediaRecorder.AudioSource.UNPROCESSED,
       MediaRecorder.AudioSource.MIC,
+      MediaRecorder.AudioSource.UNPROCESSED,
     )
     for (source in sources) {
       val mic = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(this) else {
@@ -662,14 +847,14 @@ class RecognizeForegroundService : Service() {
         mic.setAudioSamplingRate(44100)
         mic.setAudioChannels(1)
         mic.setAudioEncodingBitRate(128_000)
-        mic.setMaxDuration(RECORD_MS + 500)
+        mic.setMaxDuration(recordMs + 500)
         mic.setOutputFile(file.absolutePath)
         mic.prepare()
         mic.start()
       }.isSuccess
       if (ok) return mic
       runCatching { mic.release() }
-      file.delete()
+      runCatching { file.delete() }
     }
     return null
   }
@@ -702,7 +887,11 @@ class RecognizeForegroundService : Service() {
       val stream = if (status in 200..299) connection.inputStream else connection.errorStream
       val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
       if (status == 429) {
-        IdentifyOutcome.Busy
+        val retryAfterHeader = parseRetryAfterSeconds(connection.getHeaderField("Retry-After"))
+        val retryAfterJson = runCatching {
+          JSONObject(text).optInt("retryAfterSec", -1)
+        }.getOrNull()?.takeIf { it > 0 }
+        IdentifyOutcome.RateLimited(retryAfterHeader ?: retryAfterJson)
       } else if (status !in 200..299) {
         IdentifyOutcome.Error
       } else {
@@ -724,11 +913,7 @@ class RecognizeForegroundService : Service() {
   }
 
   private fun handleMatch(title: String, artist: String) {
-    val key = "${title.lowercase()}\u0000${artist.lowercase()}"
-    val now = System.currentTimeMillis()
-    if (key == lastMatchKey && now - lastMatchAtMs < DUPLICATE_MATCH_WINDOW_MS) return
-    lastMatchKey = key
-    lastMatchAtMs = now
+    if (!captureRouter.shouldAcceptMatch(title, artist)) return
     lastResultLabel = "$title · $artist"
     updateSessionNotification()
     val manager = getSystemService(NotificationManager::class.java) ?: return
@@ -970,13 +1155,30 @@ class RecognizeForegroundService : Service() {
 
   private fun sessionText(listening: Boolean): String {
     if (!listening) return getString(R.string.recognize_notification_text_paused)
+    if (captureSchedule.isRateLimited(SystemClock.elapsedRealtime())) {
+      return getString(R.string.recognize_notification_text_rate_limited)
+    }
+    val effectiveSource = activeCaptureSource ?: if (mediaProjection != null) {
+      CaptureSource.INTERNAL
+    } else {
+      CaptureSource.MICROPHONE
+    }
     val last = lastResultLabel
-    if (last != null) return "Listening · Last: $last"
+    if (last != null) {
+      val sourceLabel = getString(
+        if (effectiveSource == CaptureSource.INTERNAL) {
+          R.string.recognize_source_internal
+        } else {
+          R.string.recognize_source_mic
+        },
+      )
+      return "Listening ($sourceLabel) · Last: $last"
+    }
     return getString(
-      if (mediaProjection != null) {
+      if (effectiveSource == CaptureSource.INTERNAL) {
         R.string.recognize_notification_text_listening_internal
       } else {
-        R.string.recognize_notification_text_listening
+        R.string.recognize_notification_text_listening_mic
       },
     )
   }
@@ -1051,21 +1253,37 @@ class RecognizeForegroundService : Service() {
     )
   }
 
-  private fun cleanupRecorder() {
-    val mic = recorder
-    recorder = null
-    if (mic != null) {
-      runCatching { mic.stop() }
-      runCatching { mic.release() }
+  private fun cleanupRecorder(expectedGeneration: Long? = null) {
+    synchronized(recorderLock) {
+      if (expectedGeneration != null && workerGeneration.get() != expectedGeneration) {
+        return
+      }
+      val mic = activeMediaRecorder
+      activeMediaRecorder = null
+      if (mic != null) {
+        runCatching { mic.stop() }
+        runCatching { mic.release() }
+      }
+      val record = activeAudioRecord
+      activeAudioRecord = null
+      if (record != null) {
+        runCatching { record.stop() }
+        runCatching { record.release() }
+      }
     }
-    val record = audioRecord
-    audioRecord = null
-    if (record != null) {
-      runCatching { record.stop() }
-      runCatching { record.release() }
+    if (expectedGeneration == null || workerGeneration.get() == expectedGeneration) {
+      activeConnection?.let { runCatching { it.disconnect() } }
+      activeConnection = null
     }
-    activeConnection?.let { runCatching { it.disconnect() } }
-    activeConnection = null
+  }
+
+  private fun sleepWhileListening(ms: Long, generation: Long) {
+    var remaining = ms
+    while (remaining > 0L && sessionState == SessionState.LISTENING && isCurrentWorker(generation)) {
+      val step = minOf(remaining, 100L)
+      sleepQuietly(step)
+      remaining -= step
+    }
   }
 
   private fun sleepQuietly(ms: Long) {
@@ -1099,13 +1317,8 @@ class RecognizeForegroundService : Service() {
     private const val SESSION_NOTIFICATION_ID = 4932
     private const val RESULT_NOTIFICATION_ID_BASE = 4960
     private const val ERROR_NOTIFICATION_ID = 4950
-    private const val RECORD_MS = 10_000
-    private const val EARLY_SILENCE_CHECK_MS = 2_500
-    private const val INTERNAL_SILENCE_RMS = 20.0
-    private const val MAX_AUDIO_BYTES = 5 * 1024 * 1024
     private const val EXTRA_PROJECTION_RESULT_CODE = "me.c137.grace.extra.PROJECTION_RESULT_CODE"
     private const val EXTRA_PROJECTION_DATA = "me.c137.grace.extra.PROJECTION_DATA"
-    private const val DUPLICATE_MATCH_WINDOW_MS = 5 * 60_000L
     private const val ACTION_PAUSE_REQUEST = 41
     private const val ACTION_RESUME_REQUEST = 43
     private const val ACTION_STOP_REQUEST = 42
@@ -1114,6 +1327,7 @@ class RecognizeForegroundService : Service() {
     private const val SEMANTIC_STOP = 15
     private const val SEMANTIC_STYLE_DANGER = 4
     private const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
+    private const val NULL_CLIP_BACKOFF_MS = 1_000L
 
     fun intent(context: Context, action: String): Intent =
       Intent(context, RecognizeForegroundService::class.java).setAction(action)

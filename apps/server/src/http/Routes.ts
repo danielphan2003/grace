@@ -2170,18 +2170,37 @@ const apiRoutes = Effect.gen(function* () {
     if (Option.isSome(result) && result.value.memory !== undefined) {
       yield* hub.publishMemoryRecorded(user.id, result.value.memory);
     }
-    return Option.isSome(result) ? json(result.value) : json({ error: "recognition busy" }, 429);
+    return Option.isSome(result)
+      ? json(result.value)
+      : HttpServerResponse.setHeaders(json({ error: "recognition busy", retryAfterSec: 5 }, 429), {
+          "Retry-After": "5",
+        });
   }).pipe(
     Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.mebibytes(7)),
     Effect.catchTags({
       ...memoryErrors,
-      RecognitionError: ({ status }) =>
-        Effect.succeed(
+      RecognitionError: ({ status, retryAfterSec }) => {
+        if (status === 429) {
+          const response = json(
+            {
+              error: "recognition rate limited",
+              ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+            },
+            429,
+          );
+          return Effect.succeed(
+            retryAfterSec !== undefined
+              ? HttpServerResponse.setHeaders(response, { "retry-after": String(retryAfterSec) })
+              : response,
+          );
+        }
+        return Effect.succeed(
           json(
             { error: status === 503 ? "recognition unavailable" : "invalid audio clip" },
             status,
           ),
-        ),
+        );
+      },
     }),
   );
 

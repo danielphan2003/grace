@@ -51,6 +51,7 @@ export {
   AcoustIdProvider,
   RemoteRecognitionProvider,
   type RemoteRecognitionCredentials,
+  RecognitionRateLimitedError,
   RecognitionService,
   supportsAudio,
 } from "./Recognition.ts";

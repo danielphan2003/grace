@@ -9,6 +9,7 @@ import {
   AcrCloudProvider,
   AuddProvider,
   ProviderRegistry,
+  RecognitionRateLimitedError,
   RecognitionService,
   ShazamProvider,
   supportsAudio,
@@ -331,11 +332,17 @@ const extractCompletedDownloadPeers = (payload: unknown): ReadonlySet<string> =>
   return peers;
 };
 
-const json = (response: NodeHttp.ServerResponse, body: unknown, status = 200): void => {
+const json = (
+  response: NodeHttp.ServerResponse,
+  body: unknown,
+  status = 200,
+  headers?: Readonly<Record<string, string>>,
+): void => {
   response.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
+    ...headers,
   });
   response.end(JSON.stringify(body));
 };
@@ -1585,7 +1592,16 @@ const server = NodeHttp.createServer(async (request, response) => {
       try {
         const song = await activeRecognition.identify(audio, mime);
         json(response, { song });
-      } catch {
+      } catch (error) {
+        if (error instanceof RecognitionRateLimitedError) {
+          json(
+            response,
+            { error: "recognition rate limited", retryAfterSec: error.retryAfterSec },
+            429,
+            { "retry-after": String(error.retryAfterSec) },
+          );
+          return;
+        }
         json(response, { error: "recognition unavailable" }, 503);
       }
       return;

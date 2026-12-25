@@ -1,15 +1,21 @@
+// @effect-diagnostics nodeBuiltinImport:off -- bun test creates a temporary directory for fake recognition tool scripts.
 import { expect, test } from "bun:test";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import {
   AcoustIdProvider,
   AcrCloudProvider,
   AuddProvider,
   ProviderRegistry,
+  RecognitionRateLimitedError,
   RecognitionService,
   RemoteRecognitionProvider,
   ShazamProvider,
   type MusicProvider,
 } from "./index.ts";
+import { createSongRecTool, resetShazamCooldown } from "./Recognition.ts";
 
 const clip = new Uint8Array([2, 3, 5]);
 const mime = "audio/webm";
@@ -281,4 +287,213 @@ test("RemoteRecognitionProvider forwards configured provider credentials to acqu
     },
   );
   expect(await chain(remote).identify(clip, mime)).toBeNull();
+});
+
+test("ShazamProvider enforces 429 cooldown fail-fast and falls through to next provider", async () => {
+  let nowMs = 1_000_000;
+  let shazamCalls = 0;
+  const shazam = new ShazamProvider(
+    async () => {
+      shazamCalls++;
+      throw new RecognitionRateLimitedError(60);
+    },
+    () => nowMs,
+  );
+
+  await expect(shazam.recognize(clip, mime)).rejects.toMatchObject({
+    name: "RecognitionRateLimitedError",
+    retryAfterSec: 60,
+  });
+  expect(shazamCalls).toBe(1);
+
+  nowMs += 15_000;
+  await expect(shazam.recognize(clip, mime)).rejects.toMatchObject({
+    name: "RecognitionRateLimitedError",
+    retryAfterSec: 45,
+  });
+  expect(shazamCalls).toBe(1);
+
+  // Near expiry, retryAfterSec clamps to >= 5.
+  nowMs += 43_000;
+  await expect(shazam.recognize(clip, mime)).rejects.toMatchObject({
+    name: "RecognitionRateLimitedError",
+    retryAfterSec: 5,
+  });
+  expect(shazamCalls).toBe(1);
+
+  // RecognitionService still tries subsequent providers; if they match, the match wins.
+  const serviceWithFallback = chain(
+    shazam,
+    new AuddProvider("example", async () =>
+      Response.json({
+        status: "success",
+        result: { artist: "Fallback Artist", title: "Fallback Song" },
+      }),
+    ),
+  );
+  expect(await serviceWithFallback.identify(clip, mime)).toEqual({
+    artist: "Fallback Artist",
+    title: "Fallback Song",
+    providerId: "audd",
+  });
+  expect(shazamCalls).toBe(1);
+
+  // If no provider matches and none answered cleanly, RecognitionRateLimitedError is rethrown.
+  const serviceOnlyRateLimited = chain(
+    shazam,
+    new AuddProvider("example", async () => new Response("", { status: 500 })),
+  );
+  await expect(serviceOnlyRateLimited.identify(clip, mime)).rejects.toMatchObject({
+    name: "RecognitionRateLimitedError",
+    retryAfterSec: 5,
+  });
+  expect(shazamCalls).toBe(1);
+});
+
+test("distinct ShazamProvider instances share the default 429 cooldown", async () => {
+  resetShazamCooldown();
+  try {
+    let firstCalls = 0;
+    let secondCalls = 0;
+    const first = new ShazamProvider(async () => {
+      firstCalls++;
+      throw new RecognitionRateLimitedError(60);
+    });
+    const second = new ShazamProvider(async () => {
+      secondCalls++;
+      return { track: { title: "Song", subtitle: "Artist" } };
+    });
+
+    await expect(first.recognize(clip, mime)).rejects.toMatchObject({
+      name: "RecognitionRateLimitedError",
+      retryAfterSec: 60,
+    });
+    expect(firstCalls).toBe(1);
+
+    let caught: unknown;
+    try {
+      await second.recognize(clip, mime);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(RecognitionRateLimitedError);
+    expect((caught as RecognitionRateLimitedError).retryAfterSec).toBeGreaterThanOrEqual(5);
+    expect((caught as RecognitionRateLimitedError).retryAfterSec).toBeLessThanOrEqual(60);
+    expect(secondCalls).toBe(0);
+  } finally {
+    resetShazamCooldown();
+  }
+});
+
+test("AudD, AcoustID, and ACRCloud convert HTTP 429 to RecognitionRateLimitedError", async () => {
+  const audd = new AuddProvider(
+    "token",
+    async () => new Response("", { status: 429, headers: { "retry-after": "33" } }),
+  );
+  await expect(audd.recognize(clip, mime)).rejects.toMatchObject({
+    name: "RecognitionRateLimitedError",
+    retryAfterSec: 33,
+  });
+
+  const acoustid = new AcoustIdProvider(
+    "client",
+    async () => ({ duration: 10, fingerprint: "fp" }),
+    async () => new Response("", { status: 429, headers: { "retry-after": "18" } }),
+  );
+  await expect(acoustid.recognize(clip, mime)).rejects.toMatchObject({
+    name: "RecognitionRateLimitedError",
+    retryAfterSec: 18,
+  });
+
+  const acrcloud = new AcrCloudProvider(
+    "identify.example.com",
+    "ak",
+    "as",
+    async () => new Response("", { status: 429, headers: { "retry-after": "27" } }),
+  );
+  await expect(acrcloud.recognize(clip, mime)).rejects.toMatchObject({
+    name: "RecognitionRateLimitedError",
+    retryAfterSec: 27,
+  });
+});
+
+test("ShazamProvider treats missing matches without track as null miss", async () => {
+  const shazam = new ShazamProvider(async () => ({}));
+  expect(await shazam.recognize(clip, mime)).toBeNull();
+});
+
+test("RemoteRecognitionProvider converts HTTP 429 with Retry-After header or JSON to RecognitionRateLimitedError", async () => {
+  const withHeader = new RemoteRecognitionProvider(
+    "http://acquisition:5031",
+    async () =>
+      new Response(JSON.stringify({ error: "rate limited" }), {
+        status: 429,
+        headers: { "retry-after": "42", "content-type": "application/json" },
+      }),
+  );
+  await expect(withHeader.recognize(clip, mime)).rejects.toMatchObject({
+    name: "RecognitionRateLimitedError",
+    retryAfterSec: 42,
+  });
+
+  const withJson = new RemoteRecognitionProvider("http://acquisition:5031", async () =>
+    Response.json({ error: "rate limited", retryAfterSec: 17 }, { status: 429 }),
+  );
+  await expect(withJson.recognize(clip, mime)).rejects.toMatchObject({
+    name: "RecognitionRateLimitedError",
+    retryAfterSec: 17,
+  });
+
+  const withClampedDefault = new RemoteRecognitionProvider(
+    "http://acquisition:5031",
+    async () => new Response("", { status: 429, headers: { "retry-after": "2" } }),
+  );
+  await expect(withClampedDefault.recognize(clip, mime)).rejects.toMatchObject({
+    name: "RecognitionRateLimitedError",
+    retryAfterSec: 5,
+  });
+
+  const withMissingHint = new RemoteRecognitionProvider(
+    "http://acquisition:5031",
+    async () => new Response("", { status: 429 }),
+  );
+  await expect(withMissingHint.recognize(clip, mime)).rejects.toMatchObject({
+    name: "RecognitionRateLimitedError",
+    retryAfterSec: 60,
+  });
+});
+
+test("createSongRecTool immediately kills hanging subprocess on stderr 429 without leaking stderr", async () => {
+  const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "grace-429-test-"));
+  try {
+    const fakeFfmpeg = NodePath.join(dir, "ffmpeg");
+    const fakeSongRec = NodePath.join(dir, "songrec");
+    const sentinel = NodePath.join(dir, "survived");
+    await NodeFSP.writeFile(fakeFfmpeg, "#!/bin/sh\nexit 0\n", "utf8");
+    await NodeFSP.writeFile(
+      fakeSongRec,
+      `#!/bin/sh\necho 'Error: 429 Too Many Requests secret-stderr-token' >&2\nsleep 5\ntouch '${sentinel}'\n`,
+      "utf8",
+    );
+    await NodeFSP.chmod(fakeFfmpeg, 0o755);
+    await NodeFSP.chmod(fakeSongRec, 0o755);
+
+    const tool = createSongRecTool(fakeSongRec, fakeFfmpeg);
+    expect(tool).toBeDefined();
+
+    let caught: unknown;
+    try {
+      await tool!(clip, mime);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(RecognitionRateLimitedError);
+    expect((caught as RecognitionRateLimitedError).retryAfterSec).toBe(60);
+    expect((caught as Error).message).not.toContain("secret-stderr-token");
+    expect((caught as Error).message).not.toContain("429 Too Many Requests");
+    await expect(NodeFSP.access(sentinel)).rejects.toThrow();
+  } finally {
+    await NodeFSP.rm(dir, { recursive: true, force: true });
+  }
 });

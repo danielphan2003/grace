@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalFetch:off -- Bun providers run bounded media tools and HTTPS lookups outside the Effect runtime.
+// @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalDate:off globalTimers:off -- Bun providers run bounded media tools and HTTPS lookups outside the Effect runtime.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
@@ -32,13 +32,70 @@ const formats = new Map([
 
 export const supportsAudio = (mime: string) => formats.has(mime);
 
+const FFMPEG_TIMEOUT_MS = 5_000;
+const TOOL_TIMEOUT_MS = 12_000;
+const REMOTE_TIMEOUT_MS = 22_000;
+const MAX_STDOUT_BYTES = 1024 * 1024;
+const MAX_STDERR_BYTES = 16 * 1024;
+const RATE_LIMIT_STDERR_PATTERN = /429 Too Many Requests|QuotaExceeded|rate-limited/i;
+
+const clampRetryAfterSec = (value: number): number =>
+  Number.isFinite(value) ? Math.max(5, Math.ceil(value)) : 60;
+
+export class RecognitionRateLimitedError extends Error {
+  readonly retryAfterSec: number;
+
+  constructor(retryAfterSec = 60, message = "Recognition rate limited") {
+    super(message);
+    this.name = "RecognitionRateLimitedError";
+    this.retryAfterSec = clampRetryAfterSec(retryAfterSec);
+  }
+}
+
+function parseRetryAfterHeader(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+(?:\.\d+)?$/u.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return Number.isFinite(seconds) ? seconds : undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, (dateMs - Date.now()) / 1000);
+  }
+  return undefined;
+}
+
+async function parseRetryAfterSec(response: Response, fallback = 60): Promise<number> {
+  const fromHeader = parseRetryAfterHeader(response.headers.get("retry-after"));
+  if (fromHeader !== undefined) return fromHeader;
+  const body = object(await response.json().catch(() => null));
+  if (typeof body.retryAfterSec === "number" && Number.isFinite(body.retryAfterSec)) {
+    return body.retryAfterSec;
+  }
+  return fallback;
+}
+
+export interface ShazamCooldownState {
+  untilMs: number;
+}
+
+const sharedShazamCooldown: ShazamCooldownState = { untilMs: 0 };
+
+export function resetShazamCooldown(): void {
+  sharedShazamCooldown.untilMs = 0;
+}
+
 type Tool = (clip: Uint8Array, mime: string) => Promise<unknown>;
 
 // Only decode the declared audio container, with no external protocols or playlist inputs.
 // SongRec and fpcalc get a short, seekable WAV in a private directory.
-function localTool(name: "songrec" | "fpcalc"): Tool | undefined {
-  const executable = Bun.which(name);
-  const ffmpeg = Bun.which("ffmpeg");
+function localTool(
+  name: "songrec" | "fpcalc",
+  executable = Bun.which(name) ?? undefined,
+  ffmpeg = Bun.which("ffmpeg") ?? undefined,
+): Tool | undefined {
   if (!executable || !ffmpeg) return;
   return async (clip, mime) => {
     const format = formats.get(mime);
@@ -70,6 +127,8 @@ function localTool(name: "songrec" | "fpcalc"): Tool | undefined {
           file,
         ],
         clip,
+        undefined,
+        FFMPEG_TIMEOUT_MS,
       );
       return JSON.parse(
         await run(
@@ -77,6 +136,7 @@ function localTool(name: "songrec" | "fpcalc"): Tool | undefined {
           [name === "songrec" ? "audio-file-to-recognized-song" : "-json", file],
           undefined,
           { ...process.env, HOME: dir, XDG_CONFIG_HOME: dir, XDG_CACHE_HOME: dir },
+          TOOL_TIMEOUT_MS,
         ),
       );
     } finally {
@@ -85,16 +145,88 @@ function localTool(name: "songrec" | "fpcalc"): Tool | undefined {
   };
 }
 
-function run(command: string, args: string[], input?: Uint8Array, env?: NodeJS.ProcessEnv) {
+export function createSongRecTool(executable?: string, ffmpeg?: string): Tool | undefined {
+  return localTool("songrec", executable, ffmpeg);
+}
+
+function run(
+  command: string,
+  args: string[],
+  input?: Uint8Array,
+  env?: NodeJS.ProcessEnv,
+  timeoutMs = TOOL_TIMEOUT_MS,
+) {
   return new Promise<string>((resolve, reject) => {
-    const child = NodeChildProcess.execFile(
-      command,
-      args,
-      { timeout: 12000, killSignal: "SIGKILL", maxBuffer: 1024 * 1024, ...(env ? { env } : {}) },
-      (error, stdout) => (error ? reject(new Error("Recognition tool failed")) : resolve(stdout)),
-    );
-    child.stdin?.on("error", reject);
-    child.stdin?.end(input);
+    const child = NodeChildProcess.spawn(command, args, {
+      stdio: [input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+      ...(env ? { env } : {}),
+    });
+    const stdoutChunks: Array<Buffer> = [];
+    let stdoutBytes = 0;
+    let stderrTail = "";
+    let settled = false;
+
+    const finishError = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    };
+
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finishError(new Error("Recognition tool failed"));
+    }, timeoutMs);
+
+    child.stdout?.on("data", (chunk: Uint8Array) => {
+      const buf = Buffer.from(chunk);
+      stdoutBytes += buf.byteLength;
+      if (stdoutBytes > MAX_STDOUT_BYTES) {
+        child.kill("SIGKILL");
+        finishError(new Error("Recognition tool failed"));
+        return;
+      }
+      stdoutChunks.push(buf);
+    });
+
+    child.stderr?.on("data", (chunk: Uint8Array) => {
+      const text = Buffer.from(chunk).toString("utf8");
+      if (text.length >= MAX_STDERR_BYTES) {
+        stderrTail = text.slice(-MAX_STDERR_BYTES);
+      } else {
+        stderrTail = (stderrTail + text).slice(-MAX_STDERR_BYTES);
+      }
+      if (RATE_LIMIT_STDERR_PATTERN.test(stderrTail)) {
+        child.kill("SIGKILL");
+        finishError(new RecognitionRateLimitedError(60));
+      }
+    });
+
+    child.once("error", () => {
+      finishError(new Error("Recognition tool failed"));
+    });
+
+    child.once("close", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (RATE_LIMIT_STDERR_PATTERN.test(stderrTail)) {
+        reject(new RecognitionRateLimitedError(60));
+        return;
+      }
+      if (code !== 0 || signal !== null) {
+        reject(new Error("Recognition tool failed"));
+        return;
+      }
+      resolve(Buffer.concat(stdoutChunks).toString("utf8"));
+    });
+
+    if (input !== undefined && child.stdin) {
+      child.stdin.on("error", () => {
+        // Ignore EPIPE on early child exit; close handler reports the failure.
+      });
+      child.stdin.end(input);
+    }
   });
 }
 
@@ -106,6 +238,9 @@ async function post(request: Request, url: string, body: FormData | URLSearchPar
     redirect: "error",
     signal: AbortSignal.timeout(12000),
   });
+  if (response.status === 429) {
+    throw new RecognitionRateLimitedError(await parseRetryAfterSec(response));
+  }
   if (!response.ok) throw new Error("Recognition lookup failed");
   const data = object(await response.json());
   if (data.status !== "success" && data.status !== "ok")
@@ -131,17 +266,44 @@ export class ShazamProvider extends Recognizer {
   readonly id = "shazam";
   readonly name = "Shazam";
   private readonly tool: Tool | undefined;
-  constructor(tool = localTool("songrec")) {
+  private readonly now: () => number;
+  private readonly cooldown: ShazamCooldownState;
+
+  constructor(
+    tool = localTool("songrec"),
+    now?: () => number,
+    cooldownState?: ShazamCooldownState,
+  ) {
     super();
     this.tool = tool;
+    this.now = now ?? Date.now;
+    this.cooldown = cooldownState ?? (now === undefined ? sharedShazamCooldown : { untilMs: 0 });
   }
   health() {
     return { state: this.tool ? "ready" : "disabled" };
   }
   async recognize(clip: Uint8Array, mime: string) {
     if (!this.tool) return null;
-    const data = object(await this.tool(clip, mime));
-    if (!data.track && Array.isArray(data.matches) && !data.matches.length) return null;
+    const currentMs = this.now();
+    if (currentMs < this.cooldown.untilMs) {
+      throw new RecognitionRateLimitedError(
+        Math.max(1, Math.ceil((this.cooldown.untilMs - currentMs) / 1000)),
+      );
+    }
+    let raw: unknown;
+    try {
+      raw = await this.tool(clip, mime);
+    } catch (error) {
+      if (error instanceof RecognitionRateLimitedError) {
+        this.cooldown.untilMs = Math.max(
+          this.cooldown.untilMs,
+          this.now() + error.retryAfterSec * 1000,
+        );
+      }
+      throw error;
+    }
+    const data = object(raw);
+    if (!data.track && (!Array.isArray(data.matches) || !data.matches.length)) return null;
     const track = object(data.track);
     const album = string(
       list(track.sections)
@@ -218,6 +380,9 @@ export class AcrCloudProvider extends Recognizer {
       redirect: "error",
       signal: AbortSignal.timeout(12000),
     });
+    if (response.status === 429) {
+      throw new RecognitionRateLimitedError(await parseRetryAfterSec(response));
+    }
     if (!response.ok) throw new Error("Recognition lookup failed");
     const data = object(await response.json());
     const status = object(data.status);
@@ -382,8 +547,11 @@ export class RemoteRecognitionProvider extends Recognizer {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
       redirect: "error",
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS),
     });
+    if (response.status === 429) {
+      throw new RecognitionRateLimitedError(await parseRetryAfterSec(response));
+    }
     if (!response.ok) throw new Error("Remote recognition lookup failed");
     const data = object(await response.json());
     if (data.song === null || data.song === undefined) return null;
@@ -422,17 +590,24 @@ export class RecognitionService {
   }
   async identify(clip: Uint8Array, mime: string) {
     let answered = false;
+    let rateLimited: RecognitionRateLimitedError | undefined;
     for (const provider of this.providers) {
       if (provider.health().state !== "ready") continue;
       try {
         const result = await provider.recognize(clip, mime);
         if (result) return result;
         answered = true;
-      } catch {
+      } catch (error) {
+        if (error instanceof RecognitionRateLimitedError && !rateLimited) {
+          rateLimited = error;
+        }
         // Do not surface provider payloads, tokens or tool output to callers.
       }
     }
-    if (!answered) throw new Error("Recognition unavailable");
+    if (!answered) {
+      if (rateLimited) throw rateLimited;
+      throw new Error("Recognition unavailable");
+    }
     return null;
   }
 }

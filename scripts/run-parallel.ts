@@ -17,7 +17,11 @@ interface TaskResult {
   readonly durationMs: number;
 }
 
-const spawnBuffered = (task: ParallelTask, cwd: string): Promise<TaskResult> =>
+const spawnBuffered = (
+  task: ParallelTask,
+  cwd: string,
+  activeChildren: Set<NodeChildProcess.ChildProcess>,
+): Promise<TaskResult> =>
   new Promise((resolve) => {
     const start = Date.now();
     const child = NodeChildProcess.spawn(task.command, [...task.args], {
@@ -25,6 +29,7 @@ const spawnBuffered = (task: ParallelTask, cwd: string): Promise<TaskResult> =>
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...NodeProcess.env, FORCE_COLOR: NodeProcess.stdout.isTTY ? "1" : "0" },
     });
+    activeChildren.add(child);
     const chunks: Array<Buffer> = [];
     child.stdout.on("data", (chunk: Buffer) => {
       chunks.push(chunk);
@@ -33,6 +38,7 @@ const spawnBuffered = (task: ParallelTask, cwd: string): Promise<TaskResult> =>
       chunks.push(chunk);
     });
     child.on("error", (err) => {
+      activeChildren.delete(child);
       chunks.push(Buffer.from(`${err.message}\n`, "utf8"));
       resolve({
         label: task.label,
@@ -42,6 +48,7 @@ const spawnBuffered = (task: ParallelTask, cwd: string): Promise<TaskResult> =>
       });
     });
     child.on("close", (code, signal) => {
+      activeChildren.delete(child);
       const exitCode = code ?? (signal !== null ? 1 : 0);
       resolve({
         label: task.label,
@@ -57,7 +64,28 @@ export const runParallel = async (
   cwd: string,
 ): Promise<number> => {
   if (tasks.length === 0) return 0;
-  const results = await Promise.all(tasks.map((task) => spawnBuffered(task, cwd)));
+  const activeChildren = new Set<NodeChildProcess.ChildProcess>();
+  let interrupted = false;
+  const forwardSignal = (signal: NodeJS.Signals) => {
+    interrupted = true;
+    for (const child of activeChildren) {
+      if (!child.killed) {
+        child.kill(signal);
+      }
+    }
+  };
+  const onSigint = () => forwardSignal("SIGINT");
+  const onSigterm = () => forwardSignal("SIGTERM");
+  NodeProcess.on("SIGINT", onSigint);
+  NodeProcess.on("SIGTERM", onSigterm);
+  let results: ReadonlyArray<TaskResult>;
+  try {
+    results = await Promise.all(tasks.map((task) => spawnBuffered(task, cwd, activeChildren)));
+  } finally {
+    NodeProcess.off("SIGINT", onSigint);
+    NodeProcess.off("SIGTERM", onSigterm);
+  }
+  if (interrupted) return 130;
   let failed = false;
   for (const res of results) {
     const sec = (res.durationMs / 1000).toFixed(2);

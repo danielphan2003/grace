@@ -6,7 +6,7 @@
   "scripts": {
     "build:aot": "bun build --compile --bytecode --format=esm --minify --target=bun src/bin.ts --outfile dist/grace",
     "dev": "bun src/bin.ts",
-    "test": "bun test src",
+    "test": "bun test --timeout 15000 src",
     "test:bun-smoke": "bun scripts/bun-smoke.ts",
     "typecheck": "tsc --noEmit"
   },

@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off -- standalone parallel task runner for check/test scripts.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeProcess from "node:process";
 import * as NodeURL from "node:url";
@@ -17,7 +18,60 @@ interface TaskResult {
   readonly durationMs: number;
 }
 
-export const BUN_TEST_PACKAGES: ReadonlyArray<string> = ["@grace/providers", "@grace/server"];
+export const BUN_TEST_PACKAGES: ReadonlyArray<string> = ["@grace/server", "@grace/providers"];
+
+const parsePositiveInt = (raw: string | undefined): number | undefined => {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^[1-9]\d*$/u.test(trimmed)) return undefined;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+};
+
+export const resolveConcurrency = (
+  options: {
+    readonly override?: number | undefined;
+    readonly envValue?: string | undefined;
+    readonly parallelism?: number | undefined;
+  } = {},
+): number => {
+  const { override } = options;
+  if (override !== undefined && Number.isInteger(override) && override > 0) {
+    return override;
+  }
+  const envValue =
+    "envValue" in options ? options.envValue : NodeProcess.env.GRACE_CHECK_CONCURRENCY;
+  const fromEnv = parsePositiveInt(envValue);
+  if (fromEnv !== undefined) {
+    return fromEnv;
+  }
+  const parallelism = options.parallelism ?? NodeOS.availableParallelism();
+  return Math.max(2, Math.min(4, Math.floor(parallelism / 2)));
+};
+
+export const runWithConcurrency = async <T, R>(
+  items: ReadonlyArray<T>,
+  maxConcurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+  shouldStop?: () => boolean,
+): Promise<ReadonlyArray<R>> => {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(items.length, Math.floor(maxConcurrency)));
+  const results: Array<R | undefined> = Array.from({ length: items.length });
+  let nextIndex = 0;
+
+  const runWorker = async (): Promise<void> => {
+    while (nextIndex < items.length) {
+      if (shouldStop?.()) return;
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      results[currentIndex] = await worker(items[currentIndex]!, currentIndex);
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return results.filter((result): result is R => result !== undefined);
+};
 
 export const bunTestTask = (pkg: string): ParallelTask => ({
   label: `${pkg} test`,
@@ -87,11 +141,13 @@ const spawnBuffered = (
 export const runParallel = async (
   tasks: ReadonlyArray<ParallelTask>,
   cwd: string,
+  maxConcurrency?: number,
 ): Promise<number> => {
   if (tasks.length === 0) {
     console.error("run-parallel: no tasks to run.");
     return 1;
   }
+  const concurrency = resolveConcurrency({ override: maxConcurrency });
   const activeChildren = new Set<NodeChildProcess.ChildProcess>();
   let interrupted = false;
   const forwardSignal = (signal: NodeJS.Signals) => {
@@ -108,7 +164,12 @@ export const runParallel = async (
   process.on("SIGTERM", onSigterm);
   let results: ReadonlyArray<TaskResult>;
   try {
-    results = await Promise.all(tasks.map((task) => spawnBuffered(task, cwd, activeChildren)));
+    results = await runWithConcurrency(
+      tasks,
+      concurrency,
+      (task) => spawnBuffered(task, cwd, activeChildren),
+      () => interrupted,
+    );
   } finally {
     process.off("SIGINT", onSigint);
     process.off("SIGTERM", onSigterm);
@@ -139,12 +200,12 @@ const PRESETS: Readonly<Record<string, ReadonlyArray<ParallelTask>>> = {
     ...bunTestTasks,
   ],
   check: [
-    { label: "fmt:check", command: "pnpm", args: ["fmt:check"] },
-    { label: "lint", command: "pnpm", args: ["lint"] },
-    { label: "knip", command: "pnpm", args: ["knip"] },
     { label: "typecheck", command: "pnpm", args: ["typecheck"] },
     { label: "vp test", command: "pnpm", args: ["exec", "vp", "test", "run"] },
     ...bunTestTasks,
+    { label: "knip", command: "pnpm", args: ["knip"] },
+    { label: "lint", command: "pnpm", args: ["lint"] },
+    { label: "fmt:check", command: "pnpm", args: ["fmt:check"] },
   ],
 };
 

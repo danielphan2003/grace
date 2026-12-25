@@ -44,7 +44,7 @@ export const estimateTrackBytes = (track: Track, quality: StreamQuality): number
 export const planLookaheadPrefetch = (input: PrefetchPlanInput): PrefetchPlan => {
   const quality: StreamQuality = input.network === "lan-wifi" ? "lossless" : "opus-320";
   const cellularAllowed = input.allowCellularPrefetch === true;
-  const defaultLookahead = input.network === "lan-wifi" ? 1 : cellularAllowed ? 1 : 0;
+  const defaultLookahead = input.network === "lan-wifi" || cellularAllowed ? 1 : 0;
   const lookahead = input.lookaheadCount ?? defaultLookahead;
   const prefetchBudget =
     input.maxPrefetchBytes ?? (input.network === "lan-wifi" ? 50_000_000 : 20_000_000);
@@ -76,7 +76,6 @@ export const planLookaheadPrefetch = (input: PrefetchPlanInput): PrefetchPlan =>
 
   const evictable = input.cached
     .filter((entry) => !entry.pinned && !protectedIds.has(entry.trackId))
-    .slice()
     .sort((left, right) => left.lastUsedAtMs - right.lastUsedAtMs);
 
   const evictTrackIds: Array<TrackId> = [];
@@ -88,22 +87,26 @@ export const planLookaheadPrefetch = (input: PrefetchPlanInput): PrefetchPlan =>
     if (target.estimatedBytes > input.maxCacheBytes) continue;
     if (plannedBytes + target.estimatedBytes > prefetchBudget) break;
 
+    let scanCursor = evictCursor;
+    let scanBytes = totalCachedBytes;
+    const victims: Array<CachedTrackEntry> = [];
     while (
-      totalCachedBytes + target.estimatedBytes > input.maxCacheBytes &&
-      evictCursor < evictable.length
+      scanBytes + target.estimatedBytes > input.maxCacheBytes &&
+      scanCursor < evictable.length
     ) {
-      const victim = evictable[evictCursor];
-      evictCursor += 1;
+      const victim = evictable[scanCursor];
       if (victim === undefined) break;
-      evictTrackIds.push(victim.trackId);
-      totalCachedBytes -= victim.sizeBytes;
+      scanCursor += 1;
+      victims.push(victim);
+      scanBytes -= victim.sizeBytes;
     }
+    if (scanBytes + target.estimatedBytes > input.maxCacheBytes) continue;
 
-    if (totalCachedBytes + target.estimatedBytes <= input.maxCacheBytes) {
-      targets.push(target);
-      totalCachedBytes += target.estimatedBytes;
-      plannedBytes += target.estimatedBytes;
-    }
+    for (const victim of victims) evictTrackIds.push(victim.trackId);
+    evictCursor = scanCursor;
+    totalCachedBytes = scanBytes + target.estimatedBytes;
+    targets.push(target);
+    plannedBytes += target.estimatedBytes;
   }
 
   return {

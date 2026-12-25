@@ -1,4 +1,4 @@
-import { expect, it } from "@effect/vitest";
+import { expect, it } from "vite-plus/test";
 import type { YoutubeMusicCommit, YoutubeMusicInput } from "@grace/contracts";
 import { GraceApiClient } from "./api.ts";
 import { parseSyncEventsResponse, parseWsServerMessage } from "./parsers.ts";

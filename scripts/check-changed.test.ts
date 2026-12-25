@@ -8,6 +8,7 @@ describe("scripts/check-changed", () => {
     expect(affected).toEqual([
       "@grace/client-runtime",
       "@grace/contracts",
+      "@grace/domain",
       "@grace/mobile",
       "@grace/server",
       "@grace/web",

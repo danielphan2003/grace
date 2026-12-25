@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it } from "vite-plus/test";
 
 import { buildFtsPrefixQuery, foldSearchText, nextReconnectDelayMs } from "./index.ts";
 
@@ -26,7 +26,6 @@ describe("@grace/client-runtime search and reconnect", () => {
     expect(nextReconnectDelayMs(-3)).toBe(1_000);
     expect(nextReconnectDelayMs(1)).toBe(2_000);
     expect(nextReconnectDelayMs(2)).toBe(4_000);
-    expect(nextReconnectDelayMs(0, 0)).toBe(1_000);
     expect(nextReconnectDelayMs(0, 1)).toBe(1_250);
     expect(nextReconnectDelayMs(0, 0.5)).toBe(1_125);
     expect(nextReconnectDelayMs(2, 2)).toBe(5_000);

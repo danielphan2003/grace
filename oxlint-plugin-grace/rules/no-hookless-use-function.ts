@@ -1,18 +1,10 @@
 import { defineRule, type ESTree } from "@oxlint/plugins";
 
+import { isFunctionNode, type FunctionNode } from "../utils.ts";
+
 const HOOK_NAME = /^use[A-Z]/;
 // Bare `use` is React 19's `use(promise | context)`, which is a hook call too.
 const HOOK_CALLEE = /^use([A-Z]|$)/;
-
-type FunctionNode = ESTree.Function | ESTree.ArrowFunctionExpression;
-
-function isFunctionNode(node: ESTree.Node): node is FunctionNode {
-  return (
-    node.type === "FunctionDeclaration" ||
-    node.type === "FunctionExpression" ||
-    node.type === "ArrowFunctionExpression"
-  );
-}
 
 function isHookCallee(callee: ESTree.Node): boolean {
   if (callee.type === "Identifier") return HOOK_CALLEE.test(callee.name);

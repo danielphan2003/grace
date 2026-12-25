@@ -1,6 +1,6 @@
 import type { EnvironmentCapabilities, EnvironmentFeatures } from "@grace/contracts";
 import type { GraceStorageHost } from "./host.ts";
-import { parseEnvironmentCapabilities } from "./parsers.ts";
+import { isNonEmptyString, isRecord, parseEnvironmentCapabilities } from "./parsers.ts";
 import { normalizeRelayConfig, type RelayConfig } from "./relayTransport.ts";
 
 export type { EnvironmentCapabilities, EnvironmentFeatures };
@@ -90,9 +90,6 @@ export function parseTrackRef(ref: string): { environmentId: EnvironmentId; trac
   } catch {
     throw new Error("Invalid track reference");
   }
-  if (environmentId.length === 0 || trackId.length === 0) {
-    throw new Error("Invalid track reference");
-  }
   return { environmentId, trackId };
 }
 
@@ -126,12 +123,6 @@ export function mergeEnvironmentCapabilities(
     openSubsonic,
   };
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const isNonEmptyString = (value: unknown): value is string =>
-  typeof value === "string" && value.length > 0;
 
 const isEnvironmentAuthKind = (value: unknown): value is EnvironmentAuthKind => value === "bearer";
 

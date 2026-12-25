@@ -99,7 +99,6 @@ interface WebReadableStreamLike {
 }
 
 interface WebRuntimeGlobals {
-  readonly URL?: new (input: string) => { readonly href: string };
   readonly Request?: new (input: unknown) => WebRequestLike;
   readonly Headers?: new (init?: unknown) => WebHeadersLike;
   readonly Response?: new (
@@ -123,10 +122,14 @@ interface WebRuntimeGlobals {
 
 const hasGzipDecompression = (): boolean => {
   const globals = globalThis as unknown as WebRuntimeGlobals;
+  const streamProto = (
+    globals.ReadableStream as unknown as { readonly prototype?: WebReadableStreamLike } | undefined
+  )?.prototype;
   return (
     typeof globals.DecompressionStream === "function" &&
     typeof globals.ReadableStream === "function" &&
-    typeof globals.Response === "function"
+    typeof globals.Response === "function" &&
+    typeof streamProto?.pipeThrough === "function"
   );
 };
 
@@ -146,7 +149,11 @@ async function decompressGzipBytes(
       controller.close();
     },
   });
-  const decompressedStream = source.pipeThrough!(new DecompressionStreamCtor("gzip"));
+  const pipeThrough = source.pipeThrough;
+  if (typeof pipeThrough !== "function") {
+    throw new Error("Gzip decompression unavailable");
+  }
+  const decompressedStream = pipeThrough.call(source, new DecompressionStreamCtor("gzip"));
   const buf = await new ResponseCtor(decompressedStream).arrayBuffer();
   return new Uint8Array(buf);
 }
@@ -201,10 +208,15 @@ export function buildRelayVirtualServerUrl(nodeId: string): string {
   return `https://${RELAY_VIRTUAL_HOST}/${encodeURIComponent(nodeId)}`;
 }
 
+const RELAY_VIRTUAL_URL_PATTERN = new RegExp(
+  `^https?:\\/\\/${RELAY_VIRTUAL_HOST.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\/([^/?#]+)(.*)$`,
+  "iu",
+);
+
 export function parseRelayVirtualUrl(
   url: string,
 ): { readonly nodeId: string; readonly path: string } | null {
-  const match = /^https?:\/\/grace-relay\.local\/([^/?#]+)(.*)$/iu.exec(url.trim());
+  const match = RELAY_VIRTUAL_URL_PATTERN.exec(url.trim());
   if (!match) return null;
   let nodeId: string;
   try {
@@ -313,11 +325,90 @@ async function readGraceResponseBytes(res: GraceHttpResponse): Promise<Uint8Arra
   if (typeof res.arrayBuffer === "function") {
     return new Uint8Array(await res.arrayBuffer());
   }
-  const withBytes = res as { readonly bytes?: () => Promise<Uint8Array> };
-  if (typeof withBytes.bytes === "function") {
-    return withBytes.bytes();
-  }
   return utf8Encode(await res.text());
+}
+
+interface RelayTunnelResponseLike {
+  readonly ok: boolean;
+  readonly status: number;
+  text: () => Promise<string>;
+}
+
+type RelayDerivedKeys = ReturnType<typeof deriveRelayKeys>;
+
+async function sendRelayEnvelope<TRes extends RelayTunnelResponseLike>(
+  callFetch: (
+    url: string,
+    init: {
+      readonly method: string;
+      readonly headers: Record<string, string>;
+      readonly body: Uint8Array<ArrayBuffer>;
+      readonly signal?: unknown;
+    },
+  ) => Promise<TRes>,
+  tunnelUrl: string,
+  keys: RelayDerivedKeys,
+  envelope: RelayHttpRequestEnvelope,
+  options: RelayTransportOptions | undefined,
+  signal: unknown,
+): Promise<TRes> {
+  const reqFrame = await encryptRelayFrameAsync(
+    keys.encKey,
+    utf8Encode(JSON.stringify(envelope)),
+    "req",
+    undefined,
+    options?.randomBytes,
+  );
+  const relayRes = await callFetch(tunnelUrl, {
+    method: "POST",
+    headers: {
+      "content-type": "application/octet-stream",
+      [RELAY_HEADER_CLIENT_AUTH]: keys.clientAuthProof,
+    },
+    body: reqFrame,
+    ...(signal !== undefined ? { signal } : {}),
+  });
+  if (!relayRes.ok) {
+    const errBody = await relayRes.text().catch(() => "");
+    throw new Error(`Relay tunnel error (${relayRes.status})${errBody ? `: ${errBody}` : ""}`);
+  }
+  return relayRes;
+}
+
+interface DecodedRelayResponse {
+  readonly head: RelayHttpResponseHead;
+  readonly bodyChunks: ReadonlyArray<Uint8Array>;
+  readonly totalBodyLen: number;
+}
+
+async function decodeCompleteRelayResponse(
+  encKey: RelayDerivedKeys["encKey"],
+  frames: ReadonlyArray<Uint8Array>,
+): Promise<DecodedRelayResponse> {
+  if (frames.length < 2) {
+    throw new Error("Relay stream truncated before EOF");
+  }
+  const head = parseResponseHead(await decryptRelayFrameAsync(encKey, frames[0]!, "res-head"));
+  const bodyChunks: Array<Uint8Array> = [];
+  let totalBodyLen = 0;
+  let eofSeen = false;
+  for (let i = 1; i < frames.length; i += 1) {
+    const seq = i - 1;
+    const chunk = await decryptRelayFrameAsync(encKey, frames[i]!, `res-chunk:${seq}`);
+    if (chunk.length === 0) {
+      if (i !== frames.length - 1) {
+        throw new Error("Unexpected frame after relay EOF");
+      }
+      eofSeen = true;
+      break;
+    }
+    bodyChunks.push(chunk);
+    totalBodyLen += chunk.length;
+  }
+  if (!eofSeen) {
+    throw new Error("Relay stream truncated before EOF");
+  }
+  return { head, bodyChunks, totalBodyLen };
 }
 
 export function createRelayGraceFetch(
@@ -345,60 +436,26 @@ export function createRelayGraceFetch(
       ...(bodyBase64 !== undefined ? { bodyBase64 } : {}),
       ...(hasGzipDecompression() ? { acceptTunnelEncoding: "gzip" as const } : {}),
     };
-    const reqFrame = await encryptRelayFrameAsync(
-      keys.encKey,
-      utf8Encode(JSON.stringify(envelope)),
-      "req",
-      undefined,
-      options?.randomBytes,
+    const relayRes = await sendRelayEnvelope(
+      (url, reqInit) => baseFetch(url, reqInit as unknown as GraceHttpRequestInit),
+      tunnelUrl,
+      keys,
+      envelope,
+      options,
+      init?.signal,
     );
-
-    const relayRes = await baseFetch(tunnelUrl, {
-      method: "POST",
-      headers: {
-        "content-type": "application/octet-stream",
-        [RELAY_HEADER_CLIENT_AUTH]: keys.clientAuthProof,
-      },
-      body: reqFrame,
-      ...(init?.signal !== undefined ? { signal: init.signal } : {}),
-    });
-
-    if (!relayRes.ok) {
-      const errBody = await relayRes.text().catch(() => "");
-      throw new Error(`Relay tunnel error (${relayRes.status})${errBody ? `: ${errBody}` : ""}`);
-    }
 
     const rawBytes = await readGraceResponseBytes(relayRes);
     const decoder = createLengthPrefixedDecoder();
     const frames = decoder.push(rawBytes);
-    if (decoder.pendingBytes > 0 || frames.length < 2) {
+    if (decoder.pendingBytes > 0) {
       throw new Error("Relay stream truncated before EOF");
     }
 
-    const head = parseResponseHead(
-      await decryptRelayFrameAsync(keys.encKey, frames[0]!, "res-head"),
+    const { head, bodyChunks, totalBodyLen } = await decodeCompleteRelayResponse(
+      keys.encKey,
+      frames,
     );
-    const bodyChunks: Array<Uint8Array> = [];
-    let totalBodyLen = 0;
-    let eofSeen = false;
-
-    for (let i = 1; i < frames.length; i += 1) {
-      const seq = i - 1;
-      const chunk = await decryptRelayFrameAsync(keys.encKey, frames[i]!, `res-chunk:${seq}`);
-      if (chunk.length === 0) {
-        if (i !== frames.length - 1) {
-          throw new Error("Unexpected frame after relay EOF");
-        }
-        eofSeen = true;
-        break;
-      }
-      bodyChunks.push(chunk);
-      totalBodyLen += chunk.length;
-    }
-
-    if (!eofSeen) {
-      throw new Error("Relay stream truncated before EOF");
-    }
 
     const rawBodyBytes = concatChunks(bodyChunks, totalBodyLen);
     const bodyBytes =
@@ -547,14 +604,6 @@ export function createRelayWebFetch<
       ...(bodyBase64 !== undefined ? { bodyBase64 } : {}),
       ...(hasGzipDecompression() ? { acceptTunnelEncoding: "gzip" as const } : {}),
     };
-    const reqFrame = await encryptRelayFrameAsync(
-      keys.encKey,
-      utf8Encode(JSON.stringify(envelope)),
-      "req",
-      undefined,
-      options?.randomBytes,
-    );
-
     const callBaseFetch = baseFetch as unknown as (
       url: string,
       reqInit: {
@@ -564,21 +613,14 @@ export function createRelayWebFetch<
         readonly signal?: unknown;
       },
     ) => Promise<WebResponseLike>;
-
-    const relayRes = await callBaseFetch(tunnelUrl, {
-      method: "POST",
-      headers: {
-        "content-type": "application/octet-stream",
-        [RELAY_HEADER_CLIENT_AUTH]: keys.clientAuthProof,
-      },
-      body: reqFrame,
-      ...(init?.signal !== undefined ? { signal: init.signal } : {}),
-    });
-
-    if (!relayRes.ok) {
-      const errBody = await relayRes.text().catch(() => "");
-      throw new Error(`Relay tunnel error (${relayRes.status})${errBody ? `: ${errBody}` : ""}`);
-    }
+    const relayRes = await sendRelayEnvelope(
+      callBaseFetch,
+      tunnelUrl,
+      keys,
+      envelope,
+      options,
+      init?.signal,
+    );
 
     const decoder = createLengthPrefixedDecoder();
     const pendingFrames: Array<Uint8Array<ArrayBuffer>> = [];
@@ -589,36 +631,22 @@ export function createRelayWebFetch<
     if (!relayRes.body) {
       const raw = new Uint8Array(await relayRes.arrayBuffer());
       const frames = decoder.push(raw);
-      if (decoder.pendingBytes > 0 || frames.length < 2) {
+      if (decoder.pendingBytes > 0) {
         throw new Error("Relay stream truncated before EOF");
       }
-      head = parseResponseHead(await decryptRelayFrameAsync(keys.encKey, frames[0]!, "res-head"));
-      for (let i = 1; i < frames.length; i += 1) {
-        pendingFrames.push(frames[i]!);
+      const complete = await decodeCompleteRelayResponse(keys.encKey, frames);
+      if (NULL_BODY_STATUSES.has(complete.head.status)) {
+        return new WebResponseCtor(null, {
+          status: complete.head.status,
+          headers: complete.head.headers,
+        });
       }
-      const chunks: Array<Uint8Array> = [];
-      let totalLen = 0;
-      for (const frame of pendingFrames) {
-        const plain = await decryptRelayFrameAsync(keys.encKey, frame, `res-chunk:${seq}`);
-        seq += 1;
-        if (plain.length === 0) {
-          eofSeen = true;
-          break;
-        }
-        chunks.push(plain);
-        totalLen += plain.length;
-      }
-      if (!eofSeen || seq !== pendingFrames.length) {
-        throw new Error("Relay stream truncated before EOF");
-      }
-      if (NULL_BODY_STATUSES.has(head.status)) {
-        return new WebResponseCtor(null, { status: head.status, headers: head.headers });
-      }
-      const rawBody = concatChunks(chunks, totalLen);
-      const body = head.tunnelEncoding === "gzip" ? await decompressGzipBytes(rawBody) : rawBody;
+      const rawBody = concatChunks(complete.bodyChunks, complete.totalBodyLen);
+      const body =
+        complete.head.tunnelEncoding === "gzip" ? await decompressGzipBytes(rawBody) : rawBody;
       return new WebResponseCtor(body, {
-        status: head.status,
-        headers: head.headers,
+        status: complete.head.status,
+        headers: complete.head.headers,
       });
     }
 
@@ -643,9 +671,6 @@ export function createRelayWebFetch<
       enqueue?: (chunk: Uint8Array<ArrayBuffer>) => void,
     ): Promise<boolean> => {
       while (pendingFrames.length > 0) {
-        if (eofSeen) {
-          throw new Error("Unexpected frame after relay EOF");
-        }
         const frame = pendingFrames.shift()!;
         const plain = await decryptRelayFrameAsync(keys.encKey, frame, `res-chunk:${seq}`);
         seq += 1;
@@ -703,11 +728,7 @@ export function createRelayWebFetch<
             }
             const next = await reader.read();
             if (next.done) {
-              if (!eofSeen || decoder.pendingBytes > 0) {
-                throw new Error("Relay stream truncated before EOF");
-              }
-              controller.close();
-              return;
+              throw new Error("Relay stream truncated before EOF");
             }
             const frames = decoder.push(next.value);
             for (const frame of frames) {
@@ -802,6 +823,7 @@ export function createRelayWebSocket(
 
   baseWs.addEventListener("message", (event) => {
     if (closed) return;
+    let decoded: string;
     try {
       let frameBytes: Uint8Array;
       if (event.data instanceof Uint8Array) {
@@ -814,14 +836,15 @@ export function createRelayWebSocket(
         throw new Error("Unsupported relay WebSocket message payload");
       }
       const plaintext = decryptRelayFrame(keys.encKey, frameBytes, "ws-n2c");
-      const decoded = utf8Decode(plaintext);
-      for (const listener of messageListeners) {
-        listener({ data: decoded });
-      }
+      decoded = utf8Decode(plaintext);
     } catch {
       for (const listener of errorListeners) {
         listener({});
       }
+      return;
+    }
+    for (const listener of messageListeners) {
+      listener({ data: decoded });
     }
   });
 

@@ -1,5 +1,5 @@
-import { describe, expect, it } from "@effect/vitest";
-import { MemoryId, TrackId, UserId, type MusicMemory, type Track } from "@grace/contracts";
+import { describe, expect, it } from "vite-plus/test";
+import { MemoryId, TrackId, UserId, type MusicMemory } from "@grace/contracts";
 import {
   defaultRemoteCapabilities,
   encodeTrackRef,
@@ -12,21 +12,7 @@ import {
   selectEnvironmentForCapability,
   type EnvironmentSummary,
 } from "./index.ts";
-
-const FIXED_TS_MS = 1_796_880_000_000;
-
-const makeTrack = (id: string, overrides?: Partial<Track>): Track => ({
-  id: TrackId.make(id),
-  title: overrides?.title ?? `Song ${id}`,
-  artist: overrides?.artist ?? "Artist",
-  album: overrides?.album ?? "Album",
-  durationMs: overrides?.durationMs ?? 200_000,
-  codec: overrides?.codec ?? "flac",
-  sizeBytes: overrides?.sizeBytes ?? 25_000_000,
-  hasLyrics: overrides?.hasLyrics ?? true,
-  updatedAtMs: overrides?.updatedAtMs ?? FIXED_TS_MS,
-  ...(overrides?.coverHash ? { coverHash: overrides.coverHash } : {}),
-});
+import { FIXED_TS_MS, makeTrack } from "./test-utils.ts";
 
 const makeMemory = (id: string, trackId?: string): MusicMemory => ({
   id: MemoryId.make(id),

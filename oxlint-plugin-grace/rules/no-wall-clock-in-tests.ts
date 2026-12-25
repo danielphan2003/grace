@@ -1,9 +1,14 @@
 import { defineRule, type ESTree } from "@oxlint/plugins";
 import * as Option from "effect/Option";
 
-import { getPropertyName, isIdentifier, unwrapExpression } from "../utils.ts";
+import {
+  getPropertyName,
+  isIdentifier,
+  isStringLiteral,
+  TEST_FILE_PATTERN,
+  unwrapExpression,
+} from "../utils.ts";
 
-const TEST_FILE_PATTERN = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 const WALL_CLOCK_CALLS = new Set([
   "Date.now",
   "performance.now",
@@ -22,12 +27,6 @@ const MOCK_METHODS = new Set([
 
 const MESSAGE =
   "Wall-clock reading in a test; elapsed-time assertions pass or fail with runner load. Use TestClock/`Clock` under `it.effect`, `vi.setSystemTime`, or a fixed epoch. Benchmarks live behind an env gate.";
-
-const isStringLiteral = (node: unknown) =>
-  Option.exists(
-    unwrapExpression(node),
-    (expression) => expression.type === "Literal" && typeof expression.value === "string",
-  );
 
 const memberPath = (node: unknown): Option.Option<ReadonlyArray<string>> => {
   const expression = unwrapExpression(node);

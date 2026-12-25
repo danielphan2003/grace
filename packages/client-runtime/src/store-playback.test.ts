@@ -1,0 +1,711 @@
+import type { Track, TrackId } from "@grace/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
+import type { GraceAudioHost, GraceAudioTrackRef } from "./host.ts";
+import { GraceClientStore } from "./store.ts";
+import { makeStorage } from "./test-utils.ts";
+import {
+  jsonResponse,
+  makeAudioSnapshot,
+  makeStatsResponse,
+  makeSyncResponse,
+  makeFakeAudio,
+  sampleTrack,
+} from "./store-test-helpers.ts";
+
+describe("GraceClientStore playback", () => {
+  it("ignores stale audio ticks from the previous track during an async queue switch", () => {
+    const storage = makeStorage();
+    const fakeAudio = makeFakeAudio();
+    const audio: GraceAudioHost = {
+      ...fakeAudio.host,
+      setQueue: () => {
+        // Native audio queue transitions happen asynchronously on Android's MediaController thread.
+      },
+    };
+    const trackB: Track = {
+      ...sampleTrack,
+      id: "trk_2" as TrackId,
+      title: "Love Options",
+      artist: "BESTie",
+    };
+    const store = new GraceClientStore({
+      storage,
+      audio,
+      fetch: async () => jsonResponse({}),
+    });
+
+    store.playQueue([sampleTrack, trackB], 0, "Favorites", true);
+    fakeAudio.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        positionMs: 12_000,
+        durationMs: sampleTrack.durationMs,
+        currentIndex: 0,
+        activeTrackId: sampleTrack.id,
+      }),
+    );
+    expect(store.getSnapshot().currentTrack?.id).toBe(sampleTrack.id);
+
+    // User switches to trackB while a stale tick for sampleTrack arrives from the native thread.
+    store.jumpToQueueIndex(1);
+    fakeAudio.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        positionMs: 12_500,
+        durationMs: sampleTrack.durationMs,
+        currentIndex: 0,
+        activeTrackId: sampleTrack.id,
+      }),
+    );
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackB.id);
+    expect(store.getSnapshot().queueIndex).toBe(1);
+
+    // Once native confirms trackB, normal audio state updates flow through.
+    fakeAudio.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        positionMs: 300,
+        durationMs: trackB.durationMs,
+        currentIndex: 1,
+        activeTrackId: trackB.id,
+      }),
+    );
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackB.id);
+    expect(store.getSnapshot().audio.positionMs).toBe(300);
+    store.dispose();
+  });
+
+  it("streams 128k Opus on metered cellular unless cellularLossless is enabled, always pins lossless, and prewarms next track", async () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const prewarmedUrls: Array<string> = [];
+    const prewarmRequests: Array<string> = [];
+    const pinnedRefs: Array<GraceAudioTrackRef> = [];
+    const pinnedIds = new Set<string>();
+    let metered = true;
+
+    const trackB: Track = { ...sampleTrack, id: "trk_2" as TrackId, title: "Houdini" };
+    const audioWithPrewarm: GraceAudioHost = {
+      ...audio.host,
+      prewarmUrl: (url) => {
+        prewarmedUrls.push(url);
+      },
+    };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: audioWithPrewarm,
+      isNetworkMetered: () => metered,
+      offline: {
+        isTrackPinned: (id) => pinnedIds.has(id),
+        getLocalAudioUri: (id) => (pinnedIds.has(id) ? `file:///offline/${id}.audio` : null),
+        pinTrack: async (ref) => {
+          pinnedRefs.push(ref);
+          pinnedIds.add(ref.id);
+        },
+        unpinTrack: async (id) => {
+          pinnedIds.delete(id);
+        },
+        listPinnedTrackIds: () => [...pinnedIds],
+      },
+      fetch: async (url) => {
+        if (url.includes("/prewarm")) {
+          prewarmRequests.push(url);
+          return jsonResponse({ ok: true });
+        }
+        return jsonResponse({
+          trackIds: [],
+          entries: [],
+          upsertedTracks: [],
+          removedTrackIds: [],
+          fromCursor: 0,
+          cursor: 0,
+          hasMore: false,
+        });
+      },
+    });
+
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_test" });
+    store.playQueue([sampleTrack, trackB], 0, "Library", true);
+
+    expect(audio.getQueue()[0]?.streamUrl).toBe(
+      "https://grace.c-137.me/api/tracks/trk_1/stream?format=opus&bitrate=128",
+    );
+    expect(store.isTrackStreamingOpus(sampleTrack)).toBe(true);
+    expect(prewarmRequests).toContain(
+      "https://grace.c-137.me/api/tracks/trk_2/prewarm?format=opus&bitrate=128",
+    );
+    expect(prewarmedUrls).toContain(
+      "https://grace.c-137.me/api/tracks/trk_2/stream?format=opus&bitrate=128",
+    );
+
+    // Offline pin ALWAYS downloads lossless even while metered and cellularLossless is false.
+    await store.togglePinTrack(sampleTrack);
+    expect(pinnedRefs[0]?.streamUrl).toBe("https://grace.c-137.me/api/tracks/trk_1/stream");
+    expect(store.isTrackStreamingOpus(sampleTrack)).toBe(false);
+
+    // Enabling cellularLossless switches unpinned upcoming tracks to lossless and re-prewarms lossless.
+    store.setCellularLossless(true);
+    expect(store.getSnapshot().cellularLossless).toBe(true);
+    expect(store.isTrackStreamingOpus(trackB)).toBe(false);
+    expect(audio.getQueue()[1]?.streamUrl).toBe("https://grace.c-137.me/api/tracks/trk_2/stream");
+    expect(prewarmedUrls).toContain("https://grace.c-137.me/api/tracks/trk_2/stream");
+
+    store.dispose();
+  });
+
+  it("reattaches to live native playback without calling setQueue, prewarms adjacent tracks, and uses seekToIndex", async () => {
+    const storage = makeStorage();
+    const trackA: Track = { ...sampleTrack, id: "trk_a" as TrackId, title: "Alpha" };
+    const trackB: Track = { ...sampleTrack, id: "trk_b" as TrackId, title: "Beta" };
+    const trackC: Track = { ...sampleTrack, id: "trk_c" as TrackId, title: "Gamma" };
+
+    storage.setItem(
+      "grace.connection.v1",
+      JSON.stringify({ serverUrl: "https://grace.c-137.me", token: "tok_live" }),
+    );
+    storage.setItem("grace.catalog.v1", JSON.stringify([trackA, trackB, trackC]));
+    // Persisted queue was at index 0, while background service advanced to trk_b (index 1).
+    storage.setItem(
+      "grace.playback.v1",
+      JSON.stringify({
+        queueIds: [trackA.id, trackB.id, trackC.id],
+        queueIndex: 0,
+        queueSourceLabel: "Favorites",
+        shuffle: false,
+        repeatMode: "off",
+        lyricsOffsetMs: 0,
+      }),
+    );
+
+    const setQueueCalls: Array<unknown> = [];
+    const seekToIndexCalls: Array<{ index: number; pos: number; autoPlay: boolean }> = [];
+    const prewarmedUrls: Array<string> = [];
+    const fakeAudio = makeFakeAudio();
+    const liveAudio: GraceAudioHost = {
+      ...fakeAudio.host,
+      setQueue: (...args) => {
+        setQueueCalls.push(args);
+        fakeAudio.host.setQueue(...args);
+      },
+      seekToIndex: (index, pos, autoPlay) => {
+        seekToIndexCalls.push({ index, pos, autoPlay });
+      },
+      prewarmUrl: (url) => {
+        prewarmedUrls.push(url);
+      },
+      getSnapshot: () =>
+        makeAudioSnapshot({
+          isPlaying: true,
+          positionMs: 42_000,
+          durationMs: trackB.durationMs,
+          currentIndex: 1,
+          activeTrackId: trackB.id,
+        }),
+    };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: liveAudio,
+      fetch: async () => jsonResponse({}, 404),
+    });
+
+    // Must reattach to live track B without calling setQueue (which would pause/reset playback).
+    expect(setQueueCalls).toHaveLength(0);
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackB.id);
+    expect(store.getSnapshot().queueIndex).toBe(1);
+    expect(store.getSnapshot().audio.isPlaying).toBe(true);
+    // Both next (trk_c) and previous (trk_a) must be prewarmed.
+    expect(prewarmedUrls).toContain("https://grace.c-137.me/api/tracks/trk_c/stream");
+    expect(prewarmedUrls).toContain("https://grace.c-137.me/api/tracks/trk_a/stream");
+
+    // Jumping to previous track uses fast seekToIndex instead of re-marshaling full setQueue.
+    store.jumpToQueueIndex(0);
+    expect(setQueueCalls).toHaveLength(0);
+    expect(seekToIndexCalls).toEqual([{ index: 0, pos: 0, autoPlay: true }]);
+    store.dispose();
+  });
+
+  it("reattaches live On Demand queues via getLiveQueue and preserves paused session on stale remote revision", async () => {
+    const storage = makeStorage();
+    const trackA: Track = { ...sampleTrack, id: "trk_a" as TrackId, title: "Alpha" };
+
+    storage.setItem(
+      "grace.connection.v1",
+      JSON.stringify({ serverUrl: "https://grace.c-137.me", token: "tok_live" }),
+    );
+    storage.setItem("grace.catalog.v1", JSON.stringify([trackA]));
+    storage.setItem(
+      "grace.playback.v1",
+      JSON.stringify({
+        queueIds: [trackA.id],
+        queueIndex: 0,
+        queueSourceLabel: "On Demand",
+        shuffle: false,
+        repeatMode: "all",
+        lyricsOffsetMs: 0,
+        queueRevision: 12,
+        queueMembershipRevision: 12,
+      }),
+    );
+
+    const setQueueCalls: Array<unknown> = [];
+    const seekToIndexCalls: Array<{ index: number; pos: number; autoPlay: boolean }> = [];
+    const fakeAudio = makeFakeAudio();
+    const liveAudio: GraceAudioHost = {
+      ...fakeAudio.host,
+      setQueue: (...args) => {
+        setQueueCalls.push(args);
+        fakeAudio.host.setQueue(...args);
+      },
+      seekToIndex: (index, pos, autoPlay) => {
+        seekToIndexCalls.push({ index, pos, autoPlay });
+      },
+      getSnapshot: () =>
+        makeAudioSnapshot({
+          positionMs: 1_500,
+          durationMs: 200_000,
+          currentIndex: 0,
+          activeTrackId: "od_live_1",
+        }),
+      getLiveQueue: () => [
+        {
+          id: "od_live_1",
+          title: "Neon Sky",
+          artist: "Vesper",
+          album: "Single",
+          durationMs: 200_000,
+          streamUrl: "https://grace.c-137.me/api/discovery/youtube/vidLive99/stream",
+          coverUrl: "https://grace.c-137.me/api/discovery/cover?url=abc",
+          authHeader: "Bearer tok_live",
+          replayGainDb: null,
+          replayGainPeak: null,
+          isFavorite: false,
+        },
+        {
+          id: trackA.id,
+          title: trackA.title,
+          artist: trackA.artist,
+          album: trackA.album,
+          durationMs: trackA.durationMs,
+          streamUrl: "https://grace.c-137.me/api/tracks/trk_a/stream",
+          coverUrl: null,
+          authHeader: "Bearer tok_live",
+          replayGainDb: null,
+          replayGainPeak: null,
+          isFavorite: false,
+        },
+      ],
+    };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: liveAudio,
+      fetch: async (url) => {
+        if (url.includes("/api/sync?")) {
+          return makeSyncResponse([trackA]);
+        }
+        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+        if (url.includes("/api/stats")) {
+          return makeStatsResponse();
+        }
+        if (url.includes("/api/queue")) {
+          return jsonResponse({
+            userId: "usr_1",
+            trackIds: [trackA.id],
+            currentIndex: 0,
+            positionMs: 500,
+            isPlaying: false,
+            revision: 12,
+            membershipRevision: 12,
+            updatedAtMs: 1,
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    // Live queue including od_live_1 must be recovered intact without setQueue.
+    expect(store.getSnapshot().currentTrack?.id).toBe("od_live_1");
+    expect(store.getSnapshot().queue).toHaveLength(2);
+    expect(store.getSnapshot().onDemand["od_live_1"]?.youtubeVideoId).toBe("vidLive99");
+
+    // Syncing with an unchanged remote revision (12 <= 12) must not clobber paused live playback.
+    await store.syncAll();
+    expect(setQueueCalls).toHaveLength(0);
+    expect(store.getSnapshot().currentTrack?.id).toBe("od_live_1");
+
+    // Repeat-all previous at index 0 wraps to last track via seekToIndex without setQueue.
+    store.previous();
+    expect(seekToIndexCalls).toEqual([{ index: 1, pos: 0, autoPlay: true }]);
+    expect(setQueueCalls).toHaveLength(0);
+
+    // Repeat-all next at last track wraps to index 0 via seekToIndex without setQueue.
+    store.next();
+    expect(seekToIndexCalls).toEqual([
+      { index: 1, pos: 0, autoPlay: true },
+      { index: 0, pos: 0, autoPlay: true },
+    ]);
+    expect(setQueueCalls).toHaveLength(0);
+    store.dispose();
+  });
+
+  it("next() ignores stale ticks from the previous track while accepting an immediate auto-skip forward", () => {
+    const storage = makeStorage();
+    const fake = makeFakeAudio();
+    const audio: GraceAudioHost = {
+      ...fake.host,
+      // Native next() transitions report asynchronously; the test drives those ticks manually.
+      next: () => {},
+    };
+
+    const trackA: Track = { ...sampleTrack, id: "trk_a" as TrackId, title: "A" };
+    const trackB: Track = { ...sampleTrack, id: "trk_b" as TrackId, title: "B" };
+    const trackC: Track = { ...sampleTrack, id: "trk_c" as TrackId, title: "C" };
+
+    const store = new GraceClientStore({
+      storage,
+      audio,
+      fetch: async () => jsonResponse({}, 404),
+    });
+
+    store.playQueue([trackA, trackB, trackC], 0, "Favorites", true);
+    fake.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        positionMs: 2_000,
+        durationMs: trackA.durationMs,
+        currentIndex: 0,
+        activeTrackId: trackA.id,
+      }),
+    );
+
+    store.next();
+    // Stale tick from trackA is suppressed while transitioning to trackB.
+    fake.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        positionMs: 2_100,
+        durationMs: trackA.durationMs,
+        currentIndex: 0,
+        activeTrackId: trackA.id,
+      }),
+    );
+    expect(store.getSnapshot().audio.activeTrackId).toBe(trackB.id);
+
+    // If native auto-skips straight past broken trackB to trackC, accept trackC immediately.
+    fake.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        durationMs: trackC.durationMs,
+        currentIndex: 2,
+        activeTrackId: trackC.id,
+      }),
+    );
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackC.id);
+    expect(store.getSnapshot().queueIndex).toBe(2);
+    expect(store.getSnapshot().audio.isPlaying).toBe(true);
+    store.dispose();
+  });
+
+  it("populates and persists favorite timestamps on sync and toggleFavorite, and applies tiered shuffle", async () => {
+    vi.useFakeTimers();
+    const nowMs = Date.UTC(2026, 6, 15, 12, 0, 0);
+    const msPerDay = 86_400_000;
+    const msPerWeek = 7 * msPerDay;
+    vi.setSystemTime(nowMs);
+
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const favRecentTrack: Track = {
+      ...sampleTrack,
+      id: "trk_fav_recent" as TrackId,
+      title: "Recent Favorite",
+      updatedAtMs: nowMs - 10 * msPerWeek,
+    };
+    const favOlderTrack: Track = {
+      ...sampleTrack,
+      id: "trk_fav_older" as TrackId,
+      title: "Older Favorite",
+      updatedAtMs: nowMs - 10 * msPerWeek,
+    };
+    const libTrack: Track = {
+      ...sampleTrack,
+      id: "trk_lib" as TrackId,
+      title: "Library Track",
+      updatedAtMs: nowMs - 10 * msPerWeek,
+    };
+    const toggledTrack: Track = {
+      ...sampleTrack,
+      id: "trk_toggled" as TrackId,
+      title: "Toggled Favorite",
+      updatedAtMs: nowMs - 10 * msPerWeek,
+    };
+
+    const serverFavorites: Record<string, number> = {
+      [favRecentTrack.id]: nowMs - 2 * msPerDay,
+      [favOlderTrack.id]: nowMs - 3 * msPerWeek,
+    };
+
+    try {
+      const store = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        fetch: async (url, init) => {
+          if (url.includes("/api/sync?")) {
+            return makeSyncResponse([libTrack, favOlderTrack, favRecentTrack, toggledTrack]);
+          }
+          if (url.includes("/api/favorites")) {
+            return jsonResponse({
+              trackIds: Object.keys(serverFavorites),
+              favoritedAtMs: serverFavorites,
+            });
+          }
+          if (url.includes("/favorite")) {
+            const trackId = url.split("/api/tracks/")[1]?.split("/")[0] ?? "";
+            if (init?.method === "PUT") {
+              serverFavorites[trackId] = nowMs;
+            } else if (init?.method === "DELETE") {
+              delete serverFavorites[trackId];
+            }
+            return jsonResponse({
+              trackIds: Object.keys(serverFavorites),
+              favoritedAtMs: serverFavorites,
+            });
+          }
+          if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+          if (url.includes("/api/stats")) {
+            return makeStatsResponse({ trackCount: 4 });
+          }
+          return jsonResponse({});
+        },
+      });
+
+      store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_shuffle" });
+      await vi.advanceTimersByTimeAsync(10);
+
+      // syncAll() populates favoriteAddedAtMs and persists it.
+      expect(store.getSnapshot().favoriteAddedAtMs.get(favRecentTrack.id)).toBe(
+        nowMs - 2 * msPerDay,
+      );
+      expect(store.getSnapshot().favoriteAddedAtMs.get(favOlderTrack.id)).toBe(
+        nowMs - 3 * msPerWeek,
+      );
+      expect(JSON.parse(storage.getItem("grace.favoriteTimestamps.v1") ?? "{}")).toEqual({
+        [favRecentTrack.id]: nowMs - 2 * msPerDay,
+        [favOlderTrack.id]: nowMs - 3 * msPerWeek,
+      });
+
+      // toggleFavorite() updates favoriteAddedAtMs immediately and persists it.
+      vi.setSystemTime(nowMs + 5_000);
+      await store.toggleFavorite(toggledTrack.id);
+      expect(store.getSnapshot().favoriteIds.has(toggledTrack.id)).toBe(true);
+      expect(store.getSnapshot().favoriteAddedAtMs.get(toggledTrack.id)).toBe(nowMs + 5_000);
+      expect(
+        JSON.parse(storage.getItem("grace.favoriteTimestamps.v1") ?? "{}")[toggledTrack.id],
+      ).toBe(nowMs + 5_000);
+
+      await store.toggleFavorite(toggledTrack.id);
+      expect(store.getSnapshot().favoriteIds.has(toggledTrack.id)).toBe(false);
+      expect(store.getSnapshot().favoriteAddedAtMs.has(toggledTrack.id)).toBe(false);
+
+      // updateShuffleConfig() persists config and playShuffledQueue() applies tiered order.
+      const tieredConfig = {
+        mode: "tiered" as const,
+        tiers: [
+          { id: "t1", source: "favorites" as const, order: "recent" as const, withinWeeks: 1 },
+          { id: "t2", source: "favorites" as const, order: "recent" as const, withinWeeks: null },
+          { id: "t3", source: "library" as const, order: "random" as const, withinWeeks: null },
+        ],
+      };
+      store.updateShuffleConfig(tieredConfig);
+      expect(store.getSnapshot().shuffleConfig).toEqual(tieredConfig);
+      expect(JSON.parse(storage.getItem("grace.shuffleConfig.v1") ?? "{}")).toEqual(tieredConfig);
+
+      store.playShuffledQueue([libTrack, favOlderTrack, favRecentTrack], "Library", true);
+      expect(store.getSnapshot().shuffle).toBe(true);
+      expect(store.getSnapshot().queueIndex).toBe(0);
+      expect(store.getSnapshot().queueSourceLabel).toBe("Library");
+      expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([
+        favRecentTrack.id,
+        favOlderTrack.id,
+        libTrack.id,
+      ]);
+
+      // Updating shuffleConfig while shuffle is active re-shuffles the upcoming queue.
+      const singleLibraryConfig = {
+        mode: "tiered" as const,
+        tiers: [
+          { id: "t_lib", source: "library" as const, order: "random" as const, withinWeeks: null },
+        ],
+      };
+      store.updateShuffleConfig(singleLibraryConfig);
+      expect(store.getSnapshot().shuffleConfig).toEqual(singleLibraryConfig);
+      expect(JSON.parse(storage.getItem("grace.shuffleConfig.v1") ?? "{}")).toEqual(
+        singleLibraryConfig,
+      );
+      expect(store.getSnapshot().queue[0]?.id).toBe(favRecentTrack.id);
+      expect(
+        store
+          .getSnapshot()
+          .queue.map((t) => t.id)
+          .sort(),
+      ).toEqual([favRecentTrack.id, favOlderTrack.id, libTrack.id].sort());
+
+      // Rehydrating a fresh store restores favoriteAddedAtMs and shuffleConfig from storage.
+      store.updateShuffleConfig(tieredConfig);
+      store.dispose();
+
+      const restoredStore = new GraceClientStore({
+        storage,
+        audio: audio.host,
+        fetch: async () => jsonResponse({}),
+      });
+      expect(restoredStore.getSnapshot().favoriteAddedAtMs.get(favRecentTrack.id)).toBe(
+        nowMs - 2 * msPerDay,
+      );
+      expect(restoredStore.getSnapshot().shuffleConfig).toEqual(tieredConfig);
+      restoredStore.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("long-press shuffle temporarily ignores tiering without mutating persisted shuffleConfig", () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      fetch: async () => jsonResponse({}, 404),
+    });
+
+    const tracks: Array<Track> = Array.from({ length: 12 }, (_, idx) => ({
+      ...sampleTrack,
+      id: `trk_tier_${idx}` as TrackId,
+      title: `Track ${idx}`,
+    }));
+
+    // Persist tiered shuffle favoring favorites first.
+    store.updateShuffleConfig({
+      mode: "tiered",
+      tiers: [
+        { id: "favs", source: "favorites", order: "random", withinWeeks: null },
+        { id: "rest", source: "library", order: "random", withinWeeks: null },
+      ],
+      smartSkipAvoidance: true,
+    });
+    // Seed connection + favorites in storage so reloaded store loads them into the primary session.
+    storage.setItem(
+      "grace.connection.v1",
+      JSON.stringify({ serverUrl: "https://grace.c-137.me", token: "tok_tier" }),
+    );
+    storage.setItem(
+      "grace.favorites.v1",
+      JSON.stringify(["trk_tier_0", "trk_tier_1", "trk_tier_2"]),
+    );
+    const reloaded = new GraceClientStore({
+      storage,
+      audio: makeFakeAudio().host,
+      fetch: async () => jsonResponse({}, 404),
+    });
+    expect(reloaded.getSnapshot().shuffleConfig.mode).toBe("tiered");
+
+    // Normal shuffle respects tiering: top 3 tracks are the 3 favorites.
+    reloaded.playShuffledQueue(tracks, "Library", true);
+    const tieredTop3 = new Set(
+      reloaded
+        .getSnapshot()
+        .queue.slice(0, 3)
+        .map((t) => t.id),
+    );
+    expect(tieredTop3).toEqual(new Set(["trk_tier_0", "trk_tier_1", "trk_tier_2"]));
+    expect(reloaded.getSnapshot().shuffleBypassedTiering).toBe(false);
+
+    // Long-press shuffle ignores tiering for this one shuffle without changing shuffleConfig.
+    reloaded.playShuffledQueue(tracks, "Library", true, { ignoreTiering: true });
+    expect(reloaded.getSnapshot().shuffle).toBe(true);
+    expect(reloaded.getSnapshot().shuffleBypassedTiering).toBe(true);
+    expect(reloaded.getSnapshot().statusMessage).toBe("Shuffled without tiering");
+    expect(reloaded.getSnapshot().shuffleConfig.mode).toBe("tiered");
+
+    // Long-press toggleShuffle while shuffle is already on keeps shuffle on and stays bypassed.
+    reloaded.toggleShuffle({ ignoreTiering: true });
+    expect(reloaded.getSnapshot().shuffle).toBe(true);
+    expect(reloaded.getSnapshot().shuffleBypassedTiering).toBe(true);
+
+    // Normal toggle off clears bypass, and next normal shuffle restores tiering.
+    reloaded.toggleShuffle();
+    expect(reloaded.getSnapshot().shuffle).toBe(false);
+    expect(reloaded.getSnapshot().shuffleBypassedTiering).toBe(false);
+    reloaded.playShuffledQueue(tracks, "Library", true);
+    const restoredTop3 = new Set(
+      reloaded
+        .getSnapshot()
+        .queue.slice(0, 3)
+        .map((t) => t.id),
+    );
+    expect(restoredTop3).toEqual(new Set(["trk_tier_0", "trk_tier_1", "trk_tier_2"]));
+
+    store.dispose();
+    reloaded.dispose();
+  });
+
+  it("handles native volumeNext and volumePrevious commands with volume_key skip trigger", () => {
+    const storage = makeStorage();
+    const audio = makeFakeAudio();
+    const trackA: Track = {
+      ...sampleTrack,
+      id: "trk_vol_a" as TrackId,
+      title: "Pocket Track A",
+    };
+    const trackB: Track = {
+      ...sampleTrack,
+      id: "trk_vol_b" as TrackId,
+      title: "Pocket Track B",
+    };
+    const store = new GraceClientStore({
+      storage,
+      audio: audio.host,
+      fetch: async () => jsonResponse({}),
+    });
+
+    store.playQueue([trackA, trackB], 0, "Songs", true);
+    audio.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        positionMs: 14_000,
+        durationMs: trackA.durationMs,
+        currentIndex: 0,
+        activeTrackId: trackA.id,
+      }),
+    );
+    audio.emitRemoteCommand("volumeNext");
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackB.id);
+
+    audio.emitSnapshot(
+      makeAudioSnapshot({
+        isPlaying: true,
+        positionMs: 1_500,
+        durationMs: trackB.durationMs,
+        currentIndex: 1,
+        activeTrackId: trackB.id,
+      }),
+    );
+    audio.emitRemoteCommand("volumePrevious");
+    expect(store.getSnapshot().currentTrack?.id).toBe(trackA.id);
+
+    const rawLog = storage.getItem("grace.telemetry.local.v1");
+    expect(rawLog).toBeTruthy();
+    const events = JSON.parse(rawLog ?? "[]") as ReadonlyArray<{
+      readonly trackId?: string;
+      readonly skipSource?: string;
+      readonly outcome?: string;
+    }>;
+    const firstSkip = events.find((e) => e.trackId === trackA.id && e.outcome === "skipped");
+    expect(firstSkip?.skipSource).toBe("volume_key");
+
+    store.dispose();
+  });
+});

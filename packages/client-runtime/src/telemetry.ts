@@ -40,20 +40,23 @@ import {
   type TrackSuggestion,
   type VolumeTraceSample,
 } from "@grace/domain";
-// @effect-diagnostics globalDate:off -- offline client ML engine reads local wall clock/timezone for diurnal features and sync timestamps.
 import type { GraceApiClient } from "./api.ts";
-// @effect-diagnostics globalDate:off -- offline client ML engine reads local wall clock/timezone for diurnal features and sync timestamps.
 import type { GraceStorageHost } from "./host.ts";
 import { readStoredMlSettings, writeStoredMlSettings } from "./prefs.ts";
+import {
+  loadStoredEvents,
+  loadStoredFederatedState,
+  loadStoredHistoryPriors,
+  loadStoredTasteAffinities,
+  STORAGE_FEDERATED_MODEL,
+  STORAGE_HISTORY_PRIORS,
+  STORAGE_PLAYBACK_TELEMETRY,
+  STORAGE_TASTE_AFFINITIES,
+  writeStorageValue,
+  type StoredFederatedState,
+} from "./telemetryStorage.ts";
 
-/** Strictly local on-device listening history ring buffer. Never uploaded. */
-export const STORAGE_PLAYBACK_TELEMETRY = "grace.telemetry.local.v1";
-/** Cached federated global model weights & round state (no raw listening logs). */
-export const STORAGE_FEDERATED_MODEL = "grace.ml.federated.v2";
-/** Optional local-only sonic affinity cache from AudioMuse radio interactions. */
-export const STORAGE_TASTE_AFFINITIES = "grace.ml.taste.local.v1";
-/** Cached aggregated server play-history priors for offline cold-start ML hydration. */
-const STORAGE_HISTORY_PRIORS = "grace.ml.history_priors.v1";
+export { STORAGE_FEDERATED_MODEL, STORAGE_PLAYBACK_TELEMETRY, STORAGE_TASTE_AFFINITIES };
 
 const MAX_LOCAL_EVENTS = 1_500;
 const MIN_EVENT_PLAYED_MS = 1_200;
@@ -105,12 +108,8 @@ export interface FederatedSyncResult {
 }
 
 function getLocalTzOffsetMin(nowMs: number): number {
-  try {
-    // JS getTimezoneOffset() is UTC - local; negate to get local - UTC.
-    return -new Date(nowMs).getTimezoneOffset();
-  } catch {
-    return 0;
-  }
+  // JS getTimezoneOffset() is UTC - local; negate to get local - UTC.
+  return -new Date(nowMs).getTimezoneOffset();
 }
 
 let localIdSeq = 0;
@@ -142,31 +141,16 @@ function makeLocalEventId(platform: PlaybackPlatform, nowMs: number): string {
   return `${platform}_${nowMs.toString(36)}_${randomBase36()}`;
 }
 
-function sanitizeLocalEvent(raw: unknown): PlaybackTelemetryEvent | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const r = raw as Record<string, unknown>;
-  if (
-    typeof r.eventId !== "string" ||
-    typeof r.title !== "string" ||
-    typeof r.artist !== "string" ||
-    typeof r.album !== "string" ||
-    typeof r.durationMs !== "number" ||
-    typeof r.startedAtMs !== "number" ||
-    typeof r.endedAtMs !== "number" ||
-    typeof r.playedMs !== "number" ||
-    typeof r.endedPositionMs !== "number" ||
-    typeof r.completionRatio !== "number" ||
-    typeof r.outcome !== "string" ||
-    typeof r.platform !== "string"
-  ) {
-    return null;
-  }
-  return r as unknown as PlaybackTelemetryEvent;
+interface MlContextOptions {
+  readonly nowMs?: number | undefined;
+  readonly queueLength?: number | undefined;
+  readonly favoriteIds?: ReadonlySet<TrackId> | undefined;
+  readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number> | undefined;
 }
 
-interface StoredFederatedState {
-  readonly globalModel: FederatedGlobalModelResponse;
-  readonly lastSyncMs: number | null;
+interface MlSuggestionOptions extends MlContextOptions {
+  readonly limit?: number | undefined;
+  readonly excludeTrackIds?: ReadonlySet<TrackId> | undefined;
 }
 
 /**
@@ -272,10 +256,11 @@ export class PlaybackTelemetryEngine {
     let changed = false;
     for (const [trackId, score] of entries) {
       if (typeof score === "number" && Number.isFinite(score) && score > 0) {
-        const clamped = Math.min(1, Math.max(0, score));
+        const clamped = Math.min(1, score);
         const prev = this.tasteAffinities.get(trackId) ?? 0;
-        if (Math.abs(clamped - prev) >= 0.01) {
-          this.tasteAffinities.set(trackId, Math.max(prev, clamped));
+        const next = Math.max(prev, clamped);
+        if (next - prev >= 0.01) {
+          this.tasteAffinities.set(trackId, next);
           changed = true;
         }
       }
@@ -323,20 +308,6 @@ export class PlaybackTelemetryEngine {
     if (typeof params.initialVolume === "number" && Number.isFinite(params.initialVolume)) {
       this.currentVolume = Math.max(0, Math.min(1, params.initialVolume));
     }
-    this.startTrack(params);
-  }
-
-  updatePosition(positionMs: number, isPlaying = true, nowMs = Date.now()): void {
-    this.updateProgress({ positionMs, isPlaying, nowMs });
-  }
-
-  startTrack(params: {
-    readonly track: Track;
-    readonly trigger: PlaybackTrigger;
-    readonly queueLength: number;
-    readonly queueIndex: number;
-    readonly nowMs?: number;
-  }): void {
     const nowMs = params.nowMs ?? Date.now();
     const prevEnded = this.lastTrackEndedAtMs.get(String(params.track.id)) ?? 0;
     const inactivityGapMs = prevEnded > 0 && nowMs > prevEnded ? nowMs - prevEnded : 0;
@@ -360,24 +331,17 @@ export class PlaybackTelemetryEngine {
     };
   }
 
-  updateProgress(params: {
-    readonly trackId?: TrackId | null;
-    readonly positionMs: number;
-    readonly isPlaying: boolean;
-    readonly nowMs?: number;
-  }): void {
+  updatePosition(positionMs: number, isPlaying = true, nowMs = Date.now()): void {
     if (!this.active) return;
-    if (params.trackId && params.trackId !== this.active.track.id) return;
-    const nowMs = params.nowMs ?? Date.now();
-    const pos = Math.max(0, Math.round(params.positionMs));
-    if (this.active.isPlaying && params.isPlaying) {
+    const pos = Math.max(0, Math.round(positionMs));
+    if (this.active.isPlaying && isPlaying) {
       const wallDelta = Math.max(0, Math.min(10_000, nowMs - this.active.lastProgressWallMs));
       const posDelta = Math.max(0, pos - this.active.lastPositionMs);
       this.active.playedMs += posDelta > 0 && posDelta <= 10_000 ? posDelta : wallDelta;
     }
     this.active.lastPositionMs = pos;
     if (pos > this.active.maxPositionMs) this.active.maxPositionMs = pos;
-    this.active.isPlaying = params.isPlaying;
+    this.active.isPlaying = isPlaying;
     this.active.lastProgressWallMs = nowMs;
   }
 
@@ -505,12 +469,7 @@ export class PlaybackTelemetryEngine {
     return event;
   }
 
-  private buildContext(options?: {
-    readonly nowMs?: number | undefined;
-    readonly queueLength?: number | undefined;
-    readonly favoriteIds?: ReadonlySet<TrackId> | undefined;
-    readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number> | undefined;
-  }): SkipModelContext {
+  private buildContext(options?: MlContextOptions): SkipModelContext {
     const nowMs = options?.nowMs ?? Date.now();
     return {
       nowMs,
@@ -529,27 +488,14 @@ export class PlaybackTelemetryEngine {
     };
   }
 
-  predictTrackSkip(
-    track: SkipTrackFeatureInput,
-    options?: {
-      readonly nowMs?: number;
-      readonly queueLength?: number;
-      readonly favoriteIds?: ReadonlySet<TrackId>;
-      readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
-    },
-  ): TrackSkipPrediction {
+  predictTrack(track: SkipTrackFeatureInput, options?: MlContextOptions): TrackSkipPrediction {
     return predictTrackSkip(this.model, track, this.buildContext(options));
   }
 
   evaluateAutoSkip(
     track: SkipTrackFeatureInput,
     trigger: PlaybackTrigger,
-    options?: {
-      readonly nowMs?: number;
-      readonly queueLength?: number;
-      readonly favoriteIds?: ReadonlySet<TrackId>;
-      readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
-    },
+    options?: MlContextOptions,
   ): AutoSkipDecision {
     return evaluateAutoSkip({
       model: this.model,
@@ -561,56 +507,13 @@ export class PlaybackTelemetryEngine {
     });
   }
 
-  predictTrack(
-    track: SkipTrackFeatureInput,
-    options?: {
-      readonly nowMs?: number;
-      readonly queueLength?: number;
-      readonly favoriteIds?: ReadonlySet<TrackId>;
-      readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
-    },
-  ): TrackSkipPrediction {
-    return this.predictTrackSkip(track, options);
-  }
-
-  getFrequencyReport(options?: {
-    readonly nowMs?: number;
-    readonly queueLength?: number;
-    readonly favoriteIds?: ReadonlySet<TrackId>;
-    readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
-  }): SkipFrequencyReport {
-    return this.getSkipFrequencyReport(options);
+  getFrequencyReport(options?: MlContextOptions): SkipFrequencyReport {
+    return buildSkipFrequencyReport(this.model, this.buildContext(options));
   }
 
   scoreTracksForShuffle<T extends SkipTrackFeatureInput>(
     tracks: ReadonlyArray<T>,
-    options?: {
-      readonly nowMs?: number;
-      readonly favoriteIds?: ReadonlySet<TrackId>;
-      readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
-    },
-  ): {
-    readonly skipScoreByTrackId: Map<TrackId, number>;
-    readonly shuffleScoreByTrackId: Map<TrackId, number>;
-    readonly tasteBoostByTrackId: Map<TrackId, number>;
-  } {
-    return this.scoreTracksForSmartShuffle(tracks, options);
-  }
-
-  getSkipFrequencyReport(options?: {
-    readonly nowMs?: number;
-    readonly queueLength?: number;
-  }): SkipFrequencyReport {
-    return buildSkipFrequencyReport(this.model, this.buildContext(options));
-  }
-
-  scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
-    tracks: ReadonlyArray<T>,
-    options?: {
-      readonly nowMs?: number;
-      readonly favoriteIds?: ReadonlySet<TrackId>;
-      readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
-    },
+    options?: MlContextOptions,
   ): {
     readonly skipScoreByTrackId: Map<TrackId, number>;
     readonly shuffleScoreByTrackId: Map<TrackId, number>;
@@ -630,13 +533,7 @@ export class PlaybackTelemetryEngine {
 
   suggestTracks<T extends SkipTrackFeatureInput>(
     tracks: ReadonlyArray<T>,
-    options?: {
-      readonly limit?: number;
-      readonly excludeTrackIds?: ReadonlySet<TrackId>;
-      readonly favoriteIds?: ReadonlySet<TrackId>;
-      readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
-      readonly nowMs?: number;
-    },
+    options?: MlSuggestionOptions,
   ): Array<TrackSuggestion<T>> {
     if (!this.settings.smartSuggestions || tracks.length === 0) return [];
     return suggestTracksForContext(
@@ -660,11 +557,7 @@ export class PlaybackTelemetryEngine {
   rerankRadioCandidates<T extends SkipTrackFeatureInput>(
     seedTrack: SkipTrackFeatureInput,
     candidates: ReadonlyArray<T>,
-    options?: {
-      readonly favoriteIds?: ReadonlySet<TrackId>;
-      readonly favoriteAddedAtMs?: ReadonlyMap<TrackId, number>;
-      readonly nowMs?: number;
-    },
+    options?: MlContextOptions,
   ): Array<T> {
     // Cache Sonic Radio affinity hints strictly locally for offline future suggestions.
     if (candidates.length > 0) {
@@ -790,7 +683,7 @@ export class PlaybackTelemetryEngine {
         applyFederatedGlobalModel(this.model, remoteGlobal, { resetPendingSamples: false });
         this.globalModel = remoteGlobal;
         this.lastFederatedSyncMs = nowMs;
-        pulled = hadNewer || this.globalModel.round >= 0;
+        pulled = hadNewer;
         this.persistFederatedState();
       }
     } catch {
@@ -886,86 +779,35 @@ export class PlaybackTelemetryEngine {
     favoriteIds?: ReadonlySet<TrackId>,
     favoriteAddedAtMs?: ReadonlyMap<TrackId, number>,
   ): void {
-    try {
-      const rawFed = this.storage.getItem(STORAGE_FEDERATED_MODEL);
-      if (rawFed) {
-        const parsed = JSON.parse(rawFed) as Partial<StoredFederatedState>;
-        if (
-          parsed &&
-          parsed.globalModel &&
-          isCompatibleFederatedWeights(parsed.globalModel.weights)
-        ) {
-          this.globalModel = parsed.globalModel;
-          this.lastFederatedSyncMs =
-            typeof parsed.lastSyncMs === "number" ? parsed.lastSyncMs : null;
-        }
-      }
-    } catch {
-      // Ignore corrupt federated cache.
+    const storedFed = loadStoredFederatedState(this.storage);
+    if (storedFed && isCompatibleFederatedWeights(storedFed.globalModel.weights)) {
+      this.globalModel = storedFed.globalModel;
+      this.lastFederatedSyncMs = storedFed.lastSyncMs;
     }
 
-    try {
-      const rawTaste = this.storage.getItem(STORAGE_TASTE_AFFINITIES);
-      if (rawTaste) {
-        const parsed = JSON.parse(rawTaste) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-            if (typeof value === "number" && Number.isFinite(value)) {
-              this.tasteAffinities.set(key, value);
-            }
-          }
-        }
-      }
-    } catch {
-      // Ignore corrupt taste cache.
+    for (const [key, value] of loadStoredTasteAffinities(this.storage)) {
+      this.tasteAffinities.set(key, value);
     }
 
-    try {
-      const rawEvents = this.storage.getItem(STORAGE_PLAYBACK_TELEMETRY);
-      if (rawEvents) {
-        const parsed = JSON.parse(rawEvents) as unknown;
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            const ev = sanitizeLocalEvent(item);
-            if (!ev || this.eventIds.has(ev.eventId)) continue;
-            this.eventIds.add(ev.eventId);
-            this.events.push(ev);
-            if (ev.trackId) {
-              const prev = this.lastTrackEndedAtMs.get(String(ev.trackId)) ?? 0;
-              if (ev.endedAtMs > prev)
-                this.lastTrackEndedAtMs.set(String(ev.trackId), ev.endedAtMs);
-            }
-          }
-        }
+    for (const ev of loadStoredEvents(this.storage)) {
+      if (this.eventIds.has(ev.eventId)) continue;
+      this.eventIds.add(ev.eventId);
+      this.events.push(ev);
+      if (ev.trackId) {
+        const prev = this.lastTrackEndedAtMs.get(String(ev.trackId)) ?? 0;
+        if (ev.endedAtMs > prev) this.lastTrackEndedAtMs.set(String(ev.trackId), ev.endedAtMs);
       }
-    } catch {
-      // Ignore corrupt local event buffer.
     }
 
-    try {
-      const rawPriors = this.storage.getItem(STORAGE_HISTORY_PRIORS);
-      if (rawPriors) {
-        const parsed = JSON.parse(rawPriors) as Partial<HistoryMlPriorsResponse>;
-        if (
-          parsed &&
-          typeof parsed.totalPlays === "number" &&
-          Array.isArray(parsed.tracks) &&
-          Array.isArray(parsed.artists) &&
-          Array.isArray(parsed.daypartPlays) &&
-          Array.isArray(parsed.dayOfWeekPlays) &&
-          Array.isArray(parsed.quarterPlays)
-        ) {
-          this.historyPriors = parsed as HistoryMlPriorsResponse;
-          for (const tp of this.historyPriors.tracks) {
-            const prev = this.lastTrackEndedAtMs.get(String(tp.trackId)) ?? 0;
-            if (tp.lastPlayedAtMs > prev) {
-              this.lastTrackEndedAtMs.set(String(tp.trackId), tp.lastPlayedAtMs);
-            }
-          }
+    const storedPriors = loadStoredHistoryPriors(this.storage);
+    if (storedPriors) {
+      this.historyPriors = storedPriors;
+      for (const tp of this.historyPriors.tracks) {
+        const prev = this.lastTrackEndedAtMs.get(String(tp.trackId)) ?? 0;
+        if (tp.lastPlayedAtMs > prev) {
+          this.lastTrackEndedAtMs.set(String(tp.trackId), tp.lastPlayedAtMs);
         }
       }
-    } catch {
-      // Ignore corrupt history priors cache.
     }
 
     // Reconstruct on-device ML suite offline from federated anchor + history priors + local events.
@@ -979,42 +821,27 @@ export class PlaybackTelemetryEngine {
 
   private persistHistoryPriors(): void {
     if (!this.historyPriors) return;
-    try {
-      this.storage.setItem(STORAGE_HISTORY_PRIORS, JSON.stringify(this.historyPriors));
-    } catch {
-      // Ignore storage quota errors.
-    }
+    writeStorageValue(this.storage, STORAGE_HISTORY_PRIORS, this.historyPriors);
   }
 
   private persistLocalEvents(): void {
-    try {
-      this.storage.setItem(STORAGE_PLAYBACK_TELEMETRY, JSON.stringify(this.events));
-    } catch {
-      // Ignore storage quota errors.
-    }
+    writeStorageValue(this.storage, STORAGE_PLAYBACK_TELEMETRY, this.events);
   }
 
   private persistFederatedState(): void {
     if (!this.globalModel) return;
-    try {
-      const payload: StoredFederatedState = {
-        globalModel: this.globalModel,
-        lastSyncMs: this.lastFederatedSyncMs,
-      };
-      this.storage.setItem(STORAGE_FEDERATED_MODEL, JSON.stringify(payload));
-    } catch {
-      // Ignore storage quota errors.
-    }
+    const payload: StoredFederatedState = {
+      globalModel: this.globalModel,
+      lastSyncMs: this.lastFederatedSyncMs,
+    };
+    writeStorageValue(this.storage, STORAGE_FEDERATED_MODEL, payload);
   }
 
   private persistTasteAffinities(): void {
-    try {
-      this.storage.setItem(
-        STORAGE_TASTE_AFFINITIES,
-        JSON.stringify(Object.fromEntries(this.tasteAffinities)),
-      );
-    } catch {
-      // Ignore storage quota errors.
-    }
+    writeStorageValue(
+      this.storage,
+      STORAGE_TASTE_AFFINITIES,
+      Object.fromEntries(this.tasteAffinities),
+    );
   }
 }

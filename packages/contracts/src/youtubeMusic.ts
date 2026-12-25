@@ -140,7 +140,7 @@ export function isYoutubeMusicTakeoutCsvPath(rawPath: string): boolean {
     return true;
   }
   if (/(?:^|\/)music \(library and uploads\)\/[^/]+\.csv$/iu.test(lower)) {
-    return base.includes("library songs") || base.includes("songs");
+    return base.includes("songs");
   }
   return false;
 }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it } from "vite-plus/test";
 
 import { coverArtHue, coverArtSpec, renderCoverArtSvg } from "./index.ts";
 
@@ -22,7 +22,6 @@ describe("record sleeves", () => {
         `<circle fill="${spec.palette.sun}" cx="${x}" cy="${y}" r="${radius}"/>`,
       );
       expect(svg).toBe(renderCoverArtSvg({ ...input, title: "Other track" }));
-      expect(svg).toBe(renderCoverArtSvg(input));
     },
   );
 

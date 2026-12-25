@@ -1,15 +1,20 @@
 import { defineRule, type ESTree } from "@oxlint/plugins";
 import * as Option from "effect/Option";
 
-import { getPropertyName, isIdentifier, unwrapExpression } from "../utils.ts";
+import {
+  getMemberName,
+  getPropertyName,
+  isFunctionNode,
+  isIdentifier,
+  TEST_FILE_PATTERN,
+  unwrapExpression,
+} from "../utils.ts";
 
-const TEST_FILE_PATTERN = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 const TEST_CLOCK_DRIVERS = new Set(["adjust", "setTime"]);
 const TIMER_PROMISES_MODULES = new Set(["node:timers/promises", "timers/promises"]);
 const TIMER_FUNCTIONS = new Set(["setTimeout", "setInterval", "setImmediate"]);
 const SCHEDULE_WAITS = new Set(["spaced", "fixed", "exponential"]);
 const TESTER_ROOTS = new Set(["it", "test"]);
-const FUNCTIONS = new Set(["ArrowFunctionExpression", "FunctionExpression", "FunctionDeclaration"]);
 
 const REAL_CLOCK_MESSAGE =
   "Real-clock wait in a test. Await the `Deferred`/`Queue`/event that marks the milestone, or run under `it.effect` and `TestClock.adjust`. `it.live` is for subprocess/network fixtures, not for sleeping.";
@@ -115,17 +120,23 @@ const enclosingTester = (node: ESTree.Node): Option.Option<Tester> => {
   return tester;
 };
 
-const memberCallName = (callee: unknown): Option.Option<readonly [string, string]> => {
-  const expression = unwrapExpression(callee);
-  if (Option.isNone(expression) || expression.value.type !== "MemberExpression") {
-    return Option.none();
+const enclosingTestCall = (node: ESTree.Node): ESTree.Node | null => {
+  let child: ESTree.Node = node;
+  let current = node.parent;
+  while (current) {
+    if (
+      current.type === "CallExpression" &&
+      current.arguments.some((argument) => argument === child)
+    ) {
+      const chain = calleeChain(current.callee);
+      if (Option.isSome(chain) && Option.isSome(testerKind(chain.value))) {
+        return current;
+      }
+    }
+    child = current;
+    current = current.parent;
   }
-  const object = unwrapExpression(expression.value.object);
-  const property = getPropertyName(expression.value.property);
-  if (Option.isNone(property) || Option.isNone(object) || object.value.type !== "Identifier") {
-    return Option.none();
-  }
-  return Option.some([object.value.name, property.value] as const);
+  return null;
 };
 
 const LOOPS = new Set([
@@ -141,7 +152,7 @@ const LOOPS = new Set([
 const isPollingLoopStep = (node: ESTree.Node): boolean => {
   let statement: ESTree.Node | null = node.parent;
   while (statement && statement.type !== "ExpressionStatement") {
-    if (FUNCTIONS.has(statement.type)) return false;
+    if (isFunctionNode(statement)) return false;
     statement = statement.parent;
   }
   const block = statement?.parent;
@@ -162,7 +173,7 @@ const isPromiseExecutor = (fn: ESTree.Node) => {
 const isInsidePromiseExecutor = (node: ESTree.Node): boolean => {
   let current = node.parent;
   while (current) {
-    if (FUNCTIONS.has(current.type)) return isPromiseExecutor(current);
+    if (isFunctionNode(current)) return isPromiseExecutor(current);
     current = current.parent;
   }
   return false;
@@ -179,8 +190,13 @@ export default defineRule({
   create(context) {
     if (!TEST_FILE_PATTERN.test(context.filename)) return {};
     let drivesTestClock = false;
-    // Whether the file drives the TestClock is only known after the whole file is walked.
-    const untilDrivenReports: Array<{ node: ESTree.Node; message: string }> = [];
+    const drivenTestCalls = new Set<ESTree.Node>();
+    // Whether the file or test drives the TestClock is only known after the whole file is walked.
+    const untilDrivenReports: Array<{
+      node: ESTree.Node;
+      message: string;
+      scope: ESTree.Node | null;
+    }> = [];
     const timerPromiseLocals = new Set<string>();
     const timerPromiseNamespaces = new Set<string>();
 
@@ -190,7 +206,7 @@ export default defineRule({
       if (expression.value.type === "Identifier") {
         return timerPromiseLocals.has(expression.value.name);
       }
-      return Option.match(memberCallName(callee), {
+      return Option.match(getMemberName(callee), {
         onNone: () => false,
         onSome: ([object, property]) =>
           timerPromiseNamespaces.has(object) && TIMER_FUNCTIONS.has(property),
@@ -237,11 +253,16 @@ export default defineRule({
           return;
         }
 
-        const name = memberCallName(node.callee);
+        const name = getMemberName(node.callee);
         if (Option.isNone(name)) return;
         const [object, property] = name.value;
         if (object === "TestClock" && TEST_CLOCK_DRIVERS.has(property)) {
-          drivesTestClock = true;
+          const scope = enclosingTestCall(node);
+          if (scope === null) {
+            drivesTestClock = true;
+          } else {
+            drivenTestCalls.add(scope);
+          }
           return;
         }
         const isSleep = object === "Effect" && property === "sleep";
@@ -258,19 +279,33 @@ export default defineRule({
           if (isPollingLoopStep(node)) {
             reportFor(REAL_CLOCK_MESSAGE);
           } else {
-            untilDrivenReports.push({ node: node.callee, message: REAL_CLOCK_MESSAGE });
+            untilDrivenReports.push({
+              node: node.callee,
+              message: REAL_CLOCK_MESSAGE,
+              scope: null,
+            });
           }
           return;
         }
         if (tester.value !== "effect") {
           reportFor(REAL_CLOCK_MESSAGE);
         } else if (isSleep) {
-          untilDrivenReports.push({ node: node.callee, message: UNDRIVEN_TEST_CLOCK_MESSAGE });
+          untilDrivenReports.push({
+            node: node.callee,
+            message: UNDRIVEN_TEST_CLOCK_MESSAGE,
+            scope: enclosingTestCall(node),
+          });
         }
       },
       "Program:exit"() {
-        if (drivesTestClock) return;
-        for (const report of untilDrivenReports) context.report(report);
+        for (const report of untilDrivenReports) {
+          const scope = report.scope;
+          const suppressed =
+            scope === null
+              ? drivesTestClock || drivenTestCalls.size > 0
+              : drivesTestClock || drivenTestCalls.has(scope);
+          if (!suppressed) context.report({ node: report.node, message: report.message });
+        }
       },
     };
   },

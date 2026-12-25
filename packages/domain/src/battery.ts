@@ -2,8 +2,6 @@ import type { LyricsDocument } from "@grace/contracts";
 
 export const MOBILE_TRANSIENT_CACHE_DEFAULT_BYTES = 128 * 1024 * 1024;
 export const WEB_TRANSIENT_CACHE_DEFAULT_BYTES = 64 * 1024 * 1024;
-export const WEB_DECODED_PCM_CAP_MOBILE_BYTES = 48 * 1024 * 1024;
-export const WEB_DECODED_PCM_CAP_DESKTOP_BYTES = 160 * 1024 * 1024;
 export const DEFAULT_PREFETCH_BYTE_BUDGET = 48 * 1024 * 1024;
 
 export type ClockSubscriberDemand = "none" | "mini" | "timeline" | "lyrics-line" | "lyrics";

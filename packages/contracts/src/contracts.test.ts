@@ -2,7 +2,6 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
 import {
-  decodeDurableEvent,
   decodeEnvironmentCapabilities,
   decodeHealthResponse,
   decodeLyricsDocument,
@@ -155,7 +154,7 @@ describe("@grace/contracts", () => {
       });
       expect(favoriteMutation.mutation._tag).toBe("Favorite");
 
-      const favoriteEvent = yield* decodeDurableEvent({
+      const favoriteEvent = yield* decodeSyncEvent({
         _tag: "FavoritesChanged",
         cursor: 7,
         userId: "user-01",

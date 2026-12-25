@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 
 import { getPropertyName, isIdentifier, unwrapExpression } from "../utils.ts";
 
-const COMPILER_METHODS = new Set<keyof typeof Schema>([
+const COMPILER_METHODS: ReadonlySet<string> = new Set<keyof typeof Schema>([
   "is",
   "asserts",
   "decodeEffect",
@@ -44,7 +44,7 @@ const getSchemaCompilerMethod = (callee: unknown): Option.Option<string> => {
   if (!isIdentifier(object, "Schema")) return Option.none();
 
   return Option.filter(getPropertyName(expression.value.property), (method) =>
-    COMPILER_METHODS.has(method as keyof typeof Schema),
+    COMPILER_METHODS.has(method),
   );
 };
 
@@ -77,21 +77,6 @@ const isNestedStaticSchemaCall = (node: unknown): boolean => {
   }
 
   return true;
-};
-
-const isImmediatelyInvoked = (node: unknown): boolean => {
-  const expression = unwrapExpression(node);
-  if (Option.isNone(expression)) return false;
-
-  const parent =
-    "parent" in expression.value ? unwrapExpression(expression.value.parent) : Option.none();
-  return (
-    Option.isSome(parent) &&
-    parent.value.type === "CallExpression" &&
-    unwrapExpression(parent.value.callee).pipe(
-      Option.exists((callee) => callee === expression.value),
-    )
-  );
 };
 
 const messageHigh = (method: string) =>
@@ -136,7 +121,6 @@ export default defineRule({
 
         const method = getSchemaCompilerMethod(node.callee);
         if (Option.isNone(method)) return;
-        if (!isImmediatelyInvoked(node)) return;
 
         const firstArg = node.arguments[0];
         const high = firstArg && isNestedStaticSchemaCall(firstArg);

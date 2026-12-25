@@ -139,8 +139,11 @@ describe("YouTube Music browser export", () => {
     const wrong = await run({}, "example.com");
     expect(wrong.alert).toHaveBeenCalledOnce();
     expect(wrong.calls).toEqual([]);
+    expect(wrong.click).not.toHaveBeenCalled();
+    expect(wrong.download).toBe("");
     const repeated = await run({ VLLM: shelf(next("repeat")), repeat: shelf(next("repeat")) });
     expect(repeated.error).toHaveBeenCalledOnce();
     expect(repeated.click).not.toHaveBeenCalled();
+    expect(repeated.download).toBe("");
   });
 });

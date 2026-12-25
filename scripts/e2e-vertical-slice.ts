@@ -1,12 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalFetch:off globalTimers:off -- real-app Playwright E2E vertical slice against the compiled Bun AOT server.
-import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
-import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeProcess from "node:process";
 
 import { chromium } from "playwright-core";
+
+import { findChromiumExecutable, getFreePort, startGraceServer } from "./grace-harness.ts";
 
 const graceDir = NodePath.resolve(import.meta.dirname, "..");
 const serverBin = NodePath.join(graceDir, "apps/server/dist/grace");
@@ -20,80 +20,17 @@ if (!NodeFS.existsSync(NodePath.join(webDistDir, "index.html"))) {
   throw new Error(`Missing built web PWA at ${webDistDir}. Run pnpm build:web first.`);
 }
 
-const findChromiumExecutable = (): string | undefined => {
-  const fromEnv = NodeProcess.env.GRACE_CHROMIUM_PATH;
-  if (fromEnv !== undefined && NodeFS.existsSync(fromEnv)) return fromEnv;
-  const cacheDir = NodePath.join(NodeOS.homedir(), ".cache/ms-playwright");
-  if (NodeFS.existsSync(cacheDir)) {
-    const entries = NodeFS.readdirSync(cacheDir)
-      .filter((name) => name.startsWith("chromium-"))
-      .sort()
-      .reverse();
-    for (const entry of entries) {
-      for (const rel of ["chrome-linux64/chrome", "chrome-linux/chrome"]) {
-        const candidate = NodePath.join(cacheDir, entry, rel);
-        if (NodeFS.existsSync(candidate)) return candidate;
-      }
-    }
-  }
-  return undefined;
-};
-
-const getFreePort = (): Promise<number> =>
-  new Promise((resolve, reject) => {
-    const server = NodeNet.createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      if (address === null || typeof address === "string") {
-        server.close(() => reject(new Error("Could not allocate port")));
-        return;
-      }
-      const { port } = address;
-      server.close(() => resolve(port));
-    });
-    server.on("error", reject);
-  });
-
 const screenshotPath = NodeProcess.argv[2];
 const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "grace-e2e-"));
 const dbPath = NodePath.join(tempDir, "grace.sqlite");
 const port = await getFreePort();
-const origin = `http://127.0.0.1:${port}`;
-
-const child = NodeChildProcess.spawn(serverBin, [], {
-  env: {
-    ...NodeProcess.env,
-    GRACE_HOST: "127.0.0.1",
-    GRACE_PORT: String(port),
-    GRACE_DB_PATH: dbPath,
-    GRACE_MUSIC_DIR: fixturesDir,
-    GRACE_WEB_DIST_DIR: webDistDir,
-    GRACE_DEV_USER: "danie",
-  },
-  stdio: ["ignore", "pipe", "pipe"],
+const { child, origin, waitForServer } = startGraceServer({
+  serverBin,
+  port,
+  dbPath,
+  musicDir: fixturesDir,
+  webDistDir,
 });
-
-let serverLogs = "";
-child.stdout?.on("data", (chunk: Buffer) => {
-  serverLogs += chunk.toString("utf8");
-});
-child.stderr?.on("data", (chunk: Buffer) => {
-  serverLogs += chunk.toString("utf8");
-});
-
-const waitForServer = async () => {
-  const deadline = performance.now() + 10_000;
-  while (performance.now() < deadline) {
-    try {
-      const res = await fetch(`${origin}/api/health`);
-      if (res.ok) return;
-    } catch {
-      // Server still starting.
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error(`grace did not become healthy.\n${serverLogs}`);
-};
 
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 

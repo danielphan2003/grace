@@ -7,12 +7,6 @@ export {
   type StartOnDemandUpgradePayload,
 } from "./api.ts";
 export { PlaybackClock, type PlaybackClockSnapshot } from "./clock.ts";
-export {
-  coverGradientPalette,
-  coverMonogram,
-  hashCoverHue,
-  type CoverGradientPalette,
-} from "./cover.ts";
 export { coverArtHue, coverArtSpec, renderCoverArtSvg } from "./coverArt.ts";
 export {
   defaultRemoteCapabilities,
@@ -86,7 +80,6 @@ export {
   parseApplyTrackLyricsResponse,
   parseApplyTrackMetadataResponse,
   parseEnvironmentCapabilities,
-  parseFavoritesResponse,
   parseFavoritesWithTimestamps,
   parseLibraryStats,
   parseListeningHistoryEntry,
@@ -126,8 +119,6 @@ export {
   ARTWORK_POSITION_OPTIONS,
   clampLyricsOffsetMs,
   formatLyricsOffsetMs,
-  isArtworkStylePref,
-  isSeekbarStylePref,
   LYRICS_ALIGNMENT_OPTIONS,
   LYRICS_OFFSET_MAX_MS,
   LYRICS_OFFSET_MIN_MS,
@@ -180,6 +171,7 @@ export {
   createLengthPrefixedDecoder,
   ctEqual,
   decryptRelayFrame,
+  decryptRelayFrameAsync,
   deriveRelayKeys,
   encodeLengthPrefixedFrame,
   encryptRelayFrame,
@@ -237,28 +229,5 @@ export {
   type FinishTrackOptions,
   type PlaybackMlStatus,
 } from "./telemetry.ts";
-export {
-  buildSongTintedThemeTokens,
-  DEFAULT_GRACE_THEME_ID,
-  GRACE_BUILT_IN_THEMES,
-  GRACE_EXTRA_UNIWIND_THEMES,
-  getNativeThemeTokens,
-  getThemePreset,
-  getUniwindThemeName,
-  isGraceAppearanceMode,
-  isGraceMobileThemeId,
-  isGraceThemeId,
-  themeColorToNativeColor,
-  tokensToUniwindVariables,
-  type GraceAppearanceMode,
-  type GraceMobileThemeId,
-  type GraceResolvedAppearance,
-  type GraceThemeId,
-  type GraceThemePreset,
-  type GraceThemeTokens,
-  type GraceUniwindThemeName,
-  type SongArtworkPalette,
-} from "./theme.ts";
-export { GRACE_TOKENS } from "./tokens.ts";
 export type { ProviderEnvironmentUpdate, ProviderSettingsResponse } from "@grace/contracts";
 export { generateWaveformBars } from "./waveform.ts";

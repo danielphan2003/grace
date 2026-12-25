@@ -15,9 +15,9 @@ import type {
   PlaybackTrigger,
   TrackId,
 } from "@grace/contracts";
+import { civilFromDays, MS_PER_DAY } from "./calendar.ts";
 
 const MS_PER_MINUTE = 60_000;
-const MS_PER_DAY = 86_400_000;
 const TWO_PI = Math.PI * 2;
 
 export const FEDERATED_MODEL_VERSION = 3;
@@ -25,6 +25,7 @@ export const SKIP_FEATURE_COUNT = 48;
 export const SHUFFLE_FEATURE_COUNT = 32;
 export const SUGGESTION_FEATURE_COUNT = 32;
 export const DEFAULT_FEDERATED_MIN_SAMPLES = 5;
+const DP_DELTA = 1e-5;
 
 export const DEFAULT_PLAYBACK_ML_SETTINGS: PlaybackMlSettings = {
   smartShuffle: true,
@@ -92,34 +93,6 @@ export interface LocalTimeDecomposition {
   readonly quarter: 1 | 2 | 3 | 4;
   readonly halfYear: 1 | 2;
   readonly yearProgress: number;
-}
-
-function civilFromDays(daysSinceEpoch: number): {
-  readonly year: number;
-  readonly month: number;
-  readonly dayOfMonth: number;
-  readonly dayOfYear: number;
-  readonly daysInYear: number;
-} {
-  const z = daysSinceEpoch + 719_468;
-  const era = Math.floor((z >= 0 ? z : z - 146_096) / 146_097);
-  const doe = z - era * 146_097;
-  const yoe = Math.floor(
-    (doe - Math.floor(doe / 1_460) + Math.floor(doe / 36_524) - Math.floor(doe / 146_096)) / 365,
-  );
-  const y = yoe + era * 400;
-  const doyMar = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
-  const mp = Math.floor((5 * doyMar + 2) / 153);
-  const dayOfMonth = doyMar - Math.floor((153 * mp + 2) / 5) + 1;
-  const month = mp < 10 ? mp + 3 : mp - 9;
-  const year = y + (month <= 2 ? 1 : 0);
-  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-  const daysInYear = isLeap ? 366 : 365;
-  const monthOffsets = isLeap
-    ? [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335]
-    : [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
-  const dayOfYear = (monthOffsets[month - 1] ?? 0) + dayOfMonth;
-  return { year, month, dayOfMonth, dayOfYear, daysInYear };
 }
 
 export function classifyDaypart(hour: number): Daypart {
@@ -433,7 +406,8 @@ export function classifySkipIntent(input: {
     input.hoursSinceLastCompleted < 48 ||
     input.recentExposure >= 1.5 ||
     input.completionRatio >= 0.4 ||
-    (input.consecutiveSkips < 2 && (input.isFavorite || input.completed >= 5))
+    input.isFavorite ||
+    input.completed >= 5
   ) {
     return "fatigue";
   }
@@ -498,7 +472,6 @@ interface TrackStats {
   autoPlays: number;
   autoSkips: number;
   lastPlayedAtMs: number;
-  totalPlayedMs: number;
   recentExposure: number;
   recentMomentum: number;
   preSilencePlays: number;
@@ -519,15 +492,11 @@ interface EntityStats {
   priorPlays: number;
   skips: number;
   completionSum: number;
-  manualPlays: number;
-  autoPlays: number;
   preSilencePlays: number;
   platformStats: Record<PlaybackPlatform, CounterPair>;
   zoneSkips: Record<PlaybackSongZone, number>;
   flowSkips: Record<PlaybackAudioFlow, number>;
   skipRatioSum: number;
-  volDeltaSum: number;
-  volSamples: number;
 }
 
 function emptyZoneCounts(): Record<PlaybackSongZone, number> {
@@ -586,7 +555,6 @@ function createTrackStats(): TrackStats {
     autoPlays: 0,
     autoSkips: 0,
     lastPlayedAtMs: 0,
-    totalPlayedMs: 0,
     recentExposure: 0,
     recentMomentum: 0,
     preSilencePlays: 0,
@@ -609,15 +577,11 @@ function createEntityStats(): EntityStats {
     priorPlays: 0,
     skips: 0,
     completionSum: 0,
-    manualPlays: 0,
-    autoPlays: 0,
     preSilencePlays: 0,
     platformStats: emptyPlatformStats(),
     zoneSkips: emptyZoneCounts(),
     flowSkips: emptyFlowCounts(),
     skipRatioSum: 0,
-    volDeltaSum: 0,
-    volSamples: 0,
   };
 }
 
@@ -1513,11 +1477,11 @@ export function observePlaybackTelemetry(
     model.pendingFederatedSamples += 1;
   }
 
-  // Learn personal daily silence-gap window & pre-silence taste online from 6h-16h inactivity gaps.
+  // Learn personal daily silence-gap window & pre-silence taste online from 5h-16h inactivity gaps.
   const eventStartMs = Math.min(event.startedAtMs, event.endedAtMs);
   if (model.lastObservedEventAtMs > 0 && eventStartMs > model.lastObservedEventAtMs) {
     const gapMs = eventStartMs - model.lastObservedEventAtMs;
-    if (gapMs >= 6 * MS_PER_HOUR && gapMs <= 16 * MS_PER_HOUR) {
+    if (gapMs >= 5 * MS_PER_HOUR && gapMs <= 16 * MS_PER_HOUR) {
       const prevTime = decomposeLocalTime(
         model.lastObservedEventAtMs,
         model.lastObservedTzOffsetMin,
@@ -1648,7 +1612,6 @@ export function observePlaybackTelemetry(
     if (countsAsDislikeSkip) ts.autoSkips += 1;
   }
   ts.lastPlayedAtMs = Math.max(ts.lastPlayedAtMs, event.endedAtMs);
-  ts.totalPlayedMs += Math.max(0, event.playedMs);
   ts.platformStats[event.platform].plays += 1;
   if (countsAsDislikeSkip) ts.platformStats[event.platform].skips += 1;
   ts.daypartStats[time.daypart].plays += 1;
@@ -1677,14 +1640,8 @@ export function observePlaybackTelemetry(
     if (countsAsDislikeSkip) {
       es.skips += 1;
     }
-    if (manual) es.manualPlays += 1;
-    else es.autoPlays += 1;
     es.platformStats[event.platform].plays += 1;
     if (countsAsDislikeSkip) es.platformStats[event.platform].skips += 1;
-    if (event.volumeDelta !== undefined && Number.isFinite(event.volumeDelta)) {
-      es.volSamples += 1;
-      es.volDeltaSum += event.volumeDelta;
-    }
   };
 
   updateEntity(model.artistStats, artistKey);
@@ -2167,7 +2124,6 @@ interface PreparedBatchContext {
   readonly baseSkipDot: number;
   readonly baseSuggestDot: number;
   readonly baseShuffleDot: number;
-  readonly queueLength: number;
   readonly preSilenceProximity: number;
   readonly denomAllPlays: number;
   readonly denomPreSilencePlays: number;
@@ -2176,7 +2132,6 @@ interface PreparedBatchContext {
 function prepareBatchScoringContext(
   model: PlaybackMlSuite,
   context: SkipModelContext,
-  defaultQueueLength: number,
   skipQueueLength: number,
 ): PreparedBatchContext {
   const time = decomposeLocalTime(context.nowMs, context.tzOffsetMin);
@@ -2194,7 +2149,6 @@ function prepareBatchScoringContext(
   const prevArtist = context.previousArtist ? normalizeKey(context.previousArtist) : null;
   const prevAlbum = context.previousAlbum ? normalizeKey(context.previousAlbum) : null;
 
-  const queueLength = context.queueLength ?? defaultQueueLength;
   const queueSizeLog = Math.min(1, Math.log1p(Math.max(0, skipQueueLength)) * INV_LOG_200);
   const streakNorm = Math.min(1, Math.max(0, context.sessionSkipStreak ?? 0) / 5);
   const sessionTrackNorm = Math.min(1, Math.max(0, context.sessionTrackIndex ?? 0) / 25);
@@ -2287,7 +2241,6 @@ function prepareBatchScoringContext(
     baseSkipDot,
     baseSuggestDot,
     baseShuffleDot,
-    queueLength,
     preSilenceProximity,
     denomAllPlays,
     denomPreSilencePlays,
@@ -2310,7 +2263,7 @@ export function suggestTracksForContext<T extends SkipTrackFeatureInput>(
 ): Array<TrackSuggestion<T>> {
   const limit = Math.max(1, Math.min(50, options?.limit ?? 8));
   const maxPerArtist = Math.max(1, options?.maxPerArtist ?? 2);
-  const prep = prepareBatchScoringContext(model, context, tracks.length, context.queueLength ?? 0);
+  const prep = prepareBatchScoringContext(model, context, context.queueLength ?? 0);
   const { time, daypartLabel, globalPrior, logitGlobalPrior, platformPrior, logitPlatformPrior } =
     prep;
   const { daypartPrior, logitDaypartPrior, globalCompletion, prevArtist, prevAlbum } = prep;
@@ -2732,7 +2685,7 @@ export function scoreTracksForSmartShuffle<T extends SkipTrackFeatureInput>(
     return { skipScoreByTrackId, shuffleScoreByTrackId, tasteBoostByTrackId };
   }
 
-  const prep = prepareBatchScoringContext(model, context, tracks.length, context.queueLength ?? 0);
+  const prep = prepareBatchScoringContext(model, context, context.queueLength ?? 0);
   const { time, globalPrior, logitGlobalPrior, platformPrior, logitPlatformPrior } = prep;
   const { daypartPrior, logitDaypartPrior, globalCompletion, prevArtist, prevAlbum } = prep;
   const { preSilenceProximity, denomAllPlays, denomPreSilencePlays } = prep;
@@ -3185,10 +3138,8 @@ export function createFederatedModelUpdate(
   if (norm < 1e-6) return null;
 
   const scale = norm > clipNorm ? clipNorm / norm : 1;
-  // Calibrated Gaussian DP noise scaled by clipNorm / (epsilon * sqrt(dim)) so
-  // individual local transitions are masked while aggregate FedAvg converges cleanly.
-  const dim = Math.max(1, rawDelta.length);
-  const noiseSigma = (clipNorm * 0.25) / (dpEpsilon * Math.sqrt(dim));
+  // Per-update (epsilon, delta)-DP Gaussian mechanism calibrated to the L2 sensitivity clipNorm.
+  const noiseSigma = (clipNorm * Math.sqrt(2 * Math.log(1.25 / DP_DELTA))) / dpEpsilon;
   const rng = options.rng ?? Math.random;
 
   const privateDelta = rawDelta.map((v) => {
@@ -3264,6 +3215,7 @@ export function applyFederatedGlobalModel(
   },
 ): boolean {
   if (!isCompatibleFederatedWeights(globalModel.weights)) return false;
+  if (globalModel.round <= model.federatedRound) return false;
 
   const blendRate = model.totalEvents < 12 ? 0.72 : 0.35;
   const g = globalModel.weights;
@@ -3274,22 +3226,18 @@ export function applyFederatedGlobalModel(
     }
   };
 
-  if (globalModel.round > model.federatedRound) {
-    blendArray(model.weights, g.skipWeights);
-    model.skipBias = clampWeight(model.skipBias * (1 - blendRate) + g.skipBias * blendRate);
-    blendArray(model.shuffleWeights, g.shuffleWeights);
-    model.shuffleBias = clampWeight(
-      model.shuffleBias * (1 - blendRate) + g.shuffleBias * blendRate,
-    );
-    blendArray(model.suggestionWeights, g.suggestionWeights);
-    model.suggestionBias = clampWeight(
-      model.suggestionBias * (1 - blendRate) + g.suggestionBias * blendRate,
-    );
-    blendArray(model.zoneSkipLogits, g.zoneSkipLogits);
-    blendArray(model.flowSkipLogits, g.flowSkipLogits);
-  }
+  blendArray(model.weights, g.skipWeights);
+  model.skipBias = clampWeight(model.skipBias * (1 - blendRate) + g.skipBias * blendRate);
+  blendArray(model.shuffleWeights, g.shuffleWeights);
+  model.shuffleBias = clampWeight(model.shuffleBias * (1 - blendRate) + g.shuffleBias * blendRate);
+  blendArray(model.suggestionWeights, g.suggestionWeights);
+  model.suggestionBias = clampWeight(
+    model.suggestionBias * (1 - blendRate) + g.suggestionBias * blendRate,
+  );
+  blendArray(model.zoneSkipLogits, g.zoneSkipLogits);
+  blendArray(model.flowSkipLogits, g.flowSkipLogits);
 
-  model.federatedRound = Math.max(model.federatedRound, globalModel.round);
+  model.federatedRound = globalModel.round;
   model.federatedAnchor = cloneFederatedWeights(g);
   if (options?.resetPendingSamples) {
     model.pendingFederatedSamples = 0;

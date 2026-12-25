@@ -105,7 +105,22 @@ export async function initializeBotGuard(fetchFunction: typeof fetch): Promise<T
       redirect: "error",
     });
     if (!response.ok) throw new Error("Integrity service unavailable");
-    const [integrityToken, ttlSeconds] = (await response.json()) as [string | null, number];
+    const payload: unknown = await response.json();
+    if (!Array.isArray(payload)) throw new Error("Invalid integrity response");
+    const rawToken: unknown = payload[0];
+    const rawTtl: unknown = payload[1];
+    let integrityToken: string | null;
+    if (rawToken === null || typeof rawToken === "string") {
+      integrityToken = rawToken;
+    } else {
+      throw new Error("Invalid integrity response");
+    }
+    let ttlSeconds: number;
+    if (typeof rawTtl === "number" && Number.isFinite(rawTtl)) {
+      ttlSeconds = rawTtl;
+    } else {
+      throw new Error("Invalid integrity response");
+    }
     if (!integrityToken) throw new Error("No integrity token provided");
     const minter = await WebPoMinter.create({ integrityToken }, [
       async (bytes) => {

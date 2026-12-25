@@ -1,3 +1,5 @@
+import { fnv1a32 } from "./format.ts";
+
 type CoverInput = { album: string; artist?: string; title?: string };
 
 // Keep these print colors, coordinates and random draws in sync with Android CoverArt.kt.
@@ -43,10 +45,7 @@ const editions = [
 // FNV-1a over UTF-16 code units. A record has one sleeve across tracks and album listings.
 // Singles without an album use their title instead.
 function seedFor(album: string, artist = "", title = "") {
-  const key = `${album}\0${artist}\0${album ? "" : title}`;
-  let seed = 2166136261;
-  for (let i = 0; i < key.length; i++) seed = Math.imul(seed ^ key.charCodeAt(i), 16777619);
-  return seed >>> 0;
+  return fnv1a32(`${album}\0${artist}\0${album ? "" : title}`);
 }
 
 function random(seed: number) {

@@ -12,7 +12,6 @@ const TASK_LINK_PATTERN = /#\d+|https?:\/\//u;
 // `owner/repo#123` names an external tracker; a bare `#123` is our own history.
 const BARE_ISSUE_REF_PATTERN = /(?<![\w/&#-])#[1-9]\d{2,4}(?![\w-])/u;
 const CODE_SPAN_PATTERN = /`[^`]*`/gu;
-const PUBLIC_BOILERPLATE_PATTERN = /^@public\s+Service construction is part of the canonical/u;
 // Comments grew back as long why-blocks; past this, the reason needs cutting, not more context.
 const MAX_COMMENT_LINES = 4;
 const LICENSE_PATTERN = /^!|@license|\bcopyright\b|\bSPDX-License-Identifier\b/iu;
@@ -105,9 +104,6 @@ export default defineRule({
       }
       if (isTypeScript && lines.some((line) => JSDOC_TYPE_PATTERN.test(line))) {
         return "Drop the JSDoc type; TypeScript already has it.";
-      }
-      if (lines.some((line) => PUBLIC_BOILERPLATE_PATTERN.test(line))) {
-        return "Keep `@public` alone; the boilerplate after it says nothing about this export.";
       }
       if (lines.some((line) => EMPTY_JSDOC_TAG_PATTERN.test(line))) {
         return "Drop the JSDoc tag that has no description.";

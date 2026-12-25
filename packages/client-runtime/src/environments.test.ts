@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it } from "vite-plus/test";
 import { TrackId, UserId } from "@grace/contracts";
 
 import {
@@ -25,20 +25,9 @@ import {
   type GraceHttpHost,
   type GraceHttpRequestInit,
   type GraceHttpResponse,
-  type GraceStorageHost,
   type LinkedEnvironmentConfig,
 } from "./index.ts";
-
-const FIXED_TS_MS = 1_796_880_000_000;
-
-const makeStorage = (initial?: Record<string, string>): GraceStorageHost => {
-  const map = new Map<string, string>(Object.entries(initial ?? {}));
-  return {
-    getItem: (key) => map.get(key) ?? null,
-    setItem: (key, value) => map.set(key, value),
-    removeItem: (key) => map.delete(key),
-  };
-};
+import { FIXED_TS_MS, makeStorage } from "./test-utils.ts";
 
 const makeCapabilities = (
   overrides?: Partial<Omit<EnvironmentCapabilities, "features">> & {

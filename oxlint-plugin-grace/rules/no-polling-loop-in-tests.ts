@@ -1,10 +1,14 @@
 import { defineRule, type ESTree } from "@oxlint/plugins";
 import * as Option from "effect/Option";
 
-import { getPropertyName, isIdentifier, unwrapExpression } from "../utils.ts";
+import {
+  getMemberName,
+  isFunctionNode,
+  isIdentifier,
+  TEST_FILE_PATTERN,
+  unwrapExpression,
+} from "../utils.ts";
 
-const TEST_FILE_PATTERN = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
-const FUNCTIONS = new Set(["ArrowFunctionExpression", "FunctionExpression", "FunctionDeclaration"]);
 const COUNTER_OPERATORS = new Set(["<", "<=", ">", ">="]);
 const TIMERS = new Set(["setImmediate", "setTimeout"]);
 const MESSAGE =
@@ -21,7 +25,7 @@ const someDescendant = (node: unknown, match: (node: ESTree.Node) => boolean): b
   if (Array.isArray(node)) return node.some((child) => someDescendant(child, match));
   if (!isNode(node)) return false;
   if (match(node)) return true;
-  if (FUNCTIONS.has(node.type)) return false;
+  if (isFunctionNode(node)) return false;
   for (const [key, value] of Object.entries(node)) {
     if (key === "parent") continue;
     if (someDescendant(value, match)) return true;
@@ -29,21 +33,8 @@ const someDescendant = (node: unknown, match: (node: ESTree.Node) => boolean): b
   return false;
 };
 
-const memberName = (node: unknown): Option.Option<readonly [string, string]> => {
-  const expression = unwrapExpression(node);
-  if (Option.isNone(expression) || expression.value.type !== "MemberExpression") {
-    return Option.none();
-  }
-  const object = unwrapExpression(expression.value.object);
-  const property = getPropertyName(expression.value.property);
-  if (Option.isNone(object) || object.value.type !== "Identifier" || Option.isNone(property)) {
-    return Option.none();
-  }
-  return Option.some([object.value.name, property.value] as const);
-};
-
 const isMember = (node: unknown, object: string, property: string): boolean =>
-  Option.match(memberName(node), {
+  Option.match(getMemberName(node), {
     onNone: () => false,
     onSome: ([name, key]) => name === object && key === property,
   });
@@ -68,9 +59,9 @@ const isTickPromise = (node: unknown): boolean => {
   }
   const [executor] = value.arguments;
   if (isTimerReference(executor)) return true;
-  if (!isNode(executor) || !FUNCTIONS.has(executor.type)) return false;
+  if (!isNode(executor) || !isFunctionNode(executor)) return false;
   return someDescendant(
-    (executor as ESTree.ArrowFunctionExpression).body,
+    executor.body,
     (child) => child.type === "CallExpression" && isTimerReference(child.callee),
   );
 };

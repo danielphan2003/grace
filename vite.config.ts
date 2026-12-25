@@ -1,6 +1,18 @@
 import "vite-plus/test/config";
 import { defineConfig } from "vite-plus";
 
+const sharedIgnorePatterns = [
+  "dist",
+  "node_modules",
+  "pnpm-lock.yaml",
+  "*.tsbuildinfo",
+  "fixtures",
+  "patches",
+  "apps/mobile/.nitro",
+  "apps/mobile/android",
+  "apps/mobile/Modules/*/nitrogen",
+];
+
 export default defineConfig({
   test: {
     environment: "node",
@@ -8,7 +20,7 @@ export default defineConfig({
     include: [
       "packages/*/src/**/*.test.ts",
       "apps/mobile/src/**/*.test.ts",
-      "apps/web/src/lib/**/*.test.ts",
+      "apps/web/src/**/*.test.ts",
       "scripts/**/*.test.ts",
     ],
     // Flaky tests are fixed, not retried.
@@ -18,32 +30,11 @@ export default defineConfig({
     hookTimeout: 60_000,
   },
   fmt: {
-    ignorePatterns: [
-      "dist",
-      "node_modules",
-      "pnpm-lock.yaml",
-      "*.tsbuildinfo",
-      "fixtures",
-      "patches",
-      "apps/mobile/.nitro",
-      "apps/mobile/android",
-      "apps/mobile/Modules/*/nitrogen",
-    ],
+    ignorePatterns: [...sharedIgnorePatterns],
     sortPackageJson: {},
   },
   lint: {
-    ignorePatterns: [
-      "dist",
-      "node_modules",
-      "pnpm-lock.yaml",
-      "*.tsbuildinfo",
-      "fixtures",
-      "patches",
-      "apps/mobile/.nitro",
-      "apps/mobile/android",
-      "apps/mobile/Modules/*/nitrogen",
-      "apps/web/public/sw.js",
-    ],
+    ignorePatterns: [...sharedIgnorePatterns, "apps/web/public/sw.js"],
     plugins: ["eslint", "oxc", "unicorn", "typescript"],
     jsPlugins: ["./oxlint-plugin-grace/index.ts"],
     categories: {

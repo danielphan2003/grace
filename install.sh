@@ -28,24 +28,14 @@ EOF
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --version)
-      [ "$#" -ge 2 ] || { echo "install.sh: missing value for --version" >&2; exit 2; }
-      VERSION="$2"
-      shift 2
-      ;;
-    --prefix)
-      [ "$#" -ge 2 ] || { echo "install.sh: missing value for --prefix" >&2; exit 2; }
-      PREFIX="$2"
-      shift 2
-      ;;
-    --dir)
-      [ "$#" -ge 2 ] || { echo "install.sh: missing value for --dir" >&2; exit 2; }
-      BIN_DIR="$2"
-      shift 2
-      ;;
-    --repo)
-      [ "$#" -ge 2 ] || { echo "install.sh: missing value for --repo" >&2; exit 2; }
-      REPO="$2"
+    --version | --prefix | --dir | --repo)
+      [ "$#" -ge 2 ] || { echo "install.sh: missing value for $1" >&2; exit 2; }
+      case "$1" in
+        --version) VERSION="$2" ;;
+        --prefix) PREFIX="$2" ;;
+        --dir) BIN_DIR="$2" ;;
+        --repo) REPO="$2" ;;
+      esac
       shift 2
       ;;
     -h | --help)

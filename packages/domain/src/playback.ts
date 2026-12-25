@@ -67,6 +67,15 @@ const clampPosition = (positionMs: number, durationMs: number) =>
 const nextRepeatMode = (mode: DomainRepeatMode): DomainRepeatMode =>
   mode === "off" ? "all" : mode === "all" ? "one" : "off";
 
+const withSingleTrackQueue = (state: PlaybackState, trackId: TrackId): PlaybackState => ({
+  ...state,
+  queue: [trackId],
+  currentIndex: 0,
+  positionMs: 0,
+  durationMs: 0,
+  status: "buffering",
+});
+
 export const reducePlayback = (state: PlaybackState, command: PlaybackCommand): PlaybackState => {
   switch (command._tag) {
     case "Load": {
@@ -158,14 +167,7 @@ export const reducePlayback = (state: PlaybackState, command: PlaybackCommand): 
     }
     case "InsertNext": {
       if (state.queue.length === 0) {
-        return {
-          ...state,
-          queue: [command.trackId],
-          currentIndex: 0,
-          positionMs: 0,
-          durationMs: 0,
-          status: "buffering",
-        };
+        return withSingleTrackQueue(state, command.trackId);
       }
       const insertAt =
         state.currentIndex >= 0 ? Math.min(state.queue.length, state.currentIndex + 1) : 0;
@@ -183,14 +185,7 @@ export const reducePlayback = (state: PlaybackState, command: PlaybackCommand): 
     }
     case "AppendQueue": {
       if (state.queue.length === 0) {
-        return {
-          ...state,
-          queue: [command.trackId],
-          currentIndex: 0,
-          positionMs: 0,
-          durationMs: 0,
-          status: "buffering",
-        };
+        return withSingleTrackQueue(state, command.trackId);
       }
       return {
         ...state,
@@ -201,6 +196,7 @@ export const reducePlayback = (state: PlaybackState, command: PlaybackCommand): 
     }
     case "RemoveQueueItem": {
       if (command.index < 0 || command.index >= state.queue.length) return state;
+      const removedId = state.queue[command.index]!;
       const nextQueue = state.queue.filter((_, idx) => idx !== command.index);
       if (nextQueue.length === 0) {
         return {
@@ -220,6 +216,10 @@ export const reducePlayback = (state: PlaybackState, command: PlaybackCommand): 
       return {
         ...state,
         queue: nextQueue,
+        unshuffledQueue:
+          state.unshuffledQueue !== null
+            ? state.unshuffledQueue.filter((id) => id !== removedId)
+            : null,
         currentIndex: nextIndex,
       };
     }

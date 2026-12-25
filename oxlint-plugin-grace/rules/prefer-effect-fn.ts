@@ -1,5 +1,7 @@
 import { defineRule, type ESTree } from "@oxlint/plugins";
 
+import { getImportDefinitions } from "../utils.ts";
+
 export default defineRule({
   meta: {
     type: "suggestion",
@@ -8,40 +10,29 @@ export default defineRule({
     },
   },
   create(context) {
-    const isEffectImport = (identifier: ESTree.IdentifierReference, member: string) => {
-      let scope = context.sourceCode.getScope(identifier);
-      while (true) {
-        const variable = scope.set.get(identifier.name);
-        if (variable !== undefined) {
-          return variable.defs.some((def) => {
-            if (def.type !== "ImportBinding" || def.parent?.type !== "ImportDeclaration") {
-              return false;
-            }
-            const source = def.parent.source.value;
-            if (source === "effect/Effect") {
-              if (member === "") {
-                return (
-                  def.node.type === "ImportSpecifier" &&
-                  (def.node.imported.type === "Identifier"
-                    ? def.node.imported.name
-                    : def.node.imported.value) === "gen"
-                );
-              }
-              return def.node.type === "ImportNamespaceSpecifier";
-            }
+    const isEffectImport = (identifier: ESTree.IdentifierReference, member: string) =>
+      getImportDefinitions(context.sourceCode.getScope(identifier), identifier.name).some((def) => {
+        if (def.parent?.type !== "ImportDeclaration") return false;
+        const source = def.parent.source?.value;
+        if (source === "effect/Effect") {
+          if (member === "") {
             return (
-              source === "effect" &&
               def.node.type === "ImportSpecifier" &&
-              (def.node.imported.type === "Identifier"
+              (def.node.imported?.type === "Identifier"
                 ? def.node.imported.name
-                : def.node.imported.value) === "Effect"
+                : def.node.imported?.value) === "gen"
             );
-          });
+          }
+          return def.node.type === "ImportNamespaceSpecifier";
         }
-        if (scope.upper === null) return false;
-        scope = scope.upper;
-      }
-    };
+        return (
+          source === "effect" &&
+          def.node.type === "ImportSpecifier" &&
+          (def.node.imported?.type === "Identifier"
+            ? def.node.imported.name
+            : def.node.imported?.value) === "Effect"
+        );
+      });
 
     const isGeneratorCall = (expression: ESTree.Expression): boolean => {
       if (expression.type !== "CallExpression") return false;

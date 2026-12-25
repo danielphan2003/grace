@@ -198,17 +198,15 @@ export function mergeEnvironmentLibraries(
       trackEnvironments.set(scopedTrackId, envId);
 
       if (isRemote) {
-        if (localIndex.size > 0) {
-          const candidates = localIndex.get(normalizedTrackKey(track));
-          if (candidates) {
-            for (const candidate of candidates) {
-              if (
-                Math.abs(track.durationMs - candidate.durationMs) <=
-                LOCAL_DUPLICATE_DURATION_TOLERANCE_MS
-              ) {
-                localDuplicateMap.set(scopedTrackId, candidate.id);
-                break;
-              }
+        const candidates = localIndex.get(normalizedTrackKey(track));
+        if (candidates) {
+          for (const candidate of candidates) {
+            if (
+              Math.abs(track.durationMs - candidate.durationMs) <=
+              LOCAL_DUPLICATE_DURATION_TOLERANCE_MS
+            ) {
+              localDuplicateMap.set(scopedTrackId, candidate.id);
+              break;
             }
           }
         }

@@ -56,19 +56,36 @@ import {
   parseApplyTrackLyricsResponse,
   parseApplyTrackMetadataResponse,
   parseEnvironmentCapabilities,
-  parseFavoritesResponse,
   parseFavoritesWithTimestamps,
   parseLibraryStats,
   parseListeningHistoryResponse,
+  parseListeningStatsResponse,
+  parseLyricsDocument,
+  parseHistoryMlPriorsResponse,
+  parseMusicMemory,
   parsePlaybackQueueState,
   parsePlaybackQueueStatePatch,
   parseProviderSettingsResponse,
+  parseScanSummary,
+  parseShazamImportReport,
   parseSyncDeltaResponse,
   parseSyncEventsResponse,
   parseTrack,
   parseTrackLyricsCandidatesResponse,
   parseTrackMetadataCandidatesResponse,
+  parseIdentifySongResponse,
+  parseYoutubeMusicReport,
 } from "./parsers.ts";
+
+export class GraceHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "GraceHttpError";
+    this.status = status;
+  }
+}
 
 export interface OnDemandMatchResponse {
   readonly best: OnDemandYoutubeCandidate | null;
@@ -115,16 +132,7 @@ export interface SimilarTracksResponse {
   readonly tracks: ReadonlyArray<Track>;
 }
 
-const looksLikeHtml = (body: string): boolean => {
-  const trimmed = body.trimStart().toLowerCase();
-  return (
-    trimmed.startsWith("<!doctype") ||
-    trimmed.startsWith("<html") ||
-    trimmed.startsWith("<head") ||
-    trimmed.startsWith("<body") ||
-    trimmed.startsWith("<")
-  );
-};
+const looksLikeHtml = (body: string): boolean => body.trimStart().toLowerCase().startsWith("<");
 
 const extractErrorMessage = (body: string, fallback: string): string => {
   const trimmed = body.trim();
@@ -151,9 +159,12 @@ const extractErrorMessage = (body: string, fallback: string): string => {
 };
 
 const parseJsonBody = async (res: GraceHttpResponse, contextLabel: string): Promise<unknown> => {
-  const text = await res.text().catch(() => "");
+  const text = await res.text();
   if (!res.ok) {
-    throw new Error(extractErrorMessage(text, `${contextLabel} (${res.status})`));
+    throw new GraceHttpError(
+      extractErrorMessage(text, `${contextLabel} (${res.status})`),
+      res.status,
+    );
   }
   if (!text.trim()) {
     throw new Error(`${contextLabel}: empty response from server.`);
@@ -187,6 +198,12 @@ const buildQuery = (
   return parts.length > 0 ? `?${parts.join("&")}` : "";
 };
 
+const parseDurationMs = (raw: unknown): number =>
+  typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, Math.round(raw)) : 0;
+
+const opusQuery = (format: "opus" | undefined, bitrateKbps: number): string =>
+  format === "opus" ? `?format=opus&bitrate=${bitrateKbps}` : "";
+
 const parseYoutubeCandidate = (raw: unknown): OnDemandYoutubeCandidate | null => {
   if (
     !isRecord(raw) ||
@@ -196,10 +213,7 @@ const parseYoutubeCandidate = (raw: unknown): OnDemandYoutubeCandidate | null =>
   ) {
     return null;
   }
-  const durationMs =
-    typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs)
-      ? Math.max(0, Math.round(raw.durationMs))
-      : 0;
+  const durationMs = parseDurationMs(raw.durationMs);
   return {
     id: raw.id,
     title: raw.title,
@@ -218,10 +232,7 @@ const parseCatalogSong = (raw: unknown): OnDemandCatalogSong | null => {
   ) {
     return null;
   }
-  const durationMs =
-    typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs)
-      ? Math.max(0, Math.round(raw.durationMs))
-      : 0;
+  const durationMs = parseDurationMs(raw.durationMs);
   const youtubeVideoId = isNonEmptyString(raw.youtubeVideoId)
     ? raw.youtubeVideoId
     : raw.id.startsWith("yt_")
@@ -260,10 +271,13 @@ export class GraceApiClient {
     this.host = host;
   }
 
-  private resolveUrl(path: string): string {
+  private baseUrl(): string {
     const conn = this.host.getConnection();
-    const base = conn?.serverUrl ? trimTrailingSlashes(conn.serverUrl) : "";
-    return `${base}${path}`;
+    return conn?.serverUrl ? trimTrailingSlashes(conn.serverUrl) : "";
+  }
+
+  private resolveUrl(path: string): string {
+    return `${this.baseUrl()}${path}`;
   }
 
   getAuthHeader(): string | null {
@@ -293,7 +307,7 @@ export class GraceApiClient {
 
   private async requestJson(path: string, init?: GraceHttpRequestInit): Promise<unknown> {
     const res = await this.request(path, init);
-    return parseJsonBody(res, `HTTP ${res.status}`);
+    return parseJsonBody(res, "HTTP request failed");
   }
 
   coverUrl(coverId: string | undefined, width = 512): string | null {
@@ -302,15 +316,15 @@ export class GraceApiClient {
   }
 
   streamUrl(trackId: string, format?: "opus", bitrateKbps = 128): string {
-    const query = format === "opus" ? `?format=opus&bitrate=${bitrateKbps}` : "";
+    const query = opusQuery(format, bitrateKbps);
     return this.resolveUrl(`/api/tracks/${encodeURIComponent(trackId)}/stream${query}`);
   }
 
   async prewarmTrack(trackId: TrackId, format?: "opus", bitrateKbps = 128): Promise<void> {
-    const query = format === "opus" ? `?format=opus&bitrate=${bitrateKbps}` : "";
+    const query = opusQuery(format, bitrateKbps);
     await this.request(`/api/tracks/${encodeURIComponent(trackId)}/prewarm${query}`, {
       method: "POST",
-    }).catch(() => {});
+    });
   }
 
   onDemandStreamUrl(videoId: string): string {
@@ -324,8 +338,7 @@ export class GraceApiClient {
   }
 
   wsUrl(ticket: string): string {
-    const conn = this.host.getConnection();
-    const base = conn?.serverUrl ? trimTrailingSlashes(conn.serverUrl) : "";
+    const base = this.baseUrl();
     const wsBase = base.startsWith("https://")
       ? `wss://${base.slice(8)}`
       : base.startsWith("http://")
@@ -570,38 +583,10 @@ export class GraceApiClient {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(input),
     });
-    const counts = (v: unknown) =>
-      isRecord(v) && Number.isInteger(v.matched) && Number.isInteger(v.unmatched);
-    const validPlayHistory =
-      raw !== null &&
-      isRecord(raw) &&
-      (raw.playHistory === undefined ||
-        (counts(raw.playHistory) &&
-          Number.isInteger((raw.playHistory as Record<string, unknown>).inserted)));
-    if (
-      !isRecord(raw) ||
-      !counts(raw.likedTracks) ||
-      !validPlayHistory ||
-      !Array.isArray(raw.playlists) ||
-      !raw.playlists.every(
-        (p) =>
-          counts(p) &&
-          isNonEmptyString(p.id) &&
-          isNonEmptyString(p.name) &&
-          typeof p.collision === "boolean",
-      ) ||
-      !Array.isArray(raw.unmatchedTracks) ||
-      !raw.unmatchedTracks.every(
-        (track) =>
-          isRecord(track) &&
-          isNonEmptyString(track.title) &&
-          Array.isArray(track.artists) &&
-          track.artists.every(isNonEmptyString),
-      )
-    ) {
+    if (!isRecord(raw)) {
       throw new Error("Invalid YouTube Music import report");
     }
-    return raw as unknown as YoutubeMusicReport;
+    return parseYoutubeMusicReport(raw);
   }
 
   previewYoutubeMusicImport(payload: YoutubeMusicInput): Promise<YoutubeMusicReport> {
@@ -613,7 +598,7 @@ export class GraceApiClient {
   }
 
   async getFavorites(): Promise<ReadonlyArray<TrackId>> {
-    return parseFavoritesResponse(await this.requestJson("/api/favorites"));
+    return parseFavoritesWithTimestamps(await this.requestJson("/api/favorites")).trackIds;
   }
 
   async getFavoritesWithTimestamps(signal?: GraceAbortSignal): Promise<FavoritesResponse> {
@@ -644,10 +629,9 @@ export class GraceApiClient {
       ["range", range],
       ["tzOffsetMin", Math.round(tzOffsetMin)],
     ]);
-    return (await this.requestJson(
-      `/api/history/stats${query}`,
-      signal ? { signal } : undefined,
-    )) as ListeningStatsResponse;
+    return parseListeningStatsResponse(
+      await this.requestJson(`/api/history/stats${query}`, signal ? { signal } : undefined),
+    );
   }
 
   async getHistoryMlPriors(
@@ -655,10 +639,9 @@ export class GraceApiClient {
     signal?: GraceAbortSignal,
   ): Promise<HistoryMlPriorsResponse> {
     const query = buildQuery([["tzOffsetMin", Math.round(tzOffsetMin)]]);
-    return (await this.requestJson(
-      `/api/history/ml-priors${query}`,
-      signal ? { signal } : undefined,
-    )) as HistoryMlPriorsResponse;
+    return parseHistoryMlPriorsResponse(
+      await this.requestJson(`/api/history/ml-priors${query}`, signal ? { signal } : undefined),
+    );
   }
 
   async recordPlay(trackId: TrackId, positionMs: number): Promise<void> {
@@ -673,7 +656,7 @@ export class GraceApiClient {
   async getLyrics(trackId: TrackId): Promise<LyricsDocument | null> {
     const res = await this.request(`/api/tracks/${encodeURIComponent(trackId)}/lyrics`);
     if (res.status === 404) return null;
-    return (await parseJsonBody(res, "Lyrics fetch failed")) as LyricsDocument;
+    return parseLyricsDocument(await parseJsonBody(res, "Lyrics fetch failed"));
   }
 
   async getOnDemandLyrics(params: {
@@ -692,7 +675,7 @@ export class GraceApiClient {
     ]);
     const res = await this.request(`/api/discovery/lyrics${query}`);
     if (res.status === 404) return null;
-    return (await parseJsonBody(res, "On Demand lyrics fetch failed")) as LyricsDocument;
+    return parseLyricsDocument(await parseJsonBody(res, "On Demand lyrics fetch failed"));
   }
 
   async searchOnDemand(
@@ -705,14 +688,9 @@ export class GraceApiClient {
       `/api/discovery/catalog/search?q=${encodeURIComponent(trimmed)}`,
       signal ? { signal } : undefined,
     );
-    if (!isRecord(raw)) return [];
-    const list = Array.isArray(raw.results)
-      ? raw.results
-      : Array.isArray(raw.songs)
-        ? raw.songs
-        : [];
+    if (!isRecord(raw) || !Array.isArray(raw.results)) return [];
     const songs: Array<OnDemandCatalogSong> = [];
-    for (const item of list) {
+    for (const item of raw.results) {
       const parsed = parseCatalogSong(item);
       if (parsed) songs.push(parsed);
     }
@@ -787,7 +765,7 @@ export class GraceApiClient {
       body: JSON.stringify(payload),
     });
     if (isRecord(raw) && Array.isArray(raw.trackIds)) {
-      return parseFavoritesResponse(raw);
+      return parseFavoritesWithTimestamps(raw).trackIds;
     }
     return null;
   }
@@ -813,24 +791,15 @@ export class GraceApiClient {
   private parseUpgradeJob(raw: unknown): OnDemandUpgradeJobResponse {
     if (!isRecord(raw)) return { status: "failed", error: "Invalid upgrade response" };
     let track: Track | undefined;
-    const rawTrack = raw.upgradedTrack ?? raw.track;
-    if (rawTrack !== undefined) {
+    if (raw.upgradedTrack !== undefined) {
       try {
-        track = parseTrack(rawTrack);
+        track = parseTrack(raw.upgradedTrack);
       } catch {
         track = undefined;
       }
     }
-    const codec = isNonEmptyString(raw.selectedCodec)
-      ? raw.selectedCodec
-      : isNonEmptyString(raw.codec)
-        ? raw.codec
-        : undefined;
-    const filename = isNonEmptyString(raw.selectedFilename)
-      ? raw.selectedFilename
-      : isNonEmptyString(raw.filename)
-        ? raw.filename
-        : undefined;
+    const codec = isNonEmptyString(raw.selectedCodec) ? raw.selectedCodec : undefined;
+    const filename = isNonEmptyString(raw.selectedFilename) ? raw.selectedFilename : undefined;
     const transferStatus = isNonEmptyString(raw.transferStatus) ? raw.transferStatus : undefined;
     const bytesTransferred =
       typeof raw.bytesTransferred === "number" &&
@@ -882,27 +851,25 @@ export class GraceApiClient {
   }
 
   async previewShazamImport(input: ShazamImportInput): Promise<ShazamImportReport> {
-    return (await this.postMusicInput(
-      "/api/memories/import/shazam/preview",
-      input,
-    )) as ShazamImportReport;
+    return parseShazamImportReport(
+      await this.postMusicInput("/api/memories/import/shazam/preview", input),
+    );
   }
 
   async commitShazamImport(input: ShazamImportInput): Promise<ShazamImportReport> {
-    return (await this.postMusicInput(
-      "/api/memories/import/shazam/commit",
-      input,
-    )) as ShazamImportReport;
+    return parseShazamImportReport(
+      await this.postMusicInput("/api/memories/import/shazam/commit", input),
+    );
   }
 
   async identifySong(input: IdentifySongInput): Promise<IdentifySongResponse> {
-    return (await this.postMusicInput("/api/recognition/identify", input)) as IdentifySongResponse;
+    return parseIdentifySongResponse(await this.postMusicInput("/api/recognition/identify", input));
   }
 
   async getMemories(): Promise<ReadonlyArray<MusicMemory>> {
     const raw = await this.requestJson("/api/memories");
     if (!isRecord(raw) || !Array.isArray(raw.memories)) return [];
-    return raw.memories as ReadonlyArray<MusicMemory>;
+    return raw.memories.map(parseMusicMemory);
   }
 
   async createMemory(input: CreateMusicMemoryInput): Promise<MusicMemory> {
@@ -911,7 +878,7 @@ export class GraceApiClient {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(input),
     });
-    return raw as MusicMemory;
+    return parseMusicMemory(raw);
   }
 
   async deleteMemory(id: MemoryId): Promise<void> {
@@ -1002,7 +969,7 @@ export class GraceApiClient {
   }
 
   async triggerScan(): Promise<ScanSummary> {
-    return (await this.requestJson("/api/scan", { method: "POST" })) as ScanSummary;
+    return parseScanSummary(await this.requestJson("/api/scan", { method: "POST" }));
   }
 
   async getFederatedModel(): Promise<FederatedGlobalModelResponse | null> {

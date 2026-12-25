@@ -21,13 +21,6 @@ const isGlobalProcessObject = (node: unknown): boolean => {
 const message = (property: string) =>
   `Use HostProcess.${property === "arch" ? "Architecture" : "Platform"} instead of process.${property}; inject the runtime reference in Effect code and provide it explicitly in tests.`;
 
-const getLiteralStringValue = (node: unknown): Option.Option<string> => {
-  if (typeof node !== "object" || node === null) return Option.none();
-  if (!("type" in node) || node.type !== "Literal") return Option.none();
-  if (!("value" in node) || typeof node.value !== "string") return Option.none();
-  return Option.some(node.value);
-};
-
 export default defineRule({
   meta: {
     type: "problem",
@@ -49,7 +42,7 @@ export default defineRule({
       if (typeof node !== "object" || node === null) return;
       if (!("source" in node)) return;
 
-      const source = getLiteralStringValue(node.source);
+      const source = getPropertyName(node.source);
       if (Option.isNone(source) || !NODE_OS_MODULES.has(source.value)) return;
       if (!("specifiers" in node) || !Array.isArray(node.specifiers)) return;
 

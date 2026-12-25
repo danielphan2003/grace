@@ -79,10 +79,6 @@ const getSubtleCrypto = (): SubtleCryptoLike | undefined => {
   return undefined;
 };
 
-export function hasFastAesGcm(): boolean {
-  return nativeAesGcmBackend !== undefined || getSubtleCrypto() !== undefined;
-}
-
 const subtleKeyCache = new WeakMap<Uint8Array, Promise<unknown>>();
 
 function toOwnedBufferBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {

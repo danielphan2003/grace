@@ -1,17 +1,27 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalFetch:off globalTimers:off -- deterministic visual snapshot + layout invariant harness for UI hill-climbing.
-import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
-import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeProcess from "node:process";
 
 import { chromium, type Page } from "playwright-core";
 
+import { ffmpegMetadataArgs, requireFfmpeg, runFfmpeg } from "./audio-fixtures.ts";
+import {
+  findChromiumExecutable,
+  getFreePort,
+  startGraceServer,
+  type GraceServer,
+} from "./grace-harness.ts";
+
 const graceDir = NodePath.resolve(import.meta.dirname, "..");
 const serverBin = NodePath.join(graceDir, "apps/server/dist/grace");
 const webDistDir = NodePath.join(graceDir, "apps/web/dist");
-const fixturesDir = NodePath.join(graceDir, "fixtures/tracks");
+
+interface GraceTestWindow {
+  __prePaintDark?: { dark: boolean; themeColor: string | null; bg: string };
+  __searchScrollEl?: HTMLElement | null;
+}
 
 const outputDir = NodePath.resolve(
   NodeProcess.argv[2] ?? NodePath.join(NodeOS.tmpdir(), "grace-ui-snapshots"),
@@ -24,49 +34,6 @@ if (!NodeFS.existsSync(serverBin)) {
 if (!NodeFS.existsSync(NodePath.join(webDistDir, "index.html"))) {
   throw new Error(`Missing built web PWA at ${webDistDir}. Run pnpm build:web first.`);
 }
-
-const findChromiumExecutable = (): string | undefined => {
-  const fromEnv = NodeProcess.env.GRACE_CHROMIUM_PATH;
-  if (fromEnv !== undefined && NodeFS.existsSync(fromEnv)) return fromEnv;
-  const cacheDir = NodePath.join(NodeOS.homedir(), ".cache/ms-playwright");
-  if (NodeFS.existsSync(cacheDir)) {
-    const entries = NodeFS.readdirSync(cacheDir)
-      .filter((name) => name.startsWith("chromium-"))
-      .sort()
-      .reverse();
-    for (const entry of entries) {
-      for (const rel of ["chrome-linux64/chrome", "chrome-linux/chrome"]) {
-        const candidate = NodePath.join(cacheDir, entry, rel);
-        if (NodeFS.existsSync(candidate)) return candidate;
-      }
-    }
-  }
-  return undefined;
-};
-
-const getFreePort = (): Promise<number> =>
-  new Promise((resolve, reject) => {
-    const server = NodeNet.createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      if (address === null || typeof address === "string") {
-        server.close(() => reject(new Error("Could not allocate port")));
-        return;
-      }
-      const { port } = address;
-      server.close(() => resolve(port));
-    });
-    server.on("error", reject);
-  });
-
-const runFfmpeg = (args: ReadonlyArray<string>): void => {
-  const result = NodeChildProcess.spawnSync("ffmpeg", ["-y", "-loglevel", "error", ...args], {
-    stdio: "pipe",
-  });
-  if (result.status !== 0) {
-    throw new Error(`ffmpeg failed: ${result.stderr.toString("utf8")}`);
-  }
-};
 
 interface ShowcaseTrack {
   readonly file: string;
@@ -255,15 +222,7 @@ const buildShowcaseMusicDir = async (
   browserInstance: Awaited<ReturnType<typeof chromium.launch>>,
 ): Promise<void> => {
   NodeFS.mkdirSync(dir, { recursive: true });
-  const hasFfmpeg =
-    NodeChildProcess.spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status === 0;
-
-  if (!hasFfmpeg) {
-    for (const entry of NodeFS.readdirSync(fixturesDir)) {
-      NodeFS.copyFileSync(NodePath.join(fixturesDir, entry), NodePath.join(dir, entry));
-    }
-    return;
-  }
+  requireFfmpeg();
 
   const artPage = await browserInstance.newPage({ viewport: { width: 256, height: 256 } });
   try {
@@ -294,18 +253,14 @@ const buildShowcaseMusicDir = async (
         "png",
         "-disposition:v:0",
         "attached_pic",
-        "-metadata",
-        `TITLE=${spec.title}`,
-        "-metadata",
-        `ARTIST=${spec.artist}`,
-        "-metadata",
-        `ALBUM=${spec.album}`,
-        "-metadata",
-        `TRACKNUMBER=${i + 1}`,
-        "-metadata",
-        "REPLAYGAIN_TRACK_GAIN=-2.4 dB",
-        "-metadata",
-        "REPLAYGAIN_ALBUM_GAIN=-1.8 dB",
+        ...ffmpegMetadataArgs({
+          TITLE: spec.title,
+          ARTIST: spec.artist,
+          ALBUM: spec.album,
+          TRACKNUMBER: `${i + 1}`,
+          REPLAYGAIN_TRACK_GAIN: "-2.4 dB",
+          REPLAYGAIN_ALBUM_GAIN: "-1.8 dB",
+        }),
         flacPath,
       ]);
 
@@ -321,14 +276,21 @@ const buildShowcaseMusicDir = async (
   }
 };
 
-const assertLayoutInvariants = async (
-  page: Page,
-  label: string,
-  mobileOverride?: boolean,
-): Promise<string[]> => {
-  const isMobile = mobileOverride ?? (label.endsWith("-2") || label.endsWith("-3"));
-  const errors = await page.evaluate((mobile) => {
-    const issues: string[] = [];
+interface ContrastHelpers {
+  readonly parseRgb: (css: string) => [number, number, number, number] | null;
+  readonly composite: (
+    fg: [number, number, number, number],
+    bg: [number, number, number],
+  ) => [number, number, number];
+  readonly effectiveBg: (el: HTMLElement) => [number, number, number];
+  readonly relLum: (rgb: [number, number, number]) => number;
+  readonly contrast: (fg: [number, number, number], bg: [number, number, number]) => number;
+}
+
+const installContrastHelpers = async (page: Page): Promise<void> => {
+  await page.evaluate(() => {
+    const host = globalThis as unknown as { __graceContrast?: unknown };
+    if (host.__graceContrast !== undefined) return;
     const parseRgb = (css: string): [number, number, number, number] | null => {
       const m = css.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/u);
       if (!m) {
@@ -381,6 +343,22 @@ const assertLayoutInvariants = async (
       const l2 = relLum(bg);
       return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
     };
+    host.__graceContrast = { parseRgb, composite, effectiveBg, relLum, contrast };
+  });
+};
+
+const assertLayoutInvariants = async (
+  page: Page,
+  label: string,
+  mobileOverride?: boolean,
+): Promise<string[]> => {
+  const isMobile = mobileOverride ?? (label.endsWith("-2") || label.endsWith("-3"));
+  await installContrastHelpers(page);
+  const errors = await page.evaluate((mobile) => {
+    const issues: string[] = [];
+    const { parseRgb, composite, effectiveBg, contrast } = (
+      globalThis as unknown as { readonly __graceContrast: ContrastHelpers }
+    ).__graceContrast;
 
     const shell = document.querySelector<HTMLElement>(".shell")!;
     const tokens = getComputedStyle(shell);
@@ -582,63 +560,15 @@ const assertActivePillHoverContrast = async (page: Page, label: string): Promise
     'button:is([aria-pressed="true"],[aria-selected="true"]):not([inert] *)',
   );
   const count = await activeButtons.count();
+  await installContrastHelpers(page);
   for (let i = 0; i < count; i++) {
     const btn = activeButtons.nth(i);
     if (!(await btn.isVisible())) continue;
     await btn.hover();
     const issue = await btn.evaluate((el) => {
-      const parseRgb = (css: string): [number, number, number, number] | null => {
-        const m = css.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/u);
-        if (!m) {
-          const rgb = css.match(/color\(srgb ([0-9.]+) ([0-9.]+) ([0-9.]+)(?: \/ ([0-9.]+))?\)/u);
-          if (!rgb) return null;
-          return [
-            Number(rgb[1]) * 255,
-            Number(rgb[2]) * 255,
-            Number(rgb[3]) * 255,
-            Number(rgb[4] ?? 1),
-          ];
-        }
-        return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
-      };
-      const composite = (
-        fg: [number, number, number, number],
-        bg: [number, number, number],
-      ): [number, number, number] => {
-        const a = fg[3];
-        return [
-          fg[0] * a + bg[0] * (1 - a),
-          fg[1] * a + bg[1] * (1 - a),
-          fg[2] * a + bg[2] * (1 - a),
-        ];
-      };
-      const effectiveBg = (node: HTMLElement): [number, number, number] => {
-        const chain: [number, number, number, number][] = [];
-        for (let cur: HTMLElement | null = node; cur; cur = cur.parentElement) {
-          const parsed = parseRgb(getComputedStyle(cur).backgroundColor);
-          if (parsed && parsed[3] > 0) {
-            chain.push(parsed);
-            if (parsed[3] >= 0.999) break;
-          }
-        }
-        let bg: [number, number, number] = [0, 0, 0];
-        for (let idx = chain.length - 1; idx >= 0; idx--) {
-          bg = composite(chain[idx]!, bg);
-        }
-        return bg;
-      };
-      const relLum = ([r, g, b]: [number, number, number]) => {
-        const ch = (v: number) => {
-          const s = v / 255;
-          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-        };
-        return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
-      };
-      const contrast = (fg: [number, number, number], bg: [number, number, number]) => {
-        const l1 = relLum(fg);
-        const l2 = relLum(bg);
-        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-      };
+      const { parseRgb, composite, effectiveBg, contrast } = (
+        globalThis as unknown as { readonly __graceContrast: ContrastHelpers }
+      ).__graceContrast;
       const style = getComputedStyle(el);
       const fgParsed = parseRgb(style.color);
       if (!fgParsed) return null;
@@ -673,20 +603,23 @@ const assertFocusVisible = async (
         'button:not([disabled]), input:not([disabled]), [role="slider"]:not([aria-disabled="true"]), a[href], [tabindex="0"]',
       ),
     ).filter((n) => {
+      if (n.tabIndex < 0 || n.closest("[inert], [hidden], [aria-hidden='true']")) return false;
       const r = n.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
+      if (!(r.width > 0 && r.height > 0)) return false;
+      const style = getComputedStyle(n);
+      return style.display !== "none" && style.visibility !== "hidden";
     });
     const idx = focusables.indexOf(el);
     if (idx > 0) {
       focusables[idx - 1]!.focus();
-    } else {
-      el.focus();
+    } else if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
     }
   }, selector);
   await page.keyboard.press("Tab");
   const focusedMatches = await target.evaluate((el) => document.activeElement === el);
   if (!focusedMatches) {
-    await target.focus();
+    return [`[${label}] ${selector}: not reachable by Tab from the previous focusable element`];
   }
   const issue = await target.evaluate((el, outside) => {
     if (!el.matches(":focus-visible")) {
@@ -715,22 +648,7 @@ const dbPath = NodePath.join(tempDir, "grace.sqlite");
 const port = await getFreePort();
 const origin = `http://127.0.0.1:${port}`;
 
-let child: NodeChildProcess.ChildProcess | undefined;
-let serverLogs = "";
-
-const waitForServer = async () => {
-  const deadline = performance.now() + 10_000;
-  while (performance.now() < deadline) {
-    try {
-      const res = await fetch(`${origin}/api/health`);
-      if (res.ok) return;
-    } catch {
-      // Starting.
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error(`grace did not start.\n${serverLogs}`);
-};
+let server: GraceServer | undefined;
 
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 
@@ -744,26 +662,14 @@ try {
 
   await buildShowcaseMusicDir(musicDir, browser);
 
-  child = NodeChildProcess.spawn(serverBin, [], {
-    env: {
-      ...NodeProcess.env,
-      GRACE_HOST: "127.0.0.1",
-      GRACE_PORT: String(port),
-      GRACE_DB_PATH: dbPath,
-      GRACE_MUSIC_DIR: musicDir,
-      GRACE_WEB_DIST_DIR: webDistDir,
-      GRACE_DEV_USER: "danie",
-    },
-    stdio: ["ignore", "pipe", "pipe"],
+  server = startGraceServer({
+    serverBin,
+    port,
+    dbPath,
+    musicDir,
+    webDistDir,
   });
-  child.stdout?.on("data", (chunk: Buffer) => {
-    serverLogs += chunk.toString("utf8");
-  });
-  child.stderr?.on("data", (chunk: Buffer) => {
-    serverLogs += chunk.toString("utf8");
-  });
-
-  await waitForServer();
+  await server.waitForServer();
 
   // Trigger scan via API so both desktop and mobile start with an indexed library.
   const scanRes = await fetch(`${origin}/api/scan`, { method: "POST" });
@@ -895,12 +801,33 @@ try {
     }
   };
 
-  for (const mobile of [false, true]) {
+  const passes = [
+    {
+      mobile: false,
+      narrow: false,
+      viewport: { width: 1320, height: 900 },
+      fontScale: undefined,
+    },
+    {
+      mobile: true,
+      narrow: false,
+      viewport: { width: 390, height: 844 },
+      fontScale: undefined,
+    },
+    {
+      mobile: true,
+      narrow: true,
+      viewport: { width: 320, height: 640 },
+      fontScale: "150%",
+    },
+  ] as const;
+
+  for (const pass of passes) {
     const context = await browser.newContext({
-      viewport: mobile ? { width: 390, height: 844 } : { width: 1320, height: 900 },
+      viewport: pass.viewport,
       deviceScaleFactor: 1,
-      hasTouch: mobile,
-      isMobile: mobile,
+      hasTouch: pass.mobile,
+      isMobile: pass.mobile,
       colorScheme: "dark",
       reducedMotion: "reduce",
       serviceWorkers: "block",
@@ -913,12 +840,17 @@ try {
     });
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(origin);
-    await prepareTrack(page, mobile);
+    if (pass.fontScale !== undefined) {
+      await page.evaluate((scale) => {
+        document.documentElement.style.fontSize = scale;
+      }, pass.fontScale);
+    }
+    await prepareTrack(page, pass.mobile);
     for (const route of screens) {
       if (focus && route !== focus) continue;
-      await navigateRoot(page, mobile);
-      await openRoute(page, route, mobile);
-      await page.mouse.move(0, 0);
+      await navigateRoot(page, pass.mobile);
+      await openRoute(page, route, pass.mobile);
+      if (!pass.narrow) await page.mouse.move(0, 0);
       for (const colorScheme of ["dark", "light"] as const) {
         await page.emulateMedia({ colorScheme });
         await page.waitForFunction(
@@ -935,17 +867,23 @@ try {
             }),
           );
         });
-        const variant = (mobile ? 2 : 0) + (colorScheme === "light" ? 1 : 0);
-        const label = route + "-" + variant;
-        await page.screenshot({
-          path: NodePath.join(outputDir, label + ".png"),
-          animations: "disabled",
-        });
-        errors.push(...(await assertLayoutInvariants(page, label)));
-        if (!mobile) {
+        const label = pass.narrow
+          ? `320-150-${route}-${colorScheme}`
+          : `${route}-${(pass.mobile ? 2 : 0) + (colorScheme === "light" ? 1 : 0)}`;
+        if (
+          !pass.narrow ||
+          ["now-playing", "queue", "playback-settings", "collection"].includes(route)
+        ) {
+          await page.screenshot({
+            path: NodePath.join(outputDir, label + ".png"),
+            animations: "disabled",
+          });
+        }
+        errors.push(...(await assertLayoutInvariants(page, label, pass.mobile)));
+        if (!pass.mobile) {
           errors.push(...(await assertActivePillHoverContrast(page, label)));
         }
-        if (route === "collection") {
+        if (route === "collection" && !pass.narrow) {
           const collectionIssues = await page.evaluate(() => {
             const issues: string[] = [];
             const tabpanel = document.querySelector<HTMLElement>('[role="tabpanel"]');
@@ -980,7 +918,7 @@ try {
           if (collectionIssues.length) {
             errors.push(`[${label}] ${collectionIssues.join("; ")}`);
           }
-          if (!mobile) {
+          if (!pass.mobile) {
             const unpinnedRow = page.locator(".row:not(:has(.pinned))").first();
             if (await unpinnedRow.isVisible()) {
               const before = await unpinnedRow.evaluate((row) => ({
@@ -1006,14 +944,26 @@ try {
             }
           }
         }
-        if (route === "queue") {
+        if (route === "collection" && pass.narrow) {
+          const narrowIssues = await page.evaluate(() => {
+            const issues: string[] = [];
+            for (const el of document.querySelectorAll<HTMLElement>(".row .meta")) {
+              if (el.getBoundingClientRect().width < 90) issues.push("Crushed song title");
+            }
+            return issues;
+          });
+          if (narrowIssues.length) {
+            errors.push(`[${label}] ${narrowIssues.join("; ")}`);
+          }
+        }
+        if (!pass.narrow && route === "queue") {
           const title = await page.locator(".track-head strong").textContent();
           if (title !== (await page.locator(".song-text").textContent()))
             errors.push("Up next lost the current track");
           if (!(await page.locator(".queue-row .handle").count()))
             errors.push("No upcoming tracks");
         }
-        if (route === "now-playing") {
+        if (!pass.narrow && route === "now-playing") {
           const settingsCount = await page
             .getByRole("button", { name: "Playback settings" })
             .count();
@@ -1025,20 +975,25 @@ try {
           );
           errors.push(...(await assertFocusVisible(page, "button.main-key", label, true)));
           await page.getByRole("button", { name: "Track actions", exact: true }).click();
-          errors.push(...(await assertLayoutInvariants(page, label + "-track-actions", mobile)));
+          errors.push(
+            ...(await assertLayoutInvariants(page, label + "-track-actions", pass.mobile)),
+          );
           await page.keyboard.press("Escape");
         }
         if (route === "playback-settings") {
-          errors.push(
-            ...(await assertFocusVisible(page, ".settings button[aria-expanded]", label, true)),
-          );
+          if (!pass.narrow) {
+            errors.push(
+              ...(await assertFocusVisible(page, ".settings button[aria-expanded]", label, true)),
+            );
+          }
           await openPairing(page);
-          errors.push(...(await assertLayoutInvariants(page, label + "-pair-mobile", mobile)));
+          const pairLabel = pass.narrow ? `320-150-pairing-${colorScheme}` : `${label}-pair-mobile`;
+          errors.push(...(await assertLayoutInvariants(page, pairLabel, pass.mobile)));
           await page.keyboard.press("Escape");
           await page.getByRole("button", { name: "Playback settings", exact: true }).click();
         }
       }
-      if (route === "queue") {
+      if (!pass.narrow && route === "queue") {
         const handle = page.locator(".queue-row .handle");
         const title = await page.locator(".queue-row strong").first().textContent();
         await handle.first().press("ArrowDown");
@@ -1053,7 +1008,7 @@ try {
         await handle.first().click();
         await page.getByRole("button", { name: "Move down" }).click();
       }
-      if (route === "collection") {
+      if (!pass.narrow && route === "collection") {
         const albumsTab = page.getByRole("tab", { name: "Albums", exact: true });
         const songsTab = page.getByRole("tab", { name: "Songs", exact: true });
         await albumsTab.focus();
@@ -1062,7 +1017,7 @@ try {
         const pauseCount = await page.getByRole("button", { name: "Pause", exact: true }).count();
         if (albumsSelected !== "true" || pauseCount > 0) {
           errors.push(
-            `[${route}-${mobile ? "mobile" : "desktop"}] Space on focused button failed (albumsSelected=${albumsSelected}, pauseCount=${pauseCount})`,
+            `[${route}-${pass.mobile ? "mobile" : "desktop"}] Space on focused button failed (albumsSelected=${albumsSelected}, pauseCount=${pauseCount})`,
           );
         }
         await page.locator(".tile").first().click();
@@ -1072,7 +1027,7 @@ try {
         await songsTab.click();
       }
     }
-    if (mobile && (!focus || focus === "listen")) {
+    if (pass.mobile && (!focus || focus === "listen")) {
       await navigateRoot(page, true);
       await exerciseDrag(page);
       const mini = page.locator(".mini");
@@ -1085,107 +1040,7 @@ try {
         before,
       );
     }
-    await navigateRoot(page, mobile);
-    await page.getByRole("tab", { name: "Offline" }).click();
-    await page.reload();
-    await page.getByRole("tab", { name: "Offline", selected: true }).waitFor();
-    await page.getByRole("button", { name: "Sort library, Artist" }).waitFor();
-    await context.close();
-    if (errors.length) throw new Error(errors.join("\n"));
-  }
-
-  // 320px + 150% text-scale mobile pass
-  {
-    const context = await browser.newContext({
-      viewport: { width: 320, height: 640 },
-      deviceScaleFactor: 1,
-      hasTouch: true,
-      isMobile: true,
-      colorScheme: "dark",
-      reducedMotion: "reduce",
-      serviceWorkers: "block",
-    });
-    const page = await context.newPage();
-    page.setDefaultTimeout(5000);
-    const errors: string[] = [];
-    page.on("console", (message) => {
-      if (message.type() === "error") errors.push(message.text());
-    });
-    page.on("pageerror", (error) => errors.push(error.message));
-    await page.goto(origin);
-    await page.evaluate(() => {
-      document.documentElement.style.fontSize = "150%";
-    });
-    await prepareTrack(page, true);
-    for (const route of screens) {
-      if (focus && route !== focus) continue;
-      await navigateRoot(page, true);
-      await openRoute(page, route, true);
-      for (const colorScheme of ["dark", "light"] as const) {
-        await page.emulateMedia({ colorScheme });
-        await page.waitForFunction(
-          (dark) => document.documentElement.classList.contains("dark") === dark,
-          colorScheme === "dark",
-        );
-        await page.evaluate(async () => {
-          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-          await document.fonts.ready;
-          await Promise.all(
-            Array.from(document.images, (image) => {
-              image.loading = "eager";
-              return image.decode();
-            }),
-          );
-        });
-        errors.push(
-          ...(await assertLayoutInvariants(page, `320-150-${route}-${colorScheme}`, true)),
-        );
-        if (route === "now-playing" || route === "queue" || route === "playback-settings") {
-          await page.screenshot({
-            path: NodePath.join(outputDir, `320-150-${route}-${colorScheme}.png`),
-            animations: "disabled",
-          });
-        }
-        if (route === "collection") {
-          await page.screenshot({
-            path: NodePath.join(outputDir, `320-150-collection-${colorScheme}.png`),
-            animations: "disabled",
-          });
-          const narrowIssues = await page.evaluate(() => {
-            const issues: string[] = [];
-            for (const el of document.querySelectorAll<HTMLElement>(".row .meta")) {
-              if (el.getBoundingClientRect().width < 90) issues.push("Crushed song title");
-            }
-            return issues;
-          });
-          if (narrowIssues.length) {
-            errors.push(`[320-150-${route}-${colorScheme}] ${narrowIssues.join("; ")}`);
-          }
-        }
-        if (route === "playback-settings") {
-          await openPairing(page);
-          errors.push(
-            ...(await assertLayoutInvariants(page, "320-150-pairing-" + colorScheme, true)),
-          );
-          await page.keyboard.press("Escape");
-          await page.getByRole("button", { name: "Playback settings", exact: true }).click();
-        }
-      }
-    }
-    if (!focus || focus === "listen") {
-      await navigateRoot(page, true);
-      await exerciseDrag(page);
-      const mini = page.locator(".mini");
-      const before = await mini.locator("strong").textContent();
-      if (await mini.locator("[role=slider],progress").count())
-        errors.push("Mini player contains a meter");
-      await mini.getByRole("button", { name: "Next" }).click();
-      await page.waitForFunction(
-        (prev) => document.querySelector(".mini strong")?.textContent !== prev,
-        before,
-      );
-    }
-    await navigateRoot(page, true);
+    await navigateRoot(page, pass.mobile);
     await page.getByRole("tab", { name: "Offline" }).click();
     await page.reload();
     await page.getByRole("tab", { name: "Offline", selected: true }).waitFor();
@@ -1230,11 +1085,8 @@ try {
     await darkPage.addInitScript(() => {
       localStorage.setItem("grace:appearance:v1", JSON.stringify({ mode: "dark" }));
       document.addEventListener("DOMContentLoaded", () => {
-        (
-          window as unknown as {
-            __prePaintDark?: { dark: boolean; themeColor: string | null; bg: string };
-          }
-        ).__prePaintDark = {
+        const testWindow = window as unknown as GraceTestWindow;
+        testWindow.__prePaintDark = {
           dark: document.documentElement.classList.contains("dark"),
           themeColor:
             document.querySelector('meta[name="theme-color"]')?.getAttribute("content") ?? null,
@@ -1244,12 +1096,7 @@ try {
     });
     await darkPage.goto(origin);
     const result = await darkPage.evaluate(
-      () =>
-        (
-          window as unknown as {
-            __prePaintDark?: { dark: boolean; themeColor: string | null; bg: string };
-          }
-        ).__prePaintDark,
+      () => (window as unknown as GraceTestWindow).__prePaintDark,
     );
     await darkContext.close();
     if (!result?.dark || result.themeColor !== "#000000" || result.bg === "rgb(247, 248, 255)") {
@@ -1413,8 +1260,8 @@ try {
         await bulkPage.evaluate(() => {
           const scrollEl = document.querySelector<HTMLElement>(".scroll");
           if (scrollEl) scrollEl.scrollTop = 300;
-          (window as unknown as { __searchScrollEl?: HTMLElement | null }).__searchScrollEl =
-            scrollEl;
+          const testWindow = window as unknown as GraceTestWindow;
+          testWindow.__searchScrollEl = scrollEl;
         });
         await searchBox.focus();
         await searchBox.dispatchEvent("compositionstart");
@@ -1429,10 +1276,8 @@ try {
         await searchBox.dispatchEvent("compositionend", { data: "mùa" });
         const searchCheck = await bulkPage.evaluate(() => {
           const scrollEl = document.querySelector<HTMLElement>(".scroll");
-          const sameNode =
-            scrollEl !== null &&
-            scrollEl ===
-              (window as unknown as { __searchScrollEl?: HTMLElement | null }).__searchScrollEl;
+          const testWindow = window as unknown as GraceTestWindow;
+          const sameNode = scrollEl !== null && scrollEl === testWindow.__searchScrollEl;
           const activeIsSearch =
             document.activeElement instanceof HTMLInputElement &&
             document.activeElement.type === "search";
@@ -1454,6 +1299,6 @@ try {
   }
 } finally {
   if (browser !== undefined) await browser.close();
-  child?.kill();
+  server?.child.kill();
   NodeFS.rmSync(tempDir, { recursive: true, force: true });
 }

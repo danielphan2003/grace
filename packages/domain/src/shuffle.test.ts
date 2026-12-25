@@ -135,36 +135,46 @@ describe("shuffle", () => {
 
   it("ignores tiering and smart weighting when ignoreTiering is set", () => {
     const now = Date.UTC(2026, 6, 15, 12, 0, 0);
-    const favA = { id: "fav_a" as TrackId, updatedAtMs: now - 1_000 };
-    const favB = { id: "fav_b" as TrackId, updatedAtMs: now - 2_000 };
-    const libA = { id: "lib_a" as TrackId, updatedAtMs: now - 3_000 };
-    const libB = { id: "lib_b" as TrackId, updatedAtMs: now - 4_000 };
+    const favA = track("fav_a", now - 1_000);
+    const favB = track("fav_b", now - 2_000);
+    const libA = track("lib_a", now - 3_000);
+    const libB = track("lib_b", now - 4_000);
     const tracks = [libA, favA, libB, favB];
     const favIds = new Set<TrackId>([favA.id, favB.id]);
     const favAdded = new Map<TrackId, number>([
       [favA.id, now - 1_000],
       [favB.id, now - 2_000],
     ]);
+    const baseOptions = {
+      config: { mode: "tiered" as const, tiers: DEFAULT_SHUFFLE_CONFIG.tiers },
+      favoriteIds: favIds,
+      favoriteAddedAtMs: favAdded,
+      seed: 4,
+      nowMs: now,
+    };
 
-    let sawLibFirst = false;
-    for (let seed = 1; seed <= 20; seed += 1) {
-      const bypassed = applyTieredShuffle(tracks, {
-        config: { mode: "tiered", tiers: DEFAULT_SHUFFLE_CONFIG.tiers },
-        favoriteIds: favIds,
-        favoriteAddedAtMs: favAdded,
-        seed,
-        nowMs: now,
-        ignoreTiering: true,
-        skipScoreByTrackId: new Map([
-          [libA.id, 0.99],
-          [libB.id, 0.99],
-        ]),
-      });
-      if (bypassed[0]!.id === libA.id || bypassed[0]!.id === libB.id) {
-        sawLibFirst = true;
-        break;
-      }
-    }
-    expect(sawLibFirst).toBe(true);
+    const bypassed = applyTieredShuffle(tracks, {
+      ...baseOptions,
+      ignoreTiering: true,
+      skipScoreByTrackId: new Map([
+        [libA.id, 0.99],
+        [libB.id, 0.99],
+      ]),
+    });
+    expect(bypassed.map((t) => t.id)).toEqual([libB.id, favB.id, favA.id, libA.id]);
+
+    const tiered = applyTieredShuffle(tracks, { ...baseOptions, ignoreTiering: false });
+    expect(
+      tiered
+        .slice(0, 2)
+        .map((t) => t.id)
+        .sort(),
+    ).toEqual([favA.id, favB.id]);
+    expect(
+      tiered
+        .slice(2)
+        .map((t) => t.id)
+        .sort(),
+    ).toEqual([libA.id, libB.id]);
   });
 });

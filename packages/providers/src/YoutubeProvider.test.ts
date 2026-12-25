@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { u8ToBase64 } from "bgutils-js/utils";
 import { decodeColdStartToken } from "bgutils-js/webpo";
 import {
   FormatInitializationMetadata,
@@ -260,26 +261,60 @@ test("googlevideo consumes a synthetic audio-only UMP segment with a content-bou
     ...part(UMPPartId.MEDIA_END, new Uint8Array([1])),
   ]);
   const requests: VideoPlaybackAbrRequest[] = [];
-  const youtube = new YoutubeProvider((async (input, init) => {
-    if (String(input).includes("googlevideo.com")) {
-      if (requests.length) throw new Error("unexpected extra segment");
-      requests.push(VideoPlaybackAbrRequest.decode(init?.body as Uint8Array));
-      return new Response(packet, { headers: { "content-type": "application/vnd.yt-ump" } });
-    }
-    return Response.json({
-      streamingData: {
-        expiresInSeconds: "3600",
-        serverAbrStreamingUrl: "https://example.googlevideo.com/play?sabr=1",
-        adaptiveFormats: [format],
-      },
-      playerConfig: {
-        mediaCommonConfig: {
-          mediaUstreamerRequestConfig: { videoPlaybackUstreamerConfig: "AQ==" },
+  const tokens = new PoTokenMinter(async () => {
+    throw new Error("unexpected warm token session");
+  });
+  const youtube = new YoutubeProvider(
+    (async (input, init) => {
+      if (String(input).includes("googlevideo.com")) {
+        if (requests.length) throw new Error("unexpected extra segment");
+        requests.push(VideoPlaybackAbrRequest.decode(init?.body as Uint8Array));
+        return new Response(packet, { headers: { "content-type": "application/vnd.yt-ump" } });
+      }
+      return Response.json({
+        streamingData: {
+          expiresInSeconds: "3600",
+          serverAbrStreamingUrl: "https://example.googlevideo.com/play?sabr=1",
+          adaptiveFormats: [format],
         },
-      },
-    });
-  }) as typeof fetch);
+        playerConfig: {
+          mediaCommonConfig: {
+            mediaUstreamerRequestConfig: { videoPlaybackUstreamerConfig: "AQ==" },
+          },
+        },
+      });
+    }) as typeof fetch,
+    tokens,
+  );
   expect(await youtube.download(videoId, 4)).toEqual(new Uint8Array([2, 3, 4, 5]));
   expect(requests[0]?.clientAbrState?.enabledTrackTypesBitfield).toBe(1);
-  expect(requests[0]?.streamerContext?.poToken?.length).toBeGreaterThan(0);
+  const poToken = requests[0]?.streamerContext?.poToken;
+  expect(poToken).toBeInstanceOf(Uint8Array);
+  if (!(poToken instanceof Uint8Array)) throw new Error("Missing poToken");
+  expect(decodeColdStartToken(u8ToBase64(poToken, true)).contentBinding).toBe(videoId);
+});
+
+test("download reports the byte limit when every profile exceeds it", async () => {
+  const youtube = new YoutubeProvider(
+    fakeFetch(() =>
+      Response.json({
+        streamingData: {
+          expiresInSeconds: "3600",
+          serverAbrStreamingUrl: "https://example.googlevideo.com/play?sabr=1",
+          adaptiveFormats: [format],
+        },
+        playerConfig: {
+          mediaCommonConfig: {
+            mediaUstreamerRequestConfig: { videoPlaybackUstreamerConfig: "AQ==" },
+          },
+        },
+      }),
+    ),
+  );
+  await expect(youtube.download(videoId, 3)).rejects.toThrow("Audio exceeds limit");
+});
+
+test("stream rejects instead of returning null when every profile errors", async () => {
+  const youtube = new YoutubeProvider(fakeFetch(() => new Response(null, { status: 403 })));
+  await expect(youtube.stream(videoId)).rejects.toBeInstanceOf(Error);
 });

@@ -17,6 +17,31 @@ interface TaskResult {
   readonly durationMs: number;
 }
 
+export const BUN_TEST_PACKAGES: ReadonlyArray<string> = ["@grace/providers", "@grace/server"];
+
+export const bunTestTask = (pkg: string): ParallelTask => ({
+  label: `${pkg} test`,
+  command: "pnpm",
+  args: ["--filter", pkg, "test"],
+});
+
+export const runCommand = (
+  command: string,
+  args: ReadonlyArray<string>,
+  cwd: string,
+  env?: NodeJS.ProcessEnv,
+): void => {
+  console.log(`> ${command} ${args.join(" ")}`);
+  const result = NodeChildProcess.spawnSync(command, [...args], {
+    cwd,
+    ...(env === undefined ? {} : { env }),
+    stdio: "inherit",
+  });
+  if (result.status !== 0) {
+    NodeProcess.exit(result.status ?? 1);
+  }
+};
+
 const spawnBuffered = (
   task: ParallelTask,
   cwd: string,
@@ -63,7 +88,10 @@ export const runParallel = async (
   tasks: ReadonlyArray<ParallelTask>,
   cwd: string,
 ): Promise<number> => {
-  if (tasks.length === 0) return 0;
+  if (tasks.length === 0) {
+    console.error("run-parallel: no tasks to run.");
+    return 1;
+  }
   const activeChildren = new Set<NodeChildProcess.ChildProcess>();
   let interrupted = false;
   const forwardSignal = (signal: NodeJS.Signals) => {
@@ -103,15 +131,12 @@ export const runParallel = async (
   return failed ? 1 : 0;
 };
 
+const bunTestTasks = BUN_TEST_PACKAGES.map(bunTestTask);
+
 const PRESETS: Readonly<Record<string, ReadonlyArray<ParallelTask>>> = {
   test: [
     { label: "vp test", command: "pnpm", args: ["exec", "vp", "test", "run"] },
-    {
-      label: "@grace/providers test",
-      command: "pnpm",
-      args: ["--filter", "@grace/providers", "test"],
-    },
-    { label: "@grace/server test", command: "pnpm", args: ["--filter", "@grace/server", "test"] },
+    ...bunTestTasks,
   ],
   check: [
     { label: "fmt:check", command: "pnpm", args: ["fmt:check"] },
@@ -119,12 +144,7 @@ const PRESETS: Readonly<Record<string, ReadonlyArray<ParallelTask>>> = {
     { label: "knip", command: "pnpm", args: ["knip"] },
     { label: "typecheck", command: "pnpm", args: ["typecheck"] },
     { label: "vp test", command: "pnpm", args: ["exec", "vp", "test", "run"] },
-    {
-      label: "@grace/providers test",
-      command: "pnpm",
-      args: ["--filter", "@grace/providers", "test"],
-    },
-    { label: "@grace/server test", command: "pnpm", args: ["--filter", "@grace/server", "test"] },
+    ...bunTestTasks,
   ],
 };
 

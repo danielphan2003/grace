@@ -82,17 +82,4 @@ export {
   type VolumeDynamicsSummary,
   type VolumeTraceSample,
 } from "./playbackMl.ts";
-export {
-  acknowledgeOperation,
-  appendPendingOperation,
-  applyEvents,
-  type DomainEvent,
-  type MutationEnvelope,
-  type SyncCheckpoint,
-} from "./sync.ts";
-export {
-  isYoutubeMusicTakeoutCsvPath,
-  isYoutubeMusicTakeoutWatchHistoryPath,
-  parseYoutubeWatchHistoryJson,
-} from "@grace/contracts";
 export { youtubeMusicSnippet } from "./youtubeMusic.ts";

@@ -2,14 +2,19 @@ import type { FederatedPrivacyMode, PlaybackMlSettings, Track, TrackId } from "@
 import {
   applyTieredShuffle,
   DEFAULT_PLAYBACK_ML_SETTINGS,
-  DEFAULT_SHUFFLE_CONFIG,
   DEFAULT_SHUFFLE_TIERS,
   deterministicShuffle,
   sanitizeShuffleConfig,
   type ShuffleConfig,
 } from "@grace/domain";
+import { fnv1a32 } from "./format.ts";
 import type { GraceStorageHost } from "./host.ts";
-import { type LyricsDisplayPrefs, parseLyricsPrefs } from "./parsers.ts";
+import {
+  isRecord,
+  type LyricsDisplayPrefs,
+  parseLyricsPrefs,
+  sanitizeFavoriteTimestamps,
+} from "./parsers.ts";
 
 export type ArtworkStylePref = "normal" | "immersive" | "auto";
 export type EffectiveArtworkStyle = "normal" | "immersive";
@@ -148,16 +153,12 @@ export const SEEKBAR_STYLE_OPTIONS: ReadonlyArray<{
   { style: "liquid", label: "Liquid" },
 ];
 
-export function isArtworkStylePref(value: unknown): value is ArtworkStylePref {
-  return value === "normal" || value === "immersive" || value === "auto";
-}
-
 export function parseArtworkStylePref(raw: string | null | undefined): ArtworkStylePref {
   if (raw === "auto" || raw === "random") return "auto";
   return raw === "immersive" ? "immersive" : "normal";
 }
 
-export function isSeekbarStylePref(value: unknown): value is SeekbarStylePref {
+function isSeekbarStylePref(value: unknown): value is SeekbarStylePref {
   return (
     value === "waveform" ||
     value === "normal" ||
@@ -193,12 +194,7 @@ export function resolveEffectiveArtworkStyle(
     track.album.trim().toLowerCase() ||
     track.artist.trim().toLowerCase() ||
     track.title.trim().toLowerCase();
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < key.length; i += 1) {
-    hash ^= key.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return (hash & 1) === 1 ? "immersive" : "normal";
+  return (fnv1a32(key) & 1) === 1 ? "immersive" : "normal";
 }
 
 export function summarizeShuffleConfig(
@@ -241,7 +237,7 @@ export function shuffleTracksWithConfig<T extends Track>(
   return applyTieredShuffle(tracks, options);
 }
 
-function readJsonFromStorage(storage: GraceStorageHost, key: string): unknown {
+export function readJsonFromStorage(storage: GraceStorageHost, key: string): unknown {
   try {
     const raw = storage.getItem(key);
     if (!raw) return null;
@@ -259,7 +255,7 @@ export function writeStoredShuffleConfig(
   storage: GraceStorageHost,
   config: ShuffleConfig,
 ): ShuffleConfig {
-  const sanitized = sanitizeShuffleConfig(config ?? DEFAULT_SHUFFLE_CONFIG);
+  const sanitized = sanitizeShuffleConfig(config);
   try {
     storage.setItem(STORAGE_SHUFFLE_CONFIG, JSON.stringify(sanitized));
   } catch {
@@ -270,13 +266,10 @@ export function writeStoredShuffleConfig(
 
 export function readStoredFavoriteTimestamps(storage: GraceStorageHost): Map<TrackId, number> {
   const raw = readJsonFromStorage(storage, STORAGE_FAVORITE_TIMESTAMPS);
+  const sanitized = sanitizeFavoriteTimestamps(raw);
   const map = new Map<TrackId, number>();
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
-      if (typeof val === "number" && Number.isFinite(val) && val > 0) {
-        map.set(key as TrackId, Math.round(val));
-      }
-    }
+  for (const [key, value] of Object.entries(sanitized)) {
+    map.set(key as TrackId, value);
   }
   return map;
 }
@@ -316,10 +309,10 @@ function sanitizeFederatedPrivacyMode(value: unknown): FederatedPrivacyMode {
 }
 
 export function sanitizeMlSettings(raw: unknown): PlaybackMlSettings {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+  if (!isRecord(raw)) {
     return DEFAULT_PLAYBACK_ML_SETTINGS;
   }
-  const rec = raw as Record<string, unknown>;
+  const rec = raw;
   const threshold =
     typeof rec.autoSkipThreshold === "number" && Number.isFinite(rec.autoSkipThreshold)
       ? Math.max(0.65, Math.min(0.96, rec.autoSkipThreshold))

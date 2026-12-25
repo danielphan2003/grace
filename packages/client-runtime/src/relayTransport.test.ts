@@ -3,7 +3,6 @@ import type { GraceHttpRequestInit, GraceHttpResponse } from "./host.ts";
 import {
   base64UrlToBytes,
   bytesToBase64Url,
-  createLengthPrefixedDecoder,
   decryptRelayFrame,
   decryptRelayFrameAsync,
   deriveRelayKeys,
@@ -467,8 +466,6 @@ describe("relayTransport", () => {
     expect(received).toHaveLength(2);
     expect(errorCount).toBe(1);
 
-    const decoder = createLengthPrefixedDecoder();
-    expect(decoder.pendingBytes).toBe(0);
     ws.close();
     expect(ws.readyState).toBe(3);
   });

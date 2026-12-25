@@ -65,12 +65,10 @@ export const DEFAULT_TOOL_SOURCES: Readonly<Record<ManagedTool, ToolSource>> = {
   },
 };
 
+const SAFE_SEGMENT = /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$/u;
+
 function segment(name: string) {
-  if (
-    !/^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$/u.test(name) ||
-    name === "current" ||
-    name === "previous"
-  )
+  if (!SAFE_SEGMENT.test(name) || name === "current" || name === "previous")
     throw new Error("Invalid tool path");
   return name;
 }
@@ -149,13 +147,11 @@ const readBoundedBytes = async (response: Response, maxBytes: number): Promise<U
   return out;
 };
 
-const SAFE_TOP_DIR = /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$/u;
-
 const matchesArchiveMember = (name: string, member: string): boolean => {
   if (name === member || name === `./${member}`) return true;
   const normalized = name.startsWith("./") ? name.slice(2) : name;
   const parts = normalized.split("/");
-  return parts.length === 2 && parts[1] === member && SAFE_TOP_DIR.test(parts[0] ?? "");
+  return parts.length === 2 && parts[1] === member && SAFE_SEGMENT.test(parts[0] ?? "");
 };
 
 async function extractTarGzMember(archivePath: string, member: string): Promise<Uint8Array> {
@@ -237,7 +233,7 @@ async function verifyToolBinary(toolId: ManagedTool, executable: string): Promis
       lastError = error;
     }
   }
-  throw lastError ?? new Error("Tool verification failed");
+  throw new Error("Tool verification failed", { cause: lastError });
 }
 
 export class ToolManager {
@@ -277,7 +273,7 @@ export class ToolManager {
     headers?: Readonly<Record<string, string>>,
   ): Promise<Uint8Array> {
     let current = initialUrl;
-    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    for (let hop = 0; ; hop += 1) {
       this.assertAllowedUrl(current);
       const response = await this.request(current, {
         redirect: "manual",
@@ -301,22 +297,26 @@ export class ToolManager {
       if (!response.ok) throw new Error("Release unavailable");
       return readBoundedBytes(response, maxBytes);
     }
-    throw new Error("Too many release redirects");
   }
 
   async resolveExecutable(toolId: ManagedTool): Promise<string | null> {
     if (!isManagedTool(toolId)) return null;
     const dir = NodePath.join(this.root, toolId);
-    const current = await pointer(dir, "current").catch(() => null);
+    const current = await pointer(dir, "current");
     if (!current) return null;
     const executable = NodePath.join(dir, current, toolId);
-    const stat = await NodeFSP.stat(executable).catch(() => null);
+    const stat = await NodeFSP.stat(executable).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
     if (!stat?.isFile()) return null;
     try {
       await NodeFSP.access(executable, NodeFSP.constants.X_OK);
       return executable;
-    } catch {
-      return null;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "EACCES") return null;
+      throw error;
     }
   }
 

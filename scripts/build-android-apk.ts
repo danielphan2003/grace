@@ -1,11 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off -- standalone Android APK builder for bridge and patchbay staging.
-import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeProcess from "node:process";
 import * as NodeZlib from "node:zlib";
+
+import { runCommand } from "./run-parallel.ts";
 
 const graceDir = NodePath.resolve(import.meta.dirname, "..");
 const mobileDir = NodePath.join(graceDir, "apps/mobile");
@@ -44,18 +45,6 @@ if (javaHome.length > 0) {
   env.JAVA_HOME = javaHome;
   env.PATH = `${NodePath.join(javaHome, "bin")}:${NodeProcess.env.PATH ?? ""}`;
 }
-
-const run = (cmd: string, args: ReadonlyArray<string>, cwd: string) => {
-  console.log(`> ${cmd} ${args.join(" ")}`);
-  const res = NodeChildProcess.spawnSync(cmd, [...args], {
-    cwd,
-    env,
-    stdio: "inherit",
-  });
-  if (res.status !== 0) {
-    NodeProcess.exit(res.status ?? 1);
-  }
-};
 
 const readApkDexBuffers = (apkBytes: Buffer): Array<Buffer> => {
   // Locate the End of Central Directory (EOCD) record (signature 0x06054b50).
@@ -180,7 +169,7 @@ const apkPath = NodePath.join(
 const nitroAndroidDir = NodePath.join(mobileDir, ".nitro/android");
 const runtimeBuildDir = NodePath.join(nitroAndroidDir, "runtime-build");
 
-run("pnpm", ["prepare:native"], mobileDir);
+runCommand("pnpm", ["prepare:native"], mobileDir, env);
 
 // Clear stale Kotlin incremental state for :runtime release builds while keeping
 // the expensive C++ NDK/CMake build cache (.nitro/android/cxx) intact. When pnpm
@@ -193,10 +182,11 @@ for (const staleKotlinDir of [
   NodeFS.rmSync(staleKotlinDir, { recursive: true, force: true });
 }
 
-run(
+runCommand(
   "./gradlew",
   ["assembleRelease", "-Pkotlin.incremental=false", "--no-daemon"],
   NodePath.join(mobileDir, "android"),
+  env,
 );
 
 if (!NodeFS.existsSync(apkPath)) {

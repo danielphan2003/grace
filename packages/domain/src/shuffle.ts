@@ -1,7 +1,6 @@
 import type { TrackId } from "@grace/contracts";
+import { civilFromDays, MS_PER_DAY } from "./calendar.ts";
 import { deterministicShuffle } from "./playback.ts";
-
-const MS_PER_DAY = 86_400_000;
 
 export type ShuffleMode = "classic" | "tiered";
 export type ShuffleTierSource = "favorites" | "library";
@@ -47,36 +46,6 @@ export interface IsoWeekInfo {
   readonly weekSerial: number;
 }
 
-function gregorianYearAndDayOfYear(daysSinceEpoch: number): {
-  readonly year: number;
-  readonly dayOfYear: number;
-} {
-  // Howard Hinnant's civil_from_days algorithm (exact Gregorian calendar, zero Date allocation).
-  const z = daysSinceEpoch + 719_468;
-  const era = Math.floor((z >= 0 ? z : z - 146_096) / 146_097);
-  const doe = z - era * 146_097; // [0, 146096]
-  const yoe = Math.floor(
-    (doe - Math.floor(doe / 1_460) + Math.floor(doe / 36_524) - Math.floor(doe / 146_096)) / 365,
-  );
-  const y = yoe + era * 400;
-  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100)); // [0, 365] from Mar 1
-  const mp = Math.floor((5 * doy + 2) / 153); // [0, 11]
-  const m = mp < 10 ? mp + 3 : mp - 9; // [1, 12]
-  const year = y + (m <= 2 ? 1 : 0);
-  // Jan 1 of `year` in daysSinceEpoch:
-  const yPrev = year - 1;
-  const jan1Era = Math.floor((yPrev >= 0 ? yPrev : yPrev - 399) / 400);
-  const jan1Yoe = yPrev - jan1Era * 400;
-  const jan1Days =
-    jan1Era * 146_097 +
-    365 * jan1Yoe +
-    Math.floor(jan1Yoe / 4) -
-    Math.floor(jan1Yoe / 100) +
-    306 -
-    719_468;
-  return { year, dayOfYear: daysSinceEpoch - jan1Days };
-}
-
 /**
  * Computes ISO-8601 week-of-year (`isoYear`, `isoWeek` 1..53) and a monotonic
  * Monday-aligned `weekSerial` for stable week boundaries and ordering across years.
@@ -87,8 +56,8 @@ export function getIsoWeekInfo(timestampMs: number): IsoWeekInfo {
   // 1970-01-01 (daySerial 0) was Thursday of 1970-W01 (Monday offset = 3).
   const weekSerial = Math.floor((daySerial + 3) / 7);
   const thursdayDaySerial = weekSerial * 7;
-  const { year: isoYear, dayOfYear } = gregorianYearAndDayOfYear(thursdayDaySerial);
-  const isoWeek = Math.floor(dayOfYear / 7) + 1;
+  const { year: isoYear, dayOfYear } = civilFromDays(thursdayDaySerial);
+  const isoWeek = Math.floor((dayOfYear - 1) / 7) + 1;
   return { isoYear, isoWeek, weekSerial };
 }
 

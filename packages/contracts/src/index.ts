@@ -1110,8 +1110,6 @@ export const decodeMutationEnvelope = Schema.decodeUnknownEffect(MutationEnvelop
 export const decodeMutationReceipt = Schema.decodeUnknownEffect(MutationReceipt);
 export const decodeSyncEvent = Schema.decodeUnknownEffect(SyncEvent);
 export const decodeSyncEventsResponse = Schema.decodeUnknownEffect(SyncEventsResponse);
-export const decodeDurableEvent = (...args: Parameters<typeof decodeSyncEvent>) =>
-  decodeSyncEvent(...args);
 export const decodeTrackSearchResponse = Schema.decodeUnknownEffect(TrackSearchResponse);
 export const decodeUserIdentity = Schema.decodeUnknownEffect(UserIdentity);
 export const decodeMobileExchangeRequest = Schema.decodeUnknownEffect(MobileExchangeRequest);

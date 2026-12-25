@@ -16,7 +16,6 @@ import {
   encryptRelayFrame,
   encryptRelayFrameAsync,
   generateRelayKey,
-  hasFastAesGcm,
   hmacSha256,
   RELAY_FRAME_VERSION,
   RELAY_FRAME_VERSION_V2,
@@ -223,7 +222,6 @@ describe("relayCrypto", () => {
   });
 
   it("encrypts and decrypts v2 AES-256-GCM relay frames via WebCrypto and rejects tampering", async () => {
-    expect(hasFastAesGcm()).toBe(true);
     const key = generateRelayKey((len) => new Uint8Array(len).fill(11));
     const { encKey } = deriveRelayKeys(key);
     const nonce = new Uint8Array(12).fill(5);

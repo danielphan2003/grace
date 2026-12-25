@@ -1,5 +1,5 @@
-import { describe, expect, it } from "@effect/vitest";
-import { LyricsDocument, Track, TrackId } from "@grace/contracts";
+import { describe, expect, it } from "vite-plus/test";
+import { LyricsDocument, TrackId } from "@grace/contracts";
 
 import {
   buildInitialLyricsQuery,
@@ -20,22 +20,10 @@ import {
   resolveEffectiveArtworkStyle,
   resolveLyricTranslation,
   shuffleTracksWithConfig,
+  STORAGE_SHUFFLE_CONFIG,
   writeStoredShuffleConfig,
-  type GraceStorageHost,
 } from "./index.ts";
-
-const makeTrack = (id: string, sizeBytes: number, durationMs = 200_000): Track =>
-  Track.make({
-    id: TrackId.make(id),
-    title: `Track ${id}`,
-    artist: "Erid Ensemble",
-    album: "Tau Ceti",
-    durationMs,
-    sizeBytes,
-    codec: "flac",
-    hasLyrics: true,
-    updatedAtMs: 1_796_880_000_000,
-  });
+import { makeStorage, makeTrack } from "./test-utils.ts";
 
 describe("@grace/client-runtime", () => {
   it("tracks active karaoke line and word progress accurately", () => {
@@ -184,9 +172,9 @@ describe("@grace/client-runtime", () => {
 
   it("plans lossless lookahead on Wi-Fi and evicts oldest unpinned entries within cache budget", () => {
     const queue = [
-      makeTrack("t1", 30_000_000),
-      makeTrack("t2", 30_000_000),
-      makeTrack("t3", 30_000_000),
+      makeTrack("t1", { sizeBytes: 30_000_000 }),
+      makeTrack("t2", { sizeBytes: 30_000_000 }),
+      makeTrack("t3", { sizeBytes: 30_000_000 }),
     ];
 
     const plan = planLookaheadPrefetch({
@@ -210,9 +198,9 @@ describe("@grace/client-runtime", () => {
 
   it("does not prefetch on cellular unless the listener opts in", () => {
     const queue = [
-      makeTrack("t1", 30_000_000, 100_000),
-      makeTrack("t2", 30_000_000, 100_000),
-      makeTrack("t3", 30_000_000, 100_000),
+      makeTrack("t1", { sizeBytes: 30_000_000, durationMs: 100_000 }),
+      makeTrack("t2", { sizeBytes: 30_000_000, durationMs: 100_000 }),
+      makeTrack("t3", { sizeBytes: 30_000_000, durationMs: 100_000 }),
     ];
 
     const plan = planLookaheadPrefetch({
@@ -297,7 +285,16 @@ describe("@grace/client-runtime", () => {
       title: "Song 2",
       hasArtwork: true,
     });
-    expect(first).toBe(second);
+    expect(first).toBe("normal");
+    expect(second).toBe("normal");
+    expect(
+      resolveEffectiveArtworkStyle("auto", {
+        album: "Ocean of Stars",
+        artist: "Artist",
+        title: "Song 1",
+        hasArtwork: true,
+      }),
+    ).toBe("immersive");
   });
 
   it("clamps and formats lyrics timing offsets consistently", () => {
@@ -310,24 +307,27 @@ describe("@grace/client-runtime", () => {
   });
 
   it("persists shuffle config and applies tiered shuffle rules", () => {
-    const map = new Map<string, string>();
-    const storage: GraceStorageHost = {
-      getItem: (key) => map.get(key) ?? null,
-      setItem: (key, value) => map.set(key, value),
-      removeItem: (key) => map.delete(key),
-    };
-    const saved = writeStoredShuffleConfig(storage, {
-      mode: "tiered",
+    const storage = makeStorage();
+    const expected = {
+      mode: "tiered" as const,
       tiers: [
-        { id: "fav_recent", source: "favorites", order: "recent", withinWeeks: 1 },
-        { id: "lib_all", source: "library", order: "random", withinWeeks: null },
+        {
+          id: "fav_recent",
+          source: "favorites" as const,
+          order: "recent" as const,
+          withinWeeks: 1,
+        },
+        { id: "lib_all", source: "library" as const, order: "random" as const, withinWeeks: null },
       ],
-    });
-    expect(readStoredShuffleConfig(storage)).toEqual(saved);
+    };
+    const saved = writeStoredShuffleConfig(storage, expected);
+    expect(saved).toEqual(expected);
+    expect(JSON.parse(storage.data.get(STORAGE_SHUFFLE_CONFIG) ?? "")).toEqual(expected);
+    expect(readStoredShuffleConfig(storage)).toEqual(expected);
 
     const nowMs = 1_796_880_000_000;
-    const tLib = makeTrack("lib", 1_000);
-    const tFav = makeTrack("fav", 1_000);
+    const tLib = makeTrack("lib", { sizeBytes: 1_000 });
+    const tFav = makeTrack("fav", { sizeBytes: 1_000 });
     const ordered = shuffleTracksWithConfig([tLib, tFav], {
       config: saved,
       favoriteIds: new Set([tFav.id]),
@@ -384,7 +384,7 @@ describe("@grace/client-runtime", () => {
     expect(parsedCandidates.current.isCompilation).toBe(true);
     expect(parsedCandidates.candidates).toHaveLength(1);
 
-    const updatedTrack = makeTrack("trk_meta_1", 12_345_678);
+    const updatedTrack = makeTrack("trk_meta_1", { sizeBytes: 12_345_678 });
     const applyPayload = {
       track: {
         ...updatedTrack,
@@ -402,11 +402,21 @@ describe("@grace/client-runtime", () => {
     expect(parsedApply.retaggedOnDisk).toBe(true);
     expect(parsedApply.formatStatus).toBe("retagged");
 
-    const requests: Array<{ url: string; method: string | undefined; body: unknown }> = [];
+    const requests: Array<{
+      url: string;
+      method: string | undefined;
+      body: unknown;
+      headers: Record<string, string> | undefined;
+    }> = [];
     const api = new GraceApiClient({
       getConnection: () => ({ serverUrl: "https://music.example.test", token: "tok_test" }),
       fetch: async (url, init) => {
-        requests.push({ url, method: init?.method, body: init?.body });
+        requests.push({
+          url,
+          method: init?.method,
+          body: init?.body,
+          headers: init?.headers,
+        });
         if (url.endsWith("/metadata/candidates")) {
           return {
             ok: true,
@@ -434,9 +444,28 @@ describe("@grace/client-runtime", () => {
       source: "manual:itunes",
     });
     expect(applied.track.album).toBe("Hurry Up, We're Dreaming");
-    expect(requests.map((r) => r.url)).toEqual([
-      "https://music.example.test/api/tracks/trk_meta_1/metadata/candidates",
-      "https://music.example.test/api/tracks/trk_meta_1/metadata/apply",
+    const expectedHeaders = {
+      "Content-Type": "application/json",
+      Authorization: "Bearer tok_test",
+    };
+    expect(requests).toEqual([
+      {
+        url: "https://music.example.test/api/tracks/trk_meta_1/metadata/candidates",
+        method: "POST",
+        body: JSON.stringify({ query: "M83 Midnight" }),
+        headers: expectedHeaders,
+      },
+      {
+        url: "https://music.example.test/api/tracks/trk_meta_1/metadata/apply",
+        method: "POST",
+        body: JSON.stringify({
+          title: "Midnight City",
+          artist: "M83",
+          album: "Hurry Up, We're Dreaming",
+          source: "manual:itunes",
+        }),
+        headers: expectedHeaders,
+      },
     ]);
   });
 

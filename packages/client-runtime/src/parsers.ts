@@ -2,9 +2,12 @@ import type {
   ApplyTrackLyricsResponse,
   ApplyTrackMetadataResponse,
   EnvironmentCapabilities,
+  HistoryMlPriorsResponse,
+  IdentifySongResponse,
   LibraryStats,
   ListeningHistoryEntry,
   ListeningHistoryResponse,
+  ListeningStatsResponse,
   LyricsCandidate,
   LyricsCandidateSource,
   LyricsDocument,
@@ -21,6 +24,8 @@ import type {
   ProviderSetting,
   ProviderSettingsResponse,
   RetagFormatStatus,
+  ScanSummary,
+  ShazamImportReport,
   SyncDeltaResponse,
   SyncEventsResponse,
   Track,
@@ -29,9 +34,21 @@ import type {
   TrackMetadataCandidatesResponse,
   TrackMetadataCurrent,
   WsServerMessage,
+  YoutubeMusicReport,
 } from "@grace/contracts";
 
+export class InvalidCapabilitiesError extends Error {
+  constructor() {
+    super("Invalid capabilities payload");
+    this.name = "InvalidCapabilitiesError";
+  }
+}
+
 const AUDIO_CODECS = new Set(["flac", "opus", "aac", "mp3", "alac", "wav"]);
+const LYRICS_FORMATS = new Set(["ttml", "elrc", "lrc", "plain"]);
+const LYRIC_VOICES = new Set(["lead", "duet", "background"]);
+const LISTENING_STATS_RANGES = new Set(["7d", "30d", "90d", "365d", "all"]);
+const PLAY_EVENT_SOURCES = new Set(["grace", "subsonic", "backfill", "ytmusic_takeout"]);
 
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -41,6 +58,14 @@ export const isNonEmptyString = (value: unknown): value is string =>
 
 export const isInt = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value);
+
+const isNonNegativeInt = (value: unknown): value is number => isInt(value) && value >= 0;
+
+const isNonNegativeIntArray = (value: unknown): boolean =>
+  Array.isArray(value) && value.every(isNonNegativeInt);
+
+const isOptionalNonNegativeFinite = (value: unknown): boolean =>
+  value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 0);
 
 export const isSyncCursor = (value: unknown): value is number => isInt(value) && value >= 0;
 
@@ -196,7 +221,25 @@ export const parseTrack = (raw: unknown): Track => {
     !AUDIO_CODECS.has(raw.codec) ||
     typeof raw.hasLyrics !== "boolean" ||
     !isInt(raw.updatedAtMs) ||
-    (raw.audioUpdatedAtMs !== undefined && !isInt(raw.audioUpdatedAtMs))
+    (raw.audioUpdatedAtMs !== undefined && !isInt(raw.audioUpdatedAtMs)) ||
+    (raw.artists !== undefined &&
+      (!Array.isArray(raw.artists) || !raw.artists.every(isNonEmptyString))) ||
+    (raw.trackNumber !== undefined && !isInt(raw.trackNumber)) ||
+    (raw.discNumber !== undefined && !isInt(raw.discNumber)) ||
+    (raw.sampleRateHz !== undefined && !isInt(raw.sampleRateHz)) ||
+    (raw.bitDepth !== undefined && !isInt(raw.bitDepth)) ||
+    (raw.bitrateKbps !== undefined && !isInt(raw.bitrateKbps)) ||
+    (raw.replayGainTrackDb !== undefined &&
+      (typeof raw.replayGainTrackDb !== "number" || !Number.isFinite(raw.replayGainTrackDb))) ||
+    (raw.replayGainAlbumDb !== undefined &&
+      (typeof raw.replayGainAlbumDb !== "number" || !Number.isFinite(raw.replayGainAlbumDb))) ||
+    (raw.replayGainTrackPeak !== undefined &&
+      (typeof raw.replayGainTrackPeak !== "number" || !Number.isFinite(raw.replayGainTrackPeak))) ||
+    (raw.replayGainAlbumPeak !== undefined &&
+      (typeof raw.replayGainAlbumPeak !== "number" || !Number.isFinite(raw.replayGainAlbumPeak))) ||
+    (raw.lyricsFormat !== undefined &&
+      (typeof raw.lyricsFormat !== "string" || !LYRICS_FORMATS.has(raw.lyricsFormat))) ||
+    (raw.coverHash !== undefined && !isNonEmptyString(raw.coverHash))
   ) {
     throw new Error("Invalid track payload");
   }
@@ -236,20 +279,23 @@ export const parseSyncDeltaResponse = (raw: unknown): SyncDeltaResponse => {
   return raw as unknown as SyncDeltaResponse;
 };
 
+const isValidQueueCore = (raw: Record<string, unknown>): boolean =>
+  isNonEmptyString(raw.userId) &&
+  isInt(raw.currentIndex) &&
+  raw.currentIndex >= -1 &&
+  isInt(raw.positionMs) &&
+  raw.positionMs >= 0 &&
+  typeof raw.isPlaying === "boolean" &&
+  isSyncCursor(raw.revision) &&
+  isInt(raw.updatedAtMs);
+
 export const parsePlaybackQueueState = (raw: unknown): PlaybackQueueState => {
   if (
     !isRecord(raw) ||
-    !isNonEmptyString(raw.userId) ||
+    !isValidQueueCore(raw) ||
     !Array.isArray(raw.trackIds) ||
     !raw.trackIds.every(isNonEmptyString) ||
-    !isInt(raw.currentIndex) ||
-    raw.currentIndex < -1 ||
-    !isInt(raw.positionMs) ||
-    raw.positionMs < 0 ||
-    typeof raw.isPlaying !== "boolean" ||
-    !isSyncCursor(raw.revision) ||
-    (raw.membershipRevision !== undefined && !isSyncCursor(raw.membershipRevision)) ||
-    !isInt(raw.updatedAtMs)
+    (raw.membershipRevision !== undefined && !isSyncCursor(raw.membershipRevision))
   ) {
     throw new Error("Invalid queue state");
   }
@@ -257,18 +303,7 @@ export const parsePlaybackQueueState = (raw: unknown): PlaybackQueueState => {
 };
 
 export const parsePlaybackQueueStatePatch = (raw: unknown): PlaybackQueueStatePatch => {
-  if (
-    !isRecord(raw) ||
-    !isNonEmptyString(raw.userId) ||
-    !isInt(raw.currentIndex) ||
-    raw.currentIndex < -1 ||
-    !isInt(raw.positionMs) ||
-    raw.positionMs < 0 ||
-    typeof raw.isPlaying !== "boolean" ||
-    !isSyncCursor(raw.revision) ||
-    !isSyncCursor(raw.membershipRevision) ||
-    !isInt(raw.updatedAtMs)
-  ) {
+  if (!isRecord(raw) || !isValidQueueCore(raw) || !isSyncCursor(raw.membershipRevision)) {
     throw new Error("Invalid queue state patch");
   }
   return raw as unknown as PlaybackQueueStatePatch;
@@ -329,13 +364,10 @@ export interface FavoritesResponse {
   readonly favoritedAtMs: Readonly<Record<string, number>>;
 }
 
-export const parseFavoritesWithTimestamps = (raw: unknown): FavoritesResponse => {
-  if (!isRecord(raw) || !Array.isArray(raw.trackIds) || !raw.trackIds.every(isNonEmptyString)) {
-    throw new Error("Invalid favorites response");
-  }
+export const sanitizeFavoriteTimestamps = (raw: unknown): Record<string, number> => {
   const favoritedAtMs: Record<string, number> = {};
-  if (isRecord(raw.favoritedAtMs)) {
-    for (const [key, value] of Object.entries(raw.favoritedAtMs)) {
+  if (isRecord(raw)) {
+    for (const [key, value] of Object.entries(raw)) {
       if (
         isNonEmptyString(key) &&
         typeof value === "number" &&
@@ -346,14 +378,317 @@ export const parseFavoritesWithTimestamps = (raw: unknown): FavoritesResponse =>
       }
     }
   }
+  return favoritedAtMs;
+};
+
+export const parseFavoritesWithTimestamps = (raw: unknown): FavoritesResponse => {
+  if (!isRecord(raw) || !Array.isArray(raw.trackIds) || !raw.trackIds.every(isNonEmptyString)) {
+    throw new Error("Invalid favorites response");
+  }
   return {
     trackIds: raw.trackIds as unknown as ReadonlyArray<TrackId>,
-    favoritedAtMs,
+    favoritedAtMs: sanitizeFavoriteTimestamps(raw.favoritedAtMs),
   };
 };
 
-export const parseFavoritesResponse = (raw: unknown): ReadonlyArray<TrackId> =>
-  parseFavoritesWithTimestamps(raw).trackIds;
+export const parseLyricsDocument = (raw: unknown): LyricsDocument => {
+  if (
+    !isRecord(raw) ||
+    !isNonEmptyString(raw.trackId) ||
+    typeof raw.format !== "string" ||
+    (!LYRICS_FORMATS.has(raw.format) && raw.format !== "synced") ||
+    (raw.language !== undefined && !isNonEmptyString(raw.language)) ||
+    !Array.isArray(raw.lines)
+  ) {
+    throw new Error("Invalid lyrics document");
+  }
+  for (const line of raw.lines) {
+    if (
+      !isRecord(line) ||
+      !isInt(line.startMs) ||
+      typeof line.text !== "string" ||
+      (line.endMs !== undefined && !isInt(line.endMs)) ||
+      (line.romanization !== undefined && typeof line.romanization !== "string") ||
+      (line.translation !== undefined && typeof line.translation !== "string") ||
+      (line.voice !== undefined &&
+        (typeof line.voice !== "string" || !LYRIC_VOICES.has(line.voice))) ||
+      (line.words !== undefined && !Array.isArray(line.words))
+    ) {
+      throw new Error("Invalid lyrics document");
+    }
+    const words = Array.isArray(line.words) ? line.words : [];
+    for (const word of words) {
+      if (
+        !isRecord(word) ||
+        !isInt(word.startMs) ||
+        !isInt(word.endMs) ||
+        typeof word.text !== "string" ||
+        (word.spaceBefore !== undefined && typeof word.spaceBefore !== "boolean") ||
+        (word.romanization !== undefined && typeof word.romanization !== "string")
+      ) {
+        throw new Error("Invalid lyrics document");
+      }
+      if (word.parts !== undefined) {
+        if (!Array.isArray(word.parts)) throw new Error("Invalid lyrics document");
+        for (const part of word.parts) {
+          if (
+            !isRecord(part) ||
+            !isInt(part.startMs) ||
+            !isInt(part.endMs) ||
+            typeof part.text !== "string"
+          ) {
+            throw new Error("Invalid lyrics document");
+          }
+        }
+      }
+    }
+  }
+  return raw as unknown as LyricsDocument;
+};
+
+export const parseShazamImportReport = (raw: unknown): ShazamImportReport => {
+  if (
+    !isRecord(raw) ||
+    !isInt(raw.rows) ||
+    !isInt(raw.invalid) ||
+    !isInt(raw.duplicates) ||
+    !isInt(raw.matched) ||
+    !isInt(raw.withLocation) ||
+    !isInt(raw.existing) ||
+    !isInt(raw.pending) ||
+    !isInt(raw.imported)
+  ) {
+    throw new Error("Invalid Shazam import report");
+  }
+  return raw as unknown as ShazamImportReport;
+};
+
+export const parseIdentifySongResponse = (raw: unknown): IdentifySongResponse => {
+  if (!isRecord(raw)) throw new Error("Invalid recognition response");
+  if (raw.song !== null) {
+    if (
+      !isRecord(raw.song) ||
+      !isNonEmptyString(raw.song.title) ||
+      !isNonEmptyString(raw.song.artist) ||
+      !isNonEmptyString(raw.song.providerId) ||
+      (raw.song.album !== undefined && typeof raw.song.album !== "string") ||
+      (raw.song.durationMs !== undefined && !isInt(raw.song.durationMs)) ||
+      (raw.song.artworkUrl !== undefined && typeof raw.song.artworkUrl !== "string") ||
+      (raw.song.isrc !== undefined && typeof raw.song.isrc !== "string") ||
+      (raw.song.confidence !== undefined &&
+        (typeof raw.song.confidence !== "number" || !Number.isFinite(raw.song.confidence))) ||
+      (raw.song.externalId !== undefined && typeof raw.song.externalId !== "string")
+    ) {
+      throw new Error("Invalid recognition response");
+    }
+  }
+  if (raw.track !== undefined) parseTrack(raw.track);
+  if (raw.memory !== undefined) parseMusicMemory(raw.memory);
+  return raw as unknown as IdentifySongResponse;
+};
+
+export const parseScanSummary = (raw: unknown): ScanSummary => {
+  if (
+    !isRecord(raw) ||
+    !isInt(raw.scannedFiles) ||
+    !isInt(raw.indexedTracks) ||
+    !isInt(raw.skippedUnchanged) ||
+    !isInt(raw.removedTracks) ||
+    !isInt(raw.lyricsIndexed) ||
+    !isInt(raw.coversExtracted) ||
+    !isSyncCursor(raw.syncCursor)
+  ) {
+    throw new Error("Invalid scan summary");
+  }
+  return raw as unknown as ScanSummary;
+};
+
+export const parseListeningStatsResponse = (raw: unknown): ListeningStatsResponse => {
+  if (
+    !isRecord(raw) ||
+    typeof raw.range !== "string" ||
+    !LISTENING_STATS_RANGES.has(raw.range) ||
+    !isNonNegativeInt(raw.totalPlays) ||
+    !isNonNegativeInt(raw.totalDurationMs) ||
+    !isNonNegativeInt(raw.uniqueTracks) ||
+    !isNonNegativeInt(raw.uniqueArtists) ||
+    !isNonNegativeInt(raw.streakDays) ||
+    !Array.isArray(raw.topTracks) ||
+    !Array.isArray(raw.topArtists) ||
+    !Array.isArray(raw.topAlbums) ||
+    !Array.isArray(raw.recentPlays)
+  ) {
+    throw new Error("Invalid listening stats response");
+  }
+  for (const item of raw.topTracks) {
+    if (
+      !isRecord(item) ||
+      typeof item.title !== "string" ||
+      typeof item.artist !== "string" ||
+      typeof item.album !== "string" ||
+      !isInt(item.playCount) ||
+      item.playCount < 1 ||
+      !isNonNegativeInt(item.durationMs) ||
+      (item.trackId !== undefined && !isNonEmptyString(item.trackId)) ||
+      (item.coverHash !== undefined && typeof item.coverHash !== "string")
+    ) {
+      throw new Error("Invalid listening stats response");
+    }
+  }
+  for (const item of raw.topArtists) {
+    if (
+      !isRecord(item) ||
+      typeof item.artist !== "string" ||
+      !isInt(item.playCount) ||
+      item.playCount < 1 ||
+      !isNonNegativeInt(item.durationMs) ||
+      !isInt(item.uniqueTracks) ||
+      item.uniqueTracks < 1 ||
+      (item.coverHash !== undefined && typeof item.coverHash !== "string")
+    ) {
+      throw new Error("Invalid listening stats response");
+    }
+  }
+  for (const item of raw.topAlbums) {
+    if (
+      !isRecord(item) ||
+      typeof item.album !== "string" ||
+      typeof item.artist !== "string" ||
+      !isInt(item.playCount) ||
+      item.playCount < 1 ||
+      !isNonNegativeInt(item.durationMs) ||
+      (item.coverHash !== undefined && typeof item.coverHash !== "string")
+    ) {
+      throw new Error("Invalid listening stats response");
+    }
+  }
+  for (const item of raw.recentPlays) {
+    if (
+      !isRecord(item) ||
+      !isInt(item.id) ||
+      typeof item.title !== "string" ||
+      typeof item.artist !== "string" ||
+      typeof item.album !== "string" ||
+      !isInt(item.playedAtMs) ||
+      !isNonNegativeInt(item.durationMs) ||
+      typeof item.source !== "string" ||
+      !PLAY_EVENT_SOURCES.has(item.source) ||
+      (item.trackId !== undefined && !isNonEmptyString(item.trackId)) ||
+      (item.coverHash !== undefined && typeof item.coverHash !== "string")
+    ) {
+      throw new Error("Invalid listening stats response");
+    }
+  }
+  return raw as unknown as ListeningStatsResponse;
+};
+
+export const parseHistoryMlPriorsResponse = (raw: unknown): HistoryMlPriorsResponse => {
+  if (
+    !isRecord(raw) ||
+    !isNonNegativeInt(raw.totalPlays) ||
+    !(raw.earliestPlayAtMs === null || isInt(raw.earliestPlayAtMs)) ||
+    !(raw.latestPlayAtMs === null || isInt(raw.latestPlayAtMs)) ||
+    !isNonNegativeIntArray(raw.daypartPlays) ||
+    !isNonNegativeIntArray(raw.dayOfWeekPlays) ||
+    !isNonNegativeIntArray(raw.quarterPlays) ||
+    !Array.isArray(raw.tracks) ||
+    !Array.isArray(raw.artists) ||
+    (raw.silenceOnsetByHour !== undefined &&
+      (!Array.isArray(raw.silenceOnsetByHour) ||
+        !raw.silenceOnsetByHour.every(
+          (value) => typeof value === "number" && Number.isFinite(value) && value >= 0,
+        ))) ||
+    !isOptionalNonNegativeFinite(raw.silenceGapWeight) ||
+    !isOptionalNonNegativeFinite(raw.totalPreSilencePlays)
+  ) {
+    throw new Error("Invalid history ML priors response");
+  }
+  for (const track of raw.tracks) {
+    if (
+      !isRecord(track) ||
+      !isNonEmptyString(track.trackId) ||
+      !isInt(track.plays) ||
+      track.plays < 1 ||
+      !isNonNegativeInt(track.firstPlayedAtMs) ||
+      !isNonNegativeInt(track.lastPlayedAtMs) ||
+      !isNonNegativeIntArray(track.daypartPlays) ||
+      !isOptionalNonNegativeFinite(track.recentExposure) ||
+      !isOptionalNonNegativeFinite(track.recentMomentum) ||
+      !isOptionalNonNegativeFinite(track.preSilencePlays)
+    ) {
+      throw new Error("Invalid history ML priors response");
+    }
+  }
+  for (const artist of raw.artists) {
+    if (
+      !isRecord(artist) ||
+      typeof artist.artist !== "string" ||
+      !isInt(artist.plays) ||
+      artist.plays < 1 ||
+      !isNonNegativeInt(artist.lastPlayedAtMs) ||
+      !isOptionalNonNegativeFinite(artist.preSilencePlays)
+    ) {
+      throw new Error("Invalid history ML priors response");
+    }
+  }
+  return raw as unknown as HistoryMlPriorsResponse;
+};
+
+const isValidYoutubeMusicCounts = (raw: Record<string, unknown>): boolean =>
+  isNonNegativeInt(raw.matched) &&
+  isNonNegativeInt(raw.unmatched) &&
+  (raw.importableMissing === undefined || isNonNegativeInt(raw.importableMissing));
+
+const isValidYoutubeMusicTrack = (raw: unknown): boolean =>
+  isRecord(raw) &&
+  isNonEmptyString(raw.title) &&
+  Array.isArray(raw.artists) &&
+  raw.artists.every(isNonEmptyString) &&
+  (raw.videoId === undefined || isNonEmptyString(raw.videoId)) &&
+  (raw.album === undefined || typeof raw.album === "string") &&
+  (raw.durationMs === undefined || isNonNegativeInt(raw.durationMs)) &&
+  (raw.addedAtMs === undefined || isNonNegativeInt(raw.addedAtMs)) &&
+  isNonNegativeInt(raw.orderIndex);
+
+export const parseYoutubeMusicReport = (raw: unknown): YoutubeMusicReport => {
+  if (
+    !isRecord(raw) ||
+    !isRecord(raw.likedTracks) ||
+    !isValidYoutubeMusicCounts(raw.likedTracks) ||
+    !Array.isArray(raw.playlists) ||
+    !raw.playlists.every(
+      (playlist) =>
+        isRecord(playlist) &&
+        isValidYoutubeMusicCounts(playlist) &&
+        isNonEmptyString(playlist.id) &&
+        isNonEmptyString(playlist.name) &&
+        typeof playlist.collision === "boolean",
+    ) ||
+    !Array.isArray(raw.unmatchedTracks) ||
+    !raw.unmatchedTracks.every(isValidYoutubeMusicTrack) ||
+    (raw.acquisitionCandidates !== undefined &&
+      (!Array.isArray(raw.acquisitionCandidates) ||
+        !raw.acquisitionCandidates.every(isValidYoutubeMusicTrack))) ||
+    (raw.acquisitionAvailable !== undefined && typeof raw.acquisitionAvailable !== "boolean") ||
+    (raw.createdTracks !== undefined && !isNonNegativeInt(raw.createdTracks))
+  ) {
+    throw new Error("Invalid YouTube Music import report");
+  }
+  if (raw.playHistory !== undefined) {
+    if (
+      !isRecord(raw.playHistory) ||
+      !isNonNegativeInt(raw.playHistory.matched) ||
+      !isNonNegativeInt(raw.playHistory.unmatched) ||
+      !isNonNegativeInt(raw.playHistory.inserted) ||
+      (raw.playHistory.earliestAtMs !== undefined &&
+        !isNonNegativeInt(raw.playHistory.earliestAtMs)) ||
+      (raw.playHistory.latestAtMs !== undefined && !isNonNegativeInt(raw.playHistory.latestAtMs))
+    ) {
+      throw new Error("Invalid YouTube Music import report");
+    }
+  }
+  return raw as unknown as YoutubeMusicReport;
+};
 
 const parseProviderEnvironmentVariable = (raw: unknown): ProviderEnvironmentVariable => {
   if (
@@ -427,9 +762,10 @@ export const parseEnvironmentCapabilities = (raw: unknown): EnvironmentCapabilit
     typeof raw.features.acquisition !== "boolean" ||
     typeof raw.features.sonicRadio !== "boolean" ||
     typeof raw.features.scan !== "boolean" ||
-    typeof raw.features.openSubsonic !== "boolean"
+    typeof raw.features.openSubsonic !== "boolean" ||
+    (raw.features.recognition !== undefined && typeof raw.features.recognition !== "boolean")
   ) {
-    throw new Error("Invalid capabilities payload");
+    throw new InvalidCapabilitiesError();
   }
   let relay: { readonly relayUrl: string; readonly nodeId: string } | undefined;
   if (raw.relay !== undefined) {
@@ -438,7 +774,7 @@ export const parseEnvironmentCapabilities = (raw: unknown): EnvironmentCapabilit
       !isNonEmptyString(raw.relay.relayUrl) ||
       !isNonEmptyString(raw.relay.nodeId)
     ) {
-      throw new Error("Invalid capabilities payload");
+      throw new InvalidCapabilitiesError();
     }
     relay = {
       relayUrl: raw.relay.relayUrl,
@@ -485,19 +821,29 @@ export const parseWsServerMessage = (raw: unknown): WsServerMessage => {
     throw new Error("Invalid WS message");
   }
   switch (raw._tag) {
-    case "Hello":
+    case "Hello": {
       if (raw.playlists !== undefined) checkPlaylists(raw.playlists);
-      if (!isRecord(raw.user) || !isNonEmptyString(raw.user.id) || !isSyncCursor(raw.syncCursor)) {
+      if (
+        !isRecord(raw.user) ||
+        !isNonEmptyString(raw.user.id) ||
+        !isNonEmptyString(raw.user.username) ||
+        !isNonEmptyString(raw.user.displayName) ||
+        (raw.user.role !== "admin" && raw.user.role !== "member") ||
+        !isSyncCursor(raw.syncCursor)
+      ) {
         throw new Error("Invalid Hello frame");
       }
       if (raw.environmentId !== undefined && !isNonEmptyString(raw.environmentId)) {
         throw new Error("Invalid Hello frame");
       }
-      if (raw.capabilities !== undefined) {
-        parseEnvironmentCapabilities(raw.capabilities);
-      }
+      const capabilities =
+        raw.capabilities !== undefined ? parseEnvironmentCapabilities(raw.capabilities) : undefined;
       parsePlaybackQueueState(raw.queue);
-      return raw as unknown as WsServerMessage;
+      return {
+        ...raw,
+        ...(capabilities !== undefined ? { capabilities } : {}),
+      } as unknown as WsServerMessage;
+    }
     case "QueueUpdated":
       parsePlaybackQueueState(raw.queue);
       return raw as unknown as WsServerMessage;
@@ -744,7 +1090,6 @@ const LYRICS_CANDIDATE_SOURCES = new Set<LyricsCandidateSource>([
   "betterlyrics",
 ]);
 
-const LYRICS_FORMATS = new Set<LyricsFormat>(["ttml", "elrc", "lrc", "plain"]);
 const LYRICS_SYNC_LEVELS = new Set<LyricsSyncLevel>(["word", "line", "plain"]);
 
 export const parseLyricsCandidate = (raw: unknown): LyricsCandidate => {
@@ -756,7 +1101,7 @@ export const parseLyricsCandidate = (raw: unknown): LyricsCandidate => {
     !isNonEmptyString(raw.title) ||
     typeof raw.artist !== "string" ||
     typeof raw.format !== "string" ||
-    !LYRICS_FORMATS.has(raw.format as LyricsFormat) ||
+    !LYRICS_FORMATS.has(raw.format) ||
     typeof raw.syncLevel !== "string" ||
     !LYRICS_SYNC_LEVELS.has(raw.syncLevel as LyricsSyncLevel) ||
     !Array.isArray(raw.previewLines) ||
@@ -794,10 +1139,10 @@ export const parseTrackLyricsCandidatesResponse = (raw: unknown): TrackLyricsCan
 };
 
 export const parseApplyTrackLyricsResponse = (raw: unknown): ApplyTrackLyricsResponse => {
-  if (!isRecord(raw) || !isRecord(raw.lyrics) || !Array.isArray(raw.lyrics.lines)) {
+  if (!isRecord(raw)) {
     throw new Error("Invalid apply track lyrics response");
   }
-  const lyrics = raw.lyrics as unknown as LyricsDocument;
+  const lyrics = parseLyricsDocument(raw.lyrics);
   if (isSyncCursor(raw.cursor)) {
     return {
       lyrics,

@@ -21,3 +21,13 @@ export const formatSampleRate = (sampleRateHz?: number): string | null => {
   const khz = Math.round(sampleRateHz / 100) / 10;
   return `${khz} kHz`;
 };
+
+/** 32-bit FNV-1a hash over UTF-16 code units. */
+export const fnv1a32 = (text: string): number => {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash;
+};

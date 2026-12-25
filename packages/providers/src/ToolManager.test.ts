@@ -54,7 +54,7 @@ test("checks exact release asset before execution, preserves current on failure,
     await expect(install("../escape")).rejects.toThrow("Invalid tool path");
     await expect(install("missing")).rejects.toThrow("Missing checksum");
     await expect(install("corrupt")).rejects.toThrow("Checksum mismatch");
-    await expect(install("broken")).rejects.toThrow();
+    await expect(install("broken")).rejects.toThrow("Tool verification failed");
     expect(seen).toEqual(["/v1/release", "/corrupt/release", "/broken/release"]);
     expect((await NodeFSP.readdir(base)).sort()).toEqual(["current", "v1"]);
     await install("v2");

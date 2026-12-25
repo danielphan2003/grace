@@ -1,4 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
+import * as Option from "effect/Option";
+
+import { getPropertyName } from "../utils.ts";
 
 const NODE_MODULE_ALIASES = new Map([
   ["assert/strict", "Assert"],
@@ -30,20 +33,6 @@ const expectedNamespaceAlias = (source: string) => {
     .join("")}`;
 };
 
-const literalStringValue = (node: unknown): string | undefined => {
-  if (typeof node !== "object" || node === null) return undefined;
-  if (!("type" in node) || node.type !== "Literal") return undefined;
-  if (!("value" in node) || typeof node.value !== "string") return undefined;
-  return node.value;
-};
-
-const identifierName = (node: unknown): string | undefined => {
-  if (typeof node !== "object" || node === null) return undefined;
-  if (!("type" in node) || node.type !== "Identifier") return undefined;
-  if (!("name" in node) || typeof node.name !== "string") return undefined;
-  return node.name;
-};
-
 export default defineRule({
   meta: {
     type: "problem",
@@ -54,21 +43,23 @@ export default defineRule({
   create(context) {
     return {
       ImportDeclaration(node) {
-        const source = literalStringValue(node.source);
-        if (source === undefined || !source.startsWith("node:")) return;
+        const source = getPropertyName(node.source);
+        if (Option.isNone(source) || !source.value.startsWith("node:")) return;
 
-        const expectedAlias = expectedNamespaceAlias(source);
+        const expectedAlias = expectedNamespaceAlias(source.value);
         const namespaceImport =
           node.specifiers.length === 1 && node.specifiers[0]?.type === "ImportNamespaceSpecifier"
             ? node.specifiers[0]
             : undefined;
-        const actualAlias = identifierName(namespaceImport?.local);
-
-        if (actualAlias === expectedAlias) return;
+        if (
+          Option.exists(getPropertyName(namespaceImport?.local), (alias) => alias === expectedAlias)
+        ) {
+          return;
+        }
 
         context.report({
           node,
-          message: `Import ${source} as a namespace named ${expectedAlias}.`,
+          message: `Import ${source.value} as a namespace named ${expectedAlias}.`,
         });
       },
     };

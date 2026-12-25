@@ -75,10 +75,6 @@ export class YoutubeProvider implements MusicProvider {
     return { state: this.tokens.state, poTokenWarm: this.tokens.warm };
   }
 
-  start() {
-    void this.tokens.start();
-  }
-
   private client(fresh = false) {
     if (fresh) this.session = undefined;
     if (this.session) return this.session;
@@ -166,6 +162,8 @@ export class YoutubeProvider implements MusicProvider {
   }
 
   private async resolve(id: string, skipped: ReadonlySet<string>) {
+    let lastError: unknown;
+    let failed = false;
     for (const profile of profiles) {
       if (skipped.has(profile)) continue;
       // ANDROID_VR intermittently answers LOGIN_REQUIRED with an empty streaming_data on a
@@ -200,11 +198,18 @@ export class YoutubeProvider implements MusicProvider {
               "USER_AGENT" in config ? config.USER_AGENT : client.session.context.client.userAgent,
             expiresAt: Math.min(info.streaming_data!.expires.getTime(), Date.now() + 45 * 60_000),
           };
-        } catch {
+        } catch (error) {
           // A rejected client or unusable player response only rules out this profile.
+          failed = true;
+          lastError = error;
           break;
         }
       }
+    }
+    if (failed) {
+      throw lastError instanceof Error
+        ? lastError
+        : new Error("YouTube resolve failed", { cause: lastError });
     }
     return null;
   }
@@ -212,7 +217,11 @@ export class YoutubeProvider implements MusicProvider {
   // SABR has no HTTP byte ranges. Assemble bounded audio for Grace's seekable cache.
   async download(id: string, maxBytes: number): Promise<Uint8Array> {
     const client = await this.client();
+    let exceededLimit = false;
+    let lastError: unknown;
+    let failed = false;
     for (const profile of ["WEB", "YTMUSIC"] as const) {
+      let limitExceeded = false;
       try {
         const token = await this.tokens.mint(id);
         const info = await client.getBasicInfo(id, { client: profile, po_token: token });
@@ -224,7 +233,11 @@ export class YoutubeProvider implements MusicProvider {
         const url = mediaUrl(raw);
         const formats = audioFormats(info).map(buildSabrFormat);
         const audio = formats[0];
-        if (!audio || (audio.contentLength ?? 0) > maxBytes) continue;
+        if (!audio) continue;
+        if ((audio.contentLength ?? 0) > maxBytes) {
+          exceededLimit = true;
+          continue;
+        }
         const sabr = new SabrStream({
           videoId: id,
           serverAbrStreamingUrl: url.searchParams.has("n")
@@ -258,7 +271,10 @@ export class YoutubeProvider implements MusicProvider {
             const { done, value } = await reader.read();
             if (done) break;
             size += value.byteLength;
-            if (size > maxBytes) throw new Error("Audio exceeds limit");
+            if (size > maxBytes) {
+              limitExceeded = true;
+              throw new Error("Audio exceeds limit");
+            }
             chunks.push(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
           }
           if (!size) continue;
@@ -273,10 +289,18 @@ export class YoutubeProvider implements MusicProvider {
           clearTimeout(deadline);
           await reader.cancel().catch(() => {});
         }
-      } catch {
-        // A second web profile may have usable streaming data.
+      } catch (error) {
+        if (limitExceeded) {
+          exceededLimit = true;
+        } else {
+          // A second web profile may have usable streaming data.
+          failed = true;
+          lastError = error;
+        }
       }
     }
+    if (exceededLimit) throw new Error("Audio exceeds limit");
+    if (failed) throw new Error("Audio unavailable", { cause: lastError });
     throw new Error("Audio unavailable");
   }
 }

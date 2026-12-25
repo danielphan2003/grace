@@ -1,6 +1,5 @@
 """Render Grace screens with production components, then group variants at native resolution."""
 import argparse
-import os
 from pathlib import Path
 import subprocess
 
@@ -15,14 +14,14 @@ args = parser.parse_args()
 screen = args.screen.lower().replace(" ", "-")
 
 
-def stitch(platform, labels):
-    folder = out / platform
+def stitch(labels):
+    folder = out / "web"
     for name in sorted(folder.glob("*-0.png")):
         route = name.stem[:-2]
         if screen and screen != route:
             continue
         frames = [Image.open(folder / f"{route}-{i}.png") for i in range(len(labels))]
-        columns = 2 if platform == "web" else 4
+        columns = 2
         width = max(image.width for image in frames) + 32
         height = max(image.height for image in frames) + 84
         sheet = Image.new("RGB", (columns * width, height * (len(frames) // columns)), "#252630")
@@ -45,14 +44,13 @@ def stitch(platform, labels):
             y = (i // columns) * height
             draw.text((x, y + 18), f"{route}   /   {label}", font=font, fill="#e6e8ff")
             sheet.paste(frame, (x, y + 60))
-        path = out / f"{platform}-{route}.png"
+        path = out / f"web-{route}.png"
         sheet.save(path, compress_level=2)
         print(path, flush=True)
 
 
-if args.platform == "web":
-    if not (root / "apps/server/dist/grace").exists():
-        subprocess.run(["pnpm", "build:server"], cwd=root, check=True)
-    subprocess.run(["pnpm", "build:web"], cwd=root, check=True)
-    subprocess.run(["node", "scripts/ui-snapshots.ts", str(out / "web"), screen], cwd=root, check=True)
-    stitch("web", ["Desktop dark", "Desktop light", "Mobile dark", "Mobile light"])
+if not (root / "apps/server/dist/grace").exists():
+    subprocess.run(["pnpm", "build:server"], cwd=root, check=True)
+subprocess.run(["pnpm", "build:web"], cwd=root, check=True)
+subprocess.run(["node", "scripts/ui-snapshots.ts", str(out / "web"), screen], cwd=root, check=True)
+stitch(["Desktop dark", "Desktop light", "Mobile dark", "Mobile light"])

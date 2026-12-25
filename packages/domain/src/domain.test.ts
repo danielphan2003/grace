@@ -1,20 +1,11 @@
-import { type LyricsDocument, SyncCursor, TrackId } from "@grace/contracts";
+import { type LyricsDocument, TrackId } from "@grace/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  WEB_DECODED_PCM_CAP_DESKTOP_BYTES,
-  WEB_DECODED_PCM_CAP_MOBILE_BYTES,
-  WEB_TRANSIENT_CACHE_DEFAULT_BYTES,
-} from "./battery.ts";
-import {
-  acknowledgeOperation,
-  appendPendingOperation,
-  applyEvents,
   computeNextClockWakeupMs,
   createPlaybackState,
   reducePlayback,
   shouldKeepLiveConnection,
-  type SyncCheckpoint,
 } from "./index.ts";
 
 const t1 = TrackId.make("track-1");
@@ -103,27 +94,6 @@ describe("@grace/domain playback state machine", () => {
 
     state = reducePlayback(state, { _tag: "RemoveQueueItem", index: 1 });
     expect(state.queue).toEqual([t1, t3]);
-  });
-});
-
-describe("@grace/domain sync checkpoint", () => {
-  it("tracks pending mutation IDs and advances cursor monotonically", () => {
-    let checkpoint: SyncCheckpoint = {
-      cursor: SyncCursor.make(2),
-      pendingOperations: [],
-    };
-    checkpoint = appendPendingOperation(checkpoint, "op-1");
-    checkpoint = appendPendingOperation(checkpoint, "op-1");
-    expect(checkpoint.pendingOperations).toEqual(["op-1"]);
-
-    checkpoint = applyEvents(checkpoint, [
-      { _tag: "TrackUpserted", cursor: SyncCursor.make(1), trackId: t1 },
-      { _tag: "FavoriteChanged", cursor: SyncCursor.make(5), trackId: t2, favorite: true },
-    ]);
-    expect(checkpoint.cursor).toBe(5);
-
-    checkpoint = acknowledgeOperation(checkpoint, "op-1");
-    expect(checkpoint.pendingOperations).toEqual([]);
   });
 });
 
@@ -312,12 +282,6 @@ describe("@grace/domain battery clock & live connection policy", () => {
         },
       }),
     ).toBeNull();
-  });
-
-  it("exports device-class-aware decoded PCM ceilings and transient cache default", () => {
-    expect(WEB_DECODED_PCM_CAP_MOBILE_BYTES).toBe(48 * 1024 * 1024);
-    expect(WEB_DECODED_PCM_CAP_DESKTOP_BYTES).toBe(160 * 1024 * 1024);
-    expect(WEB_TRANSIENT_CACHE_DEFAULT_BYTES).toBe(64 * 1024 * 1024);
   });
 
   it("closes live WebSocket when app is hidden or unauthenticated", () => {

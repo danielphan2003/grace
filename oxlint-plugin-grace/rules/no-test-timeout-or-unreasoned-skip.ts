@@ -1,12 +1,8 @@
 import { defineRule, type ESTree } from "@oxlint/plugins";
 import * as Option from "effect/Option";
 
-import { getPropertyName, unwrapExpression } from "../utils.ts";
+import { getPropertyName, isStringLiteral, TEST_FILE_PATTERN, unwrapExpression } from "../utils.ts";
 
-const TEST_FILE_PATTERN = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
-// Opt-in suites that drive real provider agents through whole turns; minutes are the
-// expected cost there, not a hidden wait.
-const LIVE_TEST_FILE_PATTERN = /\.live\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 const TEST_FUNCTIONS = new Set(["describe", "it", "suite", "test"]);
 const HOOK_FUNCTIONS = new Set(["afterAll", "afterEach", "beforeAll", "beforeEach"]);
 const FOCUS_OR_SKIP_MODIFIERS = new Set(["only", "skip", "todo"]);
@@ -36,27 +32,18 @@ const chainRoot = (node: unknown): Option.Option<string> => {
 const isTestChain = (node: unknown) =>
   Option.exists(chainRoot(node), (name) => TEST_FUNCTIONS.has(name));
 
-const hasEnabledOption = (node: unknown, names: ReadonlySet<string>) => {
+const hasOption = (node: unknown, names: ReadonlySet<string>, requireTrue = false) => {
   const expression = unwrapExpression(node);
   if (Option.isNone(expression) || expression.value.type !== "ObjectExpression") return false;
   return expression.value.properties.some(
     (property) =>
       property.type === "Property" &&
       Option.exists(getPropertyName(property.key), (name) => names.has(name)) &&
-      Option.exists(
-        unwrapExpression(property.value),
-        (value) => value.type === "Literal" && value.value === true,
-      ),
-  );
-};
-
-const hasOption = (node: unknown, names: ReadonlySet<string>) => {
-  const expression = unwrapExpression(node);
-  if (Option.isNone(expression) || expression.value.type !== "ObjectExpression") return false;
-  return expression.value.properties.some(
-    (property) =>
-      property.type === "Property" &&
-      Option.exists(getPropertyName(property.key), (name) => names.has(name)),
+      (!requireTrue ||
+        Option.exists(
+          unwrapExpression(property.value),
+          (value) => value.type === "Literal" && value.value === true,
+        )),
   );
 };
 
@@ -64,12 +51,6 @@ const isNumericLiteral = (node: unknown) =>
   Option.exists(
     unwrapExpression(node),
     (expression) => expression.type === "Literal" && typeof expression.value === "number",
-  );
-
-const isStringLiteral = (node: unknown) =>
-  Option.exists(
-    unwrapExpression(node),
-    (expression) => expression.type === "Literal" && typeof expression.value === "string",
   );
 
 const enclosingStatement = (node: ESTree.Node): ESTree.Node => {
@@ -90,7 +71,6 @@ export default defineRule({
   },
   create(context) {
     if (!TEST_FILE_PATTERN.test(context.filename)) return {};
-    const checkTimeouts = !LIVE_TEST_FILE_PATTERN.test(context.filename);
 
     const reportUnlessQuarantined = (node: ESTree.Node) => {
       const comments = context.sourceCode.getCommentsBefore(enclosingStatement(node));
@@ -108,14 +88,14 @@ export default defineRule({
           Option.exists(chainRoot(callee.value.object), (name) => name === "vi") &&
           Option.exists(getPropertyName(callee.value.property), (name) => name === "setConfig")
         ) {
-          if (checkTimeouts && hasOption(node.arguments[0], SET_CONFIG_OPTIONS)) {
+          if (hasOption(node.arguments[0], SET_CONFIG_OPTIONS)) {
             context.report({ node, message: TIMEOUT_MESSAGE });
           }
           return;
         }
 
         if (callee.value.type === "Identifier" && HOOK_FUNCTIONS.has(callee.value.name)) {
-          if (checkTimeouts && isNumericLiteral(node.arguments[1])) {
+          if (isNumericLiteral(node.arguments[1])) {
             context.report({ node, message: TIMEOUT_MESSAGE });
           }
           return;
@@ -125,18 +105,17 @@ export default defineRule({
         const [, second, third] = node.arguments;
         // `test(name, { timeout }, fn)` is the options-first spelling of the same override.
         if (
-          checkTimeouts &&
-          (isNumericLiteral(third) ||
-            hasOption(third, TIMEOUT_OPTIONS) ||
-            hasOption(second, TIMEOUT_OPTIONS))
+          isNumericLiteral(third) ||
+          hasOption(third, TIMEOUT_OPTIONS) ||
+          hasOption(second, TIMEOUT_OPTIONS)
         ) {
           context.report({ node, message: TIMEOUT_MESSAGE });
         }
         // `test(name, { skip: true }, fn)` is the options spelling of `test.skip`. A computed value
         // such as `{ skip: windowsHost }` is a platform gate, the same as `skipIf`, and stays allowed.
         if (
-          hasEnabledOption(second, FOCUS_OR_SKIP_MODIFIERS) ||
-          hasEnabledOption(third, FOCUS_OR_SKIP_MODIFIERS)
+          hasOption(second, FOCUS_OR_SKIP_MODIFIERS, true) ||
+          hasOption(third, FOCUS_OR_SKIP_MODIFIERS, true)
         ) {
           reportUnlessQuarantined(node);
         }

@@ -442,7 +442,7 @@ export class AuddProvider extends Recognizer {
     form.set(
       "file",
       new Blob([Uint8Array.from(clip)], { type: mime }),
-      "clip." + formats.get(mime),
+      "clip." + (formats.get(mime) ?? "bin"),
     );
     const data = await post(this.request, "https://api.audd.io/", form);
     if (data.result === null) return null;

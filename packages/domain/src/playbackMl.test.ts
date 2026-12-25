@@ -730,7 +730,6 @@ describe("Playback ML Suite (Skip, Shuffle, Suggest) and Federated Learning", ()
 
   it("applies time-decayed Heart comfort floor and passive interaction budget without saturation leaks", () => {
     const dayMs = 86_400_000;
-    const hourMs = 3_600_000;
     const nowMs = Date.UTC(2026, 11, 20, 15, 0, 0);
 
     // Time-decayed Heart signal: honeymoon (1.0) -> 7d -> 21d -> enduring 0.42 comfort floor.
@@ -884,7 +883,6 @@ describe("Playback ML Suite (Skip, Shuffle, Suggest) and Federated Learning", ()
       limit: 2,
     });
     expect(recencyPair[0]?.track.id).toBe(sweetSpot.id);
-    expect(hourMs).toBe(3_600_000);
   });
 
   it("learns personal pre-silence window and taste purely from 5h-16h silence gaps at any arbitrary hour", () => {

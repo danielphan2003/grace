@@ -1822,11 +1822,12 @@ const apiRoutes = Effect.gen(function* () {
       Effect.gen(function* () {
         const { write } = yield* socket.writer;
         const { pull } = yield* socket.reader;
-        const send = (message: WsServerMessage) =>
-          encodeWsServerMessage(message).pipe(
-            Effect.flatMap((encoded) => write(encoded)),
+        const sendEncoded = (encoded: string) =>
+          write(encoded).pipe(
             Effect.catchCause((cause) => Effect.logError("liveWs send failed", cause)),
           );
+        const send = (message: WsServerMessage) =>
+          encodeWsServerMessage(message).pipe(Effect.flatMap(sendEncoded));
 
         yield* send(
           WsServerMessage.cases.Hello.make({
@@ -1838,8 +1839,6 @@ const apiRoutes = Effect.gen(function* () {
             capabilities: serverCapabilities,
           }),
         );
-
-        yield* hub.streamForUser(user.id).pipe(Stream.runForEach(send), Effect.forkScoped);
 
         const handleFrame = Effect.fnUntraced(function* (raw: string | Uint8Array) {
           const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
@@ -1864,13 +1863,16 @@ const apiRoutes = Effect.gen(function* () {
           yield* hub.publishQueue(saved);
         });
 
-        yield* pull.pipe(
+        const syncStream = hub.streamForUser(user.id).pipe(Stream.runForEach(sendEncoded));
+        const pullLoop = pull.pipe(
           Effect.flatMap((batch) =>
             Effect.forEach(batch, (chunk) => handleFrame(chunk), { discard: true }),
           ),
           Effect.forever,
           Effect.catchCause((cause) => Effect.logError("liveWs connection failed", cause)),
         );
+
+        yield* Effect.raceFirst(syncStream, pullLoop);
       }).pipe(Effect.catchCause((cause) => Effect.logError("liveWs session failed", cause))),
     );
 

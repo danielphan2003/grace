@@ -10,58 +10,22 @@ import {
   type UserId,
   WsServerMessage,
 } from "@grace/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-export type HubEvent =
-  | {
-      readonly _tag: "PlaylistsUpdated";
-      readonly userId: UserId;
-      readonly playlists: readonly LibraryPlaylist[];
-    }
-  | { readonly _tag: "QueueUpdated"; readonly userId: UserId; readonly queue: PlaybackQueueState }
-  | {
-      readonly _tag: "QueueStateUpdated";
-      readonly userId: UserId;
-      readonly state: PlaybackQueueStatePatch;
-    }
-  | { readonly _tag: "LibraryUpdated"; readonly syncCursor: SyncCursor }
-  | {
-      readonly _tag: "FavoritesUpdated";
-      readonly favoritedAtMs?: Readonly<Record<string, number>>;
-      readonly userId: UserId;
-      readonly trackIds: ReadonlyArray<TrackId>;
-    }
-  | {
-      readonly _tag: "FavoriteToggled";
-      readonly userId: UserId;
-      readonly trackId: TrackId;
-      readonly favorite: boolean;
-      readonly updatedAtMs: number;
-    }
-  | {
-      readonly _tag: "HistoryUpdated";
-      readonly userId: UserId;
-      readonly entry: ListeningHistoryEntry;
-    }
-  | {
-      readonly _tag: "MemoryRecorded";
-      readonly userId: UserId;
-      readonly memory: MusicMemory;
-    }
-  | {
-      readonly _tag: "MemoryDeleted";
-      readonly userId: UserId;
-      readonly memoryId: MemoryId;
-    }
-  | {
-      readonly _tag: "MemoriesUpdated";
-      readonly userId: UserId;
-      readonly memories: ReadonlyArray<MusicMemory>;
-    };
+const SUBSCRIBER_QUEUE_CAPACITY = 128;
+
+const encodeWsServerMessage = Schema.encodeEffect(Schema.fromJsonString(WsServerMessage));
+
+interface SyncSubscriber {
+  readonly userId: UserId;
+  readonly queue: Queue.Queue<string, Cause.Done>;
+}
 
 export class SyncHub extends Context.Service<
   SyncHub,
@@ -91,43 +55,48 @@ export class SyncHub extends Context.Service<
       userId: UserId,
       memories: ReadonlyArray<MusicMemory>,
     ) => Effect.Effect<void>;
-    readonly streamForUser: (userId: UserId) => Stream.Stream<WsServerMessage>;
+    readonly streamForUser: (userId: UserId) => Stream.Stream<string>;
   }
 >()("@grace/server/sync/SyncHub") {}
 
-const make = Effect.gen(function* () {
-  const pubsub = yield* PubSub.unbounded<HubEvent>();
+const make = Effect.sync(() => {
+  const subscribers = new Map<number, SyncSubscriber>();
+  let nextSubscriberId = 0;
+
+  // Shared encode-once fanout helper covered by each publish span.
+  const publishEncoded = Effect.fnUntraced(function* (
+    userId: UserId | undefined,
+    message: WsServerMessage,
+  ) {
+    const encoded = yield* encodeWsServerMessage(message).pipe(Effect.orDie);
+    for (const [id, subscriber] of subscribers) {
+      if (userId !== undefined && subscriber.userId !== userId) continue;
+      if (!Queue.offerUnsafe(subscriber.queue, encoded)) {
+        subscribers.delete(id);
+        Queue.endUnsafe(subscriber.queue);
+      }
+    }
+  });
 
   const publishQueue = Effect.fn("SyncHub.publishQueue")(function* (queue: PlaybackQueueState) {
-    yield* PubSub.publish(pubsub, {
-      _tag: "QueueUpdated",
-      userId: queue.userId,
-      queue,
-    });
+    yield* publishEncoded(queue.userId, WsServerMessage.cases.QueueUpdated.make({ queue }));
   });
 
   const publishQueueState = Effect.fn("SyncHub.publishQueueState")(function* (
     state: PlaybackQueueStatePatch,
   ) {
-    yield* PubSub.publish(pubsub, {
-      _tag: "QueueStateUpdated",
-      userId: state.userId,
-      state,
-    });
+    yield* publishEncoded(state.userId, WsServerMessage.cases.QueueStateUpdated.make({ state }));
   });
 
   const publishLibrary = Effect.fn("SyncHub.publishLibrary")(function* (syncCursor: SyncCursor) {
-    yield* PubSub.publish(pubsub, {
-      _tag: "LibraryUpdated",
-      syncCursor,
-    });
+    yield* publishEncoded(undefined, WsServerMessage.cases.LibraryUpdated.make({ syncCursor }));
   });
 
   const publishPlaylists = Effect.fn("SyncHub.publishPlaylists")(function* (
     userId: UserId,
     playlists: readonly LibraryPlaylist[],
   ) {
-    yield* PubSub.publish(pubsub, { _tag: "PlaylistsUpdated", userId, playlists });
+    yield* publishEncoded(userId, WsServerMessage.cases.PlaylistsUpdated.make({ playlists }));
   });
 
   const publishFavorites = Effect.fn("SyncHub.publishFavorites")(function* (
@@ -135,12 +104,13 @@ const make = Effect.gen(function* () {
     trackIds: ReadonlyArray<TrackId>,
     favoritedAtMs?: Readonly<Record<string, number>>,
   ) {
-    yield* PubSub.publish(pubsub, {
-      _tag: "FavoritesUpdated",
-      ...(favoritedAtMs && { favoritedAtMs }),
+    yield* publishEncoded(
       userId,
-      trackIds,
-    });
+      WsServerMessage.cases.FavoritesUpdated.make({
+        trackIds,
+        ...(favoritedAtMs && { favoritedAtMs }),
+      }),
+    );
   });
 
   const publishFavoriteToggled = Effect.fn("SyncHub.publishFavoriteToggled")(function* (
@@ -149,98 +119,54 @@ const make = Effect.gen(function* () {
     favorite: boolean,
     updatedAtMs: number,
   ) {
-    yield* PubSub.publish(pubsub, {
-      _tag: "FavoriteToggled",
+    yield* publishEncoded(
       userId,
-      trackId,
-      favorite,
-      updatedAtMs,
-    });
+      WsServerMessage.cases.FavoriteToggled.make({ trackId, favorite, updatedAtMs }),
+    );
   });
 
   const publishHistory = Effect.fn("SyncHub.publishHistory")(function* (
     userId: UserId,
     entry: ListeningHistoryEntry,
   ) {
-    yield* PubSub.publish(pubsub, {
-      _tag: "HistoryUpdated",
-      userId,
-      entry,
-    });
+    yield* publishEncoded(userId, WsServerMessage.cases.HistoryUpdated.make({ entry }));
   });
 
   const publishMemoryRecorded = Effect.fn("SyncHub.publishMemoryRecorded")(function* (
     userId: UserId,
     memory: MusicMemory,
   ) {
-    yield* PubSub.publish(pubsub, {
-      _tag: "MemoryRecorded",
-      userId,
-      memory,
-    });
+    yield* publishEncoded(userId, WsServerMessage.cases.MemoryRecorded.make({ memory }));
   });
 
   const publishMemoryDeleted = Effect.fn("SyncHub.publishMemoryDeleted")(function* (
     userId: UserId,
     memoryId: MemoryId,
   ) {
-    yield* PubSub.publish(pubsub, {
-      _tag: "MemoryDeleted",
-      userId,
-      memoryId,
-    });
+    yield* publishEncoded(userId, WsServerMessage.cases.MemoryDeleted.make({ memoryId }));
   });
 
   const publishMemoriesUpdated = Effect.fn("SyncHub.publishMemoriesUpdated")(function* (
     userId: UserId,
     memories: ReadonlyArray<MusicMemory>,
   ) {
-    yield* PubSub.publish(pubsub, {
-      _tag: "MemoriesUpdated",
-      userId,
-      memories,
-    });
+    yield* publishEncoded(userId, WsServerMessage.cases.MemoriesUpdated.make({ memories }));
   });
 
-  const streamForUser = (userId: UserId): Stream.Stream<WsServerMessage> =>
-    Stream.fromPubSub(pubsub).pipe(
-      Stream.filter((event) => event._tag === "LibraryUpdated" || event.userId === userId),
-      Stream.map((event) => {
-        if (event._tag === "LibraryUpdated") {
-          return WsServerMessage.cases.LibraryUpdated.make({ syncCursor: event.syncCursor });
-        }
-        if (event._tag === "PlaylistsUpdated") {
-          return WsServerMessage.cases.PlaylistsUpdated.make({ playlists: event.playlists });
-        }
-        if (event._tag === "FavoritesUpdated") {
-          return WsServerMessage.cases.FavoritesUpdated.make({
-            trackIds: event.trackIds,
-            ...(event.favoritedAtMs && { favoritedAtMs: event.favoritedAtMs }),
-          });
-        }
-        if (event._tag === "FavoriteToggled") {
-          return WsServerMessage.cases.FavoriteToggled.make({
-            trackId: event.trackId,
-            favorite: event.favorite,
-            updatedAtMs: event.updatedAtMs,
-          });
-        }
-        if (event._tag === "HistoryUpdated") {
-          return WsServerMessage.cases.HistoryUpdated.make({ entry: event.entry });
-        }
-        if (event._tag === "MemoryRecorded") {
-          return WsServerMessage.cases.MemoryRecorded.make({ memory: event.memory });
-        }
-        if (event._tag === "MemoryDeleted") {
-          return WsServerMessage.cases.MemoryDeleted.make({ memoryId: event.memoryId });
-        }
-        if (event._tag === "MemoriesUpdated") {
-          return WsServerMessage.cases.MemoriesUpdated.make({ memories: event.memories });
-        }
-        if (event._tag === "QueueStateUpdated") {
-          return WsServerMessage.cases.QueueStateUpdated.make({ state: event.state });
-        }
-        return WsServerMessage.cases.QueueUpdated.make({ queue: event.queue });
+  const streamForUser = (userId: UserId): Stream.Stream<string> =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const id = nextSubscriberId;
+        nextSubscriberId += 1;
+        const queue = yield* Queue.bounded<string, Cause.Done>(SUBSCRIBER_QUEUE_CAPACITY);
+        subscribers.set(id, { userId, queue });
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            subscribers.delete(id);
+            Queue.shutdownUnsafe(queue);
+          }),
+        );
+        return Stream.fromQueue(queue);
       }),
     );
 

@@ -38,6 +38,9 @@ const MAX_NODES = 64;
 const MAX_INFLIGHT_HTTP_PER_NODE = 32;
 const MAX_CLIENT_WS_PER_NODE = 32;
 const MAX_TUNNEL_REQUEST_BYTES = 16 * 1024 * 1024;
+const HTTP_TUNNEL_QUEUE_CAPACITY = 16;
+const NODE_OUTBOUND_QUEUE_CAPACITY = 32;
+const CLIENT_OUTBOUND_QUEUE_CAPACITY = 32;
 const REQUEST_IDLE_TIMEOUT_MS = 60_000;
 const MAX_NODE_ID_LENGTH = 128;
 
@@ -91,7 +94,7 @@ interface InflightHttpEntry {
   settled: boolean;
   idleTimer: ReturnType<typeof setTimeout> | undefined;
   readonly resetIdleTimer: () => void;
-  readonly fail: (status: number, reason: string) => void;
+  readonly fail: (status: number, reason: string, notifyNode?: boolean) => void;
   readonly cleanup: () => void;
 }
 
@@ -241,7 +244,7 @@ const makeHub = Effect.sync(() => {
       clientStreams,
       cleanupChildren: (reason: string) => {
         for (const req of Array.from(inflightHttp.values())) {
-          req.fail(503, reason);
+          req.fail(503, reason, false);
         }
         inflightHttp.clear();
         for (const stream of Array.from(clientStreams.values())) {
@@ -262,6 +265,12 @@ const makeHub = Effect.sync(() => {
     entry.cleanupChildren("node_offline");
   };
 
+  const notifyNodeCancel = (node: RegisteredNode, reqId: string): void => {
+    if (nodes.get(node.nodeId) === node) {
+      node.sendToNode(JSON.stringify({ type: "http_cancel", reqId }));
+    }
+  };
+
   const deliverHttpFrame = (entry: RegisteredNode, reqId: string, frameBytes: Uint8Array): void => {
     const req = entry.inflightHttp.get(reqId);
     if (req === undefined || req.settled) return;
@@ -270,8 +279,8 @@ const makeHub = Effect.sync(() => {
     if (!req.started) {
       req.started = true;
       Deferred.doneUnsafe(req.firstFrameDeferred, Effect.succeed(framed));
-    } else {
-      Queue.offerUnsafe(req.queue, framed);
+    } else if (!Queue.offerUnsafe(req.queue, framed)) {
+      req.fail(429, "tunnel_backpressure");
     }
   };
 
@@ -336,7 +345,7 @@ const makeHub = Effect.sync(() => {
         if (req === undefined || req.settled) return;
         const reason =
           typeof msg.message === "string" && msg.message.length > 0 ? msg.message : "node_error";
-        req.fail(502, reason);
+        req.fail(502, reason, false);
         return;
       }
       case "ws_n2c": {
@@ -380,7 +389,9 @@ const makeHub = Effect.sync(() => {
 
     const reqId = NodeCrypto.randomBytes(12).toString("hex");
     const firstFrameDeferred = yield* Deferred.make<Uint8Array<ArrayBuffer>, RelayTunnelError>();
-    const queue = yield* Queue.unbounded<Uint8Array, Cause.Done | RelayTunnelError>();
+    const queue = yield* Queue.bounded<Uint8Array, Cause.Done | RelayTunnelError>(
+      HTTP_TUNNEL_QUEUE_CAPACITY,
+    );
 
     const entry: InflightHttpEntry = {
       reqId,
@@ -397,7 +408,7 @@ const makeHub = Effect.sync(() => {
           entry.fail(504, "relay_request_timeout");
         }, REQUEST_IDLE_TIMEOUT_MS);
       },
-      fail: (status: number, reason: string) => {
+      fail: (status: number, reason: string, notifyNode = true) => {
         if (entry.settled) return;
         entry.settled = true;
         if (entry.idleTimer !== undefined) {
@@ -410,6 +421,10 @@ const makeHub = Effect.sync(() => {
           Deferred.doneUnsafe(firstFrameDeferred, Effect.fail(err));
         }
         Queue.failCauseUnsafe(queue, Cause.fail(err));
+        Queue.shutdownUnsafe(queue);
+        if (notifyNode) {
+          notifyNodeCancel(node, reqId);
+        }
       },
       cleanup: () => {
         if (entry.idleTimer !== undefined) {
@@ -420,6 +435,7 @@ const makeHub = Effect.sync(() => {
         if (!entry.settled) {
           entry.settled = true;
           Queue.shutdownUnsafe(queue);
+          notifyNodeCancel(node, reqId);
         }
       },
     };
@@ -627,19 +643,32 @@ const relayRoutes = Effect.gen(function* () {
 
     yield* hub.verifyNodeAccess(nodeId, nodeAuthProof);
     const socket = yield* request.upgrade;
-    const outboundQueue = yield* Queue.unbounded<string | Uint8Array | Socket.CloseEvent>();
+    const outboundQueue = yield* Queue.bounded<string | Uint8Array | Socket.CloseEvent>(
+      NODE_OUTBOUND_QUEUE_CAPACITY,
+    );
     const closeSignal = yield* Deferred.make<void>();
+    let nodeClosing = false;
+    const requestNodeClose = (code: number, reason: string) => {
+      if (nodeClosing) return;
+      nodeClosing = true;
+      Queue.offerUnsafe(outboundQueue, new Socket.CloseEvent(code, reason));
+      Deferred.doneUnsafe(closeSignal, Exit.succeed(undefined));
+    };
 
     const registered = yield* hub
       .registerNode({
         nodeId,
         nodeAuthProof,
         clientAuthProof,
-        sendToNode: (payload) => Queue.offerUnsafe(outboundQueue, payload),
-        closeNode: (code, reason) => {
-          Queue.offerUnsafe(outboundQueue, new Socket.CloseEvent(code, reason));
-          Deferred.doneUnsafe(closeSignal, Exit.succeed(undefined));
+        sendToNode: (payload) => {
+          if (nodeClosing) return false;
+          const accepted = Queue.offerUnsafe(outboundQueue, payload);
+          if (!accepted) {
+            requestNodeClose(1013, "node_backpressure");
+          }
+          return accepted;
         },
+        closeNode: requestNodeClose,
       })
       .pipe(
         Effect.catchTags({
@@ -750,8 +779,17 @@ const relayRoutes = Effect.gen(function* () {
     yield* hub.verifyClientAccess(nodeId, clientAuthProof);
     const socket = yield* request.upgrade;
 
-    const outboundQueue = yield* Queue.unbounded<string | Socket.CloseEvent>();
+    const outboundQueue = yield* Queue.bounded<string | Socket.CloseEvent>(
+      CLIENT_OUTBOUND_QUEUE_CAPACITY,
+    );
     const closeSignal = yield* Deferred.make<void>();
+    let clientClosing = false;
+    const requestClientClose = (code: number, reason: string) => {
+      if (clientClosing) return;
+      clientClosing = true;
+      Queue.offerUnsafe(outboundQueue, new Socket.CloseEvent(code, reason));
+      Deferred.doneUnsafe(closeSignal, Exit.succeed(undefined));
+    };
 
     yield* Effect.scoped(
       Effect.gen(function* () {
@@ -759,12 +797,12 @@ const relayRoutes = Effect.gen(function* () {
           nodeId,
           clientAuthProof,
           send: (frame) => {
-            Queue.offerUnsafe(outboundQueue, frame);
+            if (clientClosing) return;
+            if (!Queue.offerUnsafe(outboundQueue, frame)) {
+              requestClientClose(1013, "client_backpressure");
+            }
           },
-          close: () => {
-            Queue.offerUnsafe(outboundQueue, new Socket.CloseEvent(1000, "stream_closed"));
-            Deferred.doneUnsafe(closeSignal, Exit.succeed(undefined));
-          },
+          close: () => requestClientClose(1000, "stream_closed"),
         });
 
         try {

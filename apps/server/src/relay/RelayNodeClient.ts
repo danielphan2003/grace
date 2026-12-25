@@ -88,6 +88,7 @@ registerNativeAesGcmBackend({
 });
 
 const MAX_RESPONSE_CHUNK_BYTES = 128 * 1024;
+const MAX_WS_BUFFERED_AMOUNT = 4 * 1024 * 1024;
 const TUNNEL_GZIP_MIN_BYTES = 512;
 const INITIAL_RECONNECT_DELAY_MS = 1_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
@@ -182,7 +183,7 @@ interface RelayNodeClientOptions {
   }>;
   readonly subscribeUserSync: (
     user: UserIdentity,
-    onMessage: (message: WsServerMessage) => void,
+    onMessage: (message: string) => void,
   ) => () => void;
   readonly handleWsClientMessage: (
     user: UserIdentity,
@@ -303,10 +304,30 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
     if (stopped || ws !== currentWs || ws.readyState !== WebSocket.OPEN) {
       return false;
     }
+    if (ws.bufferedAmount > MAX_WS_BUFFERED_AMOUNT) {
+      return false;
+    }
     try {
       ws.send(payload);
       return true;
     } catch {
+      return false;
+    }
+  };
+
+  const sendEncryptedWsJson = (ws: WebSocket, streamId: string, encoded: string): boolean => {
+    if (ws.bufferedAmount > MAX_WS_BUFFERED_AMOUNT) {
+      return false;
+    }
+    try {
+      const encrypted = encryptRelayFrame(encKey, utf8Encode(encoded), "ws-n2c", undefined, rand);
+      return sendJson(ws, {
+        type: "ws_n2c",
+        streamId,
+        frame: bytesToBase64Url(encrypted),
+      });
+    } catch (err) {
+      options.onError?.(err);
       return false;
     }
   };
@@ -316,17 +337,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
     streamId: string,
     message: WsServerMessage,
   ): void => {
-    try {
-      const encoded = JSON.stringify(message);
-      const encrypted = encryptRelayFrame(encKey, utf8Encode(encoded), "ws-n2c", undefined, rand);
-      sendJson(ws, {
-        type: "ws_n2c",
-        streamId,
-        frame: bytesToBase64Url(encrypted),
-      });
-    } catch (err) {
-      options.onError?.(err);
-    }
+    sendEncryptedWsJson(ws, streamId, JSON.stringify(message));
   };
 
   const handleHttpReq = async (
@@ -417,12 +428,17 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         rand,
       );
       if (!sendBinary(ws, encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, headFrame))) {
+        controller.abort();
         return;
       }
 
       let seq = 0;
       const emitChunk = (chunk: Uint8Array): boolean => {
         for (let offset = 0; offset < chunk.byteLength; offset += MAX_RESPONSE_CHUNK_BYTES) {
+          if (controller.signal.aborted || ws.bufferedAmount > MAX_WS_BUFFERED_AMOUNT) {
+            controller.abort();
+            return false;
+          }
           const slice = chunk.subarray(
             offset,
             Math.min(offset + MAX_RESPONSE_CHUNK_BYTES, chunk.byteLength),
@@ -437,6 +453,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
           );
           seq += 1;
           if (!sendBinary(ws, encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, encrypted))) {
+            controller.abort();
             return false;
           }
         }
@@ -450,16 +467,35 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
           }
         } else if (localResponse.body !== null) {
           const reader = localResponse.body.getReader();
+          let abortListener: (() => void) | undefined;
+          const aborted = new Promise<{ readonly done: true; readonly value: undefined }>(
+            (resolve) => {
+              if (controller.signal.aborted) {
+                resolve({ done: true, value: undefined });
+                return;
+              }
+              abortListener = () => resolve({ done: true, value: undefined });
+              controller.signal.addEventListener("abort", abortListener, { once: true });
+            },
+          );
           try {
             while (!controller.signal.aborted) {
-              const next = await reader.read();
+              const next = await Promise.race([reader.read(), aborted]);
+              if (controller.signal.aborted) break;
               if (next.done) break;
               if (next.value.byteLength > 0 && !emitChunk(next.value)) {
                 await reader.cancel().catch(() => {});
                 return;
               }
             }
+            if (controller.signal.aborted) {
+              await reader.cancel().catch(() => {});
+              return;
+            }
           } finally {
+            if (abortListener !== undefined) {
+              controller.signal.removeEventListener("abort", abortListener);
+            }
             reader.releaseLock();
           }
         } else {
@@ -576,9 +612,11 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
             }),
           );
 
-          activeSession.unsubscribe = options.subscribeUserSync(user, (msg) => {
+          activeSession.unsubscribe = options.subscribeUserSync(user, (encoded) => {
             if (!activeSession.closed && ws === currentWs) {
-              sendEncryptedWsMessage(ws, streamId, msg);
+              if (!sendEncryptedWsJson(ws, streamId, encoded)) {
+                closeRelayedSession(ws, streamId);
+              }
             }
           });
           return;
@@ -679,6 +717,11 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
           } catch {
             sendJson(ws, { type: "http_err", reqId: msg.reqId, message: "decryption_failed" });
           }
+          return;
+        }
+        case "http_cancel": {
+          if (typeof msg.reqId !== "string") return;
+          inflightAbort.get(msg.reqId)?.abort();
           return;
         }
         case "ws_open": {
@@ -806,7 +849,7 @@ export const acquireWithHandler = Effect.fn("RelayNodeClient.acquireWithHandler"
             const fiber = runFork(
               hub
                 .streamForUser(user.id)
-                .pipe(Stream.runForEach((msg) => Effect.sync(() => onMessage(msg)))),
+                .pipe(Stream.runForEach((encoded) => Effect.sync(() => onMessage(encoded)))),
             );
             return () => {
               fiber.interruptUnsafe();

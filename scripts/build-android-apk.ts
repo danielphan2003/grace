@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off -- standalone Android APK builder for bridge and patchbay staging.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -28,7 +29,9 @@ const androidPlatformForAbi = (targetAbi: string): string => {
   }
 };
 
-const readApkDexBuffers = (apkBytes: Buffer): Array<Buffer> => {
+const readApkEntries = (
+  apkBytes: Buffer,
+): { dexBuffers: Array<Buffer>; entryNames: Set<string>; nativeBuffers: Map<string, Buffer> } => {
   const minEocd = Math.max(0, apkBytes.length - 65_557);
   let eocdOffset = -1;
   for (let i = apkBytes.length - 22; i >= minEocd; i -= 1) {
@@ -44,6 +47,8 @@ const readApkDexBuffers = (apkBytes: Buffer): Array<Buffer> => {
   const cdEntryCount = apkBytes.readUInt16LE(eocdOffset + 10);
   let offset = apkBytes.readUInt32LE(eocdOffset + 16);
   const dexBuffers: Array<Buffer> = [];
+  const entryNames = new Set<string>();
+  const nativeBuffers = new Map<string, Buffer>();
 
   for (let idx = 0; idx < cdEntryCount; idx += 1) {
     if (apkBytes.readUInt32LE(offset) !== 0x02014b50) {
@@ -57,8 +62,11 @@ const readApkDexBuffers = (apkBytes: Buffer): Array<Buffer> => {
     const localHeaderOffset = apkBytes.readUInt32LE(offset + 42);
     const name = apkBytes.subarray(offset + 46, offset + 46 + nameLen).toString("utf8");
     offset += 46 + nameLen + extraLen + commentLen;
+    entryNames.add(name);
 
-    if (!/^classes\d*\.dex$/.test(name)) continue;
+    const isDex = /^classes\d*\.dex$/.test(name);
+    const isCxxShared = name.endsWith("/libc++_shared.so");
+    if (!isDex && !isCxxShared) continue;
 
     if (apkBytes.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
       throw new Error(`Invalid ZIP local file header for ${name}.`);
@@ -67,27 +75,55 @@ const readApkDexBuffers = (apkBytes: Buffer): Array<Buffer> => {
     const localExtraLen = apkBytes.readUInt16LE(localHeaderOffset + 28);
     const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
     const raw = apkBytes.subarray(dataStart, dataStart + compressedSize);
+    let content: Buffer;
     if (method === 0) {
-      dexBuffers.push(raw);
+      content = raw;
     } else if (method === 8) {
-      dexBuffers.push(NodeZlib.inflateRawSync(raw));
+      content = NodeZlib.inflateRawSync(raw);
     } else {
       throw new Error(`Unsupported ZIP compression method ${method} for ${name}.`);
+    }
+    if (isDex) {
+      dexBuffers.push(content);
+    } else {
+      nativeBuffers.set(name, content);
     }
   }
 
   if (dexBuffers.length === 0) {
     throw new Error("APK contains no classes*.dex entries.");
   }
-  return dexBuffers;
+  return { dexBuffers, entryNames, nativeBuffers };
 };
 
-const verifyApkJniClasses = (apkBytes: Buffer, expectedClassesPath: string): number => {
+const verifyApkContents = (
+  apkBytes: Buffer,
+  expectedClassesPath: string,
+  targetAbi: string,
+): number => {
   const expected = NodeFS.readFileSync(expectedClassesPath, "utf8")
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
-  const dexBuffers = readApkDexBuffers(apkBytes);
+  const { dexBuffers, entryNames, nativeBuffers } = readApkEntries(apkBytes);
+  const cxxLibPath = `lib/${targetAbi}/libc++_shared.so`;
+  const requiredLibs = [
+    `lib/${targetAbi}/libNitroUIRuntime.so`,
+    `lib/${targetAbi}/libhermesvm.so`,
+    `lib/${targetAbi}/libjsi.so`,
+    cxxLibPath,
+    `lib/${targetAbi}/libfbjni.so`,
+  ];
+  const missingLibs = requiredLibs.filter((lib) => !entryNames.has(lib));
+  if (missingLibs.length > 0) {
+    throw new Error(`APK is missing required native libraries:\n${missingLibs.join("\n")}`);
+  }
+  const cxxBytes = nativeBuffers.get(cxxLibPath);
+  if (!cxxBytes || !cxxBytes.includes(Buffer.from("__cxa_init_primary_exception\0", "utf8"))) {
+    throw new Error(
+      `APK ${cxxLibPath} is missing __cxa_init_primary_exception (stale NDK libc++_shared.so).`,
+    );
+  }
   const missing = expected.filter((desc) => {
     const needle = Buffer.from(desc, "utf8");
     return !dexBuffers.some((dex) => dex.includes(needle));
@@ -98,6 +134,54 @@ const verifyApkJniClasses = (apkBytes: Buffer, expectedClassesPath: string): num
     );
   }
   return expected.length;
+};
+
+const resolveBazelTargetFile = (
+  target: string,
+  fallbackPath: string,
+  androidPlatform: string,
+): string => {
+  if (NodeFS.existsSync(fallbackPath)) return fallbackPath;
+  const result = NodeChildProcess.spawnSync(
+    "nix",
+    [
+      "develop",
+      "-f",
+      "default.nix",
+      "devShells.x86_64-linux.bazel",
+      "-c",
+      "bazel",
+      "cquery",
+      "--output=files",
+      "-c",
+      "opt",
+      `--android_platforms=${androidPlatform}`,
+      target,
+    ],
+    {
+      cwd: repositoryDir,
+      env: NodeProcess.env,
+      encoding: "utf8",
+    },
+  );
+  if (result.status === 0) {
+    const candidates = result.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .map((rel) => NodePath.resolve(repositoryDir, rel))
+      .filter((abs) => NodeFS.existsSync(abs));
+    const expectedName = NodePath.basename(fallbackPath);
+    const exactCandidate = candidates.find((abs) => NodePath.basename(abs) === expectedName);
+    if (exactCandidate) return exactCandidate;
+    const apkCandidate =
+      candidates.find((abs) => abs.endsWith(".apk") && !abs.endsWith("_unsigned.apk")) ??
+      candidates[0];
+    if (apkCandidate) return apkCandidate;
+  }
+  throw new Error(
+    `Expected Bazel output for ${target} at ${fallbackPath} (or transitioned cquery path).`,
+  );
 };
 
 const androidPlatform = androidPlatformForAbi(abi);
@@ -136,9 +220,20 @@ runCommand(
   NodeProcess.env,
 );
 
+const resolvedBazelApkPath = resolveBazelTargetFile(
+  "//projects/grace/apps/mobile/android:app",
+  bazelApkPath,
+  androidPlatform,
+);
+const resolvedExpectedClassesPath = resolveBazelTargetFile(
+  "//projects/grace/apps/mobile/android:nitro_jni_classes",
+  expectedClassesPath,
+  androidPlatform,
+);
+
 NodeFS.mkdirSync(NodePath.dirname(apkPath), { recursive: true });
 NodeFS.rmSync(apkPath, { force: true });
-NodeFS.copyFileSync(bazelApkPath, apkPath);
+NodeFS.copyFileSync(resolvedBazelApkPath, apkPath);
 NodeFS.chmodSync(apkPath, 0o644);
 
 if (!NodeFS.existsSync(apkPath)) {
@@ -146,7 +241,7 @@ if (!NodeFS.existsSync(apkPath)) {
 }
 
 const apkBytes = NodeFS.readFileSync(apkPath);
-const verifiedJniClasses = verifyApkJniClasses(apkBytes, expectedClassesPath);
+const verifiedJniClasses = verifyApkContents(apkBytes, resolvedExpectedClassesPath, abi);
 const sha256 = NodeCrypto.createHash("sha256").update(apkBytes).digest("hex");
 const sizeBytes = apkBytes.length;
 console.log(

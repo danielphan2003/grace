@@ -373,6 +373,8 @@ nitro_bundle = rule(
 
 def _nitro_cmake_native_impl(ctx):
     out_so = ctx.actions.declare_file("libNitroUIRuntime.so")
+    out_hermes = ctx.actions.declare_file("libhermesvm.so")
+    out_jsi = ctx.actions.declare_file("libjsi.so")
     out_cxx = ctx.actions.declare_file("libc++_shared.so")
 
     ndk_home = ANDROID_NDK_HOME
@@ -406,8 +408,10 @@ api_level="$9"
 ndk_home="${10}"
 triple="${11}"
 out_so="${12}"
-out_cxx="${13}"
-shift 13
+out_hermes="${13}"
+out_jsi="${14}"
+out_cxx="${15}"
+shift 15
 """ + _COPY_SRCS_SNIPPET + """
 tar -xf "$prepared_tar" -C "$workdir"
 framework_abs="$workdir/NitroUIFramework.c"
@@ -482,7 +486,18 @@ ninja_bin="$(command -v ninja)"
 
 "$cmake_bin" --build "$build_dir" --target NitroUIRuntime --parallel 4
 
+hermes_so="$(find "$build_dir" -name 'libhermesvm.so' -type f | head -n 1)"
+jsi_so="$(find "$build_dir" -name 'libjsi.so' -type f | head -n 1)"
+if [ -z "$hermes_so" ] || [ -z "$jsi_so" ]; then
+  echo "Missing built Hermes/JSI shared library (hermes='$hermes_so', jsi='$jsi_so')" >&2
+  exit 1
+fi
+
+strip_bin="$ndk_home/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 cp "$build_dir/libNitroUIRuntime.so" "$out_so"
+cp "$hermes_so" "$out_hermes"
+cp "$jsi_so" "$out_jsi"
+"$strip_bin" --strip-unneeded "$out_so" "$out_hermes" "$out_jsi"
 cp "$ndk_home/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$triple/libc++_shared.so" "$out_cxx"
 """
 
@@ -499,6 +514,8 @@ cp "$ndk_home/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$triple/libc
     args.add(ndk_home)
     args.add(triple)
     args.add(out_so.path)
+    args.add(out_hermes.path)
+    args.add(out_jsi.path)
     args.add(out_cxx.path)
     args.add_all([f.path for f in srcs])
 
@@ -507,15 +524,17 @@ cp "$ndk_home/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$triple/libc
         command = cmd,
         inputs = depset(srcs + [nm_tar, prepared_tar, framework_c, fbjni_aar]),
         mnemonic = "NitroCmakeNative",
-        outputs = [out_so, out_cxx],
+        outputs = [out_so, out_hermes, out_jsi, out_cxx],
         progress_message = "Compiling libNitroUIRuntime.so (%s) for %s" % (abi, ctx.label),
         tools = tools,
     )
 
     return [
-        DefaultInfo(files = depset([out_so, out_cxx])),
+        DefaultInfo(files = depset([out_so, out_hermes, out_jsi, out_cxx])),
         OutputGroupInfo(
             cxx_shared = depset([out_cxx]),
+            hermesvm_so = depset([out_hermes]),
+            jsi_so = depset([out_jsi]),
             runtime_so = depset([out_so]),
         ),
     ]
@@ -532,6 +551,68 @@ nitro_cmake_native = rule(
         "prepared": attr.label(allow_single_file = True, mandatory = True),
         "src_prefix": attr.string(mandatory = True),
         "srcs": attr.label_list(allow_files = True, mandatory = True),
+        "_tools": attr.label(default = Label("@factory_tools//:all_tools")),
+    },
+)
+
+def _nitro_strip_aar_libs_impl(ctx):
+    out_aar = ctx.actions.declare_file(ctx.attr.name + ".aar")
+    tools = ctx.files._tools
+    tools_dir = tools[0].dirname
+    in_aar = ctx.file.aar
+
+    cmd = """set -euo pipefail
+tools_dir="$(cd "$1" && pwd)"
+in_aar="$2"
+out_aar="$3"
+shift 3
+export PATH="$tools_dir:$PATH"
+python3 - "$in_aar" "$out_aar" "$@" <<'PY'
+import sys
+import zipfile
+from pathlib import Path
+
+in_aar = Path(sys.argv[1])
+out_aar = Path(sys.argv[2])
+excluded = set(sys.argv[3:])
+
+with zipfile.ZipFile(in_aar, "r") as zin, zipfile.ZipFile(
+    out_aar, "w", compression=zipfile.ZIP_DEFLATED
+) as zout:
+    for info in zin.infolist():
+        parts = info.filename.split("/")
+        if len(parts) == 3 and parts[0] == "jni" and parts[2] in excluded:
+            continue
+        zi = zipfile.ZipInfo(filename=info.filename, date_time=(1980, 1, 1, 0, 0, 0))
+        zi.compress_type = info.compress_type
+        zi.external_attr = info.external_attr
+        zout.writestr(zi, zin.read(info.filename))
+PY
+"""
+
+    args = ctx.actions.args()
+    args.add(tools_dir)
+    args.add(in_aar.path)
+    args.add(out_aar.path)
+    args.add_all(ctx.attr.exclude_libs)
+
+    ctx.actions.run_shell(
+        arguments = [args],
+        command = cmd,
+        inputs = depset([in_aar]),
+        mnemonic = "NitroStripAarLibs",
+        outputs = [out_aar],
+        progress_message = "Stripping duplicate native libs from %s" % in_aar.basename,
+        tools = tools,
+    )
+
+    return [DefaultInfo(files = depset([out_aar]))]
+
+nitro_strip_aar_libs = rule(
+    implementation = _nitro_strip_aar_libs_impl,
+    attrs = {
+        "aar": attr.label(allow_single_file = True, mandatory = True),
+        "exclude_libs": attr.string_list(mandatory = True),
         "_tools": attr.label(default = Label("@factory_tools//:all_tools")),
     },
 )

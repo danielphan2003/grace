@@ -2,12 +2,12 @@
 # Build: bazel build -c opt --android_platforms=@rules_android//:arm64-v8a //apps/mobile/android:app
 # Test:  bazel test //apps/mobile/android:unit_tests //apps/mobile/android:jni_classes_test
 
-load("@rules_android//android:rules.bzl", "android_binary")
+load("@rules_android//android:rules.bzl", "aar_import", "android_binary")
 load("@rules_cc//cc:defs.bzl", "cc_import")
 load("@rules_kotlin//kotlin:android.bzl", "kt_android_library", "kt_android_local_test")
 load("@rules_kotlin//kotlin:core.bzl", "kt_javac_options")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("//tools/bazel:nitro_android.bzl", "nitro_bundle", "nitro_cmake_native", "nitro_prepare")
+load("//tools/bazel:nitro_android.bzl", "nitro_bundle", "nitro_cmake_native", "nitro_prepare", "nitro_strip_aar_libs")
 
 nitro_prepare(
     name = "nitro_prepare",
@@ -105,6 +105,18 @@ filegroup(
 )
 
 filegroup(
+    name = "nitro_hermesvm_so",
+    srcs = [":nitro_native"],
+    output_group = "hermesvm_so",
+)
+
+filegroup(
+    name = "nitro_jsi_so",
+    srcs = [":nitro_native"],
+    output_group = "jsi_so",
+)
+
+filegroup(
     name = "nitro_cxx_shared_so",
     srcs = [":nitro_native"],
     output_group = "cxx_shared",
@@ -116,8 +128,35 @@ cc_import(
 )
 
 cc_import(
+    name = "nitro_hermesvm_native",
+    shared_library = ":nitro_hermesvm_so",
+)
+
+cc_import(
+    name = "nitro_jsi_native",
+    shared_library = ":nitro_jsi_so",
+)
+
+cc_import(
     name = "nitro_cxx_shared_native",
     shared_library = ":nitro_cxx_shared_so",
+)
+
+# fbjni-0.7.0.aar ships an older NDK 27 libc++_shared.so that shadows our NDK 30
+# libc++_shared.so during APK packaging and breaks dlopen of libNitroUIRuntime.so.
+nitro_strip_aar_libs(
+    name = "fbjni_no_cxx_aar",
+    aar = "@fbjni_aar//file",
+    exclude_libs = ["libc++_shared.so"],
+)
+
+aar_import(
+    name = "fbjni",
+    aar = ":fbjni_no_cxx_aar",
+    deps = [
+        "@maven//:com_facebook_soloader_nativeloader",
+        "@maven//:com_google_code_findbugs_jsr305",
+    ],
 )
 
 genrule(
@@ -170,7 +209,7 @@ kt_android_library(
         "@maven//:androidx_recyclerview_recyclerview",
         "@maven//:androidx_swiperefreshlayout_swiperefreshlayout",
         "@maven//:androidx_transition_transition",
-        "@maven//:com_facebook_fbjni_fbjni",
+        ":fbjni",
         "@maven//:com_facebook_soloader_nativeloader",
         "@maven//:com_facebook_yoga_proguard_annotations",
         "@maven//:com_google_android_material_material",
@@ -205,8 +244,8 @@ android_binary(
         "applicationId": "me.c137.grace",
         "minSdkVersion": "28",
         "targetSdkVersion": "36",
-        "versionCode": "26122506",
-        "versionName": "0.5.44",
+        "versionCode": "26122507",
+        "versionName": "0.5.45",
     },
     nocompress_extensions = [".js"],
     proguard_specs = [
@@ -219,6 +258,8 @@ android_binary(
     deps = [
         ":app_lib",
         ":nitro_cxx_shared_native",
+        ":nitro_hermesvm_native",
+        ":nitro_jsi_native",
         ":nitro_runtime_native",
     ],
 )

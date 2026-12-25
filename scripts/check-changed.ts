@@ -5,6 +5,8 @@ import * as NodePath from "node:path";
 import * as NodeProcess from "node:process";
 import * as NodeURL from "node:url";
 
+import { type ParallelTask, runParallel } from "./run-parallel.ts";
+
 export interface ChangePlan {
   readonly fullRun: boolean;
   readonly lintFiles: ReadonlyArray<string>;
@@ -175,7 +177,7 @@ const listChangedGraceFiles = (graceDir: string, baseRef?: string): ReadonlyArra
     .filter((filePath) => NodeFS.existsSync(NodePath.join(graceDir, filePath)));
 };
 
-const main = () => {
+const main = async () => {
   const graceDir = NodePath.resolve(import.meta.dirname, "..");
   const baseRef = NodeProcess.argv[2];
   const changedFiles = listChangedGraceFiles(graceDir, baseRef);
@@ -192,19 +194,28 @@ const main = () => {
     return;
   }
 
+  const tasks: Array<ParallelTask> = [];
   if (plan.fmtFiles.length > 0) {
-    runCmd("pnpm", ["exec", "vp", "fmt", "--check", ...plan.fmtFiles], graceDir);
+    tasks.push({
+      label: "fmt:check",
+      command: "pnpm",
+      args: ["exec", "vp", "fmt", "--check", ...plan.fmtFiles],
+    });
   }
   if (plan.lintFiles.length > 0) {
-    runCmd(
-      "pnpm",
-      ["exec", "vp", "lint", "--report-unused-disable-directives", ...plan.lintFiles],
-      graceDir,
-    );
+    tasks.push({
+      label: "lint",
+      command: "pnpm",
+      args: ["exec", "vp", "lint", "--report-unused-disable-directives", ...plan.lintFiles],
+    });
   }
   if (plan.typecheckPackages.length > 0) {
     const filterArgs = plan.typecheckPackages.flatMap((pkg) => ["--filter", pkg]);
-    runCmd("pnpm", [...filterArgs, "typecheck"], graceDir);
+    tasks.push({
+      label: "typecheck",
+      command: "pnpm",
+      args: [...filterArgs, "typecheck"],
+    });
   }
   if (plan.testTargets.length > 0) {
     const bunPackages = ["@grace/server", "@grace/providers"].filter((pkg) =>
@@ -214,15 +225,27 @@ const main = () => {
       (target) => !bunPackages.some((pkg) => PACKAGE_TEST_ROOTS[pkg] === target),
     );
     if (vpTargets.length > 0) {
-      runCmd("pnpm", ["exec", "vp", "test", "run", ...vpTargets], graceDir);
+      tasks.push({
+        label: "vp test",
+        command: "pnpm",
+        args: ["exec", "vp", "test", "run", ...vpTargets],
+      });
     }
     for (const pkg of bunPackages) {
-      runCmd("pnpm", ["--filter", pkg, "test"], graceDir);
+      tasks.push({
+        label: `${pkg} test`,
+        command: "pnpm",
+        args: ["--filter", pkg, "test"],
+      });
     }
+  }
+  const exitCode = await runParallel(tasks, graceDir);
+  if (exitCode !== 0) {
+    NodeProcess.exit(exitCode);
   }
   console.log("check:changed: all affected checks passed.");
 };
 
 if (NodeProcess.argv[1] === NodeURL.fileURLToPath(import.meta.url)) {
-  main();
+  await main();
 }

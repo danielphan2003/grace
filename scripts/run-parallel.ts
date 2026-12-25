@@ -76,14 +76,14 @@ export const runParallel = async (
   };
   const onSigint = () => forwardSignal("SIGINT");
   const onSigterm = () => forwardSignal("SIGTERM");
-  NodeProcess.on("SIGINT", onSigint);
-  NodeProcess.on("SIGTERM", onSigterm);
+  process.on("SIGINT", onSigint);
+  process.on("SIGTERM", onSigterm);
   let results: ReadonlyArray<TaskResult>;
   try {
     results = await Promise.all(tasks.map((task) => spawnBuffered(task, cwd, activeChildren)));
   } finally {
-    NodeProcess.off("SIGINT", onSigint);
-    NodeProcess.off("SIGTERM", onSigterm);
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
   }
   if (interrupted) return 130;
   let failed = false;

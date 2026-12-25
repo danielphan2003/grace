@@ -238,6 +238,96 @@ export function summarizeLyricsBrief(prefs: LyricsDisplayPrefs): string {
   return `${sync} · ${size}`;
 }
 
+export interface InternalAudioCaptureStatus {
+  readonly supported: boolean;
+  readonly allowed: boolean;
+  readonly shizukuInstalled: boolean;
+  readonly shizukuRunning: boolean;
+  readonly shizukuAuthorized: boolean;
+  readonly packageName: string;
+  readonly adbCommand: string;
+}
+
+export interface ShizukuGrantResult {
+  readonly ok: boolean;
+  readonly allowed: boolean;
+  readonly message: string;
+}
+
+const DEFAULT_GRACE_PACKAGE = "me.c137.grace";
+export const DEFAULT_ADB_PROJECT_MEDIA_COMMAND = `adb shell appops set ${DEFAULT_GRACE_PACKAGE} PROJECT_MEDIA allow`;
+
+export function parseInternalAudioCaptureStatus(raw: string): InternalAudioCaptureStatus {
+  const fallback: InternalAudioCaptureStatus = {
+    supported: true,
+    allowed: false,
+    shizukuInstalled: false,
+    shizukuRunning: false,
+    shizukuAuthorized: false,
+    packageName: DEFAULT_GRACE_PACKAGE,
+    adbCommand: DEFAULT_ADB_PROJECT_MEDIA_COMMAND,
+  };
+  if (!raw.trim()) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const packageName =
+      typeof parsed.packageName === "string" && parsed.packageName.trim().length > 0
+        ? parsed.packageName.trim()
+        : DEFAULT_GRACE_PACKAGE;
+    const adbCommand =
+      typeof parsed.adbCommand === "string" && parsed.adbCommand.trim().length > 0
+        ? parsed.adbCommand.trim()
+        : `adb shell appops set ${packageName} PROJECT_MEDIA allow`;
+    return {
+      supported: typeof parsed.supported === "boolean" ? parsed.supported : true,
+      allowed: parsed.allowed === true,
+      shizukuInstalled: parsed.shizukuInstalled === true,
+      shizukuRunning: parsed.shizukuRunning === true,
+      shizukuAuthorized: parsed.shizukuAuthorized === true,
+      packageName,
+      adbCommand,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function parseShizukuGrantResult(raw: string): ShizukuGrantResult {
+  if (!raw.trim()) {
+    return {
+      ok: false,
+      allowed: false,
+      message: "Could not complete Shizuku permission grant.",
+    };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      ok: parsed.ok === true,
+      allowed: parsed.allowed === true,
+      message:
+        typeof parsed.message === "string" && parsed.message.trim().length > 0
+          ? parsed.message.trim()
+          : parsed.ok === true
+            ? "Granted via Shizuku."
+            : "Could not complete Shizuku permission grant.",
+    };
+  } catch {
+    return {
+      ok: false,
+      allowed: false,
+      message: "Could not read Shizuku permission result.",
+    };
+  }
+}
+
+export function summarizeRecognitionBrief(status: InternalAudioCaptureStatus | null): string {
+  if (status === null || !status.supported) {
+    return "Shazam, ACRCloud, AudD, AcoustID";
+  }
+  return status.allowed ? "Phone audio instant" : "Phone audio prompts";
+}
+
 export function filterSettingsEntries<T extends SettingsSearchEntry>(
   entries: ReadonlyArray<T>,
   query: string,

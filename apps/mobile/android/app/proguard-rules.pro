@@ -4,6 +4,8 @@
 -keep class com.facebook.jni.** { *; }
 -keep class com.facebook.proguard.annotations.** { *; }
 -keep class me.c137.grace.** { *; }
+-keep class rikka.shizuku.** { *; }
+-keep class moe.shizuku.** { *; }
 
 # Keep AndroidX / Compose / Media3 annotations and reflection metadata.
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,Exceptions,SourceFile,LineNumberTable

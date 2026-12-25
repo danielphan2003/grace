@@ -1,9 +1,10 @@
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { GraceClientSnapshot } from "@grace/client-runtime";
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
+import { gracePlatform } from "../../platform/native.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
-import { getGraceStore } from "../../state/graceStore.ts";
+import { getGraceStore, useAppVisible } from "../../state/graceStore.ts";
 import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import type { MaterialIconName } from "../../ui/MaterialIcon.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
@@ -13,12 +14,15 @@ import { loadListeningStats } from "./ListeningStatsSheet.tsx";
 import {
   filterSettingsEntries,
   formatEnvironmentsSummary,
+  type InternalAudioCaptureStatus,
+  parseInternalAudioCaptureStatus,
   type SettingsSearchEntry,
   summarizeAppearance,
   summarizeIntelligenceBrief,
   summarizeLyricsBrief,
   summarizeNowPlayingBrief,
   summarizePlaybackBrief,
+  summarizeRecognitionBrief,
 } from "./settings.logic.ts";
 
 function useSettingsValue<T>(select: (state: GraceClientSnapshot) => T): T {
@@ -42,8 +46,30 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
   const environments = useSettingsValue((state) => state.environments);
   const canStreaming = useSettingsValue((state) => state.effectiveCapabilities.streaming);
   const { appearance, artworkStyle, seekbarStyle, speed } = useAppPrefs();
+  const appVisible = useAppVisible();
 
   const [query, setQuery] = useState("");
+  const [internalAudioStatus, setInternalAudioStatus] = useState<InternalAudioCaptureStatus | null>(
+    () => {
+      try {
+        return parseInternalAudioCaptureStatus(gracePlatform().getInternalAudioCaptureStatus());
+      } catch {
+        return null;
+      }
+    },
+  );
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- refreshes native PROJECT_MEDIA AppOp status whenever Grace returns to the foreground
+  useEffect(() => {
+    if (!appVisible) return;
+    try {
+      setInternalAudioStatus(
+        parseInternalAudioCaptureStatus(gracePlatform().getInternalAudioCaptureStatus()),
+      );
+    } catch {
+      // Keep last known status if native bridge is unavailable.
+    }
+  }, [appVisible]);
 
   const envSummary = useMemo(() => formatEnvironmentsSummary(environments), [environments]);
   const envKeywords = useMemo(
@@ -146,10 +172,10 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
       id: "providers",
       section: "connections",
       icon: "hearing",
-      title: "Recognition providers",
-      detail: "Shazam, ACRCloud, AudD, AcoustID",
+      title: "Song recognition",
+      detail: summarizeRecognitionBrief(internalAudioStatus),
       keywords:
-        "song recognition providers environment variables acrcloud audd acoustid shazam api key credentials humming",
+        "song recognition providers shizuku adb appops project_media internal audio phone audio media projection songrec environment variables acrcloud audd acoustid shazam api key credentials humming",
       onPress: () => navigation.navigate("SettingsProviders"),
     });
 
@@ -167,6 +193,7 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
     canStreaming,
     envSummary,
     envKeywords,
+    internalAudioStatus,
     navigation,
   ]);
 

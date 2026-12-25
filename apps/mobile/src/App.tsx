@@ -156,7 +156,7 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
 
             <RootStack.Screen
               name="SettingsProviders"
-              options={{ presentation: "card", headerShown: true, title: "Recognition providers" }}
+              options={{ presentation: "card", headerShown: true, title: "Song recognition" }}
             >
               {() => <ProvidersScreen />}
             </RootStack.Screen>

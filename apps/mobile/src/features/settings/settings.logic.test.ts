@@ -13,6 +13,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 import {
   ARTWORK_POSITION_OPTIONS,
+  DEFAULT_ADB_PROJECT_MEDIA_COMMAND,
   filterSettingsEntries,
   formatCapabilitySummary,
   formatEnvironmentStatus,
@@ -27,6 +28,8 @@ import {
   isDesktopEnvironment,
   isRemoteEnvironment,
   lyricsSizeIndex,
+  parseInternalAudioCaptureStatus,
+  parseShizukuGrantResult,
   resolveShufflePreset,
   SEEKBAR_STYLE_OPTIONS,
   SHUFFLE_PRESET_OPTIONS,
@@ -39,6 +42,7 @@ import {
   summarizeLyricsPrefs,
   summarizeNowPlayingBrief,
   summarizePlaybackBrief,
+  summarizeRecognitionBrief,
   summarizeShuffleConfig,
   summarizeShufflePreset,
 } from "./settings.logic.ts";
@@ -277,5 +281,38 @@ describe("settings.logic", () => {
       "Relay relay.c-137.me · Connected · 15 songs\nStreaming · On Demand · Scan",
     );
     expect(formatEnvironmentsSummary([desktopRelayed])).toBe("Daniel's Mac");
+  });
+
+  it("parses internal audio capture status and Shizuku grant results cleanly", () => {
+    const fallback = parseInternalAudioCaptureStatus("");
+    expect(fallback.supported).toBe(true);
+    expect(fallback.allowed).toBe(false);
+    expect(fallback.adbCommand).toBe(DEFAULT_ADB_PROJECT_MEDIA_COMMAND);
+    expect(summarizeRecognitionBrief(fallback)).toBe("Phone audio prompts");
+
+    const allowed = parseInternalAudioCaptureStatus(
+      JSON.stringify({
+        supported: true,
+        allowed: true,
+        shizukuInstalled: true,
+        shizukuRunning: true,
+        shizukuAuthorized: true,
+        packageName: "me.c137.grace",
+        adbCommand: "adb shell appops set me.c137.grace PROJECT_MEDIA allow",
+      }),
+    );
+    expect(allowed.allowed).toBe(true);
+    expect(allowed.shizukuRunning).toBe(true);
+    expect(summarizeRecognitionBrief(allowed)).toBe("Phone audio instant");
+    expect(summarizeRecognitionBrief(null)).toBe("Shazam, ACRCloud, AudD, AcoustID");
+
+    const granted = parseShizukuGrantResult(
+      JSON.stringify({ ok: true, allowed: true, message: "Granted via Shizuku." }),
+    );
+    expect(granted).toEqual({ ok: true, allowed: true, message: "Granted via Shizuku." });
+
+    const malformed = parseShizukuGrantResult("not-json");
+    expect(malformed.ok).toBe(false);
+    expect(malformed.allowed).toBe(false);
   });
 });

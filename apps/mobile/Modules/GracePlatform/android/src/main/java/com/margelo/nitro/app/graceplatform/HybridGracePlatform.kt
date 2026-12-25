@@ -721,6 +721,15 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     return Promise.resolved("")
   }
 
+  override fun getInternalAudioCaptureStatus(): String =
+    ProjectMediaPermissionManager.getStatusJson(context())
+
+  override fun grantInternalAudioViaShizuku(): Promise<String> =
+    ProjectMediaPermissionManager.grantViaShizuku(context())
+
+  override fun openShizukuApp(): Boolean =
+    ProjectMediaPermissionManager.openShizukuApp(context())
+
   override fun pickLocalAudioFolder(): Promise<String> {
     val activity = currentActivityRef?.get() ?: return Promise.resolved("")
     val promise = Promise<String>()

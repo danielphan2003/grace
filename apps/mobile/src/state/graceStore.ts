@@ -948,7 +948,7 @@ function setAppVisibleState(visible: boolean): void {
   }
 }
 
-function useAppVisible(): boolean {
+export function useAppVisible(): boolean {
   return useSyncExternalStore(
     (cb) => {
       appVisibleListeners.add(cb);

@@ -1,4 +1,4 @@
-// @effect-diagnostics globalDate:off cryptoRandomUUID:off -- browser-local IndexedDB + OPFS audio library with pure-TypeScript binary metadata parsing.
+// @effect-diagnostics globalDate:off globalTimers:off cryptoRandomUUID:off -- browser-local IndexedDB + OPFS audio library with pure-TypeScript binary metadata parsing and debounced metadata writes.
 import type {
   AudioCodec,
   CreateMusicMemoryInput,
@@ -374,8 +374,7 @@ const sha256FallbackHex = (input: Uint8Array): string => {
 const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
   if (typeof crypto !== "undefined" && crypto.subtle !== undefined) {
     try {
-      const slice = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-      const digest = await crypto.subtle.digest("SHA-256", slice as ArrayBuffer);
+      const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
       return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
     } catch {
       // Fall through to pure-TS SHA-256.
@@ -1589,12 +1588,24 @@ const writeLsJson = (key: string, value: unknown): void => {
   }
 };
 
+interface PendingIdbWrite {
+  readonly storeName: string;
+  readonly value: unknown;
+}
+
 export class LocalLibrary {
+  private static readonly META_FLUSH_DEBOUNCE_MS = 250;
   private readonly memoryTracks = new Map<TrackId, LocalTrackRecord>();
   private readonly memoryCovers = new Map<string, StoredCoverRecord>();
   private readonly memoryAudio = new Map<string, StoredAudioBlobRecord>();
   private readonly memoryLyrics = new Map<string, LyricsDocument>();
   private readonly memoryMeta = new Map<string, unknown>();
+  private readonly pendingMetaWrites = new Map<
+    string,
+    { readonly lsKey: string; readonly value: unknown }
+  >();
+  private metaFlushTimer: ReturnType<typeof setTimeout> | undefined;
+  private metaFlushChain: Promise<void> = Promise.resolve();
   private readonly coverUrlCache = new Map<string, string>();
   private opfsDirPromise: Promise<FileSystemDirectoryHandle | null> | null = null;
 
@@ -1734,6 +1745,48 @@ export class LocalLibrary {
     );
   }
 
+  private async idbPutBatch(ops: ReadonlyArray<PendingIdbWrite>): Promise<boolean> {
+    if (ops.length === 0) return true;
+    const db = await this.openDb();
+    if (db === null) return false;
+    const storeNames = [...new Set(ops.map((op) => op.storeName))];
+    return new Promise((resolve, reject) => {
+      try {
+        const tx = db.transaction(storeNames, "readwrite");
+        for (const op of ops) {
+          tx.objectStore(op.storeName).put(op.value);
+        }
+        tx.addEventListener(
+          "complete",
+          () => {
+            db.close();
+            resolve(true);
+          },
+          { once: true },
+        );
+        tx.addEventListener(
+          "error",
+          () => {
+            db.close();
+            reject(new Error("Could not save local library data."));
+          },
+          { once: true },
+        );
+        tx.addEventListener(
+          "abort",
+          () => {
+            db.close();
+            reject(new Error("Could not save local library data."));
+          },
+          { once: true },
+        );
+      } catch (err) {
+        db.close();
+        reject(err instanceof Error ? err : new Error("Could not save local library data."));
+      }
+    });
+  }
+
   private async idbDelete(storeName: string, key: IDBValidKey): Promise<boolean> {
     try {
       return await this.idbWrite(
@@ -1798,6 +1851,7 @@ export class LocalLibrary {
     trackId: TrackId,
     mimeType: string,
     buffer: ArrayBuffer,
+    pendingWrites: Array<PendingIdbWrite>,
   ): Promise<void> {
     const dir = await this.getOpfsDir();
     if (dir !== null) {
@@ -1813,7 +1867,7 @@ export class LocalLibrary {
     }
     const record: StoredAudioBlobRecord = { trackId, mimeType, bytes: buffer };
     this.memoryAudio.set(trackId, record);
-    await this.idbPut(STORE_AUDIO_BLOBS, record);
+    pendingWrites.push({ storeName: STORE_AUDIO_BLOBS, value: record });
   }
 
   async readAudioBlob(trackId: TrackId): Promise<Blob | null> {
@@ -1875,12 +1929,6 @@ export class LocalLibrary {
     for (const item of stored) {
       if (!item?.track?.id) continue;
       this.memoryTracks.set(item.track.id, item);
-    }
-    const covers = await this.idbGetAll<StoredCoverRecord>(STORE_COVERS);
-    for (const cover of covers) {
-      if (!cover?.hash || !cover?.bytes) continue;
-      this.memoryCovers.set(cover.hash, cover);
-      this.cacheCoverObjectUrl(cover.hash, cover.mimeType, cover.bytes);
     }
     return [...this.memoryTracks.values()]
       .sort((a, b) => b.addedAtMs - a.addedAtMs || a.track.id.localeCompare(b.track.id))
@@ -1958,6 +2006,8 @@ export class LocalLibrary {
 
     const importedTracks: Array<Track> = [];
     const matchedLyricsKeys = new Set<string>();
+    const pendingWrites: Array<PendingIdbWrite> = [];
+    const queuedCoverHashes = new Set<string>();
 
     for (let idx = 0; idx < audioItems.length; idx += 1) {
       const item = audioItems[idx]!;
@@ -1972,18 +2022,21 @@ export class LocalLibrary {
       if (meta.cover !== undefined && meta.cover.data.length > 0) {
         const covDigest = await sha256Hex(meta.cover.data);
         coverHash = `local_cov_${covDigest.slice(0, 24)}`;
-        const covBytes = meta.cover.data.buffer.slice(
-          meta.cover.data.byteOffset,
-          meta.cover.data.byteOffset + meta.cover.data.byteLength,
-        ) as ArrayBuffer;
-        const coverRecord: StoredCoverRecord = {
-          hash: coverHash,
-          mimeType: meta.cover.mimeType,
-          bytes: covBytes,
-        };
-        this.memoryCovers.set(coverHash, coverRecord);
-        this.cacheCoverObjectUrl(coverHash, coverRecord.mimeType, covBytes);
-        await this.idbPut(STORE_COVERS, coverRecord);
+        if (!queuedCoverHashes.has(coverHash)) {
+          queuedCoverHashes.add(coverHash);
+          const covBytes = meta.cover.data.buffer.slice(
+            meta.cover.data.byteOffset,
+            meta.cover.data.byteOffset + meta.cover.data.byteLength,
+          ) as ArrayBuffer;
+          pendingWrites.push({
+            storeName: STORE_COVERS,
+            value: {
+              hash: coverHash,
+              mimeType: meta.cover.mimeType,
+              bytes: covBytes,
+            } satisfies StoredCoverRecord,
+          });
+        }
       }
 
       let lyricsDoc: LyricsDocument | null = null;
@@ -2034,10 +2087,13 @@ export class LocalLibrary {
         audioUpdatedAtMs: addedAtMs,
       };
 
-      await this.storeAudioBytes(trackId, mimeType, arrayBuffer);
+      await this.storeAudioBytes(trackId, mimeType, arrayBuffer, pendingWrites);
       if (lyricsDoc !== null) {
         this.memoryLyrics.set(trackId, lyricsDoc);
-        await this.idbPut(STORE_LYRICS, { trackId, document: lyricsDoc });
+        pendingWrites.push({
+          storeName: STORE_LYRICS,
+          value: { trackId, document: lyricsDoc },
+        });
       }
       const trackRecord: LocalTrackRecord = {
         track,
@@ -2048,7 +2104,7 @@ export class LocalLibrary {
         addedAtMs: nowMs + idx,
       };
       this.memoryTracks.set(trackId, trackRecord);
-      await this.idbPut(STORE_TRACKS, { id: trackId, ...trackRecord });
+      pendingWrites.push({ storeName: STORE_TRACKS, value: { id: trackId, ...trackRecord } });
       importedTracks.push(track);
     }
 
@@ -2065,7 +2121,10 @@ export class LocalLibrary {
         const lyricsDoc = parseLocalLyricsDocument(record.track.id, rawLyrics, sidecar.ext);
         if (lyricsDoc === null) continue;
         this.memoryLyrics.set(record.track.id, lyricsDoc);
-        await this.idbPut(STORE_LYRICS, { trackId: record.track.id, document: lyricsDoc });
+        pendingWrites.push({
+          storeName: STORE_LYRICS,
+          value: { trackId: record.track.id, document: lyricsDoc },
+        });
         const updatedTrack: Track = {
           ...record.track,
           hasLyrics: true,
@@ -2073,11 +2132,15 @@ export class LocalLibrary {
         };
         const updatedRecord: LocalTrackRecord = { ...record, track: updatedTrack };
         this.memoryTracks.set(record.track.id, updatedRecord);
-        await this.idbPut(STORE_TRACKS, { id: record.track.id, ...updatedRecord });
+        pendingWrites.push({
+          storeName: STORE_TRACKS,
+          value: { id: record.track.id, ...updatedRecord },
+        });
         updatedLyricsCount += 1;
       }
     }
 
+    await this.idbPutBatch(pendingWrites);
     return { importedTracks, skippedCount, updatedLyricsCount };
   }
 
@@ -2116,13 +2179,17 @@ export class LocalLibrary {
   }
 
   private async readMeta<T>(key: string, lsKey: string): Promise<T | null> {
+    if (this.memoryMeta.has(key)) {
+      return this.memoryMeta.get(key) as T;
+    }
     const idb = await this.idbGet<{ readonly key: string; readonly value: T }>(STORE_META, key);
     if (idb !== null && idb.value !== undefined) {
-      this.memoryMeta.set(key, idb.value);
-      return idb.value;
+      if (!this.memoryMeta.has(key)) this.memoryMeta.set(key, idb.value);
+      return this.memoryMeta.get(key) as T;
     }
-    const mem = this.memoryMeta.get(key) as T | undefined;
-    if (mem !== undefined) return mem;
+    if (this.memoryMeta.has(key)) {
+      return this.memoryMeta.get(key) as T;
+    }
     const ls = readLsJson(lsKey);
     if (ls !== null) {
       this.memoryMeta.set(key, ls);
@@ -2131,10 +2198,51 @@ export class LocalLibrary {
     return null;
   }
 
-  private async writeMeta(key: string, lsKey: string, value: unknown): Promise<void> {
+  private writeMeta(key: string, lsKey: string, value: unknown): Promise<void> {
     this.memoryMeta.set(key, value);
-    writeLsJson(lsKey, value);
-    await this.idbPut(STORE_META, { key, value });
+    this.pendingMetaWrites.set(key, { lsKey, value });
+    this.scheduleMetaFlush();
+    return Promise.resolve();
+  }
+
+  private scheduleMetaFlush(): void {
+    if (this.metaFlushTimer !== undefined) return;
+    const timer: ReturnType<typeof setTimeout> = setTimeout(() => {
+      this.metaFlushTimer = undefined;
+      void this.flushMeta();
+    }, LocalLibrary.META_FLUSH_DEBOUNCE_MS);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.metaFlushTimer = timer;
+  }
+
+  async flushMeta(): Promise<void> {
+    if (this.metaFlushTimer !== undefined) {
+      clearTimeout(this.metaFlushTimer);
+      this.metaFlushTimer = undefined;
+    }
+    const run = this.metaFlushChain.then(async () => {
+      if (this.pendingMetaWrites.size === 0) return;
+      const entries = [...this.pendingMetaWrites.entries()];
+      this.pendingMetaWrites.clear();
+      for (const [, entry] of entries) {
+        writeLsJson(entry.lsKey, entry.value);
+      }
+      try {
+        await this.idbPutBatch(
+          entries.map(([key, entry]) => ({
+            storeName: STORE_META,
+            value: { key, value: entry.value },
+          })),
+        );
+      } catch {
+        for (const [key, entry] of entries) {
+          if (!this.pendingMetaWrites.has(key)) this.pendingMetaWrites.set(key, entry);
+        }
+        this.scheduleMetaFlush();
+      }
+    });
+    this.metaFlushChain = run.catch(() => undefined);
+    await run;
   }
 
   async loadLocalFavorites(): Promise<{

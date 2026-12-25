@@ -3881,7 +3881,7 @@ describe("Wave 5 Round 5 fixes", () => {
       "fetch",
       vi.fn(async (url: string) => {
         fetchUrls.push(url);
-        if (url === "/api/sync?cursor=0&limit=200") {
+        if (url === "/api/sync?cursor=0&limit=1000") {
           return Response.json({
             fromCursor: 0,
             cursor: 15,
@@ -3963,7 +3963,7 @@ describe("Wave 5 Round 5 fixes", () => {
     await vi.waitFor(() => expect(localMap.get("grace.catalogCursor.v1")).toBe("16"));
     expect(store.getSnapshot().tracks.map((t) => t.id)).toEqual([t1.id, tFavWs.id]);
     expect(store.getSnapshot().favoriteIds.has(tFavWs.id)).toBe(true);
-    expect(fetchUrls.filter((u) => u === "/api/sync?cursor=0&limit=200")).toHaveLength(1);
+    expect(fetchUrls.filter((u) => u === "/api/sync?cursor=0&limit=1000")).toHaveLength(1);
     expect(fetchUrls.some((u) => u.startsWith("/api/sync/events?cursor=15"))).toBe(true);
     unsub();
   });
@@ -3989,7 +3989,7 @@ describe("Wave 5 Round 5 fixes", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
-        if (url === "/api/sync?cursor=0&limit=200") {
+        if (url === "/api/sync?cursor=0&limit=1000") {
           return Response.json({
             fromCursor: 0,
             cursor: 1,
@@ -4838,7 +4838,7 @@ describe("Wave 6 Round 6 fixes", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
-        if (url === "/api/sync?cursor=0&limit=200") {
+        if (url === "/api/sync?cursor=0&limit=1000") {
           return Response.json({
             fromCursor: 0,
             cursor: 1,
@@ -5004,7 +5004,7 @@ describe("Wave 6 Round 6 fixes", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        if (url === "/api/sync?cursor=0&limit=200") {
+        if (url === "/api/sync?cursor=0&limit=1000") {
           return Response.json({
             fromCursor: 0,
             cursor: 5,
@@ -5337,7 +5337,7 @@ describe("Wave 7 Round 7 gapless lookahead preservation", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        if (url === "/api/sync?cursor=0&limit=200") {
+        if (url === "/api/sync?cursor=0&limit=1000") {
           return Response.json({
             fromCursor: 0,
             cursor: 1,
@@ -5629,7 +5629,7 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        if (url === "/api/sync?cursor=0&limit=200") {
+        if (url === "/api/sync?cursor=0&limit=1000") {
           return Response.json({
             fromCursor: 0,
             cursor: 1,
@@ -5737,7 +5737,7 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        if (url === "/api/sync?cursor=0&limit=200") {
+        if (url === "/api/sync?cursor=0&limit=1000") {
           return Response.json({
             fromCursor: 0,
             cursor: 1,
@@ -5857,7 +5857,7 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        if (url === "/api/sync?cursor=0&limit=200") {
+        if (url === "/api/sync?cursor=0&limit=1000") {
           return Response.json({
             fromCursor: 0,
             cursor: 2,
@@ -5962,7 +5962,7 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        if (url === "/api/sync?cursor=0&limit=200") {
+        if (url === "/api/sync?cursor=0&limit=1000") {
           return Response.json({
             fromCursor: 0,
             cursor: 1,
@@ -6073,7 +6073,7 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
-        if (url === "/api/sync?cursor=0&limit=200") {
+        if (url === "/api/sync?cursor=0&limit=1000") {
           return Response.json({
             fromCursor: 0,
             cursor: 1,
@@ -6330,7 +6330,7 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
             syncCursor: 1,
           });
         }
-        if (url === "/api/sync?cursor=0&limit=200") {
+        if (url === "/api/sync?cursor=0&limit=1000") {
           return Response.json({
             fromCursor: 0,
             cursor: 1,
@@ -6814,7 +6814,7 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
             syncCursor: 1,
           });
         }
-        if (url === "https://home.example.com/api/sync?cursor=0&limit=200") {
+        if (url === "https://home.example.com/api/sync?cursor=0&limit=1000") {
           return Response.json({
             fromCursor: 0,
             cursor: 1,
@@ -8364,5 +8364,594 @@ describe("E2EE Relay transport, pairing links, and desktop node UI state (Wave 2
     store.removeEnvironment("env_direct");
     await store.removeLocalTrack(snap.tracks.find((t) => t.id.startsWith("local_"))!.id);
     unsub();
+  });
+});
+
+describe("10WH PR 6 runtime fixes", () => {
+  const emptyQueue = {
+    userId: "u1",
+    trackIds: [],
+    currentIndex: -1,
+    positionMs: 0,
+    isPlaying: false,
+    revision: 1,
+    updatedAtMs: 100,
+  };
+
+  const flushMicrotasks = async (rounds = 12) => {
+    for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+  };
+
+  it("batches OPFS index persistence, keeps cached counters incremental, and calls fetch unbound", async () => {
+    vi.useFakeTimers();
+    const files = new Map<string, Uint8Array>();
+    const indexWrites: Array<number> = [];
+    const fileHandle = (name: string) => ({
+      getFile: async () => {
+        const bytes = files.get(name) ?? new Uint8Array();
+        return {
+          size: bytes.byteLength,
+          lastModified: 100,
+          text: async () => new TextDecoder().decode(bytes),
+          arrayBuffer: async () =>
+            bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        };
+      },
+      createWritable: async () => {
+        let pending = new Uint8Array();
+        return {
+          write: async (data: ArrayBuffer | ArrayBufferView | string) => {
+            if (typeof data === "string") {
+              pending = new TextEncoder().encode(data);
+            } else if (data instanceof ArrayBuffer) {
+              pending = new Uint8Array(data.slice(0));
+            } else {
+              pending = new Uint8Array(
+                (data.buffer as ArrayBuffer).slice(
+                  data.byteOffset,
+                  data.byteOffset + data.byteLength,
+                ),
+              );
+            }
+          },
+          close: async () => {
+            files.set(name, pending);
+            if (name === "cache-index.json") indexWrites.push(pending.byteLength);
+          },
+        };
+      },
+    });
+    const dir = {
+      getFileHandle: async (name: string, opts?: { create?: boolean }) => {
+        if (!files.has(name) && !opts?.create) throw new Error("NotFound");
+        return fileHandle(name);
+      },
+      removeEntry: async (name: string) => {
+        files.delete(name);
+      },
+      entries: async function* () {
+        for (const name of files.keys()) {
+          yield [name, { kind: "file" as const, name, ...fileHandle(name) }] as const;
+        }
+      },
+    };
+    vi.stubGlobal("navigator", {
+      connection: { type: "wifi" },
+      storage: {
+        getDirectory: async () => ({
+          getDirectoryHandle: async () => dir,
+        }),
+      },
+    });
+    const cache = new OpfsAudioCache(1024);
+    const ids = ["opfs-a", "opfs-b", "opfs-c", "opfs-d", "opfs-e"].map((id) => tid(id));
+    for (const id of ids) {
+      await cache.write(id, new ArrayBuffer(4));
+    }
+    expect(indexWrites).toHaveLength(0);
+    expect(cache.getCachedBytes()).toBe(20);
+    expect(cache.getCachedTrackIds()).toEqual(new Set(ids));
+    await cache.flushIndex();
+    expect(indexWrites).toHaveLength(1);
+    const indexJson = JSON.parse(new TextDecoder().decode(files.get("cache-index.json"))) as Array<{
+      cacheKey: string;
+    }>;
+    expect(indexJson.map((entry) => entry.cacheKey)).toEqual(ids);
+    await cache.evict([ids[0]!]);
+    expect(cache.getCachedBytes()).toBe(16);
+    expect(cache.getCachedTrackIds().has(ids[0]!)).toBe(false);
+    expect(cache.getCachedTrackIds().size).toBe(4);
+    await cache.flushIndex();
+    expect(indexWrites).toHaveLength(2);
+
+    const strictFetch = vi.fn(function (
+      this: unknown,
+      _input: RequestInfo | URL,
+      _init?: RequestInit,
+    ) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Illegal invocation");
+      }
+      return Promise.resolve(new Response(new ArrayBuffer(4), { status: 200 }));
+    });
+    vi.stubGlobal("fetch", strictFetch);
+    vi.stubGlobal("navigator", { connection: { type: "wifi" } });
+    const memoryCache = new OpfsAudioCache(16);
+    const bytes = await memoryCache.fetchAndCache(tid("unbound-fetch"));
+    expect(bytes.byteLength).toBe(4);
+    expect(strictFetch).toHaveBeenCalledOnce();
+  });
+
+  it("resumes LiveSync cold-start bootstrap from the last committed page after a drop", async () => {
+    vi.useFakeTimers();
+    const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    vi.stubGlobal("document", { hidden: false });
+    vi.stubGlobal("navigator", { onLine: true });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      emit: (event: string, data?: unknown) => void;
+      close: () => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = () => {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        this.emit("close", {});
+      };
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data?: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb({ data });
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const total = 3_000;
+    const makeResumeTrack = (index: number): Track => ({
+      ...track,
+      id: tid(`resume-${index}`),
+      title: `Resume ${index}`,
+    });
+    let dropSeenResolve!: () => void;
+    const dropSeen = new Promise<void>((resolve) => {
+      dropSeenResolve = resolve;
+    });
+    let dropped = false;
+    const syncUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.startsWith("/api/sync?cursor=")) {
+          syncUrls.push(url);
+          const parsed = new URL(url, "https://grace.test");
+          const cursor = Number(parsed.searchParams.get("cursor"));
+          const limit = Number(parsed.searchParams.get("limit"));
+          if (cursor === 1_000 && !dropped) {
+            dropped = true;
+            dropSeenResolve();
+            throw new Error("connection dropped");
+          }
+          const end = Math.min(total, cursor + limit);
+          const upsertedTracks = Array.from({ length: end - cursor }, (_, offset) =>
+            makeResumeTrack(cursor + offset),
+          );
+          return Response.json({
+            fromCursor: cursor,
+            cursor: end,
+            serverMaxCursor: total,
+            hasMore: end < total,
+            upsertedTracks,
+            removedTrackIds: [],
+          });
+        }
+        if (url === "/api/favorites") return Response.json({ trackIds: [] });
+        if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+        if (url === "/api/queue") return Response.json(emptyQueue);
+        return Response.json({});
+      }),
+    );
+    const applied: Array<TrackId> = [];
+    const cursors: Array<number> = [];
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    const flushLibrary = vi.fn(async () => {
+      resolveDone();
+      return true;
+    });
+    const sync = new LiveSync(
+      {
+        status: vi.fn(),
+        library: vi.fn(async () => undefined),
+        libraryDelta: async (upserted) => {
+          for (const item of upserted) applied.push(item.id);
+        },
+        flushLibrary,
+        favorites: vi.fn(),
+        historyEntry: vi.fn(),
+        queue: vi.fn(),
+        onCursor: (cursor) => {
+          cursors.push(cursor);
+        },
+      },
+      0,
+    );
+    sync.reconcile();
+    const hello = (syncCursor: number) =>
+      JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor,
+        queue: emptyQueue,
+      });
+    sockets[0]!.emit("message", hello(total));
+    await dropSeen;
+    await flushMicrotasks(20);
+    expect(syncUrls).toEqual(["/api/sync?cursor=0&limit=1000", "/api/sync?cursor=1000&limit=1000"]);
+    expect(cursors).toContain(1_000);
+    expect(applied).toHaveLength(1_000);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sockets).toHaveLength(2);
+    sockets[1]!.emit("message", hello(total));
+    await done;
+    await flushMicrotasks(20);
+    expect(syncUrls.filter((url) => url === "/api/sync?cursor=0&limit=1000")).toHaveLength(1);
+    expect(syncUrls.slice(2)).toEqual([
+      "/api/sync?cursor=1000&limit=1000",
+      "/api/sync?cursor=2000&limit=1000",
+    ]);
+    expect(applied).toHaveLength(total);
+    expect(new Set(applied).size).toBe(total);
+    expect(cursors.at(-1)).toBe(total);
+    expect(flushLibrary).toHaveBeenCalledOnce();
+    sync.dispose();
+    randomSpy.mockRestore();
+  });
+
+  it("backs off exponentially when Hello connections flap without resetting attempts", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("document", { hidden: false });
+    vi.stubGlobal("navigator", { onLine: true });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const sockets: Array<{
+      readyState: number;
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      emit: (event: string, data?: unknown) => void;
+      close: () => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data?: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb({ data });
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({})),
+    );
+    const sync = new LiveSync(
+      {
+        status: vi.fn(),
+        library: vi.fn(async () => undefined),
+        favorites: vi.fn(),
+        historyEntry: vi.fn(),
+        queue: vi.fn(),
+      },
+      1,
+    );
+    try {
+      sync.reconcile();
+      const hello = JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: emptyQueue,
+      });
+      const expectedDelays = [
+        1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000, 60_000, 60_000, 60_000,
+      ];
+      for (let i = 0; i < expectedDelays.length; i += 1) {
+        const ws = sockets[i]!;
+        ws.emit("message", hello);
+        ws.emit("close", {});
+        await vi.advanceTimersByTimeAsync(expectedDelays[i]! - 1);
+        expect(sockets).toHaveLength(i + 1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(sockets).toHaveLength(i + 2);
+      }
+      const stableWs = sockets[12]!;
+      stableWs.emit("message", hello);
+      await vi.advanceTimersByTimeAsync(10_000);
+      stableWs.emit("close", {});
+      await vi.advanceTimersByTimeAsync(999);
+      expect(sockets).toHaveLength(13);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sockets).toHaveLength(14);
+    } finally {
+      randomSpy.mockRestore();
+      sync.dispose();
+    }
+  });
+
+  it("applies small Catalog deltas incrementally without full sorting", async () => {
+    const sortSpy = vi.spyOn(Array.prototype, "sort");
+    try {
+      const published: Array<ReadonlyArray<Track>> = [];
+      const catalog = new Catalog((tracks) => {
+        published.push(tracks);
+      });
+      const initial: Array<Track> = Array.from({ length: 2_000 }, (_, index) => ({
+        ...track,
+        id: tid(`cat-${index}`),
+        title: `Title ${String(index).padStart(4, "0")}`,
+        artist: `Artist ${String(index % 20).padStart(2, "0")}`,
+        album: `Album ${String(index % 50).padStart(2, "0")}`,
+      }));
+      await catalog.applyDelta(initial, [], 2_000);
+      sortSpy.mockClear();
+      const extra: Track = {
+        ...track,
+        id: tid("cat-extra"),
+        title: "Title 0000-extra",
+        artist: "Artist 00",
+        album: "Album 00",
+      };
+      await catalog.applyDelta([extra], [], 2_001);
+      expect(sortSpy).not.toHaveBeenCalled();
+      const afterInsert = published.at(-1)!;
+      expect(afterInsert).not.toBe(published.at(-2));
+      expect(afterInsert).toHaveLength(2_001);
+      expect(afterInsert.some((item) => item.id === extra.id)).toBe(true);
+
+      sortSpy.mockClear();
+      const updated: Track = { ...initial[0]!, title: "Title 0000-updated" };
+      await catalog.applyDelta([updated], [], 2_002);
+      expect(sortSpy).not.toHaveBeenCalled();
+      expect(published.at(-1)!.find((item) => item.id === updated.id)?.title).toBe(
+        "Title 0000-updated",
+      );
+
+      sortSpy.mockClear();
+      await catalog.applyDelta([], [extra.id], 2_003);
+      expect(sortSpy).not.toHaveBeenCalled();
+      expect(published.at(-1)!.some((item) => item.id === extra.id)).toBe(false);
+
+      const publishCount = published.length;
+      await catalog.applyDelta([], [], 2_004);
+      expect(published).toHaveLength(publishCount);
+      expect(catalog.getCursor()).toBe(2_004);
+    } finally {
+      sortSpy.mockRestore();
+    }
+  });
+
+  it("updates GracePlayerStore favorites without full recompute and reuses search index for unchanged tracks", async () => {
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => localMap.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        localMap.set(key, value);
+      },
+      removeItem: (key: string) => {
+        localMap.delete(key);
+      },
+    });
+    vi.stubGlobal("document", { hidden: false, addEventListener: vi.fn() });
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    vi.stubGlobal("location", {
+      hostname: "127.0.0.1",
+      href: "http://127.0.0.1/",
+      protocol: "http:",
+    });
+    vi.stubGlobal("navigator", { onLine: true });
+    vi.stubGlobal("caches", {
+      match: async () => undefined,
+      open: async () => ({
+        keys: async () => [],
+        match: async () => undefined,
+        put: async () => undefined,
+        delete: async () => false,
+      }),
+    });
+    const sockets: Array<{
+      listeners: Map<string, Array<(e: unknown) => void>>;
+      emit: (event: string, data?: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      readyState = 1;
+      listeners = new Map<string, Array<(e: unknown) => void>>();
+      send = vi.fn();
+      close = vi.fn(() => {
+        this.readyState = 3;
+      });
+      addEventListener(event: string, cb: (e: unknown) => void) {
+        const list = this.listeners.get(event) ?? [];
+        list.push(cb);
+        this.listeners.set(event, list);
+      }
+      emit(event: string, data?: unknown) {
+        for (const cb of this.listeners.get(event) ?? []) cb({ data });
+      }
+      constructor() {
+        sockets.push(this);
+      }
+    }
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "/api/sync?cursor=0&limit=1000") {
+        return Response.json({
+          fromCursor: 0,
+          cursor: 1,
+          serverMaxCursor: 1,
+          hasMore: false,
+          upsertedTracks: [track],
+          removedTrackIds: [],
+        });
+      }
+      if (url === "/api/favorites") return Response.json({ trackIds: [] });
+      if (url === "/api/history?limit=24") return Response.json({ entries: [] });
+      if (url === "/api/queue") return Response.json(emptyQueue);
+      if (url === "/api/tracks/one/favorite") return Response.json({ trackIds: [track.id] });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const store = new GracePlayerStore();
+    const unsub = store.subscribe(() => {});
+    sockets[0]!.emit(
+      "message",
+      JSON.stringify({
+        _tag: "Hello",
+        user: { id: "u1", username: "danie", displayName: "Daniel", role: "admin" },
+        syncCursor: 1,
+        queue: emptyQueue,
+      }),
+    );
+    await vi.waitFor(() => expect(store.getSnapshot().tracks).toHaveLength(1));
+    const initial = store.getSnapshot();
+    const storeInternals = store as unknown as { recomputeMergedState: () => void };
+    const recomputeSpy = vi.spyOn(storeInternals, "recomputeMergedState");
+    try {
+      await store.toggleFavorite(track.id);
+      expect(recomputeSpy).not.toHaveBeenCalled();
+      expect(store.getSnapshot().favoriteIds.has(track.id)).toBe(true);
+      expect(store.getSnapshot().favoriteAddedAtMs.has(track.id)).toBe(true);
+      expect(store.getSnapshot().searchIndex).toBe(initial.searchIndex);
+      expect(store.getSnapshot().tracks).toBe(initial.tracks);
+
+      storeInternals.recomputeMergedState();
+      expect(recomputeSpy).toHaveBeenCalledOnce();
+      expect(store.getSnapshot().searchIndex).toBe(initial.searchIndex);
+      expect(store.getSnapshot().tracks).toBe(initial.tracks);
+    } finally {
+      recomputeSpy.mockRestore();
+      unsub();
+    }
+  });
+
+  it("uses actual AudioContext sample rate for PCM budget and releases buffers on reset/fallback", async () => {
+    vi.useFakeTimers();
+    const decodeAudioData = vi.fn(async () => ({ duration: 180, length: 4, numberOfChannels: 2 }));
+    class Context {
+      state = "running";
+      sampleRate = 48_000;
+      currentTime = 0;
+      createGain() {
+        return { connect: vi.fn(), gain: { setTargetAtTime: vi.fn() } };
+      }
+      createBufferSource() {
+        return {
+          playbackRate: { value: 1, setValueAtTime: vi.fn() },
+          start: vi.fn(),
+          stop: vi.fn(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          addEventListener: vi.fn(),
+        };
+      }
+      decodeAudioData = decodeAudioData;
+      async suspend() {}
+      async resume() {}
+    }
+    const audios: Array<{
+      src: string;
+      play: ReturnType<typeof vi.fn>;
+      pause: ReturnType<typeof vi.fn>;
+    }> = [];
+    class MockAudio {
+      src = "";
+      preload = "";
+      volume = 1;
+      playbackRate = 1;
+      currentTime = 0;
+      duration = 170;
+      readyState = 1;
+      play = vi.fn(async () => undefined);
+      pause = vi.fn();
+      load = vi.fn();
+      removeAttribute = vi.fn();
+      addEventListener = vi.fn();
+      removeEventListener = vi.fn();
+      constructor() {
+        audios.push(this);
+      }
+    }
+    vi.stubGlobal("AudioContext", Context);
+    vi.stubGlobal("Audio", MockAudio);
+    vi.stubGlobal("navigator", { maxTouchPoints: 0, onLine: true });
+    vi.stubGlobal("location", { hostname: "127.0.0.1", href: "http://127.0.0.1/" });
+
+    const resampledTrack: Track = {
+      ...track,
+      id: tid("resampled-budget"),
+      durationMs: 180_000,
+      sampleRateHz: 44_100,
+      sizeBytes: 4,
+    };
+    const cache = new OpfsAudioCache();
+    const engine = new WebAudioEngine(cache, vi.fn(), vi.fn());
+    await engine.loadAndPlay(resampledTrack);
+    expect(decodeAudioData).not.toHaveBeenCalled();
+    expect(audios).toHaveLength(1);
+    expect(audios[0]?.src).toBe("/api/tracks/resampled-budget/stream");
+    expect(engine.getSnapshot().isPlaying).toBe(true);
+
+    const engineInternals = engine as unknown as {
+      currentBuffer: unknown;
+      nextBuffer: unknown;
+      invalidateCurrentLoadedSource: (ms: number) => void;
+    };
+    const smallTrack: Track = { ...track, id: tid("small-pcm"), durationMs: 2_000, sizeBytes: 4 };
+    await cache.write(smallTrack.id, new ArrayBuffer(4));
+    await engine.loadAndPlay(smallTrack);
+    expect(engineInternals.currentBuffer).not.toBeNull();
+    engineInternals.nextBuffer = { trackId: smallTrack.id, buffer: engineInternals.currentBuffer };
+    engine.reset();
+    expect(engineInternals.currentBuffer).toBeNull();
+    expect(engineInternals.nextBuffer).toBeNull();
+
+    await engine.loadAndPlay(smallTrack);
+    engineInternals.nextBuffer = { trackId: smallTrack.id, buffer: engineInternals.currentBuffer };
+    engineInternals.invalidateCurrentLoadedSource(0);
+    expect(engineInternals.currentBuffer).toBeNull();
+    expect(engineInternals.nextBuffer).toBeNull();
+
+    await engine.loadAndPlay(smallTrack);
+    engineInternals.nextBuffer = { trackId: smallTrack.id, buffer: engineInternals.currentBuffer };
+    const largeTrack: Track = { ...track, id: tid("large-pcm"), durationMs: 300_000, sizeBytes: 4 };
+    await engine.loadAndPlay(largeTrack);
+    expect(engineInternals.currentBuffer).toBeNull();
+    expect(engineInternals.nextBuffer).toBeNull();
   });
 });

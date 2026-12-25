@@ -139,8 +139,20 @@ export class WebAudioEngine {
 
   private exceedsDecodedPcmBudget(track: Track): boolean {
     if (track.durationMs <= 0) return true;
-    const sampleRate = this.ctx?.sampleRate ?? track.sampleRateHz ?? 48_000;
-    return this.decodedPcmBytes(track.durationMs, sampleRate) > this.getDecodedPcmBudgetBytes();
+    const budget = this.getDecodedPcmBudgetBytes();
+    if (this.ctx !== null) {
+      return this.decodedPcmBytes(track.durationMs, this.ctx.sampleRate) > budget;
+    }
+    const trackRate =
+      track.sampleRateHz !== undefined && track.sampleRateHz > 0 ? track.sampleRateHz : 48_000;
+    if (this.decodedPcmBytes(track.durationMs, trackRate) > budget) return true;
+    const conservativeRate = Math.max(trackRate, 48_000);
+    if (this.decodedPcmBytes(track.durationMs, conservativeRate) <= budget) return false;
+    try {
+      return this.decodedPcmBytes(track.durationMs, this.ensureContext().sampleRate) > budget;
+    } catch {
+      return true;
+    }
   }
 
   private disposeMedia(
@@ -190,6 +202,7 @@ export class WebAudioEngine {
     this.disposeMedia(this.activeMedia);
     this.activeMedia = null;
     this.currentBuffer = null;
+    this.nextBuffer = null;
     this.currentTrack = track;
     this.errorMessage = null;
     this.offsetSec = positionMs / 1000;
@@ -509,6 +522,9 @@ export class WebAudioEngine {
       readonly objectUrl: string | null;
     } | null,
   ): Promise<void> {
+    this.stopLookahead();
+    this.stopCurrentSource();
+    this.currentBuffer = null;
     if (this.ctx !== null && this.ctx.state === "running") {
       void this.ctx.suspend().catch(() => undefined);
     }
@@ -723,6 +739,11 @@ export class WebAudioEngine {
       if (ctx.state === "suspended") {
         await ctx.resume();
       }
+      if (!armed && typeof Audio !== "undefined" && this.exceedsDecodedPcmBudget(track)) {
+        await this.startMediaFallback(track, startPositionMs, gen, null);
+        if (this.loadAbort === loadController) this.loadAbort = null;
+        return;
+      }
 
       let decoded: AudioBuffer;
       if (armed) {
@@ -907,7 +928,7 @@ export class WebAudioEngine {
       return;
     }
     const budget = this.getDecodedPcmBudgetBytes();
-    const estimatedSampleRate = this.ctx?.sampleRate ?? track.sampleRateHz ?? 48_000;
+    const estimatedSampleRate = this.ctx?.sampleRate ?? Math.max(track.sampleRateHz ?? 0, 48_000);
     const canEstimateDecode =
       track.durationMs > 0 && this.decodedPcmBytes(track.durationMs, estimatedSampleRate) <= budget;
     const controller = new AbortController();
@@ -1087,8 +1108,7 @@ export class WebAudioEngine {
     this.loadAbort?.abort();
     this.loadAbort = null;
     this.isLoading = false;
-    this.clearLookaheadTimers();
-    this.unschedule();
+    this.stopLookahead();
     this.stopCurrentSource();
     this.currentBuffer = null;
     if (this.activeMedia !== null) {

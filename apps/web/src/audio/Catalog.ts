@@ -242,6 +242,37 @@ function order(a: Track, b: Track) {
   );
 }
 
+function lowerBound(sorted: ReadonlyArray<Track>, target: Track): number {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (order(sorted[mid]!, target) < 0) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+function upperBound(sorted: ReadonlyArray<Track>, target: Track): number {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (order(sorted[mid]!, target) <= 0) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+function findTrackIndex(sorted: ReadonlyArray<Track>, target: Track): number {
+  let index = lowerBound(sorted, target);
+  while (index < sorted.length && order(sorted[index]!, target) === 0) {
+    if (sorted[index]!.id === target.id) return index;
+    index += 1;
+  }
+  return -1;
+}
+
 export class Catalog {
   private static readonly PERSIST_DEBOUNCE_MS = 250;
   private cursor = 0;
@@ -413,15 +444,75 @@ export class Catalog {
         }
         return;
       }
-      const tracks = new Map(this.tracks);
-      for (const id of removedIds) tracks.delete(id);
-      for (const track of upserted) tracks.set(track.id, track);
-      const sorted = [...tracks.values()].sort(order);
-      this.tracks = tracks;
-      this.sortedTracks = sorted;
-      this.snapshotDirty = true;
-      this.snapshotGeneration = createSnapshotGeneration();
-      this.publish(sorted, null);
+      const changedCount = upserted.length + removedIds.length;
+      if (changedCount <= 32) {
+        const sorted = this.sortedTracks.slice();
+        for (const id of removedIds) {
+          const existing = this.tracks.get(id);
+          if (existing === undefined) continue;
+          this.tracks.delete(id);
+          const index = findTrackIndex(sorted, existing);
+          if (index >= 0) sorted.splice(index, 1);
+        }
+        for (const track of upserted) {
+          const existing = this.tracks.get(track.id);
+          if (existing !== undefined) {
+            if (order(existing, track) === 0) {
+              const index = findTrackIndex(sorted, existing);
+              if (index >= 0) {
+                sorted[index] = track;
+                this.tracks.set(track.id, track);
+                continue;
+              }
+            }
+            const index = findTrackIndex(sorted, existing);
+            if (index >= 0) sorted.splice(index, 1);
+          }
+          this.tracks.set(track.id, track);
+          sorted.splice(upperBound(sorted, track), 0, track);
+        }
+        this.sortedTracks = sorted;
+        this.snapshotDirty = true;
+        this.snapshotGeneration = createSnapshotGeneration();
+        this.publish(sorted, null);
+      } else {
+        const removedSet = new Set(removedIds);
+        const upsertedSet = new Set(upserted.map((track) => track.id));
+        for (const id of removedIds) this.tracks.delete(id);
+        for (const track of upserted) this.tracks.set(track.id, track);
+        const retained = this.sortedTracks.filter(
+          (track) => !removedSet.has(track.id) && !upsertedSet.has(track.id),
+        );
+        const additions = [...upserted].sort(order);
+        const merged = new Array<Track>(retained.length + additions.length);
+        let retainedIndex = 0;
+        let additionIndex = 0;
+        let outputIndex = 0;
+        while (retainedIndex < retained.length && additionIndex < additions.length) {
+          if (order(retained[retainedIndex]!, additions[additionIndex]!) <= 0) {
+            merged[outputIndex] = retained[retainedIndex]!;
+            retainedIndex += 1;
+          } else {
+            merged[outputIndex] = additions[additionIndex]!;
+            additionIndex += 1;
+          }
+          outputIndex += 1;
+        }
+        while (retainedIndex < retained.length) {
+          merged[outputIndex] = retained[retainedIndex]!;
+          retainedIndex += 1;
+          outputIndex += 1;
+        }
+        while (additionIndex < additions.length) {
+          merged[outputIndex] = additions[additionIndex]!;
+          additionIndex += 1;
+          outputIndex += 1;
+        }
+        this.sortedTracks = merged;
+        this.snapshotDirty = true;
+        this.snapshotGeneration = createSnapshotGeneration();
+        this.publish(merged, null);
+      }
       this.schedulePersist();
     });
     this.pending = job.catch(() => undefined);

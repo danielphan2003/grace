@@ -43,13 +43,16 @@ import {
   type AlbumSummary,
   albumDetailParams,
   chunkPairs,
+  collectChangedTrackRowIds,
   filterAndSortTracks,
   filterMemoriesByEnvironment,
   formatSongCount,
   getFilterableEnvironments,
   groupAlbums,
+  sameTrackRowFlags,
   totalDurationMs,
   trackRowFlags,
+  type TrackRowFlagInputs,
 } from "./libraryList.logic.ts";
 import { TrackRow } from "./TrackRow.tsx";
 
@@ -135,6 +138,35 @@ type LibraryListTypes = {
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const EMPTY_TRACKS: ReadonlyArray<Track> = [];
+
+interface LibraryRowIndex {
+  readonly rows: Array<ListItem<LibraryListTypes>>;
+  readonly trackRowIndex: Map<string, number>;
+  readonly memoryRowIndices: Array<number>;
+  readonly suggestionRowIndex: number | null;
+  readonly spacerRowIndex: number | null;
+}
+
+function indexLibraryRows(items: ReadonlyArray<ListItem<LibraryListTypes>>): LibraryRowIndex {
+  const rows = [...items];
+  const trackRowIndex = new Map<string, number>();
+  const memoryRowIndices: Array<number> = [];
+  let suggestionRowIndex: number | null = null;
+  let spacerRowIndex: number | null = null;
+  for (let i = 0; i < rows.length; i += 1) {
+    const item = rows[i]!;
+    if (item.type === "track") {
+      trackRowIndex.set(item.data.track.id, i);
+    } else if (item.type === "memory") {
+      memoryRowIndices.push(i);
+    } else if (item.type === "suggestions") {
+      suggestionRowIndex = i;
+    } else if (item.type === "spacer") {
+      spacerRowIndex = i;
+    }
+  }
+  return { rows, trackRowIndex, memoryRowIndices, suggestionRowIndex, spacerRowIndex };
+}
 
 function QueueCard(props: {
   readonly title: string;
@@ -397,6 +429,8 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     store,
   ]);
 
+  const suggestedCardKey = suggestedCard?.key ?? null;
+  const hasSuggestedCard = suggestedCard !== null;
   const bottomSpacerHeight = state.hasCurrentTrack
     ? MINI_PLAYER_HEIGHT + Math.max(insets.bottom, 16) + 28
     : Math.max(insets.bottom, 16) + 20;
@@ -562,19 +596,23 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     visibleAlbums,
     visibleMemories,
     visibleTracks,
-    suggestedCard,
-    activeTrackId,
-    state.isPlaying,
-    state.favoriteIds,
-    state.pinnedTrackIds,
-    state.pinningTrackIds,
-    state.unavailableTrackIds,
+    suggestedCardKey,
+    hasSuggestedCard,
     state.connected,
     state.localTrackCount,
     state.canAcquisition,
-    bottomSpacerHeight,
     themeKey,
   ]);
+
+  const rowsRef = useRef<LibraryRowIndex>({
+    rows: [],
+    trackRowIndex: new Map(),
+    memoryRowIndices: [],
+    suggestionRowIndex: null,
+    spacerRowIndex: null,
+  });
+  const lastBaseItemsRef = useRef<ReadonlyArray<ListItem<LibraryListTypes>> | null>(null);
+  const lastFlagsRef = useRef<TrackRowFlagInputs | null>(null);
 
   const [dataSource] = useState(() => {
     const ds = new ListDataSource<LibraryListTypes>({
@@ -625,13 +663,133 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       },
     });
     ds.replaceData(listItems, false);
+    rowsRef.current = indexLibraryRows(listItems);
+    lastBaseItemsRef.current = listItems;
     return ds;
   });
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronously updates virtualized Library ListDataSource before native paint to avoid tab-switch flicker
   useLayoutEffect(() => {
-    dataSource.replaceData(listItems, false);
-  }, [dataSource, listItems]);
+    const nextFlags: TrackRowFlagInputs = {
+      activeTrackId,
+      isPlaying: state.isPlaying,
+      favoriteIds: state.favoriteIds,
+      pinnedTrackIds: state.pinnedTrackIds,
+      pinningTrackIds: state.pinningTrackIds,
+      unavailableTrackIds: state.unavailableTrackIds,
+    };
+    if (lastBaseItemsRef.current !== listItems) {
+      dataSource.replaceData(listItems, false);
+      rowsRef.current = indexLibraryRows(listItems);
+      lastBaseItemsRef.current = listItems;
+      lastFlagsRef.current = nextFlags;
+      return;
+    }
+
+    const currentRows = rowsRef.current;
+    const previousFlags = lastFlagsRef.current;
+    if (previousFlags !== null) {
+      const changedTrackIds = collectChangedTrackRowIds(previousFlags, nextFlags);
+      for (const trackId of changedTrackIds) {
+        const index = currentRows.trackRowIndex.get(trackId);
+        if (index === undefined) continue;
+        const previousItem = currentRows.rows[index];
+        if (previousItem === undefined || previousItem.type !== "track") continue;
+        const nextRowFlags = trackRowFlags(nextFlags, previousItem.data.track.id);
+        if (sameTrackRowFlags(previousItem.data, nextRowFlags)) continue;
+        const nextItem: ListItem<LibraryListTypes> = {
+          ...previousItem,
+          data: { ...previousItem.data, ...nextRowFlags },
+        };
+        dataSource.updateItem(index, nextItem);
+        currentRows.rows[index] = nextItem;
+      }
+      const memoryFlagsChanged =
+        previousFlags.activeTrackId !== nextFlags.activeTrackId ||
+        previousFlags.isPlaying !== nextFlags.isPlaying ||
+        previousFlags.favoriteIds !== nextFlags.favoriteIds;
+      if (memoryFlagsChanged) {
+        for (const index of currentRows.memoryRowIndices) {
+          const previousItem = currentRows.rows[index];
+          if (previousItem === undefined || previousItem.type !== "memory") continue;
+          const linkedTrack = previousItem.data.linkedTrack;
+          const isActive = linkedTrack !== null && linkedTrack.id === nextFlags.activeTrackId;
+          const isPlaying = isActive && nextFlags.isPlaying;
+          const isFavorite = linkedTrack !== null && nextFlags.favoriteIds.has(linkedTrack.id);
+          if (
+            previousItem.data.isActive === isActive &&
+            previousItem.data.isPlaying === isPlaying &&
+            previousItem.data.isFavorite === isFavorite
+          ) {
+            continue;
+          }
+          const nextItem: ListItem<LibraryListTypes> = {
+            ...previousItem,
+            data: { ...previousItem.data, isActive, isPlaying, isFavorite },
+          };
+          dataSource.updateItem(index, nextItem);
+          currentRows.rows[index] = nextItem;
+        }
+      }
+    }
+
+    const suggestionIndex = currentRows.suggestionRowIndex;
+    if (suggestionIndex !== null && suggestedCard !== null) {
+      const previousItem = currentRows.rows[suggestionIndex];
+      if (previousItem !== undefined && previousItem.type === "suggestions") {
+        const data = previousItem.data;
+        if (
+          data.title !== suggestedCard.title ||
+          data.subtitle !== suggestedCard.subtitle ||
+          data.first !== suggestedCard.first ||
+          data.second !== suggestedCard.second ||
+          data.themeKey !== themeKey
+        ) {
+          const nextItem: ListItem<LibraryListTypes> = {
+            ...previousItem,
+            data: {
+              title: suggestedCard.title,
+              subtitle: suggestedCard.subtitle,
+              first: suggestedCard.first,
+              second: suggestedCard.second,
+              themeKey,
+            },
+          };
+          dataSource.updateItem(suggestionIndex, nextItem);
+          currentRows.rows[suggestionIndex] = nextItem;
+        }
+      }
+    }
+    const spacerIndex = currentRows.spacerRowIndex;
+    if (spacerIndex !== null) {
+      const previousItem = currentRows.rows[spacerIndex];
+      if (
+        previousItem !== undefined &&
+        previousItem.type === "spacer" &&
+        previousItem.data.height !== bottomSpacerHeight
+      ) {
+        const nextItem: ListItem<LibraryListTypes> = {
+          ...previousItem,
+          data: { height: bottomSpacerHeight },
+        };
+        dataSource.updateItem(spacerIndex, nextItem);
+        currentRows.rows[spacerIndex] = nextItem;
+      }
+    }
+    lastFlagsRef.current = nextFlags;
+  }, [
+    dataSource,
+    listItems,
+    activeTrackId,
+    state.isPlaying,
+    state.favoriteIds,
+    state.pinnedTrackIds,
+    state.pinningTrackIds,
+    state.unavailableTrackIds,
+    suggestedCard,
+    bottomSpacerHeight,
+    themeKey,
+  ]);
 
   const visibleTracksRef = useRef(visibleTracks);
   visibleTracksRef.current = visibleTracks;

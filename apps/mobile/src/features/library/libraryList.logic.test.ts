@@ -9,12 +9,16 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   buildTrackMenuActions,
   chunkPairs,
+  collectChangedTrackRowIds,
   filterAlbumTracks,
   filterAndSortTracks,
   filterMemories,
   filterMemoriesByEnvironment,
   getFilterableEnvironments,
   groupAlbums,
+  sameTrackRowFlags,
+  trackRowFlags,
+  tracksByIdFor,
 } from "./libraryList.logic.ts";
 
 function makeTrack(overrides: Omit<Partial<Track>, "id"> & { readonly id: string }): Track {
@@ -334,5 +338,115 @@ describe("libraryList.logic", () => {
     expect(groupAlbums(tracks, "gamma", "Title", searchIndex).map((a) => a.album)).toEqual([
       "Second",
     ]);
+  });
+
+  it("caches tracksById per tracks reference and invalidates on a new array", () => {
+    const first = tracksByIdFor(tracks);
+    expect(tracksByIdFor(tracks)).toBe(first);
+    expect(first.get("t2" as TrackId)?.title).toBe("Alpha");
+
+    const replacement = [...tracks];
+    const second = tracksByIdFor(replacement);
+    expect(second).not.toBe(first);
+    expect(second.get("t2" as TrackId)).toBe(tracks[1]);
+  });
+
+  it("caches album grouping per tracks reference and preserves query counts and seeds", () => {
+    const albumTracks = [
+      makeTrack({
+        id: "a1",
+        title: "Night Drive",
+        artist: "Artist A",
+        album: "Same Album",
+        updatedAtMs: 100,
+      }),
+      makeTrack({
+        id: "a2",
+        title: "Morning Drive",
+        artist: "Artist A",
+        album: "Same Album",
+        updatedAtMs: 300,
+      }),
+      makeTrack({
+        id: "a3",
+        title: "Other Song",
+        artist: "Artist B",
+        album: "Second Album",
+        updatedAtMs: 200,
+      }),
+      makeTrack({
+        id: "a4",
+        title: "Lonely",
+        artist: "",
+        album: "",
+        updatedAtMs: 400,
+      }),
+    ];
+    const searchIndex = new Map<TrackId, string>(
+      albumTracks.map((track) => [
+        track.id,
+        `${track.title} ${track.artist} ${track.album}`.toLowerCase(),
+      ]),
+    );
+
+    const base = groupAlbums(albumTracks, "", "Title");
+    expect(groupAlbums(albumTracks, "", "Title")).toBe(base);
+    expect(base.map((album) => [album.album, album.trackCount])).toEqual([
+      ["Same Album", 2],
+      ["Second Album", 1],
+      ["Singles", 1],
+    ]);
+
+    const byTitle = groupAlbums(albumTracks, "drive", "Newest", searchIndex);
+    expect(byTitle.map((album) => [album.album, album.trackCount, album.seed.id])).toEqual([
+      ["Same Album", 2, "a2"],
+    ]);
+
+    const byArtist = groupAlbums(albumTracks, "artist b", "Title");
+    expect(byArtist.map((album) => [album.album, album.trackCount, album.seed.id])).toEqual([
+      ["Second Album", 1, "a3"],
+    ]);
+
+    const defaultAlbum = groupAlbums(albumTracks, "singles", "Title", searchIndex);
+    expect(defaultAlbum.map((album) => [album.album, album.artist])).toEqual([
+      ["Singles", "Unknown artist"],
+    ]);
+
+    const replacement = [...albumTracks];
+    expect(groupAlbums(replacement, "", "Title")).not.toBe(base);
+  });
+
+  it("collects only changed track row ids for incremental list updates", () => {
+    const favoriteIds = new Set<TrackId>(["t1" as TrackId]);
+    const pinnedTrackIds = new Set<TrackId>();
+    const pinningTrackIds = new Set<TrackId>();
+    const unavailableTrackIds = new Set<TrackId>();
+    const previous = {
+      activeTrackId: "t1",
+      isPlaying: false,
+      favoriteIds,
+      pinnedTrackIds,
+      pinningTrackIds,
+      unavailableTrackIds,
+    };
+    expect(collectChangedTrackRowIds(previous, previous)).toEqual([]);
+
+    const next = {
+      activeTrackId: "t2",
+      isPlaying: true,
+      favoriteIds: new Set<TrackId>(["t1" as TrackId, "t3" as TrackId]),
+      pinnedTrackIds: new Set<TrackId>(["t2" as TrackId]),
+      pinningTrackIds,
+      unavailableTrackIds,
+    };
+    expect(new Set(collectChangedTrackRowIds(previous, next))).toEqual(
+      new Set<TrackId>(["t1" as TrackId, "t2" as TrackId, "t3" as TrackId]),
+    );
+
+    const flagsA = trackRowFlags(previous, "t1" as TrackId);
+    const flagsB = trackRowFlags(previous, "t1" as TrackId);
+    expect(sameTrackRowFlags(flagsA, flagsB)).toBe(true);
+    const flagsC = trackRowFlags(next, "t1" as TrackId);
+    expect(sameTrackRowFlags(flagsA, flagsC)).toBe(false);
   });
 });

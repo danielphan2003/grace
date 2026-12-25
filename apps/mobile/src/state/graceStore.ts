@@ -19,6 +19,7 @@ import {
 import type { AudioCodec, Track, TrackId } from "@grace/contracts";
 import type { ClockSubscriberDemand } from "@grace/domain";
 import type { ImageLoader } from "nitro-ui-renderer/hybrids";
+import { tracksByIdFor } from "../features/library/libraryList.logic.ts";
 import { parseGracePairingUri } from "../features/pairing/pairing.logic.ts";
 import { platformFetch } from "../platform/globals.ts";
 import {
@@ -433,17 +434,25 @@ export function useOfflineReconcileProgress(): OfflineReconcileProgress {
   );
 }
 
+const remoteTracksCache = new WeakMap<ReadonlyArray<Track>, ReadonlyArray<Track>>();
+
+function remoteTracksFor(store: GraceClientStore, snap: GraceClientSnapshot): ReadonlyArray<Track> {
+  if (snap.localTrackCount === 0) return snap.tracks;
+  const cached = remoteTracksCache.get(snap.tracks);
+  if (cached !== undefined) return cached;
+  const remoteTracks = snap.tracks.filter(
+    (track) => store.getTrackOrigin(track.id).environmentId !== LOCAL_ENVIRONMENT_ID,
+  );
+  remoteTracksCache.set(snap.tracks, remoteTracks);
+  return remoteTracks;
+}
+
 function computeRemoteDesiredOfflineIds(
   store: GraceClientStore,
   snap: GraceClientSnapshot,
   policy: OfflinePolicyId,
 ): ReadonlyArray<TrackId> {
-  const remoteTracks =
-    snap.localTrackCount === 0
-      ? snap.tracks
-      : snap.tracks.filter(
-          (t) => store.getTrackOrigin(t.id).environmentId !== LOCAL_ENVIRONMENT_ID,
-        );
+  const remoteTracks = remoteTracksFor(store, snap);
   return computeDesiredOfflineTrackIds(policy, remoteTracks, snap.favoriteIds, snap.recentTrackIds);
 }
 
@@ -485,7 +494,7 @@ export async function reconcileOfflinePolicy(
       const snap = store.getSnapshot();
       if (!snap.connected) return;
 
-      const byId = new Map<TrackId, Track>(snap.tracks.map((t) => [t.id, t]));
+      const byId = tracksByIdFor(snap.tracks);
       const desiredIds = computeRemoteDesiredOfflineIds(store, snap, policy);
       const managed = readPolicyManagedPins();
       const plan = planOfflinePolicyReconcile({

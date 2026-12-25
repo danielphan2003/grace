@@ -55,6 +55,43 @@ internal object GraceArtworkRenderer {
     Edition(Style.TIDE, 0x181f35, 0xd53928, 0xefe1bd, waves = intArrayOf(0x643639, 0x241b35)),
   )
 
+  private val harborShorePath by lazy {
+    PathParser.createPathFromPathData(
+      "M0 416q56 12 123 57l114 11L0 494ZM720 411l-72 29-59 36-68 10 199 6Z",
+    )
+  }
+  private val harborLighthousePath by lazy {
+    PathParser.createPathFromPathData(
+      "M252 545h110l-15 13h-82ZM280 527h53v17h-53ZM286 517h27v11h-27ZM300 488h3v35h-3Z",
+    )
+  }
+  private val harborCloudPath by lazy {
+    PathParser.createPathFromPathData(
+      "M137 244Q196 217 247 249Q284 200 363 208Q299 217 249 272Q211 233 137 244ZM332 164Q351 157 367 167Q382 152 399 155Q383 158 367 175Q353 163 332 164Z",
+    )
+  }
+  private val palmHillPath by lazy {
+    PathParser.createPathFromPathData("M-95 378Q386 380 700 727Q225 771 -95 616Z")
+  }
+  private val tideWavePath by lazy {
+    PathParser.createPathFromPathData("M-702 100Q-282 -278 0 -20T700 -10L700 810H-702Z")
+  }
+  private val brandTopPath by lazy {
+    PathParser.createPathFromPathData(
+      "M25.4,45 A30,30 0,0 1,79.2,37.7 C67.9,37.8 58.1,42.2 51,50.5 C43.4,45.3 34.6,43.6 25.4,45 Z",
+    )
+  }
+  private val brandMiddlePath by lazy {
+    PathParser.createPathFromPathData(
+      "M24.3,49.8 C36.3,51.1 45.2,57 51.7,64 C60.5,51.6 69.3,44.9 81.7,42.5 A30,30 0,0 1,83,61.7 C72.6,67.9 63.4,70 52.5,66.4 C41.2,62.6 33.1,60.6 25.4,63.1 A30,30 0,0 1,24.3,49.8 Z",
+    )
+  }
+  private val brandBottomPath by lazy {
+    PathParser.createPathFromPathData(
+      "M27.4,67.9 C36.5,65.5 43.1,68.6 52.5,71.4 C61.5,74.2 70.7,74.6 80.2,68.6 A30,30 0,0 1,27.4,67.9 Z",
+    )
+  }
+
   private fun coverSeed(album: String, artist: String, title: String): Int {
     var seed = 2166136261L.toInt()
     for (c in "$album\u0000$artist\u0000${if (album.isEmpty()) title else ""}") {
@@ -121,8 +158,8 @@ internal object GraceArtworkRenderer {
       return paint
     }
 
-    private fun fill(rgb: Int, d: String) =
-      canvas.drawPath(PathParser.createPathFromPathData(d), color(rgb))
+    private fun fill(rgb: Int, path: Path) =
+      canvas.drawPath(path, color(rgb))
 
     private fun gradient(top: Float, bottom: Float, colors: IntArray) {
       val opaque = IntArray(colors.size) { colors[it] or 0xff000000.toInt() }
@@ -189,8 +226,8 @@ internal object GraceArtworkRenderer {
       drawPath(bright, color(0xffd6cd, 77))
       drawPath(shadow, color(0x142354, 82))
       drawPath(reflection, color(0xffe3ae, 204))
-      fill(0x0e1938, "M0 416q56 12 123 57l114 11L0 494ZM720 411l-72 29-59 36-68 10 199 6Z")
-      fill(0x111934, "M252 545h110l-15 13h-82ZM280 527h53v17h-53ZM286 517h27v11h-27ZM300 488h3v35h-3Z")
+      fill(0x0e1938, harborShorePath)
+      fill(0x111934, harborLighthousePath)
       val lamps = Path().apply {
         bar(302, 491, 3, 3)
         for (a in 284 until 332 step 10) bar(a, 532, 6, 5)
@@ -215,7 +252,7 @@ internal object GraceArtworkRenderer {
         }
       }
       drawPath(pines, color(0x080f28))
-      fill(0xfff6da, "M137 244Q196 217 247 249Q284 200 363 208Q299 217 249 272Q211 233 137 244ZM332 164Q351 157 367 167Q382 152 399 155Q383 158 367 175Q353 163 332 164Z")
+      fill(0xfff6da, harborCloudPath)
     }
 
     private fun palm() {
@@ -223,7 +260,7 @@ internal object GraceArtworkRenderer {
         val top = (y + 12 + i * 17).toFloat()
         canvas.drawRect(0f, top, 720f, top + 1 + i * 3 / 2, color(palette.paper))
       }
-      fill(0x102939, "M-95 378Q386 380 700 727Q225 771 -95 616Z")
+      fill(0x102939, palmHillPath)
       repeat(26) { i ->
         val h = 330 + roll(490)
         val w = (42 + roll(78)).toFloat()
@@ -243,7 +280,7 @@ internal object GraceArtworkRenderer {
 
     private fun tide() {
       val tilt = roll(20) - 32
-      val wave = PathParser.createPathFromPathData("M-702 100Q-282 -278 0 -20T700 -10L700 810H-702Z")
+      val wave = tideWavePath
       repeat(14) { i ->
         canvas.withSave {
           translate((354 + i * 2).toFloat(), (y + 32 + i * 23).toFloat())
@@ -322,13 +359,51 @@ internal object GraceArtworkRenderer {
     return bitmap
   }
 
+  private data class CoverCacheKey(
+    val album: String,
+    val artist: String,
+    val title: String,
+    val sizePx: Int,
+  )
+
+  private const val COVER_CACHE_MAX_BYTES = 4 * 1024 * 1024
+  private const val COVER_CACHE_MAX_ENTRIES = 64
+  private val coverCacheLock = Any()
+  private var coverCacheBytes = 0L
+  private val coverCache = object : LinkedHashMap<CoverCacheKey, ByteArray>(32, 0.75f, true) {}
+
+  private fun putCachedGeneratedCover(key: CoverCacheKey, bytes: ByteArray) {
+    if (bytes.size > COVER_CACHE_MAX_BYTES) return
+    synchronized(coverCacheLock) {
+      coverCache[key]?.let { coverCacheBytes -= it.size.toLong() }
+      coverCache[key] = bytes
+      coverCacheBytes += bytes.size.toLong()
+      val iterator = coverCache.entries.iterator()
+      while (
+        (coverCache.size > COVER_CACHE_MAX_ENTRIES || coverCacheBytes > COVER_CACHE_MAX_BYTES) &&
+          iterator.hasNext()
+      ) {
+        val entry = iterator.next()
+        iterator.remove()
+        coverCacheBytes -= entry.value.size.toLong()
+      }
+    }
+  }
+
   fun renderGeneratedCoverWebp(album: String, artist: String, title: String, sizePx: Int): ByteArray {
-    val bmp = renderGeneratedCoverBitmap(album, artist, title, sizePx)
-    return try {
+    val dim = sizePx.coerceIn(32, 1024)
+    val key = CoverCacheKey(album, artist, title, dim)
+    synchronized(coverCacheLock) {
+      coverCache[key]?.let { return it }
+    }
+    val bmp = renderGeneratedCoverBitmap(album, artist, title, dim)
+    val bytes = try {
       encodeWebp(bmp, 88)
     } finally {
       bmp.recycle()
     }
+    putCachedGeneratedCover(key, bytes)
+    return bytes
   }
 
   // Exact vector paths from res/drawable/ic_launcher_foreground.xml scaled 1.32x inside 72dp indigo badge.
@@ -344,26 +419,11 @@ internal object GraceArtworkRenderer {
       scale(scaleFactor, scaleFactor)
 
       paint.color = 0xFFFFE5AC.toInt()
-      drawPath(
-        PathParser.createPathFromPathData(
-          "M25.4,45 A30,30 0,0 1,79.2,37.7 C67.9,37.8 58.1,42.2 51,50.5 C43.4,45.3 34.6,43.6 25.4,45 Z",
-        ),
-        paint,
-      )
+      drawPath(brandTopPath, paint)
       paint.color = 0xFFFFAD88.toInt()
-      drawPath(
-        PathParser.createPathFromPathData(
-          "M24.3,49.8 C36.3,51.1 45.2,57 51.7,64 C60.5,51.6 69.3,44.9 81.7,42.5 A30,30 0,0 1,83,61.7 C72.6,67.9 63.4,70 52.5,66.4 C41.2,62.6 33.1,60.6 25.4,63.1 A30,30 0,0 1,24.3,49.8 Z",
-        ),
-        paint,
-      )
+      drawPath(brandMiddlePath, paint)
       paint.color = 0xFFA3B8FF.toInt()
-      drawPath(
-        PathParser.createPathFromPathData(
-          "M27.4,67.9 C36.5,65.5 43.1,68.6 52.5,71.4 C61.5,74.2 70.7,74.6 80.2,68.6 A30,30 0,0 1,27.4,67.9 Z",
-        ),
-        paint,
-      )
+      drawPath(brandBottomPath, paint)
     }
     return try {
       encodePng(bmp)

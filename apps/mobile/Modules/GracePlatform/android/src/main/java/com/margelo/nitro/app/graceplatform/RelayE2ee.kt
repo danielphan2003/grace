@@ -32,6 +32,19 @@ import okio.buffer
 import org.json.JSONArray
 import org.json.JSONObject
 
+private val LOWER_HEX_DIGITS = "0123456789abcdef".toCharArray()
+
+internal fun bytesToLowerHex(bytes: ByteArray, maxBytes: Int = bytes.size): String {
+  val count = minOf(maxBytes, bytes.size)
+  val out = CharArray(count * 2)
+  for (i in 0 until count) {
+    val value = bytes[i].toInt() and 0xff
+    out[i * 2] = LOWER_HEX_DIGITS[value ushr 4]
+    out[i * 2 + 1] = LOWER_HEX_DIGITS[value and 0x0f]
+  }
+  return String(out)
+}
+
 object RelayE2eeRegistry {
   const val VIRTUAL_HOST = "grace-relay.local"
   const val FRAME_VERSION_V2: Byte = 0x02
@@ -44,6 +57,8 @@ object RelayE2eeRegistry {
   private const val ENVIRONMENTS_KEY = "grace.environments.v1"
 
   private val random = SecureRandom()
+  private val encryptCipher = ThreadLocal.withInitial { Cipher.getInstance("AES/GCM/NoPadding") }
+  private val decryptCipher = ThreadLocal.withInitial { Cipher.getInstance("AES/GCM/NoPadding") }
 
   data class DerivedRelayConfig(
     val nodeId: String,
@@ -84,7 +99,7 @@ object RelayE2eeRegistry {
 
     val encKey = hmacSha256(rootKey, "grace-e2ee-enc-v1".toByteArray(Charsets.UTF_8))
     val clientProofBytes = hmacSha256(rootKey, "grace-relay-client-auth-v1".toByteArray(Charsets.UTF_8))
-    val clientAuthProof = clientProofBytes.joinToString("") { "%02x".format(it) }
+    val clientAuthProof = bytesToLowerHex(clientProofBytes)
     return DerivedRelayConfig(
       nodeId = nodeId,
       relayUrl = relayUrl,
@@ -139,7 +154,7 @@ object RelayE2eeRegistry {
   fun encryptFrame(encKey: ByteArray, plaintext: ByteArray, context: String): ByteArray {
     val nonce = ByteArray(NONCE_BYTES)
     random.nextBytes(nonce)
-    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    val cipher = encryptCipher.get()
     cipher.init(
       Cipher.ENCRYPT_MODE,
       SecretKeySpec(encKey, "AES"),
@@ -155,16 +170,24 @@ object RelayE2eeRegistry {
   }
 
   @Throws(IOException::class)
-  fun decryptFrame(encKey: ByteArray, frame: ByteArray, context: String): ByteArray {
+  fun decryptFrame(encKey: ByteArray, frame: ByteArray, context: String): ByteArray =
+    decryptFrameWithCipher(decryptCipher.get(), SecretKeySpec(encKey, "AES"), frame, context)
+
+  @Throws(IOException::class)
+  internal fun decryptFrameWithCipher(
+    cipher: Cipher,
+    key: SecretKeySpec,
+    frame: ByteArray,
+    context: String,
+  ): ByteArray {
     if (frame.size < FRAME_MIN_BYTES) {
       throw IOException("Relay decryption failed")
     }
     return try {
       if (frame[0] != FRAME_VERSION_V2) throw IOException("Relay decryption failed")
-      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
       cipher.init(
         Cipher.DECRYPT_MODE,
-        SecretKeySpec(encKey, "AES"),
+        key,
         GCMParameterSpec(TAG_BYTES * 8, frame, 1, NONCE_BYTES),
       )
       cipher.updateAAD((AAD_PREFIX_V2 + context).toByteArray(Charsets.UTF_8))
@@ -327,8 +350,10 @@ class RelayE2eeInterceptor(
   private class RelayDecryptingSource(
     private val relayRes: Response,
     private val upstream: BufferedSource,
-    private val encKey: ByteArray,
+    encKey: ByteArray,
   ) : Source {
+    private val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    private val keySpec = SecretKeySpec(encKey, "AES")
     private val plainBuffer = Buffer()
     private var seq = 0L
     private var eofSeen = false
@@ -346,7 +371,7 @@ class RelayE2eeInterceptor(
         } catch (e: IOException) {
           throw IOException("Relay stream truncated before EOF", e)
         }
-        val plain = RelayE2eeRegistry.decryptFrame(encKey, frame, "res-chunk:$seq")
+        val plain = RelayE2eeRegistry.decryptFrameWithCipher(cipher, keySpec, frame, "res-chunk:$seq")
         seq += 1L
         if (plain.isEmpty()) {
           eofSeen = true

@@ -8,6 +8,7 @@ import type {
 import { GraceAudio, type GraceAudioState, type GraceAudioTrack } from "app-graceaudio";
 import { GracePlatform } from "app-graceplatform";
 import { WebSocket as NitroWebSocket } from "nitro-networking";
+import { createNativeOfflineHost as createPinnedNativeOfflineHost } from "./offlineHost.ts";
 
 let platformInstance: GracePlatform | null = null;
 let audioInstance: GraceAudio | null = null;
@@ -36,27 +37,7 @@ export function createNativeStorageHost(): GraceStorageHost {
 }
 
 export function createNativeOfflineHost(): GraceOfflineHost {
-  const p = gracePlatform();
-  return {
-    isTrackPinned: (trackId) => p.getLocalAudioUri(trackId) !== undefined,
-    getLocalAudioUri: (trackId) => p.getLocalAudioUri(trackId) ?? null,
-    getLocalCoverUri: (trackId) => p.getLocalCoverUri(trackId) ?? null,
-    pinCover: async (trackId, url, authHeader) => {
-      await p.pinCover(trackId, url, authHeader);
-    },
-    getLocalLyrics: (trackId) => p.getLocalLyrics(trackId) ?? null,
-    saveLocalLyrics: (trackId, json) => p.saveLocalLyrics(trackId, json),
-    pinTrack: async (track) => {
-      await p.pinTrack(track.id, track.streamUrl, track.authHeader ?? "");
-    },
-    unpinTrack: async (trackId) => {
-      await p.unpinTrack(trackId);
-    },
-    clearAllPins: async () => {
-      await p.clearOfflineFiles();
-    },
-    listPinnedTrackIds: () => p.listPinnedTrackIds(),
-  };
+  return createPinnedNativeOfflineHost(gracePlatform());
 }
 
 export function createNitroWebSocket(url: string) {

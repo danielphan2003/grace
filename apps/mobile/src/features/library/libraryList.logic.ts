@@ -64,6 +64,60 @@ export function trackRowFlags(
   };
 }
 
+export interface TrackRowFlagInputs {
+  readonly activeTrackId: string | null;
+  readonly isPlaying: boolean;
+  readonly favoriteIds: ReadonlySet<TrackId>;
+  readonly pinnedTrackIds: ReadonlySet<TrackId>;
+  readonly pinningTrackIds: ReadonlySet<TrackId>;
+  readonly unavailableTrackIds: ReadonlySet<TrackId>;
+}
+
+export function sameTrackRowFlags(a: TrackRowFlags, b: TrackRowFlags): boolean {
+  return (
+    a.isActive === b.isActive &&
+    a.isPlaying === b.isPlaying &&
+    a.isFavorite === b.isFavorite &&
+    a.isPinned === b.isPinned &&
+    a.isPinning === b.isPinning &&
+    a.isUnavailable === b.isUnavailable
+  );
+}
+
+function addSetDifference(
+  previous: ReadonlySet<TrackId>,
+  next: ReadonlySet<TrackId>,
+  changed: Set<TrackId>,
+): void {
+  if (previous === next) return;
+  for (const id of next) {
+    if (!previous.has(id)) changed.add(id);
+  }
+  for (const id of previous) {
+    if (!next.has(id)) changed.add(id);
+  }
+}
+
+export function collectChangedTrackRowIds(
+  previous: TrackRowFlagInputs,
+  next: TrackRowFlagInputs,
+): ReadonlyArray<TrackId> {
+  const changed = new Set<TrackId>();
+  if (previous.activeTrackId !== next.activeTrackId) {
+    if (previous.activeTrackId !== null) changed.add(previous.activeTrackId as TrackId);
+    if (next.activeTrackId !== null) changed.add(next.activeTrackId as TrackId);
+  }
+  if (previous.isPlaying !== next.isPlaying) {
+    const active = next.activeTrackId ?? previous.activeTrackId;
+    if (active !== null) changed.add(active as TrackId);
+  }
+  addSetDifference(previous.favoriteIds, next.favoriteIds, changed);
+  addSetDifference(previous.pinnedTrackIds, next.pinnedTrackIds, changed);
+  addSetDifference(previous.pinningTrackIds, next.pinningTrackIds, changed);
+  addSetDifference(previous.unavailableTrackIds, next.unavailableTrackIds, changed);
+  return [...changed];
+}
+
 export function totalDurationMs(tracks: ReadonlyArray<Track>): number {
   return tracks.reduce((sum, track) => sum + Math.max(0, track.durationMs), 0);
 }
@@ -184,6 +238,165 @@ export function filterMemoriesByEnvironment(
   return filterMemories(scoped, query);
 }
 
+const tracksByIdCache = new WeakMap<ReadonlyArray<Track>, ReadonlyMap<TrackId, Track>>();
+
+export function tracksByIdFor(tracks: ReadonlyArray<Track>): ReadonlyMap<TrackId, Track> {
+  const cached = tracksByIdCache.get(tracks);
+  if (cached !== undefined) return cached;
+  const byId = new Map<TrackId, Track>();
+  for (let i = 0; i < tracks.length; i += 1) {
+    const track = tracks[i]!;
+    byId.set(track.id, track);
+  }
+  tracksByIdCache.set(tracks, byId);
+  return byId;
+}
+
+interface CachedAlbumGroup {
+  readonly key: string;
+  readonly album: string;
+  readonly artist: string;
+  readonly foldedAlbum: string;
+  readonly foldedArtist: string;
+  readonly allSeed: Track;
+  readonly tracks: Array<Track>;
+  foldedTitles?: Array<string>;
+  foldedTitleHaystack?: string;
+}
+
+interface IndexedAlbumGroupHaystack {
+  readonly perTrack: Array<string>;
+  readonly haystack: string;
+}
+
+interface AlbumGroupingCache {
+  readonly groups: ReadonlyArray<CachedAlbumGroup>;
+  readonly albumsBySort: Map<LibrarySort, ReadonlyArray<AlbumSummary>>;
+  readonly indexedHaystacks: WeakMap<
+    ReadonlyMap<TrackId, string>,
+    ReadonlyArray<IndexedAlbumGroupHaystack>
+  >;
+}
+
+const albumGroupingCache = new WeakMap<ReadonlyArray<Track>, AlbumGroupingCache>();
+
+function buildAlbumGrouping(tracks: ReadonlyArray<Track>): AlbumGroupingCache {
+  const byKey = new Map<
+    string,
+    {
+      album: string;
+      artist: string;
+      foldedAlbum: string;
+      foldedArtist: string;
+      allSeed: Track;
+      tracks: Array<Track>;
+    }
+  >();
+  for (const track of tracks) {
+    const rawAlbum = track.album.trim();
+    const rawArtist = track.artist.trim();
+    const albumName = rawAlbum || DEFAULT_ALBUM_NAME;
+    const artistName = rawArtist || DEFAULT_ARTIST_NAME;
+    const key = albumArtistKey(albumName, artistName);
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.tracks.push(track);
+      if (track.updatedAtMs > existing.allSeed.updatedAtMs) {
+        existing.allSeed = track;
+      }
+    } else {
+      byKey.set(key, {
+        album: albumName,
+        artist: artistName,
+        foldedAlbum: foldSearchText(albumName),
+        foldedArtist: foldSearchText(artistName),
+        allSeed: track,
+        tracks: [track],
+      });
+    }
+  }
+  const groups: Array<CachedAlbumGroup> = [...byKey.entries()].map(([key, value]) => ({
+    key,
+    album: value.album,
+    artist: value.artist,
+    foldedAlbum: value.foldedAlbum,
+    foldedArtist: value.foldedArtist,
+    allSeed: value.allSeed,
+    tracks: value.tracks,
+  }));
+  return { groups, albumsBySort: new Map(), indexedHaystacks: new WeakMap() };
+}
+
+function albumGroupingFor(tracks: ReadonlyArray<Track>): AlbumGroupingCache {
+  const cached = albumGroupingCache.get(tracks);
+  if (cached !== undefined) return cached;
+  const built = buildAlbumGrouping(tracks);
+  albumGroupingCache.set(tracks, built);
+  return built;
+}
+
+function sortAlbumSummaries(albums: Array<AlbumSummary>, sort: LibrarySort): void {
+  albums.sort((a, b) => {
+    if (sort === "Title") return compareText(a.album, b.album);
+    if (sort === "Artist") return compareText(a.artist, b.artist);
+    if (sort === "Oldest") return a.seed.updatedAtMs - b.seed.updatedAtMs;
+    return b.seed.updatedAtMs - a.seed.updatedAtMs;
+  });
+}
+
+function baseAlbumsFor(cache: AlbumGroupingCache, sort: LibrarySort): ReadonlyArray<AlbumSummary> {
+  const cached = cache.albumsBySort.get(sort);
+  if (cached !== undefined) return cached;
+  const albums: Array<AlbumSummary> = cache.groups.map((group) => ({
+    key: group.key,
+    album: group.album,
+    artist: group.artist,
+    trackCount: group.tracks.length,
+    seed: group.allSeed,
+  }));
+  sortAlbumSummaries(albums, sort);
+  cache.albumsBySort.set(sort, albums);
+  return albums;
+}
+
+function ensureFoldedTitles(group: CachedAlbumGroup): Array<string> {
+  if (group.foldedTitles === undefined) {
+    const titles = group.tracks.map((track) => foldSearchText(track.title));
+    group.foldedTitles = titles;
+    group.foldedTitleHaystack = titles.join("\u0000");
+  }
+  return group.foldedTitles;
+}
+
+function indexedGroupHaystacks(
+  cache: AlbumGroupingCache,
+  searchIndex: ReadonlyMap<TrackId, string>,
+): ReadonlyArray<IndexedAlbumGroupHaystack> {
+  const cached = cache.indexedHaystacks.get(searchIndex);
+  if (cached !== undefined) return cached;
+  const built = cache.groups.map((group) => {
+    const perTrack: Array<string> = [];
+    for (const track of group.tracks) {
+      const indexed = searchIndex.get(track.id);
+      if (indexed !== undefined) {
+        let text = indexed;
+        if (!track.album.trim()) text += `\u0000${FOLDED_DEFAULT_ALBUM_NAME}`;
+        if (!track.artist.trim()) text += `\u0000${FOLDED_DEFAULT_ARTIST_NAME}`;
+        perTrack.push(text);
+      } else {
+        const albumName = track.album.trim() || DEFAULT_ALBUM_NAME;
+        const artistName = track.artist.trim() || DEFAULT_ARTIST_NAME;
+        perTrack.push(
+          `${foldSearchText(albumName)}\u0000${foldSearchText(artistName)}\u0000${foldSearchText(track.title)}`,
+        );
+      }
+    }
+    return { perTrack, haystack: perTrack.join("\u0000") };
+  });
+  cache.indexedHaystacks.set(searchIndex, built);
+  return built;
+}
+
 export function groupAlbums(
   tracks: ReadonlyArray<Track>,
   query: string,
@@ -191,48 +404,67 @@ export function groupAlbums(
   searchIndex?: ReadonlyMap<TrackId, string>,
 ): ReadonlyArray<AlbumSummary> {
   const q = foldSearchText(query);
-  const byKey = new Map<string, { album: string; artist: string; count: number; seed: Track }>();
-  for (const track of tracks) {
-    const rawAlbum = track.album.trim();
-    const rawArtist = track.artist.trim();
-    const albumName = rawAlbum || DEFAULT_ALBUM_NAME;
-    const artistName = rawArtist || DEFAULT_ARTIST_NAME;
-    if (q) {
-      const indexed = searchIndex?.get(track.id);
-      const matched =
-        indexed !== undefined
-          ? indexed.includes(q) ||
-            (!rawAlbum && FOLDED_DEFAULT_ALBUM_NAME.includes(q)) ||
-            (!rawArtist && FOLDED_DEFAULT_ARTIST_NAME.includes(q))
-          : foldSearchText(albumName).includes(q) ||
-            foldSearchText(artistName).includes(q) ||
-            foldSearchText(track.title).includes(q);
-      if (!matched) continue;
-    }
-    const key = albumArtistKey(albumName, artistName);
-    const existing = byKey.get(key);
-    if (existing) {
-      existing.count += 1;
-      if (track.updatedAtMs > existing.seed.updatedAtMs) {
-        existing.seed = track;
+  const cache = albumGroupingFor(tracks);
+  if (!q) return baseAlbumsFor(cache, sort);
+  const albums: Array<AlbumSummary> = [];
+  if (searchIndex !== undefined) {
+    const indexedGroups = indexedGroupHaystacks(cache, searchIndex);
+    for (let groupIndex = 0; groupIndex < cache.groups.length; groupIndex += 1) {
+      const group = cache.groups[groupIndex]!;
+      const indexed = indexedGroups[groupIndex]!;
+      if (!indexed.haystack.includes(q)) continue;
+      let count = 0;
+      let seed: Track | null = null;
+      for (let i = 0; i < group.tracks.length; i += 1) {
+        if (!indexed.perTrack[i]!.includes(q)) continue;
+        count += 1;
+        const track = group.tracks[i]!;
+        if (seed === null || track.updatedAtMs > seed.updatedAtMs) seed = track;
       }
-    } else {
-      byKey.set(key, { album: albumName, artist: artistName, count: 1, seed: track });
+      if (count > 0 && seed !== null) {
+        albums.push({
+          key: group.key,
+          album: group.album,
+          artist: group.artist,
+          trackCount: count,
+          seed,
+        });
+      }
+    }
+  } else {
+    for (const group of cache.groups) {
+      if (group.foldedAlbum.includes(q) || group.foldedArtist.includes(q)) {
+        albums.push({
+          key: group.key,
+          album: group.album,
+          artist: group.artist,
+          trackCount: group.tracks.length,
+          seed: group.allSeed,
+        });
+        continue;
+      }
+      const foldedTitles = ensureFoldedTitles(group);
+      if (!group.foldedTitleHaystack!.includes(q)) continue;
+      let count = 0;
+      let seed: Track | null = null;
+      for (let i = 0; i < group.tracks.length; i += 1) {
+        if (!foldedTitles[i]!.includes(q)) continue;
+        count += 1;
+        const track = group.tracks[i]!;
+        if (seed === null || track.updatedAtMs > seed.updatedAtMs) seed = track;
+      }
+      if (count > 0 && seed !== null) {
+        albums.push({
+          key: group.key,
+          album: group.album,
+          artist: group.artist,
+          trackCount: count,
+          seed,
+        });
+      }
     }
   }
-  const albums: AlbumSummary[] = [...byKey.entries()].map(([key, value]) => ({
-    key,
-    album: value.album,
-    artist: value.artist,
-    trackCount: value.count,
-    seed: value.seed,
-  }));
-  albums.sort((a, b) => {
-    if (sort === "Title") return compareText(a.album, b.album);
-    if (sort === "Artist") return compareText(a.artist, b.artist);
-    if (sort === "Oldest") return a.seed.updatedAtMs - b.seed.updatedAtMs;
-    return b.seed.updatedAtMs - a.seed.updatedAtMs;
-  });
+  sortAlbumSummaries(albums, sort);
   return albums;
 }
 

@@ -16,6 +16,22 @@ function isUnupgradedOnDemandId(id: string): boolean {
   return raw.startsWith("od_") || raw.startsWith("yt_");
 }
 
+const validTrackIdsCache = new WeakMap<ReadonlyArray<Track>, ReadonlySet<TrackId>>();
+
+function validOfflineTrackIds(tracks: ReadonlyArray<Track>): ReadonlySet<TrackId> {
+  const cached = validTrackIdsCache.get(tracks);
+  if (cached !== undefined) return cached;
+  const valid = new Set<TrackId>();
+  for (let i = 0; i < tracks.length; i += 1) {
+    const id = tracks[i]!.id;
+    if (!isUnupgradedOnDemandId(id)) {
+      valid.add(id);
+    }
+  }
+  validTrackIdsCache.set(tracks, valid);
+  return valid;
+}
+
 export function computeDesiredOfflineTrackIds(
   policy: OfflinePolicyId,
   tracks: ReadonlyArray<Track>,
@@ -23,13 +39,7 @@ export function computeDesiredOfflineTrackIds(
   recentTrackIds: ReadonlyArray<TrackId>,
 ): ReadonlyArray<TrackId> {
   if (policy === "custom") return [];
-  const trackIds = new Set<TrackId>();
-  for (let i = 0; i < tracks.length; i += 1) {
-    const id = tracks[i]!.id;
-    if (!isUnupgradedOnDemandId(id)) {
-      trackIds.add(id);
-    }
-  }
+  const trackIds = validOfflineTrackIds(tracks);
   const desired = new Set<TrackId>();
   if (policy === "favorites" || policy === "favorites_and_recent") {
     for (const id of favoriteIds) {

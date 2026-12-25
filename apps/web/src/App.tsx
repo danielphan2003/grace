@@ -4,6 +4,7 @@ import { Check, X } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player } from "./audio/GracePlayerStore.ts";
 import { completePairHashIfPresent } from "./audio/webAuth.ts";
+import { resolveDiscoveryCoverSrc, subscribeCoverUrls } from "./audio/webHost.ts";
 import { scheduleOnDemandSearch } from "./components/ExternalDiscovery.tsx";
 import { Library, filters, sorts, type Filter, type Sort } from "./components/Library.tsx";
 import { Listen, type Layer } from "./components/Listen.tsx";
@@ -115,7 +116,14 @@ export function App() {
   }, [query]);
   const activeLyricMatches = lyricMatches.query === query.trim() ? lyricMatches.tracks : [];
   const track = state.currentTrack ?? (!mobile ? state.tracks[0] : undefined);
-  const style = usePalette(track, player.getOnDemandCoverUrl(track?.id));
+  const onDemandArtwork = track ? player.getSnapshot().onDemand[track.id]?.artworkUrl : undefined;
+  const onDemandCover = useSyncExternalStore(subscribeCoverUrls, () =>
+    resolveDiscoveryCoverSrc(
+      onDemandArtwork,
+      player.getEnvIdForCapability("acquisition") ?? undefined,
+    ),
+  );
+  const style = usePalette(track, onDemandCover);
   const full = mobile && !!track && nav.full;
   const activeLayer = !mobile || full ? layer : null;
   const change = (patch: Partial<Navigation>, push = false) => {
@@ -298,7 +306,7 @@ export function App() {
           setPanel({ kind: "memoryActions", memory, track: linked, anchor })
         }
       />
-      {track ? (
+      {track && (
         <Listen
           key={mobile ? "mobile" : "desktop"}
           state={state}
@@ -316,13 +324,6 @@ export function App() {
           onGroup={openGroup}
           onSong={song}
         />
-      ) : (
-        !mobile &&
-        !emptyShell && (
-          <section className="idle">
-            <p>Choose a song to play</p>
-          </section>
-        )
       )}
       {status && (
         <div className="status glass" role="status">

@@ -62,7 +62,7 @@ function artworkSizeFromUrl(url: string): number | null {
   if (!match) return null;
   const width = Number(match[1]);
   const height = Number(match[2]);
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+  if (width <= 0 || height <= 0) {
     return null;
   }
   return Math.min(width, height);

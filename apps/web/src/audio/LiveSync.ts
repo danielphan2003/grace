@@ -42,11 +42,7 @@ import {
   resolveRemoteWsUrl,
 } from "./webAuth.ts";
 
-export { parsePlaybackQueueState };
-
 const HIDDEN_GRACE_MS = 5_000;
-const wsOpenReadyState = (): number =>
-  typeof WebSocket !== "undefined" && typeof WebSocket.OPEN === "number" ? WebSocket.OPEN : 1;
 
 export const jitteredReconnectDelayMs = (attempt: number, randomUnit = Math.random()): number => {
   const base = Math.min(60_000, 1_000 * 2 ** Math.min(Math.max(0, attempt), 6));
@@ -54,8 +50,7 @@ export const jitteredReconnectDelayMs = (attempt: number, randomUnit = Math.rand
   return Math.max(1, Math.round(base * (1 + offset)));
 };
 
-const isNavigatorOnline = (): boolean =>
-  typeof navigator === "undefined" || navigator.onLine !== false;
+const isNavigatorOnline = (): boolean => navigator.onLine !== false;
 
 export interface LiveSyncReceivers {
   readonly envId?: EnvironmentId;
@@ -201,7 +196,7 @@ export class LiveSync {
     } else if (this.receive.hasPendingFavorites?.() && this.receive.replayPendingFavorites) {
       void this.receive.replayPendingFavorites().catch(() => undefined);
     }
-    if (this.pendingPublish !== null && this.socket?.readyState !== wsOpenReadyState()) {
+    if (this.pendingPublish !== null && this.socket?.readyState !== WebSocket.OPEN) {
       void this.flushPendingPublish(this.pendingPublish);
     }
     this.reconcile();
@@ -314,7 +309,7 @@ export class LiveSync {
       const fetchFn = this.resolveFetch();
       const res = await fetchFn(this.resolveApi("/api/me"), { signal });
       if (signal.aborted) return;
-      const contentType = res.headers?.get?.("content-type") ?? "";
+      const contentType = res.headers.get("content-type") ?? "";
       if (
         res.status === 401 ||
         res.status === 403 ||
@@ -385,7 +380,7 @@ export class LiveSync {
           this.receive.onAuthState?.("authenticated");
           this.receive.status("live");
           const pending = this.pendingPublish;
-          if (pending !== null && socket.readyState === wsOpenReadyState()) {
+          if (pending !== null && socket.readyState === WebSocket.OPEN) {
             if (
               pending._tag === "UpdatePlaybackState" &&
               (frame.queue.membershipRevision ?? frame.queue.revision) !==
@@ -457,7 +452,7 @@ export class LiveSync {
       this.hiddenTimer = undefined;
       this.receive.status("offline");
       if (this.enabled() && isNavigatorOnline()) {
-        if (!hadHello && !this.hasRemoteConn() && typeof fetch === "function") {
+        if (!hadHello && !this.hasRemoteConn()) {
           void this.verifyCookieSessionBeforeRetry(controller.signal);
         } else {
           this.retry = setTimeout(this.reconcile, jitteredReconnectDelayMs(this.attempts++));
@@ -466,15 +461,25 @@ export class LiveSync {
     });
     socket.addEventListener("error", () => socket.close());
   }
+  private async replayPendingFavoritesResult(): Promise<boolean> {
+    try {
+      return (await this.receive.replayPendingFavorites?.()) ?? false;
+    } catch {
+      // Pending favorite mutations remain persisted for the next reconnect.
+      return false;
+    }
+  }
+  private async replayPendingFavoritesIfPending(): Promise<boolean> {
+    if (this.receive.hasPendingFavorites?.() && this.receive.replayPendingFavorites) {
+      return this.replayPendingFavoritesResult();
+    }
+    return false;
+  }
   private async replayThenSyncCursor(
     remoteCursor: number,
     socket: WebSocket | RelayClientWebSocket,
   ) {
-    try {
-      await this.receive.replayPendingFavorites?.();
-    } catch {
-      // Pending favorite mutations remain persisted for the next reconnect.
-    }
+    await this.replayPendingFavoritesResult();
     if (this.socket !== socket || this.controller.signal.aborted) return;
     await this.handleSyncCursor(remoteCursor, socket);
   }
@@ -483,12 +488,7 @@ export class LiveSync {
     socket: WebSocket | RelayClientWebSocket,
     favoritedAtMs?: Readonly<Record<string, number>>,
   ) {
-    let replayed = false;
-    try {
-      replayed = (await this.receive.replayPendingFavorites?.()) ?? false;
-    } catch {
-      // Pending favorite mutations remain persisted for the next reconnect.
-    }
+    const replayed = await this.replayPendingFavoritesResult();
     if (this.socket !== socket || this.controller.signal.aborted) return;
     if (!replayed) {
       this.receive.favorites(trackIds, favoritedAtMs);
@@ -674,14 +674,7 @@ export class LiveSync {
     }
     if (signal.aborted) return null;
 
-    let replayed = false;
-    if (this.receive.hasPendingFavorites?.() && this.receive.replayPendingFavorites) {
-      try {
-        replayed = await this.receive.replayPendingFavorites();
-      } catch {
-        // Pending favorite mutations remain persisted for the next reconnect.
-      }
-    }
+    const replayed = await this.replayPendingFavoritesIfPending();
     if (signal.aborted) return null;
     if (!replayed && !this.bootstrapWsFavoritesSeen) {
       this.receive.favorites(favoritesSnapshot.trackIds, favoritesSnapshot.favoritedAtMs);
@@ -844,14 +837,7 @@ export class LiveSync {
             }
           }
           if (latestFavorites !== null) {
-            let replayed = false;
-            if (this.receive.hasPendingFavorites?.() && this.receive.replayPendingFavorites) {
-              try {
-                replayed = await this.receive.replayPendingFavorites();
-              } catch {
-                // Pending favorite mutations remain persisted for the next reconnect.
-              }
-            }
+            const replayed = await this.replayPendingFavoritesIfPending();
             if (signal.aborted) return;
             if (!replayed) {
               this.receive.favorites(latestFavorites);
@@ -899,7 +885,7 @@ export class LiveSync {
       if (
         this.targetCursor > this.cursor &&
         this.enabled() &&
-        this.socket?.readyState === wsOpenReadyState()
+        this.socket?.readyState === WebSocket.OPEN
       )
         void this.drain();
     }
@@ -943,12 +929,8 @@ export class LiveSync {
           this.receive.queue(savedQueue);
         } catch {
           const rawPatch = isRecord(body) && body.state !== undefined ? body.state : body;
-          try {
-            const patch = parsePlaybackQueueStatePatch(rawPatch);
-            this.receive.queueState?.(patch);
-          } catch {
-            // Minimal mocks may return {} for PUT /api/queue.
-          }
+          const patch = parsePlaybackQueueStatePatch(rawPatch);
+          this.receive.queueState?.(patch);
         }
       }
     } catch {
@@ -958,7 +940,7 @@ export class LiveSync {
   publish(payload: UpdatePlaybackQueueInput | QueuePublishPayload) {
     const message: QueuePublishPayload =
       "_tag" in payload ? payload : { _tag: "UpdateQueue", input: payload };
-    if (this.socket?.readyState === wsOpenReadyState()) {
+    if (this.socket?.readyState === WebSocket.OPEN) {
       this.pendingPublish = null;
       this.socket.send?.(JSON.stringify(message));
       return;

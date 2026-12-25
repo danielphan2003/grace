@@ -18,7 +18,7 @@ import {
   type LinkedEnvironmentConfig,
   type RelayConfig,
 } from "@grace/client-runtime";
-import { isNonEmptyString, isRecord } from "./Catalog.ts";
+import { isNonEmptyString, isRecord } from "@grace/client-runtime";
 
 const REMOTE_ENV_STORAGE_KEY = "grace.web.remoteEnv.v1";
 const PROVISIONAL_PRIMARY_ENV_ID = "remote_primary";
@@ -96,8 +96,6 @@ export interface PairHashResult {
   readonly error?: string;
 }
 
-const trimTrailingSlashes = (url: string): string => normalizeBaseUrl(url);
-
 const isLocalOrPrivateHost = (hostname: string): boolean => {
   const host = hostname.toLowerCase().replace(/^\[|\]$/gu, "");
   if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host.endsWith(".local")) {
@@ -118,7 +116,7 @@ const normalizeServerUrl = (raw?: string): string => {
   const trimmed = (raw ?? "").trim();
   if (!trimmed) {
     if (typeof window !== "undefined" && window.location?.origin) {
-      const origin = trimTrailingSlashes(window.location.origin);
+      const origin = normalizeBaseUrl(window.location.origin);
       if (origin && origin !== "null") return origin;
     }
     return "";
@@ -126,7 +124,17 @@ const normalizeServerUrl = (raw?: string): string => {
   const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(trimmed);
   let candidate = trimmed;
   if (!hasScheme) {
-    const hostPart = trimmed.split("/")[0]?.split(":")[0] ?? "";
+    const authority = trimmed.split("/")[0] ?? "";
+    let hostPart: string;
+    if (authority.startsWith("[")) {
+      const end = authority.indexOf("]");
+      hostPart = end > 0 ? authority.slice(1, end) : authority;
+    } else if (authority.startsWith("::1")) {
+      hostPart = "::1";
+    } else {
+      const colon = authority.indexOf(":");
+      hostPart = colon >= 0 ? authority.slice(0, colon) : authority;
+    }
     const scheme = isLocalOrPrivateHost(hostPart) ? "http://" : "https://";
     candidate = `${scheme}${trimmed}`;
   }
@@ -139,7 +147,7 @@ const normalizeServerUrl = (raw?: string): string => {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("Server URL must use http:// or https://.");
   }
-  return trimTrailingSlashes(`${parsed.origin}${parsed.pathname === "/" ? "" : parsed.pathname}`);
+  return normalizeBaseUrl(`${parsed.origin}${parsed.pathname === "/" ? "" : parsed.pathname}`);
 };
 
 const displayNameForServerUrl = (serverUrl: string): string => {
@@ -150,37 +158,31 @@ const displayNameForServerUrl = (serverUrl: string): string => {
   }
 };
 
-const readStorage = (key: string): string | null => {
-  try {
-    if (typeof localStorage === "undefined") return null;
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-};
-
-const writeStorage = (key: string, value: string): void => {
-  try {
-    if (typeof localStorage === "undefined") return;
-    localStorage.setItem(key, value);
-  } catch {
-    // Storage can be disabled in private browsing.
-  }
-};
-
-const removeStorage = (key: string): void => {
-  try {
-    if (typeof localStorage === "undefined") return;
-    localStorage.removeItem(key);
-  } catch {
-    // Storage can be disabled in private browsing.
-  }
-};
-
-const storageHost: GraceStorageHost = {
-  getItem: readStorage,
-  setItem: writeStorage,
-  removeItem: removeStorage,
+export const browserStorageHost: GraceStorageHost = {
+  getItem(key: string): string | null {
+    try {
+      if (typeof localStorage === "undefined") return null;
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  },
+  setItem(key: string, value: string): void {
+    try {
+      if (typeof localStorage === "undefined") return;
+      localStorage.setItem(key, value);
+    } catch {
+      // Storage can be disabled in private browsing.
+    }
+  },
+  removeItem(key: string): void {
+    try {
+      if (typeof localStorage === "undefined") return;
+      localStorage.removeItem(key);
+    } catch {
+      // Storage can be disabled in private browsing.
+    }
+  },
 };
 
 const readBool = (value: unknown): boolean | undefined =>
@@ -336,7 +338,7 @@ const parseStoredLegacyConnection = (raw: string | null): RemoteEnvConnection | 
     }
     const capabilities = parseCapabilitiesRecord(parsed.capabilities);
     return {
-      serverUrl: trimTrailingSlashes(parsed.serverUrl),
+      serverUrl: normalizeBaseUrl(parsed.serverUrl),
       name: parsed.name,
       token: parsed.token,
       authKind: "bearer",
@@ -358,7 +360,7 @@ const configToConnection = (
     : (extraRemoteCaps ?? { ...DEFAULT_REMOTE_CAPABILITIES });
   const relay = config.relay !== undefined ? normalizeRelayConfig(config.relay) : undefined;
   return {
-    serverUrl: trimTrailingSlashes(config.serverUrl),
+    serverUrl: normalizeBaseUrl(config.serverUrl),
     name: config.name,
     token: config.token ?? "",
     authKind: config.authKind,
@@ -376,7 +378,7 @@ const connectionToConfig = (
   existing?: LinkedEnvironmentConfig,
 ): LinkedEnvironmentConfig => {
   const id = conn.environmentId || existing?.id || fallbackId;
-  const serverUrl = trimTrailingSlashes(conn.serverUrl);
+  const serverUrl = normalizeBaseUrl(conn.serverUrl);
   const relay = conn.relay !== undefined ? normalizeRelayConfig(conn.relay) : undefined;
   const envCaps =
     conn.envCapabilities ??
@@ -410,7 +412,7 @@ const allocateProvisionalEnvId = (
 const syncLegacyPrimaryStorage = (connections: ReadonlyArray<RemoteEnvConnection>): void => {
   const primary = connections[0];
   if (!primary || !primary.token) {
-    removeStorage(REMOTE_ENV_STORAGE_KEY);
+    browserStorageHost.removeItem(REMOTE_ENV_STORAGE_KEY);
     return;
   }
   const legacyPayload: RemoteEnvConnection = {
@@ -422,13 +424,13 @@ const syncLegacyPrimaryStorage = (connections: ReadonlyArray<RemoteEnvConnection
     ...(primary.relay !== undefined ? { relay: primary.relay } : {}),
     ...(primary.capabilities !== undefined ? { capabilities: primary.capabilities } : {}),
   };
-  writeStorage(REMOTE_ENV_STORAGE_KEY, JSON.stringify(legacyPayload));
+  browserStorageHost.setItem(REMOTE_ENV_STORAGE_KEY, JSON.stringify(legacyPayload));
 };
 
 const restoreDesktopCapabilitiesFromRaw = (
   configs: ReadonlyArray<LinkedEnvironmentConfig>,
 ): ReadonlyArray<LinkedEnvironmentConfig> => {
-  const raw = readStorage(STORAGE_KEY_LINKED_ENVIRONMENTS);
+  const raw = browserStorageHost.getItem(STORAGE_KEY_LINKED_ENVIRONMENTS);
   if (!raw) return configs;
   let parsed: unknown;
   try {
@@ -478,7 +480,7 @@ const loadAndMigrateConnections = (): ReadonlyArray<RemoteEnvConnection> => {
   if (typeof localStorage === "undefined") {
     return memoryConnections;
   }
-  const linked = restoreDesktopCapabilitiesFromRaw(readLinkedEnvironments(storageHost));
+  const linked = restoreDesktopCapabilitiesFromRaw(readLinkedEnvironments(browserStorageHost));
   if (linked.length > 0) {
     const connections = linked.map((cfg) =>
       configToConnection(cfg, extraRemoteCapsById.get(cfg.id)),
@@ -487,7 +489,7 @@ const loadAndMigrateConnections = (): ReadonlyArray<RemoteEnvConnection> => {
     return connections;
   }
 
-  const legacyRaw = readStorage(REMOTE_ENV_STORAGE_KEY);
+  const legacyRaw = browserStorageHost.getItem(REMOTE_ENV_STORAGE_KEY);
   const legacy = parseStoredLegacyConnection(legacyRaw);
   if (legacy !== null) {
     const envId = legacy.environmentId || PROVISIONAL_PRIMARY_ENV_ID;
@@ -495,7 +497,7 @@ const loadAndMigrateConnections = (): ReadonlyArray<RemoteEnvConnection> => {
       extraRemoteCapsById.set(envId, legacy.capabilities);
     }
     const migrated = connectionToConfig(legacy, envId);
-    writeLinkedEnvironments(storageHost, [migrated]);
+    writeLinkedEnvironments(browserStorageHost, [migrated]);
     const connections = [configToConnection(migrated, legacy.capabilities)];
     memoryConnections = connections;
     return connections;
@@ -577,34 +579,18 @@ export const resolveEnvApiUrl = (envId: EnvironmentId, path: string): string => 
   return `${conn.serverUrl}${normalizedPath}`;
 };
 
-export const resolveRemoteWsUrl = (ticket?: string): string => {
-  const base = getRemoteServerUrl();
-  if (base) {
-    const url = new URL("/api/ws", `${base}/`);
-    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    if (ticket) url.searchParams.set("ticket", ticket);
-    return url.href;
-  }
-  const url = new URL("/api/ws", location.href);
-  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+const buildWsUrl = (base: string, ticket?: string): string => {
+  const url = new URL("/api/ws", base ? `${base}/` : location.href);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   if (ticket) url.searchParams.set("ticket", ticket);
   return url.href;
 };
 
-export const resolveEnvWsUrl = (envId: EnvironmentId, ticket?: string): string => {
-  const conn = getRemoteConnectionById(envId);
-  const base = conn?.serverUrl ?? "";
-  if (base) {
-    const url = new URL("/api/ws", `${base}/`);
-    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    if (ticket) url.searchParams.set("ticket", ticket);
-    return url.href;
-  }
-  const url = new URL("/api/ws", location.href);
-  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  if (ticket) url.searchParams.set("ticket", ticket);
-  return url.href;
-};
+export const resolveRemoteWsUrl = (ticket?: string): string =>
+  buildWsUrl(getRemoteServerUrl(), ticket);
+
+export const resolveEnvWsUrl = (envId: EnvironmentId, ticket?: string): string =>
+  buildWsUrl(getRemoteConnectionById(envId)?.serverUrl ?? "", ticket);
 
 const dynamicGlobalFetch: typeof globalThis.fetch = (input, init) => globalThis.fetch(input, init);
 const relayFetchCache = new Map<string, typeof globalThis.fetch>();
@@ -625,6 +611,17 @@ export const getFetchForEnv = (envId?: EnvironmentId): typeof globalThis.fetch =
   return getFetchForRelay(conn?.relay);
 };
 
+const logoutConnection = (conn: RemoteEnvConnection): void => {
+  if (!conn.token || typeof fetch !== "function") return;
+  const base = conn.serverUrl;
+  const url = base ? `${base}/api/auth/logout` : "/api/auth/logout";
+  const fetchFn = getFetchForRelay(conn.relay);
+  void fetchFn(url, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${conn.token}` },
+  }).catch(() => undefined);
+};
+
 const resolveValidatedRelay = (relay?: RelayConfig): RelayConfig | undefined => {
   if (relay === undefined) return undefined;
   const normalized = normalizeRelayConfig(relay);
@@ -643,7 +640,7 @@ const resolveAuthServerUrl = (rawServerUrl?: string, relay?: RelayConfig): strin
 };
 
 const upsertRemoteConnection = (conn: RemoteEnvConnection): RemoteEnvConnection => {
-  const cleanUrl = trimTrailingSlashes(conn.serverUrl);
+  const cleanUrl = normalizeBaseUrl(conn.serverUrl);
   const existingConnections = getRemoteConnections();
   const existingConfigs = existingConnections.map((item) =>
     connectionToConfig(item, item.environmentId ?? PROVISIONAL_PRIMARY_ENV_ID),
@@ -668,20 +665,14 @@ const upsertRemoteConnection = (conn: RemoteEnvConnection): RemoteEnvConnection 
   );
   const updatedConfigs = upsertLinkedEnvironment(existingConfigs, nextConfig);
   if (typeof localStorage !== "undefined") {
-    writeLinkedEnvironments(storageHost, updatedConfigs);
+    writeLinkedEnvironments(browserStorageHost, updatedConfigs);
   }
   const nextConnections = updatedConfigs.map((cfg) =>
     configToConnection(cfg, extraRemoteCapsById.get(cfg.id)),
   );
   syncLegacyPrimaryStorage(nextConnections);
   emitConnections(nextConnections);
-  return (
-    nextConnections.find((item) => item.environmentId === targetId) ?? {
-      ...conn,
-      serverUrl: cleanUrl,
-      environmentId: targetId,
-    }
-  );
+  return nextConnections.find((item) => item.environmentId === targetId)!;
 };
 
 export const removeRemoteConnection = (envId: EnvironmentId): void => {
@@ -696,9 +687,9 @@ export const removeRemoteConnection = (envId: EnvironmentId): void => {
 
   if (typeof localStorage !== "undefined") {
     if (updatedConfigs.length === 0) {
-      removeStorage(STORAGE_KEY_LINKED_ENVIRONMENTS);
+      browserStorageHost.removeItem(STORAGE_KEY_LINKED_ENVIRONMENTS);
     } else {
-      writeLinkedEnvironments(storageHost, updatedConfigs);
+      writeLinkedEnvironments(browserStorageHost, updatedConfigs);
     }
   }
 
@@ -708,15 +699,7 @@ export const removeRemoteConnection = (envId: EnvironmentId): void => {
   syncLegacyPrimaryStorage(nextConnections);
   emitConnections(nextConnections);
 
-  if (target?.token && typeof fetch === "function") {
-    const base = target.serverUrl;
-    const url = base ? `${base}/api/auth/logout` : "/api/auth/logout";
-    const fetchFn = getFetchForRelay(target.relay);
-    void fetchFn(url, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${target.token}` },
-    }).catch(() => undefined);
-  }
+  if (target) logoutConnection(target);
 };
 
 export const renameRemoteConnection = (envId: EnvironmentId, name: string): void => {
@@ -748,7 +731,7 @@ export const renameRemoteConnection = (envId: EnvironmentId, name: string): void
     }
   }
   if (typeof localStorage !== "undefined") {
-    writeLinkedEnvironments(storageHost, updatedConfigs);
+    writeLinkedEnvironments(browserStorageHost, updatedConfigs);
   }
   const nextConnections = updatedConfigs.map((cfg) =>
     configToConnection(cfg, extraRemoteCapsById.get(cfg.id)),
@@ -804,7 +787,7 @@ export const updateRemoteConnectionCapabilities = (
     }
   }
   if (typeof localStorage !== "undefined") {
-    writeLinkedEnvironments(storageHost, updatedConfigs);
+    writeLinkedEnvironments(browserStorageHost, updatedConfigs);
   }
   const nextConnections = updatedConfigs.map((cfg) =>
     configToConnection(cfg, extraRemoteCapsById.get(cfg.id)),
@@ -820,31 +803,31 @@ export const disconnectRemote = (envId?: EnvironmentId): void => {
   }
   const existing = getRemoteConnections();
   extraRemoteCapsById.clear();
-  removeStorage(STORAGE_KEY_LINKED_ENVIRONMENTS);
-  removeStorage(REMOTE_ENV_STORAGE_KEY);
+  browserStorageHost.removeItem(STORAGE_KEY_LINKED_ENVIRONMENTS);
+  browserStorageHost.removeItem(REMOTE_ENV_STORAGE_KEY);
   emitConnections([]);
-  if (typeof fetch === "function") {
-    for (const conn of existing) {
-      if (!conn.token) continue;
-      const base = conn.serverUrl;
-      const url = base ? `${base}/api/auth/logout` : "/api/auth/logout";
-      const fetchFn = getFetchForRelay(conn.relay);
-      void fetchFn(url, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${conn.token}` },
-      }).catch(() => undefined);
-    }
+  for (const conn of existing) {
+    logoutConnection(conn);
   }
+};
+
+const hasAnyRelayParam = (params: URLSearchParams): boolean =>
+  Boolean(params.get("relay")?.trim() || params.get("node")?.trim() || params.get("e2ee")?.trim());
+
+const resolvePairingServerUrl = (
+  params: URLSearchParams,
+  relay: RelayConfig | undefined,
+  fallback: () => string,
+): string => {
+  const serverParam = params.get("server")?.trim();
+  if (serverParam) return normalizeServerUrl(serverParam);
+  if (relay !== undefined) return buildRelayVirtualServerUrl(relay.nodeId);
+  return fallback();
 };
 
 export const parsePairingLink = (rawInput: string): ParsedPairingLink | null => {
   const trimmed = rawInput.trim();
   if (!trimmed) return null;
-
-  const hasAnyRelayParam = (params: URLSearchParams): boolean =>
-    Boolean(
-      params.get("relay")?.trim() || params.get("node")?.trim() || params.get("e2ee")?.trim(),
-    );
 
   const extractRelay = (params: URLSearchParams): RelayConfig | undefined => {
     const relay = parseRelayPairingParams(params);
@@ -867,12 +850,7 @@ export const parsePairingLink = (rawInput: string): ParsedPairingLink | null => 
       throw new Error("Pairing link is missing a pairing code.");
     }
     const relay = extractRelay(params);
-    const serverParam = params.get("server")?.trim();
-    const serverUrl = serverParam
-      ? normalizeServerUrl(serverParam)
-      : relay !== undefined
-        ? buildRelayVirtualServerUrl(relay.nodeId)
-        : normalizeServerUrl(undefined);
+    const serverUrl = resolvePairingServerUrl(params, relay, () => normalizeServerUrl(undefined));
     return {
       serverUrl,
       code,
@@ -885,12 +863,7 @@ export const parsePairingLink = (rawInput: string): ParsedPairingLink | null => 
     const code = (params.get("pair") ?? params.get("code") ?? "").trim();
     if (!code) return null;
     const relay = extractRelay(params);
-    const serverParam = params.get("server")?.trim();
-    const serverUrl = serverParam
-      ? normalizeServerUrl(serverParam)
-      : relay !== undefined
-        ? buildRelayVirtualServerUrl(relay.nodeId)
-        : normalizeServerUrl(undefined);
+    const serverUrl = resolvePairingServerUrl(params, relay, () => normalizeServerUrl(undefined));
     return {
       serverUrl,
       code,
@@ -918,12 +891,9 @@ export const parsePairingLink = (rawInput: string): ParsedPairingLink | null => 
     if (!activeParams || !code) return null;
 
     const relay = extractRelay(activeParams);
-    const serverParam = activeParams.get("server")?.trim();
-    const serverUrl = serverParam
-      ? normalizeServerUrl(serverParam)
-      : relay !== undefined
-        ? buildRelayVirtualServerUrl(relay.nodeId)
-        : trimTrailingSlashes(parsed.origin);
+    const serverUrl = resolvePairingServerUrl(activeParams, relay, () =>
+      normalizeBaseUrl(parsed.origin),
+    );
     return {
       serverUrl,
       code,
@@ -974,6 +944,22 @@ export const probeServer = async (
   };
 };
 
+const buildRemoteEnvConnection = (
+  serverUrl: string,
+  token: string,
+  relay: RelayConfig | undefined,
+  probe: ServerProbeResult | null,
+): RemoteEnvConnection => ({
+  serverUrl,
+  name: probe?.name ?? displayNameForServerUrl(serverUrl),
+  token,
+  authKind: "bearer",
+  ...(probe?.environmentId !== undefined ? { environmentId: probe.environmentId } : {}),
+  ...(relay !== undefined ? { relay } : {}),
+  capabilities: probe?.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
+  ...(probe?.envCapabilities !== undefined ? { envCapabilities: probe.envCapabilities } : {}),
+});
+
 export const connectWithPairCode = async (
   rawServerUrl: string | undefined,
   rawCode: string,
@@ -1003,16 +989,7 @@ export const connectWithPairCode = async (
     throw new Error("Server returned an invalid pairing response.");
   }
   const probe = await probeServer(serverUrl, normalizedRelay).catch(() => null);
-  const connection: RemoteEnvConnection = {
-    serverUrl,
-    name: probe?.name ?? displayNameForServerUrl(serverUrl),
-    token: raw.token,
-    authKind: "bearer",
-    ...(probe?.environmentId !== undefined ? { environmentId: probe.environmentId } : {}),
-    ...(normalizedRelay !== undefined ? { relay: normalizedRelay } : {}),
-    capabilities: probe?.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
-    ...(probe?.envCapabilities !== undefined ? { envCapabilities: probe.envCapabilities } : {}),
-  };
+  const connection = buildRemoteEnvConnection(serverUrl, raw.token, normalizedRelay, probe);
   return upsertRemoteConnection(connection);
 };
 
@@ -1029,9 +1006,6 @@ export const completePairHashIfPresent = async (): Promise<PairHashResult> => {
     return { handled: false, ok: false };
   }
   const serverParam = params.get("server")?.trim() || undefined;
-  const hasAnyRelayParam = Boolean(
-    params.get("relay")?.trim() || params.get("node")?.trim() || params.get("e2ee")?.trim(),
-  );
   const relay = parseRelayPairingParams(params);
 
   if (typeof window.history?.replaceState === "function") {
@@ -1042,7 +1016,7 @@ export const completePairHashIfPresent = async (): Promise<PairHashResult> => {
     );
   }
 
-  if (hasAnyRelayParam && relay === undefined) {
+  if (hasAnyRelayParam(params) && relay === undefined) {
     return {
       handled: true,
       ok: false,
@@ -1125,16 +1099,7 @@ export const pollPairingCode = async (
   if (raw.status === "expired") return { status: "expired" };
   if (raw.status === "approved" && isNonEmptyString(raw.token)) {
     const probe = await probeServer(cleanUrl, normalizedRelay).catch(() => null);
-    const connection: RemoteEnvConnection = {
-      serverUrl: cleanUrl,
-      name: probe?.name ?? displayNameForServerUrl(cleanUrl),
-      token: raw.token,
-      authKind: "bearer",
-      ...(probe?.environmentId !== undefined ? { environmentId: probe.environmentId } : {}),
-      ...(normalizedRelay !== undefined ? { relay: normalizedRelay } : {}),
-      capabilities: probe?.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
-      ...(probe?.envCapabilities !== undefined ? { envCapabilities: probe.envCapabilities } : {}),
-    };
+    const connection = buildRemoteEnvConnection(cleanUrl, raw.token, normalizedRelay, probe);
     const saved = upsertRemoteConnection(connection);
     return { status: "approved", connection: saved };
   }
@@ -1166,15 +1131,6 @@ export const connectWithBearerToken = async (
     throw new Error(`Server returned HTTP ${meRes.status}.`);
   }
   const probe = await probeServer(serverUrl, normalizedRelay).catch(() => null);
-  const connection: RemoteEnvConnection = {
-    serverUrl,
-    name: probe?.name ?? displayNameForServerUrl(serverUrl),
-    token,
-    authKind: "bearer",
-    ...(probe?.environmentId !== undefined ? { environmentId: probe.environmentId } : {}),
-    ...(normalizedRelay !== undefined ? { relay: normalizedRelay } : {}),
-    capabilities: probe?.capabilities ?? DEFAULT_REMOTE_CAPABILITIES,
-    ...(probe?.envCapabilities !== undefined ? { envCapabilities: probe.envCapabilities } : {}),
-  };
+  const connection = buildRemoteEnvConnection(serverUrl, token, normalizedRelay, probe);
   return upsertRemoteConnection(connection);
 };

@@ -1,11 +1,11 @@
+import { formatDuration } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import { ArrowDown, ArrowUp, Disc3, GripHorizontal, ListStart, X } from "lucide-react";
 import { useRef, useState } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
-import { formatDuration } from "../lib/format.ts";
 import { createLongPressHandlers } from "../lib/longPress.ts";
 import { CoverArt } from "./CoverArt.tsx";
-import { formatTrackArtist } from "./Library.tsx";
+import { formatLongDuration, formatTrackArtist } from "./Library.tsx";
 import { Menu, type MenuAnchor } from "./Menu.tsx";
 import { WindowedList } from "./WindowedList.tsx";
 
@@ -59,9 +59,7 @@ export function Queue({
         <h2>Up next</h2>
         <small>
           {rows.length} {rows.length === 1 ? "track" : "tracks"} ·{" "}
-          {minutes >= 60
-            ? Math.floor(minutes / 60) + " hr " + (minutes % 60) + " min"
-            : formatDuration(duration)}
+          {minutes >= 60 ? formatLongDuration(duration) : formatDuration(duration)}
         </small>
       </div>
       <div className="sr-only" aria-live="polite">

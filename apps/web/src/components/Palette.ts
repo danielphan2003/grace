@@ -1,8 +1,8 @@
+import { coverArtHue } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import { useEffect, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
 import { resolveCoverArtSrc, subscribeCoverUrls } from "../audio/webHost.ts";
-import { sky } from "./CoverArt.tsx";
 
 // Vote by chroma in hue bins. Neutrals, shadows and transparent borders
 // shouldn't drown out a small area of saturated color on a sleeve.
@@ -61,7 +61,7 @@ export function usePalette(track: Track | undefined, fallbackSrc?: string) {
     sample && sample.key === key
       ? sample.hue
       : track
-        ? sky(track.album, track.artist, track.title)
+        ? coverArtHue(track.album, track.artist, track.title)
         : 165;
   return { "--hue": hue, "--art": src ? 'url("' + src + '")' : "none" } as CSSProperties;
 }

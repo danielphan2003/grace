@@ -1,5 +1,5 @@
 // @effect-diagnostics globalDate:off -- browser UI month/year display and client Takeout bundle timestamp.
-import type { GraceApiClient } from "@grace/client-runtime";
+import { isRecord, type GraceApiClient } from "@grace/client-runtime";
 import {
   parseYoutubeMusicExport,
   parseYoutubeWatchHistoryJson,
@@ -13,7 +13,7 @@ import {
 import { youtubeMusicSnippet } from "@grace/domain";
 import { Check, Copy, FileUp, Heart, History, ListMusic } from "lucide-react";
 import { useState } from "react";
-import { extractYoutubeTakeoutZip } from "../lib/takeoutZip.ts";
+import { createYoutubeMusicTakeoutBundle, extractYoutubeTakeoutZip } from "../lib/takeoutZip.ts";
 
 type Mode = YoutubeMusicCommit["playlistCollisionMode"];
 
@@ -22,20 +22,14 @@ function formatMonthYear(ms: number): string {
 }
 
 function tryParseSnippetExport(rawText: string): YoutubeMusicExport | undefined {
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(rawText.trim()) as unknown;
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      !Array.isArray(parsed) &&
-      (parsed as { source?: unknown }).source === "ytmusic-snippet"
-    ) {
-      return parseYoutubeMusicExport(parsed);
-    }
+    parsed = JSON.parse(rawText.trim());
   } catch {
-    // Fall through to watch-history parser
+    return undefined;
   }
-  return undefined;
+  if (!isRecord(parsed) || parsed.source !== "ytmusic-snippet") return undefined;
+  return parseYoutubeMusicExport(parsed);
 }
 
 export function YoutubeMusicImportModal({
@@ -136,14 +130,7 @@ export function YoutubeMusicImportModal({
         if (snippetExport && csvFiles.length === 0 && playHistory.length === 0) {
           payload = snippetExport;
         } else if (playHistory.length > 0 || snippetExport) {
-          payload = {
-            schemaVersion: 1,
-            source: "ytmusic-takeout-bundle",
-            exportedAt: new Date().toISOString(),
-            files: csvFiles,
-            ...(playHistory.length > 0 ? { playHistory } : {}),
-            ...(snippetExport ? { snippetExport } : {}),
-          };
+          payload = createYoutubeMusicTakeoutBundle(csvFiles, playHistory, snippetExport);
         } else {
           const [first, ...rest] = csvFiles;
           if (!first) {

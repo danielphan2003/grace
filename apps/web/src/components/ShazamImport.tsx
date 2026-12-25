@@ -3,6 +3,7 @@ import type { ShazamImportReport } from "@grace/contracts";
 import { FileUp } from "lucide-react";
 import { useRef, useState } from "react";
 import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
+import { pickLocalFiles } from "../lib/fileInput.ts";
 import { readShazamExport } from "../lib/takeoutZip.ts";
 
 export function ShazamImport({ api, serverName }: { api: GraceApiClient; serverName: string }) {
@@ -20,8 +21,12 @@ export function ShazamImport({ api, serverName }: { api: GraceApiClient; serverN
       const report = await api.previewShazamImport({ csv });
       setPreview({ csv, report });
       setMessage(report.pending ? "" : "All listens are already in Memories.");
-    } catch {
-      setMessage("Could not read this file. Use a Shazam ZIP or SyncedSongs.csv up to 5 MiB.");
+    } catch (cause) {
+      setMessage(
+        cause instanceof Error && cause.message
+          ? cause.message
+          : "Could not read this file. Use a Shazam ZIP or SyncedSongs.csv up to 5 MiB.",
+      );
     } finally {
       setBusy(false);
     }
@@ -36,8 +41,12 @@ export function ShazamImport({ api, serverName }: { api: GraceApiClient; serverN
       setPreview(undefined);
       setMessage("Added " + result.imported.toLocaleString() + " to Memories.");
       await player.loadMemories();
-    } catch {
-      setMessage("Import failed. You can safely retry.");
+    } catch (cause) {
+      setMessage(
+        cause instanceof Error && cause.message
+          ? `${cause.message} You can safely retry.`
+          : "Import failed. You can safely retry.",
+      );
     } finally {
       setBusy(false);
     }
@@ -52,11 +61,12 @@ export function ShazamImport({ api, serverName }: { api: GraceApiClient; serverN
         type="file"
         accept=".csv,.zip"
         ref={file}
-        onChange={(event) => {
-          const input = event.currentTarget.files?.[0];
-          event.currentTarget.value = "";
-          if (input) void select(input);
-        }}
+        onChange={(event) =>
+          pickLocalFiles(event, (files) => {
+            const input = files[0];
+            if (input) void select(input);
+          })
+        }
       />
       <div className="listen-actions">
         <button

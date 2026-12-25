@@ -1,7 +1,15 @@
 // @effect-diagnostics globalFetch:off globalTimers:off globalDate:off -- browser external store coordinating Web Audio, OPFS, multi-environment WebSocket sync, real queue, favorites, and sleep timer.
-import { audioRevisionOf, Catalog, isInt, isNonEmptyString, isRecord } from "./Catalog.ts";
-import { PlaybackClock } from "./PlaybackClock.ts";
-import { LiveSync, parsePlaybackQueueState } from "./LiveSync.ts";
+import {
+  audioRevisionOf,
+  isInt,
+  isNonEmptyString,
+  isRecord,
+  parsePlaybackQueueState,
+  PlaybackClock,
+} from "@grace/client-runtime";
+import { Catalog } from "./Catalog.ts";
+
+import { LiveSync } from "./LiveSync.ts";
 import {
   clampLyricsOffsetMs,
   defaultRemoteCapabilities,
@@ -672,7 +680,6 @@ export class GracePlayerStore {
       (audio) => this.updateAudioSnapshot(audio),
       () => this.handleTrackEnded(),
       (track) => this.resolveStreamUrl(track),
-      (track) => this.resolveLookaheadUrl(track),
       () => {
         if (getNetworkProfile() === "cellular" && !this.state.cellularLossless) {
           this.setState({
@@ -1433,10 +1440,6 @@ export class GracePlayerStore {
       return resolveEnvApiUrl(origin.environmentId, path);
     }
     return path;
-  }
-
-  resolveLookaheadUrl(track: Track): string {
-    return this.resolveStreamUrl(track);
   }
 
   private readonly policyManagedPinIds = readPersistedPolicyPins();

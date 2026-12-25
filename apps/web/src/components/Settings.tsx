@@ -2,6 +2,7 @@
 import {
   ARTWORK_POSITION_OPTIONS,
   formatLyricsOffsetMs,
+  formatSampleRate,
   LYRICS_ALIGNMENT_OPTIONS,
   LYRICS_OFFSET_MAX_MS,
   LYRICS_OFFSET_MIN_MS,
@@ -15,7 +16,9 @@ import {
   SLEEP_OPTIONS,
   SPEED_STEPS,
   summarizeShufflePreset,
+  type ArtworkStylePref,
   type RelayConfig,
+  type SeekbarStylePref,
 } from "@grace/client-runtime";
 import type {
   MusicMemory,
@@ -61,7 +64,14 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ChangeEvent,
+  type ReactNode,
+} from "react";
 import {
   gracePlayerStore as player,
   OFFLINE_POLICIES,
@@ -83,10 +93,11 @@ import {
   setWebTapArtworkSideToSeek,
   subscribeWebPlayerPrefs,
 } from "../audio/webHost.ts";
-import { initialMode, setAppearance } from "../lib/appearance.ts";
-import { formatSampleRate } from "../lib/format.ts";
+import { GRACE_APPEARANCE_MODES, initialMode, setAppearance } from "../lib/appearance.ts";
+import { formatCountdown } from "../lib/countdown.ts";
+import { pickLocalFiles } from "../lib/fileInput.ts";
 import { CoverArt } from "./CoverArt.tsx";
-import { formatTrackArtist, trackArtists } from "./Library.tsx";
+import { formatTrackArtist, offlinePolicyFor, trackArtists } from "./Library.tsx";
 import { ShazamImport } from "./ShazamImport.tsx";
 import { YoutubeMusicImportModal } from "./YoutubeMusicImportModal.tsx";
 import { Scrubber } from "./ui/Scrubber.tsx";
@@ -130,6 +141,9 @@ const providerStatus = (
     : { label: "Disabled", tone: "disabled" };
 };
 
+const importLocalFilesFromInput = (event: ChangeEvent<HTMLInputElement>) =>
+  pickLocalFiles(event, (files) => void player.importLocalFiles(files));
+
 function ProvidersView({ onBack }: { onBack: () => void }) {
   const [settings, setSettings] = useState<ProviderSettingsResponse | null>(null);
   const [drafts, setDrafts] = useState<Record<string, Record<string, string>>>({});
@@ -137,7 +151,6 @@ function ProvidersView({ onBack }: { onBack: () => void }) {
   const [savingId, setSavingId] = useState<string | null>(null);
   const [savedId, setSavedId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [revision, setRevision] = useState(0);
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- loads server-side provider settings and environment values when the view opens
   useEffect(() => {
@@ -148,7 +161,6 @@ function ProvidersView({ onBack }: { onBack: () => void }) {
         if (cancelled) return;
         setSettings(next);
         setDrafts(providerDraftsFromSettings(next));
-        setRevision((value) => value + 1);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -179,7 +191,6 @@ function ProvidersView({ onBack }: { onBack: () => void }) {
       const next = await player.updateProviderEnvironment(provider.id, { environment });
       setSettings(next);
       setDrafts(providerDraftsFromSettings(next));
-      setRevision((value) => value + 1);
       setSavedId(provider.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not save provider settings.");
@@ -221,10 +232,7 @@ function ProvidersView({ onBack }: { onBack: () => void }) {
                   <div className="provider-panel">
                     <p className="provider-description">{provider.description}</p>
                     {provider.environment.map((variable) => (
-                      <label
-                        key={`${provider.id}:${variable.name}:${revision}`}
-                        className="provider-field"
-                      >
+                      <label key={`${provider.id}:${variable.name}`} className="provider-field">
                         <span className="provider-field-label">
                           <span>{variable.label}</span>
                           <code>{variable.name}</code>
@@ -236,7 +244,7 @@ function ProvidersView({ onBack }: { onBack: () => void }) {
                           spellCheck={false}
                           autoComplete="off"
                           aria-label={`${provider.name} ${variable.name}`}
-                          defaultValue={drafts[provider.id]?.[variable.name] ?? ""}
+                          value={drafts[provider.id]?.[variable.name] ?? ""}
                           placeholder={
                             variable.sensitive
                               ? variable.configured
@@ -344,7 +352,6 @@ function SwitchRow({
       type="button"
       role="switch"
       aria-checked={checked}
-      aria-pressed={checked}
       className="settings-switch-row"
       onClick={() => onChange(!checked)}
     >
@@ -357,36 +364,50 @@ function SwitchRow({
   );
 }
 
-function Sleep({ state }: { state: GracePlayerState }) {
-  const timer =
-    state.sleepTimerMode === "end-of-track"
-      ? "End of song"
-      : state.sleepDeadlineMs
-        ? new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(state.sleepDeadlineMs)
-        : "Off";
+const sleepOptionMinutes = (state: GracePlayerState): number =>
+  state.sleepTimerMode === "end-of-track"
+    ? -1
+    : state.sleepTimerMode === "countdown"
+      ? (state.sleepTimerMinutes ?? 0)
+      : 0;
+
+const sleepTimerStatus = (state: GracePlayerState, withTimePrefix = false): string => {
+  if (state.sleepTimerMode === "end-of-track") return "End of song";
+  if (state.sleepDeadlineMs) {
+    const time = new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(
+      state.sleepDeadlineMs,
+    );
+    return withTimePrefix ? `Until ${time}` : time;
+  }
+  return "Off";
+};
+
+function SleepTimerOptions({ state }: { state: GracePlayerState }) {
+  const selectedMinutes = sleepOptionMinutes(state);
   return (
-    <Setting icon={MoonStar} name="Sleep" value={timer}>
-      <button
-        aria-pressed={state.sleepTimerMode === "off"}
-        onClick={() => player.clearSleepTimer()}
-      >
-        Off
-      </button>
-      {[15, 30, 45, 60].map((m) => (
+    <>
+      {SLEEP_OPTIONS.map((option) => (
         <button
-          key={m}
-          aria-pressed={state.sleepTimerMinutes === m}
-          onClick={() => player.setSleepTimer(m)}
+          key={option.minutes}
+          type="button"
+          aria-pressed={selectedMinutes === option.minutes}
+          onClick={() => {
+            if (option.minutes === 0) player.clearSleepTimer();
+            else if (option.minutes === -1) player.setSleepTimer("end-of-track");
+            else player.setSleepTimer(option.minutes);
+          }}
         >
-          {m}m
+          {option.label}
         </button>
       ))}
-      <button
-        aria-pressed={state.sleepTimerMode === "end-of-track"}
-        onClick={() => player.setSleepTimer("end-of-track")}
-      >
-        End of song
-      </button>
+    </>
+  );
+}
+
+function Sleep({ state }: { state: GracePlayerState }) {
+  return (
+    <Setting icon={MoonStar} name="Sleep" value={sleepTimerStatus(state)}>
+      <SleepTimerOptions state={state} />
     </Setting>
   );
 }
@@ -428,31 +449,25 @@ export function OfflinePolicyPicker({
 
 const capitalize = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
 
-const closestLyricsSizePx = (fontSizePx: number): number => {
-  let best: number = LYRICS_SIZE_OPTIONS[1].px;
-  let bestDelta = Math.abs(fontSizePx - best);
-  for (const option of LYRICS_SIZE_OPTIONS) {
-    const delta = Math.abs(fontSizePx - option.px);
-    if (delta < bestDelta) {
-      best = option.px;
-      bestDelta = delta;
-    }
-  }
-  return best;
+// Ties keep Standard so midpoint sizes stay stable.
+const closestLyricsSizeOption = (fontSizePx: number) => {
+  const standard = LYRICS_SIZE_OPTIONS[1];
+  return LYRICS_SIZE_OPTIONS.reduce(
+    (best, option) =>
+      Math.abs(fontSizePx - option.px) < Math.abs(fontSizePx - best.px) ? option : best,
+    standard,
+  );
 };
 
-const lyricsSizeLabel = (fontSizePx: number): string => {
-  const matched = closestLyricsSizePx(fontSizePx);
-  return LYRICS_SIZE_OPTIONS.find((option) => option.px === matched)?.label ?? "Standard";
-};
+const closestLyricsSizePx = (fontSizePx: number): number => closestLyricsSizeOption(fontSizePx).px;
 
-const formatCountdown = (remainingMs: number): string => {
-  if (remainingMs <= 0) return "Expired";
-  const totalSec = Math.ceil(remainingMs / 1_000);
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${mins}:${String(secs).padStart(2, "0")}`;
-};
+const lyricsSizeLabel = (fontSizePx: number): string => closestLyricsSizeOption(fontSizePx).label;
+
+const artworkStyleLabel = (style: ArtworkStylePref): string =>
+  ARTWORK_POSITION_OPTIONS.find((option) => option.style === style)!.label;
+
+const seekbarStyleLabel = (style: SeekbarStylePref): string =>
+  SEEKBAR_STYLE_OPTIONS.find((option) => option.style === style)!.label;
 
 const STATUS_LABELS: Readonly<Record<EnvironmentConnectionStatus, string>> = {
   local: "Local",
@@ -905,13 +920,7 @@ function EnvironmentsView({ state, onBack }: { state: GracePlayerState; onBack: 
                 multiple
                 accept={LOCAL_AUDIO_ACCEPT}
                 hidden
-                onChange={(e) => {
-                  const files = e.currentTarget.files;
-                  if (files && files.length > 0) {
-                    void player.importLocalFiles(files);
-                  }
-                  e.currentTarget.value = "";
-                }}
+                onChange={importLocalFilesFromInput}
               />
               <input
                 ref={folderInputRef}
@@ -919,13 +928,7 @@ function EnvironmentsView({ state, onBack }: { state: GracePlayerState; onBack: 
                 multiple
                 hidden
                 {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
-                onChange={(e) => {
-                  const files = e.currentTarget.files;
-                  if (files && files.length > 0) {
-                    void player.importLocalFiles(files);
-                  }
-                  e.currentTarget.value = "";
-                }}
+                onChange={importLocalFilesFromInput}
               />
             </div>
           </div>
@@ -940,18 +943,6 @@ function PlaybackView({ state, onBack }: { state: GracePlayerState; onBack: () =
   const volume = Math.round(audio.volume * 100) + "%";
   const rate = audio.playbackRate;
   const normEnabled = audio.replayGainMode !== "off";
-  const activeSleepMinutes =
-    state.sleepTimerMode === "end-of-track"
-      ? -1
-      : state.sleepTimerMode === "countdown"
-        ? (state.sleepTimerMinutes ?? 0)
-        : 0;
-  const sleepStatus =
-    state.sleepTimerMode === "end-of-track"
-      ? "End of song"
-      : state.sleepDeadlineMs
-        ? `Until ${new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(state.sleepDeadlineMs)}`
-        : "Off";
 
   return (
     <div className="settings-subview">
@@ -1061,27 +1052,10 @@ function PlaybackView({ state, onBack }: { state: GracePlayerState; onBack: () =
           <div className="settings-control-block">
             <div className="settings-control-head">
               <span>Turn off after</span>
-              <strong>{sleepStatus}</strong>
+              <strong>{sleepTimerStatus(state, true)}</strong>
             </div>
             <div className="option-grid" role="group" aria-label="Sleep timer">
-              {SLEEP_OPTIONS.map((option) => (
-                <button
-                  key={option.minutes}
-                  type="button"
-                  aria-pressed={activeSleepMinutes === option.minutes}
-                  onClick={() => {
-                    if (option.minutes === 0) {
-                      player.clearSleepTimer();
-                    } else if (option.minutes === -1) {
-                      player.setSleepTimer("end-of-track");
-                    } else {
-                      player.setSleepTimer(option.minutes);
-                    }
-                  }}
-                >
-                  {option.label}
-                </button>
-              ))}
+              <SleepTimerOptions state={state} />
             </div>
           </div>
         </div>
@@ -1103,10 +1077,7 @@ function NowPlayingView({ onBack }: { onBack: () => void }) {
           <div className="settings-control-block">
             <div className="settings-control-head">
               <span>Artwork position</span>
-              <strong>
-                {ARTWORK_POSITION_OPTIONS.find((o) => o.style === playerPrefs.artworkStyle)
-                  ?.label ?? "Normal"}
-              </strong>
+              <strong>{artworkStyleLabel(playerPrefs.artworkStyle)}</strong>
             </div>
             <div className="segmented-control wide" role="group" aria-label="Artwork position">
               {ARTWORK_POSITION_OPTIONS.map((option) => (
@@ -1128,10 +1099,7 @@ function NowPlayingView({ onBack }: { onBack: () => void }) {
           <div className="settings-control-block">
             <div className="settings-control-head">
               <span>Seekbar style</span>
-              <strong>
-                {SEEKBAR_STYLE_OPTIONS.find((o) => o.style === playerPrefs.seekbarStyle)?.label ??
-                  "Waveform"}
-              </strong>
+              <strong>{seekbarStyleLabel(playerPrefs.seekbarStyle)}</strong>
             </div>
             <div className="option-grid" role="group" aria-label="Seekbar style">
               {SEEKBAR_STYLE_OPTIONS.map((option) => (
@@ -1388,11 +1356,11 @@ function LyricsView({ state, onBack }: { state: GracePlayerState; onBack: () => 
             <div className="segmented-control wide" role="group" aria-label="Lyrics timing offset">
               <button
                 type="button"
-                aria-label="Shift lyrics earlier 100 ms"
+                aria-label={`Shift lyrics earlier ${LYRICS_OFFSET_STEP_MS} ms`}
                 disabled={lyricsOffsetMs <= LYRICS_OFFSET_MIN_MS}
                 onClick={() => player.adjustLyricsOffset(-LYRICS_OFFSET_STEP_MS)}
               >
-                -100 ms
+                -{LYRICS_OFFSET_STEP_MS} ms
               </button>
               <button
                 type="button"
@@ -1404,11 +1372,11 @@ function LyricsView({ state, onBack }: { state: GracePlayerState; onBack: () => 
               </button>
               <button
                 type="button"
-                aria-label="Shift lyrics later 100 ms"
+                aria-label={`Shift lyrics later ${LYRICS_OFFSET_STEP_MS} ms`}
                 disabled={lyricsOffsetMs >= LYRICS_OFFSET_MAX_MS}
                 onClick={() => player.adjustLyricsOffset(LYRICS_OFFSET_STEP_MS)}
               >
-                +100 ms
+                +{LYRICS_OFFSET_STEP_MS} ms
               </button>
             </div>
           </div>
@@ -1439,114 +1407,97 @@ export function Settings({
   const playerPrefs = useSyncExternalStore(subscribeWebPlayerPrefs, getWebPlayerPrefsSnapshot);
 
   const target = player.getImportTarget();
-  if (view === "shazam" && target) {
-    return (
-      <div className="settings">
-        <SubViewHeader title="Import from Shazam" onBack={() => setView("main")} />
-        <ShazamImport
-          key={target.id}
-          api={target.api}
-          serverName={state.environments.find((env) => env.id === target.id)?.name ?? "Grace"}
-        />
-      </div>
-    );
-  }
-  if (view === "ytmusic" && target) {
-    return (
-      <div className="settings">
-        <SubViewHeader title="Import from YouTube Music" onBack={() => setView("main")} />
-        <YoutubeMusicImportModal
-          key={target.id}
-          api={target.api}
-          serverName={state.environments.find((env) => env.id === target.id)?.name ?? "Grace"}
-          onComplete={async () => {
-            await Promise.all([
-              player.refreshFavorites(target.id),
-              player.syncEnvironment(target.id),
-              player.hydrateMlPriors(),
-            ]);
-          }}
-        />
-      </div>
-    );
-  }
-  if (view === "import" && target) {
-    return (
-      <div className="settings">
-        <SubViewHeader title="Import library" onBack={() => setView("main")} />
-        <div className="settings-card">
-          {state.remoteCapabilities.library && (
-            <button
-              type="button"
-              className="menu-item settings-nav-row"
-              onClick={() => setView("ytmusic")}
-            >
-              <Upload />
-              Import from YouTube Music
-              <span className="value">
-                <ChevronRight />
-              </span>
-            </button>
-          )}
-          {state.remoteCapabilities.memories && (
-            <button
-              type="button"
-              className="menu-item settings-nav-row"
-              onClick={() => setView("shazam")}
-            >
-              <Upload />
-              Import from Shazam
-              <span className="value">
-                <ChevronRight />
-              </span>
-            </button>
-          )}
-        </div>
-        <p className="settings-footer-note">Imports are processed by your connected server.</p>
-      </div>
-    );
-  }
-  if (view === "environments") {
-    return (
-      <div className="settings">
-        <EnvironmentsView state={state} onBack={() => setView("main")} />
-      </div>
-    );
-  }
-  if (view === "providers") {
-    return (
-      <div className="settings">
-        <ProvidersView onBack={() => setView("main")} />
-      </div>
-    );
-  }
-  if (view === "playback") {
-    return (
-      <div className="settings">
-        <PlaybackView state={state} onBack={() => setView("main")} />
-      </div>
-    );
-  }
-  if (view === "nowPlaying") {
-    return (
-      <div className="settings">
-        <NowPlayingView onBack={() => setView("main")} />
-      </div>
-    );
-  }
-  if (view === "intelligence") {
-    return (
-      <div className="settings">
-        <IntelligenceView state={state} onBack={() => setView("main")} />
-      </div>
-    );
-  }
-  if (view === "lyrics") {
-    return (
-      <div className="settings">
-        <LyricsView state={state} onBack={() => setView("main")} />
-      </div>
-    );
+  const importServerName = target
+    ? (state.environments.find((env) => env.id === target.id)?.name ?? "Grace")
+    : "Grace";
+  const backToMain = () => setView("main");
+  const renderSubView = (): ReactNode => {
+    switch (view) {
+      case "shazam": {
+        if (!target) return null;
+        return (
+          <>
+            <SubViewHeader title="Import from Shazam" onBack={backToMain} />
+            <ShazamImport key={target.id} api={target.api} serverName={importServerName} />
+          </>
+        );
+      }
+      case "ytmusic": {
+        if (!target) return null;
+        return (
+          <>
+            <SubViewHeader title="Import from YouTube Music" onBack={backToMain} />
+            <YoutubeMusicImportModal
+              key={target.id}
+              api={target.api}
+              serverName={importServerName}
+              onComplete={async () => {
+                await Promise.all([
+                  player.refreshFavorites(target.id),
+                  player.syncEnvironment(target.id),
+                  player.hydrateMlPriors(),
+                ]);
+              }}
+            />
+          </>
+        );
+      }
+      case "import": {
+        if (!target) return null;
+        return (
+          <>
+            <SubViewHeader title="Import library" onBack={backToMain} />
+            <div className="settings-card">
+              {state.remoteCapabilities.library && (
+                <button
+                  type="button"
+                  className="menu-item settings-nav-row"
+                  onClick={() => setView("ytmusic")}
+                >
+                  <Upload />
+                  Import from YouTube Music
+                  <span className="value">
+                    <ChevronRight />
+                  </span>
+                </button>
+              )}
+              {state.remoteCapabilities.memories && (
+                <button
+                  type="button"
+                  className="menu-item settings-nav-row"
+                  onClick={() => setView("shazam")}
+                >
+                  <Upload />
+                  Import from Shazam
+                  <span className="value">
+                    <ChevronRight />
+                  </span>
+                </button>
+              )}
+            </div>
+            <p className="settings-footer-note">Imports are processed by your connected server.</p>
+          </>
+        );
+      }
+      case "environments":
+        return <EnvironmentsView state={state} onBack={backToMain} />;
+      case "providers":
+        return <ProvidersView onBack={backToMain} />;
+      case "playback":
+        return <PlaybackView state={state} onBack={backToMain} />;
+      case "nowPlaying":
+        return <NowPlayingView onBack={backToMain} />;
+      case "intelligence":
+        return <IntelligenceView state={state} onBack={backToMain} />;
+      case "lyrics":
+        return <LyricsView state={state} onBack={backToMain} />;
+      case "main":
+        return null;
+    }
+  };
+  const subView = renderSubView();
+  if (subView) {
+    return <div className="settings">{subView}</div>;
   }
 
   const { audio, lyricsPrefs: prefs, currentTrack: track } = state;
@@ -1561,9 +1512,7 @@ export function Settings({
         ? remoteEnvs[0]!.name
         : `${connectedRemoteCount}/${remoteEnvs.length} servers`;
 
-  const artworkLabel =
-    ARTWORK_POSITION_OPTIONS.find((option) => option.style === playerPrefs.artworkStyle)?.label ??
-    "Normal";
+  const artworkLabel = artworkStyleLabel(playerPrefs.artworkStyle);
   const playbackSummary =
     audio.playbackRate !== 1
       ? `${audio.playbackRate}×`
@@ -1579,8 +1528,7 @@ export function Settings({
       ? `${lyricsSizeLabel(prefs.fontSizePx)} · ${formatLyricsOffsetMs(state.lyricsOffsetMs)}`
       : lyricsSizeLabel(prefs.fontSizePx);
 
-  const activePolicy =
-    OFFLINE_POLICIES.find((p) => p.id === state.offlinePolicy) ?? OFFLINE_POLICIES[3]!;
+  const activePolicy = offlinePolicyFor(state.offlinePolicy);
 
   const quality = track
     ? [
@@ -1681,7 +1629,7 @@ export function Settings({
               Appearance
             </span>
             <div className="segmented-control" role="group" aria-label="Appearance">
-              {(["system", "light", "dark"] as const).map((value) => (
+              {GRACE_APPEARANCE_MODES.map((value) => (
                 <button
                   key={value}
                   type="button"
@@ -1826,39 +1774,9 @@ export function Settings({
   );
 }
 
-export function SongActions({
-  state,
-  track,
-  onGroup,
-  onMemory,
-  onRefetchMetadata,
-  close,
-  select,
-}: {
-  state: GracePlayerState;
-  track: Track;
-  onGroup: (kind: "album" | "artist", track: Track, artist?: string) => void;
-  onMemory: (track: Track) => void;
-  onRefetchMetadata: (track: Track) => void;
-  close: () => void;
-  select: (() => void) | undefined;
-}) {
-  const isLocal = isLocalTrackId(track.id);
-  const canRefetchMetadata = !isLocal && state.remoteStatus === "connected";
-  const pinned = state.pinned.has(track.id);
-  const pending = state.pinning.has(track.id);
-  const favorite = state.favoriteIds.has(track.id);
-  const artists = trackArtists(track);
-  const artistDisplay = formatTrackArtist(track);
+function TrackQueueActions({ track, close }: { track: Track; close: () => void }) {
   return (
     <>
-      <div className="device">
-        <CoverArt track={track} />
-        <span className="meta">
-          <strong>{track.title}</strong>
-          <small>{artistDisplay}</small>
-        </span>
-      </div>
       <button
         className="menu-item"
         onClick={() => {
@@ -1879,6 +1797,98 @@ export function SongActions({
         <ListEnd />
         Add to queue
       </button>
+    </>
+  );
+}
+
+function TrackPinOfflineAction({ state, track }: { state: GracePlayerState; track: Track }) {
+  if (isLocalTrackId(track.id)) return null;
+  const pinned = state.pinned.has(track.id);
+  const pending = state.pinning.has(track.id);
+  return (
+    <button
+      className="menu-item"
+      aria-pressed={pinned}
+      disabled={pending}
+      aria-label={
+        pending ? "Downloading " + track.title : pinned ? "Remove offline pin" : "Pin offline"
+      }
+      onClick={() => void player.togglePin(track)}
+    >
+      <Download />
+      {pending ? "Downloading…" : "Keep offline"}
+      <span className="toggle" />
+    </button>
+  );
+}
+
+function TrackFavoriteAction({ state, track }: { state: GracePlayerState; track: Track }) {
+  const favorite = state.favoriteIds.has(track.id);
+  return (
+    <button
+      className="menu-item"
+      aria-pressed={favorite}
+      onClick={() => void player.toggleFavorite(track.id)}
+    >
+      <Heart fill={favorite ? "currentColor" : "none"} />
+      {favorite ? "Remove from favorites" : "Add to favorites"}
+    </button>
+  );
+}
+
+function TrackGroupActions({
+  track,
+  onGroup,
+}: {
+  track: Track;
+  onGroup: (kind: "album" | "artist", track: Track, artist?: string) => void;
+}) {
+  return (
+    <>
+      <button className="menu-item" onClick={() => onGroup("album", track)}>
+        <Disc3 />
+        View album<span className="value truncate">{track.album}</span>
+      </button>
+      {trackArtists(track).map((artist) => (
+        <button key={artist} className="menu-item" onClick={() => onGroup("artist", track, artist)}>
+          <UserRound />
+          View artist<span className="value truncate">{artist}</span>
+        </button>
+      ))}
+    </>
+  );
+}
+
+export function SongActions({
+  state,
+  track,
+  onGroup,
+  onMemory,
+  onRefetchMetadata,
+  close,
+  select,
+}: {
+  state: GracePlayerState;
+  track: Track;
+  onGroup: (kind: "album" | "artist", track: Track, artist?: string) => void;
+  onMemory: (track: Track) => void;
+  onRefetchMetadata: (track: Track) => void;
+  close: () => void;
+  select: (() => void) | undefined;
+}) {
+  const isLocal = isLocalTrackId(track.id);
+  const canRefetchMetadata = !isLocal && state.remoteStatus === "connected";
+  const artistDisplay = formatTrackArtist(track);
+  return (
+    <>
+      <div className="device">
+        <CoverArt track={track} />
+        <span className="meta">
+          <strong>{track.title}</strong>
+          <small>{artistDisplay}</small>
+        </span>
+      </div>
+      <TrackQueueActions track={track} close={close} />
       <button className="menu-item" onClick={() => onMemory(track)}>
         <BookmarkPlus />
         Save memory
@@ -1889,21 +1899,7 @@ export function SongActions({
           Refetch song info
         </button>
       )}
-      {!isLocal && (
-        <button
-          className="menu-item"
-          aria-pressed={pinned}
-          disabled={pending}
-          aria-label={
-            pending ? "Downloading " + track.title : pinned ? "Remove offline pin" : "Pin offline"
-          }
-          onClick={() => void player.togglePin(track)}
-        >
-          <Download />
-          {pending ? "Downloading…" : "Keep offline"}
-          <span className="toggle" />
-        </button>
-      )}
+      <TrackPinOfflineAction state={state} track={track} />
       {isLocal && (
         <button
           className="menu-item"
@@ -1916,24 +1912,8 @@ export function SongActions({
           Remove from local library
         </button>
       )}
-      <button
-        className="menu-item"
-        aria-pressed={favorite}
-        onClick={() => void player.toggleFavorite(track.id)}
-      >
-        <Heart fill={favorite ? "currentColor" : "none"} />
-        {favorite ? "Remove from favorites" : "Add to favorites"}
-      </button>
-      <button className="menu-item" onClick={() => onGroup("album", track)}>
-        <Disc3 />
-        View album<span className="value truncate">{track.album}</span>
-      </button>
-      {artists.map((artist) => (
-        <button key={artist} className="menu-item" onClick={() => onGroup("artist", track, artist)}>
-          <UserRound />
-          View artist<span className="value truncate">{artist}</span>
-        </button>
-      ))}
+      <TrackFavoriteAction state={state} track={track} />
+      <TrackGroupActions track={track} onGroup={onGroup} />
       <Sleep state={state} />
       {select && (
         <button className="menu-item" onClick={select}>
@@ -1960,11 +1940,6 @@ export function MemoryActions({
   onSearch: (query: string) => void;
   close: () => void;
 }) {
-  const isLocal = track !== undefined && isLocalTrackId(track.id);
-  const pinned = track !== undefined && state.pinned.has(track.id);
-  const pending = track !== undefined && state.pinning.has(track.id);
-  const favorite = track !== undefined && state.favoriteIds.has(track.id);
-  const artists = track ? trackArtists(track) : [];
   return (
     <>
       <div className="device">
@@ -1986,67 +1961,10 @@ export function MemoryActions({
             <Play />
             Play
           </button>
-          <button
-            className="menu-item"
-            onClick={() => {
-              player.playNext(track);
-              close();
-            }}
-          >
-            <ListPlus />
-            Play next
-          </button>
-          <button
-            className="menu-item"
-            onClick={() => {
-              player.addToQueue(track);
-              close();
-            }}
-          >
-            <ListEnd />
-            Add to queue
-          </button>
-          {!isLocal && (
-            <button
-              className="menu-item"
-              aria-pressed={pinned}
-              disabled={pending}
-              aria-label={
-                pending
-                  ? "Downloading " + track.title
-                  : pinned
-                    ? "Remove offline pin"
-                    : "Pin offline"
-              }
-              onClick={() => void player.togglePin(track)}
-            >
-              <Download />
-              {pending ? "Downloading…" : "Keep offline"}
-              <span className="toggle" />
-            </button>
-          )}
-          <button
-            className="menu-item"
-            aria-pressed={favorite}
-            onClick={() => void player.toggleFavorite(track.id)}
-          >
-            <Heart fill={favorite ? "currentColor" : "none"} />
-            {favorite ? "Remove from favorites" : "Add to favorites"}
-          </button>
-          <button className="menu-item" onClick={() => onGroup("album", track)}>
-            <Disc3 />
-            View album<span className="value truncate">{track.album}</span>
-          </button>
-          {artists.map((artist) => (
-            <button
-              key={artist}
-              className="menu-item"
-              onClick={() => onGroup("artist", track, artist)}
-            >
-              <UserRound />
-              View artist<span className="value truncate">{artist}</span>
-            </button>
-          ))}
+          <TrackQueueActions track={track} close={close} />
+          <TrackPinOfflineAction state={state} track={track} />
+          <TrackFavoriteAction state={state} track={track} />
+          <TrackGroupActions track={track} onGroup={onGroup} />
         </>
       ) : (
         <button

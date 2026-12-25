@@ -14,7 +14,7 @@ import type {
   TrackId,
   UserId,
 } from "@grace/contracts";
-import { isInt, isNonEmptyString, isRecord } from "./Catalog.ts";
+import { isInt, isNonEmptyString, isRecord } from "@grace/client-runtime";
 
 const IDB_NAME = "grace-local-library-v1";
 const IDB_VERSION = 1;
@@ -268,7 +268,17 @@ const sniffImageMime = (bytes: Uint8Array, hint?: string): string => {
   ) {
     return "image/png";
   }
-  if (bytes.length >= 4 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
     return "image/webp";
   }
   return hint || "image/jpeg";
@@ -371,16 +381,7 @@ const sha256Hex = async (bytes: Uint8Array): Promise<string> => {
       // Fall through to pure-TS SHA-256.
     }
   }
-  if (bytes.length <= 256 * 1024) {
-    return sha256FallbackHex(bytes);
-  }
-  const head = bytes.subarray(0, 65_536);
-  const tail = bytes.subarray(Math.max(0, bytes.length - 65_536));
-  const sample = new Uint8Array(head.length + tail.length + 8);
-  sample.set(head, 0);
-  sample.set(tail, head.length);
-  new DataView(sample.buffer).setFloat64(head.length + tail.length, bytes.length, false);
-  return sha256FallbackHex(sample);
+  return sha256FallbackHex(bytes);
 };
 
 const parseFlacStreamInfo = (
@@ -460,6 +461,42 @@ const parseFlacPictureBlock = (
   };
 };
 
+const parseVorbisBaseTags = (
+  firstTags: ReadonlyMap<string, string>,
+  multiTags: ReadonlyMap<string, ReadonlyArray<string>>,
+): {
+  readonly title?: string;
+  readonly artist?: string;
+  readonly artists: ReadonlyArray<string>;
+  readonly album?: string;
+  readonly albumArtist?: string;
+  readonly trackNumber?: number;
+  readonly discNumber?: number;
+} => {
+  const pluralArtists = multiTags.get("ARTISTS") ?? [];
+  const singularArtists = multiTags.get("ARTIST") ?? [];
+  const albumArtist = firstTags.get("ALBUMARTIST") ?? firstTags.get("ALBUM_ARTIST");
+  const rawArtistValues = pluralArtists.length > 0 ? pluralArtists : singularArtists;
+  const artists = normalizeArtists(
+    rawArtistValues.length > 0 ? rawArtistValues : albumArtist ? [albumArtist] : [],
+  );
+
+  const title = firstTags.get("TITLE");
+  const album = firstTags.get("ALBUM");
+  const trackNumber = parsePositiveInt(firstTags.get("TRACKNUMBER"));
+  const discNumber = parsePositiveInt(firstTags.get("DISCNUMBER"));
+
+  return {
+    ...(title !== undefined ? { title } : {}),
+    ...(artists.length > 0 ? { artist: artists.join(", ") } : {}),
+    artists,
+    ...(album !== undefined ? { album } : {}),
+    ...(albumArtist !== undefined ? { albumArtist } : {}),
+    ...(trackNumber !== undefined ? { trackNumber } : {}),
+    ...(discNumber !== undefined ? { discNumber } : {}),
+  };
+};
+
 export const parseFlacTags = (bytes: Uint8Array): ExtractedAudioMetadata | undefined => {
   if (
     bytes.length < 42 ||
@@ -508,18 +545,7 @@ export const parseFlacTags = (bytes: Uint8Array): ExtractedAudioMetadata | undef
     if (isLast) break;
   }
 
-  const pluralArtists = multiTags.get("ARTISTS") ?? [];
-  const singularArtists = multiTags.get("ARTIST") ?? [];
-  const albumArtist = firstTags.get("ALBUMARTIST") ?? firstTags.get("ALBUM_ARTIST");
-  const rawArtistValues = pluralArtists.length > 0 ? pluralArtists : singularArtists;
-  const artists = normalizeArtists(
-    rawArtistValues.length > 0 ? rawArtistValues : albumArtist ? [albumArtist] : [],
-  );
-
-  const title = firstTags.get("TITLE");
-  const album = firstTags.get("ALBUM");
-  const trackNumber = parsePositiveInt(firstTags.get("TRACKNUMBER"));
-  const discNumber = parsePositiveInt(firstTags.get("DISCNUMBER"));
+  const baseTags = parseVorbisBaseTags(firstTags, multiTags);
   const year = firstTags.get("DATE") ?? firstTags.get("YEAR");
   const genre = firstTags.get("GENRE");
   const replayGainTrackDb = parseReplayGainDb(firstTags.get("REPLAYGAIN_TRACK_GAIN"));
@@ -529,13 +555,7 @@ export const parseFlacTags = (bytes: Uint8Array): ExtractedAudioMetadata | undef
   const embeddedLyrics = firstTags.get("LYRICS") ?? firstTags.get("UNSYNCEDLYRICS");
 
   return {
-    ...(title !== undefined ? { title } : {}),
-    ...(artists.length > 0 ? { artist: artists.join(", ") } : {}),
-    artists,
-    ...(album !== undefined ? { album } : {}),
-    ...(albumArtist !== undefined ? { albumArtist } : {}),
-    ...(trackNumber !== undefined ? { trackNumber } : {}),
-    ...(discNumber !== undefined ? { discNumber } : {}),
+    ...baseTags,
     ...(year ? { year } : {}),
     ...(genre !== undefined ? { genre } : {}),
     durationMs,
@@ -1127,27 +1147,10 @@ const parseOggTags = (bytes: Uint8Array): ExtractedAudioMetadata | undefined => 
     rateForGranule > 0 && maxGranule > 0n
       ? Math.round((Number(maxGranule) / rateForGranule) * 1_000)
       : 0;
-  const pluralArtists = multiTags.get("ARTISTS") ?? [];
-  const singularArtists = multiTags.get("ARTIST") ?? [];
-  const albumArtist = firstTags.get("ALBUMARTIST") ?? firstTags.get("ALBUM_ARTIST");
-  const rawArtistValues = pluralArtists.length > 0 ? pluralArtists : singularArtists;
-  const artists = normalizeArtists(
-    rawArtistValues.length > 0 ? rawArtistValues : albumArtist ? [albumArtist] : [],
-  );
-
-  const title = firstTags.get("TITLE");
-  const album = firstTags.get("ALBUM");
-  const trackNumber = parsePositiveInt(firstTags.get("TRACKNUMBER"));
-  const discNumber = parsePositiveInt(firstTags.get("DISCNUMBER"));
+  const baseTags = parseVorbisBaseTags(firstTags, multiTags);
 
   return {
-    ...(title !== undefined ? { title } : {}),
-    ...(artists.length > 0 ? { artist: artists.join(", ") } : {}),
-    artists,
-    ...(album !== undefined ? { album } : {}),
-    ...(albumArtist !== undefined ? { albumArtist } : {}),
-    ...(trackNumber !== undefined ? { trackNumber } : {}),
-    ...(discNumber !== undefined ? { discNumber } : {}),
+    ...baseTags,
     durationMs,
     ...(sampleRateHz !== undefined ? { sampleRateHz } : {}),
     codec: "opus",
@@ -1286,7 +1289,11 @@ const parseLrcTimestampMs = (minutes: string, seconds: string, frac: string): nu
   const min = Number.parseInt(minutes, 10);
   const sec = Number.parseInt(seconds, 10);
   const ms =
-    frac.length === 2 ? Number.parseInt(frac, 10) * 10 : Number.parseInt(frac.slice(0, 3), 10);
+    frac.length === 1
+      ? Number.parseInt(frac, 10) * 100
+      : frac.length === 2
+        ? Number.parseInt(frac, 10) * 10
+        : Number.parseInt(frac.slice(0, 3), 10);
   return (min * 60 + sec) * 1_000 + ms;
 };
 
@@ -1317,28 +1324,48 @@ export const parseLocalLyricsDocument = (
       const agent = readXmlAttr(attrs, "ttm:agent");
       const voice: LyricVoice = role === "x-bg" ? "background" : agent === "v2" ? "duet" : "lead";
 
+      const spanMatches = [...inner.matchAll(spanPattern)];
+      const hasVisibleSpan = spanMatches.some((spanMatch) => {
+        const spanRole = readXmlAttr(spanMatch[1] ?? "", "ttm:role");
+        return spanRole !== "x-roman" && spanRole !== "x-translation";
+      });
       const words: Array<LyricWord> = [];
-      let lastEnd = 0;
-      for (const spanMatch of inner.matchAll(spanPattern)) {
-        const spanAttrs = spanMatch[1] ?? "";
-        const spanRole = readXmlAttr(spanAttrs, "ttm:role");
-        if (spanRole === "x-roman" || spanRole === "x-translation") continue;
-        const idx = spanMatch.index ?? 0;
-        const between = inner.slice(lastEnd, idx);
-        const spaceBefore = words.length > 0 && /\s/u.test(between);
-        lastEnd = idx + spanMatch[0].length;
-        const spanText = decodeXmlEntities((spanMatch[2] ?? "").replace(/<[^>]+>/gu, ""))
-          .replace(/\s+/gu, " ")
-          .trim();
-        if (!spanText) continue;
-        const wStart = parseTimestampMs(readXmlAttr(spanAttrs, "begin") ?? "") ?? startMs;
-        const wEnd = parseTimestampMs(readXmlAttr(spanAttrs, "end") ?? "") ?? endMs;
-        words.push({
-          startMs: wStart,
-          endMs: Math.max(wStart, wEnd),
-          text: spanText,
-          spaceBefore,
-        });
+      if (hasVisibleSpan) {
+        let cursor = 0;
+        const pushPlain = (raw: string) => {
+          const plainText = decodeXmlEntities(raw.replace(/<[^>]+>/gu, ""))
+            .replace(/\s+/gu, " ")
+            .trim();
+          if (!plainText) return;
+          words.push({
+            startMs,
+            endMs: Math.max(startMs, endMs),
+            text: plainText,
+            spaceBefore: words.length > 0 && /\s/u.test(raw),
+          });
+        };
+        for (const spanMatch of spanMatches) {
+          const idx = spanMatch.index ?? 0;
+          const between = inner.slice(cursor, idx);
+          pushPlain(between);
+          cursor = idx + spanMatch[0].length;
+          const spanAttrs = spanMatch[1] ?? "";
+          const spanRole = readXmlAttr(spanAttrs, "ttm:role");
+          if (spanRole === "x-roman" || spanRole === "x-translation") continue;
+          const spanText = decodeXmlEntities((spanMatch[2] ?? "").replace(/<[^>]+>/gu, ""))
+            .replace(/\s+/gu, " ")
+            .trim();
+          if (!spanText) continue;
+          const wStart = parseTimestampMs(readXmlAttr(spanAttrs, "begin") ?? "") ?? startMs;
+          const wEnd = parseTimestampMs(readXmlAttr(spanAttrs, "end") ?? "") ?? endMs;
+          words.push({
+            startMs: wStart,
+            endMs: Math.max(wStart, wEnd),
+            text: spanText,
+            spaceBefore: words.length > 0 && /\s/u.test(between),
+          });
+        }
+        pushPlain(inner.slice(cursor));
       }
 
       const text =
@@ -1607,69 +1634,47 @@ export class LocalLibrary {
     });
   }
 
-  private async idbGet<T>(storeName: string, key: IDBValidKey): Promise<T | null> {
+  private async idbRead<T>(
+    storeName: string,
+    run: (store: IDBObjectStore) => IDBRequest,
+    fallback: T,
+    mapResult: (result: unknown) => T,
+  ): Promise<T> {
     const db = await this.openDb();
-    if (db === null) return null;
+    if (db === null) return fallback;
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(storeName, "readonly");
-        const req = tx.objectStore(storeName).get(key);
-        req.addEventListener("success", () => resolve((req.result as T | undefined) ?? null), {
-          once: true,
-        });
-        req.addEventListener("error", () => resolve(null), { once: true });
+        const req = run(tx.objectStore(storeName));
+        req.addEventListener("success", () => resolve(mapResult(req.result)), { once: true });
+        req.addEventListener("error", () => resolve(fallback), { once: true });
         tx.addEventListener("complete", () => db.close(), { once: true });
         tx.addEventListener(
           "abort",
           () => {
             db.close();
-            resolve(null);
+            resolve(fallback);
           },
           { once: true },
         );
       } catch {
         db.close();
-        resolve(null);
+        resolve(fallback);
       }
     });
   }
 
-  private async idbGetAll<T>(storeName: string): Promise<ReadonlyArray<T>> {
-    const db = await this.openDb();
-    if (db === null) return [];
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction(storeName, "readonly");
-        const req = tx.objectStore(storeName).getAll();
-        req.addEventListener(
-          "success",
-          () => resolve(Array.isArray(req.result) ? (req.result as ReadonlyArray<T>) : []),
-          { once: true },
-        );
-        req.addEventListener("error", () => resolve([]), { once: true });
-        tx.addEventListener("complete", () => db.close(), { once: true });
-        tx.addEventListener(
-          "abort",
-          () => {
-            db.close();
-            resolve([]);
-          },
-          { once: true },
-        );
-      } catch {
-        db.close();
-        resolve([]);
-      }
-    });
-  }
-
-  private async idbPut(storeName: string, value: unknown): Promise<boolean> {
+  private async idbWrite(
+    storeName: string,
+    run: (store: IDBObjectStore) => void,
+    failureMessage: string,
+  ): Promise<boolean> {
     const db = await this.openDb();
     if (db === null) return false;
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       try {
         const tx = db.transaction(storeName, "readwrite");
-        tx.objectStore(storeName).put(value);
+        run(tx.objectStore(storeName));
         tx.addEventListener(
           "complete",
           () => {
@@ -1682,7 +1687,7 @@ export class LocalLibrary {
           "error",
           () => {
             db.close();
-            resolve(false);
+            reject(new Error(failureMessage));
           },
           { once: true },
         );
@@ -1690,53 +1695,57 @@ export class LocalLibrary {
           "abort",
           () => {
             db.close();
-            resolve(false);
+            reject(new Error(failureMessage));
           },
           { once: true },
         );
-      } catch {
+      } catch (err) {
         db.close();
-        resolve(false);
+        reject(err instanceof Error ? err : new Error(failureMessage));
       }
     });
+  }
+
+  private idbGet<T>(storeName: string, key: IDBValidKey): Promise<T | null> {
+    return this.idbRead<T | null>(
+      storeName,
+      (store) => store.get(key),
+      null,
+      (result) => (result as T | undefined) ?? null,
+    );
+  }
+
+  private idbGetAll<T>(storeName: string): Promise<ReadonlyArray<T>> {
+    return this.idbRead<ReadonlyArray<T>>(
+      storeName,
+      (store) => store.getAll(),
+      [],
+      (result) => (Array.isArray(result) ? (result as ReadonlyArray<T>) : []),
+    );
+  }
+
+  private idbPut(storeName: string, value: unknown): Promise<boolean> {
+    return this.idbWrite(
+      storeName,
+      (store) => {
+        store.put(value);
+      },
+      "Could not save local library data.",
+    );
   }
 
   private async idbDelete(storeName: string, key: IDBValidKey): Promise<boolean> {
-    const db = await this.openDb();
-    if (db === null) return false;
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction(storeName, "readwrite");
-        tx.objectStore(storeName).delete(key);
-        tx.addEventListener(
-          "complete",
-          () => {
-            db.close();
-            resolve(true);
-          },
-          { once: true },
-        );
-        tx.addEventListener(
-          "error",
-          () => {
-            db.close();
-            resolve(false);
-          },
-          { once: true },
-        );
-        tx.addEventListener(
-          "abort",
-          () => {
-            db.close();
-            resolve(false);
-          },
-          { once: true },
-        );
-      } catch {
-        db.close();
-        resolve(false);
-      }
-    });
+    try {
+      return await this.idbWrite(
+        storeName,
+        (store) => {
+          store.delete(key);
+        },
+        "Could not delete local library data.",
+      );
+    } catch {
+      return false;
+    }
   }
 
   private getOpfsDir(): Promise<FileSystemDirectoryHandle | null> {

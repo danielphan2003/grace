@@ -4,6 +4,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
 import { createEnvApiClient, fetchWithEnvAuth, webApiClient } from "../audio/webHost.ts";
 import { getRemoteServerUrl, resolveEnvApiUrl } from "../audio/webAuth.ts";
+import { formatCountdown } from "../lib/countdown.ts";
 import { pairingQr } from "./pairingQr.ts";
 
 interface SettingRowProps {
@@ -43,14 +44,6 @@ const formatDeviceDate = (ms: number): string =>
     dateStyle: "medium",
     timeStyle: "short",
   }).format(ms);
-
-const formatCountdown = (remainingMs: number): string => {
-  if (remainingMs <= 0) return "Expired";
-  const totalSec = Math.ceil(remainingMs / 1_000);
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${mins}:${String(secs).padStart(2, "0")}`;
-};
 
 let mobileTokensSnapshot: ReadonlyArray<PairedDeviceRecord> = [];
 let tokensController: AbortController | null = null;

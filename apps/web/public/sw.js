@@ -40,6 +40,18 @@ self.addEventListener("activate", (event) => {
 const isCacheableResponse = (response) =>
   response.ok && (response.type === "basic" || response.type === "default") && !response.redirected;
 
+const isImmutableResponse = (response) =>
+  isCacheableResponse(response) &&
+  (response.headers.get("cache-control") ?? "").toLowerCase().includes("immutable");
+
+const writeCache = async (cache, key, response) => {
+  try {
+    await cache.put(key, response);
+  } catch (error) {
+    console.warn("Grace service worker could not cache a response", error);
+  }
+};
+
 const trimCoverCache = async (coverCache) => {
   const keys = await coverCache.keys();
   if (keys.length <= MAX_COVER_ENTRIES) return;
@@ -47,6 +59,43 @@ const trimCoverCache = async (coverCache) => {
   for (let i = 0; i < excess; i += 1) {
     await coverCache.delete(keys[i]);
   }
+};
+
+const trimCoverCacheBestEffort = async (coverCache) => {
+  try {
+    await trimCoverCache(coverCache);
+  } catch (error) {
+    console.warn("Grace service worker could not trim the cover cache", error);
+  }
+};
+
+const fetchAndCache = async (request, cache, key, shouldCache, afterCache) => {
+  let response;
+  try {
+    response = await fetch(request);
+  } catch {
+    return null;
+  }
+  if (shouldCache(response)) {
+    await writeCache(cache, key, response.clone());
+    if (afterCache) await afterCache();
+  }
+  return response;
+};
+
+const cacheFirst = async (cacheName, request) => {
+  const cache = await caches.open(cacheName);
+  const cached = await cache.match(request);
+  if (cached) return cached;
+  return (await fetchAndCache(request, cache, request, isCacheableResponse)) ?? Response.error();
+};
+
+const networkFirst = async (cacheName, request, key, matchOptions) => {
+  const cache = await caches.open(cacheName);
+  const response = await fetchAndCache(request, cache, key, isCacheableResponse);
+  if (response) return response;
+  const cached = await cache.match(key, matchOptions);
+  return cached ?? Response.error();
 };
 
 self.addEventListener("fetch", (event) => {
@@ -64,17 +113,14 @@ self.addEventListener("fetch", (event) => {
         const coverCache = await caches.open(COVER_CACHE);
         const cached = await coverCache.match(request);
         if (cached) return cached;
-        try {
-          const response = await fetch(request);
-          const cacheControl = response.headers.get("cache-control") ?? "";
-          if (isCacheableResponse(response) && cacheControl.toLowerCase().includes("immutable")) {
-            await coverCache.put(request, response.clone()).catch(() => undefined);
-            await trimCoverCache(coverCache).catch(() => undefined);
-          }
-          return response;
-        } catch {
-          return Response.error();
-        }
+        const response = await fetchAndCache(
+          request,
+          coverCache,
+          request,
+          isImmutableResponse,
+          () => trimCoverCacheBestEffort(coverCache),
+        );
+        return response ?? Response.error();
       })(),
     );
     return;
@@ -85,40 +131,10 @@ self.addEventListener("fetch", (event) => {
     url.pathname === "/manifest.webmanifest" ||
     url.pathname === "/icon.svg"
   ) {
-    event.respondWith(
-      (async () => {
-        const cache = await caches.open(CACHE_NAME);
-        const cached = await cache.match(request);
-        if (cached) return cached;
-        try {
-          const response = await fetch(request);
-          if (isCacheableResponse(response)) {
-            await cache.put(request, response.clone()).catch(() => undefined);
-          }
-          return response;
-        } catch {
-          return Response.error();
-        }
-      })(),
-    );
+    event.respondWith(cacheFirst(CACHE_NAME, request));
     return;
   }
 
   if (url.pathname !== "/") return;
-
-  event.respondWith(
-    (async () => {
-      const cache = await caches.open(CACHE_NAME);
-      try {
-        const response = await fetch(request);
-        if (isCacheableResponse(response)) {
-          await cache.put("/", response.clone()).catch(() => undefined);
-        }
-        return response;
-      } catch {
-        const cached = await cache.match("/", { ignoreSearch: true });
-        return cached ?? Response.error();
-      }
-    })(),
-  );
+  event.respondWith(networkFirst(CACHE_NAME, request, "/", { ignoreSearch: true }));
 });

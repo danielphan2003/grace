@@ -1,4 +1,8 @@
-import { resolveEffectiveArtworkStyle, type SeekbarStylePref } from "@grace/client-runtime";
+import {
+  formatDuration,
+  resolveEffectiveArtworkStyle,
+  type SeekbarStylePref,
+} from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import {
   Check,
@@ -28,7 +32,6 @@ import {
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
 import { resolveEnvApiUrl, resolveRemoteApiUrl } from "../audio/webAuth.ts";
 import { getWebPlayerPrefsSnapshot, subscribeWebPlayerPrefs } from "../audio/webHost.ts";
-import { formatDuration } from "../lib/format.ts";
 import { createLongPressHandlers } from "../lib/longPress.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { KaraokeLyrics } from "./KaraokeLyrics.tsx";
@@ -52,6 +55,8 @@ interface Props {
   onGroup: (kind: "album" | "artist", track: Track, artist?: string) => void;
   onSong: (track: Track, anchor: MenuAnchor) => void;
 }
+const currentDuration = (state: GracePlayerState, track: Track) =>
+  (state.currentTrack && state.audio.durationMs) || track.durationMs;
 function PlayButton({ state, big = false }: { state: GracePlayerState; big?: boolean }) {
   const active = state.audio.isPlaying || state.audio.isLoading;
   const Icon = active ? Pause : Play;
@@ -144,7 +149,7 @@ function Timeline({
   const clock = useSyncExternalStore(player.timeline, player.getClockSnapshot);
   const [sourceAnchor, setSourceAnchor] = useState<HTMLElement | null>(null);
   const [showRemaining, setShowRemaining] = useState(false);
-  const duration = (state.currentTrack && state.audio.durationMs) || track.durationMs;
+  const duration = currentDuration(state, track);
   const position = state.currentTrack ? clock.positionMs : 0;
   const remaining = Math.max(0, duration - position);
   const onDemand = state.onDemand[track.id];
@@ -285,6 +290,8 @@ function Timeline({
     </div>
   );
 }
+const COVER_SWIPE_GAP_PX = 20;
+
 function rubberBand(distance: number, maxTravel: number) {
   if (distance === 0 || maxTravel <= 0) return 0;
   const sign = distance >= 0 ? 1 : -1;
@@ -297,6 +304,7 @@ function swipeSurface(node: HTMLElement, mode: "sheet" | "mini" | "cover") {
   const sheet = mode === "sheet";
   const target = mode === "mini" ? node.closest<HTMLElement>(".player")! : node;
   const extent = sheet ? node.offsetHeight : node.offsetWidth;
+  const stride = extent + COVER_SWIPE_GAP_PX;
   const origin = sheet
     ? node.getBoundingClientRect().top - node.parentElement!.getBoundingClientRect().top
     : parseFloat(target.style.translate) || 0;
@@ -306,11 +314,11 @@ function swipeSurface(node: HTMLElement, mode: "sheet" | "mini" | "cover") {
     target,
     mode,
     extent,
+    stride,
     origin,
     draw(value: number) {
       target.style.translate = sheet ? "0 " + value + "px" : value + "px";
       if (mode === "cover") {
-        const stride = Math.max(1, extent + 20);
         const reveal = Math.min(1, Math.abs(value) / stride);
         target.style.setProperty("--peek-reveal", String(reveal));
         target.style.setProperty("--peek-dir", value > 1 ? "prev" : value < -1 ? "next" : "none");
@@ -409,7 +417,7 @@ function useSwipe(
     let settleStart = d.position;
     if (!sheet && commit) {
       if (action.mode === "cover") {
-        const stride = d.surface.extent + 20;
+        const stride = d.surface.stride;
         settleStart = delta < 0 ? d.position + stride : d.position - stride;
         d.surface.draw(settleStart);
       }
@@ -471,7 +479,7 @@ function useSwipe(
       if (mini) {
         d.position = rubberBand(offset, blocked ? 18 : 52);
       } else if (action.mode === "cover") {
-        const stride = d.surface.extent + 20;
+        const stride = d.surface.stride;
         d.position = blocked ? rubberBand(offset, 42) : Math.max(-stride, Math.min(stride, offset));
       } else {
         d.position = blocked ? offset / (1 + Math.abs(offset) / 32) : offset;
@@ -600,7 +608,7 @@ export function Listen(props: Props) {
     tapOrigin.current = null;
     if (!origin || origin.id !== event.pointerId || !prefs.tapArtworkSideToSeek) return;
     if (Math.hypot(event.clientX - origin.x, event.clientY - origin.y) >= 8) return;
-    const duration = (state.currentTrack && state.audio.durationMs) || track.durationMs;
+    const duration = currentDuration(state, track);
     if (!state.currentTrack || duration <= 0) return;
     const rect = event.currentTarget.getBoundingClientRect();
     if (rect.width <= 0) return;

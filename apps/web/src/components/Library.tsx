@@ -1,9 +1,13 @@
 import {
   filterTracksByEnvironment,
   foldSearchText,
+  formatBytes,
+  formatDuration,
   LOCAL_ENVIRONMENT_ID,
+  type OfflinePolicy,
 } from "@grace/client-runtime";
 import type { MusicMemory, Track, TrackId } from "@grace/contracts";
+import { WEB_TRANSIENT_CACHE_DEFAULT_BYTES } from "@grace/domain";
 import {
   ArrowDownWideNarrow,
   ArrowLeft,
@@ -25,7 +29,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { useRef, useState, type RefObject } from "react";
+import { useRef, useState, type ChangeEvent, type RefObject } from "react";
 import {
   gracePlayerStore as player,
   OFFLINE_POLICIES,
@@ -35,8 +39,8 @@ import { LOCAL_AUDIO_ACCEPT, supportsDirectoryPicker } from "../audio/LocalLibra
 import { IdentifySong } from "./IdentifySong.tsx";
 import { ExternalDiscovery } from "./ExternalDiscovery.tsx";
 import { createLongPressHandlers } from "../lib/longPress.ts";
+import { pickLocalFiles } from "../lib/fileInput.ts";
 import type { MenuAnchor } from "./Menu.tsx";
-import { formatBytes, formatDuration } from "../lib/format.ts";
 import { CoverArt } from "./CoverArt.tsx";
 import { WindowedList } from "./WindowedList.tsx";
 
@@ -56,6 +60,14 @@ export function formatTrackArtist(track: Pick<Track, "artist" | "artists">): str
   const list = trackArtists(track);
   return list.length > 1 && track.artist.includes(";") ? list.join(", ") : track.artist;
 }
+export const offlinePolicyFor = (policy: OfflinePolicy) =>
+  OFFLINE_POLICIES.find((entry) => entry.id === policy)!;
+export const formatLongDuration = (totalMs: number): string => {
+  const minutes = Math.round(Math.max(0, totalMs) / 60_000);
+  const hours = Math.floor(minutes / 60);
+  const remainingMinutes = minutes % 60;
+  return remainingMinutes === 0 ? `${hours} hr` : `${hours} hr ${remainingMinutes} min`;
+};
 interface Props {
   state: GracePlayerState;
   mobile: boolean;
@@ -87,6 +99,10 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "bas
 const albumKey = (track: Track) => track.artist + "\0" + track.album;
 const tie = (a: Track, b: Track) => (a.id === b.id ? 0 : a.id < b.id ? -1 : 1);
 const newest = (a: Track, b: Track) => b.updatedAtMs - a.updatedAtMs || tie(a, b);
+const favoriteRankDiff = (order: ReadonlyMap<TrackId, number>, a: Track, b: Track) =>
+  (order.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (order.get(b.id) ?? Number.MAX_SAFE_INTEGER);
+const importLocalFilesFromInput = (event: ChangeEvent<HTMLInputElement>) =>
+  pickLocalFiles(event, (files) => void player.importLocalFiles(files));
 function libraryRows({ state, tab, sort, group, query, lyricMatches }: Props, searching: boolean) {
   const {
     tracks,
@@ -165,17 +181,15 @@ function libraryRows({ state, tab, sort, group, query, lyricMatches }: Props, se
   return rows.sort((a, b) => {
     if (sort === "Newest") {
       if (favoriteOrder) {
-        const orderA = favoriteOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER;
-        const orderB = favoriteOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER;
-        if (orderA !== orderB) return orderA - orderB;
+        const diff = favoriteRankDiff(favoriteOrder, a, b);
+        if (diff !== 0) return diff;
       }
       return newest(a, b);
     }
     if (sort === "Oldest") {
       if (favoriteOrder) {
-        const orderA = favoriteOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER;
-        const orderB = favoriteOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER;
-        if (orderA !== orderB) return orderB - orderA;
+        const diff = favoriteRankDiff(favoriteOrder, a, b);
+        if (diff !== 0) return -diff;
       }
       return a.updatedAtMs - b.updatedAtMs || tie(a, b);
     }
@@ -255,13 +269,13 @@ function ShuffleRow({
   shuffleIgnoreTiering: () => void;
 }) {
   const totalMs = tracks.reduce((n, t) => n + Math.max(0, t.durationMs), 0);
-  const minutes = Math.round(totalMs / 60000);
+  const minutes = Math.round(totalMs / 60_000);
   const duration =
     minutes === 0
       ? formatDuration(totalMs)
       : minutes < 60
         ? minutes + " min"
-        : Math.floor(minutes / 60) + " hr" + (minutes % 60 ? " " + (minutes % 60) + " min" : "");
+        : formatLongDuration(totalMs);
   const longPress = createLongPressHandlers(() => shuffleIgnoreTiering());
   return (
     <button
@@ -314,8 +328,7 @@ export function Library(props: Props) {
   const root = !group && !searching;
   const albums = root && tab === "Albums";
   const offline = root && tab === "Offline";
-  const activeOfflinePolicy =
-    OFFLINE_POLICIES.find((p) => p.id === state.offlinePolicy) ?? OFFLINE_POLICIES[3]!;
+  const activeOfflinePolicy = offlinePolicyFor(state.offlinePolicy);
   const offlineProgress = state.offlineProgress;
   const downloadingOffline = offlineProgress.active || state.pinning.size > 0;
   const offlineBannerTitle =
@@ -649,13 +662,7 @@ export function Library(props: Props) {
               multiple
               accept={LOCAL_AUDIO_ACCEPT}
               hidden
-              onChange={(e) => {
-                const files = e.currentTarget.files;
-                if (files && files.length > 0) {
-                  void player.importLocalFiles(files);
-                }
-                e.currentTarget.value = "";
-              }}
+              onChange={importLocalFilesFromInput}
             />
             <input
               ref={folderInputRef}
@@ -663,13 +670,7 @@ export function Library(props: Props) {
               multiple
               hidden
               {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
-              onChange={(e) => {
-                const files = e.currentTarget.files;
-                if (files && files.length > 0) {
-                  void player.importLocalFiles(files);
-                }
-                e.currentTarget.value = "";
-              }}
+              onChange={importLocalFilesFromInput}
             />
           </div>
         </div>
@@ -834,7 +835,7 @@ export function Library(props: Props) {
                     state.mlSettings.smartSuggestions &&
                     list.length >= 3 &&
                     (() => {
-                      const picks = state.telemetryRevision >= 0 ? player.getSuggestions(6) : [];
+                      const picks = player.getSuggestions(6);
                       if (picks.length === 0) return null;
                       const top = picks[0]!;
                       const second = picks[1]?.track ?? top.track;
@@ -952,8 +953,8 @@ export function Library(props: Props) {
                 <div className="storage">
                   <h2>Streaming cache</h2>
                   <p>
-                    {state.cachedTrackCount} cached ({formatBytes(state.cachedBytes)}) · 64 MiB
-                    limit
+                    {state.cachedTrackCount} cached ({formatBytes(state.cachedBytes)}) ·{" "}
+                    {formatBytes(WEB_TRANSIENT_CACHE_DEFAULT_BYTES)} limit
                   </p>
                   <button
                     className="button"

@@ -2,7 +2,14 @@ import * as NodeZlib from "node:zlib";
 import { describe, expect, it } from "vite-plus/test";
 import { extractYoutubeTakeoutZip, readShazamExport } from "./takeoutZip.ts";
 
-function buildZip(entries: ReadonlyArray<{ name: string; content: string; deflate?: boolean }>) {
+function buildZip(
+  entries: ReadonlyArray<{
+    name: string;
+    content: string;
+    deflate?: boolean;
+    uncompressedSize?: number;
+  }>,
+) {
   const localParts: Array<Uint8Array<ArrayBuffer>> = [];
   const cdParts: Array<Uint8Array<ArrayBuffer>> = [];
   let offset = 0;
@@ -13,6 +20,7 @@ function buildZip(entries: ReadonlyArray<{ name: string; content: string; deflat
     const rawBytes = encoder.encode(entry.content);
     const dataBytes = entry.deflate ? Uint8Array.from(NodeZlib.deflateRawSync(rawBytes)) : rawBytes;
     const method = entry.deflate ? 8 : 0;
+    const uncompressedSize = entry.uncompressedSize ?? rawBytes.length;
 
     const local = new Uint8Array(30 + nameBytes.length);
     const lv = new DataView(local.buffer);
@@ -21,7 +29,7 @@ function buildZip(entries: ReadonlyArray<{ name: string; content: string; deflat
     lv.setUint16(6, 0x0800, true);
     lv.setUint16(8, method, true);
     lv.setUint32(18, dataBytes.length, true);
-    lv.setUint32(22, rawBytes.length, true);
+    lv.setUint32(22, uncompressedSize, true);
     lv.setUint16(26, nameBytes.length, true);
     local.set(nameBytes, 30);
 
@@ -33,7 +41,7 @@ function buildZip(entries: ReadonlyArray<{ name: string; content: string; deflat
     cv.setUint16(8, 0x0800, true);
     cv.setUint16(10, method, true);
     cv.setUint32(20, dataBytes.length, true);
-    cv.setUint32(24, rawBytes.length, true);
+    cv.setUint32(24, uncompressedSize, true);
     cv.setUint16(28, nameBytes.length, true);
     cv.setUint32(42, offset, true);
     cd.set(nameBytes, 46);
@@ -125,6 +133,18 @@ describe("extractYoutubeTakeoutZip", () => {
         playedAtMs: Date.parse("2026-01-01T12:00:00.000Z"),
       },
     ]);
+  });
+
+  it("rejects deflated Takeout entries that expand beyond the decompression limit", async () => {
+    const zip = buildZip([
+      {
+        name: "Takeout/YouTube và YouTube Music/music (library and uploads)/music library songs.csv",
+        content: "x".repeat(4096),
+        deflate: true,
+        uncompressedSize: 32,
+      },
+    ]);
+    await expect(extractYoutubeTakeoutZip(zip, 1024)).rejects.toThrow("too large");
   });
 });
 

@@ -2,7 +2,7 @@
 import { LOCAL_ENVIRONMENT_ID, parseTrackRef, type EnvironmentId } from "@grace/client-runtime";
 import { WEB_TRANSIENT_CACHE_DEFAULT_BYTES, DEFAULT_PREFETCH_BYTE_BUDGET } from "@grace/domain";
 import type { LyricsDocument, Track, TrackId } from "@grace/contracts";
-import { audioRevisionOf } from "./Catalog.ts";
+import { audioRevisionOf } from "@grace/client-runtime";
 import {
   findRemoteConnectionForUrl,
   getAuthHeaders,
@@ -163,17 +163,6 @@ export const getNetworkProfile = () => {
   return "lan-wifi" as const;
 };
 
-const matchCacheEntry = async (
-  cache: Partial<Cache> | undefined,
-  cacheName: string,
-  key: string,
-) => {
-  if (cache && typeof cache.match === "function") {
-    return cache.match(key);
-  }
-  return caches.match(key, { cacheName });
-};
-
 export interface TrackPinEnvContext {
   readonly environmentId?: EnvironmentId;
   readonly rawTrackId?: TrackId;
@@ -243,6 +232,44 @@ const resolveEnvFetchTarget = (
   };
 };
 
+type EnvFetchTarget = {
+  readonly url: string;
+  readonly headers: Record<string, string>;
+  readonly fetchFn: typeof globalThis.fetch;
+};
+
+const fetchTarget = (
+  target: EnvFetchTarget,
+  options?: { readonly signal?: AbortSignal },
+): Promise<Response> => {
+  const hasHeaders = Object.keys(target.headers).length > 0;
+  if (options?.signal === undefined && !hasHeaders) {
+    return target.fetchFn(target.url);
+  }
+  const init: RequestInit = {
+    ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+    ...(hasHeaders ? { headers: target.headers } : {}),
+  };
+  return target.fetchFn(target.url, init);
+};
+
+const buildCacheMetaEntry = (
+  base: {
+    readonly cacheKey: string;
+    readonly trackId: TrackId;
+    readonly sizeBytes: number;
+    readonly lastUsedAtMs: number;
+  },
+  extras?: {
+    readonly updatedAtMs?: number | undefined;
+    readonly audioRevision?: string | undefined;
+  },
+): CacheMetaEntry => ({
+  ...base,
+  ...(extras?.updatedAtMs !== undefined ? { updatedAtMs: extras.updatedAtMs } : {}),
+  ...(extras?.audioRevision !== undefined ? { audioRevision: extras.audioRevision } : {}),
+});
+
 export class OpfsAudioCache {
   private readonly records = new Map<string, CacheMetaEntry>();
   private readonly memoryFallback = new Map<string, ArrayBuffer>();
@@ -307,18 +334,27 @@ export class OpfsAudioCache {
           typeof (item as { lastUsedAtMs?: unknown }).lastUsedAtMs === "number"
         ) {
           const entry = item as CacheMetaEntry;
-          map.set(this.fileNameFor(entry.cacheKey), {
-            cacheKey: entry.cacheKey,
-            trackId: entry.trackId,
-            sizeBytes: entry.sizeBytes,
-            lastUsedAtMs: entry.lastUsedAtMs,
-            ...(typeof entry.updatedAtMs === "number" && Number.isFinite(entry.updatedAtMs)
-              ? { updatedAtMs: entry.updatedAtMs }
-              : {}),
-            ...(typeof entry.audioRevision === "string" && entry.audioRevision.length > 0
-              ? { audioRevision: entry.audioRevision }
-              : {}),
-          });
+          map.set(
+            this.fileNameFor(entry.cacheKey),
+            buildCacheMetaEntry(
+              {
+                cacheKey: entry.cacheKey,
+                trackId: entry.trackId,
+                sizeBytes: entry.sizeBytes,
+                lastUsedAtMs: entry.lastUsedAtMs,
+              },
+              {
+                updatedAtMs:
+                  typeof entry.updatedAtMs === "number" && Number.isFinite(entry.updatedAtMs)
+                    ? entry.updatedAtMs
+                    : undefined,
+                audioRevision:
+                  typeof entry.audioRevision === "string" && entry.audioRevision.length > 0
+                    ? entry.audioRevision
+                    : undefined,
+              },
+            ),
+          );
         }
       }
     } catch {
@@ -366,17 +402,22 @@ export class OpfsAudioCache {
         if (this.records.has(cacheKey)) continue;
         try {
           const file = await (handle as FileSystemFileHandle).getFile();
-          this.records.set(cacheKey, {
+          this.records.set(
             cacheKey,
-            trackId,
-            sizeBytes: file.size,
-            lastUsedAtMs:
-              indexed?.lastUsedAtMs ?? (file.lastModified > 0 ? file.lastModified : Date.now()),
-            ...(indexed?.updatedAtMs !== undefined ? { updatedAtMs: indexed.updatedAtMs } : {}),
-            ...(indexed?.audioRevision !== undefined
-              ? { audioRevision: indexed.audioRevision }
-              : {}),
-          });
+            buildCacheMetaEntry(
+              {
+                cacheKey,
+                trackId,
+                sizeBytes: file.size,
+                lastUsedAtMs:
+                  indexed?.lastUsedAtMs ?? (file.lastModified > 0 ? file.lastModified : Date.now()),
+              },
+              {
+                updatedAtMs: indexed?.updatedAtMs,
+                audioRevision: indexed?.audioRevision,
+              },
+            ),
+          );
         } catch {
           // Skip unreadable OPFS cache entry.
         }
@@ -536,16 +577,12 @@ export class OpfsAudioCache {
     return { pinnedIds, staleAudio, staleMetadata };
   }
 
-  async findStalePins(tracks: ReadonlyArray<Track>): Promise<ReadonlyArray<Track>> {
-    return (await this.inspectStalePins(tracks)).staleAudio;
-  }
-
   async refreshPinnedMetadata(track: Track, envContext?: TrackPinEnvContext): Promise<void> {
     try {
       const metaStorage = await caches.open(pinMetaStore);
       const existingMeta = await this.readPinMeta(track.id);
       const oldCoverHash = existingMeta?.coverHash;
-      await metaStorage.delete?.(pinLyricsKey(track.id));
+      await metaStorage.delete(pinLyricsKey(track.id));
       if (oldCoverHash && oldCoverHash !== track.coverHash) {
         await this.deleteCoverIfUnreferenced(metaStorage, oldCoverHash, track.id);
       }
@@ -561,21 +598,19 @@ export class OpfsAudioCache {
     excludingTrackId?: TrackId,
   ): Promise<void> {
     let stillReferenced = false;
-    if (typeof metaStorage.keys === "function") {
-      const entries = await metaStorage.keys();
-      for (const entry of entries) {
-        const pathname = new URL(entry.url).pathname;
-        if (!pathname.startsWith(pinMetaPrefix)) continue;
-        if (excludingTrackId !== undefined && pathname === pinMetaKey(excludingTrackId)) {
-          continue;
-        }
-        const other = await matchCacheEntry(metaStorage, pinMetaStore, pathname);
-        if (!other) continue;
-        const parsed = (await other.json()) as PinMetaEntry;
-        if (parsed.coverHash === coverHash) {
-          stillReferenced = true;
-          break;
-        }
+    const entries = await metaStorage.keys();
+    for (const entry of entries) {
+      const pathname = new URL(entry.url).pathname;
+      if (!pathname.startsWith(pinMetaPrefix)) continue;
+      if (excludingTrackId !== undefined && pathname === pinMetaKey(excludingTrackId)) {
+        continue;
+      }
+      const other = await metaStorage.match(pathname);
+      if (!other) continue;
+      const parsed = (await other.json()) as PinMetaEntry;
+      if (parsed.coverHash === coverHash) {
+        stillReferenced = true;
+        break;
       }
     }
     if (!stillReferenced) {
@@ -599,20 +634,13 @@ export class OpfsAudioCache {
       }),
     );
     if (track.hasLyrics) {
-      const existingLyrics = await matchCacheEntry(
-        metaStorage,
-        pinMetaStore,
-        pinLyricsKey(track.id),
-      );
+      const existingLyrics = await metaStorage.match(pinLyricsKey(track.id));
       if (!existingLyrics) {
         const target = resolveEnvFetchTarget(
           `/api/tracks/${encodeURIComponent(rawTrackId)}/lyrics`,
           environmentId,
         );
-        const lyricsRes =
-          Object.keys(target.headers).length > 0
-            ? await target.fetchFn(target.url, { headers: target.headers })
-            : await target.fetchFn(target.url);
+        const lyricsRes = await fetchTarget(target);
         if (lyricsRes.ok && !lyricsRes.redirected) {
           const lyricsJson = await lyricsRes.text();
           await metaStorage.put(
@@ -624,13 +652,10 @@ export class OpfsAudioCache {
     }
     if (track.coverHash) {
       const coverPath = pinCoverKey(track.coverHash);
-      const existingCover = await matchCacheEntry(metaStorage, pinMetaStore, coverPath);
+      const existingCover = await metaStorage.match(coverPath);
       if (!existingCover) {
         const target = resolveEnvFetchTarget(coverPath, environmentId);
-        const coverRes =
-          Object.keys(target.headers).length > 0
-            ? await target.fetchFn(target.url, { headers: target.headers })
-            : await target.fetchFn(target.url);
+        const coverRes = await fetchTarget(target);
         if (coverRes.ok && !coverRes.redirected) {
           const coverBlob = await coverRes.blob();
           if (coverBlob.size > 0) {
@@ -682,7 +707,7 @@ export class OpfsAudioCache {
       await storage.delete(key);
       try {
         const metaStorage = await caches.open(pinMetaStore);
-        const metaHit = await matchCacheEntry(metaStorage, pinMetaStore, pinMetaKey(track.id));
+        const metaHit = await metaStorage.match(pinMetaKey(track.id));
         const savedMeta = metaHit ? ((await metaHit.json()) as PinMetaEntry) : undefined;
         const coverHash = track.coverHash ?? savedMeta?.coverHash;
         await metaStorage.delete(pinLyricsKey(track.id));
@@ -714,7 +739,7 @@ export class OpfsAudioCache {
     if (stalePinAudio || stalePinMeta) {
       try {
         const metaStorage = await caches.open(pinMetaStore);
-        await metaStorage.delete?.(pinLyricsKey(track.id));
+        await metaStorage.delete(pinLyricsKey(track.id));
       } catch {
         // Ignore cleanup errors on minimal Cache mocks.
       }
@@ -726,11 +751,7 @@ export class OpfsAudioCache {
       `/api/tracks/${encodeURIComponent(rawTrackId)}/stream`,
       environmentId,
     );
-    const response = matchesLosslessSize
-      ? new Response(existing)
-      : Object.keys(streamTarget.headers).length > 0
-        ? await streamTarget.fetchFn(streamTarget.url, { headers: streamTarget.headers })
-        : await streamTarget.fetchFn(streamTarget.url);
+    const response = matchesLosslessSize ? new Response(existing) : await fetchTarget(streamTarget);
     if (response.status !== 200 || response.redirected) throw new Error("Stream unavailable");
     const blob = await response.blob();
     if (!blob.size || (track.sizeBytes > 0 && blob.size !== track.sizeBytes))
@@ -800,14 +821,21 @@ export class OpfsAudioCache {
         if (knownRevision !== undefined && isRevisionStale(indexedRevision, knownRevision)) {
           return null;
         }
-        this.records.set(cacheKey, {
+        this.records.set(
           cacheKey,
-          trackId: indexed?.trackId ?? trackId,
-          sizeBytes: buffer.byteLength,
-          lastUsedAtMs: Date.now(),
-          ...(indexed?.updatedAtMs !== undefined ? { updatedAtMs: indexed.updatedAtMs } : {}),
-          ...(indexed?.audioRevision !== undefined ? { audioRevision: indexed.audioRevision } : {}),
-        });
+          buildCacheMetaEntry(
+            {
+              cacheKey,
+              trackId: indexed?.trackId ?? trackId,
+              sizeBytes: buffer.byteLength,
+              lastUsedAtMs: Date.now(),
+            },
+            {
+              updatedAtMs: indexed?.updatedAtMs,
+              audioRevision: indexed?.audioRevision,
+            },
+          ),
+        );
       }
       return buffer;
     } catch {
@@ -949,17 +977,7 @@ export class OpfsAudioCache {
     const effectiveRevision = revision ?? this.knownTrackRevisions.get(trackId);
     const job = (async () => {
       const target = resolveEnvFetchTarget(targetUrl);
-      const hasAuth = Object.keys(target.headers).length > 0;
-      const init: RequestInit | undefined =
-        signal || hasAuth
-          ? {
-              ...(signal ? { signal } : {}),
-              ...(hasAuth ? { headers: target.headers } : {}),
-            }
-          : undefined;
-      const response = init
-        ? await target.fetchFn(target.url, init)
-        : await target.fetchFn(target.url);
+      const response = await fetchTarget(target, signal ? { signal } : undefined);
       if (!response.ok) {
         throw new Error(`Stream fetch failed (${response.status})`);
       }
@@ -1012,11 +1030,7 @@ export class OpfsAudioCache {
     if (hit) return hit;
     if (signal.aborted || getNetworkProfile() !== "lan-wifi") return null;
     const target = resolveEnvFetchTarget(targetUrl);
-    const hasAuth = Object.keys(target.headers).length > 0;
-    const response = await target.fetchFn(
-      target.url,
-      hasAuth ? { signal, headers: target.headers } : { signal },
-    );
+    const response = await fetchTarget(target, { signal });
     const length = Number(response.headers.get("content-length"));
     if (!response.ok) {
       await response.body?.cancel();

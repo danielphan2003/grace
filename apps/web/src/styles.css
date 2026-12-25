@@ -637,18 +637,12 @@ svg {
   white-space: nowrap;
 }
 .empty,
-.storage,
-.idle {
+.storage {
   color: var(--quiet);
   font-size: 0.9375rem;
   padding: 24px 0;
   line-height: 1.65;
   text-wrap: balance;
-}
-.idle {
-  display: grid;
-  place-items: center;
-  background: var(--mist);
 }
 .library h2 {
   font-size: 1.1875rem;

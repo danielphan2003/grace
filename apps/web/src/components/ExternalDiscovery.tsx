@@ -1,4 +1,5 @@
 // @effect-diagnostics globalTimers:off -- debounced UI integration with the shared GraceApiClient On Demand catalog endpoint
+import { formatDuration } from "@grace/client-runtime";
 import type { Track, TrackId } from "@grace/contracts";
 import { Globe, Heart, Music2 } from "lucide-react";
 import { useSyncExternalStore } from "react";
@@ -7,9 +8,9 @@ import {
   type GracePlayerState,
   type OnDemandCatalogSong,
 } from "../audio/GracePlayerStore.ts";
-import { resolveEnvApiUrl, resolveRemoteApiUrl } from "../audio/webAuth.ts";
-import { formatDuration } from "../lib/format.ts";
+import { createExternalStore } from "../lib/externalStore.ts";
 import { createLongPressHandlers } from "../lib/longPress.ts";
+import { DiscoveryCover } from "./CoverArt.tsx";
 import type { MenuAnchor } from "./Menu.tsx";
 
 interface Props {
@@ -32,29 +33,10 @@ const IDLE_SEARCH_SNAPSHOT: OnDemandSearchSnapshot = {
   error: null,
 };
 
-let searchSnapshot: OnDemandSearchSnapshot = IDLE_SEARCH_SNAPSHOT;
+const searchStore = createExternalStore<OnDemandSearchSnapshot>(IDLE_SEARCH_SNAPSHOT);
 let searchTimer: ReturnType<typeof setTimeout> | null = null;
 let searchController: AbortController | null = null;
 let searchSeq = 0;
-const searchListeners = new Set<() => void>();
-
-function emitSearch(next: OnDemandSearchSnapshot): void {
-  searchSnapshot = next;
-  for (const listener of searchListeners) {
-    listener();
-  }
-}
-
-function subscribeOnDemandSearch(listener: () => void): () => void {
-  searchListeners.add(listener);
-  return () => {
-    searchListeners.delete(listener);
-  };
-}
-
-function getOnDemandSearchSnapshot(): OnDemandSearchSnapshot {
-  return searchSnapshot;
-}
 
 export function scheduleOnDemandSearch(query: string): void {
   const trimmed = query.trim();
@@ -66,14 +48,15 @@ export function scheduleOnDemandSearch(query: string): void {
   searchController = null;
   const seq = ++searchSeq;
   if (trimmed.length < 2) {
-    if (searchSnapshot !== IDLE_SEARCH_SNAPSHOT) {
-      emitSearch(IDLE_SEARCH_SNAPSHOT);
+    if (searchStore.getSnapshot() !== IDLE_SEARCH_SNAPSHOT) {
+      searchStore.set(IDLE_SEARCH_SNAPSHOT);
     }
     return;
   }
-  emitSearch({
+  const current = searchStore.getSnapshot();
+  searchStore.set({
     query: trimmed,
-    songs: searchSnapshot.query === trimmed ? searchSnapshot.songs : [],
+    songs: current.query === trimmed ? current.songs : [],
     loading: true,
     error: null,
   });
@@ -85,7 +68,7 @@ export function scheduleOnDemandSearch(query: string): void {
       .searchOnDemand(trimmed, controller.signal)
       .then((results) => {
         if (seq !== searchSeq || controller.signal.aborted) return;
-        emitSearch({
+        searchStore.set({
           query: trimmed,
           songs: results,
           loading: false,
@@ -94,7 +77,7 @@ export function scheduleOnDemandSearch(query: string): void {
       })
       .catch(() => {
         if (seq !== searchSeq || controller.signal.aborted) return;
-        emitSearch({
+        searchStore.set({
           query: trimmed,
           songs: [],
           loading: false,
@@ -106,8 +89,8 @@ export function scheduleOnDemandSearch(query: string): void {
 
 export function ExternalDiscovery({ query, state, onSong }: Props) {
   const { songs, loading, error } = useSyncExternalStore(
-    subscribeOnDemandSearch,
-    getOnDemandSearchSnapshot,
+    searchStore.subscribe,
+    searchStore.getSnapshot,
   );
 
   if (query.trim().length < 2) return null;
@@ -148,16 +131,10 @@ export function ExternalDiscovery({ query, state, onSong }: Props) {
               >
                 <span className="external-thumb" aria-hidden="true">
                   {thumbUrl ? (
-                    <img
-                      src={(() => {
-                        const coverPath = `/api/discovery/cover?url=${encodeURIComponent(thumbUrl)}`;
-                        const acqEnvId = player.getEnvIdForCapability("acquisition");
-                        return acqEnvId
-                          ? resolveEnvApiUrl(acqEnvId, coverPath)
-                          : resolveRemoteApiUrl(coverPath);
-                      })()}
-                      alt=""
-                      loading="lazy"
+                    <DiscoveryCover
+                      artworkUrl={thumbUrl}
+                      envId={player.getEnvIdForCapability("acquisition") ?? undefined}
+                      fallback={<Music2 size={18} />}
                     />
                   ) : (
                     <Music2 size={18} />

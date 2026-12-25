@@ -4,6 +4,7 @@ import {
   buildRelayVirtualServerUrl,
   bytesToBase64Url,
   decryptRelayFrame,
+  decryptRelayFrameAsync,
   deriveRelayKeys,
   encodeLengthPrefixedFrame,
   encryptRelayFrame,
@@ -18,7 +19,8 @@ import {
 } from "@grace/client-runtime";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { isPrivateOrLocalOrigin, OpfsAudioCache } from "./OpfsCache.ts";
-import { audioRevisionOf, Catalog } from "./Catalog.ts";
+import { audioRevisionOf, PlaybackClock } from "@grace/client-runtime";
+import { Catalog } from "./Catalog.ts";
 import { jitteredReconnectDelayMs, LiveSync } from "./LiveSync.ts";
 import { computeDesiredPolicyPins, GracePlayerStore } from "./GracePlayerStore.ts";
 import {
@@ -36,7 +38,6 @@ import {
   webApiClient,
 } from "./webHost.ts";
 import { WebAudioEngine } from "./WebAudioEngine.ts";
-import { PlaybackClock } from "./PlaybackClock.ts";
 
 const tid = (id: string) => id as TrackId;
 
@@ -896,7 +897,7 @@ describe("Wave 2 Round 2 fixes", () => {
     expect(suspend).toHaveBeenCalled();
   });
 
-  it("uses 160 MiB PCM budget on desktop (maxTouchPoints === 0) and 48 MiB on mobile", async () => {
+  it("uses 64 MiB PCM budget on desktop (maxTouchPoints === 0) and 48 MiB on mobile", async () => {
     const decodeAudioData = vi.fn(async () => ({ duration: 300, length: 4, numberOfChannels: 2 }));
     class Context {
       state = "running";
@@ -923,19 +924,19 @@ describe("Wave 2 Round 2 fixes", () => {
     vi.stubGlobal("AudioContext", Context);
     vi.stubGlobal("Audio", MockAudio);
 
-    const song5Min: Track = { ...track, id: tid("five-min"), durationMs: 300_000 };
+    const song150s: Track = { ...track, id: tid("five-min"), durationMs: 150_000 };
     const cache = new OpfsAudioCache();
-    await cache.write(song5Min.id, new ArrayBuffer(4));
+    await cache.write(song150s.id, new ArrayBuffer(4));
 
     vi.stubGlobal("navigator", { maxTouchPoints: 0 });
     const desktopEngine = new WebAudioEngine(cache, vi.fn(), vi.fn());
-    await desktopEngine.loadAndPlay(song5Min);
+    await desktopEngine.loadAndPlay(song150s);
     expect(decodeAudioData).toHaveBeenCalledOnce();
     expect(instances).toHaveLength(0);
 
     vi.stubGlobal("navigator", { maxTouchPoints: 5 });
     const mobileEngine = new WebAudioEngine(cache, vi.fn(), vi.fn());
-    await mobileEngine.loadAndPlay(song5Min);
+    await mobileEngine.loadAndPlay(song150s);
     expect(instances).toHaveLength(1);
   });
 
@@ -1157,7 +1158,7 @@ describe("Wave 2 Round 2 fixes", () => {
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(library).not.toHaveBeenCalled();
-    expect(favorites).toHaveBeenCalledWith([track.id]);
+    expect(favorites).toHaveBeenCalledWith([track.id], undefined);
     expect(queue).toHaveBeenCalledTimes(2);
 
     // While playing, hiding starts the 5s grace window instead of closing immediately.
@@ -1603,7 +1604,7 @@ describe("Wave 3 Round 3 fixes", () => {
     await (reloaded as unknown as { catalog: Catalog }).catalog.ready();
     await Promise.resolve();
     await Promise.resolve();
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).startsWith("/api/sync"))).toEqual([]);
     unsubReloaded();
   });
 
@@ -2874,7 +2875,7 @@ describe("Wave 4 Round 4 fixes", () => {
     releasePut(Response.json({ trackIds: [favTrack.id] }));
     await Promise.all([pPut, pDelete]);
 
-    expect(methodOrder).toEqual(["PUT", "DELETE"]);
+    expect(methodOrder.filter((method) => method !== "GET")).toEqual(["PUT", "DELETE"]);
     expect(store.getSnapshot().favoriteIds.has(favTrack.id)).toBe(false);
     expect(localMap.has("grace.pendingFavorites.v1")).toBe(false);
     unsub();
@@ -3137,17 +3138,17 @@ describe("Wave 4 Round 4 fixes", () => {
     expect(instances.length).toBeGreaterThanOrEqual(2);
     cellCachedEngine.pause();
 
-    // Public WAN Wi-Fi delays lookahead until final 30s commit window of a 180s track (t = 150s).
+    // Public WAN Wi-Fi delays lookahead until final 30s commit window of a 150s track (t = 120s).
     fetchMock.mockClear();
-    decodedDurationSec = 180;
+    decodedDurationSec = 150;
     vi.stubGlobal("navigator", { connection: { type: "wifi" }, maxTouchPoints: 0 });
     vi.stubGlobal("location", { hostname: "music.c-137.me", href: "https://music.c-137.me/" });
-    const wanCurrent: Track = { ...track, id: tid("wan-cur"), durationMs: 180_000 };
-    const wanNext: Track = { ...track, id: tid("wan-next"), durationMs: 180_000 };
+    const wanCurrent: Track = { ...track, id: tid("wan-cur"), durationMs: 150_000 };
+    const wanNext: Track = { ...track, id: tid("wan-next"), durationMs: 150_000 };
     await cache.write(wanCurrent.id, new ArrayBuffer(4));
     const wanEngine = new WebAudioEngine(cache, vi.fn(), vi.fn());
     await wanEngine.loadAndPlay(wanCurrent, wanNext);
-    await vi.advanceTimersByTimeAsync(149_999);
+    await vi.advanceTimersByTimeAsync(119_999);
     expect(fetchMock).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     expect(fetchMock).toHaveBeenCalledWith(
@@ -3763,7 +3764,7 @@ describe("Wave 5 Round 5 fixes", () => {
     expect(evicted.has(tTransient.id)).toBe(true);
     expect(cache.isCached(tTransient.id)).toBe(false);
 
-    const stalePins = await cache.findStalePins([tPinResized, tTransientResized]);
+    const stalePins = (await cache.inspectStalePins([tPinResized, tTransientResized])).staleAudio;
     expect(stalePins.map((t) => t.id)).toEqual([tPin.id]);
   });
 
@@ -6532,7 +6533,7 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     const playSpy = vi.spyOn(store, "playFromList").mockResolvedValue(undefined);
     await store.startSonicRadio(seed);
     expect(playSpy).toHaveBeenCalledWith([seed, neighbor], 0, "Sonic radio: Midnight Rain", false);
-    expect(store.getSnapshot().statusMessage).toBe("Sonic radio queued 1 song.");
+    expect(store.getSnapshot().statusMessage).toBe("Sonic radio queued 1 song (ML ranked).");
   });
 
   it("computes desired offline policy pins across favorites, recent, combined, and custom modes", () => {
@@ -6996,8 +6997,14 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
     expect(mem?.id.startsWith("local_mem_")).toBe(true);
     expect(store.getSnapshot().memories).toHaveLength(1);
 
-    // Zero remote HTTP calls should have been attempted for local operations.
-    expect(fetchSpy).not.toHaveBeenCalled();
+    // Zero remote HTTP calls should have been attempted for local operations (telemetry sync is background).
+    const remoteCalls = (fetchSpy.mock.calls as unknown as Array<Array<unknown>>).filter((args) => {
+      const value = String(args[0]);
+      return (
+        !value.startsWith("/api/history/ml-priors") && !value.startsWith("/api/ml/federated/model")
+      );
+    });
+    expect(remoteCalls).toEqual([]);
 
     // Disconnecting remote environment preserves imported local tracks and favorites.
     store.disconnectRemote();
@@ -7006,6 +7013,7 @@ describe("Wave 8 Round 8 shuffle after remote queue update", () => {
 
     await store.removeLocalTrack(localTrack.id);
     expect(store.getSnapshot().tracks).toEqual([]);
+    if (mem) await store.deleteMemory(mem.id);
     unsub();
   });
 
@@ -7413,9 +7421,16 @@ describe("Multi-environment Web runtime (Wave 2A)", () => {
           if (url.endsWith("/api/tracks/trk_shared/lyrics")) {
             return Response.json({
               trackId: "trk_shared",
-              synced: false,
-              plainText: "Beta shared lyric line",
-              lines: [{ startMs: 0, text: "Beta shared lyric line" }],
+              format: "plain",
+              lines: [
+                {
+                  startMs: 0,
+                  endMs: 0,
+                  text: "Beta shared lyric line",
+                  voice: "lead",
+                  words: [],
+                },
+              ],
             });
           }
           if (url.endsWith("/api/tracks/trk_beta_pinned/stream")) {
@@ -7907,7 +7922,7 @@ describe("E2EE Relay transport, pairing links, and desktop node UI state (Wave 2
       vi.fn(async (input: string, init?: RequestInit) => {
         expect(String(input)).toBe("https://grace.c-137.me/api/relay/tunnel/node_hash");
         const envelope = JSON.parse(
-          utf8Decode(decryptRelayFrame(keys.encKey, init?.body as Uint8Array, "req")),
+          utf8Decode(await decryptRelayFrameAsync(keys.encKey, init?.body as Uint8Array, "req")),
         ) as RelayHttpRequestEnvelope;
         if (envelope.path === "/api/auth/mobile-exchange") {
           return new Response(encodeRelayJson(200, { token: "grc_hash_relayed" }));
@@ -8104,7 +8119,7 @@ describe("E2EE Relay transport, pairing links, and desktop node UI state (Wave 2
           expect(rawWire).not.toContain("/api/sync");
 
           const envelope = JSON.parse(
-            utf8Decode(decryptRelayFrame(keys.encKey, init?.body as Uint8Array, "req")),
+            utf8Decode(await decryptRelayFrameAsync(keys.encKey, init?.body as Uint8Array, "req")),
           ) as RelayHttpRequestEnvelope;
 
           const innerAuth =

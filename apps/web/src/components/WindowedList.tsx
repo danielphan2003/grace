@@ -46,8 +46,9 @@ export function WindowedList({
     let stride = 0,
       columns = 1,
       offset = 0;
+    if (!virtual) restore.current = null;
     const update = () => {
-      if (position && restore.current === null) position.set(view, node.scrollTop);
+      if (position && (restore.current === null || !virtual)) position.set(view, node.scrollTop);
       if (!virtual || !stride) return;
       const first = Math.max(0, Math.floor((node.scrollTop - offset) / stride) - 6);
       const visible = Math.ceil(node.clientHeight / stride) + 14;

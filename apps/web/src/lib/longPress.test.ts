@@ -38,22 +38,26 @@ describe("web context menu positioning and long-press", () => {
     const received: MenuAnchor[] = [];
     const handlers = createLongPressHandlers((anchor) => received.push(anchor));
     const fakeElement = {} as HTMLElement;
+    const pointPreventDefault = vi.fn();
+    const keyboardPreventDefault = vi.fn();
 
     handlers.onContextMenu({
       clientX: 420,
       clientY: 260,
       currentTarget: fakeElement,
-      preventDefault: vi.fn(),
+      preventDefault: pointPreventDefault,
     } as unknown as MouseEvent<HTMLElement>);
 
     handlers.onContextMenu({
       clientX: 0,
       clientY: 0,
       currentTarget: fakeElement,
-      preventDefault: vi.fn(),
+      preventDefault: keyboardPreventDefault,
     } as unknown as MouseEvent<HTMLElement>);
 
     expect(received).toEqual([{ x: 420, y: 260 }, fakeElement]);
+    expect(pointPreventDefault).toHaveBeenCalledOnce();
+    expect(keyboardPreventDefault).toHaveBeenCalledOnce();
   });
 
   it("passes pointer hold coordinates on long-press and cancels when pointer drifts", () => {
@@ -69,6 +73,15 @@ describe("web context menu positioning and long-press", () => {
     } as unknown as PointerEvent<HTMLElement>);
     vi.advanceTimersByTime(450);
     expect(received).toEqual([{ x: 120, y: 340 }]);
+
+    const clickPreventDefault = vi.fn();
+    const clickStopPropagation = vi.fn();
+    handlers.onClickCapture({
+      preventDefault: clickPreventDefault,
+      stopPropagation: clickStopPropagation,
+    } as unknown as MouseEvent<HTMLElement>);
+    expect(clickPreventDefault).toHaveBeenCalledOnce();
+    expect(clickStopPropagation).toHaveBeenCalledOnce();
 
     handlers.onPointerDown({
       pointerType: "touch",

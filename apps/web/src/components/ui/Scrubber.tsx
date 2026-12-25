@@ -50,6 +50,31 @@ function buildWaveBars(waveformSeed: string) {
   });
 }
 
+type WaveBar = ReturnType<typeof buildWaveBars>[number];
+
+function WaveBarsSvg({
+  className,
+  waveBars,
+}: {
+  className: string;
+  waveBars: ReadonlyArray<WaveBar>;
+}) {
+  return (
+    <svg className={className} viewBox="0 0 320 34" preserveAspectRatio="none" aria-hidden="true">
+      <g className="wave-upper">
+        {waveBars.map((b, i) => (
+          <rect key={i} x={b.x} y={b.upY} width={b.barW} height={b.upH} rx={1.4} />
+        ))}
+      </g>
+      <g className="wave-reflection">
+        {waveBars.map((b, i) => (
+          <rect key={i} x={b.x} y={b.downY} width={b.barW} height={b.downH} rx={1.4} />
+        ))}
+      </g>
+    </svg>
+  );
+}
+
 function buildWavyPath(width = 320, midY = 17, amplitude = 4.2, wavelength = 24): string {
   const parts: Array<string> = [];
   const startX = -wavelength;
@@ -281,40 +306,8 @@ export function Scrubber({
     >
       {waveBars ? (
         <>
-          <svg
-            className="scrubber-wave unplayed"
-            viewBox="0 0 320 34"
-            preserveAspectRatio="none"
-            aria-hidden="true"
-          >
-            <g className="wave-upper">
-              {waveBars.map((b, i) => (
-                <rect key={i} x={b.x} y={b.upY} width={b.barW} height={b.upH} rx={1.4} />
-              ))}
-            </g>
-            <g className="wave-reflection">
-              {waveBars.map((b, i) => (
-                <rect key={i} x={b.x} y={b.downY} width={b.barW} height={b.downH} rx={1.4} />
-              ))}
-            </g>
-          </svg>
-          <svg
-            className="scrubber-wave played"
-            viewBox="0 0 320 34"
-            preserveAspectRatio="none"
-            aria-hidden="true"
-          >
-            <g className="wave-upper">
-              {waveBars.map((b, i) => (
-                <rect key={i} x={b.x} y={b.upY} width={b.barW} height={b.upH} rx={1.4} />
-              ))}
-            </g>
-            <g className="wave-reflection">
-              {waveBars.map((b, i) => (
-                <rect key={i} x={b.x} y={b.downY} width={b.barW} height={b.downH} rx={1.4} />
-              ))}
-            </g>
-          </svg>
+          <WaveBarsSvg className="scrubber-wave unplayed" waveBars={waveBars} />
+          <WaveBarsSvg className="scrubber-wave played" waveBars={waveBars} />
         </>
       ) : isWavy ? (
         <>

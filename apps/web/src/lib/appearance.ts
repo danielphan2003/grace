@@ -1,7 +1,8 @@
-export type GraceAppearanceMode = "system" | "light" | "dark";
+export const GRACE_APPEARANCE_MODES = ["system", "light", "dark"] as const;
+export type GraceAppearanceMode = (typeof GRACE_APPEARANCE_MODES)[number];
 
 const isGraceAppearanceMode = (value: unknown): value is GraceAppearanceMode =>
-  value === "system" || value === "light" || value === "dark";
+  typeof value === "string" && GRACE_APPEARANCE_MODES.some((mode) => mode === value);
 
 const key = "grace:appearance:v1";
 const system = window.matchMedia("(prefers-color-scheme: dark)");

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import type { TrackId } from "@grace/contracts";
+import { TrackId } from "@grace/contracts";
 import {
   extractAudioMetadata,
   isLocalCoverHash,
@@ -569,7 +569,7 @@ describe("LocalLibrary metadata parsers", () => {
     expect(meta?.title).toBe("Nautilus");
     expect(meta?.artist).toBe("Anna Meredith");
     expect(meta?.year).toBe("2016-03-04");
-    expect(meta?.durationMs).toBeGreaterThan(0);
+    expect(meta?.durationMs).toBe(100);
   });
 
   it("extracts MP4/M4A moov/mvhd duration and ilst tags + covr", () => {
@@ -612,6 +612,11 @@ describe("LocalLibrary metadata parsers", () => {
     expect(meta.sampleRateHz).toBe(48_000);
     expect(meta.bitDepth).toBe(24);
     expect(meta.durationMs).toBe(1_000);
+    expect(meta.title).toBe("Roygbiv");
+    expect(meta.artist).toBe("07Boards of Canada");
+    expect(meta.artists).toEqual(["07Boards of Canada"]);
+    expect(meta.album).toBe("Geogaddi");
+    expect(meta.trackNumber).toBeUndefined();
 
     expect(parseFilenameMetadata("Daft Punk - Harder Better Faster.mp3")).toEqual({
       artist: "Daft Punk",
@@ -624,7 +629,7 @@ describe("LocalLibrary metadata parsers", () => {
   });
 
   it("parses LRC, enhanced LRC, and TTML sidecar lyrics", () => {
-    const tid = "local_abc" as TrackId;
+    const tid = TrackId.make("local_abc");
     const lrc = parseLocalLyricsDocument(
       tid,
       "[00:05.50]First line\n[00:10.00]Second line",
@@ -721,7 +726,7 @@ describe("LocalLibrary storage and import", () => {
   it("persists local_favorites, local_memories, and local_history", async () => {
     vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
     const lib = new LocalLibrary();
-    const tid = "local_track_1" as TrackId;
+    const tid = TrackId.make("local_track_1");
 
     await lib.setLocalFavorite(tid, true, FIXED_NOW_MS);
     const favs = await lib.loadLocalFavorites();

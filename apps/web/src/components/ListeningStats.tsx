@@ -1,9 +1,10 @@
 // @effect-diagnostics globalDate:off -- ListeningStats delegates API transport to shared GraceApiClient and reads local browser timezone offset for day streaks.
 import type { ListeningStatsRange, ListeningStatsResponse } from "@grace/contracts";
 import { ArrowLeft, Download } from "lucide-react";
-import { useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
-import { resolveEnvApiUrl, resolveRemoteApiUrl } from "../audio/webAuth.ts";
+import { fetchWithEnvAuth } from "../audio/webHost.ts";
+import { createExternalStore } from "../lib/externalStore.ts";
 import { CoverArt } from "./CoverArt.tsx";
 
 const RANGES: ReadonlyArray<{ readonly id: ListeningStatsRange; readonly label: string }> = [
@@ -20,40 +21,23 @@ interface ListeningStatsSnapshot {
   readonly error: string | null;
 }
 
-let statsSnapshot: ListeningStatsSnapshot = {
+const statsStore = createExternalStore<ListeningStatsSnapshot>({
   range: "30d",
   stats: null,
   loading: false,
   error: null,
-};
+});
 let statsController: AbortController | null = null;
-const statsListeners = new Set<() => void>();
 
-function emitStats(next: ListeningStatsSnapshot): void {
-  statsSnapshot = next;
-  for (const listener of statsListeners) {
-    listener();
-  }
-}
-
-function subscribeListeningStats(listener: () => void): () => void {
-  statsListeners.add(listener);
-  return () => {
-    statsListeners.delete(listener);
-  };
-}
-
-function getListeningStatsSnapshot(): ListeningStatsSnapshot {
-  return statsSnapshot;
-}
-
-export function loadListeningStats(range: ListeningStatsRange = statsSnapshot.range): void {
+export function loadListeningStats(
+  range: ListeningStatsRange = statsStore.getSnapshot().range,
+): void {
   statsController?.abort();
   const controller = new AbortController();
   statsController = controller;
-  emitStats({
+  statsStore.set({
     range,
-    stats: statsSnapshot.stats,
+    stats: statsStore.getSnapshot().stats,
     loading: true,
     error: null,
   });
@@ -63,13 +47,13 @@ export function loadListeningStats(range: ListeningStatsRange = statsSnapshot.ra
     .getListeningStats(range, tzOffsetMin, controller.signal)
     .then((data) => {
       if (controller.signal.aborted) return;
-      emitStats({ range, stats: data, loading: false, error: null });
+      statsStore.set({ range, stats: data, loading: false, error: null });
     })
     .catch((err: unknown) => {
       if (controller.signal.aborted) return;
-      emitStats({
+      statsStore.set({
         range,
-        stats: statsSnapshot.stats,
+        stats: statsStore.getSnapshot().stats,
         loading: false,
         error: err instanceof Error ? err.message : "Could not load stats",
       });
@@ -105,12 +89,14 @@ export function ListeningStats({
   onBack?: () => void;
 }) {
   const { range, stats, loading, error } = useSyncExternalStore(
-    subscribeListeningStats,
-    getListeningStatsSnapshot,
+    statsStore.subscribe,
+    statsStore.getSnapshot,
   );
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const tracksById = new Map(state.tracks.map((t) => [t.id, t]));
-  const skipReport = state.telemetryRevision >= 0 ? player.getSkipFrequencyReport() : null;
+  const skipReport = player.getSkipFrequencyReport();
   const activePlatforms = skipReport ? skipReport.byPlatform.filter((p) => p.plays > 0) : [];
   const topDayparts = skipReport
     ? [...skipReport.byDaypart]
@@ -173,19 +159,41 @@ export function ListeningStats({
             </div>
           </div>
 
-          <a
+          <button
+            type="button"
             className="menu-item stats-export"
-            href={(() => {
-              const envId = player.getEnvIdForCapability("streaming");
-              return envId
-                ? resolveEnvApiUrl(envId, "/api/history/export")
-                : resolveRemoteApiUrl("/api/history/export");
-            })()}
-            download={`grace-listens-${range}.json`}
+            disabled={exporting}
+            onClick={() => {
+              setExporting(true);
+              setExportError(null);
+              const envId = player.getEnvIdForCapability("streaming") ?? undefined;
+              void fetchWithEnvAuth(envId, "/api/history/export")
+                .then(async (res) => {
+                  if (!res.ok) throw new Error(`Could not export listens (${res.status}).`);
+                  const blob = await res.blob();
+                  const url = URL.createObjectURL(blob);
+                  const link = document.createElement("a");
+                  link.href = url;
+                  link.download = `grace-listens-${range}.json`;
+                  document.body.append(link);
+                  link.click();
+                  link.remove();
+                  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+                })
+                .catch((err: unknown) => {
+                  setExportError(err instanceof Error ? err.message : "Could not export listens.");
+                })
+                .finally(() => setExporting(false));
+            }}
           >
             <Download />
             Export ListenBrainz JSON
-          </a>
+          </button>
+          {exportError && (
+            <p className="stats-note" role="alert">
+              {exportError}
+            </p>
+          )}
 
           {stats.topTracks.length > 0 && (
             <div className="stats-section">

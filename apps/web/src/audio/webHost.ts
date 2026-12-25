@@ -12,11 +12,11 @@ import {
   type GraceHttpHost,
   type GraceHttpRequestInit,
   type GraceHttpResponse,
-  type GraceStorageHost,
   type SeekbarStylePref,
 } from "@grace/client-runtime";
 import { isLocalCoverHash, localLibrary } from "./LocalLibrary.ts";
 import {
+  browserStorageHost,
   findRemoteConnectionForUrl,
   getAuthHeaders,
   getAuthHeadersForEnv,
@@ -30,32 +30,7 @@ import {
   subscribeRemoteConnection,
 } from "./webAuth.ts";
 
-export const browserStorageHost: GraceStorageHost = {
-  getItem(key: string): string | null {
-    try {
-      if (typeof localStorage === "undefined") return null;
-      return localStorage.getItem(key);
-    } catch {
-      return null;
-    }
-  },
-  setItem(key: string, value: string): void {
-    try {
-      if (typeof localStorage === "undefined") return;
-      localStorage.setItem(key, value);
-    } catch {
-      // Storage can be disabled in private browsing.
-    }
-  },
-  removeItem(key: string): void {
-    try {
-      if (typeof localStorage === "undefined") return;
-      localStorage.removeItem(key);
-    } catch {
-      // Storage can be disabled in private browsing.
-    }
-  },
-};
+export { browserStorageHost };
 
 const mergeRequestAuthHeaders = (
   authHeaders: Record<string, string>,
@@ -204,30 +179,11 @@ export const subscribeCoverUrls = (listener: () => void): (() => void) => {
   };
 };
 
-export const resolveCoverArtSrc = (
-  coverHash: string | undefined,
-  width = 512,
+const resolveRemoteCoverSrc = (
+  path: string,
+  cacheKeySuffix: string,
   envId?: EnvironmentId,
 ): string | undefined => {
-  if (!coverHash) return undefined;
-  if (isLocalCoverHash(coverHash)) {
-    const cached = localLibrary.getCoverObjectUrl(coverHash);
-    if (cached !== undefined) return cached;
-    if (!pendingLocalCoverReads.has(coverHash)) {
-      pendingLocalCoverReads.add(coverHash);
-      void localLibrary
-        .readCoverBlob(coverHash)
-        .then((blob) => {
-          if (blob !== null) emitCoverUrls();
-        })
-        .finally(() => {
-          pendingLocalCoverReads.delete(coverHash);
-        });
-    }
-    return undefined;
-  }
-
-  const path = `/api/covers/${encodeURIComponent(coverHash)}?w=${width}`;
   const targetConn =
     envId !== undefined && envId !== LOCAL_ENVIRONMENT_ID
       ? (getRemoteConnectionById(envId) ?? (hasRemoteConnection() ? null : getRemoteConnection()))
@@ -237,7 +193,7 @@ export const resolveCoverArtSrc = (
     return path;
   }
 
-  const cacheKey = `${targetConn.serverUrl}|${coverHash}|${width}`;
+  const cacheKey = `${targetConn.serverUrl}|${cacheKeySuffix}`;
   const cached = remoteCoverUrlCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
@@ -270,52 +226,40 @@ export const resolveCoverArtSrc = (
   return undefined;
 };
 
+export const resolveCoverArtSrc = (
+  coverHash: string | undefined,
+  width = 512,
+  envId?: EnvironmentId,
+): string | undefined => {
+  if (!coverHash) return undefined;
+  if (isLocalCoverHash(coverHash)) {
+    const cached = localLibrary.getCoverObjectUrl(coverHash);
+    if (cached !== undefined) return cached;
+    if (!pendingLocalCoverReads.has(coverHash)) {
+      pendingLocalCoverReads.add(coverHash);
+      void localLibrary
+        .readCoverBlob(coverHash)
+        .then((blob) => {
+          if (blob !== null) emitCoverUrls();
+        })
+        .finally(() => {
+          pendingLocalCoverReads.delete(coverHash);
+        });
+    }
+    return undefined;
+  }
+
+  const path = `/api/covers/${encodeURIComponent(coverHash)}?w=${width}`;
+  return resolveRemoteCoverSrc(path, `${coverHash}|${width}`, envId);
+};
+
 export const resolveDiscoveryCoverSrc = (
   artworkUrl: string | undefined,
   envId?: EnvironmentId,
 ): string | undefined => {
   if (!artworkUrl) return undefined;
   const path = `/api/discovery/cover?url=${encodeURIComponent(artworkUrl)}`;
-  const targetConn =
-    envId !== undefined && envId !== LOCAL_ENVIRONMENT_ID
-      ? (getRemoteConnectionById(envId) ?? (hasRemoteConnection() ? null : getRemoteConnection()))
-      : getRemoteConnection();
-
-  if (targetConn === null) {
-    return path;
-  }
-
-  const cacheKey = `${targetConn.serverUrl}|discovery|${artworkUrl}`;
-  const cached = remoteCoverUrlCache.get(cacheKey);
-  if (cached !== undefined) return cached;
-
-  if (
-    !remoteCoverInflight.has(cacheKey) &&
-    typeof fetch === "function" &&
-    typeof URL !== "undefined" &&
-    typeof URL.createObjectURL === "function"
-  ) {
-    remoteCoverInflight.add(cacheKey);
-    const epoch = remoteCoverEpoch;
-    const serverUrl = targetConn.serverUrl;
-    const targetEnvId = targetConn.environmentId;
-    void fetchWithEnvAuth(targetEnvId, path)
-      .then(async (res) => {
-        if (!res.ok) return;
-        const blob = await res.blob();
-        if (epoch !== remoteCoverEpoch || blob.size === 0) return;
-        const activeConn = getRemoteConnections().find((c) => c.serverUrl === serverUrl);
-        if (!activeConn) return;
-        const objUrl = URL.createObjectURL(blob);
-        remoteCoverUrlCache.set(cacheKey, objUrl);
-        emitCoverUrls();
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        remoteCoverInflight.delete(cacheKey);
-      });
-  }
-  return undefined;
+  return resolveRemoteCoverSrc(path, `discovery|${artworkUrl}`, envId);
 };
 
 export interface WebPlayerPrefs {

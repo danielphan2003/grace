@@ -7,19 +7,17 @@
     <script>
       (() => {
         try {
-          const raw =
-            localStorage.getItem("grace:appearance:v1") ??
-            localStorage.getItem("grace.appearance.v1");
           let mode = "system";
-          if (raw) {
-            if (raw.startsWith("{")) {
+          try {
+            const raw = localStorage.getItem("grace:appearance:v1");
+            if (raw) {
               const parsed = JSON.parse(raw).mode;
               if (parsed === "light" || parsed === "dark" || parsed === "system") {
                 mode = parsed;
               }
-            } else if (raw === "light" || raw === "dark" || raw === "system") {
-              mode = raw;
             }
+          } catch {
+            // Corrupt or disabled storage falls back to the system theme.
           }
           const dark =
             mode === "dark" ||

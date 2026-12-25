@@ -3,6 +3,7 @@ import {
   isYoutubeMusicTakeoutCsvPath,
   isYoutubeMusicTakeoutWatchHistoryPath,
   parseYoutubeWatchHistoryJson,
+  type YoutubeMusicExport,
   type YoutubeMusicPlayEvent,
   type YoutubeMusicTakeoutBundle,
   type YoutubeMusicTakeoutFile,
@@ -16,6 +17,8 @@ interface ZipCentralEntry {
   readonly localHeaderOffset: number;
 }
 
+const SHAZAM_EXPORT_LIMIT_BYTES = 5 * 1024 * 1024;
+const TAKEOUT_ENTRY_LIMIT_BYTES = 200 * 1024 * 1024;
 const EOCD_SIG = 0x06054b50;
 const ZIP64_LOCATOR_SIG = 0x07064b50;
 const ZIP64_EOCD_SIG = 0x06064b50;
@@ -132,7 +135,7 @@ async function readZipEntries(blob: Blob): Promise<Array<ZipCentralEntry>> {
 async function readZipEntryText(
   blob: Blob,
   entry: ZipCentralEntry,
-  limit = Infinity,
+  limit: number,
 ): Promise<string> {
   const localHeaderBuf = await blob
     .slice(entry.localHeaderOffset, entry.localHeaderOffset + 30)
@@ -158,7 +161,6 @@ async function readZipEntryText(
       );
     }
     const stream = dataSlice.stream().pipeThrough(new DecompressionStream("deflate-raw"));
-    if (!Number.isFinite(limit)) return new Response(stream).text();
     let remaining = limit;
     const bounded = stream.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>({
@@ -175,7 +177,7 @@ async function readZipEntryText(
 }
 
 export async function readShazamExport(file: File) {
-  const limit = 5 * 1024 * 1024;
+  const limit = SHAZAM_EXPORT_LIMIT_BYTES;
   if (/\.csv$/iu.test(file.name)) {
     if (file.size > limit) throw new Error("CSV is too large.");
     return file.text();
@@ -192,12 +194,30 @@ export interface ExtractedTakeoutArchive {
   readonly playHistoryCount: number;
 }
 
+export function createYoutubeMusicTakeoutBundle(
+  files: Array<YoutubeMusicTakeoutFile>,
+  playHistory: Array<YoutubeMusicPlayEvent>,
+  snippetExport?: YoutubeMusicExport,
+): YoutubeMusicTakeoutBundle {
+  return {
+    schemaVersion: 1,
+    source: "ytmusic-takeout-bundle",
+    exportedAt: new Date().toISOString(),
+    files,
+    ...(playHistory.length > 0 ? { playHistory } : {}),
+    ...(snippetExport ? { snippetExport } : {}),
+  };
+}
+
 /**
  * Extracts only YouTube Music CSVs and filtered YouTube Music watch-history plays
  * from a Google Takeout .zip archive via random-access Blob slicing, skipping large
  * unrelated entries such as uploaded .mp4 videos without loading them into memory.
  */
-export async function extractYoutubeTakeoutZip(blob: Blob): Promise<ExtractedTakeoutArchive> {
+export async function extractYoutubeTakeoutZip(
+  blob: Blob,
+  entryLimitBytes = TAKEOUT_ENTRY_LIMIT_BYTES,
+): Promise<ExtractedTakeoutArchive> {
   const entries = await readZipEntries(blob);
   const files: Array<YoutubeMusicTakeoutFile> = [];
   const playHistory: Array<YoutubeMusicPlayEvent> = [];
@@ -205,10 +225,10 @@ export async function extractYoutubeTakeoutZip(blob: Blob): Promise<ExtractedTak
   for (const entry of entries) {
     if (entry.name.endsWith("/")) continue;
     if (isYoutubeMusicTakeoutCsvPath(entry.name)) {
-      const content = await readZipEntryText(blob, entry);
+      const content = await readZipEntryText(blob, entry, entryLimitBytes);
       files.push({ filename: entry.name, content });
     } else if (isYoutubeMusicTakeoutWatchHistoryPath(entry.name)) {
-      const text = await readZipEntryText(blob, entry);
+      const text = await readZipEntryText(blob, entry, entryLimitBytes);
       for (const play of parseYoutubeWatchHistoryJson(text)) {
         playHistory.push(play);
       }
@@ -222,13 +242,7 @@ export async function extractYoutubeTakeoutZip(blob: Blob): Promise<ExtractedTak
   }
 
   return {
-    bundle: {
-      schemaVersion: 1,
-      source: "ytmusic-takeout-bundle",
-      exportedAt: new Date().toISOString(),
-      files,
-      ...(playHistory.length > 0 ? { playHistory } : {}),
-    },
+    bundle: createYoutubeMusicTakeoutBundle(files, playHistory),
     csvCount: files.length,
     playHistoryCount: playHistory.length,
   };

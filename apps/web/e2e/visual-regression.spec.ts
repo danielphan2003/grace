@@ -60,7 +60,6 @@ describe.skipIf(!artifactsReady)(
     let browser: Browser | undefined;
 
     beforeAll(async () => {
-      if (!artifactsReady) return;
       tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "grace-vis-reg-"));
       const dbPath = NodePath.join(tempDir, "grace.sqlite");
       const port = await getFreePort();
@@ -323,7 +322,7 @@ describe.skipIf(!artifactsReady)(
         const page = await mobileContext.newPage();
         await page.goto(origin, { waitUntil: "networkidle" });
         await page.getByRole("tab", { name: "Songs" }).click();
-        await page.locator('.row button[aria-label^="More actions"]').first().click();
+        await page.locator(".row .entry").first().click({ button: "right" });
         await page.getByRole("button", { name: "Save memory" }).click();
         await page.locator(".memory-form").waitFor({ state: "visible" });
 
@@ -367,7 +366,7 @@ describe.skipIf(!artifactsReady)(
         const page = await desktopContext.newPage();
         await page.goto(origin, { waitUntil: "networkidle" });
         await page.getByRole("tab", { name: "Songs" }).click();
-        await page.locator('.row button[aria-label^="More actions"]').first().click();
+        await page.locator(".row .entry").first().click({ button: "right" });
         await page.getByRole("button", { name: "Save memory" }).click();
         await page.locator('.memory-form button[type="submit"]').click();
 

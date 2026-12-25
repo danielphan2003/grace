@@ -2,7 +2,7 @@
 import { DEFAULT_PREFETCH_BYTE_BUDGET } from "@grace/domain";
 import type { Track, TrackId } from "@grace/contracts";
 
-import { audioRevisionOf } from "./Catalog.ts";
+import { audioRevisionOf } from "@grace/client-runtime";
 import { isLocalTrackId } from "./LocalLibrary.ts";
 import { getNetworkProfile, isPrivateOrLocalOrigin, type OpfsAudioCache } from "./OpfsCache.ts";
 import { hasRemoteConnection } from "./webAuth.ts";
@@ -27,13 +27,24 @@ export interface AudioEngineSnapshot {
   readonly errorMessage: string | null;
 }
 
+const replayGainForMode = (
+  track: Track | undefined,
+  mode: ReplayGainMode,
+): { readonly db: number | undefined; readonly peak: number | undefined } => {
+  const albumMode = mode === "album";
+  return {
+    db: albumMode
+      ? (track?.replayGainAlbumDb ?? track?.replayGainTrackDb)
+      : (track?.replayGainTrackDb ?? track?.replayGainAlbumDb),
+    peak: albumMode
+      ? (track?.replayGainAlbumPeak ?? track?.replayGainTrackPeak)
+      : (track?.replayGainTrackPeak ?? track?.replayGainAlbumPeak),
+  };
+};
+
 const computeReplayGainDb = (track: Track | undefined, mode: ReplayGainMode): number => {
   if (track === undefined || mode === "off") return 0;
-  const candidate =
-    mode === "album"
-      ? (track.replayGainAlbumDb ?? track.replayGainTrackDb)
-      : (track.replayGainTrackDb ?? track.replayGainAlbumDb);
-  return candidate ?? 0;
+  return replayGainForMode(track, mode).db ?? 0;
 };
 
 const computeLinearGain = (gainDb: number, peak: number | undefined, volume: number): number => {
@@ -71,7 +82,6 @@ export class WebAudioEngine {
   private readonly onSnapshot: (snapshot: AudioEngineSnapshot) => void;
   private readonly onTrackEndedAdvance: () => void;
   private readonly getStreamUrl: (track: Track) => string;
-  private readonly getLookaheadUrl: ((track: Track) => string) | undefined;
   private readonly onTranscodeFallback: (() => void) | undefined;
   private readonly hasLocalAudio: ((track: Track) => boolean) | undefined;
   private readonly readLocalAudio: ((track: Track) => Promise<Blob | null>) | undefined;
@@ -101,6 +111,7 @@ export class WebAudioEngine {
   private lookahead: AbortController | null = null;
   private lookaheadTimer: ReturnType<typeof setTimeout> | null = null;
   private mediaCommitTimer: ReturnType<typeof setTimeout> | null = null;
+  private suspendTimer: ReturnType<typeof setTimeout> | null = null;
   private nextTrack: Track | undefined;
   private scheduled: { source: AudioBufferSourceNode; start: number } | null = null;
   private activeMedia: {
@@ -122,10 +133,14 @@ export class WebAudioEngine {
     return DEFAULT_PREFETCH_BYTE_BUDGET;
   }
 
+  private decodedPcmBytes(durationMs: number, sampleRate: number): number {
+    return (durationMs / 1_000) * sampleRate * 2 * 4;
+  }
+
   private exceedsDecodedPcmBudget(track: Track): boolean {
     if (track.durationMs <= 0) return true;
     const sampleRate = this.ctx?.sampleRate ?? track.sampleRateHz ?? 48_000;
-    return (track.durationMs / 1_000) * sampleRate * 2 * 4 > this.getDecodedPcmBudgetBytes();
+    return this.decodedPcmBytes(track.durationMs, sampleRate) > this.getDecodedPcmBudgetBytes();
   }
 
   private disposeMedia(
@@ -137,13 +152,9 @@ export class WebAudioEngine {
   ): void {
     if (!media) return;
     media.cleanup?.();
-    try {
-      media.audio.pause();
-      media.audio.removeAttribute?.("src");
-      media.audio.load?.();
-    } catch {
-      // Ignore teardown errors on synthetic audio elements.
-    }
+    media.audio.pause();
+    media.audio.removeAttribute("src");
+    media.audio.load();
     if (media.objectUrl !== null) {
       URL.revokeObjectURL(media.objectUrl);
     }
@@ -161,22 +172,20 @@ export class WebAudioEngine {
   }
   private scheduleTransition() {
     this.unschedule();
-    if (!this.ctx || !this.gainNode || !this.currentBuffer || !this.nextBuffer || !this.isPlaying)
-      return;
+    if (!this.ctx || !this.currentBuffer || !this.nextBuffer || !this.isPlaying) return;
     const start =
       this.startedAtCtxSec + (this.currentBuffer.duration - this.offsetSec) / this.playbackRate;
     if (start <= this.ctx.currentTime) return;
     const source = this.ctx.createBufferSource();
     source.buffer = this.nextBuffer.buffer;
     source.playbackRate.value = this.playbackRate;
-    source.connect(this.gainNode);
+    source.connect(this.gainNode!);
     source.start(start);
     this.scheduled = { source, start };
   }
   reset(track?: Track, positionMs = 0) {
     this.pause();
-    this.loadAbort?.abort();
-    this.loadAbort = null;
+    this.currentAudioStale = false;
     this.invalidateLookahead();
     this.disposeMedia(this.activeMedia);
     this.activeMedia = null;
@@ -184,9 +193,6 @@ export class WebAudioEngine {
     this.currentTrack = track;
     this.errorMessage = null;
     this.offsetSec = positionMs / 1000;
-    if (this.ctx !== null) {
-      this.scheduleIdleSuspend();
-    }
     this.updateMediaSession(track);
     this.emit();
   }
@@ -219,15 +225,12 @@ export class WebAudioEngine {
     this.stopLookahead();
     this.nextTrack = undefined;
   }
-  private suspendTimer: ReturnType<typeof setTimeout> | null = null;
-
   constructor(
     cache: OpfsAudioCache,
     onSnapshot: (snapshot: AudioEngineSnapshot) => void,
     onTrackEndedAdvance: () => void,
     getStreamUrl: (track: Track) => string = (track) =>
       `/api/tracks/${encodeURIComponent(track.id)}/stream`,
-    getLookaheadUrl?: (track: Track) => string,
     onTranscodeFallback?: () => void,
     options?: WebAudioEngineOptions,
   ) {
@@ -235,7 +238,6 @@ export class WebAudioEngine {
     this.onSnapshot = onSnapshot;
     this.onTrackEndedAdvance = onTrackEndedAdvance;
     this.getStreamUrl = getStreamUrl;
-    this.getLookaheadUrl = getLookaheadUrl;
     this.onTranscodeFallback = onTranscodeFallback;
     this.hasLocalAudio = options?.hasLocalAudio;
     this.readLocalAudio = options?.readLocalAudio;
@@ -264,13 +266,10 @@ export class WebAudioEngine {
 
   private applyGain(): number {
     const gainDb = computeReplayGainDb(this.currentTrack, this.replayGainMode);
-    const peak =
-      this.replayGainMode === "album"
-        ? (this.currentTrack?.replayGainAlbumPeak ?? this.currentTrack?.replayGainTrackPeak)
-        : (this.currentTrack?.replayGainTrackPeak ?? this.currentTrack?.replayGainAlbumPeak);
+    const { peak } = replayGainForMode(this.currentTrack, this.replayGainMode);
     const linear = computeLinearGain(gainDb, peak, this.volume);
-    if (this.gainNode !== null && this.ctx !== null) {
-      this.gainNode.gain.setTargetAtTime(linear, this.ctx.currentTime, 0.015);
+    if (this.ctx !== null) {
+      this.gainNode!.gain.setTargetAtTime(linear, this.ctx.currentTime, 0.015);
     }
     if (this.activeMedia !== null) {
       this.activeMedia.audio.volume = Math.max(0, Math.min(1, linear));
@@ -315,19 +314,25 @@ export class WebAudioEngine {
   }): void {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
     const ms = navigator.mediaSession;
-    try {
-      ms.setActionHandler("play", handlers.onPlay);
-      ms.setActionHandler("pause", handlers.onPause);
-      ms.setActionHandler("previoustrack", handlers.onPrev);
-      ms.setActionHandler("nexttrack", handlers.onNext);
-      ms.setActionHandler("seekto", (details) => {
-        if (details.seekTime !== undefined) {
-          handlers.onSeek(Math.round(details.seekTime * 1_000));
-        }
-      });
-    } catch {
-      // Some browser environments omit specific Media Session actions.
-    }
+    const register = (
+      action: Parameters<typeof ms.setActionHandler>[0],
+      handler: Parameters<typeof ms.setActionHandler>[1],
+    ) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        // Some browser environments omit specific Media Session actions.
+      }
+    };
+    register("play", handlers.onPlay);
+    register("pause", handlers.onPause);
+    register("previoustrack", handlers.onPrev);
+    register("nexttrack", handlers.onNext);
+    register("seekto", (details) => {
+      if (details.seekTime !== undefined) {
+        handlers.onSeek(Math.round(details.seekTime * 1_000));
+      }
+    });
   }
 
   private stopCurrentSource(): void {
@@ -459,11 +464,7 @@ export class WebAudioEngine {
     if (!activeScheduled) {
       source.buffer = this.currentBuffer;
       source.playbackRate.value = this.playbackRate;
-      if (this.gainNode !== null) {
-        source.connect(this.gainNode);
-      } else {
-        source.connect(ctx.destination);
-      }
+      source.connect(this.gainNode!);
     }
     this.applyGain();
 
@@ -532,12 +533,11 @@ export class WebAudioEngine {
           audio = new Audio();
           audio.preload = "auto";
           if (cached !== null) {
-            const isOpus = streamUrl.includes("format=opus") && !this.cache.isCached(track.id);
             objectUrl = URL.createObjectURL(
-              new Blob([cached], { type: codecMimeType(track, isOpus) }),
+              new Blob([cached], { type: this.cachedAudioMimeType(track, streamUrl) }),
             );
             audio.src = objectUrl;
-          } else if (hasRemoteConnection() || /^https?:\/\//iu.test(streamUrl)) {
+          } else if (this.isRemoteStream(streamUrl)) {
             const res = this.fetchStream
               ? await this.fetchStream(track, streamUrl)
               : await fetchWithRemoteAuth(streamUrl);
@@ -670,6 +670,7 @@ export class WebAudioEngine {
       this.isPlaying = false;
       this.scheduleIdleSuspend();
       this.errorMessage = error instanceof Error ? error.message : "Could not play audio stream.";
+      this.updateMediaSession(this.currentTrack);
       this.emit();
     }
   }
@@ -700,10 +701,12 @@ export class WebAudioEngine {
     this.currentBuffer = null;
     this.stopCurrentSource();
     this.currentTrack = track;
+    this.currentAudioStale = false;
     this.isPlaying = false;
     this.isLoading = true;
     this.errorMessage = null;
     this.offsetSec = startPositionMs / 1_000;
+    this.updateMediaSession(track);
     this.emit();
 
     if (
@@ -758,6 +761,7 @@ export class WebAudioEngine {
       this.isPlaying = false;
       this.scheduleIdleSuspend();
       this.errorMessage = error instanceof Error ? error.message : "Could not decode audio track.";
+      this.updateMediaSession(this.currentTrack);
       this.emit();
     } finally {
       if (this.loadAbort === loadController) this.loadAbort = null;
@@ -782,7 +786,7 @@ export class WebAudioEngine {
     const posMs = this.getPositionMs();
     const remainingMs = Math.max(0, durationMs - posMs);
     if (remainingMs <= LOOKAHEAD_COMMIT_WINDOW_MS) return 0;
-    const untilCommitWindow = Math.max(0, remainingMs - LOOKAHEAD_COMMIT_WINDOW_MS);
+    const untilCommitWindow = remainingMs - LOOKAHEAD_COMMIT_WINDOW_MS;
     if (!isPrivateOrLocalOrigin()) {
       return Math.round(untilCommitWindow / rate);
     }
@@ -830,10 +834,13 @@ export class WebAudioEngine {
     }, commitDelayMs);
   }
 
-  private resolveLookaheadStreamUrl(track: Track): string {
-    return this.getLookaheadUrl !== undefined
-      ? this.getLookaheadUrl(track)
-      : this.getStreamUrl(track);
+  private isRemoteStream(streamUrl: string): boolean {
+    return hasRemoteConnection() || /^https?:\/\//iu.test(streamUrl);
+  }
+
+  private cachedAudioMimeType(track: Track, streamUrl: string): string {
+    const isOpus = streamUrl.includes("format=opus") && !this.cache.isCached(track.id);
+    return codecMimeType(track, isOpus);
   }
 
   private async preloadNextMedia(track: Track, signal: AbortSignal): Promise<void> {
@@ -844,19 +851,15 @@ export class WebAudioEngine {
       audio.preload = "auto";
       const objectUrl = URL.createObjectURL(localBlob);
       audio.src = objectUrl;
-      if (signal.aborted) {
-        this.disposeMedia({ audio, objectUrl });
-        return;
-      }
       this.nextMedia = { trackId: track.id, audio, objectUrl };
       this.scheduleMediaCommitTimer();
       this.emit();
       return;
     }
-    const streamUrl = this.resolveLookaheadStreamUrl(track);
+    const streamUrl = this.getStreamUrl(track);
     const cached = await this.cache.read(track.id, streamUrl);
     if (signal.aborted) return;
-    if ((hasRemoteConnection() || /^https?:\/\//iu.test(streamUrl)) && cached === null) {
+    if (this.isRemoteStream(streamUrl) && cached === null) {
       return;
     }
     if (
@@ -872,16 +875,13 @@ export class WebAudioEngine {
     const remainingMs = this.computeRemainingTrackMs();
     const atCommitPoint = remainingMs !== null && remainingMs <= LOOKAHEAD_COMMIT_WINDOW_MS;
     audio.preload = cached !== null || atCommitPoint ? "auto" : "metadata";
-    const isOpus = streamUrl.includes("format=opus") && !this.cache.isCached(track.id);
     const objectUrl =
       cached !== null
-        ? URL.createObjectURL(new Blob([cached], { type: codecMimeType(track, isOpus) }))
+        ? URL.createObjectURL(
+            new Blob([cached], { type: this.cachedAudioMimeType(track, streamUrl) }),
+          )
         : null;
     audio.src = objectUrl ?? streamUrl;
-    if (signal.aborted) {
-      this.disposeMedia({ audio, objectUrl });
-      return;
-    }
     this.nextMedia = { trackId: track.id, audio, objectUrl };
     this.scheduleMediaCommitTimer();
     this.emit();
@@ -909,7 +909,7 @@ export class WebAudioEngine {
     const budget = this.getDecodedPcmBudgetBytes();
     const estimatedSampleRate = this.ctx?.sampleRate ?? track.sampleRateHz ?? 48_000;
     const canEstimateDecode =
-      track.durationMs > 0 && (track.durationMs / 1000) * estimatedSampleRate * 2 * 4 <= budget;
+      track.durationMs > 0 && this.decodedPcmBytes(track.durationMs, estimatedSampleRate) <= budget;
     const controller = new AbortController();
     this.lookahead = controller;
     const rawPromise = this.isLocalAudioTrack(track)
@@ -919,7 +919,7 @@ export class WebAudioEngine {
       : this.cache.lookAhead(
           track,
           controller.signal,
-          this.resolveLookaheadStreamUrl(track),
+          this.getStreamUrl(track),
           this.onTranscodeFallback,
         );
     void rawPromise
@@ -936,7 +936,7 @@ export class WebAudioEngine {
         const ctx = this.ensureContext();
         // Web Audio decodes to float PCM at the context sample rate.
         const canDecode =
-          track.durationMs > 0 && (track.durationMs / 1000) * ctx.sampleRate * 2 * 4 <= budget;
+          track.durationMs > 0 && this.decodedPcmBytes(track.durationMs, ctx.sampleRate) <= budget;
         if (!canDecode) {
           this.scheduleIdleSuspend();
           this.emit();
@@ -1110,8 +1110,7 @@ export class WebAudioEngine {
       currentTrack !== this.currentTrack
     ) {
       const audioBytesChanged =
-        audioRevisionOf(this.currentTrack) !== audioRevisionOf(currentTrack) ||
-        this.currentTrack.sizeBytes !== currentTrack.sizeBytes;
+        audioRevisionOf(this.currentTrack) !== audioRevisionOf(currentTrack);
       const preservedPosMs = this.getPositionMs();
       this.currentTrack = currentTrack;
       if (audioBytesChanged) {
@@ -1130,8 +1129,7 @@ export class WebAudioEngine {
       this.nextTrack?.id !== nextTrack?.id ||
       (this.nextTrack !== undefined &&
         nextTrack !== undefined &&
-        (audioRevisionOf(this.nextTrack) !== audioRevisionOf(nextTrack) ||
-          this.nextTrack.sizeBytes !== nextTrack.sizeBytes));
+        audioRevisionOf(this.nextTrack) !== audioRevisionOf(nextTrack));
     if (nextChanged) {
       this.invalidateLookahead();
       this.nextTrack = nextTrack;

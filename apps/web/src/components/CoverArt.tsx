@@ -1,12 +1,28 @@
 import type { EnvironmentId } from "@grace/client-runtime";
-import { coverArtHue, renderCoverArtSvg } from "@grace/client-runtime";
+import { renderCoverArtSvg } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
-import { useState, useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore, type ReactNode } from "react";
 import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
-import { resolveCoverArtSrc, subscribeCoverUrls } from "../audio/webHost.ts";
+import {
+  resolveCoverArtSrc,
+  resolveDiscoveryCoverSrc,
+  subscribeCoverUrls,
+} from "../audio/webHost.ts";
 
-export function sky(seed: string, artist = "", title = "") {
-  return coverArtHue(seed, artist, title);
+export function DiscoveryCover({
+  artworkUrl,
+  envId,
+  fallback = null,
+}: {
+  artworkUrl: string | undefined;
+  envId: EnvironmentId | undefined;
+  fallback?: ReactNode;
+}) {
+  const src = useSyncExternalStore(subscribeCoverUrls, () =>
+    resolveDiscoveryCoverSrc(artworkUrl, envId),
+  );
+  if (!src) return <>{fallback}</>;
+  return <img src={src} alt="" loading="lazy" />;
 }
 
 export function CoverArt({
@@ -23,7 +39,11 @@ export function CoverArt({
   const [failed, setFailed] = useState<string>();
   const hash = track?.coverHash;
   const resolvedEnvId = envId ?? (track ? player.getTrackEnvironmentId(track.id) : undefined);
-  const onDemandUrl = player.getOnDemandCoverUrl(track?.id);
+  const onDemandArtwork = track ? player.getSnapshot().onDemand[track.id]?.artworkUrl : undefined;
+  const onDemandEnvId = resolvedEnvId ?? player.getEnvIdForCapability("acquisition") ?? undefined;
+  const onDemandUrl = useSyncExternalStore(subscribeCoverUrls, () =>
+    resolveDiscoveryCoverSrc(onDemandArtwork, onDemandEnvId),
+  );
   const targetWidth = (size ?? (large ? 1024 : 46)) <= 96 ? 128 : large ? 1024 : 512;
   const resolvedRemoteOrLocal = useSyncExternalStore(subscribeCoverUrls, () =>
     resolveCoverArtSrc(hash, targetWidth, resolvedEnvId),
@@ -31,7 +51,7 @@ export function CoverArt({
   const resolvedThumb = useSyncExternalStore(subscribeCoverUrls, () =>
     large ? resolveCoverArtSrc(hash, 128, resolvedEnvId) : undefined,
   );
-  const coverKey = hash ?? onDemandUrl;
+  const coverKey = hash ?? onDemandArtwork;
   const original = Boolean(coverKey && coverKey !== failed);
   const src =
     original && hash

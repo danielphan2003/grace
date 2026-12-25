@@ -1,7 +1,5 @@
 // @effect-diagnostics globalFetch:off globalTimers:off cryptoRandomUUID:off globalDate:off globalRandom:off -- Cache Storage holds the shared catalog and cursor together, never user data.
 import {
-  audioRevisionOf,
-  isInt,
   isNonEmptyString,
   isRecord,
   isSyncCursor,
@@ -18,8 +16,6 @@ import {
   resolveEnvApiUrl,
   resolveRemoteApiUrl,
 } from "./webAuth.ts";
-
-export { audioRevisionOf, isInt, isNonEmptyString, isRecord };
 
 const storage = "grace-catalog-v1";
 const key = "/.grace/catalog";
@@ -368,9 +364,6 @@ export class Catalog {
     );
     return job;
   }
-  persistNow(): Promise<boolean> {
-    return this.flushPersist();
-  }
   advanceCursor(cursor: number): Promise<void> {
     const job = this.pending.then(async () => {
       if (cursor <= this.cursor) return;
@@ -392,6 +385,12 @@ export class Catalog {
       this.publish([], null);
       const persisted = await this.persistSnapshot([], 0, createSnapshotGeneration());
       if (!persisted) {
+        try {
+          const cache = await caches.open(storage);
+          await cache.delete(this.storageKeys.cacheKey);
+        } catch {
+          // Cache Storage is unavailable; there is no persisted snapshot to clear.
+        }
         await this.persistCursor(0, null);
       }
     });

@@ -31,7 +31,12 @@ import {
 } from "@grace/providers/youtube";
 import { defaultGraceDataDir } from "../cli/NodeConfig.ts";
 import { isSafePeerUsername } from "./LibraryImporterResolve.ts";
-import { type LyricsLookupResult, lookupBestLyrics } from "./LyricsFetcher.ts";
+import {
+  type LyricsLookupResult,
+  type LyricsSearchCandidate,
+  lookupBestLyrics,
+  searchLyricsCandidates,
+} from "./LyricsFetcher.ts";
 import { rankItunesCatalogResults, resolveMetadataCandidates } from "./MetadataResolver.ts";
 
 type CatalogSong = {
@@ -125,6 +130,30 @@ const lyricsCache = new Map<
   string,
   { readonly result: LyricsLookupResult; readonly expiresAt: number }
 >();
+
+const LYRICS_CANDIDATE_CACHE_TTL_MS = 15 * 60_000;
+const MAX_LYRICS_CANDIDATE_CACHE = 256;
+const lyricsCandidateCache = new Map<
+  string,
+  { readonly candidate: LyricsSearchCandidate; readonly expiresAt: number }
+>();
+
+const cacheLyricsCandidates = (candidates: ReadonlyArray<LyricsSearchCandidate>): void => {
+  const now = Date.now();
+  const expiresAt = now + LYRICS_CANDIDATE_CACHE_TTL_MS;
+  for (const [key, entry] of lyricsCandidateCache) {
+    if (entry.expiresAt <= now) lyricsCandidateCache.delete(key);
+  }
+  for (const candidate of candidates) {
+    lyricsCandidateCache.delete(candidate.id);
+    lyricsCandidateCache.set(candidate.id, { candidate, expiresAt });
+    while (lyricsCandidateCache.size > MAX_LYRICS_CANDIDATE_CACHE) {
+      const oldest = lyricsCandidateCache.keys().next().value;
+      if (oldest === undefined) break;
+      lyricsCandidateCache.delete(oldest);
+    }
+  }
+};
 
 const config = {
   host: process.env.GRACE_ACQUISITION_HOST ?? "127.0.0.1",
@@ -1729,6 +1758,62 @@ const server = NodeHttp.createServer(async (request, response) => {
           Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0,
         ),
       );
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/lyrics/candidates") {
+      const rawBody = await readJsonBody(request);
+      const body =
+        rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+          ? (rawBody as Record<string, unknown>)
+          : {};
+      const query = typeof body.query === "string" ? body.query.trim() : "";
+      const title = typeof body.title === "string" ? body.title.trim() : "";
+      const artist = typeof body.artist === "string" ? body.artist.trim() : "";
+      const durationMs =
+        typeof body.durationMs === "number" && Number.isFinite(body.durationMs)
+          ? Math.max(0, Math.round(body.durationMs))
+          : 0;
+      if (
+        (query.length === 0 && title.length === 0) ||
+        query.length > MAX_QUERY_LENGTH ||
+        artist.length + title.length > MAX_QUERY_LENGTH
+      ) {
+        json(response, { error: "invalid lyrics search query" }, 400);
+        return;
+      }
+      const found = await searchLyricsCandidates({
+        ...(query.length > 0 ? { query } : {}),
+        ...(title.length > 0 ? { title } : {}),
+        ...(artist.length > 0 ? { artist } : {}),
+        ...(durationMs > 0 ? { durationMs } : {}),
+      });
+      cacheLyricsCandidates(found.candidates);
+      json(response, {
+        query: found.query,
+        candidates: found.candidates.map(
+          ({ content: _content, extension: _extension, ...summary }) => summary,
+        ),
+      });
+      return;
+    }
+
+    const lyricsCandidateMatch = /^\/lyrics\/candidate\/([a-f0-9]{16})$/u.exec(url.pathname);
+    if (request.method === "GET" && lyricsCandidateMatch !== null) {
+      const candidateId = lyricsCandidateMatch[1]!;
+      const entry = lyricsCandidateCache.get(candidateId);
+      if (!entry || entry.expiresAt <= Date.now()) {
+        lyricsCandidateCache.delete(candidateId);
+        json(response, { error: "lyrics candidate expired" }, 404);
+        return;
+      }
+      json(response, {
+        id: entry.candidate.id,
+        source: entry.candidate.source,
+        format: entry.candidate.format,
+        extension: entry.candidate.extension,
+        content: entry.candidate.content,
+      });
       return;
     }
 

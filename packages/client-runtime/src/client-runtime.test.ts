@@ -2,14 +2,18 @@ import { describe, expect, it } from "@effect/vitest";
 import { LyricsDocument, Track, TrackId } from "@grace/contracts";
 
 import {
+  buildInitialLyricsQuery,
   clampLyricsOffsetMs,
   findActiveLyricPosition,
   formatBytes,
   formatLyricsOffsetMs,
   generateWaveformBars,
   GraceApiClient,
+  isLikelyInstrumentalTrack,
+  parseApplyTrackLyricsResponse,
   parseApplyTrackMetadataResponse,
   parseMetadataCandidate,
+  parseTrackLyricsCandidatesResponse,
   parseTrackMetadataCandidatesResponse,
   planLookaheadPrefetch,
   readStoredShuffleConfig,
@@ -121,6 +125,60 @@ describe("@grace/client-runtime", () => {
       lineIndex: 0,
       wordIndex: 1,
     });
+  });
+
+  it("detects instrumental tracks and builds clean initial lyrics search queries", () => {
+    expect(isLikelyInstrumentalTrack({ title: "Future is Yours (Instrumental)" })).toBe(true);
+    expect(isLikelyInstrumentalTrack({ title: "My Love (Duet Ver.) [Inst.]" })).toBe(true);
+    expect(isLikelyInstrumentalTrack({ title: "一愛難求 (伴奏版)" })).toBe(true);
+    expect(isLikelyInstrumentalTrack({ title: "Track (Off Vocal)" })).toBe(true);
+    expect(isLikelyInstrumentalTrack({ title: "Love Options (MR)" })).toBe(true);
+    expect(isLikelyInstrumentalTrack({ title: "无情画(愿为你放下万千的荣华)" })).toBe(false);
+    expect(isLikelyInstrumentalTrack({ title: "Love Options" })).toBe(false);
+    expect(isLikelyInstrumentalTrack({ title: "Instant Crush" })).toBe(false);
+
+    expect(
+      buildInitialLyricsQuery({
+        title: "无情画(愿为你放下万千的荣华)",
+        artist: "Weiyi Wang",
+      }),
+    ).toBe("Weiyi Wang 无情画");
+    expect(
+      buildInitialLyricsQuery({
+        title: "What Love Is (Official Lyric Video)",
+        artist: "Zimmer90",
+      }),
+    ).toBe("Zimmer90 What Love Is");
+
+    const parsed = parseTrackLyricsCandidatesResponse({
+      trackId: "od_1743928248",
+      query: "无情画",
+      candidates: [
+        {
+          id: "0123456789abcdef",
+          source: "lrclib",
+          title: "无情画",
+          artist: "王唯旖",
+          durationMs: 255000,
+          format: "lrc",
+          syncLevel: "line",
+          previewLines: ["愿为你放下万千的荣华"],
+        },
+      ],
+    });
+    expect(parsed.candidates).toHaveLength(1);
+    expect(parsed.candidates[0]?.syncLevel).toBe("line");
+
+    const applied = parseApplyTrackLyricsResponse({
+      lyrics: {
+        trackId: "od_1743928248",
+        format: "lrc",
+        lines: [{ startMs: 0, endMs: 2000, text: "无情画", voice: "lead", words: [] }],
+      },
+      cursor: 42,
+    });
+    expect(applied.lyrics.lines).toHaveLength(1);
+    expect(applied.cursor).toBe(42);
   });
 
   it("plans lossless lookahead on Wi-Fi and evicts oldest unpinned entries within cache budget", () => {

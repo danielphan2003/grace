@@ -72,7 +72,6 @@ export function GroupedDisclosureRow(props: {
   readonly expanded: boolean;
   readonly onToggle: () => void;
 }) {
-  const theme = useTheme();
   return (
     <GroupedRow
       icon={props.icon}
@@ -80,13 +79,7 @@ export function GroupedDisclosureRow(props: {
       subtitle={props.subtitle}
       detail={props.detail ?? (props.expanded ? "Hide" : "Show")}
       onPress={props.onToggle}
-      accessory={
-        <MaterialIcon
-          name={props.expanded ? "keyboard_arrow_up" : "keyboard_arrow_down"}
-          size={20}
-          color={theme.muted}
-        />
-      }
+      trailingIcon={props.expanded ? "keyboard_arrow_up" : "keyboard_arrow_down"}
     />
   );
 }
@@ -98,6 +91,8 @@ export const GroupedRow = memo(function GroupedRow(props: {
   readonly subtitle?: string;
   readonly detail?: string;
   readonly chevron?: boolean;
+  readonly trailingIcon?: MaterialIconName;
+  readonly trailingIconColor?: string;
   readonly selected?: boolean;
   readonly tint?: string;
   readonly accessory?: ReactNode;
@@ -150,14 +145,23 @@ export const GroupedRow = memo(function GroupedRow(props: {
     </>
   );
 
+  const trailing =
+    props.trailingIcon !== undefined ? (
+      <MaterialIcon
+        name={props.trailingIcon}
+        size={20}
+        color={props.trailingIconColor ?? secondaryColor}
+      />
+    ) : props.chevron === true ? (
+      <MaterialIcon name="chevron_right" size={20} color={theme.muted} />
+    ) : null;
+
   if (props.onPress === undefined) {
     return (
       <View layout={GROUPED_ROW_LAYOUT} style={rowStyle}>
         {labelContent}
         {props.accessory ?? null}
-        {props.chevron === true ? (
-          <MaterialIcon name="chevron_right" size={20} color={theme.muted} />
-        ) : null}
+        {trailing}
       </View>
     );
   }
@@ -190,9 +194,7 @@ export const GroupedRow = memo(function GroupedRow(props: {
           {labelContent}
         </Pressable>
         {props.accessory}
-        {props.chevron === true ? (
-          <MaterialIcon name="chevron_right" size={20} color={theme.muted} />
-        ) : null}
+        {trailing}
       </View>
     );
   }
@@ -204,9 +206,7 @@ export const GroupedRow = memo(function GroupedRow(props: {
       style={rowStyle}
     >
       {labelContent}
-      {props.chevron === true ? (
-        <MaterialIcon name="chevron_right" size={20} color={theme.muted} />
-      ) : null}
+      {trailing}
     </Pressable>
   );
 });

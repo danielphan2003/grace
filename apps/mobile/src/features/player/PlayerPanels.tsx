@@ -1,5 +1,6 @@
 // @effect-diagnostics globalTimers:off -- uses a short UI timer for post-seek thumb hold.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { isLikelyInstrumentalTrack } from "@grace/client-runtime";
 import type { LyricLine, Track } from "@grace/contracts";
 import {
   List,
@@ -616,6 +617,7 @@ export function PlayerLyricsView(props: {
   readonly track: Track;
   readonly bottomPadding: number;
   readonly compact?: boolean;
+  readonly onSearchLyrics?: () => void;
 }) {
   const store = getGraceStore();
   const state = useGraceState();
@@ -784,11 +786,32 @@ export function PlayerLyricsView(props: {
   }
 
   if (!lyrics || lyrics.lines.length === 0) {
+    const instrumental = isLikelyInstrumentalTrack(props.track);
     return (
-      <View layout={{ flex: 1, paddingHorizontal: 24, paddingVertical: 40 }}>
-        <Text fontSize={16} color={theme.muted}>
-          No lyrics found for this song.
+      <View
+        layout={{
+          flex: 1,
+          alignItems: "center",
+          justifyContent: "center",
+          paddingHorizontal: 24,
+          paddingBottom: props.bottomPadding,
+          gap: 14,
+        }}
+      >
+        <Text fontSize={16} color={theme.muted} textAlign="center">
+          {instrumental ? "Instrumental track" : "No lyrics found"}
         </Text>
+        {!instrumental && props.onSearchLyrics ? (
+          <M3Button
+            variant="tonal"
+            icon="search"
+            label="Search lyrics"
+            onPress={() => {
+              triggerHaptic("selection");
+              props.onSearchLyrics?.();
+            }}
+          />
+        ) : null}
       </View>
     );
   }

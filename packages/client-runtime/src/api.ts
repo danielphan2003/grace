@@ -1,5 +1,7 @@
 // @effect-diagnostics globalFetch:off -- shared Grace HTTP API client delegating transport to GraceHttpHost.
 import type {
+  ApplyTrackLyricsRequest,
+  ApplyTrackLyricsResponse,
   ApplyTrackMetadataRequest,
   ApplyTrackMetadataResponse,
   YoutubeMusicCommit,
@@ -30,6 +32,8 @@ import type {
   SyncEventsResponse,
   Track,
   TrackId,
+  TrackLyricsCandidatesRequest,
+  TrackLyricsCandidatesResponse,
   TrackMetadataCandidatesRequest,
   TrackMetadataCandidatesResponse,
   UpdatePlaybackQueueInput,
@@ -49,6 +53,7 @@ import {
   type OnDemandCatalogSong,
   type OnDemandUpgradeStatus,
   type OnDemandYoutubeCandidate,
+  parseApplyTrackLyricsResponse,
   parseApplyTrackMetadataResponse,
   parseEnvironmentCapabilities,
   parseFavoritesResponse,
@@ -61,6 +66,7 @@ import {
   parseSyncDeltaResponse,
   parseSyncEventsResponse,
   parseTrack,
+  parseTrackLyricsCandidatesResponse,
   parseTrackMetadataCandidatesResponse,
 } from "./parsers.ts";
 
@@ -964,6 +970,35 @@ export class GraceApiClient {
       },
     );
     return parseApplyTrackMetadataResponse(raw);
+  }
+
+  async fetchTrackLyricsCandidates(
+    trackId: string,
+    options?: TrackLyricsCandidatesRequest,
+    signal?: GraceAbortSignal,
+  ): Promise<TrackLyricsCandidatesResponse> {
+    const raw = await this.requestJson(
+      `/api/tracks/${encodeURIComponent(trackId)}/lyrics/candidates`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(options ?? {}),
+        ...(signal ? { signal } : {}),
+      },
+    );
+    return parseTrackLyricsCandidatesResponse(raw);
+  }
+
+  async applyTrackLyrics(
+    trackId: string,
+    input: ApplyTrackLyricsRequest,
+  ): Promise<ApplyTrackLyricsResponse> {
+    const raw = await this.requestJson(`/api/tracks/${encodeURIComponent(trackId)}/lyrics/apply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    });
+    return parseApplyTrackLyricsResponse(raw);
   }
 
   async triggerScan(): Promise<ScanSummary> {

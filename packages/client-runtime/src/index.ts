@@ -65,7 +65,12 @@ export type {
   GraceStorageHost,
   ReplayGainMode,
 } from "./host.ts";
-export { findActiveLyricPosition, type ActiveLyricPosition } from "./lyrics.ts";
+export {
+  buildInitialLyricsQuery,
+  findActiveLyricPosition,
+  isLikelyInstrumentalTrack,
+  type ActiveLyricPosition,
+} from "./lyrics.ts";
 export {
   audioRevisionOf,
   DEFAULT_LYRICS_PREFS,
@@ -76,6 +81,7 @@ export {
   isRecord,
   isSyncCursor,
   OFFLINE_POLICIES,
+  parseApplyTrackLyricsResponse,
   parseApplyTrackMetadataResponse,
   parseEnvironmentCapabilities,
   parseFavoritesResponse,
@@ -83,6 +89,7 @@ export {
   parseLibraryStats,
   parseListeningHistoryEntry,
   parseListeningHistoryResponse,
+  parseLyricsCandidate,
   parseMetadataCandidate,
   parseMusicMemory,
   parsePlaybackQueueState,
@@ -91,6 +98,7 @@ export {
   parseSyncDeltaResponse,
   parseSyncEventsResponse,
   parseTrack,
+  parseTrackLyricsCandidatesResponse,
   parseTrackMetadataCandidatesResponse,
   parseWsServerMessage,
   type FavoritesResponse,

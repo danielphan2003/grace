@@ -108,6 +108,8 @@ export {
   type ServerProbeResult,
 };
 import type {
+  ApplyTrackLyricsRequest,
+  ApplyTrackLyricsResponse,
   ApplyTrackMetadataRequest,
   ApplyTrackMetadataResponse,
   LibraryPlaylist,
@@ -128,6 +130,8 @@ import type {
   SimilarTracksSource,
   Track,
   TrackId,
+  TrackLyricsCandidatesRequest,
+  TrackLyricsCandidatesResponse,
   TrackMetadataCandidatesRequest,
   TrackMetadataCandidatesResponse,
 } from "@grace/contracts";
@@ -3765,6 +3769,40 @@ export class GracePlayerStore {
     const session = this.sessions.get(origin.environmentId) ?? this.getPrimaryRemoteSession();
     const api = session?.api ?? webApiClient;
     return api.fetchTrackMetadataCandidates(origin.rawTrackId, options, signal);
+  }
+
+  async fetchTrackLyricsCandidates(
+    trackId: TrackId,
+    options?: TrackLyricsCandidatesRequest,
+    signal?: AbortSignal,
+  ): Promise<TrackLyricsCandidatesResponse> {
+    const origin = this.getTrackOrigin(trackId);
+    if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
+      throw new Error("Lyrics search requires a connected server.");
+    }
+    const session = this.sessions.get(origin.environmentId) ?? this.getPrimaryRemoteSession();
+    const api = session?.api ?? webApiClient;
+    return api.fetchTrackLyricsCandidates(origin.rawTrackId, options, signal);
+  }
+
+  async applyTrackLyrics(
+    trackId: TrackId,
+    input: ApplyTrackLyricsRequest,
+  ): Promise<ApplyTrackLyricsResponse> {
+    const origin = this.getTrackOrigin(trackId);
+    if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
+      throw new Error("Lyrics search requires a connected server.");
+    }
+    const session = this.sessions.get(origin.environmentId) ?? this.getPrimaryRemoteSession();
+    const api = session?.api ?? webApiClient;
+    const response = await api.applyTrackLyrics(origin.rawTrackId, input);
+    if (this.state.currentTrack?.id === trackId) {
+      this.setState({
+        lyrics: response.lyrics,
+        lyricsStatus: response.lyrics.lines.length > 0 ? "ready" : "absent",
+      });
+    }
+    return response;
   }
 
   async applyTrackMetadata(

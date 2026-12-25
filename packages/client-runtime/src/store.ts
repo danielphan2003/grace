@@ -1,5 +1,7 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- shared Grace reactive client store managing multi-environment sync, playback, On Demand, lyrics, and offline pins.
 import type {
+  ApplyTrackLyricsRequest,
+  ApplyTrackLyricsResponse,
   ApplyTrackMetadataRequest,
   ApplyTrackMetadataResponse,
   EnvironmentCapabilities,
@@ -22,6 +24,8 @@ import type {
   ScanSummary,
   Track,
   TrackId,
+  TrackLyricsCandidatesRequest,
+  TrackLyricsCandidatesResponse,
   TrackMetadataCandidatesRequest,
   TrackMetadataCandidatesResponse,
 } from "@grace/contracts";
@@ -2337,6 +2341,50 @@ export class GraceClientStore {
       throw new Error("Server environment not found for this track");
     }
     return session.api.fetchTrackMetadataCandidates(origin.rawTrackId, options);
+  }
+
+  async fetchTrackLyricsCandidates(
+    trackId: TrackId,
+    options?: TrackLyricsCandidatesRequest,
+  ): Promise<TrackLyricsCandidatesResponse> {
+    const origin = this.getTrackOrigin(trackId);
+    if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
+      throw new Error("Lyrics search requires a connected server");
+    }
+    const session = this.remoteSessions.get(origin.environmentId);
+    if (!session) {
+      throw new Error("Server environment not found for this track");
+    }
+    return session.api.fetchTrackLyricsCandidates(origin.rawTrackId, options);
+  }
+
+  async applyTrackLyrics(
+    trackId: TrackId,
+    input: ApplyTrackLyricsRequest,
+  ): Promise<ApplyTrackLyricsResponse> {
+    const origin = this.getTrackOrigin(trackId);
+    if (origin.environmentId === LOCAL_ENVIRONMENT_ID) {
+      throw new Error("Lyrics search requires a connected server");
+    }
+    const session = this.remoteSessions.get(origin.environmentId);
+    if (!session) {
+      throw new Error("Server environment not found for this track");
+    }
+    const response = await session.api.applyTrackLyrics(origin.rawTrackId, input);
+    if (response.cursor !== undefined && response.cursor > session.syncCursor) {
+      session.syncCursor = response.cursor;
+    }
+    if (this.state.pinnedTrackIds.has(trackId)) {
+      this.offline?.saveLocalLyrics?.(trackId, JSON.stringify(response.lyrics));
+    }
+    if (this.state.currentTrack?.id === trackId) {
+      this.loadedLyricsTrackId = trackId;
+      this.emit({
+        lyrics: response.lyrics,
+        lyricsStatus: response.lyrics.lines.length > 0 ? "ready" : "absent",
+      });
+    }
+    return response;
   }
 
   async applyTrackMetadata(

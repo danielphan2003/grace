@@ -1,7 +1,9 @@
+import { isLikelyInstrumentalTrack, LOCAL_ENVIRONMENT_ID } from "@grace/client-runtime";
 import type { LyricLine, LyricWord } from "@grace/contracts";
-import { Check, Languages } from "lucide-react";
+import { Check, Languages, Search } from "lucide-react";
 import { Fragment, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { gracePlayerStore as player, type GracePlayerState } from "../audio/GracePlayerStore.ts";
+import { LyricsSearchModal } from "./LyricsSearchModal.tsx";
 
 const cjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u;
 const legacyGap = (previous: LyricWord, next: LyricWord): string =>
@@ -62,7 +64,14 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
   } = lyricClock;
   const { lyricsPrefs: prefs, lyrics, lyricsStatus, currentTrack: track, audio } = state;
   const [follow, setFollow] = useState(prefs.autoScroll);
+  const [searchOpen, setSearchOpen] = useState(false);
   const ref = useRef<HTMLButtonElement>(null);
+  const instrumental = track ? isLikelyInstrumentalTrack(track) : false;
+  const canSearchLyrics =
+    Boolean(track) &&
+    !instrumental &&
+    state.remoteStatus === "connected" &&
+    player.getTrackEnvironmentId(track!.id) !== LOCAL_ENVIRONMENT_ID;
   const timed = !!lyrics && lyrics.format !== "plain";
   const words = lyrics?.lines[lineIndex]?.words;
   const hasSyllableParts = !!lyrics?.lines.some((line) =>
@@ -213,8 +222,18 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
                 Retry
               </button>
             </>
+          ) : instrumental ? (
+            "Instrumental track"
           ) : (
-            "No lyrics for this song."
+            <>
+              No lyrics found
+              {canSearchLyrics && (
+                <button className="button" onClick={() => setSearchOpen(true)}>
+                  <Search size={14} />
+                  Search lyrics
+                </button>
+              )}
+            </>
           )}
         </div>
       ) : (
@@ -271,6 +290,9 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
             );
           })}
         </div>
+      )}
+      {searchOpen && track && (
+        <LyricsSearchModal track={track} close={() => setSearchOpen(false)} />
       )}
     </>
   );

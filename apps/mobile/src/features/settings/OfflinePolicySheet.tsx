@@ -10,7 +10,6 @@ import {
 import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3WavyProgress } from "../../ui/M3WavyProgress.tsx";
-import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { showNativeMenu, triggerHaptic } from "../../ui/uikit.ts";
@@ -40,11 +39,8 @@ export function OfflinePolicySheet() {
                 title={option.label}
                 subtitle={option.summary}
                 selected={selected}
-                accessory={
-                  selected ? (
-                    <MaterialIcon name="check" size={20} color={theme.onSecondaryContainer} />
-                  ) : undefined
-                }
+                trailingIcon={selected ? "check" : undefined}
+                trailingIconColor={theme.onSecondaryContainer}
                 onPress={() => {
                   triggerHaptic("selection");
                   setOfflinePolicy(option.id);

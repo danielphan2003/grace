@@ -14,7 +14,6 @@ import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
-import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import {
@@ -138,7 +137,8 @@ export function EnvironmentsScreen(props: { readonly navigation: RootNavigationP
               title={label}
               subtitle="Tap to remove"
               onPress={() => handleRemoveLocalFolder(treeUri)}
-              accessory={<MaterialIcon name="delete_outline" size={20} color={theme.muted} />}
+              trailingIcon="delete_outline"
+              trailingIconColor={theme.muted}
             />
           );
         })}

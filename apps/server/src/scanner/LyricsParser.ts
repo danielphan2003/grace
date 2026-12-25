@@ -7,6 +7,7 @@ import {
   type LyricWordPart,
   type TrackId,
 } from "@grace/contracts";
+import { romanizeLyricLine } from "./Romanizer.ts";
 
 export interface LyricsParseOptions {
   readonly title?: string;
@@ -514,13 +515,25 @@ const cleanLyricsDocument = (
       break;
     }
   }
-  const cleaned = lines.slice(0, end).filter((line, index) => {
-    if (isTitleArtistHeader(line.text, index, options)) return false;
-    if (isCjkCreditLine(line.text) || isEnglishCreditLine(line.text)) return false;
-    if (/^credits$/iu.test(line.text.trim())) return false;
-    return true;
-  });
-  if (cleaned.length === lines.length) return doc;
+  const cleaned = lines
+    .slice(0, end)
+    .filter((line, index) => {
+      if (isTitleArtistHeader(line.text, index, options)) return false;
+      if (isCjkCreditLine(line.text) || isEnglishCreditLine(line.text)) return false;
+      if (/^credits$/iu.test(line.text.trim())) return false;
+      return true;
+    })
+    .map((line) => {
+      if (line.romanization !== undefined && line.romanization.length > 0) {
+        return line;
+      }
+      const fallbackRomanization = romanizeLyricLine(line.text);
+      if (fallbackRomanization === undefined) return line;
+      return LyricLine.make({
+        ...line,
+        romanization: fallbackRomanization,
+      });
+    });
   return LyricsDocument.make({
     ...doc,
     lines: cleaned,

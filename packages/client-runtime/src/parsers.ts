@@ -1,9 +1,15 @@
 import type {
+  ApplyTrackLyricsResponse,
   ApplyTrackMetadataResponse,
   EnvironmentCapabilities,
   LibraryStats,
   ListeningHistoryEntry,
   ListeningHistoryResponse,
+  LyricsCandidate,
+  LyricsCandidateSource,
+  LyricsDocument,
+  LyricsFormat,
+  LyricsSyncLevel,
   MemoryId,
   MetadataCandidate,
   MetadataCandidateSource,
@@ -19,6 +25,7 @@ import type {
   SyncEventsResponse,
   Track,
   TrackId,
+  TrackLyricsCandidatesResponse,
   TrackMetadataCandidatesResponse,
   TrackMetadataCurrent,
   WsServerMessage,
@@ -726,4 +733,76 @@ export const parseApplyTrackMetadataResponse = (raw: unknown): ApplyTrackMetadat
     ...(isInt(raw.metadataVerifiedAt) ? { metadataVerifiedAt: raw.metadataVerifiedAt } : {}),
     metadataSource: raw.metadataSource,
   };
+};
+
+const LYRICS_CANDIDATE_SOURCES = new Set<LyricsCandidateSource>([
+  "amll",
+  "lrclib",
+  "netease",
+  "qq",
+  "unison",
+  "betterlyrics",
+]);
+
+const LYRICS_FORMATS = new Set<LyricsFormat>(["ttml", "elrc", "lrc", "plain"]);
+const LYRICS_SYNC_LEVELS = new Set<LyricsSyncLevel>(["word", "line", "plain"]);
+
+export const parseLyricsCandidate = (raw: unknown): LyricsCandidate => {
+  if (
+    !isRecord(raw) ||
+    !isNonEmptyString(raw.id) ||
+    typeof raw.source !== "string" ||
+    !LYRICS_CANDIDATE_SOURCES.has(raw.source as LyricsCandidateSource) ||
+    !isNonEmptyString(raw.title) ||
+    typeof raw.artist !== "string" ||
+    typeof raw.format !== "string" ||
+    !LYRICS_FORMATS.has(raw.format as LyricsFormat) ||
+    typeof raw.syncLevel !== "string" ||
+    !LYRICS_SYNC_LEVELS.has(raw.syncLevel as LyricsSyncLevel) ||
+    !Array.isArray(raw.previewLines) ||
+    !raw.previewLines.every((line) => typeof line === "string")
+  ) {
+    throw new Error("Invalid lyrics candidate payload");
+  }
+  return {
+    id: raw.id,
+    source: raw.source as LyricsCandidateSource,
+    title: raw.title,
+    artist: raw.artist,
+    ...(typeof raw.album === "string" && raw.album.length > 0 ? { album: raw.album } : {}),
+    ...(isInt(raw.durationMs) && raw.durationMs > 0 ? { durationMs: raw.durationMs } : {}),
+    format: raw.format as LyricsFormat,
+    syncLevel: raw.syncLevel as LyricsSyncLevel,
+    previewLines: raw.previewLines as ReadonlyArray<string>,
+  };
+};
+
+export const parseTrackLyricsCandidatesResponse = (raw: unknown): TrackLyricsCandidatesResponse => {
+  if (
+    !isRecord(raw) ||
+    !isNonEmptyString(raw.trackId) ||
+    typeof raw.query !== "string" ||
+    !Array.isArray(raw.candidates)
+  ) {
+    throw new Error("Invalid track lyrics candidates response");
+  }
+  return {
+    trackId: raw.trackId as TrackId,
+    query: raw.query,
+    candidates: raw.candidates.map(parseLyricsCandidate),
+  };
+};
+
+export const parseApplyTrackLyricsResponse = (raw: unknown): ApplyTrackLyricsResponse => {
+  if (!isRecord(raw) || !isRecord(raw.lyrics) || !Array.isArray(raw.lyrics.lines)) {
+    throw new Error("Invalid apply track lyrics response");
+  }
+  const lyrics = raw.lyrics as unknown as LyricsDocument;
+  if (isSyncCursor(raw.cursor)) {
+    return {
+      lyrics,
+      cursor: raw.cursor as NonNullable<ApplyTrackLyricsResponse["cursor"]>,
+    };
+  }
+  return { lyrics };
 };

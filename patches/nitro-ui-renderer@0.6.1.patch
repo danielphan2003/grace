@@ -3025,17 +3025,20 @@ index 945081000bda76cb86de3c93b04c544d1a8550e6..993c57b4329789afba18533f054d3772
    }
  
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/HybridTextInput.kt b/android/src/main/java/com/margelo/nitro/renderer/HybridTextInput.kt
-index c9b2da4d758a340dc79f65dce072599e1d92e8fa..13a8a86a1eed2721b09ac126086c0be28cc05a8f 100644
+index c9b2da4d758a340dc79f65dce072599e1d92e8fa..29d782f4e39ec69bec63ae5160f7d7df2e39a173 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/HybridTextInput.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/HybridTextInput.kt
-@@ -1,6 +1,5 @@
+@@ -1,8 +1,8 @@
  package com.margelo.nitro.renderer
  
 -import android.graphics.Color
  import android.text.InputType
  import android.view.Gravity
++import android.view.View
  import android.view.inputmethod.InputMethodManager
-@@ -162,7 +161,6 @@ private constructor(
+ import com.margelo.nitro.core.Callback
+ import com.margelo.nitro.core.ErrorSource
+@@ -162,7 +162,6 @@ private constructor(
    companion object : HybridTextInputSpec.Companion {
      fun create(multiline: Boolean): HybridTextInput {
        val editor = NativeTextInputView(AndroidHost.context)
@@ -3043,11 +3046,22 @@ index c9b2da4d758a340dc79f65dce072599e1d92e8fa..13a8a86a1eed2721b09ac126086c0be2
        editor.textSize = 17f
        editor.includeFontPadding = false
        editor.minWidth = 0
+@@ -171,6 +170,10 @@ private constructor(
+         if (multiline) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+         else InputType.TYPE_CLASS_TEXT
+       editor.setSingleLine(multiline == false)
++      editor.ellipsize = null
++      editor.isVerticalScrollBarEnabled = multiline
++      editor.isScrollContainer = multiline
++      editor.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+       editor.gravity =
+         if (multiline) Gravity.TOP or Gravity.START else Gravity.CENTER_VERTICAL or Gravity.START
+       val measure = textMeasure(editor)
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt b/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
-index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..b8dd39851c6e38ef26c5f279f88123cdd6dffad7 100644
+index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..5efe096c8ad30982a7455ceb7290615433d4ffef 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
-@@ -1,6 +1,10 @@
+@@ -1,15 +1,41 @@
  package com.margelo.nitro.renderer
  
  import android.content.Context
@@ -3058,11 +3072,18 @@ index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..b8dd39851c6e38ef26c5f279f88123cd
  import android.text.Editable
  import android.text.Selection
  import android.text.SpannableStringBuilder
-@@ -10,6 +14,23 @@ import android.view.inputmethod.EditorInfo
+ import android.text.TextWatcher
++import android.view.MotionEvent
++import android.view.ViewConfiguration
++import android.view.WindowManager
+ import android.view.inputmethod.BaseInputConnection
+ import android.view.inputmethod.EditorInfo
  import android.view.inputmethod.InputConnection
  import android.widget.EditText
  import android.widget.TextView
 +import java.util.WeakHashMap
++import kotlin.math.abs
++import kotlin.math.hypot
 +
 +/** The app's colors for every TextInput. */
 +data class TextInputColors(val text: Int, val placeholder: Int, val cursor: Int, val selection: Int)
@@ -3082,15 +3103,21 @@ index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..b8dd39851c6e38ef26c5f279f88123cd
  
  internal class NativeTextInputView(context: Context) : EditText(context) {
    var decideEdit: ((String, String) -> String)? = null
-@@ -17,6 +38,7 @@ internal class NativeTextInputView(context: Context) : EditText(context) {
+@@ -17,6 +43,13 @@ internal class NativeTextInputView(context: Context) : EditText(context) {
    var applyingText = false
    private var mutationDepth = 0
    private var compositionStart: String? = null
 +  private var appliedColors: Any? = null
++  private var cursorControllersPrepared = false
++  private var touchDownX = 0f
++  private var touchDownY = 0f
++  private var touchAxis = 0 // 0 undecided, 1 horizontal, 2 vertical
++  private var draggingSelection = false
++  private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
  
    init {
      val factory =
-@@ -34,6 +56,61 @@ internal class NativeTextInputView(context: Context) : EditText(context) {
+@@ -34,6 +67,151 @@ internal class NativeTextInputView(context: Context) : EditText(context) {
          override fun afterTextChanged(s: Editable?) = changed()
        }
      )
@@ -3103,11 +3130,101 @@ index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..b8dd39851c6e38ef26c5f279f88123cd
 +    super.onAttachedToWindow()
 +    TextInputTheme.attached[this] = Unit
 +    applyThemeColors()
++    cursorControllersPrepared = canPrepareCursorControllers()
 +  }
 +
 +  override fun onDetachedFromWindow() {
++    cursorControllersPrepared = false
 +    TextInputTheme.attached.remove(this)
 +    super.onDetachedFromWindow()
++  }
++
++  // Nitro attaches views to the window before ViewState.setFrame runs measure/layout. When
++  // TextView.onAttachedToWindow runs with layout == null, Android's Editor disables the insertion
++  // and selection handle controllers and does not re-enable them on onLayout. Toggling
++  // isCursorVisible once layout and window params are ready runs prepareCursorControllers()
++  // without mutating text, focus, or selection.
++  private fun canPrepareCursorControllers(): Boolean =
++    isAttachedToWindow &&
++      layout != null &&
++      rootView?.layoutParams is WindowManager.LayoutParams
++
++  private fun ensureCursorControllersPrepared() {
++    if (cursorControllersPrepared || !canPrepareCursorControllers()) return
++    cursorControllersPrepared = true
++    val visible = isCursorVisible
++    isCursorVisible = !visible
++    isCursorVisible = visible
++  }
++
++  override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
++    super.onLayout(changed, left, top, right, bottom)
++    ensureCursorControllersPrepared()
++  }
++
++  override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
++    super.onWindowFocusChanged(hasWindowFocus)
++    if (hasWindowFocus) ensureCursorControllersPrepared()
++  }
++
++  override fun performLongClick(): Boolean {
++    if (touchAxis != 0) return false
++    ensureCursorControllersPrepared()
++    if (!isFocused && isFocusableInTouchMode) {
++      requestFocus()
++    }
++    draggingSelection = true
++    parent?.requestDisallowInterceptTouchEvent(true)
++    val handled = super.performLongClick()
++    if (!handled && !hasSelection()) {
++      draggingSelection = false
++    }
++    return handled
++  }
++
++  override fun onTouchEvent(event: MotionEvent): Boolean {
++    when (event.actionMasked) {
++      MotionEvent.ACTION_DOWN -> {
++        ensureCursorControllersPrepared()
++        touchDownX = event.rawX
++        touchDownY = event.rawY
++        touchAxis = 0
++        draggingSelection = false
++        // Hold parent scroll views and bottom sheets off until we know whether the gesture is a
++        // long-press selection, horizontal scroll, vertical multiline scroll, or page scroll.
++        parent?.requestDisallowInterceptTouchEvent(true)
++      }
++      MotionEvent.ACTION_MOVE -> {
++        if (draggingSelection) {
++          parent?.requestDisallowInterceptTouchEvent(true)
++        } else {
++          val dx = event.rawX - touchDownX
++          val dy = event.rawY - touchDownY
++          if (touchAxis == 0 && hypot(dx, dy) > touchSlop) {
++            touchAxis = if (abs(dx) >= abs(dy)) 1 else 2
++          }
++          when (touchAxis) {
++            1 -> {
++              // Keep horizontal scrolling and sideways drags inside single-line inputs safe from
++              // vertical scroll views and bottom sheets.
++              parent?.requestDisallowInterceptTouchEvent(true)
++            }
++            2 -> {
++              val canScrollVertical =
++                (dy > 0f && canScrollVertically(-1)) || (dy < 0f && canScrollVertically(1))
++              parent?.requestDisallowInterceptTouchEvent(canScrollVertical)
++            }
++          }
++        }
++      }
++      MotionEvent.ACTION_UP,
++      MotionEvent.ACTION_CANCEL -> {
++        draggingSelection = false
++        touchAxis = 0
++        parent?.requestDisallowInterceptTouchEvent(false)
++      }
++    }
++    return super.onTouchEvent(event)
 +  }
 +
 +  internal fun applyThemeColors() {
@@ -3153,7 +3270,7 @@ index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..b8dd39851c6e38ef26c5f279f88123cd
  
    val markedRange: TextRange?
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt b/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt
-index 214e7bce6bed721b4a8ea92f85d500ff7b752325..cab0e9db391ba2bfba4cbc4e6132cb3a22609b25 100644
+index 214e7bce6bed721b4a8ea92f85d500ff7b752325..1347e07387e25db05da2c370004862662fb362b0 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/NitroScrollView.kt
 @@ -6,14 +6,14 @@ import android.view.MotionEvent
@@ -3181,6 +3298,19 @@ index 214e7bce6bed721b4a8ea92f85d500ff7b752325..cab0e9db391ba2bfba4cbc4e6132cb3a
      horizontal.clipChildren = false
      horizontal.clipToPadding = false
      // This view draws the horizontal indicator, so it stays at the bottom of the viewport instead of the content.
+@@ -57,9 +58,10 @@ class NitroScrollView(context: Context) : ScrollView(context), GestureHost {
+         downX = event.x
+         downY = event.y
+       }
+-      // ScrollView takes any drag past the touch slop vertically. Leave mostly sideways drags to the content scroller.
++      // NestedScrollView intercepts any drag past the vertical touch slop regardless of horizontal
++      // motion. Leave mostly sideways drags to children (horizontal scrollers, single-line inputs).
+       MotionEvent.ACTION_MOVE ->
+-        if (horizontal.scrolls && abs(event.x - downX) > abs(event.y - downY)) return false
++        if (abs(event.x - downX) > abs(event.y - downY)) return false
+     }
+     return super.onInterceptTouchEvent(event)
+   }
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/NitroViewGroup.kt b/android/src/main/java/com/margelo/nitro/renderer/NitroViewGroup.kt
 index 1fdd6db1f29c8de284a8b6a234690ba7922e2989..63141b2e9c039e45c2d4406aa65458eb96c9c33d 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/NitroViewGroup.kt
@@ -3335,10 +3465,10 @@ index 0000000000000000000000000000000000000000..ad61b5c9cfe21a3d169d6e45f5a5df5c
 +  }
 +}
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/TextMeasurement.kt b/android/src/main/java/com/margelo/nitro/renderer/TextMeasurement.kt
-index 9c19fa457adbb6ff2e27626e3dcfc452bde84bb6..eb36ea5a4e8f1a9e860a1c57d4c539ee25ca3dcb 100644
+index 9c19fa457adbb6ff2e27626e3dcfc452bde84bb6..fe4bd713c5f9770dd380bee65fb5d8c9de2b6252 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/TextMeasurement.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/TextMeasurement.kt
-@@ -2,30 +2,194 @@ package com.margelo.nitro.renderer
+@@ -2,32 +2,196 @@ package com.margelo.nitro.renderer
  
  import android.view.View
  import android.widget.TextView
@@ -3513,39 +3643,43 @@ index 9c19fa457adbb6ff2e27626e3dcfc452bde84bb6..eb36ea5a4e8f1a9e860a1c57d4c539ee
 +  LayoutNode.Measure { width, widthMode, height, heightMode ->
 +    if (cache != null) {
 +      cache.measure(label, width, widthMode, height, heightMode)
++    } else if (
++      widthMode == LayoutNode.MEASURE_EXACTLY &&
++        heightMode == LayoutNode.MEASURE_EXACTLY
++    ) {
++      LayoutNode.measuredSize(width, height)
 +    } else {
 +      val density = label.resources.displayMetrics.density
-+      val widthSpec = measureSpec(width, widthMode, density)
-+      val heightSpec = measureSpec(height, heightMode, density)
-+      val left = label.paddingLeft
-+      val top = label.paddingTop
-+      val right = label.paddingRight
-+      val bottom = label.paddingBottom
-+      val hadPadding = (left or top or right or bottom) != 0
-+      if (hadPadding) label.setPadding(0, 0, 0, 0)
++      val padH = label.paddingLeft + label.paddingRight
++      val padV = label.paddingTop + label.paddingBottom
++      val widthSpec = measureSpec(width, widthMode, density, padH)
++      val heightSpec = measureSpec(height, heightMode, density, padV)
 +      label.forceLayout()
 +      label.measure(widthSpec, heightSpec)
-+      val rawMeasuredWidth = label.measuredWidth
++      val rawMeasuredWidth = (label.measuredWidth - padH).coerceAtLeast(0)
 +      val paddedWidthPx =
 +        if (widthMode != LayoutNode.MEASURE_EXACTLY && rawMeasuredWidth > 0) rawMeasuredWidth + 1
 +        else rawMeasuredWidth
 +      var measuredWidth = paddedWidthPx / density
 +      if (widthMode == LayoutNode.MEASURE_AT_MOST && measuredWidth > width) measuredWidth = width
-+      val measuredHeight = label.measuredHeight / density
-+      if (hadPadding) label.setPadding(left, top, right, bottom)
++      val measuredHeight = (label.measuredHeight - padV).coerceAtLeast(0) / density
 +      LayoutNode.measuredSize(measuredWidth, measuredHeight)
 +    }
    }
  
- private fun measureSpec(value: Float, mode: Int, density: Float): Int {
+-private fun measureSpec(value: Float, mode: Int, density: Float): Int {
++private fun measureSpec(value: Float, mode: Int, density: Float, extraPaddingPx: Int = 0): Int {
    val pixels: Int
    if (mode == LayoutNode.MEASURE_UNDEFINED) pixels = 0
    else {
 -    val rounded = kotlin.math.ceil(value * density)
 +    val rounded = ceil(value * density)
      val integer = rounded.toInt()
-     pixels = integer.coerceAtLeast(0)
+-    pixels = integer.coerceAtLeast(0)
++    pixels = (integer.coerceAtLeast(0) + extraPaddingPx).coerceAtLeast(0)
    }
+   val androidMode =
+     when (mode) {
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/ViewState.kt b/android/src/main/java/com/margelo/nitro/renderer/ViewState.kt
 index dc7cb0589e6839b4f343074cdb282bd672c90cf4..f180968ff92c85075bcfdb0646ae9e71f7ad52ad 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/ViewState.kt

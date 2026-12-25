@@ -473,6 +473,8 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
       sheetDialog.behavior.apply {
         isGestureInsetBottomIgnored = true
         setShouldRemoveExpandedCorners(true)
+        hideFriction = 0.45f
+        significantVelocityThreshold = 260
         skipCollapsed = singleDetent
         this.peekHeight = peekHeight
         state = if (singleDetent) {
@@ -519,6 +521,8 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     sheetDialog.behavior.apply {
       isGestureInsetBottomIgnored = true
       setShouldRemoveExpandedCorners(false)
+      hideFriction = 0.45f
+      significantVelocityThreshold = 260
       skipCollapsed = singleDetent
       this.peekHeight = peekHeight
       state = if (singleDetent) {

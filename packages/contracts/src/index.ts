@@ -282,6 +282,71 @@ export interface ApplyTrackMetadataResponse extends Schema.Schema.Type<
   typeof ApplyTrackMetadataResponse
 > {}
 
+export const LyricsCandidateSource = Schema.Literals([
+  "amll",
+  "lrclib",
+  "netease",
+  "qq",
+  "unison",
+  "betterlyrics",
+]);
+export type LyricsCandidateSource = typeof LyricsCandidateSource.Type;
+
+export const LyricsSyncLevel = Schema.Literals(["word", "line", "plain"]);
+export type LyricsSyncLevel = typeof LyricsSyncLevel.Type;
+
+export const LyricsCandidate = Schema.Struct({
+  id: Schema.NonEmptyString,
+  source: LyricsCandidateSource,
+  title: Schema.NonEmptyString,
+  artist: Schema.String,
+  album: Schema.optionalKey(Schema.String),
+  durationMs: Schema.optionalKey(Schema.Int),
+  format: LyricsFormat,
+  syncLevel: LyricsSyncLevel,
+  previewLines: Schema.Array(Schema.String),
+});
+export interface LyricsCandidate extends Schema.Schema.Type<typeof LyricsCandidate> {}
+
+export const TrackLyricsCandidatesRequest = Schema.Struct({
+  query: Schema.optionalKey(Schema.String),
+  title: Schema.optionalKey(Schema.String),
+  artist: Schema.optionalKey(Schema.String),
+  album: Schema.optionalKey(Schema.String),
+  durationMs: Schema.optionalKey(Schema.Int),
+});
+export interface TrackLyricsCandidatesRequest extends Schema.Schema.Type<
+  typeof TrackLyricsCandidatesRequest
+> {}
+
+export const TrackLyricsCandidatesResponse = Schema.Struct({
+  trackId: TrackId,
+  query: Schema.String,
+  candidates: Schema.Array(LyricsCandidate),
+});
+export interface TrackLyricsCandidatesResponse extends Schema.Schema.Type<
+  typeof TrackLyricsCandidatesResponse
+> {}
+
+export const ApplyTrackLyricsRequest = Schema.Struct({
+  candidateId: Schema.optionalKey(Schema.NonEmptyString),
+  content: Schema.optionalKey(Schema.NonEmptyString),
+  format: Schema.optionalKey(LyricsFormat),
+  title: Schema.optionalKey(Schema.String),
+  artist: Schema.optionalKey(Schema.String),
+});
+export interface ApplyTrackLyricsRequest extends Schema.Schema.Type<
+  typeof ApplyTrackLyricsRequest
+> {}
+
+export const ApplyTrackLyricsResponse = Schema.Struct({
+  lyrics: LyricsDocument,
+  cursor: Schema.optionalKey(SyncCursor),
+});
+export interface ApplyTrackLyricsResponse extends Schema.Schema.Type<
+  typeof ApplyTrackLyricsResponse
+> {}
+
 export const UserRole = Schema.Literals(["admin", "member"]);
 export type UserRole = typeof UserRole.Type;
 
@@ -1011,6 +1076,14 @@ export const decodeApplyTrackMetadataRequest =
 export const decodeApplyTrackMetadataResponse = Schema.decodeUnknownEffect(
   ApplyTrackMetadataResponse,
 );
+export const decodeTrackLyricsCandidatesRequest = Schema.decodeUnknownEffect(
+  TrackLyricsCandidatesRequest,
+);
+export const decodeTrackLyricsCandidatesResponse = Schema.decodeUnknownEffect(
+  TrackLyricsCandidatesResponse,
+);
+export const decodeApplyTrackLyricsRequest = Schema.decodeUnknownEffect(ApplyTrackLyricsRequest);
+export const decodeApplyTrackLyricsResponse = Schema.decodeUnknownEffect(ApplyTrackLyricsResponse);
 export const decodePlaybackQueueState = Schema.decodeUnknownEffect(PlaybackQueueState);
 export const decodePlaybackQueueStatePatch = Schema.decodeUnknownEffect(PlaybackQueueStatePatch);
 export const decodeUpdatePlaybackQueueInput = Schema.decodeUnknownEffect(UpdatePlaybackQueueInput);

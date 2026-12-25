@@ -18,6 +18,7 @@ import { OfflinePolicySheet } from "./features/settings/OfflinePolicySheet.tsx";
 import { PairDeviceSheet } from "./features/settings/PairDeviceSheet.tsx";
 import { PlaybackSheet } from "./features/settings/PlaybackSheet.tsx";
 import { ProvidersScreen } from "./features/settings/ProvidersScreen.tsx";
+import { LyricsSearchSheet } from "./features/settings/LyricsSearchSheet.tsx";
 import { RefetchMetadataSheet } from "./features/settings/RefetchMetadataSheet.tsx";
 import { SaveMemorySheet } from "./features/settings/SaveMemorySheet.tsx";
 import { SettingsScreen } from "./features/settings/SettingsScreen.tsx";
@@ -73,6 +74,7 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
   const memoryDetent = sheetDetentFor(470, windowSize.height, 0.84);
   const audioSourceDetent = sheetDetentFor(560, windowSize.height, 0.86);
   const refetchMetadataDetent = sheetDetentFor(640, windowSize.height, 0.9);
+  const lyricsSearchDetent = sheetDetentFor(620, windowSize.height, 0.88);
 
   return (
     <GraceGlassScope
@@ -230,7 +232,7 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
               name="PlaybackSettings"
               options={{
                 presentation: "formSheet",
-                sheetDetents: [playbackDetent, 1],
+                sheetDetents: [playbackDetent],
                 headerShown: false,
                 title: "Playback & Now Playing",
               }}
@@ -256,7 +258,7 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
               name="AudioSource"
               options={{
                 presentation: "formSheet",
-                sheetDetents: [audioSourceDetent, 1],
+                sheetDetents: [audioSourceDetent],
                 headerShown: false,
                 title: "Audio source",
               }}
@@ -270,13 +272,27 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
               name="RefetchMetadata"
               options={{
                 presentation: "formSheet",
-                sheetDetents: [refetchMetadataDetent, 1],
+                sheetDetents: [refetchMetadataDetent],
                 headerShown: false,
                 title: "Refetch song info",
               }}
             >
               {({ navigation, route }) => (
                 <RefetchMetadataSheet navigation={navigation} trackId={route.params.trackId} />
+              )}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="LyricsSearch"
+              options={{
+                presentation: "formSheet",
+                sheetDetents: [lyricsSearchDetent],
+                headerShown: false,
+                title: "Search lyrics",
+              }}
+            >
+              {({ navigation, route }) => (
+                <LyricsSearchSheet navigation={navigation} trackId={route.params.trackId} />
               )}
             </RootStack.Screen>
           </RootStack.Navigator>
@@ -303,6 +319,9 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
         }}
         onOpenRefetchMetadata={(trackId) => {
           navigateTo("RefetchMetadata", { trackId });
+        }}
+        onOpenLyricsSearch={(trackId) => {
+          navigateTo("LyricsSearch", { trackId });
         }}
       />
     </GraceGlassScope>

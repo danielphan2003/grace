@@ -153,6 +153,7 @@ interface ExpandablePlayerProps {
   readonly onOpenSaveMemory: (trackId: string) => void;
   readonly onOpenAudioSource: (trackId: string) => void;
   readonly onOpenRefetchMetadata: (trackId: string) => void;
+  readonly onOpenLyricsSearch: (trackId: string) => void;
 }
 
 interface PlayerGeometry {
@@ -3196,6 +3197,11 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                           track={track}
                           bottomPadding={lyricSettingsOpen ? 16 : navFloatingClearance}
                           compact={lyricSettingsOpen}
+                          onSearchLyrics={
+                            !isLocalTrack && state.connected
+                              ? () => props.onOpenLyricsSearch(track.id)
+                              : undefined
+                          }
                         />
                       </View>
                       <View

@@ -1,12 +1,27 @@
 // @effect-diagnostics globalTimers:off globalFetch:off globalDate:off nodeBuiltinImport:off -- Pure TypeScript multi-source word- and line-synced lyrics fetcher for grace-acquisition.
 import * as NodeCrypto from "node:crypto";
 import * as NodeZlib from "node:zlib";
+import { charToPinyin } from "../scanner/Romanizer.ts";
 
 export interface LyricsLookupResult {
   readonly level: "word" | "line" | "plain" | "none";
   readonly extension: ".ttml" | ".elrc" | ".lrc" | ".txt" | null;
   readonly content: string | null;
   readonly source: string | null;
+}
+
+export interface LyricsSearchCandidate {
+  readonly id: string;
+  readonly source: "amll" | "lrclib" | "netease" | "qq" | "unison" | "betterlyrics";
+  readonly title: string;
+  readonly artist: string;
+  readonly album?: string;
+  readonly durationMs?: number;
+  readonly format: "ttml" | "elrc" | "lrc" | "plain";
+  readonly extension: ".ttml" | ".elrc" | ".lrc" | ".txt";
+  readonly syncLevel: "word" | "line" | "plain";
+  readonly previewLines: ReadonlyArray<string>;
+  readonly content: string;
 }
 
 interface ParsedCue {
@@ -75,52 +90,6 @@ const VOICE_TAG_RE = /^[(（]\s*(?:男|女|合|合唱|男女|男女合)\s*[)）]
 const SECTION_RE =
   /^\[(?:intro|verse|pre-?chorus|chorus|post-?chorus|bridge|outro|hook|refrain|interlude|break|instrumental)\b[^\]]*\]$/iu;
 const CUES_RE = /\[\d+:\d+(?:[.:]\d+)?\]|<\d+:\d+(?:[.:]\d+)?>/gu;
-
-// Zero-dependency Mandarin pinyin lookup via ICU zh-CN-u-co-pinyin collation.
-// Each pair is "<first-boundary-hanzi><pinyin>" sorted in ICU pinyin order.
-const PINYIN_COLLATOR = new Intl.Collator("zh-CN-u-co-pinyin", { sensitivity: "base" });
-const PINYIN_ANCHORS: ReadonlyArray<readonly [string, string]> = (
-  "阿a,哎ai,安an,肮ang,凹ao,丷ba,挀bai,扳ban,邦bang,勹bao,卑bei,奔ben,伻beng,屄bi,边bian,灬biao,憋bie,汃bin,冫bing,癶bo,峬bu," +
-  "嚓ca,偲cai,参can,仓cang,撡cao,冊ce,嵾cen,曽ceng,叉cha,芆chai,辿chan,伥chang,抄chao,车che,抻chen,阷cheng,吃chi,充chong,抽chou,出chu,歘chua,揣chuai,巛chuan,刅chuang,吹chui,旾chun,逴chuo,呲ci,匆cong,凑cou,粗cu,汆cuan,崔cui,邨cun,搓cuo," +
-  "咑da,呆dai,丹dan,当dang,刀dao,嘚de,扥den,灯deng,氐di,敁dian,刁diao,爹die,丁ding,丟diu,东dong,吺dou,厾du,耑duan,垖dui,吨dun,多duo," +
-  "妸e,诶ei,奀en,鞥eng,儿er,发fa,帆fan,匚fang,飞fei,分fen,丰feng,覅fiao,仏fo,紑fou,夫fu," +
-  "旮ga,侅gai,甘gan,冈gang,皋gao,戈ge,给gei,根gen,刯geng,工gong,勾gou,估gu,瓜gua,乖guai,关guan,欟guang,归gui,丨gun,呙guo," +
-  "哈ha,咍hai,佄han,夯hang,茠hao,诃he,黒hei,拫hen,亨heng,叿hong,齁hou,乎hu,花hua,怀huai,欢huan,巟huang,灰hui,昏hun,吙huo," +
-  "丌ji,加jia,戋jian,江jiang,艽jiao,阶jie,巾jin,坕jing,冂jiong,丩jiu,凥ju,姢juan,噘jue,军jun," +
-  "咔ka,开kai,刊kan,忼kang,尻kao,匼ke,肎ken,劥keng,空kong,抠kou,扝ku,夸kua,蒯kuai,宽kuan,匡kuang,亏kui,坤kun,扩kuo," +
-  "垃la,来lai,兰lan,啷lang,捞lao,仂le,勒lei,崚leng,哩li,俩lia,奁lian,良liang,撩liao,毟lie,拎lin,伶ling,溜liu,龙long,瞜lou,噜lu,驴lv,娈luan,掠lve,抡lun,啰luo,囖lo," +
-  "呣m,妈ma,埋mai,嫚man,牤mang,猫mao,嚒me,呅mei,椚men,掹meng,咪mi,宀mian,喵miao,乜mie,民min,名ming,谬miu,摸mo,哞mou,毪mu," +
-  "拏na,腉nai,囡nan,囔nang,孬nao,疒ne,娞nei,恁nen,能neng,嗯n,妮ni,拈nian,娘niang,鸟niao,捏nie,囜nin,宁ning,妞niu,农nong,羺nou,奴nu,女nv,奻nuan,疟nve,黁nun,郍nuo," +
-  "喔o,讴ou,妑pa,拍pai,眅pan,乓pang,抛pao,呸pei,喷pen,匉peng,丕pi,囨pian,剽piao,氕pie,姘pin,乒ping,钋po,剖pou,仆pu," +
-  "七qi,掐qia,千qian,呛qiang,悄qiao,苆qie,亲qin,靑qing,卭qiong,丘qiu,区qu,奍quan,缺que,夋qun," +
-  "呥ran,穣rang,娆rao,惹re,人ren,扔reng,日ri,戎rong,厹rou,嶿ru,挼rua,堧ruan,婑rui,瞤run,捼ruo," +
-  "仨sa,毢sai,三san,桒sang,掻sao,閪se,森sen,僧seng,杀sha,筛shai,山shan,伤shang,弰shao,奢she,申shen,升sheng,尸shi,収shou,书shu,刷shua,衰shuai,闩shuan,双shuang,脽shui,吮shun,说shuo,厶si,忪song,凁sou,苏su,狻suan,夊sui,孙sun,唆suo," +
-  "他ta,囼tai,坍tan,汤tang,夲tao,忑te,熥teng,剔ti,天tian,旫tiao,帖tie,厅ting,囲tong,偷tou,凸tu,湍tuan,推tui,吞tun,乇tuo," +
-  "屲wa,歪wai,弯wan,尣wang,危wei,昷wen,翁weng,挝wo,乌wu," +
-  "夕xi,虲xia,仙xian,乡xiang,灱xiao,些xie,忄xin,噷hm,星xing,凶xiong,休xiu,吁xu,吅xuan,削xue,坃xun," +
-  "丫ya,恹yan,央yang,幺yao,倻ye,一yi,囙yin,应ying,哟yo,佣yong,蒏you,込yu,囦yuan,曰yue,晕yun," +
-  "帀za,災zai,兂zan,匨zang,傮zao,则ze,贼zei,怎zen,増zeng,扎zha,夈zhai,枬zhan,张zhang,佋zhao,蜇zhe,贞zhen,凧zheng,之zhi,中zhong,州zhou,朱zhu,抓zhua,跩zhuai,专zhuan,妆zhuang,隹zhui,宒zhun,拙zhuo,乲zi,宗zong,邹zou,租zu,钻zuan,厜zui,尊zun,昨zuo"
-)
-  .split(",")
-  .map((entry) => [entry.slice(0, 1), entry.slice(1)] as const);
-
-const charToPinyin = (ch: string): string => {
-  if (!HAN_RE.test(ch)) return "";
-  let lo = 0;
-  let hi = PINYIN_ANCHORS.length - 1;
-  let ans = "";
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const anchor = PINYIN_ANCHORS[mid]!;
-    if (PINYIN_COLLATOR.compare(anchor[0], ch) <= 0) {
-      ans = anchor[1];
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return ans;
-};
 
 export const pinyinVariants = (text: string): ReadonlySet<string> => {
   if (!text || !HAN_RE.test(text)) return new Set();
@@ -330,13 +299,14 @@ const parseSimpleLrc = (text: string): Array<ParsedLine> => {
 };
 
 const realLines = (text: string | null | undefined): Array<string> =>
-  (text ?? "")
-    .split(/\r?\n/u)
-    .filter(
-      (line) =>
-        line.replace(TIMESTAMP_LINE_RE, "").trim().length > 0 &&
-        !/^\s*(?:\[[^\]]*\])?\s*(?:作词|作曲|编曲|制作|词|曲)\s*[:：]/u.test(line),
+  (text ?? "").split(/\r?\n/u).filter((line) => {
+    const stripped = line.replace(TIMESTAMP_LINE_RE, "").trim();
+    return (
+      stripped.length > 0 &&
+      !stripped.startsWith("{") &&
+      !/^\s*(?:\[[^\]]*\])?\s*(?:作词|作曲|编曲|制作|词|曲)\s*[:：]/u.test(line)
     );
+  });
 
 const extractTtmlLines = (xml: string): Array<ParsedLine> => {
   const out: Array<ParsedLine> = [];
@@ -1790,4 +1760,327 @@ export const lookupBestLyrics = async (
     return lookupBestLyricsOnce(artist, bare, album, seconds, isrc);
   }
   return first;
+};
+
+const previewLinesFromContent = (
+  content: string,
+  format: "ttml" | "elrc" | "lrc" | "plain",
+): Array<string> => {
+  if (format === "ttml") {
+    const out: Array<string> = [];
+    for (const m of content.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/giu)) {
+      const text = decodeXmlEntities((m[1] ?? "").replace(/<[^>]+>/gu, " "))
+        .replace(/\s+/gu, " ")
+        .trim();
+      if (
+        text.length === 0 ||
+        CREDIT_RE.test(text) ||
+        NOTICE_RE.test(text) ||
+        SECTION_RE.test(text)
+      ) {
+        continue;
+      }
+      out.push(text);
+      if (out.length >= 3) break;
+    }
+    return out;
+  }
+  const out: Array<string> = [];
+  for (const raw of content.split(/\r?\n/u)) {
+    const line = raw.replace(CUES_RE, "").trim();
+    if (line.length === 0 || line.startsWith("[") || line.startsWith("{")) continue;
+    if (
+      CREDIT_RE.test(line) ||
+      NOTICE_RE.test(line) ||
+      SECTION_RE.test(line) ||
+      VOICE_TAG_RE.test(line)
+    ) {
+      continue;
+    }
+    out.push(line);
+    if (out.length >= 3) break;
+  }
+  return out;
+};
+
+const makeCandidateId = (source: string, key: string, format: string): string =>
+  NodeCrypto.createHash("sha256").update(`${source}:${key}:${format}`).digest("hex").slice(0, 16);
+
+const searchLrclibCandidates = async (query: string): Promise<Array<LyricsSearchCandidate>> => {
+  const url = `https://lrclib.net/api/search?${new URLSearchParams({ q: query }).toString()}`;
+  const hits =
+    (await fetchJson<
+      ReadonlyArray<{
+        readonly id?: number;
+        readonly trackName?: string;
+        readonly artistName?: string;
+        readonly albumName?: string;
+        readonly duration?: number;
+        readonly instrumental?: boolean;
+        readonly syncedLyrics?: string | null;
+        readonly plainLyrics?: string | null;
+      }>
+    >(url)) ?? [];
+  const results: Array<LyricsSearchCandidate> = [];
+  for (const hit of hits) {
+    if (hit.instrumental) continue;
+    const title = (hit.trackName ?? "").trim();
+    const artist = (hit.artistName ?? "").trim();
+    if (title.length === 0) continue;
+    const synced = hit.syncedLyrics ? unwatermark(hit.syncedLyrics).trim() : "";
+    const plain = hit.plainLyrics ? unwatermark(hit.plainLyrics).trim() : "";
+    const hasSynced = synced.length > 0 && realLines(synced).length >= 3;
+    const hasPlain = plain.length > 0 && realLines(plain).length >= 3;
+    if (!hasSynced && !hasPlain) continue;
+    const format = hasSynced ? "lrc" : "plain";
+    const extension = hasSynced ? ".lrc" : ".txt";
+    const syncLevel = hasSynced ? "line" : "plain";
+    const content = hasSynced ? `${synced}\n` : `${plain}\n`;
+    const previewLines = previewLinesFromContent(content, format);
+    if (previewLines.length === 0) continue;
+    const durationMs =
+      typeof hit.duration === "number" && Number.isFinite(hit.duration) && hit.duration > 0
+        ? Math.round(hit.duration * 1000)
+        : undefined;
+    const album = (hit.albumName ?? "").trim();
+    results.push({
+      id: makeCandidateId(
+        "lrclib",
+        String(hit.id ?? `${artist}:${title}:${durationMs ?? 0}`),
+        format,
+      ),
+      source: "lrclib",
+      title,
+      artist,
+      ...(album.length > 0 ? { album } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      format,
+      extension,
+      syncLevel,
+      previewLines,
+      content,
+    });
+    if (results.length >= 8) break;
+  }
+  return results;
+};
+
+const buildSearchCandidate = (
+  base: Omit<LyricsSearchCandidate, "album" | "durationMs">,
+  album: string,
+  durationMs: number | undefined,
+): LyricsSearchCandidate => ({
+  ...base,
+  ...(album.length > 0 ? { album } : {}),
+  ...(durationMs !== undefined ? { durationMs } : {}),
+});
+
+const searchNeteaseCandidates = async (query: string): Promise<Array<LyricsSearchCandidate>> => {
+  const body = new URLSearchParams({ s: query, type: "1", limit: "6" }).toString();
+  const payload = await fetchJson<{
+    readonly result?: {
+      readonly songs?: ReadonlyArray<{
+        readonly id?: number;
+        readonly name?: string;
+        readonly duration?: number;
+        readonly album?: { readonly name?: string };
+        readonly artists?: ReadonlyArray<{ readonly name?: string }>;
+      }>;
+    };
+  }>("https://music.163.com/api/search/get", {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      referer: "https://music.163.com/",
+    },
+    body,
+  });
+  const songs = (payload?.result?.songs ?? []).slice(0, 4);
+  const fetched = await Promise.all(
+    songs.map(async (song): Promise<LyricsSearchCandidate | null> => {
+      if (typeof song.id !== "number") return null;
+      const title = (song.name ?? "").trim();
+      if (title.length === 0) return null;
+      if (/(?:伴奏|纯音乐|純音樂|\binstrumental\b|[(（[]\s*inst\.?\s*[)）\]])/iu.test(title)) {
+        return null;
+      }
+      const artist = (song.artists ?? [])
+        .map((a) => (a.name ?? "").trim())
+        .filter((name) => name.length > 0)
+        .join(", ");
+      const album = (song.album?.name ?? "").trim();
+      const durationMs =
+        typeof song.duration === "number" && Number.isFinite(song.duration) && song.duration > 0
+          ? Math.round(song.duration)
+          : undefined;
+
+      const [amllRes, netease] = await Promise.all([
+        safeRun(async () => {
+          const res = await fetchBuffer(`${AMLL_URL}${song.id}.ttml`);
+          if (res.status !== 200) return null;
+          const xml = res.data.toString("utf8");
+          return ttmlHasWordTiming(xml) ? unwatermark(normalizeTtmlClockTimes(xml)) : null;
+        }),
+        safeRun(() =>
+          fetchJson<NeteasePayload>(
+            `https://music.163.com/api/song/lyric/v1?id=${song.id}&lv=1&yv=1&tv=-1&rv=-1`,
+            { headers: { referer: "https://music.163.com/" } },
+          ),
+        ),
+      ]);
+
+      if (amllRes) {
+        const previewLines = previewLinesFromContent(amllRes, "ttml");
+        if (previewLines.length > 0) {
+          return buildSearchCandidate(
+            {
+              id: makeCandidateId("amll", String(song.id), "ttml"),
+              source: "amll",
+              title,
+              artist,
+              format: "ttml",
+              extension: ".ttml",
+              syncLevel: "word",
+              previewLines,
+              content: amllRes,
+            },
+            album,
+            durationMs,
+          );
+        }
+      }
+
+      if (!netease || netease.pureMusic) return null;
+      const yrcElrc = yrcToElrc(netease.yrc?.lyric ?? "");
+      if (yrcElrc) {
+        const cleaned = unwatermark(yrcElrc);
+        const previewLines = previewLinesFromContent(cleaned, "elrc");
+        if (previewLines.length > 0) {
+          return buildSearchCandidate(
+            {
+              id: makeCandidateId("netease", String(song.id), "elrc"),
+              source: "netease",
+              title,
+              artist,
+              format: "elrc",
+              extension: ".elrc",
+              syncLevel: "word",
+              previewLines,
+              content: cleaned,
+            },
+            album,
+            durationMs,
+          );
+        }
+      }
+
+      const lrcRaw = netease.lrc?.lyric ?? "";
+      const lines = realLines(lrcRaw);
+      if (lines.length < 3) return null;
+      const isSynced = TIMESTAMP_LINE_RE.test(lrcRaw);
+      const content = isSynced
+        ? unwatermark(`${lines.join("\n")}\n`)
+        : unwatermark(
+            `${lines.map((line) => line.replace(TIMESTAMP_LINE_RE, "").trim()).join("\n")}\n`,
+          );
+      const format = isSynced ? "lrc" : "plain";
+      const extension = isSynced ? ".lrc" : ".txt";
+      const syncLevel = isSynced ? "line" : "plain";
+      const previewLines = previewLinesFromContent(content, format);
+      if (previewLines.length === 0) return null;
+      return buildSearchCandidate(
+        {
+          id: makeCandidateId("netease", String(song.id), format),
+          source: "netease",
+          title,
+          artist,
+          format,
+          extension,
+          syncLevel,
+          previewLines,
+          content,
+        },
+        album,
+        durationMs,
+      );
+    }),
+  );
+  return fetched.filter((item): item is LyricsSearchCandidate => item !== null);
+};
+
+export const searchLyricsCandidates = async (input: {
+  readonly query?: string;
+  readonly title?: string;
+  readonly artist?: string;
+  readonly durationMs?: number;
+}): Promise<{
+  readonly query: string;
+  readonly candidates: ReadonlyArray<LyricsSearchCandidate>;
+}> => {
+  const rawQuery = (input.query ?? "").trim();
+  const cleanedTitle = input.title ? stripCjkSubtitle(cleanTitle(input.title)) : "";
+  const artist = (input.artist ?? "").trim();
+  const primaryQuery =
+    rawQuery.length > 0
+      ? rawQuery
+      : [artist, cleanedTitle]
+          .filter((part) => part.length > 0)
+          .join(" ")
+          .trim();
+
+  if (primaryQuery.length === 0) {
+    return { query: "", candidates: [] };
+  }
+
+  const runSearch = async (q: string): Promise<Array<LyricsSearchCandidate>> => {
+    const [lrclib, netease] = await Promise.all([
+      safeRun(() => searchLrclibCandidates(q)),
+      safeRun(() => searchNeteaseCandidates(q)),
+    ]);
+    return [...(netease ?? []), ...(lrclib ?? [])];
+  };
+
+  let combined = await runSearch(primaryQuery);
+  let effectiveQuery = primaryQuery;
+
+  // When searching automatically with "artist title" misses providers (for example,
+  // a romanized Chinese artist like "Weiyi Wang" vs native "王唯旖"), also query
+  // with the cleaned title alone so users immediately see real matches.
+  if (rawQuery.length === 0 && cleanedTitle.length > 0 && cleanedTitle !== primaryQuery) {
+    if (combined.length === 0) {
+      combined = await runSearch(cleanedTitle);
+      if (combined.length > 0) effectiveQuery = cleanedTitle;
+    } else if (!combined.some((item) => item.source === "lrclib")) {
+      const titleLrclib = (await safeRun(() => searchLrclibCandidates(cleanedTitle))) ?? [];
+      if (titleLrclib.length > 0) {
+        combined = [...combined, ...titleLrclib];
+      }
+    }
+  }
+
+  const deduped = new Map<string, LyricsSearchCandidate>();
+  for (const item of combined) {
+    const key = `${item.source}:${norm(item.artist)}:${norm(item.title)}:${item.syncLevel}:${Math.round((item.durationMs ?? 0) / 3000)}`;
+    if (!deduped.has(key)) deduped.set(key, item);
+  }
+
+  const syncRank = (level: "word" | "line" | "plain"): number =>
+    level === "word" ? 0 : level === "line" ? 1 : 2;
+  const targetDurationMs =
+    typeof input.durationMs === "number" && input.durationMs > 0 ? input.durationMs : 0;
+
+  const sorted = [...deduped.values()].sort((a, b) => {
+    const syncDiff = syncRank(a.syncLevel) - syncRank(b.syncLevel);
+    if (syncDiff !== 0) return syncDiff;
+    if (targetDurationMs > 0) {
+      const diffA =
+        a.durationMs !== undefined ? Math.abs(a.durationMs - targetDurationMs) : 600_000;
+      const diffB =
+        b.durationMs !== undefined ? Math.abs(b.durationMs - targetDurationMs) : 600_000;
+      if (Math.abs(diffA - diffB) > 2_000) return diffA - diffB;
+    }
+    return a.title.localeCompare(b.title);
+  });
+
+  return { query: effectiveQuery, candidates: sorted.slice(0, 12) };
 };

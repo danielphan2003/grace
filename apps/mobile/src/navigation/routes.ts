@@ -25,6 +25,7 @@ export type RootStackParamList = {
   SaveMemory: { readonly trackId: string };
   AudioSource: { readonly trackId: string };
   RefetchMetadata: { readonly trackId: string };
+  LyricsSearch: { readonly trackId: string };
 };
 
 export type RootNavigationProp = StackNavigationProp<RootStackParamList>;

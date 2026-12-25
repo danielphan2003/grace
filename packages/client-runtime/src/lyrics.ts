@@ -84,3 +84,47 @@ export const findActiveLyricPosition = (
   const { index, partIndex, progress } = findActiveWord(line, positionMs);
   return { lineIndex, wordIndex: index, partIndex, wordProgress: progress };
 };
+
+const INSTRUMENTAL_PATTERNS: ReadonlyArray<RegExp> = [
+  /\binstrumental\b/iu,
+  /(?:^|[\s([{\-–/（【])inst\.?(?:$|[\s)\]}\-–/）】])/iu,
+  /\boff[\s-]*vocal\b/iu,
+  /\b(?:karaoke|minus\s+one|backing\s+track)\b/iu,
+  /[([（【]\s*mr\s*[)\]）】]/iu,
+  /オフボーカル|オフボ|カラオケ|伴奏|纯音乐|純音樂|无人声|無人聲/u,
+];
+
+export const isLikelyInstrumentalTrack = (track: {
+  readonly title: string;
+  readonly album?: string;
+}): boolean => {
+  const title = track.title.trim();
+  if (title.length > 0 && INSTRUMENTAL_PATTERNS.some((pattern) => pattern.test(title))) {
+    return true;
+  }
+  return false;
+};
+
+const CJK_SCRIPT_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/u;
+
+export const buildInitialLyricsQuery = (track: {
+  readonly title: string;
+  readonly artist: string;
+}): string => {
+  let title = track.title
+    .replace(
+      /\s*[([](?:feat|ft|with|prod|official|explicit|clean|lyric|audio|video|mv|m\/v)[^)\]]*[)\]]/giu,
+      "",
+    )
+    .trim();
+  if (CJK_SCRIPT_RE.test(title)) {
+    const bare = title.replace(/\s*[(（[]([^)）\]]+)[)）\]]\s*$/u, "").trim();
+    if (bare.length > 0) title = bare;
+  }
+  const clean = title.length > 0 ? title : track.title.trim();
+  const artist = track.artist.trim();
+  return [artist, clean]
+    .filter((part) => part.length > 0)
+    .join(" ")
+    .trim();
+};

@@ -2,6 +2,8 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
+  ApplyTrackLyricsResponse,
+  decodeApplyTrackLyricsRequest,
   decodeApplyTrackMetadataRequest,
   YoutubeMusicCommit,
   YoutubeMusicInput,
@@ -13,6 +15,7 @@ import {
   decodeMobileExchangeRequest,
   decodeMutationEnvelope,
   decodeRecordPlayInput,
+  decodeTrackLyricsCandidatesRequest,
   decodeTrackMetadataCandidatesRequest,
   decodeProviderEnvironmentUpdate,
   decodeUpdatePlaybackQueueInput,
@@ -25,6 +28,7 @@ import {
   LibraryStats,
   ListeningHistoryResponse,
   type ListeningStatsRange,
+  type LyricsCandidate,
   IdentifySongInput,
   ShazamImportInput,
   MemoryId,
@@ -35,6 +39,7 @@ import {
   SimilarTracksResponse,
   Track,
   TrackId,
+  TrackLyricsCandidatesResponse,
   TrackMetadataCandidatesResponse,
   TrackSearchResponse,
   WsClientMessage,
@@ -422,6 +427,14 @@ const apiRoutes = Effect.gen(function* () {
     const title = params.get("title")?.trim() ?? "";
     const album = params.get("album")?.trim() ?? "";
     const durationMs = params.get("durationMs")?.trim() ?? "0";
+    if (trackIdRaw.length > 0 && trackIdRaw !== "od_preview") {
+      const cached = yield* store
+        .getLyricsEntry(TrackId.make(trackIdRaw))
+        .pipe(Effect.orElseSucceed(Option.none));
+      if (Option.isSome(cached) && cached.value.doc.lines.length > 0) {
+        return json(cached.value.doc, 200);
+      }
+    }
     if (artist.length === 0 || title.length === 0 || artist.length + title.length > 200) {
       return json({ error: "invalid lyrics query" }, 400);
     }
@@ -1344,6 +1357,228 @@ const apiRoutes = Effect.gen(function* () {
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
       LibraryStoreError: () => Effect.succeed(json({ error: "lyrics unavailable" }, 503)),
+    }),
+  );
+
+  const trackLyricsCandidates = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
+    const params = yield* HttpRouter.params;
+    const rawId = params.id;
+    if (rawId === undefined || rawId.length === 0) {
+      return json({ error: "missing track id" }, 400);
+    }
+    if (acquisitionBaseUrl === undefined) {
+      return json({ error: "acquisition unavailable" }, 503);
+    }
+    const trackId = TrackId.make(rawId);
+    const trackFileOpt = yield* store.getTrackFile(trackId);
+    const rawBody = yield* request.json.pipe(Effect.orElseSucceed(() => ({})));
+    const parsed = yield* decodeTrackLyricsCandidatesRequest(
+      typeof rawBody === "object" && rawBody !== null ? rawBody : {},
+    );
+
+    const track = Option.isSome(trackFileOpt) ? trackFileOpt.value.track : null;
+    const customQuery = parsed.query?.trim() ?? "";
+    const queryTitle = parsed.title?.trim() || track?.title || "";
+    const queryArtist = parsed.artist?.trim() || track?.artist || "";
+    const durationMs = parsed.durationMs ?? track?.durationMs ?? 0;
+
+    if (customQuery.length === 0 && queryTitle.length === 0) {
+      return json({ error: "missing lyrics search query" }, 400);
+    }
+
+    const upstream = yield* Effect.tryPromise({
+      try: () =>
+        fetch(new URL("/lyrics/candidates", acquisitionBaseUrl), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            ...(customQuery.length > 0 ? { query: customQuery } : {}),
+            ...(queryTitle.length > 0 ? { title: queryTitle } : {}),
+            ...(queryArtist.length > 0 ? { artist: queryArtist } : {}),
+            ...(durationMs > 0 ? { durationMs } : {}),
+          }),
+          redirect: "error",
+          signal: AbortSignal.timeout(18_000),
+        }),
+      catch: () => "acquisition_unreachable" as const,
+    }).pipe(Effect.option);
+    if (Option.isNone(upstream)) {
+      return json({ error: "acquisition unavailable" }, 503);
+    }
+    const payload = yield* Effect.tryPromise({
+      try: () =>
+        upstream.value.json() as Promise<{
+          query?: unknown;
+          candidates?: ReadonlyArray<LyricsCandidate>;
+          error?: unknown;
+        }>,
+      catch: () => "acquisition_invalid_response" as const,
+    }).pipe(Effect.option);
+    if (Option.isNone(payload)) {
+      return json({ error: "invalid provider response" }, 502);
+    }
+    if (!upstream.value.ok) {
+      return json(payload.value, upstream.value.status);
+    }
+
+    const effectiveQuery =
+      typeof payload.value.query === "string"
+        ? payload.value.query
+        : customQuery || `${queryArtist} ${queryTitle}`.trim();
+    const candidates = Array.isArray(payload.value.candidates) ? payload.value.candidates : [];
+
+    return yield* HttpConditional.jsonResponse(
+      request,
+      TrackLyricsCandidatesResponse.make({
+        trackId,
+        query: effectiveQuery,
+        candidates,
+      }),
+    );
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      SchemaError: () => Effect.succeed(json({ error: "invalid lyrics search request" }, 400)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "library unavailable" }, 503)),
+    }),
+  );
+
+  const applyTrackLyrics = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    yield* auth.authenticateRequest(request);
+    const params = yield* HttpRouter.params;
+    const rawId = params.id;
+    if (rawId === undefined || rawId.length === 0) {
+      return json({ error: "missing track id" }, 400);
+    }
+    const trackId = TrackId.make(rawId);
+    const trackFileOpt = yield* store.getTrackFile(trackId);
+    const rawBody = yield* request.json.pipe(Effect.orElseSucceed(() => ({})));
+    const parsed = yield* decodeApplyTrackLyricsRequest(
+      typeof rawBody === "object" && rawBody !== null ? rawBody : {},
+    );
+
+    let rawContent = parsed.content ?? "";
+    let formatHint: string | undefined = parsed.format;
+    let extensionHint: string | undefined;
+
+    if (rawContent.trim().length === 0 && parsed.candidateId !== undefined) {
+      if (acquisitionBaseUrl === undefined) {
+        return json({ error: "acquisition unavailable" }, 503);
+      }
+      const upstream = yield* Effect.tryPromise({
+        try: () =>
+          fetch(
+            new URL(
+              `/lyrics/candidate/${encodeURIComponent(parsed.candidateId!)}`,
+              acquisitionBaseUrl,
+            ),
+            {
+              method: "GET",
+              redirect: "error",
+              signal: AbortSignal.timeout(10_000),
+            },
+          ),
+        catch: () => "acquisition_unreachable" as const,
+      }).pipe(Effect.option);
+      if (Option.isNone(upstream)) {
+        return json({ error: "acquisition unavailable" }, 503);
+      }
+      if (!upstream.value.ok) {
+        return json({ error: "lyrics selection expired, please search again" }, 404);
+      }
+      const payload = yield* Effect.tryPromise({
+        try: () =>
+          upstream.value.json() as Promise<{
+            content?: unknown;
+            format?: unknown;
+            extension?: unknown;
+          }>,
+        catch: () => "acquisition_invalid_response" as const,
+      }).pipe(Effect.option);
+      if (Option.isNone(payload) || typeof payload.value.content !== "string") {
+        return json({ error: "invalid lyrics candidate" }, 502);
+      }
+      rawContent = payload.value.content;
+      if (typeof payload.value.format === "string") formatHint = payload.value.format;
+      if (typeof payload.value.extension === "string") extensionHint = payload.value.extension;
+    }
+
+    if (rawContent.trim().length === 0) {
+      return json({ error: "missing lyrics content" }, 400);
+    }
+
+    const track = Option.isSome(trackFileOpt) ? trackFileOpt.value.track : null;
+    const format = detectLyricsFormat(rawContent, formatHint ?? extensionHint);
+    const parseTitle = parsed.title ?? track?.title;
+    const parseArtist = parsed.artist ?? track?.artist;
+    const doc = parseLyricsByFormat(trackId, format, rawContent, {
+      ...(parseTitle !== undefined ? { title: parseTitle } : {}),
+      ...(parseArtist !== undefined ? { artist: parseArtist } : {}),
+    });
+    if (doc.lines.length === 0) {
+      return json({ error: "lyrics had no usable lines" }, 422);
+    }
+
+    const now = yield* Clock.currentTimeMillis;
+    const ext =
+      extensionHint === ".ttml" ||
+      extensionHint === ".elrc" ||
+      extensionHint === ".lrc" ||
+      extensionHint === ".txt"
+        ? extensionHint
+        : doc.format === "ttml"
+          ? ".ttml"
+          : doc.format === "elrc"
+            ? ".elrc"
+            : doc.format === "lrc"
+              ? ".lrc"
+              : ".txt";
+
+    if (
+      Option.isSome(trackFileOpt) &&
+      importBaseUrl !== undefined &&
+      !trackFileOpt.value.filePath.startsWith("youtube://")
+    ) {
+      yield* Effect.tryPromise({
+        try: () =>
+          fetch(new URL("/sidecar", importBaseUrl), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              relativePath: trackFileOpt.value.filePath,
+              extension: ext,
+              content: rawContent,
+            }),
+            redirect: "error",
+            signal: AbortSignal.timeout(10_000),
+          }),
+        catch: () => undefined,
+      }).pipe(Effect.ignore);
+    }
+
+    let cursor: number | undefined;
+    if (Option.isSome(trackFileOpt)) {
+      cursor = yield* store.upsertLyricsAndMarkTrack(doc, now);
+      yield* hub.publishLibrary(cursor);
+    } else {
+      yield* store.upsertLyrics(doc, now);
+    }
+
+    return yield* HttpConditional.jsonResponse(
+      request,
+      ApplyTrackLyricsResponse.make({
+        lyrics: doc,
+        ...(cursor !== undefined ? { cursor } : {}),
+      }),
+    );
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      SchemaError: () => Effect.succeed(json({ error: "invalid lyrics apply request" }, 400)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "library unavailable" }, 503)),
     }),
   );
 
@@ -2487,6 +2722,8 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("GET", "/api/tracks/:id/stream", streamTrack),
     HttpRouter.route("POST", "/api/tracks/:id/prewarm", prewarmTrack),
     HttpRouter.route("GET", "/api/tracks/:id/lyrics", trackLyrics),
+    HttpRouter.route("POST", "/api/tracks/:id/lyrics/candidates", trackLyricsCandidates),
+    HttpRouter.route("POST", "/api/tracks/:id/lyrics/apply", applyTrackLyrics),
     HttpRouter.route("GET", "/api/tracks/:id/similar", trackSimilar),
     HttpRouter.route("POST", "/api/tracks/:id/metadata/candidates", trackMetadataCandidates),
     HttpRouter.route("POST", "/api/tracks/:id/metadata/apply", applyTrackMetadata),

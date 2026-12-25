@@ -160,6 +160,35 @@ describe("@grace/server/scanner", () => {
     // Missing transliteration key falls back to *-Latn translation block.
     expect(doc.lines[2]?.romanization).toBe("ni mam soge");
 
+    const amllKoreanTtml = `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:amll="http://www.example.com/ns/amll">
+  <body>
+    <div>
+      <p begin="00:01.000" end="00:04.000"><span>그</span> <span>애는</span> <span>너무</span> <span>하루</span> <span>종일</span> <span>잘난</span> <span>척만</span> <span>해요</span></p>
+      <p begin="00:04.000" end="00:07.000"><span>저</span> <span>바라는</span> <span>거</span> <span>없어요</span></p>
+      <p begin="00:07.000" end="00:09.000"><span>많을</span> <span>것</span> <span>같아</span></p>
+      <p begin="00:09.000" end="00:11.000"><span>Ladies</span> <span>and</span> <span>gentlemen</span></p>
+      <p begin="00:11.000" end="00:13.000"><span>无情画</span></p>
+      <p begin="00:13.000" end="00:15.000"><span>ありがとう</span></p>
+      <p begin="00:15.000" end="00:17.000"><span>星を聴く</span></p>
+    </div>
+  </body>
+</tt>`;
+    const fallbackDoc = LyricsParser.parseTtmlLyrics(
+      TrackId.make("trk_fallback_rom"),
+      amllKoreanTtml,
+    );
+    expect(fallbackDoc.lines[0]?.romanization).toBe(
+      "geu aeneun neomu haru jongil jallan cheongman haeyo",
+    );
+    expect(fallbackDoc.lines[1]?.romanization).toBe("jeo baraneun geo eopseoyo");
+    expect(fallbackDoc.lines[2]?.romanization).toBe("maneul geot gata");
+    expect(fallbackDoc.lines[3]?.romanization).toBeUndefined();
+    expect(fallbackDoc.lines[4]?.romanization).toBe("wu qing hua");
+    expect(fallbackDoc.lines[5]?.romanization).toBe("arigatou");
+    // Japanese lines with Kanji wait for explicit upstream transliteration rather than half-Kanji output.
+    expect(fallbackDoc.lines[6]?.romanization).toBeUndefined();
+
     const overlapTtml = `<?xml version="1.0" encoding="UTF-8"?>
 <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xml:lang="en">
   <body>

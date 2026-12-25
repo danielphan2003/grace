@@ -340,28 +340,47 @@ export class AcoustIdProvider extends Recognizer {
   }
 }
 
+export interface RemoteRecognitionCredentials {
+  readonly acrcloud?: {
+    readonly host: string;
+    readonly accessKey: string;
+    readonly accessSecret: string;
+  };
+  readonly audd?: { readonly token: string };
+  readonly acoustid?: { readonly token: string };
+}
+
 export class RemoteRecognitionProvider extends Recognizer {
   readonly id = "remote";
   readonly name = "Acquisition Bridge";
   private readonly baseUrl: string;
   private readonly request: Request;
-  constructor(baseUrl = "", request: Request = fetch) {
+  private readonly credentials: RemoteRecognitionCredentials | undefined;
+  constructor(baseUrl = "", request: Request = fetch, credentials?: RemoteRecognitionCredentials) {
     super();
     this.baseUrl = baseUrl.trim().replace(/\/+$/u, "");
     this.request = request;
+    this.credentials = credentials;
   }
   health() {
     return { state: this.baseUrl ? "ready" : "disabled" };
   }
   async recognize(clip: Uint8Array, mime: string) {
     if (!this.baseUrl) return null;
+    const payload: Record<string, unknown> = {
+      audioBase64: Buffer.from(clip).toString("base64"),
+      mimeType: mime,
+    };
+    if (
+      this.credentials &&
+      (this.credentials.acrcloud || this.credentials.audd || this.credentials.acoustid)
+    ) {
+      payload.providers = this.credentials;
+    }
     const response = await this.request(`${this.baseUrl}/recognition/identify`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        audioBase64: Buffer.from(clip).toString("base64"),
-        mimeType: mime,
-      }),
+      body: JSON.stringify(payload),
       redirect: "error",
       signal: AbortSignal.timeout(20000),
     });

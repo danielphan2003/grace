@@ -57,7 +57,7 @@ export const TrackRow = memo(function TrackRow(props: {
       includeQueueActions: true,
       isOnDemand: Boolean(props.onOpenAudioSource && isOnDemandTrackId(origin.rawTrackId)),
       isLocal,
-      canRadio: snap.effectiveCapabilities.sonicRadio,
+      canRadio: false,
       canMemory: snap.connected,
       canRefetchMetadata: Boolean(props.onRefetchMetadata && !isLocal && snap.connected),
     });
@@ -72,7 +72,6 @@ export const TrackRow = memo(function TrackRow(props: {
       void store.loadOnDemandCandidates(track);
       props.onOpenAudioSource?.();
     } else if (actionId === "refetch_metadata") props.onRefetchMetadata?.();
-    else if (actionId === "radio") void store.startSonicRadio(track);
     else if (actionId === "memory") props.onSaveMemory?.();
     else if (actionId === "album") props.onOpenAlbum?.();
     else if (actionId === "artist") props.onOpenArtist?.();

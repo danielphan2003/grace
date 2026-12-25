@@ -221,7 +221,7 @@ describe("settings.logic", () => {
     expect(formatEnvironmentStatus("local")).toBe("On device");
 
     expect(formatCapabilitySummary(homeEnv.capabilities.features)).toBe(
-      "Streaming · On Demand · Radio · Scan",
+      "Streaming · On Demand · Scan",
     );
     expect(formatCapabilitySummary(LOCAL_ENVIRONMENT_CAPABILITIES.features)).toBe("Basic");
 
@@ -274,7 +274,7 @@ describe("settings.logic", () => {
     expect(formatEnvironmentTags(desktopRelayed)).toEqual(["Desktop", "E2EE Relay"]);
     expect(formatEnvironmentTitle(desktopRelayed)).toBe("Daniel's Mac (Primary)");
     expect(formatEnvironmentSubtitle(desktopRelayed)).toBe(
-      "Relay relay.c-137.me · Connected · 15 songs\nStreaming · On Demand · Radio · Scan",
+      "Relay relay.c-137.me · Connected · 15 songs\nStreaming · On Demand · Scan",
     );
     expect(formatEnvironmentsSummary([desktopRelayed])).toBe("Daniel's Mac");
   });

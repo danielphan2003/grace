@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- encrypts stored provider environment secrets with a local key file beside the SQLite database.
+// @effect-diagnostics nodeBuiltinImport:off globalFetchInEffect:off -- encrypts stored provider environment secrets with a local key file beside the SQLite database and queries the private acquisition bridge status endpoint.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -11,6 +11,7 @@ import type {
 import {
   ProviderRegistry,
   RemoteRecognitionProvider,
+  type RemoteRecognitionCredentials,
   ShazamProvider,
   AcrCloudProvider,
   AuddProvider,
@@ -208,6 +209,82 @@ const envValue = (
   return fallback && fallback.length > 0 ? fallback : undefined;
 };
 
+const buildRemoteCredentials = (
+  acrHost: string | undefined,
+  acrKey: string | undefined,
+  acrSecret: string | undefined,
+  audd: string | undefined,
+  acoustid: string | undefined,
+): RemoteRecognitionCredentials | undefined => {
+  const acrcloud =
+    acrHost && acrKey && acrSecret
+      ? { host: acrHost, accessKey: acrKey, accessSecret: acrSecret }
+      : undefined;
+  const auddObj = audd ? { token: audd } : undefined;
+  const acoustObj = acoustid ? { token: acoustid } : undefined;
+  if (!acrcloud && !auddObj && !acoustObj) return undefined;
+  return {
+    ...(acrcloud ? { acrcloud } : {}),
+    ...(auddObj ? { audd: auddObj } : {}),
+    ...(acoustObj ? { acoustid: acoustObj } : {}),
+  };
+};
+
+interface RemoteProviderStatus {
+  readonly reachable: boolean;
+  readonly healthById: ReadonlyMap<string, string>;
+  readonly songrec: boolean;
+  readonly fpcalc: boolean;
+}
+
+const fetchRemoteProviderStatus = (acquisitionUrl: string | undefined) =>
+  Effect.tryPromise({
+    try: async (): Promise<RemoteProviderStatus> => {
+      if (!acquisitionUrl) {
+        return { reachable: false, healthById: new Map(), songrec: false, fpcalc: false };
+      }
+      const trimmed = acquisitionUrl.trim().replace(/\/+$/u, "");
+      if (!trimmed) {
+        return { reachable: false, healthById: new Map(), songrec: false, fpcalc: false };
+      }
+      const response = await fetch(`${trimmed}/providers/status`, {
+        method: "GET",
+        redirect: "error",
+        signal: AbortSignal.timeout(2_000),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return { reachable: false, healthById: new Map(), songrec: false, fpcalc: false };
+      }
+      const payload = (await response.json()) as {
+        providers?: ReadonlyArray<{ id?: unknown; health?: { state?: unknown } }>;
+        toolsAvailable?: { songrec?: unknown; fpcalc?: unknown };
+      };
+      const healthById = new Map<string, string>();
+      for (const entry of payload.providers ?? []) {
+        if (typeof entry.id === "string" && typeof entry.health?.state === "string") {
+          healthById.set(entry.id, entry.health.state);
+        }
+      }
+      const shazamReady = healthById.get("shazam") === "ready";
+      const songrec =
+        typeof payload.toolsAvailable?.songrec === "boolean"
+          ? payload.toolsAvailable.songrec
+          : shazamReady;
+      const fpcalc =
+        typeof payload.toolsAvailable?.fpcalc === "boolean" ? payload.toolsAvailable.fpcalc : false;
+      return { reachable: true, healthById, songrec, fpcalc };
+    },
+    catch: () => "remote_status_unavailable" as const,
+  }).pipe(
+    Effect.orElseSucceed(() => ({
+      reachable: false,
+      healthById: new Map<string, string>(),
+      songrec: false,
+      fpcalc: false,
+    })),
+  );
+
 const buildRecognitionService = (
   config: ServerConfig.ServerConfig["Service"],
   storedValues: ReadonlyMap<string, string>,
@@ -222,8 +299,11 @@ const buildRecognitionService = (
   const acrSecret = envValue(env, PROVIDER_CATALOG[1]!.variables[2]!);
   const audd = envValue(env, PROVIDER_CATALOG[2]!.variables[0]!);
   const acoustid = envValue(env, PROVIDER_CATALOG[3]!.variables[0]!);
+  const remoteCredentials = buildRemoteCredentials(acrHost, acrKey, acrSecret, audd, acoustid);
   const providers = [
-    ...(acquisitionUrl ? [new RemoteRecognitionProvider(acquisitionUrl)] : []),
+    ...(acquisitionUrl
+      ? [new RemoteRecognitionProvider(acquisitionUrl, fetch, remoteCredentials)]
+      : []),
     new ShazamProvider(),
     acrHost && acrKey && acrSecret
       ? new AcrCloudProvider(acrHost, acrKey, acrSecret)
@@ -279,17 +359,12 @@ const resolveRecognitionService = (
 const buildProviderSettings = (
   config: ServerConfig.ServerConfig["Service"],
   state: ProviderState,
+  remote: RemoteProviderStatus,
 ): ProviderSettingsResponse => {
   const recognition = resolveRecognitionService(config, state);
   const healthById = new Map((recognition?.status() ?? []).map((entry) => [entry.id, entry.state]));
-  const providers: ProviderSetting[] = PROVIDER_CATALOG.map((provider) => ({
-    id: provider.id,
-    name: provider.name,
-    description: provider.description,
-    capabilities: ["recognize"],
-    supportedEnvironments: ["server", "desktop"],
-    health: { state: healthById.get(provider.id) ?? "disabled" },
-    environment: provider.variables.map((spec) => {
+  const providers: ProviderSetting[] = PROVIDER_CATALOG.map((provider) => {
+    const environment = provider.variables.map((spec) => {
       const storedRow = state.rawByProvider.get(provider.id)?.get(spec.name);
       const storedValue = storedRow
         ? storedRow.sensitive
@@ -307,10 +382,47 @@ const buildProviderSettings = (
         value: spec.sensitive ? "" : value,
         sensitive: spec.sensitive,
         configured: storedConfigured || serverConfigured,
-        source: storedConfigured ? "stored" : serverConfigured ? "server" : "none",
+        source: storedConfigured
+          ? ("stored" as const)
+          : serverConfigured
+            ? ("server" as const)
+            : ("none" as const),
       };
-    }),
-  }));
+    });
+    const localState = healthById.get(provider.id) ?? "disabled";
+    const remoteState = remote.healthById.get(provider.id);
+    const allConfigured = environment.length > 0 && environment.every((v) => v.configured);
+    let effectiveState = localState;
+    if (localState !== "ready") {
+      if (provider.id === "shazam" && (remoteState === "ready" || remote.songrec)) {
+        effectiveState = "ready";
+      } else if (
+        provider.id === "acrcloud" &&
+        (remoteState === "ready" || (allConfigured && remote.reachable))
+      ) {
+        effectiveState = "ready";
+      } else if (
+        provider.id === "audd" &&
+        (remoteState === "ready" || (allConfigured && remote.reachable))
+      ) {
+        effectiveState = "ready";
+      } else if (
+        provider.id === "acoustid" &&
+        (remoteState === "ready" || (allConfigured && remote.fpcalc))
+      ) {
+        effectiveState = "ready";
+      }
+    }
+    return {
+      id: provider.id,
+      name: provider.name,
+      description: provider.description,
+      capabilities: ["recognize"],
+      supportedEnvironments: ["server", "desktop"],
+      health: { state: effectiveState },
+      environment,
+    };
+  });
   return { providers };
 };
 
@@ -320,7 +432,10 @@ export const listProviderSettings = Effect.fn("ProviderSettings.list")(function*
   dbPath: string,
 ) {
   const state = yield* readProviderState(store, dbPath);
-  return buildProviderSettings(config, state);
+  const remote = yield* fetchRemoteProviderStatus(
+    Option.getOrUndefined(config.acquisitionUrl ?? Option.none()),
+  );
+  return buildProviderSettings(config, state, remote);
 });
 
 export const recognitionService = Effect.fn("ProviderSettings.recognitionService")(function* (
@@ -386,5 +501,8 @@ export const updateProviderEnvironment = Effect.fn("ProviderSettings.update")(fu
   }
   yield* store.replaceProviderEnvironment(providerId, nextRows);
   const updatedState = yield* readProviderState(store, dbPath);
-  return buildProviderSettings(config, updatedState);
+  const remote = yield* fetchRemoteProviderStatus(
+    Option.getOrUndefined(config.acquisitionUrl ?? Option.none()),
+  );
+  return buildProviderSettings(config, updatedState, remote);
 });

@@ -111,7 +111,6 @@ export const buildServerCapabilities = (
 ): EnvironmentCapabilities => {
   const acquisitionBaseUrl = Option.getOrUndefined(config.acquisitionUrl ?? Option.none());
   const acquisitionEnabled = (acquisitionBaseUrl?.trim().length ?? 0) > 0;
-  const sonicRadioEnabled = (Option.getOrUndefined(config.audioMuseUrl)?.trim().length ?? 0) > 0;
   const environmentName = (config.environmentName ?? "Grace").trim() || "Grace";
   const isDesktopNode = config.environmentKind === "desktop";
   const hasSubsonicServiceUser =
@@ -138,7 +137,7 @@ export const buildServerCapabilities = (
       liveSync: true,
       acquisition: acquisitionEnabled,
       recognition: config.recognition?.available ?? false,
-      sonicRadio: sonicRadioEnabled,
+      sonicRadio: false,
       scan: true,
       openSubsonic: isDesktopNode ? hasSubsonicServiceUser : true,
     },

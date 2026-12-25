@@ -181,7 +181,6 @@ export function formatCapabilitySummary(features: EnvironmentFeatures): string {
   const parts: string[] = [];
   if (features.streaming) parts.push("Streaming");
   if (features.acquisition) parts.push("On Demand");
-  if (features.sonicRadio) parts.push("Radio");
   if (features.scan) parts.push("Scan");
   return parts.length > 0 ? parts.join(" · ") : "Basic";
 }

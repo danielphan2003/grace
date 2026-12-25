@@ -3814,7 +3814,7 @@ describe("@grace/server", () => {
               );
               expect(caps.environmentId).toBe(firstEnvironmentId);
               expect(caps.features.acquisition).toBe(false);
-              expect(caps.features.sonicRadio).toBe(true);
+              expect(caps.features.sonicRadio).toBe(false);
             }),
           (webHandler) => Effect.promise(() => webHandler.dispose()),
         );

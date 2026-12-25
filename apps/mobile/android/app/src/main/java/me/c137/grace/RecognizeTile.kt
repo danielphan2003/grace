@@ -29,6 +29,7 @@ import android.service.quicksettings.TileService
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.view.KeyEvent
+import android.util.Log
 import android.widget.RemoteViews
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -558,7 +559,8 @@ class RecognizeForegroundService : Service() {
           0
         },
       )
-    }.onFailure {
+    }.onFailure { err ->
+      Log.e(TAG, "startForeground failed for song recognition", err)
       setSessionState(SessionState.IDLE)
       RecognizeTileService.requestUpdate(this)
       stopSelf()
@@ -569,6 +571,7 @@ class RecognizeForegroundService : Service() {
     if (sessionState == SessionState.IDLE) return
     val manager = getSystemService(NotificationManager::class.java) ?: return
     runCatching { manager.notify(SESSION_NOTIFICATION_ID, buildSessionNotification()) }
+      .onFailure { err -> Log.e(TAG, "Failed to update recognition notification", err) }
   }
 
   private fun stopForegroundCompat() {
@@ -581,7 +584,10 @@ class RecognizeForegroundService : Service() {
   private fun buildSessionNotification(): Notification {
     val manager = getSystemService(NotificationManager::class.java)
     return if (supportsLiveUpdates(manager)) {
-      buildLiveNotification()
+      runCatching { buildLiveNotification() }.getOrElse { err ->
+        Log.e(TAG, "Live update notification build failed; using fallback", err)
+        buildFallbackNotification()
+      }
     } else {
       buildFallbackNotification()
     }
@@ -825,6 +831,7 @@ class RecognizeForegroundService : Service() {
       sessionState = next
     }
 
+    private const val TAG = "GraceRecognize"
     private const val LEGACY_CHANNEL_LIVE = "grace_recognize_live"
     private const val LEGACY_CHANNEL_PROMPT = "grace_recognize_launch_prompt"
     private const val CHANNEL_LIVE = "grace_recognize_live_v2"

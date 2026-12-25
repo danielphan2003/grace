@@ -6,11 +6,13 @@ import * as NodePath from "node:path";
 
 import {
   AcoustIdProvider,
+  AcrCloudProvider,
   AuddProvider,
   ProviderRegistry,
   RecognitionService,
   ShazamProvider,
   supportsAudio,
+  type RemoteRecognitionCredentials,
 } from "@grace/providers";
 import { createSoulseekProvider } from "@grace/providers/soulseek";
 import { ToolManager } from "@grace/providers/tools";
@@ -123,9 +125,71 @@ const youtube = new YoutubeProvider();
 const soulseek = createSoulseekProvider(process.env, config.downloadsDir);
 const recognitionProviders = [
   new ShazamProvider(),
+  new AcrCloudProvider(
+    process.env.GRACE_ACRCLOUD_HOST,
+    process.env.GRACE_ACRCLOUD_ACCESS_KEY,
+    process.env.GRACE_ACRCLOUD_ACCESS_SECRET,
+  ),
   new AuddProvider(process.env.GRACE_AUDD_TOKEN),
   new AcoustIdProvider(process.env.GRACE_ACOUSTID_TOKEN),
 ];
+
+const parseRemoteRecognitionCredentials = (
+  raw: unknown,
+): RemoteRecognitionCredentials | undefined => {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const str = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+  const acrRaw =
+    obj.acrcloud && typeof obj.acrcloud === "object" && !Array.isArray(obj.acrcloud)
+      ? (obj.acrcloud as Record<string, unknown>)
+      : undefined;
+  const acrHost = str(acrRaw?.host);
+  const acrKey = str(acrRaw?.accessKey);
+  const acrSecret = str(acrRaw?.accessSecret);
+  const acrcloud =
+    acrHost && acrKey && acrSecret
+      ? { host: acrHost, accessKey: acrKey, accessSecret: acrSecret }
+      : undefined;
+  const auddRaw =
+    obj.audd && typeof obj.audd === "object" && !Array.isArray(obj.audd)
+      ? (obj.audd as Record<string, unknown>)
+      : undefined;
+  const auddToken = str(auddRaw?.token);
+  const audd = auddToken ? { token: auddToken } : undefined;
+  const acoustRaw =
+    obj.acoustid && typeof obj.acoustid === "object" && !Array.isArray(obj.acoustid)
+      ? (obj.acoustid as Record<string, unknown>)
+      : undefined;
+  const acoustToken = str(acoustRaw?.token);
+  const acoustid = acoustToken ? { token: acoustToken } : undefined;
+  if (!acrcloud && !audd && !acoustid) return undefined;
+  return {
+    ...(acrcloud ? { acrcloud } : {}),
+    ...(audd ? { audd } : {}),
+    ...(acoustid ? { acoustid } : {}),
+  };
+};
+
+const recognitionForRequest = (
+  overrides: RemoteRecognitionCredentials | undefined,
+): RecognitionService => {
+  if (!overrides) return recognition;
+  const acrHost = overrides.acrcloud?.host ?? process.env.GRACE_ACRCLOUD_HOST;
+  const acrKey = overrides.acrcloud?.accessKey ?? process.env.GRACE_ACRCLOUD_ACCESS_KEY;
+  const acrSecret = overrides.acrcloud?.accessSecret ?? process.env.GRACE_ACRCLOUD_ACCESS_SECRET;
+  const auddToken = overrides.audd?.token ?? process.env.GRACE_AUDD_TOKEN;
+  const acoustToken = overrides.acoustid?.token ?? process.env.GRACE_ACOUSTID_TOKEN;
+  const perRequest = [
+    new ShazamProvider(),
+    acrHost && acrKey && acrSecret
+      ? new AcrCloudProvider(acrHost, acrKey, acrSecret)
+      : new AcrCloudProvider(),
+    new AuddProvider(auddToken),
+    new AcoustIdProvider(acoustToken),
+  ];
+  return new RecognitionService(new ProviderRegistry("server", perRequest));
+};
 const registry = new ProviderRegistry(
   "server",
   soulseek ? [youtube, soulseek, ...recognitionProviders] : [youtube, ...recognitionProviders],
@@ -1379,9 +1443,14 @@ const server = NodeHttp.createServer(async (request, response) => {
     }
 
     if (request.method === "GET" && url.pathname === "/providers/status") {
+      const hasFfmpeg = Boolean(Bun.which("ffmpeg"));
       json(response, {
         providers: registry.status(),
         recognitionAvailable: recognition.available,
+        toolsAvailable: {
+          songrec: hasFfmpeg && Boolean(Bun.which("songrec")),
+          fpcalc: hasFfmpeg && Boolean(Bun.which("fpcalc")),
+        },
         soulseekMode: soulseek?.mode ?? "disabled",
         tools: await tools.status(),
         ytDlpConfigured: !!(await optionalYtDlp()),
@@ -1390,15 +1459,12 @@ const server = NodeHttp.createServer(async (request, response) => {
     }
 
     if (request.method === "POST" && url.pathname === "/recognition/identify") {
-      if (!recognition.available) {
-        json(response, { error: "recognition unavailable" }, 503);
-        return;
-      }
-      let body: { audioBase64?: unknown; mimeType?: unknown };
+      let body: { audioBase64?: unknown; mimeType?: unknown; providers?: unknown };
       try {
         body = (await readJsonBody(request, 7.5 * 1024 * 1024)) as {
           audioBase64?: unknown;
           mimeType?: unknown;
+          providers?: unknown;
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : "";
@@ -1407,6 +1473,13 @@ const server = NodeHttp.createServer(async (request, response) => {
           { error: msg === "request too large" ? "payload too large" : "invalid json" },
           msg === "request too large" ? 413 : 400,
         );
+        return;
+      }
+      const activeRecognition = recognitionForRequest(
+        parseRemoteRecognitionCredentials(body.providers),
+      );
+      if (!activeRecognition.available) {
+        json(response, { error: "recognition unavailable" }, 503);
         return;
       }
       const rawBase64 = typeof body.audioBase64 === "string" ? body.audioBase64 : "";
@@ -1426,7 +1499,7 @@ const server = NodeHttp.createServer(async (request, response) => {
         return;
       }
       try {
-        const song = await recognition.identify(audio, mime);
+        const song = await activeRecognition.identify(audio, mime);
         json(response, { song });
       } catch {
         json(response, { error: "recognition unavailable" }, 503);

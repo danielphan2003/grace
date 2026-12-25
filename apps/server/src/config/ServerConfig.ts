@@ -133,8 +133,32 @@ const make = Effect.gen(function* () {
           Redacted.value(acrAccessSecret.value),
         )
       : new AcrCloudProvider();
+  const remoteCredentials =
+    (Option.isSome(acrHost) && Option.isSome(acrAccessKey) && Option.isSome(acrAccessSecret)) ||
+    Option.isSome(audd) ||
+    Option.isSome(acoustId)
+      ? {
+          ...(Option.isSome(acrHost) &&
+          Option.isSome(acrAccessKey) &&
+          Option.isSome(acrAccessSecret)
+            ? {
+                acrcloud: {
+                  host: acrHost.value,
+                  accessKey: Redacted.value(acrAccessKey.value),
+                  accessSecret: Redacted.value(acrAccessSecret.value),
+                },
+              }
+            : {}),
+          ...(Option.isSome(audd) ? { audd: { token: Redacted.value(audd.value) } } : {}),
+          ...(Option.isSome(acoustId)
+            ? { acoustid: { token: Redacted.value(acoustId.value) } }
+            : {}),
+        }
+      : undefined;
   const recognitionProviders = [
-    ...(Option.isSome(acquisitionUrl) ? [new RemoteRecognitionProvider(acquisitionUrl.value)] : []),
+    ...(Option.isSome(acquisitionUrl)
+      ? [new RemoteRecognitionProvider(acquisitionUrl.value, fetch, remoteCredentials)]
+      : []),
     new ShazamProvider(),
     acrCloud,
     new AuddProvider(Option.isSome(audd) ? Redacted.value(audd.value) : undefined),

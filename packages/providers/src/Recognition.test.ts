@@ -227,9 +227,14 @@ test("RemoteRecognitionProvider delegates to the acquisition bridge and preserve
     expect(url).toBe("http://acquisition:5031/recognition/identify");
     expect(init.method).toBe("POST");
     expect(init.redirect).toBe("error");
-    const parsed = JSON.parse(String(init.body)) as { audioBase64: string; mimeType: string };
+    const parsed = JSON.parse(String(init.body)) as {
+      audioBase64: string;
+      mimeType: string;
+      providers?: unknown;
+    };
     expect(parsed.audioBase64).toBe(Buffer.from(clip).toString("base64"));
     expect(parsed.mimeType).toBe(mime);
+    expect(parsed.providers).toBeUndefined();
     return Response.json({
       song: {
         title: "Grace Note",
@@ -249,4 +254,31 @@ test("RemoteRecognitionProvider delegates to the acquisition bridge and preserve
     providerId: "shazam",
     externalId: "99",
   });
+});
+
+test("RemoteRecognitionProvider forwards configured provider credentials to acquisition bridge", async () => {
+  const remote = new RemoteRecognitionProvider(
+    "http://acquisition:5031/",
+    async (_url, init) => {
+      const parsed = JSON.parse(String(init.body)) as {
+        providers?: {
+          acrcloud?: { host: string; accessKey: string; accessSecret: string };
+          audd?: { token: string };
+          acoustid?: { token: string };
+        };
+      };
+      expect(parsed.providers).toEqual({
+        acrcloud: { host: "identify.example", accessKey: "ak", accessSecret: "as" },
+        audd: { token: "audd-tok" },
+        acoustid: { token: "acoust-tok" },
+      });
+      return Response.json({ song: null });
+    },
+    {
+      acrcloud: { host: "identify.example", accessKey: "ak", accessSecret: "as" },
+      audd: { token: "audd-tok" },
+      acoustid: { token: "acoust-tok" },
+    },
+  );
+  expect(await chain(remote).identify(clip, mime)).toBeNull();
 });

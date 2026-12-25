@@ -49,7 +49,6 @@ import {
   Pencil,
   Play,
   Plus,
-  Radio,
   RefreshCw,
   Search,
   Server,
@@ -433,7 +432,6 @@ const capabilityTagsFor = (caps: EnvironmentCapabilities): ReadonlyArray<string>
   const tags: Array<string> = [];
   if (caps.features.streaming) tags.push("Streaming");
   if (caps.features.acquisition) tags.push("On Demand");
-  if (caps.features.sonicRadio) tags.push("Radio");
   if (caps.features.liveSync) tags.push("Live sync");
   if (caps.features.scan) tags.push("Scan");
   return tags;
@@ -1680,18 +1678,6 @@ export function SongActions({
           <small>{artistDisplay}</small>
         </span>
       </div>
-      {!isLocal && state.remoteCapabilities.sonicRadio && (
-        <button
-          className="menu-item"
-          onClick={() => {
-            void player.startSonicRadio(track);
-            close();
-          }}
-        >
-          <Radio />
-          Start sonic radio
-        </button>
-      )}
       <button
         className="menu-item"
         onClick={() => {
@@ -1819,18 +1805,6 @@ export function MemoryActions({
             <Play />
             Play
           </button>
-          {!isLocal && state.remoteCapabilities.sonicRadio && (
-            <button
-              className="menu-item"
-              onClick={() => {
-                void player.startSonicRadio(track);
-                close();
-              }}
-            >
-              <Radio />
-              Start sonic radio
-            </button>
-          )}
           <button
             className="menu-item"
             onClick={() => {

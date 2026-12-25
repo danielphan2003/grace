@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Fixture executable and release manifest for the local installer.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -67,6 +68,67 @@ test("checks exact release asset before execution, preserves current on failure,
     await install("v2");
     expect((await tools.status())[1]).toMatchObject({ current: "v2", previous: "v1" });
   } finally {
+    await NodeFSP.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("extracts verified tar.gz member for slskr and auto-updates bgutil-pot using GitHub digest", async () => {
+  const dir = await NodeFSP.mkdtemp(NodePath.resolve(".grace-tools-extra-"));
+  const archiveSrc = await NodeFSP.mkdtemp(NodePath.resolve(".grace-tools-src-"));
+  try {
+    const slskrBin = '#!/bin/sh\n[ "$1" = "version" ] || exit 2\necho "slskr 0.2.108"\n';
+    await NodeFSP.writeFile(NodePath.join(archiveSrc, "slskr"), slskrBin, { mode: 0o755 });
+    const archivePath = NodePath.join(archiveSrc, "slskr.tar.gz");
+    NodeChildProcess.execFileSync("tar", ["-czf", archivePath, "-C", archiveSrc, "slskr"]);
+    const archiveBytes = await NodeFSP.readFile(archivePath);
+    const archiveHash = NodeCrypto.createHash("sha256").update(archiveBytes).digest("hex");
+
+    const potBin = '#!/bin/sh\n[ "$1" = "--version" ] || exit 2\necho "bgutil-pot 0.8.1"\n';
+    const potHash = NodeCrypto.createHash("sha256").update(potBin).digest("hex");
+
+    const request = (async (input) => {
+      const url = new URL(String(input));
+      if (url.hostname === "api.github.com" && url.pathname.includes("/bgutil-")) {
+        return Response.json({
+          tag_name: "v0.8.1",
+          assets: [{ name: "bgutil-pot-linux-x86_64", digest: `sha256:${potHash}` }],
+        });
+      }
+      if (url.pathname.endsWith("/SHA256SUMS.txt")) {
+        return new Response(`${archiveHash}  slskr-v0.2.108-x86_64-unknown-linux-musl.tar.gz\n`);
+      }
+      if (url.pathname.endsWith(".tar.gz")) {
+        return new Response(archiveBytes);
+      }
+      if (url.pathname.endsWith("/bgutil-pot-linux-x86_64")) {
+        return new Response(potBin);
+      }
+      return new Response(null, { status: 404 });
+    }) as typeof fetch;
+
+    const tools = new ToolManager(dir, request);
+    await tools.install({
+      toolId: "slskr",
+      version: "v0.2.108",
+      releaseUrl: "https://github.com/snapetech-org/slskr/releases/download/v0.2.108",
+      asset: "slskr-v0.2.108-x86_64-unknown-linux-musl.tar.gz",
+      checksumAsset: "SHA256SUMS.txt",
+      archiveMember: "slskr",
+    });
+    expect(await tools.resolveExecutable("slskr")).toBe(
+      NodePath.join(dir, "tools", "slskr", "v0.2.108", "slskr"),
+    );
+
+    const firstUpdate = await tools.checkAndUpdate("bgutil-pot", "x64");
+    expect(firstUpdate).toEqual({ toolId: "bgutil-pot", updated: true, version: "v0.8.1" });
+    expect(await tools.resolveExecutable("bgutil-pot")).toBe(
+      NodePath.join(dir, "tools", "bgutil-pot", "v0.8.1", "bgutil-pot"),
+    );
+
+    const secondUpdate = await tools.checkAndUpdate("bgutil-pot", "x64");
+    expect(secondUpdate).toEqual({ toolId: "bgutil-pot", updated: false, version: "v0.8.1" });
+  } finally {
+    await NodeFSP.rm(archiveSrc, { recursive: true, force: true });
     await NodeFSP.rm(dir, { recursive: true, force: true });
   }
 });

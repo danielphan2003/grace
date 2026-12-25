@@ -16,8 +16,14 @@ import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Icon
+import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -34,10 +40,14 @@ import android.widget.RemoteViews
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.margelo.nitro.app.graceplatform.HybridGracePlatform
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Base64
+import kotlin.math.sqrt
 import org.json.JSONObject
 
 /**
@@ -121,11 +131,12 @@ class RecognizeTileService : TileService() {
 
 /**
  * Invisible launch surface used by both the Quick Settings tile and in-app top-bar action. Android
- * 14+ requires a visible activity before starting a microphone foreground service, and this is also
- * where the microphone and notification runtime permissions are requested.
+ * 14+ requires a visible activity before starting a microphone/mediaProjection foreground service,
+ * and this is where runtime permissions and the optional MediaProjection grant are requested.
  */
 class RecognizeTileActivity : Activity() {
-  private var asked = false
+  private var askedPermissions = false
+  private var askedProjection = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -138,7 +149,7 @@ class RecognizeTileActivity : Activity() {
 
   override fun onResume() {
     super.onResume()
-    if (asked) return
+    if (askedPermissions || askedProjection) return
     val missing = mutableListOf<String>()
     if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
       PackageManager.PERMISSION_GRANTED
@@ -152,10 +163,10 @@ class RecognizeTileActivity : Activity() {
       missing.add(Manifest.permission.POST_NOTIFICATIONS)
     }
     if (missing.isEmpty()) {
-      launchRecognition()
+      requestProjectionOrLaunch()
       return
     }
-    asked = true
+    askedPermissions = true
     requestPermissions(missing.toTypedArray(), PERMISSION_REQUEST)
   }
 
@@ -168,21 +179,55 @@ class RecognizeTileActivity : Activity() {
     if (requestCode != PERMISSION_REQUEST) return
     val micGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
       PackageManager.PERMISSION_GRANTED
-    if (micGranted) launchRecognition() else finish()
+    if (micGranted) requestProjectionOrLaunch() else finish()
   }
 
-  private fun launchRecognition() {
+  private fun requestProjectionOrLaunch() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || askedProjection) {
+      launchRecognition(null, null)
+      return
+    }
+    askedProjection = true
+    val manager = getSystemService(MediaProjectionManager::class.java)
+    if (manager == null) {
+      launchRecognition(null, null)
+      return
+    }
+    runCatching {
+      @Suppress("DEPRECATION")
+      startActivityForResult(manager.createScreenCaptureIntent(), MEDIA_PROJECTION_REQUEST)
+    }.onFailure { err ->
+      Log.w(TAG, "MediaProjection prompt unavailable; falling back to microphone", err)
+      launchRecognition(null, null)
+    }
+  }
+
+  @Deprecated("Deprecated in Java")
+  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    @Suppress("DEPRECATION")
+    super.onActivityResult(requestCode, resultCode, data)
+    if (requestCode != MEDIA_PROJECTION_REQUEST) return
+    if (resultCode == RESULT_OK && data != null) {
+      launchRecognition(resultCode, data)
+    } else {
+      launchRecognition(null, null)
+    }
+  }
+
+  private fun launchRecognition(projectionResultCode: Int?, projectionData: Intent?) {
     runCatching {
       ContextCompat.startForegroundService(
         this,
-        RecognizeForegroundService.intent(this, RecognizeForegroundService.ACTION_START),
+        RecognizeForegroundService.startIntent(this, projectionResultCode, projectionData),
       )
     }
     finish()
   }
 
   companion object {
+    private const val TAG = "GraceRecognize"
     private const val PERMISSION_REQUEST = 4931
+    private const val MEDIA_PROJECTION_REQUEST = 4932
 
     fun intent(context: Context): Intent =
       Intent(context, RecognizeTileActivity::class.java).apply {
@@ -211,9 +256,14 @@ class RecognizeForegroundService : Service() {
     data object Error : IdentifyOutcome
   }
 
+  private data class RecordedClip(val bytes: ByteArray, val mimeType: String)
+
   private val mainHandler = Handler(Looper.getMainLooper())
   @Volatile private var worker: Thread? = null
   @Volatile private var recorder: MediaRecorder? = null
+  @Volatile private var audioRecord: AudioRecord? = null
+  @Volatile private var mediaProjection: MediaProjection? = null
+  private var projectionCallback: MediaProjection.Callback? = null
   @Volatile private var activeConnection: HttpURLConnection? = null
   @Volatile private var lastResultLabel: String? = null
   private var lastMatchKey: String? = null
@@ -231,7 +281,7 @@ class RecognizeForegroundService : Service() {
       ACTION_PAUSE -> handlePause()
       ACTION_RESUME -> handleResume()
       ACTION_STOP -> handleStop()
-      else -> handleStart()
+      else -> handleStart(intent)
     }
     return START_NOT_STICKY
   }
@@ -242,26 +292,86 @@ class RecognizeForegroundService : Service() {
     setSessionState(SessionState.IDLE)
     RecognizeTileService.requestUpdate(this)
     worker?.interrupt()
-    activeConnection?.let { runCatching { it.disconnect() } }
-    activeConnection = null
-    val mic = recorder
-    recorder = null
-    if (mic != null) {
-      runCatching { mic.stop() }
-      runCatching { mic.release() }
-    }
+    cleanupRecorder()
+    releaseMediaProjection()
     super.onDestroy()
   }
 
-  private fun handleStart() {
+  private fun readProjectionGrant(intent: Intent?): Pair<Int, Intent>? {
+    if (intent == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+    val resultCode = intent.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, Int.MIN_VALUE)
+    if (resultCode != Activity.RESULT_OK) return null
+    val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      intent.getParcelableExtra(EXTRA_PROJECTION_DATA, Intent::class.java)
+    } else {
+      @Suppress("DEPRECATION")
+      intent.getParcelableExtra(EXTRA_PROJECTION_DATA)
+    }
+    return if (data != null) resultCode to data else null
+  }
+
+  private fun acquireMediaProjection(grant: Pair<Int, Intent>?) {
+    if (grant == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+    releaseMediaProjection()
+    val manager = getSystemService(MediaProjectionManager::class.java) ?: return
+    val projection = runCatching {
+      manager.getMediaProjection(grant.first, grant.second)
+    }.onFailure { err ->
+      Log.w(TAG, "Failed to acquire MediaProjection; continuing with microphone", err)
+    }.getOrNull() ?: return
+    val callback = object : MediaProjection.Callback() {
+      override fun onStop() {
+        mainHandler.post {
+          if (mediaProjection === projection) {
+            mediaProjection = null
+            projectionCallback = null
+            updateSessionNotification()
+          }
+        }
+      }
+    }
+    val registered = runCatching {
+      projection.registerCallback(callback, mainHandler)
+    }.isSuccess
+    if (!registered) {
+      runCatching { projection.stop() }
+      return
+    }
+    mediaProjection = projection
+    projectionCallback = callback
+  }
+
+  private fun releaseMediaProjection() {
+    val projection = mediaProjection
+    val callback = projectionCallback
+    mediaProjection = null
+    projectionCallback = null
+    if (projection != null) {
+      if (callback != null) {
+        runCatching { projection.unregisterCallback(callback) }
+      }
+      runCatching { projection.stop() }
+    }
+  }
+
+  private fun handleStart(intent: Intent?) {
     ensureChannels()
+    val projectionGrant = readProjectionGrant(intent)
+    val useProjection = projectionGrant != null || mediaProjection != null
     when (sessionState) {
       SessionState.LISTENING -> {
-        ensureForeground()
+        ensureForeground(useProjection)
+        if (projectionGrant != null && sessionState == SessionState.LISTENING) {
+          acquireMediaProjection(projectionGrant)
+          updateSessionNotification()
+        }
       }
       SessionState.PAUSED -> {
         setSessionState(SessionState.LISTENING)
-        ensureForeground()
+        ensureForeground(useProjection)
+        if (projectionGrant != null && sessionState == SessionState.LISTENING) {
+          acquireMediaProjection(projectionGrant)
+        }
         updateSessionNotification()
         startWorker()
         RecognizeTileService.requestUpdate(this)
@@ -272,9 +382,15 @@ class RecognizeForegroundService : Service() {
         lastMatchAtMs = 0L
         notifiedNetworkError = false
         setSessionState(SessionState.LISTENING)
-        pauseCurrentPlayback()
-        ensureForeground()
+        if (!useProjection) {
+          pauseCurrentPlayback()
+        }
+        ensureForeground(useProjection)
         if (sessionState != SessionState.LISTENING) return
+        if (projectionGrant != null) {
+          acquireMediaProjection(projectionGrant)
+          updateSessionNotification()
+        }
         startWorker()
         RecognizeTileService.requestUpdate(this)
       }
@@ -291,7 +407,7 @@ class RecognizeForegroundService : Service() {
   private fun handleResume() {
     if (sessionState != SessionState.PAUSED) return
     setSessionState(SessionState.LISTENING)
-    ensureForeground()
+    ensureForeground(mediaProjection != null)
     updateSessionNotification()
     startWorker()
     RecognizeTileService.requestUpdate(this)
@@ -303,6 +419,7 @@ class RecognizeForegroundService : Service() {
     worker?.interrupt()
     activeConnection?.let { runCatching { it.disconnect() } }
     activeConnection = null
+    releaseMediaProjection()
     stopForegroundCompat()
     stopSelf()
   }
@@ -310,6 +427,7 @@ class RecognizeForegroundService : Service() {
   private fun stopSessionFromWorker() {
     setSessionState(SessionState.IDLE)
     RecognizeTileService.requestUpdate(this)
+    releaseMediaProjection()
     stopForegroundCompat()
     stopSelf()
   }
@@ -345,10 +463,10 @@ class RecognizeForegroundService : Service() {
           mainHandler.post { stopSessionFromWorker() }
           return
         }
-        val audio = recordClip()
-        if (audio == null) continue
+        val clip = recordClip()
+        if (clip == null) continue
         if (sessionState != SessionState.LISTENING) continue
-        when (val outcome = identify(connection.first, connection.second, audio)) {
+        when (val outcome = identify(connection.first, connection.second, clip.bytes, clip.mimeType)) {
           is IdentifyOutcome.Match -> {
             notifiedNetworkError = false
             handleMatch(outcome.title, outcome.artist)
@@ -373,7 +491,114 @@ class RecognizeForegroundService : Service() {
     }
   }
 
-  private fun recordClip(): ByteArray? {
+  private fun recordClip(): RecordedClip? {
+    if (sessionState != SessionState.LISTENING) return null
+    val projection = mediaProjection
+    if (projection != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      val internal = recordInternalClip(projection)
+      if (internal != null) return internal
+      if (sessionState != SessionState.LISTENING) return null
+    }
+    return recordMicClip()
+  }
+
+  private fun recordInternalClip(projection: MediaProjection): RecordedClip? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+    val sampleRate = 44_100
+    val channelMask = AudioFormat.CHANNEL_IN_MONO
+    val encoding = AudioFormat.ENCODING_PCM_16BIT
+    val minBuffer = AudioRecord.getMinBufferSize(sampleRate, channelMask, encoding)
+    if (minBuffer <= 0) return null
+    val bufferSize = maxOf(minBuffer * 2, sampleRate * 2 / 4)
+    val record = runCatching {
+      val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+        .addMatchingUsage(AudioAttributes.USAGE_GAME)
+        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+        .build()
+      val format = AudioFormat.Builder()
+        .setEncoding(encoding)
+        .setSampleRate(sampleRate)
+        .setChannelMask(channelMask)
+        .build()
+      AudioRecord.Builder()
+        .setAudioFormat(format)
+        .setBufferSizeInBytes(bufferSize)
+        .setAudioPlaybackCaptureConfig(config)
+        .build()
+    }.onFailure { err ->
+      Log.w(TAG, "AudioPlaybackCapture unavailable; falling back to mic", err)
+    }.getOrNull() ?: return null
+    if (record.state != AudioRecord.STATE_INITIALIZED) {
+      runCatching { record.release() }
+      return null
+    }
+    audioRecord = record
+    val out = ByteArrayOutputStream(sampleRate * 2 * (RECORD_MS / 1000))
+    val buf = ByteArray(bufferSize)
+    var sumSquares = 0.0
+    var sampleCount = 0L
+    val deadline = SystemClock.elapsedRealtime() + RECORD_MS
+    var interrupted = false
+    try {
+      record.startRecording()
+      while (sessionState == SessionState.LISTENING && SystemClock.elapsedRealtime() < deadline) {
+        val read = record.read(buf, 0, buf.size)
+        if (read > 0) {
+          out.write(buf, 0, read)
+          val samples = read / 2
+          for (i in 0 until samples) {
+            val lo = buf[i * 2].toInt() and 0xFF
+            val hi = buf[i * 2 + 1].toInt()
+            val sample = ((hi shl 8) or lo).toShort().toDouble()
+            sumSquares += sample * sample
+          }
+          sampleCount += samples
+        } else if (read < 0) {
+          break
+        }
+        if (Thread.currentThread().isInterrupted) {
+          interrupted = true
+          break
+        }
+      }
+    } catch (_: Throwable) {
+      interrupted = true
+    } finally {
+      runCatching { record.stop() }
+      audioRecord = null
+      runCatching { record.release() }
+    }
+    if (interrupted || sessionState != SessionState.LISTENING || sampleCount == 0L) return null
+    val rms = sqrt(sumSquares / sampleCount)
+    // If internal playback is silent (nothing playing or app blocks capture), fall back to mic.
+    if (rms < INTERNAL_SILENCE_RMS) return null
+    val wav = wrapPcmAsWav(out.toByteArray(), sampleRate, 1, 16)
+    return if (wav.size <= MAX_AUDIO_BYTES) RecordedClip(wav, "audio/wav") else null
+  }
+
+  private fun wrapPcmAsWav(pcm: ByteArray, sampleRate: Int, channels: Int, bitsPerSample: Int): ByteArray {
+    val byteRate = sampleRate * channels * (bitsPerSample / 8)
+    val blockAlign = channels * (bitsPerSample / 8)
+    val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+      put("RIFF".toByteArray(Charsets.US_ASCII))
+      putInt(36 + pcm.size)
+      put("WAVE".toByteArray(Charsets.US_ASCII))
+      put("fmt ".toByteArray(Charsets.US_ASCII))
+      putInt(16)
+      putShort(1)
+      putShort(channels.toShort())
+      putInt(sampleRate)
+      putInt(byteRate)
+      putShort(blockAlign.toShort())
+      putShort(bitsPerSample.toShort())
+      put("data".toByteArray(Charsets.US_ASCII))
+      putInt(pcm.size)
+    }.array()
+    return header + pcm
+  }
+
+  private fun recordMicClip(): RecordedClip? {
     if (sessionState != SessionState.LISTENING) return null
     val file = File.createTempFile("recognize-", ".m4a", cacheDir)
     val mic = startRecorder(file)
@@ -404,7 +629,11 @@ class RecognizeForegroundService : Service() {
     }
     val bytes = runCatching { file.readBytes() }.getOrNull()
     file.delete()
-    return if (bytes != null && bytes.isNotEmpty() && bytes.size <= MAX_AUDIO_BYTES) bytes else null
+    return if (bytes != null && bytes.isNotEmpty() && bytes.size <= MAX_AUDIO_BYTES) {
+      RecordedClip(bytes, "audio/mp4")
+    } else {
+      null
+    }
   }
 
   private fun startRecorder(file: File): MediaRecorder? {
@@ -436,11 +665,16 @@ class RecognizeForegroundService : Service() {
     return null
   }
 
-  private fun identify(serverUrl: String, token: String, audio: ByteArray): IdentifyOutcome {
+  private fun identify(
+    serverUrl: String,
+    token: String,
+    audio: ByteArray,
+    mimeType: String,
+  ): IdentifyOutcome {
     val endpoint = URL("${serverUrl.trimEnd('/')}/api/recognition/identify")
     val body = JSONObject()
       .put("audioBase64", Base64.getEncoder().encodeToString(audio))
-      .put("mimeType", "audio/mp4")
+      .put("mimeType", mimeType)
       .put("saveMemory", true)
       .toString()
     val connection = (endpoint.openConnection() as HttpURLConnection).apply {
@@ -547,20 +781,25 @@ class RecognizeForegroundService : Service() {
     )
   }
 
-  private fun ensureForeground() {
+  private fun ensureForeground(useMediaProjection: Boolean) {
+    val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && useMediaProjection) {
+      ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+    } else {
+      0
+    }
     runCatching {
       ServiceCompat.startForeground(
         this,
         SESSION_NOTIFICATION_ID,
         buildSessionNotification(),
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-          ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        } else {
-          0
-        },
+        type,
       )
     }.onFailure { err ->
       Log.e(TAG, "startForeground failed for song recognition", err)
+      releaseMediaProjection()
       setSessionState(SessionState.IDLE)
       RecognizeTileService.requestUpdate(this)
       stopSelf()
@@ -723,9 +962,14 @@ class RecognizeForegroundService : Service() {
   private fun sessionText(listening: Boolean): String {
     if (!listening) return getString(R.string.recognize_notification_text_paused)
     val last = lastResultLabel
-    return if (last != null) "Listening · Last: $last" else {
-      getString(R.string.recognize_notification_text_listening)
-    }
+    if (last != null) return "Listening · Last: $last"
+    return getString(
+      if (mediaProjection != null) {
+        R.string.recognize_notification_text_listening_internal
+      } else {
+        R.string.recognize_notification_text_listening
+      },
+    )
   }
 
   private fun resolveSemanticAction(api37Value: Int): Int =
@@ -805,6 +1049,12 @@ class RecognizeForegroundService : Service() {
       runCatching { mic.stop() }
       runCatching { mic.release() }
     }
+    val record = audioRecord
+    audioRecord = null
+    if (record != null) {
+      runCatching { record.stop() }
+      runCatching { record.release() }
+    }
     activeConnection?.let { runCatching { it.disconnect() } }
     activeConnection = null
   }
@@ -841,7 +1091,10 @@ class RecognizeForegroundService : Service() {
     private const val RESULT_NOTIFICATION_ID_BASE = 4960
     private const val ERROR_NOTIFICATION_ID = 4950
     private const val RECORD_MS = 10_000
+    private const val INTERNAL_SILENCE_RMS = 20.0
     private const val MAX_AUDIO_BYTES = 5 * 1024 * 1024
+    private const val EXTRA_PROJECTION_RESULT_CODE = "me.c137.grace.extra.PROJECTION_RESULT_CODE"
+    private const val EXTRA_PROJECTION_DATA = "me.c137.grace.extra.PROJECTION_DATA"
     private const val DUPLICATE_MATCH_WINDOW_MS = 5 * 60_000L
     private const val ACTION_PAUSE_REQUEST = 41
     private const val ACTION_RESUME_REQUEST = 43
@@ -854,5 +1107,16 @@ class RecognizeForegroundService : Service() {
 
     fun intent(context: Context, action: String): Intent =
       Intent(context, RecognizeForegroundService::class.java).setAction(action)
+
+    fun startIntent(
+      context: Context,
+      projectionResultCode: Int?,
+      projectionData: Intent?,
+    ): Intent = intent(context, ACTION_START).apply {
+      if (projectionResultCode != null && projectionData != null) {
+        putExtra(EXTRA_PROJECTION_RESULT_CODE, projectionResultCode)
+        putExtra(EXTRA_PROJECTION_DATA, projectionData)
+      }
+    }
   }
 }

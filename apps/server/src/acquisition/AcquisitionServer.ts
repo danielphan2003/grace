@@ -1,4 +1,4 @@
-// @effect-diagnostics globalTimers:off globalFetch:off globalDate:off nodeBuiltinImport:off -- Runs the isolated provider bridge and its bounded child processes outside the Effect server runtime.
+// @effect-diagnostics globalTimers:off globalFetch:off globalDate:off nodeBuiltinImport:off globalConsole:off -- Runs the isolated provider bridge and its bounded child processes outside the Effect server runtime.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
@@ -15,8 +15,19 @@ import {
   type RemoteRecognitionCredentials,
 } from "@grace/providers";
 import { createSoulseekProvider } from "@grace/providers/soulseek";
-import { ToolManager } from "@grace/providers/tools";
-import { YoutubeProvider, type YoutubeSearchResult } from "@grace/providers/youtube";
+import {
+  createBgutilPotSession,
+  MANAGED_TOOLS,
+  ToolManager,
+  type ManagedTool,
+} from "@grace/providers/tools";
+import {
+  initializeBotGuard,
+  PoTokenMinter,
+  timedYoutubeFetch,
+  YoutubeProvider,
+  type YoutubeSearchResult,
+} from "@grace/providers/youtube";
 import { defaultGraceDataDir } from "../cli/NodeConfig.ts";
 import { isSafePeerUsername } from "./LibraryImporterResolve.ts";
 import { type LyricsLookupResult, lookupBestLyrics } from "./LyricsFetcher.ts";
@@ -121,7 +132,34 @@ const config = {
   youtubeCacheDir: process.env.GRACE_YOUTUBE_CACHE_DIR ?? "/tmp/grace-youtube-cache",
 };
 
-const youtube = new YoutubeProvider();
+const tools = new ToolManager(process.env.GRACE_TOOLS_DATA_DIR?.trim() || defaultGraceDataDir());
+// oxlint-disable-next-line grace/no-global-process-runtime -- Acquisition daemon selects managed tool release assets for the host architecture.
+const HOST_ARCH = process.arch;
+
+const resolveBgutilPot = async (): Promise<string | undefined> => {
+  const managed = await tools.resolveExecutable("bgutil-pot");
+  if (managed) return managed;
+  const envPath = process.env.GRACE_BGUTIL_POT_PATH?.trim();
+  if (envPath) {
+    const resolved = NodePath.resolve(envPath);
+    if ((await NodeFSP.stat(resolved).catch(() => null))?.isFile()) return resolved;
+  }
+  return Bun.which("bgutil-pot") ?? undefined;
+};
+
+const poTokenMinter = new PoTokenMinter(async () => {
+  const bgutilPot = await resolveBgutilPot();
+  if (bgutilPot) {
+    try {
+      return await createBgutilPotSession(bgutilPot);
+    } catch {
+      // Fall through to the in-process BotGuard sandbox when bgutil-pot fails.
+    }
+  }
+  return initializeBotGuard(timedYoutubeFetch);
+});
+
+const youtube = new YoutubeProvider(timedYoutubeFetch, poTokenMinter);
 const soulseek = createSoulseekProvider(process.env, config.downloadsDir);
 const recognitionProviders = [
   new ShazamProvider(),
@@ -195,9 +233,10 @@ const registry = new ProviderRegistry(
   soulseek ? [youtube, soulseek, ...recognitionProviders] : [youtube, ...recognitionProviders],
 );
 const recognition = new RecognitionService(registry);
-const tools = new ToolManager(defaultGraceDataDir());
 
 const optionalYtDlp = async () => {
+  const managed = await tools.resolveExecutable("yt-dlp");
+  if (managed) return managed;
   const path = process.env.GRACE_YTDLP_PATH?.trim();
   if (!path) return undefined;
   const executable = NodePath.resolve(path);
@@ -1458,6 +1497,36 @@ const server = NodeHttp.createServer(async (request, response) => {
       return;
     }
 
+    if (request.method === "GET" && url.pathname === "/tools/status") {
+      json(response, { tools: await tools.status() });
+      return;
+    }
+
+    const toolAction = /^\/tools\/([a-z0-9-]+)\/(update|rollback)$/u.exec(url.pathname);
+    if (request.method === "POST" && toolAction !== null) {
+      const candidate = toolAction[1]!;
+      const action = toolAction[2]!;
+      if (!(MANAGED_TOOLS as ReadonlyArray<string>).includes(candidate)) {
+        json(response, { error: "unknown tool" }, 404);
+        return;
+      }
+      const toolId = candidate as ManagedTool;
+      if (action === "update") {
+        const result = await tools.checkAndUpdate(toolId, HOST_ARCH);
+        if (toolId === "bgutil-pot" && result.updated) {
+          void youtube.tokens.start();
+        }
+        json(response, { ...result, tools: await tools.status() });
+        return;
+      }
+      await tools.rollback(toolId);
+      if (toolId === "bgutil-pot") {
+        void youtube.tokens.start();
+      }
+      json(response, { toolId, rolledBack: true, tools: await tools.status() });
+      return;
+    }
+
     if (request.method === "POST" && url.pathname === "/recognition/identify") {
       let body: { audioBase64?: unknown; mimeType?: unknown; providers?: unknown };
       try {
@@ -1816,12 +1885,39 @@ const server = NodeHttp.createServer(async (request, response) => {
   }
 });
 
+const TOOL_UPDATE_INTERVAL_MS = 24 * 60 * 60_000;
+
 export function startAcquisitionServer(): void {
+  let toolUpdateTimer: ReturnType<typeof setInterval> | undefined;
+  const runAutoToolUpdate = (): void => {
+    void tools
+      .updateAll(HOST_ARCH)
+      .then((results) => {
+        for (const item of results) {
+          if (item.ok && item.updated) {
+            console.log(`grace-acquisition: updated ${item.toolId} to ${item.version}`);
+            if (item.toolId === "bgutil-pot") {
+              void youtube.tokens.start();
+            }
+          } else if (!item.ok) {
+            console.warn(`grace-acquisition: ${item.toolId} update skipped: ${item.error}`);
+          }
+        }
+      })
+      .catch(() => {});
+  };
+
   server.listen(config.port, config.host, () => {
     youtube.start();
+    if (process.env.GRACE_AUTO_UPDATE_TOOLS !== "false") {
+      runAutoToolUpdate();
+      toolUpdateTimer = setInterval(runAutoToolUpdate, TOOL_UPDATE_INTERVAL_MS);
+      toolUpdateTimer.unref?.();
+    }
   });
 
   const shutdown = (): void => {
+    if (toolUpdateTimer) clearInterval(toolUpdateTimer);
     youtube.tokens.dispose();
     soulseek?.dispose();
     server.close();

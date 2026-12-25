@@ -8,12 +8,14 @@ import { evaluatePlayer, initializeBotGuard } from "./BotGuard.ts";
 import type { MusicProvider } from "./index.ts";
 import { PoTokenMinter } from "./PoTokenMinter.ts";
 
-const timedFetch = ((input, init) => {
+export { initializeBotGuard, PoTokenMinter };
+
+export const timedYoutubeFetch = ((input, init) => {
   const timeout = AbortSignal.timeout(8_000);
   const signal = init?.signal ? AbortSignal.any([timeout, init.signal]) : timeout;
   return fetch(input, { ...init, signal });
 }) as typeof fetch;
-const sharedMinter = new PoTokenMinter(() => initializeBotGuard(timedFetch));
+const sharedMinter = new PoTokenMinter(() => initializeBotGuard(timedYoutubeFetch));
 const profiles = ["ANDROID_VR", "IOS", "TV_EMBEDDED", "YTMUSIC", "WEB"] as const;
 type Profile = (typeof profiles)[number];
 type Info = Awaited<ReturnType<Innertube["getBasicInfo"]>>;
@@ -64,7 +66,7 @@ export class YoutubeProvider implements MusicProvider {
   private player: Promise<Player> | undefined;
   private readonly direct = new Map<string, Promise<DirectStream | null>>();
 
-  constructor(request = timedFetch, tokens = sharedMinter) {
+  constructor(request = timedYoutubeFetch, tokens = sharedMinter) {
     this.request = request;
     this.tokens = tokens;
   }

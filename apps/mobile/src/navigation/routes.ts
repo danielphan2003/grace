@@ -11,6 +11,7 @@ export type RootStackParamList = {
   MemoryDetail: { readonly memoryId: string };
   Settings: undefined;
   SettingsEnvironments: undefined;
+  SettingsProviders: undefined;
   AddEnvironment: undefined;
   SettingsPlayback: undefined;
   SettingsNowPlaying: undefined;

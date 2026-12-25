@@ -11,6 +11,9 @@ import type {
   MusicMemory,
   PlaybackQueueState,
   PlaybackQueueStatePatch,
+  ProviderEnvironmentVariable,
+  ProviderSetting,
+  ProviderSettingsResponse,
   RetagFormatStatus,
   SyncDeltaResponse,
   SyncEventsResponse,
@@ -139,6 +142,7 @@ export interface OnDemandCatalogSong {
   readonly durationMs: number;
   readonly artworkUrl?: string;
   readonly artworkThumbUrl?: string;
+  readonly youtubeVideoId?: string;
 }
 
 export type OnDemandUpgradeStatus =
@@ -343,6 +347,64 @@ export const parseFavoritesWithTimestamps = (raw: unknown): FavoritesResponse =>
 
 export const parseFavoritesResponse = (raw: unknown): ReadonlyArray<TrackId> =>
   parseFavoritesWithTimestamps(raw).trackIds;
+
+const parseProviderEnvironmentVariable = (raw: unknown): ProviderEnvironmentVariable => {
+  if (
+    !isRecord(raw) ||
+    !isNonEmptyString(raw.name) ||
+    !isNonEmptyString(raw.label) ||
+    !isNonEmptyString(raw.description) ||
+    typeof raw.value !== "string" ||
+    typeof raw.sensitive !== "boolean" ||
+    typeof raw.configured !== "boolean" ||
+    (raw.source !== "stored" && raw.source !== "server" && raw.source !== "none")
+  ) {
+    throw new Error("Invalid provider environment variable payload");
+  }
+  return {
+    name: raw.name,
+    label: raw.label,
+    description: raw.description,
+    value: raw.value,
+    sensitive: raw.sensitive,
+    configured: raw.configured,
+    source: raw.source,
+  };
+};
+
+const parseProviderSetting = (raw: unknown): ProviderSetting => {
+  if (
+    !isRecord(raw) ||
+    !isNonEmptyString(raw.id) ||
+    !isNonEmptyString(raw.name) ||
+    !isNonEmptyString(raw.description) ||
+    !Array.isArray(raw.capabilities) ||
+    !raw.capabilities.every(isNonEmptyString) ||
+    !Array.isArray(raw.supportedEnvironments) ||
+    !raw.supportedEnvironments.every(isNonEmptyString) ||
+    !isRecord(raw.health) ||
+    !isNonEmptyString(raw.health.state) ||
+    !Array.isArray(raw.environment)
+  ) {
+    throw new Error("Invalid provider settings payload");
+  }
+  return {
+    id: raw.id,
+    name: raw.name,
+    description: raw.description,
+    capabilities: raw.capabilities,
+    supportedEnvironments: raw.supportedEnvironments,
+    health: { state: raw.health.state },
+    environment: raw.environment.map(parseProviderEnvironmentVariable),
+  };
+};
+
+export const parseProviderSettingsResponse = (raw: unknown): ProviderSettingsResponse => {
+  if (!isRecord(raw) || !Array.isArray(raw.providers)) {
+    throw new Error("Invalid provider settings payload");
+  }
+  return { providers: raw.providers.map(parseProviderSetting) };
+};
 
 export const parseEnvironmentCapabilities = (raw: unknown): EnvironmentCapabilities => {
   if (

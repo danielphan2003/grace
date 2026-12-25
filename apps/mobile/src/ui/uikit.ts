@@ -75,6 +75,16 @@ export function dismissKeyboard(): void {
   }
 }
 
+export function copyText(text: string): void {
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  try {
+    graceUIKit().copyText(trimmed);
+  } catch {
+    // Non-fatal in headless or test environments.
+  }
+}
+
 export type BackGesturePhase = "start" | "progress" | "commit" | "cancel";
 export type BackGestureEdge = "left" | "right";
 

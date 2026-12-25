@@ -47,6 +47,7 @@ import { CONTENT_GUTTER, useSafeAreaInsets, useTheme, useWindowSize } from "../.
 import {
   areAnimatorsEnabled,
   type BackGestureEvent,
+  copyText,
   setBackGestureHandler,
   startNativeSpring,
   triggerHaptic,
@@ -2434,14 +2435,29 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             paddingRight: 4,
           }}
         >
-          <Text fontSize={21} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
-            {track.title}
-          </Text>
+          <Pressable
+            disabled={!track.title.trim()}
+            onPress={() => {}}
+            onLongPress={() => {
+              triggerHaptic("confirm");
+              copyText(track.title);
+            }}
+            layout={{ justifyContent: "center" }}
+            style={{ cornerRadius: 8 }}
+          >
+            <Text fontSize={21} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
+              {track.title}
+            </Text>
+          </Pressable>
           <Pressable
             disabled={!track.artist.trim()}
             onPress={() => {
               triggerHaptic("selection");
               navigateAfterCollapse(() => props.onNavigateArtist(track.artist));
+            }}
+            onLongPress={() => {
+              triggerHaptic("confirm");
+              copyText(track.artist);
             }}
             layout={{ justifyContent: "center" }}
             style={{ cornerRadius: 8 }}
@@ -2457,6 +2473,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                 navigateAfterCollapse(() =>
                   props.onNavigateAlbum(track.album, track.artist, track.id),
                 );
+              }}
+              onLongPress={() => {
+                triggerHaptic("confirm");
+                copyText(track.album);
               }}
               layout={{ justifyContent: "center" }}
               style={{ cornerRadius: 8 }}

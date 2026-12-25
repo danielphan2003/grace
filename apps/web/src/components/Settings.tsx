@@ -17,8 +17,14 @@ import {
   summarizeShufflePreset,
   type RelayConfig,
 } from "@grace/client-runtime";
-import type { MusicMemory, Track } from "@grace/contracts";
+import type {
+  MusicMemory,
+  ProviderSetting,
+  ProviderSettingsResponse,
+  Track,
+} from "@grace/contracts";
 import {
+  AudioLines,
   BarChart3,
   BookmarkPlus,
   Check,
@@ -91,10 +97,164 @@ type SettingsView =
   | "ytmusic"
   | "main"
   | "environments"
+  | "providers"
   | "playback"
   | "nowPlaying"
   | "intelligence"
   | "lyrics";
+
+const providerDraftsFromSettings = (
+  settings: ProviderSettingsResponse,
+): Record<string, Record<string, string>> => {
+  const drafts: Record<string, Record<string, string>> = {};
+  for (const provider of settings.providers) {
+    const providerDrafts: Record<string, string> = {};
+    for (const variable of provider.environment) {
+      providerDrafts[variable.name] = variable.sensitive ? "" : variable.value;
+    }
+    drafts[provider.id] = providerDrafts;
+  }
+  return drafts;
+};
+
+function ProvidersView({ onBack }: { onBack: () => void }) {
+  const [settings, setSettings] = useState<ProviderSettingsResponse | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, Record<string, string>>>({});
+  const [error, setError] = useState<string | null>(null);
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const [savedId, setSavedId] = useState<string | null>(null);
+  const [revision, setRevision] = useState(0);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- loads server-side provider settings and environment values when the view opens
+  useEffect(() => {
+    let cancelled = false;
+    void player
+      .getProviderSettings()
+      .then((next) => {
+        if (cancelled) return;
+        setSettings(next);
+        setDrafts(providerDraftsFromSettings(next));
+        setRevision((value) => value + 1);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setError(
+          err instanceof Error ? err.message : "Could not load provider settings from the server.",
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const saveProvider = async (provider: ProviderSetting) => {
+    if (savingId !== null) return;
+    setSavingId(provider.id);
+    setError(null);
+    setSavedId(null);
+    const providerDrafts = drafts[provider.id] ?? {};
+    const environment = provider.environment.flatMap((variable) => {
+      const draft = providerDrafts[variable.name];
+      if (variable.sensitive) {
+        if (draft === undefined || draft.trim().length === 0) return [];
+        return [{ name: variable.name, value: draft.trim() }];
+      }
+      return [{ name: variable.name, value: draft ?? variable.value }];
+    });
+    try {
+      const next = await player.updateProviderEnvironment(provider.id, { environment });
+      setSettings(next);
+      setDrafts(providerDraftsFromSettings(next));
+      setRevision((value) => value + 1);
+      setSavedId(provider.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save provider settings.");
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  return (
+    <div className="settings-subview">
+      <SubViewHeader title="Recognition providers" onBack={onBack} />
+      <div className="settings-group">
+        <small className="setting-hint">
+          Configure server-side provider environment variables. Sensitive values are redacted after
+          saving and apply immediately.
+        </small>
+        {error !== null && <small className="setting-hint">{error}</small>}
+        {settings === null ? (
+          <small className="setting-hint">Loading providers...</small>
+        ) : (
+          settings.providers.map((provider) => (
+            <div key={provider.id} className="settings-control-block">
+              <div className="settings-control-head">
+                <span>{provider.name}</span>
+                <strong>{provider.health.state}</strong>
+              </div>
+              <small className="setting-hint">{provider.description}</small>
+              {provider.environment.map((variable) => (
+                <label
+                  key={`${provider.id}:${variable.name}:${revision}`}
+                  className="env-input-row"
+                >
+                  <span>{variable.label}</span>
+                  <input
+                    type={variable.sensitive ? "password" : "text"}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    autoComplete="off"
+                    aria-label={`${provider.name} ${variable.name}`}
+                    defaultValue={drafts[provider.id]?.[variable.name] ?? ""}
+                    placeholder={
+                      variable.sensitive
+                        ? variable.configured
+                          ? `Saved value from ${variable.source === "server" ? "server env" : "storage"}. Leave blank to keep.`
+                          : "Not configured"
+                        : variable.configured
+                          ? `Current value from ${variable.source === "server" ? "server env" : "storage"}`
+                          : "Not configured"
+                    }
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      setDrafts((current) => ({
+                        ...current,
+                        [provider.id]: {
+                          ...current[provider.id],
+                          [variable.name]: value,
+                        },
+                      }));
+                      setSavedId(null);
+                    }}
+                  />
+                  <small className="setting-hint">
+                    {variable.name} - {variable.description}
+                  </small>
+                </label>
+              ))}
+              {provider.environment.length > 0 && (
+                <button
+                  type="button"
+                  className="menu-item"
+                  disabled={savingId !== null}
+                  onClick={() => void saveProvider(provider)}
+                >
+                  {savingId === provider.id ? "Saving..." : "Save"}
+                </button>
+              )}
+              {savedId === provider.id && (
+                <small className="setting-hint">
+                  Saved. New provider values apply immediately.
+                </small>
+              )}
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
 
 function Setting({
   icon: Icon,
@@ -1206,6 +1366,13 @@ export function Settings({
       </div>
     );
   }
+  if (view === "providers") {
+    return (
+      <div className="settings">
+        <ProvidersView onBack={() => setView("main")} />
+      </div>
+    );
+  }
   if (view === "playback") {
     return (
       <div className="settings">
@@ -1311,6 +1478,20 @@ export function Settings({
           <ChevronRight />
         </span>
       </button>
+
+      {target && (
+        <button
+          type="button"
+          className="menu-item settings-nav-row"
+          onClick={() => setView("providers")}
+        >
+          <AudioLines />
+          Recognition providers
+          <span className="value">
+            <ChevronRight />
+          </span>
+        </button>
+      )}
 
       <button
         type="button"

@@ -83,6 +83,10 @@ export function SearchScreen(props: {
 
   const initialQuery = props.initialQuery?.trim() ?? "";
   const [query, setQuery] = useState(initialQuery);
+  const [lyricMatches, setLyricMatches] = useState<{
+    readonly query: string;
+    readonly tracks: ReadonlyArray<Track>;
+  }>({ query: "", tracks: [] });
   const inputRef = useRef<TextInputRef | null>(null);
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -124,6 +128,27 @@ export function SearchScreen(props: {
   const trimmed = query.trim();
   const canAcquisition = state.effectiveCapabilities.acquisition;
 
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- queries connected servers for lyric matches when the search text settles
+  useEffect(() => {
+    if (trimmed.length < 2) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void store
+        .searchLibraryTracks(trimmed)
+        .then((tracks) => {
+          if (!cancelled) setLyricMatches({ query: trimmed, tracks });
+        })
+        .catch(() => {
+          if (!cancelled) setLyricMatches({ query: trimmed, tracks: [] });
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [trimmed, store]);
+  const activeLyricMatches = lyricMatches.query === trimmed ? lyricMatches.tracks : [];
+
   const activeTrackId = state.currentTrack?.id ?? null;
   const envStateKey = state.environments.map((e) => `${e.id}:${e.status}`).join(",");
   const themeKey = `${theme.dark ? "d" : "l"}:${theme.primary}:${theme.secondaryContainer}:${envStateKey}`;
@@ -149,7 +174,7 @@ export function SearchScreen(props: {
 
   const matchingTracks = useMemo(() => {
     if (trimmed.length === 0) return recentTracks;
-    return filterAndSortTracks({
+    const localMatches = filterAndSortTracks({
       tracks: state.tracks,
       favoriteIds: state.favoriteIds,
       pinnedTrackIds: state.pinnedTrackIds,
@@ -158,6 +183,17 @@ export function SearchScreen(props: {
       query: trimmed,
       searchIndex: state.searchIndex,
     });
+    if (activeLyricMatches.length === 0) return localMatches;
+    const stateTracksById = new Map(state.tracks.map((track) => [track.id, track]));
+    const seen = new Set(localMatches.map((track) => track.id));
+    const combined = [...localMatches];
+    for (const row of activeLyricMatches) {
+      const track = stateTracksById.get(row.id) ?? row;
+      if (seen.has(track.id)) continue;
+      seen.add(track.id);
+      combined.push(track);
+    }
+    return combined;
   }, [
     trimmed,
     recentTracks,
@@ -166,6 +202,7 @@ export function SearchScreen(props: {
     state.pinnedTrackIds,
     sort,
     state.searchIndex,
+    activeLyricMatches,
   ]);
 
   const matchingAlbums = useMemo(() => {

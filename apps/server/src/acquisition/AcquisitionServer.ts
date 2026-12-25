@@ -29,13 +29,17 @@ type CatalogSong = {
   readonly artworkUrl?: string;
   readonly artworkThumbUrl?: string;
   readonly releaseYear?: number;
+  readonly youtubeVideoId?: string;
 };
 
 const MAX_QUERY_LENGTH = 200;
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 64 * 1024 * 1024;
 const MAX_AUDIO_CACHE_BYTES = 96 * 1024 * 1024;
+const MAX_DISK_AUDIO_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
+const DISK_AUDIO_CACHE_TTL_MS = 30 * 24 * 60 * 60_000;
 const AUDIO_CACHE_TTL_MS = 15 * 60_000;
+const YOUTUBE_AUDIO_CACHE_CONTROL = "private, max-age=86400";
 const MAX_COVER_BYTES = 4 * 1024 * 1024;
 const MAX_COVER_CACHE_BYTES = 32 * 1024 * 1024;
 const COVER_CACHE_TTL_MS = 60 * 60_000;
@@ -112,6 +116,7 @@ const config = {
   host: process.env.GRACE_ACQUISITION_HOST ?? "127.0.0.1",
   port: Number.parseInt(process.env.GRACE_ACQUISITION_PORT ?? "5031", 10),
   downloadsDir: process.env.GRACE_SLSKR_DOWNLOADS_DIR ?? "/downloads/complete",
+  youtubeCacheDir: process.env.GRACE_YOUTUBE_CACHE_DIR ?? "/tmp/grace-youtube-cache",
 };
 
 const youtube = new YoutubeProvider();
@@ -339,7 +344,114 @@ const normalizeMatchText = (value: string): string =>
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
 
-const searchCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>> => {
+const parseYoutubeVideoQuery = (query: string): string | null => {
+  const trimmed = query.trim();
+  if (YOUTUBE_ID.test(trimmed)) return trimmed;
+  try {
+    const url = new URL(trimmed);
+    const host = url.hostname
+      .toLowerCase()
+      .replace(/^www\./u, "")
+      .replace(/^m\./u, "");
+    if (host === "youtu.be") {
+      const id = url.pathname.split("/").filter(Boolean)[0] ?? "";
+      return YOUTUBE_ID.test(id) ? id : null;
+    }
+    if (host === "youtube.com" || host === "music.youtube.com" || host === "youtube-nocookie.com") {
+      const candidate =
+        url.searchParams.get("v") ??
+        url.pathname.match(/\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{11})(?:\/|$)/u)?.[1] ??
+        "";
+      return YOUTUBE_ID.test(candidate) ? candidate : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+};
+
+const fetchYoutubeOEmbed = async (id: string): Promise<YoutubeSearchResult | null> => {
+  const endpoint = new URL("https://www.youtube.com/oembed");
+  endpoint.searchParams.set("url", `https://www.youtube.com/watch?v=${id}`);
+  endpoint.searchParams.set("format", "json");
+  const response = await fetch(endpoint, {
+    headers: { accept: "application/json", "user-agent": "Grace/1.0" },
+    signal: AbortSignal.timeout(8_000),
+    redirect: "error",
+  }).catch(() => null);
+  if (!response?.ok) return null;
+  const payload = (await response.json().catch(() => null)) as {
+    readonly title?: unknown;
+    readonly author_name?: unknown;
+  } | null;
+  const title = typeof payload?.title === "string" ? payload.title.trim() : "";
+  if (!title) return null;
+  const channel =
+    typeof payload?.author_name === "string" && payload.author_name.trim().length > 0
+      ? payload.author_name.trim()
+      : "YouTube";
+  return {
+    id,
+    title,
+    channel,
+    durationMs: 0,
+    thumbnailUrl: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+    webpageUrl: `https://www.youtube.com/watch?v=${id}`,
+  };
+};
+
+const catalogSongFromYoutube = (result: YoutubeSearchResult): CatalogSong => {
+  const featureMatch =
+    /[([]\s*(?:feat\.?|ft\.?|featuring)\s+([^)\]]+)[)\]]/iu.exec(result.title)?.[1]?.trim() ?? "";
+  const cleanTitle =
+    result.title.replace(/\s*[([](?:feat\.?|ft\.?|featuring)[^)\]]*[)\]]/giu, "").trim() ||
+    result.title.trim();
+  const channelBase = result.channel.replace(/\s+-\s+topic$/iu, "").trim();
+  const artist = featureMatch || channelBase || "YouTube";
+  const album = channelBase && channelBase !== artist ? channelBase : "On Demand";
+  const artworkUrl = `https://i.ytimg.com/vi/${result.id}/hqdefault.jpg`;
+  return {
+    id: `yt_${result.id}`,
+    youtubeVideoId: result.id,
+    title: cleanTitle,
+    artist,
+    album,
+    durationMs: result.durationMs,
+    artworkUrl,
+    artworkThumbUrl: artworkUrl,
+  };
+};
+
+const rankCatalogSongs = (
+  songs: ReadonlyArray<CatalogSong>,
+  query: string,
+): ReadonlyArray<CatalogSong> => {
+  const normalizedQuery = normalizeMatchText(query);
+  const tokens = normalizedQuery.split(" ").filter(Boolean);
+  const score = (song: CatalogSong): number => {
+    const hay = normalizeMatchText(`${song.title} ${song.artist} ${song.album}`);
+    let total = 0;
+    for (const token of tokens) {
+      if (hay.split(" ").some((part) => part.startsWith(token))) total += 4;
+      else if (hay.includes(token)) total += 1;
+    }
+    if (normalizedQuery.length > 0 && hay.includes(normalizedQuery)) total += 12;
+    const normalizedTitle = normalizeMatchText(song.title);
+    if (
+      normalizedTitle.length > 0 &&
+      (normalizedTitle.includes(normalizedQuery) || normalizedQuery.includes(normalizedTitle))
+    ) {
+      total += 12;
+    }
+    return total;
+  };
+  return songs
+    .map((song, index) => ({ song, index, score: score(song) }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map((entry) => entry.song);
+};
+
+const searchItunesCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>> => {
   const endpoint = new URL("https://itunes.apple.com/search");
   endpoint.searchParams.set("media", "music");
   endpoint.searchParams.set("entity", "song");
@@ -356,6 +468,35 @@ const searchCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>>
     results?: ReadonlyArray<Record<string, unknown>>;
   };
   return rankItunesCatalogResults(payload.results ?? [], query, 8);
+};
+
+const searchCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>> => {
+  const videoId = parseYoutubeVideoQuery(query);
+  if (videoId !== null) {
+    const video = await fetchYoutubeOEmbed(videoId);
+    return video ? [catalogSongFromYoutube(video)] : [];
+  }
+  const [itunesResult, youtubeResult] = await Promise.allSettled([
+    searchItunesCatalog(query),
+    searchYoutube(query, 8),
+  ]);
+  if (itunesResult.status === "rejected" && youtubeResult.status === "rejected") {
+    throw new Error("catalog search failed");
+  }
+  const songs: Array<CatalogSong> = [];
+  if (itunesResult.status === "fulfilled") songs.push(...itunesResult.value);
+  if (youtubeResult.status === "fulfilled") {
+    for (const result of youtubeResult.value) {
+      const candidate = catalogSongFromYoutube(result);
+      const duplicate = songs.some((existing) => {
+        const a = normalizeMatchText(`${existing.title} ${existing.artist}`);
+        const b = normalizeMatchText(`${candidate.title} ${candidate.artist}`);
+        return a.length > 0 && a === b;
+      });
+      if (!duplicate) songs.push(candidate);
+    }
+  }
+  return rankCatalogSongs(songs, query).slice(0, 12);
 };
 
 const searchYoutube = async (
@@ -518,6 +659,7 @@ const matchYoutubeForSong = async (
   const best = ranked[0] ?? null;
   if (best !== null) {
     youtube.prefetch([best.id]);
+    prefetchYoutubeAudio(best.id);
   }
   return { best, candidates: ranked };
 };
@@ -628,7 +770,7 @@ const proxyDirectYoutubeStream = async (
         if (range.kind === "unsatisfiable") {
           response.writeHead(416, {
             "content-range": `bytes */${total}`,
-            "cache-control": "private, no-store",
+            "cache-control": YOUTUBE_AUDIO_CACHE_CONTROL,
             "x-content-type-options": "nosniff",
           });
           response.end();
@@ -699,7 +841,7 @@ const proxyDirectYoutubeStream = async (
 
         const outHeaders: Record<string, string> = {
           "accept-ranges": "bytes",
-          "cache-control": "private, no-store",
+          "cache-control": YOUTUBE_AUDIO_CACHE_CONTROL,
           "content-type": resolved.contentType,
           "content-length": String(range.end - range.start + 1),
           "x-grace-audio-codec": resolved.codec,
@@ -796,7 +938,7 @@ const proxyDirectYoutubeStream = async (
         }
         const outHeaders: Record<string, string> = {
           "accept-ranges": "bytes",
-          "cache-control": "private, no-store",
+          "cache-control": YOUTUBE_AUDIO_CACHE_CONTROL,
           "content-type": resolved.contentType,
           "x-grace-audio-codec": resolved.codec,
           "x-grace-audio-source": "youtube",
@@ -887,6 +1029,101 @@ const cacheYoutubeAudio = (id: string, entry: CachedAudio): void => {
   }
 };
 
+const diskYoutubeCachePaths = (id: string) => ({
+  audio: NodePath.join(config.youtubeCacheDir, `${id}.audio`),
+  meta: NodePath.join(config.youtubeCacheDir, `${id}.json`),
+});
+
+const pruneDiskYoutubeCache = async (now: number): Promise<void> => {
+  const entries = await NodeFSP.readdir(config.youtubeCacheDir, { withFileTypes: true }).catch(
+    () => [],
+  );
+  const files: Array<{ readonly path: string; readonly mtimeMs: number; readonly size: number }> =
+    [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".audio")) continue;
+    const filePath = NodePath.join(config.youtubeCacheDir, entry.name);
+    const stat = await NodeFSP.stat(filePath).catch(() => null);
+    if (stat === null) continue;
+    files.push({ path: filePath, mtimeMs: stat.mtimeMs, size: stat.size });
+  }
+  files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  let total = files.reduce((sum, file) => sum + file.size, 0);
+  for (const file of files) {
+    const expired = now - file.mtimeMs > DISK_AUDIO_CACHE_TTL_MS;
+    if (!expired && total <= MAX_DISK_AUDIO_CACHE_BYTES) continue;
+    await NodeFSP.rm(file.path, { force: true }).catch(() => {});
+    await NodeFSP.rm(file.path.replace(/\.audio$/u, ".json"), { force: true }).catch(() => {});
+    total -= file.size;
+  }
+};
+
+const readDiskYoutubeAudio = async (id: string): Promise<CachedAudio | null> => {
+  if (!YOUTUBE_ID.test(id)) return null;
+  const paths = diskYoutubeCachePaths(id);
+  try {
+    const stat = await NodeFSP.stat(paths.audio);
+    if (stat.size <= 0 || stat.size > MAX_AUDIO_BYTES) return null;
+    const metaRaw = await NodeFSP.readFile(paths.meta, "utf8").catch(() => "");
+    const meta = metaRaw.length > 0 ? (JSON.parse(metaRaw) as Record<string, unknown>) : {};
+    const cachedAt =
+      typeof meta.cachedAt === "number" && Number.isFinite(meta.cachedAt)
+        ? meta.cachedAt
+        : stat.mtimeMs;
+    if (Date.now() - cachedAt > DISK_AUDIO_CACHE_TTL_MS) {
+      await NodeFSP.rm(paths.audio, { force: true }).catch(() => {});
+      await NodeFSP.rm(paths.meta, { force: true }).catch(() => {});
+      return null;
+    }
+    const data = await NodeFSP.readFile(paths.audio);
+    if (data.byteLength === 0) return null;
+    const detected = detectAudioFormat(data);
+    const contentType =
+      typeof meta.contentType === "string" && meta.contentType.length > 0
+        ? meta.contentType
+        : detected.contentType;
+    const codec =
+      typeof meta.codec === "string" && meta.codec.length > 0 ? meta.codec : detected.codec;
+    const entry: CachedAudio = {
+      data,
+      contentType,
+      codec,
+      expiresAt: Date.now() + AUDIO_CACHE_TTL_MS,
+    };
+    cacheYoutubeAudio(id, entry);
+    return entry;
+  } catch {
+    return null;
+  }
+};
+
+const writeDiskYoutubeAudio = async (id: string, entry: CachedAudio): Promise<void> => {
+  if (!YOUTUBE_ID.test(id)) return;
+  try {
+    await NodeFSP.mkdir(config.youtubeCacheDir, { recursive: true, mode: 0o700 });
+    const paths = diskYoutubeCachePaths(id);
+    const suffix = `${process.pid}.${Date.now()}.part`;
+    const tmpAudio = `${paths.audio}.${suffix}`;
+    const tmpMeta = `${paths.meta}.${suffix}`;
+    await NodeFSP.writeFile(tmpAudio, entry.data, { mode: 0o600 });
+    await NodeFSP.writeFile(
+      tmpMeta,
+      JSON.stringify({ contentType: entry.contentType, codec: entry.codec, cachedAt: Date.now() }),
+      { mode: 0o600 },
+    );
+    await NodeFSP.rename(tmpAudio, paths.audio);
+    await NodeFSP.rename(tmpMeta, paths.meta);
+    await pruneDiskYoutubeCache(Date.now());
+  } catch {
+    // Disk cache is an optimization; streaming still works without it.
+  }
+};
+
+const prefetchYoutubeAudio = (id: string): void => {
+  if (!YOUTUBE_ID.test(id)) return;
+  void downloadYoutubeAudio(id).catch(() => {});
+};
+
 const downloadYoutubeAudio = async (id: string): Promise<CachedAudio> => {
   if (!YOUTUBE_ID.test(id)) throw new Error("invalid video id");
   const now = Date.now();
@@ -896,6 +1133,8 @@ const downloadYoutubeAudio = async (id: string): Promise<CachedAudio> => {
     youtubeAudioCache.set(id, cached);
     return cached;
   }
+  const fromDisk = await readDiskYoutubeAudio(id);
+  if (fromDisk !== null) return fromDisk;
   const inflight = youtubeAudioInflight.get(id);
   if (inflight !== undefined) return inflight;
 
@@ -931,6 +1170,7 @@ const downloadYoutubeAudio = async (id: string): Promise<CachedAudio> => {
       expiresAt: Date.now() + AUDIO_CACHE_TTL_MS,
     };
     cacheYoutubeAudio(id, entry);
+    await writeDiskYoutubeAudio(id, entry);
     return entry;
   })();
 
@@ -1267,16 +1507,24 @@ const server = NodeHttp.createServer(async (request, response) => {
     const youtubeStream = /^\/youtube\/([A-Za-z0-9_-]{11})\/stream$/u.exec(url.pathname);
     if (request.method === "GET" && youtubeStream !== null) {
       const videoId = youtubeStream[1]!;
-      const cachedFull = youtubeAudioCache.get(videoId);
+      let cachedFull = youtubeAudioCache.get(videoId);
       if (cachedFull === undefined || cachedFull.expiresAt <= Date.now()) {
-        const streamed = await proxyDirectYoutubeStream(videoId, request, response);
-        if (streamed) return;
+        const fromDisk = await readDiskYoutubeAudio(videoId);
+        if (fromDisk !== null) {
+          cachedFull = fromDisk;
+        } else {
+          const streamed = await proxyDirectYoutubeStream(videoId, request, response);
+          if (streamed) {
+            prefetchYoutubeAudio(videoId);
+            return;
+          }
+        }
       }
-      const audio = await downloadYoutubeAudio(videoId);
+      const audio = cachedFull ?? (await downloadYoutubeAudio(videoId));
       const total = audio.data.byteLength;
       const baseHeaders: Record<string, string> = {
         "accept-ranges": "bytes",
-        "cache-control": "private, no-store",
+        "cache-control": YOUTUBE_AUDIO_CACHE_CONTROL,
         "content-type": audio.contentType,
         "x-grace-audio-codec": audio.codec,
         "x-grace-audio-source": "youtube",

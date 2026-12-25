@@ -87,6 +87,7 @@ export {
   parseMusicMemory,
   parsePlaybackQueueState,
   parsePlaybackQueueStatePatch,
+  parseProviderSettingsResponse,
   parseSyncDeltaResponse,
   parseSyncEventsResponse,
   parseTrack,
@@ -249,4 +250,5 @@ export {
   type SongArtworkPalette,
 } from "./theme.ts";
 export { GRACE_TOKENS } from "./tokens.ts";
+export type { ProviderEnvironmentUpdate, ProviderSettingsResponse } from "@grace/contracts";
 export { generateWaveformBars } from "./waveform.ts";

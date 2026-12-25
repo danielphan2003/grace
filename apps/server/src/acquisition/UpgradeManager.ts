@@ -16,6 +16,7 @@ export interface UpgradeRequest {
   readonly album: string;
   readonly durationMs: number;
   readonly artworkUrl?: string;
+  readonly searchQuery?: string;
 }
 
 export interface UpgradeJob {
@@ -798,7 +799,8 @@ export class UpgradeManager {
           this.update(req.trackId, { status: "searching" });
         }
       }
-      const results = library ? [] : await this.search(`${req.artist} ${req.title}`, req);
+      const searchQuery = req.searchQuery?.trim() || `${req.artist} ${req.title}`;
+      const results = library ? [] : await this.search(searchQuery, req);
       const ranked = rankSoulseekCandidates(results, req.artist, req.title, req.durationMs, {
         album: req.album,
         ...(library

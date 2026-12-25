@@ -13,6 +13,8 @@ import type {
   FederatedGlobalModelResponse,
   FederatedModelUpdateInput,
   HistoryMlPriorsResponse,
+  ProviderEnvironmentUpdate,
+  ProviderSettingsResponse,
   LibraryStats,
   ListeningHistoryResponse,
   ListeningStatsRange,
@@ -55,6 +57,7 @@ import {
   parseListeningHistoryResponse,
   parsePlaybackQueueState,
   parsePlaybackQueueStatePatch,
+  parseProviderSettingsResponse,
   parseSyncDeltaResponse,
   parseSyncEventsResponse,
   parseTrack,
@@ -98,6 +101,7 @@ export interface StartOnDemandUpgradePayload {
   readonly album: string;
   readonly durationMs: number;
   readonly artworkUrl?: string;
+  readonly searchQuery?: string;
 }
 
 export interface SimilarTracksResponse {
@@ -212,6 +216,11 @@ const parseCatalogSong = (raw: unknown): OnDemandCatalogSong | null => {
     typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs)
       ? Math.max(0, Math.round(raw.durationMs))
       : 0;
+  const youtubeVideoId = isNonEmptyString(raw.youtubeVideoId)
+    ? raw.youtubeVideoId
+    : raw.id.startsWith("yt_")
+      ? raw.id.slice(3)
+      : undefined;
   return {
     id: raw.id,
     title: raw.title,
@@ -220,6 +229,7 @@ const parseCatalogSong = (raw: unknown): OnDemandCatalogSong | null => {
     durationMs,
     ...(isNonEmptyString(raw.artworkUrl) ? { artworkUrl: raw.artworkUrl } : {}),
     ...(isNonEmptyString(raw.artworkThumbUrl) ? { artworkThumbUrl: raw.artworkThumbUrl } : {}),
+    ...(youtubeVideoId ? { youtubeVideoId } : {}),
   };
 };
 
@@ -470,6 +480,29 @@ export class GraceApiClient {
     return parseLibraryStats(await this.requestJson("/api/stats"));
   }
 
+  async getProviderSettings(signal?: GraceAbortSignal): Promise<ProviderSettingsResponse> {
+    return parseProviderSettingsResponse(
+      await this.requestJson("/api/providers", signal ? { signal } : undefined),
+    );
+  }
+
+  async updateProviderEnvironment(
+    providerId: string,
+    update: ProviderEnvironmentUpdate,
+    signal?: GraceAbortSignal,
+  ): Promise<ProviderSettingsResponse> {
+    const raw = await this.requestJson(
+      `/api/providers/${encodeURIComponent(providerId)}/environment`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(update),
+        ...(signal ? { signal } : {}),
+      },
+    );
+    return parseProviderSettingsResponse(raw);
+  }
+
   async syncDelta(
     cursor: number,
     limit = 200,
@@ -678,6 +711,44 @@ export class GraceApiClient {
       if (parsed) songs.push(parsed);
     }
     return songs;
+  }
+
+  async searchOnDemandYoutube(
+    query: string,
+    signal?: GraceAbortSignal,
+  ): Promise<ReadonlyArray<OnDemandYoutubeCandidate>> {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    const raw = await this.requestJson(
+      `/api/discovery/youtube/search?q=${encodeURIComponent(trimmed)}`,
+      signal ? { signal } : undefined,
+    );
+    if (!isRecord(raw) || !Array.isArray(raw.results)) return [];
+    const results: Array<OnDemandYoutubeCandidate> = [];
+    for (const item of raw.results) {
+      const parsed = parseYoutubeCandidate(item);
+      if (parsed) results.push(parsed);
+    }
+    return results;
+  }
+
+  async searchTracks(query: string, signal?: GraceAbortSignal): Promise<ReadonlyArray<Track>> {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    const raw = await this.requestJson(
+      `/api/tracks?q=${encodeURIComponent(trimmed)}&limit=50`,
+      signal ? { signal } : undefined,
+    );
+    if (!isRecord(raw) || !Array.isArray(raw.tracks)) return [];
+    const tracks: Array<Track> = [];
+    for (const item of raw.tracks) {
+      try {
+        tracks.push(parseTrack(item));
+      } catch {
+        // Ignore malformed search rows.
+      }
+    }
+    return tracks;
   }
 
   async matchOnDemandYoutube(

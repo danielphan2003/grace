@@ -40,6 +40,8 @@ import {
   type OnDemandCatalogSong,
   type OnDemandEntry,
   type OnDemandUpgradeJobResponse,
+  type ProviderEnvironmentUpdate,
+  type ProviderSettingsResponse,
   type OnDemandYoutubeCandidate,
   type PlaybackMlStatus,
   type FederatedSyncResult,
@@ -3696,6 +3698,37 @@ export class GracePlayerStore {
     signal?: AbortSignal,
   ): Promise<ReadonlyArray<OnDemandCatalogSong>> {
     return this.getApiForCapability("acquisition").searchOnDemand(query, signal);
+  }
+
+  async getProviderSettings(): Promise<ProviderSettingsResponse> {
+    return this.getApiForCapability("streaming").getProviderSettings();
+  }
+
+  async updateProviderEnvironment(
+    providerId: string,
+    update: ProviderEnvironmentUpdate,
+  ): Promise<ProviderSettingsResponse> {
+    return this.getApiForCapability("streaming").updateProviderEnvironment(providerId, update);
+  }
+
+  async searchLibraryTracks(query: string): Promise<ReadonlyArray<Track>> {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    const primaryEnvId = this.getPrimaryRemoteEnvId();
+    const results: Array<Track> = [];
+    const seen = new Set<string>();
+    for (const session of this.sessions.values()) {
+      const rows = await session.api.searchTracks(trimmed).catch(() => null);
+      if (rows === null) continue;
+      for (const row of rows) {
+        const scopedId = scopedTrackIdForEnvironment(session.id, row.id, primaryEnvId);
+        const scopedTrack = scopedId === row.id ? row : { ...row, id: scopedId };
+        if (seen.has(scopedTrack.id)) continue;
+        seen.add(scopedTrack.id);
+        results.push(scopedTrack);
+      }
+    }
+    return results;
   }
 
   getOnDemandCoverUrl(trackId: string | undefined): string | undefined {

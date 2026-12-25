@@ -14,6 +14,7 @@ import {
   decodeMutationEnvelope,
   decodeRecordPlayInput,
   decodeTrackMetadataCandidatesRequest,
+  decodeProviderEnvironmentUpdate,
   decodeUpdatePlaybackQueueInput,
   decodeUpdatePlaybackStateInput,
   DeviceCodeApproveResponse,
@@ -72,6 +73,7 @@ import * as Recognition from "../library/Recognition.ts";
 import * as YoutubeMusicImport from "../library/YoutubeMusicImport.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as MediaFiles from "../library/MediaFiles.ts";
+import * as ProviderSettings from "../library/ProviderSettings.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import {
@@ -481,6 +483,7 @@ const apiRoutes = Effect.gen(function* () {
       album?: unknown;
       durationMs?: unknown;
       artworkUrl?: unknown;
+      searchQuery?: unknown;
     };
     if (
       typeof body.trackId !== "string" ||
@@ -497,6 +500,10 @@ const apiRoutes = Effect.gen(function* () {
       typeof body.artworkUrl === "string" && body.artworkUrl.trim().length > 0
         ? body.artworkUrl.trim()
         : undefined;
+    const searchQuery =
+      typeof body.searchQuery === "string" && body.searchQuery.trim().length > 0
+        ? body.searchQuery.trim().slice(0, 200)
+        : undefined;
     const job = losslessUpgrader.start({
       trackId: body.trackId,
       artist: body.artist.trim(),
@@ -507,6 +514,7 @@ const apiRoutes = Effect.gen(function* () {
           ? Math.max(0, Math.round(body.durationMs))
           : 0,
       ...(artworkUrl === undefined ? {} : { artworkUrl }),
+      ...(searchQuery === undefined ? {} : { searchQuery }),
     });
     if (job === undefined) return json({ error: "upgrade unavailable" }, 503);
     return json(job, 200);
@@ -705,7 +713,7 @@ const apiRoutes = Effect.gen(function* () {
       catch: () => "acquisition_unreachable" as const,
     }).pipe(Effect.option);
     if (Option.isNone(upstream)) return json({ error: "audio unavailable" }, 502);
-    const headers: Record<string, string> = { "cache-control": "private, no-store" };
+    const headers: Record<string, string> = { "cache-control": "private, max-age=86400" };
     for (const name of [
       "accept-ranges",
       "content-length",
@@ -2096,14 +2104,68 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
+  const listProviderSettingsRoute = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    yield* auth.requireAdmin(user);
+    const settings = yield* ProviderSettings.listProviderSettings(config, store, config.dbPath);
+    return json(settings);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      ForbiddenError: () => Effect.succeed(json({ error: "forbidden" }, 403)),
+      ProviderSettingsError: () =>
+        Effect.succeed(json({ error: "provider settings unavailable" }, 503)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "library unavailable" }, 503)),
+    }),
+  );
+
+  const updateProviderEnvironmentRoute = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const user = yield* auth.authenticateRequest(request);
+    yield* auth.requireAdmin(user);
+    const params = yield* HttpRouter.params;
+    const providerId = params.id;
+    if (providerId === undefined || providerId.length === 0) {
+      return json({ error: "missing provider id" }, 400);
+    }
+    if (!ProviderSettings.hasProvider(providerId)) {
+      return json({ error: "provider not found" }, 404);
+    }
+    const parsed = yield* decodeProviderEnvironmentUpdate(yield* request.json);
+    const settings = yield* ProviderSettings.updateProviderEnvironment(
+      providerId,
+      parsed,
+      config,
+      store,
+      config.dbPath,
+    );
+    return json(settings);
+  }).pipe(
+    Effect.catchTags({
+      UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
+      ForbiddenError: () => Effect.succeed(json({ error: "forbidden" }, 403)),
+      HttpServerError: () => Effect.succeed(json({ error: "invalid json body" }, 400)),
+      SchemaError: () => Effect.succeed(json({ error: "invalid provider settings payload" }, 400)),
+      ProviderSettingsError: () =>
+        Effect.succeed(json({ error: "provider settings unavailable" }, 503)),
+      LibraryStoreError: () => Effect.succeed(json({ error: "library unavailable" }, 503)),
+    }),
+  );
+
   const recognitionSlots = yield* Semaphore.make(2);
   const identifySong = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
+    const recognition = yield* ProviderSettings.recognitionService(
+      config,
+      store,
+      config.dbPath,
+    ).pipe(Effect.orElseSucceed(() => config.recognition));
     const result = yield* recognitionSlots.withPermitsIfAvailable(1)(
       Effect.gen(function* () {
         const input = yield* decodeIdentifyInput(yield* request.json);
-        return yield* Recognition.identify(config.recognition, store, user.id, input);
+        return yield* Recognition.identify(recognition, store, user.id, input);
       }),
     );
     if (Option.isSome(result) && result.value.memory !== undefined) {
@@ -2331,7 +2393,22 @@ const apiRoutes = Effect.gen(function* () {
 
   const capabilities = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    return yield* HttpConditional.jsonResponse(request, serverCapabilities);
+    const recognition = yield* ProviderSettings.recognitionService(
+      config,
+      store,
+      config.dbPath,
+    ).pipe(Effect.orElseSucceed(() => undefined));
+    const payload =
+      recognition === undefined
+        ? serverCapabilities
+        : EnvironmentCapabilities.make({
+            ...serverCapabilities,
+            features: {
+              ...serverCapabilities.features,
+              recognition: recognition.available,
+            },
+          });
+    return yield* HttpConditional.jsonResponse(request, payload);
   });
 
   const routes = [
@@ -2349,6 +2426,8 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("GET", "/api/tokens", listTokens),
     HttpRouter.route("POST", "/api/tokens", createToken),
     HttpRouter.route("DELETE", "/api/tokens/:id", deleteToken),
+    HttpRouter.route("GET", "/api/providers", listProviderSettingsRoute),
+    HttpRouter.route("PUT", "/api/providers/:id/environment", updateProviderEnvironmentRoute),
     HttpRouter.route("GET", "/api/stats", stats),
     HttpRouter.route("GET", "/api/tracks", searchTracks),
     HttpRouter.route("GET", "/api/discovery/catalog/search", acquisitionCatalogSearch),

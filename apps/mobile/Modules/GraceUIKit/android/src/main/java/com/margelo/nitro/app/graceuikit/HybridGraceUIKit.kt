@@ -1,6 +1,8 @@
 package com.margelo.nitro.app.graceuikit
 
 import android.animation.ValueAnimator
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.os.Build
@@ -9,6 +11,7 @@ import android.os.Looper
 import android.view.Choreographer
 import android.view.HapticFeedbackConstants
 import android.view.inputmethod.InputMethodManager
+import android.widget.Toast
 import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -96,6 +99,17 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
   }
 
   override fun isSystemDark(): Boolean = GraceUIKitHelpers.isSystemDark()
+
+  override fun copyText(text: String) {
+    mainHandler.post {
+      val context = runCatching { AndroidHost.context }.getOrNull() ?: return@post
+      val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return@post
+      runCatching {
+        clipboard.setPrimaryClip(ClipData.newPlainText("Grace", text))
+        Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+      }
+    }
+  }
 
   override fun setOnAppearanceChange(listener: Callback<(dark: Boolean) -> Unit>?) {
     GraceUIKitHelpers.setJsAppearanceListener(listener)

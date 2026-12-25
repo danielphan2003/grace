@@ -1,7 +1,7 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import type { OnDemandEntry } from "@grace/client-runtime";
 import type { TrackId } from "@grace/contracts";
-import { Text, View } from "nitro-ui-renderer";
+import { Text, TextInput, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
 import { GroupedSection } from "../../ui/Grouped.tsx";
@@ -13,7 +13,7 @@ import { RemoteImage } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { triggerHaptic } from "../../ui/uikit.ts";
+import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
 
 function formatMegabytes(bytes: number): string {
@@ -113,6 +113,7 @@ export function AudioSourceSheet(props: {
   const entry = state.onDemand[props.trackId];
   const activeVideoId =
     entry?.youtubeVideoId ?? (props.trackId.startsWith("yt_") ? props.trackId.slice(3) : undefined);
+  const [query, setQuery] = useState(() => (track ? `${track.artist} ${track.title}`.trim() : ""));
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- fetches current server upgrade progress and resumes polling when sheet opens
   useEffect(() => {
@@ -164,6 +165,48 @@ export function AudioSourceSheet(props: {
         </View>
       ) : null}
 
+      <GroupedSection title="Search query">
+        <View layout={{ padding: 14, gap: 10 }}>
+          <TextInput
+            defaultValue={query}
+            onTextChanged={(change) => {
+              setQuery(change.text);
+            }}
+            placeholder="Artist, song title, or search terms..."
+            layout={{ height: 46, paddingHorizontal: 14 }}
+            style={{ background: theme.surfaceContainerLowest, cornerRadius: 16 }}
+          />
+          <View layout={{ flexDirection: "row", gap: 10 }}>
+            <View layout={{ flex: 1 }}>
+              <M3Button
+                variant="tonal"
+                icon="search"
+                label="YouTube"
+                contentDescription="Search YouTube with query"
+                onPress={() => {
+                  dismissKeyboard();
+                  triggerHaptic("selection");
+                  void store.searchOnDemandYoutubeCandidates(props.trackId as TrackId, query);
+                }}
+              />
+            </View>
+            <View layout={{ flex: 1 }}>
+              <M3Button
+                variant="tonal"
+                icon="auto_awesome"
+                label="Soulseek"
+                contentDescription="Search Soulseek with query"
+                onPress={() => {
+                  dismissKeyboard();
+                  triggerHaptic("selection");
+                  if (track) void store.retryOnDemandUpgrade(track, query);
+                }}
+              />
+            </View>
+          </View>
+        </View>
+      </GroupedSection>
+
       <GroupedSection title="Lossless Upgrade">
         <View
           layout={{
@@ -198,7 +241,7 @@ export function AudioSourceSheet(props: {
               label="Retry"
               onPress={() => {
                 triggerHaptic("selection");
-                void store.retryOnDemandUpgrade(track);
+                void store.retryOnDemandUpgrade(track, query);
               }}
             />
           ) : null}
@@ -218,7 +261,7 @@ export function AudioSourceSheet(props: {
                 label="Find audio sources"
                 onPress={() => {
                   triggerHaptic("selection");
-                  void store.loadOnDemandCandidates(track);
+                  void store.searchOnDemandYoutubeCandidates(props.trackId as TrackId, query);
                 }}
               />
             ) : null}

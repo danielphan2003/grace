@@ -13,6 +13,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.os.Build
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.TypedValue
@@ -245,6 +246,14 @@ internal class ToolbarSearch(
     glyph.setImageDrawable(tintedGlyphDrawable(context, GLYPH_SEARCH, muted, 20f))
     field.setTextColor(target.headerFg)
     field.setHintTextColor(muted)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      field.textCursorDrawable =
+        GradientDrawable().apply {
+          shape = GradientDrawable.RECTANGLE
+          setColor(target.headerFg)
+          setSize(context.dp(2f).coerceAtLeast(2), context.dp(22f).coerceAtLeast(2))
+        }
+    }
     clear.setImageDrawable(tintedGlyphDrawable(context, GLYPH_CLOSE, muted, 20f))
     pill.invalidate()
   }

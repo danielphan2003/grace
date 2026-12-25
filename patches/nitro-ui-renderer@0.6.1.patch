@@ -3044,19 +3044,21 @@ index c9b2da4d758a340dc79f65dce072599e1d92e8fa..13a8a86a1eed2721b09ac126086c0be2
        editor.includeFontPadding = false
        editor.minWidth = 0
 diff --git a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt b/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
-index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..d8c38197b2acc30fcdbbdb1052c40fe97846a4f4 100644
+index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..b8dd39851c6e38ef26c5f279f88123cdd6dffad7 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
-@@ -1,6 +1,8 @@
+@@ -1,6 +1,10 @@
  package com.margelo.nitro.renderer
  
  import android.content.Context
 +import android.content.res.Configuration
++import android.graphics.Color
++import android.graphics.drawable.GradientDrawable
 +import android.os.Build
  import android.text.Editable
  import android.text.Selection
  import android.text.SpannableStringBuilder
-@@ -10,6 +12,23 @@ import android.view.inputmethod.EditorInfo
+@@ -10,6 +14,23 @@ import android.view.inputmethod.EditorInfo
  import android.view.inputmethod.InputConnection
  import android.widget.EditText
  import android.widget.TextView
@@ -3080,7 +3082,7 @@ index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..d8c38197b2acc30fcdbbdb1052c40fe9
  
  internal class NativeTextInputView(context: Context) : EditText(context) {
    var decideEdit: ((String, String) -> String)? = null
-@@ -17,6 +36,7 @@ internal class NativeTextInputView(context: Context) : EditText(context) {
+@@ -17,6 +38,7 @@ internal class NativeTextInputView(context: Context) : EditText(context) {
    var applyingText = false
    private var mutationDepth = 0
    private var compositionStart: String? = null
@@ -3088,7 +3090,7 @@ index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..d8c38197b2acc30fcdbbdb1052c40fe9
  
    init {
      val factory =
-@@ -34,6 +54,54 @@ internal class NativeTextInputView(context: Context) : EditText(context) {
+@@ -34,6 +56,61 @@ internal class NativeTextInputView(context: Context) : EditText(context) {
          override fun afterTextChanged(s: Editable?) = changed()
        }
      )
@@ -3132,10 +3134,17 @@ index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..d8c38197b2acc30fcdbbdb1052c40fe9
 +        if (style.hasValue(1)) highlightColor = style.getColor(1, highlightColor)
 +        style.getColorStateList(2)?.let(::setHintTextColor)
 +      }
-+      val cursor = style.getResourceId(3, 0)
-+      if (cursor != 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-+        setTextCursorDrawable(cursor)
-+        if (colors != null) textCursorDrawable?.mutate()?.setTint(colors.cursor)
++      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++        val cursorColor =
++          colors?.cursor ?: style.getColorStateList(0)?.defaultColor ?: Color.WHITE
++        val density = resources.displayMetrics.density
++        val cursorDrawable =
++          GradientDrawable().apply {
++            shape = GradientDrawable.RECTANGLE
++            setColor(cursorColor)
++            setSize(maxOf(2, (density * 2f).toInt()), maxOf(2, (textSize * 1.15f).toInt()))
++          }
++        setTextCursorDrawable(cursorDrawable)
 +      }
 +    } finally {
 +      style.recycle()

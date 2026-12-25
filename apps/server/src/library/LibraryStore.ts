@@ -283,6 +283,23 @@ export class LibraryStore extends Context.Service<
       doc: LyricsDocument,
       sourceMtimeMs: number,
     ) => Effect.Effect<void, LibraryStoreError>;
+    readonly listProviderEnvironment: () => Effect.Effect<
+      ReadonlyArray<{
+        readonly providerId: string;
+        readonly name: string;
+        readonly value: string;
+        readonly sensitive: boolean;
+      }>,
+      LibraryStoreError
+    >;
+    readonly replaceProviderEnvironment: (
+      providerId: string,
+      entries: ReadonlyArray<{
+        readonly name: string;
+        readonly value: string;
+        readonly sensitive: boolean;
+      }>,
+    ) => Effect.Effect<void, LibraryStoreError>;
     readonly upsertLyricsAndMarkTrack: (
       doc: LyricsDocument,
       sourceMtimeMs: number,
@@ -1298,34 +1315,62 @@ const make = Effect.gen(function* () {
     const clampedLimit = Math.max(1, Math.min(limit, 500));
     const safeOffset = Math.max(0, Math.floor(offset));
     const ftsQuery = SearchText.buildFtsPrefixQuery(query);
-    const rows =
-      ftsQuery.length === 0
-        ? yield* reader
-            .unsafe(
-              `SELECT ${TRACK_COLUMNS} FROM tracks ORDER BY artist ASC, album ASC, disc_number ASC, track_number ASC, title ASC LIMIT ? OFFSET ?`,
-              [clampedLimit, safeOffset],
-            )
-            .pipe(Effect.flatMap(decodeTrackRows))
-        : yield* reader`
-              SELECT
-                t.id, t.title, t.artist, t.artists_json, t.album, t.track_number, t.disc_number, t.duration_ms,
-                t.size_bytes, t.sample_rate_hz, t.bit_depth, t.bitrate_kbps, t.codec,
-                t.replay_gain_track_db, t.replay_gain_album_db, t.replay_gain_track_peak,
-                t.replay_gain_album_peak, t.has_lyrics, t.lyrics_format, t.cover_hash,
-                t.updated_at_ms, t.audio_updated_at_ms
-              FROM (
-                SELECT rowid, bm25(tracks_fts) AS rank
-                FROM tracks_fts
-                WHERE tracks_fts MATCH ${ftsQuery}
-                ORDER BY rank ASC
-                LIMIT ${clampedLimit}
-                OFFSET ${safeOffset}
-              ) m
-              JOIN tracks t ON t.rowid = m.rowid
-              ORDER BY m.rank ASC, t.title ASC
-            `.pipe(Effect.flatMap(decodeTrackRows));
+    if (ftsQuery.length === 0) {
+      const rows = yield* reader
+        .unsafe(
+          `SELECT ${TRACK_COLUMNS} FROM tracks ORDER BY artist ASC, album ASC, disc_number ASC, track_number ASC, title ASC LIMIT ? OFFSET ?`,
+          [clampedLimit, safeOffset],
+        )
+        .pipe(Effect.flatMap(decodeTrackRows));
+      return rows.map(rowToTrack);
+    }
 
-    return rows.map(rowToTrack);
+    const metadataRows = yield* reader`
+      SELECT
+        t.id, t.title, t.artist, t.artists_json, t.album, t.track_number, t.disc_number, t.duration_ms,
+        t.size_bytes, t.sample_rate_hz, t.bit_depth, t.bitrate_kbps, t.codec,
+        t.replay_gain_track_db, t.replay_gain_album_db, t.replay_gain_track_peak,
+        t.replay_gain_album_peak, t.has_lyrics, t.lyrics_format, t.cover_hash,
+        t.updated_at_ms, t.audio_updated_at_ms
+      FROM (
+        SELECT rowid, bm25(tracks_fts) AS rank
+        FROM tracks_fts
+        WHERE tracks_fts MATCH ${ftsQuery}
+        ORDER BY rank ASC
+        LIMIT ${clampedLimit + safeOffset}
+      ) m
+      JOIN tracks t ON t.rowid = m.rowid
+      ORDER BY m.rank ASC, t.title ASC
+    `.pipe(Effect.flatMap(decodeTrackRows));
+
+    const lyricsRows = yield* reader`
+      SELECT
+        t.id, t.title, t.artist, t.artists_json, t.album, t.track_number, t.disc_number, t.duration_ms,
+        t.size_bytes, t.sample_rate_hz, t.bit_depth, t.bitrate_kbps, t.codec,
+        t.replay_gain_track_db, t.replay_gain_album_db, t.replay_gain_track_peak,
+        t.replay_gain_album_peak, t.has_lyrics, t.lyrics_format, t.cover_hash,
+        t.updated_at_ms, t.audio_updated_at_ms
+      FROM (
+        SELECT lc.track_id AS track_id, bm25(lyrics_fts) AS rank
+        FROM lyrics_fts
+        JOIN lyrics_cache lc ON lc.rowid = lyrics_fts.rowid
+        WHERE lyrics_fts MATCH ${ftsQuery}
+        ORDER BY rank ASC
+        LIMIT ${clampedLimit + safeOffset}
+      ) m
+      JOIN tracks t ON t.id = m.track_id
+      ORDER BY m.rank ASC, t.title ASC
+    `.pipe(Effect.flatMap(decodeTrackRows));
+
+    const ordered: Array<Track> = [];
+    const seen = new Set<string>();
+    for (const row of [...metadataRows, ...lyricsRows]) {
+      const track = rowToTrack(row);
+      if (seen.has(track.id)) continue;
+      seen.add(track.id);
+      ordered.push(track);
+    }
+    return ordered.slice(safeOffset, safeOffset + clampedLimit);
   }, storeError("LibraryStore.searchTracks"));
 
   const getTrack = Effect.fn("LibraryStore.getTrack")(function* (id: TrackId) {
@@ -1589,34 +1634,82 @@ const make = Effect.gen(function* () {
     sourceMtimeMs: number,
   ) {
     const encoded = yield* Effect.try(() => LyricsCodec.encodeCompactLyricsBlob(doc));
+    const lyricsText = SearchText.foldSearchText(LyricsCodec.searchableLyricsText(doc));
     yield* writer`
-        INSERT INTO lyrics_cache (track_id, format, language, document_json, document_zblob, source_mtime_ms)
-        VALUES (${doc.trackId}, ${doc.format}, ${doc.language ?? null}, '', ${encoded}, ${sourceMtimeMs})
+        INSERT INTO lyrics_cache (track_id, format, language, document_json, document_zblob, lyrics_text, source_mtime_ms)
+        VALUES (${doc.trackId}, ${doc.format}, ${doc.language ?? null}, '', ${encoded}, ${lyricsText}, ${sourceMtimeMs})
         ON CONFLICT(track_id) DO UPDATE SET
           format = excluded.format,
           language = excluded.language,
           document_json = excluded.document_json,
           document_zblob = excluded.document_zblob,
+          lyrics_text = excluded.lyrics_text,
           source_mtime_ms = excluded.source_mtime_ms
       `;
   }, storeError("LibraryStore.upsertLyrics"));
+
+  const listProviderEnvironment = Effect.fn("LibraryStore.listProviderEnvironment")(function* () {
+    const rows = yield* reader<{
+      readonly provider_id: string;
+      readonly name: string;
+      readonly value: string;
+      readonly sensitive: number;
+    }>`
+        SELECT provider_id, name, value, sensitive
+        FROM provider_environment
+        ORDER BY provider_id ASC, name ASC
+      `;
+    return rows.map((row) => ({
+      providerId: row.provider_id,
+      name: row.name,
+      value: row.value,
+      sensitive: row.sensitive === 1,
+    }));
+  }, storeError("LibraryStore.listProviderEnvironment"));
+
+  const replaceProviderEnvironment = Effect.fn("LibraryStore.replaceProviderEnvironment")(
+    function* (
+      providerId: string,
+      entries: ReadonlyArray<{
+        readonly name: string;
+        readonly value: string;
+        readonly sensitive: boolean;
+      }>,
+    ) {
+      const now = yield* Clock.currentTimeMillis;
+      yield* writer.withTransaction(
+        Effect.gen(function* () {
+          yield* writer`DELETE FROM provider_environment WHERE provider_id = ${providerId}`;
+          for (const entry of entries) {
+            yield* writer`
+              INSERT INTO provider_environment (provider_id, name, value, sensitive, updated_at_ms)
+              VALUES (${providerId}, ${entry.name}, ${entry.value}, ${entry.sensitive ? 1 : 0}, ${now})
+            `;
+          }
+        }),
+      );
+    },
+    storeError("LibraryStore.replaceProviderEnvironment"),
+  );
 
   const upsertLyricsAndMarkTrack = Effect.fn("LibraryStore.upsertLyricsAndMarkTrack")(function* (
     doc: LyricsDocument,
     sourceMtimeMs: number,
   ) {
     const encoded = yield* Effect.try(() => LyricsCodec.encodeCompactLyricsBlob(doc));
+    const lyricsText = SearchText.foldSearchText(LyricsCodec.searchableLyricsText(doc));
     const now = yield* Clock.currentTimeMillis;
     const cursor = yield* writer.withTransaction(
       Effect.gen(function* () {
         yield* writer`
-          INSERT INTO lyrics_cache (track_id, format, language, document_json, document_zblob, source_mtime_ms)
-          VALUES (${doc.trackId}, ${doc.format}, ${doc.language ?? null}, '', ${encoded}, ${sourceMtimeMs})
+          INSERT INTO lyrics_cache (track_id, format, language, document_json, document_zblob, lyrics_text, source_mtime_ms)
+          VALUES (${doc.trackId}, ${doc.format}, ${doc.language ?? null}, '', ${encoded}, ${lyricsText}, ${sourceMtimeMs})
           ON CONFLICT(track_id) DO UPDATE SET
             format = excluded.format,
             language = excluded.language,
             document_json = excluded.document_json,
             document_zblob = excluded.document_zblob,
+            lyrics_text = excluded.lyrics_text,
             source_mtime_ms = excluded.source_mtime_ms
         `;
         yield* writer`
@@ -4624,6 +4717,8 @@ const make = Effect.gen(function* () {
     removeTrackBatch,
     transferFavoritesAndRemoveTrack,
     upsertLyrics,
+    listProviderEnvironment,
+    replaceProviderEnvironment,
     upsertLyricsAndMarkTrack,
     listTracksMissingLyrics,
     getLyrics,

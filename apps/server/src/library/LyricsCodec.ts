@@ -95,6 +95,13 @@ export const encodeCompactLyricsBlob = (doc: LyricsDocument): Uint8Array => {
   return new Uint8Array(compressed.buffer, compressed.byteOffset, compressed.byteLength);
 };
 
+export const searchableLyricsText = (doc: LyricsDocument): string =>
+  doc.lines
+    .map((line) =>
+      [line.text, line.romanization ?? "", line.translation ?? ""].filter(Boolean).join(" "),
+    )
+    .join("\n");
+
 export const decodeCompactLyricsBlob = (trackId: TrackId, blob: Uint8Array): LyricsDocument => {
   const inflated = NodeZlib.inflateRawSync(blob);
   const parsed = JSON.parse(inflated.toString("utf8")) as EncodedDoc;

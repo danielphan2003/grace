@@ -142,6 +142,17 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
       onPress: () => navigation.navigate("SettingsEnvironments"),
     });
 
+    rows.push({
+      id: "providers",
+      section: "connections",
+      icon: "hearing",
+      title: "Recognition providers",
+      detail: "Shazam, ACRCloud, AudD, AcoustID",
+      keywords:
+        "song recognition providers environment variables acrcloud audd acoustid shazam api key credentials humming",
+      onPress: () => navigation.navigate("SettingsProviders"),
+    });
+
     return rows;
   }, [
     cellularLossless,

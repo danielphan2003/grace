@@ -397,6 +397,50 @@ export interface EnvironmentCapabilities extends Schema.Schema.Type<
   typeof EnvironmentCapabilities
 > {}
 
+export const ProviderEnvironmentVariable = Schema.Struct({
+  name: Schema.String,
+  label: Schema.String,
+  description: Schema.String,
+  value: Schema.String,
+  sensitive: Schema.Boolean,
+  configured: Schema.Boolean,
+  source: Schema.Literals(["stored", "server", "none"]),
+});
+export interface ProviderEnvironmentVariable extends Schema.Schema.Type<
+  typeof ProviderEnvironmentVariable
+> {}
+
+export const ProviderSetting = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  description: Schema.String,
+  capabilities: Schema.Array(Schema.String),
+  supportedEnvironments: Schema.Array(Schema.String),
+  health: Schema.Struct({ state: Schema.String }),
+  environment: Schema.Array(ProviderEnvironmentVariable),
+});
+export interface ProviderSetting extends Schema.Schema.Type<typeof ProviderSetting> {}
+
+export const ProviderSettingsResponse = Schema.Struct({
+  providers: Schema.Array(ProviderSetting),
+});
+export interface ProviderSettingsResponse extends Schema.Schema.Type<
+  typeof ProviderSettingsResponse
+> {}
+
+export const ProviderEnvironmentUpdate = Schema.Struct({
+  environment: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      value: Schema.optionalKey(Schema.String),
+    }),
+  ),
+  remove: Schema.optionalKey(Schema.Array(Schema.String)),
+});
+export interface ProviderEnvironmentUpdate extends Schema.Schema.Type<
+  typeof ProviderEnvironmentUpdate
+> {}
+
 export const TrackSearchResponse = Schema.Struct({
   query: Schema.String,
   tracks: Schema.Array(Track),
@@ -942,6 +986,9 @@ export type WsClientMessage = typeof WsClientMessage.Type;
 export const decodeTrack = Schema.decodeUnknownEffect(Track);
 export const decodeHealthResponse = Schema.decodeUnknownEffect(HealthResponse);
 export const decodeEnvironmentCapabilities = Schema.decodeUnknownEffect(EnvironmentCapabilities);
+export const decodeProviderSettingsResponse = Schema.decodeUnknownEffect(ProviderSettingsResponse);
+export const decodeProviderEnvironmentUpdate =
+  Schema.decodeUnknownEffect(ProviderEnvironmentUpdate);
 export const decodeLibraryStats = Schema.decodeUnknownEffect(LibraryStats);
 export const decodeLyricsDocument = Schema.decodeUnknownEffect(LyricsDocument);
 export const decodeMusicMemory = Schema.decodeUnknownEffect(MusicMemory);

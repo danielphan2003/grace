@@ -25,6 +25,7 @@ export declare class GraceUIKit extends HybridObject {
   getSystemColorPalettesJson(): string;
   areAnimatorsEnabled(): boolean;
   dismissKeyboard(): void;
+  copyText(text: string): void;
   haptic(kind: string): void;
   setBackGestureHandler(
     enabled: boolean,

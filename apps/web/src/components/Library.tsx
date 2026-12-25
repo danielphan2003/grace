@@ -65,6 +65,7 @@ interface Props {
   group: { kind: "album" | "artist"; track: Track; artist?: string } | null;
   search: boolean;
   query: string;
+  lyricMatches?: readonly Track[];
   selection: readonly TrackId[];
   positions: Map<string, number>;
   input: RefObject<HTMLInputElement | null>;
@@ -86,7 +87,7 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "bas
 const albumKey = (track: Track) => track.artist + "\0" + track.album;
 const tie = (a: Track, b: Track) => (a.id === b.id ? 0 : a.id < b.id ? -1 : 1);
 const newest = (a: Track, b: Track) => b.updatedAtMs - a.updatedAtMs || tie(a, b);
-function libraryRows({ state, tab, sort, group, query }: Props, searching: boolean) {
+function libraryRows({ state, tab, sort, group, query, lyricMatches }: Props, searching: boolean) {
   const {
     tracks,
     favoriteIds,
@@ -135,6 +136,14 @@ function libraryRows({ state, tab, sort, group, query }: Props, searching: boole
       const folded = searchIndex.get(t.id) || foldSearchText(text);
       return terms.every((term) => (foldSearchText(term) === term ? folded : text).includes(term));
     });
+    const seen = new Set(rows.map((t) => t.id));
+    const byId = new Map(envTracks.map((t) => [t.id, t]));
+    for (const match of lyricMatches ?? []) {
+      const track = byId.get(match.id) ?? match;
+      if (seen.has(track.id)) continue;
+      seen.add(track.id);
+      rows.push(track);
+    }
   } else if (albums) {
     const byAlbum = new Map<string, Track>();
     for (const track of envTracks) {

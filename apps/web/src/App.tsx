@@ -1,3 +1,4 @@
+// @effect-diagnostics globalTimers:off -- debounces server lyric-search requests in the web UI.
 import type { MusicMemory, Track, TrackId } from "@grace/contracts";
 import { Check, X } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -85,11 +86,34 @@ export function App() {
   const [nav, setNav] = useState(initialNav);
   const [sort, setSort] = useState<Sort>(() => readPreference(sortKey, sorts));
   const [panel, setPanel] = useState<Panel | null>(null);
+  const [lyricMatches, setLyricMatches] = useState<{
+    readonly query: string;
+    readonly tracks: ReadonlyArray<Track>;
+  }>({ query: "", tracks: [] });
   const input = useRef<HTMLInputElement>(null);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const composing = useRef(false);
   const [positions] = useState(() => new Map<string, number>());
   const { tab, group, search, query, selection, layer } = nav;
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- queries connected servers for lyric matches when the search text settles
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed.length < 2) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void player
+        .searchLibraryTracks(trimmed)
+        .then((tracks) => {
+          if (!cancelled) setLyricMatches({ query: trimmed, tracks });
+        })
+        .catch(() => {});
+    }, 180);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [query]);
+  const activeLyricMatches = lyricMatches.query === query.trim() ? lyricMatches.tracks : [];
   const track = state.currentTrack ?? (!mobile ? state.tracks[0] : undefined);
   const style = usePalette(track, player.getOnDemandCoverUrl(track?.id));
   const full = mobile && !!track && nav.full;
@@ -249,6 +273,7 @@ export function App() {
         group={group}
         search={search}
         query={query}
+        lyricMatches={activeLyricMatches}
         selection={selection}
         toggle={toggle}
         positions={positions}

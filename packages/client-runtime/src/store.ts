@@ -17,6 +17,8 @@ import type {
   PlaybackQueueStatePatch,
   PlaybackSkipSource,
   PlaybackTrigger,
+  ProviderEnvironmentUpdate,
+  ProviderSettingsResponse,
   ScanSummary,
   Track,
   TrackId,
@@ -245,6 +247,14 @@ export interface GraceClientStoreOptions {
 
 const normalizeOnDemandId = (id: string): TrackId =>
   (isOnDemandTrackId(id) ? id : `od_${id}`) as TrackId;
+
+const youtubeVideoIdForCatalogSong = (song: OnDemandCatalogSong): string | undefined =>
+  song.youtubeVideoId ?? (song.id.startsWith("yt_") ? song.id.slice(3) : undefined);
+
+const youtubeVideoIdForRawId = (rawId: string): string | undefined => {
+  const raw = rawId.startsWith("od_") ? rawId.slice(3) : rawId;
+  return raw.startsWith("yt_") ? raw.slice(3) : undefined;
+};
 
 const makeVirtualTrack = (song: OnDemandCatalogSong): Track => ({
   id: normalizeOnDemandId(song.id),
@@ -2425,9 +2435,7 @@ export class GraceClientStore {
 
     if (isOnDemandTrackId(origin.rawTrackId)) {
       const entry = this.state.onDemand[track.id] ?? this.state.onDemand[origin.rawTrackId];
-      const ytId =
-        entry?.youtubeVideoId ??
-        (origin.rawTrackId.startsWith("yt_") ? origin.rawTrackId.slice(3) : "");
+      const ytId = entry?.youtubeVideoId ?? youtubeVideoIdForRawId(origin.rawTrackId) ?? "";
       return ytId ? api.onDemandStreamUrl(ytId) : api.streamUrl(origin.rawTrackId);
     }
     if (this.shouldUseMeteredOpus(track)) {
@@ -2462,9 +2470,7 @@ export class GraceClientStore {
         streamUrl = this.getStreamUrlForTrack(track) ?? "";
       } else if (isOnDemandTrackId(origin.rawTrackId)) {
         const entry = this.state.onDemand[track.id] ?? this.state.onDemand[origin.rawTrackId];
-        const ytId =
-          entry?.youtubeVideoId ??
-          (origin.rawTrackId.startsWith("yt_") ? origin.rawTrackId.slice(3) : "");
+        const ytId = entry?.youtubeVideoId ?? youtubeVideoIdForRawId(origin.rawTrackId) ?? "";
         streamUrl = ytId ? api.onDemandStreamUrl(ytId) : api.streamUrl(origin.rawTrackId);
       } else {
         streamUrl = api.streamUrl(origin.rawTrackId);
@@ -4361,6 +4367,41 @@ export class GraceClientStore {
     }
   }
 
+  async getProviderSettings(): Promise<ProviderSettingsResponse> {
+    const api = this.getApiForCapability("streaming");
+    if (!api) throw new Error("Connect to a Grace server first");
+    return api.getProviderSettings();
+  }
+
+  async updateProviderEnvironment(
+    providerId: string,
+    update: ProviderEnvironmentUpdate,
+  ): Promise<ProviderSettingsResponse> {
+    const api = this.getApiForCapability("streaming");
+    if (!api) throw new Error("Connect to a Grace server first");
+    return api.updateProviderEnvironment(providerId, update);
+  }
+
+  async searchLibraryTracks(query: string): Promise<ReadonlyArray<Track>> {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    const results: Array<Track> = [];
+    const seen = new Set<string>();
+    for (const [envId, session] of this.remoteSessions) {
+      if (!session.config.token) continue;
+      const rows = await session.api.searchTracks(trimmed).catch(() => null);
+      if (rows === null) continue;
+      for (const row of rows) {
+        const scopedId = scopedTrackIdForEnvironment(envId, row.id, this.primaryRemoteEnvId);
+        const scopedTrack = scopedId === row.id ? row : { ...row, id: scopedId };
+        if (seen.has(scopedTrack.id)) continue;
+        seen.add(scopedTrack.id);
+        results.push(scopedTrack);
+      }
+    }
+    return results;
+  }
+
   async searchOnDemand(query: string): Promise<void> {
     const trimmed = query.trim();
     this.emit({ onDemandQuery: query, onDemandSearching: trimmed.length > 0 });
@@ -4398,6 +4439,7 @@ export class GraceClientStore {
     if (existing?.upgradedTrack) return existing.upgradedTrack;
     const virtual = makeVirtualTrack(song);
     if (!existing) {
+      const directYoutubeId = youtubeVideoIdForCatalogSong(song);
       const entry: OnDemandEntry = {
         trackId: odId,
         artist: song.artist,
@@ -4407,6 +4449,7 @@ export class GraceClientStore {
         ...(song.artworkUrl || song.artworkThumbUrl
           ? { artworkUrl: song.artworkUrl ?? song.artworkThumbUrl }
           : {}),
+        ...(directYoutubeId ? { youtubeVideoId: directYoutubeId } : {}),
         youtubeCandidates: [],
         streamCodec: "YouTube",
         upgradeStatus: "searching",
@@ -4444,6 +4487,31 @@ export class GraceClientStore {
     const track = this.ensureOnDemandEntry(song);
     if (!isOnDemandTrackId(track.id)) {
       this.playQueue([track], 0, "Library", true);
+      return;
+    }
+    const directVideoId = youtubeVideoIdForCatalogSong(song);
+    if (directVideoId) {
+      const prev = this.state.onDemand[odId];
+      const updatedEntry: OnDemandEntry = {
+        ...(prev ?? {
+          trackId: odId,
+          artist: song.artist,
+          title: song.title,
+          album: song.album,
+          durationMs: song.durationMs,
+          streamCodec: "YouTube",
+          upgradeStatus: "searching" as const,
+        }),
+        youtubeVideoId: directVideoId,
+        youtubeCandidates:
+          prev?.youtubeCandidates.length === 0 ? [] : (prev?.youtubeCandidates ?? []),
+      };
+      this.emit({
+        onDemand: { ...this.state.onDemand, [odId]: updatedEntry },
+        statusMessage: null,
+      });
+      this.playQueue([track], 0, "On Demand", true);
+      void this.startUpgradePolling(song, odId);
       return;
     }
     this.emit({ statusMessage: `Matching ${song.title}...` });
@@ -4505,7 +4573,7 @@ export class GraceClientStore {
     this.emitMergedState();
 
     try {
-      let videoId = this.state.onDemand[odId]?.youtubeVideoId;
+      let videoId = this.state.onDemand[odId]?.youtubeVideoId ?? youtubeVideoIdForCatalogSong(song);
       if (!videoId) {
         const match = await cap.api.matchOnDemandYoutube(song.artist, song.title, song.durationMs);
         videoId = match.best?.id;
@@ -4601,6 +4669,7 @@ export class GraceClientStore {
     song: OnDemandCatalogSong,
     odId: TrackId,
     requestGen?: number,
+    searchQuery?: string,
   ): Promise<void> {
     if (this.upgradeTimers.has(odId)) return;
     const cap = this.getAcquisitionSessionAndApi(odId);
@@ -4608,6 +4677,7 @@ export class GraceClientStore {
     this.onDemandOrigins.set(odId, cap.envId);
     const gen = requestGen ?? this.nextUpgradeGen(odId);
     try {
+      const trimmedQuery = searchQuery?.trim() ?? "";
       const initial = await cap.api.startOnDemandUpgrade({
         trackId: odId,
         artist: song.artist,
@@ -4615,6 +4685,7 @@ export class GraceClientStore {
         album: song.album,
         durationMs: song.durationMs,
         ...(song.artworkUrl ? { artworkUrl: song.artworkUrl } : {}),
+        ...(trimmedQuery.length > 0 ? { searchQuery: trimmedQuery } : {}),
       });
       if ((this.upgradeRequestGen.get(odId) ?? 0) !== gen) return;
       this.applyUpgradeJob(odId, initial, cap.envId);
@@ -4708,6 +4779,25 @@ export class GraceClientStore {
     }
   }
 
+  async searchOnDemandYoutubeCandidates(trackId: TrackId, query: string): Promise<void> {
+    if (!isOnDemandTrackId(trackId)) return;
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    const cap = this.getAcquisitionSessionAndApi(trackId);
+    if (!cap) return;
+    this.onDemandOrigins.set(trackId, cap.envId);
+    const results = await cap.api.searchOnDemandYoutube(trimmed).catch(() => null);
+    if (results === null) return;
+    const current = this.state.onDemand[trackId];
+    if (!current) return;
+    this.emit({
+      onDemand: {
+        ...this.state.onDemand,
+        [trackId]: { ...current, youtubeCandidates: results },
+      },
+    });
+  }
+
   async loadOnDemandCandidates(track: Track): Promise<void> {
     if (!isOnDemandTrackId(track.id)) return;
     const cap = this.getAcquisitionSessionAndApi(track.id);
@@ -4722,7 +4812,7 @@ export class GraceClientStore {
       album: track.album,
       durationMs: track.durationMs,
       ...(track.coverHash ? { artworkUrl: track.coverHash } : {}),
-      ...(odId.startsWith("yt_") ? { youtubeVideoId: odId.slice(3) } : {}),
+      ...(youtubeVideoIdForRawId(odId) ? { youtubeVideoId: youtubeVideoIdForRawId(odId)! } : {}),
       youtubeCandidates: [],
       streamCodec: "YouTube",
       upgradeStatus: "no_match",
@@ -4857,7 +4947,7 @@ export class GraceClientStore {
     await this.retryOnDemandUpgrade(track);
   }
 
-  async retryOnDemandUpgrade(track: Track): Promise<void> {
+  async retryOnDemandUpgrade(track: Track, searchQuery?: string): Promise<void> {
     if (!isOnDemandTrackId(track.id)) return;
     const cap = this.getAcquisitionSessionAndApi(track.id);
     if (!cap) return;
@@ -4894,6 +4984,7 @@ export class GraceClientStore {
       },
       odId,
       gen,
+      searchQuery,
     );
   }
 

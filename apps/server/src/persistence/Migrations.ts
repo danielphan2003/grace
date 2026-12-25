@@ -20,6 +20,8 @@ import Migration0015 from "./Migrations/015_CompressedLyrics.ts";
 import Migration0016 from "./Migrations/016_FederatedMl.ts";
 import Migration0017 from "./Migrations/017_TrackMetadataVerified.ts";
 import Migration0018 from "./Migrations/018_PeerReputationAndAlbumUpgrades.ts";
+import Migration0019 from "./Migrations/019_LyricsSearch.ts";
+import Migration0020 from "./Migrations/020_ProviderEnvironment.ts";
 
 const migrationEntries = [
   [1, "InitialLibrary", Migration0001],
@@ -40,6 +42,8 @@ const migrationEntries = [
   [16, "FederatedMl", Migration0016],
   [17, "TrackMetadataVerified", Migration0017],
   [18, "PeerReputationAndAlbumUpgrades", Migration0018],
+  [19, "LyricsSearch", Migration0019],
+  [20, "ProviderEnvironment", Migration0020],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

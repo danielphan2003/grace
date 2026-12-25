@@ -17,6 +17,7 @@ import { ListeningStatsSheet } from "./features/settings/ListeningStatsSheet.tsx
 import { OfflinePolicySheet } from "./features/settings/OfflinePolicySheet.tsx";
 import { PairDeviceSheet } from "./features/settings/PairDeviceSheet.tsx";
 import { PlaybackSheet } from "./features/settings/PlaybackSheet.tsx";
+import { ProvidersScreen } from "./features/settings/ProvidersScreen.tsx";
 import { RefetchMetadataSheet } from "./features/settings/RefetchMetadataSheet.tsx";
 import { SaveMemorySheet } from "./features/settings/SaveMemorySheet.tsx";
 import { SettingsScreen } from "./features/settings/SettingsScreen.tsx";
@@ -151,6 +152,13 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
               options={{ presentation: "card", headerShown: true, title: "Environments" }}
             >
               {({ navigation }) => <EnvironmentsScreen navigation={navigation} />}
+            </RootStack.Screen>
+
+            <RootStack.Screen
+              name="SettingsProviders"
+              options={{ presentation: "card", headerShown: true, title: "Recognition providers" }}
+            >
+              {() => <ProvidersScreen />}
             </RootStack.Screen>
 
             <RootStack.Screen

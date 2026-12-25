@@ -1,4 +1,4 @@
-// @effect-diagnostics globalFetch:off -- Pure TypeScript metadata resolver querying public iTunes, Deezer, and MusicBrainz APIs via standard fetch.
+// @effect-diagnostics globalFetch:off globalConsole:off -- Pure TypeScript metadata resolver querying public iTunes, Deezer, and MusicBrainz APIs via standard fetch and logging provider failures.
 
 export type MetadataReleaseType = "album" | "ep" | "single" | "soundtrack" | "compilation";
 export type MetadataCandidateSource = "itunes" | "deezer" | "musicbrainz" | "youtube";
@@ -93,22 +93,22 @@ const RELEASE_SUFFIX_RE = /\s*-\s*(?:single|ep)\s*$/iu;
 const DELUXE_EDITION_RE =
   /\b(deluxe|expanded|special|anniversary|collector'?s|super deluxe|bonus|edition|version|remaster(?:ed)?)\b/iu;
 
-const HARD_VERSION_MISMATCH_TERMS: ReadonlyArray<readonly [string, RegExp]> = [
-  ["slowed", /\bslowed\b/iu],
-  ["sped up", /\bsped\s*up\b|\bspeed\s*up\b/iu],
-  ["karaoke", /\bkaraoke\b/iu],
-  ["instrumental", /\binstrumental\b/iu],
-  ["nightcore", /\bnightcore\b/iu],
-  ["8d", /\b8d\b/iu],
-  ["tribute", /\btribute\b/iu],
+const HARD_VERSION_MISMATCH_TERMS: ReadonlyArray<RegExp> = [
+  /\bslowed\b/iu,
+  /\bsped\s*up\b|\bspeed\s*up\b/iu,
+  /\bkaraoke\b/iu,
+  /\binstrumental\b/iu,
+  /\bnightcore\b/iu,
+  /\b8d\b/iu,
+  /\btribute\b/iu,
 ];
 
-const SOFT_VERSION_MISMATCH_TERMS: ReadonlyArray<readonly [string, RegExp]> = [
-  ["live", /\blive\b/iu],
-  ["remix", /\bremix\b/iu],
-  ["acoustic", /\bacoustic\b/iu],
-  ["reverb", /\breverb\b/iu],
-  ["acapella", /\ba\s*capella\b|\bacapella\b/iu],
+const SOFT_VERSION_MISMATCH_TERMS: ReadonlyArray<RegExp> = [
+  /\blive\b/iu,
+  /\bremix\b/iu,
+  /\bacoustic\b/iu,
+  /\breverb\b/iu,
+  /\ba\s*capella\b|\bacapella\b/iu,
 ];
 
 const FEAT_SPLIT_RE = /\s+(?:feat\.?|ft\.?|featuring|with|x)\s+|\s*[,;&/]\s*/iu;
@@ -231,9 +231,6 @@ export const detectCompilation = (input: CompilationDetectionInput): Compilation
   return { isCompilation: false, tier: "none", reason: null };
 };
 
-export const isCompilationAlbum = (input: CompilationDetectionInput): boolean =>
-  detectCompilation(input).isCompilation;
-
 const safeHttpsUrl = (value: unknown): string | undefined => {
   if (typeof value !== "string" || value.length === 0) return undefined;
   try {
@@ -266,9 +263,9 @@ const parseYear = (raw: unknown): number | undefined => {
 const hasUnrequestedModifier = (
   candidateText: string,
   referenceText: string,
-  patterns: ReadonlyArray<readonly [string, RegExp]>,
+  patterns: ReadonlyArray<RegExp>,
 ): boolean => {
-  for (const [, re] of patterns) {
+  for (const re of patterns) {
     if (re.test(candidateText) && !re.test(referenceText)) {
       return true;
     }
@@ -420,7 +417,7 @@ const computeCandidateScore = (
   // Earlier release year wins tiebreaks (bounded contribution so it never overrides relevance)
   if (candidate.releaseYear !== undefined) {
     score += 20;
-    // Scale gently: each year earlier adds ~1.5 points relative to 2030
+    // Flat recency bonus plus a gently scaled tiebreak that grows for older releases.
     score += Math.max(0, Math.min(80, Math.round((2030 - candidate.releaseYear) * 1.2)));
   }
 
@@ -452,6 +449,108 @@ interface RawItunesItem {
   readonly artworkUrl60?: unknown;
 }
 
+interface ParsedItunesItem {
+  readonly trackId: number | string;
+  readonly title: string;
+  readonly artist: string;
+  readonly album: string;
+  readonly albumArtist: string;
+  readonly releaseType: MetadataReleaseType;
+  readonly isCompilation: boolean;
+  readonly isDeluxe: boolean;
+  readonly durationMs: number | undefined;
+  readonly trackNumber: number | undefined;
+  readonly discNumber: number | undefined;
+  readonly releaseYear: number | undefined;
+  readonly artworkUrl: string | undefined;
+  readonly artworkThumbUrl: string | undefined;
+}
+
+const parseItunesItem = (
+  item: RawItunesItem,
+  options: {
+    readonly defaultAlbum: string;
+    readonly albumFallback: "title" | "Single";
+    readonly thumbSize: number;
+    readonly defaultDurationMs: number | undefined;
+    readonly keepRawAlbumArtist: boolean;
+  },
+): ParsedItunesItem | null => {
+  const trackId = item.trackId;
+  const title = typeof item.trackName === "string" ? item.trackName.trim() : "";
+  const rawArtist = typeof item.artistName === "string" ? item.artistName.trim() : "";
+  if ((typeof trackId !== "number" && typeof trackId !== "string") || !title || !rawArtist) {
+    return null;
+  }
+  const artist = cleanArtistString(rawArtist);
+  const rawAlbum =
+    typeof item.collectionName === "string" && item.collectionName.trim().length > 0
+      ? item.collectionName.trim()
+      : options.defaultAlbum;
+  const rawAlbumArtist =
+    typeof item.collectionArtistName === "string" && item.collectionArtistName.trim().length > 0
+      ? item.collectionArtistName.trim()
+      : artist;
+  const albumArtist = options.keepRawAlbumArtist
+    ? rawAlbumArtist
+    : VARIOUS_ARTISTS_RE.test(rawAlbumArtist)
+      ? rawAlbumArtist
+      : cleanArtistString(rawAlbumArtist);
+  const compilationFlag =
+    typeof item.collectionType === "string" && item.collectionType.toLowerCase() === "compilation";
+  const detection = detectCompilation({
+    album: rawAlbum,
+    albumArtist: rawAlbumArtist,
+    artist,
+    compilationFlag,
+  });
+  const trackCount =
+    typeof item.trackCount === "number" && Number.isFinite(item.trackCount)
+      ? Math.round(item.trackCount)
+      : undefined;
+  const releaseType = inferReleaseType({
+    rawAlbum,
+    isCompilation: detection.isCompilation,
+    trackCount,
+  });
+  const album =
+    stripReleaseSuffix(rawAlbum) || (options.albumFallback === "title" ? title : "Single");
+  const rawArtwork = safeHttpsUrl(item.artworkUrl100) ?? safeHttpsUrl(item.artworkUrl60);
+  const artworkUrl = upgradeItunesArtworkUrl(rawArtwork, 1200);
+  const artworkThumbUrl = upgradeItunesArtworkUrl(rawArtwork, options.thumbSize);
+  const durationMs =
+    typeof item.trackTimeMillis === "number" && Number.isFinite(item.trackTimeMillis)
+      ? Math.max(0, Math.round(item.trackTimeMillis))
+      : options.defaultDurationMs;
+  const trackNumber =
+    typeof item.trackNumber === "number" &&
+    Number.isInteger(item.trackNumber) &&
+    item.trackNumber > 0
+      ? item.trackNumber
+      : undefined;
+  const discNumber =
+    typeof item.discNumber === "number" && Number.isInteger(item.discNumber) && item.discNumber > 0
+      ? item.discNumber
+      : undefined;
+  const releaseYear = parseYear(item.releaseDate);
+  return {
+    trackId,
+    title,
+    artist,
+    album,
+    albumArtist,
+    releaseType,
+    isCompilation: detection.isCompilation,
+    isDeluxe: DELUXE_EDITION_RE.test(rawAlbum),
+    durationMs,
+    trackNumber,
+    discNumber,
+    releaseYear,
+    artworkUrl,
+    artworkThumbUrl,
+  };
+};
+
 const queryItunesCandidates = async (
   term: string,
   fetchImpl: typeof fetch,
@@ -474,76 +573,30 @@ const queryItunesCandidates = async (
   const out: Array<Omit<MetadataCandidate, "score">> = [];
 
   for (const item of payload.results ?? []) {
-    const trackId = item.trackId;
-    const title = typeof item.trackName === "string" ? item.trackName.trim() : "";
-    const rawArtist = typeof item.artistName === "string" ? item.artistName.trim() : "";
-    if ((typeof trackId !== "number" && typeof trackId !== "string") || !title || !rawArtist) {
-      continue;
-    }
-    const artist = cleanArtistString(rawArtist);
-    const rawAlbum = typeof item.collectionName === "string" ? item.collectionName.trim() : "";
-    const rawAlbumArtist =
-      typeof item.collectionArtistName === "string" && item.collectionArtistName.trim().length > 0
-        ? item.collectionArtistName.trim()
-        : artist;
-    const albumArtist = cleanArtistString(rawAlbumArtist);
-    const compilationFlag =
-      typeof item.collectionType === "string" &&
-      item.collectionType.toLowerCase() === "compilation";
-
-    const detection = detectCompilation({
-      album: rawAlbum,
-      albumArtist: rawAlbumArtist,
-      artist,
-      compilationFlag,
+    const parsed = parseItunesItem(item, {
+      defaultAlbum: "",
+      albumFallback: "title",
+      thumbSize: 240,
+      defaultDurationMs: undefined,
+      keepRawAlbumArtist: false,
     });
-    const trackCount =
-      typeof item.trackCount === "number" && Number.isFinite(item.trackCount)
-        ? Math.round(item.trackCount)
-        : undefined;
-    const releaseType = inferReleaseType({
-      rawAlbum,
-      isCompilation: detection.isCompilation,
-      trackCount,
-    });
-    const album = stripReleaseSuffix(rawAlbum) || title;
-    const rawArtwork = safeHttpsUrl(item.artworkUrl100) ?? safeHttpsUrl(item.artworkUrl60);
-    const artworkUrl = upgradeItunesArtworkUrl(rawArtwork, 1200);
-    const artworkThumbUrl = upgradeItunesArtworkUrl(rawArtwork, 240);
-    const durationMs =
-      typeof item.trackTimeMillis === "number" && Number.isFinite(item.trackTimeMillis)
-        ? Math.max(0, Math.round(item.trackTimeMillis))
-        : undefined;
-    const trackNumber =
-      typeof item.trackNumber === "number" &&
-      Number.isInteger(item.trackNumber) &&
-      item.trackNumber > 0
-        ? item.trackNumber
-        : undefined;
-    const discNumber =
-      typeof item.discNumber === "number" &&
-      Number.isInteger(item.discNumber) &&
-      item.discNumber > 0
-        ? item.discNumber
-        : undefined;
-    const releaseYear = parseYear(item.releaseDate);
-
+    if (parsed === null) continue;
     out.push({
-      id: `itunes:${String(trackId)}`,
+      id: `itunes:${String(parsed.trackId)}`,
       source: "itunes",
-      title,
-      artist,
-      album,
-      albumArtist: VARIOUS_ARTISTS_RE.test(rawAlbumArtist) ? rawAlbumArtist : albumArtist,
-      ...(releaseYear !== undefined ? { releaseYear } : {}),
-      ...(trackNumber !== undefined ? { trackNumber } : {}),
-      ...(discNumber !== undefined ? { discNumber } : {}),
-      ...(durationMs !== undefined ? { durationMs } : {}),
-      releaseType,
-      isCompilation: detection.isCompilation,
-      isDeluxe: DELUXE_EDITION_RE.test(rawAlbum),
-      ...(artworkUrl !== undefined ? { artworkUrl } : {}),
-      ...(artworkThumbUrl !== undefined ? { artworkThumbUrl } : {}),
+      title: parsed.title,
+      artist: parsed.artist,
+      album: parsed.album,
+      albumArtist: parsed.albumArtist,
+      ...(parsed.releaseYear !== undefined ? { releaseYear: parsed.releaseYear } : {}),
+      ...(parsed.trackNumber !== undefined ? { trackNumber: parsed.trackNumber } : {}),
+      ...(parsed.discNumber !== undefined ? { discNumber: parsed.discNumber } : {}),
+      ...(parsed.durationMs !== undefined ? { durationMs: parsed.durationMs } : {}),
+      releaseType: parsed.releaseType,
+      isCompilation: parsed.isCompilation,
+      isDeluxe: parsed.isDeluxe,
+      ...(parsed.artworkUrl !== undefined ? { artworkUrl: parsed.artworkUrl } : {}),
+      ...(parsed.artworkThumbUrl !== undefined ? { artworkThumbUrl: parsed.artworkThumbUrl } : {}),
     });
   }
 
@@ -979,7 +1032,12 @@ export const resolveMetadataCandidates = async (
   }
 
   const [itunesRaw, deezerRaw] = await Promise.all([
-    queryItunesCandidates(effectiveQuery, fetchImpl, timeoutMs, 50).catch(() => []),
+    queryItunesCandidates(effectiveQuery, fetchImpl, timeoutMs, 50).catch((error: unknown) => {
+      console.warn(
+        `grace-acquisition: iTunes metadata lookup failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+      );
+      return [];
+    }),
     queryDeezerCandidates(
       {
         title: customQuery.length > 0 ? "" : cleanTitle,
@@ -989,16 +1047,19 @@ export const resolveMetadataCandidates = async (
       fetchImpl,
       timeoutMs,
       enrichDeezerAlbums,
-    ).catch(() => []),
+    ).catch((error: unknown) => {
+      console.warn(
+        `grace-acquisition: Deezer metadata lookup failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+      );
+      return [];
+    }),
   ]);
 
   let combined: Array<Omit<MetadataCandidate, "score">> = [...itunesRaw, ...deezerRaw];
 
   const nonCompCount = combined.filter((c) => !c.isCompilation).length;
   const shouldQueryMb =
-    options.fetchImpl !== undefined
-      ? input.includeMusicBrainz === true || nonCompCount < 2
-      : input.includeMusicBrainz !== false && nonCompCount < 2;
+    input.includeMusicBrainz === true || (input.includeMusicBrainz !== false && nonCompCount < 2);
 
   if (shouldQueryMb) {
     const mbRaw = await queryMusicBrainzCandidates(
@@ -1009,7 +1070,12 @@ export const resolveMetadataCandidates = async (
       },
       fetchImpl,
       timeoutMs,
-    ).catch(() => []);
+    ).catch((error: unknown) => {
+      console.warn(
+        `grace-acquisition: MusicBrainz metadata lookup failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+      );
+      return [];
+    });
     combined = [...combined, ...mbRaw];
   }
 
@@ -1056,63 +1122,29 @@ export const rankItunesCatalogResults = (
   const groupOrder: Array<string> = [];
 
   for (const item of items) {
-    const trackId = item.trackId;
-    const title = typeof item.trackName === "string" ? item.trackName.trim() : "";
-    const rawArtist = typeof item.artistName === "string" ? item.artistName.trim() : "";
-    if ((typeof trackId !== "number" && typeof trackId !== "string") || !title || !rawArtist) {
-      continue;
-    }
-    const artist = cleanArtistString(rawArtist);
-    const rawAlbum =
-      typeof item.collectionName === "string" && item.collectionName.trim().length > 0
-        ? item.collectionName.trim()
-        : "Single";
-    const rawAlbumArtist =
-      typeof item.collectionArtistName === "string" && item.collectionArtistName.trim().length > 0
-        ? item.collectionArtistName.trim()
-        : artist;
-    const compilationFlag =
-      typeof item.collectionType === "string" &&
-      item.collectionType.toLowerCase() === "compilation";
-    const detection = detectCompilation({
-      album: rawAlbum,
-      albumArtist: rawAlbumArtist,
-      artist,
-      compilationFlag,
+    const parsed = parseItunesItem(item, {
+      defaultAlbum: "Single",
+      albumFallback: "Single",
+      thumbSize: 120,
+      defaultDurationMs: 0,
+      keepRawAlbumArtist: true,
     });
-    const durationMs =
-      typeof item.trackTimeMillis === "number" && Number.isFinite(item.trackTimeMillis)
-        ? Math.max(0, Math.round(item.trackTimeMillis))
-        : 0;
-    const trackCount =
-      typeof item.trackCount === "number" && Number.isFinite(item.trackCount)
-        ? Math.round(item.trackCount)
-        : undefined;
-    const releaseType = inferReleaseType({
-      rawAlbum,
-      isCompilation: detection.isCompilation,
-      trackCount,
-    });
-    const album = stripReleaseSuffix(rawAlbum) || "Single";
-    const rawArtwork = safeHttpsUrl(item.artworkUrl100) ?? safeHttpsUrl(item.artworkUrl60);
-    const artworkUrl = upgradeItunesArtworkUrl(rawArtwork, 1200);
-    const artworkThumbUrl = upgradeItunesArtworkUrl(rawArtwork, 120);
-    const releaseYear = parseYear(item.releaseDate);
-
+    if (parsed === null) continue;
+    const durationMs = parsed.durationMs ?? 0;
     const candidateBase: Omit<MetadataCandidate, "score"> = {
-      id: `itunes:${String(trackId)}`,
+      id: `itunes:${String(parsed.trackId)}`,
       source: "itunes",
-      title,
-      artist,
-      album,
-      albumArtist: rawAlbumArtist,
-      ...(releaseYear !== undefined ? { releaseYear } : {}),
+      title: parsed.title,
+      artist: parsed.artist,
+      album: parsed.album,
+      albumArtist: parsed.albumArtist,
+      ...(parsed.releaseYear !== undefined ? { releaseYear: parsed.releaseYear } : {}),
       durationMs,
-      releaseType,
-      isCompilation: detection.isCompilation,
-      isDeluxe: DELUXE_EDITION_RE.test(rawAlbum),
-      ...(artworkUrl !== undefined ? { artworkUrl } : {}),
-      ...(artworkThumbUrl !== undefined ? { artworkThumbUrl } : {}),
+      releaseType: parsed.releaseType,
+      isCompilation: parsed.isCompilation,
+      isDeluxe: parsed.isDeluxe,
+      ...(parsed.artworkUrl !== undefined ? { artworkUrl: parsed.artworkUrl } : {}),
+      ...(parsed.artworkThumbUrl !== undefined ? { artworkThumbUrl: parsed.artworkThumbUrl } : {}),
     };
 
     const { skip, score } = computeCandidateScore(candidateBase, {
@@ -1122,7 +1154,7 @@ export const rankItunesCatalogResults = (
     });
     if (skip) continue;
 
-    const dedupeKey = `${normalizeText(extractPrimaryArtist(artist))}::${normalizeText(title)}::${Math.round(durationMs / 4000)}`;
+    const dedupeKey = `${normalizeText(extractPrimaryArtist(parsed.artist))}::${normalizeText(parsed.title)}::${Math.round(durationMs / 4000)}`;
     let list = groups.get(dedupeKey);
     if (list === undefined) {
       list = [];
@@ -1131,14 +1163,16 @@ export const rankItunesCatalogResults = (
     }
     list.push({
       song: {
-        id: String(trackId),
-        title,
-        artist,
-        album,
+        id: String(parsed.trackId),
+        title: parsed.title,
+        artist: parsed.artist,
+        album: parsed.album,
         durationMs,
-        ...(artworkUrl !== undefined ? { artworkUrl } : {}),
-        ...(artworkThumbUrl !== undefined ? { artworkThumbUrl } : {}),
-        ...(releaseYear !== undefined ? { releaseYear } : {}),
+        ...(parsed.artworkUrl !== undefined ? { artworkUrl: parsed.artworkUrl } : {}),
+        ...(parsed.artworkThumbUrl !== undefined
+          ? { artworkThumbUrl: parsed.artworkThumbUrl }
+          : {}),
+        ...(parsed.releaseYear !== undefined ? { releaseYear: parsed.releaseYear } : {}),
       },
       candidate: { ...candidateBase, score },
     });

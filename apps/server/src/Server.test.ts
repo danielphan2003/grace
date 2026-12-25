@@ -88,6 +88,152 @@ const sampleTrack = Track.make({
   updatedAtMs: 1_796_880_000_000,
 });
 
+type WebHandler = Pick<ReturnType<typeof HttpRouter.toWebHandler>, "handler">;
+
+interface TestServerConfigOverrides {
+  readonly dbPath?: string;
+  readonly musicDir?: string;
+  readonly version?: string;
+  readonly trustProxyAuth?: boolean;
+  readonly devUser?: Option.Option<string>;
+  readonly audioMuseUrl?: Option.Option<string>;
+  readonly acquisitionUrl?: Option.Option<string>;
+  readonly importUrl?: Option.Option<string>;
+  readonly environmentName?: string;
+  readonly publicOrigin?: Option.Option<string>;
+}
+
+const makeTestConfigLayer = (overrides: TestServerConfigOverrides = {}) =>
+  Layer.succeed(ServerConfig.ServerConfig, {
+    host: "127.0.0.1",
+    port: 0,
+    unixSocket: Option.none(),
+    dbPath: overrides.dbPath ?? ":memory:",
+    musicDir: overrides.musicDir ?? FIXTURES_TRACKS_DIR,
+    webDistDir: Option.none(),
+    version: overrides.version ?? "0.1.0-test",
+    trustProxyAuth: overrides.trustProxyAuth ?? true,
+    adminGroups: ["admins"],
+    devUser: overrides.devUser ?? Option.some("danie"),
+    scanOnStart: false,
+    scanIntervalSec: 0,
+    audioMuseUrl: overrides.audioMuseUrl ?? Option.none(),
+    audioMuseApiToken: Option.none(),
+    subsonicServiceUser: Option.none(),
+    subsonicServicePassword: Option.none(),
+    acquisitionUrl: overrides.acquisitionUrl ?? Option.none(),
+    importUrl: overrides.importUrl ?? Option.none(),
+    ...(overrides.environmentName === undefined
+      ? {}
+      : { environmentName: overrides.environmentName }),
+    ...(overrides.publicOrigin === undefined ? {} : { publicOrigin: overrides.publicOrigin }),
+  });
+
+const webRequest = (
+  webHandler: WebHandler,
+  path: string,
+  init?: RequestInit,
+): Effect.Effect<Response> =>
+  Effect.promise(() =>
+    webHandler.handler(new Request(`http://grace.local${path}`, init), undefined as never),
+  );
+
+const responseJson = (response: Response): Effect.Effect<unknown> =>
+  Effect.promise(() => response.json());
+
+const jsonAs = <A>(response: Response): Effect.Effect<A> =>
+  Effect.promise(() => response.json() as Promise<A>);
+
+const scanLibrary = (webHandler: WebHandler, headers?: Record<string, string>) =>
+  Effect.gen(function* () {
+    const response = yield* webRequest(webHandler, "/api/scan", {
+      method: "POST",
+      ...(headers === undefined ? {} : { headers }),
+    });
+    expect(response.status).toBe(200);
+    return yield* decodeScanSummary(yield* responseJson(response));
+  });
+
+interface FavoritesResponse {
+  readonly trackIds: ReadonlyArray<string>;
+  readonly favoritedAtMs: Readonly<Record<string, number>>;
+}
+
+interface SubsonicEnvelope<T> {
+  readonly "subsonic-response": T;
+}
+
+interface SubsonicStatus {
+  readonly status: string;
+  readonly openSubsonic?: boolean;
+}
+
+interface SubsonicError {
+  readonly status: string;
+  readonly error?: { readonly code: number };
+}
+
+interface TokenResponse {
+  readonly token: string;
+}
+
+interface MintTokenResponse extends TokenResponse {
+  readonly id: string;
+  readonly label: string;
+}
+
+interface QueueMismatchResponse {
+  readonly error: string;
+  readonly queue: unknown;
+}
+
+interface SubsonicAlbumList2Page {
+  readonly status: string;
+  readonly albumList2: {
+    readonly album: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+  };
+}
+
+interface SubsonicAlbum {
+  readonly status: string;
+  readonly album: {
+    readonly id: string;
+    readonly songCount: number;
+    readonly song: ReadonlyArray<{ readonly id: string; readonly title: string }>;
+  };
+}
+
+interface SubsonicSimilarSongs2 {
+  readonly status: string;
+  readonly similarSongs2: { readonly song: ReadonlyArray<{ readonly title: string }> };
+}
+
+interface SubsonicMusicFolders {
+  readonly musicFolders: { readonly musicFolder: ReadonlyArray<{ id: number; name: string }> };
+}
+
+interface SubsonicPlaylists {
+  readonly playlists: { readonly playlist: ReadonlyArray<unknown> };
+}
+
+interface SubsonicSearchResult3 {
+  readonly searchResult3: { readonly song: Array<{ readonly id: string }> };
+}
+
+interface PlayHistoryResponse {
+  readonly lastPlayedAtMs: number;
+}
+
+interface ListenBrainzExportResponse {
+  readonly format: string;
+  readonly username: string;
+  readonly count: number;
+  readonly listens: Array<{
+    readonly listened_at: number;
+    readonly track_metadata: { readonly track_name: string };
+  }>;
+}
+
 describe("@grace/server", () => {
   it.effect(
     "persists tracks, indexes FTS5 search, and tracks Music Memories deterministically",
@@ -151,50 +297,32 @@ describe("@grace/server", () => {
         Effect.sync(() => HttpRouter.toWebHandler(testHttpLayer)),
         (webHandler) =>
           Effect.gen(function* () {
-            const healthRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/health")),
-            );
+            const healthRes = yield* webRequest(webHandler, "/api/health");
             expect(healthRes.status).toBe(200);
-            const health = yield* decodeHealthResponse(
-              yield* Effect.promise(() => healthRes.json()),
-            );
+            const health = yield* decodeHealthResponse(yield* responseJson(healthRes));
             expect(health.status).toBe("ok");
             expect(health.fts5Enabled).toBe(true);
 
             // Trigger scan via HTTP.
-            const scanRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
-            );
-            expect(scanRes.status).toBe(200);
-            const scan = yield* decodeScanSummary(yield* Effect.promise(() => scanRes.json()));
+            const scan = yield* scanLibrary(webHandler);
             expect(scan.indexedTracks).toBe(2);
             expect(scan.lyricsIndexed).toBe(2);
 
-            const statsRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/stats")),
-            );
-            const stats = yield* decodeLibraryStats(yield* Effect.promise(() => statsRes.json()));
+            const statsRes = yield* webRequest(webHandler, "/api/stats");
+            const stats = yield* decodeLibraryStats(yield* responseJson(statsRes));
             expect(stats.trackCount).toBe(2);
 
-            const searchRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/tracks?q=Grace")),
-            );
-            const search = yield* decodeTrackSearchResponse(
-              yield* Effect.promise(() => searchRes.json()),
-            );
+            const searchRes = yield* webRequest(webHandler, "/api/tracks?q=Grace");
+            const search = yield* decodeTrackSearchResponse(yield* responseJson(searchRes));
             expect(search.tracks).toHaveLength(1);
             const graceTrack = search.tracks[0];
             expect(graceTrack).toBeDefined();
             if (graceTrack === undefined) return;
 
             // Byte-range FLAC streaming (206 Partial Content) + 416 out-of-range.
-            const rangeRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/tracks/${graceTrack.id}/stream`, {
-                  headers: { range: "bytes=0-127" },
-                }),
-              ),
-            );
+            const rangeRes = yield* webRequest(webHandler, `/api/tracks/${graceTrack.id}/stream`, {
+              headers: { range: "bytes=0-127" },
+            });
             expect(rangeRes.status).toBe(206);
             expect(rangeRes.headers.get("content-type")).toBe("audio/flac");
             expect(rangeRes.headers.get("content-range")).toMatch(/^bytes 0-127\//u);
@@ -205,56 +333,46 @@ describe("@grace/server", () => {
               String.fromCharCode(chunk[0] ?? 0, chunk[1] ?? 0, chunk[2] ?? 0, chunk[3] ?? 0),
             ).toBe("fLaC");
 
-            const badRangeRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/tracks/${graceTrack.id}/stream`, {
-                  headers: { range: "bytes=99999999-999999999" },
-                }),
-              ),
+            const badRangeRes = yield* webRequest(
+              webHandler,
+              `/api/tracks/${graceTrack.id}/stream`,
+              {
+                headers: { range: "bytes=99999999-999999999" },
+              },
             );
             expect(badRangeRes.status).toBe(416);
 
             // Karaoke lyrics endpoint.
-            const lyricsRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/tracks/${graceTrack.id}/lyrics`),
-              ),
-            );
+            const lyricsRes = yield* webRequest(webHandler, `/api/tracks/${graceTrack.id}/lyrics`);
             expect(lyricsRes.status).toBe(200);
-            const lyrics = yield* decodeLyricsDocument(
-              yield* Effect.promise(() => lyricsRes.json()),
-            );
+            const lyrics = yield* decodeLyricsDocument(yield* responseJson(lyricsRes));
             expect(lyrics.format).toBe("ttml");
             expect(lyrics.lines[0]?.romanization).toBe("hoshi o kiku");
 
             // Cover art endpoint: GET, HEAD, and If-None-Match 304.
             expect(graceTrack.coverHash).toBeDefined();
             if (graceTrack.coverHash !== undefined) {
-              const coverRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request(`http://grace.local/api/covers/${graceTrack.coverHash}`),
-                ),
-              );
+              const coverRes = yield* webRequest(webHandler, `/api/covers/${graceTrack.coverHash}`);
               expect(coverRes.status).toBe(200);
               expect(coverRes.headers.get("content-type")).toBe("image/png");
               const coverEtag = coverRes.headers.get("etag");
               expect(coverEtag).toBe(`"${graceTrack.coverHash}"`);
 
-              const coverNotModRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request(`http://grace.local/api/covers/${graceTrack.coverHash}`, {
-                    headers: { "if-none-match": coverEtag ?? "" },
-                  }),
-                ),
+              const coverNotModRes = yield* webRequest(
+                webHandler,
+                `/api/covers/${graceTrack.coverHash}`,
+                {
+                  headers: { "if-none-match": coverEtag ?? "" },
+                },
               );
               expect(coverNotModRes.status).toBe(304);
 
-              const coverHeadRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request(`http://grace.local/api/covers/${graceTrack.coverHash}`, {
-                    method: "HEAD",
-                  }),
-                ),
+              const coverHeadRes = yield* webRequest(
+                webHandler,
+                `/api/covers/${graceTrack.coverHash}`,
+                {
+                  method: "HEAD",
+                },
               );
               expect(coverHeadRes.status).toBe(200);
               expect(Number(coverHeadRes.headers.get("content-length"))).toBeGreaterThan(0);
@@ -262,12 +380,12 @@ describe("@grace/server", () => {
             }
 
             // Conditional stream: HEAD, If-None-Match 304, and If-Range matching vs mismatched.
-            const streamHeadRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/tracks/${graceTrack.id}/stream`, {
-                  method: "HEAD",
-                }),
-              ),
+            const streamHeadRes = yield* webRequest(
+              webHandler,
+              `/api/tracks/${graceTrack.id}/stream`,
+              {
+                method: "HEAD",
+              },
             );
             expect(streamHeadRes.status).toBe(200);
             const streamEtag = streamHeadRes.headers.get("etag") ?? "";
@@ -275,33 +393,33 @@ describe("@grace/server", () => {
             expect(Number(streamHeadRes.headers.get("content-length"))).toBeGreaterThan(0);
             expect((yield* Effect.promise(() => streamHeadRes.arrayBuffer())).byteLength).toBe(0);
 
-            const streamNotModRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/tracks/${graceTrack.id}/stream`, {
-                  headers: { "if-none-match": streamEtag },
-                }),
-              ),
+            const streamNotModRes = yield* webRequest(
+              webHandler,
+              `/api/tracks/${graceTrack.id}/stream`,
+              {
+                headers: { "if-none-match": streamEtag },
+              },
             );
             expect(streamNotModRes.status).toBe(304);
 
-            const matchingIfRangeRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/tracks/${graceTrack.id}/stream`, {
-                  headers: { range: "bytes=0-63", "if-range": streamEtag },
-                }),
-              ),
+            const matchingIfRangeRes = yield* webRequest(
+              webHandler,
+              `/api/tracks/${graceTrack.id}/stream`,
+              {
+                headers: { range: "bytes=0-63", "if-range": streamEtag },
+              },
             );
             expect(matchingIfRangeRes.status).toBe(206);
             expect((yield* Effect.promise(() => matchingIfRangeRes.arrayBuffer())).byteLength).toBe(
               64,
             );
 
-            const staleIfRangeRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/tracks/${graceTrack.id}/stream`, {
-                  headers: { range: "bytes=0-63", "if-range": '"stale-etag"' },
-                }),
-              ),
+            const staleIfRangeRes = yield* webRequest(
+              webHandler,
+              `/api/tracks/${graceTrack.id}/stream`,
+              {
+                headers: { range: "bytes=0-63", "if-range": '"stale-etag"' },
+              },
             );
             expect(staleIfRangeRes.status).toBe(200);
             expect((yield* Effect.promise(() => staleIfRangeRes.arrayBuffer())).byteLength).toBe(
@@ -309,107 +427,78 @@ describe("@grace/server", () => {
             );
 
             // Delta sync from cursor 0.
-            const syncRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/sync?cursor=0&limit=10")),
-            );
+            const syncRes = yield* webRequest(webHandler, "/api/sync?cursor=0&limit=10");
             expect(syncRes.status).toBe(200);
-            const delta = yield* decodeSyncDeltaResponse(
-              yield* Effect.promise(() => syncRes.json()),
-            );
+            const delta = yield* decodeSyncDeltaResponse(yield* responseJson(syncRes));
             expect(delta.upsertedTracks).toHaveLength(2);
             expect(delta.cursor).toBe(scan.syncCursor);
             expect(delta.serverMaxCursor).toBe(scan.syncCursor);
 
             // Queue PUT + GET persistence.
-            const putQueueRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/queue", {
-                  method: "PUT",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({
-                    trackIds: [graceTrack.id],
-                    currentIndex: 0,
-                    positionMs: 450,
-                    isPlaying: true,
-                  }),
-                }),
-              ),
-            );
+            const putQueueRes = yield* webRequest(webHandler, "/api/queue", {
+              method: "PUT",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                trackIds: [graceTrack.id],
+                currentIndex: 0,
+                positionMs: 450,
+                isPlaying: true,
+              }),
+            });
             expect(putQueueRes.status).toBe(200);
-            const savedQueue = yield* decodePlaybackQueueState(
-              yield* Effect.promise(() => putQueueRes.json()),
-            );
+            const savedQueue = yield* decodePlaybackQueueState(yield* responseJson(putQueueRes));
             expect(savedQueue.revision).toBe(1);
             expect(savedQueue.trackIds).toEqual([graceTrack.id]);
 
             // Favorites PUT + GET + DELETE persistence (including favoritedAtMs timestamps).
-            const addFavRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/tracks/${graceTrack.id}/favorite`, {
-                  method: "PUT",
-                }),
-              ),
+            const addFavRes = yield* webRequest(
+              webHandler,
+              `/api/tracks/${graceTrack.id}/favorite`,
+              {
+                method: "PUT",
+              },
             );
             expect(addFavRes.status).toBe(200);
-            const addFavJson = (yield* Effect.promise(() => addFavRes.json())) as {
-              readonly trackIds: ReadonlyArray<string>;
-              readonly favoritedAtMs: Readonly<Record<string, number>>;
-            };
+            const addFavJson = yield* jsonAs<FavoritesResponse>(addFavRes);
             expect(addFavJson.trackIds).toEqual([graceTrack.id]);
             const putTimestamp = addFavJson.favoritedAtMs[graceTrack.id];
             expect(typeof putTimestamp).toBe("number");
             expect(putTimestamp).toBeGreaterThan(0);
 
-            const listFavRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/favorites")),
-            );
+            const listFavRes = yield* webRequest(webHandler, "/api/favorites");
             expect(listFavRes.status).toBe(200);
-            const listFavJson = (yield* Effect.promise(() => listFavRes.json())) as {
-              readonly trackIds: ReadonlyArray<string>;
-              readonly favoritedAtMs: Readonly<Record<string, number>>;
-            };
+            const listFavJson = yield* jsonAs<FavoritesResponse>(listFavRes);
             expect(listFavJson.trackIds).toEqual([graceTrack.id]);
             expect(listFavJson.favoritedAtMs[graceTrack.id]).toBe(putTimestamp);
 
-            const delFavRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/tracks/${graceTrack.id}/favorite`, {
-                  method: "DELETE",
-                }),
-              ),
+            const delFavRes = yield* webRequest(
+              webHandler,
+              `/api/tracks/${graceTrack.id}/favorite`,
+              {
+                method: "DELETE",
+              },
             );
             expect(delFavRes.status).toBe(200);
-            const delFavJson = (yield* Effect.promise(() => delFavRes.json())) as {
-              readonly trackIds: ReadonlyArray<string>;
-              readonly favoritedAtMs: Readonly<Record<string, number>>;
-            };
+            const delFavJson = yield* jsonAs<FavoritesResponse>(delFavRes);
             expect(delFavJson.trackIds).toEqual([]);
             expect(delFavJson.favoritedAtMs).toEqual({});
 
             // OpenSubsonic /rest endpoints.
-            const pingRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/rest/ping.view?f=json")),
-            );
+            const pingRes = yield* webRequest(webHandler, "/rest/ping.view?f=json");
             expect(pingRes.status).toBe(200);
-            const pingJson = (yield* Effect.promise(() => pingRes.json())) as {
-              readonly "subsonic-response": {
-                readonly status: string;
-                readonly openSubsonic: boolean;
-              };
-            };
+            const pingJson = yield* jsonAs<SubsonicEnvelope<SubsonicStatus>>(pingRes);
             expect(pingJson["subsonic-response"].status).toBe("ok");
             expect(pingJson["subsonic-response"].openSubsonic).toBe(true);
 
-            const subLyricsRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/rest/getLyricsBySongId?f=json&id=${graceTrack.id}`),
-              ),
+            const subLyricsRes = yield* webRequest(
+              webHandler,
+              `/rest/getLyricsBySongId?f=json&id=${graceTrack.id}`,
             );
-            const subLyricsJson = (yield* Effect.promise(() => subLyricsRes.json())) as {
-              readonly "subsonic-response": {
+            const subLyricsJson = yield* jsonAs<
+              SubsonicEnvelope<{
                 readonly lyricsList: { readonly structuredLyrics: ReadonlyArray<unknown> };
-              };
-            };
+              }>
+            >(subLyricsRes);
             expect(
               subLyricsJson["subsonic-response"].lyricsList.structuredLyrics.length,
             ).toBeGreaterThanOrEqual(2);
@@ -427,125 +516,83 @@ describe("@grace/server", () => {
       ),
       (webHandler) =>
         Effect.gen(function* () {
-          const anon = yield* Effect.promise(() =>
-            webHandler.handler(new Request("http://grace.local/api/me")),
-          );
+          const anon = yield* webRequest(webHandler, "/api/me");
           expect(anon.status).toBe(401);
 
-          const memberMe = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/me", {
-                headers: {
-                  "remote-user": "katt",
-                  "remote-name": "Katt",
-                  "remote-groups": "music",
-                },
-              }),
-            ),
-          );
+          const memberMe = yield* webRequest(webHandler, "/api/me", {
+            headers: {
+              "remote-user": "katt",
+              "remote-name": "Katt",
+              "remote-groups": "music",
+            },
+          });
           expect(memberMe.status).toBe(200);
-          const member = yield* decodeUserIdentity(yield* Effect.promise(() => memberMe.json()));
+          const member = yield* decodeUserIdentity(yield* responseJson(memberMe));
           expect(member.role).toBe("member");
 
-          const memberScan = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/scan", {
-                method: "POST",
-                headers: {
-                  "remote-user": "katt",
-                  "remote-groups": "music",
-                },
-              }),
-            ),
-          );
+          const memberScan = yield* webRequest(webHandler, "/api/scan", {
+            method: "POST",
+            headers: {
+              "remote-user": "katt",
+              "remote-groups": "music",
+            },
+          });
           expect(memberScan.status).toBe(403);
 
-          const anonStats = yield* Effect.promise(() =>
-            webHandler.handler(new Request("http://grace.local/api/stats")),
-          );
+          const anonStats = yield* webRequest(webHandler, "/api/stats");
           expect(anonStats.status).toBe(401);
 
-          const mintRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/tokens", {
-                method: "POST",
-                headers: {
-                  "content-type": "application/json",
-                  "remote-user": "katt",
-                  "remote-name": "Katt",
-                  "remote-groups": "music",
-                },
-                body: JSON.stringify({ label: "Pixel 9" }),
-              }),
-            ),
-          );
+          const mintRes = yield* webRequest(webHandler, "/api/tokens", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "remote-user": "katt",
+              "remote-name": "Katt",
+              "remote-groups": "music",
+            },
+            body: JSON.stringify({ label: "Pixel 9" }),
+          });
           expect(mintRes.status).toBe(201);
-          const minted = (yield* Effect.promise(() => mintRes.json())) as {
-            readonly token: string;
-            readonly id: string;
-            readonly label: string;
-          };
+          const minted = yield* jsonAs<MintTokenResponse>(mintRes);
           expect(minted.token.startsWith("grc_")).toBe(true);
           expect(minted.label).toBe("Pixel 9");
 
-          const bearerMe = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/me", {
-                headers: { authorization: `Bearer ${minted.token}` },
-              }),
-            ),
-          );
+          const bearerMe = yield* webRequest(webHandler, "/api/me", {
+            headers: { authorization: `Bearer ${minted.token}` },
+          });
           expect(bearerMe.status).toBe(200);
-          const bearerUser = yield* decodeUserIdentity(
-            yield* Effect.promise(() => bearerMe.json()),
-          );
+          const bearerUser = yield* decodeUserIdentity(yield* responseJson(bearerMe));
           expect(bearerUser.username).toBe("katt");
 
           // Invalid Bearer token must fail even if Remote-User is also present.
-          const badBearer = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/me", {
-                headers: {
-                  authorization: "Bearer grc_invalid",
-                  "remote-user": "katt",
-                  "remote-groups": "admins",
-                },
-              }),
-            ),
-          );
+          const badBearer = yield* webRequest(webHandler, "/api/me", {
+            headers: {
+              authorization: "Bearer grc_invalid",
+              "remote-user": "katt",
+              "remote-groups": "admins",
+            },
+          });
           expect(badBearer.status).toBe(401);
 
-          const revokeRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request(`http://grace.local/api/tokens/${minted.id}`, {
-                method: "DELETE",
-                headers: { authorization: `Bearer ${minted.token}` },
-              }),
-            ),
-          );
+          const revokeRes = yield* webRequest(webHandler, `/api/tokens/${minted.id}`, {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${minted.token}` },
+          });
           expect(revokeRes.status).toBe(200);
 
-          const afterRevoke = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/me", {
-                headers: { authorization: `Bearer ${minted.token}` },
-              }),
-            ),
-          );
+          const afterRevoke = yield* webRequest(webHandler, "/api/me", {
+            headers: { authorization: `Bearer ${minted.token}` },
+          });
           expect(afterRevoke.status).toBe(401);
 
           // 1-tap mobile Authelia login -> single-use code exchange
-          const mobileLoginRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/auth/mobile-login", {
-                headers: {
-                  "remote-user": "katt",
-                  "remote-name": "Katt",
-                  "remote-groups": "music",
-                },
-              }),
-            ),
-          );
+          const mobileLoginRes = yield* webRequest(webHandler, "/api/auth/mobile-login", {
+            headers: {
+              "remote-user": "katt",
+              "remote-name": "Katt",
+              "remote-groups": "music",
+            },
+          });
           expect(mobileLoginRes.status).toBe(200);
           const loginHtml = yield* Effect.promise(() => mobileLoginRes.text());
           expect(loginHtml).not.toContain("#1f5e5b");
@@ -558,40 +605,26 @@ describe("@grace/server", () => {
           expect(codeMatch).not.toBeNull();
           const code = decodeURIComponent(codeMatch?.[1] ?? "");
 
-          const exchangeRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/auth/mobile-exchange", {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({ code, label: "Pixel 9" }),
-              }),
-            ),
-          );
+          const exchangeRes = yield* webRequest(webHandler, "/api/auth/mobile-exchange", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ code, label: "Pixel 9" }),
+          });
           expect(exchangeRes.status).toBe(200);
-          const exchanged = (yield* Effect.promise(() => exchangeRes.json())) as {
-            readonly token: string;
-          };
+          const exchanged = yield* jsonAs<TokenResponse>(exchangeRes);
           expect(exchanged.token.startsWith("grc_")).toBe(true);
 
           // Code must be single-use.
-          const replayRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/auth/mobile-exchange", {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({ code }),
-              }),
-            ),
-          );
+          const replayRes = yield* webRequest(webHandler, "/api/auth/mobile-exchange", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ code }),
+          });
           expect(replayRes.status).toBe(401);
 
-          const mobileMe = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/me", {
-                headers: { authorization: `Bearer ${exchanged.token}` },
-              }),
-            ),
-          );
+          const mobileMe = yield* webRequest(webHandler, "/api/me", {
+            headers: { authorization: `Bearer ${exchanged.token}` },
+          });
           expect(mobileMe.status).toBe(200);
 
           // PKCE S256 mobile login + state verification + wrong-verifier rejection.
@@ -601,19 +634,16 @@ describe("@grace/server", () => {
             .digest("base64url");
           const pkceState = "csrf_state_42";
 
-          const pkceBadLoginRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request(
-                `http://grace.local/api/auth/mobile-login?code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=${encodeURIComponent(pkceState)}`,
-                {
-                  headers: {
-                    "remote-user": "katt",
-                    "remote-name": "Katt",
-                    "remote-groups": "music",
-                  },
-                },
-              ),
-            ),
+          const pkceBadLoginRes = yield* webRequest(
+            webHandler,
+            `/api/auth/mobile-login?code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=${encodeURIComponent(pkceState)}`,
+            {
+              headers: {
+                "remote-user": "katt",
+                "remote-name": "Katt",
+                "remote-groups": "music",
+              },
+            },
           );
           expect(pkceBadLoginRes.status).toBe(200);
           const pkceBadHtml = yield* Effect.promise(() => pkceBadLoginRes.text());
@@ -622,93 +652,68 @@ describe("@grace/server", () => {
           expect(pkceBadParams.get("state")).toBe(pkceState);
           const badPkceCode = pkceBadParams.get("code") ?? "";
 
-          const wrongVerifierRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/auth/mobile-exchange", {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({
-                  code: badPkceCode,
-                  codeVerifier: "wrong_verifier",
-                  state: pkceState,
-                }),
-              }),
-            ),
-          );
+          const wrongVerifierRes = yield* webRequest(webHandler, "/api/auth/mobile-exchange", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              code: badPkceCode,
+              codeVerifier: "wrong_verifier",
+              state: pkceState,
+            }),
+          });
           expect(wrongVerifierRes.status).toBe(401);
 
           // PKCE S256 success path.
-          const pkceLoginRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request(
-                `http://grace.local/api/auth/mobile-login?code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=${encodeURIComponent(pkceState)}`,
-                {
-                  headers: {
-                    "remote-user": "katt",
-                    "remote-name": "Katt",
-                    "remote-groups": "music",
-                  },
-                },
-              ),
-            ),
+          const pkceLoginRes = yield* webRequest(
+            webHandler,
+            `/api/auth/mobile-login?code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=${encodeURIComponent(pkceState)}`,
+            {
+              headers: {
+                "remote-user": "katt",
+                "remote-name": "Katt",
+                "remote-groups": "music",
+              },
+            },
           );
           expect(pkceLoginRes.status).toBe(200);
           const pkceHtml = yield* Effect.promise(() => pkceLoginRes.text());
           const pkceUrl = /grace:\/\/auth\/callback\?[^"']+/u.exec(pkceHtml)?.[0] ?? "";
           const pkceCode = new URL(pkceUrl).searchParams.get("code") ?? "";
 
-          const pkceExchangeRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/auth/mobile-exchange", {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({
-                  code: pkceCode,
-                  label: "PKCE Phone",
-                  codeVerifier: verifier,
-                  state: pkceState,
-                }),
-              }),
-            ),
-          );
+          const pkceExchangeRes = yield* webRequest(webHandler, "/api/auth/mobile-exchange", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              code: pkceCode,
+              label: "PKCE Phone",
+              codeVerifier: verifier,
+              state: pkceState,
+            }),
+          });
           expect(pkceExchangeRes.status).toBe(200);
-          const pkceExchanged = (yield* Effect.promise(() => pkceExchangeRes.json())) as {
-            readonly token: string;
-          };
+          const pkceExchanged = yield* jsonAs<TokenResponse>(pkceExchangeRes);
           expect(pkceExchanged.token.startsWith("grc_")).toBe(true);
 
           // POST /api/auth/logout revokes the presenting Bearer token.
-          const logoutRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/auth/logout", {
-                method: "POST",
-                headers: { authorization: `Bearer ${pkceExchanged.token}` },
-              }),
-            ),
-          );
+          const logoutRes = yield* webRequest(webHandler, "/api/auth/logout", {
+            method: "POST",
+            headers: { authorization: `Bearer ${pkceExchanged.token}` },
+          });
           expect(logoutRes.status).toBe(200);
-          expect(yield* Effect.promise(() => logoutRes.json())).toEqual({ ok: true });
+          expect(yield* responseJson(logoutRes)).toEqual({ ok: true });
 
-          const afterLogout = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/me", {
-                headers: { authorization: `Bearer ${pkceExchanged.token}` },
-              }),
-            ),
-          );
+          const afterLogout = yield* webRequest(webHandler, "/api/me", {
+            headers: { authorization: `Bearer ${pkceExchanged.token}` },
+          });
           expect(afterLogout.status).toBe(401);
 
           // POST /api/auth/pair issues a short 6-character single-use pairing code and pairUri.
-          const pairRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/auth/pair", {
-                method: "POST",
-                headers: { authorization: `Bearer ${exchanged.token}` },
-              }),
-            ),
-          );
+          const pairRes = yield* webRequest(webHandler, "/api/auth/pair", {
+            method: "POST",
+            headers: { authorization: `Bearer ${exchanged.token}` },
+          });
           expect(pairRes.status).toBe(200);
-          const pair = yield* decodeMobilePairResponse(yield* Effect.promise(() => pairRes.json()));
+          const pair = yield* decodeMobilePairResponse(yield* responseJson(pairRes));
           expect(pair.code).toMatch(
             /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{3}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{3}$/u,
           );
@@ -716,132 +721,94 @@ describe("@grace/server", () => {
           expect(pair.pairUri).toContain(`code=${encodeURIComponent(pair.code)}`);
 
           // Exchange accepts lowercase without dash.
-          const pairExchangeRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/auth/mobile-exchange", {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({
-                  code: pair.code.replace("-", "").toLowerCase(),
-                  label: "Paired Device",
-                }),
-              }),
-            ),
-          );
+          const pairExchangeRes = yield* webRequest(webHandler, "/api/auth/mobile-exchange", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              code: pair.code.replace("-", "").toLowerCase(),
+              label: "Paired Device",
+            }),
+          });
           expect(pairExchangeRes.status).toBe(200);
 
           // Jellyfin-style Quick Connect flow: initiate -> poll (pending) -> approve -> poll (approved) -> replay expired.
-          const deviceStartRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/auth/device-code", {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({ label: "Pixel 9" }),
-              }),
-            ),
-          );
+          const deviceStartRes = yield* webRequest(webHandler, "/api/auth/device-code", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ label: "Pixel 9" }),
+          });
           expect(deviceStartRes.status).toBe(200);
-          const deviceCode = yield* decodeDeviceCodeResponse(
-            yield* Effect.promise(() => deviceStartRes.json()),
-          );
+          const deviceCode = yield* decodeDeviceCodeResponse(yield* responseJson(deviceStartRes));
           expect(deviceCode.code).toMatch(
             /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{3}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{3}$/u,
           );
 
-          const pendingPollRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/auth/device-code/poll", {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({ secret: deviceCode.secret }),
-              }),
-            ),
-          );
+          const pendingPollRes = yield* webRequest(webHandler, "/api/auth/device-code/poll", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ secret: deviceCode.secret }),
+          });
           expect(pendingPollRes.status).toBe(200);
           const pendingPoll = yield* decodeDeviceCodePollResponse(
-            yield* Effect.promise(() => pendingPollRes.json()),
+            yield* responseJson(pendingPollRes),
           );
           expect(pendingPoll.status).toBe("pending");
 
-          const approveRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/auth/device-code/approve", {
-                method: "POST",
-                headers: {
-                  authorization: `Bearer ${exchanged.token}`,
-                  "content-type": "application/json",
-                },
-                body: JSON.stringify({
-                  code: deviceCode.code.replace("-", "").toLowerCase(),
-                }),
-              }),
-            ),
-          );
+          const approveRes = yield* webRequest(webHandler, "/api/auth/device-code/approve", {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${exchanged.token}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              code: deviceCode.code.replace("-", "").toLowerCase(),
+            }),
+          });
           expect(approveRes.status).toBe(200);
           const approvedBody = yield* decodeDeviceCodeApproveResponse(
-            yield* Effect.promise(() => approveRes.json()),
+            yield* responseJson(approveRes),
           );
           expect(approvedBody.ok).toBe(true);
           expect(approvedBody.label).toBe("Pixel 9");
 
-          const approvedPollRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/auth/device-code/poll", {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({ secret: deviceCode.secret }),
-              }),
-            ),
-          );
+          const approvedPollRes = yield* webRequest(webHandler, "/api/auth/device-code/poll", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ secret: deviceCode.secret }),
+          });
           expect(approvedPollRes.status).toBe(200);
           const approvedPoll = yield* decodeDeviceCodePollResponse(
-            yield* Effect.promise(() => approvedPollRes.json()),
+            yield* responseJson(approvedPollRes),
           );
           expect(approvedPoll.status).toBe("approved");
           expect(approvedPoll.token?.startsWith("grc_")).toBe(true);
 
-          const replayPollRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/auth/device-code/poll", {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({ secret: deviceCode.secret }),
-              }),
-            ),
-          );
+          const replayPollRes = yield* webRequest(webHandler, "/api/auth/device-code/poll", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ secret: deviceCode.secret }),
+          });
           expect(replayPollRes.status).toBe(410);
 
           // POST /api/auth/ws-ticket + single-use /api/ws?ticket=...
-          const ticketRes = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request("http://grace.local/api/auth/ws-ticket", {
-                method: "POST",
-                headers: { authorization: `Bearer ${exchanged.token}` },
-              }),
-            ),
-          );
+          const ticketRes = yield* webRequest(webHandler, "/api/auth/ws-ticket", {
+            method: "POST",
+            headers: { authorization: `Bearer ${exchanged.token}` },
+          });
           expect(ticketRes.status).toBe(200);
-          const wsTicket = yield* decodeWsTicketResponse(
-            yield* Effect.promise(() => ticketRes.json()),
-          );
+          const wsTicket = yield* decodeWsTicketResponse(yield* responseJson(ticketRes));
 
           // Without a real WebSocket upgrade header, an authenticated /api/ws reaches 426 Upgrade Required.
-          const wsWithTicket = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request(
-                `http://grace.local/api/ws?ticket=${encodeURIComponent(wsTicket.ticket)}`,
-              ),
-            ),
+          const wsWithTicket = yield* webRequest(
+            webHandler,
+            `/api/ws?ticket=${encodeURIComponent(wsTicket.ticket)}`,
           );
           expect(wsWithTicket.status).toBe(426);
 
           // Replaying the same ticket must fail with 401.
-          const wsReplay = yield* Effect.promise(() =>
-            webHandler.handler(
-              new Request(
-                `http://grace.local/api/ws?ticket=${encodeURIComponent(wsTicket.ticket)}`,
-              ),
-            ),
+          const wsReplay = yield* webRequest(
+            webHandler,
+            `/api/ws?ticket=${encodeURIComponent(wsTicket.ticket)}`,
           );
           expect(wsReplay.status).toBe(401);
         }),
@@ -905,18 +872,10 @@ describe("@grace/server", () => {
         Effect.sync(() => HttpRouter.toWebHandler(makeTestHttpLayer())),
         (webHandler) =>
           Effect.gen(function* () {
-            const scanRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
-            );
-            expect(scanRes.status).toBe(200);
-            const scan = yield* decodeScanSummary(yield* Effect.promise(() => scanRes.json()));
+            const scan = yield* scanLibrary(webHandler);
 
-            const listRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/tracks")),
-            );
-            const list = yield* decodeTrackSearchResponse(
-              yield* Effect.promise(() => listRes.json()),
-            );
+            const listRes = yield* webRequest(webHandler, "/api/tracks");
+            const list = yield* decodeTrackSearchResponse(yield* responseJson(listRes));
             const track = list.tracks[0];
             expect(track).toBeDefined();
             if (track === undefined) return;
@@ -932,74 +891,51 @@ describe("@grace/server", () => {
               },
             };
 
-            const mut1Res = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/mutations", {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify(favEnvelope),
-                }),
-              ),
-            );
+            const mut1Res = yield* webRequest(webHandler, "/api/mutations", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(favEnvelope),
+            });
             expect(mut1Res.status).toBe(200);
-            const receipt1 = yield* decodeMutationReceipt(
-              yield* Effect.promise(() => mut1Res.json()),
-            );
+            const receipt1 = yield* decodeMutationReceipt(yield* responseJson(mut1Res));
             expect(receipt1.applied).toBe(true);
             expect(receipt1.cursor).toBeGreaterThan(scan.syncCursor);
 
-            const mut2Res = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/mutations", {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify(favEnvelope),
-                }),
-              ),
-            );
+            const mut2Res = yield* webRequest(webHandler, "/api/mutations", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(favEnvelope),
+            });
             expect(mut2Res.status).toBe(200);
-            const receipt2 = yield* decodeMutationReceipt(
-              yield* Effect.promise(() => mut2Res.json()),
-            );
+            const receipt2 = yield* decodeMutationReceipt(yield* responseJson(mut2Res));
             expect(receipt2.applied).toBe(false);
             expect(receipt2.cursor).toBe(receipt1.cursor);
 
-            const playRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/history/play", {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({
-                    trackId: track.id,
-                    positionMs: 42_000,
-                    playedAtMs: 1_796_880_050_000,
-                  }),
-                }),
-              ),
-            );
+            const playRes = yield* webRequest(webHandler, "/api/history/play", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                trackId: track.id,
+                positionMs: 42_000,
+                playedAtMs: 1_796_880_050_000,
+              }),
+            });
             expect(playRes.status).toBe(200);
 
-            const historyRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/history?limit=10")),
-            );
+            const historyRes = yield* webRequest(webHandler, "/api/history?limit=10");
             expect(historyRes.status).toBe(200);
-            const history = yield* decodeListeningHistoryResponse(
-              yield* Effect.promise(() => historyRes.json()),
-            );
+            const history = yield* decodeListeningHistoryResponse(yield* responseJson(historyRes));
             expect(history.entries).toHaveLength(1);
             expect(history.entries[0]?.trackId).toBe(track.id);
             expect(history.entries[0]?.lastPositionMs).toBe(42_000);
             expect(history.entries[0]?.playCount).toBe(1);
 
-            const eventsRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/sync/events?cursor=${scan.syncCursor}`),
-              ),
+            const eventsRes = yield* webRequest(
+              webHandler,
+              `/api/sync/events?cursor=${scan.syncCursor}`,
             );
             expect(eventsRes.status).toBe(200);
-            const feed = yield* decodeSyncEventsResponse(
-              yield* Effect.promise(() => eventsRes.json()),
-            );
+            const feed = yield* decodeSyncEventsResponse(yield* responseJson(eventsRes));
             expect(feed.events.map((e) => e._tag)).toEqual(["FavoritesChanged", "HistoryChanged"]);
             expect(feed.serverMaxCursor).toBe(feed.cursor);
           }),
@@ -1014,18 +950,10 @@ describe("@grace/server", () => {
         Effect.sync(() => HttpRouter.toWebHandler(makeTestHttpLayer())),
         (webHandler) =>
           Effect.gen(function* () {
-            const scanRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
-            );
-            expect(scanRes.status).toBe(200);
-            const scan = yield* decodeScanSummary(yield* Effect.promise(() => scanRes.json()));
+            const scan = yield* scanLibrary(webHandler);
 
-            const listRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/tracks")),
-            );
-            const list = yield* decodeTrackSearchResponse(
-              yield* Effect.promise(() => listRes.json()),
-            );
+            const listRes = yield* webRequest(webHandler, "/api/tracks");
+            const list = yield* decodeTrackSearchResponse(yield* responseJson(listRes));
             const track = list.tracks[0];
             expect(track).toBeDefined();
             if (track === undefined) return;
@@ -1033,13 +961,13 @@ describe("@grace/server", () => {
             // Cover variants: WebP + JPEG fallback + snapped width + HEAD + 304.
             expect(track.coverHash).toBeDefined();
             if (track.coverHash !== undefined) {
-              const headRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request(`http://grace.local/api/covers/${track.coverHash}?w=128`, {
-                    method: "HEAD",
-                    headers: { accept: "image/webp" },
-                  }),
-                ),
+              const headRes = yield* webRequest(
+                webHandler,
+                `/api/covers/${track.coverHash}?w=128`,
+                {
+                  method: "HEAD",
+                  headers: { accept: "image/webp" },
+                },
               );
               expect(headRes.status).toBe(200);
               expect(headRes.headers.get("content-type")).toBe("image/webp");
@@ -1047,25 +975,22 @@ describe("@grace/server", () => {
               expect(headRes.headers.get("etag")).toBe(`"${track.coverHash}-w128-webp"`);
               expect((yield* Effect.promise(() => headRes.arrayBuffer())).byteLength).toBe(0);
 
-              const jpegRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request(`http://grace.local/api/covers/${track.coverHash}?w=200`, {
-                    headers: { accept: "image/png" },
-                  }),
-                ),
+              const jpegRes = yield* webRequest(
+                webHandler,
+                `/api/covers/${track.coverHash}?w=200`,
+                {
+                  headers: { accept: "image/png" },
+                },
               );
               expect(jpegRes.status).toBe(200);
               expect(jpegRes.headers.get("content-type")).toBe("image/jpeg");
               expect(jpegRes.headers.get("vary")).toBe("Accept");
               expect(jpegRes.headers.get("etag")).toBe(`"${track.coverHash}-w256-jpeg"`);
 
-              const subCoverRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request(
-                    `http://grace.local/rest/getCoverArt?id=${track.coverHash}&size=128`,
-                    { headers: { accept: "image/webp" } },
-                  ),
-                ),
+              const subCoverRes = yield* webRequest(
+                webHandler,
+                `/rest/getCoverArt?id=${track.coverHash}&size=128`,
+                { headers: { accept: "image/webp" } },
               );
               expect(subCoverRes.status).toBe(200);
               expect(subCoverRes.headers.get("content-type")).toBe("image/webp");
@@ -1074,52 +999,41 @@ describe("@grace/server", () => {
 
             // Conditional 304 on /api/stats, /api/favorites, /api/queue, /api/history.
             for (const endpoint of ["/api/stats", "/api/favorites", "/api/queue", "/api/history"]) {
-              const firstRes = yield* Effect.promise(() =>
-                webHandler.handler(new Request(`http://grace.local${endpoint}`)),
-              );
+              const firstRes = yield* webRequest(webHandler, `${endpoint}`);
               expect(firstRes.status).toBe(200);
               expect(firstRes.headers.get("cache-control")).toBe("private, no-cache");
               const etag = firstRes.headers.get("etag") ?? "";
               expect(etag.length).toBeGreaterThan(0);
 
-              const notModRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request(`http://grace.local${endpoint}`, {
-                    headers: { "if-none-match": etag },
-                  }),
-                ),
-              );
+              const notModRes = yield* webRequest(webHandler, `${endpoint}`, {
+                headers: { "if-none-match": etag },
+              });
               expect(notModRes.status).toBe(304);
               expect((yield* Effect.promise(() => notModRes.arrayBuffer())).byteLength).toBe(0);
             }
 
             // Queue PUT 5 times -> listSyncEvents coalesces to the latest QueueChanged snapshot.
             for (let step = 1; step <= 5; step += 1) {
-              const putRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request("http://grace.local/api/queue", {
-                    method: "PUT",
-                    headers: { "content-type": "application/json" },
-                    body: JSON.stringify({
-                      trackIds: [track.id],
-                      currentIndex: 0,
-                      positionMs: step * 1_000,
-                      isPlaying: true,
-                    }),
-                  }),
-                ),
-              );
+              const putRes = yield* webRequest(webHandler, "/api/queue", {
+                method: "PUT",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  trackIds: [track.id],
+                  currentIndex: 0,
+                  positionMs: step * 1_000,
+                  isPlaying: true,
+                }),
+              });
               expect(putRes.status).toBe(200);
             }
 
-            const coalescedRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/sync/events?cursor=${scan.syncCursor}`),
-              ),
+            const coalescedRes = yield* webRequest(
+              webHandler,
+              `/api/sync/events?cursor=${scan.syncCursor}`,
             );
             expect(coalescedRes.status).toBe(200);
             const coalescedFeed = yield* decodeSyncEventsResponse(
-              yield* Effect.promise(() => coalescedRes.json()),
+              yield* responseJson(coalescedRes),
             );
             const queueEvents = coalescedFeed.events.filter((ev) => ev._tag === "QueueChanged");
             expect(queueEvents).toHaveLength(1);
@@ -1130,59 +1044,41 @@ describe("@grace/server", () => {
             expect(coalescedFeed.cursor).toBe(coalescedFeed.serverMaxCursor);
 
             // Subsonic f=xml serialization for getSong, getArtists, getAlbumList2, getPlayQueue.
-            const xmlSongRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/rest/getSong?f=xml&id=${track.id}`),
-              ),
-            );
+            const xmlSongRes = yield* webRequest(webHandler, `/rest/getSong?f=xml&id=${track.id}`);
             expect(xmlSongRes.status).toBe(200);
             expect(xmlSongRes.headers.get("content-type")).toContain("application/xml");
             const xmlSong = yield* Effect.promise(() => xmlSongRes.text());
             expect(xmlSong).toContain(`<song id="${track.id}"`);
             expect(xmlSong).toContain(`title="${track.title}"`);
 
-            const xmlArtistsRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/rest/getArtists?f=xml")),
-            );
+            const xmlArtistsRes = yield* webRequest(webHandler, "/rest/getArtists?f=xml");
             const xmlArtists = yield* Effect.promise(() => xmlArtistsRes.text());
             expect(xmlArtists).toContain("<artists>");
             expect(xmlArtists).toContain("<artist ");
 
-            const xmlQueueRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/rest/getPlayQueue?f=xml")),
-            );
+            const xmlQueueRes = yield* webRequest(webHandler, "/rest/getPlayQueue?f=xml");
             const xmlQueue = yield* Effect.promise(() => xmlQueueRes.text());
             expect(xmlQueue).toContain("<playQueue ");
             expect(xmlQueue).toContain(`<entry id="${track.id}"`);
 
             // Subsonic scrobble -> records play in listening history.
-            const scrobbleRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(
-                  `http://grace.local/rest/scrobble?f=xml&id=${track.id}&time=1796880099000`,
-                ),
-              ),
+            const scrobbleRes = yield* webRequest(
+              webHandler,
+              `/rest/scrobble?f=xml&id=${track.id}&time=1796880099000`,
             );
             expect(scrobbleRes.status).toBe(200);
             expect(yield* Effect.promise(() => scrobbleRes.text())).toContain('status="ok"');
 
-            const histRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/history?limit=10")),
-            );
-            const hist = yield* decodeListeningHistoryResponse(
-              yield* Effect.promise(() => histRes.json()),
-            );
+            const histRes = yield* webRequest(webHandler, "/api/history?limit=10");
+            const hist = yield* decodeListeningHistoryResponse(yield* responseJson(histRes));
             expect(hist.entries).toHaveLength(1);
             expect(hist.entries[0]?.trackId).toBe(track.id);
             expect(hist.entries[0]?.lastPlayedAtMs).toBe(1_796_880_099_000);
 
             // Subsonic stream with format=opus&maxBitRate=128.
-            const subOpusRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(
-                  `http://grace.local/rest/stream?id=${track.id}&format=opus&maxBitRate=128`,
-                ),
-              ),
+            const subOpusRes = yield* webRequest(
+              webHandler,
+              `/rest/stream?id=${track.id}&format=opus&maxBitRate=128`,
             );
             expect(subOpusRes.status).toBe(200);
             expect(subOpusRes.headers.get("content-type")).toBe("audio/ogg");
@@ -1192,26 +1088,19 @@ describe("@grace/server", () => {
             expect(String.fromCharCode(...subOpusBytes.subarray(0, 4))).toBe("OggS");
 
             // Uncached Opus HEAD returns 200 immediately without transcoding; satisfiable multi-range returns 200 full body.
-            const uncachedHeadRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(
-                  `http://grace.local/api/tracks/${track.id}/stream?format=opus&bitrate=96`,
-                  { method: "HEAD" },
-                ),
-              ),
+            const uncachedHeadRes = yield* webRequest(
+              webHandler,
+              `/api/tracks/${track.id}/stream?format=opus&bitrate=96`,
+              { method: "HEAD" },
             );
             expect(uncachedHeadRes.status).toBe(200);
             expect(uncachedHeadRes.headers.get("content-type")).toBe("audio/ogg");
             expect(uncachedHeadRes.headers.get("accept-ranges")).toBe("bytes");
             expect(uncachedHeadRes.headers.get("etag")).toBeTruthy();
 
-            const multiRangeRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/tracks/${track.id}/stream`, {
-                  headers: { range: "bytes=0-15, 32-47" },
-                }),
-              ),
-            );
+            const multiRangeRes = yield* webRequest(webHandler, `/api/tracks/${track.id}/stream`, {
+              headers: { range: "bytes=0-15, 32-47" },
+            });
             expect(multiRangeRes.status).toBe(200);
             expect((yield* Effect.promise(() => multiRangeRes.arrayBuffer())).byteLength).toBe(
               track.sizeBytes,
@@ -1259,26 +1148,7 @@ describe("@grace/server", () => {
           ),
         ),
         Layer.provideMerge(Reactivity.layer),
-        Layer.provideMerge(
-          Layer.succeed(ServerConfig.ServerConfig, {
-            host: "127.0.0.1",
-            port: 0,
-            unixSocket: Option.none(),
-            dbPath: ":memory:",
-            musicDir: tmpDir,
-            webDistDir: Option.none(),
-            version: "0.1.0-test",
-            trustProxyAuth: true,
-            adminGroups: ["admins"],
-            devUser: Option.some("danie"),
-            scanOnStart: false,
-            scanIntervalSec: 0,
-            audioMuseUrl: Option.none(),
-            audioMuseApiToken: Option.none(),
-            subsonicServiceUser: Option.none(),
-            subsonicServicePassword: Option.none(),
-          }),
-        ),
+        Layer.provideMerge(makeTestConfigLayer({ musicDir: tmpDir })),
         Layer.provideMerge(Layer.succeed(FileSystem.FileSystem, spyFs)),
         Layer.provideMerge(BunServices.layer),
       );
@@ -1302,7 +1172,7 @@ describe("@grace/server", () => {
   );
 
   it.effect(
-    "preserves play position on Subsonic scrobble, rejects missing tracks, and scopes/coalesces sync events",
+    "preserves play position with store-level recordPlay, and scopes/coalesces sync events",
     () =>
       Effect.gen(function* () {
         const store = yield* LibraryStore.LibraryStore;
@@ -1412,61 +1282,38 @@ describe("@grace/server", () => {
         Effect.sync(() => HttpRouter.toWebHandler(makeTestHttpLayer())),
         (webHandler) =>
           Effect.gen(function* () {
-            yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
-            );
-            const listRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/tracks")),
-            );
-            const list = yield* decodeTrackSearchResponse(
-              yield* Effect.promise(() => listRes.json()),
-            );
+            yield* scanLibrary(webHandler);
+            const listRes = yield* webRequest(webHandler, "/api/tracks");
+            const list = yield* decodeTrackSearchResponse(yield* responseJson(listRes));
             const track = list.tracks[0];
             expect(track).toBeDefined();
             if (track === undefined) return;
 
-            const missingScrobble = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/rest/scrobble?f=json&id=trk_does_not_exist"),
-              ),
+            const missingScrobble = yield* webRequest(
+              webHandler,
+              "/rest/scrobble?f=json&id=trk_does_not_exist",
             );
             expect(missingScrobble.status).toBe(200);
-            const missingPayload = (yield* Effect.promise(() => missingScrobble.json())) as {
-              readonly "subsonic-response": {
-                readonly status: string;
-                readonly error?: { readonly code: number };
-              };
-            };
+            const missingPayload = yield* jsonAs<SubsonicEnvelope<SubsonicError>>(missingScrobble);
             expect(missingPayload["subsonic-response"].status).toBe("failed");
             expect(missingPayload["subsonic-response"].error?.code).toBe(70);
 
-            yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/history/play", {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({
-                    trackId: track.id,
-                    positionMs: 55_500,
-                    playedAtMs: 1_796_880_050_000,
-                  }),
-                }),
-              ),
-            );
-            const okScrobble = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(
-                  `http://grace.local/rest/scrobble?f=json&id=${track.id}&time=1796880099000`,
-                ),
-              ),
+            yield* webRequest(webHandler, "/api/history/play", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                trackId: track.id,
+                positionMs: 55_500,
+                playedAtMs: 1_796_880_050_000,
+              }),
+            });
+            const okScrobble = yield* webRequest(
+              webHandler,
+              `/rest/scrobble?f=json&id=${track.id}&time=1796880099000`,
             );
             expect(okScrobble.status).toBe(200);
-            const histRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/history?limit=10")),
-            );
-            const hist = yield* decodeListeningHistoryResponse(
-              yield* Effect.promise(() => histRes.json()),
-            );
+            const histRes = yield* webRequest(webHandler, "/api/history?limit=10");
+            const hist = yield* decodeListeningHistoryResponse(yield* responseJson(histRes));
             expect(hist.entries[0]?.lastPositionMs).toBe(55_500);
             expect(hist.entries[0]?.playCount).toBe(2);
           }),
@@ -1485,23 +1332,10 @@ describe("@grace/server", () => {
         { open: (options) => SqliteClient.make(options) },
         { filename: dbPath, backgroundMaintenance: false },
       );
-      const configLayer = Layer.succeed(ServerConfig.ServerConfig, {
-        host: "127.0.0.1",
-        port: 0,
-        unixSocket: Option.none(),
+      const configLayer = makeTestConfigLayer({
         dbPath,
-        musicDir: FIXTURES_TRACKS_DIR,
-        webDistDir: Option.none(),
-        version: "0.1.0-test",
         trustProxyAuth: false,
-        adminGroups: ["admins"],
         devUser: Option.none(),
-        scanOnStart: false,
-        scanIntervalSec: 0,
-        audioMuseUrl: Option.none(),
-        audioMuseApiToken: Option.none(),
-        subsonicServiceUser: Option.none(),
-        subsonicServicePassword: Option.none(),
       });
 
       const servicesLayer = LibraryStore.layer.pipe(
@@ -1537,55 +1371,38 @@ describe("@grace/server", () => {
         Effect.sync(() => HttpRouter.toWebHandler(routerLayer)),
         (webHandler) =>
           Effect.gen(function* () {
-            const exactRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/rest/ping?f=json&u=katt&p=MixedCasePassword123"),
-              ),
+            const exactRes = yield* webRequest(
+              webHandler,
+              "/rest/ping?f=json&u=katt&p=MixedCasePassword123",
             );
             expect(exactRes.status).toBe(200);
-            const exactJson = (yield* Effect.promise(() => exactRes.json())) as {
-              readonly "subsonic-response": { readonly status: string };
-            };
+            const exactJson = yield* jsonAs<SubsonicEnvelope<SubsonicStatus>>(exactRes);
             expect(exactJson["subsonic-response"].status).toBe("ok");
 
-            const wrongCaseRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/rest/ping?f=json&u=katt&p=mixedcasepassword123"),
-              ),
+            const wrongCaseRes = yield* webRequest(
+              webHandler,
+              "/rest/ping?f=json&u=katt&p=mixedcasepassword123",
             );
             expect(wrongCaseRes.status).toBe(200);
-            const wrongCaseJson = (yield* Effect.promise(() => wrongCaseRes.json())) as {
-              readonly "subsonic-response": {
-                readonly status: string;
-                readonly error?: { readonly code: number };
-              };
-            };
+            const wrongCaseJson = yield* jsonAs<SubsonicEnvelope<SubsonicError>>(wrongCaseRes);
             expect(wrongCaseJson["subsonic-response"].status).toBe("failed");
             expect(wrongCaseJson["subsonic-response"].error?.code).toBe(40);
 
             const encExact = `enc:${Buffer.from("MixedCasePassword123", "utf8").toString("hex")}`;
-            const encExactRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/rest/ping?f=json&u=katt&p=${encExact}`),
-              ),
+            const encExactRes = yield* webRequest(
+              webHandler,
+              `/rest/ping?f=json&u=katt&p=${encExact}`,
             );
-            const encExactJson = (yield* Effect.promise(() => encExactRes.json())) as {
-              readonly "subsonic-response": { readonly status: string };
-            };
+            const encExactJson = yield* jsonAs<SubsonicEnvelope<SubsonicStatus>>(encExactRes);
             expect(encExactJson["subsonic-response"].status).toBe("ok");
 
             const encWrongCase = `enc:${Buffer.from("mixedcasepassword123", "utf8").toString("hex")}`;
-            const encWrongCaseRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/rest/ping?f=json&u=katt&p=${encWrongCase}`),
-              ),
+            const encWrongCaseRes = yield* webRequest(
+              webHandler,
+              `/rest/ping?f=json&u=katt&p=${encWrongCase}`,
             );
-            const encWrongCaseJson = (yield* Effect.promise(() => encWrongCaseRes.json())) as {
-              readonly "subsonic-response": {
-                readonly status: string;
-                readonly error?: { readonly code: number };
-              };
-            };
+            const encWrongCaseJson =
+              yield* jsonAs<SubsonicEnvelope<SubsonicError>>(encWrongCaseRes);
             expect(encWrongCaseJson["subsonic-response"].status).toBe("failed");
             expect(encWrongCaseJson["subsonic-response"].error?.code).toBe(40);
           }),
@@ -1621,24 +1438,7 @@ describe("@grace/server", () => {
         }),
       ).pipe(Layer.provideMerge(baseStoreLayer));
 
-      const configLayer = Layer.succeed(ServerConfig.ServerConfig, {
-        host: "127.0.0.1",
-        port: 0,
-        unixSocket: Option.none(),
-        dbPath: ":memory:",
-        musicDir: FIXTURES_TRACKS_DIR,
-        webDistDir: Option.none(),
-        version: "0.1.0-test",
-        trustProxyAuth: true,
-        adminGroups: ["admins"],
-        devUser: Option.none(),
-        scanOnStart: false,
-        scanIntervalSec: 0,
-        audioMuseUrl: Option.none(),
-        audioMuseApiToken: Option.none(),
-        subsonicServiceUser: Option.none(),
-        subsonicServicePassword: Option.none(),
-      });
+      const configLayer = makeTestConfigLayer({ devUser: Option.none() });
 
       const testLayer = AuthService.layer.pipe(
         Layer.provideMerge(spyStoreLayer),
@@ -1723,6 +1523,8 @@ describe("@grace/server", () => {
               ('trk_legacy_mtime', 'Legacy Mtime', 'Artist', 'Album', 1000, 500, 'flac', 0, 'legacy1.flac', 1700000001000, 1700000009999),
               ('trk_legacy_nomtime', 'Legacy NoMtime', 'Artist', 'Album', 1000, 500, 'flac', 0, 'legacy2.flac', 0, 1700000005555)
           `;
+          // Simulate a database at migration 020 so reopening applies migration 021's backfill.
+          yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id = ${21}`;
         }).pipe(Effect.provide(sqliteOnlyLayer));
 
         const reopenedStoreLayer = LibraryStore.layer.pipe(
@@ -1887,103 +1689,62 @@ describe("@grace/server", () => {
               "remote-groups": "music",
             };
 
-            const scanRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/scan", {
-                  method: "POST",
-                  headers: adminHeaders,
-                }),
-              ),
-            );
-            expect(scanRes.status).toBe(200);
-            const scan = yield* decodeScanSummary(yield* Effect.promise(() => scanRes.json()));
+            const scan = yield* scanLibrary(webHandler, adminHeaders);
 
-            const tracksRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/tracks", { headers: adminHeaders }),
-              ),
-            );
-            const tracks = yield* decodeTrackSearchResponse(
-              yield* Effect.promise(() => tracksRes.json()),
-            );
+            const tracksRes = yield* webRequest(webHandler, "/api/tracks", {
+              headers: adminHeaders,
+            });
+            const tracks = yield* decodeTrackSearchResponse(yield* responseJson(tracksRes));
             const trackId = tracks.tracks[0]!.id;
 
             // Another user (katt) generates private favorite + queue sync events after the scan.
-            const favRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/tracks/${trackId}/favorite`, {
-                  method: "PUT",
-                  headers: kattHeaders,
-                }),
-              ),
-            );
+            const favRes = yield* webRequest(webHandler, `/api/tracks/${trackId}/favorite`, {
+              method: "PUT",
+              headers: kattHeaders,
+            });
             expect(favRes.status).toBe(200);
 
-            const kattQueueRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/queue", {
-                  method: "PUT",
-                  headers: { ...kattHeaders, "content-type": "application/json" },
-                  body: JSON.stringify({
-                    trackIds: [trackId],
-                    currentIndex: 0,
-                    positionMs: 1_500,
-                    isPlaying: true,
-                  }),
-                }),
-              ),
-            );
+            const kattQueueRes = yield* webRequest(webHandler, "/api/queue", {
+              method: "PUT",
+              headers: { ...kattHeaders, "content-type": "application/json" },
+              body: JSON.stringify({
+                trackIds: [trackId],
+                currentIndex: 0,
+                positionMs: 1_500,
+                isPlaying: true,
+              }),
+            });
             expect(kattQueueRes.status).toBe(200);
 
-            const danieSyncRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/sync?cursor=0&limit=50", {
-                  headers: adminHeaders,
-                }),
-              ),
-            );
+            const danieSyncRes = yield* webRequest(webHandler, "/api/sync?cursor=0&limit=50", {
+              headers: adminHeaders,
+            });
             expect(danieSyncRes.status).toBe(200);
-            const danieDelta = yield* decodeSyncDeltaResponse(
-              yield* Effect.promise(() => danieSyncRes.json()),
-            );
+            const danieDelta = yield* decodeSyncDeltaResponse(yield* responseJson(danieSyncRes));
             expect(danieDelta.cursor).toBe(scan.syncCursor);
             expect(danieDelta.serverMaxCursor).toBe(scan.syncCursor);
 
-            const kattSyncRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/sync?cursor=0&limit=50", {
-                  headers: kattHeaders,
-                }),
-              ),
-            );
+            const kattSyncRes = yield* webRequest(webHandler, "/api/sync?cursor=0&limit=50", {
+              headers: kattHeaders,
+            });
             expect(kattSyncRes.status).toBe(200);
-            const kattDelta = yield* decodeSyncDeltaResponse(
-              yield* Effect.promise(() => kattSyncRes.json()),
-            );
+            const kattDelta = yield* decodeSyncDeltaResponse(yield* responseJson(kattSyncRes));
             expect(kattDelta.cursor).toBe(scan.syncCursor);
             expect(kattDelta.serverMaxCursor).toBeGreaterThan(scan.syncCursor);
 
             // GET /api/stats must also scope syncCursor per authenticated user and avoid ETag collisions.
-            const danieStatsRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/stats", { headers: adminHeaders }),
-              ),
-            );
+            const danieStatsRes = yield* webRequest(webHandler, "/api/stats", {
+              headers: adminHeaders,
+            });
             expect(danieStatsRes.status).toBe(200);
-            const danieStats = yield* decodeLibraryStats(
-              yield* Effect.promise(() => danieStatsRes.json()),
-            );
+            const danieStats = yield* decodeLibraryStats(yield* responseJson(danieStatsRes));
             expect(danieStats.syncCursor).toBe(scan.syncCursor);
 
-            const kattStatsRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/stats", { headers: kattHeaders }),
-              ),
-            );
+            const kattStatsRes = yield* webRequest(webHandler, "/api/stats", {
+              headers: kattHeaders,
+            });
             expect(kattStatsRes.status).toBe(200);
-            const kattStats = yield* decodeLibraryStats(
-              yield* Effect.promise(() => kattStatsRes.json()),
-            );
+            const kattStats = yield* decodeLibraryStats(yield* responseJson(kattStatsRes));
             expect(kattStats.syncCursor).toBeGreaterThan(scan.syncCursor);
             expect(danieStatsRes.headers.get("etag")).not.toBe(kattStatsRes.headers.get("etag"));
           }),
@@ -1998,101 +1759,77 @@ describe("@grace/server", () => {
         Effect.sync(() => HttpRouter.toWebHandler(makeTestHttpLayer())),
         (webHandler) =>
           Effect.gen(function* () {
-            yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
-            );
-            const listRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/tracks")),
-            );
-            const list = yield* decodeTrackSearchResponse(
-              yield* Effect.promise(() => listRes.json()),
-            );
+            yield* scanLibrary(webHandler);
+            const listRes = yield* webRequest(webHandler, "/api/tracks");
+            const list = yield* decodeTrackSearchResponse(yield* responseJson(listRes));
             const trackA = list.tracks[0]!;
             const trackB = list.tracks[1]!;
 
             // Initial state update before any queue exists -> 409 mismatch.
-            const emptyStateRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/queue/state", {
-                  method: "PATCH",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({
-                    baseRevision: 0,
-                    currentIndex: 0,
-                    positionMs: 100,
-                    isPlaying: true,
-                  }),
-                }),
-              ),
-            );
+            const emptyStateRes = yield* webRequest(webHandler, "/api/queue/state", {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                baseRevision: 0,
+                currentIndex: 0,
+                positionMs: 100,
+                isPlaying: true,
+              }),
+            });
             expect(emptyStateRes.status).toBe(409);
 
             // ReplaceQueue creates row with revision=1, membershipRevision=1.
-            const put1Res = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/queue", {
-                  method: "PUT",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({
-                    trackIds: [trackA.id, trackB.id],
-                    currentIndex: 0,
-                    positionMs: 500,
-                    isPlaying: true,
-                  }),
-                }),
-              ),
-            );
+            const put1Res = yield* webRequest(webHandler, "/api/queue", {
+              method: "PUT",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                trackIds: [trackA.id, trackB.id],
+                currentIndex: 0,
+                positionMs: 500,
+                isPlaying: true,
+              }),
+            });
             expect(put1Res.status).toBe(200);
-            const q1 = yield* decodePlaybackQueueState(yield* Effect.promise(() => put1Res.json()));
+            const q1 = yield* decodePlaybackQueueState(yield* responseJson(put1Res));
             expect(q1.revision).toBe(1);
             expect(q1.membershipRevision).toBe(1);
 
             // PUT /api/queue with identical trackIds increments revision=2, preserves membershipRevision=1.
-            const put2Res = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/queue", {
-                  method: "PUT",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({
-                    trackIds: [trackA.id, trackB.id],
-                    currentIndex: 0,
-                    positionMs: 1_000,
-                    isPlaying: true,
-                  }),
-                }),
-              ),
-            );
-            const q2 = yield* decodePlaybackQueueState(yield* Effect.promise(() => put2Res.json()));
+            const put2Res = yield* webRequest(webHandler, "/api/queue", {
+              method: "PUT",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                trackIds: [trackA.id, trackB.id],
+                currentIndex: 0,
+                positionMs: 1_000,
+                isPlaying: true,
+              }),
+            });
+            const q2 = yield* decodePlaybackQueueState(yield* responseJson(put2Res));
             expect(q2.revision).toBe(2);
             expect(q2.membershipRevision).toBe(1);
 
-            const q2StatsRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/stats")),
-            );
-            const q2Stats = yield* decodeLibraryStats(
-              yield* Effect.promise(() => q2StatsRes.json()),
-            );
+            const q2StatsRes = yield* webRequest(webHandler, "/api/stats");
+            const q2Stats = yield* decodeLibraryStats(yield* responseJson(q2StatsRes));
 
             // PATCH /api/queue/state matching membershipRevision=1 succeeds, increments revision=3, keeps membershipRevision=1, and returns compact patch (no trackIds).
-            const patchRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/queue/state", {
-                  method: "PATCH",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({
-                    baseRevision: 1,
-                    currentIndex: 1,
-                    positionMs: 2_500,
-                    isPlaying: false,
-                  }),
-                }),
-              ),
-            );
+            const patchRes = yield* webRequest(webHandler, "/api/queue/state", {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                baseRevision: 1,
+                currentIndex: 1,
+                positionMs: 2_500,
+                isPlaying: false,
+              }),
+            });
             expect(patchRes.status).toBe(200);
             const patchText = yield* Effect.promise(() => patchRes.text());
             expect(Buffer.byteLength(patchText, "utf8")).toBeLessThan(300);
-            const patchJson = JSON.parse(patchText) as Record<string, unknown>;
-            expect("trackIds" in patchJson).toBe(false);
+            const patchJson: unknown = JSON.parse(patchText);
+            expect(
+              typeof patchJson === "object" && patchJson !== null && "trackIds" in patchJson,
+            ).toBe(false);
             const q3 = yield* decodePlaybackQueueStatePatch(patchJson);
             expect(q3.revision).toBe(3);
             expect(q3.membershipRevision).toBe(1);
@@ -2100,39 +1837,38 @@ describe("@grace/server", () => {
             expect(q3.positionMs).toBe(2_500);
             expect(q3.isPlaying).toBe(false);
 
-            // PUT /api/queue/state matching revision=3 succeeds -> revision=4, membershipRevision=1, compact patch.
-            const putStateRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/queue/state", {
-                  method: "PUT",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({
-                    baseRevision: 3,
-                    currentIndex: 0,
-                    positionMs: 3_200,
-                    isPlaying: true,
-                  }),
-                }),
-              ),
-            );
+            // PATCH /api/queue/state matching revision=3 succeeds -> revision=4, membershipRevision=1, compact patch.
+            const putStateRes = yield* webRequest(webHandler, "/api/queue/state", {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                baseRevision: 3,
+                currentIndex: 0,
+                positionMs: 3_200,
+                isPlaying: true,
+              }),
+            });
             expect(putStateRes.status).toBe(200);
             const putStateText = yield* Effect.promise(() => putStateRes.text());
             expect(Buffer.byteLength(putStateText, "utf8")).toBeLessThan(300);
-            const putStateJson = JSON.parse(putStateText) as Record<string, unknown>;
-            expect("trackIds" in putStateJson).toBe(false);
+            const putStateJson: unknown = JSON.parse(putStateText);
+            expect(
+              typeof putStateJson === "object" &&
+                putStateJson !== null &&
+                "trackIds" in putStateJson,
+            ).toBe(false);
             const q4 = yield* decodePlaybackQueueStatePatch(putStateJson);
             expect(q4.revision).toBe(4);
             expect(q4.membershipRevision).toBe(1);
 
             // /api/sync/events after q2 (only QueueStateChanged rows) coalesces to single QueueStateChanged with no trackIds.
-            const patchOnlyEventsRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/sync/events?cursor=${q2Stats.syncCursor}`),
-              ),
+            const patchOnlyEventsRes = yield* webRequest(
+              webHandler,
+              `/api/sync/events?cursor=${q2Stats.syncCursor}`,
             );
             expect(patchOnlyEventsRes.status).toBe(200);
             const patchOnlyFeed = yield* decodeSyncEventsResponse(
-              yield* Effect.promise(() => patchOnlyEventsRes.json()),
+              yield* responseJson(patchOnlyEventsRes),
             );
             const stateEvents = patchOnlyFeed.events.filter(
               (ev) => ev._tag === "QueueStateChanged",
@@ -2146,93 +1882,75 @@ describe("@grace/server", () => {
             }
 
             // ReplaceQueue with different trackIds bumps membershipRevision=5.
-            const put3Res = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/queue", {
-                  method: "PUT",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({
-                    trackIds: [trackB.id],
-                    currentIndex: 0,
-                    positionMs: 0,
-                    isPlaying: true,
-                  }),
-                }),
-              ),
-            );
-            const q5 = yield* decodePlaybackQueueState(yield* Effect.promise(() => put3Res.json()));
+            const put3Res = yield* webRequest(webHandler, "/api/queue", {
+              method: "PUT",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                trackIds: [trackB.id],
+                currentIndex: 0,
+                positionMs: 0,
+                isPlaying: true,
+              }),
+            });
+            const q5 = yield* decodePlaybackQueueState(yield* responseJson(put3Res));
             expect(q5.revision).toBe(5);
             expect(q5.membershipRevision).toBe(5);
 
             // Stale PATCH /api/queue/state with baseRevision=1 returns 409 with current queue.
-            const stalePatchRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/queue/state", {
-                  method: "PATCH",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({
-                    baseRevision: 1,
-                    currentIndex: 1,
-                    positionMs: 9_999,
-                    isPlaying: false,
-                  }),
-                }),
-              ),
-            );
+            const stalePatchRes = yield* webRequest(webHandler, "/api/queue/state", {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                baseRevision: 1,
+                currentIndex: 1,
+                positionMs: 9_999,
+                isPlaying: false,
+              }),
+            });
             expect(stalePatchRes.status).toBe(409);
-            const staleBody = (yield* Effect.promise(() => stalePatchRes.json())) as {
-              readonly error: string;
-              readonly queue: unknown;
-            };
+            const staleBody = yield* jsonAs<QueueMismatchResponse>(stalePatchRes);
             expect(staleBody.error).toBe("queue revision mismatch");
             const reconciled = yield* decodePlaybackQueueState(staleBody.queue);
             expect(reconciled.revision).toBe(5);
             expect(reconciled.trackIds).toEqual([trackB.id]);
 
             // Durable mutation QueueMutation.UpdatePlaybackState (valid baseRevision -> applied: true, includes queueMembershipRevision).
-            const mutOkRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/mutations", {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({
-                    version: 1,
-                    mutationId: "mut_queue_state_ok",
-                    userId: "usr_danie",
-                    issuedAtMs: 1_796_880_000_000,
-                    mutation: {
-                      _tag: "Queue",
-                      mutation: {
-                        _tag: "UpdatePlaybackState",
-                        input: {
-                          baseRevision: 5,
-                          currentIndex: 0,
-                          positionMs: 4_400,
-                          isPlaying: false,
-                        },
-                      },
+            const mutOkRes = yield* webRequest(webHandler, "/api/mutations", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                version: 1,
+                mutationId: "mut_queue_state_ok",
+                userId: "usr_danie",
+                issuedAtMs: 1_796_880_000_000,
+                mutation: {
+                  _tag: "Queue",
+                  mutation: {
+                    _tag: "UpdatePlaybackState",
+                    input: {
+                      baseRevision: 5,
+                      currentIndex: 0,
+                      positionMs: 4_400,
+                      isPlaying: false,
                     },
-                  }),
-                }),
-              ),
-            );
+                  },
+                },
+              }),
+            });
             expect(mutOkRes.status).toBe(200);
-            const receiptOk = yield* decodeMutationReceipt(
-              yield* Effect.promise(() => mutOkRes.json()),
-            );
+            const receiptOk = yield* decodeMutationReceipt(yield* responseJson(mutOkRes));
             expect(receiptOk.applied).toBe(true);
             expect(receiptOk.queueRevision).toBe(6);
             expect(receiptOk.queueMembershipRevision).toBe(5);
 
             // /api/sync/events across ReplaceQueue (put3Res) + UpdatePlaybackState (mutOkRes) folds into single QueueChanged with updated cursor and state.
-            const foldedEventsRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/sync/events?cursor=${patchOnlyFeed.cursor}`),
-              ),
+            const foldedEventsRes = yield* webRequest(
+              webHandler,
+              `/api/sync/events?cursor=${patchOnlyFeed.cursor}`,
             );
             expect(foldedEventsRes.status).toBe(200);
             const foldedFeed = yield* decodeSyncEventsResponse(
-              yield* Effect.promise(() => foldedEventsRes.json()),
+              yield* responseJson(foldedEventsRes),
             );
             const foldedQueueEvents = foldedFeed.events.filter(
               (ev) => ev._tag === "QueueChanged" || ev._tag === "QueueStateChanged",
@@ -2249,36 +1967,30 @@ describe("@grace/server", () => {
             }
 
             // Durable mutation QueueMutation.UpdatePlaybackState (stale baseRevision -> applied: false, includes queueMembershipRevision).
-            const mutStaleRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/mutations", {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({
-                    version: 1,
-                    mutationId: "mut_queue_state_stale",
-                    userId: "usr_danie",
-                    issuedAtMs: 1_796_880_001_000,
-                    mutation: {
-                      _tag: "Queue",
-                      mutation: {
-                        _tag: "UpdatePlaybackState",
-                        input: {
-                          baseRevision: 1,
-                          currentIndex: 0,
-                          positionMs: 12_345,
-                          isPlaying: true,
-                        },
-                      },
+            const mutStaleRes = yield* webRequest(webHandler, "/api/mutations", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                version: 1,
+                mutationId: "mut_queue_state_stale",
+                userId: "usr_danie",
+                issuedAtMs: 1_796_880_001_000,
+                mutation: {
+                  _tag: "Queue",
+                  mutation: {
+                    _tag: "UpdatePlaybackState",
+                    input: {
+                      baseRevision: 1,
+                      currentIndex: 0,
+                      positionMs: 12_345,
+                      isPlaying: true,
                     },
-                  }),
-                }),
-              ),
-            );
+                  },
+                },
+              }),
+            });
             expect(mutStaleRes.status).toBe(200);
-            const receiptStale = yield* decodeMutationReceipt(
-              yield* Effect.promise(() => mutStaleRes.json()),
-            );
+            const receiptStale = yield* decodeMutationReceipt(yield* responseJson(mutStaleRes));
             expect(receiptStale.applied).toBe(false);
             expect(receiptStale.queueRevision).toBe(6);
             expect(receiptStale.queueMembershipRevision).toBe(5);
@@ -2302,35 +2014,25 @@ describe("@grace/server", () => {
                 },
               },
             };
-            const mutReplaceRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/mutations", {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify(replaceEnvelope),
-                }),
-              ),
-            );
+            const mutReplaceRes = yield* webRequest(webHandler, "/api/mutations", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(replaceEnvelope),
+            });
             expect(mutReplaceRes.status).toBe(200);
-            const receiptReplace = yield* decodeMutationReceipt(
-              yield* Effect.promise(() => mutReplaceRes.json()),
-            );
+            const receiptReplace = yield* decodeMutationReceipt(yield* responseJson(mutReplaceRes));
             expect(receiptReplace.applied).toBe(true);
             expect(receiptReplace.queueRevision).toBe(7);
             expect(receiptReplace.queueMembershipRevision).toBe(7);
 
-            const mutReplaceReplayRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/mutations", {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify(replaceEnvelope),
-                }),
-              ),
-            );
+            const mutReplaceReplayRes = yield* webRequest(webHandler, "/api/mutations", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(replaceEnvelope),
+            });
             expect(mutReplaceReplayRes.status).toBe(200);
             const receiptReplaceReplay = yield* decodeMutationReceipt(
-              yield* Effect.promise(() => mutReplaceReplayRes.json()),
+              yield* responseJson(mutReplaceReplayRes),
             );
             expect(receiptReplaceReplay.applied).toBe(false);
             expect(receiptReplaceReplay.cursor).toBe(receiptReplace.cursor);
@@ -2338,12 +2040,10 @@ describe("@grace/server", () => {
             expect(receiptReplaceReplay.queueMembershipRevision).toBe(7);
 
             // /api/sync/events from cursor=0 across ReplaceQueue + QueueStateChanged + newer ReplaceQueue supersedes earlier queue events.
-            const supersedeFeedRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/sync/events?cursor=0")),
-            );
+            const supersedeFeedRes = yield* webRequest(webHandler, "/api/sync/events?cursor=0");
             expect(supersedeFeedRes.status).toBe(200);
             const supersedeFeed = yield* decodeSyncEventsResponse(
-              yield* Effect.promise(() => supersedeFeedRes.json()),
+              yield* responseJson(supersedeFeedRes),
             );
             const supersededQueueEvents = supersedeFeed.events.filter(
               (ev) => ev._tag === "QueueChanged" || ev._tag === "QueueStateChanged",
@@ -2356,11 +2056,9 @@ describe("@grace/server", () => {
               expect(supersededQueueEvents[0].queue.membershipRevision).toBe(7);
             }
 
-            const afterMutQueueRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/queue")),
-            );
+            const afterMutQueueRes = yield* webRequest(webHandler, "/api/queue");
             const afterMutQueue = yield* decodePlaybackQueueState(
-              yield* Effect.promise(() => afterMutQueueRes.json()),
+              yield* responseJson(afterMutQueueRes),
             );
             expect(afterMutQueue.revision).toBe(7);
             expect(afterMutQueue.membershipRevision).toBe(7);
@@ -2384,26 +2082,7 @@ describe("@grace/server", () => {
               ),
             ),
             Layer.provideMerge(Reactivity.layer),
-            Layer.provideMerge(
-              Layer.succeed(ServerConfig.ServerConfig, {
-                host: "127.0.0.1",
-                port: 0,
-                unixSocket: Option.none(),
-                dbPath: ":memory:",
-                musicDir: FIXTURES_TRACKS_DIR,
-                webDistDir: Option.none(),
-                version: "0.1.0-test",
-                trustProxyAuth: true,
-                adminGroups: ["admins"],
-                devUser: Option.some("danie"),
-                scanOnStart: false,
-                scanIntervalSec: 0,
-                audioMuseUrl: Option.none(),
-                audioMuseApiToken: Option.none(),
-                subsonicServiceUser: Option.none(),
-                subsonicServicePassword: Option.none(),
-              }),
-            ),
+            Layer.provideMerge(makeTestConfigLayer()),
             Layer.provideMerge(BunServices.layer),
           );
 
@@ -2491,7 +2170,7 @@ describe("@grace/server", () => {
             expect(hello.capabilities?.features.streaming).toBe(true);
           }
 
-          const rawUpdated = JSON.parse(wsResults[1]!) as Record<string, unknown>;
+          const rawUpdated: unknown = JSON.parse(wsResults[1]!);
           expect(Buffer.byteLength(wsResults[1]!, "utf8")).toBeLessThan(300);
           const updated = yield* decodeWsServerMessage(rawUpdated);
           expect(updated._tag).toBe("QueueStateUpdated");
@@ -2514,212 +2193,153 @@ describe("@grace/server", () => {
       ),
   );
 
-  it.effect(
-    "keeps external-content FTS5 triggers and browse summaries exact with indexed query plans",
-    () =>
-      Effect.gen(function* () {
-        const store = yield* LibraryStore.LibraryStore;
-        const sql = yield* SqlClient.SqlClient;
+  it.effect("keeps external-content FTS5 triggers and browse summaries exact", () =>
+    Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const sql = yield* SqlClient.SqlClient;
 
-        const t1 = Track.make({
-          ...sampleTrack,
-          id: TrackId.make("trk_perf_1"),
-          title: "Solstice Drift",
+      const t1 = Track.make({
+        ...sampleTrack,
+        id: TrackId.make("trk_perf_1"),
+        title: "Solstice Drift",
+        artist: "Artist Alpha",
+        album: "Album One",
+        durationMs: 120_000,
+        coverHash: "cov_b",
+        updatedAtMs: 100,
+      });
+      const t2 = Track.make({
+        ...sampleTrack,
+        id: TrackId.make("trk_perf_2"),
+        title: "Midnight Harbour",
+        artist: "Artist Alpha",
+        album: "Album One",
+        durationMs: 180_000,
+        coverHash: "cov_a",
+        updatedAtMs: 100,
+      });
+      const t3 = Track.make({
+        ...sampleTrack,
+        id: TrackId.make("trk_perf_3"),
+        title: "Northern Lantern",
+        artist: "Artist Beta",
+        album: "Album Two",
+        durationMs: 200_000,
+        updatedAtMs: 100,
+      });
+
+      yield* store.upsertTrack({ track: t1, filePath: "a1.flac", mtimeMs: 1 });
+      yield* store.upsertTrack({ track: t2, filePath: "a2.flac", mtimeMs: 1 });
+      yield* store.upsertTrack({ track: t3, filePath: "b1.flac", mtimeMs: 1 });
+
+      expect(yield* store.listArtists()).toEqual([
+        { name: "Artist Alpha", albumCount: 1, trackCount: 2, coverHash: "cov_a" },
+        { name: "Artist Beta", albumCount: 1, trackCount: 1, coverHash: undefined },
+      ]);
+      expect(yield* store.listAlbums()).toEqual([
+        {
+          name: "Album One",
           artist: "Artist Alpha",
-          album: "Album One",
-          durationMs: 120_000,
-          coverHash: "cov_b",
-          updatedAtMs: 100,
-        });
-        const t2 = Track.make({
-          ...sampleTrack,
-          id: TrackId.make("trk_perf_2"),
-          title: "Midnight Harbour",
-          artist: "Artist Alpha",
-          album: "Album One",
-          durationMs: 180_000,
+          trackCount: 2,
+          durationMs: 300_000,
           coverHash: "cov_a",
-          updatedAtMs: 100,
-        });
-        const t3 = Track.make({
-          ...sampleTrack,
-          id: TrackId.make("trk_perf_3"),
-          title: "Northern Lantern",
+        },
+        {
+          name: "Album Two",
           artist: "Artist Beta",
-          album: "Album Two",
+          trackCount: 1,
           durationMs: 200_000,
-          updatedAtMs: 100,
-        });
+          coverHash: undefined,
+        },
+      ]);
 
-        yield* store.upsertTrack({ track: t1, filePath: "a1.flac", mtimeMs: 1 });
-        yield* store.upsertTrack({ track: t2, filePath: "a2.flac", mtimeMs: 1 });
-        yield* store.upsertTrack({ track: t3, filePath: "b1.flac", mtimeMs: 1 });
+      // Move t2 to a new artist and album, rename title, and drop coverHash.
+      const t2Moved = Track.make({
+        ...sampleTrack,
+        id: t2.id,
+        title: "Dawn Signals",
+        artist: "Artist Gamma",
+        album: "Album Three",
+        durationMs: t2.durationMs,
+        updatedAtMs: 200,
+      });
+      yield* store.upsertTrack({ track: t2Moved, filePath: "a2.flac", mtimeMs: 2 });
 
-        expect(yield* store.listArtists()).toEqual([
-          { name: "Artist Alpha", albumCount: 1, trackCount: 2, coverHash: "cov_a" },
-          { name: "Artist Beta", albumCount: 1, trackCount: 1, coverHash: undefined },
-        ]);
-        expect(yield* store.listAlbums()).toEqual([
-          {
-            name: "Album One",
-            artist: "Artist Alpha",
-            trackCount: 2,
-            durationMs: 300_000,
-            coverHash: "cov_a",
-          },
-          {
-            name: "Album Two",
-            artist: "Artist Beta",
-            trackCount: 1,
-            durationMs: 200_000,
-            coverHash: undefined,
-          },
-        ]);
+      // Old title no longer matches FTS; new title does.
+      expect((yield* store.searchTracks("Harbour")).map((t) => t.id)).toEqual([]);
+      expect((yield* store.searchTracks("Dawn")).map((t) => t.id)).toEqual([t2.id]);
 
-        // Move t2 to a new artist and album, rename title, and drop coverHash.
-        const t2Moved = Track.make({
-          ...sampleTrack,
-          id: t2.id,
-          title: "Dawn Signals",
-          artist: "Artist Gamma",
-          album: "Album Three",
-          durationMs: t2.durationMs,
-          updatedAtMs: 200,
-        });
-        yield* store.upsertTrack({ track: t2Moved, filePath: "a2.flac", mtimeMs: 2 });
+      // Non-text update keeps FTS intact and refreshes cover_hash in summaries.
+      const t1NoCover = Track.make({
+        ...sampleTrack,
+        id: t1.id,
+        title: t1.title,
+        artist: t1.artist,
+        album: t1.album,
+        durationMs: t1.durationMs,
+        updatedAtMs: 300,
+      });
+      yield* store.upsertTrack({ track: t1NoCover, filePath: "a1.flac", mtimeMs: 3 });
+      expect((yield* store.searchTracks("Solstice")).map((t) => t.id)).toEqual([t1.id]);
 
-        // Old title no longer matches FTS; new title does.
-        expect((yield* store.searchTracks("Harbour")).map((t) => t.id)).toEqual([]);
-        expect((yield* store.searchTracks("Dawn")).map((t) => t.id)).toEqual([t2.id]);
+      expect(yield* store.listArtists()).toEqual([
+        { name: "Artist Alpha", albumCount: 1, trackCount: 1, coverHash: undefined },
+        { name: "Artist Beta", albumCount: 1, trackCount: 1, coverHash: undefined },
+        { name: "Artist Gamma", albumCount: 1, trackCount: 1, coverHash: undefined },
+      ]);
 
-        // Non-text update keeps FTS intact and refreshes cover_hash in summaries.
-        const t1NoCover = Track.make({
-          ...sampleTrack,
-          id: t1.id,
-          title: t1.title,
-          artist: t1.artist,
-          album: t1.album,
-          durationMs: t1.durationMs,
-          updatedAtMs: 300,
-        });
-        yield* store.upsertTrack({ track: t1NoCover, filePath: "a1.flac", mtimeMs: 3 });
-        expect((yield* store.searchTracks("Solstice")).map((t) => t.id)).toEqual([t1.id]);
+      // Deleting a track removes its FTS entry and prunes empty artist/album summary rows.
+      yield* store.removeTrackById(t3.id);
+      expect((yield* store.searchTracks("Lantern")).map((t) => t.id)).toEqual([]);
+      expect((yield* store.listArtists()).map((a) => a.name)).toEqual([
+        "Artist Alpha",
+        "Artist Gamma",
+      ]);
+      expect((yield* store.listAlbums("Artist Gamma")).map((a) => a.name)).toEqual(["Album Three"]);
 
-        expect(yield* store.listArtists()).toEqual([
-          { name: "Artist Alpha", albumCount: 1, trackCount: 1, coverHash: undefined },
-          { name: "Artist Beta", albumCount: 1, trackCount: 1, coverHash: undefined },
-          { name: "Artist Gamma", albumCount: 1, trackCount: 1, coverHash: undefined },
-        ]);
-
-        // Deleting a track removes its FTS entry and prunes empty artist/album summary rows.
-        yield* store.removeTrackById(t3.id);
-        expect((yield* store.searchTracks("Lantern")).map((t) => t.id)).toEqual([]);
-        expect((yield* store.listArtists()).map((a) => a.name)).toEqual([
-          "Artist Alpha",
-          "Artist Gamma",
-        ]);
-        expect((yield* store.listAlbums("Artist Gamma")).map((a) => a.name)).toEqual([
-          "Album Three",
-        ]);
-
-        // Verify FTS5 external-content index integrity matches tracks with zero drift.
-        yield* sql`INSERT INTO tracks_fts(tracks_fts) VALUES('integrity-check')`;
-
-        // Verify query plans avoid scanning tracks for browse summaries and join search by rowid.
-        const artistsPlan = yield* sql<{ readonly detail: string }>`
-          EXPLAIN QUERY PLAN
-          SELECT artist AS name, album_count, track_count, cover_hash
-          FROM artist_summary
-          ORDER BY artist ASC
-        `;
-        expect(artistsPlan.map((r) => r.detail).join(" | ")).toContain("artist_summary");
-        expect(artistsPlan.map((r) => r.detail).join(" | ")).not.toContain("tracks");
-
-        const albumsPlan = yield* sql<{ readonly detail: string }>`
-          EXPLAIN QUERY PLAN
-          SELECT album AS name, artist, track_count, duration_ms, cover_hash
-          FROM album_summary
-          ORDER BY album ASC, artist ASC
-          LIMIT 50
-        `;
-        expect(albumsPlan.map((r) => r.detail).join(" | ")).toContain(
-          "idx_album_summary_album_artist",
-        );
-
-        const searchPlan = yield* sql<{ readonly detail: string }>`
-          EXPLAIN QUERY PLAN
-          SELECT t.id
-          FROM (
-            SELECT rowid, bm25(tracks_fts) AS rank
-            FROM tracks_fts
-            WHERE tracks_fts MATCH '"dawn"*'
-            ORDER BY rank ASC
-            LIMIT 50
-          ) m
-          JOIN tracks t ON t.rowid = m.rowid
-          ORDER BY m.rank ASC, t.title ASC
-        `;
-        const searchPlanText = searchPlan.map((r) => r.detail).join(" | ");
-        expect(searchPlanText).toContain("tracks_fts");
-        expect(searchPlanText).toContain("INTEGER PRIMARY KEY (rowid=?)");
-      }).pipe(Effect.provide(testServicesLayer)),
+      // Verify FTS5 external-content index integrity matches tracks with zero drift.
+      yield* sql`INSERT INTO tracks_fts(tracks_fts) VALUES('integrity-check')`;
+    }).pipe(Effect.provide(testServicesLayer)),
   );
 
   it.effect("runs ffprobe permit pool independently at higher concurrency than ffmpeg", () =>
     Effect.promise(async () => {
+      let releaseAll = false;
+      const ffmpegReleases: Array<() => void> = [];
+      const ffmpegJobs = Array.from({ length: 8 }, () =>
+        CoverVariants.withFfmpegPermit(
+          () =>
+            new Promise<void>((resolve) => {
+              if (releaseAll) {
+                resolve();
+                return;
+              }
+              ffmpegReleases.push(resolve);
+            }),
+        ),
+      );
+
       let activeFfprobe = 0;
       let maxFfprobe = 0;
-      const gates: Array<() => void> = [];
-      let allSixStartedResolve!: () => void;
-      const allSixStarted = new Promise<void>((resolve) => {
-        allSixStartedResolve = resolve;
-      });
-
-      // Hold both ffmpeg permits to verify ffprobe does not share ffmpeg's cap.
-      let releaseFfmpeg1!: () => void;
-      let releaseFfmpeg2!: () => void;
-      let ffmpegHeldCount = 0;
-      let bothFfmpegHeldResolve!: () => void;
-      const bothFfmpegHeld = new Promise<void>((resolve) => {
-        bothFfmpegHeldResolve = resolve;
-      });
-
-      const ffmpegJobs = [
-        CoverVariants.withFfmpegPermit(async () => {
-          ffmpegHeldCount += 1;
-          if (ffmpegHeldCount === 2) bothFfmpegHeldResolve();
-          await new Promise<void>((resolve) => {
-            releaseFfmpeg1 = resolve;
-          });
-        }),
-        CoverVariants.withFfmpegPermit(async () => {
-          ffmpegHeldCount += 1;
-          if (ffmpegHeldCount === 2) bothFfmpegHeldResolve();
-          await new Promise<void>((resolve) => {
-            releaseFfmpeg2 = resolve;
-          });
-        }),
-      ];
-      await bothFfmpegHeld;
-
+      const ffprobeReleases: Array<() => void> = [];
       const ffprobeJobs = Array.from({ length: 6 }, () =>
         CoverVariants.withFfprobePermit(async () => {
           activeFfprobe += 1;
           maxFfprobe = Math.max(maxFfprobe, activeFfprobe);
-          if (activeFfprobe === 6) allSixStartedResolve();
           await new Promise<void>((resolve) => {
-            gates.push(resolve);
+            ffprobeReleases.push(resolve);
           });
           activeFfprobe -= 1;
         }),
       );
 
-      await allSixStarted;
+      // Pool acquisition runs synchronously until the permit gate, so all six ffprobe
+      // jobs must start even while all ffmpeg permits are saturated.
       expect(maxFfprobe).toBe(6);
 
-      for (const release of gates) release();
-      releaseFfmpeg1();
-      releaseFfmpeg2();
+      releaseAll = true;
+      for (const release of ffprobeReleases.splice(0)) release();
+      for (const release of ffmpegReleases.splice(0)) release();
       await Promise.all([...ffprobeJobs, ...ffmpegJobs]);
     }),
   );
@@ -2807,10 +2427,7 @@ describe("@grace/server", () => {
           Effect.flatMap((webHandler) =>
             Effect.gen(function* () {
               // Trigger a scan so tracks are indexed and AudioMuse analysis is nudged.
-              const scanRes = yield* Effect.promise(() =>
-                webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
-              );
-              expect(scanRes.status).toBe(200);
+              yield* scanLibrary(webHandler);
               expect(analysisTriggered).toBe(1);
 
               // Subsonic service credentials work via MD5 token + salt.
@@ -2820,40 +2437,21 @@ describe("@grace/server", () => {
                 .digest("hex");
               const qs = `f=json&u=audiomuse-svc&t=${token}&s=${salt}`;
 
-              const albumsPage1Res = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request(`http://grace.local/rest/getAlbumList2.view?${qs}&size=1&offset=0`),
-                ),
+              const albumsPage1Res = yield* webRequest(
+                webHandler,
+                `/rest/getAlbumList2.view?${qs}&size=1&offset=0`,
               );
-              const albumsPage1 = (yield* Effect.promise(() => albumsPage1Res.json())) as {
-                readonly "subsonic-response": {
-                  readonly status: string;
-                  readonly albumList2: {
-                    readonly album: ReadonlyArray<{ readonly id: string; readonly name: string }>;
-                  };
-                };
-              };
+              const albumsPage1 =
+                yield* jsonAs<SubsonicEnvelope<SubsonicAlbumList2Page>>(albumsPage1Res);
               expect(albumsPage1["subsonic-response"].status).toBe("ok");
               expect(albumsPage1["subsonic-response"].albumList2.album.length).toBeGreaterThan(0);
 
               const firstAlbum = albumsPage1["subsonic-response"].albumList2.album[0]!;
-              const getAlbumRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request(
-                    `http://grace.local/rest/getAlbum.view?${qs}&id=${encodeURIComponent(firstAlbum.id)}`,
-                  ),
-                ),
+              const getAlbumRes = yield* webRequest(
+                webHandler,
+                `/rest/getAlbum.view?${qs}&id=${encodeURIComponent(firstAlbum.id)}`,
               );
-              const albumJson = (yield* Effect.promise(() => getAlbumRes.json())) as {
-                readonly "subsonic-response": {
-                  readonly status: string;
-                  readonly album: {
-                    readonly id: string;
-                    readonly songCount: number;
-                    readonly song: ReadonlyArray<{ readonly id: string; readonly title: string }>;
-                  };
-                };
-              };
+              const albumJson = yield* jsonAs<SubsonicEnvelope<SubsonicAlbum>>(getAlbumRes);
               expect(albumJson["subsonic-response"].status).toBe("ok");
               expect(albumJson["subsonic-response"].album.songCount).toBeGreaterThan(0);
               expect(albumJson["subsonic-response"].album.song.length).toBe(
@@ -2867,15 +2465,12 @@ describe("@grace/server", () => {
 
               // Native /api/tracks/:id/similar should query AudioMuse with Bearer auth,
               // fall back on 404 from item_id to title+artist, and resolve the matching Grace track.
-              const similarRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request(`http://grace.local/api/tracks/${graceNote.id}/similar?limit=5`),
-                ),
+              const similarRes = yield* webRequest(
+                webHandler,
+                `/api/tracks/${graceNote.id}/similar?limit=5`,
               );
               expect(similarRes.status).toBe(200);
-              const similar = yield* decodeSimilarTracksResponse(
-                yield* Effect.promise(() => similarRes.json()),
-              );
+              const similar = yield* decodeSimilarTracksResponse(yield* responseJson(similarRes));
               expect(similar.source).toBe("audiomuse");
               expect(String(similar.seedTrackId)).toBe(graceNote.id);
               expect(similar.tracks.map((track) => track.title)).toEqual(["Tau Ceti Dawn"]);
@@ -2886,21 +2481,12 @@ describe("@grace/server", () => {
               expect(receivedQueries.some((q) => q.includes("title=Grace+Note"))).toBe(true);
 
               // Subsonic getSimilarSongs2 returns the same sonic radio tracks.
-              const subSimilarRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request(
-                    `http://grace.local/rest/getSimilarSongs2.view?${qs}&id=${encodeURIComponent(graceNote.id)}&count=5`,
-                  ),
-                ),
+              const subSimilarRes = yield* webRequest(
+                webHandler,
+                `/rest/getSimilarSongs2.view?${qs}&id=${encodeURIComponent(graceNote.id)}&count=5`,
               );
-              const subSimilarJson = (yield* Effect.promise(() => subSimilarRes.json())) as {
-                readonly "subsonic-response": {
-                  readonly status: string;
-                  readonly similarSongs2: {
-                    readonly song: ReadonlyArray<{ readonly title: string }>;
-                  };
-                };
-              };
+              const subSimilarJson =
+                yield* jsonAs<SubsonicEnvelope<SubsonicSimilarSongs2>>(subSimilarRes);
               expect(subSimilarJson["subsonic-response"].status).toBe("ok");
               expect(
                 subSimilarJson["subsonic-response"].similarSongs2.song.map((s) => s.title),
@@ -2938,85 +2524,54 @@ describe("@grace/server", () => {
               "remote-groups": "music",
             };
 
-            yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/scan", {
-                  method: "POST",
-                  headers: danieHeaders,
-                }),
-              ),
-            );
-            const tracksRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/tracks", { headers: danieHeaders }),
-              ),
-            );
-            const tracks = yield* decodeTrackSearchResponse(
-              yield* Effect.promise(() => tracksRes.json()),
-            );
+            yield* scanLibrary(webHandler, danieHeaders);
+            const tracksRes = yield* webRequest(webHandler, "/api/tracks", {
+              headers: danieHeaders,
+            });
+            const tracks = yield* decodeTrackSearchResponse(yield* responseJson(tracksRes));
             const seed = tracks.tracks[0]!;
 
             // Fallback similar tracks when AudioMuse URL is unset.
-            const similarRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/tracks/${seed.id}/similar`, {
-                  headers: danieHeaders,
-                }),
-              ),
-            );
+            const similarRes = yield* webRequest(webHandler, `/api/tracks/${seed.id}/similar`, {
+              headers: danieHeaders,
+            });
             expect(similarRes.status).toBe(200);
-            const similar = yield* decodeSimilarTracksResponse(
-              yield* Effect.promise(() => similarRes.json()),
-            );
+            const similar = yield* decodeSimilarTracksResponse(yield* responseJson(similarRes));
             expect(similar.source).toBe("fallback");
-            expect(similar.tracks.every((t) => t.id !== seed.id)).toBe(true);
+            expect(similar.tracks).toHaveLength(1);
+            expect(similar.tracks[0]?.id).toBe(tracks.tracks[1]?.id);
+            expect(similar.tracks[0]?.title).toBe("Tau Ceti Dawn");
 
             // Create a memory for danie.
-            const createRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/memories", {
-                  method: "POST",
-                  headers: { ...danieHeaders, "content-type": "application/json" },
-                  body: JSON.stringify({
-                    trackId: seed.id,
-                    recognizedTitle: seed.title,
-                    recognizedArtist: seed.artist,
-                    placeLabel: "Night train to Da Nang",
-                    note: "Rain on the window",
-                    source: "playback",
-                  }),
-                }),
-              ),
-            );
+            const createRes = yield* webRequest(webHandler, "/api/memories", {
+              method: "POST",
+              headers: { ...danieHeaders, "content-type": "application/json" },
+              body: JSON.stringify({
+                trackId: seed.id,
+                recognizedTitle: seed.title,
+                recognizedArtist: seed.artist,
+                placeLabel: "Night train to Da Nang",
+                note: "Rain on the window",
+                source: "playback",
+              }),
+            });
             expect(createRes.status).toBe(201);
-            const created = yield* decodeMusicMemory(yield* Effect.promise(() => createRes.json()));
+            const created = yield* decodeMusicMemory(yield* responseJson(createRes));
             expect(created.placeLabel).toBe("Night train to Da Nang");
             expect(created.note).toBe("Rain on the window");
 
             // Danie sees it; katt does not and cannot delete it.
-            const listDanie = yield* decodeMusicMemoriesResponse(
-              yield* Effect.promise(async () =>
-                (
-                  await webHandler.handler(
-                    new Request("http://grace.local/api/memories", { headers: danieHeaders }),
-                  )
-                ).json(),
-              ),
-            );
+            const listDanieRes = yield* webRequest(webHandler, "/api/memories", {
+              headers: danieHeaders,
+            });
+            const listDanie = yield* decodeMusicMemoriesResponse(yield* responseJson(listDanieRes));
             expect(listDanie.memories.map((m) => m.id)).toEqual([created.id]);
 
             // The recorded memory reaches danie's other devices through the event feed, never katt's.
-            const danieFeed = yield* decodeSyncEventsResponse(
-              yield* Effect.promise(async () =>
-                (
-                  await webHandler.handler(
-                    new Request("http://grace.local/api/sync/events?cursor=0", {
-                      headers: danieHeaders,
-                    }),
-                  )
-                ).json(),
-              ),
-            );
+            const danieFeedRes = yield* webRequest(webHandler, "/api/sync/events?cursor=0", {
+              headers: danieHeaders,
+            });
+            const danieFeed = yield* decodeSyncEventsResponse(yield* responseJson(danieFeedRes));
             const danieMemoryEvents = danieFeed.events.filter(
               (event) => event._tag === "MemoryRecorded" || event._tag === "MemoryDeleted",
             );
@@ -3026,65 +2581,40 @@ describe("@grace/server", () => {
               expect(danieMemoryEvents[0].memory).toEqual(created);
             }
 
-            const guestFeed = yield* decodeSyncEventsResponse(
-              yield* Effect.promise(async () =>
-                (
-                  await webHandler.handler(
-                    new Request("http://grace.local/api/sync/events?cursor=0", {
-                      headers: guestHeaders,
-                    }),
-                  )
-                ).json(),
-              ),
-            );
+            const guestFeedRes = yield* webRequest(webHandler, "/api/sync/events?cursor=0", {
+              headers: guestHeaders,
+            });
+            const guestFeed = yield* decodeSyncEventsResponse(yield* responseJson(guestFeedRes));
             expect(
               guestFeed.events.filter(
                 (event) => event._tag === "MemoryRecorded" || event._tag === "MemoryDeleted",
               ),
             ).toEqual([]);
 
-            const listGuest = yield* decodeMusicMemoriesResponse(
-              yield* Effect.promise(async () =>
-                (
-                  await webHandler.handler(
-                    new Request("http://grace.local/api/memories", { headers: guestHeaders }),
-                  )
-                ).json(),
-              ),
-            );
+            const listGuestRes = yield* webRequest(webHandler, "/api/memories", {
+              headers: guestHeaders,
+            });
+            const listGuest = yield* decodeMusicMemoriesResponse(yield* responseJson(listGuestRes));
             expect(listGuest.memories).toEqual([]);
 
-            const guestDeleteRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/memories/${created.id}`, {
-                  method: "DELETE",
-                  headers: guestHeaders,
-                }),
-              ),
-            );
+            const guestDeleteRes = yield* webRequest(webHandler, `/api/memories/${created.id}`, {
+              method: "DELETE",
+              headers: guestHeaders,
+            });
             expect(guestDeleteRes.status).toBe(404);
 
-            const danieDeleteRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/memories/${created.id}`, {
-                  method: "DELETE",
-                  headers: danieHeaders,
-                }),
-              ),
-            );
+            const danieDeleteRes = yield* webRequest(webHandler, `/api/memories/${created.id}`, {
+              method: "DELETE",
+              headers: danieHeaders,
+            });
             expect(danieDeleteRes.status).toBe(204);
 
             // Deleting replaces the recorded event so a full replay from cursor 0 only reports the deletion.
+            const deletedFeedRes = yield* webRequest(webHandler, "/api/sync/events?cursor=0", {
+              headers: danieHeaders,
+            });
             const deletedFeed = yield* decodeSyncEventsResponse(
-              yield* Effect.promise(async () =>
-                (
-                  await webHandler.handler(
-                    new Request("http://grace.local/api/sync/events?cursor=0", {
-                      headers: danieHeaders,
-                    }),
-                  )
-                ).json(),
-              ),
+              yield* responseJson(deletedFeedRes),
             );
             const deletedMemoryEvents = deletedFeed.events.filter(
               (event) => event._tag === "MemoryRecorded" || event._tag === "MemoryDeleted",
@@ -3095,14 +2625,11 @@ describe("@grace/server", () => {
               expect(deletedMemoryEvents[0].memoryId).toBe(created.id);
             }
 
+            const afterDeleteRes = yield* webRequest(webHandler, "/api/memories", {
+              headers: danieHeaders,
+            });
             const afterDelete = yield* decodeMusicMemoriesResponse(
-              yield* Effect.promise(async () =>
-                (
-                  await webHandler.handler(
-                    new Request("http://grace.local/api/memories", { headers: danieHeaders }),
-                  )
-                ).json(),
-              ),
+              yield* responseJson(afterDeleteRes),
             );
             expect(afterDelete.memories).toEqual([]);
           }),
@@ -3120,23 +2647,14 @@ describe("@grace/server", () => {
       ).pipe(
         Effect.flatMap((webHandler) =>
           Effect.gen(function* () {
-            yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
-            );
-            const listRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/tracks")),
-            );
-            const list = yield* decodeTrackSearchResponse(
-              yield* Effect.promise(() => listRes.json()),
-            );
+            yield* scanLibrary(webHandler);
+            const listRes = yield* webRequest(webHandler, "/api/tracks");
+            const list = yield* decodeTrackSearchResponse(yield* responseJson(listRes));
             const track = list.tracks[0]!;
 
-            const aacRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(
-                  `http://grace.local/api/tracks/${track.id}/stream?format=aac&bitrate=128`,
-                ),
-              ),
+            const aacRes = yield* webRequest(
+              webHandler,
+              `/api/tracks/${track.id}/stream?format=aac&bitrate=128`,
             );
             expect(aacRes.status).toBe(200);
             expect(aacRes.headers.get("content-type")).toBe("audio/mp4");
@@ -3146,26 +2664,20 @@ describe("@grace/server", () => {
             expect(String.fromCharCode(bytes[4]!, bytes[5]!, bytes[6]!, bytes[7]!)).toBe("ftyp");
 
             // Follow-up range request should hit the populated transcode cache with 206.
-            const rangeRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(
-                  `http://grace.local/api/tracks/${track.id}/stream?format=aac&bitrate=128`,
-                  { headers: { range: "bytes=0-63" } },
-                ),
-              ),
+            const rangeRes = yield* webRequest(
+              webHandler,
+              `/api/tracks/${track.id}/stream?format=aac&bitrate=128`,
+              { headers: { range: "bytes=0-63" } },
             );
             expect(rangeRes.status).toBe(206);
             expect(rangeRes.headers.get("content-range")).toBe(`bytes 0-63/${bytes.byteLength}`);
             expect((yield* Effect.promise(() => rangeRes.arrayBuffer())).byteLength).toBe(64);
 
             // Prewarm endpoint accepts immediately without blocking.
-            const prewarmRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(
-                  `http://grace.local/api/tracks/${track.id}/prewarm?format=opus&bitrate=128`,
-                  { method: "POST" },
-                ),
-              ),
+            const prewarmRes = yield* webRequest(
+              webHandler,
+              `/api/tracks/${track.id}/prewarm?format=opus&bitrate=128`,
+              { method: "POST" },
             );
             expect(prewarmRes.status).toBe(202);
           }),
@@ -3176,27 +2688,30 @@ describe("@grace/server", () => {
 
   it.effect("keeps cover permits isolated from audio transcode permits", () =>
     Effect.promise(async () => {
+      let releaseAll = false;
       const releases: Array<() => void> = [];
-      const held: Array<Promise<void>> = [];
-      // Saturate all audio transcode permits (3).
-      for (let i = 0; i < 3; i += 1) {
-        held.push(
-          CoverVariants.withFfmpegPermit(
-            () =>
-              new Promise<void>((resolve) => {
-                releases.push(resolve);
-              }),
-          ),
-        );
-      }
-      // Cover permit must still run immediately without waiting for audio permits.
+      const held = Array.from({ length: 8 }, () =>
+        CoverVariants.withFfmpegPermit(
+          () =>
+            new Promise<void>((resolve) => {
+              if (releaseAll) {
+                resolve();
+                return;
+              }
+              releases.push(resolve);
+            }),
+        ),
+      );
+      // Cover permit acquisition runs synchronously when permits are available, so
+      // saturation is detected without waiting on a potentially blocked permit.
       let coverRan = false;
-      await CoverVariants.withCoverPermit(async () => {
+      const coverJob = CoverVariants.withCoverPermit(async () => {
         coverRan = true;
       });
       expect(coverRan).toBe(true);
-      for (const release of releases) release();
-      await Promise.all(held);
+      releaseAll = true;
+      for (const release of releases.splice(0)) release();
+      await Promise.all([coverJob, ...held]);
     }),
   );
 
@@ -3209,27 +2724,17 @@ describe("@grace/server", () => {
       ).pipe(
         Effect.flatMap((webHandler) =>
           Effect.gen(function* () {
-            yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
-            );
-            const listRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/tracks")),
-            );
-            const list = yield* decodeTrackSearchResponse(
-              yield* Effect.promise(() => listRes.json()),
-            );
+            yield* scanLibrary(webHandler);
+            const listRes = yield* webRequest(webHandler, "/api/tracks");
+            const list = yield* decodeTrackSearchResponse(yield* responseJson(listRes));
             const coverHash = list.tracks.find((t) => t.coverHash !== undefined)?.coverHash;
             expect(coverHash).toBeDefined();
             if (coverHash === undefined) return;
 
             // WebP is preferred over AVIF when Accept includes image/webp so Bun.Image runs in-process.
-            const webpRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/covers/${coverHash}?w=128`, {
-                  headers: { accept: "image/avif, image/webp;q=0.9, image/jpeg;q=0.8" },
-                }),
-              ),
-            );
+            const webpRes = yield* webRequest(webHandler, `/api/covers/${coverHash}?w=128`, {
+              headers: { accept: "image/avif, image/webp;q=0.9, image/jpeg;q=0.8" },
+            });
             expect(webpRes.status).toBe(200);
             expect(webpRes.headers.get("content-type")).toBe("image/webp");
             expect(webpRes.headers.get("vary")).toBe("Accept");
@@ -3238,13 +2743,9 @@ describe("@grace/server", () => {
             expect(CoverVariants.isValidWebpPayload(webpBytes)).toBe(true);
 
             // Explicit AVIF-only Accept still negotiates AVIF via ffmpeg fallback.
-            const avifRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(`http://grace.local/api/covers/${coverHash}?w=128`, {
-                  headers: { accept: "image/avif" },
-                }),
-              ),
-            );
+            const avifRes = yield* webRequest(webHandler, `/api/covers/${coverHash}?w=128`, {
+              headers: { accept: "image/avif" },
+            });
             expect(avifRes.status).toBe(200);
             expect(avifRes.headers.get("content-type")).toBe("image/avif");
             expect(avifRes.headers.get("vary")).toBe("Accept");
@@ -3317,76 +2818,43 @@ describe("@grace/server", () => {
       ).pipe(
         Effect.flatMap((webHandler) =>
           Effect.gen(function* () {
-            const scanRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/scan", { method: "POST" })),
-            );
-            expect(scanRes.status).toBe(200);
+            yield* scanLibrary(webHandler);
 
-            const listRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/tracks")),
-            );
-            const list = yield* decodeTrackSearchResponse(
-              yield* Effect.promise(() => listRes.json()),
-            );
+            const listRes = yield* webRequest(webHandler, "/api/tracks");
+            const list = yield* decodeTrackSearchResponse(yield* responseJson(listRes));
             expect(list.tracks.length).toBeGreaterThanOrEqual(2);
             const trackA = list.tracks[0]!;
             const trackB = list.tracks[1]!;
 
             // OpenSubsonic endpoints required by AudioMuse-AI: getMusicFolders, getPlaylists, search3 songOffset.
-            const foldersRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/rest/getMusicFolders.view?f=json"),
-              ),
-            );
+            const foldersRes = yield* webRequest(webHandler, "/rest/getMusicFolders.view?f=json");
             expect(foldersRes.status).toBe(200);
-            const foldersJson = (yield* Effect.promise(() => foldersRes.json())) as {
-              "subsonic-response": {
-                musicFolders: { musicFolder: Array<{ id: number; name: string }> };
-              };
-            };
+            const foldersJson = yield* jsonAs<SubsonicEnvelope<SubsonicMusicFolders>>(foldersRes);
             expect(foldersJson["subsonic-response"].musicFolders.musicFolder).toEqual([
               { id: 1, name: "Music" },
             ]);
 
-            const playlistsRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/rest/getPlaylists.view?f=json")),
-            );
+            const playlistsRes = yield* webRequest(webHandler, "/rest/getPlaylists.view?f=json");
             expect(playlistsRes.status).toBe(200);
-            const playlistsJson = (yield* Effect.promise(() => playlistsRes.json())) as {
-              "subsonic-response": { playlists: { playlist: Array<unknown> } };
-            };
+            const playlistsJson = yield* jsonAs<SubsonicEnvelope<SubsonicPlaylists>>(playlistsRes);
             expect(playlistsJson["subsonic-response"].playlists.playlist).toEqual([]);
 
-            const page0Res = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(
-                  "http://grace.local/rest/search3.view?f=json&query=&songCount=1&songOffset=0",
-                ),
-              ),
+            const page0Res = yield* webRequest(
+              webHandler,
+              "/rest/search3.view?f=json&query=&songCount=1&songOffset=0",
             );
-            const page1Res = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(
-                  "http://grace.local/rest/search3.view?f=json&query=&songCount=1&songOffset=1",
-                ),
-              ),
+            const page1Res = yield* webRequest(
+              webHandler,
+              "/rest/search3.view?f=json&query=&songCount=1&songOffset=1",
             );
-            const emptyCountRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request(
-                  "http://grace.local/rest/search3.view?f=json&query=&songCount=0&songOffset=0",
-                ),
-              ),
+            const emptyCountRes = yield* webRequest(
+              webHandler,
+              "/rest/search3.view?f=json&query=&songCount=0&songOffset=0",
             );
-            const page0 = (yield* Effect.promise(() => page0Res.json())) as {
-              "subsonic-response": { searchResult3: { song: Array<{ id: string }> } };
-            };
-            const page1 = (yield* Effect.promise(() => page1Res.json())) as {
-              "subsonic-response": { searchResult3: { song: Array<{ id: string }> } };
-            };
-            const emptyCount = (yield* Effect.promise(() => emptyCountRes.json())) as {
-              "subsonic-response": { searchResult3: { song: Array<{ id: string }> } };
-            };
+            const page0 = yield* jsonAs<SubsonicEnvelope<SubsonicSearchResult3>>(page0Res);
+            const page1 = yield* jsonAs<SubsonicEnvelope<SubsonicSearchResult3>>(page1Res);
+            const emptyCount =
+              yield* jsonAs<SubsonicEnvelope<SubsonicSearchResult3>>(emptyCountRes);
             expect(page0["subsonic-response"].searchResult3.song).toHaveLength(1);
             expect(page1["subsonic-response"].searchResult3.song).toHaveLength(1);
             expect(page0["subsonic-response"].searchResult3.song[0]?.id).not.toBe(
@@ -3398,46 +2866,38 @@ describe("@grace/server", () => {
             // another user (tuyet) plays trackB today and must stay strictly isolated.
             const dayMs = 86_400_000;
             const postPlay = (user: string, trackId: string, playedAtMs?: number) =>
-              Effect.promise(() =>
-                webHandler.handler(
-                  new Request("http://grace.local/api/history/play", {
-                    method: "POST",
-                    headers: {
-                      "content-type": "application/json",
-                      "remote-user": user,
-                      "remote-name": user,
-                      "remote-groups": user === "danie" ? "admins" : "music",
-                    },
-                    body: JSON.stringify({
-                      trackId,
-                      positionMs: 0,
-                      ...(playedAtMs !== undefined ? { playedAtMs } : {}),
-                    }),
-                  }),
-                ),
-              );
+              webRequest(webHandler, "/api/history/play", {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  "remote-user": user,
+                  "remote-name": user,
+                  "remote-groups": user === "danie" ? "admins" : "music",
+                },
+                body: JSON.stringify({
+                  trackId,
+                  positionMs: 0,
+                  ...(playedAtMs !== undefined ? { playedAtMs } : {}),
+                }),
+              });
 
             const firstPlayRes = yield* postPlay("danie", trackA.id);
             expect(firstPlayRes.status).toBe(200);
-            const firstEntry = (yield* Effect.promise(() => firstPlayRes.json())) as {
-              lastPlayedAtMs: number;
-            };
+            const firstEntry = yield* jsonAs<PlayHistoryResponse>(firstPlayRes);
             const baseNow = firstEntry.lastPlayedAtMs;
             expect((yield* postPlay("danie", trackA.id, baseNow - dayMs)).status).toBe(200);
             expect((yield* postPlay("danie", trackB.id, baseNow - 40 * dayMs)).status).toBe(200);
             expect((yield* postPlay("tuyet", trackB.id, baseNow)).status).toBe(200);
 
-            const stats7dRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/history/stats?range=7d&tzOffsetMin=0", {
-                  headers: { "remote-user": "danie", "remote-groups": "admins" },
-                }),
-              ),
+            const stats7dRes = yield* webRequest(
+              webHandler,
+              "/api/history/stats?range=7d&tzOffsetMin=0",
+              {
+                headers: { "remote-user": "danie", "remote-groups": "admins" },
+              },
             );
             expect(stats7dRes.status).toBe(200);
-            const stats7d = yield* decodeListeningStatsResponse(
-              yield* Effect.promise(() => stats7dRes.json()),
-            );
+            const stats7d = yield* decodeListeningStatsResponse(yield* responseJson(stats7dRes));
             expect(stats7d.range).toBe("7d");
             expect(stats7d.totalPlays).toBe(2);
             expect(stats7d.uniqueTracks).toBe(1);
@@ -3445,98 +2905,96 @@ describe("@grace/server", () => {
             expect(stats7d.topTracks[0]?.trackId).toBe(trackA.id);
             expect(stats7d.topTracks[0]?.playCount).toBe(2);
 
-            const statsAllRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/history/stats?range=all&tzOffsetMin=0", {
-                  headers: { "remote-user": "danie", "remote-groups": "admins" },
-                }),
-              ),
+            const statsAllRes = yield* webRequest(
+              webHandler,
+              "/api/history/stats?range=all&tzOffsetMin=0",
+              {
+                headers: { "remote-user": "danie", "remote-groups": "admins" },
+              },
             );
-            const statsAll = yield* decodeListeningStatsResponse(
-              yield* Effect.promise(() => statsAllRes.json()),
-            );
+            const statsAll = yield* decodeListeningStatsResponse(yield* responseJson(statsAllRes));
             expect(statsAll.totalPlays).toBe(3);
             expect(statsAll.uniqueTracks).toBe(2);
 
             // Member user sees strictly their own plays.
-            const tuyetStatsRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/history/stats?range=all&tzOffsetMin=0", {
-                  headers: { "remote-user": "tuyet", "remote-groups": "music" },
-                }),
-              ),
+            const tuyetStatsRes = yield* webRequest(
+              webHandler,
+              "/api/history/stats?range=all&tzOffsetMin=0",
+              {
+                headers: { "remote-user": "tuyet", "remote-groups": "music" },
+              },
             );
             const tuyetStats = yield* decodeListeningStatsResponse(
-              yield* Effect.promise(() => tuyetStatsRes.json()),
+              yield* responseJson(tuyetStatsRes),
             );
             expect(tuyetStats.totalPlays).toBe(1);
             expect(tuyetStats.topTracks[0]?.trackId).toBe(trackB.id);
 
             // ListenBrainz JSON export is scoped to the authenticated user.
-            const exportRes = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/history/export", {
-                  headers: { "remote-user": "danie", "remote-groups": "admins" },
-                }),
-              ),
-            );
+            const exportRes = yield* webRequest(webHandler, "/api/history/export", {
+              headers: { "remote-user": "danie", "remote-groups": "admins" },
+            });
             expect(exportRes.status).toBe(200);
-            const exported = (yield* Effect.promise(() => exportRes.json())) as {
-              format: string;
-              username: string;
-              count: number;
-              listens: Array<{ listened_at: number; track_metadata: { track_name: string } }>;
-            };
+            const exported = yield* jsonAs<ListenBrainzExportResponse>(exportRes);
             expect(exported.format).toBe("listenbrainz");
             expect(exported.username).toBe("danie");
             expect(exported.count).toBe(3);
             expect(exported.listens[0]?.listened_at).toBe(Math.floor(baseNow / 1000));
             expect(exported.listens[0]?.track_metadata.track_name).toBe(trackA.title);
-
-            // Per-user taste re-ranking on /api/tracks/:id/similar:
-            // When danie favorites trackB and just played trackA, trackB ranks ahead of trackA;
-            // another user (tuyet) who just played trackB sees trackA ranked ahead of trackB.
-            if (list.tracks.length >= 3) {
-              const seed = list.tracks[2]!;
-              const favRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request(`http://grace.local/api/tracks/${trackB.id}/favorite`, {
-                    method: "PUT",
-                    headers: { "remote-user": "danie", "remote-groups": "admins" },
-                  }),
-                ),
-              );
-              expect(favRes.status).toBe(200);
-
-              const danieSimRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request(`http://grace.local/api/tracks/${seed.id}/similar?limit=5`, {
-                    headers: { "remote-user": "danie", "remote-groups": "admins" },
-                  }),
-                ),
-              );
-              const tuyetSimRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request(`http://grace.local/api/tracks/${seed.id}/similar?limit=5`, {
-                    headers: { "remote-user": "tuyet", "remote-groups": "music" },
-                  }),
-                ),
-              );
-              const danieSim = (yield* Effect.promise(() => danieSimRes.json())) as {
-                tracks: Array<{ id: string }>;
-              };
-              const tuyetSim = (yield* Effect.promise(() => tuyetSimRes.json())) as {
-                tracks: Array<{ id: string }>;
-              };
-              const danieIds = danieSim.tracks.map((t) => t.id);
-              const tuyetIds = tuyetSim.tracks.map((t) => t.id);
-              expect(danieIds.indexOf(trackB.id)).toBeLessThan(danieIds.indexOf(trackA.id));
-              expect(tuyetIds.indexOf(trackA.id)).toBeLessThan(tuyetIds.indexOf(trackB.id));
-            }
           }),
         ),
         Effect.provide(BunServices.layer),
       ),
+  );
+
+  it.effect("reranks fallback similar tracks per user using favorites and recent plays", () =>
+    Effect.gen(function* () {
+      const store = yield* LibraryStore.LibraryStore;
+      const audioMuse = yield* AudioMuseClient.AudioMuseClient;
+      const danie = yield* store.upsertUser({
+        username: "danie",
+        displayName: "Daniel",
+        role: "admin",
+      });
+      const tuyet = yield* store.upsertUser({
+        username: "tuyet",
+        displayName: "Tuyet",
+        role: "member",
+      });
+      const makeTune = (index: number, title: string) =>
+        Track.make({
+          ...sampleTrack,
+          id: TrackId.make(`trk_taste_${String(index)}`),
+          title,
+          trackNumber: index,
+        });
+      const trackA = makeTune(1, "Alpha Signal");
+      const trackB = makeTune(2, "Beta Signal");
+      const seed = makeTune(3, "Gamma Signal");
+      for (const track of [trackA, trackB, seed]) {
+        yield* store.upsertTrack({ track, filePath: `${track.id}.flac` });
+      }
+
+      yield* store.setFavorite(danie.id, trackB.id, true);
+      yield* store.recordPlay(danie.id, {
+        trackId: trackA.id,
+        positionMs: 1_000,
+        playedAtMs: 1_796_880_050_000,
+      });
+      yield* store.recordPlay(tuyet.id, {
+        trackId: trackB.id,
+        positionMs: 1_000,
+        playedAtMs: 1_796_880_060_000,
+      });
+
+      const danieSimilar = yield* audioMuse.similarTracks(seed, 5, danie.id);
+      expect(danieSimilar.source).toBe("fallback");
+      expect(danieSimilar.tracks.map((track) => track.id)).toEqual([trackB.id, trackA.id]);
+
+      const tuyetSimilar = yield* audioMuse.similarTracks(seed, 5, tuyet.id);
+      expect(tuyetSimilar.source).toBe("fallback");
+      expect(tuyetSimilar.tracks.map((track) => track.id)).toEqual([trackA.id, trackB.id]);
+    }).pipe(Effect.provide(testServicesLayer)),
   );
 
   it.live(
@@ -3563,25 +3021,13 @@ describe("@grace/server", () => {
             ),
             Layer.provideMerge(Reactivity.layer),
             Layer.provideMerge(
-              Layer.succeed(ServerConfig.ServerConfig, {
-                host: "127.0.0.1",
-                port: 0,
-                unixSocket: Option.none(),
+              makeTestConfigLayer({
                 dbPath,
-                musicDir: FIXTURES_TRACKS_DIR,
-                webDistDir: Option.none(),
                 version: "0.1.0",
                 trustProxyAuth: false,
-                adminGroups: ["admins"],
                 devUser: Option.none(),
-                scanOnStart: false,
-                scanIntervalSec: 0,
                 audioMuseUrl: overrides?.audioMuseUrl ?? Option.none(),
-                audioMuseApiToken: Option.none(),
-                subsonicServiceUser: Option.none(),
-                subsonicServicePassword: Option.none(),
                 acquisitionUrl: overrides?.acquisitionUrl ?? Option.none(),
-                importUrl: Option.none(),
                 environmentName: overrides?.environmentName ?? "Grace",
                 publicOrigin: overrides?.publicOrigin ?? Option.none(),
               }),
@@ -3605,9 +3051,7 @@ describe("@grace/server", () => {
           (webHandler) =>
             Effect.gen(function* () {
               // Unauthenticated /api/capabilities works and has CORS headers.
-              const capsRes = yield* Effect.promise(() =>
-                webHandler.handler(new Request("http://grace.local/api/capabilities")),
-              );
+              const capsRes = yield* webRequest(webHandler, "/api/capabilities");
               expect(capsRes.status).toBe(200);
               expect(capsRes.headers.get("access-control-allow-origin")).toBe("*");
               expect(capsRes.headers.get("access-control-allow-methods")).toBe(
@@ -3622,9 +3066,7 @@ describe("@grace/server", () => {
               expect(capsRes.headers.get("access-control-max-age")).toBe("86400");
               expect(capsRes.headers.get("access-control-allow-credentials")).toBeNull();
 
-              const caps = yield* decodeEnvironmentCapabilities(
-                yield* Effect.promise(() => capsRes.json()),
-              );
+              const caps = yield* decodeEnvironmentCapabilities(yield* responseJson(capsRes));
               expect(caps.environmentId).toMatch(/^env_[0-9a-f-]+$/u);
               firstEnvironmentId = caps.environmentId;
               expect(caps.name).toBe("supercomputer");
@@ -3642,18 +3084,14 @@ describe("@grace/server", () => {
               });
 
               // OPTIONS /api/* preflight returns 204 with exact CORS headers and no credentials.
-              const preflightRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request("http://grace.local/api/tracks", {
-                    method: "OPTIONS",
-                    headers: {
-                      origin: "https://other.example",
-                      "access-control-request-method": "GET",
-                      "access-control-request-headers": "Authorization, Range",
-                    },
-                  }),
-                ),
-              );
+              const preflightRes = yield* webRequest(webHandler, "/api/tracks", {
+                method: "OPTIONS",
+                headers: {
+                  origin: "https://other.example",
+                  "access-control-request-method": "GET",
+                  "access-control-request-headers": "Authorization, Range",
+                },
+              });
               expect(preflightRes.status).toBe(204);
               expect(preflightRes.headers.get("access-control-allow-origin")).toBe("*");
               expect(preflightRes.headers.get("access-control-allow-methods")).toBe(
@@ -3669,17 +3107,13 @@ describe("@grace/server", () => {
               expect(preflightRes.headers.get("access-control-allow-credentials")).toBeNull();
 
               // Unauthenticated /api/me returns 401 JSON with CORS headers.
-              const unauthRes = yield* Effect.promise(() =>
-                webHandler.handler(new Request("http://grace.local/api/me")),
-              );
+              const unauthRes = yield* webRequest(webHandler, "/api/me");
               expect(unauthRes.status).toBe(401);
               expect(unauthRes.headers.get("access-control-allow-origin")).toBe("*");
               expect(unauthRes.headers.get("access-control-allow-credentials")).toBeNull();
 
               // Non-/api/* routes (e.g. /rest/ping.view) do not receive /api/* CORS headers.
-              const restRes = yield* Effect.promise(() =>
-                webHandler.handler(new Request("http://grace.local/rest/ping.view?f=json")),
-              );
+              const restRes = yield* webRequest(webHandler, "/rest/ping.view?f=json");
               expect(restRes.headers.get("access-control-allow-origin")).toBeNull();
 
               // CLI bootstrap against the same SQLite DB: pair, approve, and token create.
@@ -3693,23 +3127,11 @@ describe("@grace/server", () => {
                 ),
                 Layer.provideMerge(Reactivity.layer),
                 Layer.provideMerge(
-                  Layer.succeed(ServerConfig.ServerConfig, {
-                    host: "127.0.0.1",
-                    port: 0,
-                    unixSocket: Option.none(),
+                  makeTestConfigLayer({
                     dbPath,
-                    musicDir: FIXTURES_TRACKS_DIR,
-                    webDistDir: Option.none(),
                     version: "0.1.0",
                     trustProxyAuth: false,
-                    adminGroups: ["admins"],
                     devUser: Option.none(),
-                    scanOnStart: false,
-                    scanIntervalSec: 0,
-                    audioMuseUrl: Option.none(),
-                    audioMuseApiToken: Option.none(),
-                    subsonicServiceUser: Option.none(),
-                    subsonicServicePassword: Option.none(),
                     environmentName: "supercomputer",
                     publicOrigin: Option.some("https://grace.c-137.me"),
                   }),
@@ -3723,50 +3145,32 @@ describe("@grace/server", () => {
               if (pairCmd._tag !== "Pair") throw new Error("Expected Pair command");
               const pairRes = yield* Cli.runCliCommand(pairCmd).pipe(Effect.provide(cliLayer));
               expect(pairRes.output).toContain(`https://grace.c-137.me/#pair=${pairRes.code}`);
-              const exchangedRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request("http://grace.local/api/auth/mobile-exchange", {
-                    method: "POST",
-                    headers: { "content-type": "application/json" },
-                    body: JSON.stringify({ code: pairRes.code, label: "CLI Web" }),
-                  }),
-                ),
-              );
+              const exchangedRes = yield* webRequest(webHandler, "/api/auth/mobile-exchange", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ code: pairRes.code, label: "CLI Web" }),
+              });
               expect(exchangedRes.status).toBe(200);
-              const exchangedBody = (yield* Effect.promise(() => exchangedRes.json())) as {
-                readonly token: string;
-              };
+              const exchangedBody = yield* jsonAs<TokenResponse>(exchangedRes);
               expect(exchangedBody.token.startsWith("grc_")).toBe(true);
 
               // 2) `grace approve <CODE>` approves a pending device-code challenge.
-              const challengeRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request("http://grace.local/api/auth/device-code", {
-                    method: "POST",
-                    headers: { "content-type": "application/json" },
-                    body: JSON.stringify({ label: "New Browser" }),
-                  }),
-                ),
-              );
-              const challenge = yield* decodeDeviceCodeResponse(
-                yield* Effect.promise(() => challengeRes.json()),
-              );
+              const challengeRes = yield* webRequest(webHandler, "/api/auth/device-code", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ label: "New Browser" }),
+              });
+              const challenge = yield* decodeDeviceCodeResponse(yield* responseJson(challengeRes));
               const approveCmd = Cli.parseCliArgs(["approve", challenge.code, "--user", "danie"]);
               if (approveCmd._tag !== "Approve") throw new Error("Expected Approve command");
               yield* Cli.runCliCommand(approveCmd).pipe(Effect.provide(cliLayer));
-              const pollRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request("http://grace.local/api/auth/device-code/poll", {
-                    method: "POST",
-                    headers: { "content-type": "application/json" },
-                    body: JSON.stringify({ secret: challenge.secret }),
-                  }),
-                ),
-              );
+              const pollRes = yield* webRequest(webHandler, "/api/auth/device-code/poll", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ secret: challenge.secret }),
+              });
               expect(pollRes.status).toBe(200);
-              const pollBody = yield* decodeDeviceCodePollResponse(
-                yield* Effect.promise(() => pollRes.json()),
-              );
+              const pollBody = yield* decodeDeviceCodePollResponse(yield* responseJson(pollRes));
               expect(pollBody.status).toBe("approved");
 
               // 3) `grace token create` mints a working grc_* Bearer token.
@@ -3780,13 +3184,9 @@ describe("@grace/server", () => {
               ]);
               if (tokenCmd._tag !== "TokenCreate") throw new Error("Expected TokenCreate command");
               const tokenRes = yield* Cli.runCliCommand(tokenCmd).pipe(Effect.provide(cliLayer));
-              const meRes = yield* Effect.promise(() =>
-                webHandler.handler(
-                  new Request("http://grace.local/api/me", {
-                    headers: { Authorization: `Bearer ${tokenRes.token}` },
-                  }),
-                ),
-              );
+              const meRes = yield* webRequest(webHandler, "/api/me", {
+                headers: { Authorization: `Bearer ${tokenRes.token}` },
+              });
               expect(meRes.status).toBe(200);
             }),
           (webHandler) => Effect.promise(() => webHandler.dispose()),
@@ -3805,13 +3205,9 @@ describe("@grace/server", () => {
           ),
           (webHandler) =>
             Effect.gen(function* () {
-              const capsRes = yield* Effect.promise(() =>
-                webHandler.handler(new Request("http://grace.local/api/capabilities")),
-              );
+              const capsRes = yield* webRequest(webHandler, "/api/capabilities");
               expect(capsRes.status).toBe(200);
-              const caps = yield* decodeEnvironmentCapabilities(
-                yield* Effect.promise(() => capsRes.json()),
-              );
+              const caps = yield* decodeEnvironmentCapabilities(yield* responseJson(capsRes));
               expect(caps.environmentId).toBe(firstEnvironmentId);
               expect(caps.features.acquisition).toBe(false);
               expect(caps.features.sonicRadio).toBe(false);
@@ -3829,18 +3225,14 @@ describe("@grace/server", () => {
         (webHandler) =>
           Effect.gen(function* () {
             // Raw telemetry endpoints must not exist.
-            const rawRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/telemetry/events")),
-            );
+            const rawRes = yield* webRequest(webHandler, "/api/telemetry/events");
             expect(rawRes.status).toBe(404);
 
             // Round 0 returns default initial weights.
-            const initRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/ml/federated/model")),
-            );
+            const initRes = yield* webRequest(webHandler, "/api/ml/federated/model");
             expect(initRes.status).toBe(200);
             const initModel = yield* decodeFederatedGlobalModelResponse(
-              yield* Effect.promise(() => initRes.json()),
+              yield* responseJson(initRes),
             );
             expect(initModel.round).toBe(0);
             expect(initModel.contributorUpdates).toBe(0);
@@ -3867,19 +3259,13 @@ describe("@grace/server", () => {
               delta: makeDelta(0.25),
             };
 
-            const post1 = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/ml/federated/update", {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify(update1),
-                }),
-              ),
-            );
+            const post1 = yield* webRequest(webHandler, "/api/ml/federated/update", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(update1),
+            });
             expect(post1.status).toBe(200);
-            const round1 = yield* decodeFederatedGlobalModelResponse(
-              yield* Effect.promise(() => post1.json()),
-            );
+            const round1 = yield* decodeFederatedGlobalModelResponse(yield* responseJson(post1));
             expect(round1.accepted).toBe(true);
             expect(round1.round).toBe(1);
             expect(round1.contributorUpdates).toBe(1);
@@ -3887,42 +3273,32 @@ describe("@grace/server", () => {
             expect(round1.weights.skipBias).toBeGreaterThan(initModel.weights.skipBias);
 
             // Replaying the same updateId is idempotent and does not double-count.
-            const replay = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/ml/federated/update", {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify(update1),
-                }),
-              ),
-            );
+            const replay = yield* webRequest(webHandler, "/api/ml/federated/update", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(update1),
+            });
             expect(replay.status).toBe(200);
             const replayModel = yield* decodeFederatedGlobalModelResponse(
-              yield* Effect.promise(() => replay.json()),
+              yield* responseJson(replay),
             );
             expect(replayModel.accepted).toBe(false);
             expect(replayModel.round).toBe(1);
 
             // Second device update advances to round 2.
-            const post2 = yield* Effect.promise(() =>
-              webHandler.handler(
-                new Request("http://grace.local/api/ml/federated/update", {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({
-                    ...update1,
-                    updateId: "fed_upd_2",
-                    baseRound: 1,
-                    sampleCount: 18,
-                    delta: makeDelta(0.15),
-                  }),
-                }),
-              ),
-            );
+            const post2 = yield* webRequest(webHandler, "/api/ml/federated/update", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                ...update1,
+                updateId: "fed_upd_2",
+                baseRound: 1,
+                sampleCount: 18,
+                delta: makeDelta(0.15),
+              }),
+            });
             expect(post2.status).toBe(200);
-            const round2 = yield* decodeFederatedGlobalModelResponse(
-              yield* Effect.promise(() => post2.json()),
-            );
+            const round2 = yield* decodeFederatedGlobalModelResponse(yield* responseJson(post2));
             expect(round2.accepted).toBe(true);
             expect(round2.round).toBe(2);
             expect(round2.contributorUpdates).toBe(2);

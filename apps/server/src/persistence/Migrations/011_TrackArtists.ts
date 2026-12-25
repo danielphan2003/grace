@@ -45,24 +45,16 @@ export default Effect.gen(function* () {
     const list = parts.length > 0 ? parts : [row.artist];
     const display = list.join(", ");
     const artistsJson = encodeStringArrayJson(list);
-    if (display !== row.artist) {
-      yield* sql`
-        UPDATE tracks
-        SET artist = ${display}, artists_json = ${artistsJson}
-        WHERE id = ${row.id}
-      `;
-    } else {
-      yield* sql`
-        UPDATE tracks
-        SET artists_json = ${artistsJson}
-        WHERE id = ${row.id}
-      `;
-    }
+    yield* sql`
+      UPDATE tracks
+      SET artist = ${display}, artists_json = ${artistsJson}
+      WHERE id = ${row.id}
+    `;
     yield* sql`DELETE FROM track_artists WHERE track_id = ${row.id}`;
-    for (let i = 0; i < list.length; i += 1) {
+    for (const [position, artist] of list.entries()) {
       yield* sql`
         INSERT OR IGNORE INTO track_artists (track_id, artist, position)
-        VALUES (${row.id}, ${list[i]!}, ${i})
+        VALUES (${row.id}, ${artist}, ${position})
       `;
     }
   }

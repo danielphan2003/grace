@@ -14,11 +14,13 @@ export function csvRows(content: string, invalid: () => Error, maxRows = Infinit
       else field += c;
     } else if (c === '"' && !field) quoted = true;
     else if (c === "," || c === "\r" || c === "\n" || c === undefined) {
-      if (rows.length > maxRows) throw invalid();
       row.push(field.trim());
       field = "";
       if (c !== ",") {
-        if (row.some(Boolean)) rows.push(row);
+        if (row.some(Boolean)) {
+          rows.push(row);
+          if (rows.length > maxRows) throw invalid();
+        }
         row = [];
       }
     } else field += c;

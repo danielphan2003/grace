@@ -242,7 +242,7 @@ describe("@grace/server/acquisition/AudioTagger", () => {
       });
       expect(coverRes.status).toBe(200);
       const coverJson = (await coverRes.json()) as { status: string };
-      expect(coverJson.status).not.toBe("unsupported_format");
+      expect(coverJson.status).toBe("already_present");
 
       // safeName("..") must not escape Grace Inbox into musicDir root.
       await NodeFSP.mkdir(NodePath.join(incomingDir, "peer"), { recursive: true });

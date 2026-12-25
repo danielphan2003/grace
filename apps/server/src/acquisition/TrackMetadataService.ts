@@ -15,7 +15,6 @@ import * as Option from "effect/Option";
 
 import * as CoverVariants from "../library/CoverVariants.ts";
 import type * as LibraryStore from "../library/LibraryStore.ts";
-import * as FlacParser from "../scanner/FlacParser.ts";
 import type * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import { cleanArtistString, detectCompilation, stripReleaseSuffix } from "./MetadataResolver.ts";
 
@@ -73,10 +72,10 @@ const isYoutubeThumbnailUrlForVideo = (rawUrl: string, videoId: string): boolean
     return false;
   }
 };
-
 export const fetchRemoteCover = async (
   acquisitionBaseUrl: string,
   artworkUrl: string,
+  timeoutMs = 10_000,
 ): Promise<{ readonly mimeType: string; readonly data: Uint8Array } | null> => {
   try {
     const res = await fetch(
@@ -84,7 +83,7 @@ export const fetchRemoteCover = async (
       {
         method: "GET",
         redirect: "error",
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(timeoutMs),
       },
     );
     if (!res.ok) return null;
@@ -105,6 +104,27 @@ export const fetchYoutubeThumbnailCover = async (
     if (cover !== null) return cover;
   }
   return null;
+};
+
+const postJson = async <A extends object>(
+  url: URL,
+  body: unknown,
+  timeoutMs: number,
+): Promise<A | null> => {
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    const payload: unknown = await res.json();
+    return typeof payload === "object" && payload !== null ? (payload as A) : null;
+  } catch {
+    return null;
+  }
 };
 
 export const applyTrackMetadataToLibrary = Effect.fn(
@@ -171,38 +191,31 @@ export const applyTrackMetadataToLibrary = Effect.fn(
     if (importBaseUrl === undefined) {
       formatStatus = "importer_unavailable";
     } else {
-      const retagResult = yield* Effect.tryPromise({
-        try: async () => {
-          const res = await fetch(new URL("/retag", importBaseUrl), {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              relativePath: filePath,
-              title: nextTitle,
-              artist: nextArtist,
-              album: nextAlbum,
-              albumArtist: nextAlbumArtist,
-              ...(params.input.releaseYear !== undefined ? { year: params.input.releaseYear } : {}),
-              ...(nextTrackNumber !== undefined ? { trackNumber: nextTrackNumber } : {}),
-              ...(nextDiscNumber !== undefined ? { discNumber: nextDiscNumber } : {}),
-              clearCompilation: true,
-              ...(fetchedCover !== null
-                ? {
-                    cover: {
-                      mimeType: fetchedCover.mimeType,
-                      dataBase64: Buffer.from(fetchedCover.data).toString("base64"),
-                    },
-                  }
-                : {}),
-            }),
-            redirect: "error",
-            signal: AbortSignal.timeout(20_000),
-          });
-          if (!res.ok) return null;
-          return (await res.json()) as { status?: unknown };
-        },
-        catch: () => null,
-      }).pipe(Effect.orElseSucceed(() => null));
+      const retagResult = yield* Effect.promise(() =>
+        postJson<{ status?: unknown }>(
+          new URL("/retag", importBaseUrl),
+          {
+            relativePath: filePath,
+            title: nextTitle,
+            artist: nextArtist,
+            album: nextAlbum,
+            albumArtist: nextAlbumArtist,
+            ...(params.input.releaseYear !== undefined ? { year: params.input.releaseYear } : {}),
+            ...(nextTrackNumber !== undefined ? { trackNumber: nextTrackNumber } : {}),
+            ...(nextDiscNumber !== undefined ? { discNumber: nextDiscNumber } : {}),
+            clearCompilation: true,
+            ...(fetchedCover !== null
+              ? {
+                  cover: {
+                    mimeType: fetchedCover.mimeType,
+                    dataBase64: Buffer.from(fetchedCover.data).toString("base64"),
+                  },
+                }
+              : {}),
+          },
+          20_000,
+        ),
+      );
 
       if (retagResult?.status === "retagged") {
         retaggedOnDisk = true;
@@ -242,12 +255,11 @@ export const applyTrackMetadataToLibrary = Effect.fn(
     coverHash = hash;
   }
 
-  const artists = FlacParser.normalizeArtists([nextArtist]);
   const updatedOpt = yield* store.applyTrackMetadataUpdate({
     id: params.trackId,
     title: nextTitle,
     artist: nextArtist,
-    artists: artists.length > 0 ? artists : [nextArtist],
+    artists: [nextArtist],
     album: nextAlbum,
     ...(nextTrackNumber !== undefined ? { trackNumber: nextTrackNumber } : {}),
     ...(nextDiscNumber !== undefined ? { discNumber: nextDiscNumber } : {}),
@@ -283,9 +295,11 @@ export const cleanupImportedTrackMetadata = Effect.fn(
     return { cleaned: false };
   }
 
-  const verification = yield* store
-    .getTrackMetadataVerification(trackId)
-    .pipe(Effect.orElseSucceed(Option.none));
+  const verificationResult = yield* store.getTrackMetadataVerification(trackId).pipe(Effect.option);
+  if (Option.isNone(verificationResult)) {
+    return { cleaned: false };
+  }
+  const verification = verificationResult.value;
   if (Option.isSome(verification) && verification.value.metadataVerifiedAt !== null) {
     return { cleaned: false };
   }
@@ -303,26 +317,19 @@ export const cleanupImportedTrackMetadata = Effect.fn(
     return { cleaned: false };
   }
 
-  const candidatesPayload = yield* Effect.tryPromise({
-    try: async () => {
-      const res = await fetch(new URL("/metadata/candidates", acquisitionBaseUrl), {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          title: track.title,
-          artist: track.artist,
-          album: track.album,
-          durationMs: track.durationMs,
-          limit: 5,
-        }),
-        redirect: "error",
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!res.ok) return null;
-      return (await res.json()) as { candidates?: ReadonlyArray<MetadataCandidate> };
-    },
-    catch: () => null,
-  }).pipe(Effect.orElseSucceed(() => null));
+  const candidatesPayload = yield* Effect.promise(() =>
+    postJson<{ candidates?: ReadonlyArray<MetadataCandidate> }>(
+      new URL("/metadata/candidates", acquisitionBaseUrl),
+      {
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        durationMs: track.durationMs,
+        limit: 5,
+      },
+      10_000,
+    ),
+  );
 
   const best = candidatesPayload?.candidates?.find((c) => !c.isCompilation && c.score > 0);
   if (best === undefined) {

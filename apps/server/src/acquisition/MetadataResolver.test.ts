@@ -4,7 +4,6 @@ import {
   cleanArtistNames,
   cleanArtistString,
   detectCompilation,
-  isCompilationAlbum,
   rankItunesCatalogResults,
   resolveMetadataCandidates,
   stripReleaseSuffix,
@@ -62,11 +61,11 @@ describe("@grace/server/acquisition/MetadataResolver", () => {
       ).toEqual({ isCompilation: false, tier: "none", reason: null });
 
       expect(
-        isCompilationAlbum({
+        detectCompilation({
           album: "Summer 2024",
           artist: "SZA",
           albumArtist: "SZA",
-        }),
+        }).isCompilation,
       ).toBe(false);
 
       // Same album names flagged when albumArtist is missing or different.
@@ -95,11 +94,11 @@ describe("@grace/server/acquisition/MetadataResolver", () => {
       });
 
       expect(
-        isCompilationAlbum({
+        detectCompilation({
           album: "Best of Pop",
           artist: "Ariana Grande",
           albumArtist: undefined,
-        }),
+        }).isCompilation,
       ).toBe(true);
     });
 
@@ -159,8 +158,12 @@ describe("@grace/server/acquisition/MetadataResolver", () => {
 
   describe("candidate resolution and ranking", () => {
     it("ranks canonical studio album above singles, deluxe editions, and filters compilations and slowed versions", async () => {
+      let musicBrainzRequested = false;
       const mockFetch = (async (input: string | URL) => {
         const url = String(input);
+        if (url.startsWith("https://musicbrainz.org/ws/2/recording/")) {
+          musicBrainzRequested = true;
+        }
         if (url.startsWith("https://itunes.apple.com/search")) {
           return new Response(
             JSON.stringify({
@@ -277,10 +280,12 @@ describe("@grace/server/acquisition/MetadataResolver", () => {
           album: "538 Hitzone 94",
           albumArtist: "Various Artists",
           durationMs: 200_000,
+          includeMusicBrainz: true,
         },
         { fetchImpl: mockFetch },
       );
 
+      expect(musicBrainzRequested).toBe(true);
       expect(result.currentLooksLikeCompilation).toBe(true);
       expect(result.candidates.length).toBe(3);
       // Plain studio album must rank #1, with 1200x1200bb official artwork.
@@ -344,7 +349,7 @@ describe("@grace/server/acquisition/MetadataResolver", () => {
                   releases: [
                     {
                       id: "mb-rel-1",
-                      title: "Hurry Up, We're Dreaming",
+                      title: "Hurry Up, We're Dreaming (Deluxe Edition)",
                       date: "2011-10-17",
                       "release-group": { "primary-type": "Album", "secondary-types": [] },
                     },
@@ -372,11 +377,13 @@ describe("@grace/server/acquisition/MetadataResolver", () => {
         { fetchImpl: mockFetch },
       );
 
-      expect(result.candidates.length).toBe(1);
-      expect(result.candidates[0]?.source).toBe("deezer");
-      expect(result.candidates[0]?.album).toBe("Hurry Up, We're Dreaming");
-      expect(result.candidates[0]?.releaseYear).toBe(2011);
-      expect(result.candidates[0]?.artworkUrl).toContain("1000x1000-");
+      const deezer = result.candidates.find((c) => c.source === "deezer");
+      const musicBrainz = result.candidates.find((c) => c.source === "musicbrainz");
+      expect(result.candidates.length).toBe(2);
+      expect(deezer?.album).toBe("Hurry Up, We're Dreaming");
+      expect(deezer?.releaseYear).toBe(2011);
+      expect(deezer?.artworkUrl).toContain("1000x1000-");
+      expect(musicBrainz?.album).toBe("Hurry Up, We're Dreaming (Deluxe Edition)");
     });
 
     it("ranks catalog search results to replace compilations with canonical releases", () => {

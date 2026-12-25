@@ -161,6 +161,48 @@ const isApiRequestPath = (rawUrl: string): boolean => {
 
 const json = (body: unknown, status = 200) => HttpServerResponse.jsonUnsafe(body, { status });
 
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+
+const trimString = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+
+const optionalTrimmedString = (value: unknown, maxLength?: number): string | undefined => {
+  const trimmed = trimString(value);
+  if (trimmed.length === 0) return undefined;
+  return maxLength === undefined ? trimmed : trimmed.slice(0, maxLength);
+};
+
+const clampDurationMs = (value: unknown): number =>
+  typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+
+const routeParamOrError = (
+  raw: string | undefined,
+  errorMessage: string,
+): string | HttpServerResponse.HttpServerResponse =>
+  raw !== undefined && raw.length > 0 ? raw : json({ error: errorMessage }, 400);
+
+const buildFavoritedAtMs = (
+  entries: ReadonlyArray<{ readonly trackId: TrackId; readonly createdAtMs: number }>,
+): Record<string, number> => {
+  const favoritedAtMs: Record<string, number> = {};
+  for (const entry of entries) {
+    if (entry.createdAtMs > 0) {
+      favoritedAtMs[entry.trackId] = entry.createdAtMs;
+    }
+  }
+  return favoritedAtMs;
+};
+
+export const rangeNotSatisfiableResponse = (
+  sizeBytes: number,
+): HttpServerResponse.HttpServerResponse =>
+  HttpServerResponse.empty({
+    status: 416,
+    headers: { "content-range": `bytes */${sizeBytes}` },
+  });
+
 const encodeWsServerMessage = Schema.encodeEffect(Schema.fromJsonString(WsServerMessage));
 const decodeShazamInput = Schema.decodeUnknownEffect(ShazamImportInput);
 const decodeIdentifyInput = Schema.decodeUnknownEffect(IdentifySongInput);
@@ -174,9 +216,9 @@ const CreateTokenBody = Schema.Struct({
 });
 const decodeCreateTokenBody = Schema.decodeUnknownEffect(CreateTokenBody);
 const textDecoder = new TextDecoder("utf-8");
-const textEncoder = new TextEncoder();
 
-const COVER_CACHE_CONTROL = "private, max-age=31536000, immutable";
+export const COVER_CACHE_CONTROL = "private, max-age=31536000, immutable";
+export const COVER_FALLBACK_CACHE_CONTROL = "private, max-age=60";
 
 export const generatedCoverResponse = (
   request: HttpServerRequest.HttpServerRequest,
@@ -185,7 +227,9 @@ export const generatedCoverResponse = (
   title: string,
   size = 720,
 ) => {
-  const data = textEncoder.encode(renderCoverArtSvg({ album, artist, title, size }));
+  const data = HttpConditional.textEncoder.encode(
+    renderCoverArtSvg({ album, artist, title, size }),
+  );
   return HttpConditional.respondWithConditionalBytes(request, {
     data,
     contentType: "image/svg+xml",
@@ -193,8 +237,6 @@ export const generatedCoverResponse = (
     cacheControl: COVER_CACHE_CONTROL,
   });
 };
-
-const COVER_FALLBACK_CACHE_CONTROL = "private, max-age=60";
 const STATIC_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const STATIC_CACHE_MAX_ENTRIES = 64;
 const STATIC_IN_MEMORY_MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -207,6 +249,186 @@ class AcquisitionStreamError extends Schema.TaggedError<AcquisitionStreamError>(
     return "Acquisition audio stream could not be read.";
   }
 }
+
+export const proxyYoutubeStreamById = Effect.fn("Routes.proxyYoutubeStreamById")(function* (
+  request: HttpServerRequest.HttpServerRequest,
+  acquisitionBaseUrl: string | undefined,
+  id: string,
+) {
+  if (!/^[A-Za-z0-9_-]{11}$/u.test(id)) return json({ error: "invalid video id" }, 400);
+  if (acquisitionBaseUrl === undefined) {
+    return json({ error: "acquisition unavailable" }, 503);
+  }
+  const range = HttpConditional.readHeaderValue(request.headers, "range");
+  const upstream = yield* Effect.tryPromise({
+    try: () =>
+      fetch(new URL(`/youtube/${encodeURIComponent(id)}/stream`, acquisitionBaseUrl), {
+        method: "GET",
+        ...(range === undefined ? {} : { headers: { range } }),
+        redirect: "error",
+        signal: AbortSignal.timeout(90_000),
+      }),
+    catch: () => "acquisition_unreachable" as const,
+  }).pipe(Effect.option);
+  if (Option.isNone(upstream)) return json({ error: "audio unavailable" }, 502);
+  const headers: Record<string, string> = { "cache-control": "private, max-age=86400" };
+  for (const name of [
+    "accept-ranges",
+    "content-length",
+    "content-range",
+    "content-type",
+    "x-grace-audio-codec",
+    "x-grace-audio-source",
+    "x-grace-youtube-client",
+  ]) {
+    const value = upstream.value.headers.get(name);
+    if (value !== null) headers[name] = value;
+  }
+  if (request.method === "HEAD" || upstream.value.body === null) {
+    void upstream.value.body?.cancel().catch(() => {});
+    return HttpServerResponse.empty({ status: upstream.value.status, headers });
+  }
+  return HttpServerResponse.stream(
+    Stream.fromReadableStream({
+      evaluate: () => upstream.value.body!,
+      onError: (cause) => new AcquisitionStreamError({ cause }),
+    }),
+    { status: upstream.value.status, headers },
+  );
+});
+
+export const buildStreamTrackInput = (
+  request: HttpServerRequest.HttpServerRequest,
+  found: {
+    readonly track: Track;
+    readonly filePath: string;
+    readonly mtimeMs: number;
+  },
+  searchParams: URLSearchParams,
+  bitrateParam: "bitrate" | "maxBitRate",
+) => ({
+  trackId: found.track.id,
+  relPath: found.filePath,
+  codec: found.track.codec,
+  rangeHeader: HttpConditional.readHeaderValue(request.headers, "range"),
+  etag: `${found.track.id}-${found.mtimeMs}-${found.track.sizeBytes}`,
+  mtimeMs: found.mtimeMs,
+  sizeBytes: found.track.sizeBytes,
+  ifNoneMatchHeader: HttpConditional.readHeaderValue(request.headers, "if-none-match"),
+  ifRangeHeader: HttpConditional.readHeaderValue(request.headers, "if-range"),
+  method: request.method,
+  transcode: MediaFiles.parseOpusTranscodeOptions(
+    searchParams.get("format"),
+    searchParams.get(bitrateParam),
+  ),
+});
+
+export const coverAssetResponse = Effect.fn("Routes.coverAssetResponse")(function* (
+  request: HttpServerRequest.HttpServerRequest,
+  dbPath: string,
+  meta: { readonly hash: string; readonly mimeType: string; readonly sizeBytes: number },
+  requestedWidth: CoverVariants.CoverWidth | undefined,
+  options: {
+    readonly allowCanonicalAvifPassthrough: boolean;
+    readonly notFound: () => Effect.Effect<HttpServerResponse.HttpServerResponse>;
+    readonly store: LibraryStore.LibraryStore["Service"];
+  },
+) {
+  const acceptHeader = HttpConditional.readHeaderValue(request.headers, "accept");
+  const needsAvifFallback =
+    requestedWidth === undefined &&
+    meta.mimeType === "image/avif" &&
+    !CoverVariants.acceptsCoverFormat(acceptHeader, "image/avif");
+  const width: CoverVariants.CoverWidth | undefined = needsAvifFallback
+    ? CoverVariants.CANONICAL_COVER_MAX_WIDTH
+    : requestedWidth;
+  const canonicalAvifPassthrough =
+    options.allowCanonicalAvifPassthrough &&
+    width === CoverVariants.CANONICAL_COVER_MAX_WIDTH &&
+    meta.mimeType === "image/avif" &&
+    CoverVariants.acceptsCoverFormat(acceptHeader, "image/avif");
+  const variantFormat =
+    width !== undefined
+      ? canonicalAvifPassthrough
+        ? ("avif" as const)
+        : CoverVariants.selectCoverFormat(acceptHeader)
+      : undefined;
+  const etag = CoverVariants.coverVariantEtag(meta.hash, width, variantFormat);
+  const vary = width !== undefined || meta.mimeType === "image/avif" ? "Accept" : undefined;
+
+  if (
+    HttpConditional.matchesIfNoneMatch(
+      HttpConditional.readHeaderValue(request.headers, "if-none-match"),
+      etag,
+    )
+  ) {
+    return HttpConditional.notModifiedResponse(etag, COVER_CACHE_CONTROL, vary);
+  }
+
+  if (request.method === "HEAD") {
+    if (width !== undefined && variantFormat !== undefined) {
+      const directCanonicalAvif =
+        width === CoverVariants.CANONICAL_COVER_MAX_WIDTH &&
+        variantFormat === "avif" &&
+        meta.mimeType === "image/avif";
+      const cachedSize = directCanonicalAvif
+        ? meta.sizeBytes
+        : yield* CoverVariants.statCachedVariant(dbPath, meta.hash, width, variantFormat);
+      return HttpServerResponse.empty({
+        status: 200,
+        headers: {
+          "content-type": CoverVariants.coverVariantMimeType(variantFormat),
+          etag: HttpConditional.formatEtag(etag),
+          "cache-control": COVER_CACHE_CONTROL,
+          vary: "Accept",
+          ...(cachedSize !== undefined ? { "content-length": String(cachedSize) } : {}),
+        },
+      });
+    }
+    return HttpServerResponse.empty({
+      status: 200,
+      headers: {
+        "content-type": meta.mimeType,
+        "content-length": String(meta.sizeBytes),
+        etag: HttpConditional.formatEtag(etag),
+        "cache-control": COVER_CACHE_CONTROL,
+        ...(vary !== undefined ? { vary } : {}),
+      },
+    });
+  }
+
+  if (width !== undefined && variantFormat !== undefined) {
+    const variant = yield* CoverVariants.getOrCreateVariant({
+      dbPath,
+      hash: meta.hash,
+      width,
+      format: variantFormat,
+      loadOriginal: options.store.getCover(meta.hash),
+    });
+    if (Option.isNone(variant)) {
+      return yield* options.notFound();
+    }
+    return yield* HttpConditional.respondWithConditionalBytes(request, {
+      data: variant.value.bytes,
+      contentType: variant.value.contentType,
+      etag: variant.value.isFallback ? meta.hash : etag,
+      cacheControl: variant.value.isFallback ? COVER_FALLBACK_CACHE_CONTROL : COVER_CACHE_CONTROL,
+      vary: "Accept",
+    });
+  }
+
+  const cover = yield* options.store.getCover(meta.hash);
+  if (Option.isNone(cover)) {
+    return yield* options.notFound();
+  }
+  return yield* HttpConditional.respondWithConditionalBytes(request, {
+    data: cover.value.data,
+    contentType: cover.value.mimeType,
+    etag,
+    cacheControl: COVER_CACHE_CONTROL,
+    ...(vary !== undefined ? { vary } : {}),
+  });
+});
 
 interface StaticAssetCacheEntry {
   readonly mtimeMs: number;
@@ -233,17 +455,14 @@ const getBunGlobal = (): BunLikeGlobal | undefined => {
   return undefined;
 };
 
-const sha256Prefix = (data: Uint8Array): string =>
-  NodeCrypto.createHash("sha256").update(data).digest("hex").slice(0, 24);
-
 const conditionalJson = (
   request: HttpServerRequest.HttpServerRequest,
   body: unknown,
   etagPrefix: string,
-  cacheControl = "private, no-cache",
+  cacheControl = HttpConditional.NO_CACHE_CONTROL,
 ) => {
-  const bytes = textEncoder.encode(JSON.stringify(body));
-  const etag = `${etagPrefix}-${sha256Prefix(bytes)}`;
+  const bytes = HttpConditional.textEncoder.encode(JSON.stringify(body));
+  const etag = `${etagPrefix}-${HttpConditional.sha256Prefix(bytes)}`;
   return HttpConditional.respondWithConditionalBytes(request, {
     data: bytes,
     contentType: "application/json; charset=utf-8",
@@ -305,6 +524,10 @@ const apiRoutes = Effect.gen(function* () {
   const acquisitionBaseUrl = Option.getOrUndefined(config.acquisitionUrl ?? Option.none());
   const importBaseUrl = Option.getOrUndefined(config.importUrl ?? Option.none());
   const serverCapabilities = buildServerCapabilities(config, store.environmentId);
+  const resolveRecognitionService = () =>
+    ProviderSettings.recognitionService(config, store, config.dbPath).pipe(
+      Effect.orElseSucceed(() => undefined),
+    );
 
   const acquisitionJson = Effect.fn("Routes.acquisitionJson")(function* (
     request: HttpServerRequest.HttpServerRequest,
@@ -328,8 +551,11 @@ const apiRoutes = Effect.gen(function* () {
     const payload = yield* Effect.tryPromise({
       try: () => response.value.json() as Promise<unknown>,
       catch: () => "acquisition_invalid_response" as const,
-    }).pipe(Effect.orElseSucceed(() => ({ error: "invalid provider response" })));
-    return json(payload, response.value.status);
+    }).pipe(Effect.option);
+    if (Option.isNone(payload)) {
+      return json({ error: "invalid provider response" }, 502);
+    }
+    return json(payload.value, response.value.status);
   });
 
   const acquisitionSearch = Effect.gen(function* () {
@@ -393,8 +619,11 @@ const apiRoutes = Effect.gen(function* () {
         }),
       catch: () => "acquisition_unreachable" as const,
     }).pipe(Effect.option);
-    if (Option.isNone(upstream) || !upstream.value.ok) {
-      return json({ error: "cover unavailable" }, 404);
+    if (Option.isNone(upstream)) {
+      return json({ error: "cover unavailable" }, 502);
+    }
+    if (!upstream.value.ok) {
+      return json({ error: "cover unavailable" }, upstream.value.status === 404 ? 404 : 502);
     }
     const bytes = yield* Effect.tryPromise({
       try: async () => new Uint8Array(await upstream.value.arrayBuffer()),
@@ -453,8 +682,11 @@ const apiRoutes = Effect.gen(function* () {
         ),
       catch: () => "acquisition_unreachable" as const,
     }).pipe(Effect.option);
-    if (Option.isNone(upstream) || !upstream.value.ok) {
-      return json({ error: "lyrics unavailable" }, 404);
+    if (Option.isNone(upstream)) {
+      return json({ error: "lyrics unavailable" }, 502);
+    }
+    if (!upstream.value.ok) {
+      return json({ error: "lyrics unavailable" }, upstream.value.status === 404 ? 404 : 502);
     }
     const payload = yield* Effect.tryPromise({
       try: () =>
@@ -465,11 +697,10 @@ const apiRoutes = Effect.gen(function* () {
         }>,
       catch: () => "acquisition_invalid_response" as const,
     }).pipe(Effect.option);
-    if (
-      Option.isNone(payload) ||
-      typeof payload.value.content !== "string" ||
-      payload.value.content.trim().length === 0
-    ) {
+    if (Option.isNone(payload)) {
+      return json({ error: "lyrics unavailable" }, 502);
+    }
+    if (typeof payload.value.content !== "string" || payload.value.content.trim().length === 0) {
       return json({ error: "lyrics not found" }, 404);
     }
     const ext = typeof payload.value.extension === "string" ? payload.value.extension : undefined;
@@ -492,43 +723,29 @@ const apiRoutes = Effect.gen(function* () {
       return json({ error: "upgrade unavailable" }, 503);
     }
     const rawBody = yield* request.json;
-    const body = rawBody as {
-      trackId?: unknown;
-      artist?: unknown;
-      title?: unknown;
-      album?: unknown;
-      durationMs?: unknown;
-      artworkUrl?: unknown;
-      searchQuery?: unknown;
-    };
+    const body = asRecord(rawBody);
+    if (body === undefined) {
+      return json({ error: "invalid upgrade request" }, 400);
+    }
+    const artist = trimString(body.artist);
+    const title = trimString(body.title);
     if (
       typeof body.trackId !== "string" ||
       body.trackId.length === 0 ||
       body.trackId.length > 120 ||
-      typeof body.artist !== "string" ||
-      body.artist.trim().length === 0 ||
-      typeof body.title !== "string" ||
-      body.title.trim().length === 0
+      artist.length === 0 ||
+      title.length === 0
     ) {
       return json({ error: "invalid upgrade request" }, 400);
     }
-    const artworkUrl =
-      typeof body.artworkUrl === "string" && body.artworkUrl.trim().length > 0
-        ? body.artworkUrl.trim()
-        : undefined;
-    const searchQuery =
-      typeof body.searchQuery === "string" && body.searchQuery.trim().length > 0
-        ? body.searchQuery.trim().slice(0, 200)
-        : undefined;
+    const artworkUrl = optionalTrimmedString(body.artworkUrl);
+    const searchQuery = optionalTrimmedString(body.searchQuery, 200);
     const job = losslessUpgrader.start({
       trackId: body.trackId,
-      artist: body.artist.trim(),
-      title: body.title.trim(),
-      album: typeof body.album === "string" ? body.album.trim() : "",
-      durationMs:
-        typeof body.durationMs === "number" && Number.isFinite(body.durationMs)
-          ? Math.max(0, Math.round(body.durationMs))
-          : 0,
+      artist,
+      title,
+      album: trimString(body.album),
+      durationMs: clampDurationMs(body.durationMs),
       ...(artworkUrl === undefined ? {} : { artworkUrl }),
       ...(searchQuery === undefined ? {} : { searchQuery }),
     });
@@ -561,8 +778,7 @@ const apiRoutes = Effect.gen(function* () {
   const acquisitionSoulseekSearch = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const rawBody = yield* request.json;
-    const body = rawBody as { query?: unknown };
-    const query = typeof body.query === "string" ? body.query.trim() : "";
+    const query = trimString(asRecord(rawBody)?.query);
     if (query.length === 0 || query.length > 200) return json({ error: "invalid query" }, 400);
     return yield* acquisitionJson(request, "/soulseek/searches", {
       method: "POST",
@@ -591,8 +807,12 @@ const apiRoutes = Effect.gen(function* () {
   const acquisitionSoulseekTransfer = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const rawBody = yield* request.json;
-    const body = rawBody as { peerUsername?: unknown; filename?: unknown };
-    if (typeof body.peerUsername !== "string" || typeof body.filename !== "string") {
+    const body = asRecord(rawBody);
+    if (
+      body === undefined ||
+      typeof body.peerUsername !== "string" ||
+      typeof body.filename !== "string"
+    ) {
       return json({ error: "invalid transfer target" }, 400);
     }
     return yield* acquisitionJson(request, "/soulseek/transfers", {
@@ -623,13 +843,9 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     yield* auth.authenticateRequest(request);
     const rawBody = yield* request.json;
-    const body = rawBody as {
-      peerUsername?: unknown;
-      filename?: unknown;
-      title?: unknown;
-      artist?: unknown;
-    };
+    const body = asRecord(rawBody);
     if (
+      body === undefined ||
       typeof body.peerUsername !== "string" ||
       typeof body.filename !== "string" ||
       typeof body.title !== "string" ||
@@ -709,57 +925,11 @@ const apiRoutes = Effect.gen(function* () {
     }),
   );
 
-  const proxyYoutubeStreamById = Effect.fn("Routes.proxyYoutubeStreamById")(function* (
-    request: HttpServerRequest.HttpServerRequest,
-    id: string,
-  ) {
-    if (!/^[A-Za-z0-9_-]{11}$/u.test(id)) return json({ error: "invalid video id" }, 400);
-    if (acquisitionBaseUrl === undefined) {
-      return json({ error: "acquisition unavailable" }, 503);
-    }
-    const range = HttpConditional.readHeaderValue(request.headers, "range");
-    const upstream = yield* Effect.tryPromise({
-      try: () =>
-        fetch(new URL(`/youtube/${encodeURIComponent(id)}/stream`, acquisitionBaseUrl), {
-          method: "GET",
-          ...(range === undefined ? {} : { headers: { range } }),
-          redirect: "error",
-          signal: AbortSignal.timeout(90_000),
-        }),
-      catch: () => "acquisition_unreachable" as const,
-    }).pipe(Effect.option);
-    if (Option.isNone(upstream)) return json({ error: "audio unavailable" }, 502);
-    const headers: Record<string, string> = { "cache-control": "private, max-age=86400" };
-    for (const name of [
-      "accept-ranges",
-      "content-length",
-      "content-range",
-      "content-type",
-      "x-grace-audio-codec",
-      "x-grace-audio-source",
-      "x-grace-youtube-client",
-    ]) {
-      const value = upstream.value.headers.get(name);
-      if (value !== null) headers[name] = value;
-    }
-    if (request.method === "HEAD" || upstream.value.body === null) {
-      void upstream.value.body?.cancel().catch(() => {});
-      return HttpServerResponse.empty({ status: upstream.value.status, headers });
-    }
-    return HttpServerResponse.stream(
-      Stream.fromReadableStream({
-        evaluate: () => upstream.value.body!,
-        onError: (cause) => new AcquisitionStreamError({ cause }),
-      }),
-      { status: upstream.value.status, headers },
-    );
-  });
-
   const acquisitionYoutubeStream = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     yield* auth.authenticateRequest(request);
     const params = yield* HttpRouter.params;
-    return yield* proxyYoutubeStreamById(request, params.id ?? "");
+    return yield* proxyYoutubeStreamById(request, acquisitionBaseUrl, params.id ?? "");
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -770,22 +940,14 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
     const rawBody = yield* request.json.pipe(Effect.orElseSucceed(() => ({})));
-    const body =
-      typeof rawBody === "object" && rawBody !== null ? (rawBody as Record<string, unknown>) : {};
-    const rawTrackId = typeof body.trackId === "string" ? body.trackId.trim() : "";
-    const title = typeof body.title === "string" ? body.title.trim() : "";
-    const artist = typeof body.artist === "string" ? body.artist.trim() : "";
-    const album =
-      typeof body.album === "string" && body.album.trim().length > 0
-        ? body.album.trim()
-        : "On Demand";
-    const youtubeVideoId =
-      typeof body.youtubeVideoId === "string" ? body.youtubeVideoId.trim() : "";
-    const durationMs =
-      typeof body.durationMs === "number" && Number.isFinite(body.durationMs)
-        ? Math.max(0, Math.round(body.durationMs))
-        : 0;
-    const artworkUrl = typeof body.artworkUrl === "string" ? body.artworkUrl.trim() : "";
+    const body = asRecord(rawBody) ?? {};
+    const rawTrackId = trimString(body.trackId);
+    const title = trimString(body.title);
+    const artist = trimString(body.artist);
+    const album = optionalTrimmedString(body.album) ?? "On Demand";
+    const youtubeVideoId = trimString(body.youtubeVideoId);
+    const durationMs = clampDurationMs(body.durationMs);
+    const artworkUrl = trimString(body.artworkUrl);
     const favorite = body.favorite === true;
 
     if (!/^od_[A-Za-z0-9_-]{1,80}$/u.test(rawTrackId)) {
@@ -814,23 +976,18 @@ const apiRoutes = Effect.gen(function* () {
         return fetchYoutubeThumbnailCover(acquisitionBaseUrl, youtubeVideoId);
       });
       if (fetched !== null) {
-        const hash = NodeCrypto.createHash("sha256")
-          .update(fetched.data)
-          .digest("hex")
-          .slice(0, 24);
+        const hash = HttpConditional.sha256Prefix(fetched.data);
         const existingCover = yield* store.getCoverMeta(hash);
         if (Option.isNone(existingCover)) {
           const optimized = yield* Effect.promise(() =>
             CoverVariants.optimizeCanonicalCover(fetched.data, fetched.mimeType),
           );
-          yield* store
-            .upsertCover({
-              hash,
-              mimeType: optimized.mimeType,
-              data: optimized.data,
-              sizeBytes: optimized.data.byteLength,
-            })
-            .pipe(Effect.ignore);
+          yield* store.upsertCover({
+            hash,
+            mimeType: optimized.mimeType,
+            data: optimized.data,
+            sizeBytes: optimized.data.byteLength,
+          });
         }
         coverHash = hash;
       }
@@ -1187,10 +1344,8 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     yield* auth.authenticateRequest(request);
     const params = yield* HttpRouter.params;
-    const rawId = params.id;
-    if (rawId === undefined || rawId.length === 0) {
-      return json({ error: "missing track id" }, 400);
-    }
+    const rawId = routeParamOrError(params.id, "missing track id");
+    if (typeof rawId !== "string") return rawId;
     const found = yield* store.getTrackFile(TrackId.make(rawId));
     if (Option.isNone(found)) {
       return json({ error: "track not found" }, 404);
@@ -1198,30 +1353,14 @@ const apiRoutes = Effect.gen(function* () {
     if (found.value.filePath.startsWith("youtube://")) {
       return yield* proxyYoutubeStreamById(
         request,
+        acquisitionBaseUrl,
         found.value.filePath.slice("youtube://".length),
       );
     }
     const url = new URL(request.url, "http://grace.local");
-    const transcode = MediaFiles.parseOpusTranscodeOptions(
-      url.searchParams.get("format"),
-      url.searchParams.get("bitrate"),
+    return yield* media.streamTrack(
+      buildStreamTrackInput(request, found.value, url.searchParams, "bitrate"),
     );
-    const rangeHeader = HttpConditional.readHeaderValue(request.headers, "range");
-    const ifNoneMatchHeader = HttpConditional.readHeaderValue(request.headers, "if-none-match");
-    const ifRangeHeader = HttpConditional.readHeaderValue(request.headers, "if-range");
-    return yield* media.streamTrack({
-      trackId: found.value.track.id,
-      relPath: found.value.filePath,
-      codec: found.value.track.codec,
-      rangeHeader,
-      etag: `${found.value.track.id}-${found.value.mtimeMs}-${found.value.track.sizeBytes}`,
-      mtimeMs: found.value.mtimeMs,
-      sizeBytes: found.value.track.sizeBytes,
-      ifNoneMatchHeader,
-      ifRangeHeader,
-      method: request.method,
-      transcode,
-    });
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -1229,12 +1368,7 @@ const apiRoutes = Effect.gen(function* () {
       MediaFileNotFoundError: () => Effect.succeed(json({ error: "media file not found" }, 404)),
       MediaFilePathViolationError: () => Effect.succeed(json({ error: "forbidden path" }, 403)),
       MediaFileRangeError: ({ sizeBytes }) =>
-        Effect.succeed(
-          HttpServerResponse.empty({
-            status: 416,
-            headers: { "content-range": `bytes */${sizeBytes}` },
-          }),
-        ),
+        Effect.succeed(rangeNotSatisfiableResponse(sizeBytes)),
       MediaFileReadError: () => Effect.succeed(json({ error: "media read failed" }, 500)),
     }),
   );
@@ -1243,10 +1377,8 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     yield* auth.authenticateRequest(request);
     const params = yield* HttpRouter.params;
-    const rawId = params.id;
-    if (rawId === undefined || rawId.length === 0) {
-      return json({ error: "missing track id" }, 400);
-    }
+    const rawId = routeParamOrError(params.id, "missing track id");
+    if (typeof rawId !== "string") return rawId;
     const found = yield* store.getTrackFile(TrackId.make(rawId));
     if (Option.isNone(found)) {
       return json({ error: "track not found" }, 404);
@@ -1321,10 +1453,8 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     yield* auth.authenticateRequest(request);
     const params = yield* HttpRouter.params;
-    const rawId = params.id;
-    if (rawId === undefined || rawId.length === 0) {
-      return json({ error: "missing track id" }, 400);
-    }
+    const rawId = routeParamOrError(params.id, "missing track id");
+    if (typeof rawId !== "string") return rawId;
     const trackId = TrackId.make(rawId);
     const foundFile = yield* store.getTrackFile(trackId);
     const enriched = yield* lyricsEnricher.enrichTrack(trackId);
@@ -1603,115 +1733,21 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     yield* auth.authenticateRequest(request);
     const params = yield* HttpRouter.params;
-    const hash = params.hash;
-    if (hash === undefined || hash.length === 0) {
-      return json({ error: "missing cover hash" }, 400);
-    }
+    const hash = routeParamOrError(params.hash, "missing cover hash");
+    if (typeof hash !== "string") return hash;
 
     const meta = yield* store.getCoverMeta(hash);
     if (Option.isNone(meta)) {
       return json({ error: "cover not found" }, 404);
     }
 
-    const url = new URL(request.url, "http://grace.local");
-    const acceptHeader = HttpConditional.readHeaderValue(request.headers, "accept");
-    const requestedWidth = CoverVariants.parseCoverWidth(url.searchParams.get("w"));
-    const needsAvifFallback =
-      requestedWidth === undefined &&
-      meta.value.mimeType === "image/avif" &&
-      !CoverVariants.acceptsCoverFormat(acceptHeader, "image/avif");
-    const width: CoverVariants.CoverWidth | undefined = needsAvifFallback
-      ? CoverVariants.CANONICAL_COVER_MAX_WIDTH
-      : requestedWidth;
-    const canonicalAvifPassthrough =
-      width === CoverVariants.CANONICAL_COVER_MAX_WIDTH &&
-      meta.value.mimeType === "image/avif" &&
-      CoverVariants.acceptsCoverFormat(acceptHeader, "image/avif");
-    const variantFormat =
-      width !== undefined
-        ? canonicalAvifPassthrough
-          ? ("avif" as const)
-          : CoverVariants.selectCoverFormat(acceptHeader)
-        : undefined;
-    const etag = CoverVariants.coverVariantEtag(meta.value.hash, width, variantFormat);
-    const vary = width !== undefined || meta.value.mimeType === "image/avif" ? "Accept" : undefined;
-
-    if (
-      HttpConditional.matchesIfNoneMatch(
-        HttpConditional.readHeaderValue(request.headers, "if-none-match"),
-        etag,
-      )
-    ) {
-      return HttpConditional.notModifiedResponse(etag, COVER_CACHE_CONTROL, vary);
-    }
-
-    if (request.method === "HEAD") {
-      if (width !== undefined && variantFormat !== undefined) {
-        const directCanonicalAvif =
-          width === CoverVariants.CANONICAL_COVER_MAX_WIDTH &&
-          variantFormat === "avif" &&
-          meta.value.mimeType === "image/avif";
-        const cachedSize = directCanonicalAvif
-          ? meta.value.sizeBytes
-          : yield* CoverVariants.statCachedVariant(
-              config.dbPath,
-              meta.value.hash,
-              width,
-              variantFormat,
-            );
-        return HttpServerResponse.empty({
-          status: 200,
-          headers: {
-            "content-type": CoverVariants.coverVariantMimeType(variantFormat),
-            etag: HttpConditional.formatEtag(etag),
-            "cache-control": COVER_CACHE_CONTROL,
-            vary: "Accept",
-            ...(cachedSize !== undefined ? { "content-length": String(cachedSize) } : {}),
-          },
-        });
-      }
-      return HttpServerResponse.empty({
-        status: 200,
-        headers: {
-          "content-type": meta.value.mimeType,
-          "content-length": String(meta.value.sizeBytes),
-          etag: HttpConditional.formatEtag(etag),
-          "cache-control": COVER_CACHE_CONTROL,
-          ...(vary !== undefined ? { vary } : {}),
-        },
-      });
-    }
-
-    if (width !== undefined && variantFormat !== undefined) {
-      const variant = yield* CoverVariants.getOrCreateVariant({
-        dbPath: config.dbPath,
-        hash: meta.value.hash,
-        width,
-        format: variantFormat,
-        loadOriginal: store.getCover(meta.value.hash),
-      });
-      if (Option.isNone(variant)) {
-        return json({ error: "cover not found" }, 404);
-      }
-      return yield* HttpConditional.respondWithConditionalBytes(request, {
-        data: variant.value.bytes,
-        contentType: variant.value.contentType,
-        etag: variant.value.isFallback ? meta.value.hash : etag,
-        cacheControl: variant.value.isFallback ? COVER_FALLBACK_CACHE_CONTROL : COVER_CACHE_CONTROL,
-        vary: "Accept",
-      });
-    }
-
-    const cover = yield* store.getCover(meta.value.hash);
-    if (Option.isNone(cover)) {
-      return json({ error: "cover not found" }, 404);
-    }
-    return yield* HttpConditional.respondWithConditionalBytes(request, {
-      data: cover.value.data,
-      contentType: cover.value.mimeType,
-      etag,
-      cacheControl: COVER_CACHE_CONTROL,
-      ...(vary !== undefined ? { vary } : {}),
+    const requestedWidth = CoverVariants.parseCoverWidth(
+      new URL(request.url, "http://grace.local").searchParams.get("w"),
+    );
+    return yield* coverAssetResponse(request, config.dbPath, meta.value, requestedWidth, {
+      allowCanonicalAvifPassthrough: true,
+      notFound: () => Effect.succeed(json({ error: "cover not found" }, 404)),
+      store,
     });
   }).pipe(
     Effect.catchTags({
@@ -1789,7 +1825,7 @@ const apiRoutes = Effect.gen(function* () {
         const send = (message: WsServerMessage) =>
           encodeWsServerMessage(message).pipe(
             Effect.flatMap((encoded) => write(encoded)),
-            Effect.ignore,
+            Effect.catchCause((cause) => Effect.logError("liveWs send failed", cause)),
           );
 
         yield* send(
@@ -1807,7 +1843,9 @@ const apiRoutes = Effect.gen(function* () {
 
         const handleFrame = Effect.fnUntraced(function* (raw: string | Uint8Array) {
           const text = typeof raw === "string" ? raw : textDecoder.decode(raw);
-          const parsed = yield* decodeWsClientMessageJson(text);
+          const parsedOpt = yield* decodeWsClientMessageJson(text).pipe(Effect.option);
+          if (Option.isNone(parsedOpt)) return;
+          const parsed = parsedOpt.value;
           if (parsed._tag === "Ping") {
             const now = yield* Clock.currentTimeMillis;
             yield* send(WsServerMessage.cases.Pong.make({ serverTimeMs: now }));
@@ -1828,14 +1866,12 @@ const apiRoutes = Effect.gen(function* () {
 
         yield* pull.pipe(
           Effect.flatMap((batch) =>
-            Effect.forEach(batch, (chunk) => handleFrame(chunk).pipe(Effect.ignore), {
-              discard: true,
-            }),
+            Effect.forEach(batch, (chunk) => handleFrame(chunk), { discard: true }),
           ),
           Effect.forever,
-          Effect.ignore,
+          Effect.catchCause((cause) => Effect.logError("liveWs connection failed", cause)),
         );
-      }).pipe(Effect.ignore),
+      }).pipe(Effect.catchCause((cause) => Effect.logError("liveWs session failed", cause))),
     );
 
     return HttpServerResponse.empty();
@@ -1892,12 +1928,7 @@ const apiRoutes = Effect.gen(function* () {
     const user = yield* auth.authenticateRequest(request);
     const entries = yield* store.listFavoriteEntries(user.id);
     const trackIds = entries.map((entry) => entry.trackId);
-    const favoritedAtMs: Record<string, number> = {};
-    for (const entry of entries) {
-      if (entry.createdAtMs > 0) {
-        favoritedAtMs[entry.trackId] = entry.createdAtMs;
-      }
-    }
+    const favoritedAtMs = buildFavoritedAtMs(entries);
     return yield* conditionalJson(request, { trackIds, favoritedAtMs }, `favorites-${user.id}`);
   }).pipe(
     Effect.catchTags({
@@ -1911,10 +1942,8 @@ const apiRoutes = Effect.gen(function* () {
       const request = yield* HttpServerRequest.HttpServerRequest;
       const user = yield* auth.authenticateRequest(request);
       const params = yield* HttpRouter.params;
-      const rawId = params.id;
-      if (rawId === undefined || rawId.length === 0) {
-        return json({ error: "missing track id" }, 400);
-      }
+      const rawId = routeParamOrError(params.id, "missing track id");
+      if (typeof rawId !== "string") return rawId;
       const trackId = TrackId.make(rawId);
       if (favorite) {
         const existing = yield* store.getTrack(trackId);
@@ -1925,12 +1954,7 @@ const apiRoutes = Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
       const trackIds = yield* store.setFavorite(user.id, trackId, favorite);
       const entries = yield* store.listFavoriteEntries(user.id);
-      const favoritedAtMs: Record<string, number> = {};
-      for (const entry of entries) {
-        if (entry.createdAtMs > 0) {
-          favoritedAtMs[entry.trackId] = entry.createdAtMs;
-        }
-      }
+      const favoritedAtMs = buildFavoritedAtMs(entries);
       yield* hub.publishFavoriteToggled(user.id, trackId, favorite, now);
       return yield* HttpConditional.jsonResponse(request, { trackIds, favoritedAtMs });
     },
@@ -1980,10 +2004,8 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
     const params = yield* HttpRouter.params;
-    const rawId = params.id;
-    if (rawId === undefined || rawId.length === 0) {
-      return json({ error: "missing token id" }, 400);
-    }
+    const rawId = routeParamOrError(params.id, "missing token id");
+    if (typeof rawId !== "string") return rawId;
     const deleted = yield* store.revokeApiToken(user.id, rawId);
     if (!deleted) {
       return json({ error: "token not found" }, 404);
@@ -2003,19 +2025,13 @@ const apiRoutes = Effect.gen(function* () {
     const codeChallenge = url.searchParams.get("code_challenge")?.trim();
     const codeChallengeMethod = url.searchParams.get("code_challenge_method")?.trim();
     const state = url.searchParams.get("state")?.trim();
-    if (
-      codeChallengeMethod !== undefined &&
-      codeChallengeMethod.length > 0 &&
-      codeChallengeMethod !== "S256"
-    ) {
-      return json({ error: "unsupported code_challenge_method" }, 400);
-    }
-    if (
-      codeChallengeMethod !== undefined &&
-      codeChallengeMethod.length > 0 &&
-      (codeChallenge === undefined || codeChallenge.length === 0)
-    ) {
-      return json({ error: "missing code_challenge" }, 400);
+    if (codeChallengeMethod !== undefined && codeChallengeMethod.length > 0) {
+      if (codeChallengeMethod !== "S256") {
+        return json({ error: "unsupported code_challenge_method" }, 400);
+      }
+      if (codeChallenge === undefined || codeChallenge.length === 0) {
+        return json({ error: "missing code_challenge" }, 400);
+      }
     }
     const issued = yield* auth.issueMobileLoginCode(user, {
       codeChallenge,
@@ -2274,10 +2290,8 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
     const params = yield* HttpRouter.params;
-    const rawId = params.id;
-    if (rawId === undefined || rawId.length === 0) {
-      return json({ error: "missing track id" }, 400);
-    }
+    const rawId = routeParamOrError(params.id, "missing track id");
+    if (typeof rawId !== "string") return rawId;
     const found = yield* store.getTrack(TrackId.make(rawId));
     if (Option.isNone(found)) {
       return json({ error: "track not found" }, 404);
@@ -2372,10 +2386,8 @@ const apiRoutes = Effect.gen(function* () {
     const user = yield* auth.authenticateRequest(request);
     yield* auth.requireAdmin(user);
     const params = yield* HttpRouter.params;
-    const providerId = params.id;
-    if (providerId === undefined || providerId.length === 0) {
-      return json({ error: "missing provider id" }, 400);
-    }
+    const providerId = routeParamOrError(params.id, "missing provider id");
+    if (typeof providerId !== "string") return providerId;
     if (!ProviderSettings.hasProvider(providerId)) {
       return json({ error: "provider not found" }, 404);
     }
@@ -2404,11 +2416,7 @@ const apiRoutes = Effect.gen(function* () {
   const identifySong = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
-    const recognition = yield* ProviderSettings.recognitionService(
-      config,
-      store,
-      config.dbPath,
-    ).pipe(Effect.orElseSucceed(() => config.recognition));
+    const recognition = (yield* resolveRecognitionService()) ?? config.recognition;
     const result = yield* recognitionSlots.withPermitsIfAvailable(1)(
       Effect.gen(function* () {
         const input = yield* decodeIdentifyInput(yield* request.json);
@@ -2487,10 +2495,8 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const user = yield* auth.authenticateRequest(request);
     const params = yield* HttpRouter.params;
-    const rawId = params.id;
-    if (rawId === undefined || rawId.length === 0) {
-      return json({ error: "missing memory id" }, 400);
-    }
+    const rawId = routeParamOrError(params.id, "missing memory id");
+    if (typeof rawId !== "string") return rawId;
     const memoryId = MemoryId.make(rawId);
     const deleted = yield* store.deleteMemory(user.id, memoryId);
     if (!deleted) {
@@ -2509,10 +2515,8 @@ const apiRoutes = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     yield* auth.authenticateRequest(request);
     const params = yield* HttpRouter.params;
-    const rawId = params.id;
-    if (rawId === undefined || rawId.length === 0) {
-      return json({ error: "missing track id" }, 400);
-    }
+    const rawId = routeParamOrError(params.id, "missing track id");
+    if (typeof rawId !== "string") return rawId;
     const trackId = TrackId.make(rawId);
     const trackFileOpt = yield* store.getTrackFile(trackId);
     if (Option.isNone(trackFileOpt)) {
@@ -2628,10 +2632,8 @@ const apiRoutes = Effect.gen(function* () {
     const user = yield* auth.authenticateRequest(request);
     yield* auth.requireAdmin(user);
     const params = yield* HttpRouter.params;
-    const rawId = params.id;
-    if (rawId === undefined || rawId.length === 0) {
-      return json({ error: "missing track id" }, 400);
-    }
+    const rawId = routeParamOrError(params.id, "missing track id");
+    if (typeof rawId !== "string") return rawId;
     const trackId = TrackId.make(rawId);
     const rawBody = yield* request.json;
     const parsed = yield* decodeApplyTrackMetadataRequest(rawBody);
@@ -2664,11 +2666,7 @@ const apiRoutes = Effect.gen(function* () {
 
   const capabilities = Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
-    const recognition = yield* ProviderSettings.recognitionService(
-      config,
-      store,
-      config.dbPath,
-    ).pipe(Effect.orElseSucceed(() => undefined));
+    const recognition = yield* resolveRecognitionService();
     const payload =
       recognition === undefined
         ? serverCapabilities
@@ -2741,7 +2739,6 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("GET", "/api/covers/generated", generatedCover),
     HttpRouter.route("GET", "/api/covers/:hash", coverAsset),
     HttpRouter.route("GET", "/api/sync", syncDelta),
-    HttpRouter.route("GET", "/api/sync/delta", syncDelta),
     HttpRouter.route("GET", "/api/sync/events", syncEvents),
     HttpRouter.route("POST", "/api/mutations", postMutation),
     HttpRouter.route("GET", "/api/history", getHistory),
@@ -2755,7 +2752,6 @@ const apiRoutes = Effect.gen(function* () {
     HttpRouter.route("GET", "/api/queue", getQueue),
     HttpRouter.route("PUT", "/api/queue", putQueue),
     HttpRouter.route("PATCH", "/api/queue/state", updateQueueState),
-    HttpRouter.route("PUT", "/api/queue/state", updateQueueState),
     HttpRouter.route("GET", "/api/ws", liveWs),
   ];
 
@@ -2840,7 +2836,7 @@ const apiRoutes = Effect.gen(function* () {
             staticCacheBytes -= existing.bytes.byteLength + (existing.gzipBytes?.byteLength ?? 0);
           }
           const bytes = yield* fs.readFile(targetPath);
-          const etag = `static-${sha256Prefix(bytes)}`;
+          const etag = `static-${HttpConditional.sha256Prefix(bytes)}`;
           const gzipBytes =
             HttpConditional.isCompressibleContentType(contentType) && bytes.byteLength >= 512
               ? yield* HttpConditional.gzipBytes(bytes)

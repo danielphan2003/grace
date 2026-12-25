@@ -48,6 +48,23 @@ const extensionForFormat = (format: string, hinted: string | null | undefined): 
   }
 };
 
+export const createCooldownTracker = (maxEntries = 4_096) => {
+  const cooldownUntil = new Map<string, number>();
+  return {
+    get: (trackId: string): number | undefined => cooldownUntil.get(trackId),
+    set: (trackId: string, ms: number): void => {
+      cooldownUntil.set(trackId, Date.now() + ms);
+      if (cooldownUntil.size > maxEntries) {
+        const oldest = cooldownUntil.keys().next().value;
+        if (oldest !== undefined) cooldownUntil.delete(oldest);
+      }
+    },
+    delete: (trackId: string): void => {
+      cooldownUntil.delete(trackId);
+    },
+  };
+};
+
 export class LyricsEnricher extends Context.Service<
   LyricsEnricher,
   {
@@ -72,15 +89,8 @@ export const layer = Layer.effect(
     const acquisitionBaseUrl = Option.getOrUndefined(config.acquisitionUrl ?? Option.none());
     const importBaseUrl = Option.getOrUndefined(config.importUrl ?? Option.none());
 
-    const cooldownUntil = new Map<string, number>();
-
-    const setCooldown = (trackId: string, ms: number): void => {
-      cooldownUntil.set(trackId, Date.now() + ms);
-      if (cooldownUntil.size > 4_096) {
-        const oldest = cooldownUntil.keys().next().value;
-        if (oldest !== undefined) cooldownUntil.delete(oldest);
-      }
-    };
+    const cooldownUntil = createCooldownTracker();
+    const setCooldown = cooldownUntil.set;
 
     const fetchUpstream = (
       artist: string,
@@ -112,12 +122,12 @@ export const layer = Layer.effect(
       relativePath: string,
       extension: string,
       content: string,
-    ): Effect.Effect<boolean> => {
+    ): Effect.Effect<"written" | "skipped_higher_tier" | "failed" | "not_needed"> => {
       if (importBaseUrl === undefined || relativePath.startsWith("youtube://")) {
-        return Effect.succeed(false);
+        return Effect.succeed("not_needed");
       }
-      return Effect.tryPromise({
-        try: async () => {
+      return Effect.promise(async () => {
+        try {
           const res = await fetch(new URL("/sidecar", importBaseUrl), {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -125,10 +135,14 @@ export const layer = Layer.effect(
             redirect: "error",
             signal: AbortSignal.timeout(10_000),
           });
-          return res.ok;
-        },
-        catch: () => false,
-      }).pipe(Effect.orElseSucceed(() => false));
+          if (!res.ok) return "failed";
+          const payload = (await res.json().catch(() => null)) as { status?: unknown } | null;
+          if (payload?.status === "skipped_higher_tier") return "skipped_higher_tier";
+          return payload?.status === "written" || res.status === 201 ? "written" : "failed";
+        } catch {
+          return "failed";
+        }
+      });
     };
 
     const enrichTrack = Effect.fn("LyricsEnricher.enrichTrack")(function* (
@@ -149,18 +163,21 @@ export const layer = Layer.effect(
 
       const entry = yield* store.getLyricsEntry(trackId).pipe(Effect.orElseSucceed(Option.none));
       const cached = Option.isSome(entry) ? entry.value : null;
+      const usableCached =
+        cached !== null && !isPoisonedPlainLyricsDocument(cached.doc) ? cached.doc : null;
       const isOnDemand = foundFile.value.filePath.startsWith("youtube://");
 
-      if (cached !== null && !isPoisonedPlainLyricsDocument(cached.doc)) {
-        if (hasWordTiming(cached.doc)) {
-          return Option.some(cached.doc);
+      if (usableCached !== null) {
+        if (hasWordTiming(usableCached)) {
+          return Option.some(usableCached);
         }
         const staleUpgrade =
+          cached !== null &&
           isOnDemand &&
           (cached.sourceMtimeMs === foundFile.value.mtimeMs ||
             now - cached.sourceMtimeMs >= UPGRADE_RETRY_MS);
         if (!staleUpgrade && !options?.force) {
-          return Option.some(cached.doc);
+          return Option.some(usableCached);
         }
       }
 
@@ -168,15 +185,11 @@ export const layer = Layer.effect(
       const upstream = yield* fetchUpstream(t.artist, t.title, t.album, t.durationMs);
       if (upstream === null) {
         setCooldown(trackId, ERROR_COOLDOWN_MS);
-        return cached !== null && !isPoisonedPlainLyricsDocument(cached.doc)
-          ? Option.some(cached.doc)
-          : Option.none<LyricsDocument>();
+        return usableCached !== null ? Option.some(usableCached) : Option.none<LyricsDocument>();
       }
       if (typeof upstream.content !== "string" || upstream.content.trim().length === 0) {
         setCooldown(trackId, MISS_COOLDOWN_MS);
-        return cached !== null && !isPoisonedPlainLyricsDocument(cached.doc)
-          ? Option.some(cached.doc)
-          : Option.none<LyricsDocument>();
+        return usableCached !== null ? Option.some(usableCached) : Option.none<LyricsDocument>();
       }
 
       const format = detectLyricsFormat(
@@ -189,33 +202,43 @@ export const layer = Layer.effect(
       });
       if (parsed.lines.length === 0) {
         setCooldown(trackId, MISS_COOLDOWN_MS);
-        return cached !== null && !isPoisonedPlainLyricsDocument(cached.doc)
-          ? Option.some(cached.doc)
-          : Option.none<LyricsDocument>();
+        return usableCached !== null ? Option.some(usableCached) : Option.none<LyricsDocument>();
       }
 
       // Never downgrade existing synced lyrics to plain text during an upgrade attempt.
-      if (
-        cached !== null &&
-        !isPoisonedPlainLyricsDocument(cached.doc) &&
-        !hasWordTiming(parsed) &&
-        cached.doc.format !== "plain" &&
-        parsed.format === "plain"
-      ) {
-        yield* store.upsertLyrics(cached.doc, now).pipe(Effect.orElseSucceed(() => undefined));
-        return Option.some(cached.doc);
+      if (usableCached !== null && usableCached.format !== "plain" && parsed.format === "plain") {
+        yield* store.upsertLyrics(usableCached, now).pipe(Effect.orElseSucceed(() => undefined));
+        return Option.some(usableCached);
       }
 
       const ext = extensionForFormat(parsed.format, upstream.extension);
       if (!isOnDemand) {
-        yield* persistSidecar(foundFile.value.filePath, ext, upstream.content);
+        const sidecarResult = yield* persistSidecar(
+          foundFile.value.filePath,
+          ext,
+          upstream.content,
+        );
+        if (sidecarResult === "failed") {
+          yield* Effect.logWarning("Lyrics sidecar write failed").pipe(
+            Effect.annotateLogs({ trackId }),
+          );
+        } else if (sidecarResult === "skipped_higher_tier") {
+          yield* Effect.log("Lyrics sidecar skipped in favor of higher-tier sidecar").pipe(
+            Effect.annotateLogs({ trackId }),
+          );
+        }
       }
-      const cursor = yield* store
+      const persistedCursor = yield* store
         .upsertLyricsAndMarkTrack(parsed, now)
-        .pipe(Effect.orElseSucceed(() => undefined));
-      if (cursor !== undefined) {
-        yield* hub.publishLibrary(cursor);
+        .pipe(Effect.option);
+      if (Option.isNone(persistedCursor)) {
+        setCooldown(trackId, ERROR_COOLDOWN_MS);
+        yield* Effect.logWarning("Lyrics enrichment persistence failed").pipe(
+          Effect.annotateLogs({ trackId }),
+        );
+        return Option.none<LyricsDocument>();
       }
+      yield* hub.publishLibrary(persistedCursor.value);
       cooldownUntil.delete(trackId);
       return Option.some(parsed);
     });

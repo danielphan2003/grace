@@ -5,6 +5,8 @@ import * as NodePath from "node:path";
 
 import type { UserRole } from "@grace/contracts";
 
+import { chmodBestEffort, ensurePrivateDir } from "../util/FsPermissions.ts";
+
 export const DEFAULT_RELAY_URL = "https://grace.c-137.me";
 export const DEFAULT_WEB_ORIGIN = "https://grace.c-137.me";
 const DEFAULT_NODE_PORT = 3881;
@@ -25,9 +27,9 @@ export interface GraceNodeConfig {
 export const defaultOsUsername = (): string => {
   try {
     const name = NodeOS.userInfo().username.trim();
-    return name.length > 0 ? name : "danie";
+    return name.length > 0 ? name : "grace";
   } catch {
-    return "danie";
+    return "grace";
   }
 };
 
@@ -86,7 +88,7 @@ export const defaultNodeConfig = (
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-const trimTrailingSlashes = (url: string): string => {
+export const trimTrailingSlashes = (url: string): string => {
   let end = url.length;
   while (end > 0 && url.charCodeAt(end - 1) === 47) {
     end -= 1;
@@ -96,14 +98,22 @@ const trimTrailingSlashes = (url: string): string => {
 
 export const loadNodeConfig = (dataDir: string): GraceNodeConfig | undefined => {
   const filePath = nodeConfigPath(dataDir);
-  if (!NodeFS.existsSync(filePath)) return undefined;
+  let raw: string;
+  try {
+    raw = NodeFS.readFileSync(filePath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error(`Failed to read Grace node config at ${filePath}`, { cause: error });
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(NodeFS.readFileSync(filePath, "utf8"));
-  } catch {
-    return undefined;
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`Invalid Grace node config at ${filePath}`, { cause: error });
   }
-  if (!isRecord(parsed)) return undefined;
+  if (!isRecord(parsed)) {
+    throw new Error(`Invalid Grace node config at ${filePath}: expected an object`);
+  }
   const fallback = defaultNodeConfig();
   const musicDir =
     typeof parsed.musicDir === "string" && parsed.musicDir.trim().length > 0
@@ -154,12 +164,7 @@ export const loadNodeConfig = (dataDir: string): GraceNodeConfig | undefined => 
 };
 
 export const saveNodeConfig = (dataDir: string, config: GraceNodeConfig): string => {
-  NodeFS.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  try {
-    NodeFS.chmodSync(dataDir, 0o700);
-  } catch {
-    // Best-effort on platforms without POSIX modes.
-  }
+  ensurePrivateDir(dataDir);
   const filePath = nodeConfigPath(dataDir);
   const payload = {
     musicDir: config.musicDir,
@@ -178,10 +183,6 @@ export const saveNodeConfig = (dataDir: string, config: GraceNodeConfig): string
     encoding: "utf8",
     mode: 0o600,
   });
-  try {
-    NodeFS.chmodSync(filePath, 0o600);
-  } catch {
-    // Best-effort on platforms without POSIX modes.
-  }
+  chmodBestEffort(filePath, 0o600);
   return filePath;
 };

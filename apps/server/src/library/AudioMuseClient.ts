@@ -156,7 +156,7 @@ const make = Effect.gen(function* () {
       taste !== undefined
         ? Math.min(60, Math.max(clampedLimit * 2, clampedLimit + 15))
         : clampedLimit;
-    if (Option.isNone(baseUrlOption)) {
+    const fallbackResult = Effect.fn("AudioMuseClient.fallbackResult")(function* () {
       const fallback = yield* fallbackSimilar(seed, poolLimit);
       return {
         source: fallback.source,
@@ -165,6 +165,9 @@ const make = Effect.gen(function* () {
             ? rerankForUser(fallback.tracks, taste, clampedLimit)
             : fallback.tracks.slice(0, clampedLimit),
       };
+    });
+    if (Option.isNone(baseUrlOption)) {
+      return yield* fallbackResult();
     }
 
     const baseUrl = baseUrlOption.value;
@@ -188,14 +191,7 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => []),
     );
     if (decodedItems.length === 0) {
-      const fallback = yield* fallbackSimilar(seed, poolLimit);
-      return {
-        source: fallback.source,
-        tracks:
-          taste !== undefined
-            ? rerankForUser(fallback.tracks, taste, clampedLimit)
-            : fallback.tracks.slice(0, clampedLimit),
-      };
+      return yield* fallbackResult();
     }
 
     const candidateIds = decodedItems
@@ -228,14 +224,7 @@ const make = Effect.gen(function* () {
     }
 
     if (resolved.length === 0) {
-      const fallback = yield* fallbackSimilar(seed, poolLimit);
-      return {
-        source: fallback.source,
-        tracks:
-          taste !== undefined
-            ? rerankForUser(fallback.tracks, taste, clampedLimit)
-            : fallback.tracks.slice(0, clampedLimit),
-      };
+      return yield* fallbackResult();
     }
     return {
       source: "audiomuse" as const,

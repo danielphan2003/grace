@@ -1,4 +1,4 @@
-// @effect-diagnostics globalTimers:off globalFetch:off globalDate:off nodeBuiltinImport:off -- Pure TypeScript multi-source word- and line-synced lyrics fetcher for grace-acquisition.
+// @effect-diagnostics globalTimers:off globalFetch:off globalDate:off nodeBuiltinImport:off globalConsole:off -- Pure TypeScript multi-source word- and line-synced lyrics fetcher for grace-acquisition that logs isolated provider failures.
 import * as NodeCrypto from "node:crypto";
 import * as NodeZlib from "node:zlib";
 import { charToPinyin } from "../scanner/Romanizer.ts";
@@ -110,19 +110,12 @@ export const pinyinVariants = (text: string): ReadonlySet<string> => {
   return variants;
 };
 
-const norm = (text: string): string =>
-  (text || "")
-    .normalize("NFKD")
-    .replace(/\p{M}/gu, "")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, "");
+const fold = (text: string): string =>
+  (text || "").normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
 
-const words = (text: string): Array<string> =>
-  (text || "")
-    .normalize("NFKD")
-    .replace(/\p{M}/gu, "")
-    .toLowerCase()
-    .match(/[\p{L}\p{N}]+/gu) ?? [];
+const norm = (text: string): string => fold(text).replace(/[^\p{L}\p{N}]+/gu, "");
+
+const words = (text: string): Array<string> => fold(text).match(/[\p{L}\p{N}]+/gu) ?? [];
 
 export const cleanTitle = (rawTitle: string): string => {
   let title = rawTitle.replace(
@@ -168,6 +161,51 @@ const artistMatches = (wantArtist: string, candidate: string): boolean => {
   return false;
 };
 
+const artistMatchesCandidate = (
+  artist: string,
+  candidates: ReadonlyArray<string>,
+  options: { readonly tokenOverlap: boolean },
+): boolean => {
+  const wantArtist = norm(artist);
+  if (wantArtist.length === 0) return false;
+  if (options.tokenOverlap) {
+    const who = new Set(words(artist));
+    if (words(candidates.join(" ")).some((w) => who.has(w))) return true;
+  }
+  return candidates.some((name) => artistMatches(wantArtist, name));
+};
+
+const matchTitleTokens = (
+  candidateWords: ReadonlyArray<string>,
+  wantedWords: ReadonlyArray<string>,
+  options: { readonly versionMode: "none" | "exact" | "prefix"; readonly cjkTitle?: string },
+): ReadonlyArray<string> | null => {
+  if (wantedWords.length === 0 || candidateWords.length < wantedWords.length) return null;
+  for (let i = 0; i < wantedWords.length; i++) {
+    if (candidateWords[i] !== wantedWords[i]) return null;
+  }
+  const extra = candidateWords.slice(wantedWords.length);
+  if (options.versionMode !== "none") {
+    for (const w of extra) {
+      if (
+        VERSIONS.some(
+          (v) =>
+            (options.versionMode === "prefix" ? w.startsWith(v) : w === v) &&
+            !wantedWords.includes(v),
+        )
+      ) {
+        return null;
+      }
+    }
+  }
+  const cjkTitle = options.cjkTitle;
+  if (cjkTitle !== undefined) {
+    const extraJoined = extra.join("");
+    if (CJK_VERSIONS.some((v) => extraJoined.includes(v) && !cjkTitle.includes(v))) return null;
+  }
+  return extra;
+};
+
 export const sameSong = (
   name: string,
   artists: ReadonlyArray<string>,
@@ -177,17 +215,11 @@ export const sameSong = (
   seconds: number,
 ): 0 | 1 | 2 => {
   const want = words(title);
-  const have = words(name);
-  if (want.length === 0 || have.length < want.length) return 0;
-  for (let i = 0; i < want.length; i++) {
-    if (have[i] !== want[i]) return 0;
-  }
-  const extra = have.slice(want.length);
-  const extraJoined = extra.join("");
-  for (const w of extra) {
-    if (VERSIONS.some((v) => w.startsWith(v) && !want.includes(v))) return 0;
-  }
-  if (CJK_VERSIONS.some((v) => extraJoined.includes(v) && !title.includes(v))) return 0;
+  const extra = matchTitleTokens(words(name), want, {
+    versionMode: "prefix",
+    cjkTitle: title,
+  });
+  if (extra === null) return 0;
 
   const off =
     seconds > 0 && typeof lengthSec === "number" && lengthSec > 0
@@ -197,8 +229,7 @@ export const sameSong = (
         : 99;
   if (off > 3) return 0;
 
-  const wantArtist = norm(artist);
-  if (wantArtist.length > 0 && artists.some((a) => artistMatches(wantArtist, a))) {
+  if (artistMatchesCandidate(artist, artists, { tokenOverlap: false })) {
     return 2;
   }
   const bare = words((name || "").replace(/\s*[(（[][^)）\]]*[)）\]]/gu, ""));
@@ -298,9 +329,17 @@ const parseSimpleLrc = (text: string): Array<ParsedLine> => {
   return out;
 };
 
+const stripLeadingTimestampTags = (line: string): string => {
+  let result = line;
+  while (TIMESTAMP_LINE_RE.test(result)) {
+    result = result.replace(TIMESTAMP_LINE_RE, "");
+  }
+  return result;
+};
+
 const realLines = (text: string | null | undefined): Array<string> =>
   (text ?? "").split(/\r?\n/u).filter((line) => {
-    const stripped = line.replace(TIMESTAMP_LINE_RE, "").trim();
+    const stripped = stripLeadingTimestampTags(line).trim();
     return (
       stripped.length > 0 &&
       !stripped.startsWith("{") &&
@@ -346,7 +385,7 @@ const normalizeTtmlClockTimes = (xml: string): string =>
     return `${attr}="${formatTtmlClock(ms)}"`;
   });
 
-// Longest common substring / matching character ratio (difflib-style) for reference agreement.
+// Capped n-gram overlap with a containment shortcut, used for reference lyric agreement.
 const matchingCharRatio = (a: string, b: string, mode: "contained" | "ratio"): number => {
   if (!a || !b) return 0;
   const short = a.length <= b.length ? a : b;
@@ -805,28 +844,15 @@ const findNeteaseSongId = async (
   });
   const songs = payload?.result?.songs ?? [];
   const want = words(title);
-  const who = new Set(words(artist));
   let best: { readonly extraLen: number; readonly off: number; readonly id: number } | null = null;
   for (const song of songs) {
     if (typeof song.id !== "number") continue;
-    const name = words(song.name ?? "");
-    if (want.length === 0 || name.length < want.length) continue;
-    let prefixMatch = true;
-    for (let i = 0; i < want.length; i++) {
-      if (name[i] !== want[i]) {
-        prefixMatch = false;
-        break;
-      }
-    }
-    if (!prefixMatch) continue;
-    const extra = name.slice(want.length);
-    if (extra.some((w) => VERSIONS.some((v) => w === v && !want.includes(v)))) continue;
+    const extra = matchTitleTokens(words(song.name ?? ""), want, { versionMode: "exact" });
+    if (extra === null) continue;
     const off = seconds > 0 ? Math.abs((song.duration ?? 0) / 1000 - seconds) : 0;
     if (off > 4) continue;
     const artistNames = (song.artists ?? []).map((a) => a.name ?? "");
-    const named =
-      words(artistNames.join(" ")).some((w) => who.has(w)) ||
-      artistNames.some((a) => artistMatches(norm(artist), a));
+    const named = artistMatchesCandidate(artist, artistNames, { tokenOverlap: true });
     if (!named && !(seconds > 0 && off <= 2 && extra.length === 0)) continue;
     if (
       best === null ||
@@ -893,14 +919,13 @@ const fetchLrclib = async (
       }>
     >(searchUrl)) ?? [];
   const want = words(title);
-  const who = new Set(words(artist));
   const good = hits.filter((h) => {
-    const name = words(h.trackName ?? "");
-    if (want.length === 0 || name.length < want.length) return false;
-    for (let i = 0; i < want.length; i++) if (name[i] !== want[i]) return false;
-    const hasArtist =
-      words(h.artistName ?? "").some((w) => who.has(w)) ||
-      artistMatches(norm(artist), h.artistName ?? "");
+    if (matchTitleTokens(words(h.trackName ?? ""), want, { versionMode: "none" }) === null) {
+      return false;
+    }
+    const hasArtist = artistMatchesCandidate(artist, [h.artistName ?? ""], {
+      tokenOverlap: true,
+    });
     if (!hasArtist || h.instrumental) return false;
     return seconds <= 0 || Math.abs((h.duration ?? 0) - seconds) <= 3;
   });
@@ -1550,32 +1575,35 @@ const fetchNhacCuaTui = async (
     const detailPage = await fetchBuffer(
       `https://www.nhaccuatui.com/song/${encodeURIComponent(song.key)}`,
     );
-    if (detailPage.status !== 200) return null;
+    if (detailPage.status !== 200) continue;
     const detail = decodeNuxtData(detailPage.data.toString("utf8")) as {
       readonly data?: Record<string, { readonly LyricDetail?: { readonly timedLyric?: unknown } }>;
     };
     const timedUrl = detail?.data?.[`dataDetail:${song.key}`]?.LyricDetail?.timedLyric;
-    if (typeof timedUrl !== "string" || !timedUrl.startsWith("https://")) return null;
+    if (typeof timedUrl !== "string" || !timedUrl.startsWith("https://")) continue;
     const hexBuf = await fetchBuffer(timedUrl);
-    if (hexBuf.status !== 200) return null;
+    if (hexBuf.status !== 200) continue;
     const text = rc4(NCT_KEY, Buffer.from(hexBuf.data.toString("utf8").trim(), "hex")).toString(
       "utf8",
     );
     const cleaned = text
       .split(/\r?\n/u)
-      .filter((line) => !CREDIT_RE.test(line.replace(/^(?:\[\d+:[\d.:]+\])+/u, "")))
+      .filter((line) => !CREDIT_RE.test(stripLeadingTimestampTags(line)))
       .join("\n");
-    return TIMESTAMP_LINE_RE.test(cleaned) ? cleaned : null;
+    if (TIMESTAMP_LINE_RE.test(cleaned)) return cleaned;
   }
   return null;
 };
 
 // Orchestrator
 
-const safeRun = async <T>(fn: () => Promise<T>): Promise<T | null> => {
+const safeRun = async <T>(provider: string, fn: () => Promise<T>): Promise<T | null> => {
   try {
     return await fn();
-  } catch {
+  } catch (error) {
+    console.warn(
+      `grace-acquisition: lyrics provider ${provider} failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+    );
     return null;
   }
 };
@@ -1587,17 +1615,17 @@ const lookupBestLyricsOnce = async (
   seconds: number,
   isrc?: string,
 ): Promise<LyricsLookupResult> => {
-  const songId = await safeRun(() => findNeteaseSongId(artist, title, seconds));
+  const songId = await safeRun("netease-search", () => findNeteaseSongId(artist, title, seconds));
   let netease: NeteasePayload = {};
   if (songId !== null) {
     netease =
-      (await safeRun(() =>
+      (await safeRun("netease-lyrics", () =>
         fetchJson<NeteasePayload>(
           `https://music.163.com/api/song/lyric/v1?id=${songId}&lv=1&yv=1&tv=-1&rv=-1`,
           { headers: { referer: "https://music.163.com/" } },
         ),
       )) ?? {};
-    const amll = await safeRun(async () => {
+    const amll = await safeRun("amll", async () => {
       const res = await fetchBuffer(`${AMLL_URL}${songId}.ttml`);
       if (res.status !== 200) return null;
       const xml = res.data.toString("utf8");
@@ -1608,7 +1636,7 @@ const lookupBestLyricsOnce = async (
     }
   }
 
-  const lrcRes = (await safeRun(() => fetchLrclib(artist, title, album, seconds))) ?? {
+  const lrcRes = (await safeRun("lrclib", () => fetchLrclib(artist, title, album, seconds))) ?? {
     synced: null,
     plain: null,
   };
@@ -1623,7 +1651,7 @@ const lookupBestLyricsOnce = async (
 
   let nctLrc: string | null = null;
   if (reference === null) {
-    const foundNct = await safeRun(() => fetchNhacCuaTui(artist, title, seconds));
+    const foundNct = await safeRun("nhaccuatui", () => fetchNhacCuaTui(artist, title, seconds));
     if (foundNct && realLines(foundNct).length >= 5) {
       nctLrc = `${realLines(foundNct).join("\n")}\n`;
       reference = parseSimpleLrc(nctLrc);
@@ -1634,7 +1662,9 @@ const lookupBestLyricsOnce = async (
   }
 
   // Word-timed TTML sources (Unison, Better Lyrics)
-  const unisonXml = await safeRun(() => fetchUnison(artist, title, seconds, reference, isrc));
+  const unisonXml = await safeRun("unison", () =>
+    fetchUnison(artist, title, seconds, reference, isrc),
+  );
   if (unisonXml) {
     return {
       level: "word",
@@ -1643,7 +1673,7 @@ const lookupBestLyricsOnce = async (
       source: "unison",
     };
   }
-  const betterXml = await safeRun(() =>
+  const betterXml = await safeRun("betterlyrics", () =>
     fetchBetterLyrics(artist, title, album, seconds, reference),
   );
   if (betterXml) {
@@ -1667,7 +1697,7 @@ const lookupBestLyricsOnce = async (
   }
 
   // Word-timed ELRC sources (QQ, Kugou, Zing)
-  const qqLines = await safeRun(() => fetchQq(artist, title, seconds, reference));
+  const qqLines = await safeRun("qq", () => fetchQq(artist, title, seconds, reference));
   if (qqLines) {
     return {
       level: "word",
@@ -1676,7 +1706,7 @@ const lookupBestLyricsOnce = async (
       source: "qq",
     };
   }
-  const kugouLines = await safeRun(() => fetchKugou(artist, title, seconds, reference));
+  const kugouLines = await safeRun("kugou", () => fetchKugou(artist, title, seconds, reference));
   if (kugouLines) {
     return {
       level: "word",
@@ -1685,7 +1715,7 @@ const lookupBestLyricsOnce = async (
       source: "kugou",
     };
   }
-  const zingLines = await safeRun(() => fetchZing(artist, title, seconds, reference));
+  const zingLines = await safeRun("zing", () => fetchZing(artist, title, seconds, reference));
   if (zingLines) {
     return {
       level: "word",
@@ -1732,7 +1762,7 @@ const lookupBestLyricsOnce = async (
   }
   if (realLines(neteaseLrc).length >= 5) {
     const stripped = realLines(neteaseLrc)
-      .map((line) => line.replace(TIMESTAMP_LINE_RE, "").trim())
+      .map((line) => stripLeadingTimestampTags(line).trim())
       .join("\n");
     return {
       level: "plain",
@@ -1915,13 +1945,13 @@ const searchNeteaseCandidates = async (query: string): Promise<Array<LyricsSearc
           : undefined;
 
       const [amllRes, netease] = await Promise.all([
-        safeRun(async () => {
+        safeRun("netease-amll", async () => {
           const res = await fetchBuffer(`${AMLL_URL}${song.id}.ttml`);
           if (res.status !== 200) return null;
           const xml = res.data.toString("utf8");
           return ttmlHasWordTiming(xml) ? unwatermark(normalizeTtmlClockTimes(xml)) : null;
         }),
-        safeRun(() =>
+        safeRun("netease-lyrics", () =>
           fetchJson<NeteasePayload>(
             `https://music.163.com/api/song/lyric/v1?id=${song.id}&lv=1&yv=1&tv=-1&rv=-1`,
             { headers: { referer: "https://music.163.com/" } },
@@ -2034,8 +2064,8 @@ export const searchLyricsCandidates = async (input: {
 
   const runSearch = async (q: string): Promise<Array<LyricsSearchCandidate>> => {
     const [lrclib, netease] = await Promise.all([
-      safeRun(() => searchLrclibCandidates(q)),
-      safeRun(() => searchNeteaseCandidates(q)),
+      safeRun("lrclib-search", () => searchLrclibCandidates(q)),
+      safeRun("netease-search", () => searchNeteaseCandidates(q)),
     ]);
     return [...(netease ?? []), ...(lrclib ?? [])];
   };
@@ -2051,7 +2081,8 @@ export const searchLyricsCandidates = async (input: {
       combined = await runSearch(cleanedTitle);
       if (combined.length > 0) effectiveQuery = cleanedTitle;
     } else if (!combined.some((item) => item.source === "lrclib")) {
-      const titleLrclib = (await safeRun(() => searchLrclibCandidates(cleanedTitle))) ?? [];
+      const titleLrclib =
+        (await safeRun("lrclib-search", () => searchLrclibCandidates(cleanedTitle))) ?? [];
       if (titleLrclib.length > 0) {
         combined = [...combined, ...titleLrclib];
       }

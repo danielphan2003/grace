@@ -1,4 +1,4 @@
-// @effect-diagnostics globalTimers:off globalFetch:off globalDate:off -- Background Soulseek quality-ranking and auto-download orchestrator.
+// @effect-diagnostics globalTimers:off globalFetch:off globalDate:off globalConsole:off -- Background Soulseek quality-ranking and auto-download orchestrator; logs sanitized job failure causes outside the Effect runtime.
 import type { Track } from "@grace/contracts";
 
 export type UpgradeStatus =
@@ -83,7 +83,6 @@ interface SoulseekTransferPayload {
   readonly bitrate?: number | null;
   readonly bitRate?: number | null;
   readonly length?: number | null;
-  readonly reason?: string | null;
   readonly created_at?: string | number | null;
   readonly requestedAt?: string | number | null;
   readonly enqueuedAt?: string | number | null;
@@ -94,6 +93,15 @@ interface SoulseekTransferPayload {
 }
 
 const normalizeSlskPath = (raw: string): string => raw.replace(/\\/gu, "/").trim().toLowerCase();
+
+const resolveBitrate = (payload: {
+  readonly bitrate?: number | null;
+  readonly bitRate?: number | null;
+}): number | undefined => {
+  if (typeof payload.bitrate === "number") return payload.bitrate;
+  if (typeof payload.bitRate === "number") return payload.bitRate;
+  return undefined;
+};
 
 const parseOptionalTimestampMs = (raw: string | number | null | undefined): number | null => {
   if (typeof raw === "number" && Number.isFinite(raw)) {
@@ -145,12 +153,7 @@ export const flattenSoulseekPollPayload = (payload: {
     for (const peer of payload.responses) {
       if (!peer.username || !Array.isArray(peer.files)) continue;
       for (const file of peer.files) {
-        const kbps =
-          typeof file.bitrate === "number"
-            ? file.bitrate
-            : typeof file.bitRate === "number"
-              ? file.bitRate
-              : undefined;
+        const kbps = resolveBitrate(file);
         out.push({
           ...file,
           username: file.username ?? peer.username,
@@ -362,7 +365,7 @@ const scoreSoulseekCandidate = (
   const artistMatches = artistTokens.filter((token) => normalizedPath.includes(token)).length;
   const artistScore = artistTokens.length > 0 && artistMatches > 0 ? 60 : 0;
 
-  const kbps = Math.max(0, result.bitrate ?? result.bitRate ?? 0);
+  const kbps = Math.max(0, resolveBitrate(result) ?? 0);
   let qualityScore = info.tier;
   if (info.tier >= 900) {
     // Prefer higher bit-depth / sample-rate lossless files (moderately larger size) without favoring bloated rips.
@@ -504,12 +507,7 @@ const normalizeTransferEntry = (
   const createdAt = raw.created_at ?? raw.enqueuedAt ?? raw.requestedAt;
   const startedAt = raw.started_at ?? raw.startedAt;
   const updatedAt = raw.updated_at ?? raw.endedAt;
-  const bitrate =
-    typeof raw.bitrate === "number"
-      ? raw.bitrate
-      : typeof raw.bitRate === "number"
-        ? raw.bitRate
-        : undefined;
+  const bitrate = resolveBitrate(raw);
   return {
     ...raw,
     ...(status === undefined ? {} : { status }),
@@ -528,11 +526,7 @@ export const extractTransfersList = (payload: unknown): ReadonlyArray<SoulseekTr
     : typeof payload === "object" && payload !== null
       ? Array.isArray((payload as { transfers?: unknown }).transfers)
         ? (payload as { transfers: ReadonlyArray<unknown> }).transfers
-        : Array.isArray((payload as { items?: unknown }).items)
-          ? (payload as { items: ReadonlyArray<unknown> }).items
-          : Array.isArray((payload as { downloads?: unknown }).downloads)
-            ? (payload as { downloads: ReadonlyArray<unknown> }).downloads
-            : []
+        : []
       : [];
 
   const out: Array<SoulseekTransferPayload> = [];
@@ -995,6 +989,34 @@ export class UpgradeManager {
         });
       };
 
+      const trackTransferProgress = (
+        item: WatchedTransfer,
+        payload: SoulseekTransferPayload,
+        options: { readonly alwaysTouchStall: boolean; readonly speedBasis: "max" | "transferred" },
+      ): { readonly statusText: string; readonly completed: boolean } => {
+        const statusText = payload.status ?? payload.state ?? "downloading";
+        const metrics = extractTransferBytes(payload, item.expectedSize);
+        if (metrics.bytesTransferred > item.maxBytesSeen) {
+          item.maxBytesSeen = metrics.bytesTransferred;
+          if (!options.alwaysTouchStall) item.lastByteIncreaseAtMs = Date.now();
+        }
+        if (options.alwaysTouchStall) item.lastByteIncreaseAtMs = Date.now();
+        item.status = statusText;
+        item.bytesTransferred = metrics.bytesTransferred;
+        if (metrics.totalBytes !== undefined) item.totalBytes = metrics.totalBytes;
+        if (metrics.progress !== undefined) item.progress = metrics.progress;
+        const completed = isTransferCompleted(statusText);
+        if (completed) {
+          item.completed = true;
+          item.speed = observedSpeed(
+            payload,
+            options.speedBasis === "max" ? item.maxBytesSeen : item.bytesTransferred,
+            Date.now() - item.startedAtMs,
+          );
+        }
+        return { statusText, completed };
+      };
+
       await enqueueNextCandidate();
 
       while (true) {
@@ -1054,21 +1076,28 @@ export class UpgradeManager {
 
         let foundCompletion = false;
         for (const item of active) {
-          let statusResponse: Response | null = null;
+          let statusPayload: SoulseekTransferPayload | null = null;
           try {
-            statusResponse = await fetch(
+            const statusResponse = await fetch(
               new URL(
                 `/soulseek/transfers/${encodeURIComponent(item.transferId)}`,
                 this.acquisitionBaseUrl,
               ),
               { signal: AbortSignal.timeout(8_000), redirect: "error" },
             );
+            if (statusResponse.ok) {
+              const parsed: unknown = await statusResponse.json();
+              statusPayload =
+                typeof parsed === "object" && parsed !== null
+                  ? (parsed as SoulseekTransferPayload)
+                  : null;
+            }
           } catch {
-            statusResponse = null;
+            statusPayload = null;
           }
 
           let terminalOrFailed = false;
-          if (statusResponse === null || !statusResponse.ok) {
+          if (statusPayload === null) {
             item.consecutivePollFailures += 1;
             const activeStalled =
               item.maxBytesSeen > 0 &&
@@ -1078,32 +1107,19 @@ export class UpgradeManager {
             }
           } else {
             item.consecutivePollFailures = 0;
-            const statusPayload = (await statusResponse.json()) as SoulseekTransferPayload;
-            const statusText = statusPayload.status ?? statusPayload.state ?? "downloading";
-            const metrics = extractTransferBytes(statusPayload, item.expectedSize);
-            if (metrics.bytesTransferred > item.maxBytesSeen) {
-              item.maxBytesSeen = metrics.bytesTransferred;
-              item.lastByteIncreaseAtMs = Date.now();
-            }
-            item.status = statusText;
-            item.bytesTransferred = metrics.bytesTransferred;
-            if (metrics.totalBytes !== undefined) item.totalBytes = metrics.totalBytes;
-            if (metrics.progress !== undefined) item.progress = metrics.progress;
-
-            if (isTransferCompleted(statusText)) {
-              item.completed = true;
-              item.speed = observedSpeed(
-                statusPayload,
-                item.maxBytesSeen,
-                Date.now() - item.startedAtMs,
-              );
+            const progressUpdate = trackTransferProgress(item, statusPayload, {
+              alwaysTouchStall: false,
+              speedBasis: "max",
+            });
+            if (progressUpdate.completed) {
               foundCompletion = true;
               break;
             }
             const activeStalled =
               item.maxBytesSeen > 0 &&
               Date.now() - item.lastByteIncreaseAtMs >= this.stallActiveTimeoutMs;
-            terminalOrFailed = isTransferTerminalFailure(statusText) || activeStalled;
+            terminalOrFailed =
+              isTransferTerminalFailure(progressUpdate.statusText) || activeStalled;
           }
 
           if (terminalOrFailed) {
@@ -1126,23 +1142,11 @@ export class UpgradeManager {
               item.consecutivePollFailures = 0;
               item.peer = replacement.peer_username ?? replacement.peerUsername ?? item.peer;
               item.filename = replacement.filename ?? item.filename;
-              const repStatus = replacement.status ?? replacement.state ?? "downloading";
-              const repMetrics = extractTransferBytes(replacement, item.expectedSize);
-              if (repMetrics.bytesTransferred > item.maxBytesSeen) {
-                item.maxBytesSeen = repMetrics.bytesTransferred;
-              }
-              item.lastByteIncreaseAtMs = Date.now();
-              item.status = repStatus;
-              item.bytesTransferred = repMetrics.bytesTransferred;
-              if (repMetrics.totalBytes !== undefined) item.totalBytes = repMetrics.totalBytes;
-              if (repMetrics.progress !== undefined) item.progress = repMetrics.progress;
-              if (isTransferCompleted(repStatus)) {
-                item.completed = true;
-                item.speed = observedSpeed(
-                  replacement,
-                  item.bytesTransferred,
-                  Date.now() - item.startedAtMs,
-                );
+              const progressUpdate = trackTransferProgress(item, replacement, {
+                alwaysTouchStall: true,
+                speedBasis: "transferred",
+              });
+              if (progressUpdate.completed) {
                 foundCompletion = true;
                 break;
               }
@@ -1167,7 +1171,12 @@ export class UpgradeManager {
             "Downloaded from Soulseek, but library import failed")
           : "Could not complete download from Soulseek peers",
       });
-    } catch {
+    } catch (error) {
+      console.error(
+        "UpgradeManager job failed",
+        req.trackId,
+        error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+      );
       this.update(req.trackId, { status: "failed", error: "Auto-upgrade failed" });
     }
   }
@@ -1246,11 +1255,11 @@ export class UpgradeManager {
       });
       return false;
     }
-    if (options) await this.peers?.record(peer, "success", speed);
     if (!importResponse?.ok || !importPayload) return false;
     if (library) {
       const quality = importPayload.quality;
       if (importPayload.status !== "upgraded" || !quality) return false;
+      if (options) await this.peers?.record(peer, "success", speed);
       library.search.preferredDirectory = directoryKey({ username: peer, filename });
       this.update(req.trackId, {
         status: "ready",
@@ -1267,6 +1276,7 @@ export class UpgradeManager {
 
     const track = await this.onImported(importPayload.relativePath, req.trackId, req.artworkUrl);
     if (track === null) return false;
+    if (options) await this.peers?.record(peer, "success", speed);
 
     this.update(req.trackId, {
       status: "ready",
@@ -1314,12 +1324,7 @@ export class UpgradeManager {
       const artistMatches = artistTokens.filter((token) => normalizedPath.includes(token)).length;
       if (artistMatches < Math.ceil(artistTokens.length * 0.6)) continue;
 
-      const bitrate =
-        typeof item.bitrate === "number"
-          ? item.bitrate
-          : typeof item.bitRate === "number"
-            ? item.bitRate
-            : undefined;
+      const bitrate = resolveBitrate(item);
       const verdict = scoreSoulseekCandidate(
         {
           username: peer,

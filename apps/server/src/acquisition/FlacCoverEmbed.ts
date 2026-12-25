@@ -4,9 +4,30 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 export const MAX_COVER_IMAGE_BYTES = 8 * 1024 * 1024;
-const MAX_FLAC_METADATA_BLOCK_BYTES = 0x00ff_ffff;
+export const MAX_FLAC_METADATA_BLOCK_BYTES = 0x00ff_ffff;
 const COPY_CHUNK_BYTES = 256 * 1024;
 const ALLOWED_COVER_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+export const isFlacMagicBytes = (bytes: Uint8Array, offset = 0): boolean =>
+  bytes.byteLength >= offset + 4 &&
+  bytes[offset] === 0x66 &&
+  bytes[offset + 1] === 0x4c &&
+  bytes[offset + 2] === 0x61 &&
+  bytes[offset + 3] === 0x43;
+
+export const isFlacMagicFile = async (filePath: string): Promise<boolean> => {
+  let handle: NodeFSP.FileHandle | null = null;
+  try {
+    handle = await NodeFSP.open(filePath, "r");
+    const header = Buffer.alloc(4);
+    const { bytesRead } = await handle.read(header, 0, 4, 0);
+    return bytesRead >= 4 && isFlacMagicBytes(header);
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+};
 
 export interface FlacCoverImage {
   readonly mimeType: string;
@@ -56,10 +77,10 @@ export const matchesImageMagic = (mimeType: string, data: Uint8Array): boolean =
 const readUint16BE = (bytes: Uint8Array, offset: number): number =>
   ((bytes[offset] ?? 0) << 8) | (bytes[offset + 1] ?? 0);
 
-const readUint24BE = (bytes: Uint8Array, offset: number): number =>
+export const readUint24BE = (bytes: Uint8Array, offset: number): number =>
   ((bytes[offset] ?? 0) << 16) | ((bytes[offset + 1] ?? 0) << 8) | (bytes[offset + 2] ?? 0);
 
-const readUint32BE = (bytes: Uint8Array, offset: number): number =>
+export const readUint32BE = (bytes: Uint8Array, offset: number): number =>
   (((bytes[offset] ?? 0) << 24) |
     ((bytes[offset + 1] ?? 0) << 16) |
     ((bytes[offset + 2] ?? 0) << 8) |
@@ -157,13 +178,7 @@ interface FlacHeaderScan {
 }
 
 const scanFlacHeaderBytes = (bytes: Uint8Array): FlacHeaderScan | null => {
-  if (
-    bytes.byteLength < 42 ||
-    bytes[0] !== 0x66 ||
-    bytes[1] !== 0x4c ||
-    bytes[2] !== 0x61 ||
-    bytes[3] !== 0x43
-  ) {
+  if (bytes.byteLength < 42 || !isFlacMagicBytes(bytes)) {
     return null;
   }
 
@@ -196,7 +211,7 @@ const scanFlacHeaderBytes = (bytes: Uint8Array): FlacHeaderScan | null => {
   return null;
 };
 
-const readExact = async (
+export const readExact = async (
   handle: NodeFSP.FileHandle,
   buffer: Buffer,
   fileOffset: number,
@@ -215,6 +230,55 @@ const readExact = async (
   return true;
 };
 
+export const writeAtomicFile = async (
+  filePath: string,
+  tempPrefix: string,
+  tempExtension: string,
+  write: (dst: NodeFSP.FileHandle) => Promise<void>,
+): Promise<void> => {
+  const temporary = NodePath.join(
+    NodePath.dirname(filePath),
+    `.${tempPrefix}-${NodeCrypto.randomUUID()}${tempExtension}`,
+  );
+  let renamed = false;
+  try {
+    const dst = await NodeFSP.open(temporary, "wx", 0o644);
+    try {
+      await write(dst);
+      await dst.sync();
+    } finally {
+      await dst.close();
+    }
+    await NodeFSP.chmod(temporary, 0o644).catch(() => {});
+    await NodeFSP.rename(temporary, filePath);
+    renamed = true;
+  } finally {
+    if (!renamed) await NodeFSP.rm(temporary, { force: true }).catch(() => {});
+  }
+};
+
+export const writeAtomicReplacement = (options: {
+  readonly filePath: string;
+  readonly source: NodeFSP.FileHandle;
+  readonly sourceSize: number;
+  readonly copyFromOffset: number;
+  readonly tempPrefix: string;
+  readonly tempExtension: string;
+  readonly writePrefix: (dst: NodeFSP.FileHandle) => Promise<void>;
+}): Promise<void> =>
+  writeAtomicFile(options.filePath, options.tempPrefix, options.tempExtension, async (dst) => {
+    await options.writePrefix(dst);
+    const chunk = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
+    let offset = options.copyFromOffset;
+    while (offset < options.sourceSize) {
+      const toRead = Math.min(COPY_CHUNK_BYTES, options.sourceSize - offset);
+      const { bytesRead } = await options.source.read(chunk, 0, toRead, offset);
+      if (bytesRead <= 0) break;
+      await dst.writeFile(bytesRead === chunk.byteLength ? chunk : chunk.subarray(0, bytesRead));
+      offset += bytesRead;
+    }
+  });
+
 const scanFlacHeaderFile = async (
   handle: NodeFSP.FileHandle,
   fileSize: number,
@@ -222,9 +286,7 @@ const scanFlacHeaderFile = async (
   if (fileSize < 42) return null;
   const magic = Buffer.allocUnsafe(4);
   if (!(await readExact(handle, magic, 0))) return null;
-  if (magic[0] !== 0x66 || magic[1] !== 0x4c || magic[2] !== 0x61 || magic[3] !== 0x43) {
-    return null;
-  }
+  if (!isFlacMagicBytes(magic)) return null;
 
   const blockHdr = Buffer.allocUnsafe(4);
   let pos = 4;
@@ -287,7 +349,6 @@ export const embedFlacCoverInFile = async (
   if (pictureBlock === null) return "invalid";
 
   const src = await NodeFSP.open(filePath, "r");
-  let temporary: string | null = null;
   try {
     const stat = await src.stat();
     if (!stat.isFile()) return "invalid";
@@ -300,34 +361,20 @@ export const embedFlacCoverInFile = async (
     headerRegion[scan.lastBlockHeaderOffset] =
       (headerRegion[scan.lastBlockHeaderOffset] ?? 0) & 0x7f;
 
-    const dir = NodePath.dirname(filePath);
-    temporary = NodePath.join(dir, `.cover-${NodeCrypto.randomUUID()}.flac`);
-    const dst = await NodeFSP.open(temporary, "wx", 0o644);
-    try {
-      await dst.writeFile(headerRegion);
-      await dst.writeFile(pictureBlock);
-
-      const chunk = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
-      let offset = scan.audioFramesOffset;
-      while (offset < stat.size) {
-        const toRead = Math.min(COPY_CHUNK_BYTES, stat.size - offset);
-        const { bytesRead } = await src.read(chunk, 0, toRead, offset);
-        if (bytesRead <= 0) break;
-        await dst.writeFile(bytesRead === chunk.byteLength ? chunk : chunk.subarray(0, bytesRead));
-        offset += bytesRead;
-      }
-      await dst.sync();
-    } finally {
-      await dst.close();
-    }
-    await NodeFSP.chmod(temporary, 0o644).catch(() => {});
-    await NodeFSP.rename(temporary, filePath);
-    temporary = null;
+    await writeAtomicReplacement({
+      filePath,
+      source: src,
+      sourceSize: stat.size,
+      copyFromOffset: scan.audioFramesOffset,
+      tempPrefix: "cover",
+      tempExtension: ".flac",
+      writePrefix: async (dst) => {
+        await dst.writeFile(headerRegion);
+        await dst.writeFile(pictureBlock);
+      },
+    });
     return "embedded";
   } finally {
     await src.close().catch(() => {});
-    if (temporary !== null) {
-      await NodeFSP.rm(temporary, { force: true }).catch(() => {});
-    }
   }
 };

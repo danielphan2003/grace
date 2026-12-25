@@ -1,18 +1,22 @@
 import {
   Track,
   TrackId,
+  YoutubeMusicReport,
   type YoutubeMusicCommit,
   type YoutubeMusicExport,
   type YoutubeMusicTrack,
 } from "@grace/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it } from "../testing/effectTest.ts";
 import { makeTestHttpLayer, testServicesLayer } from "../testing/app.testkit.ts";
 import * as LibraryStore from "./LibraryStore.ts";
 import { parseTakeout, readInput } from "./YoutubeMusicImport.ts";
+
+const decodeYoutubeMusicReport = Schema.decodeUnknownEffect(YoutubeMusicReport);
 
 const first = "2025-01-02T03:04:05Z";
 const last = "2025-01-03T03:04:05Z";
@@ -308,9 +312,9 @@ describe("YouTube Music import", () => {
           };
           const dupPreview = yield* post("preview", dupMissing);
           expect(dupPreview.status).toBe(200);
-          const dupBody = (yield* Effect.promise(() => dupPreview.json())) as {
-            unmatchedTracks: ReadonlyArray<{ videoId?: string }>;
-          };
+          const dupBody = yield* decodeYoutubeMusicReport(
+            yield* Effect.promise(() => dupPreview.json()),
+          );
           expect(dupBody.unmatchedTracks.length).toBe(1);
         }),
       (web) => Effect.promise(() => web.dispose()),
@@ -816,7 +820,7 @@ describe("YouTube Music import", () => {
           acquisitionAvailable: true,
         });
         expect(committed.report.createdTracks).toBe(2);
-        expect(committed.libraryCursor).toBeDefined();
+        expect(committed.libraryCursor).toBeGreaterThan(0);
         expect(committed.report.likedTracks.matched).toBe(1);
         expect(committed.report.playHistory?.matched).toBe(2);
         expect(committed.report.playHistory?.inserted).toBe(2);

@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as ServerConfig from "../config/ServerConfig.ts";
+import * as HttpConditional from "../http/HttpConditional.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 
 export class UnauthorizedError extends Schema.TaggedError<UnauthorizedError>()(
@@ -32,18 +33,22 @@ export class ForbiddenError extends Schema.TaggedError<ForbiddenError>()("Forbid
   }
 }
 
-const timingSafeEqualHex = (left: string, right: string): boolean => {
-  const a = Buffer.from(left.toLowerCase(), "utf8");
-  const b = Buffer.from(right.toLowerCase(), "utf8");
+const timingSafeEqualText = (
+  left: string,
+  right: string,
+  options?: { readonly lowercase?: boolean },
+): boolean => {
+  const normalize = (value: string): string =>
+    options?.lowercase === true ? value.toLowerCase() : value;
+  const a = Buffer.from(normalize(left), "utf8");
+  const b = Buffer.from(normalize(right), "utf8");
   if (a.length !== b.length) return false;
   return NodeCrypto.timingSafeEqual(a, b);
 };
 
-const timingSafeEqualUtf8 = (left: string, right: string): boolean => {
-  const a = Buffer.from(left, "utf8");
-  const b = Buffer.from(right, "utf8");
-  if (a.length !== b.length) return false;
-  return NodeCrypto.timingSafeEqual(a, b);
+const trimToUndefined = (value: string | undefined): string | undefined => {
+  const trimmed = value?.trim();
+  return trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined;
 };
 
 const decodeSubsonicPassword = (raw: string): string => {
@@ -51,14 +56,6 @@ const decodeSubsonicPassword = (raw: string): string => {
   const hex = raw.slice(4);
   if (hex.length % 2 !== 0 || !/^[0-9a-f]+$/iu.test(hex)) return "";
   return Buffer.from(hex, "hex").toString("utf8");
-};
-
-const readHeader = (
-  headers: HttpServerRequest.HttpServerRequest["headers"],
-  name: string,
-): string | undefined => {
-  const value = headers[name.toLowerCase()];
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 };
 
 export interface IssueMobileLoginCodeOptions {
@@ -271,7 +268,7 @@ const make = Effect.gen(function* () {
   const authenticateRequest = Effect.fn("AuthService.authenticateRequest")(function* (
     request: HttpServerRequest.HttpServerRequest,
   ) {
-    const authHeader = readHeader(request.headers, "authorization");
+    const authHeader = HttpConditional.readHeaderValue(request.headers, "authorization");
     if (authHeader !== undefined && /^bearer\s+/iu.test(authHeader)) {
       const token = authHeader.replace(/^bearer\s+/iu, "").trim();
       if (token.length === 0) {
@@ -286,10 +283,13 @@ const make = Effect.gen(function* () {
     }
 
     if (config.trustProxyAuth) {
-      const remoteUser = readHeader(request.headers, "remote-user");
+      const remoteUser = HttpConditional.readHeaderValue(request.headers, "remote-user");
       if (remoteUser !== undefined) {
-        const displayName = readHeader(request.headers, "remote-name") ?? remoteUser;
-        const role = resolveProxyRole(readHeader(request.headers, "remote-groups"));
+        const displayName =
+          HttpConditional.readHeaderValue(request.headers, "remote-name") ?? remoteUser;
+        const role = resolveProxyRole(
+          HttpConditional.readHeaderValue(request.headers, "remote-groups"),
+        );
         return yield* resolveOrUpsertUser({
           username: remoteUser,
           displayName,
@@ -335,14 +335,14 @@ const make = Effect.gen(function* () {
         const expected = NodeCrypto.createHash("md5")
           .update(`${expectedPassword}${salt}`)
           .digest("hex");
-        if (!timingSafeEqualHex(token, expected)) {
+        if (!timingSafeEqualText(token, expected, { lowercase: true })) {
           return yield* new UnauthorizedError({ reason: "invalid_subsonic_token" });
         }
         return;
       }
       if (passwordParam !== null) {
         const supplied = decodeSubsonicPassword(passwordParam);
-        if (!timingSafeEqualUtf8(supplied, expectedPassword)) {
+        if (!timingSafeEqualText(supplied, expectedPassword)) {
           return yield* new UnauthorizedError({ reason: "invalid_subsonic_password" });
         }
         return;
@@ -413,14 +413,9 @@ const make = Effect.gen(function* () {
     user: UserIdentity,
     options?: IssueMobileLoginCodeOptions,
   ) {
-    const rawChallenge = options?.codeChallenge?.trim();
-    const codeChallenge =
-      rawChallenge !== undefined && rawChallenge.length > 0 ? rawChallenge : undefined;
-    const rawMethod = options?.codeChallengeMethod?.trim();
-    const codeChallengeMethod =
-      rawMethod !== undefined && rawMethod.length > 0 ? rawMethod : undefined;
-    const rawState = options?.state?.trim();
-    const state = rawState !== undefined && rawState.length > 0 ? rawState : undefined;
+    const codeChallenge = trimToUndefined(options?.codeChallenge);
+    const codeChallengeMethod = trimToUndefined(options?.codeChallengeMethod);
+    const state = trimToUndefined(options?.state);
 
     if (codeChallengeMethod !== undefined && codeChallengeMethod !== "S256") {
       return yield* new UnauthorizedError({ reason: "unsupported_code_challenge_method" });
@@ -475,14 +470,14 @@ const make = Effect.gen(function* () {
       const computedChallenge = NodeCrypto.createHash("sha256")
         .update(verifier, "utf8")
         .digest("base64url");
-      if (!timingSafeEqualUtf8(computedChallenge, entry.codeChallenge)) {
+      if (!timingSafeEqualText(computedChallenge, entry.codeChallenge)) {
         return yield* new UnauthorizedError({ reason: "invalid_code_verifier" });
       }
     }
 
     if (entry.state !== undefined) {
       const suppliedState = options?.state?.trim();
-      if (suppliedState === undefined || !timingSafeEqualUtf8(suppliedState, entry.state)) {
+      if (suppliedState === undefined || !timingSafeEqualText(suppliedState, entry.state)) {
         return yield* new UnauthorizedError({ reason: "invalid_auth_state" });
       }
     }

@@ -266,10 +266,9 @@ const wordFromTokens = (
           text: token.text,
         }))
       : undefined;
-  const fallbackEnd = Math.max(startMs, endMs);
   return {
     startMs,
-    endMs: fallbackEnd,
+    endMs,
     text,
     spaceBefore: first.spaceBefore,
     ...(parts !== undefined ? { parts } : {}),
@@ -479,9 +478,7 @@ const isEnglishCreditLine = (text: string): boolean => {
 const isStrongCreditStart = (text: string): boolean => {
   const trimmed = text.trim();
   if (isCjkCopyright(trimmed.replace(/\s+/gu, ""))) return true;
-  if (EN_COPYRIGHT.test(trimmed)) return true;
-  if (EN_CREDIT_ROLE.test(trimmed)) return true;
-  if (EN_CREDIT_VERB.test(trimmed)) return true;
+  if (isEnglishCreditLine(trimmed)) return true;
   return /^credits$/iu.test(trimmed);
 };
 
@@ -540,7 +537,6 @@ const cleanLyricsDocument = (
     .filter((line, index) => {
       if (isTitleArtistHeader(line.text, index, options)) return false;
       if (isCjkCreditLine(line.text) || isEnglishCreditLine(line.text)) return false;
-      if (/^credits$/iu.test(line.text.trim())) return false;
       return true;
     })
     .map((line) => {

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- spawns ffmpeg and manages bounded on-disk cover variant LRU cache.
+// @effect-diagnostics nodeBuiltinImport:off globalConsole:off -- spawns ffmpeg and manages bounded on-disk cover variant LRU cache; logs cache initialization failures outside the Effect runtime.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
@@ -9,6 +9,8 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
+
+import * as HttpConditional from "../http/HttpConditional.ts";
 
 const ALLOWED_COVER_WIDTHS = [128, 256, 512, 1024] as const;
 export type CoverWidth = (typeof ALLOWED_COVER_WIDTHS)[number];
@@ -154,25 +156,8 @@ export const isValidAvifPayload = (bytes: Uint8Array): boolean => {
   return hasFtyp && hasNonEmptyMdat;
 };
 
-export const acceptsCoverFormat = (acceptHeader: string | undefined, mimeType: string): boolean => {
-  if (acceptHeader === undefined) return false;
-  const target = mimeType.trim().toLowerCase();
-  for (const part of acceptHeader.split(",")) {
-    const segments = part
-      .trim()
-      .toLowerCase()
-      .split(";")
-      .map((s) => s.trim());
-    if (segments[0] !== target) continue;
-    const qParam = segments.slice(1).find((s) => s.startsWith("q="));
-    if (qParam !== undefined) {
-      const q = Number.parseFloat(qParam.slice(2));
-      if (Number.isFinite(q) && q <= 0) continue;
-    }
-    return true;
-  }
-  return false;
-};
+export const acceptsCoverFormat = (acceptHeader: string | undefined, mimeType: string): boolean =>
+  HttpConditional.acceptsHeaderValue(acceptHeader, mimeType, false);
 
 export const isValidWebpPayload = (bytes: Uint8Array): boolean =>
   bytes.byteLength > 12 &&
@@ -267,6 +252,7 @@ const initializeDirectoryCache = (
 
   const resolvedDir = NodePath.resolve(dirPath);
   const init = (async () => {
+    let initFailed = false;
     try {
       const entries = await NodeFSP.readdir(resolvedDir, { withFileTypes: true });
       const regularFiles: Array<string> = [];
@@ -308,13 +294,19 @@ const initializeDirectoryCache = (
           }
         }
       }
-    } catch {
-      // Cache directory may not exist yet.
+    } catch (error) {
+      // ENOENT means the cache directory does not exist yet; other failures are surfaced.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        initFailed = true;
+        console.error(`Failed to initialize cache directory ${resolvedDir}:`, error);
+      }
     }
 
-    state.initialized = true;
-    if (state.totalBytes > maxBytes) {
-      await runEvictionPass(state, maxBytes);
+    if (!initFailed) {
+      state.initialized = true;
+      if (state.totalBytes > maxBytes) {
+        await runEvictionPass(state, maxBytes);
+      }
     }
   })().finally(() => {
     state.initPromise = undefined;

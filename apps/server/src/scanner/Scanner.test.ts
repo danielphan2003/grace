@@ -31,6 +31,49 @@ const runFfmpeg = (args: ReadonlyArray<string>): Promise<void> =>
     });
   });
 
+const makeColorCover = (color: string, outputPath: string): Promise<void> =>
+  runFfmpeg(["-y", "-f", "lavfi", "-i", `color=c=${color}:s=64x64`, "-frames:v", "1", outputPath]);
+
+const makeSineFixture = (options: {
+  readonly frequency: number;
+  readonly durationSec: number;
+  readonly outputPath: string;
+  readonly codec: string;
+  readonly bitrate?: string;
+  readonly quiet?: boolean;
+  readonly coverPath?: string;
+  readonly coverDisposition?: "v:0" | "v";
+  readonly metadata: ReadonlyArray<string>;
+}): Promise<void> => {
+  const args: Array<string> = [];
+  if (options.quiet === true) args.push("-v", "error");
+  args.push(
+    "-y",
+    "-f",
+    "lavfi",
+    "-i",
+    `sine=frequency=${options.frequency}:duration=${options.durationSec}`,
+  );
+  if (options.coverPath !== undefined) {
+    args.push("-i", options.coverPath, "-map", "0:a", "-map", "1:v");
+  }
+  args.push("-c:a", options.codec);
+  if (options.bitrate !== undefined) args.push("-b:a", options.bitrate);
+  if (options.coverPath !== undefined) {
+    args.push("-c:v", "mjpeg");
+    if (options.coverDisposition === "v:0") {
+      args.push("-disposition:v:0", "attached_pic", "-id3v2_version", "3");
+    } else {
+      args.push("-id3v2_version", "3", "-disposition:v", "attached_pic");
+    }
+  }
+  for (const entry of options.metadata) {
+    args.push("-metadata", entry);
+  }
+  args.push(options.outputPath);
+  return runFfmpeg(args);
+};
+
 describe("@grace/server/scanner", () => {
   it.effect("parses real FLAC Vorbis comments, ReplayGain 2.0, and embedded cover PNG", () =>
     Effect.gen(function* () {
@@ -501,25 +544,24 @@ describe("@grace/server/scanner", () => {
 
         yield* scanner.scanNow();
         const initialTracks = yield* store.searchTracks("");
-        const folderTrack = initialTracks.find((track) => track.title === "Tau Ceti Dawn");
-        const sidecarTrack = initialTracks.find((track) => track.title === "Tau Ceti Dawn");
+        const tauTrack = initialTracks.find((track) => track.title === "Tau Ceti Dawn");
         const embeddedTrack = initialTracks.find((track) => track.title === "Grace Note");
-        expect(folderTrack?.coverHash).toBeDefined();
-        expect(sidecarTrack).toBeDefined();
+        expect(tauTrack?.coverHash).toBeDefined();
+        expect(tauTrack).toBeDefined();
         expect(embeddedTrack?.coverHash).toBeDefined();
 
         yield* fs.writeFileString(sidecarPath, "[00:00.00]added");
         const added = yield* scanner.scanNow();
         expect(added.indexedTracks).toBe(1);
-        expect(Option.isSome(yield* store.getLyrics(sidecarTrack!.id))).toBe(true);
+        expect(Option.isSome(yield* store.getLyrics(tauTrack!.id))).toBe(true);
 
         yield* fs.writeFileString(sidecarPath, "[00:00.00]edited");
         expect((yield* scanner.scanNow()).indexedTracks).toBe(1);
         yield* fs.remove(sidecarPath);
         expect((yield* scanner.scanNow()).indexedTracks).toBe(1);
-        expect(Option.isSome(yield* store.getLyrics(sidecarTrack!.id))).toBe(false);
+        expect(Option.isSome(yield* store.getLyrics(tauTrack!.id))).toBe(false);
 
-        const oldFolderHash = folderTrack?.coverHash;
+        const oldFolderHash = tauTrack?.coverHash;
         const oldCover = yield* fs.readFile(coverPath);
         const changedCover = new Uint8Array(oldCover.length);
         changedCover.set(oldCover);
@@ -527,7 +569,7 @@ describe("@grace/server/scanner", () => {
         yield* fs.writeFile(coverPath, changedCover);
         expect((yield* scanner.scanNow()).indexedTracks).toBe(1);
         const refreshedFolderTrack = (yield* store.searchTracks("")).find(
-          (track) => track.id === folderTrack?.id,
+          (track) => track.id === tauTrack?.id,
         );
         expect(refreshedFolderTrack?.coverHash).not.toBe(oldFolderHash);
 
@@ -562,30 +604,21 @@ describe("@grace/server/scanner", () => {
         const sidecarPath = path.join(tempDir, "03-solar-drift.lrc");
 
         yield* Effect.promise(() =>
-          runFfmpeg([
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=523.25:duration=2",
-            "-c:a",
-            "libopus",
-            "-b:a",
-            "96k",
-            "-metadata",
-            "title=Solar Drift",
-            "-metadata",
-            "artist=Kepler Quartet",
-            "-metadata",
-            "album=Outer Rim",
-            "-metadata",
-            "track=3/9",
-            "-metadata",
-            "disc=1/2",
-            opusPath,
-          ]),
+          makeSineFixture({
+            frequency: 523.25,
+            durationSec: 2,
+            codec: "libopus",
+            bitrate: "96k",
+            quiet: true,
+            metadata: [
+              "title=Solar Drift",
+              "artist=Kepler Quartet",
+              "album=Outer Rim",
+              "track=3/9",
+              "disc=1/2",
+            ],
+            outputPath: opusPath,
+          }),
         );
 
         const expectedAudioUpdatedAtMs = Math.trunc(NodeFS.statSync(opusPath).mtimeMs);
@@ -646,38 +679,21 @@ describe("@grace/server/scanner", () => {
       const mp3Path = path.join(tempDir, "01-still-falling.mp3");
 
       yield* Effect.promise(() =>
-        runFfmpeg([
-          "-v",
-          "error",
-          "-y",
-          "-f",
-          "lavfi",
-          "-i",
-          "sine=frequency=440:duration=2",
-          "-i",
-          coverFixture,
-          "-map",
-          "0:a",
-          "-map",
-          "1:v",
-          "-c:a",
-          "libmp3lame",
-          "-b:a",
-          "128k",
-          "-c:v",
-          "mjpeg",
-          "-disposition:v:0",
-          "attached_pic",
-          "-id3v2_version",
-          "3",
-          "-metadata",
-          "title=Still Falling for You",
-          "-metadata",
-          "artist=Ellie Goulding",
-          "-metadata",
-          "album=Still Falling for You",
-          mp3Path,
-        ]),
+        makeSineFixture({
+          frequency: 440,
+          durationSec: 2,
+          codec: "libmp3lame",
+          bitrate: "128k",
+          quiet: true,
+          coverPath: coverFixture,
+          coverDisposition: "v:0",
+          metadata: [
+            "title=Still Falling for You",
+            "artist=Ellie Goulding",
+            "album=Still Falling for You",
+          ],
+          outputPath: mp3Path,
+        }),
       );
 
       const layer = makeTestServicesLayer({ musicDir: tempDir });
@@ -727,36 +743,9 @@ describe("@grace/server/scanner", () => {
         const blueCover = path.join(tempDir, "blue.jpg");
         yield* Effect.promise(() =>
           Promise.all([
-            runFfmpeg([
-              "-y",
-              "-f",
-              "lavfi",
-              "-i",
-              "color=c=red:s=64x64",
-              "-frames:v",
-              "1",
-              redCover,
-            ]),
-            runFfmpeg([
-              "-y",
-              "-f",
-              "lavfi",
-              "-i",
-              "color=c=green:s=64x64",
-              "-frames:v",
-              "1",
-              greenCover,
-            ]),
-            runFfmpeg([
-              "-y",
-              "-f",
-              "lavfi",
-              "-i",
-              "color=c=blue:s=64x64",
-              "-frames:v",
-              "1",
-              blueCover,
-            ]),
+            makeColorCover("red", redCover),
+            makeColorCover("green", greenCover),
+            makeColorCover("blue", blueCover),
           ]),
         );
 
@@ -767,94 +756,36 @@ describe("@grace/server/scanner", () => {
 
         yield* Effect.promise(() =>
           Promise.all([
-            runFfmpeg([
-              "-y",
-              "-f",
-              "lavfi",
-              "-i",
-              "sine=frequency=440:duration=1",
-              "-c:a",
-              "libmp3lame",
-              "-metadata",
-              "title=24k Magic",
-              "-metadata",
-              "artist=Bruno Mars",
-              "-metadata",
-              "album=24K Magic",
-              untaggedTrackPath,
-            ]),
-            runFfmpeg([
-              "-y",
-              "-f",
-              "lavfi",
-              "-i",
-              "sine=frequency=520:duration=1",
-              "-i",
-              redCover,
-              "-map",
-              "0:a",
-              "-map",
-              "1:v",
-              "-c:a",
-              "libmp3lame",
-              "-c:v",
-              "mjpeg",
-              "-id3v2_version",
-              "3",
-              "-disposition:v",
-              "attached_pic",
-              "-metadata",
-              "title=That's What I Like",
-              "-metadata",
-              "artist=Bruno Mars",
-              "-metadata",
-              "album=24K Magic",
-              siblingTrackPath,
-            ]),
-            runFfmpeg([
-              "-y",
-              "-f",
-              "lavfi",
-              "-i",
-              "sine=frequency=600:duration=1",
-              "-i",
-              blueCover,
-              "-map",
-              "0:a",
-              "-map",
-              "1:v",
-              "-c:a",
-              "libmp3lame",
-              "-c:v",
-              "mjpeg",
-              "-id3v2_version",
-              "3",
-              "-disposition:v",
-              "attached_pic",
-              "-metadata",
-              "title=Loose A",
-              "-metadata",
-              "artist=Bruno Mars",
-              "-metadata",
-              "album=Singles",
-              singleWithCoverPath,
-            ]),
-            runFfmpeg([
-              "-y",
-              "-f",
-              "lavfi",
-              "-i",
-              "sine=frequency=660:duration=1",
-              "-c:a",
-              "libmp3lame",
-              "-metadata",
-              "title=Loose B",
-              "-metadata",
-              "artist=Bruno Mars",
-              "-metadata",
-              "album=Singles",
-              singleNoCoverPath,
-            ]),
+            makeSineFixture({
+              frequency: 440,
+              durationSec: 1,
+              codec: "libmp3lame",
+              metadata: ["title=24k Magic", "artist=Bruno Mars", "album=24K Magic"],
+              outputPath: untaggedTrackPath,
+            }),
+            makeSineFixture({
+              frequency: 520,
+              durationSec: 1,
+              codec: "libmp3lame",
+              coverPath: redCover,
+              metadata: ["title=That's What I Like", "artist=Bruno Mars", "album=24K Magic"],
+              outputPath: siblingTrackPath,
+            }),
+            makeSineFixture({
+              frequency: 600,
+              durationSec: 1,
+              codec: "libmp3lame",
+              coverPath: blueCover,
+              metadata: ["title=Loose A", "artist=Bruno Mars", "album=Singles"],
+              outputPath: singleWithCoverPath,
+            }),
+            makeSineFixture({
+              frequency: 660,
+              durationSec: 1,
+              codec: "libmp3lame",
+              metadata: ["title=Loose B", "artist=Bruno Mars", "album=Singles"],
+              outputPath: singleNoCoverPath,
+            }),
           ]),
         );
 
@@ -884,34 +815,14 @@ describe("@grace/server/scanner", () => {
           // Replacing the sibling's cover propagates the new hash to the inheriting track.
           const beforeUpdateCursor = second.syncCursor;
           yield* Effect.promise(() =>
-            runFfmpeg([
-              "-y",
-              "-f",
-              "lavfi",
-              "-i",
-              "sine=frequency=520:duration=1",
-              "-i",
-              greenCover,
-              "-map",
-              "0:a",
-              "-map",
-              "1:v",
-              "-c:a",
-              "libmp3lame",
-              "-c:v",
-              "mjpeg",
-              "-id3v2_version",
-              "3",
-              "-disposition:v",
-              "attached_pic",
-              "-metadata",
-              "title=That's What I Like",
-              "-metadata",
-              "artist=Bruno Mars",
-              "-metadata",
-              "album=24K Magic",
-              siblingTrackPath,
-            ]),
+            makeSineFixture({
+              frequency: 520,
+              durationSec: 1,
+              codec: "libmp3lame",
+              coverPath: greenCover,
+              metadata: ["title=That's What I Like", "artist=Bruno Mars", "album=24K Magic"],
+              outputPath: siblingTrackPath,
+            }),
           );
           const nextTimeSec = (NodeFS.statSync(siblingTrackPath).mtimeMs + 5_000) / 1000;
           NodeFS.utimesSync(siblingTrackPath, nextTimeSec, nextTimeSec);
@@ -938,7 +849,7 @@ describe("@grace/server/scanner", () => {
       }).pipe(Effect.provide(BunServices.layer)),
   );
 
-  it("filters and debounces music directory watcher events", async () => {
+  it("filters and debounces music directory watcher events", () => {
     expect(LibraryWatcher.shouldTriggerLibraryScan("Ellie/Still Falling.mp3")).toBe(true);
     expect(LibraryWatcher.shouldTriggerLibraryScan("Artist/Album/track.ttml")).toBe(true);
     expect(LibraryWatcher.shouldTriggerLibraryScan("Artist/Album/cover.jpg")).toBe(true);
@@ -948,32 +859,77 @@ describe("@grace/server/scanner", () => {
     expect(LibraryWatcher.shouldTriggerLibraryScan(".DS_Store")).toBe(false);
     expect(LibraryWatcher.shouldTriggerLibraryScan("notes.pdf")).toBe(false);
 
-    const tempDir = NodeFS.mkdtempSync("/tmp/grace-watch-");
-    let triggers = 0;
-    let handle: LibraryWatcher.LibraryWatcherHandle | undefined;
-    const triggered = new Promise<void>((resolve) => {
-      handle = LibraryWatcher.startMusicDirWatcher({
-        dir: tempDir,
-        debounceMs: 60,
-        onTrigger: () => {
-          triggers += 1;
-          resolve();
-        },
-      });
-      expect(handle).toBeDefined();
-      const subDir = `${tempDir}/Artist`;
-      NodeFS.mkdirSync(subDir);
-      NodeFS.writeFileSync(`${subDir}/01.mp3`, "a");
-      NodeFS.writeFileSync(`${subDir}/02.mp3`, "b");
-      NodeFS.writeFileSync(`${subDir}/03.lrc`, "[00:00.00]hi");
-    });
-    try {
-      await triggered;
-      expect(triggers).toBe(1);
-    } finally {
-      handle?.close();
-      NodeFS.rmSync(tempDir, { recursive: true, force: true });
+    interface ScheduledTimer {
+      readonly delayMs: number;
+      readonly callback: () => void;
+      cancelled: boolean;
     }
+    let listener: ((eventType: string, filename: string | Buffer | null) => void) | undefined;
+    const timers: Array<ScheduledTimer> = [];
+    let triggers = 0;
+    let closes = 0;
+    const handle = LibraryWatcher.startMusicDirWatcher({
+      dir: "/music",
+      debounceMs: 10,
+      onTrigger: () => {
+        triggers += 1;
+      },
+      deps: {
+        watch: (_dir, _options, watchListener) => {
+          listener = watchListener;
+          return {
+            on: () => undefined,
+            close: () => {
+              closes += 1;
+            },
+          };
+        },
+        schedule: (callback, delayMs) => {
+          const timer: ScheduledTimer = { callback, delayMs, cancelled: false };
+          timers.push(timer);
+          return () => {
+            timer.cancelled = true;
+          };
+        },
+      },
+    });
+    expect(handle).toBeDefined();
+    const notify = listener;
+    expect(notify).toBeDefined();
+    if (notify === undefined) return;
+    notify("rename", "Artist/01.mp3");
+    notify("rename", "Artist/02.mp3");
+    notify("rename", "notes.pdf");
+    notify("rename", "Artist/03.lrc");
+    expect(timers.map((timer) => timer.delayMs)).toEqual([50, 50, 50]);
+    expect(timers.map((timer) => timer.cancelled)).toEqual([true, true, false]);
+    for (const timer of timers) {
+      if (!timer.cancelled) timer.callback();
+    }
+    expect(triggers).toBe(1);
+    notify("rename", "Artist/04.mp3");
+    const pending = timers[3];
+    expect(pending?.delayMs).toBe(50);
+    handle?.close();
+    expect(pending?.cancelled).toBe(true);
+    expect(closes).toBe(1);
+
+    let watchError: unknown;
+    const failed = LibraryWatcher.startMusicDirWatcher({
+      dir: "/music",
+      debounceMs: 10,
+      onTrigger: () => undefined,
+      onError: (error) => {
+        watchError = error;
+      },
+      deps: {
+        watch: () => {
+          throw new Error("watch failed");
+        },
+      },
+    });
+    expect(failed).toBeUndefined();
+    expect(String(watchError)).toContain("watch failed");
   });
 
   it.effect(
@@ -999,62 +955,39 @@ describe("@grace/server/scanner", () => {
 
         yield* Effect.promise(() =>
           Promise.all([
-            runFfmpeg([
-              "-v",
-              "error",
-              "-y",
-              "-f",
-              "lavfi",
-              "-i",
-              "sine=frequency=440:duration=1",
-              "-c:a",
-              "libmp3lame",
-              "-metadata",
-              "title=Save Your Tears (Remix)",
-              "-metadata",
-              "artist=The Weeknd;Ariana Grande",
-              "-metadata",
-              "album=After Hours",
-              collabPath,
-            ]),
-            runFfmpeg([
-              "-v",
-              "error",
-              "-y",
-              "-f",
-              "lavfi",
-              "-i",
-              "sine=frequency=520:duration=1",
-              "-c:a",
-              "flac",
-              "-metadata",
-              "title=EARFQUAKE",
-              "-metadata",
-              "artist=Tyler, The Creator",
-              "-metadata",
-              "album=IGOR",
-              commaPath,
-            ]),
-            runFfmpeg([
-              "-v",
-              "error",
-              "-y",
-              "-f",
-              "lavfi",
-              "-i",
-              "sine=frequency=600:duration=1",
-              "-c:a",
-              "flac",
-              "-metadata",
-              "title=Best Lover",
-              "-metadata",
-              "artist=88rising & BIBI",
-              "-metadata",
-              "artists=88rising;BIBI",
-              "-metadata",
-              "album=Head In The Clouds",
-              mbPath,
-            ]),
+            makeSineFixture({
+              frequency: 440,
+              durationSec: 1,
+              codec: "libmp3lame",
+              quiet: true,
+              metadata: [
+                "title=Save Your Tears (Remix)",
+                "artist=The Weeknd;Ariana Grande",
+                "album=After Hours",
+              ],
+              outputPath: collabPath,
+            }),
+            makeSineFixture({
+              frequency: 520,
+              durationSec: 1,
+              codec: "flac",
+              quiet: true,
+              metadata: ["title=EARFQUAKE", "artist=Tyler, The Creator", "album=IGOR"],
+              outputPath: commaPath,
+            }),
+            makeSineFixture({
+              frequency: 600,
+              durationSec: 1,
+              codec: "flac",
+              quiet: true,
+              metadata: [
+                "title=Best Lover",
+                "artist=88rising & BIBI",
+                "artists=88rising;BIBI",
+                "album=Head In The Clouds",
+              ],
+              outputPath: mbPath,
+            }),
           ]),
         );
 

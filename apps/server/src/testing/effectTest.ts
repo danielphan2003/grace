@@ -43,39 +43,13 @@ const registerLiveTest = <A, E>(
   timeout?: number,
 ) => register(name, () => runEffectTest(Effect.scoped(fn())), timeout);
 
-interface EffectRunner<R> {
-  <A, E>(name: string, fn: EffectTestFn<A, E, R>, timeout?: number): void;
-  readonly only: <A, E>(name: string, fn: EffectTestFn<A, E, R>, timeout?: number) => void;
-  readonly skip: <A, E>(name: string, fn: EffectTestFn<A, E, R>, timeout?: number) => void;
-}
+type EffectRunner<R> = <A, E>(name: string, fn: EffectTestFn<A, E, R>, timeout?: number) => void;
 
-const effectRunner: EffectRunner<TestServices | Scope.Scope> = Object.assign(
-  <A, E>(name: string, fn: EffectTestFn<A, E, TestServices | Scope.Scope>, timeout?: number) =>
-    registerEffectTest(test, name, fn, timeout),
-  {
-    only: <A, E>(
-      name: string,
-      fn: EffectTestFn<A, E, TestServices | Scope.Scope>,
-      timeout?: number,
-    ) => registerEffectTest(test.only as typeof test, name, fn, timeout),
-    skip: <A, E>(
-      name: string,
-      fn: EffectTestFn<A, E, TestServices | Scope.Scope>,
-      timeout?: number,
-    ) => registerEffectTest(test.skip as typeof test, name, fn, timeout),
-  },
-);
+const effectRunner: EffectRunner<TestServices | Scope.Scope> = (name, fn, timeout) =>
+  registerEffectTest(test, name, fn, timeout);
 
-const liveRunner: EffectRunner<Scope.Scope> = Object.assign(
-  <A, E>(name: string, fn: EffectTestFn<A, E, Scope.Scope>, timeout?: number) =>
-    registerLiveTest(test, name, fn, timeout),
-  {
-    only: <A, E>(name: string, fn: EffectTestFn<A, E, Scope.Scope>, timeout?: number) =>
-      registerLiveTest(test.only as typeof test, name, fn, timeout),
-    skip: <A, E>(name: string, fn: EffectTestFn<A, E, Scope.Scope>, timeout?: number) =>
-      registerLiveTest(test.skip as typeof test, name, fn, timeout),
-  },
-);
+const liveRunner: EffectRunner<Scope.Scope> = (name, fn, timeout) =>
+  registerLiveTest(test, name, fn, timeout);
 
 export const it = Object.assign(test, {
   effect: effectRunner,

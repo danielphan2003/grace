@@ -6,9 +6,6 @@ export default Effect.gen(function* () {
 
   // Replace contentful tracks_fts (where DELETE ... WHERE track_id = ? did a full virtual-table scan)
   // with an external-content FTS5 table keyed to tracks.rowid and kept in sync via triggers.
-  yield* sql`DROP TRIGGER IF EXISTS tracks_fts_ai`;
-  yield* sql`DROP TRIGGER IF EXISTS tracks_fts_ad`;
-  yield* sql`DROP TRIGGER IF EXISTS tracks_fts_au`;
   yield* sql`DROP TABLE IF EXISTS tracks_fts`;
 
   yield* sql`
@@ -79,7 +76,6 @@ export default Effect.gen(function* () {
     )
   `;
 
-  yield* sql`DELETE FROM album_summary`;
   yield* sql`
     INSERT INTO album_summary (artist, album, track_count, duration_ms, cover_hash)
     SELECT artist, album, COUNT(*), COALESCE(SUM(duration_ms), 0), MIN(cover_hash)
@@ -87,7 +83,6 @@ export default Effect.gen(function* () {
     GROUP BY artist, album
   `;
 
-  yield* sql`DELETE FROM artist_summary`;
   yield* sql`
     INSERT INTO artist_summary (artist, album_count, track_count, cover_hash)
     SELECT artist, COUNT(*), COALESCE(SUM(track_count), 0), MIN(cover_hash)

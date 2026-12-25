@@ -1,13 +1,15 @@
-// @effect-diagnostics nodeBuiltinImport:off -- spawns loopback mock HTTP servers to verify LyricsEnricher end-to-end.
-import * as NodeHttp from "node:http";
-
 import { Track, TrackId } from "@grace/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import * as LibraryStore from "../library/LibraryStore.ts";
 import { hasWordTiming } from "../scanner/LyricsParser.ts";
-import { makeTestServicesLayer } from "../testing/app.testkit.ts";
+import {
+  closeLoopbackServer,
+  makeTestServicesLayer,
+  serverUrl,
+  startLoopbackServer,
+} from "../testing/app.testkit.ts";
 import { describe, expect, it } from "../testing/effectTest.ts";
 import * as LyricsEnricher from "./LyricsEnricher.ts";
 
@@ -22,21 +24,6 @@ const SAMPLE_TTML = `<?xml version="1.0" encoding="utf-8"?>
     </div>
   </body>
 </tt>`;
-
-const startLoopbackServer = (handler: NodeHttp.RequestListener): Promise<NodeHttp.Server> =>
-  new Promise((resolve, reject) => {
-    const server = NodeHttp.createServer(handler);
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve(server));
-  });
-
-const serverUrl = (server: NodeHttp.Server): string => {
-  const addr = server.address();
-  if (addr === null || typeof addr === "string") {
-    throw new Error("Expected TCP server address");
-  }
-  return `http://127.0.0.1:${addr.port}`;
-};
 
 describe("@grace/server/acquisition/LyricsEnricher", () => {
   it.live(
@@ -70,7 +57,7 @@ describe("@grace/server/acquisition/LyricsEnricher", () => {
               res.end();
             }),
           ),
-          (server) => Effect.promise(() => new Promise<void>((r) => server.close(() => r()))),
+          (server) => Effect.promise(() => closeLoopbackServer(server)),
         );
 
         const importerServer = yield* Effect.acquireRelease(
@@ -95,7 +82,7 @@ describe("@grace/server/acquisition/LyricsEnricher", () => {
               res.end();
             }),
           ),
-          (server) => Effect.promise(() => new Promise<void>((r) => server.close(() => r()))),
+          (server) => Effect.promise(() => closeLoopbackServer(server)),
         );
 
         const layer = makeTestServicesLayer({
@@ -135,18 +122,12 @@ describe("@grace/server/acquisition/LyricsEnricher", () => {
           expect(receivedSidecars[0]?.extension).toBe(".ttml");
           expect(receivedSidecars[0]?.content).toContain("Hello ");
 
-          const updated = yield* store.getTrackFile(trackId);
-          expect(Option.isSome(updated)).toBe(true);
-          if (Option.isSome(updated)) {
-            expect(updated.value.track.hasLyrics).toBe(true);
-          }
+          const updated = Option.getOrThrow(yield* store.getTrackFile(trackId));
+          expect(updated.track.hasLyrics).toBe(true);
 
-          const cached = yield* store.getLyrics(trackId);
-          expect(Option.isSome(cached)).toBe(true);
-          if (Option.isSome(cached)) {
-            expect(cached.value.format).toBe("ttml");
-            expect(hasWordTiming(cached.value)).toBe(true);
-          }
+          const cached = Option.getOrThrow(yield* store.getLyrics(trackId));
+          expect(cached.format).toBe("ttml");
+          expect(hasWordTiming(cached)).toBe(true);
 
           // Subsequent missing-lyrics scan skips the already enriched track.
           const secondSummary = yield* enricher.enrichMissingBatch(5);

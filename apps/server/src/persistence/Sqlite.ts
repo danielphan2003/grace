@@ -93,6 +93,21 @@ const damagedDatabaseError = (dbPath: string, cause: SqlError.SqlError) =>
     }),
   });
 
+const mapDamagedDatabaseError = (dbPath: string) =>
+  Effect.catchTags({
+    SqlError: (error: SqlError.SqlError) =>
+      Effect.fail(isDamagedDatabase(error) ? damagedDatabaseError(dbPath, error) : error),
+  });
+
+const applyConnectionPragmas = Effect.fn("Sqlite.applyConnectionPragmas")(function* (
+  sql: SqlClient.SqlClient,
+) {
+  yield* sql`PRAGMA busy_timeout = 5000;`;
+  yield* sql`PRAGMA temp_store = MEMORY;`;
+  yield* sql`PRAGMA cache_size = -16000;`;
+  yield* sql`PRAGMA mmap_size = 67108864;`;
+});
+
 const JournalModeRow = Schema.Struct({ journal_mode: Schema.String });
 const decodeJournalModeRows = Schema.decodeUnknownEffect(Schema.Array(JournalModeRow));
 
@@ -111,11 +126,8 @@ const decodeFreelistCountRows = Schema.decodeUnknownEffect(Schema.Array(Freelist
 const PageSizeRow = Schema.Struct({ page_size: Schema.Number });
 const decodePageSizeRows = Schema.decodeUnknownEffect(Schema.Array(PageSizeRow));
 
-const FtsCountRow = Schema.Struct({ cnt: Schema.Number });
-const decodeFtsCountRows = Schema.decodeUnknownEffect(Schema.Array(FtsCountRow));
-
 const setupConnection = Effect.fn("Sqlite.setup")(function* (sql: SqlClient.SqlClient) {
-  yield* sql`PRAGMA busy_timeout = 5000;`;
+  yield* applyConnectionPragmas(sql);
   yield* sql`PRAGMA foreign_keys = ON;`;
   // Incremental auto_vacuum must be configured before the first table is created.
   const tables = yield* sql<{ readonly count: number }>`
@@ -128,9 +140,6 @@ const setupConnection = Effect.fn("Sqlite.setup")(function* (sql: SqlClient.SqlC
   // FULL fsyncs every write; NORMAL fsyncs only at WAL checkpoints while staying crash-safe.
   yield* sql`PRAGMA synchronous = NORMAL;`;
   yield* sql`PRAGMA checkpoint_fullfsync = ON;`;
-  yield* sql`PRAGMA temp_store = MEMORY;`;
-  yield* sql`PRAGMA cache_size = -16000;`;
-  yield* sql`PRAGMA mmap_size = 67108864;`;
   yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
 
   yield* Migrations.runMigrations().pipe(Effect.provideService(SqlClient.SqlClient, sql));
@@ -168,9 +177,7 @@ const makeDatabaseService = (writer: SqlClient.SqlClient, reader: SqlClient.SqlC
     const pageSizeRows = yield* reader
       .unsafe("PRAGMA page_size")
       .pipe(Effect.flatMap(decodePageSizeRows), statusError("pragma.page_size"));
-    const ftsRows = yield* reader
-      .unsafe("SELECT count(*) AS cnt FROM tracks_fts")
-      .pipe(Effect.flatMap(decodeFtsCountRows), statusError("status.fts5"));
+    yield* reader.unsafe("SELECT count(*) AS cnt FROM tracks_fts").pipe(statusError("status.fts5"));
 
     const pageSize = pageSizeRows[0]?.page_size ?? 0;
     const pageCount = pageCountRows[0]?.page_count ?? 0;
@@ -178,7 +185,7 @@ const makeDatabaseService = (writer: SqlClient.SqlClient, reader: SqlClient.SqlC
 
     return {
       sqliteWal: (modeRows[0]?.journal_mode.toLowerCase() ?? "") === "wal",
-      fts5Enabled: ftsRows[0] !== undefined,
+      fts5Enabled: true,
       incrementalVacuumEnabled: autoVacuumRows[0]?.auto_vacuum === 2,
       journalSizeLimitBytes: limitRows[0]?.journal_size_limit ?? 0,
       databaseBytes: pageCount * pageSize,
@@ -224,23 +231,9 @@ export const makeLayer = (
           disableWAL: true,
           spanAttributes: { ...spanAttributes, "db.connection": "writer" },
         })
-        .pipe(
-          Effect.catchTags({
-            SqlError: (error) =>
-              Effect.fail(
-                isDamagedDatabase(error) ? damagedDatabaseError(options.filename, error) : error,
-              ),
-          }),
-        );
+        .pipe(mapDamagedDatabaseError(options.filename));
 
-      yield* setupConnection(writer).pipe(
-        Effect.catchTags({
-          SqlError: (error) =>
-            Effect.fail(
-              isDamagedDatabase(error) ? damagedDatabaseError(options.filename, error) : error,
-            ),
-        }),
-      );
+      yield* setupConnection(writer).pipe(mapDamagedDatabaseError(options.filename));
 
       // File databases get a separate read-only connection so WAL readers never queue behind writes.
       const reader = isFile
@@ -253,10 +246,7 @@ export const makeLayer = (
         : writer;
 
       if (isFile) {
-        yield* reader`PRAGMA busy_timeout = 5000;`;
-        yield* reader`PRAGMA temp_store = MEMORY;`;
-        yield* reader`PRAGMA cache_size = -16000;`;
-        yield* reader`PRAGMA mmap_size = 67108864;`;
+        yield* applyConnectionPragmas(reader);
       }
 
       const database = makeDatabaseService(writer, reader);

@@ -18,6 +18,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
+export const DEFAULT_VERSION = "0.3.0";
+
 export const resolveBundledWebDistDir = (execPath = process.execPath): Option.Option<string> => {
   const execDir = NodePath.dirname(NodePath.resolve(execPath));
   const candidates = [
@@ -74,7 +76,7 @@ const make = Effect.gen(function* () {
   const musicDir = yield* Config.String("GRACE_MUSIC_DIR").pipe(Config.withDefault("./music"));
   const configuredWebDistDir = yield* Config.String("GRACE_WEB_DIST_DIR").pipe(Config.option);
   const webDistDir = Option.orElse(configuredWebDistDir, () => resolveBundledWebDistDir());
-  const version = yield* Config.String("GRACE_VERSION").pipe(Config.withDefault("0.3.0"));
+  const version = yield* Config.String("GRACE_VERSION").pipe(Config.withDefault(DEFAULT_VERSION));
   const trustProxyAuth = yield* Config.Boolean("GRACE_TRUST_PROXY_AUTH").pipe(
     Config.withDefault(false),
   );
@@ -125,30 +127,21 @@ const make = Effect.gen(function* () {
   const acrAccessSecret = yield* Config.Redacted("GRACE_ACRCLOUD_ACCESS_SECRET").pipe(
     Config.option,
   );
-  const acrCloud =
+  const acrcloud =
     Option.isSome(acrHost) && Option.isSome(acrAccessKey) && Option.isSome(acrAccessSecret)
-      ? new AcrCloudProvider(
-          acrHost.value,
-          Redacted.value(acrAccessKey.value),
-          Redacted.value(acrAccessSecret.value),
-        )
-      : new AcrCloudProvider();
-  const remoteCredentials =
-    (Option.isSome(acrHost) && Option.isSome(acrAccessKey) && Option.isSome(acrAccessSecret)) ||
-    Option.isSome(audd) ||
-    Option.isSome(acoustId)
       ? {
-          ...(Option.isSome(acrHost) &&
-          Option.isSome(acrAccessKey) &&
-          Option.isSome(acrAccessSecret)
-            ? {
-                acrcloud: {
-                  host: acrHost.value,
-                  accessKey: Redacted.value(acrAccessKey.value),
-                  accessSecret: Redacted.value(acrAccessSecret.value),
-                },
-              }
-            : {}),
+          host: acrHost.value,
+          accessKey: Redacted.value(acrAccessKey.value),
+          accessSecret: Redacted.value(acrAccessSecret.value),
+        }
+      : undefined;
+  const acrCloud = acrcloud
+    ? new AcrCloudProvider(acrcloud.host, acrcloud.accessKey, acrcloud.accessSecret)
+    : new AcrCloudProvider();
+  const remoteCredentials =
+    acrcloud !== undefined || Option.isSome(audd) || Option.isSome(acoustId)
+      ? {
+          ...(acrcloud !== undefined ? { acrcloud } : {}),
           ...(Option.isSome(audd) ? { audd: { token: Redacted.value(audd.value) } } : {}),
           ...(Option.isSome(acoustId)
             ? { acoustid: { token: Redacted.value(acoustId.value) } }

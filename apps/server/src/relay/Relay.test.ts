@@ -41,6 +41,7 @@ import * as ServerConfig from "../config/ServerConfig.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as Main from "../Main.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as FlacParser from "../scanner/FlacParser.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import { FIXTURES_TRACKS_DIR, testHttpLayer } from "../testing/app.testkit.ts";
 import { describe, expect, it } from "../testing/effectTest.ts";
@@ -48,19 +49,17 @@ import * as RelayNodeClient from "./RelayNodeClient.ts";
 
 function padFlacFixtureOver64Kb(srcPath: string, destPath: string, paddingBytes: number): void {
   const original = NodeFS.readFileSync(srcPath);
-  if (original.subarray(0, 4).toString("ascii") !== "fLaC") {
+  if (!FlacParser.isFlacMagic(original)) {
     throw new Error(`Expected FLAC header in ${srcPath}`);
   }
   let offset = 4;
   let lastBlockHeaderOffset = -1;
   while (offset + 4 <= original.byteLength) {
-    const header = original[offset]!;
-    const isLast = (header & 0x80) !== 0;
-    const blockLen =
-      (original[offset + 1]! << 16) | (original[offset + 2]! << 8) | original[offset + 3]!;
+    const header = FlacParser.readFlacBlockHeader(original, offset);
+    if (header === undefined) break;
     lastBlockHeaderOffset = offset;
-    offset += 4 + blockLen;
-    if (isLast) break;
+    offset += 4 + header.blockLength;
+    if (header.isLast) break;
   }
   if (lastBlockHeaderOffset < 0) {
     throw new Error("Could not find FLAC metadata blocks");
@@ -98,6 +97,28 @@ const toGraceFetch =
       arrayBuffer: () => res.arrayBuffer(),
     };
   };
+
+const makeRelayTestConfig = (
+  overrides: Partial<ServerConfig.ServerConfig["Service"]>,
+): ServerConfig.ServerConfig["Service"] => ({
+  host: "127.0.0.1",
+  port: 0,
+  unixSocket: Option.none(),
+  dbPath: ":memory:",
+  musicDir: FIXTURES_TRACKS_DIR,
+  webDistDir: Option.none(),
+  version: "0.1.0-test",
+  trustProxyAuth: false,
+  adminGroups: ["admins"],
+  devUser: Option.none(),
+  scanOnStart: false,
+  scanIntervalSec: 0,
+  audioMuseUrl: Option.none(),
+  audioMuseApiToken: Option.none(),
+  subsonicServiceUser: Option.none(),
+  subsonicServicePassword: Option.none(),
+  ...overrides,
+});
 
 describe("Grace E2EE Relay and Node", () => {
   it.effect("returns 404 for all /api/relay/* endpoints when relayEnabled is false", () =>
@@ -267,7 +288,7 @@ describe("Grace E2EE Relay and Node", () => {
             path.join(nodeMusicDir, "02-tau-ceti-dawn.flac"),
           );
 
-          // 1. Start the built-in Grace relay server on an ephemeral port.
+          // Start the built-in Grace relay server on an ephemeral port.
           const relayLayer = HttpRouter.serve(Main.router, { disableLogger: true }).pipe(
             Layer.provideMerge(BunHttpServer.layer({ hostname: "127.0.0.1", port: 0 })),
             Layer.provideMerge(
@@ -278,25 +299,7 @@ describe("Grace E2EE Relay and Node", () => {
             ),
             Layer.provideMerge(Reactivity.layer),
             Layer.provideMerge(
-              Layer.succeed(ServerConfig.ServerConfig, {
-                host: "127.0.0.1",
-                port: 0,
-                unixSocket: Option.none(),
-                dbPath: ":memory:",
-                musicDir: FIXTURES_TRACKS_DIR,
-                webDistDir: Option.none(),
-                version: "0.1.0-test",
-                trustProxyAuth: false,
-                adminGroups: ["admins"],
-                devUser: Option.none(),
-                scanOnStart: false,
-                scanIntervalSec: 0,
-                audioMuseUrl: Option.none(),
-                audioMuseApiToken: Option.none(),
-                subsonicServiceUser: Option.none(),
-                subsonicServicePassword: Option.none(),
-                relayEnabled: true,
-              }),
+              Layer.succeed(ServerConfig.ServerConfig, makeRelayTestConfig({ relayEnabled: true })),
             ),
             Layer.provideMerge(BunServices.layer),
           );
@@ -312,37 +315,27 @@ describe("Grace E2EE Relay and Node", () => {
           const relayUrl = `http://127.0.0.1:${relayAddr.port}`;
           const identity = RelayNodeClient.loadOrCreateRelayIdentity(relayDataDir, "desk-node");
 
-          // 2. Build an in-process Grace desktop node router sharing memoized services with the web handler.
+          // Build an in-process Grace desktop node router sharing memoized services with the web handler.
           const nodeInfraLayer = Sqlite.makeLayer(
             { open: (options) => SqliteClient.make(options) },
             { filename: ":memory:", backgroundMaintenance: false },
           ).pipe(
             Layer.provideMerge(Reactivity.layer),
             Layer.provideMerge(
-              Layer.succeed(ServerConfig.ServerConfig, {
-                host: "127.0.0.1",
-                port: 3881,
-                unixSocket: Option.none(),
-                dbPath: path.join(relayDataDir, "grace.sqlite"),
-                musicDir: nodeMusicDir,
-                webDistDir: Option.none(),
-                version: "0.1.0-test",
-                trustProxyAuth: false,
-                adminGroups: ["admins"],
-                devUser: Option.none(),
-                scanOnStart: false,
-                scanIntervalSec: 0,
-                audioMuseUrl: Option.none(),
-                audioMuseApiToken: Option.none(),
-                subsonicServiceUser: Option.none(),
-                subsonicServicePassword: Option.none(),
-                environmentName: "Desk Node",
-                environmentKind: "desktop",
-                relayEnabled: false,
-                relayUrl: Option.some(relayUrl),
-                relayDataDir: Option.some(relayDataDir),
-                relayNodeId: Option.some(identity.nodeId),
-              }),
+              Layer.succeed(
+                ServerConfig.ServerConfig,
+                makeRelayTestConfig({
+                  port: 3881,
+                  dbPath: path.join(relayDataDir, "grace.sqlite"),
+                  musicDir: nodeMusicDir,
+                  environmentName: "Desk Node",
+                  environmentKind: "desktop",
+                  relayEnabled: false,
+                  relayUrl: Option.some(relayUrl),
+                  relayDataDir: Option.some(relayDataDir),
+                  relayNodeId: Option.some(identity.nodeId),
+                }),
+              ),
             ),
             Layer.provideMerge(BunServices.layer),
           );
@@ -397,7 +390,7 @@ describe("Grace E2EE Relay and Node", () => {
           yield* Deferred.await(connectedDeferred).pipe(Effect.timeout("5 seconds"));
           expect(nodeHandle.isConnected()).toBe(true);
 
-          // 3. Verify /api/relay/status/:nodeId, CORS headers, and proof enforcement.
+          // Verify /api/relay/status/:nodeId, CORS headers, and proof enforcement.
           const statusRes = yield* Effect.promise(() =>
             fetch(`${relayUrl}/api/relay/status/${encodeURIComponent(identity.nodeId)}`, {
               headers: { [RELAY_HEADER_CLIENT_AUTH]: identity.keys.clientAuthProof },
@@ -446,7 +439,7 @@ describe("Grace E2EE Relay and Node", () => {
           expect(hijackRejected).toBe(true);
           expect(nodeHandle.isConnected()).toBe(true);
 
-          // 4. Exercise createRelayGraceFetch and inspect wire payloads for zero plaintext leakage.
+          // Exercise createRelayGraceFetch and inspect wire payloads for zero plaintext leakage.
           const seenTunnelBodies: Array<Uint8Array> = [];
           const relayConfig = {
             relayUrl,
@@ -552,7 +545,7 @@ describe("Grace E2EE Relay and Node", () => {
           expect(combinedWire).not.toContain(exchanged.token);
           expect(combinedWire).not.toContain(pairIssued.code);
 
-          // 5. Client with wrong e2eeKey cannot decrypt frames (and gets 403 from relay).
+          // Client with wrong e2eeKey cannot decrypt frames (and gets 403 from relay).
           const wrongKeyFetch = createRelayGraceFetch(
             {
               relayUrl,
@@ -588,7 +581,7 @@ describe("Grace E2EE Relay and Node", () => {
           );
           expect(tamperErr).toBeInstanceOf(Error);
 
-          // 6. LiveSync WebSocket over /api/relay/client/:nodeId exchanges encrypted Hello + Ping/Pong.
+          // LiveSync WebSocket over /api/relay/client/:nodeId exchanges encrypted Hello + Ping/Pong.
           const ticketRes = yield* Effect.promise(() =>
             relayGraceFetch("/api/auth/ws-ticket", {
               method: "POST",

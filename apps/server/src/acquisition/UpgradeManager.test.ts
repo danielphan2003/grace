@@ -5,7 +5,10 @@ import {
   extractTransfersList,
   flattenSoulseekPollPayload,
   rankSoulseekCandidates,
+  type UpgradeJob,
   UpgradeManager,
+  type UpgradeManagerTiming,
+  type UpgradeRequest,
 } from "./UpgradeManager.js";
 
 const startStubServer = (
@@ -22,6 +25,64 @@ const startStubServer = (
       server.stop(true);
     },
   };
+};
+
+const makeImportedTrack = (
+  id: string,
+  title: string,
+  artist: string,
+  album: string,
+  durationMs: number,
+  bitrateKbps: number,
+  sizeBytes: number,
+): Track => ({
+  id: id as TrackId,
+  title,
+  artist,
+  album,
+  durationMs,
+  codec: "flac",
+  bitrateKbps,
+  sizeBytes,
+  hasLyrics: false,
+  updatedAtMs: 1_700_000_000_000,
+});
+
+const runUpgradeJob = async (options: {
+  readonly acq: { readonly url: string; readonly close: () => void };
+  readonly importer: { readonly url: string; readonly close: () => void };
+  readonly onImported: () => Promise<Track | null>;
+  readonly timing: Omit<UpgradeManagerTiming, "onJobUpdated">;
+  readonly request: UpgradeRequest;
+  readonly onJobUpdated?: (job: UpgradeJob) => void;
+}): Promise<UpgradeManager> => {
+  let resolveDone!: () => void;
+  const done = new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
+  try {
+    const manager = new UpgradeManager(
+      options.acq.url,
+      options.importer.url,
+      options.onImported,
+      async () => null,
+      {
+        ...options.timing,
+        onJobUpdated: (job) => {
+          options.onJobUpdated?.(job);
+          if (job.status === "ready" || job.status === "failed" || job.status === "no_match") {
+            resolveDone();
+          }
+        },
+      },
+    );
+    manager.start(options.request);
+    await done;
+    return manager;
+  } finally {
+    options.acq.close();
+    options.importer.close();
+  }
 };
 
 describe("@grace/server/acquisition/UpgradeManager", () => {
@@ -242,66 +303,47 @@ describe("@grace/server/acquisition/UpgradeManager", () => {
       return Response.json({}, { status: 404 });
     });
 
-    const importedTrack: Track = {
-      id: "trk_imported" as TrackId,
-      title: "the cure",
-      artist: "Olivia Rodrigo",
-      album: "Album",
-      durationMs: 240_000,
-      codec: "flac",
-      bitrateKbps: 940,
-      sizeBytes: 30_000_000,
-      hasLyrics: false,
-      updatedAtMs: 1_700_000_000_000,
-    };
+    const importedTrack = makeImportedTrack(
+      "trk_imported",
+      "the cure",
+      "Olivia Rodrigo",
+      "Album",
+      240_000,
+      940,
+      30_000_000,
+    );
 
-    try {
-      let sawHalfProgress = false;
-      let resolveDone!: () => void;
-      const done = new Promise<void>((resolve) => {
-        resolveDone = resolve;
-      });
-      const manager = new UpgradeManager(
-        acq.url,
-        importer.url,
-        async () => importedTrack,
-        async () => null,
-        {
-          searchPollMs: 1,
-          transferPollMs: 1,
-          stallZeroBytesTimeoutMs: 100,
-          stallActiveTimeoutMs: 200,
-          maxTransferDurationMs: 2_000,
-          onJobUpdated: (job) => {
-            if (job.status === "downloading" && job.progress === 0.5) {
-              sawHalfProgress = true;
-            }
-            if (job.status === "ready" || job.status === "failed" || job.status === "no_match") {
-              resolveDone();
-            }
-          },
-        },
-      );
-
-      manager.start({
+    let sawHalfProgress = false;
+    const manager = await runUpgradeJob({
+      acq,
+      importer,
+      onImported: async () => importedTrack,
+      timing: {
+        searchPollMs: 1,
+        transferPollMs: 1,
+        stallZeroBytesTimeoutMs: 100,
+        stallActiveTimeoutMs: 200,
+        maxTransferDurationMs: 2_000,
+      },
+      request: {
         trackId: "od_cure",
         artist: "Olivia Rodrigo",
         title: "the cure",
         album: "Album",
         durationMs: 240_000,
-      });
+      },
+      onJobUpdated: (job) => {
+        if (job.status === "downloading" && job.progress === 0.5) {
+          sawHalfProgress = true;
+        }
+      },
+    });
 
-      await done;
-
-      const finalJob = manager.get("od_cure");
-      expect(sawHalfProgress).toBe(true);
-      expect(finalJob?.status).toBe("ready");
-      expect(finalJob?.upgradedTrack?.id).toBe(importedTrack.id);
-      expect(finalJob?.progress).toBe(1);
-    } finally {
-      acq.close();
-      importer.close();
-    }
+    const finalJob = manager.get("od_cure");
+    expect(sawHalfProgress).toBe(true);
+    expect(finalJob?.status).toBe("ready");
+    expect(finalJob?.upgradedTrack?.id).toBe(importedTrack.id);
+    expect(finalJob?.progress).toBe(1);
   });
 
   it("ignores unrelated peers and historical transfer IDs when looking for a replacement transfer", async () => {
@@ -370,48 +412,34 @@ describe("@grace/server/acquisition/UpgradeManager", () => {
       return Response.json({ error: "not found" }, { status: 404 });
     });
 
-    const importer = startStubServer(() =>
-      Response.json({ error: "should not import" }, { status: 500 }),
-    );
+    let importerCalls = 0;
+    const importer = startStubServer(() => {
+      importerCalls += 1;
+      return Response.json({ error: "should not import" }, { status: 500 });
+    });
 
-    try {
-      let resolveDone!: () => void;
-      const done = new Promise<void>((resolve) => {
-        resolveDone = resolve;
-      });
-      const manager = new UpgradeManager(
-        acq.url,
-        importer.url,
-        async () => null,
-        async () => null,
-        {
-          searchPollMs: 1,
-          transferPollMs: 1,
-          stallZeroBytesTimeoutMs: 50,
-          stallActiveTimeoutMs: 100,
-          maxTransferDurationMs: 1_000,
-          onJobUpdated: (job) => {
-            if (job.status === "ready" || job.status === "failed" || job.status === "no_match") {
-              resolveDone();
-            }
-          },
-        },
-      );
-
-      manager.start({
+    const manager = await runUpgradeJob({
+      acq,
+      importer,
+      onImported: async () => null,
+      timing: {
+        searchPollMs: 1,
+        transferPollMs: 1,
+        stallZeroBytesTimeoutMs: 50,
+        stallActiveTimeoutMs: 100,
+        maxTransferDurationMs: 1_000,
+      },
+      request: {
         trackId: "od_guard",
         artist: "Artist",
         title: "01",
         album: "Album",
         durationMs: 200_000,
-      });
+      },
+    });
 
-      await done;
-      expect(manager.get("od_guard")?.status).toBe("failed");
-    } finally {
-      acq.close();
-      importer.close();
-    }
+    expect(manager.get("od_guard")?.status).toBe("failed");
+    expect(importerCalls).toBe(0);
   });
 
   it("flattens nested slskR GET /api/v0/transfers payloads and ignores uploads", () => {
@@ -526,63 +554,42 @@ describe("@grace/server/acquisition/UpgradeManager", () => {
       return Response.json({}, { status: 404 });
     });
 
-    const importedTrack: Track = {
-      id: "trk_ashe_24bit" as TrackId,
-      title: "Stop The Wedding!",
-      artist: "Ashe",
-      album: "Stop The Wedding! - Single",
-      durationMs: 198_000,
-      codec: "flac",
-      bitrateKbps: 1779,
-      sizeBytes: 44_045_944,
-      hasLyrics: false,
-      updatedAtMs: 1_700_000_000_000,
-    };
+    const importedTrack = makeImportedTrack(
+      "trk_ashe_24bit",
+      "Stop The Wedding!",
+      "Ashe",
+      "Stop The Wedding! - Single",
+      198_000,
+      1779,
+      44_045_944,
+    );
 
-    try {
-      let resolveDone!: () => void;
-      const done = new Promise<void>((resolve) => {
-        resolveDone = resolve;
-      });
-      const manager = new UpgradeManager(
-        acq.url,
-        importer.url,
-        async () => importedTrack,
-        async () => null,
-        {
-          searchPollMs: 1,
-          transferPollMs: 1,
-          stallZeroBytesTimeoutMs: 25,
-          stallActiveTimeoutMs: 100,
-          maxTransferDurationMs: 1_000,
-          onJobUpdated: (job) => {
-            if (job.status === "ready" || job.status === "failed" || job.status === "no_match") {
-              resolveDone();
-            }
-          },
-        },
-      );
-
-      manager.start({
+    const manager = await runUpgradeJob({
+      acq,
+      importer,
+      onImported: async () => importedTrack,
+      timing: {
+        searchPollMs: 1,
+        transferPollMs: 1,
+        stallZeroBytesTimeoutMs: 25,
+        stallActiveTimeoutMs: 100,
+        maxTransferDurationMs: 1_000,
+      },
+      request: {
         trackId: "od_6795697687",
         artist: "Ashe",
         title: "Stop The Wedding!",
         album: "Stop The Wedding! - Single",
         durationMs: 198_000,
-      });
+      },
+    });
 
-      await done;
-
-      expect(searchesStarted).toBe(0);
-      expect(transferDetailChecked).toBe(true);
-      expect(importedPeer).toBe("Korveck");
-      expect(importedFilename).toBe(filename);
-      expect(manager.get("od_6795697687")?.status).toBe("ready");
-      expect(manager.get("od_6795697687")?.upgradedTrack?.id).toBe(importedTrack.id);
-    } finally {
-      acq.close();
-      importer.close();
-    }
+    expect(searchesStarted).toBe(0);
+    expect(transferDetailChecked).toBe(true);
+    expect(importedPeer).toBe("Korveck");
+    expect(importedFilename).toBe(filename);
+    expect(manager.get("od_6795697687")?.status).toBe("ready");
+    expect(manager.get("od_6795697687")?.upgradedTrack?.id).toBe(importedTrack.id);
   });
 
   it("keeps watching queued peer #1 after staggering peer #2 and imports #1 when it completes", async () => {
@@ -694,61 +701,40 @@ describe("@grace/server/acquisition/UpgradeManager", () => {
       return Response.json({}, { status: 404 });
     });
 
-    const importedTrack: Track = {
-      id: "trk_jaydunn" as TrackId,
-      title: "Stop The Wedding!",
-      artist: "Ashe",
-      album: "Stop The Wedding! - Single",
-      durationMs: 198_000,
-      codec: "flac",
-      bitrateKbps: 1024,
-      sizeBytes: 25_348_784,
-      hasLyrics: false,
-      updatedAtMs: 1_700_000_000_000,
-    };
+    const importedTrack = makeImportedTrack(
+      "trk_jaydunn",
+      "Stop The Wedding!",
+      "Ashe",
+      "Stop The Wedding! - Single",
+      198_000,
+      1024,
+      25_348_784,
+    );
 
-    try {
-      let resolveDone!: () => void;
-      const done = new Promise<void>((resolve) => {
-        resolveDone = resolve;
-      });
-      const manager = new UpgradeManager(
-        acq.url,
-        importer.url,
-        async () => importedTrack,
-        async () => null,
-        {
-          searchPollMs: 1,
-          transferPollMs: 2,
-          stallZeroBytesTimeoutMs: 15,
-          stallActiveTimeoutMs: 100,
-          maxTransferDurationMs: 2_000,
-          onJobUpdated: (job) => {
-            if (job.status === "ready" || job.status === "failed" || job.status === "no_match") {
-              resolveDone();
-            }
-          },
-        },
-      );
-
-      manager.start({
+    const manager = await runUpgradeJob({
+      acq,
+      importer,
+      onImported: async () => importedTrack,
+      timing: {
+        searchPollMs: 1,
+        transferPollMs: 2,
+        stallZeroBytesTimeoutMs: 15,
+        stallActiveTimeoutMs: 100,
+        maxTransferDurationMs: 2_000,
+      },
+      request: {
         trackId: "od_pool_test",
         artist: "Ashe",
         title: "Stop The Wedding!",
         album: "Stop The Wedding! - Single",
         durationMs: 198_000,
-      });
+      },
+    });
 
-      await done;
-
-      expect(startedPeers).toEqual(["Jaydunn", "Korveck"]);
-      expect(importedPeer).toBe("Jaydunn");
-      expect(manager.get("od_pool_test")?.status).toBe("ready");
-      expect(manager.get("od_pool_test")?.upgradedTrack?.id).toBe(importedTrack.id);
-    } finally {
-      acq.close();
-      importer.close();
-    }
+    expect(startedPeers).toEqual(["Jaydunn", "Korveck"]);
+    expect(importedPeer).toBe("Jaydunn");
+    expect(manager.get("od_pool_test")?.status).toBe("ready");
+    expect(manager.get("od_pool_test")?.upgradedTrack?.id).toBe(importedTrack.id);
   });
 
   it("matches unwanted Soulseek tokens on word boundaries so Discovery, Alive, and Demons are not rejected", () => {

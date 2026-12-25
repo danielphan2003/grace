@@ -2,6 +2,8 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
+import { isFlacMagicBytes } from "./FlacCoverEmbed.ts";
+
 export const SUPPORTED_AUDIO_EXTENSIONS = new Set([
   ".flac",
   ".m4a",
@@ -10,6 +12,26 @@ export const SUPPORTED_AUDIO_EXTENSIONS = new Set([
   ".mp3",
   ".wav",
 ]);
+
+export const parseRelativeAudioPath = (
+  raw: string,
+  allowedExtensions: ReadonlySet<string>,
+): { readonly normalized: string; readonly ext: string; readonly parts: Array<string> } | null => {
+  const normalized = raw.replaceAll("\\", "/");
+  if (
+    normalized.length === 0 ||
+    normalized.length > 4096 ||
+    normalized.startsWith("/") ||
+    normalized.includes("\0")
+  ) {
+    return null;
+  }
+  const ext = NodePath.extname(normalized).toLowerCase();
+  if (!allowedExtensions.has(ext)) return null;
+  const parts = normalized.split("/");
+  if (parts.some((part) => part === "" || part === "." || part === "..")) return null;
+  return { normalized, ext, parts };
+};
 
 const MIN_AUDIO_BYTES = 4096;
 const MAX_AUDIO_BYTES = 1024 * 1024 * 1024;
@@ -31,7 +53,7 @@ const matchesAudioMagic = (ext: string, magic: Buffer, bytesRead: number): boole
   if (bytesRead < 4) return false;
   switch (ext) {
     case ".flac":
-      return magic.subarray(0, 4).toString("ascii") === "fLaC";
+      return isFlacMagicBytes(magic, 0);
     case ".m4a":
       return bytesRead >= 8 && magic.subarray(4, 8).toString("ascii") === "ftyp";
     case ".opus":
@@ -118,19 +140,9 @@ export const resolveIncomingAudioSource = async (
   filename: string,
 ): Promise<{ readonly path: string; readonly ext: string } | null> => {
   if (!isSafePeerUsername(peer)) return null;
-  const normalized = filename.replaceAll("\\", "/");
-  if (
-    normalized.length === 0 ||
-    normalized.length > 4096 ||
-    normalized.startsWith("/") ||
-    normalized.includes("\0")
-  ) {
-    return null;
-  }
-  const ext = NodePath.extname(normalized).toLowerCase();
-  if (!SUPPORTED_AUDIO_EXTENSIONS.has(ext)) return null;
-  const parts = normalized.split("/");
-  if (parts.some((part) => part === "" || part === "." || part === "..")) return null;
+  const parsed = parseRelativeAudioPath(filename, SUPPORTED_AUDIO_EXTENSIONS);
+  if (parsed === null) return null;
+  const { ext, parts } = parsed;
 
   const incomingRoot = await NodeFSP.realpath(incomingDir).catch(() => null);
   if (incomingRoot === null) return null;

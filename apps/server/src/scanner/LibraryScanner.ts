@@ -74,8 +74,8 @@ const FOLDER_COVER_CANDIDATES: ReadonlyArray<{ readonly name: string; readonly m
     { name: "folder.png", mimeType: "image/png" },
   ];
 
-const FFPROBE_BIN = process.env.GRACE_FFPROBE_BIN ?? ["ff", "probe"].join("");
-const FFMPEG_BIN = process.env.GRACE_FFMPEG_BIN ?? ["ff", "mpeg"].join("");
+const FFPROBE_BIN = process.env.GRACE_FFPROBE_BIN ?? "ffprobe";
+const FFMPEG_BIN = process.env.GRACE_FFMPEG_BIN ?? "ffmpeg";
 const FFPROBE_TIMEOUT_MS = 10_000;
 const FFPROBE_MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_EMBEDDED_COVER_BYTES = 20 * 1024 * 1024;
@@ -116,14 +116,6 @@ const asNonEmptyString = (value: unknown): string | undefined => {
   return undefined;
 };
 
-const parsePositiveInt = (raw: unknown): number | undefined => {
-  const str = asNonEmptyString(raw);
-  if (str === undefined) return undefined;
-  const first = str.split("/")[0]?.trim() ?? "";
-  const parsed = Number.parseInt(first, 10);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
-};
-
 const parseDurationMs = (raw: unknown): number => {
   const str = asNonEmptyString(raw);
   if (str === undefined) return 0;
@@ -138,18 +130,57 @@ const parseBitrateKbps = (raw: unknown): number | undefined => {
   return Number.isFinite(bps) && bps > 0 ? Math.round(bps / 1_000) : undefined;
 };
 
-const parseReplayGainDb = (raw: string | undefined): number | undefined => {
-  if (raw === undefined) return undefined;
-  const cleaned = raw.replace(/\s*db\s*$/iu, "").trim();
-  const parsed = Number.parseFloat(cleaned);
-  return Number.isFinite(parsed) ? parsed : undefined;
-};
+const resolveArtists = (
+  primaryArtistTag: string | undefined,
+  fallbackAlbumArtist: string | undefined,
+): ReadonlyArray<string> =>
+  FlacParser.normalizeArtists(
+    primaryArtistTag !== undefined
+      ? [primaryArtistTag]
+      : fallbackAlbumArtist !== undefined
+        ? [fallbackAlbumArtist]
+        : [],
+  );
 
-const parseFiniteFloat = (raw: string | undefined): number | undefined => {
-  if (raw === undefined) return undefined;
-  const parsed = Number.parseFloat(raw.trim());
-  return Number.isFinite(parsed) ? parsed : undefined;
-};
+const bitrateKbpsFromSize = (durationMs: number, sizeBytes: number): number | undefined =>
+  durationMs > 0 ? Math.round((sizeBytes * 8) / durationMs) : undefined;
+
+const makeProbedMetadata = (input: {
+  readonly codec?: AudioCodec;
+  readonly sampleRateHz: number | undefined;
+  readonly bitDepth: number | undefined;
+  readonly durationMs: number;
+  readonly bitrateKbps: number | undefined;
+  readonly title: string | undefined;
+  readonly artists: ReadonlyArray<string>;
+  readonly album: string | undefined;
+  readonly trackNumber: number | undefined;
+  readonly discNumber: number | undefined;
+  readonly replayGainTrackDb: number | undefined;
+  readonly replayGainAlbumDb: number | undefined;
+  readonly replayGainTrackPeak: number | undefined;
+  readonly replayGainAlbumPeak: number | undefined;
+  readonly embeddedLyrics: string | undefined;
+  readonly picture: FlacParser.EmbeddedPicture | undefined;
+}): ProbedTrackMetadata => ({
+  ...(input.codec !== undefined ? { codec: input.codec } : {}),
+  sampleRateHz: input.sampleRateHz,
+  bitDepth: input.bitDepth,
+  durationMs: input.durationMs,
+  bitrateKbps: input.bitrateKbps,
+  title: input.title,
+  artist: input.artists.length > 0 ? input.artists.join(", ") : undefined,
+  artists: input.artists,
+  album: input.album,
+  trackNumber: input.trackNumber,
+  discNumber: input.discNumber,
+  replayGainTrackDb: input.replayGainTrackDb,
+  replayGainAlbumDb: input.replayGainAlbumDb,
+  replayGainTrackPeak: input.replayGainTrackPeak,
+  replayGainAlbumPeak: input.replayGainAlbumPeak,
+  embeddedLyrics: input.embeddedLyrics,
+  picture: input.picture,
+});
 
 const collectNormalizedTags = (sources: ReadonlyArray<unknown>): Map<string, string> => {
   const tags = new Map<string, string>();
@@ -233,160 +264,129 @@ const parseFfprobeJson = (
   const tags = collectNormalizedTags([format?.tags, audioStream?.tags]);
   const primaryArtistTag = tags.get("ARTISTS") ?? tags.get("ARTIST");
   const fallbackAlbumArtist = tags.get("ALBUMARTIST") ?? tags.get("ALBUM_ARTIST");
-  const artists = FlacParser.normalizeArtists(
-    primaryArtistTag !== undefined
-      ? [primaryArtistTag]
-      : fallbackAlbumArtist !== undefined
-        ? [fallbackAlbumArtist]
-        : [],
-  );
+  const artists = resolveArtists(primaryArtistTag, fallbackAlbumArtist);
   const formatDurationMs = parseDurationMs(format?.duration);
   const durationMs =
     formatDurationMs > 0 ? formatDurationMs : parseDurationMs(audioStream?.duration);
 
   return {
-    meta: {
-      sampleRateHz: parsePositiveInt(audioStream?.sample_rate),
+    meta: makeProbedMetadata({
+      sampleRateHz: FlacParser.parsePositiveInt(audioStream?.sample_rate),
       bitDepth:
-        parsePositiveInt(audioStream?.bits_per_raw_sample) ??
-        parsePositiveInt(audioStream?.bits_per_sample),
+        FlacParser.parsePositiveInt(audioStream?.bits_per_raw_sample) ??
+        FlacParser.parsePositiveInt(audioStream?.bits_per_sample),
       durationMs,
       bitrateKbps: parseBitrateKbps(format?.bit_rate) ?? parseBitrateKbps(audioStream?.bit_rate),
       title: tags.get("TITLE"),
-      artist: artists.length > 0 ? artists.join(", ") : undefined,
       artists,
       album: tags.get("ALBUM"),
-      trackNumber: parsePositiveInt(tags.get("TRACK") ?? tags.get("TRACKNUMBER")),
-      discNumber: parsePositiveInt(tags.get("DISC") ?? tags.get("DISCNUMBER")),
-      replayGainTrackDb: parseReplayGainDb(tags.get("REPLAYGAIN_TRACK_GAIN")),
-      replayGainAlbumDb: parseReplayGainDb(tags.get("REPLAYGAIN_ALBUM_GAIN")),
-      replayGainTrackPeak: parseFiniteFloat(tags.get("REPLAYGAIN_TRACK_PEAK")),
-      replayGainAlbumPeak: parseFiniteFloat(tags.get("REPLAYGAIN_ALBUM_PEAK")),
+      trackNumber: FlacParser.parsePositiveInt(tags.get("TRACK") ?? tags.get("TRACKNUMBER")),
+      discNumber: FlacParser.parsePositiveInt(tags.get("DISC") ?? tags.get("DISCNUMBER")),
+      replayGainTrackDb: FlacParser.parseReplayGainDb(tags.get("REPLAYGAIN_TRACK_GAIN")),
+      replayGainAlbumDb: FlacParser.parseReplayGainDb(tags.get("REPLAYGAIN_ALBUM_GAIN")),
+      replayGainTrackPeak: FlacParser.parseFiniteFloat(tags.get("REPLAYGAIN_TRACK_PEAK")),
+      replayGainAlbumPeak: FlacParser.parseFiniteFloat(tags.get("REPLAYGAIN_ALBUM_PEAK")),
       embeddedLyrics: findEmbeddedLyricsTag(tags),
       picture: undefined,
-    },
+    }),
     attachedPic,
   };
 };
+
+const collectProcessOutput = <T>(
+  bin: string,
+  args: ReadonlyArray<string>,
+  options: {
+    readonly maxBytes: number;
+    readonly overflow: "kill" | "truncate";
+  },
+  onComplete: (output: Buffer) => T | undefined,
+): Promise<T | undefined> =>
+  new Promise<T | undefined>((resolve) => {
+    const child = NodeChildProcess.spawn(bin, args, {
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: FFPROBE_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+    });
+    const chunks: Array<Buffer> = [];
+    let totalBytes = 0;
+    let overflowed = false;
+    let settled = false;
+    const finish = (value: T | undefined) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    child.stdout.on("data", (chunk: Uint8Array) => {
+      if (overflowed) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (options.overflow === "kill") {
+        if (totalBytes + buf.byteLength > options.maxBytes) {
+          overflowed = true;
+          child.kill("SIGKILL");
+          return;
+        }
+      } else if (totalBytes >= options.maxBytes) {
+        return;
+      }
+      chunks.push(buf);
+      totalBytes += buf.byteLength;
+    });
+    child.on("error", () => finish(undefined));
+    child.on("close", (code, signal) => {
+      if (code !== 0 || signal !== null || overflowed) {
+        finish(undefined);
+        return;
+      }
+      finish(onComplete(Buffer.concat(chunks)));
+    });
+  });
 
 const extractAttachedPicture = (
   absPath: string,
   ref: AttachedPictureRef,
 ): Promise<FlacParser.EmbeddedPicture | undefined> =>
-  CoverVariants.withFfprobePermit(
-    () =>
-      new Promise<FlacParser.EmbeddedPicture | undefined>((resolve) => {
-        const child = NodeChildProcess.spawn(
-          FFMPEG_BIN,
-          [
-            "-v",
-            "error",
-            "-i",
-            absPath,
-            "-map",
-            `0:${ref.streamIndex}`,
-            "-frames:v",
-            "1",
-            "-c:v",
-            "copy",
-            "-f",
-            "image2pipe",
-            "pipe:1",
-          ],
-          {
-            stdio: ["ignore", "pipe", "ignore"],
-            timeout: FFPROBE_TIMEOUT_MS,
-            killSignal: "SIGKILL",
-          },
-        );
-        const chunks: Array<Buffer> = [];
-        let totalBytes = 0;
-        let overflowed = false;
-        let settled = false;
-        const finish = (value: FlacParser.EmbeddedPicture | undefined) => {
-          if (settled) return;
-          settled = true;
-          resolve(value);
-        };
-        child.stdout.on("data", (chunk: Uint8Array) => {
-          if (overflowed) return;
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          if (totalBytes + buf.byteLength > MAX_EMBEDDED_COVER_BYTES) {
-            overflowed = true;
-            child.kill("SIGKILL");
-            return;
-          }
-          chunks.push(buf);
-          totalBytes += buf.byteLength;
-        });
-        child.on("error", () => finish(undefined));
-        child.on("close", (code, signal) => {
-          if (code !== 0 || signal !== null || overflowed || totalBytes === 0) {
-            finish(undefined);
-            return;
-          }
-          finish({
-            mimeType: ref.mimeType,
-            data: new Uint8Array(Buffer.concat(chunks)),
-          });
-        });
-      }),
+  CoverVariants.withFfprobePermit(() =>
+    collectProcessOutput(
+      FFMPEG_BIN,
+      [
+        "-v",
+        "error",
+        "-i",
+        absPath,
+        "-map",
+        `0:${ref.streamIndex}`,
+        "-frames:v",
+        "1",
+        "-c:v",
+        "copy",
+        "-f",
+        "image2pipe",
+        "pipe:1",
+      ],
+      { maxBytes: MAX_EMBEDDED_COVER_BYTES, overflow: "kill" },
+      (output) =>
+        output.byteLength === 0
+          ? undefined
+          : { mimeType: ref.mimeType, data: new Uint8Array(output) },
+    ),
   );
 
 const probeWithFfprobe = async (absPath: string): Promise<ProbedTrackMetadata | undefined> => {
-  const probed = await CoverVariants.withFfprobePermit(
-    () =>
-      new Promise<
-        | {
-            readonly meta: ProbedTrackMetadata;
-            readonly attachedPic: AttachedPictureRef | undefined;
-          }
-        | undefined
-      >((resolve) => {
-        const child = NodeChildProcess.spawn(
-          FFPROBE_BIN,
-          ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", absPath],
-          {
-            stdio: ["ignore", "pipe", "ignore"],
-            timeout: FFPROBE_TIMEOUT_MS,
-            killSignal: "SIGKILL",
-          },
-        );
-        const chunks: Array<Buffer> = [];
-        let totalBytes = 0;
-        let settled = false;
-        const finish = (
-          value:
-            | {
-                readonly meta: ProbedTrackMetadata;
-                readonly attachedPic: AttachedPictureRef | undefined;
-              }
-            | undefined,
-        ) => {
-          if (settled) return;
-          settled = true;
-          resolve(value);
-        };
-        child.stdout.on("data", (chunk: Uint8Array) => {
-          if (totalBytes >= FFPROBE_MAX_OUTPUT_BYTES) return;
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          chunks.push(buf);
-          totalBytes += buf.byteLength;
-        });
-        child.on("error", () => finish(undefined));
-        child.on("close", (code, signal) => {
-          if (code !== 0 || signal !== null) {
-            finish(undefined);
-            return;
-          }
-          try {
-            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
-            finish(parseFfprobeJson(parsed));
-          } catch {
-            finish(undefined);
-          }
-        });
-      }),
+  const probed = await CoverVariants.withFfprobePermit(() =>
+    collectProcessOutput(
+      FFPROBE_BIN,
+      ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", absPath],
+      { maxBytes: FFPROBE_MAX_OUTPUT_BYTES, overflow: "truncate" },
+      (output) => {
+        try {
+          const parsed = JSON.parse(output.toString("utf8")) as unknown;
+          return parseFfprobeJson(parsed);
+        } catch {
+          return undefined;
+        }
+      },
+    ),
   );
   if (probed === undefined) return undefined;
   if (probed.attachedPic === undefined) return probed.meta;
@@ -459,7 +459,7 @@ const probeWithMediabunny = async (
         ? audioTrack.sampleRate
         : undefined;
     const bitrateKbps =
-      durationMs > 0 && sizeBytes > 0 ? Math.round((sizeBytes * 8) / durationMs) : undefined;
+      durationMs > 0 && sizeBytes > 0 ? bitrateKbpsFromSize(durationMs, sizeBytes) : undefined;
     const embeddedLyrics = asNonEmptyString(tags.lyrics) ?? findEmbeddedLyricsTag(rawTags);
     const primaryArtistTag =
       rawTags.get("ARTISTS") ?? asNonEmptyString(tags.artist) ?? rawTags.get("ARTIST");
@@ -467,39 +467,32 @@ const probeWithMediabunny = async (
       asNonEmptyString(tags.albumArtist) ??
       rawTags.get("ALBUMARTIST") ??
       rawTags.get("ALBUM_ARTIST");
-    const artists = FlacParser.normalizeArtists(
-      primaryArtistTag !== undefined
-        ? [primaryArtistTag]
-        : fallbackAlbumArtist !== undefined
-          ? [fallbackAlbumArtist]
-          : [],
-    );
+    const artists = resolveArtists(primaryArtistTag, fallbackAlbumArtist);
 
     // In-place upgrades preserve the path (and track ID) across codec changes.
     const encoding = audioTrack && (await audioEncoding(audioTrack, absPath));
-    return {
+    return makeProbedMetadata({
       ...(encoding ? { codec: encoding.codec } : {}),
       sampleRateHz,
       bitDepth: encoding?.bitDepth,
       durationMs,
       bitrateKbps,
       title: asNonEmptyString(tags.title) ?? rawTags.get("TITLE"),
-      artist: artists.length > 0 ? artists.join(", ") : undefined,
       artists,
       album: asNonEmptyString(tags.album) ?? rawTags.get("ALBUM"),
       trackNumber:
-        parsePositiveInt(tags.trackNumber) ??
-        parsePositiveInt(rawTags.get("TRACK") ?? rawTags.get("TRACKNUMBER")),
+        FlacParser.parsePositiveInt(tags.trackNumber) ??
+        FlacParser.parsePositiveInt(rawTags.get("TRACK") ?? rawTags.get("TRACKNUMBER")),
       discNumber:
-        parsePositiveInt(tags.discNumber) ??
-        parsePositiveInt(rawTags.get("DISC") ?? rawTags.get("DISCNUMBER")),
-      replayGainTrackDb: parseReplayGainDb(rawTags.get("REPLAYGAIN_TRACK_GAIN")),
-      replayGainAlbumDb: parseReplayGainDb(rawTags.get("REPLAYGAIN_ALBUM_GAIN")),
-      replayGainTrackPeak: parseFiniteFloat(rawTags.get("REPLAYGAIN_TRACK_PEAK")),
-      replayGainAlbumPeak: parseFiniteFloat(rawTags.get("REPLAYGAIN_ALBUM_PEAK")),
+        FlacParser.parsePositiveInt(tags.discNumber) ??
+        FlacParser.parsePositiveInt(rawTags.get("DISC") ?? rawTags.get("DISCNUMBER")),
+      replayGainTrackDb: FlacParser.parseReplayGainDb(rawTags.get("REPLAYGAIN_TRACK_GAIN")),
+      replayGainAlbumDb: FlacParser.parseReplayGainDb(rawTags.get("REPLAYGAIN_ALBUM_GAIN")),
+      replayGainTrackPeak: FlacParser.parseFiniteFloat(rawTags.get("REPLAYGAIN_TRACK_PEAK")),
+      replayGainAlbumPeak: FlacParser.parseFiniteFloat(rawTags.get("REPLAYGAIN_ALBUM_PEAK")),
       embeddedLyrics,
       picture,
-    };
+    });
   } catch {
     return undefined;
   } finally {
@@ -549,13 +542,7 @@ const readFlacMetadataBytes = Effect.fnUntraced(function* (
     Effect.gen(function* () {
       const file = yield* fs.open(absPath, { flag: "r" });
       const magic = yield* readExact(file, 4);
-      if (
-        magic.length < 4 ||
-        magic[0] !== 0x66 ||
-        magic[1] !== 0x4c ||
-        magic[2] !== 0x61 ||
-        magic[3] !== 0x43
-      ) {
+      if (!FlacParser.isFlacMagic(magic)) {
         return undefined;
       }
 
@@ -566,12 +553,10 @@ const readFlacMetadataBytes = Effect.fnUntraced(function* (
       let seenPicture = false;
 
       while (true) {
-        const header = yield* readExact(file, 4);
-        if (header.length < 4) break;
-        const firstByte = header[0] ?? 0;
-        const isLast = (firstByte & 0x80) !== 0;
-        const blockType = firstByte & 0x7f;
-        const blockLength = ((header[1] ?? 0) << 16) | ((header[2] ?? 0) << 8) | (header[3] ?? 0);
+        const headerBytes = yield* readExact(file, 4);
+        const header = FlacParser.readFlacBlockHeader(headerBytes, 0);
+        if (header === undefined) break;
+        const { blockType, blockLength, isLast } = header;
 
         const shouldKeep = blockType === 0 || blockType === 4 || (blockType === 6 && !seenPicture);
 
@@ -625,6 +610,20 @@ const make = Effect.gen(function* () {
 
   interface WalkedFileStat {
     readonly absPath: string;
+    readonly mtimeMs: number;
+    readonly sizeBytes: number;
+  }
+
+  interface SidecarStat {
+    readonly path: string;
+    readonly format: LyricsFormat;
+    readonly mtimeMs: number;
+    readonly sizeBytes: number;
+  }
+
+  interface FolderCoverStat {
+    readonly path: string;
+    readonly mimeType: string;
     readonly mtimeMs: number;
     readonly sizeBytes: number;
   }
@@ -698,12 +697,7 @@ const make = Effect.gen(function* () {
   ) => {
     const dirMap = filesByDir.get(path.dirname(audioAbsPath));
     if (dirMap === undefined) {
-      return Option.none<{
-        readonly path: string;
-        readonly format: LyricsFormat;
-        readonly mtimeMs: number;
-        readonly sizeBytes: number;
-      }>();
+      return Option.none<SidecarStat>();
     }
     const baseName = path.basename(audioAbsPath);
     const ext = path.extname(baseName);
@@ -719,12 +713,7 @@ const make = Effect.gen(function* () {
         });
       }
     }
-    return Option.none<{
-      readonly path: string;
-      readonly format: LyricsFormat;
-      readonly mtimeMs: number;
-      readonly sizeBytes: number;
-    }>();
+    return Option.none<SidecarStat>();
   };
 
   const lookupFolderCover = (
@@ -733,12 +722,7 @@ const make = Effect.gen(function* () {
   ) => {
     const dirMap = filesByDir.get(dirPath);
     if (dirMap === undefined) {
-      return Option.none<{
-        readonly path: string;
-        readonly mimeType: string;
-        readonly mtimeMs: number;
-        readonly sizeBytes: number;
-      }>();
+      return Option.none<FolderCoverStat>();
     }
     for (const candidate of FOLDER_COVER_CANDIDATES) {
       const hit = dirMap.get(candidate.name);
@@ -751,25 +735,12 @@ const make = Effect.gen(function* () {
         });
       }
     }
-    return Option.none<{
-      readonly path: string;
-      readonly mimeType: string;
-      readonly mtimeMs: number;
-      readonly sizeBytes: number;
-    }>();
+    return Option.none<FolderCoverStat>();
   };
 
   const buildSourceFingerprint = (
-    sidecarStat: Option.Option<{
-      readonly format: LyricsFormat;
-      readonly mtimeMs: number;
-      readonly sizeBytes: number;
-    }>,
-    folderStat: Option.Option<{
-      readonly mimeType: string;
-      readonly mtimeMs: number;
-      readonly sizeBytes: number;
-    }>,
+    sidecarStat: Option.Option<Omit<SidecarStat, "path">>,
+    folderStat: Option.Option<Omit<FolderCoverStat, "path">>,
     hasEmbeddedPicture: boolean,
   ): string => {
     const sidecarPart = Option.isSome(sidecarStat)
@@ -792,15 +763,7 @@ const make = Effect.gen(function* () {
     const { files, filesByDir } = yield* collectLibraryFiles(rootDir);
     const existingIndex = yield* store.listTrackIndex();
     const existingByPath = new Map(existingIndex.map((entry) => [entry.filePath, entry]));
-    const folderCoverStatCache = new Map<
-      string,
-      Option.Option<{
-        readonly path: string;
-        readonly mimeType: string;
-        readonly mtimeMs: number;
-        readonly sizeBytes: number;
-      }>
-    >();
+    const folderCoverStatCache = new Map<string, Option.Option<FolderCoverStat>>();
     const folderCoverHashCache = new Map<string, string | null>();
     const knownCoverHashes = new Set<string>();
     const seenPaths = new Set<string>();
@@ -874,25 +837,8 @@ const make = Effect.gen(function* () {
                 : undefined;
             if (flacMeta !== undefined) {
               meta = {
-                sampleRateHz: flacMeta.sampleRateHz,
-                bitDepth: flacMeta.bitDepth,
-                durationMs: flacMeta.durationMs,
-                bitrateKbps:
-                  flacMeta.durationMs > 0
-                    ? Math.round((file.sizeBytes * 8) / flacMeta.durationMs)
-                    : undefined,
-                title: flacMeta.title,
-                artist: flacMeta.artist,
-                artists: flacMeta.artists,
-                album: flacMeta.album,
-                trackNumber: flacMeta.trackNumber,
-                discNumber: flacMeta.discNumber,
-                replayGainTrackDb: flacMeta.replayGainTrackDb,
-                replayGainAlbumDb: flacMeta.replayGainAlbumDb,
-                replayGainTrackPeak: flacMeta.replayGainTrackPeak,
-                replayGainAlbumPeak: flacMeta.replayGainAlbumPeak,
-                embeddedLyrics: flacMeta.embeddedLyrics,
-                picture: flacMeta.picture,
+                ...flacMeta,
+                bitrateKbps: bitrateKbpsFromSize(flacMeta.durationMs, file.sizeBytes),
               };
             }
           } else {
@@ -1001,44 +947,49 @@ const make = Effect.gen(function* () {
             ? meta.artists
             : FlacParser.normalizeArtists([meta?.artist ?? "Unknown Artist"]);
         const displayTitle = meta?.title ?? baseTitle;
-        const displayArtist =
-          trackArtists.length > 0 ? trackArtists.join(", ") : (meta?.artist ?? "Unknown Artist");
+        const displayArtist = trackArtists.join(", ");
         const lyricsOptions = {
           title: displayTitle,
           artist: meta?.artist ?? displayArtist,
           artists: trackArtists,
         };
 
-        let parsedLyricsFormat: LyricsFormat | undefined;
-        let parsedLyricsDoc: ReturnType<typeof LyricsParser.parseLyricsByFormat> | undefined;
+        let parsedLyrics:
+          | {
+              readonly format: LyricsFormat;
+              readonly doc: ReturnType<typeof LyricsParser.parseLyricsByFormat>;
+            }
+          | undefined;
         let lyricsMtimeMs = mtimeMs;
 
         if (Option.isSome(sidecarStat) && sidecarContent !== undefined) {
-          parsedLyricsFormat = sidecarStat.value.format;
-          parsedLyricsDoc = LyricsParser.parseLyricsByFormat(
-            trackId,
-            sidecarStat.value.format,
-            sidecarContent,
-            lyricsOptions,
-          );
+          const format = sidecarStat.value.format;
+          parsedLyrics = {
+            format,
+            doc: LyricsParser.parseLyricsByFormat(trackId, format, sidecarContent, lyricsOptions),
+          };
           lyricsMtimeMs = sidecarStat.value.mtimeMs;
         } else if (meta?.embeddedLyrics !== undefined) {
           const format = LyricsParser.detectLyricsFormat(meta.embeddedLyrics);
-          parsedLyricsFormat = format;
-          parsedLyricsDoc = LyricsParser.parseLyricsByFormat(
-            trackId,
+          parsedLyrics = {
             format,
-            meta.embeddedLyrics,
-            lyricsOptions,
-          );
+            doc: LyricsParser.parseLyricsByFormat(
+              trackId,
+              format,
+              meta.embeddedLyrics,
+              lyricsOptions,
+            ),
+          };
         }
 
-        const hasLyrics = parsedLyricsDoc !== undefined && parsedLyricsDoc.lines.length > 0;
+        const lyrics =
+          parsedLyrics !== undefined && parsedLyrics.doc.lines.length > 0
+            ? parsedLyrics
+            : undefined;
+        const hasLyrics = lyrics !== undefined;
         const bitrateKbps =
           meta?.bitrateKbps ??
-          (meta !== undefined && meta.durationMs > 0
-            ? Math.round((sizeBytes * 8) / meta.durationMs)
-            : undefined);
+          (meta !== undefined ? bitrateKbpsFromSize(meta.durationMs, sizeBytes) : undefined);
         const truncatedMtimeMs = Math.trunc(mtimeMs);
         const existing = existingByPath.get(file.relPath);
         let audioUpdatedAtMs = truncatedMtimeMs;
@@ -1057,7 +1008,7 @@ const make = Effect.gen(function* () {
           id: trackId,
           title: displayTitle,
           artist: displayArtist,
-          ...(trackArtists.length > 0 ? { artists: [...trackArtists] } : {}),
+          artists: [...trackArtists],
           album: meta?.album ?? (parentDirName || "Unknown Album"),
           ...(meta?.trackNumber !== undefined ? { trackNumber: meta.trackNumber } : {}),
           ...(meta?.discNumber !== undefined ? { discNumber: meta.discNumber } : {}),
@@ -1080,9 +1031,7 @@ const make = Effect.gen(function* () {
             ? { replayGainAlbumPeak: meta.replayGainAlbumPeak }
             : {}),
           hasLyrics,
-          ...(hasLyrics && parsedLyricsFormat !== undefined
-            ? { lyricsFormat: parsedLyricsFormat }
-            : {}),
+          ...(lyrics !== undefined ? { lyricsFormat: lyrics.format } : {}),
           ...(coverHash !== undefined ? { coverHash } : {}),
           updatedAtMs: now,
           audioUpdatedAtMs,
@@ -1095,12 +1044,12 @@ const make = Effect.gen(function* () {
             mtimeMs,
             sourceFingerprint,
           },
-          ...(hasLyrics && parsedLyricsDoc !== undefined
-            ? { lyrics: { doc: parsedLyricsDoc, sourceMtimeMs: lyricsMtimeMs } }
+          ...(lyrics !== undefined
+            ? { lyrics: { doc: lyrics.doc, sourceMtimeMs: lyricsMtimeMs } }
             : {}),
         });
         indexedTracks += 1;
-        if (hasLyrics && parsedLyricsDoc !== undefined) {
+        if (lyrics !== undefined) {
           lyricsIndexed += 1;
         }
       }

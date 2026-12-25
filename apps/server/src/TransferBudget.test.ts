@@ -5,7 +5,7 @@ import * as NodeZlib from "node:zlib";
 import * as BunServices from "@effect/platform-bun/BunServices";
 import * as SqliteClient from "@effect/sql-sqlite-bun/SqliteClient";
 import { describe, expect, it } from "./testing/effectTest.ts";
-import { decodeScanSummary, Track, TrackId } from "@grace/contracts";
+import { decodeScanSummary, decodeTrackSearchResponse, Track, TrackId } from "@grace/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -32,6 +32,41 @@ const BUDGETS = {
   emptyResumeDeltaMaxBytes: 256,
   coverThumb128WebpMaxBytes: 16 * 1024,
 } as const;
+
+const makeBudgetHttpLayer = (options: {
+  readonly musicDir: string;
+  readonly webDistDir?: Option.Option<string>;
+}) =>
+  Main.router.pipe(
+    Layer.provideMerge(
+      Sqlite.makeLayer(
+        { open: (sqliteOptions) => SqliteClient.make(sqliteOptions) },
+        { filename: ":memory:", backgroundMaintenance: false },
+      ),
+    ),
+    Layer.provideMerge(Reactivity.layer),
+    Layer.provideMerge(
+      Layer.succeed(ServerConfig.ServerConfig, {
+        host: "127.0.0.1",
+        port: 0,
+        unixSocket: Option.none(),
+        dbPath: ":memory:",
+        musicDir: options.musicDir,
+        webDistDir: options.webDistDir ?? Option.none(),
+        version: "0.1.0-test",
+        trustProxyAuth: true,
+        adminGroups: ["admins"],
+        devUser: Option.some("danie"),
+        scanOnStart: false,
+        scanIntervalSec: 0,
+        audioMuseUrl: Option.none(),
+        audioMuseApiToken: Option.none(),
+        subsonicServiceUser: Option.none(),
+        subsonicServicePassword: Option.none(),
+      }),
+    ),
+    Layer.provideMerge(Layer.merge(HttpServer.layerServices, BunServices.layer)),
+  );
 
 const runFfmpeg = (args: ReadonlyArray<string>): Promise<void> =>
   new Promise((resolve, reject) => {
@@ -81,29 +116,25 @@ const seedTracks = (count: number) =>
   });
 
 describe("@grace/server transfer budgets", () => {
-  it.effect(
-    "keeps health, stats, bounded library pages, and idle resumes within byte budgets",
-    () =>
-      Effect.acquireUseRelease(
-        Effect.sync(() => HttpRouter.toWebHandler(makeTestHttpLayer())),
-        (webHandler) =>
-          Effect.gen(function* () {
-            const healthRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/health")),
-            );
-            const healthText = yield* Effect.promise(() => healthRes.text());
-            expect(Buffer.byteLength(healthText, "utf8")).toBeLessThanOrEqual(
-              BUDGETS.healthMaxBytes,
-            );
+  it.effect("keeps health and stats within byte budgets", () =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => HttpRouter.toWebHandler(makeTestHttpLayer())),
+      (webHandler) =>
+        Effect.gen(function* () {
+          const healthRes = yield* Effect.promise(() =>
+            webHandler.handler(new Request("http://grace.local/api/health")),
+          );
+          const healthText = yield* Effect.promise(() => healthRes.text());
+          expect(Buffer.byteLength(healthText, "utf8")).toBeLessThanOrEqual(BUDGETS.healthMaxBytes);
 
-            const statsRes = yield* Effect.promise(() =>
-              webHandler.handler(new Request("http://grace.local/api/stats")),
-            );
-            const statsText = yield* Effect.promise(() => statsRes.text());
-            expect(Buffer.byteLength(statsText, "utf8")).toBeLessThanOrEqual(BUDGETS.statsMaxBytes);
-          }),
-        (webHandler) => Effect.promise(() => webHandler.dispose()),
-      ),
+          const statsRes = yield* Effect.promise(() =>
+            webHandler.handler(new Request("http://grace.local/api/stats")),
+          );
+          const statsText = yield* Effect.promise(() => statsRes.text());
+          expect(Buffer.byteLength(statsText, "utf8")).toBeLessThanOrEqual(BUDGETS.statsMaxBytes);
+        }),
+      (webHandler) => Effect.promise(() => webHandler.dispose()),
+    ),
   );
 
   it.effect("bounds 120-track search and delta-sync pages cleanly", () =>
@@ -216,36 +247,10 @@ describe("@grace/server transfer budgets", () => {
         expect(rawCoverSize).toBeGreaterThan(20_000);
         expect(rawFlacSize).toBeGreaterThan(200_000);
 
-        const customHttpLayer = Main.router.pipe(
-          Layer.provideMerge(
-            Sqlite.makeLayer(
-              { open: (options) => SqliteClient.make(options) },
-              { filename: ":memory:", backgroundMaintenance: false },
-            ),
-          ),
-          Layer.provideMerge(Reactivity.layer),
-          Layer.provideMerge(
-            Layer.succeed(ServerConfig.ServerConfig, {
-              host: "127.0.0.1",
-              port: 0,
-              unixSocket: Option.none(),
-              dbPath: ":memory:",
-              musicDir,
-              webDistDir: Option.some(webDistDir),
-              version: "0.1.0-test",
-              trustProxyAuth: true,
-              adminGroups: ["admins"],
-              devUser: Option.some("danie"),
-              scanOnStart: false,
-              scanIntervalSec: 0,
-              audioMuseUrl: Option.none(),
-              audioMuseApiToken: Option.none(),
-              subsonicServiceUser: Option.none(),
-              subsonicServicePassword: Option.none(),
-            }),
-          ),
-          Layer.provideMerge(Layer.merge(HttpServer.layerServices, BunServices.layer)),
-        );
+        const customHttpLayer = makeBudgetHttpLayer({
+          musicDir,
+          webDistDir: Option.some(webDistDir),
+        });
 
         yield* Effect.acquireUseRelease(
           Effect.sync(() => HttpRouter.toWebHandler(customHttpLayer)),
@@ -261,13 +266,9 @@ describe("@grace/server transfer budgets", () => {
               const tracksRes = yield* Effect.promise(() =>
                 webHandler.handler(new Request("http://grace.local/api/tracks")),
               );
-              const tracksJson = (yield* Effect.promise(() => tracksRes.json())) as {
-                readonly tracks: ReadonlyArray<{
-                  readonly id: string;
-                  readonly coverHash?: string;
-                  readonly hasLyrics?: boolean;
-                }>;
-              };
+              const tracksJson = yield* decodeTrackSearchResponse(
+                yield* Effect.promise(() => tracksRes.json()),
+              );
               const track =
                 tracksJson.tracks.find((t) => t.hasLyrics === true) ?? tracksJson.tracks[0];
               expect(track).toBeDefined();
@@ -306,9 +307,9 @@ describe("@grace/server transfer budgets", () => {
                 expect((yield* Effect.promise(() => thumb304.arrayBuffer())).byteLength).toBe(0);
               }
 
-              // Gzip-negotiated /api/sync/delta + /api/tracks/:id/lyrics + lyrics 304 zero-body.
+              // Gzip-negotiated /api/sync + /api/tracks/:id/lyrics + lyrics 304 zero-body.
               const syncRawRes = yield* Effect.promise(() =>
-                webHandler.handler(new Request("http://grace.local/api/sync/delta?cursor=0")),
+                webHandler.handler(new Request("http://grace.local/api/sync?cursor=0")),
               );
               const syncRawBytes = new Uint8Array(
                 yield* Effect.promise(() => syncRawRes.arrayBuffer()),
@@ -316,7 +317,7 @@ describe("@grace/server transfer budgets", () => {
 
               const syncGzRes = yield* Effect.promise(() =>
                 webHandler.handler(
-                  new Request("http://grace.local/api/sync/delta?cursor=0", {
+                  new Request("http://grace.local/api/sync?cursor=0", {
                     headers: { "accept-encoding": "gzip" },
                   }),
                 ),
@@ -332,7 +333,7 @@ describe("@grace/server transfer budgets", () => {
 
               const syncZstdRes = yield* Effect.promise(() =>
                 webHandler.handler(
-                  new Request("http://grace.local/api/sync/delta?cursor=0", {
+                  new Request("http://grace.local/api/sync?cursor=0", {
                     headers: { "accept-encoding": "zstd, gzip" },
                   }),
                 ),
@@ -508,35 +509,7 @@ describe("@grace/server transfer budgets", () => {
           ),
         );
 
-        const sqliteLayer = Sqlite.makeLayer(
-          { open: (options) => SqliteClient.make(options) },
-          { filename: ":memory:", backgroundMaintenance: false },
-        );
-        const configLayer = Layer.succeed(ServerConfig.ServerConfig, {
-          host: "127.0.0.1",
-          port: 0,
-          unixSocket: Option.none(),
-          dbPath: ":memory:",
-          musicDir,
-          webDistDir: Option.none(),
-          version: "0.1.0-test",
-          trustProxyAuth: true,
-          adminGroups: ["admins"],
-          devUser: Option.some("danie"),
-          scanOnStart: false,
-          scanIntervalSec: 0,
-          audioMuseUrl: Option.none(),
-          audioMuseApiToken: Option.none(),
-          subsonicServiceUser: Option.none(),
-          subsonicServicePassword: Option.none(),
-        });
-
-        const routerLayer = Main.router.pipe(
-          Layer.provideMerge(sqliteLayer),
-          Layer.provideMerge(Reactivity.layer),
-          Layer.provideMerge(configLayer),
-          Layer.provideMerge(Layer.merge(HttpServer.layerServices, BunServices.layer)),
-        );
+        const routerLayer = makeBudgetHttpLayer({ musicDir });
 
         yield* Effect.acquireUseRelease(
           Effect.sync(() => HttpRouter.toWebHandler(routerLayer)),
@@ -550,12 +523,9 @@ describe("@grace/server transfer budgets", () => {
               const tracksRes = yield* Effect.promise(() =>
                 webHandler.handler(new Request("http://grace.local/api/tracks")),
               );
-              const tracksPayload = (yield* Effect.promise(() => tracksRes.json())) as {
-                readonly tracks: ReadonlyArray<{
-                  readonly id: string;
-                  readonly coverHash?: string;
-                }>;
-              };
+              const tracksPayload = yield* decodeTrackSearchResponse(
+                yield* Effect.promise(() => tracksRes.json()),
+              );
               const coverHash = tracksPayload.tracks.find(
                 (t) => t.coverHash !== undefined,
               )?.coverHash;
@@ -682,9 +652,9 @@ describe("@grace/server transfer budgets", () => {
               const badSearchRes = yield* Effect.promise(() =>
                 webHandler.handler(new Request("http://grace.local/api/tracks?q=corrupt")),
               );
-              const badSearch = (yield* Effect.promise(() => badSearchRes.json())) as {
-                readonly tracks: ReadonlyArray<{ readonly id: string }>;
-              };
+              const badSearch = yield* decodeTrackSearchResponse(
+                yield* Effect.promise(() => badSearchRes.json()),
+              );
               const badTrack = badSearch.tracks[0];
               expect(badTrack).toBeDefined();
               if (badTrack !== undefined) {

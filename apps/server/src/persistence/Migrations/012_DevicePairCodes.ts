@@ -22,9 +22,4 @@ export default Effect.gen(function* () {
     CREATE INDEX IF NOT EXISTS idx_device_pair_codes_expires
     ON device_pair_codes (expires_at_ms)
   `;
-
-  yield* sql`
-    CREATE INDEX IF NOT EXISTS idx_device_pair_codes_code_hash
-    ON device_pair_codes (code_hash)
-  `;
 });

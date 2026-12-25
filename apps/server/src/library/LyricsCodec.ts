@@ -71,7 +71,7 @@ export const encodeCompactLyricsBlob = (doc: LyricsDocument): Uint8Array => {
         words.push([delta, dur, word.text, flags]);
       }
     }
-    const voiceCode = VOICE_TO_CODE[line.voice] ?? 0;
+    const voiceCode = VOICE_TO_CODE[line.voice];
     const dur = line.endMs - line.startMs;
     if (line.translation !== undefined) {
       lines.push([
@@ -116,7 +116,11 @@ export const decodeCompactLyricsBlob = (trackId: TrackId, blob: Uint8Array): Lyr
     const lineStart = rawLine[0];
     const lineEnd = lineStart + rawLine[1];
     const text = rawLine[2];
-    const voice = CODE_TO_VOICE[rawLine[3]] ?? "lead";
+    const voiceCode = rawLine[3];
+    const voice = CODE_TO_VOICE[voiceCode];
+    if (voice === undefined) {
+      throw new Error(`Invalid compact lyrics voice code: ${voiceCode}`);
+    }
     const rawWords = rawLine[4];
     const lineRom = rawLine[5];
     const lineTrans = rawLine[6];

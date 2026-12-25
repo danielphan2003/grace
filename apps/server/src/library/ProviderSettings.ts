@@ -119,6 +119,21 @@ const PROVIDER_CATALOG: ReadonlyArray<ProviderCatalogEntry> = [
 export const hasProvider = (providerId: string): boolean =>
   PROVIDER_CATALOG.some((provider) => provider.id === providerId);
 
+const providerVariableById = new Map<string, Map<string, ProviderVariableSpec>>(
+  PROVIDER_CATALOG.map((provider) => [
+    provider.id,
+    new Map(provider.variables.map((spec) => [spec.name, spec])),
+  ]),
+);
+
+const providerVariableSpec = (providerId: string, name: string): ProviderVariableSpec => {
+  const spec = providerVariableById.get(providerId)?.get(name);
+  if (spec === undefined) {
+    throw new Error(`Unknown provider variable: ${providerId}/${name}`);
+  }
+  return spec;
+};
+
 const keyCache = new Map<string, Buffer>();
 
 const providerKeyPath = (dbPath: string): string | null =>
@@ -184,7 +199,7 @@ const encryptSecret = (key: Buffer, plaintext: string): string => {
 };
 
 const decryptSecret = (key: Buffer, stored: string): string | undefined => {
-  if (!stored.startsWith("v1.")) return stored;
+  if (!stored.startsWith("v1.")) return undefined;
   const parts = stored.split(".");
   if (parts.length !== 4) return undefined;
   try {
@@ -237,16 +252,22 @@ interface RemoteProviderStatus {
   readonly fpcalc: boolean;
 }
 
+const unreachableRemoteStatus = (): RemoteProviderStatus => ({
+  reachable: false,
+  healthById: new Map<string, string>(),
+  songrec: false,
+  fpcalc: false,
+});
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null;
+
 const fetchRemoteProviderStatus = (acquisitionUrl: string | undefined) =>
   Effect.tryPromise({
     try: async (): Promise<RemoteProviderStatus> => {
-      if (!acquisitionUrl) {
-        return { reachable: false, healthById: new Map(), songrec: false, fpcalc: false };
-      }
+      if (!acquisitionUrl) return unreachableRemoteStatus();
       const trimmed = acquisitionUrl.trim().replace(/\/+$/u, "");
-      if (!trimmed) {
-        return { reachable: false, healthById: new Map(), songrec: false, fpcalc: false };
-      }
+      if (!trimmed) return unreachableRemoteStatus();
       const response = await fetch(`${trimmed}/providers/status`, {
         method: "GET",
         redirect: "error",
@@ -254,35 +275,34 @@ const fetchRemoteProviderStatus = (acquisitionUrl: string | undefined) =>
       });
       if (!response.ok) {
         await response.body?.cancel();
-        return { reachable: false, healthById: new Map(), songrec: false, fpcalc: false };
+        return unreachableRemoteStatus();
       }
-      const payload = (await response.json()) as {
-        providers?: ReadonlyArray<{ id?: unknown; health?: { state?: unknown } }>;
-        toolsAvailable?: { songrec?: unknown; fpcalc?: unknown };
-      };
+      const payload: unknown = await response.json();
+      const providers =
+        isRecord(payload) && Array.isArray(payload.providers) ? payload.providers : [];
       const healthById = new Map<string, string>();
-      for (const entry of payload.providers ?? []) {
-        if (typeof entry.id === "string" && typeof entry.health?.state === "string") {
+      for (const entry of providers) {
+        if (
+          isRecord(entry) &&
+          typeof entry.id === "string" &&
+          isRecord(entry.health) &&
+          typeof entry.health.state === "string"
+        ) {
           healthById.set(entry.id, entry.health.state);
         }
       }
+      const toolsAvailable =
+        isRecord(payload) && isRecord(payload.toolsAvailable) ? payload.toolsAvailable : {};
       const shazamReady = healthById.get("shazam") === "ready";
       const songrec =
-        typeof payload.toolsAvailable?.songrec === "boolean"
-          ? payload.toolsAvailable.songrec
-          : shazamReady;
-      const fpcalc =
-        typeof payload.toolsAvailable?.fpcalc === "boolean" ? payload.toolsAvailable.fpcalc : false;
+        typeof toolsAvailable.songrec === "boolean" ? toolsAvailable.songrec : shazamReady;
+      const fpcalc = typeof toolsAvailable.fpcalc === "boolean" ? toolsAvailable.fpcalc : false;
       return { reachable: true, healthById, songrec, fpcalc };
     },
     catch: () => "remote_status_unavailable" as const,
   }).pipe(
-    Effect.orElseSucceed(() => ({
-      reachable: false,
-      healthById: new Map<string, string>(),
-      songrec: false,
-      fpcalc: false,
-    })),
+    Effect.tapError((error) => Effect.logDebug("Remote provider status unavailable", error)),
+    Effect.orElseSucceed(() => unreachableRemoteStatus()),
   );
 
 const buildRecognitionService = (
@@ -294,20 +314,18 @@ const buildRecognitionService = (
     if (value.length > 0) env[name] = value;
   }
   const acquisitionUrl = Option.getOrUndefined(config.acquisitionUrl ?? Option.none());
-  const acrHost = envValue(env, PROVIDER_CATALOG[1]!.variables[0]!);
-  const acrKey = envValue(env, PROVIDER_CATALOG[1]!.variables[1]!);
-  const acrSecret = envValue(env, PROVIDER_CATALOG[1]!.variables[2]!);
-  const audd = envValue(env, PROVIDER_CATALOG[2]!.variables[0]!);
-  const acoustid = envValue(env, PROVIDER_CATALOG[3]!.variables[0]!);
+  const acrHost = envValue(env, providerVariableSpec("acrcloud", "GRACE_ACRCLOUD_HOST"));
+  const acrKey = envValue(env, providerVariableSpec("acrcloud", "GRACE_ACRCLOUD_ACCESS_KEY"));
+  const acrSecret = envValue(env, providerVariableSpec("acrcloud", "GRACE_ACRCLOUD_ACCESS_SECRET"));
+  const audd = envValue(env, providerVariableSpec("audd", "GRACE_AUDD_TOKEN"));
+  const acoustid = envValue(env, providerVariableSpec("acoustid", "GRACE_ACOUSTID_TOKEN"));
   const remoteCredentials = buildRemoteCredentials(acrHost, acrKey, acrSecret, audd, acoustid);
   const providers = [
     ...(acquisitionUrl
       ? [new RemoteRecognitionProvider(acquisitionUrl, fetch, remoteCredentials)]
       : []),
     new ShazamProvider(),
-    acrHost && acrKey && acrSecret
-      ? new AcrCloudProvider(acrHost, acrKey, acrSecret)
-      : new AcrCloudProvider(),
+    new AcrCloudProvider(acrHost, acrKey, acrSecret),
     new AuddProvider(audd),
     new AcoustIdProvider(acoustid),
   ];
@@ -397,12 +415,7 @@ const buildProviderSettings = (
       if (provider.id === "shazam" && (remoteState === "ready" || remote.songrec)) {
         effectiveState = "ready";
       } else if (
-        provider.id === "acrcloud" &&
-        (remoteState === "ready" || (allConfigured && remote.reachable))
-      ) {
-        effectiveState = "ready";
-      } else if (
-        provider.id === "audd" &&
+        (provider.id === "acrcloud" || provider.id === "audd") &&
         (remoteState === "ready" || (allConfigured && remote.reachable))
       ) {
         effectiveState = "ready";
@@ -467,22 +480,18 @@ export const updateProviderEnvironment = Effect.fn("ProviderSettings.update")(fu
     readonly value: string;
     readonly sensitive: boolean;
   }> = [];
-  const specNames = new Set(provider.variables.map((spec) => spec.name));
+  const specsByName = new Map(provider.variables.map((spec) => [spec.name, spec]));
   for (const [name, row] of existing) {
-    if (!specNames.has(name)) continue;
-    const input = inputByName.get(name);
-    const spec = provider.variables.find((entry) => entry.name === name);
+    const spec = specsByName.get(name);
+    if (spec === undefined) continue;
     if (removeNames.has(name)) continue;
-    if (input === undefined) {
-      nextRows.push({ name, value: row.value, sensitive: row.sensitive });
-      continue;
-    }
-    if (input.value === undefined) {
+    const input = inputByName.get(name);
+    if (input?.value === undefined) {
       nextRows.push({ name, value: row.value, sensitive: row.sensitive });
       continue;
     }
     if (input.value.trim().length === 0) continue;
-    const sensitive = spec?.sensitive ?? row.sensitive;
+    const sensitive = spec.sensitive;
     nextRows.push({
       name,
       value: sensitive ? encryptSecret(state.key, input.value.trim()) : input.value.trim(),

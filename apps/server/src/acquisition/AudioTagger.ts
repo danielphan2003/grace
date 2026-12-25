@@ -1,14 +1,19 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Pure TypeScript atomic FLAC (Vorbis Comment + PICTURE) and MP3 (ID3v2.4 + APIC) retagger with zero external binaries.
-import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import {
   buildPictureMetadataBlock,
   type FlacCoverImage,
+  isFlacMagicBytes,
   matchesImageMagic,
   MAX_COVER_IMAGE_BYTES,
+  MAX_FLAC_METADATA_BLOCK_BYTES,
   normalizeCoverMime,
+  readExact,
+  readUint24BE,
+  readUint32BE,
+  writeAtomicReplacement,
 } from "./FlacCoverEmbed.ts";
 
 export interface TrackTagPatch {
@@ -30,19 +35,6 @@ export interface RetagResult {
   readonly format: string;
 }
 
-const MAX_FLAC_METADATA_BLOCK_BYTES = 0x00ff_ffff;
-const COPY_CHUNK_BYTES = 256 * 1024;
-
-const readUint24BE = (bytes: Uint8Array, offset: number): number =>
-  ((bytes[offset] ?? 0) << 16) | ((bytes[offset + 1] ?? 0) << 8) | (bytes[offset + 2] ?? 0);
-
-const readUint32BE = (bytes: Uint8Array, offset: number): number =>
-  (((bytes[offset] ?? 0) << 24) |
-    ((bytes[offset + 1] ?? 0) << 16) |
-    ((bytes[offset + 2] ?? 0) << 8) |
-    (bytes[offset + 3] ?? 0)) >>>
-  0;
-
 const readUint32LE = (bytes: Uint8Array, offset: number): number =>
   ((bytes[offset] ?? 0) |
     ((bytes[offset + 1] ?? 0) << 8) |
@@ -61,25 +53,6 @@ const writeSyncsafeUint32 = (target: Buffer, value: number, offset: number): voi
   target[offset + 1] = (value >>> 14) & 0x7f;
   target[offset + 2] = (value >>> 7) & 0x7f;
   target[offset + 3] = value & 0x7f;
-};
-
-const readExact = async (
-  handle: NodeFSP.FileHandle,
-  buffer: Buffer,
-  fileOffset: number,
-): Promise<boolean> => {
-  let filled = 0;
-  while (filled < buffer.byteLength) {
-    const { bytesRead } = await handle.read(
-      buffer,
-      filled,
-      buffer.byteLength - filled,
-      fileOffset + filled,
-    );
-    if (bytesRead <= 0) return false;
-    filled += bytesRead;
-  }
-  return true;
 };
 
 interface VorbisCommentEntry {
@@ -282,13 +255,7 @@ export const retagFlacBytes = (
   flacBytes: Uint8Array,
   patch: TrackTagPatch,
 ): { readonly status: "retagged" | "invalid"; readonly bytes?: Uint8Array } => {
-  if (
-    flacBytes.byteLength < 42 ||
-    flacBytes[0] !== 0x66 ||
-    flacBytes[1] !== 0x4c ||
-    flacBytes[2] !== 0x61 ||
-    flacBytes[3] !== 0x43
-  ) {
+  if (flacBytes.byteLength < 42 || !isFlacMagicBytes(flacBytes)) {
     return { status: "invalid" };
   }
 
@@ -335,15 +302,12 @@ export const retagFlacFile = async (
   patch: TrackTagPatch,
 ): Promise<"retagged" | "invalid"> => {
   const src = await NodeFSP.open(filePath, "r");
-  let temporary: string | null = null;
   try {
     const stat = await src.stat();
     if (!stat.isFile() || stat.size < 42) return "invalid";
     const magic = Buffer.allocUnsafe(4);
     if (!(await readExact(src, magic, 0))) return "invalid";
-    if (magic[0] !== 0x66 || magic[1] !== 0x4c || magic[2] !== 0x61 || magic[3] !== 0x43) {
-      return "invalid";
-    }
+    if (!isFlacMagicBytes(magic)) return "invalid";
 
     const blocks: Array<FlacMetadataBlock> = [];
     const blockHdr = Buffer.allocUnsafe(4);
@@ -385,34 +349,18 @@ export const retagFlacFile = async (
     const newHeader = buildRewrittenFlacHeader(blocks, patch);
     if (newHeader === null) return "invalid";
 
-    const dir = NodePath.dirname(filePath);
-    temporary = NodePath.join(dir, `.retag-${NodeCrypto.randomUUID()}.flac`);
-    const dst = await NodeFSP.open(temporary, "wx", 0o644);
-    try {
-      await dst.writeFile(newHeader);
-      const chunk = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
-      let offset = audioFramesOffset;
-      while (offset < stat.size) {
-        const toRead = Math.min(COPY_CHUNK_BYTES, stat.size - offset);
-        const { bytesRead } = await src.read(chunk, 0, toRead, offset);
-        if (bytesRead <= 0) break;
-        await dst.writeFile(bytesRead === chunk.byteLength ? chunk : chunk.subarray(0, bytesRead));
-        offset += bytesRead;
-      }
-      await dst.sync();
-    } finally {
-      await dst.close();
-    }
-
-    await NodeFSP.chmod(temporary, 0o644).catch(() => {});
-    await NodeFSP.rename(temporary, filePath);
-    temporary = null;
+    await writeAtomicReplacement({
+      filePath,
+      source: src,
+      sourceSize: stat.size,
+      copyFromOffset: audioFramesOffset,
+      tempPrefix: "retag",
+      tempExtension: ".flac",
+      writePrefix: (dst) => dst.writeFile(newHeader),
+    });
     return "retagged";
   } finally {
     await src.close().catch(() => {});
-    if (temporary !== null) {
-      await NodeFSP.rm(temporary, { force: true }).catch(() => {});
-    }
   }
 };
 
@@ -616,6 +564,37 @@ const isLikelyMp3Audio = (bytes: Uint8Array, offset: number): boolean => {
   return bytes[offset] === 0xff && ((bytes[offset + 1] ?? 0) & 0xe0) === 0xe0;
 };
 
+interface ParsedId3Header {
+  readonly tagSize: number;
+  readonly major: number;
+  readonly framesReadable: boolean;
+  readonly audioOffset: number;
+}
+
+const parseId3Header = (
+  header: Uint8Array,
+  totalSize: number,
+): ParsedId3Header | "invalid" | null => {
+  if (header.byteLength < 3 || header[0] !== 0x49 || header[1] !== 0x44 || header[2] !== 0x33) {
+    return null;
+  }
+  if (header.byteLength < 10) return "invalid";
+  const major = header[3] ?? 0;
+  const flags = header[5] ?? 0;
+  const tagSize = readSyncsafeUint32(header, 6);
+  const hasFooter = (flags & 0x10) !== 0;
+  const hasExtended = (flags & 0x40) !== 0;
+  const unsync = (flags & 0x80) !== 0;
+  const audioOffset = 10 + tagSize + (hasFooter ? 10 : 0);
+  if (audioOffset > totalSize) return "invalid";
+  return {
+    tagSize,
+    major,
+    audioOffset,
+    framesReadable: !unsync && !hasExtended && (major === 3 || major === 4),
+  };
+};
+
 export const retagMp3Bytes = (
   mp3Bytes: Uint8Array,
   patch: TrackTagPatch,
@@ -624,18 +603,15 @@ export const retagMp3Bytes = (
   let audioOffset = 0;
   let existingFrames: Array<Id3Frame> = [];
 
-  if (mp3Bytes[0] === 0x49 && mp3Bytes[1] === 0x44 && mp3Bytes[2] === 0x33) {
-    if (mp3Bytes.byteLength < 10) return { status: "invalid" };
-    const major = mp3Bytes[3] ?? 0;
-    const flags = mp3Bytes[5] ?? 0;
-    const tagSize = readSyncsafeUint32(mp3Bytes, 6);
-    const hasFooter = (flags & 0x10) !== 0;
-    const hasExtended = (flags & 0x40) !== 0;
-    const unsync = (flags & 0x80) !== 0;
-    audioOffset = 10 + tagSize + (hasFooter ? 10 : 0);
-    if (audioOffset > mp3Bytes.byteLength) return { status: "invalid" };
-    if (!unsync && !hasExtended && (major === 3 || major === 4)) {
-      existingFrames = parseId3v2Frames(mp3Bytes.subarray(10, 10 + tagSize), major);
+  const parsedHeader = parseId3Header(mp3Bytes, mp3Bytes.byteLength);
+  if (parsedHeader === "invalid") return { status: "invalid" };
+  if (parsedHeader !== null) {
+    audioOffset = parsedHeader.audioOffset;
+    if (parsedHeader.framesReadable) {
+      existingFrames = parseId3v2Frames(
+        mp3Bytes.subarray(10, 10 + parsedHeader.tagSize),
+        parsedHeader.major,
+      );
     }
   } else if (!isLikelyMp3Audio(mp3Bytes, 0)) {
     return { status: "invalid" };
@@ -656,7 +632,6 @@ const retagMp3File = async (
   patch: TrackTagPatch,
 ): Promise<"retagged" | "invalid"> => {
   const src = await NodeFSP.open(filePath, "r");
-  let temporary: string | null = null;
   try {
     const stat = await src.stat();
     if (!stat.isFile() || stat.size < 4) return "invalid";
@@ -667,19 +642,14 @@ const retagMp3File = async (
     let audioOffset = 0;
     let existingFrames: Array<Id3Frame> = [];
 
-    if (header.byteLength >= 10 && header[0] === 0x49 && header[1] === 0x44 && header[2] === 0x33) {
-      const major = header[3] ?? 0;
-      const flags = header[5] ?? 0;
-      const tagSize = readSyncsafeUint32(header, 6);
-      const hasFooter = (flags & 0x10) !== 0;
-      const hasExtended = (flags & 0x40) !== 0;
-      const unsync = (flags & 0x80) !== 0;
-      audioOffset = 10 + tagSize + (hasFooter ? 10 : 0);
-      if (audioOffset > stat.size) return "invalid";
-      if (!unsync && !hasExtended && (major === 3 || major === 4) && tagSize <= 32 * 1024 * 1024) {
-        const tagBody = Buffer.allocUnsafe(tagSize);
-        if (tagSize > 0 && (await readExact(src, tagBody, 10))) {
-          existingFrames = parseId3v2Frames(tagBody, major);
+    const parsedHeader = parseId3Header(header, stat.size);
+    if (parsedHeader === "invalid") return "invalid";
+    if (parsedHeader !== null) {
+      audioOffset = parsedHeader.audioOffset;
+      if (parsedHeader.framesReadable && parsedHeader.tagSize <= 32 * 1024 * 1024) {
+        const tagBody = Buffer.allocUnsafe(parsedHeader.tagSize);
+        if (parsedHeader.tagSize > 0 && (await readExact(src, tagBody, 10))) {
+          existingFrames = parseId3v2Frames(tagBody, parsedHeader.major);
         }
       }
     } else if (!isLikelyMp3Audio(header, 0)) {
@@ -689,34 +659,18 @@ const retagMp3File = async (
     const tagBuf = buildUpdatedId3v24Tag(existingFrames, patch);
     if (tagBuf === null) return "invalid";
 
-    const dir = NodePath.dirname(filePath);
-    temporary = NodePath.join(dir, `.retag-${NodeCrypto.randomUUID()}.mp3`);
-    const dst = await NodeFSP.open(temporary, "wx", 0o644);
-    try {
-      await dst.writeFile(tagBuf);
-      const chunk = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
-      let offset = audioOffset;
-      while (offset < stat.size) {
-        const toRead = Math.min(COPY_CHUNK_BYTES, stat.size - offset);
-        const { bytesRead } = await src.read(chunk, 0, toRead, offset);
-        if (bytesRead <= 0) break;
-        await dst.writeFile(bytesRead === chunk.byteLength ? chunk : chunk.subarray(0, bytesRead));
-        offset += bytesRead;
-      }
-      await dst.sync();
-    } finally {
-      await dst.close();
-    }
-
-    await NodeFSP.chmod(temporary, 0o644).catch(() => {});
-    await NodeFSP.rename(temporary, filePath);
-    temporary = null;
+    await writeAtomicReplacement({
+      filePath,
+      source: src,
+      sourceSize: stat.size,
+      copyFromOffset: audioOffset,
+      tempPrefix: "retag",
+      tempExtension: ".mp3",
+      writePrefix: (dst) => dst.writeFile(tagBuf),
+    });
     return "retagged";
   } finally {
     await src.close().catch(() => {});
-    if (temporary !== null) {
-      await NodeFSP.rm(temporary, { force: true }).catch(() => {});
-    }
   }
 };
 
@@ -726,19 +680,13 @@ const sniffAudioContainer = async (filePath: string): Promise<"flac" | "mp3" | n
     handle = await NodeFSP.open(filePath, "r");
     const header = Buffer.alloc(4);
     const { bytesRead } = await handle.read(header, 0, 4, 0);
-    if (
-      bytesRead >= 4 &&
-      header[0] === 0x66 &&
-      header[1] === 0x4c &&
-      header[2] === 0x61 &&
-      header[3] === 0x43
-    ) {
+    if (isFlacMagicBytes(header.subarray(0, bytesRead))) {
       return "flac";
     }
     if (bytesRead >= 3 && header[0] === 0x49 && header[1] === 0x44 && header[2] === 0x33) {
       return "mp3";
     }
-    if (bytesRead >= 2 && header[0] === 0xff && ((header[1] ?? 0) & 0xe0) === 0xe0) {
+    if (isLikelyMp3Audio(header.subarray(0, bytesRead), 0)) {
       return "mp3";
     }
     return null;
@@ -754,19 +702,14 @@ export const retagAudioFile = async (
   patch: TrackTagPatch,
 ): Promise<RetagResult> => {
   const sniffed = await sniffAudioContainer(filePath);
-  if (sniffed === "flac") {
-    return { status: await retagFlacFile(filePath, patch), format: "flac" };
-  }
-  if (sniffed === "mp3") {
-    return { status: await retagMp3File(filePath, patch), format: "mp3" };
-  }
   const ext = NodePath.extname(filePath).toLowerCase();
-  const format = ext.startsWith(".") ? ext.slice(1) : ext;
-  if (ext === ".flac") {
+  const format = sniffed ?? (ext === ".flac" ? "flac" : ext === ".mp3" ? "mp3" : undefined);
+  if (format === "flac") {
     return { status: await retagFlacFile(filePath, patch), format: "flac" };
   }
-  if (ext === ".mp3") {
+  if (format === "mp3") {
     return { status: await retagMp3File(filePath, patch), format: "mp3" };
   }
-  return { status: "unsupported_format", format: format || "unknown" };
+  const label = ext.startsWith(".") ? ext.slice(1) : ext;
+  return { status: "unsupported_format", format: label || "unknown" };
 };

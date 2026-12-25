@@ -22,13 +22,13 @@ export const buildFtsPrefixQuery = (query: string): string => {
   if (folded.length === 0) return "";
   const tokens = folded
     .split(/\s+/u)
-    .map((token) => token.replaceAll('"', "").trim())
-    .filter((token) => token.length > 0 && /[\p{L}\p{N}]/u.test(token));
+    .map((token) => token.replaceAll('"', ""))
+    .filter((token) => /[\p{L}\p{N}]/u.test(token));
   if (tokens.length === 0) return "";
   return tokens.map((token) => `"${token}"*`).join(" AND ");
 };
 
-export const normalizeSongText = (text: string) =>
-  foldSearchText(text)
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim();
+export const stripSongPunctuation = (folded: string): string =>
+  folded.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
+export const normalizeSongText = (text: string) => stripSongPunctuation(foldSearchText(text));

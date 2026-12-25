@@ -1,5 +1,4 @@
 // @effect-diagnostics nodeBuiltinImport:off -- bin entrypoint sets up POSIX directory permissions and dispatches grace CLI commands.
-import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import * as BunHttpServer from "@effect/platform-bun/BunHttpServer";
@@ -30,6 +29,7 @@ import * as RelayNodeClient from "./relay/RelayNodeClient.ts";
 import * as LibraryScanner from "./scanner/LibraryScanner.ts";
 import * as LibraryWatcher from "./scanner/LibraryWatcher.ts";
 import * as SyncHub from "./sync/SyncHub.ts";
+import { ensurePrivateDir } from "./util/FsPermissions.ts";
 
 const bunSqliteDriver: Sqlite.SqliteDriver = {
   open: (options) => SqliteClient.make(options),
@@ -52,6 +52,11 @@ const httpServerLayer = Layer.unwrap(
   }),
 );
 
+const logBackgroundFailure = (message: string) =>
+  Effect.catchCause((cause) =>
+    Effect.logWarning(message).pipe(Effect.annotateLogs({ cause: String(cause) })),
+  );
+
 const backgroundScanLayer = Layer.effectDiscard(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
@@ -69,28 +74,34 @@ const backgroundScanLayer = Layer.effectDiscard(
       yield* Effect.forkScoped(
         Queue.take(enrichTriggers).pipe(
           Effect.andThen(
-            lyricsEnricher.enrichMissingBatch().pipe(Effect.catchCause(() => Effect.void)),
+            lyricsEnricher
+              .enrichMissingBatch()
+              .pipe(logBackgroundFailure("Background lyrics enrichment failed")),
           ),
           Effect.forever,
         ),
       );
       yield* Effect.forkScoped(
-        lyricsEnricher.enrichMissingBatch().pipe(
-          Effect.catchCause(() => Effect.void),
-          Effect.delay(Duration.minutes(5)),
-          Effect.repeat(Schedule.spaced(Duration.minutes(30))),
-        ),
+        lyricsEnricher
+          .enrichMissingBatch()
+          .pipe(
+            logBackgroundFailure("Background lyrics enrichment failed"),
+            Effect.delay(Duration.minutes(5)),
+            Effect.repeat(Schedule.spaced(Duration.minutes(30))),
+          ),
       );
     }
 
     if (losslessUpgrader.available) {
       yield* Effect.forkScoped(
-        losslessUpgrader.sweepSavedOnDemand().pipe(
-          Effect.andThen(losslessUpgrader.sweepLibraryAlbums()),
-          Effect.catchCause(() => Effect.void),
-          Effect.delay(Duration.seconds(15)),
-          Effect.repeat(Schedule.spaced(Duration.hours(3))),
-        ),
+        losslessUpgrader
+          .sweepSavedOnDemand()
+          .pipe(
+            Effect.andThen(losslessUpgrader.sweepLibraryAlbums()),
+            logBackgroundFailure("Background lossless upgrade sweep failed"),
+            Effect.delay(Duration.seconds(15)),
+            Effect.repeat(Schedule.spaced(Duration.hours(3))),
+          ),
       );
     }
 
@@ -275,8 +286,9 @@ const storageCompactionLayer = Layer.effectDiscard(
   }),
 ).pipe(Layer.provide(Main.services));
 
-const makeServeAppLayer = (
+const makeServeAppLayer = <E = never, R = never>(
   configLayer: Layer.Layer<ServerConfig.ServerConfig, Config.ConfigError>,
+  extraLayer?: Layer.Layer<never, E, R>,
 ) =>
   Layer.mergeAll(
     HttpRouter.serve(Layer.provideMerge(RelayNodeClient.layer, Main.router), {
@@ -284,6 +296,7 @@ const makeServeAppLayer = (
     }),
     backgroundScanLayer,
     storageCompactionLayer,
+    ...(extraLayer !== undefined ? [extraLayer] : []),
   ).pipe(
     Layer.provideMerge(httpServerLayer),
     Layer.provideMerge(sqliteLayer),
@@ -292,17 +305,44 @@ const makeServeAppLayer = (
     Layer.provideMerge(BunServices.layer),
   );
 
+const buildNodeBanner = (
+  nodeCfg: NodeConfig.GraceNodeConfig,
+  dataDir: string,
+  relayIdentity: RelayNodeClient.RelayNodeIdentity | undefined,
+  user: { readonly username: string; readonly role: NodeConfig.GraceNodeConfig["role"] },
+  options: { readonly serviceDetail?: string; readonly pairingCode?: string },
+) => {
+  const directHost = nodeCfg.host === "0.0.0.0" ? "127.0.0.1" : nodeCfg.host;
+  const directUrl = `http://${directHost}:${nodeCfg.port}`;
+  return Cli.formatNodeStartupBanner({
+    name: nodeCfg.name,
+    directUrl,
+    musicDir: nodeCfg.musicDir,
+    dataDir,
+    webOrigin: nodeCfg.webOrigin,
+    username: user.username,
+    role: user.role,
+    ...(options.serviceDetail !== undefined ? { serviceStatus: options.serviceDetail } : {}),
+    ...(nodeCfg.relayUrl !== undefined && relayIdentity !== undefined
+      ? {
+          relay: {
+            relayUrl: nodeCfg.relayUrl,
+            nodeId: relayIdentity.nodeId,
+            keyFingerprint: relayIdentity.keys.keyFingerprint,
+            e2eeKey: relayIdentity.e2eeKey,
+          },
+        }
+      : {}),
+    ...(options.pairingCode !== undefined ? { pairingCode: options.pairingCode } : {}),
+  });
+};
+
 const makeNodeServeAppLayer = (
   dataDir: string,
   nodeCfg: NodeConfig.GraceNodeConfig,
   issuePairOnStart: boolean,
 ) => {
-  NodeFS.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  try {
-    NodeFS.chmodSync(dataDir, 0o700);
-  } catch {
-    // Best-effort permission hardening on platforms without POSIX modes.
-  }
+  ensurePrivateDir(dataDir);
 
   const relayIdentity =
     nodeCfg.relayUrl !== undefined
@@ -347,46 +387,18 @@ const makeNodeServeAppLayer = (
         issuePairOnStart || existingTokens.length === 0
           ? yield* auth.issueMobileLoginCode(user, { short: true })
           : undefined;
-      const directHost = nodeCfg.host === "0.0.0.0" ? "127.0.0.1" : nodeCfg.host;
-      const directUrl = `http://${directHost}:${nodeCfg.port}`;
-      const banner = Cli.formatNodeStartupBanner({
-        name: nodeCfg.name,
-        directUrl,
-        musicDir: nodeCfg.musicDir,
+      const banner = buildNodeBanner(
+        nodeCfg,
         dataDir,
-        webOrigin: nodeCfg.webOrigin,
-        username: user.username,
-        role: user.role,
-        ...(nodeCfg.relayUrl !== undefined && relayIdentity !== undefined
-          ? {
-              relay: {
-                relayUrl: nodeCfg.relayUrl,
-                nodeId: relayIdentity.nodeId,
-                keyFingerprint: relayIdentity.keys.keyFingerprint,
-                e2eeKey: relayIdentity.e2eeKey,
-              },
-            }
-          : {}),
-        ...(issued !== undefined ? { pairingCode: issued.code } : {}),
-      });
+        relayIdentity,
+        user,
+        issued !== undefined ? { pairingCode: issued.code } : {},
+      );
       process.stdout.write(`${banner}\n`);
     }),
   ).pipe(Layer.provide(Main.services));
 
-  return Layer.mergeAll(
-    HttpRouter.serve(Layer.provideMerge(RelayNodeClient.layer, Main.router), {
-      disableLogger: false,
-    }),
-    backgroundScanLayer,
-    storageCompactionLayer,
-    nodeBannerLayer,
-  ).pipe(
-    Layer.provideMerge(httpServerLayer),
-    Layer.provideMerge(sqliteLayer),
-    Layer.provideMerge(Reactivity.layer),
-    Layer.provideMerge(nodeConfigLayer),
-    Layer.provideMerge(BunServices.layer),
-  );
+  return makeServeAppLayer(nodeConfigLayer, nodeBannerLayer);
 };
 
 const makeRelayAppLayer = (command: Extract<Cli.CliCommand, { readonly _tag: "Relay" }>) => {
@@ -422,27 +434,8 @@ const issueCodeForNode = Effect.fn("Cli.issueCodeForNode")(function* (
     role: nodeCfg.role,
   });
   const issued = yield* auth.issueMobileLoginCode(user, { short: true });
-  const directHost = nodeCfg.host === "0.0.0.0" ? "127.0.0.1" : nodeCfg.host;
-  const directUrl = `http://${directHost}:${nodeCfg.port}`;
-  return Cli.formatNodeStartupBanner({
-    name: nodeCfg.name,
-    directUrl,
-    musicDir: nodeCfg.musicDir,
-    dataDir,
-    webOrigin: nodeCfg.webOrigin,
-    username: user.username,
-    role: user.role,
-    ...(serviceDetail !== undefined ? { serviceStatus: serviceDetail } : {}),
-    ...(nodeCfg.relayUrl !== undefined && relayIdentity !== undefined
-      ? {
-          relay: {
-            relayUrl: nodeCfg.relayUrl,
-            nodeId: relayIdentity.nodeId,
-            keyFingerprint: relayIdentity.keys.keyFingerprint,
-            e2eeKey: relayIdentity.e2eeKey,
-          },
-        }
-      : {}),
+  return buildNodeBanner(nodeCfg, dataDir, relayIdentity, user, {
+    ...(serviceDetail !== undefined ? { serviceDetail } : {}),
     pairingCode: issued.code,
   });
 });
@@ -490,7 +483,7 @@ function runMainCli(): void {
   if (cliCommand._tag === "Help") {
     process.stdout.write(`${Cli.CLI_USAGE}\n`);
   } else if (cliCommand._tag === "Version") {
-    process.stdout.write(`grace ${process.env.GRACE_VERSION ?? "0.3.0"}\n`);
+    process.stdout.write(`grace ${process.env.GRACE_VERSION ?? ServerConfig.DEFAULT_VERSION}\n`);
   } else if (cliCommand._tag === "Serve") {
     if (shouldUseEnvServe(cliCommand)) {
       Layer.launch(makeServeAppLayer(serveEnvConfigLayer)).pipe(
@@ -583,7 +576,8 @@ function runMainCli(): void {
   } else if (cliCommand._tag === "ConnectStatus") {
     const dataDir = cliCommand.dataDir ?? NodeConfig.defaultGraceDataDir();
     const saved = NodeConfig.loadNodeConfig(dataDir);
-    const identity = Cli.loadExistingRelayIdentity(dataDir, saved?.name ?? "grace");
+    const existing = Cli.loadExistingRelayIdentity(dataDir, saved?.name ?? "grace");
+    const identity = existing.identity;
     Effect.gen(function* () {
       if (!saved?.relayUrl) {
         const lines = [
@@ -598,15 +592,21 @@ function runMainCli(): void {
         process.stdout.write(`${lines.join("\n")}\n`);
         return;
       }
-      const activeIdentity =
-        identity ?? RelayNodeClient.loadOrCreateRelayIdentity(dataDir, saved.name);
+      if (identity === undefined) {
+        const detail =
+          existing.error !== undefined ? `key unreadable: ${existing.error}` : "key missing";
+        process.stdout.write(
+          `Relay:        ${saved.relayUrl}\nNode ID:      ${detail}\nData dir:     ${dataDir}\n`,
+        );
+        return;
+      }
       const probe = yield* Effect.promise(() =>
-        Cli.probeRelayNodeStatus(saved.relayUrl!, activeIdentity),
+        Cli.probeRelayNodeStatus(saved.relayUrl!, identity),
       );
       const lines = [
         `Relay:        ${saved.relayUrl}`,
-        `Node ID:      ${activeIdentity.nodeId}`,
-        `Fingerprint:  ${activeIdentity.keys.keyFingerprint}`,
+        `Node ID:      ${identity.nodeId}`,
+        `Fingerprint:  ${identity.keys.keyFingerprint}`,
         `Reachability: ${probe.state} (${probe.detail})`,
         `Data dir:     ${dataDir}`,
       ];
@@ -646,15 +646,20 @@ function runMainCli(): void {
         `Service:      ${service.detail} (${service.unitPath})`,
       ];
       if (saved?.relayUrl) {
-        const identity =
-          Cli.loadExistingRelayIdentity(dataDir, saved.name) ??
-          RelayNodeClient.loadOrCreateRelayIdentity(dataDir, saved.name);
-        const probe = yield* Effect.promise(() =>
-          Cli.probeRelayNodeStatus(saved.relayUrl!, identity),
-        );
-        lines.push(
-          `Relay:        ${saved.relayUrl} (${probe.state}, node: ${identity.nodeId}, fingerprint: ${identity.keys.keyFingerprint})`,
-        );
+        const existing = Cli.loadExistingRelayIdentity(dataDir, saved.name);
+        const identity = existing.identity;
+        if (identity === undefined) {
+          const detail =
+            existing.error !== undefined ? `key unreadable: ${existing.error}` : "key missing";
+          lines.push(`Relay:        ${saved.relayUrl} (${detail})`);
+        } else {
+          const probe = yield* Effect.promise(() =>
+            Cli.probeRelayNodeStatus(saved.relayUrl!, identity),
+          );
+          lines.push(
+            `Relay:        ${saved.relayUrl} (${probe.state}, node: ${identity.nodeId}, fingerprint: ${identity.keys.keyFingerprint})`,
+          );
+        }
       } else {
         lines.push("Relay:        disabled");
       }

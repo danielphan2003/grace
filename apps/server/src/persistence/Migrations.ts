@@ -22,6 +22,7 @@ import Migration0017 from "./Migrations/017_TrackMetadataVerified.ts";
 import Migration0018 from "./Migrations/018_PeerReputationAndAlbumUpgrades.ts";
 import Migration0019 from "./Migrations/019_LyricsSearch.ts";
 import Migration0020 from "./Migrations/020_ProviderEnvironment.ts";
+import Migration0021 from "./Migrations/021_TrackIndexesAndQueueMembership.ts";
 
 const migrationEntries = [
   [1, "InitialLibrary", Migration0001],
@@ -44,6 +45,7 @@ const migrationEntries = [
   [18, "PeerReputationAndAlbumUpgrades", Migration0018],
   [19, "LyricsSearch", Migration0019],
   [20, "ProviderEnvironment", Migration0020],
+  [21, "TrackIndexesAndQueueMembership", Migration0021],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
@@ -61,40 +63,28 @@ const makeMigrationLoader = (throughId?: number) =>
 
 const run = Migrator.make({});
 
-export interface RunMigrationsOptions {
-  readonly toMigrationInclusive?: number | undefined;
-}
-
-export const hasPendingMigrations = Effect.fn("Migrations.hasPendingMigrations")(function* () {
-  const sql = yield* SqlClient.SqlClient;
-  const tables = yield* sql`
-    SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'
-  `;
-  if (tables.length === 0) return true;
-  const rows = yield* sql<{ readonly latestId: number | null }>`
-    SELECT MAX(migration_id) AS latestId FROM effect_sql_migrations
-  `;
-  return (rows[0]?.latestId ?? 0) < latestMigrationId;
-});
-
-export const runMigrations = Effect.fn("Migrations.runMigrations")(function* ({
-  toMigrationInclusive,
-}: RunMigrationsOptions = {}) {
+// Shared ledger probe; both callers already run inside Effect.fn spans.
+const latestRecordedMigrationId = Effect.fnUntraced(function* () {
   const sql = yield* SqlClient.SqlClient;
   const ledger = yield* sql`
     SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'effect_sql_migrations'
   `;
-  const [latest] =
-    ledger.length === 0
-      ? []
-      : yield* sql<{ readonly id: number | null }>`
-          SELECT MAX(migration_id) AS id FROM effect_sql_migrations
-        `;
-  const latestRecordedId = latest?.id ?? 0;
-  const pending = migrationEntries.filter(
-    ([id]) =>
-      id > latestRecordedId && (toMigrationInclusive === undefined || id <= toMigrationInclusive),
-  );
+  if (ledger.length === 0) return 0;
+  const rows = yield* sql<{ readonly id: number | null }>`
+    SELECT MAX(migration_id) AS id FROM effect_sql_migrations
+  `;
+  return rows[0]?.id ?? 0;
+});
+
+export const hasPendingMigrations = Effect.fn("Migrations.hasPendingMigrations")(function* () {
+  const latestRecordedId = yield* latestRecordedMigrationId();
+  return latestRecordedId < latestMigrationId;
+});
+
+export const runMigrations = Effect.fn("Migrations.runMigrations")(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const latestRecordedId = yield* latestRecordedMigrationId();
+  const pending = migrationEntries.filter(([id]) => id > latestRecordedId);
 
   // One transaction per migration so a long index build resumes cleanly after a restart.
   const executedMigrations: Array<readonly [id: number, name: string]> = [];

@@ -40,30 +40,54 @@ export interface LibraryWatcherHandle {
   readonly close: () => void;
 }
 
+export interface MusicDirWatcherDeps {
+  readonly watch?: (
+    dir: string,
+    options: { readonly recursive: true },
+    listener: (eventType: string, filename: string | Buffer | null) => void,
+  ) => {
+    on(event: "error", listener: (error: unknown) => void): unknown;
+    close(): void;
+  };
+  readonly schedule?: (callback: () => void, delayMs: number) => () => void;
+}
+
 export const startMusicDirWatcher = (options: {
   readonly dir: string;
   readonly debounceMs: number;
   readonly onTrigger: () => void;
   readonly onError?: (error: unknown) => void;
+  readonly deps?: MusicDirWatcherDeps;
 }): LibraryWatcherHandle | undefined => {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancelTimer: (() => void) | undefined;
   let closed = false;
+
+  const watch: NonNullable<MusicDirWatcherDeps["watch"]> =
+    options.deps?.watch ??
+    ((dir, watchOptions, listener) =>
+      NodeFS.watch(dir, watchOptions, (eventType, filename) => listener(eventType, filename)));
+  const scheduleTimer: NonNullable<MusicDirWatcherDeps["schedule"]> =
+    options.deps?.schedule ??
+    ((callback, delayMs) => {
+      const timer = setTimeout(callback, delayMs);
+      return () => clearTimeout(timer);
+    });
 
   const schedule = () => {
     if (closed) return;
-    if (timer !== undefined) clearTimeout(timer);
-    timer = setTimeout(
+    cancelTimer?.();
+    cancelTimer = scheduleTimer(
       () => {
-        timer = undefined;
+        cancelTimer = undefined;
         if (!closed) options.onTrigger();
       },
       Math.max(50, options.debounceMs),
     );
   };
 
-  let watcher: NodeFS.FSWatcher;
+  let watcher: ReturnType<NonNullable<MusicDirWatcherDeps["watch"]>>;
   try {
-    watcher = NodeFS.watch(options.dir, { recursive: true }, (_eventType, filename) => {
+    watcher = watch(options.dir, { recursive: true }, (_eventType, filename) => {
       const name = typeof filename === "string" ? filename : undefined;
       if (shouldTriggerLibraryScan(name)) {
         schedule();
@@ -81,10 +105,8 @@ export const startMusicDirWatcher = (options: {
   return {
     close: () => {
       closed = true;
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
+      cancelTimer?.();
+      cancelTimer = undefined;
       try {
         watcher.close();
       } catch {

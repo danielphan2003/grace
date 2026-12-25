@@ -50,6 +50,13 @@ import * as ServerConfig from "../config/ServerConfig.ts";
 import * as Routes from "../http/Routes.ts";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import * as SyncHub from "../sync/SyncHub.ts";
+import { chmodBestEffort, ensurePrivateDir } from "../util/FsPermissions.ts";
+import {
+  BIN_OP_HTTP_FRAME,
+  BIN_OP_HTTP_REQ,
+  decodeRelayBinaryFrame,
+  encodeRelayBinaryFrame,
+} from "./RelayFraming.ts";
 
 registerNativeAesGcmBackend({
   encrypt(key, nonce, plaintext, aad) {
@@ -82,8 +89,6 @@ registerNativeAesGcmBackend({
 
 const MAX_RESPONSE_CHUNK_BYTES = 128 * 1024;
 const TUNNEL_GZIP_MIN_BYTES = 512;
-const BIN_OP_HTTP_REQ = 0x01;
-const BIN_OP_HTTP_FRAME = 0x02;
 const INITIAL_RECONNECT_DELAY_MS = 1_000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const KEEPALIVE_INTERVAL_MS = 25_000;
@@ -98,16 +103,6 @@ const isCompressibleContentType = (contentType: string | undefined): boolean => 
     lower.startsWith("application/xml") ||
     lower.startsWith("image/svg+xml")
   );
-};
-
-const encodeBinaryHttpFrame = (reqId: string, frameBytes: Uint8Array): Uint8Array => {
-  const idBytes = utf8Encode(reqId);
-  const out = new Uint8Array(2 + idBytes.byteLength + frameBytes.byteLength);
-  out[0] = BIN_OP_HTTP_FRAME;
-  out[1] = idBytes.byteLength;
-  out.set(idBytes, 2);
-  out.set(frameBytes, 2 + idBytes.byteLength);
-  return out;
 };
 
 const decodeWsClientMessageJson = Schema.decodeUnknownEffect(
@@ -138,12 +133,7 @@ export function loadOrCreateRelayIdentity(
   dataDir: string,
   fallbackNodeId: string,
 ): RelayNodeIdentity {
-  NodeFS.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  try {
-    NodeFS.chmodSync(dataDir, 0o700);
-  } catch {
-    // Best-effort permission hardening on platforms without POSIX modes.
-  }
+  ensurePrivateDir(dataDir);
 
   const keyPath = NodePath.join(dataDir, "relay-key.json");
   if (NodeFS.existsSync(keyPath)) {
@@ -162,11 +152,7 @@ export function loadOrCreateRelayIdentity(
         typeof parsed.createdAtMs === "number" && Number.isFinite(parsed.createdAtMs)
           ? parsed.createdAtMs
           : Date.now();
-      try {
-        NodeFS.chmodSync(keyPath, 0o600);
-      } catch {
-        // Ignore chmod failures on non-POSIX filesystems.
-      }
+      chmodBestEffort(keyPath, 0o600);
       return { nodeId, e2eeKey, createdAtMs, keys };
     }
     throw new Error(`Invalid relay identity file at ${keyPath}`);
@@ -180,11 +166,7 @@ export function loadOrCreateRelayIdentity(
     encoding: "utf8",
     mode: 0o600,
   });
-  try {
-    NodeFS.chmodSync(keyPath, 0o600);
-  } catch {
-    // Ignore chmod failures on non-POSIX filesystems.
-  }
+  chmodBestEffort(keyPath, 0o600);
   return { nodeId, e2eeKey, createdAtMs, keys };
 }
 
@@ -434,7 +416,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         undefined,
         rand,
       );
-      if (!sendBinary(ws, encodeBinaryHttpFrame(reqId, headFrame))) {
+      if (!sendBinary(ws, encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, headFrame))) {
         return;
       }
 
@@ -445,7 +427,6 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
             offset,
             Math.min(offset + MAX_RESPONSE_CHUNK_BYTES, chunk.byteLength),
           );
-          if (slice.byteLength === 0) continue;
           const encrypted = encryptRelayFrameForVersion(
             encKey,
             slice,
@@ -455,7 +436,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
             rand,
           );
           seq += 1;
-          if (!sendBinary(ws, encodeBinaryHttpFrame(reqId, encrypted))) {
+          if (!sendBinary(ws, encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, encrypted))) {
             return false;
           }
         }
@@ -498,7 +479,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         undefined,
         rand,
       );
-      if (!sendBinary(ws, encodeBinaryHttpFrame(reqId, eofFrame))) {
+      if (!sendBinary(ws, encodeRelayBinaryFrame(BIN_OP_HTTP_FRAME, reqId, eofFrame))) {
         return;
       }
       sendJson(ws, { type: "http_end", reqId });
@@ -512,7 +493,15 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
     }
   };
 
-  const closeRelayedSession = (ws: WebSocket, streamId: string) => {
+  const createWsSession = (streamId: string): RelayedWsSession => ({
+    streamId,
+    user: null,
+    closed: false,
+    unsubscribe: undefined,
+    chain: Promise.resolve(),
+  });
+
+  const removeWsSession = (streamId: string): void => {
     const session = wsSessions.get(streamId);
     if (session !== undefined) {
       session.closed = true;
@@ -520,19 +509,17 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       session.unsubscribe = undefined;
       wsSessions.delete(streamId);
     }
+  };
+
+  const closeRelayedSession = (ws: WebSocket, streamId: string) => {
+    removeWsSession(streamId);
     sendJson(ws, { type: "ws_close", streamId });
   };
 
   const handleWsClientFrame = (ws: WebSocket, streamId: string, encodedFrame: string): void => {
     let session = wsSessions.get(streamId);
     if (session === undefined) {
-      session = {
-        streamId,
-        user: null,
-        closed: false,
-        unsubscribe: undefined,
-        chain: Promise.resolve(),
-      };
+      session = createWsSession(streamId);
       wsSessions.set(streamId, session);
     }
 
@@ -659,12 +646,9 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
       if (stopped || ws !== currentWs) return;
       if (event.data instanceof Uint8Array || event.data instanceof ArrayBuffer) {
         const bytes = event.data instanceof Uint8Array ? event.data : new Uint8Array(event.data);
-        if (bytes.byteLength >= 2 && bytes[0] === BIN_OP_HTTP_REQ) {
-          const idLen = bytes[1]!;
-          if (idLen === 0 || 2 + idLen > bytes.byteLength) return;
-          const reqId = utf8Decode(bytes.subarray(2, 2 + idLen));
-          const frameBytes = bytes.subarray(2 + idLen);
-          void handleHttpReq(ws, reqId, frameBytes);
+        const frame = decodeRelayBinaryFrame(bytes, BIN_OP_HTTP_REQ);
+        if (frame !== undefined) {
+          void handleHttpReq(ws, frame.reqId, frame.payload);
           return;
         }
       }
@@ -699,13 +683,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         }
         case "ws_open": {
           if (typeof msg.streamId !== "string") return;
-          wsSessions.set(msg.streamId, {
-            streamId: msg.streamId,
-            user: null,
-            closed: false,
-            unsubscribe: undefined,
-            chain: Promise.resolve(),
-          });
+          wsSessions.set(msg.streamId, createWsSession(msg.streamId));
           return;
         }
         case "ws_c2n": {
@@ -715,13 +693,7 @@ function startRelayNodeClient(options: RelayNodeClientOptions): RelayNodeHandle 
         }
         case "ws_close": {
           if (typeof msg.streamId !== "string") return;
-          const session = wsSessions.get(msg.streamId);
-          if (session !== undefined) {
-            session.closed = true;
-            session.unsubscribe?.();
-            session.unsubscribe = undefined;
-            wsSessions.delete(msg.streamId);
-          }
+          removeWsSession(msg.streamId);
           return;
         }
         default:
@@ -832,10 +804,9 @@ export const acquireWithHandler = Effect.fn("RelayNodeClient.acquireWithHandler"
             ),
           subscribeUserSync: (user, onMessage) => {
             const fiber = runFork(
-              hub.streamForUser(user.id).pipe(
-                Stream.runForEach((msg) => Effect.sync(() => onMessage(msg))),
-                Effect.ignore,
-              ),
+              hub
+                .streamForUser(user.id)
+                .pipe(Stream.runForEach((msg) => Effect.sync(() => onMessage(msg)))),
             );
             return () => {
               fiber.interruptUnsafe();
@@ -861,7 +832,7 @@ export const acquireWithHandler = Effect.fn("RelayNodeClient.acquireWithHandler"
                 }
                 const saved = yield* store.saveQueue(user.id, parsed.input);
                 yield* hub.publishQueue(saved);
-              }).pipe(Effect.ignore),
+              }),
             ),
           onConnected: () => {
             runFork(

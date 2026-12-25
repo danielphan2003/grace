@@ -52,9 +52,7 @@ export const identify = Effect.fn("Recognition.identify")(function* (
   const track = Option.getOrUndefined(yield* store.matchSong(song.artist, song.title));
   let memory: MusicMemory | undefined;
   if (input.saveMemory) {
-    const existing = yield* store
-      .listMemories(userId)
-      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<MusicMemory>));
+    const existing = yield* store.listMemories(userId);
     const duplicate = existing.find(
       (item) =>
         item.source === "listen" &&

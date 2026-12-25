@@ -13,7 +13,7 @@ import * as LibraryScanner from "../scanner/LibraryScanner.ts";
 import * as SyncHub from "../sync/SyncHub.ts";
 import * as DrainableWorker from "../util/DrainableWorker.ts";
 import * as LyricsEnricher from "./LyricsEnricher.ts";
-import { cleanupImportedTrackMetadata } from "./TrackMetadataService.ts";
+import { cleanupImportedTrackMetadata, fetchRemoteCover } from "./TrackMetadataService.ts";
 import {
   type PeerHistory,
   type PeerReputation,
@@ -77,12 +77,16 @@ export class LosslessUpgrader extends Context.Service<
     readonly start: (req: UpgradeRequest) => UpgradeJob | undefined;
     readonly get: (trackId: string) => UpgradeJob | undefined;
     readonly enqueueSavedTrack: (track: Track) => Effect.Effect<boolean>;
-    readonly sweepSavedOnDemand: (
-      limit?: number,
-    ) => Effect.Effect<{ readonly checked: number; readonly upgraded: number }>;
-    readonly sweepLibraryAlbums: (
-      limit?: number,
-    ) => Effect.Effect<{ readonly checked: number; readonly upgraded: number }>;
+    readonly sweepSavedOnDemand: (limit?: number) => Effect.Effect<{
+      readonly checked: number;
+      readonly upgraded: number;
+      readonly failed?: number;
+    }>;
+    readonly sweepLibraryAlbums: (limit?: number) => Effect.Effect<{
+      readonly checked: number;
+      readonly upgraded: number;
+      readonly failed?: number;
+    }>;
     readonly drain: Effect.Effect<void>;
   }
 >()("@grace/server/acquisition/LosslessUpgrader") {}
@@ -100,15 +104,8 @@ export const layer = Layer.effect(
     const acquisitionBaseUrl = Option.getOrUndefined(config.acquisitionUrl ?? Option.none());
     const importBaseUrl = Option.getOrUndefined(config.importUrl ?? Option.none());
 
-    const cooldownUntil = new Map<string, number>();
-
-    const setCooldown = (trackId: string, ms: number): void => {
-      cooldownUntil.set(trackId, Date.now() + ms);
-      if (cooldownUntil.size > 4_096) {
-        const oldest = cooldownUntil.keys().next().value;
-        if (oldest !== undefined) cooldownUntil.delete(oldest);
-      }
-    };
+    const cooldownUntil = LyricsEnricher.createCooldownTracker();
+    const setCooldown = cooldownUntil.set;
 
     const manager =
       acquisitionBaseUrl !== undefined && importBaseUrl !== undefined
@@ -173,26 +170,9 @@ export const layer = Layer.effect(
                         artworkUrl !== undefined &&
                         artworkUrl.length > 0
                       ) {
-                        fallbackCover = yield* Effect.tryPromise({
-                          try: async () => {
-                            const res = await fetch(
-                              new URL(
-                                `/cover?url=${encodeURIComponent(artworkUrl)}`,
-                                acquisitionBaseUrl,
-                              ),
-                              {
-                                method: "GET",
-                                redirect: "error",
-                                signal: AbortSignal.timeout(8_000),
-                              },
-                            );
-                            if (!res.ok) return null;
-                            const mimeType = res.headers.get("content-type") ?? "image/jpeg";
-                            const data = new Uint8Array(await res.arrayBuffer());
-                            return data.byteLength > 0 ? { mimeType, data } : null;
-                          },
-                          catch: () => null,
-                        }).pipe(Effect.orElseSucceed(() => null));
+                        fallbackCover = yield* Effect.promise(() =>
+                          fetchRemoteCover(acquisitionBaseUrl, artworkUrl, 8_000),
+                        );
                       }
                       if (fallbackCover !== null) {
                         const coverPayload = fallbackCover;
@@ -341,7 +321,18 @@ export const layer = Layer.effect(
       limit = DEFAULT_SWEEP_LIMIT,
     ) {
       if (manager === undefined) return { checked: 0, upgraded: 0 };
-      const index = yield* store.listTrackIndex().pipe(Effect.orElseSucceed(() => []));
+      const indexResult = yield* store.listTrackIndex().pipe(
+        Effect.tapError((error) =>
+          Effect.logWarning("LosslessUpgrader sweep could not list tracks").pipe(
+            Effect.annotateLogs({
+              error: error instanceof Error ? error.message : "Unknown error",
+            }),
+          ),
+        ),
+        Effect.option,
+      );
+      if (Option.isNone(indexResult)) return { checked: 0, upgraded: 0, failed: 1 };
+      const index = indexResult.value;
       const now = yield* Clock.currentTimeMillis;
       let checked = 0;
       let upgraded = 0;
@@ -455,8 +446,14 @@ export const layer = Layer.effect(
         }
         return { checked: albums.length, upgraded };
       },
-      Effect.tapError(() => Effect.logWarning("Library album upgrade sweep failed")),
-      Effect.orElseSucceed(() => ({ checked: 0, upgraded: 0 })),
+      Effect.tapError((error) =>
+        Effect.logWarning("Library album upgrade sweep failed").pipe(
+          Effect.annotateLogs({
+            error: error instanceof Error ? error.message : "Unknown error",
+          }),
+        ),
+      ),
+      Effect.orElseSucceed(() => ({ checked: 0, upgraded: 0, failed: 1 })),
     );
 
     return {

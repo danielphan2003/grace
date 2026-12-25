@@ -57,6 +57,9 @@ describe("@grace/server/persistence/Sqlite", () => {
             reader`INSERT INTO sync_events (event_tag, entity_id, created_at_ms) VALUES ('x', 'y', 1)`,
           );
           expect(writeOnReader._tag).toBe("Failure");
+          if (writeOnReader._tag === "Failure") {
+            expect(String(writeOnReader.cause).toLowerCase()).toContain("readonly");
+          }
 
           yield* db.checkpoint();
         }).pipe(Effect.provide(sqliteLayer));

@@ -30,6 +30,7 @@ import {
   type YoutubeSearchResult,
 } from "@grace/providers/youtube";
 import { defaultGraceDataDir } from "../cli/NodeConfig.ts";
+import { asJsonRecord, readJsonBody } from "./LibraryImporter.ts";
 import { isSafePeerUsername } from "./LibraryImporterResolve.ts";
 import {
   type LyricsLookupResult,
@@ -131,6 +132,60 @@ const lyricsCache = new Map<
   { readonly result: LyricsLookupResult; readonly expiresAt: number }
 >();
 
+const setBoundedTtlEntry = <K, V extends { readonly expiresAt: number }>(
+  cache: Map<K, V>,
+  key: K,
+  entry: V,
+  now: number,
+  maxEntries: number,
+): void => {
+  cache.delete(key);
+  for (const [oldKey, oldEntry] of cache) {
+    if (oldEntry.expiresAt <= now) cache.delete(oldKey);
+  }
+  while (cache.size >= maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+  cache.set(key, entry);
+};
+
+const setByteBoundedCacheEntry = <
+  K,
+  V extends { readonly data: { readonly byteLength: number }; readonly expiresAt: number },
+>(
+  cache: Map<K, V>,
+  key: K,
+  entry: V,
+  currentBytes: number,
+  maxBytes: number,
+  now: number,
+): number => {
+  const existing = cache.get(key);
+  if (existing !== undefined) {
+    cache.delete(key);
+    currentBytes -= existing.data.byteLength;
+  }
+  for (const [oldKey, oldEntry] of cache) {
+    if (oldEntry.expiresAt > now) continue;
+    cache.delete(oldKey);
+    currentBytes -= oldEntry.data.byteLength;
+  }
+  while (cache.size > 0 && currentBytes + entry.data.byteLength > maxBytes) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = cache.get(oldestKey);
+    cache.delete(oldestKey);
+    if (oldest !== undefined) currentBytes -= oldest.data.byteLength;
+  }
+  if (entry.data.byteLength <= maxBytes) {
+    cache.set(key, entry);
+    currentBytes += entry.data.byteLength;
+  }
+  return currentBytes;
+};
+
 const LYRICS_CANDIDATE_CACHE_TTL_MS = 15 * 60_000;
 const MAX_LYRICS_CANDIDATE_CACHE = 256;
 const lyricsCandidateCache = new Map<
@@ -141,17 +196,14 @@ const lyricsCandidateCache = new Map<
 const cacheLyricsCandidates = (candidates: ReadonlyArray<LyricsSearchCandidate>): void => {
   const now = Date.now();
   const expiresAt = now + LYRICS_CANDIDATE_CACHE_TTL_MS;
-  for (const [key, entry] of lyricsCandidateCache) {
-    if (entry.expiresAt <= now) lyricsCandidateCache.delete(key);
-  }
   for (const candidate of candidates) {
-    lyricsCandidateCache.delete(candidate.id);
-    lyricsCandidateCache.set(candidate.id, { candidate, expiresAt });
-    while (lyricsCandidateCache.size > MAX_LYRICS_CANDIDATE_CACHE) {
-      const oldest = lyricsCandidateCache.keys().next().value;
-      if (oldest === undefined) break;
-      lyricsCandidateCache.delete(oldest);
-    }
+    setBoundedTtlEntry(
+      lyricsCandidateCache,
+      candidate.id,
+      { candidate, expiresAt },
+      now,
+      MAX_LYRICS_CANDIDATE_CACHE,
+    );
   }
 };
 
@@ -191,16 +243,22 @@ const poTokenMinter = new PoTokenMinter(async () => {
 
 const youtube = new YoutubeProvider(timedYoutubeFetch, poTokenMinter);
 const soulseek = createSoulseekProvider(process.env, config.downloadsDir);
-const recognitionProviders = [
-  new ShazamProvider(),
-  new AcrCloudProvider(
-    process.env.GRACE_ACRCLOUD_HOST,
-    process.env.GRACE_ACRCLOUD_ACCESS_KEY,
-    process.env.GRACE_ACRCLOUD_ACCESS_SECRET,
-  ),
-  new AuddProvider(process.env.GRACE_AUDD_TOKEN),
-  new AcoustIdProvider(process.env.GRACE_ACOUSTID_TOKEN),
-];
+const buildRecognitionProviders = (overrides?: RemoteRecognitionCredentials) => {
+  const acrHost = overrides?.acrcloud?.host ?? process.env.GRACE_ACRCLOUD_HOST;
+  const acrKey = overrides?.acrcloud?.accessKey ?? process.env.GRACE_ACRCLOUD_ACCESS_KEY;
+  const acrSecret = overrides?.acrcloud?.accessSecret ?? process.env.GRACE_ACRCLOUD_ACCESS_SECRET;
+  const auddToken = overrides?.audd?.token ?? process.env.GRACE_AUDD_TOKEN;
+  const acoustToken = overrides?.acoustid?.token ?? process.env.GRACE_ACOUSTID_TOKEN;
+  return [
+    new ShazamProvider(),
+    acrHost && acrKey && acrSecret
+      ? new AcrCloudProvider(acrHost, acrKey, acrSecret)
+      : new AcrCloudProvider(),
+    new AuddProvider(auddToken),
+    new AcoustIdProvider(acoustToken),
+  ];
+};
+const recognitionProviders = buildRecognitionProviders();
 
 const parseRemoteRecognitionCredentials = (
   raw: unknown,
@@ -243,20 +301,9 @@ const recognitionForRequest = (
   overrides: RemoteRecognitionCredentials | undefined,
 ): RecognitionService => {
   if (!overrides) return recognition;
-  const acrHost = overrides.acrcloud?.host ?? process.env.GRACE_ACRCLOUD_HOST;
-  const acrKey = overrides.acrcloud?.accessKey ?? process.env.GRACE_ACRCLOUD_ACCESS_KEY;
-  const acrSecret = overrides.acrcloud?.accessSecret ?? process.env.GRACE_ACRCLOUD_ACCESS_SECRET;
-  const auddToken = overrides.audd?.token ?? process.env.GRACE_AUDD_TOKEN;
-  const acoustToken = overrides.acoustid?.token ?? process.env.GRACE_ACOUSTID_TOKEN;
-  const perRequest = [
-    new ShazamProvider(),
-    acrHost && acrKey && acrSecret
-      ? new AcrCloudProvider(acrHost, acrKey, acrSecret)
-      : new AcrCloudProvider(),
-    new AuddProvider(auddToken),
-    new AcoustIdProvider(acoustToken),
-  ];
-  return new RecognitionService(new ProviderRegistry("server", perRequest));
+  return new RecognitionService(
+    new ProviderRegistry("server", buildRecognitionProviders(overrides)),
+  );
 };
 const registry = new ProviderRegistry(
   "server",
@@ -302,6 +349,20 @@ const isCompletedTransferState = (value: unknown): boolean => {
   return s === "succeeded" || s === "completed" || s === "complete";
 };
 
+const transferPeerUsername = (
+  record: {
+    readonly peer_username?: unknown;
+    readonly peerUsername?: unknown;
+    readonly username?: unknown;
+  },
+  fallbackPeer?: string,
+): string | undefined => {
+  for (const value of [record.peer_username, record.peerUsername, record.username]) {
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return fallbackPeer;
+};
+
 const extractCompletedDownloadPeers = (payload: unknown): ReadonlySet<string> => {
   const peers = new Set<string>();
   const recordIfCompleted = (entry: unknown, fallbackPeer?: string): void => {
@@ -320,14 +381,7 @@ const extractCompletedDownloadPeers = (payload: unknown): ReadonlySet<string> =>
     if (!isCompletedTransferState(record.status ?? record.state)) {
       return;
     }
-    const peer =
-      typeof record.peer_username === "string" && record.peer_username.length > 0
-        ? record.peer_username
-        : typeof record.peerUsername === "string" && record.peerUsername.length > 0
-          ? record.peerUsername
-          : typeof record.username === "string" && record.username.length > 0
-            ? record.username
-            : fallbackPeer;
+    const peer = transferPeerUsername(record, fallbackPeer);
     if (typeof peer === "string" && isSafePeerUsername(peer)) {
       peers.add(peer);
     }
@@ -666,10 +720,13 @@ const lookupYoutubeVideoById = async (id: string): Promise<YoutubeSearchResult |
   if (!executable) {
     const fallback = await fetchYoutubeOEmbed(id);
     if (fallback) {
-      youtubeSearchCache.set(cacheKey, {
-        results: [fallback],
-        expiresAt: now + YT_SEARCH_CACHE_TTL_MS,
-      });
+      setBoundedTtlEntry(
+        youtubeSearchCache,
+        cacheKey,
+        { results: [fallback], expiresAt: now + YT_SEARCH_CACHE_TTL_MS },
+        now,
+        128,
+      );
     }
     return fallback;
   }
@@ -688,14 +745,13 @@ const lookupYoutubeVideoById = async (id: string): Promise<YoutubeSearchResult |
     );
     const payload = JSON.parse(output) as Record<string, unknown>;
     const parsed = parseYtDlpVideoEntry(payload);
-    if (youtubeSearchCache.size >= 128) {
-      const oldest = youtubeSearchCache.keys().next().value;
-      if (oldest !== undefined) youtubeSearchCache.delete(oldest);
-    }
-    youtubeSearchCache.set(cacheKey, {
-      results: parsed ? [parsed] : [],
-      expiresAt: now + YT_SEARCH_CACHE_TTL_MS,
-    });
+    setBoundedTtlEntry(
+      youtubeSearchCache,
+      cacheKey,
+      { results: parsed ? [parsed] : [], expiresAt: now + YT_SEARCH_CACHE_TTL_MS },
+      now,
+      128,
+    );
     return parsed;
   } catch {
     return null;
@@ -750,14 +806,13 @@ const searchYoutube = async (
   try {
     const fastResults = await youtube.search(query, clamped);
     if (fastResults.length > 0) {
-      if (youtubeSearchCache.size >= 128) {
-        const oldest = youtubeSearchCache.keys().next().value;
-        if (oldest !== undefined) youtubeSearchCache.delete(oldest);
-      }
-      youtubeSearchCache.set(cacheKey, {
-        results: fastResults,
-        expiresAt: now + YT_SEARCH_CACHE_TTL_MS,
-      });
+      setBoundedTtlEntry(
+        youtubeSearchCache,
+        cacheKey,
+        { results: fastResults, expiresAt: now + YT_SEARCH_CACHE_TTL_MS },
+        now,
+        128,
+      );
       return fastResults;
     }
   } catch {
@@ -784,10 +839,14 @@ const searchYoutube = async (
     .map(parseYtDlpVideoEntry)
     .filter((entry): entry is YoutubeSearchResult => entry !== null);
   if (results.length > 0) {
-    youtubeSearchCache.set(cacheKey, {
-      results,
-      expiresAt: Date.now() + YT_SEARCH_CACHE_TTL_MS,
-    });
+    const finishedAt = Date.now();
+    setBoundedTtlEntry(
+      youtubeSearchCache,
+      cacheKey,
+      { results, expiresAt: finishedAt + YT_SEARCH_CACHE_TTL_MS },
+      finishedAt,
+      128,
+    );
   }
   return results;
 };
@@ -877,29 +936,35 @@ const YT_FIRST_CHUNK_BYTES = 512 * 1024;
 const YT_STREAM_CHUNK_BYTES = 1024 * 1024;
 const YT_RANGE_PROBE_BYTES = 64 * 1024;
 
-const parseByteRangeHeader = (
-  header: string | undefined,
-  total: number,
-):
+type ParsedByteRange =
   | { readonly kind: "full"; readonly start: number; readonly end: number }
   | { readonly kind: "partial"; readonly start: number; readonly end: number }
-  | { readonly kind: "unsatisfiable" } => {
+  | { readonly kind: "invalid" };
+
+const parseByteRange = (
+  header: string | undefined,
+  total: number,
+  options: { readonly caseInsensitive: boolean; readonly treatMalformedAsFull: boolean },
+): ParsedByteRange => {
+  const full = { kind: "full", start: 0, end: total - 1 } as const;
   if (header === undefined || header.trim().length === 0) {
-    return { kind: "full", start: 0, end: total - 1 };
+    return options.treatMalformedAsFull ? full : { kind: "invalid" };
   }
-  const match = /^bytes=(\d*)-(\d*)$/iu.exec(header.trim());
+  const pattern = options.caseInsensitive ? /^bytes=(\d*)-(\d*)$/iu : /^bytes=(\d*)-(\d*)$/u;
+  const match = pattern.exec(header.trim());
   if (match === null) {
-    return { kind: "full", start: 0, end: total - 1 };
+    return options.treatMalformedAsFull ? full : { kind: "invalid" };
   }
-  const rawStart = match[1] ?? "";
-  const rawEnd = match[2] ?? "";
-  if (rawStart.length === 0 && rawEnd.length > 0) {
-    const suffix = Number.parseInt(rawEnd, 10);
-    if (!Number.isFinite(suffix) || suffix <= 0) return { kind: "unsatisfiable" };
+  const startRaw = match[1] ?? "";
+  const endRaw = match[2] ?? "";
+  if (startRaw.length === 0 && endRaw.length === 0) return { kind: "invalid" };
+  if (startRaw.length === 0 && endRaw.length > 0) {
+    const suffix = Number.parseInt(endRaw, 10);
+    if (!Number.isFinite(suffix) || suffix <= 0) return { kind: "invalid" };
     return { kind: "partial", start: Math.max(0, total - suffix), end: total - 1 };
   }
-  const start = Number.parseInt(rawStart, 10);
-  const end = rawEnd.length > 0 ? Math.min(Number.parseInt(rawEnd, 10), total - 1) : total - 1;
+  const start = Number.parseInt(startRaw, 10);
+  const end = endRaw.length > 0 ? Math.min(Number.parseInt(endRaw, 10), total - 1) : total - 1;
   if (
     !Number.isFinite(start) ||
     !Number.isFinite(end) ||
@@ -907,7 +972,7 @@ const parseByteRangeHeader = (
     start >= total ||
     start > end
   ) {
-    return { kind: "unsatisfiable" };
+    return { kind: "invalid" };
   }
   return { kind: "partial", start, end };
 };
@@ -972,11 +1037,12 @@ const proxyDirectYoutubeStream = async (
 
       const total = resolved.contentLength;
       if (total !== undefined && total > 0) {
-        const range = parseByteRangeHeader(
+        const range = parseByteRange(
           typeof request.headers.range === "string" ? request.headers.range : undefined,
           total,
+          { caseInsensitive: true, treatMalformedAsFull: true },
         );
-        if (range.kind === "unsatisfiable") {
+        if (range.kind === "invalid") {
           response.writeHead(416, {
             "content-range": `bytes */${total}`,
             "cache-control": YOUTUBE_AUDIO_CACHE_CONTROL,
@@ -1206,36 +1272,15 @@ const detectAudioFormat = (
   return { contentType: "application/octet-stream", codec: "unknown" };
 };
 
-const evictExpiredAudio = (now: number): void => {
-  for (const [key, entry] of youtubeAudioCache) {
-    if (entry.expiresAt <= now) {
-      youtubeAudioCache.delete(key);
-      youtubeAudioCacheBytes -= entry.data.byteLength;
-    }
-  }
-};
-
 const cacheYoutubeAudio = (id: string, entry: CachedAudio): void => {
-  const existing = youtubeAudioCache.get(id);
-  if (existing !== undefined) {
-    youtubeAudioCache.delete(id);
-    youtubeAudioCacheBytes -= existing.data.byteLength;
-  }
-  evictExpiredAudio(Date.now());
-  while (
-    youtubeAudioCache.size > 0 &&
-    youtubeAudioCacheBytes + entry.data.byteLength > MAX_AUDIO_CACHE_BYTES
-  ) {
-    const oldestKey = youtubeAudioCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    const oldest = youtubeAudioCache.get(oldestKey);
-    youtubeAudioCache.delete(oldestKey);
-    if (oldest !== undefined) youtubeAudioCacheBytes -= oldest.data.byteLength;
-  }
-  if (entry.data.byteLength <= MAX_AUDIO_CACHE_BYTES) {
-    youtubeAudioCache.set(id, entry);
-    youtubeAudioCacheBytes += entry.data.byteLength;
-  }
+  youtubeAudioCacheBytes = setByteBoundedCacheEntry(
+    youtubeAudioCache,
+    id,
+    entry,
+    youtubeAudioCacheBytes,
+    MAX_AUDIO_CACHE_BYTES,
+    Date.now(),
+  );
 };
 
 const diskYoutubeCachePaths = (id: string) => ({
@@ -1436,15 +1481,14 @@ const fetchCoverImage = async (rawUrl: string): Promise<CachedCover> => {
     contentType,
     expiresAt: now + COVER_CACHE_TTL_MS,
   };
-  while (coverCache.size > 0 && coverCacheBytes + data.byteLength > MAX_COVER_CACHE_BYTES) {
-    const oldestKey = coverCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    const oldest = coverCache.get(oldestKey);
-    coverCache.delete(oldestKey);
-    if (oldest !== undefined) coverCacheBytes -= oldest.data.byteLength;
-  }
-  coverCache.set(href, entry);
-  coverCacheBytes += data.byteLength;
+  coverCacheBytes = setByteBoundedCacheEntry(
+    coverCache,
+    href,
+    entry,
+    coverCacheBytes,
+    MAX_COVER_CACHE_BYTES,
+    now,
+  );
   return entry;
 };
 
@@ -1471,57 +1515,16 @@ const lookupLyrics = async (
   );
 
   // Keep empty results on a short TTL so transient failures recover quickly.
+  const finishedAt = Date.now();
   const cacheTtlMs = result.level === "none" ? 60_000 : LYRICS_CACHE_TTL_MS;
-  lyricsCache.set(cacheKey, { result, expiresAt: Date.now() + cacheTtlMs });
-  if (lyricsCache.size > 128) {
-    const oldest = lyricsCache.keys().next().value;
-    if (oldest !== undefined) lyricsCache.delete(oldest);
-  }
+  setBoundedTtlEntry(
+    lyricsCache,
+    cacheKey,
+    { result, expiresAt: finishedAt + cacheTtlMs },
+    finishedAt,
+    128,
+  );
   return result;
-};
-
-const parseByteRange = (
-  header: string,
-  total: number,
-): { readonly start: number; readonly end: number } | "invalid" => {
-  const match = /^bytes=(\d*)-(\d*)$/u.exec(header.trim());
-  if (match === null) return "invalid";
-  const startRaw = match[1] ?? "";
-  const endRaw = match[2] ?? "";
-  if (startRaw.length === 0 && endRaw.length === 0) return "invalid";
-  if (startRaw.length === 0) {
-    const suffix = Number.parseInt(endRaw, 10);
-    if (!Number.isFinite(suffix) || suffix <= 0) return "invalid";
-    const start = Math.max(0, total - suffix);
-    return { start, end: total - 1 };
-  }
-  const start = Number.parseInt(startRaw, 10);
-  const end = endRaw.length === 0 ? total - 1 : Math.min(total - 1, Number.parseInt(endRaw, 10));
-  if (
-    !Number.isFinite(start) ||
-    !Number.isFinite(end) ||
-    start < 0 ||
-    start >= total ||
-    end < start
-  ) {
-    return "invalid";
-  }
-  return { start, end };
-};
-
-const readJsonBody = async (
-  request: NodeHttp.IncomingMessage,
-  maxBytes = 16 * 1024,
-): Promise<unknown> => {
-  const pieces: Array<Uint8Array> = [];
-  let size = 0;
-  for await (const part of request) {
-    const chunk = part as Uint8Array;
-    size += chunk.byteLength;
-    if (size > maxBytes) throw new Error("request too large");
-    pieces.push(chunk);
-  }
-  return JSON.parse(Buffer.concat(pieces).toString("utf8"));
 };
 
 const server = NodeHttp.createServer(async (request, response) => {
@@ -1579,13 +1582,9 @@ const server = NodeHttp.createServer(async (request, response) => {
     }
 
     if (request.method === "POST" && url.pathname === "/recognition/identify") {
-      let body: { audioBase64?: unknown; mimeType?: unknown; providers?: unknown };
+      let rawBody: unknown;
       try {
-        body = (await readJsonBody(request, 7.5 * 1024 * 1024)) as {
-          audioBase64?: unknown;
-          mimeType?: unknown;
-          providers?: unknown;
-        };
+        rawBody = await readJsonBody(request, 7.5 * 1024 * 1024);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "";
         json(
@@ -1593,6 +1592,11 @@ const server = NodeHttp.createServer(async (request, response) => {
           { error: msg === "request too large" ? "payload too large" : "invalid json" },
           msg === "request too large" ? 413 : 400,
         );
+        return;
+      }
+      const body = asJsonRecord(rawBody);
+      if (body === null) {
+        json(response, { error: "invalid json" }, 400);
         return;
       }
       const activeRecognition = recognitionForRequest(
@@ -1647,15 +1651,11 @@ const server = NodeHttp.createServer(async (request, response) => {
     }
 
     if (request.method === "POST" && url.pathname === "/metadata/candidates") {
-      const body = (await readJsonBody(request)) as {
-        title?: unknown;
-        artist?: unknown;
-        album?: unknown;
-        albumArtist?: unknown;
-        durationMs?: unknown;
-        query?: unknown;
-        limit?: unknown;
-      };
+      const body = asJsonRecord(await readJsonBody(request));
+      if (body === null) {
+        json(response, { error: "invalid metadata query" }, 400);
+        return;
+      }
       const title = typeof body.title === "string" ? body.title.trim().slice(0, 200) : "";
       const artist = typeof body.artist === "string" ? body.artist.trim().slice(0, 200) : "";
       const album = typeof body.album === "string" ? body.album.trim().slice(0, 200) : "";
@@ -1821,7 +1821,12 @@ const server = NodeHttp.createServer(async (request, response) => {
     if (request.method === "GET" && youtubeStream !== null) {
       const videoId = youtubeStream[1]!;
       let cachedFull = youtubeAudioCache.get(videoId);
-      if (cachedFull === undefined || cachedFull.expiresAt <= Date.now()) {
+      if (cachedFull !== undefined && cachedFull.expiresAt <= Date.now()) {
+        youtubeAudioCache.delete(videoId);
+        youtubeAudioCacheBytes -= cachedFull.data.byteLength;
+        cachedFull = undefined;
+      }
+      if (cachedFull === undefined) {
         const fromDisk = await readDiskYoutubeAudio(videoId);
         if (fromDisk !== null) {
           cachedFull = fromDisk;
@@ -1845,8 +1850,11 @@ const server = NodeHttp.createServer(async (request, response) => {
       };
       const rangeHeader = request.headers.range;
       if (rangeHeader !== undefined) {
-        const range = parseByteRange(rangeHeader, total);
-        if (range === "invalid") {
+        const range = parseByteRange(rangeHeader, total, {
+          caseInsensitive: false,
+          treatMalformedAsFull: false,
+        });
+        if (range.kind === "invalid") {
           response.writeHead(416, {
             ...baseHeaders,
             "content-range": `bytes */${total}`,
@@ -1879,7 +1887,11 @@ const server = NodeHttp.createServer(async (request, response) => {
     }
 
     if (request.method === "POST" && url.pathname === "/soulseek/searches") {
-      const body = (await readJsonBody(request)) as { query?: unknown };
+      const body = asJsonRecord(await readJsonBody(request));
+      if (body === null) {
+        json(response, { error: "invalid query" }, 400);
+        return;
+      }
       const query = typeof body.query === "string" ? body.query.trim() : "";
       if (query.length === 0 || query.length > MAX_QUERY_LENGTH) {
         json(response, { error: "invalid query" }, 400);
@@ -1910,10 +1922,11 @@ const server = NodeHttp.createServer(async (request, response) => {
     }
 
     if (request.method === "POST" && url.pathname === "/soulseek/transfers") {
-      const body = (await readJsonBody(request)) as {
-        peerUsername?: unknown;
-        filename?: unknown;
-      };
+      const body = asJsonRecord(await readJsonBody(request));
+      if (body === null) {
+        json(response, { error: "invalid transfer target" }, 400);
+        return;
+      }
       if (
         typeof body.peerUsername !== "string" ||
         !isSafePeerUsername(body.peerUsername) ||
@@ -1935,15 +1948,8 @@ const server = NodeHttp.createServer(async (request, response) => {
           peerUsername?: unknown;
           username?: unknown;
         };
-        const peerName =
-          typeof record.peer_username === "string"
-            ? record.peer_username
-            : typeof record.peerUsername === "string"
-              ? record.peerUsername
-              : typeof record.username === "string"
-                ? record.username
-                : body.peerUsername;
-        if (isCompletedTransferState(record.status ?? record.state)) {
+        const peerName = transferPeerUsername(record, body.peerUsername);
+        if (isCompletedTransferState(record.status ?? record.state) && peerName !== undefined) {
           await makePeerDownloadsReadable(peerName);
         }
       }
@@ -1963,18 +1969,8 @@ const server = NodeHttp.createServer(async (request, response) => {
           peerUsername?: unknown;
           username?: unknown;
         };
-        const peerName =
-          typeof record.peer_username === "string"
-            ? record.peer_username
-            : typeof record.peerUsername === "string"
-              ? record.peerUsername
-              : typeof record.username === "string"
-                ? record.username
-                : undefined;
-        if (
-          isCompletedTransferState(record.status ?? record.state) &&
-          typeof peerName === "string"
-        ) {
+        const peerName = transferPeerUsername(record);
+        if (isCompletedTransferState(record.status ?? record.state) && peerName !== undefined) {
           await makePeerDownloadsReadable(peerName);
         }
       }
@@ -2024,7 +2020,7 @@ export function startAcquisitionServer(): void {
   };
 
   server.listen(config.port, config.host, () => {
-    youtube.start();
+    void youtube.tokens.start();
     if (process.env.GRACE_AUTO_UPDATE_TOOLS !== "false") {
       runAutoToolUpdate();
       toolUpdateTimer = setInterval(runAutoToolUpdate, TOOL_UPDATE_INTERVAL_MS);

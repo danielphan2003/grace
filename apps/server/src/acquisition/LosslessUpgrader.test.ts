@@ -12,26 +12,140 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as LibraryStore from "../library/LibraryStore.ts";
 import { improvesQuality, inspectAudio } from "../scanner/AudioQuality.ts";
 import * as LibraryScanner from "../scanner/LibraryScanner.ts";
-import { FIXTURES_TRACKS_DIR, makeTestServicesLayer } from "../testing/app.testkit.ts";
+import {
+  closeLoopbackServer,
+  FIXTURES_TRACKS_DIR,
+  makeTestServicesLayer,
+  serverUrl,
+  startLoopbackServer,
+} from "../testing/app.testkit.ts";
 import { describe, expect, it } from "../testing/effectTest.ts";
 import { embedFlacCoverInFile } from "./FlacCoverEmbed.ts";
 import { upgradeLibraryAudio } from "./LibraryImporter.ts";
 import * as LosslessUpgrader from "./LosslessUpgrader.ts";
 
-const startLoopbackServer = (handler: NodeHttp.RequestListener): Promise<NodeHttp.Server> =>
-  new Promise((resolve, reject) => {
-    const server = NodeHttp.createServer(handler);
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve(server));
+const startAcquisitionFixture = (options: {
+  readonly peer: string;
+  readonly transferId: number;
+  readonly remoteFilename: string;
+  readonly directory: string;
+  readonly size: number;
+  readonly bitRate: number;
+  readonly length: number;
+  readonly endedAt: string;
+}): Promise<NodeHttp.Server> =>
+  startLoopbackServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname === "/soulseek/transfers") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify([
+          {
+            username: options.peer,
+            directories: [
+              {
+                directory: options.directory,
+                files: [
+                  {
+                    id: String(options.transferId),
+                    direction: "Download",
+                    username: options.peer,
+                    filename: options.remoteFilename,
+                    state: "Completed",
+                    size: options.size,
+                    bytesTransferred: options.size,
+                    bitRate: options.bitRate,
+                    length: options.length,
+                    endedAt: options.endedAt,
+                  },
+                ],
+              },
+            ],
+          },
+        ]),
+      );
+      return;
+    }
+    if (req.method === "GET" && url.pathname === `/soulseek/transfers/${options.transferId}`) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: options.transferId,
+          peer_username: options.peer,
+          filename: options.remoteFilename,
+          status: "succeeded",
+          size: options.size,
+          bytes_transferred: options.size,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
   });
 
-const serverUrl = (server: NodeHttp.Server): string => {
-  const addr = server.address();
-  if (addr === null || typeof addr === "string") {
-    throw new Error("Expected TCP server address");
-  }
-  return `http://127.0.0.1:${addr.port}`;
-};
+interface CoverFixtureBody {
+  readonly relativePath: string;
+  readonly mimeType: string;
+  readonly dataBase64: string;
+}
+
+interface CoverFixtureResult {
+  readonly status: string;
+  readonly relativePath: string;
+}
+
+const startImporterFixture = (
+  musicDir: string,
+  importedRelativePath: string,
+  fixtureFile: string,
+  onCover?: (body: CoverFixtureBody) => Promise<CoverFixtureResult>,
+): Promise<NodeHttp.Server> =>
+  startLoopbackServer((req, res) => {
+    if (req.method === "POST" && req.url === "/import") {
+      const dest = NodePath.join(musicDir, importedRelativePath);
+      void NodeFSP.mkdir(NodePath.dirname(dest), { recursive: true })
+        .then(() => NodeFSP.copyFile(NodePath.join(FIXTURES_TRACKS_DIR, fixtureFile), dest))
+        .then(() => {
+          res.writeHead(201, { "content-type": "application/json" });
+          res.end(JSON.stringify({ status: "imported", relativePath: importedRelativePath }));
+        })
+        .catch(() => {
+          if (!res.headersSent) {
+            res.writeHead(500, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "import fixture failed" }));
+          } else {
+            res.destroy();
+          }
+        });
+      return;
+    }
+    if (req.method === "POST" && req.url === "/cover" && onCover !== undefined) {
+      const chunks: Array<Uint8Array> = [];
+      req.on("data", (c: Uint8Array) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as CoverFixtureBody;
+        void onCover(body)
+          .then((result) => {
+            res.writeHead(result.status === "embedded" ? 201 : 200, {
+              "content-type": "application/json",
+            });
+            res.end(JSON.stringify(result));
+          })
+          .catch(() => {
+            if (!res.headersSent) {
+              res.writeHead(500, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: "cover fixture failed" }));
+            } else {
+              res.destroy();
+            }
+          });
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
 
 // MPEG-1 Layer III mono frames with empty audio data, roughly two seconds.
 const mp3Frames = (kbps: 64 | 128) => {
@@ -365,84 +479,25 @@ describe("@grace/server/acquisition/LosslessUpgrader", () => {
 
         const acquisitionServer = yield* Effect.acquireRelease(
           Effect.promise(() =>
-            startLoopbackServer((req, res) => {
-              const url = new URL(req.url ?? "/", "http://127.0.0.1");
-              if (req.method === "GET" && url.pathname === "/soulseek/transfers") {
-                res.writeHead(200, { "content-type": "application/json" });
-                res.end(
-                  JSON.stringify([
-                    {
-                      username: "Korveck",
-                      directories: [
-                        {
-                          directory: "library\\Ashe\\Stop The Wedding!",
-                          files: [
-                            {
-                              id: "299",
-                              direction: "Download",
-                              username: "Korveck",
-                              filename: remoteFilename,
-                              state: "Completed",
-                              size: 44_045_944,
-                              bytesTransferred: 44_045_944,
-                              bitRate: 1779,
-                              length: 198,
-                              endedAt: "1797848588",
-                            },
-                          ],
-                        },
-                      ],
-                    },
-                  ]),
-                );
-                return;
-              }
-              if (req.method === "GET" && url.pathname === "/soulseek/transfers/299") {
-                res.writeHead(200, { "content-type": "application/json" });
-                res.end(
-                  JSON.stringify({
-                    id: 299,
-                    peer_username: "Korveck",
-                    filename: remoteFilename,
-                    status: "succeeded",
-                    size: 44_045_944,
-                    bytes_transferred: 44_045_944,
-                  }),
-                );
-                return;
-              }
-              res.writeHead(404);
-              res.end();
+            startAcquisitionFixture({
+              peer: "Korveck",
+              transferId: 299,
+              remoteFilename,
+              directory: "library\\Ashe\\Stop The Wedding!",
+              size: 44_045_944,
+              bitRate: 1779,
+              length: 198,
+              endedAt: "1797848588",
             }),
           ),
-          (server) => Effect.promise(() => new Promise<void>((r) => server.close(() => r()))),
+          (server) => Effect.promise(() => closeLoopbackServer(server)),
         );
 
         const importerServer = yield* Effect.acquireRelease(
           Effect.promise(() =>
-            startLoopbackServer((req, res) => {
-              if (req.method === "POST" && req.url === "/import") {
-                const dest = NodePath.join(musicDir, importedRelativePath);
-                void NodeFSP.mkdir(NodePath.dirname(dest), { recursive: true })
-                  .then(() =>
-                    NodeFSP.copyFile(
-                      NodePath.join(FIXTURES_TRACKS_DIR, "01-grace-note.flac"),
-                      dest,
-                    ),
-                  )
-                  .then(() => {
-                    res.writeHead(201, { "content-type": "application/json" });
-                    res.end(
-                      JSON.stringify({ status: "imported", relativePath: importedRelativePath }),
-                    );
-                  });
-                return;
-              }
-              res.writeHead(404);
-              res.end();
-            }),
+            startImporterFixture(musicDir, importedRelativePath, "01-grace-note.flac"),
           ),
-          (server) => Effect.promise(() => new Promise<void>((r) => server.close(() => r()))),
+          (server) => Effect.promise(() => closeLoopbackServer(server)),
         );
 
         const layer = makeTestServicesLayer({
@@ -491,11 +546,8 @@ describe("@grace/server/acquisition/LosslessUpgrader", () => {
           expect(favIds).toHaveLength(1);
           expect(favIds[0]).not.toBe(odId);
 
-          const upgradedTrack = yield* store.getTrack(favIds[0]!);
-          expect(Option.isSome(upgradedTrack)).toBe(true);
-          if (Option.isSome(upgradedTrack)) {
-            expect(upgradedTrack.value.codec).toBe("flac");
-          }
+          const upgradedTrack = Option.getOrThrow(yield* store.getTrack(favIds[0]!));
+          expect(upgradedTrack.codec).toBe("flac");
         }).pipe(Effect.provide(layer));
       }),
   );
@@ -522,107 +574,38 @@ describe("@grace/server/acquisition/LosslessUpgrader", () => {
 
         const acquisitionServer = yield* Effect.acquireRelease(
           Effect.promise(() =>
-            startLoopbackServer((req, res) => {
-              const url = new URL(req.url ?? "/", "http://127.0.0.1");
-              if (req.method === "GET" && url.pathname === "/soulseek/transfers") {
-                res.writeHead(200, { "content-type": "application/json" });
-                res.end(
-                  JSON.stringify([
-                    {
-                      username: "PeerCover",
-                      directories: [
-                        {
-                          directory: "library\\Isabel van Gelder",
-                          files: [
-                            {
-                              id: "401",
-                              direction: "Download",
-                              username: "PeerCover",
-                              filename: remoteFilename,
-                              state: "Completed",
-                              size: 39_158,
-                              bytesTransferred: 39_158,
-                              bitRate: 1480,
-                              length: 209,
-                              endedAt: "1797854833",
-                            },
-                          ],
-                        },
-                      ],
-                    },
-                  ]),
-                );
-                return;
-              }
-              if (req.method === "GET" && url.pathname === "/soulseek/transfers/401") {
-                res.writeHead(200, { "content-type": "application/json" });
-                res.end(
-                  JSON.stringify({
-                    id: 401,
-                    peer_username: "PeerCover",
-                    filename: remoteFilename,
-                    status: "succeeded",
-                    size: 39_158,
-                    bytes_transferred: 39_158,
-                  }),
-                );
-                return;
-              }
-              res.writeHead(404);
-              res.end();
+            startAcquisitionFixture({
+              peer: "PeerCover",
+              transferId: 401,
+              remoteFilename,
+              directory: "library\\Isabel van Gelder",
+              size: 39_158,
+              bitRate: 1480,
+              length: 209,
+              endedAt: "1797854833",
             }),
           ),
-          (server) => Effect.promise(() => new Promise<void>((r) => server.close(() => r()))),
+          (server) => Effect.promise(() => closeLoopbackServer(server)),
         );
 
         const importerServer = yield* Effect.acquireRelease(
           Effect.promise(() =>
-            startLoopbackServer((req, res) => {
-              if (req.method === "POST" && req.url === "/import") {
-                const dest = NodePath.join(musicDir, importedRelativePath);
-                void NodeFSP.mkdir(NodePath.dirname(dest), { recursive: true })
-                  .then(() =>
-                    NodeFSP.copyFile(
-                      NodePath.join(FIXTURES_TRACKS_DIR, "02-tau-ceti-dawn.flac"),
-                      dest,
-                    ),
-                  )
-                  .then(() => {
-                    res.writeHead(201, { "content-type": "application/json" });
-                    res.end(
-                      JSON.stringify({ status: "imported", relativePath: importedRelativePath }),
-                    );
-                  });
-                return;
-              }
-              if (req.method === "POST" && req.url === "/cover") {
+            startImporterFixture(
+              musicDir,
+              importedRelativePath,
+              "02-tau-ceti-dawn.flac",
+              async (body) => {
                 coverRequests += 1;
-                const chunks: Array<Uint8Array> = [];
-                req.on("data", (c: Uint8Array) => chunks.push(c));
-                req.on("end", () => {
-                  const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
-                    relativePath: string;
-                    mimeType: string;
-                    dataBase64: string;
-                  };
-                  const target = NodePath.join(musicDir, body.relativePath);
-                  void embedFlacCoverInFile(target, {
-                    mimeType: body.mimeType,
-                    data: Buffer.from(body.dataBase64, "base64"),
-                  }).then((status) => {
-                    res.writeHead(status === "embedded" ? 201 : 200, {
-                      "content-type": "application/json",
-                    });
-                    res.end(JSON.stringify({ status, relativePath: body.relativePath }));
-                  });
+                const target = NodePath.join(musicDir, body.relativePath);
+                const status = await embedFlacCoverInFile(target, {
+                  mimeType: body.mimeType,
+                  data: Buffer.from(body.dataBase64, "base64"),
                 });
-                return;
-              }
-              res.writeHead(404);
-              res.end();
-            }),
+                return { status, relativePath: body.relativePath };
+              },
+            ),
           ),
-          (server) => Effect.promise(() => new Promise<void>((r) => server.close(() => r()))),
+          (server) => Effect.promise(() => closeLoopbackServer(server)),
         );
 
         const layer = makeTestServicesLayer({
@@ -676,14 +659,11 @@ describe("@grace/server/acquisition/LosslessUpgrader", () => {
 
           const favIds = yield* store.listFavorites(user.id);
           expect(favIds).toHaveLength(1);
-          const upgradedTrack = yield* store.getTrack(favIds[0]!);
-          expect(Option.isSome(upgradedTrack)).toBe(true);
-          if (Option.isSome(upgradedTrack)) {
-            expect(upgradedTrack.value.codec).toBe("flac");
-            expect(upgradedTrack.value.coverHash).toBeDefined();
-            const storedCover = yield* store.getCover(upgradedTrack.value.coverHash!);
-            expect(Option.isSome(storedCover)).toBe(true);
-          }
+          const upgradedTrack = Option.getOrThrow(yield* store.getTrack(favIds[0]!));
+          expect(upgradedTrack.codec).toBe("flac");
+          expect(upgradedTrack.coverHash).toBeDefined();
+          const storedCover = Option.getOrThrow(yield* store.getCover(upgradedTrack.coverHash!));
+          expect(storedCover.hash).toBe(upgradedTrack.coverHash!);
         }).pipe(Effect.provide(layer));
       }),
   );

@@ -185,25 +185,33 @@ const CODEC_MIME: Readonly<Record<AudioCodec, string>> = {
   wav: "audio/wav",
 };
 
-interface BunLikeFile {
-  slice(start?: number, end?: number): Blob;
-  stream(): ReadableStream<Uint8Array>;
-}
-
-interface BunLikeGlobal {
-  readonly file: (path: string) => BunLikeFile;
-}
-
-const getBunGlobal = (): BunLikeGlobal | undefined => {
-  if (!("Bun" in globalThis)) return undefined;
-  const candidate = (globalThis as { readonly Bun?: unknown }).Bun;
-  if (typeof candidate === "object" && candidate !== null && "file" in candidate) {
-    return candidate as BunLikeGlobal;
-  }
-  return undefined;
-};
-
 const sanitizeSegment = (raw: string): string => raw.replace(/[^a-zA-Z0-9_-]/gu, "_");
+
+const ffmpegTranscodeArgs = (
+  sourcePath: string,
+  options: OpusTranscodeOptions,
+  outputArgs: ReadonlyArray<string>,
+): Array<string> => [
+  "-v",
+  "error",
+  "-y",
+  "-i",
+  sourcePath,
+  "-vn",
+  ...(options.format === "aac"
+    ? ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", `${options.bitrateKbps}k`]
+    : [
+        "-c:a",
+        "libopus",
+        "-b:a",
+        `${options.bitrateKbps}k`,
+        "-vbr",
+        "on",
+        "-application",
+        "audio",
+      ]),
+  ...outputArgs,
+];
 
 const checkCachedTranscode = async (cacheFilePath: string, nowMs: number): Promise<boolean> => {
   try {
@@ -228,46 +236,13 @@ const runFfmpegTranscode = async (
   await NodeFSP.mkdir(dir, { recursive: true });
   const tmpPath = `${cacheFilePath}.tmp-${NodeCrypto.randomBytes(6).toString("hex")}`;
 
-  const ffmpegArgs =
+  const ffmpegArgs = ffmpegTranscodeArgs(
+    sourcePath,
+    options,
     options.format === "aac"
-      ? [
-          "-v",
-          "error",
-          "-y",
-          "-i",
-          sourcePath,
-          "-vn",
-          "-c:a",
-          "aac",
-          "-profile:a",
-          "aac_low",
-          "-b:a",
-          `${options.bitrateKbps}k`,
-          "-movflags",
-          "+faststart",
-          "-f",
-          "mp4",
-          tmpPath,
-        ]
-      : [
-          "-v",
-          "error",
-          "-y",
-          "-i",
-          sourcePath,
-          "-vn",
-          "-c:a",
-          "libopus",
-          "-b:a",
-          `${options.bitrateKbps}k`,
-          "-vbr",
-          "on",
-          "-application",
-          "audio",
-          "-f",
-          "ogg",
-          tmpPath,
-        ];
+      ? ["-movflags", "+faststart", "-f", "mp4", tmpPath]
+      : ["-f", "ogg", tmpPath],
+  );
 
   try {
     const ok = await CoverVariants.withFfmpegPermit(
@@ -334,10 +309,6 @@ const startLiveTranscode = (
   options: OpusTranscodeOptions,
   nowMs: number,
 ): Promise<ReadableStream<Uint8Array> | undefined> => {
-  if (inFlightTranscodes.has(cacheFilePath)) {
-    return Promise.resolve(undefined);
-  }
-
   let resolveReady!: (stream: ReadableStream<Uint8Array> | undefined) => void;
   const readyPromise = new Promise<ReadableStream<Uint8Array> | undefined>((resolve) => {
     resolveReady = resolve;
@@ -375,21 +346,11 @@ const startLiveTranscode = (
         },
       });
 
-      const ffmpegArgs =
+      const ffmpegArgs = ffmpegTranscodeArgs(
+        sourcePath,
+        options,
         options.format === "aac"
           ? [
-              "-v",
-              "error",
-              "-y",
-              "-i",
-              sourcePath,
-              "-vn",
-              "-c:a",
-              "aac",
-              "-profile:a",
-              "aac_low",
-              "-b:a",
-              `${options.bitrateKbps}k`,
               "-movflags",
               "frag_keyframe+empty_moov+default_base_moof",
               "-frag_duration",
@@ -400,29 +361,8 @@ const startLiveTranscode = (
               "mp4",
               "pipe:1",
             ]
-          : [
-              "-v",
-              "error",
-              "-y",
-              "-i",
-              sourcePath,
-              "-vn",
-              "-c:a",
-              "libopus",
-              "-b:a",
-              `${options.bitrateKbps}k`,
-              "-vbr",
-              "on",
-              "-application",
-              "audio",
-              "-page_duration",
-              "200000",
-              "-flush_packets",
-              "1",
-              "-f",
-              "ogg",
-              "pipe:1",
-            ];
+          : ["-page_duration", "200000", "-flush_packets", "1", "-f", "ogg", "pipe:1"],
+      );
 
       const exitOk = await new Promise<boolean>((resolveExit) => {
         const child = NodeChildProcess.spawn("ffmpeg", ffmpegArgs, {
@@ -595,6 +535,36 @@ const make = Effect.gen(function* () {
     return info;
   });
 
+  // Untraced helper: called inside MediaFiles.streamTrack / MediaFiles.prewarmTrack spans.
+  const resolveLibraryTrackFile = Effect.fnUntraced(function* (input: {
+    readonly relPath: string;
+    readonly mtimeMs?: number | undefined;
+    readonly sizeBytes?: number | undefined;
+  }) {
+    const resolved = path.resolve(musicRoot, input.relPath);
+    const relative = path.relative(musicRoot, resolved);
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      return yield* new MediaFilePathViolationError({ path: input.relPath });
+    }
+    const info = yield* statRegularFile(resolved, input.relPath);
+    const srcSizeBytes = input.sizeBytes ?? Number(info.size);
+    const srcMtimeMs = input.mtimeMs ?? Option.getOrUndefined(info.mtime)?.getTime() ?? 0;
+    return { resolved, infoSize: Number(info.size), srcSizeBytes, srcMtimeMs };
+  });
+
+  const transcodeCacheFilePath = (
+    keyPrefix: string,
+    srcMtimeMs: number,
+    srcSizeBytes: number,
+    options: OpusTranscodeOptions,
+  ): string => {
+    const transcodeExt = options.format === "aac" ? "m4a" : "ogg";
+    return path.join(
+      transcodeCacheDir,
+      `${keyPrefix}-${srcMtimeMs}-${srcSizeBytes}-${options.format}-${options.bitrateKbps}.${transcodeExt}`,
+    );
+  };
+
   // Untraced helper: called inside MediaFiles.streamAudioFile / MediaFiles.streamTrack spans.
   const serveStatedAudioFile = Effect.fnUntraced(function* (
     absPath: string,
@@ -655,55 +625,29 @@ const make = Effect.gen(function* () {
       });
     }
 
-    const bun = getBunGlobal();
-    if (bun !== undefined) {
-      if (parsedRange !== undefined) {
-        const length = parsedRange.end - parsedRange.start + 1;
-        const slice = bun.file(absPath).slice(parsedRange.start, parsedRange.end + 1);
-        return HttpServerResponse.raw(slice, {
-          status: 206,
-          headers: {
-            ...baseHeaders,
-            "content-range": `bytes ${parsedRange.start}-${parsedRange.end}/${sizeBytes}`,
-            "content-length": String(length),
-          },
-        });
-      }
-      // When the request carried a Range header that If-Range rejected, return a
-      // ReadableStream so Bun.serve does not re-apply Range slicing automatically.
-      const wholeBody =
-        input.rangeHeader !== undefined
-          ? bun.file(absPath).stream()
-          : bun.file(absPath).slice(0, sizeBytes);
-      return HttpServerResponse.raw(wholeBody, {
-        status: 200,
-        headers: {
-          ...baseHeaders,
-          "content-length": String(sizeBytes),
-        },
-      });
-    }
-
-    // Node fallback for Vitest runs.
-    const bytes = yield* fs
-      .readFile(absPath)
-      .pipe(Effect.mapError((cause) => new MediaFileReadError({ cause })));
     if (parsedRange !== undefined) {
-      const slice = bytes.subarray(parsedRange.start, parsedRange.end + 1);
-      return HttpServerResponse.uint8Array(slice, {
+      const length = parsedRange.end - parsedRange.start + 1;
+      const slice = Bun.file(absPath).slice(parsedRange.start, parsedRange.end + 1);
+      return HttpServerResponse.raw(slice, {
         status: 206,
         headers: {
           ...baseHeaders,
           "content-range": `bytes ${parsedRange.start}-${parsedRange.end}/${sizeBytes}`,
-          "content-length": String(slice.length),
+          "content-length": String(length),
         },
       });
     }
-    return HttpServerResponse.uint8Array(bytes, {
+    // When the request carried a Range header that If-Range rejected, return a
+    // ReadableStream so Bun.serve does not re-apply Range slicing automatically.
+    const wholeBody =
+      input.rangeHeader !== undefined
+        ? Bun.file(absPath).stream()
+        : Bun.file(absPath).slice(0, sizeBytes);
+    return HttpServerResponse.raw(wholeBody, {
       status: 200,
       headers: {
         ...baseHeaders,
-        "content-length": String(bytes.length),
+        "content-length": String(sizeBytes),
       },
     });
   });
@@ -743,22 +687,13 @@ const make = Effect.gen(function* () {
     readonly method?: string | undefined;
     readonly transcode?: OpusTranscodeOptions | undefined;
   }) {
-    const resolved = path.resolve(musicRoot, input.relPath);
-    const relative = path.relative(musicRoot, resolved);
-    if (relative.startsWith("..") || path.isAbsolute(relative)) {
-      return yield* new MediaFilePathViolationError({ path: input.relPath });
-    }
-
-    const info = yield* statRegularFile(resolved, input.relPath);
-    const srcSizeBytes = input.sizeBytes ?? Number(info.size);
-    const srcMtimeMs = input.mtimeMs ?? Option.getOrUndefined(info.mtime)?.getTime() ?? 0;
+    const { resolved, infoSize, srcSizeBytes, srcMtimeMs } = yield* resolveLibraryTrackFile(input);
 
     let fallbackHeaders: Record<string, string> | undefined;
 
     if (input.transcode !== undefined && input.codec !== input.transcode.format) {
       const { format, bitrateKbps } = input.transcode;
       const transcodeContentType = format === "aac" ? "audio/mp4" : "audio/ogg";
-      const transcodeExt = format === "aac" ? "m4a" : "ogg";
       const transcodeEtag =
         input.trackId !== undefined
           ? `${input.trackId}-${srcMtimeMs}-${srcSizeBytes}-${format}-${bitrateKbps}`
@@ -768,26 +703,29 @@ const make = Effect.gen(function* () {
         return HttpConditional.notModifiedResponse(transcodeEtag, STREAM_CACHE_CONTROL);
       }
 
-      const keyPrefix = sanitizeSegment(input.trackId ?? input.etag);
-      const cacheFilePath = path.join(
-        transcodeCacheDir,
-        `${keyPrefix}-${srcMtimeMs}-${srcSizeBytes}-${format}-${bitrateKbps}.${transcodeExt}`,
+      const cacheFilePath = transcodeCacheFilePath(
+        sanitizeSegment(input.trackId ?? input.etag),
+        srcMtimeMs,
+        srcSizeBytes,
+        input.transcode,
       );
       const nowMs = yield* Clock.currentTimeMillis;
+      const serveCached = () =>
+        streamAudioFile({
+          absPath: cacheFilePath,
+          contentType: transcodeContentType,
+          rangeHeader: input.rangeHeader,
+          etag: transcodeEtag,
+          cacheControl: STREAM_CACHE_CONTROL,
+          ifNoneMatchHeader: input.ifNoneMatchHeader,
+          ifRangeHeader: input.ifRangeHeader,
+          method: input.method,
+        });
 
       if (input.method === "HEAD") {
         const cached = yield* Effect.promise(() => checkCachedTranscode(cacheFilePath, nowMs));
         if (cached) {
-          return yield* streamAudioFile({
-            absPath: cacheFilePath,
-            contentType: transcodeContentType,
-            rangeHeader: input.rangeHeader,
-            etag: transcodeEtag,
-            cacheControl: STREAM_CACHE_CONTROL,
-            ifNoneMatchHeader: input.ifNoneMatchHeader,
-            ifRangeHeader: input.ifRangeHeader,
-            method: input.method,
-          });
+          return yield* serveCached();
         }
         return HttpServerResponse.empty({
           status: 200,
@@ -802,16 +740,7 @@ const make = Effect.gen(function* () {
 
       const cached = yield* Effect.promise(() => checkCachedTranscode(cacheFilePath, nowMs));
       if (cached) {
-        return yield* streamAudioFile({
-          absPath: cacheFilePath,
-          contentType: transcodeContentType,
-          rangeHeader: input.rangeHeader,
-          etag: transcodeEtag,
-          cacheControl: STREAM_CACHE_CONTROL,
-          ifNoneMatchHeader: input.ifNoneMatchHeader,
-          ifRangeHeader: input.ifRangeHeader,
-          method: input.method,
-        });
+        return yield* serveCached();
       }
 
       if (isOpenFromStartRange(input.rangeHeader) && !inFlightTranscodes.has(cacheFilePath)) {
@@ -843,16 +772,7 @@ const make = Effect.gen(function* () {
           ensureTranscode(resolved, cacheFilePath, input.transcode!, nowMs),
         );
         if (ready) {
-          return yield* streamAudioFile({
-            absPath: cacheFilePath,
-            contentType: transcodeContentType,
-            rangeHeader: input.rangeHeader,
-            etag: transcodeEtag,
-            cacheControl: STREAM_CACHE_CONTROL,
-            ifNoneMatchHeader: input.ifNoneMatchHeader,
-            ifRangeHeader: input.ifRangeHeader,
-            method: input.method,
-          });
+          return yield* serveCached();
         }
         fallbackHeaders = {
           "x-grace-transcode": "fallback",
@@ -860,7 +780,7 @@ const make = Effect.gen(function* () {
       }
     }
 
-    return yield* serveStatedAudioFile(resolved, Number(info.size), {
+    return yield* serveStatedAudioFile(resolved, infoSize, {
       contentType: CODEC_MIME[input.codec],
       rangeHeader: input.rangeHeader,
       etag: input.etag,
@@ -884,20 +804,12 @@ const make = Effect.gen(function* () {
     if (input.transcode === undefined || input.codec === input.transcode.format) {
       return false;
     }
-    const resolved = path.resolve(musicRoot, input.relPath);
-    const relative = path.relative(musicRoot, resolved);
-    if (relative.startsWith("..") || path.isAbsolute(relative)) {
-      return yield* new MediaFilePathViolationError({ path: input.relPath });
-    }
-    const info = yield* statRegularFile(resolved, input.relPath);
-    const srcSizeBytes = input.sizeBytes ?? Number(info.size);
-    const srcMtimeMs = input.mtimeMs ?? Option.getOrUndefined(info.mtime)?.getTime() ?? 0;
-    const { format, bitrateKbps } = input.transcode;
-    const transcodeExt = format === "aac" ? "m4a" : "ogg";
-    const keyPrefix = sanitizeSegment(input.trackId);
-    const cacheFilePath = path.join(
-      transcodeCacheDir,
-      `${keyPrefix}-${srcMtimeMs}-${srcSizeBytes}-${format}-${bitrateKbps}.${transcodeExt}`,
+    const { resolved, srcSizeBytes, srcMtimeMs } = yield* resolveLibraryTrackFile(input);
+    const cacheFilePath = transcodeCacheFilePath(
+      sanitizeSegment(input.trackId),
+      srcMtimeMs,
+      srcSizeBytes,
+      input.transcode,
     );
     const nowMs = yield* Clock.currentTimeMillis;
     return yield* Effect.promise(() =>

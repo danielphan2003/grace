@@ -147,24 +147,15 @@ const parseRole = (raw: string): UserRole => {
 };
 
 const parsePort = (raw: string, flag: string): number => {
-  if (!/^\d+$/u.test(raw)) {
-    throw new Error(`Invalid ${flag} "${raw}" (expected integer 1..65535)`);
-  }
+  const invalid = () => new Error(`Invalid ${flag} "${raw}" (expected integer 1..65535)`);
+  if (!/^\d+$/u.test(raw)) throw invalid();
   const port = Number.parseInt(raw, 10);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid ${flag} "${raw}" (expected integer 1..65535)`);
-  }
+  if (port < 1 || port > 65535) throw invalid();
   return port;
 };
 
-const trimTrailingSlashes = (url: string): string => {
-  let end = url.length;
-  while (end > 0 && url.charCodeAt(end - 1) === 47) end -= 1;
-  return url.slice(0, end);
-};
-
 const validateHttpUrl = (raw: string, flag: string): string => {
-  const clean = trimTrailingSlashes(raw.trim());
+  const clean = NodeConfig.trimTrailingSlashes(raw.trim());
   if (!/^https?:\/\/[^/?#\s]+/iu.test(clean)) {
     throw new Error(`Invalid ${flag} URL "${raw}"`);
   }
@@ -726,13 +717,28 @@ export const probeRelayNodeStatus = async (
   }
 };
 
+export interface ExistingRelayIdentity {
+  readonly identity: RelayNodeClient.RelayNodeIdentity | undefined;
+  readonly error: string | undefined;
+}
+
 export const loadExistingRelayIdentity = (
   dataDir: string,
   nodeName: string,
-): RelayNodeClient.RelayNodeIdentity | undefined => {
+): ExistingRelayIdentity => {
   const keyPath = NodePath.join(dataDir, "relay-key.json");
-  if (!NodeFS.existsSync(keyPath)) return undefined;
-  return RelayNodeClient.loadOrCreateRelayIdentity(dataDir, nodeName);
+  if (!NodeFS.existsSync(keyPath)) return { identity: undefined, error: undefined };
+  try {
+    return {
+      identity: RelayNodeClient.loadOrCreateRelayIdentity(dataDir, nodeName),
+      error: undefined,
+    };
+  } catch (error) {
+    return {
+      identity: undefined,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
 };
 
 export const runCliCommand = Effect.fn("Cli.runCliCommand")(function* (
@@ -761,14 +767,14 @@ export const runCliCommand = Effect.fn("Cli.runCliCommand")(function* (
           ? loadExistingRelayIdentity(
               dataDir,
               savedConfig?.name ?? config.environmentName ?? "grace",
-            )
+            ).identity
           : undefined;
 
       const resolvedOrigin =
         command.origin ?? Option.getOrUndefined(config.publicOrigin ?? Option.none())?.trim();
       const cleanOrigin =
         resolvedOrigin && resolvedOrigin.length > 0
-          ? trimTrailingSlashes(resolvedOrigin)
+          ? NodeConfig.trimTrailingSlashes(resolvedOrigin)
           : undefined;
       const webOrigin = savedConfig?.webOrigin ?? cleanOrigin ?? NodeConfig.DEFAULT_WEB_ORIGIN;
       const directHost =

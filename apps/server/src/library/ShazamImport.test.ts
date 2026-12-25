@@ -1,3 +1,4 @@
+import { decodeMusicMemoriesResponse } from "@grace/contracts";
 import { ProviderRegistry, RecognitionService, ShazamProvider } from "@grace/providers";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -112,9 +113,9 @@ describe("Shazam memories", () => {
           song: { providerId: "shazam" },
           track: { title: "Grace Note" },
         });
-        const { memories } = (yield* read(yield* request("memories"))) as {
-          memories: Array<{ trackId?: string }>;
-        };
+        const { memories } = yield* decodeMusicMemoriesResponse(
+          yield* read(yield* request("memories")),
+        );
         expect(memories).toHaveLength(3);
         expect(memories.filter((item) => item.trackId)).toHaveLength(2);
         expect(yield* read(yield* request(identify, { ...clip, saveMemory: true }))).toMatchObject({
@@ -124,7 +125,7 @@ describe("Shazam memories", () => {
           song: null,
         });
         expect(
-          ((yield* read(yield* request("memories"))) as { memories: unknown[] }).memories,
+          (yield* decodeMusicMemoriesResponse(yield* read(yield* request("memories")))).memories,
         ).toHaveLength(4);
       }),
   );

@@ -4,7 +4,6 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as BunServices from "@effect/platform-bun/BunServices";
-import * as SqliteClient from "@effect/sql-sqlite-bun/SqliteClient";
 import { LyricsDocument, Track, TrackId } from "@grace/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -13,16 +12,11 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import * as ServerConfig from "../config/ServerConfig.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
-import { makeTestHttpLayer } from "../testing/app.testkit.ts";
+import { bunSqliteDriver, makeTestConfigLayer, makeTestHttpLayer } from "../testing/app.testkit.ts";
 import { describe, expect, it } from "../testing/effectTest.ts";
 import * as LibraryStore from "./LibraryStore.ts";
 import * as LyricsCodec from "./LyricsCodec.ts";
-
-const bunSqliteDriver: Sqlite.SqliteDriver = {
-  open: (options) => SqliteClient.make(options),
-};
 
 const makeSampleLyrics = (trackId: TrackId, lineCount = 80): LyricsDocument => {
   const lines = [];
@@ -88,34 +82,7 @@ describe("Storage compaction (LyricsCodec, external covers, AVIF passthrough)", 
         (tmpDir) => {
           const dbPath = NodePath.join(tmpDir, "grace.sqlite");
           const coversDir = NodePath.join(tmpDir, "covers");
-          const configLayer = Layer.succeed(ServerConfig.ServerConfig, {
-            host: "127.0.0.1",
-            port: 0,
-            unixSocket: Option.none(),
-            dbPath,
-            musicDir: tmpDir,
-            webDistDir: Option.none(),
-            version: "0.1.0-test",
-            trustProxyAuth: true,
-            adminGroups: ["admins"],
-            devUser: Option.some("danie"),
-            scanOnStart: false,
-            scanIntervalSec: 0,
-            watchMusicDir: false,
-            watchDebounceMs: 2_500,
-            audioMuseUrl: Option.none(),
-            audioMuseApiToken: Option.none(),
-            subsonicServiceUser: Option.none(),
-            subsonicServicePassword: Option.none(),
-            acquisitionUrl: Option.none(),
-            importUrl: Option.none(),
-            environmentName: "compact-test",
-            environmentKind: "remote",
-            relayEnabled: false,
-            relayUrl: Option.none(),
-            relayDataDir: Option.none(),
-            relayNodeId: Option.none(),
-          });
+          const configLayer = makeTestConfigLayer({ dbPath, musicDir: tmpDir });
           const storeLayer = LibraryStore.layer.pipe(
             Layer.provideMerge(
               Sqlite.makeLayer(bunSqliteDriver, {

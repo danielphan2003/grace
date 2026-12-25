@@ -705,7 +705,9 @@ const PAREN_ALIAS_RE = /\(([^)]+)\)/gu;
 
 function cleanTitle(text: string): string {
   const folded = SearchText.foldSearchText(text);
-  return normalize(folded.replace(PAREN_NOISE_RE, " ").replace(FEAT_TAIL_RE, " "));
+  return SearchText.stripSongPunctuation(
+    folded.replace(PAREN_NOISE_RE, " ").replace(FEAT_TAIL_RE, " "),
+  );
 }
 
 function artistAliases(raw: string | readonly string[]): string[] {
@@ -770,52 +772,72 @@ function matcher(catalog: ReadonlyArray<CatalogRow>) {
     const aliases = artistAliases(track.artists);
     if (aliases.length === 0) return;
 
-    let best: CatalogRow | undefined;
-    let score = Infinity;
     const albumNorm = track.album ? normalize(track.album) : "";
-
-    // Pass 1: exact normalized title + any artist alias (proportional 4% tolerance, 5s..10s).
-    for (const alias of aliases) {
-      for (const row of exactIndex.get(key(alias, exactTitle)) ?? []) {
-        const diff =
-          track.durationMs && row.duration_ms ? Math.abs(track.durationMs - row.duration_ms) : 0;
-        const maxDiff = row.duration_ms
-          ? Math.min(10_000, Math.max(5_000, Math.round(row.duration_ms * 0.04)))
-          : 5_000;
-        if (diff > maxDiff) continue;
-        const rank = diff + (albumNorm && albumNorm !== normalize(row.album) ? 4_000 : 0);
-        if (rank < score) {
-          best = row;
-          score = rank;
+    const bestMatch = (
+      index: ReadonlyMap<string, ReadonlyArray<CatalogRow>>,
+      title: string,
+      tolerance: { readonly cap: number; readonly floor: number; readonly ratio: number },
+      penalty: number,
+    ): CatalogRow | undefined => {
+      let best: CatalogRow | undefined;
+      let score = Infinity;
+      for (const alias of aliases) {
+        for (const row of index.get(key(alias, title)) ?? []) {
+          const diff =
+            track.durationMs && row.duration_ms ? Math.abs(track.durationMs - row.duration_ms) : 0;
+          const maxDiff = row.duration_ms
+            ? Math.min(
+                tolerance.cap,
+                Math.max(tolerance.floor, Math.round(row.duration_ms * tolerance.ratio)),
+              )
+            : tolerance.floor;
+          if (diff > maxDiff) continue;
+          const rank =
+            diff + (albumNorm && albumNorm !== normalize(row.album) ? 4_000 : 0) + penalty;
+          if (rank < score) {
+            best = row;
+            score = rank;
+          }
         }
       }
-    }
-    if (best) return TrackId.make(best.id);
+      return best;
+    };
+
+    // Pass 1: exact normalized title + any artist alias (proportional 4% tolerance, 5s..10s).
+    const exactMatch = bestMatch(
+      exactIndex,
+      exactTitle,
+      { cap: 10_000, floor: 5_000, ratio: 0.04 },
+      0,
+    );
+    if (exactMatch) return TrackId.make(exactMatch.id);
 
     // Pass 2: cleaned title (stripping official/remaster/feat suffixes) + tighter 3% tolerance (4s..6s).
     const cleanedTitle = cleanTitle(track.title);
     if (!cleanedTitle) return;
-    for (const alias of aliases) {
-      for (const row of cleanIndex.get(key(alias, cleanedTitle)) ?? []) {
-        const diff =
-          track.durationMs && row.duration_ms ? Math.abs(track.durationMs - row.duration_ms) : 0;
-        const maxDiff = row.duration_ms
-          ? Math.min(6_000, Math.max(4_000, Math.round(row.duration_ms * 0.03)))
-          : 4_000;
-        if (diff > maxDiff) continue;
-        const rank = diff + (albumNorm && albumNorm !== normalize(row.album) ? 4_000 : 0) + 1_000;
-        if (rank < score) {
-          best = row;
-          score = rank;
-        }
-      }
-    }
-    return best && TrackId.make(best.id);
+    const cleanedMatch = bestMatch(
+      cleanIndex,
+      cleanedTitle,
+      { cap: 6_000, floor: 4_000, ratio: 0.03 },
+      1_000,
+    );
+    return cleanedMatch && TrackId.make(cleanedMatch.id);
   };
 }
 
 const ordered = <T extends { orderIndex: number }>(items: readonly T[]) =>
   [...items].sort((a, b) => a.orderIndex - b.orderIndex);
+
+const playlistKey = (
+  source: { readonly externalId?: string | undefined; readonly name: string },
+  keys: Set<string>,
+): string => {
+  const root = source.externalId ?? source.name;
+  let id = root;
+  for (let n = 2; keys.has(id); n++) id = root + "#" + n;
+  keys.add(id);
+  return id;
+};
 
 export function collectMissingTracksToCreate(
   data: YoutubeMusicExport,
@@ -854,10 +876,7 @@ export function collectMissingTracksToCreate(
   }
   const keys = new Set<string>();
   for (const source of ordered(data.playlists)) {
-    const root = source.externalId ?? source.name;
-    let id = root;
-    for (let n = 2; keys.has(id); n++) id = root + "#" + n;
-    keys.add(id);
+    const id = playlistKey(source, keys);
     if (!selected.has(id)) continue;
     consider(source.tracks);
   }
@@ -913,10 +932,7 @@ export function planImport(
     favorites.set(id, previous);
   }
   for (const source of ordered(data.playlists)) {
-    const root = source.externalId ?? source.name;
-    let id = root;
-    for (let n = 2; keys.has(id); n++) id = root + "#" + n;
-    keys.add(id);
+    const id = playlistKey(source, keys);
     // Assign names before filtering so a partial selection targets the same lists as preview.
     let name = source.name;
     for (let n = 2; names.has(SearchText.foldSearchText(name)); n++)

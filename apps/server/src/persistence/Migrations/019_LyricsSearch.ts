@@ -1,11 +1,13 @@
-// @effect-diagnostics tryCatchInEffectGen:off preferSchemaOverJson:off -- One-time migration decodes stored lyrics blobs and legacy JSON rows so they can be indexed.
-import type { LyricsDocument } from "@grace/contracts";
-import { TrackId } from "@grace/contracts";
+// @effect-diagnostics tryCatchInEffectGen:off -- One-time migration decodes stored lyrics blobs and legacy JSON rows so they can be indexed.
+import { LyricsDocument, TrackId } from "@grace/contracts";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as LyricsCodec from "../../library/LyricsCodec.ts";
 import * as SearchText from "../../library/SearchText.ts";
+
+const decodeLegacyLyricsJson = Schema.decodeUnknownSync(Schema.fromJsonString(LyricsDocument));
 
 const cleanLyricsForSearch = (doc: LyricsDocument): string =>
   SearchText.foldSearchText(LyricsCodec.searchableLyricsText(doc));
@@ -42,9 +44,12 @@ export default Effect.gen(function* () {
     try {
       const doc = row.document_zblob
         ? LyricsCodec.decodeCompactLyricsBlob(TrackId.make(row.track_id), row.document_zblob)
-        : (JSON.parse(row.document_json) as LyricsDocument);
+        : decodeLegacyLyricsJson(row.document_json);
       lyricsText = cleanLyricsForSearch(doc);
-    } catch {
+    } catch (error) {
+      yield* Effect.logWarning(
+        "Skipping undecodable legacy lyrics row during search backfill",
+      ).pipe(Effect.annotateLogs({ trackId: row.track_id, error: String(error) }));
       lyricsText = "";
     }
     yield* sql`UPDATE lyrics_cache SET lyrics_text = ${lyricsText} WHERE rowid = ${row.rowid}`;

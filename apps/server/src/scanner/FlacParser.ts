@@ -26,6 +26,32 @@ const textDecoder = new TextDecoder("utf-8");
 const readUint24BE = (bytes: Uint8Array, offset: number): number =>
   ((bytes[offset] ?? 0) << 16) | ((bytes[offset + 1] ?? 0) << 8) | (bytes[offset + 2] ?? 0);
 
+export const isFlacMagic = (bytes: Uint8Array): boolean =>
+  bytes.length >= 4 &&
+  bytes[0] === 0x66 &&
+  bytes[1] === 0x4c &&
+  bytes[2] === 0x61 &&
+  bytes[3] === 0x43;
+
+export interface FlacBlockHeader {
+  readonly isLast: boolean;
+  readonly blockType: number;
+  readonly blockLength: number;
+}
+
+export const readFlacBlockHeader = (
+  bytes: Uint8Array,
+  offset: number,
+): FlacBlockHeader | undefined => {
+  if (offset + 4 > bytes.length) return undefined;
+  const header = bytes[offset] ?? 0;
+  return {
+    isLast: (header & 0x80) !== 0,
+    blockType: header & 0x7f,
+    blockLength: readUint24BE(bytes, offset + 1),
+  };
+};
+
 const readUint32BE = (bytes: Uint8Array, offset: number): number =>
   (((bytes[offset] ?? 0) << 24) |
     ((bytes[offset + 1] ?? 0) << 16) |
@@ -40,21 +66,27 @@ const readUint32LE = (bytes: Uint8Array, offset: number): number =>
     ((bytes[offset + 3] ?? 0) << 24)) >>>
   0;
 
-const parsePositiveInt = (raw: string | undefined): number | undefined => {
-  if (raw === undefined) return undefined;
-  const first = raw.split("/")[0]?.trim() ?? "";
+export const parsePositiveInt = (raw: unknown): number | undefined => {
+  const text =
+    typeof raw === "string"
+      ? raw
+      : typeof raw === "number" && Number.isFinite(raw)
+        ? String(raw)
+        : undefined;
+  if (text === undefined) return undefined;
+  const first = text.split("/")[0]?.trim() ?? "";
   const parsed = Number.parseInt(first, 10);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
 };
 
-const parseReplayGainDb = (raw: string | undefined): number | undefined => {
+export const parseReplayGainDb = (raw: string | undefined): number | undefined => {
   if (raw === undefined) return undefined;
   const cleaned = raw.replace(/\s*db\s*$/iu, "").trim();
   const parsed = Number.parseFloat(cleaned);
   return Number.isFinite(parsed) ? parsed : undefined;
 };
 
-const parseFiniteFloat = (raw: string | undefined): number | undefined => {
+export const parseFiniteFloat = (raw: string | undefined): number | undefined => {
   if (raw === undefined) return undefined;
   const parsed = Number.parseFloat(raw.trim());
   return Number.isFinite(parsed) ? parsed : undefined;
@@ -152,13 +184,7 @@ const parsePictureBlock = (block: Uint8Array): EmbeddedPicture | undefined => {
 };
 
 export const parseFlacMetadata = (bytes: Uint8Array): FlacMetadata | undefined => {
-  if (
-    bytes.length < 42 ||
-    bytes[0] !== 0x66 ||
-    bytes[1] !== 0x4c ||
-    bytes[2] !== 0x61 ||
-    bytes[3] !== 0x43
-  ) {
+  if (bytes.length < 42 || !isFlacMagic(bytes)) {
     return undefined;
   }
 
@@ -171,29 +197,27 @@ export const parseFlacMetadata = (bytes: Uint8Array): FlacMetadata | undefined =
 
   let pos = 4;
   while (pos + 4 <= bytes.length) {
-    const header = bytes[pos] ?? 0;
-    const isLast = (header & 0x80) !== 0;
-    const blockType = header & 0x7f;
-    const length = readUint24BE(bytes, pos + 1);
+    const header = readFlacBlockHeader(bytes, pos);
+    if (header === undefined) break;
     pos += 4;
-    if (pos + length > bytes.length) break;
-    const block = bytes.subarray(pos, pos + length);
-    pos += length;
+    if (pos + header.blockLength > bytes.length) break;
+    const block = bytes.subarray(pos, pos + header.blockLength);
+    pos += header.blockLength;
 
-    if (blockType === 0) {
+    if (header.blockType === 0) {
       const info = parseStreamInfo(block);
       sampleRateHz = info.sampleRateHz > 0 ? info.sampleRateHz : undefined;
       bitDepth = info.bitDepth > 0 ? info.bitDepth : undefined;
       durationMs = info.durationMs;
-    } else if (blockType === 4) {
+    } else if (header.blockType === 4) {
       const parsed = parseVorbisComments(block);
       tags = parsed.first;
       multiTags = parsed.multi;
-    } else if (blockType === 6 && picture === undefined) {
+    } else if (header.blockType === 6 && picture === undefined) {
       picture = parsePictureBlock(block);
     }
 
-    if (isLast) break;
+    if (header.isLast) break;
   }
 
   const pluralArtists = multiTags.get("ARTISTS") ?? [];

@@ -44,7 +44,7 @@ const defaultRunner: ServiceCommandRunner = (command, args) => {
     stdio: ["ignore", "pipe", "pipe"],
   });
   return {
-    status: res.status ?? (res.error ? 1 : 0),
+    status: res.status ?? 1,
     stdout: typeof res.stdout === "string" ? res.stdout : "",
     stderr:
       typeof res.stderr === "string"
@@ -177,8 +177,33 @@ const resolveExecArgs = (options: ServiceManagerOptions): ReadonlyArray<string> 
     : resolveGraceBinaryPath();
 
 const resolveLaunchdDomain = (options: ServiceManagerOptions): string => {
-  const uid = options.uid ?? (typeof process.getuid === "function" ? process.getuid() : 501);
-  return `gui/${uid}`;
+  if (options.uid !== undefined) return `gui/${options.uid}`;
+  if (typeof process.getuid !== "function") {
+    throw new Error("Cannot resolve launchd domain: current user ID is unavailable.");
+  }
+  return `gui/${process.getuid()}`;
+};
+
+const runLifecycleCommand = (
+  options: ServiceManagerOptions,
+  linuxAction: "start" | "stop" | "restart",
+  darwinCommand: (domain: string, unitPath: string) => readonly [string, ReadonlyArray<string>],
+  missingMessage: (unitPath: string) => string,
+): ServiceStatus => {
+  const platform = assertPlatform(options.platform);
+  const runner = options.run ?? defaultRunner;
+  const unitPath = resolveUnitPath(options);
+  if (!NodeFS.existsSync(unitPath)) {
+    throw new Error(missingMessage(unitPath));
+  }
+  if (platform === "linux") {
+    runChecked(runner, "systemctl", ["--user", linuxAction, SYSTEMD_SERVICE_NAME]);
+  } else {
+    const domain = resolveLaunchdDomain(options);
+    const [command, args] = darwinCommand(domain, unitPath);
+    runChecked(runner, command, args);
+  }
+  return getServiceStatus(options);
 };
 
 export const installService = (options: ServiceManagerOptions): ServiceStatus => {
@@ -237,53 +262,29 @@ export const uninstallService = (options: ServiceManagerOptions): ServiceStatus 
   return getServiceStatus(options);
 };
 
-export const startService = (options: ServiceManagerOptions): ServiceStatus => {
-  const platform = assertPlatform(options.platform);
-  const runner = options.run ?? defaultRunner;
-  const unitPath = resolveUnitPath(options);
-  if (!NodeFS.existsSync(unitPath)) {
-    throw new Error(`Grace service is not installed (${unitPath}). Run "grace service install".`);
-  }
-  if (platform === "linux") {
-    runChecked(runner, "systemctl", ["--user", "start", SYSTEMD_SERVICE_NAME]);
-  } else {
-    const domain = resolveLaunchdDomain(options);
-    runChecked(runner, "launchctl", ["kickstart", `${domain}/${LAUNCHD_LABEL}`]);
-  }
-  return getServiceStatus(options);
-};
+export const startService = (options: ServiceManagerOptions): ServiceStatus =>
+  runLifecycleCommand(
+    options,
+    "start",
+    (domain) => ["launchctl", ["kickstart", `${domain}/${LAUNCHD_LABEL}`]],
+    (unitPath) => `Grace service is not installed (${unitPath}). Run "grace service install".`,
+  );
 
-export const stopService = (options: ServiceManagerOptions): ServiceStatus => {
-  const platform = assertPlatform(options.platform);
-  const runner = options.run ?? defaultRunner;
-  const unitPath = resolveUnitPath(options);
-  if (!NodeFS.existsSync(unitPath)) {
-    throw new Error(`Grace service is not installed (${unitPath}).`);
-  }
-  if (platform === "linux") {
-    runChecked(runner, "systemctl", ["--user", "stop", SYSTEMD_SERVICE_NAME]);
-  } else {
-    const domain = resolveLaunchdDomain(options);
-    runChecked(runner, "launchctl", ["bootout", domain, unitPath]);
-  }
-  return getServiceStatus(options);
-};
+export const stopService = (options: ServiceManagerOptions): ServiceStatus =>
+  runLifecycleCommand(
+    options,
+    "stop",
+    (domain, unitPath) => ["launchctl", ["bootout", domain, unitPath]],
+    (unitPath) => `Grace service is not installed (${unitPath}).`,
+  );
 
-export const restartService = (options: ServiceManagerOptions): ServiceStatus => {
-  const platform = assertPlatform(options.platform);
-  const runner = options.run ?? defaultRunner;
-  const unitPath = resolveUnitPath(options);
-  if (!NodeFS.existsSync(unitPath)) {
-    throw new Error(`Grace service is not installed (${unitPath}). Run "grace service install".`);
-  }
-  if (platform === "linux") {
-    runChecked(runner, "systemctl", ["--user", "restart", SYSTEMD_SERVICE_NAME]);
-  } else {
-    const domain = resolveLaunchdDomain(options);
-    runChecked(runner, "launchctl", ["kickstart", "-k", `${domain}/${LAUNCHD_LABEL}`]);
-  }
-  return getServiceStatus(options);
-};
+export const restartService = (options: ServiceManagerOptions): ServiceStatus =>
+  runLifecycleCommand(
+    options,
+    "restart",
+    (domain) => ["launchctl", ["kickstart", "-k", `${domain}/${LAUNCHD_LABEL}`]],
+    (unitPath) => `Grace service is not installed (${unitPath}). Run "grace service install".`,
+  );
 
 export const getServiceStatus = (options: ServiceManagerOptions): ServiceStatus => {
   const platform = options.platform;
@@ -342,7 +343,7 @@ export const getServiceStatus = (options: ServiceManagerOptions): ServiceStatus 
     unitPath,
     installed: true,
     active,
-    enabled: installed,
+    enabled: true,
     detail: active ? "running" : printRes.status === 0 ? "loaded (stopped)" : "not loaded",
   };
 };

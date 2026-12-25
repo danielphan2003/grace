@@ -1,24 +1,21 @@
-import { useSyncExternalStore } from "react";
 import {
   formatLyricsOffsetMs,
+  LYRICS_ALIGNMENT_OPTIONS,
   LYRICS_OFFSET_MAX_MS,
   LYRICS_OFFSET_MIN_MS,
   LYRICS_OFFSET_STEP_MS,
+  LYRICS_SIZE_OPTIONS,
   type LyricsDisplayPrefs,
 } from "@grace/client-runtime";
 import { Text, View } from "nitro-ui-renderer";
-import { getGraceStore } from "../../state/graceStore.ts";
+import { getGraceStore, useGraceSelector } from "../../state/graceStore.ts";
 import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3ButtonGroup } from "../../ui/M3ButtonGroup.tsx";
 import { M3Switch } from "../../ui/M3Switch.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { triggerHaptic } from "../../ui/uikit.ts";
-import {
-  LYRICS_ALIGNMENT_OPTIONS,
-  LYRICS_SIZE_OPTIONS,
-  lyricsSizeIndex,
-} from "./settings.logic.ts";
+import { lyricsSizeIndex } from "./settings.logic.ts";
 
 const LYRIC_SWITCHES = [
   {
@@ -37,11 +34,8 @@ export function LyricsSettingsContent(props: {
 }): React.JSX.Element {
   const theme = useTheme();
   const store = getGraceStore();
-  const lyricsPrefs = useSyncExternalStore(store.subscribe, () => store.getSnapshot().lyricsPrefs);
-  const lyricsOffsetMs = useSyncExternalStore(
-    store.subscribe,
-    () => store.getSnapshot().lyricsOffsetMs,
-  );
+  const lyricsPrefs = useGraceSelector((state) => state.lyricsPrefs);
+  const lyricsOffsetMs = useGraceSelector((state) => state.lyricsOffsetMs);
   const update = (patch: Partial<LyricsDisplayPrefs>) => {
     triggerHaptic("selection");
     store.updateLyricsPrefs(patch);

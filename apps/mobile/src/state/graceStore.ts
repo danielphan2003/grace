@@ -1,6 +1,7 @@
 // @effect-diagnostics globalFetch:off globalTimers:off globalDate:off -- binds Nitro runtime fetch, offline policy reconciliation, and sleep timer into GraceClientStore.
 import { useRef, useSyncExternalStore } from "react";
 import {
+  coverArtHue,
   GraceClientStore,
   LOCAL_ENVIRONMENT_ID,
   parseArtworkStylePref,
@@ -28,7 +29,7 @@ import {
   graceAudio,
   gracePlatform,
 } from "../platform/native.ts";
-import { coverArtHue, DEFAULT_GRACE_HUE } from "../ui/materialYou.logic.ts";
+import { DEFAULT_GRACE_HUE } from "../ui/materialYou.logic.ts";
 import { useBlurredCoverLoader } from "../ui/RemoteImage.tsx";
 import type { GraceAppearancePref } from "../ui/theme.ts";
 import { applyAppearanceMode } from "../ui/uikit.ts";
@@ -44,9 +45,6 @@ import {
 } from "./offlinePolicy.logic.ts";
 
 export type { ArtworkStylePref, OfflinePolicyId, SeekbarStylePref };
-
-declare function setTimeout(callback: () => void, ms: number): unknown;
-declare function clearTimeout(handle: unknown): void;
 
 export type LibraryFilter = "Favorites" | "Albums" | "Songs" | "Offline" | "Memories";
 export type LibrarySort = "Newest" | "Oldest" | "Title" | "Artist";
@@ -435,6 +433,20 @@ export function useOfflineReconcileProgress(): OfflineReconcileProgress {
   );
 }
 
+function computeRemoteDesiredOfflineIds(
+  store: GraceClientStore,
+  snap: GraceClientSnapshot,
+  policy: OfflinePolicyId,
+): ReadonlyArray<TrackId> {
+  const remoteTracks =
+    snap.localTrackCount === 0
+      ? snap.tracks
+      : snap.tracks.filter(
+          (t) => store.getTrackOrigin(t.id).environmentId !== LOCAL_ENVIRONMENT_ID,
+        );
+  return computeDesiredOfflineTrackIds(policy, remoteTracks, snap.favoriteIds, snap.recentTrackIds);
+}
+
 /**
  * Reconciles automatic offline downloads for the active OfflinePolicy
  * (Favorites, Recent, Favorites & recent). Skips unupgraded YouTube on-demand
@@ -474,18 +486,7 @@ export async function reconcileOfflinePolicy(
       if (!snap.connected) return;
 
       const byId = new Map<TrackId, Track>(snap.tracks.map((t) => [t.id, t]));
-      const remoteTracks =
-        snap.localTrackCount === 0
-          ? snap.tracks
-          : snap.tracks.filter(
-              (t) => store.getTrackOrigin(t.id).environmentId !== LOCAL_ENVIRONMENT_ID,
-            );
-      const desiredIds = computeDesiredOfflineTrackIds(
-        policy,
-        remoteTracks,
-        snap.favoriteIds,
-        snap.recentTrackIds,
-      );
+      const desiredIds = computeRemoteDesiredOfflineIds(store, snap, policy);
       const managed = readPolicyManagedPins();
       const plan = planOfflinePolicyReconcile({
         desiredIds,
@@ -494,20 +495,30 @@ export async function reconcileOfflinePolicy(
         managedPins: managed,
       });
 
+      const unpinIdSet = new Set<string>(plan.unpinIds);
       let managedChanged = false;
       for (const staleId of plan.staleManagedIds) {
+        if (unpinIdSet.has(staleId)) continue;
         managed.delete(staleId);
         failedPinCooldownUntil.delete(staleId);
         managedChanged = true;
       }
-      if (managedChanged) {
-        writePolicyManagedPins(managed);
-        managedChanged = false;
-      }
 
+      let unpinFailures = 0;
       for (const unpinId of plan.unpinIds) {
         if (epoch !== reconcileEpoch) return;
-        await store.unpinTrack(unpinId).catch(() => {});
+        try {
+          await store.unpinTrack(unpinId);
+          managed.delete(unpinId);
+          failedPinCooldownUntil.delete(unpinId);
+          managedChanged = true;
+        } catch {
+          unpinFailures += 1;
+        }
+      }
+      if (epoch !== reconcileEpoch) return;
+      if (managedChanged) {
+        writePolicyManagedPins(managed);
       }
 
       const nowMs = Date.now();
@@ -524,7 +535,7 @@ export async function reconcileOfflinePolicy(
 
       const total = plan.total;
       let completed = plan.completedCount;
-      let failed = deferredFailedCount;
+      let failed = deferredFailedCount + unpinFailures;
 
       if (runnableIds.length === 0) {
         setOfflineProgress({ active: false, completed, total, failed, currentTitle: "" });
@@ -534,7 +545,17 @@ export async function reconcileOfflinePolicy(
       const activeDownloads = new Map<TrackId, string>();
       let managedDirtyCount = 0;
       let lastProgressEmitMs = 0;
-      let pendingProgressTimer: unknown = null;
+      let pendingProgressTimer: ReturnType<typeof setTimeout> | null = null;
+      const markManaged = (id: TrackId) => {
+        failedPinCooldownUntil.delete(id);
+        if (managed.has(id)) return;
+        managed.add(id);
+        managedDirtyCount += 1;
+        if (managedDirtyCount >= 10) {
+          managedDirtyCount = 0;
+          writePolicyManagedPins(managed);
+        }
+      };
       const flushActiveProgress = () => {
         if (pendingProgressTimer !== null) {
           clearTimeout(pendingProgressTimer);
@@ -569,15 +590,7 @@ export async function reconcileOfflinePolicy(
             const track = byId.get(id);
             if (!track) return;
             if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
-              failedPinCooldownUntil.delete(id);
-              if (!managed.has(id)) {
-                managed.add(id);
-                managedDirtyCount += 1;
-                if (managedDirtyCount >= 10) {
-                  managedDirtyCount = 0;
-                  writePolicyManagedPins(managed);
-                }
-              }
+              markManaged(id);
               completed += 1;
               emitActiveProgress();
               return;
@@ -588,15 +601,7 @@ export async function reconcileOfflinePolicy(
               await store.pinTrack(track);
               if (epoch !== reconcileEpoch) return;
               if (store.getSnapshot().pinnedTrackIds.has(track.id)) {
-                failedPinCooldownUntil.delete(id);
-                if (!managed.has(id)) {
-                  managed.add(id);
-                  managedDirtyCount += 1;
-                  if (managedDirtyCount >= 10) {
-                    managedDirtyCount = 0;
-                    writePolicyManagedPins(managed);
-                  }
-                }
+                markManaged(id);
                 completed += 1;
               } else {
                 failedPinCooldownUntil.set(id, Date.now() + FAILED_PIN_COOLDOWN_MS);
@@ -617,7 +622,7 @@ export async function reconcileOfflinePolicy(
           clearTimeout(pendingProgressTimer);
           pendingProgressTimer = null;
         }
-        if (managedDirtyCount > 0) {
+        if (epoch === reconcileEpoch && managedDirtyCount > 0) {
           managedDirtyCount = 0;
           writePolicyManagedPins(managed);
         }
@@ -636,7 +641,7 @@ export async function reconcileOfflinePolicy(
 
 // Sleep timer controller (0 = off, >0 = minutes, -1 = end of current song).
 let sleepMinutesState = 0;
-let sleepTimeoutHandle: unknown = null;
+let sleepTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
 let sleepEndOfTrackId: string | null = null;
 const sleepListeners = new Set<() => void>();
 
@@ -813,18 +818,7 @@ export function getGraceStore(): GraceClientStore {
         prevFavoriteIds = snap.favoriteIds;
         prevRecentTrackIds = snap.recentTrackIds;
         prevSyncCursor = syncCursor;
-        const remoteTracks =
-          snap.localTrackCount === 0
-            ? snap.tracks
-            : snap.tracks.filter(
-                (t) => store.getTrackOrigin(t.id).environmentId !== LOCAL_ENVIRONMENT_ID,
-              );
-        const desiredIds = computeDesiredOfflineTrackIds(
-          policy,
-          remoteTracks,
-          snap.favoriteIds,
-          snap.recentTrackIds,
-        );
+        const desiredIds = computeRemoteDesiredOfflineIds(store, snap, policy);
         const sig = computeOfflinePolicySignature(policy, desiredIds);
         const hasMissingDesired =
           cursorAdvanced &&
@@ -854,7 +848,9 @@ export function getGraceStore(): GraceClientStore {
     if (parsed.relay || store.getSnapshot().connected) {
       void store
         .addEnvironmentWithPairCode(parsed.serverUrl, parsed.code, deviceName, parsed.relay)
-        .catch(() => {});
+        .catch((error) => {
+          console.error("Failed to add environment from pairing link", error);
+        });
     } else {
       void store
         .pairWithCode(
@@ -863,12 +859,16 @@ export function getGraceStore(): GraceClientStore {
           deviceName,
           parsed.state ? { state: parsed.state } : undefined,
         )
-        .catch(() => {});
+        .catch((error) => {
+          console.error("Failed to pair from pairing link", error);
+        });
     }
   });
 
   if (gracePlatform().listLocalAudioFolders().length > 0) {
-    void refreshLocalAudioLibrary().catch(() => {});
+    void refreshLocalAudioLibrary().catch((error) => {
+      console.error("Failed to refresh local audio library on startup", error);
+    });
   }
 
   if (store.getSnapshot().connected) {

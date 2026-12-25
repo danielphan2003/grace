@@ -3,14 +3,20 @@ import { SharedElement } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
-import { M3Button } from "../../ui/M3Button.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { MINI_PLAYER_HEIGHT, useTheme } from "../../ui/theme.ts";
 import { triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
-import { buildAlbumSharedKey } from "./libraryList.logic.ts";
+import {
+  buildAlbumSharedKey,
+  filterAlbumTracks,
+  formatSongCount,
+  totalDurationMs,
+  trackRowFlags,
+} from "./libraryList.logic.ts";
+import { PlayShuffleButtons } from "./PlayShuffleButtons.tsx";
 import { TrackRow } from "./TrackRow.tsx";
 
 export function AlbumDetailScreen(props: {
@@ -24,21 +30,17 @@ export function AlbumDetailScreen(props: {
   const theme = useTheme();
 
   const albumTracks = useMemo(() => {
-    const key = props.album.trim().toLowerCase();
-    return state.tracks
-      .filter((t) => (t.album.trim() || "Singles").toLowerCase() === key)
-      .toSorted((a, b) => (a.trackNumber ?? 999) - (b.trackNumber ?? 999));
-  }, [state.tracks, props.album]);
+    return filterAlbumTracks(state.tracks, props.album, props.artist).toSorted(
+      (a, b) => (a.trackNumber ?? 999) - (b.trackNumber ?? 999),
+    );
+  }, [state.tracks, props.album, props.artist]);
 
   const seed = useMemo(
     () => state.tracks.find((t) => t.id === props.seedTrackId) ?? albumTracks[0] ?? null,
     [state.tracks, props.seedTrackId, albumTracks],
   );
 
-  const totalMs = useMemo(
-    () => albumTracks.reduce((sum, t) => sum + Math.max(0, t.durationMs), 0),
-    [albumTracks],
-  );
+  const totalMs = useMemo(() => totalDurationMs(albumTracks), [albumTracks]);
 
   const bottomPadding = state.currentTrack ? MINI_PLAYER_HEIGHT + 36 : 28;
   const sharedKey = buildAlbumSharedKey(props.album, props.artist);
@@ -79,41 +81,17 @@ export function AlbumDetailScreen(props: {
             </Text>
           </Pressable>
           <Text fontSize={13} color={theme.muted} textAlign="center" numberOfLines={1}>
-            {`${albumTracks.length} ${albumTracks.length === 1 ? "song" : "songs"} · ${formatClock(totalMs)}`}
+            {`${formatSongCount(albumTracks.length)} · ${formatClock(totalMs)}`}
           </Text>
         </View>
 
-        <View layout={{ flexDirection: "row", gap: 12, width: "100%" }}>
-          <M3Button
-            variant="filled"
-            label="Play"
-            icon="play_arrow"
-            contentDescription="Play album"
-            enabled={albumTracks.length > 0}
-            onPress={() => {
-              triggerHaptic("impact");
-              void store.playQueue(albumTracks, 0);
-            }}
-            layout={{ flex: 1 }}
-          />
-          <M3Button
-            variant="tonal"
-            label="Shuffle"
-            icon="shuffle"
-            contentDescription="Shuffle album. Long press to ignore tiering"
-            enabled={albumTracks.length > 0}
-            onPress={() => {
-              triggerHaptic("selection");
-              store.playShuffledQueue(albumTracks, props.album.trim() || "Album", true);
-            }}
-            onLongPress={() => {
-              store.playShuffledQueue(albumTracks, props.album.trim() || "Album", true, {
-                ignoreTiering: true,
-              });
-            }}
-            layout={{ flex: 1 }}
-          />
-        </View>
+        <PlayShuffleButtons
+          tracks={albumTracks}
+          shuffleTitle={props.album.trim() || "Album"}
+          shuffleContentDescription="Shuffle album. Long press to ignore tiering"
+          playContentDescription="Play album"
+          fillWidth
+        />
       </View>
 
       {albumTracks.length === 0 ? (
@@ -128,12 +106,7 @@ export function AlbumDetailScreen(props: {
             <TrackRow
               key={track.id}
               track={track}
-              isActive={state.currentTrack?.id === track.id}
-              isPlaying={state.currentTrack?.id === track.id && state.audio.isPlaying}
-              isFavorite={state.favoriteIds.has(track.id)}
-              isPinned={state.pinnedTrackIds.has(track.id)}
-              isPinning={state.pinningTrackIds.has(track.id)}
-              isUnavailable={state.unavailableTrackIds.has(track.id)}
+              {...trackRowFlags(state, track.id)}
               showTrackNumber={track.trackNumber ?? idx + 1}
               onPress={() => {
                 void store.playQueue(albumTracks, idx);

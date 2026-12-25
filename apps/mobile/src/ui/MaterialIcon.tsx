@@ -51,7 +51,6 @@ const MATERIAL_ICONS = {
   dns: "\ue875",
   download: "\uf090",
   downloading: "\uf001",
-  drag_handle: "\ue25d",
   edit: "\ue3c9",
   error_outline: "\ue001",
   favorite: "\ue87d",
@@ -89,7 +88,6 @@ const MATERIAL_ICONS = {
   search: "\ue8b6",
   settings: "\ue8b8",
   shuffle: "\ue043",
-  signal_cellular_alt: "\ue202",
   skip_next: "\ue044",
   skip_previous: "\ue045",
   smartphone: "\ue32c",
@@ -115,12 +113,10 @@ export function MaterialIcon({
   name,
   size = 22,
   color,
-  opacity = 1,
 }: {
   readonly name: MaterialIconName;
   readonly size?: number;
   readonly color: string;
-  readonly opacity?: number;
 }) {
   return (
     <NativeM3Icon
@@ -129,7 +125,6 @@ export function MaterialIcon({
       color={color}
       contentDescription=""
       layout={{ width: size, height: size }}
-      style={opacity < 1 ? { opacity } : undefined}
     />
   );
 }

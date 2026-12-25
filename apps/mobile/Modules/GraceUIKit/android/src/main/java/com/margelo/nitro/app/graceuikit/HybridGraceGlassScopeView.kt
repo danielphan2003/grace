@@ -37,23 +37,19 @@ class HybridGraceGlassScopeView private constructor(
  */
 internal class GraceGlassScope(context: Context) : NitroViewGroup(context) {
   var includeParent = false
-  private var recording = false
   val backdrop = if (Build.VERSION.SDK_INT >= 33) Backdrop() else null
 
   override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
     if (Build.VERSION.SDK_INT < 33 || !canvas.isHardwareAccelerated ||
       child !== getChildAt(0) || width <= 0 || height <= 0
     ) return super.drawChild(canvas, child, drawingTime)
-    if (recording) return false
 
     val node = checkNotNull(backdrop).node
     node.setPosition(0, 0, width, height)
     val target = node.beginRecording()
-    recording = true
     val more = try {
       super.drawChild(target, child, drawingTime)
     } finally {
-      recording = false
       node.endRecording()
     }
     canvas.drawRenderNode(node)
@@ -61,7 +57,7 @@ internal class GraceGlassScope(context: Context) : NitroViewGroup(context) {
   }
 
   override fun onDetachedFromWindow() {
-    if (Build.VERSION.SDK_INT >= 33) backdrop?.node?.discardDisplayList()
+    backdrop?.node?.discardDisplayList()
     super.onDetachedFromWindow()
   }
 

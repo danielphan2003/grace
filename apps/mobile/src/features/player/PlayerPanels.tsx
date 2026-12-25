@@ -27,6 +27,44 @@ import { CONTENT_GUTTER, useTheme } from "../../ui/theme.ts";
 import { areAnimatorsEnabled, type NativeMenuAction, triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock, resolveLyricScrollIndex } from "./playerMotion.logic.ts";
 
+function useListDataSource<T>(
+  items: ReadonlyArray<ListItem<T>>,
+  createDataSource: () => ListDataSource<T>,
+): ListDataSource<T> {
+  const [dataSource] = useState(() => {
+    const ds = createDataSource();
+    ds.replaceData(items, false);
+    return ds;
+  });
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronously updates virtualized list items before paint
+  useLayoutEffect(() => {
+    dataSource.replaceData(items, false);
+  }, [dataSource, items]);
+
+  return dataSource;
+}
+
+function LyricSecondaryText(props: {
+  readonly text: string;
+  readonly lineFontSize: number;
+  readonly align: "start" | "center" | "end";
+  readonly color: string;
+  readonly opacity: number;
+}) {
+  return (
+    <Text
+      fontSize={Math.max(12, Math.round(props.lineFontSize * 0.62))}
+      lineHeight={Math.max(18, Math.round(props.lineFontSize * 0.88))}
+      textAlign={props.align}
+      color={props.color}
+      style={{ opacity: props.opacity }}
+    >
+      {props.text}
+    </Text>
+  );
+}
+
 export function PlayerSeekBar(props: {
   readonly trackId: string;
   readonly durationMs: number;
@@ -54,6 +92,16 @@ export function PlayerSeekBar(props: {
     pendingSeekMs: null,
   });
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- clears the pending post-seek hold timer on unmount
+  useEffect(() => {
+    return () => {
+      if (holdTimerRef.current !== null) {
+        clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const sameTrack = seekState.trackId === props.trackId;
   const scrubMs = sameTrack ? seekState.scrubMs : null;
@@ -291,34 +339,29 @@ export function PlayerQueueList(props: {
     return out;
   }, [props.upcoming, props.queueIndex, props.queueLength, upcomingMs, favoriteIds, themeKey]);
 
-  const [dataSource] = useState(() => {
-    const ds = new ListDataSource<QueueRowTypes>({
-      isContentEqualByType: {
-        header: (a, b) =>
-          a.data.count === b.data.count &&
-          a.data.totalMs === b.data.totalMs &&
-          a.data.queueIndex === b.data.queueIndex &&
-          a.data.queueLength === b.data.queueLength &&
-          a.data.themeKey === b.data.themeKey,
-        empty: (a, b) => a.data.themeKey === b.data.themeKey,
-        item: (a, b) =>
-          a.data.track === b.data.track &&
-          a.data.realIdx === b.data.realIdx &&
-          a.data.queueIndex === b.data.queueIndex &&
-          a.data.canMoveUp === b.data.canMoveUp &&
-          a.data.canMoveDown === b.data.canMoveDown &&
-          a.data.isFavorite === b.data.isFavorite &&
-          a.data.themeKey === b.data.themeKey,
-      },
-    });
-    ds.replaceData(items, false);
-    return ds;
-  });
-
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronously updates virtualized queue list items before paint
-  useLayoutEffect(() => {
-    dataSource.replaceData(items, false);
-  }, [dataSource, items]);
+  const dataSource = useListDataSource(
+    items,
+    () =>
+      new ListDataSource<QueueRowTypes>({
+        isContentEqualByType: {
+          header: (a, b) =>
+            a.data.count === b.data.count &&
+            a.data.totalMs === b.data.totalMs &&
+            a.data.queueIndex === b.data.queueIndex &&
+            a.data.queueLength === b.data.queueLength &&
+            a.data.themeKey === b.data.themeKey,
+          empty: (a, b) => a.data.themeKey === b.data.themeKey,
+          item: (a, b) =>
+            a.data.track === b.data.track &&
+            a.data.realIdx === b.data.realIdx &&
+            a.data.queueIndex === b.data.queueIndex &&
+            a.data.canMoveUp === b.data.canMoveUp &&
+            a.data.canMoveDown === b.data.canMoveDown &&
+            a.data.isFavorite === b.data.isFavorite &&
+            a.data.themeKey === b.data.themeKey,
+        },
+      }),
+  );
 
   const handleQueueReorder = useCallback(
     (fromUpcomingIndex: number, toUpcomingIndex: number) => {
@@ -716,33 +759,28 @@ export function PlayerLyricsView(props: {
     themeKey,
   ]);
 
-  const [dataSource] = useState(() => {
-    const ds = new ListDataSource<LyricRowTypes>({
-      isContentEqualByType: {
-        line: (a, b) =>
-          a.data.line === b.data.line &&
-          a.data.isPlain === b.data.isPlain &&
-          a.data.isActive === b.data.isActive &&
-          a.data.playing === b.data.playing &&
-          a.data.positionMs === b.data.positionMs &&
-          a.data.showRomanization === b.data.showRomanization &&
-          a.data.showTranslation === b.data.showTranslation &&
-          a.data.syllableSync === b.data.syllableSync &&
-          a.data.reducedMotion === b.data.reducedMotion &&
-          a.data.centerText === b.data.centerText &&
-          a.data.fontSizePx === b.data.fontSizePx &&
-          a.data.offsetMs === b.data.offsetMs &&
-          a.data.themeKey === b.data.themeKey,
-      },
-    });
-    ds.replaceData(items, false);
-    return ds;
-  });
-
-  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronously syncs virtualized lyric rows before paint
-  useLayoutEffect(() => {
-    dataSource.replaceData(items, false);
-  }, [dataSource, items]);
+  const dataSource = useListDataSource(
+    items,
+    () =>
+      new ListDataSource<LyricRowTypes>({
+        isContentEqualByType: {
+          line: (a, b) =>
+            a.data.line === b.data.line &&
+            a.data.isPlain === b.data.isPlain &&
+            a.data.isActive === b.data.isActive &&
+            a.data.playing === b.data.playing &&
+            a.data.positionMs === b.data.positionMs &&
+            a.data.showRomanization === b.data.showRomanization &&
+            a.data.showTranslation === b.data.showTranslation &&
+            a.data.syllableSync === b.data.syllableSync &&
+            a.data.reducedMotion === b.data.reducedMotion &&
+            a.data.centerText === b.data.centerText &&
+            a.data.fontSizePx === b.data.fontSizePx &&
+            a.data.offsetMs === b.data.offsetMs &&
+            a.data.themeKey === b.data.themeKey,
+        },
+      }),
+  );
 
   const handleUserDragStart = useCallback(() => {
     if (!isPlain) {
@@ -850,17 +888,14 @@ export function PlayerLyricsView(props: {
         <View
           layout={{
             paddingHorizontal: 24,
-            paddingLeft: isBackground && !isDuet && !centerText ? 34 : 24,
-            paddingRight: isBackground && isDuet ? 34 : 24,
+            paddingLeft: isBackground && !centerText ? 34 : 24,
             paddingVertical: isBackground ? 2 : 4,
           }}
         >
           <Pressable
             disabled={!isSynced}
             onPress={() => {
-              if (isSynced) {
-                seekLyricTimestamp(line.startMs, lineOffsetMs);
-              }
+              seekLyricTimestamp(line.startMs, lineOffsetMs);
             }}
             layout={{
               gap: 4,
@@ -893,28 +928,24 @@ export function PlayerLyricsView(props: {
               }
             />
             {showRomanization && line.romanization ? (
-              <Text
-                fontSize={Math.max(12, Math.round(lineFontSize * 0.62))}
-                lineHeight={Math.max(18, Math.round(lineFontSize * 0.88))}
-                textAlign={align}
+              <LyricSecondaryText
+                text={line.romanization}
+                lineFontSize={lineFontSize}
+                align={align}
                 color={theme.muted}
-                style={{ opacity: !isSynced || isActive ? 0.92 : inactiveOpacity }}
-              >
-                {line.romanization}
-              </Text>
+                opacity={!isSynced || isActive ? 0.92 : inactiveOpacity}
+              />
             ) : null}
             {(() => {
               const translation = showTranslation ? resolveLyricTranslation(line) : undefined;
               return translation ? (
-                <Text
-                  fontSize={Math.max(12, Math.round(lineFontSize * 0.62))}
-                  lineHeight={Math.max(18, Math.round(lineFontSize * 0.88))}
-                  textAlign={align}
+                <LyricSecondaryText
+                  text={translation}
+                  lineFontSize={lineFontSize}
+                  align={align}
                   color={theme.muted}
-                  style={{ opacity: !isSynced || isActive ? 0.88 : inactiveOpacity }}
-                >
-                  {translation}
-                </Text>
+                  opacity={!isSynced || isActive ? 0.88 : inactiveOpacity}
+                />
               ) : null;
             })()}
           </Pressable>

@@ -1,10 +1,9 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import type { GraceClientSnapshot } from "@grace/client-runtime";
+import { useEffect, useMemo, useState } from "react";
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { gracePlatform } from "../../platform/native.ts";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
-import { getGraceStore, useAppVisible } from "../../state/graceStore.ts";
+import { useAppVisible, useGraceSelector } from "../../state/graceStore.ts";
 import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import type { MaterialIconName } from "../../ui/MaterialIcon.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
@@ -25,11 +24,6 @@ import {
   summarizeRecognitionBrief,
 } from "./settings.logic.ts";
 
-function useSettingsValue<T>(select: (state: GraceClientSnapshot) => T): T {
-  const store = getGraceStore();
-  return useSyncExternalStore(store.subscribe, () => select(store.getSnapshot()));
-}
-
 interface SettingsRowSpec extends SettingsSearchEntry {
   readonly icon: MaterialIconName;
   readonly onPress: () => void;
@@ -38,13 +32,13 @@ interface SettingsRowSpec extends SettingsSearchEntry {
 export function SettingsScreen(props: { readonly navigation: RootNavigationProp }) {
   const { navigation } = props;
   const theme = useTheme();
-  const lyricsPrefs = useSettingsValue((state) => state.lyricsPrefs);
-  const cellularLossless = useSettingsValue((state) => state.cellularLossless);
-  const shuffleConfig = useSettingsValue((state) => state.shuffleConfig);
-  const mlSettings = useSettingsValue((state) => state.mlSettings);
-  const downloaded = useSettingsValue((state) => state.pinnedTrackIds.size);
-  const environments = useSettingsValue((state) => state.environments);
-  const canStreaming = useSettingsValue((state) => state.effectiveCapabilities.streaming);
+  const lyricsPrefs = useGraceSelector((state) => state.lyricsPrefs);
+  const cellularLossless = useGraceSelector((state) => state.cellularLossless);
+  const shuffleConfig = useGraceSelector((state) => state.shuffleConfig);
+  const mlSettings = useGraceSelector((state) => state.mlSettings);
+  const downloaded = useGraceSelector((state) => state.pinnedTrackIds.size);
+  const environments = useGraceSelector((state) => state.environments);
+  const canStreaming = useGraceSelector((state) => state.effectiveCapabilities.streaming);
   const { appearance, artworkStyle, seekbarStyle, speed } = useAppPrefs();
   const appVisible = useAppVisible();
 

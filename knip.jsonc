@@ -22,7 +22,7 @@
       "entry": ["public/sw.js"],
     },
     "apps/mobile": {
-      "entry": ["src/index.tsx", "bundler/stripImportMetaEnv.ts"],
+      "entry": ["src/index.tsx"],
     },
   },
 }

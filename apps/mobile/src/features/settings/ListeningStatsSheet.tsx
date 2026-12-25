@@ -13,6 +13,7 @@ import { RemoteImage } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { triggerHaptic } from "../../ui/uikit.ts";
+import { createSnapshotStore } from "./snapshotStore.ts";
 
 const RANGES: ReadonlyArray<{ readonly id: ListeningStatsRange; readonly label: string }> = [
   { id: "7d", label: "7d" },
@@ -28,38 +29,21 @@ interface ListeningStatsSnapshot {
   readonly error: string | null;
 }
 
-let statsSnapshot: ListeningStatsSnapshot = {
+const statsStore = createSnapshotStore<ListeningStatsSnapshot>({
   range: "30d",
   stats: null,
   loading: false,
   error: null,
-};
+});
 let statsReqSeq = 0;
-const statsListeners = new Set<() => void>();
 
-function emitStats(next: ListeningStatsSnapshot): void {
-  statsSnapshot = next;
-  for (const listener of statsListeners) {
-    listener();
-  }
-}
-
-function subscribeListeningStats(listener: () => void): () => void {
-  statsListeners.add(listener);
-  return () => {
-    statsListeners.delete(listener);
-  };
-}
-
-function getListeningStatsSnapshot(): ListeningStatsSnapshot {
-  return statsSnapshot;
-}
-
-export function loadListeningStats(range: ListeningStatsRange = statsSnapshot.range): void {
+export function loadListeningStats(
+  range: ListeningStatsRange = statsStore.getSnapshot().range,
+): void {
   const seq = ++statsReqSeq;
-  emitStats({
+  statsStore.emit({
     range,
-    stats: statsSnapshot.stats,
+    stats: statsStore.getSnapshot().stats,
     loading: true,
     error: null,
   });
@@ -69,21 +53,21 @@ export function loadListeningStats(range: ListeningStatsRange = statsSnapshot.ra
     .then((data) => {
       if (seq !== statsReqSeq) return;
       if (!data) {
-        emitStats({
+        statsStore.emit({
           range,
-          stats: statsSnapshot.stats,
+          stats: statsStore.getSnapshot().stats,
           loading: false,
           error: "Listening stats are unavailable offline or on local-only libraries.",
         });
         return;
       }
-      emitStats({ range, stats: data, loading: false, error: null });
+      statsStore.emit({ range, stats: data, loading: false, error: null });
     })
     .catch((err: unknown) => {
       if (seq !== statsReqSeq) return;
-      emitStats({
+      statsStore.emit({
         range,
-        stats: statsSnapshot.stats,
+        stats: statsStore.getSnapshot().stats,
         loading: false,
         error: err instanceof Error ? err.message : "Could not load stats",
       });
@@ -114,22 +98,19 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
   const state = useGraceState();
   const theme = useTheme();
   const { range, stats, loading, error } = useSyncExternalStore(
-    subscribeListeningStats,
-    getListeningStatsSnapshot,
+    statsStore.subscribe,
+    statsStore.getSnapshot,
   );
 
-  // Re-evaluate report and ML status whenever telemetryRevision increments.
-  const skipReport = state.telemetryRevision >= 0 ? store.getSkipFrequencyReport() : null;
-  const mlStatus = state.telemetryRevision >= 0 ? store.getMlStatus() : null;
-  const activePlatforms = skipReport ? skipReport.byPlatform.filter((p) => p.plays > 0) : [];
-  const topDayparts = skipReport
-    ? [...skipReport.byDaypart]
-        .filter((d) => d.plays > 0)
-        .sort((a, b) => b.skipRate - a.skipRate || b.plays - a.plays)
-        .slice(0, 3)
-    : [];
-  const topSources = skipReport ? skipReport.bySkipSource.slice(0, 3) : [];
-  const topFlow = skipReport?.byAudioFlow[0] ?? null;
+  const skipReport = store.getSkipFrequencyReport();
+  const mlStatus = store.getMlStatus();
+  const activePlatforms = skipReport.byPlatform.filter((p) => p.plays > 0);
+  const topDayparts = [...skipReport.byDaypart]
+    .filter((d) => d.plays > 0)
+    .sort((a, b) => b.skipRate - a.skipRate || b.plays - a.plays)
+    .slice(0, 3);
+  const topSources = skipReport.bySkipSource.slice(0, 3);
+  const topFlow = skipReport.byAudioFlow[0] ?? null;
 
   const rangeIdx = Math.max(
     0,
@@ -301,103 +282,97 @@ export function ListeningStatsSheet(props: { readonly navigation: RootNavigation
         </>
       ) : null}
 
-      {skipReport ? (
-        <GroupedSection title="Playback intelligence (on-device ML)">
-          {mlStatus ? (
+      <GroupedSection title="Playback intelligence (on-device ML)">
+        <GroupedRow
+          icon="lock"
+          title="Private offline training"
+          subtitle={
+            mlStatus.privacyMode === "local_only"
+              ? `Local only · ${mlStatus.localEventCount} on-device samples · zero network ML traffic`
+              : `Federated ${mlStatus.privacyMode === "dp_strict" ? "DP Strict" : "DP Balanced"} · round ${mlStatus.federatedRound} · raw logs stay on-device`
+          }
+          detail={mlStatus.privacyMode === "local_only" ? "Offline" : `R${mlStatus.federatedRound}`}
+        />
+        {skipReport.totalEvents === 0 ? (
+          <View layout={{ padding: 16 }}>
+            <Text fontSize={13} color={theme.muted}>
+              Play or skip a few songs to train the local skip, shuffle, and suggestion models
+              offline on this device.
+            </Text>
+          </View>
+        ) : (
+          <>
             <GroupedRow
-              icon="lock"
-              title="Private offline training"
-              subtitle={
-                mlStatus.privacyMode === "local_only"
-                  ? `Local only · ${mlStatus.localEventCount} on-device samples · zero network ML traffic`
-                  : `Federated ${mlStatus.privacyMode === "dp_strict" ? "DP Strict" : "DP Balanced"} · round ${mlStatus.federatedRound} · raw logs stay on-device`
-              }
-              detail={
-                mlStatus.privacyMode === "local_only" ? "Offline" : `R${mlStatus.federatedRound}`
-              }
+              icon="skip_next"
+              title="Skip frequency"
+              subtitle={`${skipReport.totalSkips} skips in ${skipReport.totalEvents} plays · ~${skipReport.expectedSkipsPerTen.toFixed(1)} per 10 songs`}
+              detail={formatPercent(skipReport.overallSkipRate)}
             />
-          ) : null}
-          {skipReport.totalEvents === 0 ? (
-            <View layout={{ padding: 16 }}>
-              <Text fontSize={13} color={theme.muted}>
-                Play or skip a few songs to train the local skip, shuffle, and suggestion models
-                offline on this device.
-              </Text>
-            </View>
-          ) : (
-            <>
+            <GroupedRow
+              icon="speed"
+              title="Typical skip point"
+              subtitle={
+                topFlow
+                  ? `${formatLabel(skipReport.expectedSkipZone)} zone · ${formatLabel(topFlow.flow)} flow (${formatPercent(topFlow.share)})`
+                  : `${formatLabel(skipReport.expectedSkipZone)} zone`
+              }
+              detail={`${skipReport.expectedSkipPercent}% in`}
+            />
+            <GroupedRow
+              icon="auto_awesome"
+              title="Active models"
+              subtitle={
+                skipReport.modelAccuracy !== null
+                  ? `Skip ${formatPercent(skipReport.modelAccuracy)}${skipReport.suggestionModelAccuracy !== null ? ` · Suggest ${formatPercent(skipReport.suggestionModelAccuracy)}` : ""}${skipReport.shuffleModelMae !== null ? ` · Shuffle err ${Math.round(skipReport.shuffleModelMae * 100)}%` : ""}`
+                  : `Warming up skip, shuffle, and suggestion models (${skipReport.totalEvents} samples)`
+              }
+              detail={`Now ${formatPercent(skipReport.currentContextSkipRate)}`}
+            />
+            {activePlatforms.length > 0 ? (
               <GroupedRow
-                icon="skip_next"
-                title="Skip frequency"
-                subtitle={`${skipReport.totalSkips} skips in ${skipReport.totalEvents} plays · ~${skipReport.expectedSkipsPerTen.toFixed(1)} per 10 songs`}
-                detail={formatPercent(skipReport.overallSkipRate)}
+                icon="smartphone"
+                title="By platform"
+                subtitle={activePlatforms
+                  .map(
+                    (p) =>
+                      `${formatLabel(p.key)} ${formatPercent(p.skipRate)} (${p.skips}/${p.plays})`,
+                  )
+                  .join(" · ")}
               />
+            ) : null}
+            {topDayparts.length > 0 ? (
               <GroupedRow
-                icon="speed"
-                title="Typical skip point"
-                subtitle={
-                  topFlow
-                    ? `${formatLabel(skipReport.expectedSkipZone)} zone · ${formatLabel(topFlow.flow)} flow (${formatPercent(topFlow.share)})`
-                    : `${formatLabel(skipReport.expectedSkipZone)} zone`
-                }
-                detail={`${skipReport.expectedSkipPercent}% in`}
+                icon="bedtime"
+                title="Peak skip times"
+                subtitle={topDayparts
+                  .map((d) => `${formatLabel(d.key)} ${formatPercent(d.skipRate)}`)
+                  .join(" · ")}
               />
+            ) : null}
+            {topSources.length > 0 ? (
               <GroupedRow
-                icon="auto_awesome"
-                title="Active models"
-                subtitle={
-                  skipReport.modelAccuracy !== null
-                    ? `Skip ${formatPercent(skipReport.modelAccuracy)}${skipReport.suggestionModelAccuracy !== null ? ` · Suggest ${formatPercent(skipReport.suggestionModelAccuracy)}` : ""}${skipReport.shuffleModelMae !== null ? ` · Shuffle err ${Math.round(skipReport.shuffleModelMae * 100)}%` : ""}`
-                    : `Warming up skip, shuffle, and suggestion models (${skipReport.totalEvents} samples)`
-                }
-                detail={`Now ${formatPercent(skipReport.currentContextSkipRate)}`}
+                icon="tune"
+                title="Skip sources"
+                subtitle={topSources
+                  .map((s) => `${formatLabel(s.source)} ${formatPercent(s.share)}`)
+                  .join(" · ")}
               />
-              {activePlatforms.length > 0 ? (
-                <GroupedRow
-                  icon="smartphone"
-                  title="By platform"
-                  subtitle={activePlatforms
-                    .map(
-                      (p) =>
-                        `${formatLabel(p.key)} ${formatPercent(p.skipRate)} (${p.skips}/${p.plays})`,
-                    )
-                    .join(" · ")}
-                />
-              ) : null}
-              {topDayparts.length > 0 ? (
-                <GroupedRow
-                  icon="bedtime"
-                  title="Peak skip times"
-                  subtitle={topDayparts
-                    .map((d) => `${formatLabel(d.key)} ${formatPercent(d.skipRate)}`)
-                    .join(" · ")}
-                />
-              ) : null}
-              {topSources.length > 0 ? (
-                <GroupedRow
-                  icon="tune"
-                  title="Skip sources"
-                  subtitle={topSources
-                    .map((s) => `${formatLabel(s.source)} ${formatPercent(s.share)}`)
-                    .join(" · ")}
-                />
-              ) : null}
+            ) : null}
+            <GroupedRow
+              icon="playlist_play"
+              title="Manual vs auto plays"
+              subtitle={`Manual ${formatPercent(skipReport.manualVsAuto.manualSkipRate)} (${skipReport.manualVsAuto.manualPlays}) · Auto ${formatPercent(skipReport.manualVsAuto.autoSkipRate)} (${skipReport.manualVsAuto.autoPlays})`}
+            />
+            {skipReport.volumeProfile.sampleCount > 0 ? (
               <GroupedRow
-                icon="playlist_play"
-                title="Manual vs auto plays"
-                subtitle={`Manual ${formatPercent(skipReport.manualVsAuto.manualSkipRate)} (${skipReport.manualVsAuto.manualPlays}) · Auto ${formatPercent(skipReport.manualVsAuto.autoSkipRate)} (${skipReport.manualVsAuto.autoPlays})`}
+                icon="graphic_eq"
+                title="Volume reaction"
+                subtitle={`Avg delta ${skipReport.volumeProfile.meanDelta >= 0 ? "+" : ""}${Math.round(skipReport.volumeProfile.meanDelta * 100)}%${skipReport.volumeProfile.filteredArtifacts > 0 ? ` · ${skipReport.volumeProfile.filteredArtifacts} key-hold artifacts filtered` : ""}`}
               />
-              {skipReport.volumeProfile.sampleCount > 0 ? (
-                <GroupedRow
-                  icon="graphic_eq"
-                  title="Volume reaction"
-                  subtitle={`Avg delta ${skipReport.volumeProfile.meanDelta >= 0 ? "+" : ""}${Math.round(skipReport.volumeProfile.meanDelta * 100)}%${skipReport.volumeProfile.filteredArtifacts > 0 ? ` · ${skipReport.volumeProfile.filteredArtifacts} key-hold artifacts filtered` : ""}`}
-                />
-              ) : null}
-            </>
-          )}
-        </GroupedSection>
-      ) : null}
+            ) : null}
+          </>
+        )}
+      </GroupedSection>
 
       <GroupedSection title="Library & Storage">
         <GroupedRow

@@ -1,7 +1,4 @@
 {
   "name": "Grace",
-  "modules": ["Modules/*"],
-  "bundler": {
-    "plugins": ["./bundler/stripImportMetaEnv.ts"]
-  }
+  "modules": ["Modules/*"]
 }

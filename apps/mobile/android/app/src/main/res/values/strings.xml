@@ -10,6 +10,8 @@
   <string name="recognize_source_internal">phone audio</string>
   <string name="recognize_source_mic">microphone</string>
   <string name="recognize_notification_text_paused">Tap Resume to continue listening.</string>
+  <string name="recognize_notification_text_last">Listening · Last: %1$s</string>
+  <string name="recognize_error_launch">Could not start song recognition</string>
   <string name="recognize_action_pause">Pause</string>
   <string name="recognize_action_resume">Resume</string>
   <string name="recognize_action_turn_off">Turn off</string>

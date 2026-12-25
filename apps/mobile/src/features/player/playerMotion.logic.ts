@@ -1,3 +1,4 @@
+import type { EffectiveArtworkStyle } from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 
 export function clampUnit(value: number): number {
@@ -29,7 +30,6 @@ export function rubberBand(distance: number, maxTravel: number): number {
 }
 
 export type HorizontalTrackAction = "none" | "next" | "previous";
-export type MiniSwipeAction = "none" | "next" | "previous" | "expand";
 export type MiniPanAxis = "vertical" | "horizontal";
 
 /**
@@ -53,24 +53,6 @@ export function resolveMiniPanAxis(dx: number, dy: number): MiniPanAxis {
 export function computeMiniExpandProgress(dy: number, miniTop: number): number {
   const travel = Math.max(1, miniTop);
   return clampUnit(-dy / travel);
-}
-
-export function resolveMiniSwipeAction(
-  dx: number,
-  dy: number,
-  vx: number,
-  vy: number,
-): MiniSwipeAction {
-  const absX = Math.abs(dx);
-  const absY = Math.abs(dy);
-  if (absY > absX && (dy < -36 || vy < -450)) {
-    return "expand";
-  }
-  if (absX >= absY) {
-    if (dx < -44 || vx < -600) return "next";
-    if (dx > 44 || vx > 600) return "previous";
-  }
-  return "none";
 }
 
 export function clampBlockedHorizontalOffset(dx: number, maxResistance = 18): number {
@@ -219,7 +201,6 @@ export function resolveExpansionSettle(
   vy: number,
   wasExpanded: boolean,
   dy: number,
-  _travel = 700,
 ): { readonly open: boolean; readonly openQueue: boolean } {
   const p = clampUnit(progress);
   let open: boolean;
@@ -305,18 +286,6 @@ export function resolveAdjacentQueueTracks(
   };
 }
 
-export function resolveAdjacentMiniTracks(
-  queue: ReadonlyArray<Track>,
-  queueIndex: number,
-  repeatMode: "off" | "all" | "one",
-): { readonly prev: Track | null; readonly next: Track | null } {
-  const adjacent = resolveAdjacentQueueTracks(queue, queueIndex, repeatMode);
-  return {
-    prev: adjacent.prevTrack,
-    next: adjacent.nextTrack,
-  };
-}
-
 export function formatCodecBadge(track: Track): string {
   const parts: string[] = [];
   if (track.codec) {
@@ -331,10 +300,6 @@ export function formatCodecBadge(track: Track): string {
     parts.push(`${formatted} kHz`);
   }
   return parts.join(" · ");
-}
-
-export function clampMiniSwipeOffset(dx: number): number {
-  return rubberBand(dx, 156);
 }
 
 export function computeCoverSize(windowWidth: number, windowHeight: number): number {
@@ -370,10 +335,6 @@ export function describeRepeatMode(mode: "off" | "all" | "one"): string {
   return "Repeat off";
 }
 
-import { resolveEffectiveArtworkStyle, type EffectiveArtworkStyle } from "@grace/client-runtime";
-
-export { resolveEffectiveArtworkStyle, type EffectiveArtworkStyle };
-
 /**
  * Maps Android predictive back progress (`0..1`) to Now Playing sheet collapse progress (`1..0.45`),
  * scrubbing the exact same slide-down-to-mini-player morph as dragging the sheet downward.
@@ -396,7 +357,6 @@ export function computePredictiveSubBackProgress(backProgress: number): number {
 export interface CarouselSlotTransform {
   readonly scale: number;
   readonly opacity: number;
-  readonly translateY: number;
 }
 
 export interface CarouselSlotTransforms {
@@ -424,18 +384,22 @@ export interface HeroArtworkFrame {
   readonly visible: boolean;
 }
 
-/**
- * Computes GPU-compositor transforms (relative to a view laid out at `toRect`) that fly a single
- * shared-element artwork smoothly between `fromRect` (`progress = 0`) and `toRect` (`progress = 1`),
- * compensating `cornerRadius` for scale and counter-scaling a centered `max(toW, toH)` square inner
- * image so the artwork keeps an exact 1:1 aspect ratio at every frame even when `toRect` is portrait.
- */
-export function computeHeroArtworkFrame(
-  progress: number,
+interface InterpolatedArtworkGeometry {
+  readonly translateX: number;
+  readonly translateY: number;
+  readonly scaleX: number;
+  readonly scaleY: number;
+  readonly imageScaleX: number;
+  readonly imageScaleY: number;
+  readonly cornerRadius: number;
+}
+
+function interpolateArtworkGeometry(
   fromRect: HeroArtworkRect,
   toRect: HeroArtworkRect,
-): HeroArtworkFrame {
-  const p = clampUnit(progress);
+  p: number,
+  radiusScaleMode: "min" | "sqrt",
+): InterpolatedArtworkGeometry {
   const safeToW = Math.max(1, toRect.width);
   const safeToH = Math.max(1, toRect.height);
   const safeFromW = Math.max(1, fromRect.width);
@@ -456,12 +420,15 @@ export function computeHeroArtworkFrame(
   const coverDim = Math.max(curW, curH);
   const imageScaleX = coverDim / Math.max(1e-4, squareSize * scaleX);
   const imageScaleY = coverDim / Math.max(1e-4, squareSize * scaleY);
-  const minScale = Math.max(0.05, Math.min(scaleX, scaleY));
+  const radiusScale =
+    radiusScaleMode === "min"
+      ? Math.max(0.05, Math.min(scaleX, scaleY))
+      : Math.sqrt(Math.max(0.01, scaleX * scaleY));
   const visualRadius =
     Math.max(0, fromRect.cornerRadius) +
     (Math.max(0, toRect.cornerRadius) - Math.max(0, fromRect.cornerRadius)) * p;
   const maxPreScaleRadius = Math.min(safeToW, safeToH) * 0.5;
-  const cornerRadius = Math.min(maxPreScaleRadius, visualRadius / minScale);
+  const cornerRadius = Math.min(maxPreScaleRadius, visualRadius / radiusScale);
 
   return {
     translateX: curCenterX - toCenterX,
@@ -471,6 +438,23 @@ export function computeHeroArtworkFrame(
     imageScaleX,
     imageScaleY,
     cornerRadius,
+  };
+}
+
+/**
+ * Computes GPU-compositor transforms (relative to a view laid out at `toRect`) that fly a single
+ * shared-element artwork smoothly between `fromRect` (`progress = 0`) and `toRect` (`progress = 1`),
+ * compensating `cornerRadius` for scale and counter-scaling a centered `max(toW, toH)` square inner
+ * image so the artwork keeps an exact 1:1 aspect ratio at every frame even when `toRect` is portrait.
+ */
+export function computeHeroArtworkFrame(
+  progress: number,
+  fromRect: HeroArtworkRect,
+  toRect: HeroArtworkRect,
+): HeroArtworkFrame {
+  const p = clampUnit(progress);
+  return {
+    ...interpolateArtworkGeometry(fromRect, toRect, p, "min"),
     visible: p > 0.002 && p < 0.998,
   };
 }
@@ -501,15 +485,13 @@ export function computeImmersiveFadeStops(
   ];
   for (let i = 1; i <= steps; i++) {
     const t = i / steps;
-    // Smoothstep + subtle cubic blend (0 slope at both ends avoids gradient Mach bands)
+    // Smoothstep S-curve (0 slope at both ends avoids gradient Mach bands)
     const smooth = t * t * (3 - 2 * t);
     const alpha = Math.round(smooth * 1000) / 1000;
     const loc = Number((startFrac + span * t).toFixed(4));
     out.push({ location: loc, alpha });
   }
-  if (solidFrac < 1) {
-    out.push({ location: 1, alpha: 1 });
-  }
+  out.push({ location: 1, alpha: 1 });
   return out;
 }
 
@@ -528,11 +510,11 @@ export function computeCarouselSlotTransforms(
     const d = clampUnit(Math.abs(slotIndex + safeUnit));
     const smooth = d * (1.2 - 0.2 * d);
     if (isImmersive) {
-      return { scale: 1, opacity: 1, translateY: 0 };
+      return { scale: 1, opacity: 1 };
     }
     const scale = 1 - 0.06 * smooth;
     const opacity = 1 - 0.14 * smooth;
-    return { scale, opacity, translateY: 0 };
+    return { scale, opacity };
   };
 
   return {
@@ -647,9 +629,7 @@ export interface ArtworkMorphFrame {
   readonly imageScaleY: number;
   readonly cornerRadius: number;
   readonly normalOpacity: number;
-  readonly normalScale: number;
   readonly immersiveOpacity: number;
-  readonly immersiveScale: number;
   readonly veilOpacity: number;
   readonly blurOpacity: number;
 }
@@ -663,54 +643,25 @@ export interface ArtworkMorphFrame {
 export function computeArtworkMorphFrame(
   blend: number,
   baseBlurOpacity: number,
-  normalRect: HeroArtworkRect = { x: 24, y: 54, width: 364, height: 364, cornerRadius: 22 },
-  immersiveRect: HeroArtworkRect = { x: 0, y: 0, width: 412, height: 586, cornerRadius: 0 },
+  normalRect: HeroArtworkRect,
+  immersiveRect: HeroArtworkRect,
 ): ArtworkMorphFrame {
   const t = clampUnit(blend);
   const smooth = t * t * (3 - 2 * t);
   const morphHeroVisible = t > 0.001 && t < 0.999;
-
-  const safeImW = Math.max(1, immersiveRect.width);
-  const safeImH = Math.max(1, immersiveRect.height);
-  const safeNormW = Math.max(1, normalRect.width);
-  const safeNormH = Math.max(1, normalRect.height);
-
-  const curW = safeNormW + (safeImW - safeNormW) * t;
-  const curH = safeNormH + (safeImH - safeNormH) * t;
-  const normCx = normalRect.x + safeNormW * 0.5;
-  const normCy = normalRect.y + safeNormH * 0.5;
-  const imCx = immersiveRect.x + safeImW * 0.5;
-  const imCy = immersiveRect.y + safeImH * 0.5;
-  const curCx = normCx + (imCx - normCx) * t;
-  const curCy = normCy + (imCy - normCy) * t;
-
-  const boxScaleX = curW / safeImW;
-  const boxScaleY = curH / safeImH;
-  const morphSquareSize = Math.max(safeImW, safeImH);
-  const coverDim = Math.max(curW, curH);
-  const imageScaleX = coverDim / Math.max(1e-4, morphSquareSize * boxScaleX);
-  const imageScaleY = coverDim / Math.max(1e-4, morphSquareSize * boxScaleY);
-
-  const geomScale = Math.sqrt(Math.max(0.01, boxScaleX * boxScaleY));
-  const visualRadius =
-    Math.max(0, normalRect.cornerRadius) +
-    (Math.max(0, immersiveRect.cornerRadius) - Math.max(0, normalRect.cornerRadius)) * t;
-  const maxPreScaleRadius = Math.min(safeImW, safeImH) * 0.5;
-  const cornerRadius = Math.min(maxPreScaleRadius, visualRadius / geomScale);
+  const geom = interpolateArtworkGeometry(normalRect, immersiveRect, t, "sqrt");
 
   return {
     morphHeroVisible,
-    boxTranslateX: curCx - imCx,
-    boxTranslateY: curCy - imCy,
-    boxScaleX,
-    boxScaleY,
-    imageScaleX,
-    imageScaleY,
-    cornerRadius,
+    boxTranslateX: geom.translateX,
+    boxTranslateY: geom.translateY,
+    boxScaleX: geom.scaleX,
+    boxScaleY: geom.scaleY,
+    imageScaleX: geom.imageScaleX,
+    imageScaleY: geom.imageScaleY,
+    cornerRadius: geom.cornerRadius,
     normalOpacity: t <= 0.001 ? 1 : 0,
-    normalScale: 1,
     immersiveOpacity: t >= 0.999 ? 1 : 0,
-    immersiveScale: 1,
     veilOpacity: smooth,
     blurOpacity: Math.max(0, baseBlurOpacity) * (1 - smooth),
   };

@@ -121,9 +121,9 @@ export function SwipeActions(
     <NativeSwipeActions
       {...(props.layout === undefined ? {} : { layout: props.layout })}
       {...(props.style === undefined ? {} : { style: props.style })}
-      {...(lazy
+      {...(typeof props.actions === "function"
         ? { hasActions: props.hasActions ?? true }
-        : { actions: toNativeActions(props.actions as ReadonlyArray<SwipeActionSpec>, theme) })}
+        : { actions: toNativeActions(props.actions, theme) })}
       compact={props.compact ?? false}
       resetKey={props.resetKey}
       ref={ref}

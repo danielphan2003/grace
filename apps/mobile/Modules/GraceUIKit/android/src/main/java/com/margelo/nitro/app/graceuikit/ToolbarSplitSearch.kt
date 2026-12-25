@@ -251,7 +251,7 @@ internal class ToolbarSearch(
         GradientDrawable().apply {
           shape = GradientDrawable.RECTANGLE
           setColor(target.headerFg)
-          setSize(context.dp(2f).coerceAtLeast(2), context.dp(22f).coerceAtLeast(2))
+          setSize(context.dp(2f).coerceAtLeast(2), context.dp(22f))
         }
     }
     clear.setImageDrawable(tintedGlyphDrawable(context, GLYPH_CLOSE, muted, 20f))
@@ -410,6 +410,7 @@ internal class ToolbarSearch(
     clear.alpha = 0f
     setProgress(0f)
     container.post {
+      if (!isOpen) return@post
       animate(0f, 1f, 260L) { done -> if (done) detachHeaderOverlay() }
       field.requestFocus()
       (context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
@@ -429,17 +430,23 @@ internal class ToolbarSearch(
     headerInOverlay = false
   }
 
-  fun close() {
-    if (!isOpen) return
+  private fun finishClose(durationMs: Long) {
     isOpen = false
     isBackGestureActive = false
     hideKeyboard()
     if (field.text.isNotEmpty()) field.setText("")
     header?.let(::attachHeaderOverlay)
-    animate(currentProgress.coerceIn(0f, 1f), 0f, 220L) { done ->
-      if (done) restore()
-      onClosed()
+    animate(currentProgress.coerceIn(0f, 1f), 0f, durationMs) { done ->
+      if (done) {
+        restore()
+        onClosed()
+      }
     }
+  }
+
+  fun close() {
+    if (!isOpen) return
+    finishClose(220L)
   }
 
   fun beginBackGesture() {
@@ -475,15 +482,7 @@ internal class ToolbarSearch(
 
   fun commitBackGesture() {
     if (!isOpen) return
-    isOpen = false
-    isBackGestureActive = false
-    hideKeyboard()
-    if (field.text.isNotEmpty()) field.setText("")
-    header?.let(::attachHeaderOverlay)
-    animate(currentProgress.coerceIn(0f, 1f), 0f, 180L) { done ->
-      if (done) restore()
-      onClosed()
-    }
+    finishClose(180L)
   }
 
   fun setText(text: String) {

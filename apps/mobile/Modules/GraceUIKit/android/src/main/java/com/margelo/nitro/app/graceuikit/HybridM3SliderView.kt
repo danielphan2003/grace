@@ -37,9 +37,10 @@ import kotlin.math.round
 import kotlin.math.sin
 
 /**
- * Wraps either the native OG Grace Canvas waveform scrubber (when `valueFormat` starts with
- * `"waveform:"`) or stock Material 3 Expressive Slider, with live artwork palette tinting
- * and TalkBack SeekBar semantics with clock formatting.
+ * Wraps the native Canvas waveform scrubber (`waveform:`), the native Canvas styled seekbar
+ * (`seekbar:<style>:<playing|paused>`), or stock Material 3 Expressive Slider for other
+ * formats, with live artwork palette tinting and TalkBack SeekBar semantics with clock
+ * formatting.
  */
 class HybridM3SliderView
 private constructor(
@@ -147,11 +148,46 @@ private constructor(
   private fun isStyledSeekbarMode(): Boolean = valueFormat.startsWith("seekbar:")
 
   private fun formatLabel(v: Float): String =
-    if (valueFormat == "clock" || isWaveformMode() || isStyledSeekbarMode()) {
+    if (valueFormat == "clock") {
       GraceUIKitHelpers.formatClockMs(v)
     } else {
       v.toInt().toString()
     }
+
+  private fun formatStateDescription(value: Float, max: Float): String =
+    if (valueFormat == "clock") {
+      "${GraceUIKitHelpers.formatClockMs(value)} of ${GraceUIKitHelpers.formatClockMs(max)}"
+    } else {
+      "${value.toInt()}"
+    }
+
+  private fun defaultDescription(): String = contentDescription.ifEmpty { "Playback position" }
+
+  private fun rangeEnd(from: Float): Float =
+    if (valueTo > valueFrom) valueTo.toFloat() else from + 1f
+
+  private val dragStartCallback: () -> Unit = {
+    dragging = true
+    onSlidingStart?.callAndForget()
+  }
+
+  private val dragChangeCallback: (Float) -> Unit = { next ->
+    this@HybridM3SliderView.value = next.toDouble()
+    onValueChange?.callAndForget(next.toDouble())
+  }
+
+  private val dragEndCallback: (Float) -> Unit = { finalVal ->
+    dragging = false
+    this@HybridM3SliderView.value = finalVal.toDouble()
+    onSlidingEnd?.callAndForget(finalVal.toDouble())
+  }
+
+  private fun modeLayoutParams(): FrameLayout.LayoutParams =
+    FrameLayout.LayoutParams(
+      ViewGroup.LayoutParams.MATCH_PARENT,
+      ViewGroup.LayoutParams.MATCH_PARENT,
+      Gravity.CENTER_VERTICAL,
+    )
 
   private fun applyNow() {
     val currentGen = GraceUIKitHelpers.themeGeneration
@@ -170,7 +206,7 @@ private constructor(
       val style = GraceSeekbarStyle.parse(parts.getOrElse(0) { "wavy" })
       val playing = parts.getOrElse(1) { "paused" } == "playing"
       val from = valueFrom.toFloat()
-      val to = if (valueTo > valueFrom) valueTo.toFloat() else from + 1f
+      val to = rangeEnd(from)
       sb.configure(
         nextStyle = style,
         playing = playing,
@@ -178,7 +214,7 @@ private constructor(
         maxVal = to,
         currentVal = value.toFloat(),
         isEnabled = enabled,
-        description = contentDescription.ifEmpty { "Playback position" },
+        description = defaultDescription(),
       )
       return
     }
@@ -194,14 +230,14 @@ private constructor(
       }
       val seed = valueFormat.removePrefix("waveform:")
       val from = valueFrom.toFloat()
-      val to = if (valueTo > valueFrom) valueTo.toFloat() else from + 1f
+      val to = rangeEnd(from)
       wf.configure(
         seed = seed,
         minVal = from,
         maxVal = to,
         currentVal = value.toFloat(),
         isEnabled = enabled,
-        description = contentDescription.ifEmpty { "Playback position" },
+        description = defaultDescription(),
       )
       return
     }
@@ -214,11 +250,10 @@ private constructor(
       appliedPaletteGen = currentPaletteGen
     }
     s.isEnabled = enabled
-    if (!enabled) dragging = false
     s.labelBehavior = if (showLabel) LabelFormatter.LABEL_FLOATING else LabelFormatter.LABEL_GONE
-    s.contentDescription = contentDescription.ifEmpty { "Playback position" }
+    s.contentDescription = defaultDescription()
     val from = valueFrom.toFloat()
-    val to = if (valueTo > valueFrom) valueTo.toFloat() else from + 1f
+    val to = rangeEnd(from)
     val step = stepSize.toFloat().coerceAtLeast(0f)
     if (s.valueFrom != from || s.valueTo != to || s.stepSize != step) {
       s.stepSize = 0f
@@ -240,14 +275,7 @@ private constructor(
         s.value = snapped
       }
     }
-    ViewCompat.setStateDescription(
-      s,
-      if (valueFormat == "clock") {
-        "${GraceUIKitHelpers.formatClockMs(s.value)} of ${GraceUIKitHelpers.formatClockMs(to)}"
-      } else {
-        "${s.value.toInt()}"
-      },
-    )
+    ViewCompat.setStateDescription(s, formatStateDescription(s.value, to))
   }
 
   private fun ensureStyledSeekbar(themeGen: Int): GraceStyledSeekbarView {
@@ -255,31 +283,13 @@ private constructor(
     slider = null
     waveform = null
     host.removeAllViews()
-    val ctx = GraceUIKitHelpers.themedContext()
     val created = GraceStyledSeekbarView(
-      context = ctx,
-      onStart = {
-        dragging = true
-        onSlidingStart?.callAndForget()
-      },
-      onChange = { next ->
-        this@HybridM3SliderView.value = next.toDouble()
-        onValueChange?.callAndForget(next.toDouble())
-      },
-      onEnd = { finalVal ->
-        dragging = false
-        this@HybridM3SliderView.value = finalVal.toDouble()
-        onSlidingEnd?.callAndForget(finalVal.toDouble())
-      },
+      context = GraceUIKitHelpers.themedContext(),
+      onStart = dragStartCallback,
+      onChange = dragChangeCallback,
+      onEnd = dragEndCallback,
     )
-    host.addView(
-      created,
-      FrameLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT,
-        ViewGroup.LayoutParams.MATCH_PARENT,
-        Gravity.CENTER_VERTICAL,
-      ),
-    )
+    host.addView(created, modeLayoutParams())
     styledSeekbar = created
     builtThemeGen = themeGen
     appliedPaletteGen = -1
@@ -291,31 +301,13 @@ private constructor(
     slider = null
     styledSeekbar = null
     host.removeAllViews()
-    val ctx = GraceUIKitHelpers.themedContext()
     val created = GraceWaveformSeekView(
-      context = ctx,
-      onStart = {
-        dragging = true
-        onSlidingStart?.callAndForget()
-      },
-      onChange = { next ->
-        this@HybridM3SliderView.value = next.toDouble()
-        onValueChange?.callAndForget(next.toDouble())
-      },
-      onEnd = { finalVal ->
-        dragging = false
-        this@HybridM3SliderView.value = finalVal.toDouble()
-        onSlidingEnd?.callAndForget(finalVal.toDouble())
-      },
+      context = GraceUIKitHelpers.themedContext(),
+      onStart = dragStartCallback,
+      onChange = dragChangeCallback,
+      onEnd = dragEndCallback,
     )
-    host.addView(
-      created,
-      FrameLayout.LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT,
-        ViewGroup.LayoutParams.MATCH_PARENT,
-        Gravity.CENTER_VERTICAL,
-      ),
-    )
+    host.addView(created, modeLayoutParams())
     waveform = created
     builtThemeGen = themeGen
     appliedPaletteGen = -1
@@ -364,12 +356,8 @@ private constructor(
         ) {
           super.onInitializeAccessibilityNodeInfo(hostView, info)
           info.className = SeekBar::class.java.name
-          info.contentDescription = contentDescription.ifEmpty { "Playback position" }
-          info.stateDescription = if (valueFormat == "clock") {
-            "${GraceUIKitHelpers.formatClockMs(created.value)} of ${GraceUIKitHelpers.formatClockMs(created.valueTo)}"
-          } else {
-            "${created.value.toInt()}"
-          }
+          info.contentDescription = defaultDescription()
+          info.stateDescription = formatStateDescription(created.value, created.valueTo)
         }
       },
     )
@@ -434,7 +422,6 @@ private class WaveformScrubFilter(
     val delta = abs(rawX - outputX)
     if (delta >= holdSlopPx * 0.35f) {
       outputX += (rawX - outputX) * 0.72f
-      anchorX = outputX
       lastMoveUptimeMs = uptimeMs
     } else if (uptimeMs - lastMoveUptimeMs >= settleQuietMs) {
       moving = false
@@ -799,7 +786,7 @@ internal class GraceWaveformSeekView(
     val minGap = dp(2.1f)
     val count = ((w + minGap) / (barWidth + minGap)).toInt().coerceIn(32, 84)
     val bars = ensureBars(count)
-    val step = if (count > 1) (w - barWidth) / (count - 1) else 0f
+    val step = (w - barWidth) / (count - 1)
 
     val span = (maxVal - minVal).coerceAtLeast(1f)
     val frac = ((shownValue() - minVal) / span).coerceIn(0f, 1f)
@@ -861,7 +848,6 @@ internal class GraceWaveformSeekView(
 }
 
 private fun generateWaveformBars(seed: String, count: Int): FloatArray {
-  if (count <= 0) return FloatArray(0)
   var h = 0x811c9dc5.toInt()
   for (ch in seed) {
     h = (h xor ch.code) * 0x01000193
@@ -889,7 +875,7 @@ private fun generateWaveformBars(seed: String, count: Int): FloatArray {
     return t * t * (3f - 2f * t)
   }
   return FloatArray(count) { i ->
-    val t = if (count == 1) 0.5f else i.toFloat() / (count - 1).toFloat()
+    val t = i.toFloat() / (count - 1).toFloat()
     val intro = 0.34f + 0.66f * smoothstep(0f, 0.09f, t)
     val outro = 0.30f + 0.70f * smoothstep(1f, 0.89f, t)
     val phrase = 0.54f +

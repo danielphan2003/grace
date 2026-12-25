@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -14,12 +15,14 @@ import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
+import android.util.Log
 import com.margelo.nitro.core.ArrayBuffer
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.Promise
 import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.renderer.AndroidHost
 import java.io.File
+import java.io.IOException
 import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
 import java.security.KeyStore
@@ -91,6 +94,28 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   private fun coverCacheDir(): File =
     File(context().cacheDir, "cover_bytes").apply { mkdirs() }
 
+  private fun writeFileAtomically(target: File, write: (File) -> Unit): Boolean {
+    val dir = target.parentFile ?: return false
+    val tmp = File(dir, "${target.name}.${System.nanoTime()}.part")
+    return try {
+      write(tmp)
+      if (tmp.renameTo(target)) {
+        true
+      } else {
+        Log.e(TAG, "Atomic write failed for ${target.name}")
+        false
+      }
+    } catch (e: IOException) {
+      Log.e(TAG, "Atomic write failed for ${target.name}", e)
+      false
+    } catch (e: SecurityException) {
+      Log.e(TAG, "Atomic write failed for ${target.name}", e)
+      false
+    } finally {
+      if (tmp.exists()) tmp.delete()
+    }
+  }
+
   private fun hashedBaseName(trackId: String): String = nitroHashedBaseName(trackId)
 
   private fun hashedFileName(trackId: String): String = "${hashedBaseName(trackId)}.audio"
@@ -140,19 +165,11 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     kvWriteExecutor.execute {
       if (pinIndexWriteGen.get() != gen) return@execute
       val target = kvBlobFile(ctx, KEY_PIN_INDEX)
-      val tmp = File(target.parentFile, "${target.name}.${System.nanoTime()}.part")
-      try {
-        tmp.writeText(payload, Charsets.UTF_8)
-        if (target.exists()) target.delete()
-        tmp.renameTo(target)
+      if (writeFileAtomically(target) { it.writeText(payload, Charsets.UTF_8) }) {
         val p = prefs()
         if (p.contains(KEY_PIN_INDEX)) {
           p.edit().remove(KEY_PIN_INDEX).apply()
         }
-      } catch (_: Throwable) {
-        // Ignore transient write errors; latest value stays live in cachedPinIndex.
-      } finally {
-        if (tmp.exists()) tmp.delete()
       }
     }
   }
@@ -226,15 +243,11 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     kvWriteExecutor.execute {
       if (kvBlobCache[key] != value) return@execute
       val target = kvBlobFile(ctx, key)
-      val tmp = File(target.parentFile, "${target.name}.${System.nanoTime()}.part")
-      try {
-        tmp.writeText(value, Charsets.UTF_8)
-        if (target.exists()) target.delete()
-        tmp.renameTo(target)
-      } catch (_: Throwable) {
-        // Ignore transient write errors; latest value stays live in kvBlobCache.
-      } finally {
-        if (tmp.exists()) tmp.delete()
+      if (writeFileAtomically(target) { it.writeText(value, Charsets.UTF_8) }) {
+        val p = ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE)
+        if (p.contains(key)) {
+          p.edit().remove(key).apply()
+        }
       }
     }
   }
@@ -260,28 +273,16 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     ) {
       migrateLegacyComposeOfflineIfNeeded(ctx)
     }
-    val cached = kvBlobCache[key]
-    if (cached != null) {
-      if (cached !== KV_ABSENT) return cached
-      return prefs().getString(key, null)
-    }
-    val blobFile = kvBlobFile(ctx, key)
-    if (blobFile.isFile) {
-      val fromFile = runCatching { blobFile.readText(Charsets.UTF_8) }.getOrNull()
-      if (fromFile != null) {
-        kvBlobCache[key] = fromFile
-        return fromFile
-      }
-    }
-    val fromPrefs = prefs().getString(key, null)
-    if (fromPrefs != null && fromPrefs.length >= KV_BLOB_THRESHOLD) {
-      kvBlobCache[key] = fromPrefs
-      enqueueKvBlobWrite(ctx, key, fromPrefs)
-      prefs().edit().remove(key).apply()
-      return fromPrefs
+    val p = prefs()
+    val value = readKvItemRaw(ctx, key, p)
+    if (kvBlobCache.containsKey(key)) return value
+    if (value != null && value.length >= KV_BLOB_THRESHOLD) {
+      kvBlobCache[key] = value
+      enqueueKvBlobWrite(ctx, key, value)
+      return value
     }
     kvBlobCache[key] = KV_ABSENT
-    return fromPrefs
+    return value
   }
 
   override fun setItem(key: String, value: String) {
@@ -289,10 +290,6 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     if (value.length >= KV_BLOB_THRESHOLD) {
       kvBlobCache[key] = value
       enqueueKvBlobWrite(ctx, key, value)
-      val p = prefs()
-      if (p.contains(key)) {
-        p.edit().remove(key).apply()
-      }
       return
     }
     val prev = kvBlobCache.put(key, KV_ABSENT)
@@ -456,13 +453,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     val dir = offlineLyricsDir()
     val base = hashedBaseName(trackId)
     val target = File(dir, "$base.json")
-    val tmp = File(dir, "$base.json.part")
-    runCatching {
-      tmp.writeText(json, Charsets.UTF_8)
-      if (target.exists()) target.delete()
-      tmp.renameTo(target)
-    }
-    if (tmp.exists()) tmp.delete()
+    writeFileAtomically(target) { it.writeText(json, Charsets.UTF_8) }
   }
 
   override fun isNetworkMetered(): Boolean {
@@ -472,17 +463,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   }
 
   private fun writeCoverCacheFile(target: File, bytes: ByteArray) {
-    val dir = target.parentFile ?: return
-    val tmp = File(dir, "${target.name}.${random.nextLong().toULong().toString(16)}.part")
-    try {
-      tmp.writeBytes(bytes)
-      if (target.exists()) target.delete()
-      tmp.renameTo(target)
-    } catch (_: Throwable) {
-      // Ignore cache write failures; fetched bytes are still returned to caller.
-    } finally {
-      if (tmp.exists()) tmp.delete()
-    }
+    writeFileAtomically(target) { it.writeBytes(bytes) }
     if (coverCacheWrites.incrementAndGet() % 32 == 0) {
       val cacheDir = coverCacheDir()
       kvWriteExecutor.execute { trimCoverCache(cacheDir) }
@@ -558,12 +539,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
   override fun extractImageHue(url: String, authHeader: String): Promise<Double> =
     Promise.parallel(artworkExecutor) {
       val bytes = loadImageBytes(url, authHeader) ?: return@parallel -1.0
-      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-      BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-      var sampleSize = 1
-      val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-      while (maxDim / sampleSize > 128) sampleSize *= 2
-      val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+      val decodeOpts = sampledDecodeOptions(bytes)
 
       var bmp: Bitmap? = null
       var scaled: Bitmap? = null
@@ -628,17 +604,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
         if (url.isNotBlank()) {
           val bytes = loadImageBytes(url, authHeader)
           if (bytes != null) {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            var sampleSize = 1
-            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-            while (maxDim / sampleSize > 128) sampleSize *= 2
-            bmp = BitmapFactory.decodeByteArray(
-              bytes,
-              0,
-              bytes.size,
-              BitmapFactory.Options().apply { inSampleSize = sampleSize },
-            )
+            bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, sampledDecodeOptions(bytes))
           }
         }
         val source = bmp ?: GraceArtworkRenderer.renderGeneratedCoverBitmap(album, artist, title, 128)
@@ -710,15 +676,16 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     RelayE2eeRegistry.setConfigsJson(json)
   }
 
-  override fun captureSong(): Promise<String> {
-    runCatching {
-      val ctx = context()
-      val launch = Intent()
-        .setClassName(ctx.packageName, "me.c137.grace.RecognizeTileActivity")
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+  override fun captureSong() {
+    val ctx = context()
+    val launch = Intent()
+      .setClassName(ctx.packageName, "me.c137.grace.RecognizeTileActivity")
+      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+    try {
       ctx.startActivity(launch)
+    } catch (e: RuntimeException) {
+      Log.e(TAG, "Failed to launch song recognition", e)
     }
-    return Promise.resolved("")
   }
 
   override fun getInternalAudioCaptureStatus(): String =
@@ -833,16 +800,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
 
   private fun saveLocalScanCache(ctx: Context, items: JSONArray) {
     val target = File(ctx.filesDir, LOCAL_SCAN_CACHE_FILE)
-    val tmp = File(ctx.filesDir, "$LOCAL_SCAN_CACHE_FILE.${System.nanoTime()}.part")
-    try {
-      tmp.writeText(items.toString(), Charsets.UTF_8)
-      if (target.exists()) target.delete()
-      tmp.renameTo(target)
-    } catch (_: Throwable) {
-      // Ignore scan cache write errors.
-    } finally {
-      if (tmp.exists()) tmp.delete()
-    }
+    writeFileAtomically(target) { it.writeText(items.toString(), Charsets.UTF_8) }
   }
 
   override fun scanLocalAudioFolders(): Promise<String> =
@@ -998,6 +956,7 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     }
 
   companion object : HybridGracePlatformSpec.Companion {
+    private const val TAG = "GracePlatform"
     private const val KEY_PIN_INDEX = "__grace_pin_index_v1"
     private const val KEY_CONNECTION = "grace.connection.v1"
     private const val KEY_PIN_REVISIONS = "grace.pinRevisions.v1"
@@ -1096,11 +1055,15 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
     private fun kvBlobFile(ctx: Context, key: String): File =
       File(kvBlobsDir(ctx), "${nitroHashedBaseName(key)}.val")
 
-    internal fun readKvItem(ctx: Context, key: String): String? {
+    private fun readKvItemRaw(
+      ctx: Context,
+      key: String,
+      prefs: SharedPreferences,
+    ): String? {
       val cached = kvBlobCache[key]
       if (cached != null) {
         if (cached !== KV_ABSENT) return cached
-        return ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE).getString(key, null)
+        return prefs.getString(key, null)
       }
       val blobFile = kvBlobFile(ctx, key)
       if (blobFile.isFile) {
@@ -1110,7 +1073,19 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
           return fromFile
         }
       }
-      return ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE).getString(key, null)
+      return prefs.getString(key, null)
+    }
+
+    internal fun readKvItem(ctx: Context, key: String): String? =
+      readKvItemRaw(ctx, key, ctx.getSharedPreferences("grace_nitro_kv", Context.MODE_PRIVATE))
+
+    private fun sampledDecodeOptions(bytes: ByteArray): BitmapFactory.Options {
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+      var sampleSize = 1
+      val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+      while (maxDim / sampleSize > 128) sampleSize *= 2
+      return BitmapFactory.Options().apply { inSampleSize = sampleSize }
     }
 
     fun readConnection(ctx: Context): Pair<String, String>? {
@@ -1455,10 +1430,13 @@ class HybridGracePlatform : HybridGracePlatformSpec() {
         resolvePendingFolderPick("")
         return
       }
-      val flags = (data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        .let { if (it != 0) it else Intent.FLAG_GRANT_READ_URI_PERMISSION }
-      runCatching {
+      val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+      try {
         ctx.contentResolver.takePersistableUriPermission(treeUri, flags)
+      } catch (e: RuntimeException) {
+        Log.e(TAG, "Failed to persist local audio folder permission", e)
+        resolvePendingFolderPick("")
+        return
       }
       val uriStr = treeUri.toString()
       addLocalAudioFolder(ctx, uriStr)

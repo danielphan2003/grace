@@ -1,38 +1,71 @@
-import { useState, useSyncExternalStore } from "react";
-import type { FederatedPrivacyMode } from "@grace/contracts";
-import { Text, View } from "nitro-ui-renderer";
-import { useAppPrefs } from "../../state/appPrefs.tsx";
-import { getGraceStore, setSleepTimer, useSleepTimer } from "../../state/graceStore.ts";
-import { GroupedDisclosureRow, GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
-import { M3Button } from "../../ui/M3Button.tsx";
-import { M3ButtonGroup } from "../../ui/M3ButtonGroup.tsx";
-import { M3Switch } from "../../ui/M3Switch.tsx";
-import { useTheme } from "../../ui/theme.ts";
-import { triggerHaptic } from "../../ui/uikit.ts";
+import { useState } from "react";
 import {
   ARTWORK_POSITION_OPTIONS,
-  formatSleepSummary,
-  formatSpeedLabel,
   resolveShufflePreset,
   SEEKBAR_STYLE_OPTIONS,
   SHUFFLE_PRESET_OPTIONS,
   shufflePresetToSettings,
   SLEEP_OPTIONS,
   SPEED_STEPS,
-  STREAM_QUALITY_OPTIONS,
   summarizeShufflePreset,
-} from "./settings.logic.ts";
+} from "@grace/client-runtime";
+import type { FederatedPrivacyMode } from "@grace/contracts";
+import { Text, View } from "nitro-ui-renderer";
+import { useAppPrefs } from "../../state/appPrefs.tsx";
+import {
+  getGraceStore,
+  setSleepTimer,
+  useGraceSelector,
+  useSleepTimer,
+} from "../../state/graceStore.ts";
+import { GroupedDisclosureRow, GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
+import { M3Button } from "../../ui/M3Button.tsx";
+import { M3ButtonGroup } from "../../ui/M3ButtonGroup.tsx";
+import type { MaterialIconName } from "../../ui/MaterialIcon.tsx";
+import { M3Switch } from "../../ui/M3Switch.tsx";
+import { useTheme } from "../../ui/theme.ts";
+import { triggerHaptic } from "../../ui/uikit.ts";
+import { formatSleepSummary, formatSpeedLabel, STREAM_QUALITY_OPTIONS } from "./settings.logic.ts";
+
+function SettingsSwitchRow(props: {
+  readonly icon: MaterialIconName;
+  readonly title: string;
+  readonly subtitle?: string;
+  readonly checked: boolean;
+  readonly contentDescription: string;
+  readonly disabled?: boolean;
+  readonly switchEnabled?: boolean;
+  readonly onChange: (checked: boolean) => void;
+}) {
+  return (
+    <GroupedRow
+      icon={props.icon}
+      title={props.title}
+      subtitle={props.subtitle}
+      disabled={props.disabled}
+      onPress={() => {
+        triggerHaptic("selection");
+        props.onChange(!props.checked);
+      }}
+      accessory={
+        <M3Switch
+          checked={props.checked}
+          enabled={props.switchEnabled}
+          contentDescription={props.contentDescription}
+          onCheckedChange={(checked) => {
+            triggerHaptic("selection");
+            props.onChange(checked);
+          }}
+        />
+      }
+    />
+  );
+}
 
 export function PlaybackSettingsContent(): React.JSX.Element {
   const store = getGraceStore();
-  const replayGainMode = useSyncExternalStore(
-    store.subscribe,
-    () => store.getSnapshot().replayGainMode,
-  );
-  const cellularLossless = useSyncExternalStore(
-    store.subscribe,
-    () => store.getSnapshot().cellularLossless,
-  );
+  const replayGainMode = useGraceSelector((state) => state.replayGainMode);
+  const cellularLossless = useGraceSelector((state) => state.cellularLossless);
   const theme = useTheme();
   const sleepMinutes = useSleepTimer();
   const [offloadExpanded, setOffloadExpanded] = useState(false);
@@ -55,7 +88,6 @@ export function PlaybackSettingsContent(): React.JSX.Element {
   );
   const normalized = replayGainMode !== "off";
   const setNormalization = (enabled: boolean) => {
-    triggerHaptic("selection");
     store.setReplayGainMode(enabled ? "track" : "off");
   };
 
@@ -84,18 +116,13 @@ export function PlaybackSettingsContent(): React.JSX.Element {
             }}
           />
         </View>
-        <GroupedRow
+        <SettingsSwitchRow
           icon="graphic_eq"
           title="Volume normalization"
           subtitle="Balance loudness with ReplayGain"
-          onPress={() => setNormalization(!normalized)}
-          accessory={
-            <M3Switch
-              checked={normalized}
-              contentDescription="Volume normalization"
-              onCheckedChange={setNormalization}
-            />
-          }
+          checked={normalized}
+          contentDescription="Volume normalization"
+          onChange={setNormalization}
         />
         <View layout={{ paddingHorizontal: 16, paddingBottom: 16, gap: 16 }}>
           {normalized ? (
@@ -175,43 +202,21 @@ export function PlaybackSettingsContent(): React.JSX.Element {
         title="Controls"
         footer="Turn off volume skip if another app remaps volume keys."
       >
-        <GroupedRow
+        <SettingsSwitchRow
           icon="headphones"
           title="Ignore audio focus"
           subtitle="Keep playing when other apps play audio"
-          onPress={() => {
-            triggerHaptic("selection");
-            setIgnoreAudioFocus(!ignoreAudioFocus);
-          }}
-          accessory={
-            <M3Switch
-              checked={ignoreAudioFocus}
-              contentDescription="Ignore audio focus"
-              onCheckedChange={(checked) => {
-                triggerHaptic("selection");
-                setIgnoreAudioFocus(checked);
-              }}
-            />
-          }
+          checked={ignoreAudioFocus}
+          contentDescription="Ignore audio focus"
+          onChange={setIgnoreAudioFocus}
         />
-        <GroupedRow
+        <SettingsSwitchRow
           icon="skip_next"
           title="Volume button track skip"
           subtitle="Hold volume keys to skip with screen off"
-          onPress={() => {
-            triggerHaptic("selection");
-            setVolumeLongPressSkip(!volumeLongPressSkip);
-          }}
-          accessory={
-            <M3Switch
-              checked={volumeLongPressSkip}
-              contentDescription="Volume button track skip"
-              onCheckedChange={(checked) => {
-                triggerHaptic("selection");
-                setVolumeLongPressSkip(checked);
-              }}
-            />
-          }
+          checked={volumeLongPressSkip}
+          contentDescription="Volume button track skip"
+          onChange={setVolumeLongPressSkip}
         />
       </GroupedSection>
 
@@ -357,24 +362,13 @@ export function NowPlayingSettingsContent(): React.JSX.Element {
         </View>
       </View>
 
-      <GroupedRow
+      <SettingsSwitchRow
         icon="tune"
         title="Tap artwork sides to seek"
         subtitle="Skip back or forward 10 seconds"
-        onPress={() => {
-          triggerHaptic("selection");
-          setTapArtworkSideToSeek(!tapArtworkSideToSeek);
-        }}
-        accessory={
-          <M3Switch
-            checked={tapArtworkSideToSeek}
-            contentDescription="Tap artwork sides to seek"
-            onCheckedChange={(checked) => {
-              triggerHaptic("selection");
-              setTapArtworkSideToSeek(checked);
-            }}
-          />
-        }
+        checked={tapArtworkSideToSeek}
+        contentDescription="Tap artwork sides to seek"
+        onChange={setTapArtworkSideToSeek}
       />
     </GroupedSection>
   );
@@ -392,15 +386,9 @@ const FEDERATED_PRIVACY_OPTIONS: ReadonlyArray<{
 export function IntelligenceSettingsContent(): React.JSX.Element {
   const theme = useTheme();
   const store = getGraceStore();
-  const shuffleConfig = useSyncExternalStore(
-    store.subscribe,
-    () => store.getSnapshot().shuffleConfig,
-  );
-  const mlSettings = useSyncExternalStore(store.subscribe, () => store.getSnapshot().mlSettings);
-  const telemetryRevision = useSyncExternalStore(
-    store.subscribe,
-    () => store.getSnapshot().telemetryRevision,
-  );
+  const shuffleConfig = useGraceSelector((state) => state.shuffleConfig);
+  const mlSettings = useGraceSelector((state) => state.mlSettings);
+  useGraceSelector((state) => state.telemetryRevision);
   const [syncing, setSyncing] = useState(false);
   const [privacyExpanded, setPrivacyExpanded] = useState(false);
 
@@ -409,7 +397,7 @@ export function IntelligenceSettingsContent(): React.JSX.Element {
     0,
     SHUFFLE_PRESET_OPTIONS.findIndex((opt) => opt.preset === activePreset),
   );
-  const mlStatus = telemetryRevision >= 0 ? store.getMlStatus() : null;
+  const mlStatus = store.getMlStatus();
   const privacyIdx = Math.max(
     0,
     FEDERATED_PRIVACY_OPTIONS.findIndex((o) => o.mode === mlSettings.federatedPrivacyMode),
@@ -450,43 +438,21 @@ export function IntelligenceSettingsContent(): React.JSX.Element {
       </GroupedSection>
 
       <GroupedSection title="On-Device Learning">
-        <GroupedRow
+        <SettingsSwitchRow
           icon="auto_awesome"
           title="Context suggestions"
           subtitle="Suggest songs for right now and sonic radio"
-          onPress={() => {
-            triggerHaptic("selection");
-            store.setMlSettings({ smartSuggestions: !mlSettings.smartSuggestions });
-          }}
-          accessory={
-            <M3Switch
-              checked={mlSettings.smartSuggestions}
-              contentDescription="Context suggestions"
-              onCheckedChange={(enabled) => {
-                triggerHaptic("selection");
-                store.setMlSettings({ smartSuggestions: enabled });
-              }}
-            />
-          }
+          checked={mlSettings.smartSuggestions}
+          contentDescription="Context suggestions"
+          onChange={(enabled) => store.setMlSettings({ smartSuggestions: enabled })}
         />
-        <GroupedRow
+        <SettingsSwitchRow
           icon="skip_next"
           title="Auto-skip high-risk tracks"
           subtitle={`Skip above ${Math.round(mlSettings.autoSkipThreshold * 100)}% predicted skip chance`}
-          onPress={() => {
-            triggerHaptic("selection");
-            store.setMlSettings({ autoSkipHighRisk: !mlSettings.autoSkipHighRisk });
-          }}
-          accessory={
-            <M3Switch
-              checked={mlSettings.autoSkipHighRisk}
-              contentDescription="Auto-skip high-risk tracks"
-              onCheckedChange={(enabled) => {
-                triggerHaptic("selection");
-                store.setMlSettings({ autoSkipHighRisk: enabled });
-              }}
-            />
-          }
+          checked={mlSettings.autoSkipHighRisk}
+          contentDescription="Auto-skip high-risk tracks"
+          onChange={(enabled) => store.setMlSettings({ autoSkipHighRisk: enabled })}
         />
       </GroupedSection>
 

@@ -64,15 +64,10 @@ private constructor(
     if (indicatorSize > 0.0) {
       ind.setIndicatorSize(GraceUIKitHelpers.dp(ind.context, indicatorSize.toFloat()))
     }
-    val animEnabled = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
+    val animEnabled = ValueAnimator.areAnimatorsEnabled()
     ind.alpha = if (animEnabled) 1f else 0.72f
-    if (contentDescription.isNotEmpty()) {
-      ind.contentDescription = contentDescription
-      ind.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
-    } else {
-      ind.contentDescription = "Loading"
-      ind.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
-    }
+    ind.contentDescription = contentDescription.ifEmpty { "Loading" }
+    ind.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
   }
 
   private fun ensureIndicator(themeGen: Int): LoadingIndicator {

@@ -26,6 +26,12 @@ describe("pairing.logic", () => {
     expect(validateServerUrl("not-a-urld")).not.toBeNull();
     expect(validateServerUrl("http://bad host.example")).not.toBeNull();
     expect(validateServerUrl("http://127.0.0.1:99999")).not.toBeNull();
+    expect(validateServerUrl("http://[]")).not.toBeNull();
+    expect(validateServerUrl("http://[abcd]")).not.toBeNull();
+    expect(validateServerUrl("http://999.999.999.999")).not.toBeNull();
+    expect(validateServerUrl("http://256.1.1.1")).not.toBeNull();
+    expect(validateServerUrl("http://[::1]")).toBeNull();
+    expect(validateServerUrl("http://[::1]:8787")).toBeNull();
   });
 
   it("sanitizes raw Cronet and HTTP errors into user-friendly text", () => {
@@ -102,6 +108,14 @@ describe("pairing.logic", () => {
     ).toBeNull();
 
     expect(parseGracePairingUri("https://grace.c-137.me")).toBeNull();
+    expect(parseGracePairingUri("grace://pair?server=banana&code=ABCD")).toBeNull();
+    expect(parseGracePairingUri("grace://pair?server=http%3A%2F%2F&code=ABCD")).toBeNull();
+    expect(
+      parseGracePairingUri("grace://pair?server=http%3A%2F%2F%5B%3A%3A1%5D%3A8787&code=ABCD-1234"),
+    ).toEqual({
+      serverUrl: "http://[::1]:8787",
+      code: "ABCD-1234",
+    });
     expect(
       parseGracePairingUri("grace://pair?code=BAD-1&relay=https%3A%2F%2Frelay.c-137.me&node=n1"),
     ).toBeNull();

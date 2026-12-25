@@ -1,6 +1,20 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- coordinates post-spring visibility settling, gesture velocity sampling, and tap deduplication.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { isOnDemandTrackId, LOCAL_ENVIRONMENT_ID } from "@grace/client-runtime";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  isOnDemandTrackId,
+  LOCAL_ENVIRONMENT_ID,
+  resolveEffectiveArtworkStyle,
+  type ArtworkStylePref,
+  type EffectiveArtworkStyle,
+} from "@grace/client-runtime";
 import type { Track } from "@grace/contracts";
 import type { GraceGlassPillView, GraceGlassScopeView } from "app-graceuikit";
 import {
@@ -70,16 +84,13 @@ import {
   computeSubSurfaceTransitionFrame,
   createGestureVelocityTracker,
   describeRepeatMode,
-  type EffectiveArtworkStyle,
   formatClock,
   formatCodecBadge,
   type HeroArtworkRect,
-  resolveAdjacentMiniTracks,
   resolveAdjacentQueueTracks,
   resolveCoverHorizontalCommit,
   resolveCoverHorizontalOffset,
   resolveDeferredArtworkStyle,
-  resolveEffectiveArtworkStyle,
   resolveExpansionSettle,
   resolveMiniHorizontalCommit,
   resolveMiniHorizontalOffset,
@@ -97,14 +108,17 @@ const PEEK_GAP = 20;
 const TAP_SEEK_STEP_SEC = 10;
 const TAP_SEEK_DISMISS_MS = 1200;
 
-function MiniProgressOverlayActive(props: {
+function MiniProgressOverlay(props: {
   readonly trackId: string;
   readonly durationMs: number;
   readonly isPlaying: boolean;
   readonly playbackSpeed: number;
+  readonly active: boolean;
 }) {
   const theme = useTheme();
-  const clock = useGraceClock("mini");
+  const active = props.active && props.durationMs > 0;
+  const clock = useGraceClock(active ? "mini" : "none");
+  if (!active) return null;
   return (
     <M3MiniProgress
       trackId={props.trackId}
@@ -112,7 +126,7 @@ function MiniProgressOverlayActive(props: {
       durationMs={props.durationMs}
       isPlaying={props.isPlaying}
       playbackSpeed={props.playbackSpeed}
-      active
+      active={props.active}
       fillColor={colorWithAlpha(theme.primary, theme.dark ? 0.19 : 0.15)}
       barColor={colorWithAlpha(theme.primary, theme.dark ? 0.78 : 0.72)}
       layout={{
@@ -122,24 +136,6 @@ function MiniProgressOverlayActive(props: {
         left: 0,
         right: 0,
       }}
-    />
-  );
-}
-
-function MiniProgressOverlay(props: {
-  readonly trackId: string;
-  readonly durationMs: number;
-  readonly isPlaying: boolean;
-  readonly playbackSpeed: number;
-  readonly active: boolean;
-}) {
-  if (props.durationMs <= 0 || !props.active) return null;
-  return (
-    <MiniProgressOverlayActive
-      trackId={props.trackId}
-      durationMs={props.durationMs}
-      isPlaying={props.isPlaying}
-      playbackSpeed={props.playbackSpeed}
     />
   );
 }
@@ -175,6 +171,85 @@ interface FrozenCarouselSnapshot {
   readonly targetTrack: Track;
   readonly crossStyleMorph: boolean;
   readonly settled: boolean;
+}
+
+function stopRef(ref: { current: (() => void) | null }) {
+  if (ref.current !== null) {
+    ref.current();
+    ref.current = null;
+  }
+}
+
+function scheduleTapSuppression(
+  flagRef: { current: boolean },
+  timerRef: { current: ReturnType<typeof setTimeout> | null },
+) {
+  flagRef.current = true;
+  if (timerRef.current !== null) clearTimeout(timerRef.current);
+  timerRef.current = setTimeout(() => {
+    flagRef.current = false;
+    timerRef.current = null;
+  }, 140);
+}
+
+function artworkBlendForStyle(style: EffectiveArtworkStyle): 0 | 1 {
+  return style === "immersive" ? 1 : 0;
+}
+
+function computePlayerLayout(g: PlayerGeometry, topInset: number) {
+  const immersiveHeight = Math.min(Math.round(g.winH * 0.64), Math.round(g.winW * 1.7));
+  const coverArtTop = topInset + 12 + (g.isUltraShort ? 4 : g.isCompact ? 2 : 6);
+  const morphSquareSize = Math.max(g.winW, immersiveHeight);
+  return {
+    immersiveHeight,
+    coverArtTop,
+    heroBaseLeft: Math.round((g.winW - g.coverSize) / 2),
+    morphSquareSize,
+    morphImageLeft: Math.round((g.winW - morphSquareSize) / 2),
+    morphImageTop: Math.round((immersiveHeight - morphSquareSize) / 2),
+  };
+}
+
+function CarouselArtworkSlot(props: {
+  readonly slotRef?: RefObject<NativeViewHandle | null>;
+  readonly track: Track;
+  readonly coverUrl: string | null;
+  readonly authHeader: string | null;
+  readonly left: number;
+  readonly width: number;
+  readonly height: number;
+  readonly size: number;
+  readonly cornerRadius: number;
+  readonly borderColor?: string;
+  readonly fillImage?: boolean;
+  readonly interactive?: boolean;
+}) {
+  return (
+    <View
+      ref={props.slotRef}
+      isUserInteractionEnabled={props.interactive}
+      layout={{
+        position: "absolute",
+        top: 0,
+        left: props.left,
+        width: props.width,
+        height: props.height,
+      }}
+    >
+      <RemoteImage
+        eager
+        url={props.coverUrl}
+        authHeader={props.authHeader}
+        album={props.track.album}
+        artist={props.track.artist}
+        title={props.track.title}
+        size={props.size}
+        cornerRadius={props.cornerRadius}
+        borderColor={props.borderColor}
+        layout={props.fillImage ? { width: "100%", height: "100%" } : undefined}
+      />
+    </View>
+  );
 }
 
 export function ExpandablePlayer(props: ExpandablePlayerProps) {
@@ -232,10 +307,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     () => resolveAdjacentQueueTracks(state.queue, state.queueIndex, state.repeatMode),
     [state.queue, state.queueIndex, state.repeatMode],
   );
-  const adjacentMini = useMemo(
-    () => resolveAdjacentMiniTracks(state.queue, state.queueIndex, state.repeatMode),
-    [state.queue, state.queueIndex, state.repeatMode],
-  );
   const canNext = adjacent.nextTrack !== null;
   const canPrevious = adjacent.prevTrack !== null;
   const canMiniPrevious = canPrevious || track !== null;
@@ -261,9 +332,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     };
   }, [windowSize.width, windowSize.height, insets.bottom]);
 
-  const normalizedArtworkStyle: "normal" | "immersive" | "auto" =
-    artworkStyle === "normal" || artworkStyle === "immersive" ? artworkStyle : "auto";
-  const targetArtworkStyle = resolveEffectiveArtworkStyle(normalizedArtworkStyle, {
+  const targetArtworkStyle = resolveEffectiveArtworkStyle(artworkStyle, {
     album: track?.album ?? "",
     artist: track?.artist ?? "",
     title: track?.title ?? "",
@@ -340,6 +409,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const suppressCoverTapRef = useRef(false);
   const suppressCoverTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tapSeekTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const navigateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tapSeekAccumRef = useRef<{ deltaSec: number; targetMs: number } | null>(null);
 
   const stopSpringRef = useRef<(() => void) | null>(null);
@@ -350,7 +420,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const stopSubSurfaceSpringRef = useRef<(() => void) | null>(null);
 
   const displayedArtworkStyleRef = useRef<EffectiveArtworkStyle>(displayedArtworkStyle);
-  const normalizedArtworkStyleRef = useRef<"normal" | "immersive" | "auto">(normalizedArtworkStyle);
+  const artworkStyleRef = useRef<ArtworkStylePref>(artworkStyle);
   const targetArtworkStyleRef = useRef<EffectiveArtworkStyle>(targetArtworkStyle);
   const immersiveBlendRef = useRef<number>(displayedArtworkStyle === "immersive" ? 1 : 0);
 
@@ -377,7 +447,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     tabRef.current = tab;
     lyricSettingsOpenRef.current = lyricSettingsOpen;
     isImmersiveRef.current = isImmersive;
-    normalizedArtworkStyleRef.current = normalizedArtworkStyle;
+    artworkStyleRef.current = artworkStyle;
     targetArtworkStyleRef.current = targetArtworkStyle;
     tapSeekEnabledRef.current = tapArtworkSideToSeek;
     durationMsRef.current = durationMs;
@@ -399,10 +469,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   });
 
   const stopMiniTrackSpring = useCallback(() => {
-    if (stopMiniTrackSpringRef.current !== null) {
-      stopMiniTrackSpringRef.current();
-      stopMiniTrackSpringRef.current = null;
-    }
+    stopRef(stopMiniTrackSpringRef);
   }, []);
 
   const applyMiniHorizontalOffset = useCallback((nextOffset: number, showNeighbors = true) => {
@@ -456,10 +523,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   }, []);
 
   const stopExpansionAnimator = useCallback(() => {
-    if (stopSpringRef.current !== null) {
-      stopSpringRef.current();
-      stopSpringRef.current = null;
-    }
+    stopRef(stopSpringRef);
   }, []);
 
   const clearCarouselSafetyTimer = useCallback(() => {
@@ -495,19 +559,19 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       const prev = normalPrevSlotRef.current;
       if (prev) {
         prev.setScale(slots.prev.scale, slots.prev.scale, 1);
-        prev.setTranslation(0, slots.prev.translateY, 0);
+        prev.setTranslation(0, 0, 0);
         prev.opacity = slots.prev.opacity;
       }
       const curr = normalCurrentSlotRef.current;
       if (curr) {
         curr.setScale(slots.current.scale, slots.current.scale, 1);
-        curr.setTranslation(0, slots.current.translateY, 0);
+        curr.setTranslation(0, 0, 0);
         curr.opacity = slots.current.opacity;
       }
       const next = normalNextSlotRef.current;
       if (next) {
         next.setScale(slots.next.scale, slots.next.scale, 1);
-        next.setTranslation(0, slots.next.translateY, 0);
+        next.setTranslation(0, 0, 0);
         next.opacity = slots.next.opacity;
       }
     }
@@ -519,10 +583,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   }, [applyCarouselVisuals]);
 
   const stopCoverSpring = useCallback(() => {
-    if (stopCoverSpringRef.current !== null) {
-      stopCoverSpringRef.current();
-      stopCoverSpringRef.current = null;
-    }
+    stopRef(stopCoverSpringRef);
     clearCarouselSafetyTimer();
     pendingCarouselResetRef.current = false;
     horizontalSwipeInFlightRef.current = false;
@@ -534,24 +595,15 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   }, [clearCarouselSafetyTimer, resetCarouselVisuals]);
 
   const stopArtworkMorph = useCallback(() => {
-    if (stopArtworkMorphRef.current !== null) {
-      stopArtworkMorphRef.current();
-      stopArtworkMorphRef.current = null;
-    }
+    stopRef(stopArtworkMorphRef);
   }, []);
 
   const stopLyricSettingsSpring = useCallback(() => {
-    if (stopLyricSettingsSpringRef.current !== null) {
-      stopLyricSettingsSpringRef.current();
-      stopLyricSettingsSpringRef.current = null;
-    }
+    stopRef(stopLyricSettingsSpringRef);
   }, []);
 
   const stopSubSurfaceSpring = useCallback(() => {
-    if (stopSubSurfaceSpringRef.current !== null) {
-      stopSubSurfaceSpringRef.current();
-      stopSubSurfaceSpringRef.current = null;
-    }
+    stopRef(stopSubSurfaceSpringRef);
   }, []);
 
   const resetPlayerCardTransform = useCallback(() => {
@@ -584,8 +636,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     const g = geomRef.current;
     const topInset = Math.max(insetsTopRef.current, 0);
     const useImmersiveHero = displayedArtworkStyleRef.current === "immersive" && !g.isUltraShort;
-    const immersiveH = Math.min(Math.round(g.winH * 0.64), Math.round(g.winW * 1.7));
-    const coverArtTop = topInset + 12 + (g.isUltraShort ? 4 : g.isCompact ? 2 : 6);
+    const layout = computePlayerLayout(g, topInset);
     const miniThumbRect: HeroArtworkRect = {
       x: MINI_INSET + MINI_THUMB_PAD_LEFT,
       y: g.miniTop + MINI_THUMB_PAD_TOP,
@@ -594,8 +645,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       cornerRadius: 13,
     };
     const normalCoverRect: HeroArtworkRect = {
-      x: Math.round((g.winW - g.coverSize) / 2),
-      y: coverArtTop,
+      x: layout.heroBaseLeft,
+      y: layout.coverArtTop,
       width: g.coverSize,
       height: g.coverSize,
       cornerRadius: 22,
@@ -604,7 +655,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       x: 0,
       y: 0,
       width: g.winW,
-      height: immersiveH,
+      height: layout.immersiveHeight,
       cornerRadius: 0,
     };
     const subHeaderThumbRect: HeroArtworkRect = {
@@ -652,9 +703,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
       const { miniThumbRect, normalCoverRect, subHeaderThumbRect, useImmersiveHero } =
         getHeroRects();
-      // In Immersive mode the artwork is a full-bleed dissolved backdrop inside Layer 1, not a
-      // floating card. Flying an un-dissolved Layer 4 rectangle over the chrome pops and covers
-      // the title/controls; instead keep the dissolved immersive sheet cohesive on expand/collapse
+      // In Immersive mode the artwork is a full-bleed dissolved backdrop inside the glassy backdrop,
+      // not a floating card. Flying an un-dissolved hero-artwork rectangle over the chrome pops and
+      // covers the title/controls; instead keep the dissolved immersive sheet cohesive on expand/collapse
       // and optically cross-dissolve the composited group into blurred glass for Queue/Lyrics.
       if (useImmersiveHero) {
         hideHeroArtwork();
@@ -839,6 +890,11 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     [applyHeroArtworkFlight, applyArtworkMorph],
   );
 
+  const resetArtworkMorphToResting = useCallback(() => {
+    stopArtworkMorph();
+    applyArtworkMorph(artworkBlendForStyle(displayedArtworkStyleRef.current));
+  }, [stopArtworkMorph, applyArtworkMorph]);
+
   const syncArtworkStyleNow = useCallback(
     (nextStyle: EffectiveArtworkStyle, animate: boolean) => {
       stopArtworkMorph();
@@ -917,8 +973,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     (nextTab: PlayerTab, animate = true) => {
       stopSubSurfaceSpring();
       if (stopArtworkMorphRef.current !== null) {
-        stopArtworkMorph();
-        applyArtworkMorph(displayedArtworkStyleRef.current === "immersive" ? 1 : 0);
+        resetArtworkMorphToResting();
       }
       if (nextTab !== "lyrics") {
         closeLyricSettingsImmediate();
@@ -975,8 +1030,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     },
     [
       stopSubSurfaceSpring,
-      stopArtworkMorph,
-      applyArtworkMorph,
+      resetArtworkMorphToResting,
       closeLyricSettingsImmediate,
       applySubSurfaceTransition,
     ],
@@ -1115,8 +1169,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       stopExpansionAnimator();
       stopCoverSpring();
       if (stopArtworkMorphRef.current !== null) {
-        stopArtworkMorph();
-        applyArtworkMorph(displayedArtworkStyleRef.current === "immersive" ? 1 : 0);
+        resetArtworkMorphToResting();
       }
       stopMiniTrackSpring();
       stopSubSurfaceSpring();
@@ -1194,8 +1247,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     [
       stopExpansionAnimator,
       stopCoverSpring,
-      stopArtworkMorph,
-      applyArtworkMorph,
+      resetArtworkMorphToResting,
       stopMiniTrackSpring,
       stopSubSurfaceSpring,
       applyMiniHorizontalOffset,
@@ -1316,20 +1368,16 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       }
 
       const hadCrossStyleSlide = frozenCarouselRef.current?.crossStyleMorph === true;
-      if (stopCoverSpringRef.current !== null) {
-        stopCoverSpringRef.current();
-        stopCoverSpringRef.current = null;
-      }
+      stopRef(stopCoverSpringRef);
       clearCarouselSafetyTimer();
       if (stopArtworkMorphRef.current !== null || hadCrossStyleSlide) {
-        stopArtworkMorph();
-        applyArtworkMorph(displayedArtworkStyleRef.current === "immersive" ? 1 : 0);
+        resetArtworkMorphToResting();
       }
 
       const fromStyle = displayedArtworkStyleRef.current;
       const targetStyleForSlide = g.isUltraShort
         ? "normal"
-        : resolveEffectiveArtworkStyle(normalizedArtworkStyleRef.current, {
+        : resolveEffectiveArtworkStyle(artworkStyleRef.current, {
             album: targetTrack.album,
             artist: targetTrack.artist,
             title: targetTrack.title,
@@ -1453,8 +1501,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       store,
       stopCoverSpring,
       clearCarouselSafetyTimer,
-      stopArtworkMorph,
-      applyArtworkMorph,
+      resetArtworkMorphToResting,
       switchTrackDirection,
       applyCarouselVisuals,
       unfreezeCarousel,
@@ -1476,7 +1523,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     if (pendingCarouselResetRef.current) {
       pendingCarouselResetRef.current = false;
       resetCarouselVisuals();
-      applyArtworkMorph(displayedArtworkStyleRef.current === "immersive" ? 1 : 0);
+      applyArtworkMorph(artworkBlendForStyle(displayedArtworkStyleRef.current));
       triggerDeferredArtworkMorphIfNeeded();
     }
   }, [
@@ -1554,7 +1601,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       stopArtworkMorphRef.current === null &&
       !horizontalSwipeInFlightRef.current
     ) {
-      applyArtworkMorph(displayedArtworkStyleRef.current === "immersive" ? 1 : 0);
+      applyArtworkMorph(artworkBlendForStyle(displayedArtworkStyleRef.current));
     }
     if (
       coverLayerRef.current &&
@@ -1737,6 +1784,10 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         clearTimeout(tapSeekTimerRef.current);
         tapSeekTimerRef.current = null;
       }
+      if (navigateTimerRef.current !== null) {
+        clearTimeout(navigateTimerRef.current);
+        navigateTimerRef.current = null;
+      }
       setBackGestureHandler(false);
     };
   }, [
@@ -1809,12 +1860,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         recognizer.state === GestureRecognizerState.Cancelled ||
         recognizer.state === GestureRecognizerState.Failed
       ) {
-        suppressMiniTapRef.current = true;
-        if (suppressTapTimerRef.current !== null) clearTimeout(suppressTapTimerRef.current);
-        suppressTapTimerRef.current = setTimeout(() => {
-          suppressMiniTapRef.current = false;
-          suppressTapTimerRef.current = null;
-        }, 140);
+        scheduleTapSuppression(suppressMiniTapRef, suppressTapTimerRef);
         draggingAxisRef.current = null;
         const cancelled = recognizer.state !== GestureRecognizerState.Ended;
         velocityTracker.push(t.x, t.y, nowMs);
@@ -1823,7 +1869,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         if (axis === "vertical") {
           const { open } = cancelled
             ? { open: false }
-            : resolveExpansionSettle(progressRef.current, v.vy, false, t.y, g.miniTop);
+            : resolveExpansionSettle(progressRef.current, v.vy, false, t.y);
           if (open) triggerHaptic("selection");
           animateToExpanded(open, cancelled ? 0 : v.vy);
         } else if (axis === "horizontal") {
@@ -1929,8 +1975,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         stopExpansionAnimator();
         stopCoverSpring();
         if (stopArtworkMorphRef.current !== null || hadCrossStyleSlide) {
-          stopArtworkMorph();
-          applyArtworkMorph(displayedArtworkStyleRef.current === "immersive" ? 1 : 0);
+          resetArtworkMorphToResting();
         }
         draggingAxisRef.current = "horizontal";
         horizontalSwipeInFlightRef.current = true;
@@ -1961,14 +2006,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         recognizer.state === GestureRecognizerState.Failed
       ) {
         if (draggingAxisRef.current !== "horizontal") return;
-        suppressCoverTapRef.current = true;
-        if (suppressCoverTapTimerRef.current !== null) {
-          clearTimeout(suppressCoverTapTimerRef.current);
-        }
-        suppressCoverTapTimerRef.current = setTimeout(() => {
-          suppressCoverTapRef.current = false;
-          suppressCoverTapTimerRef.current = null;
-        }, 140);
+        scheduleTapSuppression(suppressCoverTapRef, suppressCoverTapTimerRef);
         draggingAxisRef.current = null;
         const cancelled = recognizer.state !== GestureRecognizerState.Ended;
         velocityTracker.push(t.x, t.y, nowMs);
@@ -2019,8 +2057,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   }, [
     stopExpansionAnimator,
     stopCoverSpring,
-    stopArtworkMorph,
-    applyArtworkMorph,
+    resetArtworkMorphToResting,
     applyCarouselVisuals,
     animateCarouselSlide,
     triggerDeferredArtworkMorphIfNeeded,
@@ -2072,7 +2109,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           applyProgress(nextP);
         } else {
           progressRef.current = 1;
-          expandedChromeRef.current?.setTranslation(0, 0, 0);
+          applyProgress(1);
         }
         return;
       }
@@ -2083,21 +2120,14 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         recognizer.state === GestureRecognizerState.Failed
       ) {
         if (draggingAxisRef.current !== "vertical") return;
-        suppressCoverTapRef.current = true;
-        if (suppressCoverTapTimerRef.current !== null) {
-          clearTimeout(suppressCoverTapTimerRef.current);
-        }
-        suppressCoverTapTimerRef.current = setTimeout(() => {
-          suppressCoverTapRef.current = false;
-          suppressCoverTapTimerRef.current = null;
-        }, 140);
+        scheduleTapSuppression(suppressCoverTapRef, suppressCoverTapTimerRef);
         draggingAxisRef.current = null;
         const cancelled = recognizer.state !== GestureRecognizerState.Ended;
         velocityTracker.push(t.x, t.y, nowMs);
         const v = velocityTracker.velocity(nowMs);
         const { open, openQueue } = cancelled
           ? { open: true, openQueue: false }
-          : resolveExpansionSettle(progressRef.current, v.vy, true, t.y, g.miniTop);
+          : resolveExpansionSettle(progressRef.current, v.vy, true, t.y);
         if (openQueue) {
           triggerHaptic("selection");
           animateToExpanded(true, 0);
@@ -2216,7 +2246,11 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   const navigateAfterCollapse = (fn: () => void) => {
     animateToExpanded(false);
-    setTimeout(fn, 60);
+    if (navigateTimerRef.current !== null) clearTimeout(navigateTimerRef.current);
+    navigateTimerRef.current = setTimeout(() => {
+      navigateTimerRef.current = null;
+      fn();
+    }, 60);
   };
 
   const openAudioSource = () => {
@@ -2241,7 +2275,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     hasArtist: track.artist.trim().length > 0,
     isOnDemand,
     isLocal: isLocalTrack,
-    canRadio: false,
     canMemory: state.connected,
     canRefetchMetadata: !isLocalTrack && state.connected,
   });
@@ -2261,23 +2294,23 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
 
   const transportHeight = geom.isCompact ? 62 : 74;
   const coverBorderColor = colorWithAlpha(theme.foreground, theme.dark ? 0.12 : 0.14);
-  const immersiveHeight = Math.min(Math.round(geom.winH * 0.64), Math.round(geom.winW * 1.7));
+  const layout = computePlayerLayout(geom, Math.max(insets.top, 0));
+  const immersiveHeight = layout.immersiveHeight;
   const immersiveFadeStops = computeImmersiveFadeStops(immersiveHeight, geom.winH);
   const navBottom = Math.max(insets.bottom + 8, 14);
   const navBarWidth = computePlayerNavBarWidth(playerNavItems.length);
   const navBarLeft = Math.round((geom.winW - navBarWidth) / 2);
   const navFloatingClearance = navBottom + PLAYER_NAV_BAR_HEIGHT + 24;
-  const heroBaseLeft = Math.round((geom.winW - geom.coverSize) / 2);
-  const heroBaseTop =
-    Math.max(insets.top, 0) + 12 + (geom.isUltraShort ? 4 : geom.isCompact ? 2 : 6);
+  const heroBaseLeft = layout.heroBaseLeft;
+  const heroBaseTop = layout.coverArtTop;
   const heroBaseWidth = geom.coverSize;
   const heroBaseHeight = geom.coverSize;
   const heroSquareSize = geom.coverSize;
   const heroImageLeft = 0;
   const heroImageTop = 0;
-  const morphSquareSize = Math.max(geom.winW, immersiveHeight);
-  const morphImageLeft = Math.round((geom.winW - morphSquareSize) / 2);
-  const morphImageTop = Math.round((immersiveHeight - morphSquareSize) / 2);
+  const morphSquareSize = layout.morphSquareSize;
+  const morphImageLeft = layout.morphImageLeft;
+  const morphImageTop = layout.morphImageTop;
 
   const peekStride = geom.coverSize + PEEK_GAP;
   const stageRestLeft = Math.round((geom.winW - geom.coverSize) / 2) - peekStride;
@@ -2316,78 +2349,48 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             }}
           >
             {carouselPrev ? (
-              <View
-                ref={normalPrevSlotRef}
-                isUserInteractionEnabled={false}
-                layout={{
-                  position: "absolute",
-                  top: 0,
-                  left: 0,
-                  width: geom.coverSize,
-                  height: geom.coverSize,
-                }}
-              >
-                <RemoteImage
-                  eager
-                  url={carouselPrevCoverUrl}
-                  authHeader={carouselPrevAuthHeader}
-                  album={carouselPrev.album}
-                  artist={carouselPrev.artist}
-                  title={carouselPrev.title}
-                  size={geom.coverSize}
-                  cornerRadius={22}
-                  borderColor={coverBorderColor}
-                />
-              </View>
-            ) : null}
-
-            <View
-              ref={normalCurrentSlotRef}
-              layout={{
-                position: "absolute",
-                top: 0,
-                left: peekStride,
-                width: geom.coverSize,
-                height: geom.coverSize,
-              }}
-            >
-              <RemoteImage
-                eager
-                url={carouselCurrentCoverUrl}
-                authHeader={carouselCurrentAuthHeader}
-                album={carouselCurrent.album}
-                artist={carouselCurrent.artist}
-                title={carouselCurrent.title}
+              <CarouselArtworkSlot
+                slotRef={normalPrevSlotRef}
+                track={carouselPrev}
+                coverUrl={carouselPrevCoverUrl}
+                authHeader={carouselPrevAuthHeader}
+                left={0}
+                width={geom.coverSize}
+                height={geom.coverSize}
                 size={geom.coverSize}
                 cornerRadius={22}
                 borderColor={coverBorderColor}
+                interactive={false}
               />
-            </View>
+            ) : null}
+
+            <CarouselArtworkSlot
+              slotRef={normalCurrentSlotRef}
+              track={carouselCurrent}
+              coverUrl={carouselCurrentCoverUrl}
+              authHeader={carouselCurrentAuthHeader}
+              left={peekStride}
+              width={geom.coverSize}
+              height={geom.coverSize}
+              size={geom.coverSize}
+              cornerRadius={22}
+              borderColor={coverBorderColor}
+            />
 
             {carouselNext ? (
-              <View
-                ref={normalNextSlotRef}
-                isUserInteractionEnabled={false}
-                layout={{
-                  position: "absolute",
-                  top: 0,
-                  left: peekStride * 2,
-                  width: geom.coverSize,
-                  height: geom.coverSize,
-                }}
-              >
-                <RemoteImage
-                  eager
-                  url={carouselNextCoverUrl}
-                  authHeader={carouselNextAuthHeader}
-                  album={carouselNext.album}
-                  artist={carouselNext.artist}
-                  title={carouselNext.title}
-                  size={geom.coverSize}
-                  cornerRadius={22}
-                  borderColor={coverBorderColor}
-                />
-              </View>
+              <CarouselArtworkSlot
+                slotRef={normalNextSlotRef}
+                track={carouselNext}
+                coverUrl={carouselNextCoverUrl}
+                authHeader={carouselNextAuthHeader}
+                left={peekStride * 2}
+                width={geom.coverSize}
+                height={geom.coverSize}
+                size={geom.coverSize}
+                cornerRadius={22}
+                borderColor={coverBorderColor}
+                interactive={false}
+              />
             ) : null}
           </View>
         </View>
@@ -2765,7 +2768,8 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     </View>
   );
 
-  const miniPrevTrack = adjacentMini.prev ?? track;
+  const miniPrevTrack = adjacent.prevTrack ?? track;
+  const miniNextTrack = adjacent.nextTrack;
   const miniStride = geom.miniWidth + MINI_PEEK_GAP;
   const miniTrackRestLeft = MINI_INSET - miniStride;
 
@@ -2774,7 +2778,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
       ref={overlayRootRef}
       layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
     >
-      {/* Unified Now Playing surface */}
       <GraceGlassScope
         includeParent={false}
         ref={playerCardRef}
@@ -2788,7 +2791,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           overflow: "hidden",
         }}
       >
-        {/* Layer 1: Symfonium-colored glassy backdrop shared across Cover, Queue, and Lyrics */}
+        {/* Symfonium-colored glassy backdrop shared across Cover, Queue, and Lyrics */}
         <View
           ref={expandedBgRef}
           isUserInteractionEnabled={expanded}
@@ -2900,76 +2903,46 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                     }}
                   >
                     {carouselPrev ? (
-                      <View
-                        ref={immersivePrevSlotRef}
-                        layout={{
-                          position: "absolute",
-                          top: 0,
-                          left: 0,
-                          width: geom.winW,
-                          height: immersiveHeight,
-                        }}
-                      >
-                        <RemoteImage
-                          eager
-                          url={carouselPrevCoverUrl}
-                          authHeader={carouselPrevAuthHeader}
-                          album={carouselPrev.album}
-                          artist={carouselPrev.artist}
-                          title={carouselPrev.title}
-                          size={geom.winW}
-                          cornerRadius={0}
-                          layout={{ width: "100%", height: "100%" }}
-                        />
-                      </View>
-                    ) : null}
-
-                    <View
-                      ref={immersiveCurrentSlotRef}
-                      layout={{
-                        position: "absolute",
-                        top: 0,
-                        left: geom.winW,
-                        width: geom.winW,
-                        height: immersiveHeight,
-                      }}
-                    >
-                      <RemoteImage
-                        eager
-                        url={carouselCurrentCoverUrl}
-                        authHeader={carouselCurrentAuthHeader}
-                        album={carouselCurrent.album}
-                        artist={carouselCurrent.artist}
-                        title={carouselCurrent.title}
+                      <CarouselArtworkSlot
+                        slotRef={immersivePrevSlotRef}
+                        track={carouselPrev}
+                        coverUrl={carouselPrevCoverUrl}
+                        authHeader={carouselPrevAuthHeader}
+                        left={0}
+                        width={geom.winW}
+                        height={immersiveHeight}
                         size={geom.winW}
                         cornerRadius={0}
-                        layout={{ width: "100%", height: "100%" }}
+                        fillImage
                       />
-                    </View>
+                    ) : null}
+
+                    <CarouselArtworkSlot
+                      slotRef={immersiveCurrentSlotRef}
+                      track={carouselCurrent}
+                      coverUrl={carouselCurrentCoverUrl}
+                      authHeader={carouselCurrentAuthHeader}
+                      left={geom.winW}
+                      width={geom.winW}
+                      height={immersiveHeight}
+                      size={geom.winW}
+                      cornerRadius={0}
+                      fillImage
+                    />
 
                     {carouselNext ? (
-                      <View
-                        ref={immersiveNextSlotRef}
-                        layout={{
-                          position: "absolute",
-                          top: 0,
-                          left: geom.winW * 2,
-                          width: geom.winW,
-                          height: immersiveHeight,
-                        }}
-                      >
-                        <RemoteImage
-                          eager
-                          url={carouselNextCoverUrl}
-                          authHeader={carouselNextAuthHeader}
-                          album={carouselNext.album}
-                          artist={carouselNext.artist}
-                          title={carouselNext.title}
-                          size={geom.winW}
-                          cornerRadius={0}
-                          layout={{ width: "100%", height: "100%" }}
-                        />
-                      </View>
+                      <CarouselArtworkSlot
+                        slotRef={immersiveNextSlotRef}
+                        track={carouselNext}
+                        coverUrl={carouselNextCoverUrl}
+                        authHeader={carouselNextAuthHeader}
+                        left={geom.winW * 2}
+                        width={geom.winW}
+                        height={immersiveHeight}
+                        size={geom.winW}
+                        cornerRadius={0}
+                        fillImage
+                      />
                     ) : null}
                   </View>
                 </View>
@@ -3103,7 +3076,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           ) : null}
         </View>
 
-        {/* Layer 2: Expanded Now Playing chrome (permanently mounted Cover + animated glassy Queue/Lyrics + persistent bottom PlayerNavBar) */}
+        {/* Expanded Now Playing chrome (permanently mounted Cover + animated glassy Queue/Lyrics + persistent bottom PlayerNavBar) */}
         <GraceGlassScope
           includeParent
           ref={expandedChromeRef}
@@ -3173,7 +3146,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                   overflow: "hidden",
                 }}
               >
-                {/* Delicate translucent frosted veil over the shared Layer 1 glassy backdrop */}
+                {/* Delicate translucent frosted veil over the shared glassy backdrop */}
                 <View
                   isUserInteractionEnabled={false}
                   layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
@@ -3230,7 +3203,6 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
                             onDragDismissProgress={handleLyricSettingsDragProgress}
                             onDragDismissEnd={handleLyricSettingsDragEnd}
                             gestureHostRef={overlayRootRef}
-                            bottomInset={8}
                           />
                         </View>
                       </View>
@@ -3300,7 +3272,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         </GraceGlassScope>
       </GraceGlassScope>
 
-      {/* Layer 3a: MaterialGlass prev/next mini player peek pills (live backdrop refraction) */}
+      {/* MaterialGlass prev/next mini player peek pills (live backdrop refraction) */}
       <View
         ref={miniSideViewportRef}
         isUserInteractionEnabled={false}
@@ -3369,7 +3341,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             />
           </GraceGlassPill>
 
-          {adjacentMini.next ? (
+          {miniNextTrack ? (
             <GraceGlassPill
               seekFeedback={false}
               ref={miniNextPillRef}
@@ -3390,20 +3362,20 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
             >
               <RemoteImage
                 eager
-                url={store.getCoverUrlForTrack(adjacentMini.next, 128)}
-                authHeader={store.getAuthHeaderForTrack(adjacentMini.next)}
-                album={adjacentMini.next.album}
-                artist={adjacentMini.next.artist}
-                title={adjacentMini.next.title}
+                url={store.getCoverUrlForTrack(miniNextTrack, 128)}
+                authHeader={store.getAuthHeaderForTrack(miniNextTrack)}
+                album={miniNextTrack.album}
+                artist={miniNextTrack.artist}
+                title={miniNextTrack.title}
                 size={MINI_THUMB_SIZE}
                 cornerRadius={13}
               />
               <View layout={{ flex: 1, gap: 2 }}>
                 <Text fontSize={16} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
-                  {adjacentMini.next.title}
+                  {miniNextTrack.title}
                 </Text>
                 <Text fontSize={13} color={theme.muted} numberOfLines={1}>
-                  {adjacentMini.next.artist}
+                  {miniNextTrack.artist}
                 </Text>
               </View>
             </GraceGlassPill>
@@ -3411,7 +3383,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         </View>
       </View>
 
-      {/* Layer 3b: Floating glass Mini Player pill (slides as one cohesive card) */}
+      {/* Floating glass Mini Player pill (slides as one cohesive card) */}
       <GraceGlassPill
         seekFeedback={false}
         ref={miniPillRef}
@@ -3511,7 +3483,7 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
         </View>
       </GraceGlassPill>
 
-      {/* Layer 4: Shared-element Hero Artwork flight layer (Mini <-> Expanded and Cover <-> Queue/Lyrics) */}
+      {/* Shared-element Hero Artwork flight layer (Mini <-> Expanded and Cover <-> Queue/Lyrics) */}
       <View
         ref={heroArtRef}
         isUserInteractionEnabled={false}

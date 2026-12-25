@@ -158,11 +158,6 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
   private var appliedDynamicTopPad: Int = -1
   private lateinit var contentContainer: FragmentContainerView
 
-  private fun resolveOwner(): HybridModalScreen? {
-    val id = arguments?.getString(HybridModalScreen.ARG_MODAL_ID) ?: return null
-    return HybridModalScreen.ownerRegistry[id]
-  }
-
   private fun resolveReachesTopEdge(modal: HybridModalScreen?): Boolean {
     if (modal == null) return false
     if (modal.presentation == "pageSheet") return true
@@ -194,63 +189,66 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     }
   }
 
-  private fun applySheetSurface(sheet: View, ctx: android.content.Context, radiusPx: Float) {
+  private val sheetOutlineProvider = object : ViewOutlineProvider() {
+    override fun getOutline(view: View, outline: Outline) {
+      val r = currentCornerRadiusPx
+      if (r <= 0.5f) {
+        outline.setRect(0, 0, view.width, view.height)
+      } else {
+        outline.setRoundRect(
+          0,
+          0,
+          view.width,
+          view.height + r.toInt(),
+          r,
+        )
+      }
+    }
+  }
+
+  private fun writeSheetSurface(
+    sheet: View,
+    ctx: android.content.Context,
+    radiusPx: Float,
+    installOutlineProvider: Boolean,
+  ) {
+    val clamped = radiusPx.coerceAtLeast(0f)
     val fill = ColorStateList.valueOf(resolveSheetBackgroundColor(ctx))
-    val shape = buildSheetShapeModel(radiusPx)
     // Prefer mutating Material's own attached MaterialShapeDrawable so BottomSheetBehavior
     // and MaterialBottomContainerBackHelper share the exact surface fill with zero uncolored gap.
     val existing = sheet.background as? MaterialShapeDrawable
-    val bg = existing ?: sheetBackground ?: buildSheetBackground(ctx, radiusPx)
-    bg.shapeAppearanceModel = shape
+    val bg = existing ?: sheetBackground ?: buildSheetBackground(ctx, clamped)
+    bg.shapeAppearanceModel = buildSheetShapeModel(clamped)
     bg.fillColor = fill
     bg.elevation = 0f
     sheetBackground = bg
     if (sheet.background !== bg) {
       sheet.background = bg
     }
-    sheet.elevation = 0f
-    sheet.outlineProvider = object : ViewOutlineProvider() {
-      override fun getOutline(view: View, outline: Outline) {
-        val r = currentCornerRadiusPx
-        if (r <= 0.5f) {
-          outline.setRect(0, 0, view.width, view.height)
-        } else {
-          outline.setRoundRect(
-            0,
-            0,
-            view.width,
-            view.height + r.toInt(),
-            r,
-          )
-        }
-      }
+    if (installOutlineProvider) {
+      sheet.elevation = 0f
+      sheet.outlineProvider = sheetOutlineProvider
     }
-    sheet.clipToOutline = radiusPx > 0.5f
+    sheet.clipToOutline = clamped > 0.5f
     sheet.invalidateOutline()
+  }
+
+  private fun applySheetSurface(sheet: View, ctx: android.content.Context, radiusPx: Float) {
+    writeSheetSurface(sheet, ctx, radiusPx, installOutlineProvider = true)
     sheet.invalidate()
   }
 
   private fun applyCornerRadius(radiusPx: Float) {
     val clamped = radiusPx.coerceAtLeast(0f)
     val sheet = sheetView ?: return
-    val fill = ColorStateList.valueOf(resolveSheetBackgroundColor(GraceUIKitHelpers.themedContext()))
+    val ctx = GraceUIKitHelpers.themedContext()
+    val fill = ColorStateList.valueOf(resolveSheetBackgroundColor(ctx))
     val attached = sheet.background as? MaterialShapeDrawable
     val radiusChanged = kotlin.math.abs(clamped - currentCornerRadiusPx) >= 0.5f
     val colorDrifted = attached == null || attached.fillColor != fill
     if (!radiusChanged && !colorDrifted) return
     currentCornerRadiusPx = clamped
-    val bg = attached ?: sheetBackground ?: buildSheetBackground(GraceUIKitHelpers.themedContext(), clamped).also {
-      sheet.background = it
-    }
-    sheetBackground = bg
-    bg.shapeAppearanceModel = buildSheetShapeModel(clamped)
-    bg.fillColor = fill
-    bg.elevation = 0f
-    if (sheet.background !== bg) {
-      sheet.background = bg
-    }
-    sheet.clipToOutline = clamped > 0.5f
-    sheet.invalidateOutline()
+    writeSheetSurface(sheet, ctx, clamped, installOutlineProvider = false)
   }
 
   private fun applyDynamicTopClearance(sheetTopPx: Int) {
@@ -299,9 +297,6 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
   }
 
   override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
-    val modal = resolveOwner()
-    isPageSheet = modal?.presentation == "pageSheet"
-    reachesTopEdge = resolveReachesTopEdge(modal)
     val ctx = GraceUIKitHelpers.themedContext(requireContext())
     val sheetThemeId = ctx.resources.getIdentifier("GraceBottomSheetDialogTheme", "style", ctx.packageName)
     val dialog = BottomSheetDialog(ctx, if (sheetThemeId != 0) sheetThemeId else theme)
@@ -316,7 +311,7 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     savedInstanceState: Bundle?,
   ): View {
     val context = GraceUIKitHelpers.themedContext(requireContext())
-    val modal = resolveOwner()
+    val modal = resolveModalOwner()
     isPageSheet = modal?.presentation == "pageSheet"
     reachesTopEdge = resolveReachesTopEdge(modal)
     cachedTopInsetPx = resolveTopInsetPx()
@@ -380,20 +375,12 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
 
   override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
     super.onViewCreated(view, savedInstanceState)
-    val owner = resolveOwner()
-    if (owner == null) {
-      dismissAllowingStateLoss()
-      return
-    }
-    val child = owner.contentController.fragment
-    if (!child.isAdded) {
-      childFragmentManager.beginTransaction().add(contentContainer.id, child).commitNow()
-    }
+    attachModalContent(contentContainer.id)
   }
 
   override fun onStart() {
     super.onStart()
-    val modal = resolveOwner() ?: return
+    val modal = resolveModalOwner() ?: return
     val sheetDialog = dialog as? BottomSheetDialog ?: return
     sheetDialog.dismissWithAnimation = true
     sheetDialog.window?.let { configureDialogWindowEdgeToEdge(it) }
@@ -470,43 +457,31 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
 
       val maxCornerPx = GraceUIKitHelpers.dp(sheet.context, 28f).toFloat()
       val dragRampPx = GraceUIKitHelpers.dp(sheet.context, 48f).toFloat().coerceAtLeast(1f)
-      sheetDialog.behavior.apply {
-        isGestureInsetBottomIgnored = true
-        setShouldRemoveExpandedCorners(true)
-        hideFriction = 0.45f
-        significantVelocityThreshold = 260
-        skipCollapsed = singleDetent
-        this.peekHeight = peekHeight
-        state = if (singleDetent) {
-          BottomSheetBehavior.STATE_EXPANDED
-        } else {
-          BottomSheetBehavior.STATE_COLLAPSED
-        }
-        addBottomSheetCallback(
-          object : BottomSheetBehavior.BottomSheetCallback() {
-            override fun onStateChanged(bottomSheet: View, newState: Int) {
-              if (newState == BottomSheetBehavior.STATE_EXPANDED) {
-                applyCornerRadius(0f)
-                applyDynamicTopClearance(0)
-                syncSystemBarsAppearance()
-              } else if (newState == BottomSheetBehavior.STATE_COLLAPSED) {
-                val top = bottomSheet.top.coerceAtLeast(0)
-                applyCornerRadius(maxCornerPx * (top / dragRampPx).coerceIn(0f, 1f))
-                applyDynamicTopClearance(top)
-                syncSystemBarsAppearance()
-              }
-            }
-
-            override fun onSlide(bottomSheet: View, slideOffset: Float) {
-              val top = bottomSheet.top.coerceAtLeast(0)
-              val progress = (top / dragRampPx).coerceIn(0f, 1f)
-              applyCornerRadius(maxCornerPx * progress)
-              applyDynamicTopClearance(top)
-              syncSystemBarsAppearance()
-            }
-          },
-        )
-      }
+      configureBehavior(
+        behavior = sheetDialog.behavior,
+        singleDetent = singleDetent,
+        peekHeight = peekHeight,
+        removeExpandedCorners = true,
+        handleStateChanged = { newState, bottomSheet ->
+          if (newState == BottomSheetBehavior.STATE_EXPANDED) {
+            applyCornerRadius(0f)
+            applyDynamicTopClearance(0)
+            syncSystemBarsAppearance()
+          } else if (newState == BottomSheetBehavior.STATE_COLLAPSED) {
+            val top = bottomSheet.top.coerceAtLeast(0)
+            applyCornerRadius(maxCornerPx * (top / dragRampPx).coerceIn(0f, 1f))
+            applyDynamicTopClearance(top)
+            syncSystemBarsAppearance()
+          }
+        },
+        handleSlide = { bottomSheet ->
+          val top = bottomSheet.top.coerceAtLeast(0)
+          val progress = (top / dragRampPx).coerceIn(0f, 1f)
+          applyCornerRadius(maxCornerPx * progress)
+          applyDynamicTopClearance(top)
+          syncSystemBarsAppearance()
+        },
+      )
       val initialTop = if (singleDetent) 0 else (fullHeight - peekHeight).coerceAtLeast(0)
       applyCornerRadius(maxCornerPx * (initialTop / dragRampPx).coerceIn(0f, 1f))
       applyDynamicTopClearance(initialTop)
@@ -518,9 +493,25 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     val peekHeight = (screenHeight * initialFraction).toInt()
     sheet.layoutParams.height = maxHeight
     sheet.requestLayout()
-    sheetDialog.behavior.apply {
+    configureBehavior(
+      behavior = sheetDialog.behavior,
+      singleDetent = singleDetent,
+      peekHeight = peekHeight,
+      removeExpandedCorners = false,
+    )
+  }
+
+  private fun configureBehavior(
+    behavior: BottomSheetBehavior<FrameLayout>,
+    singleDetent: Boolean,
+    peekHeight: Int,
+    removeExpandedCorners: Boolean,
+    handleStateChanged: ((Int, View) -> Unit)? = null,
+    handleSlide: ((View) -> Unit)? = null,
+  ) {
+    behavior.apply {
       isGestureInsetBottomIgnored = true
-      setShouldRemoveExpandedCorners(false)
+      setShouldRemoveExpandedCorners(removeExpandedCorners)
       hideFriction = 0.45f
       significantVelocityThreshold = 260
       skipCollapsed = singleDetent
@@ -530,27 +521,35 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
       } else {
         BottomSheetBehavior.STATE_COLLAPSED
       }
+      if (handleStateChanged != null || handleSlide != null) {
+        addBottomSheetCallback(
+          object : BottomSheetBehavior.BottomSheetCallback() {
+            override fun onStateChanged(bottomSheet: View, newState: Int) {
+              handleStateChanged?.invoke(newState, bottomSheet)
+            }
+
+            override fun onSlide(bottomSheet: View, slideOffset: Float) {
+              handleSlide?.invoke(bottomSheet)
+            }
+          },
+        )
+      }
     }
   }
 
   override fun onCancel(dialog: DialogInterface) {
     super.onCancel(dialog)
-    resolveOwner()?.handleUserDismissed(this)
+    notifyUserDismissed()
   }
 
   override fun onDismiss(dialog: DialogInterface) {
     super.onDismiss(dialog)
-    resolveOwner()?.handleUserDismissed(this)
+    notifyUserDismissed()
   }
 }
 
 class GraceFullScreenModalFragment : DialogFragment() {
   private lateinit var contentContainer: FragmentContainerView
-
-  private fun resolveOwner(): HybridModalScreen? {
-    val id = arguments?.getString(HybridModalScreen.ARG_MODAL_ID) ?: return null
-    return HybridModalScreen.ownerRegistry[id]
-  }
 
   override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
     val dialog = ComponentDialog(
@@ -584,24 +583,37 @@ class GraceFullScreenModalFragment : DialogFragment() {
 
   override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
     super.onViewCreated(view, savedInstanceState)
-    val owner = resolveOwner()
-    if (owner == null) {
-      dismissAllowingStateLoss()
-      return
-    }
-    val child = owner.contentController.fragment
-    if (!child.isAdded) {
-      childFragmentManager.beginTransaction().add(contentContainer.id, child).commitNow()
-    }
+    attachModalContent(contentContainer.id)
   }
 
   override fun onCancel(dialog: DialogInterface) {
     super.onCancel(dialog)
-    resolveOwner()?.handleUserDismissed(this)
+    notifyUserDismissed()
   }
 
   override fun onDismiss(dialog: DialogInterface) {
     super.onDismiss(dialog)
-    resolveOwner()?.handleUserDismissed(this)
+    notifyUserDismissed()
   }
+}
+
+private fun DialogFragment.resolveModalOwner(): HybridModalScreen? {
+  val id = arguments?.getString(HybridModalScreen.ARG_MODAL_ID) ?: return null
+  return HybridModalScreen.ownerRegistry[id]
+}
+
+private fun DialogFragment.attachModalContent(containerId: Int) {
+  val owner = resolveModalOwner()
+  if (owner == null) {
+    dismissAllowingStateLoss()
+    return
+  }
+  val child = owner.contentController.fragment
+  if (!child.isAdded) {
+    childFragmentManager.beginTransaction().add(containerId, child).commitNow()
+  }
+}
+
+private fun DialogFragment.notifyUserDismissed() {
+  resolveModalOwner()?.handleUserDismissed(this)
 }

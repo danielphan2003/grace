@@ -14,20 +14,20 @@ import { AppearanceScreen } from "./features/settings/AppearanceScreen.tsx";
 import { AudioSourceSheet } from "./features/settings/AudioSourceSheet.tsx";
 import { EnvironmentsScreen } from "./features/settings/EnvironmentsScreen.tsx";
 import { ListeningStatsSheet } from "./features/settings/ListeningStatsSheet.tsx";
+import { LyricsSettingsContent } from "./features/settings/LyricsSettingsContent.tsx";
 import { OfflinePolicySheet } from "./features/settings/OfflinePolicySheet.tsx";
 import { PairDeviceSheet } from "./features/settings/PairDeviceSheet.tsx";
+import {
+  IntelligenceSettingsContent,
+  NowPlayingSettingsContent,
+  PlaybackSettingsContent,
+} from "./features/settings/PlaybackSettingsContent.tsx";
 import { PlaybackSheet } from "./features/settings/PlaybackSheet.tsx";
 import { ProvidersScreen } from "./features/settings/ProvidersScreen.tsx";
 import { LyricsSearchSheet } from "./features/settings/LyricsSearchSheet.tsx";
 import { RefetchMetadataSheet } from "./features/settings/RefetchMetadataSheet.tsx";
 import { SaveMemorySheet } from "./features/settings/SaveMemorySheet.tsx";
 import { SettingsScreen } from "./features/settings/SettingsScreen.tsx";
-import {
-  SettingsIntelligenceScreen,
-  SettingsLyricsScreen,
-  SettingsNowPlayingScreen,
-  SettingsPlaybackScreen,
-} from "./features/settings/SettingsSubScreens.tsx";
 import { createSheetStackNavigator } from "./navigation/createSheetStackNavigator.tsx";
 import { RootStack } from "./navigation/routes.ts";
 import { AppPrefsProvider, useAppPrefs } from "./state/appPrefs.tsx";
@@ -39,9 +39,10 @@ import {
 } from "./state/graceStore.ts";
 import { GraceGlassScope } from "./ui/GraceGlass.ts";
 import { type NativeViewHandle } from "./ui/Motion.ts";
+import { ScrollPage } from "./ui/ScrollPage.tsx";
 import { ThemeProvider, useTheme, useWindowSize } from "./ui/theme.ts";
 
-function sheetDetentFor(targetDp: number, windowHeight: number, maxFraction = 0.9): number {
+function sheetDetentFor(targetDp: number, windowHeight: number, maxFraction: number): number {
   const usable = Math.max(540, windowHeight - 36);
   const fraction = targetDp / usable;
   return Math.round(Math.min(maxFraction, Math.max(0.42, fraction)) * 100) / 100;
@@ -56,10 +57,7 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
     navHostRef.current?.setHidden(opaque);
   }, []);
   const navigateTo = (name: string, params?: Record<string, unknown>) => {
-    const nav = navRef.current as unknown as {
-      navigate?: (routeName: string, routeParams?: Record<string, unknown>) => void;
-    } | null;
-    nav?.navigate?.(name, params);
+    navRef.current?.navigate(name, params);
   };
   const [activeRouteName, setActiveRouteName] = useState<string>("Library");
 
@@ -176,28 +174,44 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
               name="SettingsPlayback"
               options={{ presentation: "card", headerShown: true, title: "Playback" }}
             >
-              {() => <SettingsPlaybackScreen />}
+              {() => (
+                <ScrollPage>
+                  <PlaybackSettingsContent />
+                </ScrollPage>
+              )}
             </RootStack.Screen>
 
             <RootStack.Screen
               name="SettingsNowPlaying"
               options={{ presentation: "card", headerShown: true, title: "Now Playing" }}
             >
-              {() => <SettingsNowPlayingScreen />}
+              {() => (
+                <ScrollPage>
+                  <NowPlayingSettingsContent />
+                </ScrollPage>
+              )}
             </RootStack.Screen>
 
             <RootStack.Screen
               name="SettingsIntelligence"
               options={{ presentation: "card", headerShown: true, title: "Intelligence" }}
             >
-              {() => <SettingsIntelligenceScreen />}
+              {() => (
+                <ScrollPage>
+                  <IntelligenceSettingsContent />
+                </ScrollPage>
+              )}
             </RootStack.Screen>
 
             <RootStack.Screen
               name="SettingsLyrics"
               options={{ presentation: "card", headerShown: true, title: "Lyrics" }}
             >
-              {() => <SettingsLyricsScreen />}
+              {() => (
+                <ScrollPage>
+                  <LyricsSettingsContent />
+                </ScrollPage>
+              )}
             </RootStack.Screen>
 
             <RootStack.Screen

@@ -9,6 +9,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   buildTrackMenuActions,
   chunkPairs,
+  filterAlbumTracks,
   filterAndSortTracks,
   filterMemories,
   filterMemoriesByEnvironment,
@@ -113,7 +114,23 @@ describe("libraryList.logic", () => {
     ];
     expect(filterMemories(memories, "tokyo")).toHaveLength(1);
     expect(filterMemories(memories, "rainy")).toHaveLength(1);
+    expect(filterMemories(memories, "night")).toHaveLength(1);
+    expect(filterMemories(memories, "chromatics")).toHaveLength(1);
     expect(filterMemories(memories, "nomatch")).toHaveLength(0);
+  });
+
+  it("filters album tracks by album and artist identity", () => {
+    expect(filterAlbumTracks(tracks, "First", "Beta").map((t) => t.id)).toEqual(["t1"]);
+    expect(filterAlbumTracks(tracks, "First", "Alpha").map((t) => t.id)).toEqual(["t2"]);
+    const blankAlbum = makeTrack({
+      id: "t_blank",
+      album: "",
+      artist: "",
+      updatedAtMs: 400,
+    });
+    expect(filterAlbumTracks([...tracks, blankAlbum], "", "").map((t) => t.id)).toEqual([
+      "t_blank",
+    ]);
   });
 
   it("builds track context menu actions matching current state", () => {
@@ -131,7 +148,6 @@ describe("libraryList.logic", () => {
       "favorite",
       "pin",
       "refetch_metadata",
-      "radio",
       "memory",
       "album",
     ]);
@@ -167,38 +183,17 @@ describe("libraryList.logic", () => {
       }).map((t) => t.id),
     ).toEqual(["t_fr"]);
     expect(groupAlbums([accented], "electrique", "Title")).toHaveLength(1);
-    expect(
-      filterMemories(
-        [
-          {
-            id: "m2" as MemoryId,
-            userId: "u1" as UserId,
-            recognizedTitle: "L'Étoile",
-            recognizedArtist: "Céline",
-            heardAtMs: 1_000,
-            placeLabel: "Café d'Orléans",
-            source: "playback",
-          },
-        ],
-        "cafe dorleans",
-      ),
-    ).toHaveLength(0);
-    expect(
-      filterMemories(
-        [
-          {
-            id: "m2" as MemoryId,
-            userId: "u1" as UserId,
-            recognizedTitle: "L'Étoile",
-            recognizedArtist: "Céline",
-            heardAtMs: 1_000,
-            placeLabel: "Café d'Orléans",
-            source: "playback",
-          },
-        ],
-        "cafe d'orleans",
-      ),
-    ).toHaveLength(1);
+    const memory: MusicMemory = {
+      id: "m2" as MemoryId,
+      userId: "u1" as UserId,
+      recognizedTitle: "L'Étoile",
+      recognizedArtist: "Céline",
+      heardAtMs: 1_000,
+      placeLabel: "Café d'Orléans",
+      source: "playback",
+    };
+    expect(filterMemories([memory], "cafe dorleans")).toHaveLength(0);
+    expect(filterMemories([memory], "cafe d'orleans")).toHaveLength(1);
   });
 
   it("filters tracks, memories, and filterable environments across local and remote environments", () => {
@@ -313,7 +308,6 @@ describe("libraryList.logic", () => {
       hasAlbum: true,
       hasArtist: true,
       isLocal: true,
-      canRadio: false,
       canMemory: false,
     });
     expect(localActions.map((a) => a.id)).toEqual(["favorite", "album", "artist"]);

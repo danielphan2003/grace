@@ -21,6 +21,7 @@ export function OfflinePolicySheet() {
   const progress = useOfflineReconcileProgress();
   const { offlinePolicy, setOfflinePolicy } = useAppPrefs();
   const [cacheStatus, setCacheStatus] = useState("256 MB max");
+  const [offlineClearError, setOfflineClearError] = useState<string | null>(null);
 
   const canDownload = state.effectiveCapabilities.streaming || state.pinnedTrackIds.size > 0;
 
@@ -57,7 +58,7 @@ export function OfflinePolicySheet() {
             <Text fontSize={14} fontWeight="medium" color={theme.foreground} numberOfLines={1}>
               {`Saving ${progress.completed}/${progress.total}${progress.currentTitle ? ` · ${progress.currentTitle}` : ""}`}
             </Text>
-            <M3WavyProgress progress={progress.completed / Math.max(1, progress.total)} wavy />
+            <M3WavyProgress progress={progress.completed / progress.total} wavy />
           </View>
         </GroupedSection>
       ) : null}
@@ -89,33 +90,43 @@ export function OfflinePolicySheet() {
       </GroupedSection>
 
       {canDownload ? (
-        <M3Button
-          variant="outlined"
-          label="Clear all offline downloads"
-          icon="cleaning_services"
-          enabled={state.pinnedTrackIds.size > 0}
-          onPress={() => {
-            showNativeMenu(
-              "Clear all offline downloads?",
-              [
-                {
-                  id: "clear",
-                  title: "Remove all downloaded songs",
-                  subtitle: "Songs remain available when online",
-                  icon: "cleaning_services",
-                  destructive: true,
+        <>
+          <M3Button
+            variant="outlined"
+            label="Clear all offline downloads"
+            icon="cleaning_services"
+            enabled={state.pinnedTrackIds.size > 0}
+            onPress={() => {
+              showNativeMenu(
+                "Clear all offline downloads?",
+                [
+                  {
+                    id: "clear",
+                    title: "Remove all downloaded songs",
+                    subtitle: "Songs remain available when online",
+                    icon: "cleaning_services",
+                    destructive: true,
+                  },
+                ],
+                (actionId) => {
+                  if (actionId === "clear") {
+                    triggerHaptic("impact");
+                    setOfflineClearError(null);
+                    setOfflinePolicy("custom");
+                    void store.clearOfflinePins().catch(() => {
+                      setOfflineClearError("Could not clear all offline downloads. Try again.");
+                    });
+                  }
                 },
-              ],
-              (actionId) => {
-                if (actionId === "clear") {
-                  triggerHaptic("impact");
-                  setOfflinePolicy("custom");
-                  void store.clearOfflinePins();
-                }
-              },
-            );
-          }}
-        />
+              );
+            }}
+          />
+          {offlineClearError ? (
+            <Text fontSize={13} color={theme.danger} numberOfLines={0}>
+              {offlineClearError}
+            </Text>
+          ) : null}
+        </>
       ) : null}
     </ScrollPage>
   );

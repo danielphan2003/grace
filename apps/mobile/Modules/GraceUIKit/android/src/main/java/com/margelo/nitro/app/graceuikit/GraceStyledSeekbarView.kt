@@ -118,13 +118,12 @@ internal class GraceStyledSeekbarView(
   private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
   private fun dp(v: Float): Float = v * density
 
-  // Palette colors
   private var primaryColor: Int = Color.WHITE
   private var unplayedColor: Int = Color.GRAY
   private var surfaceHighColor: Int = Color.DKGRAY
   private var isDarkTheme: Boolean = true
 
-  // Reusable drawing objects (zero per-frame allocations)
+  // Reusable drawing objects
   private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
   private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
     style = Paint.Style.STROKE
@@ -137,6 +136,7 @@ internal class GraceStyledSeekbarView(
   private val wavySegPath = Path()
   private val wavyMeasure = PathMeasure()
   private val radii = FloatArray(8)
+  private val posBuf = FloatArray(2)
 
   // Spring states matching mpvRx Seekbar.kt motion tokens
   private val trackHeightSpring = SpringScalar(dp(8f), stiffness = 380f, dampingRatio = 0.8f, threshold = 0.05f)
@@ -145,19 +145,16 @@ internal class GraceStyledSeekbarView(
   private val wavyHeightFracSpring = SpringScalar(0f, stiffness = 380f, dampingRatio = 0.8f, threshold = 0.002f)
   private val wavyThumbVisSpring = SpringScalar(1f, stiffness = 1600f, dampingRatio = 1.0f, threshold = 0.002f)
 
-  // Liquid style damped drag capsule springs
   private val liquidPressSpring = SpringScalar(0f, stiffness = 1000f, dampingRatio = 1.0f, threshold = 0.002f)
   private val liquidScaleXSpring = SpringScalar(1f, stiffness = 250f, dampingRatio = 0.6f, threshold = 0.002f)
   private val liquidScaleYSpring = SpringScalar(1f, stiffness = 250f, dampingRatio = 0.7f, threshold = 0.002f)
   private val liquidVelSpring = SpringScalar(0f, stiffness = 300f, dampingRatio = 0.5f, threshold = 0.02f)
 
-  // Wave phase & restore delay
   private var phaseOffsetPx: Float = 0f
   private var pendingWavyRestoreAtMs: Long = 0L
   private var lastDragX: Float = 0f
   private var lastDragTimeMs: Long = 0L
 
-  // Frame loop lifecycle
   private var attached = false
   private var windowVisible = true
   private var frameScheduled = false
@@ -278,12 +275,18 @@ internal class GraceStyledSeekbarView(
       this.currentVal = currentVal.coerceIn(this.minVal, this.maxVal)
     }
     this.isEnabled = isEnabled
+    val interruptedScrub = if (!isEnabled && touchState == TouchState.SCRUBBING) {
+      (dragVal ?: currentVal).coerceIn(this.minVal, this.maxVal)
+    } else {
+      null
+    }
     if (!isEnabled) {
-      if (dragVal != null) {
-        dragVal = null
-      }
+      dragVal = null
       scrubFilter = null
       touchState = TouchState.IDLE
+    }
+    if (interruptedScrub != null) {
+      this.currentVal = interruptedScrub
     }
     this.contentDescription = description
     updateSpringTargets(snap = !configuredOnce || styleChanged, playingJustResumed = playingChanged && playing)
@@ -291,6 +294,10 @@ internal class GraceStyledSeekbarView(
     updateStateDescription()
     invalidate()
     ensureFrameLoop()
+    if (interruptedScrub != null) {
+      onChange(interruptedScrub)
+      onEnd(interruptedScrub)
+    }
   }
 
   private fun updateSpringTargets(snap: Boolean = false, playingJustResumed: Boolean = false) {
@@ -367,7 +374,7 @@ internal class GraceStyledSeekbarView(
 
   private fun needsAnimationFrame(): Boolean {
     if (!isEffectivelyVisible) return false
-    val animEnabled = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
+    val animEnabled = ValueAnimator.areAnimatorsEnabled()
     if (!animEnabled) return false
     if (style == GraceSeekbarStyle.Wavy && isPlaying && dragVal == null && wavyHeightFracSpring.value > 0.02f) {
       return true
@@ -473,6 +480,13 @@ internal class GraceStyledSeekbarView(
     )
   }
 
+  private fun refreshAfterTouch() {
+    updateSpringTargets()
+    updateStateDescription()
+    invalidate()
+    ensureFrameLoop()
+  }
+
   private fun valueAtX(x: Float): Float {
     val w = width.toFloat().coerceAtLeast(1f)
     val frac = (x / w).coerceIn(0f, 1f)
@@ -565,10 +579,7 @@ internal class GraceStyledSeekbarView(
             val pos = valueAtX(event.x)
             currentVal = pos
             touchState = TouchState.IDLE
-            updateSpringTargets()
-            updateStateDescription()
-            invalidate()
-            ensureFrameLoop()
+            refreshAfterTouch()
             onStart()
             onChange(pos)
             onEnd(pos)
@@ -582,10 +593,7 @@ internal class GraceStyledSeekbarView(
             dragVal = null
             currentVal = finalPos
             touchState = TouchState.IDLE
-            updateSpringTargets()
-            updateStateDescription()
-            invalidate()
-            ensureFrameLoop()
+            refreshAfterTouch()
             onEnd(finalPos)
             performClick()
             parent?.requestDisallowInterceptTouchEvent(false)
@@ -604,10 +612,7 @@ internal class GraceStyledSeekbarView(
             val fallback = dragVal ?: currentVal
             dragVal = null
             touchState = TouchState.IDLE
-            updateSpringTargets()
-            updateStateDescription()
-            invalidate()
-            ensureFrameLoop()
+            refreshAfterTouch()
             onEnd(fallback)
             parent?.requestDisallowInterceptTouchEvent(false)
             return true
@@ -687,19 +692,16 @@ internal class GraceStyledSeekbarView(
     val r = trackH / 2f
     val thumbR = thumbRadiusSpring.value.coerceAtLeast(dp(4f))
 
-    // Unplayed base pill
     fillPaint.color = unplayedColor
     rect.set(0f, centerY - r, w, centerY + r)
     canvas.drawRoundRect(rect, r, r, fillPaint)
 
-    // Played pill
     if (playedPx > 0.5f) {
       fillPaint.color = primaryColor
       rect.set(0f, centerY - r, playedPx, centerY + r)
       canvas.drawRoundRect(rect, r, r, fillPaint)
     }
 
-    // Circular thumb clamped inside bounds
     val thumbX = if (w > thumbR * 2f) playedPx.coerceIn(thumbR, w - thumbR) else w / 2f
     fillPaint.color = primaryColor
     canvas.drawCircle(thumbX, centerY, thumbR, fillPaint)
@@ -716,7 +718,6 @@ internal class GraceStyledSeekbarView(
     val leftEnd = (playedPx - gapHalf).coerceIn(0f, w)
     val rightStart = (playedPx + gapHalf).coerceIn(0f, w)
 
-    // Played left segment
     if (leftEnd > 0.5f) {
       drawAsymmetricRoundRect(
         canvas,
@@ -730,7 +731,6 @@ internal class GraceStyledSeekbarView(
       )
     }
 
-    // Unplayed right segment
     if (w - rightStart > 0.5f) {
       drawAsymmetricRoundRect(
         canvas,
@@ -744,7 +744,6 @@ internal class GraceStyledSeekbarView(
       )
     }
 
-    // Vertical pill thumb
     val thumbLeft = (playedPx - thumbW / 2f).coerceIn(0f, max(0f, w - thumbW))
     fillPaint.color = primaryColor
     rect.set(thumbLeft, centerY - thumbH / 2f, thumbLeft + thumbW, centerY + thumbH / 2f)
@@ -819,7 +818,6 @@ internal class GraceStyledSeekbarView(
 
       wavyMeasure.setPath(wavyPath, false)
       val totalLen = wavyMeasure.length
-      val posBuf = FloatArray(2)
 
       fun distAtX(targetX: Float): Float {
         var lo = 0f
@@ -872,16 +870,11 @@ internal class GraceStyledSeekbarView(
     }
   }
 
-  private fun drawSlim(canvas: Canvas, w: Float, centerY: Float, playedPx: Float) {
-    val trackH = trackHeightSpring.value.coerceAtLeast(dp(4f))
-    val r = trackH / 2f
-
-    // Full pill unplayed track
+  private fun drawPillTrack(canvas: Canvas, w: Float, centerY: Float, r: Float, playedPx: Float) {
     fillPaint.color = unplayedColor
     rect.set(0f, centerY - r, w, centerY + r)
     canvas.drawRoundRect(rect, r, r, fillPaint)
 
-    // Played overlay clipped inside the pill shape
     if (playedPx > 0.5f) {
       val save = canvas.save()
       trackPath.reset()
@@ -893,26 +886,15 @@ internal class GraceStyledSeekbarView(
     }
   }
 
+  private fun drawSlim(canvas: Canvas, w: Float, centerY: Float, playedPx: Float) {
+    val trackH = trackHeightSpring.value.coerceAtLeast(dp(4f))
+    drawPillTrack(canvas, w, centerY, trackH / 2f, playedPx)
+  }
+
   private fun drawLiquid(canvas: Canvas, w: Float, centerY: Float, playedPx: Float) {
     val trackH = trackHeightSpring.value.coerceAtLeast(dp(4f))
-    val r = trackH / 2f
+    drawPillTrack(canvas, w, centerY, trackH / 2f, playedPx)
 
-    // 1. Track layer (unplayed + played full pill)
-    fillPaint.color = unplayedColor
-    rect.set(0f, centerY - r, w, centerY + r)
-    canvas.drawRoundRect(rect, r, r, fillPaint)
-
-    if (playedPx > 0.5f) {
-      val save = canvas.save()
-      trackPath.reset()
-      trackPath.addRoundRect(rect, r, r, Path.Direction.CW)
-      canvas.clipPath(trackPath)
-      fillPaint.color = primaryColor
-      canvas.drawRect(0f, centerY - r, playedPx, centerY + r, fillPaint)
-      canvas.restoreToCount(save)
-    }
-
-    // 2. Liquid glass capsule thumb (40dp x 24dp base, scales + velocity stretches on drag)
     val baseW = dp(40f)
     val baseH = dp(24f)
     val press = liquidPressSpring.value.coerceIn(0f, 1f)
@@ -930,12 +912,10 @@ internal class GraceStyledSeekbarView(
     val bottom = centerY + thumbH / 2f
     val capR = thumbH / 2f
 
-    // Soft drop shadow beneath glass capsule
     shadowPaint.color = Color.argb((26 + (press * 24)).toInt(), 0, 0, 0)
     rect.set(left, top + dp(1.5f), right, bottom + dp(2.5f))
     canvas.drawRoundRect(rect, capR, capR, shadowPaint)
 
-    // Refracted magnified track band inside the capsule when pressed
     if (press > 0.04f) {
       val save = canvas.save()
       trackPath.reset()
@@ -954,7 +934,6 @@ internal class GraceStyledSeekbarView(
       canvas.restoreToCount(save)
     }
 
-    // Translucent tinted glass capsule body
     val tintedSurface = ColorUtils.blendARGB(surfaceHighColor, primaryColor, 0.22f)
     val idleFill = if (isDarkTheme) ColorUtils.blendARGB(Color.WHITE, primaryColor, 0.14f) else Color.WHITE
     val bodyBase = ColorUtils.blendARGB(idleFill, tintedSurface, press)
@@ -972,7 +951,6 @@ internal class GraceStyledSeekbarView(
     canvas.drawRoundRect(rect, capR, capR, fillPaint)
     fillPaint.shader = null
 
-    // Ambient glass specular rim highlight
     strokePaint.strokeWidth = dp(1.25f)
     strokePaint.color = GraceUIKitHelpers.withAlpha(
       Color.WHITE,

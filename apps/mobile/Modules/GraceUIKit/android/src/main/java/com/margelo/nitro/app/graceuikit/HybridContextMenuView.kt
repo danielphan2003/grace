@@ -5,6 +5,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -24,7 +25,6 @@ import com.margelo.nitro.renderer.NativeView
 import com.margelo.nitro.renderer.NitroViewGroup
 import com.margelo.nitro.renderer.ViewOperations
 import com.margelo.nitro.renderer.ViewState
-import kotlin.math.abs
 import kotlin.math.hypot
 
 class HybridContextMenuView
@@ -56,7 +56,9 @@ private constructor(
   private fun resolveItems(): Array<GraceMenuItem> {
     val provider = itemProvider
     return if (provider != null) {
-      runCatching { provider.callSync() }.getOrDefault(emptyArray())
+      runCatching { provider.callSync() }
+        .onFailure { Log.w("GraceUIKit", "Context menu item provider failed", it) }
+        .getOrDefault(emptyArray())
     } else {
       items
     }
@@ -215,7 +217,18 @@ private class ContextMenuHostView(context: Context) : NitroViewGroup(context) {
 
   private fun isInSystemGestureEdge(event: MotionEvent): Boolean {
     val fallbackPx = 28f * density
-    val screenWidth = (rootView?.width?.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels).toFloat()
+    val root = rootView
+    val windowLeft: Float
+    val windowWidth: Float
+    if (root != null && root.width > 0) {
+      root.getLocationOnScreen(tempWinLoc)
+      windowLeft = tempWinLoc[0].toFloat()
+      windowWidth = root.width.toFloat()
+    } else {
+      windowLeft = 0f
+      windowWidth = resources.displayMetrics.widthPixels.toFloat()
+    }
+    val localX = event.rawX - windowLeft
     val insets = rootWindowInsets
     val leftEdge: Float
     val rightEdge: Float
@@ -227,7 +240,7 @@ private class ContextMenuHostView(context: Context) : NitroViewGroup(context) {
       leftEdge = fallbackPx
       rightEdge = fallbackPx
     }
-    return event.rawX <= leftEdge || event.rawX >= screenWidth - rightEdge
+    return localX <= leftEdge || localX >= windowWidth - rightEdge
   }
 
   override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -297,9 +310,7 @@ private class ContextMenuHostView(context: Context) : NitroViewGroup(context) {
             cancelPendingLongPress()
           } else {
             val idx = event.findPointerIndex(activePointerId)
-            val dx = if (idx == 0) event.rawX - downRawX else event.x - downX
-            val dy = if (idx == 0) event.rawY - downRawY else event.y - downY
-            if (idx < 0 || hypot(dx, dy) > longPressSlop) {
+            if (idx < 0 || hypot(event.rawX - downRawX, event.rawY - downRawY) > longPressSlop) {
               cancelPendingLongPress()
             }
           }

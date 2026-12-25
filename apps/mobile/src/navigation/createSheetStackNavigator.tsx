@@ -100,11 +100,17 @@ function SheetStackNavigator(props: NavigatorProps) {
     Record<string, never>
   >(StackRouter, props);
 
+  const descriptorFor = (route: Route) => {
+    const descriptor = descriptors[route.key];
+    if (descriptor === undefined) throw new Error(`Missing descriptor for ${route.name}`);
+    return descriptor;
+  };
+
   const groups: Route[][] = [];
   for (const route of state.routes) {
-    const options = descriptors[route.key]?.options ?? {};
+    const options = descriptorFor(route).options;
     if (groups.length === 0 || isPresentedOptions(options)) groups.push([]);
-    groups.at(-1)?.push(route);
+    groups[groups.length - 1]!.push(route);
   }
 
   const dismissGroup = (rootKey: string) => {
@@ -120,8 +126,7 @@ function SheetStackNavigator(props: NavigatorProps) {
   const stackOf = (routes: Route[]) => (
     <GroupStack navigation={navigation} stateKey={state.key}>
       {routes.map((route) => {
-        const descriptor = descriptors[route.key];
-        if (descriptor === undefined) throw new Error(`Missing descriptor for ${route.name}`);
+        const descriptor = descriptorFor(route);
         return (
           <StackScreen
             key={route.key}
@@ -151,9 +156,8 @@ function SheetStackNavigator(props: NavigatorProps) {
     <>
       {base === undefined ? null : stackOf(base)}
       {presented.map((routes) => {
-        const root = routes[0];
-        if (root === undefined) return null;
-        const options = descriptors[root.key]?.options ?? {};
+        const root = routes[0]!;
+        const options = descriptorFor(root).options;
         return (
           <PresentedGroup
             key={root.key}
@@ -170,7 +174,7 @@ function SheetStackNavigator(props: NavigatorProps) {
 }
 
 function GroupStack(props: {
-  readonly navigation: { readonly dispatch: (action: never) => void };
+  readonly navigation: Builder["navigation"];
   readonly stateKey: string;
   readonly children: ReactNode;
 }) {
@@ -181,7 +185,7 @@ function GroupStack(props: {
   useLayoutEffect(() => {
     stack.attachTo(parent);
     const subscription = stack.addOnPopListener((count) => {
-      navigation.dispatch({ ...StackActions.pop(count), target: stateKey } as never);
+      navigation.dispatch({ ...StackActions.pop(count), target: stateKey });
     });
     return () => {
       subscription.remove();

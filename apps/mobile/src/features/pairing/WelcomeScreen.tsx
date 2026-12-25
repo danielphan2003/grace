@@ -18,7 +18,6 @@ export function WelcomeScreen(props: {
   useEntranceSpring(contentRef, { fromY: 18, fromScale: 0.97, duration: 0.36, dampingRatio: 0.9 });
 
   const brandMark = getBrandMarkLoader();
-  const minHeight = Math.max(0, windowSize.height);
 
   return (
     <ScrollView
@@ -30,7 +29,7 @@ export function WelcomeScreen(props: {
         layout={{
           alignItems: "center",
           justifyContent: "center",
-          minHeight,
+          minHeight: windowSize.height,
           paddingTop: insets.top + 32,
           paddingBottom: insets.bottom + 36,
           paddingLeft: insets.left + 28,

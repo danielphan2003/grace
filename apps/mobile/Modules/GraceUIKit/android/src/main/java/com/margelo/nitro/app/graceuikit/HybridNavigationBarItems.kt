@@ -261,9 +261,7 @@ private constructor(
     toolbar.post { if (opened.isOpen) AndroidNavigationChrome.setSearchActive(true) }
   }
 
-  private fun onSearchClosed(toolbar: Toolbar, closed: ToolbarSearch) {
-    if (searchByToolbar[toolbar] !== closed) return
-    searchByToolbar.remove(toolbar)
+  private fun finishSearchClosed(toolbar: Toolbar) {
     searchOwnersByToolbar.remove(toolbar)
     searchBack?.remove()
     searchBack = null
@@ -274,17 +272,17 @@ private constructor(
     }
   }
 
+  private fun onSearchClosed(toolbar: Toolbar, closed: ToolbarSearch) {
+    if (searchByToolbar[toolbar] !== closed) return
+    searchByToolbar.remove(toolbar)
+    finishSearchClosed(toolbar)
+  }
+
   private fun dismissSearch(toolbar: Toolbar) {
     val open = searchByToolbar.remove(toolbar) ?: return
     searchOwnersByToolbar.remove(toolbar)
     open.dismissNow()
-    searchBack?.remove()
-    searchBack = null
-    onSearchActiveChanged?.callAndForget(false)
-    AndroidNavigationChrome.setSearchActive(false)
-    if (pendingApply || lastSignature == null) {
-      scheduleApply()
-    }
+    finishSearchClosed(toolbar)
   }
 
   private fun clearToolbar() {
@@ -344,9 +342,7 @@ private constructor(
     }
     if (titleSig != lastTitleSignature) {
       lastTitleSignature = titleSig
-      if (!leadingTitle.isNullOrEmpty()) {
-        toolbar.title = leadingTitle
-      }
+      toolbar.title = leadingTitle?.takeIf { it.isNotEmpty() }
       toolbar.subtitle = leadingSubtitle
     }
     styleToolbar(toolbar, palette)

@@ -120,8 +120,6 @@ export function RemoteImage({
 }: {
   readonly url: string | null;
   readonly authHeader: string | null;
-  readonly seed?: string;
-  readonly label?: string;
   readonly album?: string;
   readonly artist?: string;
   readonly title?: string;

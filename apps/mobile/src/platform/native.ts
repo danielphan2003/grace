@@ -62,7 +62,15 @@ export function createNativeOfflineHost(): GraceOfflineHost {
 export function createNitroWebSocket(url: string) {
   const socket = new NitroWebSocket(url);
   const subscriptions: Array<{ remove: () => void }> = [];
+  const errorListeners = new Set<(event: { readonly data?: unknown }) => void>();
   let readyState = 0;
+  const failSend = (error: unknown) => {
+    if (readyState === 3) return;
+    readyState = 3;
+    console.error("WebSocket send failed", error);
+    for (const listener of errorListeners) listener({});
+    socket.close();
+  };
   subscriptions.push(
     socket.addOnOpenedListener(() => {
       readyState = 1;
@@ -103,22 +111,27 @@ export function createNitroWebSocket(url: string) {
           }),
         );
       } else {
-        subscriptions.push(
-          socket.addOnErrorListener(() => {
-            readyState = 3;
-            listener({});
-          }),
-        );
+        errorListeners.add(listener);
+        const subscription = socket.addOnErrorListener(() => {
+          readyState = 3;
+          listener({});
+        });
+        subscriptions.push({
+          remove: () => {
+            errorListeners.delete(listener);
+            subscription.remove();
+          },
+        });
       }
     },
     send: (data: string | Uint8Array) => {
       if (typeof data === "string") {
-        void socket.send(data).catch(() => {});
+        void socket.send(data).catch(failSend);
         return;
       }
       const copy = new Uint8Array(data.byteLength);
       copy.set(data);
-      void socket.send(copy.buffer).catch(() => {});
+      void socket.send(copy.buffer).catch(failSend);
     },
     close: () => {
       readyState = 3;

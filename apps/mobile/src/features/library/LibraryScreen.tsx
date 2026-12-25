@@ -38,26 +38,41 @@ import { SwipeActions, type SwipeActionSpec } from "../../ui/SwipeActions.tsx";
 import { CONTENT_GUTTER, MINI_PLAYER_HEIGHT, useSafeAreaInsets, useTheme } from "../../ui/theme.ts";
 import { type NativeMenuAction, triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
-import { AlbumCard } from "./AlbumCard.tsx";
+import { AlbumPairRow } from "./AlbumPairRow.tsx";
 import {
   type AlbumSummary,
+  albumDetailParams,
   chunkPairs,
   filterAndSortTracks,
   filterMemoriesByEnvironment,
+  formatSongCount,
   getFilterableEnvironments,
   groupAlbums,
+  totalDurationMs,
+  trackRowFlags,
 } from "./libraryList.logic.ts";
 import { TrackRow } from "./TrackRow.tsx";
 
 function formatSongSummary(tracks: ReadonlyArray<Track>): string {
-  const totalMs = tracks.reduce((sum, t) => sum + Math.max(0, t.durationMs), 0);
+  const totalMs = totalDurationMs(tracks);
   const minutes = Math.round(totalMs / 60_000);
   let duration: string;
   if (minutes === 0) duration = formatClock(totalMs);
   else if (minutes < 60) duration = `${minutes} min`;
   else if (minutes % 60 === 0) duration = `${minutes / 60} hr`;
   else duration = `${Math.floor(minutes / 60)} hr ${minutes % 60} min`;
-  return `${tracks.length} ${tracks.length === 1 ? "song" : "songs"} · ${duration}`;
+  return `${formatSongCount(tracks.length)} · ${duration}`;
+}
+
+let memoryDateFormatter: Intl.DateTimeFormat | null = null;
+
+function formatMemoryDate(heardAtMs: number): string {
+  memoryDateFormatter ??= new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+  return memoryDateFormatter.format(heardAtMs);
 }
 
 type LibraryListTypes = {
@@ -119,6 +134,91 @@ type LibraryListTypes = {
 };
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_TRACKS: ReadonlyArray<Track> = [];
+
+function QueueCard(props: {
+  readonly title: string;
+  readonly subtitle: string;
+  readonly first: Track;
+  readonly second: Track;
+  readonly icon: "shuffle" | "auto_awesome";
+  readonly titleColor: string;
+  readonly onPress: () => void;
+  readonly onLongPress?: () => void;
+}) {
+  const store = getGraceStore();
+  const theme = useTheme();
+  const { first, second } = props;
+  return (
+    <View layout={{ marginHorizontal: 10, marginBottom: 4 }}>
+      <Pressable
+        onPress={props.onPress}
+        onLongPress={props.onLongPress}
+        layout={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 12,
+          paddingHorizontal: 10,
+          paddingVertical: 8,
+          minHeight: 68,
+        }}
+        style={{ cornerRadius: 16 }}
+      >
+        <View layout={{ width: 48, height: 48 }}>
+          <View layout={{ position: "absolute", top: 0, left: 0 }}>
+            <RemoteImage
+              url={store.getCoverUrlForTrack(first, 128)}
+              authHeader={store.getAuthHeaderForTrack(first)}
+              album={first.album}
+              artist={first.artist}
+              title={first.title}
+              size={34}
+              cornerRadius={8}
+            />
+          </View>
+          <View layout={{ position: "absolute", top: 3, left: 7 }}>
+            <RemoteImage
+              url={store.getCoverUrlForTrack(second, 128)}
+              authHeader={store.getAuthHeaderForTrack(second)}
+              album={second.album}
+              artist={second.artist}
+              title={second.title}
+              size={34}
+              cornerRadius={8}
+            />
+          </View>
+          <View
+            layout={{
+              position: "absolute",
+              bottom: 0,
+              right: 0,
+              width: 34,
+              height: 34,
+              alignItems: "center",
+              justifyContent: "center",
+              borderWidth: 1,
+            }}
+            style={{
+              background: theme.primaryContainer,
+              cornerRadius: 10,
+              borderColor: colorWithAlpha("#FFFFFF", theme.dark ? 0.25 : 0.65),
+            }}
+          >
+            <MaterialIcon name={props.icon} size={18} color={theme.onPrimaryContainer} />
+          </View>
+        </View>
+        <View layout={{ flex: 1, gap: 2 }}>
+          <Text fontSize={15} fontWeight="bold" color={props.titleColor} numberOfLines={1}>
+            {props.title}
+          </Text>
+          <Text fontSize={13} color={theme.muted} numberOfLines={1}>
+            {props.subtitle}
+          </Text>
+        </View>
+      </Pressable>
+    </View>
+  );
+}
 
 const OfflineProgressBanner = memo(function OfflineProgressBanner() {
   const offlineProgress = useOfflineReconcileProgress();
@@ -181,7 +281,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       canRecognition: s.effectiveCapabilities.recognition,
       smartSuggestions: s.mlSettings.smartSuggestions,
       telemetryRevision: s.telemetryRevision,
-      searchIndex: hasSearch ? s.searchIndex : undefined,
+      searchIndex: s.searchIndex,
     }),
     shallowEqualRecord,
   );
@@ -200,25 +300,30 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     filterableEnvs.some((env) => env.id === state.environmentFilter)
       ? state.environmentFilter
       : "all";
+  const envOptions = [
+    { id: "all" as const, label: "All" },
+    ...filterableEnvs.map((env) => ({ id: env.id, label: env.name })),
+  ];
 
   const favIdsForFilter = filter === "Favorites" ? state.favoriteIds : EMPTY_STRING_SET;
   const pinnedIdsForFilter = filter === "Offline" ? state.pinnedTrackIds : EMPTY_STRING_SET;
-  const searchIndexForFilter = hasSearch ? state.searchIndex : undefined;
 
   const visibleTracks = useMemo(
     () =>
-      filterAndSortTracks({
-        tracks: state.tracks,
-        favoriteIds: favIdsForFilter,
-        pinnedTrackIds: pinnedIdsForFilter,
-        filter,
-        sort,
-        query: trimmedSearch,
-        environmentFilter: activeEnvFilter,
-        trackEnvironments: state.trackEnvironments,
-        searchIndex: searchIndexForFilter,
-        alreadySortedByTitle: true,
-      }),
+      filter === "Albums" || filter === "Memories"
+        ? EMPTY_TRACKS
+        : filterAndSortTracks({
+            tracks: state.tracks,
+            favoriteIds: favIdsForFilter,
+            pinnedTrackIds: pinnedIdsForFilter,
+            filter,
+            sort,
+            query: trimmedSearch,
+            environmentFilter: activeEnvFilter,
+            trackEnvironments: state.trackEnvironments,
+            searchIndex: state.searchIndex,
+            alreadySortedByTitle: true,
+          }),
     [
       state.tracks,
       favIdsForFilter,
@@ -228,7 +333,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       trimmedSearch,
       activeEnvFilter,
       state.trackEnvironments,
-      searchIndexForFilter,
+      state.searchIndex,
     ],
   );
 
@@ -238,7 +343,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       activeEnvFilter === "all"
         ? state.tracks
         : filterTracksByEnvironment(state.tracks, state.trackEnvironments, activeEnvFilter);
-    return groupAlbums(envTracks, trimmedSearch, sort, searchIndexForFilter);
+    return groupAlbums(envTracks, trimmedSearch, sort, state.searchIndex);
   }, [
     filter,
     state.tracks,
@@ -246,7 +351,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
     activeEnvFilter,
     trimmedSearch,
     sort,
-    searchIndexForFilter,
+    state.searchIndex,
   ]);
 
   const visibleMemories = useMemo(() => {
@@ -421,19 +526,13 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         }
         for (let index = 0; index < visibleTracks.length; index++) {
           const track = visibleTracks[index]!;
-          const isActive = track.id === activeTrackId;
           rows.push({
             key: `trk:${track.id}`,
             type: "track",
             data: {
               track,
               index,
-              isActive,
-              isPlaying: isActive && state.isPlaying,
-              isFavorite: state.favoriteIds.has(track.id),
-              isPinned: state.pinnedTrackIds.has(track.id),
-              isPinning: state.pinningTrackIds.has(track.id),
-              isUnavailable: state.unavailableTrackIds.has(track.id),
+              ...trackRowFlags(state, track.id),
               themeKey,
             },
           });
@@ -459,6 +558,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
   }, [
     filter,
     trimmedSearch,
+    state.tracks,
     visibleAlbums,
     visibleMemories,
     visibleTracks,
@@ -546,155 +646,41 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
       shuffle: ({ item }) => {
         const { filter: tabName, summary, first, second } = item.data;
         return (
-          <View layout={{ marginHorizontal: 10, marginBottom: 4 }}>
-            <Pressable
-              onPress={() => {
-                triggerHaptic("impact");
-                store.playShuffledQueue(visibleTracksRef.current, filterRef.current, true);
-              }}
-              onLongPress={() => {
-                triggerHaptic("impact");
-                store.playShuffledQueue(visibleTracksRef.current, filterRef.current, true, {
-                  ignoreTiering: true,
-                });
-              }}
-              layout={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 12,
-                paddingHorizontal: 10,
-                paddingVertical: 8,
-                minHeight: 68,
-              }}
-              style={{ cornerRadius: 16 }}
-            >
-              <View layout={{ width: 48, height: 48 }}>
-                <View layout={{ position: "absolute", top: 0, left: 0 }}>
-                  <RemoteImage
-                    url={store.getCoverUrlForTrack(first, 128)}
-                    authHeader={store.getAuthHeaderForTrack(first)}
-                    album={first.album}
-                    artist={first.artist}
-                    title={first.title}
-                    size={34}
-                    cornerRadius={8}
-                  />
-                </View>
-                <View layout={{ position: "absolute", top: 3, left: 7 }}>
-                  <RemoteImage
-                    url={store.getCoverUrlForTrack(second, 128)}
-                    authHeader={store.getAuthHeaderForTrack(second)}
-                    album={second.album}
-                    artist={second.artist}
-                    title={second.title}
-                    size={34}
-                    cornerRadius={8}
-                  />
-                </View>
-                <View
-                  layout={{
-                    position: "absolute",
-                    bottom: 0,
-                    right: 0,
-                    width: 34,
-                    height: 34,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    borderWidth: 1,
-                  }}
-                  style={{
-                    background: theme.primaryContainer,
-                    cornerRadius: 10,
-                    borderColor: colorWithAlpha("#FFFFFF", theme.dark ? 0.25 : 0.65),
-                  }}
-                >
-                  <MaterialIcon name="shuffle" size={18} color={theme.onPrimaryContainer} />
-                </View>
-              </View>
-              <View layout={{ flex: 1, gap: 2 }}>
-                <Text fontSize={15} fontWeight="bold" color={theme.primary} numberOfLines={1}>
-                  {`Shuffle ${tabName.toLowerCase()}`}
-                </Text>
-                <Text fontSize={13} color={theme.muted} numberOfLines={1}>
-                  {summary}
-                </Text>
-              </View>
-            </Pressable>
-          </View>
+          <QueueCard
+            title={`Shuffle ${tabName.toLowerCase()}`}
+            subtitle={summary}
+            first={first}
+            second={second}
+            icon="shuffle"
+            titleColor={theme.primary}
+            onPress={() => {
+              triggerHaptic("impact");
+              store.playShuffledQueue(visibleTracksRef.current, filterRef.current, true);
+            }}
+            onLongPress={() => {
+              triggerHaptic("impact");
+              store.playShuffledQueue(visibleTracksRef.current, filterRef.current, true, {
+                ignoreTiering: true,
+              });
+            }}
+          />
         );
       },
       suggestions: ({ item }) => {
         const { title, subtitle, first, second } = item.data;
         return (
-          <View layout={{ marginHorizontal: 10, marginBottom: 4 }}>
-            <Pressable
-              onPress={() => {
-                triggerHaptic("impact");
-                store.playSuggestions(0);
-              }}
-              layout={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 12,
-                paddingHorizontal: 10,
-                paddingVertical: 8,
-                minHeight: 68,
-              }}
-              style={{ cornerRadius: 16 }}
-            >
-              <View layout={{ width: 48, height: 48 }}>
-                <View layout={{ position: "absolute", top: 0, left: 0 }}>
-                  <RemoteImage
-                    url={store.getCoverUrlForTrack(first, 128)}
-                    authHeader={store.getAuthHeaderForTrack(first)}
-                    album={first.album}
-                    artist={first.artist}
-                    title={first.title}
-                    size={34}
-                    cornerRadius={8}
-                  />
-                </View>
-                <View layout={{ position: "absolute", top: 3, left: 7 }}>
-                  <RemoteImage
-                    url={store.getCoverUrlForTrack(second, 128)}
-                    authHeader={store.getAuthHeaderForTrack(second)}
-                    album={second.album}
-                    artist={second.artist}
-                    title={second.title}
-                    size={34}
-                    cornerRadius={8}
-                  />
-                </View>
-                <View
-                  layout={{
-                    position: "absolute",
-                    bottom: 0,
-                    right: 0,
-                    width: 34,
-                    height: 34,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    borderWidth: 1,
-                  }}
-                  style={{
-                    background: theme.primaryContainer,
-                    cornerRadius: 10,
-                    borderColor: colorWithAlpha("#FFFFFF", theme.dark ? 0.25 : 0.65),
-                  }}
-                >
-                  <MaterialIcon name="auto_awesome" size={18} color={theme.onPrimaryContainer} />
-                </View>
-              </View>
-              <View layout={{ flex: 1, gap: 2 }}>
-                <Text fontSize={15} fontWeight="bold" color={theme.foreground} numberOfLines={1}>
-                  {title}
-                </Text>
-                <Text fontSize={13} color={theme.muted} numberOfLines={1}>
-                  {subtitle}
-                </Text>
-              </View>
-            </Pressable>
-          </View>
+          <QueueCard
+            title={title}
+            subtitle={subtitle}
+            first={first}
+            second={second}
+            icon="auto_awesome"
+            titleColor={theme.foreground}
+            onPress={() => {
+              triggerHaptic("impact");
+              store.playSuggestions(0);
+            }}
+          />
         );
       },
       track: ({ item }) => {
@@ -751,49 +737,20 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         );
       },
       albumPair: ({ item }) => (
-        <View
-          layout={{
-            flexDirection: "row",
-            gap: 16,
-            paddingHorizontal: CONTENT_GUTTER,
-            paddingBottom: 20,
-          }}
-        >
-          <AlbumCard
-            album={item.data.left}
-            onPress={() => {
-              navigationRef.current.navigate("AlbumDetail", {
-                album: item.data.left.album,
-                artist: item.data.left.artist,
-                seedTrackId: item.data.left.seed.id,
-              });
-            }}
-          />
-          {item.data.right ? (
-            <AlbumCard
-              album={item.data.right}
-              onPress={() => {
-                navigationRef.current.navigate("AlbumDetail", {
-                  album: item.data.right!.album,
-                  artist: item.data.right!.artist,
-                  seedTrackId: item.data.right!.seed.id,
-                });
-              }}
-            />
-          ) : (
-            <View layout={{ flex: 1 }} />
-          )}
-        </View>
+        <AlbumPairRow
+          left={item.data.left}
+          right={item.data.right}
+          onOpenAlbum={(album) =>
+            navigationRef.current.navigate("AlbumDetail", albumDetailParams(album))
+          }
+          padded
+        />
       ),
       memory: ({ item }) => {
         const { memory, linkedTrack, isActive, isPlaying, isFavorite } = item.data;
         const coverUrl = linkedTrack ? store.getCoverUrlForTrack(linkedTrack, 128) : null;
         const authHeader = linkedTrack ? store.getAuthHeaderForTrack(linkedTrack) : null;
-        const dateLabel = new Intl.DateTimeFormat(undefined, {
-          month: "short",
-          day: "numeric",
-          year: "numeric",
-        }).format(memory.heardAtMs);
+        const dateLabel = formatMemoryDate(memory.heardAtMs);
 
         const getMenuItems = (): ReadonlyArray<NativeMenuAction> => {
           const actions: Array<NativeMenuAction> = [];
@@ -838,12 +795,22 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           return actions;
         };
 
+        const deleteMemory = () => {
+          triggerHaptic("impact");
+          void store.deleteMemory(memory.id);
+        };
+
+        const playNextLinkedTrack = () => {
+          if (!linkedTrack) return;
+          store.playNext(linkedTrack);
+        };
+
         const handleMenuSelect = (actionId: string) => {
           triggerHaptic("selection");
           if (actionId === "play" && linkedTrack) {
             void store.playQueue([linkedTrack], 0);
           } else if (actionId === "playNext" && linkedTrack) {
-            store.playNext(linkedTrack);
+            playNextLinkedTrack();
           } else if (actionId === "addQueue" && linkedTrack) {
             store.addToQueue(linkedTrack);
           } else if (actionId === "favorite" && linkedTrack) {
@@ -863,8 +830,7 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
           } else if (actionId === "details") {
             navigationRef.current.navigate("MemoryDetail", { memoryId: memory.id });
           } else if (actionId === "delete") {
-            triggerHaptic("impact");
-            void store.deleteMemory(memory.id);
+            deleteMemory();
           }
         };
 
@@ -897,11 +863,10 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
               resetKey={memory.id}
               onAction={(actionId) => {
                 if (actionId === "delete") {
-                  triggerHaptic("impact");
-                  void store.deleteMemory(memory.id);
+                  deleteMemory();
                 } else if (actionId === "playNext" && linkedTrack) {
                   triggerHaptic("selection");
-                  store.playNext(linkedTrack);
+                  playNextLinkedTrack();
                 }
               }}
             >
@@ -1169,13 +1134,13 @@ export function LibraryScreen(props: { readonly navigation: RootNavigationProp }
         {showEnvPills ? (
           <M3ButtonGroup
             scrollable
-            items={[{ label: "All" }, ...filterableEnvs.map((env) => ({ label: env.name }))]}
+            items={envOptions.map((env) => ({ label: env.label }))}
             selectedIndex={Math.max(
               0,
-              [{ id: "all" }, ...filterableEnvs].findIndex((env) => env.id === activeEnvFilter),
+              envOptions.findIndex((env) => env.id === activeEnvFilter),
             )}
             onSelect={(index) => {
-              const picked = [{ id: "all" }, ...filterableEnvs][index];
+              const picked = envOptions[index];
               if (!picked) return;
               triggerHaptic("selection");
               store.setEnvironmentFilter(picked.id);

@@ -1,8 +1,5 @@
 // @effect-diagnostics globalTimers:off globalDate:off -- schedules deferred native ImageLoader disposal after React unmount.
 
-declare function setTimeout(callback: () => void, ms: number): unknown;
-declare function clearTimeout(handle: unknown): void;
-
 export interface ManagedDisposable {
   dispose(): void;
 }
@@ -22,8 +19,8 @@ export interface RefCountedLoaderPoolOptions {
   readonly releaseGraceMs?: number;
   readonly abandonedGraceMs?: number;
   readonly now?: () => number;
-  readonly schedule?: (callback: () => void, ms: number) => unknown;
-  readonly cancel?: (handle: unknown) => void;
+  readonly schedule?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  readonly cancel?: (handle: ReturnType<typeof setTimeout>) => void;
 }
 
 /**
@@ -36,9 +33,9 @@ export class RefCountedLoaderPool<T extends ManagedDisposable> {
   private readonly releaseGraceMs: number;
   private readonly abandonedGraceMs: number;
   private readonly now: () => number;
-  private readonly schedule: (callback: () => void, ms: number) => unknown;
-  private readonly cancel: (handle: unknown) => void;
-  private pruneTimer: unknown = null;
+  private readonly schedule: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  private readonly cancel: (handle: ReturnType<typeof setTimeout>) => void;
+  private pruneTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: RefCountedLoaderPoolOptions) {
     this.maxIdle = Math.max(0, options.maxIdle);

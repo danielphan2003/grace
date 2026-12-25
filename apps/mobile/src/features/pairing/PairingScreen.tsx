@@ -18,11 +18,9 @@ import {
   formatPairingError,
   normalizeServerUrl,
   parseGracePairingUri,
+  resolvePairingInput,
   validateServerUrl,
 } from "./pairing.logic.ts";
-
-declare function setInterval(callback: () => void, ms: number): unknown;
-declare function clearInterval(handle: unknown): void;
 
 interface QuickConnectState {
   readonly code: string;
@@ -85,12 +83,19 @@ export function PairingScreen(props?: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const pollingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- tracks mount so Quick Connect add completion can finish after polling stops
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const normalizedServer = normalizeServerUrl(serverUrl);
-  const detectedUri =
-    parseGracePairingUri(pairingCode, normalizedServer || undefined) ??
-    parseGracePairingUri(serverUrl);
-  const effectiveRelay = detectedUri?.relay ?? relayConfig;
+  const pairingInput = resolvePairingInput(serverUrl, pairingCode, relayConfig, pairingState);
+  const effectiveRelay = pairingInput.relay;
   const canPair = canSubmitPairingCode(serverUrl, pairingCode, busy);
   const remainingMs = quickConnect ? Math.max(0, quickConnect.expiresAtMs - nowMs) : 0;
   const quickExpired = quickConnect !== null && remainingMs <= 0;
@@ -115,17 +120,17 @@ export function PairingScreen(props?: {
               void store
                 .addEnvironment(quickConnect.serverUrl, res.token)
                 .then(() => {
-                  if (cancelled) return;
+                  if (!mountedRef.current) return;
                   triggerHaptic("confirm");
                   onComplete?.();
                 })
                 .catch((err: unknown) => {
-                  if (cancelled) return;
+                  if (!mountedRef.current) return;
                   triggerHaptic("reject");
                   setError(formatPairingError(err, "Could not add environment."));
                 })
                 .finally(() => {
-                  if (!cancelled) setBusy(false);
+                  if (mountedRef.current) setBusy(false);
                 });
             } else {
               triggerHaptic("confirm");
@@ -208,14 +213,13 @@ export function PairingScreen(props?: {
 
   const handleConnect = async () => {
     dismissKeyboard();
-    const parsedUri =
-      parseGracePairingUri(pairingCode, normalizedServer || undefined) ??
-      parseGracePairingUri(serverUrl);
-
-    const targetServer = parsedUri ? parsedUri.serverUrl : normalizedServer;
-    const targetCode = parsedUri ? parsedUri.code : pairingCode.trim();
-    const targetRelay = parsedUri ? parsedUri.relay : relayConfig;
-    const targetState = parsedUri ? parsedUri.state : pairingState;
+    const {
+      serverUrl: targetServer,
+      code: targetCode,
+      relay: targetRelay,
+      state: targetState,
+      parsed: parsedUri,
+    } = pairingInput;
 
     if (!parsedUri && !targetRelay) {
       const urlError = validateServerUrl(serverUrl);

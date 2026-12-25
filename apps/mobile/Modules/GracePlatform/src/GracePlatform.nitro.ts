@@ -63,7 +63,7 @@ export declare class GracePlatform extends HybridObject {
   getDeviceName(): string;
   setRelayConfigs(json: string): void;
 
-  captureSong(): Promise<string>;
+  captureSong(): void;
   getInternalAudioCaptureStatus(): string;
   grantInternalAudioViaShizuku(): Promise<string>;
   openShizukuApp(): boolean;

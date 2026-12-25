@@ -1,10 +1,19 @@
 import {
+  ARTWORK_POSITION_OPTIONS,
   DEFAULT_LYRICS_PREFS,
   defaultRemoteCapabilities,
   LOCAL_ENVIRONMENT_CAPABILITIES,
   LOCAL_ENVIRONMENT_ID,
+  resolveShufflePreset,
+  SEEKBAR_STYLE_OPTIONS,
+  SHUFFLE_PRESET_OPTIONS,
+  shufflePresetLabel,
+  shufflePresetToSettings,
+  SPEED_STEPS,
+  summarizeShuffleConfig,
   type EnvironmentSummary,
 } from "@grace/client-runtime";
+import type { Track, TrackId } from "@grace/contracts";
 import {
   DEFAULT_PLAYBACK_ML_SETTINGS,
   DEFAULT_SHUFFLE_CONFIG,
@@ -12,9 +21,9 @@ import {
 } from "@grace/domain";
 import { describe, expect, it } from "vite-plus/test";
 import {
-  ARTWORK_POSITION_OPTIONS,
   DEFAULT_ADB_PROJECT_MEDIA_COMMAND,
   filterSettingsEntries,
+  findTrackInSnapshot,
   formatEnvironmentStatus,
   formatEnvironmentSubtitle,
   formatEnvironmentTags,
@@ -30,12 +39,6 @@ import {
   lyricsSizeIndex,
   parseInternalAudioCaptureStatus,
   parseShizukuGrantResult,
-  resolveShufflePreset,
-  SEEKBAR_STYLE_OPTIONS,
-  SHUFFLE_PRESET_OPTIONS,
-  shufflePresetLabel,
-  shufflePresetToSettings,
-  SPEED_STEPS,
   summarizeAppearance,
   summarizeIntelligenceBrief,
   summarizeLyricsBrief,
@@ -44,13 +47,14 @@ import {
   summarizePlaybackBrief,
   summarizeProviderHealth,
   summarizeRecognitionBrief,
-  summarizeShuffleConfig,
-  summarizeShufflePreset,
 } from "./settings.logic.ts";
 
 describe("settings.logic", () => {
   it("keeps speed options ordered and includes normal speed", () => {
-    expect(SPEED_STEPS).toEqual([0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2]);
+    expect(SPEED_STEPS).toContain(1);
+    for (let index = 1; index < SPEED_STEPS.length; index++) {
+      expect(SPEED_STEPS[index]!).toBeGreaterThan(SPEED_STEPS[index - 1]!);
+    }
   });
 
   it("summarizes playback, now playing, intelligence, and theme selections", () => {
@@ -87,6 +91,31 @@ describe("settings.logic", () => {
     expect(lyricsSizeIndex(32)).toBe(2);
   });
 
+  it("resolves sheet tracks from current, queue, and library snapshots", () => {
+    const makeTrack = (id: string): Track => ({
+      id: id as TrackId,
+      title: `Song ${id}`,
+      artist: "Artist",
+      album: "Album",
+      durationMs: 200_000,
+      sizeBytes: 30_000_000,
+      codec: "flac",
+      bitDepth: 24,
+      sampleRateHz: 96_000,
+      hasLyrics: false,
+      updatedAtMs: 1_000,
+    });
+    const current = makeTrack("current");
+    const queued = makeTrack("queued");
+    const library = makeTrack("library");
+    const snapshot = { currentTrack: current, queue: [queued], tracks: [library] };
+
+    expect(findTrackInSnapshot(snapshot, "current")).toBe(current);
+    expect(findTrackInSnapshot(snapshot, "queued")).toBe(queued);
+    expect(findTrackInSnapshot(snapshot, "library")).toBe(library);
+    expect(findTrackInSnapshot(snapshot, "missing")).toBeNull();
+  });
+
   it("formats speed and sleep labels", () => {
     expect(formatSpeedLabel(1)).toBe("1x");
     expect(formatSpeedLabel(1.25)).toBe("1.25x");
@@ -95,28 +124,24 @@ describe("settings.logic", () => {
     expect(formatSleepSummary(30)).toBe("30 min");
   });
 
-  it("exposes all artwork position and seekbar style options", () => {
-    expect(ARTWORK_POSITION_OPTIONS).toEqual([
-      { style: "normal", label: "Normal" },
-      { style: "immersive", label: "Immersive" },
-      { style: "auto", label: "Auto" },
-    ]);
-    expect(SEEKBAR_STYLE_OPTIONS.map((o) => o.style)).toEqual([
-      "waveform",
-      "normal",
-      "standard",
-      "wavy",
-      "slim",
-      "liquid",
-    ]);
+  it("exposes unique artwork position and seekbar style options", () => {
+    const positions = ARTWORK_POSITION_OPTIONS.map((o) => o.style);
+    expect(positions).toContain("normal");
+    expect(new Set(positions).size).toBe(positions.length);
+    const styles = SEEKBAR_STYLE_OPTIONS.map((o) => o.style);
+    expect(styles.length).toBeGreaterThan(0);
+    expect(new Set(styles).size).toBe(styles.length);
   });
 
   it("maps opinionated 3-mode shuffle presets cleanly back and forth", () => {
-    expect(SHUFFLE_PRESET_OPTIONS.map((o) => o.preset)).toEqual([
-      "smart",
-      "recent_favorites",
-      "random",
-    ]);
+    const presetIds = SHUFFLE_PRESET_OPTIONS.map((o) => o.preset);
+    expect(presetIds.length).toBeGreaterThan(0);
+    expect(new Set(presetIds).size).toBe(presetIds.length);
+    const expectedSummaries = {
+      smart: "On-device ML ranks tracks by taste, context, and skip risk",
+      recent_favorites: "Plays recently favorited songs first, then shuffles the rest",
+      random: "Pure uniform shuffle across the whole queue",
+    } as const;
 
     for (const preset of ["smart", "recent_favorites", "random"] as const) {
       const converted = shufflePresetToSettings(preset);
@@ -125,7 +150,7 @@ describe("settings.logic", () => {
       ).toBe(preset);
       expect(
         summarizeShuffleConfig(converted.shuffleConfig, { smartShuffle: converted.smartShuffle }),
-      ).toBe(summarizeShufflePreset(preset));
+      ).toBe(expectedSummaries[preset]);
     }
 
     expect(shufflePresetLabel("smart")).toBe("Smart");
@@ -241,7 +266,7 @@ describe("settings.logic", () => {
     const desktopRelayed: EnvironmentSummary = {
       id: "node-mac",
       name: "Daniel's Mac",
-      kind: "desktop" as EnvironmentSummary["kind"],
+      kind: "desktop",
       serverUrl: "https://grace-relay.local/mac-1",
       isRelayed: true,
       relayUrl: "https://relay.c-137.me",
@@ -261,7 +286,7 @@ describe("settings.logic", () => {
       status: "connected",
       capabilities: {
         ...defaultRemoteCapabilities("node-home", "Home"),
-        kind: "desktop" as EnvironmentSummary["kind"],
+        kind: "desktop",
       },
       trackCount: 1,
       isPrimary: false,

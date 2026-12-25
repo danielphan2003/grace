@@ -31,7 +31,7 @@ internal class GraceGlassSurface(
 
   override fun onViewDetachedFromWindow(v: View) {
     v.viewTreeObserver.removeOnPreDrawListener(this)
-    if (Build.VERSION.SDK_INT >= 33) renderer?.release()
+    renderer?.release()
     renderer = null
     ready = false
   }
@@ -39,7 +39,7 @@ internal class GraceGlassSurface(
   // Property animations and ancestor scroll offsets can move a lens without
   // invalidating its display list. Check alignment only on frames already requested.
   override fun onPreDraw(): Boolean {
-    if (Build.VERSION.SDK_INT < 33 || !host.isShown || host.width <= 0 || host.height <= 0) return true
+    if (!host.isShown || host.width <= 0 || host.height <= 0) return true
     val wasReady = ready
     try {
       val gpu = renderer ?: GlassRenderer(host).also { renderer = it }

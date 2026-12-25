@@ -21,8 +21,6 @@ export declare class GraceUIKit extends HybridObject {
   setAppearanceMode(mode: string): void;
   isSystemDark(): boolean;
   setOnAppearanceChange(listener?: (dark: boolean) => void): void;
-  isSystemColorsAvailable(): boolean;
-  getSystemColorPalettesJson(): string;
   areAnimatorsEnabled(): boolean;
   dismissKeyboard(): void;
   copyText(text: string): void;

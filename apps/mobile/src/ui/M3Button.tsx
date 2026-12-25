@@ -70,16 +70,7 @@ const NativeM3Button = registerView("M3ButtonView", () => new M3ButtonView(), {
   },
 });
 
-const DEFAULT_HEIGHT_BY_VARIANT: Record<M3ButtonVariant, number> = {
-  filled: 48,
-  tonal: 48,
-  outlined: 48,
-  text: 48,
-  icon: 48,
-  iconFilled: 48,
-  iconTonal: 48,
-  iconOutlined: 48,
-};
+const DEFAULT_BUTTON_HEIGHT = 48;
 
 /**
  * Stock Material 3 Expressive MaterialButton (filled, tonal, outlined, text, and icon variants).
@@ -104,7 +95,6 @@ export function M3Button(props: {
     variant === "iconFilled" ||
     variant === "iconTonal" ||
     variant === "iconOutlined";
-  const defaultHeight = DEFAULT_HEIGHT_BY_VARIANT[variant];
   return (
     <NativeM3Button
       variant={variant}
@@ -118,9 +108,9 @@ export function M3Button(props: {
       onPress={props.onPress}
       onLongPress={props.onLongPress}
       layout={{
-        minHeight: defaultHeight,
+        minHeight: DEFAULT_BUTTON_HEIGHT,
         flexShrink: 0,
-        ...(isIconOnly ? { width: defaultHeight, height: defaultHeight } : {}),
+        ...(isIconOnly ? { width: DEFAULT_BUTTON_HEIGHT, height: DEFAULT_BUTTON_HEIGHT } : {}),
         ...props.layout,
       }}
     />

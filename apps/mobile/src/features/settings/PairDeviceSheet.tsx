@@ -10,9 +10,7 @@ import { useQrCodeLoader } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
-
-declare function setInterval(callback: () => void, ms: number): unknown;
-declare function clearInterval(handle: unknown): void;
+import { createSnapshotStore } from "./snapshotStore.ts";
 
 interface IssuedPairCode {
   readonly code: string;
@@ -26,21 +24,8 @@ interface PairSheetSnapshot {
   readonly failure: string | null;
 }
 
-let pairSheetSnapshot: PairSheetSnapshot = {
-  issued: null,
-  nowMs: Date.now(),
-  failure: null,
-};
 let pairRequestSeq = 0;
-let countdownHandle: unknown = null;
-const pairSheetListeners = new Set<() => void>();
-
-function emitPairSheet(next: PairSheetSnapshot): void {
-  pairSheetSnapshot = next;
-  for (const listener of pairSheetListeners) {
-    listener();
-  }
-}
+let countdownHandle: ReturnType<typeof setInterval> | null = null;
 
 function stopCountdown(): void {
   if (countdownHandle !== null) {
@@ -49,22 +34,38 @@ function stopCountdown(): void {
   }
 }
 
+const pairSheetStore = createSnapshotStore<PairSheetSnapshot>(
+  {
+    issued: null,
+    nowMs: Date.now(),
+    failure: null,
+  },
+  {
+    onFirstListener: () => syncCountdown(),
+    onLastListener: () => {
+      pairRequestSeq += 1;
+      stopCountdown();
+    },
+  },
+);
+
 function syncCountdown(): void {
   stopCountdown();
-  const active = pairSheetSnapshot.issued;
-  if (!active || pairSheetListeners.size === 0) return;
+  const active = pairSheetStore.getSnapshot().issued;
+  if (!active || !pairSheetStore.hasListeners()) return;
   countdownHandle = setInterval(() => {
     const t = Date.now();
-    const current = pairSheetSnapshot.issued;
+    const snapshot = pairSheetStore.getSnapshot();
+    const current = snapshot.issued;
     if (!current) {
       stopCountdown();
       return;
     }
     if (t >= current.expiresAtMs) {
       stopCountdown();
-      emitPairSheet({ issued: null, nowMs: t, failure: "Code expired." });
+      pairSheetStore.emit({ issued: null, nowMs: t, failure: "Code expired." });
     } else {
-      emitPairSheet({ ...pairSheetSnapshot, nowMs: t });
+      pairSheetStore.emit({ ...snapshot, nowMs: t });
     }
   }, 1000);
 }
@@ -72,27 +73,27 @@ function syncCountdown(): void {
 function resolvePairingApi(envId?: string): GraceApiClient | null {
   const store = getGraceStore();
   const snap = store.getSnapshot();
-  if (envId) {
-    if (envId === snap.primaryEnvironmentId) return store.api;
-    const sampleTrack = snap.tracks.find((t) => snap.trackEnvironments.get(t.id) === envId);
-    if (sampleTrack) {
-      const trackApi = store.getApiForTrack(sampleTrack.id);
-      if (trackApi) return trackApi;
-    }
+  if (!envId) {
+    return store.getApiForCapability("streaming") ?? (snap.connected ? store.api : null);
   }
-  return store.getApiForCapability("streaming") ?? (snap.connected ? store.api : null);
+  if (envId === snap.primaryEnvironmentId) return store.api;
+  const sampleTrack = snap.tracks.find((t) => snap.trackEnvironments.get(t.id) === envId);
+  if (!sampleTrack) return null;
+  return store.getApiForTrack(sampleTrack.id);
 }
 
 export function requestPairingCode(envId?: string): void {
   const api = resolvePairingApi(envId);
   const seq = ++pairRequestSeq;
   stopCountdown();
-  emitPairSheet({ issued: null, nowMs: Date.now(), failure: null });
+  pairSheetStore.emit({ issued: null, nowMs: Date.now(), failure: null });
   if (!api) {
-    emitPairSheet({
+    pairSheetStore.emit({
       issued: null,
       nowMs: Date.now(),
-      failure: "Connect a server first to create a pairing code.",
+      failure: envId
+        ? "Connect and sync this server before creating a pairing code."
+        : "Connect a server first to create a pairing code.",
     });
     return;
   }
@@ -100,7 +101,7 @@ export function requestPairingCode(envId?: string): void {
     .createPairingCode()
     .then((res) => {
       if (seq !== pairRequestSeq) return;
-      emitPairSheet({
+      pairSheetStore.emit({
         issued: {
           code: res.code,
           pairUri: res.pairUri,
@@ -113,7 +114,7 @@ export function requestPairingCode(envId?: string): void {
     })
     .catch(() => {
       if (seq !== pairRequestSeq) return;
-      emitPairSheet({
+      pairSheetStore.emit({
         issued: null,
         nowMs: Date.now(),
         failure: "Could not create a pairing code. Check your connection.",
@@ -121,27 +122,12 @@ export function requestPairingCode(envId?: string): void {
     });
 }
 
-function subscribePairSheet(listener: () => void): () => void {
-  pairSheetListeners.add(listener);
-  if (pairSheetListeners.size === 1) {
-    syncCountdown();
-  }
-  return () => {
-    pairSheetListeners.delete(listener);
-    if (pairSheetListeners.size === 0) {
-      pairRequestSeq += 1;
-      stopCountdown();
-    }
-  };
-}
-
-function getPairSheetSnapshot(): PairSheetSnapshot {
-  return pairSheetSnapshot;
-}
-
 export function PairDeviceSheet(props: { readonly envId?: string }) {
   const theme = useTheme();
-  const { issued, nowMs, failure } = useSyncExternalStore(subscribePairSheet, getPairSheetSnapshot);
+  const { issued, nowMs, failure } = useSyncExternalStore(
+    pairSheetStore.subscribe,
+    pairSheetStore.getSnapshot,
+  );
 
   const qrLoader = useQrCodeLoader(issued?.pairUri ?? null);
 

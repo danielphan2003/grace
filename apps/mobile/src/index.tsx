@@ -25,7 +25,7 @@ function FailureScreen(props: { readonly error: unknown }) {
 }
 
 class ErrorBoundary extends Component<{ readonly children: ReactNode }, { error: unknown }> {
-  override state = { error: undefined as unknown };
+  override state: { error: unknown } = { error: undefined };
   static getDerivedStateFromError(error: unknown) {
     return { error };
   }

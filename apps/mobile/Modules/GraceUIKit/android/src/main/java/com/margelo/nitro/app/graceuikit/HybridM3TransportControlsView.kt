@@ -284,7 +284,6 @@ private class ExpressiveTransportGroup(context: Context) : ViewGroup(context) {
     if (!nextEnabled) nextPressed = false
 
     updateSpringTargets()
-    applyVisuals()
   }
 
   private fun restingPillRadiusDp(): Float {
@@ -349,18 +348,7 @@ private class ExpressiveTransportGroup(context: Context) : ViewGroup(context) {
     val sideIconDp = if (compact) 26f else 30f
     val playIconDp = if (compact) 30f else 34f
 
-    prevButton.updateVisual(
-      bgColor = if (prevEnabled) secondaryContainer else sideDisabledBg,
-      rippleColor = sideRipple,
-      cornerPx = dp(prevCornerSpring.value),
-      glyphPrimary = GLYPH_PREV,
-      glyphSecondary = null,
-      morph = 0f,
-      iconColor = prevFg,
-      iconSizePx = dp(sideIconDp),
-      buffering = false,
-      bufferAngleDeg = 0f,
-    )
+    updateSideButton(prevButton, prevEnabled, prevCornerSpring, GLYPH_PREV, prevFg, sideDisabledBg, sideRipple, sideIconDp)
     playButton.updateVisual(
       bgColor = primaryColor,
       rippleColor = playRipple,
@@ -373,18 +361,7 @@ private class ExpressiveTransportGroup(context: Context) : ViewGroup(context) {
       buffering = isBuffering,
       bufferAngleDeg = bufferAngleDeg,
     )
-    nextButton.updateVisual(
-      bgColor = if (nextEnabled) secondaryContainer else sideDisabledBg,
-      rippleColor = sideRipple,
-      cornerPx = dp(nextCornerSpring.value),
-      glyphPrimary = GLYPH_NEXT,
-      glyphSecondary = null,
-      morph = 0f,
-      iconColor = nextFg,
-      iconSizePx = dp(sideIconDp),
-      buffering = false,
-      bufferAngleDeg = 0f,
-    )
+    updateSideButton(nextButton, nextEnabled, nextCornerSpring, GLYPH_NEXT, nextFg, sideDisabledBg, sideRipple, sideIconDp)
 
     prevButton.scaleX = prevScaleSpring.value
     prevButton.scaleY = prevScaleSpring.value
@@ -393,6 +370,30 @@ private class ExpressiveTransportGroup(context: Context) : ViewGroup(context) {
     nextButton.scaleX = nextScaleSpring.value
     nextButton.scaleY = nextScaleSpring.value
     invalidate()
+  }
+
+  private fun updateSideButton(
+    button: ExpressiveControlButton,
+    enabled: Boolean,
+    cornerSpring: SpringScalar,
+    glyph: String,
+    foreground: Int,
+    sideDisabledBg: Int,
+    sideRipple: Int,
+    sideIconDp: Float,
+  ) {
+    button.updateVisual(
+      bgColor = if (enabled) secondaryContainer else sideDisabledBg,
+      rippleColor = sideRipple,
+      cornerPx = dp(cornerSpring.value),
+      glyphPrimary = glyph,
+      glyphSecondary = null,
+      morph = 0f,
+      iconColor = foreground,
+      iconSizePx = dp(sideIconDp),
+      buffering = false,
+      bufferAngleDeg = 0f,
+    )
   }
 
   private fun configureGlass(geometry: GlassGeometry) {
@@ -466,7 +467,7 @@ private class ExpressiveTransportGroup(context: Context) : ViewGroup(context) {
 
   private fun needsFrame(): Boolean {
     if (!isEffectivelyVisible) return false
-    val animEnabled = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
+    val animEnabled = ValueAnimator.areAnimatorsEnabled()
     if (!animEnabled) return false
     if (isBuffering) return true
     return !prevWeightSpring.isSettled ||
@@ -700,7 +701,7 @@ private class ExpressiveControlButton(
       return
     }
 
-    // AnimatedIcon crossfade + scale matching mpvRx (enter 0.78->1, exit 1->0.92)
+    // AnimatedIcon crossfade + scale matching mpvRx (enter 0.78->1, exit 1->0.78)
     val outAlpha = (1f - morph).coerceIn(0f, 1f)
     val inAlpha = morph.coerceIn(0f, 1f)
     if (outAlpha > 0.02f) {

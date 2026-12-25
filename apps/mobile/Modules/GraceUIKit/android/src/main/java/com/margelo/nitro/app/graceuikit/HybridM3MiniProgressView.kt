@@ -31,7 +31,7 @@ private constructor(
 
   override var positionMs: Double = 0.0
     set(value) {
-      val clean = if (value.isFinite() && value >= 0.0) value else 0.0
+      val clean = nonNegativeFinite(value)
       if (field == clean) return
       field = clean
       canvasView.updateAnchorPosition(clean)
@@ -39,7 +39,7 @@ private constructor(
 
   override var durationMs: Double = 0.0
     set(value) {
-      val clean = if (value.isFinite() && value >= 0.0) value else 0.0
+      val clean = nonNegativeFinite(value)
       if (field == clean) return
       field = clean
       canvasView.durationMs = clean
@@ -72,14 +72,14 @@ private constructor(
     set(value) {
       if (field == value) return
       field = value
-      canvasView.setFillColor(parseCssHexColor(value))
+      canvasView.setFillColor(parseCssColor(value, Color.TRANSPARENT))
     }
 
   override var barColor: String = ""
     set(value) {
       if (field == value) return
       field = value
-      canvasView.setBarColor(parseCssHexColor(value))
+      canvasView.setBarColor(parseCssColor(value, Color.TRANSPARENT))
     }
 
   init {
@@ -95,24 +95,6 @@ private constructor(
     override fun constructor(): HybridM3MiniProgressView {
       val view = MiniProgressCanvasView(GraceUIKitHelpers.themedContext())
       return HybridM3MiniProgressView(ViewState(view), view)
-    }
-
-    private fun parseCssHexColor(raw: String): Int {
-      val trimmed = raw.trim()
-      if (trimmed.isEmpty()) return Color.TRANSPARENT
-      val hex = if (trimmed.startsWith("#")) trimmed.substring(1) else trimmed
-      return runCatching {
-        when (hex.length) {
-          6 -> Color.parseColor("#$hex")
-          8 -> {
-            // CSS #RRGGBBAA -> Android #AARRGGBB
-            val rrggbb = hex.substring(0, 6)
-            val aa = hex.substring(6, 8)
-            Color.parseColor("#$aa$rrggbb")
-          }
-          else -> Color.parseColor(trimmed)
-        }
-      }.getOrDefault(Color.TRANSPARENT)
     }
   }
 }
@@ -159,8 +141,7 @@ private class MiniProgressCanvasView(context: Context) : View(context) {
     return (anchorPositionMs + elapsed).coerceIn(0.0, durationMs)
   }
 
-  private fun animatorsEnabled(): Boolean =
-    runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
+  private fun animatorsEnabled(): Boolean = ValueAnimator.areAnimatorsEnabled()
 
   private fun shouldAnimate(): Boolean =
     playing &&

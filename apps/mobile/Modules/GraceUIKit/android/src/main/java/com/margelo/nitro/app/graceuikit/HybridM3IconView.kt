@@ -66,7 +66,7 @@ private constructor(
     imageView.setImageDrawable(drawable)
     val sizePx = GraceUIKitHelpers.dp(ctx, sizeDp)
     val lp = imageView.layoutParams
-    if (lp != null && (lp.width != sizePx || lp.height != sizePx)) {
+    if (lp.width != sizePx || lp.height != sizePx) {
       lp.width = sizePx
       lp.height = sizePx
       imageView.layoutParams = lp

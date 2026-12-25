@@ -1,42 +1,31 @@
 import {
   ARTWORK_POSITION_OPTIONS,
-  LYRICS_ALIGNMENT_OPTIONS,
   LYRICS_SIZE_OPTIONS,
   resolveShufflePreset,
   SEEKBAR_STYLE_OPTIONS,
-  SHUFFLE_PRESET_OPTIONS,
   shufflePresetLabel,
-  shufflePresetToSettings,
-  SLEEP_OPTIONS,
-  SPEED_STEPS,
-  summarizeShuffleConfig,
-  summarizeShufflePreset,
   type ArtworkStylePref,
   type EnvironmentConnectionStatus,
   type EnvironmentSummary,
+  type GraceClientSnapshot,
   type LyricsDisplayPrefs,
   type SeekbarStylePref,
-  type ShufflePreset,
 } from "@grace/client-runtime";
-import type { PlaybackMlSettings } from "@grace/contracts";
+import type { PlaybackMlSettings, Track } from "@grace/contracts";
 import type { ShuffleConfig } from "@grace/domain";
 import type { GraceAppearancePref } from "../../ui/theme.ts";
 
-export {
-  ARTWORK_POSITION_OPTIONS,
-  LYRICS_ALIGNMENT_OPTIONS,
-  LYRICS_SIZE_OPTIONS,
-  resolveShufflePreset,
-  SEEKBAR_STYLE_OPTIONS,
-  SHUFFLE_PRESET_OPTIONS,
-  shufflePresetLabel,
-  shufflePresetToSettings,
-  SLEEP_OPTIONS,
-  SPEED_STEPS,
-  summarizeShuffleConfig,
-  summarizeShufflePreset,
-  type ShufflePreset,
-};
+export function findTrackInSnapshot(
+  state: Pick<GraceClientSnapshot, "currentTrack" | "queue" | "tracks">,
+  trackId: string,
+): Track | null {
+  return (
+    (state.currentTrack?.id === trackId ? state.currentTrack : null) ??
+    state.queue.find((track) => track.id === trackId) ??
+    state.tracks.find((track) => track.id === trackId) ??
+    null
+  );
+}
 
 export const STREAM_QUALITY_OPTIONS = [
   { lossless: false, label: "Auto" },
@@ -63,10 +52,17 @@ export function lyricsSizeIndex(fontSizePx: number): number {
   );
 }
 
+function lyricsSizeLabel(fontSizePx: number): string {
+  return LYRICS_SIZE_OPTIONS[lyricsSizeIndex(fontSizePx)]!.label;
+}
+
+function formatLyricsSummary(prefs: LyricsDisplayPrefs, nonSyllableSync: string): string {
+  const sync = prefs.syllableSync ? "Syllables" : nonSyllableSync;
+  return `${sync} · ${lyricsSizeLabel(prefs.fontSizePx)}`;
+}
+
 export function summarizeLyricsPrefs(prefs: LyricsDisplayPrefs): string {
-  const sync = prefs.syllableSync ? "Syllables" : "Line by line";
-  const size = LYRICS_SIZE_OPTIONS[lyricsSizeIndex(prefs.fontSizePx)]!.label;
-  return `${sync} · ${size} · ${prefs.centerText ? "Center" : "Left"}`;
+  return `${formatLyricsSummary(prefs, "Line by line")} · ${prefs.centerText ? "Center" : "Left"}`;
 }
 
 export function summarizeAppearance(appearance: GraceAppearancePref): string {
@@ -223,9 +219,7 @@ export function summarizeIntelligenceBrief(
 }
 
 export function summarizeLyricsBrief(prefs: LyricsDisplayPrefs): string {
-  const sync = prefs.syllableSync ? "Syllables" : "Line";
-  const size = LYRICS_SIZE_OPTIONS[lyricsSizeIndex(prefs.fontSizePx)]!.label;
-  return `${sync} · ${size}`;
+  return formatLyricsSummary(prefs, "Line");
 }
 
 export interface InternalAudioCaptureStatus {

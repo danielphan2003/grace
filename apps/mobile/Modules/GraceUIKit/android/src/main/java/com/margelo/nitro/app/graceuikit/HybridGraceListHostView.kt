@@ -82,7 +82,6 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
   private var userScrollWindowUntilMs = 0L
   private val fadeOutRunnable = Runnable { startScrollbarFadeOut() }
 
-  // Native Material 3 Expressive pull-to-refresh state
   private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
   private val pillSizePx = GraceUIKitHelpers.dp(context, 44f)
   private val triggerPullPx = GraceUIKitHelpers.dp(context, 64f).toFloat()
@@ -221,7 +220,8 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
   }
 
   override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-    if (!refreshEnabled || refreshing || scrollable == null) {
+    val view = scrollable
+    if (!refreshEnabled || refreshing || view == null) {
       return super.onInterceptTouchEvent(ev)
     }
     when (ev.actionMasked) {
@@ -238,7 +238,6 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
         if (idx < 0) return false
         val dx = ev.getX(idx) - downX
         val dy = ev.getY(idx) - downY
-        val view = scrollable ?: return false
         if (!view.canScrollVertically(-1) && dy > touchSlop && dy > abs(dx) * 1.35f) {
           pullAnimator?.cancel()
           pullAnimator = null
@@ -558,13 +557,18 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
     else -> 0
   }
 
+  // Match T3 Code Mobile: only show a scroll indicator when content genuinely overflows
+  // meaningfully beyond the viewport, never on short or nearly-fitting surfaces.
+  private fun overflowScrollMetrics(view: View): Triple<Int, Int, Int>? {
+    val metrics = verticalScrollMetrics(view) ?: return null
+    val (range, extent, _) = metrics
+    return if (extent > 0 && range > (extent * 1.25f).roundToInt()) metrics else null
+  }
+
   private fun awakenOverlayScrollbar() {
     if (!showScrollBar) return
     val view = scrollable ?: return
-    val (range, extent, _) = verticalScrollMetrics(view) ?: return
-    // Match T3 Code Mobile: only show a scroll indicator when content genuinely overflows
-    // meaningfully beyond the viewport, never on short or nearly-fitting surfaces.
-    if (extent <= 0 || range <= (extent * 1.25f).roundToInt()) return
+    overflowScrollMetrics(view) ?: return
     removeCallbacks(fadeOutRunnable)
     fadeAnimator?.cancel()
     fadeAnimator = null
@@ -606,8 +610,7 @@ private class GraceListHost(context: Context) : FrameLayout(context), ThemeRefre
     super.dispatchDraw(canvas)
     if (!showScrollBar || scrollbarAlpha <= 0.005f || width <= 0 || height <= 0) return
     val view = scrollable ?: return
-    val (range, extent, offset) = verticalScrollMetrics(view) ?: return
-    if (extent <= 0 || range <= (extent * 1.25f).roundToInt()) return
+    val (range, extent, offset) = overflowScrollMetrics(view) ?: return
 
     val thumbWidth = GraceUIKitHelpers.dp(context, 3f).toFloat()
     val insetRight = GraceUIKitHelpers.dp(context, 3f).toFloat()
@@ -683,8 +686,20 @@ private class RowReorder(
     if (event.actionMasked == MotionEvent.ACTION_DOWN) {
       finish(false)
       val edgePx = GraceUIKitHelpers.dp(rv.context, 28f).toFloat()
-      val screenWidth = (rv.rootView?.width?.takeIf { it > 0 } ?: rv.resources.displayMetrics.widthPixels).toFloat()
-      if (event.rawX <= edgePx || event.rawX >= screenWidth - edgePx) return false
+      val root = rv.rootView
+      val location = IntArray(2)
+      val windowLeft: Float
+      val windowWidth: Float
+      if (root != null && root.width > 0) {
+        root.getLocationOnScreen(location)
+        windowLeft = location[0].toFloat()
+        windowWidth = root.width.toFloat()
+      } else {
+        windowLeft = 0f
+        windowWidth = rv.resources.displayMetrics.widthPixels.toFloat()
+      }
+      val localX = event.rawX - windowLeft
+      if (localX <= edgePx || localX >= windowWidth - edgePx) return false
       val row = rv.findChildViewUnder(event.x, event.y) ?: return false
       val index = rv.getChildAdapterPosition(row)
       if (index < minIndex) return false

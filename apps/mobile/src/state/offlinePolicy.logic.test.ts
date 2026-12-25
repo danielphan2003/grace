@@ -43,8 +43,8 @@ describe("mobile offlinePolicy.logic", () => {
 
     expect(beforeDesired).toEqual([keepTrack.id]);
     expect(afterDesired).toEqual([keepTrack.id, afterTrack.id]);
-    expect(computeOfflinePolicySignature("favorites", afterDesired)).not.toBe(
-      computeOfflinePolicySignature("favorites", beforeDesired),
+    expect(computeOfflinePolicySignature("favorites", [keepTrack.id, beforeTrack.id])).not.toBe(
+      computeOfflinePolicySignature("favorites", [keepTrack.id, afterTrack.id]),
     );
   });
 
@@ -74,17 +74,19 @@ describe("mobile offlinePolicy.logic", () => {
     const desired = computeDesiredOfflineTrackIds("recent", tracks, new Set(), recentIds);
     expect(desired).toHaveLength(25);
 
+    const pinned = tracks[10]!;
+    const pinning = tracks[24]!;
     const plan = planOfflinePolicyReconcile({
       desiredIds: desired,
-      pinnedTrackIds: new Set([tracks[0]!.id]),
-      pinningTrackIds: new Set([tracks[1]!.id]),
-      managedPins: new Set([tracks[0]!.id]),
+      pinnedTrackIds: new Set([pinned.id]),
+      pinningTrackIds: new Set([pinning.id]),
+      managedPins: new Set([pinned.id]),
     });
 
     expect(plan.completedCount).toBe(1);
-    expect(plan.pendingPinIds).toHaveLength(23);
-    expect(plan.pendingPinIds).not.toContain(tracks[0]!.id);
-    expect(plan.pendingPinIds).not.toContain(tracks[1]!.id);
+    expect(plan.pendingPinIds).toEqual(
+      desired.filter((id) => id !== pinned.id && id !== pinning.id),
+    );
   });
 
   it("downloads in parallel up to concurrency so a slow or failing track never blocks others", async () => {
@@ -124,7 +126,8 @@ describe("mobile offlinePolicy.logic", () => {
 
     // All 4 remaining tracks must finish while slow_fail is still stalled in worker 1.
     await fastDone;
-    expect(completed).toEqual(["fast_1", "fast_2", "fast_3", "fast_4"]);
+    expect(completed).toHaveLength(4);
+    expect(new Set(completed)).toEqual(new Set(["fast_1", "fast_2", "fast_3", "fast_4"]));
     expect(maxActive).toBe(3);
 
     releaseSlow();

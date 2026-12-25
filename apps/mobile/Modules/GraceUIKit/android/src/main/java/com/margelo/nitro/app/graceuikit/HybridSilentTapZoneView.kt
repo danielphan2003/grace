@@ -1,7 +1,6 @@
 package com.margelo.nitro.app.graceuikit
 
 import android.content.Context
-import android.os.Build
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -62,8 +61,7 @@ private class SilentTapZone(context: Context) : View(context) {
     isLongClickable = false
     isFocusable = false
     isFocusableInTouchMode = false
-    isHovered = false
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) defaultFocusHighlightEnabled = false
+    defaultFocusHighlightEnabled = false
     setOnHoverListener { _, _ -> false }
     importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
   }

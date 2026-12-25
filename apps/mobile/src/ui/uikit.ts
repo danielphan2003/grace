@@ -10,79 +10,55 @@ function graceUIKit(): GraceUIKit {
   return instance;
 }
 
+function callGraceUIKit<T>(fallback: T, call: (uikit: GraceUIKit) => T): T {
+  try {
+    return call(graceUIKit());
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/native module|not available|not found|TurboModule/i.test(message)) {
+      console.error("GraceUIKit native call failed", error);
+    }
+    return fallback;
+  }
+}
+
 export type HapticKind = "selection" | "impact" | "confirm" | "reject";
 
 export function triggerHaptic(kind: HapticKind): void {
-  try {
-    graceUIKit().haptic(kind);
-  } catch {
-    // Non-fatal in headless or test environments.
-  }
+  callGraceUIKit<void>(undefined, (uikit) => uikit.haptic(kind));
 }
 
 export function areAnimatorsEnabled(): boolean {
-  try {
-    return graceUIKit().areAnimatorsEnabled();
-  } catch {
-    return true;
-  }
+  return callGraceUIKit(true, (uikit) => uikit.areAnimatorsEnabled());
 }
 
 export function applyAndroidNavigationStyle(configJson: string): void {
-  try {
-    graceUIKit().setAndroidNavigationStyle(configJson);
-  } catch {
-    // Non-fatal in headless or test environments.
-  }
+  callGraceUIKit<void>(undefined, (uikit) => uikit.setAndroidNavigationStyle(configJson));
 }
 
 export function applyAppearanceMode(mode: "system" | "light" | "dark"): void {
-  try {
-    graceUIKit().setAppearanceMode(mode);
-  } catch {
-    // Non-fatal in headless or test environments.
-  }
+  callGraceUIKit<void>(undefined, (uikit) => uikit.setAppearanceMode(mode));
 }
 
 export function isSystemDark(): boolean | null {
-  try {
-    return graceUIKit().isSystemDark();
-  } catch {
-    return null;
-  }
+  return callGraceUIKit<boolean | null>(null, (uikit) => uikit.isSystemDark());
 }
 
 export function onAppearanceChange(listener: (isDark: boolean) => void): () => void {
-  try {
-    graceUIKit().setOnAppearanceChange(listener);
-  } catch {
-    // Non-fatal in headless or test environments.
-  }
+  callGraceUIKit<void>(undefined, (uikit) => uikit.setOnAppearanceChange(listener));
   return () => {
-    try {
-      graceUIKit().setOnAppearanceChange(undefined);
-    } catch {
-      // Non-fatal in headless or test environments.
-    }
+    callGraceUIKit<void>(undefined, (uikit) => uikit.setOnAppearanceChange(undefined));
   };
 }
 
 export function dismissKeyboard(): void {
-  try {
-    graceUIKit().dismissKeyboard();
-  } catch {
-    // Non-fatal in headless or test environments.
-  }
+  callGraceUIKit<void>(undefined, (uikit) => uikit.dismissKeyboard());
 }
 
 export function copyText(text: string): void {
   const trimmed = text.trim();
   if (!trimmed) return;
-  try {
-    graceUIKit().copyText(trimmed);
-  } catch {
-    // Non-fatal in headless or test environments.
-  }
+  callGraceUIKit<void>(undefined, (uikit) => uikit.copyText(trimmed));
 }
 
 export type BackGesturePhase = "start" | "progress" | "commit" | "cancel";
@@ -99,8 +75,8 @@ export function setBackGestureHandler(
   enabled: boolean,
   onEvent?: (event: BackGestureEvent) => void,
 ): void {
-  try {
-    graceUIKit().setBackGestureHandler(
+  callGraceUIKit<void>(undefined, (uikit) =>
+    uikit.setBackGestureHandler(
       enabled,
       onEvent
         ? (phase, progress, swipeEdge, touchOffsetY) => {
@@ -115,10 +91,8 @@ export function setBackGestureHandler(
             }
           }
         : undefined,
-    );
-  } catch {
-    // Non-fatal in headless or test environments.
-  }
+    ),
+  );
 }
 
 export interface NativeMenuAction {
@@ -137,7 +111,7 @@ export function showNativeMenu(
   actions: ReadonlyArray<NativeMenuAction>,
   onSelect: (actionId: string) => void,
 ): void {
-  try {
+  callGraceUIKit<void>(undefined, (uikit) => {
     const items: GraceMenuItem[] = actions.map((action) => ({
       id: action.id,
       title: action.title,
@@ -148,10 +122,8 @@ export function showNativeMenu(
       disabled: action.disabled ?? false,
       section: action.section ?? "",
     }));
-    graceUIKit().showMenu(title, items, onSelect);
-  } catch {
-    // Non-fatal in headless or test environments.
-  }
+    uikit.showMenu(title, items, onSelect);
+  });
 }
 
 export function startNativeSpring(options: {
@@ -163,8 +135,8 @@ export function startNativeSpring(options: {
   readonly onFrame: (value: number) => void;
   readonly onComplete?: () => void;
 }): () => void {
-  try {
-    const id = graceUIKit().startSpring(
+  const id = callGraceUIKit<number | null>(null, (uikit) =>
+    uikit.startSpring(
       options.from,
       options.to,
       options.initialVelocity ?? 0,
@@ -172,20 +144,17 @@ export function startNativeSpring(options: {
       options.dampingRatio ?? 1,
       options.onFrame,
       options.onComplete,
-    );
-    let stopped = false;
-    return () => {
-      if (stopped) return;
-      stopped = true;
-      try {
-        graceUIKit().stopSpring(id);
-      } catch {
-        // Non-fatal in headless or test environments.
-      }
-    };
-  } catch {
+    ),
+  );
+  if (id === null) {
     options.onFrame(options.to);
     options.onComplete?.();
     return () => {};
   }
+  let stopped = false;
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    callGraceUIKit<void>(undefined, (uikit) => uikit.stopSpring(id));
+  };
 }

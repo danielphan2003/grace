@@ -27,7 +27,6 @@ internal object GraceArtworkRenderer {
 
   private class Edition(
     val style: Style,
-    val hue: Float,
     val ink: Int,
     val sun: Int,
     val paper: Int = 0,
@@ -39,21 +38,21 @@ internal object GraceArtworkRenderer {
 
   private val editions = listOf(
     Edition(
-      Style.HARBOR, 173f, 0xfff4da, 0xffe6bd,
+      Style.HARBOR, 0xfff4da, 0xffe6bd,
       sky = intArrayOf(0x15343d, 0x86b9b0, 0xdce2a5),
       hills = intArrayOf(0x749d89, 0x467972, 0x245461, 0x163949, 0x102736),
       sea = intArrayOf(0x95b6a0, 0x325661, 0x102135),
     ),
     Edition(
-      Style.HARBOR, 232f, 0xfff4da, 0xffe6bd,
+      Style.HARBOR, 0xfff4da, 0xffe6bd,
       sky = intArrayOf(0x283477, 0x7684ce, 0xefacb0, 0xffddae),
       hills = intArrayOf(0xb383a4, 0x8072a8, 0x53588f, 0x313e78, 0x152350),
       sea = intArrayOf(0xf5b19e, 0x7b79b2, 0x283970, 0x0c1636),
     ),
-    Edition(Style.PALM, 347f, 0xfff4ce, 0xbd4359, 0xf3d9cd),
-    Edition(Style.TIDE, 222f, 0xebfaff, 0x8dcbeb, 0x192662, waves = intArrayOf(0x526dcc, 0x4164c8)),
-    Edition(Style.PALM, 13f, 0xfff4ce, 0xffd98b, 0xf16540),
-    Edition(Style.TIDE, 6f, 0x181f35, 0xd53928, 0xefe1bd, waves = intArrayOf(0x643639, 0x241b35)),
+    Edition(Style.PALM, 0xfff4ce, 0xbd4359, 0xf3d9cd),
+    Edition(Style.TIDE, 0xebfaff, 0x8dcbeb, 0x192662, waves = intArrayOf(0x526dcc, 0x4164c8)),
+    Edition(Style.PALM, 0xfff4ce, 0xffd98b, 0xf16540),
+    Edition(Style.TIDE, 0x181f35, 0xd53928, 0xefe1bd, waves = intArrayOf(0x643639, 0x241b35)),
   )
 
   private fun coverSeed(album: String, artist: String, title: String): Int {

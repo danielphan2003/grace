@@ -18,14 +18,12 @@ import { LyricsSettingsContent } from "../settings/LyricsSettingsContent.tsx";
 export function LyricSettingsPanel(props: {
   readonly onClose: () => void;
   readonly onRefetchLyrics?: () => void;
-  readonly onDragDismissProgress?: (deltaY: number) => void;
-  readonly onDragDismissEnd?: (deltaY: number, velocityY: number, cancelled: boolean) => void;
-  readonly gestureHostRef?: RefObject<NativeViewHandle | null>;
-  readonly bottomInset?: number;
+  readonly onDragDismissProgress: (deltaY: number) => void;
+  readonly onDragDismissEnd: (deltaY: number, velocityY: number, cancelled: boolean) => void;
+  readonly gestureHostRef: RefObject<NativeViewHandle | null>;
 }) {
   const theme = useTheme();
   const callbacksRef = useRef({
-    onClose: props.onClose,
     onDragDismissProgress: props.onDragDismissProgress,
     onDragDismissEnd: props.onDragDismissEnd,
     gestureHostRef: props.gestureHostRef,
@@ -34,7 +32,6 @@ export function LyricSettingsPanel(props: {
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- keeps native pan gesture callbacks current without recreating recognizer
   useLayoutEffect(() => {
     callbacksRef.current = {
-      onClose: props.onClose,
       onDragDismissProgress: props.onDragDismissProgress,
       onDragDismissEnd: props.onDragDismissEnd,
       gestureHostRef: props.gestureHostRef,
@@ -44,12 +41,12 @@ export function LyricSettingsPanel(props: {
   const headerPanRecognizers = useMemo(() => {
     const pan = new PanGestureRecognizer();
     pan.gestureRecognizerShouldBegin = (recognizer, view) => {
-      const refView = callbacksRef.current.gestureHostRef?.current ?? view;
+      const refView = callbacksRef.current.gestureHostRef.current ?? view;
       const t = recognizer.translation(refView);
       return t.y > 0 && Math.abs(t.y) >= Math.abs(t.x) * 0.8;
     };
     pan.onPan = (recognizer, view) => {
-      const refView = callbacksRef.current.gestureHostRef?.current ?? view;
+      const refView = callbacksRef.current.gestureHostRef.current ?? view;
       const t = recognizer.translation(refView);
       const dy = Math.max(0, t.y);
 
@@ -57,7 +54,7 @@ export function LyricSettingsPanel(props: {
         recognizer.state === GestureRecognizerState.Began ||
         recognizer.state === GestureRecognizerState.Changed
       ) {
-        callbacksRef.current.onDragDismissProgress?.(dy);
+        callbacksRef.current.onDragDismissProgress(dy);
         return;
       }
 
@@ -68,12 +65,7 @@ export function LyricSettingsPanel(props: {
       ) {
         const cancelled = recognizer.state !== GestureRecognizerState.Ended;
         const v = recognizer.velocity(refView);
-        if (callbacksRef.current.onDragDismissEnd) {
-          callbacksRef.current.onDragDismissEnd(dy, v.y, cancelled);
-        } else if (!cancelled && (dy > 44 || v.y > 500)) {
-          triggerHaptic("selection");
-          callbacksRef.current.onClose();
-        }
+        callbacksRef.current.onDragDismissEnd(dy, v.y, cancelled);
       }
     };
     return [pan];
@@ -128,7 +120,7 @@ export function LyricSettingsPanel(props: {
             layout={{
               paddingHorizontal: 20,
               paddingTop: 12,
-              paddingBottom: (props.bottomInset ?? 8) + 8,
+              paddingBottom: 16,
             }}
           >
             <LyricsSettingsContent compact onRefetchLyrics={props.onRefetchLyrics} />

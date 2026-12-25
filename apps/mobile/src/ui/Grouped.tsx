@@ -15,6 +15,17 @@ const GROUPED_ROW_LAYOUT = {
   paddingBottom: 12,
 } as const;
 
+const GROUPED_ROW_ACCESSORY_OUTER_LAYOUT = {
+  flexDirection: "row",
+  alignItems: "center",
+  paddingRight: 16,
+  minHeight: 56,
+} as const;
+const GROUPED_ROW_ACCESSORY_PRESSABLE_LAYOUT = {
+  ...GROUPED_ROW_LAYOUT,
+  flex: 1,
+  paddingRight: 12,
+} as const;
 const TITLE_COLUMN_LAYOUT = { flex: 1, gap: 2 } as const;
 const FLEX_ONE_LAYOUT = { flex: 1 } as const;
 const DETAIL_LAYOUT = { maxWidth: "42%", flexShrink: 1 } as const;
@@ -167,29 +178,11 @@ export const GroupedRow = memo(function GroupedRow(props: {
   }
   if (props.accessory !== undefined) {
     return (
-      <View
-        layout={{
-          flexDirection: "row",
-          alignItems: "center",
-          paddingRight: 16,
-          minHeight: 56,
-        }}
-        style={rowStyle}
-      >
+      <View layout={GROUPED_ROW_ACCESSORY_OUTER_LAYOUT} style={rowStyle}>
         <Pressable
           onPress={props.onPress}
           disabled={disabled}
-          layout={{
-            flex: 1,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 14,
-            minHeight: 56,
-            paddingLeft: 16,
-            paddingRight: 12,
-            paddingTop: 12,
-            paddingBottom: 12,
-          }}
+          layout={GROUPED_ROW_ACCESSORY_PRESSABLE_LAYOUT}
         >
           {labelContent}
         </Pressable>

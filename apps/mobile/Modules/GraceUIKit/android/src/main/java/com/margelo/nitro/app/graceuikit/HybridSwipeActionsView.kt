@@ -13,6 +13,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.os.Build
+import android.util.Log
 import android.view.Choreographer
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -155,7 +156,9 @@ private class SwipeActionsHostView(context: Context) : NitroViewGroup(context) {
   private fun ensureActionsLoaded() {
     if (actionsLoaded && resolvedActions.isNotEmpty()) return
     val provider = actionProvider ?: return
-    val provided = runCatching { provider.callSync() }.getOrNull() ?: return
+    val provided = runCatching { provider.callSync() }
+      .onFailure { Log.w("GraceUIKit", "Swipe action provider failed", it) }
+      .getOrNull() ?: return
     resolvedActions = provided
     actionsLoaded = true
     updateAccessibilityActions()
@@ -166,6 +169,7 @@ private class SwipeActionsHostView(context: Context) : NitroViewGroup(context) {
 
   fun resetSnap() {
     gone = false
+    gapClose?.release(restore = false)
     gapClose = null
     cancelSpringAnim()
     flyAnim?.cancel()
@@ -230,7 +234,7 @@ private class SwipeActionsHostView(context: Context) : NitroViewGroup(context) {
 
     private fun place() {
       rows.removeAll { (row, _) -> row.parent !== list }
-      if (!landed && rows.any { (row, top) -> row.top != top }) {
+      if (!landed && (rows.isEmpty() || rows.any { (row, top) -> row.top != top })) {
         landed = true
         list.removeCallbacks(giveUp)
         rows.removeAll { (row, top) ->
@@ -312,7 +316,7 @@ private class SwipeActionsHostView(context: Context) : NitroViewGroup(context) {
 
   private fun animateOffsetTo(target: Float) {
     cancelSpringAnim()
-    val animatorsEnabled = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
+    val animatorsEnabled = ValueAnimator.areAnimatorsEnabled()
     if (!animatorsEnabled || abs(offsetPx - target) < 0.5f) {
       setOffset(target)
       return
@@ -348,7 +352,7 @@ private class SwipeActionsHostView(context: Context) : NitroViewGroup(context) {
   private fun flyOff(direction: Float, velocity: Float, onEnd: () -> Unit) {
     cancelSpringAnim()
     val target = direction * width
-    val animatorsEnabled = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
+    val animatorsEnabled = ValueAnimator.areAnimatorsEnabled()
     if (!animatorsEnabled) {
       setOffset(target)
       onEnd()
@@ -394,6 +398,7 @@ private class SwipeActionsHostView(context: Context) : NitroViewGroup(context) {
 
   override fun onDetachedFromWindow() {
     super.onDetachedFromWindow()
+    gapClose?.release(restore = false)
     gapClose = null
     cancelSpringAnim()
     flyAnim?.cancel()
@@ -425,10 +430,10 @@ private class SwipeActionsHostView(context: Context) : NitroViewGroup(context) {
     val radius = pillRect.height() / 2f
     pillPath.reset()
     pillPath.addRoundRect(pillRect, radius, radius, Path.Direction.CW)
-    bgPaint.color = parseSwipeCssColor(action.fill) ?: 0xFF3F3F46.toInt()
+    bgPaint.color = parseCssColorOrNull(action.fill) ?: 0xFF3F3F46.toInt()
     canvas.drawPath(pillPath, bgPaint)
 
-    val iconColor = parseSwipeCssColor(action.iconColor) ?: Color.WHITE
+    val iconColor = parseCssColorOrNull(action.iconColor) ?: Color.WHITE
     val glyphDp = if (compact) 20f else 24f
     val glyphPx = glyphDp * density * iconScale
     val cx = pillRect.centerX()
@@ -500,9 +505,10 @@ private class SwipeActionsHostView(context: Context) : NitroViewGroup(context) {
         return true
       }
       MotionEvent.ACTION_MOVE -> {
-        val dx = event.x - downX
+        var dx = event.x - downX
         if (!dragging && abs(dx) > touchSlop && abs(dx) > abs(event.y - downY) * 1.15f && canSwipe(dx)) {
           startDrag()
+          dx = event.x - downX
         }
         if (dragging) {
           val next = if (actionFor(dx) == null) dx * 0.15f else dx
@@ -523,7 +529,7 @@ private class SwipeActionsHostView(context: Context) : NitroViewGroup(context) {
         val action = actionFor(offsetPx)
         val direction = if (offsetPx < 0f) -1f else 1f
         val flung = abs(vx) > minFlingVelocity * 4 && vx * direction > 0f && abs(offsetPx) > thresholdPx * 0.35f
-        val commit = event.actionMasked == MotionEvent.ACTION_UP && action != null && (armed || flung)
+        val commit = event.actionMasked == MotionEvent.ACTION_UP && (armed || flung)
         setArmed(false)
         if (!commit || action == null) {
           animateOffsetTo(0f)
@@ -582,33 +588,5 @@ private class SwipeActionsHostView(context: Context) : NitroViewGroup(context) {
     const val GAP_CLOSE_MS = 300L
     const val GAP_GIVE_UP_MS = 4000L
     val STANDARD_EASING = PathInterpolator(0.2f, 0f, 0f, 1f)
-  }
-}
-
-private fun parseSwipeCssColor(raw: String?): Int? {
-  if (raw.isNullOrBlank()) return null
-  val text = raw.trim()
-  return try {
-    when {
-      text.length == 9 && text.startsWith("#") ->
-        Color.parseColor("#${text.substring(7, 9)}${text.substring(1, 7)}")
-      text.length == 4 && text.startsWith("#") ->
-        Color.parseColor("#${text[1]}${text[1]}${text[2]}${text[2]}${text[3]}${text[3]}")
-      text.startsWith("#") -> Color.parseColor(text)
-      text.startsWith("rgb", ignoreCase = true) -> {
-        val inner = text.substringAfter("(").substringBefore(")").split(",")
-        if (inner.size < 3) null
-        else {
-          val r = inner[0].trim().toDouble().toInt().coerceIn(0, 255)
-          val g = inner[1].trim().toDouble().toInt().coerceIn(0, 255)
-          val b = inner[2].trim().toDouble().toInt().coerceIn(0, 255)
-          val a = if (inner.size >= 4) (inner[3].trim().toDouble() * 255.0).toInt().coerceIn(0, 255) else 255
-          Color.argb(a, r, g, b)
-        }
-      }
-      else -> Color.parseColor(text)
-    }
-  } catch (_: Throwable) {
-    null
   }
 }

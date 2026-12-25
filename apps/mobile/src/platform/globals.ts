@@ -5,15 +5,6 @@ import { gracePlatform } from "./native.ts";
 
 export const platformFetch: typeof globalThis.fetch = globalThis.fetch;
 
-const nitroClearTimeout = globalThis.clearTimeout;
-const nitroClearInterval = globalThis.clearInterval;
-globalThis.clearTimeout = ((id?: Parameters<typeof clearTimeout>[0]) => {
-  if (id !== undefined && id !== null) nitroClearTimeout(id);
-}) as typeof clearTimeout;
-globalThis.clearInterval = ((id?: Parameters<typeof clearInterval>[0]) => {
-  if (id !== undefined && id !== null) nitroClearInterval(id);
-}) as typeof clearInterval;
-
 function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   if (
     bytes.buffer instanceof ArrayBuffer &&

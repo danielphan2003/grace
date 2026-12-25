@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { Text, TextInput, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
@@ -9,6 +9,7 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
+import { findTrackInSnapshot } from "./settings.logic.ts";
 
 export function SaveMemorySheet(props: {
   readonly navigation: RootNavigationProp;
@@ -18,12 +19,7 @@ export function SaveMemorySheet(props: {
   const state = useGraceState();
   const theme = useTheme();
 
-  const track = useMemo(
-    () =>
-      state.tracks.find((t) => t.id === props.trackId) ??
-      (state.currentTrack?.id === props.trackId ? state.currentTrack : null),
-    [state.tracks, state.currentTrack, props.trackId],
-  );
+  const track = findTrackInSnapshot(state, props.trackId);
 
   const [place, setPlace] = useState("");
   const [note, setNote] = useState("");
@@ -48,14 +44,11 @@ export function SaveMemorySheet(props: {
     setError(null);
     dismissKeyboard();
     try {
-      const ok = await store.saveMemory(track, place.trim(), note.trim());
-      if (ok) {
-        triggerHaptic("confirm");
-        props.navigation.goBack();
-      } else {
-        triggerHaptic("reject");
-        setError("Could not save memory. Check your connection and try again.");
+      if (!(await store.saveMemory(track, place.trim(), note.trim()))) {
+        throw new Error("Memory save failed.");
       }
+      triggerHaptic("confirm");
+      props.navigation.goBack();
     } catch {
       triggerHaptic("reject");
       setError("Could not save memory. Check your connection and try again.");

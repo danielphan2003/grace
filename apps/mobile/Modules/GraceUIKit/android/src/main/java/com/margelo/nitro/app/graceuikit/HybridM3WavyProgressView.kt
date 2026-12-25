@@ -67,9 +67,8 @@ private constructor(
     applyNow()
   }
 
-  private fun syncWaveState() {
+  private fun syncWaveState(animEnabled: Boolean = ValueAnimator.areAnimatorsEnabled()) {
     val current = bar ?: return
-    val animEnabled = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
     val shouldWave = animating && animEnabled && host.isEffectivelyVisible
     val targetAmplitude = if (shouldWave) defaultWaveAmplitude else 0
     if (current.waveAmplitude != targetAmplitude) {
@@ -87,8 +86,8 @@ private constructor(
       applyPaletteColors(current)
       appliedPaletteGen = currentPaletteGen
     }
-    val animEnabled = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
-    syncWaveState()
+    val animEnabled = ValueAnimator.areAnimatorsEnabled()
+    syncWaveState(animEnabled)
     if (current.isIndeterminate != indeterminate) {
       current.isIndeterminate = indeterminate
     }

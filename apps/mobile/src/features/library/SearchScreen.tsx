@@ -31,7 +31,12 @@ import { SwipeActions } from "../../ui/SwipeActions.tsx";
 import { CONTENT_GUTTER, MINI_PLAYER_HEIGHT, useSafeAreaInsets, useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
-import { type AlbumSummary, filterAndSortTracks, groupAlbums } from "./libraryList.logic.ts";
+import {
+  type AlbumSummary,
+  filterAndSortTracks,
+  groupAlbums,
+  trackRowFlags,
+} from "./libraryList.logic.ts";
 import { TrackRow } from "./TrackRow.tsx";
 
 type SearchRowTypes = {
@@ -217,6 +222,16 @@ export function SearchScreen(props: {
 
   const items = useMemo((): ReadonlyArray<ListItem<SearchRowTypes>> => {
     const rows: Array<ListItem<SearchRowTypes>> = [];
+    const trackRow = (prefix: string, track: Track, index: number): ListItem<SearchRowTypes> => ({
+      key: `${prefix}:${track.id}`,
+      type: "track",
+      data: {
+        track,
+        index,
+        ...trackRowFlags(state, track.id),
+        themeKey,
+      },
+    });
 
     if (trimmed.length === 0) {
       rows.push({
@@ -231,24 +246,8 @@ export function SearchScreen(props: {
           data: { message: "Recently played songs will appear here.", themeKey },
         });
       } else {
-        for (let idx = 0; idx < matchingTracks.length; idx++) {
-          const track = matchingTracks[idx]!;
-          const isActive = track.id === activeTrackId;
-          rows.push({
-            key: `rec:${track.id}`,
-            type: "track",
-            data: {
-              track,
-              index: idx,
-              isActive,
-              isPlaying: isActive && state.audio.isPlaying,
-              isFavorite: state.favoriteIds.has(track.id),
-              isPinned: state.pinnedTrackIds.has(track.id),
-              isPinning: state.pinningTrackIds.has(track.id),
-              isUnavailable: state.unavailableTrackIds.has(track.id),
-              themeKey,
-            },
-          });
+        for (const [idx, track] of matchingTracks.entries()) {
+          rows.push(trackRow("rec", track, idx));
         }
       }
     } else {
@@ -278,31 +277,15 @@ export function SearchScreen(props: {
           data: { message: "No library matches. Try another title, album, or artist.", themeKey },
         });
       } else {
-        for (let idx = 0; idx < matchingTracks.length; idx++) {
-          const track = matchingTracks[idx]!;
-          const isActive = track.id === activeTrackId;
-          rows.push({
-            key: `lib:${track.id}`,
-            type: "track",
-            data: {
-              track,
-              index: idx,
-              isActive,
-              isPlaying: isActive && state.audio.isPlaying,
-              isFavorite: state.favoriteIds.has(track.id),
-              isPinned: state.pinnedTrackIds.has(track.id),
-              isPinning: state.pinningTrackIds.has(track.id),
-              isUnavailable: state.unavailableTrackIds.has(track.id),
-              themeKey,
-            },
-          });
+        for (const [idx, track] of matchingTracks.entries()) {
+          rows.push(trackRow("lib", track, idx));
         }
       }
 
       if (trimmed.length >= 2 && canAcquisition) {
         const isCurrentQuery = state.onDemandQuery.trim().toLowerCase() === trimmed.toLowerCase();
-        const odLoading = state.onDemandSearching;
-        const odResults = isCurrentQuery ? state.onDemandResults : [];
+        const odLoading = state.onDemandSearching || !isCurrentQuery;
+        const odResults = isCurrentQuery && !odLoading ? state.onDemandResults : [];
         rows.push({
           key: "hdr-ondemand",
           type: "heading",
@@ -648,7 +631,6 @@ export function SearchScreen(props: {
           paddingTop: Math.max(insets.top + 6, 14),
         }}
       >
-        {/* OG Grace borderless search header: Back + single rounded pill input + inline Clear */}
         <View
           layout={{
             flexDirection: "row",

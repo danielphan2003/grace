@@ -125,15 +125,7 @@ class VolumeHoldSkipMachine {
       trailingLastUptimeMs = 0L
     }
 
-    if (phase == Phase.IDLE) {
-      startGesture(dir, uptimeMs)
-      return Decision(
-        action = ActionKind.NONE,
-        scheduleFlushInMs = INITIAL_HOLD_TIMEOUT_MS,
-      )
-    }
-
-    if (dir != direction) {
+    if (phase != Phase.IDLE && dir != direction) {
       val prevDir = direction
       val prevSteps = if (phase == Phase.IN_FAST_REPEAT) 0 else pendingSteps
       startGesture(dir, uptimeMs)
@@ -178,14 +170,7 @@ class VolumeHoldSkipMachine {
           }
           else -> {
             // Typical human multi-tap gap (141..259ms) or stale prior press: flush prior tap and restart.
-            val prevSteps = pendingSteps
-            startGesture(dir, uptimeMs)
-            Decision(
-              action = ActionKind.ADJUST_VOLUME,
-              volumeDirection = dir,
-              volumeSteps = prevSteps,
-              scheduleFlushInMs = INITIAL_HOLD_TIMEOUT_MS,
-            )
+            flushPendingAndRestart(dir, uptimeMs)
           }
         }
       }
@@ -198,14 +183,7 @@ class VolumeHoldSkipMachine {
           Decision(ActionKind.NONE, scheduleFlushInMs = REPEAT_CONFIRM_TIMEOUT_MS)
         } else {
           // Slow double-tap followed by another tap, not a hardware key repeat.
-          val prevSteps = pendingSteps
-          startGesture(dir, uptimeMs)
-          Decision(
-            action = ActionKind.ADJUST_VOLUME,
-            volumeDirection = dir,
-            volumeSteps = prevSteps,
-            scheduleFlushInMs = INITIAL_HOLD_TIMEOUT_MS,
-          )
+          flushPendingAndRestart(dir, uptimeMs)
         }
       }
       Phase.IN_FAST_REPEAT -> {
@@ -219,14 +197,7 @@ class VolumeHoldSkipMachine {
             Decision(ActionKind.NONE, scheduleFlushInMs = REPEAT_CONFIRM_TIMEOUT_MS)
           }
         } else {
-          val prevSteps = pendingSteps
-          startGesture(dir, uptimeMs)
-          Decision(
-            action = ActionKind.ADJUST_VOLUME,
-            volumeDirection = dir,
-            volumeSteps = prevSteps,
-            scheduleFlushInMs = INITIAL_HOLD_TIMEOUT_MS,
-          )
+          flushPendingAndRestart(dir, uptimeMs)
         }
       }
       Phase.FAST_STREAM -> {
@@ -241,17 +212,21 @@ class VolumeHoldSkipMachine {
             Decision(ActionKind.NONE, scheduleFlushInMs = REPEAT_CONFIRM_TIMEOUT_MS)
           }
         } else {
-          val prevSteps = pendingSteps
-          startGesture(dir, uptimeMs)
-          Decision(
-            action = ActionKind.ADJUST_VOLUME,
-            volumeDirection = dir,
-            volumeSteps = prevSteps,
-            scheduleFlushInMs = INITIAL_HOLD_TIMEOUT_MS,
-          )
+          flushPendingAndRestart(dir, uptimeMs)
         }
       }
     }
+  }
+
+  private fun flushPendingAndRestart(dir: Int, uptimeMs: Long): Decision {
+    val prevSteps = pendingSteps
+    startGesture(dir, uptimeMs)
+    return Decision(
+      action = ActionKind.ADJUST_VOLUME,
+      volumeDirection = dir,
+      volumeSteps = prevSteps,
+      scheduleFlushInMs = INITIAL_HOLD_TIMEOUT_MS,
+    )
   }
 
   private fun startGesture(dir: Int, uptimeMs: Long) {
@@ -309,8 +284,6 @@ internal class ScreenOffVolumeForwardingPlayer(
 ) : ForwardingPlayer(player) {
   private val directListeners = CopyOnWriteArraySet<Player.Listener>()
   private var remoteVolumeArmed: Boolean = false
-
-  fun isRemoteVolumeArmed(): Boolean = remoteVolumeArmed
 
   fun setRemoteVolumeArmed(armed: Boolean) {
     if (remoteVolumeArmed == armed) return
@@ -464,15 +437,6 @@ internal class ScreenOffVolumeSkipDetector(
     runOnMain {
       forwardingPlayer = player
       syncOnMain(ctx, reason = "attachPlayer")
-    }
-  }
-
-  fun detachPlayer(player: ScreenOffVolumeForwardingPlayer?) {
-    runOnMain {
-      if (player == null || forwardingPlayer === player) {
-        disarmOnMain(registeredContext, flushPending = false, reason = "detachPlayer")
-        forwardingPlayer = null
-      }
     }
   }
 

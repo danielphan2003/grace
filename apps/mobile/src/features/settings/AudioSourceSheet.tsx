@@ -15,6 +15,7 @@ import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
+import { findTrackInSnapshot } from "./settings.logic.ts";
 
 function formatMegabytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -25,10 +26,17 @@ function describeUpgradeStatus(entry: OnDemandEntry | undefined): {
   readonly subtitle: string;
   readonly active: boolean;
 } {
-  const status = entry?.upgradeStatus ?? "no_match";
-  const codec = (entry?.upgradedTrack?.codec ?? entry?.upgradeCodec)?.trim().toUpperCase();
-  const filename = entry?.upgradeFilename;
-  const error = entry?.upgradeError;
+  if (!entry) {
+    return {
+      title: "No lossless match yet",
+      subtitle: "Streaming YouTube audio; retry Soulseek anytime",
+      active: false,
+    };
+  }
+  const status = entry.upgradeStatus;
+  const codec = (entry.upgradedTrack?.codec ?? entry.upgradeCodec)?.trim().toUpperCase();
+  const filename = entry.upgradeFilename;
+  const error = entry.upgradeError;
   switch (status) {
     case "searching":
       return {
@@ -38,13 +46,13 @@ function describeUpgradeStatus(entry: OnDemandEntry | undefined): {
       };
     case "downloading": {
       const attemptLabel =
-        entry?.upgradeAttempt && entry?.upgradeTotalAttempts && entry.upgradeTotalAttempts > 1
+        entry.upgradeAttempt && entry.upgradeTotalAttempts && entry.upgradeTotalAttempts > 1
           ? `Peer ${entry.upgradeAttempt}/${entry.upgradeTotalAttempts}`
           : "";
-      const transferBytes = entry?.upgradeBytesTransferred ?? 0;
-      const totalBytes = entry?.upgradeTotalBytes;
+      const transferBytes = entry.upgradeBytesTransferred ?? 0;
+      const totalBytes = entry.upgradeTotalBytes;
       const pct =
-        entry?.upgradeProgress !== undefined && transferBytes > 0
+        entry.upgradeProgress !== undefined && transferBytes > 0
           ? `${Math.round(entry.upgradeProgress * 100)}%`
           : "";
       let progressText = "";
@@ -52,7 +60,7 @@ function describeUpgradeStatus(entry: OnDemandEntry | undefined): {
         progressText = `${formatMegabytes(transferBytes)} / ${formatMegabytes(totalBytes)} (${pct})`;
       } else if (transferBytes > 0) {
         progressText = `${formatMegabytes(transferBytes)} downloaded`;
-      } else if (entry?.upgradeTransferStatus) {
+      } else if (entry.upgradeTransferStatus) {
         const s = entry.upgradeTransferStatus.toLowerCase();
         progressText = s.includes("queue")
           ? "Waiting in peer queue"
@@ -103,16 +111,13 @@ export function AudioSourceSheet(props: {
   const store = getGraceStore();
   const state = useGraceState();
   const theme = useTheme();
+  const trackId = props.trackId as TrackId;
 
-  const track =
-    (state.currentTrack?.id === props.trackId ? state.currentTrack : null) ??
-    state.queue.find((t) => t.id === props.trackId) ??
-    state.tracks.find((t) => t.id === props.trackId) ??
-    null;
+  const track = findTrackInSnapshot(state, trackId);
 
-  const entry = state.onDemand[props.trackId];
+  const entry = state.onDemand[trackId];
   const activeVideoId =
-    entry?.youtubeVideoId ?? (props.trackId.startsWith("yt_") ? props.trackId.slice(3) : undefined);
+    entry?.youtubeVideoId ?? (trackId.startsWith("yt_") ? trackId.slice(3) : undefined);
   const [query, setQuery] = useState(() => (track ? `${track.artist} ${track.title}`.trim() : ""));
   const [searchExpanded, setSearchExpanded] = useState(false);
 
@@ -130,6 +135,15 @@ export function AudioSourceSheet(props: {
   const canRetryUpgrade = track !== null && !upgradeInfo.active && entry?.upgradeStatus !== "ready";
 
   const candidates = entry?.youtubeCandidates ?? [];
+
+  const runYoutubeSearch = () => {
+    triggerHaptic("selection");
+    void store.searchOnDemandYoutubeCandidates(trackId, query);
+  };
+  const runSoulseekRetry = () => {
+    triggerHaptic("selection");
+    if (track) void store.retryOnDemandUpgrade(track, query);
+  };
 
   return (
     <ScrollPage
@@ -226,15 +240,7 @@ export function AudioSourceSheet(props: {
               </Text>
             </View>
             {canRetryUpgrade ? (
-              <M3Button
-                variant="tonal"
-                icon="refresh"
-                label="Retry"
-                onPress={() => {
-                  triggerHaptic("selection");
-                  void store.retryOnDemandUpgrade(track, query);
-                }}
-              />
+              <M3Button variant="tonal" icon="refresh" label="Retry" onPress={runSoulseekRetry} />
             ) : null}
           </View>
         )}
@@ -251,10 +257,7 @@ export function AudioSourceSheet(props: {
                 variant="tonal"
                 icon="refresh"
                 label="Find audio sources"
-                onPress={() => {
-                  triggerHaptic("selection");
-                  void store.searchOnDemandYoutubeCandidates(props.trackId as TrackId, query);
-                }}
+                onPress={runYoutubeSearch}
               />
             ) : null}
           </View>
@@ -270,7 +273,7 @@ export function AudioSourceSheet(props: {
                 key={candidate.id}
                 onPress={() => {
                   triggerHaptic("selection");
-                  void store.selectOnDemandCandidate(props.trackId as TrackId, candidate.id);
+                  void store.selectOnDemandCandidate(trackId, candidate.id);
                 }}
                 layout={{
                   flexDirection: "row",
@@ -335,8 +338,7 @@ export function AudioSourceSheet(props: {
                   contentDescription="Search YouTube with query"
                   onPress={() => {
                     dismissKeyboard();
-                    triggerHaptic("selection");
-                    void store.searchOnDemandYoutubeCandidates(props.trackId as TrackId, query);
+                    runYoutubeSearch();
                   }}
                 />
               </View>
@@ -348,8 +350,7 @@ export function AudioSourceSheet(props: {
                   contentDescription="Search Soulseek with query"
                   onPress={() => {
                     dismissKeyboard();
-                    triggerHaptic("selection");
-                    if (track) void store.retryOnDemandUpgrade(track, query);
+                    runSoulseekRetry();
                   }}
                 />
               </View>

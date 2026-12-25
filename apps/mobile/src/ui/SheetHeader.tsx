@@ -36,7 +36,6 @@ export function SheetHeader(props: {
     };
     return [pan];
   }, []);
-
   return (
     <View
       gestureRecognizers={props.onClose ? panRecognizers : undefined}

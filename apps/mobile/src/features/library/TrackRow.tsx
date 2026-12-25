@@ -44,6 +44,9 @@ export const TrackRow = memo(function TrackRow(props: {
   } = props;
   const coverUrl = store.getCoverUrlForTrack(track, 128);
   const trackAuthHeader = store.getAuthHeaderForTrack(track);
+  const favoriteLabel = isFavorite
+    ? `Remove ${track.title} from favorites`
+    : `Favorite ${track.title}`;
 
   const getMenuActions = () => {
     const snap = store.getSnapshot();
@@ -57,7 +60,6 @@ export const TrackRow = memo(function TrackRow(props: {
       includeQueueActions: true,
       isOnDemand: Boolean(props.onOpenAudioSource && isOnDemandTrackId(origin.rawTrackId)),
       isLocal,
-      canRadio: false,
       canMemory: snap.connected,
       canRefetchMetadata: Boolean(props.onRefetchMetadata && !isLocal && snap.connected),
     });
@@ -82,9 +84,7 @@ export const TrackRow = memo(function TrackRow(props: {
       {
         id: "favorite",
         title: isFavorite ? "Unfavorite" : "Favorite",
-        accessibilityLabel: isFavorite
-          ? `Remove ${track.title} from favorites`
-          : `Favorite ${track.title}`,
+        accessibilityLabel: favoriteLabel,
         icon: isFavorite ? "favorite_border" : "favorite",
         tone: isFavorite ? "secondary" : "tertiary",
         fullSwipe: "close",
@@ -98,7 +98,7 @@ export const TrackRow = memo(function TrackRow(props: {
         fullSwipe: "close",
       },
     ],
-    [isFavorite, track.title],
+    [favoriteLabel, isFavorite, track.title],
   );
 
   const handleSwipeAction = (actionId: string) => {
@@ -203,7 +203,7 @@ export const TrackRow = memo(function TrackRow(props: {
 
           <FavoriteHeartButton
             favorite={isFavorite}
-            label={isFavorite ? `Remove ${track.title} from favorites` : `Favorite ${track.title}`}
+            label={favoriteLabel}
             onPress={() => {
               triggerHaptic("selection");
               void store.toggleFavorite(track.id);

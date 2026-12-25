@@ -17,6 +17,65 @@ export interface AlbumSummary {
   readonly seed: Track;
 }
 
+const DEFAULT_ALBUM_NAME = "Singles";
+const DEFAULT_ARTIST_NAME = "Unknown artist";
+const FOLDED_DEFAULT_ALBUM_NAME = DEFAULT_ALBUM_NAME.toLowerCase();
+const FOLDED_DEFAULT_ARTIST_NAME = DEFAULT_ARTIST_NAME.toLowerCase();
+
+export interface TrackRowFlags {
+  readonly isActive: boolean;
+  readonly isPlaying: boolean;
+  readonly isFavorite: boolean;
+  readonly isPinned: boolean;
+  readonly isPinning: boolean;
+  readonly isUnavailable: boolean;
+}
+
+type TrackRowFlagState =
+  | {
+      readonly activeTrackId: string | null;
+      readonly isPlaying: boolean;
+    }
+  | {
+      readonly currentTrack: { readonly id: string } | null;
+      readonly audio: { readonly isPlaying: boolean };
+    };
+
+export function trackRowFlags(
+  state: TrackRowFlagState & {
+    readonly favoriteIds: ReadonlySet<TrackId>;
+    readonly pinnedTrackIds: ReadonlySet<TrackId>;
+    readonly pinningTrackIds: ReadonlySet<TrackId>;
+    readonly unavailableTrackIds: ReadonlySet<TrackId>;
+  },
+  trackId: TrackId,
+): TrackRowFlags {
+  const isActive =
+    "activeTrackId" in state ? state.activeTrackId === trackId : state.currentTrack?.id === trackId;
+  const isPlaying =
+    isActive && ("activeTrackId" in state ? state.isPlaying : state.audio.isPlaying);
+  return {
+    isActive,
+    isPlaying,
+    isFavorite: state.favoriteIds.has(trackId),
+    isPinned: state.pinnedTrackIds.has(trackId),
+    isPinning: state.pinningTrackIds.has(trackId),
+    isUnavailable: state.unavailableTrackIds.has(trackId),
+  };
+}
+
+export function totalDurationMs(tracks: ReadonlyArray<Track>): number {
+  return tracks.reduce((sum, track) => sum + Math.max(0, track.durationMs), 0);
+}
+
+export function formatSongCount(count: number): string {
+  return `${count} ${count === 1 ? "song" : "songs"}`;
+}
+
+export function formatAlbumCount(count: number): string {
+  return `${count} ${count === 1 ? "album" : "albums"}`;
+}
+
 const textCollator =
   typeof Intl !== "undefined" && typeof Intl.Collator === "function"
     ? new Intl.Collator(undefined, { sensitivity: "variant" })
@@ -24,10 +83,6 @@ const textCollator =
 
 function compareText(a: string, b: string): number {
   return textCollator ? textCollator.compare(a, b) : a.localeCompare(b);
-}
-
-function normalizeQuery(raw: string): string {
-  return foldSearchText(raw);
 }
 
 function matchesTrackQuery(
@@ -82,7 +137,7 @@ export function filterAndSortTracks(params: {
   readonly searchIndex?: ReadonlyMap<TrackId, string>;
   readonly alreadySortedByTitle?: boolean;
 }): ReadonlyArray<Track> {
-  const q = normalizeQuery(params.query);
+  const q = foldSearchText(params.query);
   const envScoped =
     params.environmentFilter && params.environmentFilter !== "all" && params.trackEnvironments
       ? filterTracksByEnvironment(params.tracks, params.trackEnvironments, params.environmentFilter)
@@ -108,9 +163,7 @@ export function filterAndSortTracks(params: {
 export function getFilterableEnvironments(
   environments: ReadonlyArray<EnvironmentSummary>,
 ): ReadonlyArray<EnvironmentSummary> {
-  return environments.filter(
-    (env) => env.kind !== "local" || (env.id === LOCAL_ENVIRONMENT_ID && env.trackCount > 0),
-  );
+  return environments.filter((env) => env.kind !== "local" || env.trackCount > 0);
 }
 
 export function filterMemoriesByEnvironment(
@@ -137,26 +190,26 @@ export function groupAlbums(
   sort: LibrarySort,
   searchIndex?: ReadonlyMap<TrackId, string>,
 ): ReadonlyArray<AlbumSummary> {
-  const q = normalizeQuery(query);
+  const q = foldSearchText(query);
   const byKey = new Map<string, { album: string; artist: string; count: number; seed: Track }>();
   for (const track of tracks) {
     const rawAlbum = track.album.trim();
     const rawArtist = track.artist.trim();
-    const albumName = rawAlbum || "Singles";
-    const artistName = rawArtist || "Unknown artist";
+    const albumName = rawAlbum || DEFAULT_ALBUM_NAME;
+    const artistName = rawArtist || DEFAULT_ARTIST_NAME;
     if (q) {
       const indexed = searchIndex?.get(track.id);
       const matched =
         indexed !== undefined
           ? indexed.includes(q) ||
-            (!rawAlbum && "singles".includes(q)) ||
-            (!rawArtist && "unknown artist".includes(q))
+            (!rawAlbum && FOLDED_DEFAULT_ALBUM_NAME.includes(q)) ||
+            (!rawArtist && FOLDED_DEFAULT_ARTIST_NAME.includes(q))
           : foldSearchText(albumName).includes(q) ||
             foldSearchText(artistName).includes(q) ||
             foldSearchText(track.title).includes(q);
       if (!matched) continue;
     }
-    const key = `${albumName.toLowerCase()}\0${artistName.toLowerCase()}`;
+    const key = albumArtistKey(albumName, artistName);
     const existing = byKey.get(key);
     if (existing) {
       existing.count += 1;
@@ -195,7 +248,7 @@ export function filterMemories(
   memories: ReadonlyArray<MusicMemory>,
   query: string,
 ): ReadonlyArray<MusicMemory> {
-  const q = normalizeQuery(query);
+  const q = foldSearchText(query);
   if (!q) return memories;
   return memories.filter(
     (m) =>
@@ -206,10 +259,31 @@ export function filterMemories(
   );
 }
 
+function albumArtistKey(album: string, artist: string): string {
+  const albumKey = (album.trim() || DEFAULT_ALBUM_NAME).toLowerCase();
+  const artistKey = (artist.trim() || DEFAULT_ARTIST_NAME).toLowerCase();
+  return `${albumKey}\0${artistKey}`;
+}
+
 export function buildAlbumSharedKey(album: string, artist: string): string {
-  const albumKey = (album.trim() || "Singles").toLowerCase();
-  const artistKey = (artist.trim() || "Unknown artist").toLowerCase();
-  return `album-cover:${albumKey}\0${artistKey}`;
+  return `album-cover:${albumArtistKey(album, artist)}`;
+}
+
+export function albumDetailParams(album: AlbumSummary): {
+  readonly album: string;
+  readonly artist: string;
+  readonly seedTrackId: TrackId;
+} {
+  return { album: album.album, artist: album.artist, seedTrackId: album.seed.id };
+}
+
+export function filterAlbumTracks(
+  tracks: ReadonlyArray<Track>,
+  album: string,
+  artist: string,
+): ReadonlyArray<Track> {
+  const key = albumArtistKey(album, artist);
+  return tracks.filter((track) => albumArtistKey(track.album, track.artist) === key);
 }
 
 export function buildTrackMenuActions(options: {
@@ -220,12 +294,10 @@ export function buildTrackMenuActions(options: {
   readonly includeQueueActions?: boolean;
   readonly isOnDemand?: boolean;
   readonly isLocal?: boolean;
-  readonly canRadio?: boolean;
   readonly canMemory?: boolean;
   readonly canRefetchMetadata?: boolean;
 }): ReadonlyArray<NativeMenuAction> {
   const isLocal = options.isLocal ?? false;
-  const canRadio = options.canRadio ?? true;
   const canMemory = options.canMemory ?? true;
   const canRefetchMetadata = options.canRefetchMetadata ?? false;
   const actions: NativeMenuAction[] = [];
@@ -252,9 +324,6 @@ export function buildTrackMenuActions(options: {
   }
   if (!isLocal && canRefetchMetadata) {
     actions.push({ id: "refetch_metadata", title: "Refetch song info", icon: "refresh" });
-  }
-  if (canRadio) {
-    actions.push({ id: "radio", title: "Start sonic radio", icon: "radio" });
   }
   if (canMemory) {
     actions.push({ id: "memory", title: "Save listening memory", icon: "bookmark_add" });

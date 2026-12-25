@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   MetadataCandidate,
   MetadataCandidateSource,
@@ -19,6 +19,7 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { SheetHeader } from "../../ui/SheetHeader.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
+import { findTrackInSnapshot } from "./settings.logic.ts";
 
 function formatReleaseType(type: MetadataReleaseType): string {
   switch (type) {
@@ -92,15 +93,9 @@ export function RefetchMetadataSheet(props: {
   const store = getGraceStore();
   const state = useGraceState();
   const theme = useTheme();
+  const trackId = props.trackId as TrackId;
 
-  const track = useMemo(
-    () =>
-      (state.currentTrack?.id === props.trackId ? state.currentTrack : null) ??
-      state.queue.find((t) => t.id === props.trackId) ??
-      state.tracks.find((t) => t.id === props.trackId) ??
-      null,
-    [state.currentTrack, state.queue, state.tracks, props.trackId],
-  );
+  const track = findTrackInSnapshot(state, trackId);
 
   const [query, setQuery] = useState(() => (track ? `${track.artist} ${track.title}`.trim() : ""));
   const [response, setResponse] = useState<TrackMetadataCandidatesResponse | null>(null);
@@ -117,7 +112,7 @@ export function RefetchMetadataSheet(props: {
       try {
         const trimmed = customQuery?.trim();
         const res = await store.fetchTrackMetadataCandidates(
-          props.trackId as TrackId,
+          trackId,
           trimmed ? { query: trimmed } : undefined,
         );
         if (requestSeqRef.current !== seq) return;
@@ -131,7 +126,7 @@ export function RefetchMetadataSheet(props: {
         }
       }
     },
-    [props.trackId, store],
+    [trackId, store],
   );
 
   const hasTrack = track !== null;
@@ -155,7 +150,7 @@ export function RefetchMetadataSheet(props: {
     setError(null);
     triggerHaptic("selection");
     try {
-      await store.applyTrackMetadata(props.trackId as TrackId, {
+      await store.applyTrackMetadata(trackId, {
         title: candidate.title,
         artist: candidate.artist,
         album: candidate.album,
@@ -328,7 +323,7 @@ export function RefetchMetadataSheet(props: {
               candidates.map((candidate) => {
                 const isApplying = applyingId === candidate.id;
                 const coverUrl = store.getCandidateCoverUrlForTrack(
-                  props.trackId as TrackId,
+                  trackId,
                   candidate.artworkThumbUrl ?? candidate.artworkUrl,
                 );
                 const subtitleParts = [
@@ -344,6 +339,7 @@ export function RefetchMetadataSheet(props: {
                 return (
                   <Pressable
                     key={candidate.id}
+                    disabled={applyingId !== null}
                     onPress={() => void handleApply(candidate)}
                     layout={{
                       flexDirection: "row",

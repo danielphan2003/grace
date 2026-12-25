@@ -46,39 +46,31 @@ export function EnvironmentsScreen(props: { readonly navigation: RootNavigationP
 
   const remoteEnvironments = state.environments.filter(isRemoteEnvironment);
 
-  const handleAddLocalFolder = async () => {
+  const runLocalScan = async (
+    scan: () => Promise<unknown>,
+    shouldConfirm: boolean,
+    fallbackError: string,
+  ) => {
     if (scanningLocal) return;
     setScanningLocal(true);
     setLocalError(null);
     try {
-      const picked = await pickAndScanLocalAudioFolder();
+      const result = await scan();
       setFolders(gracePlatform().listLocalAudioFolders());
-      if (picked) {
-        triggerHaptic("confirm");
-      }
+      if (shouldConfirm || result) triggerHaptic("confirm");
     } catch (err) {
       triggerHaptic("reject");
-      setLocalError(err instanceof Error ? err.message : "Could not scan the selected folder.");
+      setLocalError(err instanceof Error ? err.message : fallbackError);
     } finally {
       setScanningLocal(false);
     }
   };
 
-  const handleRescanLocal = async () => {
-    if (scanningLocal) return;
-    setScanningLocal(true);
-    setLocalError(null);
-    try {
-      await refreshLocalAudioLibrary();
-      setFolders(gracePlatform().listLocalAudioFolders());
-      triggerHaptic("confirm");
-    } catch (err) {
-      triggerHaptic("reject");
-      setLocalError(err instanceof Error ? err.message : "Could not rescan local music folders.");
-    } finally {
-      setScanningLocal(false);
-    }
-  };
+  const handleAddLocalFolder = () =>
+    runLocalScan(pickAndScanLocalAudioFolder, false, "Could not scan the selected folder.");
+
+  const handleRescanLocal = () =>
+    runLocalScan(refreshLocalAudioLibrary, true, "Could not rescan local music folders.");
 
   const handleRemoveLocalFolder = (treeUri: string) => {
     const label = formatLocalFolderLabel(treeUri);
@@ -269,7 +261,6 @@ export function EnvironmentsScreen(props: { readonly navigation: RootNavigationP
                         variant="icon"
                         icon="more_horiz"
                         contentDescription={`Options for ${env.name}`}
-                        onPress={() => {}}
                       />
                     </ContextMenu>
                   }

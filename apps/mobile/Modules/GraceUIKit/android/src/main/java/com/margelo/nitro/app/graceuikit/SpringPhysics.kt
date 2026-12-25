@@ -5,8 +5,9 @@ import kotlin.math.abs
 import kotlin.math.sqrt
 
 /**
- * Unconditionally stable sub-stepped damped harmonic oscillator matching Jetpack Compose's
- * `spring(dampingRatio, stiffness, visibilityThreshold)`.
+ * Fixed 4-substep semi-implicit damped harmonic oscillator approximating Jetpack Compose's
+ * `spring(dampingRatio, stiffness, visibilityThreshold)` motion. Stable for the stiffness and
+ * damping values used here; extreme public `startSpring` inputs can still overshoot.
  */
 internal class SpringScalar(
   initial: Float,
@@ -35,14 +36,14 @@ internal class SpringScalar(
     stiffness = nextStiffness
     dampingRatio = nextDampingRatio
     target = nextTarget
-    if (!runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)) {
+    if (!ValueAnimator.areAnimatorsEnabled()) {
       snapTo(nextTarget)
     }
   }
 
   /** Advances the spring by [dtSec] seconds. Returns true if still animating. */
   fun step(dtSec: Float): Boolean {
-    if (!runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)) {
+    if (!ValueAnimator.areAnimatorsEnabled()) {
       snapTo(target)
       return false
     }

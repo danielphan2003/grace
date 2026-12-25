@@ -10,7 +10,6 @@ import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import okhttp3.Headers
 import okhttp3.Interceptor
@@ -35,16 +34,13 @@ import org.json.JSONObject
 
 object RelayE2eeRegistry {
   const val VIRTUAL_HOST = "grace-relay.local"
-  const val FRAME_VERSION: Byte = 0x01
   const val FRAME_VERSION_V2: Byte = 0x02
   const val NONCE_BYTES = 12
   const val TAG_BYTES = 16
   const val FRAME_MIN_BYTES = 1 + NONCE_BYTES + TAG_BYTES
   const val MAX_FRAME_BYTES = 128L * 1024L * 1024L
   const val CLIENT_AUTH_HEADER = "X-Grace-Relay-Client-Auth"
-  private const val AAD_PREFIX_V1 = "grace-relay-v1|"
   private const val AAD_PREFIX_V2 = "grace-relay-v2|"
-  private const val PREFS_NAME = "grace_nitro_kv"
   private const val ENVIRONMENTS_KEY = "grace.environments.v1"
 
   private val random = SecureRandom()
@@ -98,12 +94,15 @@ object RelayE2eeRegistry {
     )
   }
 
-  fun setConfigsJson(json: String) {
+  private fun parseConfigs(
+    json: String,
+    extract: (JSONObject) -> JSONObject?,
+  ): Map<String, DerivedRelayConfig> {
     val next = HashMap<String, DerivedRelayConfig>()
     runCatching {
       val arr = JSONArray(json)
       for (i in 0 until arr.length()) {
-        val obj = arr.optJSONObject(i) ?: continue
+        val obj = extract(arr.optJSONObject(i) ?: continue) ?: continue
         val derived = deriveConfig(
           obj.optString("relayUrl", ""),
           obj.optString("nodeId", ""),
@@ -112,8 +111,13 @@ object RelayE2eeRegistry {
         next[derived.nodeId] = derived
       }
     }
+    return next.toMap()
+  }
+
+  fun setConfigsJson(json: String) {
+    val next = parseConfigs(json) { it }
     synchronized(loadLock) {
-      configs = next.toMap()
+      configs = next
       initialized = true
     }
   }
@@ -124,21 +128,7 @@ object RelayE2eeRegistry {
       if (initialized) return
       val raw = HybridGracePlatform.readKvItem(context, ENVIRONMENTS_KEY)
       if (!raw.isNullOrBlank()) {
-        val next = HashMap<String, DerivedRelayConfig>()
-        runCatching {
-          val arr = JSONArray(raw)
-          for (i in 0 until arr.length()) {
-            val envObj = arr.optJSONObject(i) ?: continue
-            val relayObj = envObj.optJSONObject("relay") ?: continue
-            val derived = deriveConfig(
-              relayObj.optString("relayUrl", ""),
-              relayObj.optString("nodeId", ""),
-              relayObj.optString("e2eeKey", ""),
-            ) ?: continue
-            next[derived.nodeId] = derived
-          }
-        }
-        configs = next.toMap()
+        configs = parseConfigs(raw) { it.optJSONObject("relay") }
       }
       initialized = true
     }
@@ -170,29 +160,15 @@ object RelayE2eeRegistry {
       throw IOException("Relay decryption failed")
     }
     return try {
-      when (frame[0]) {
-        FRAME_VERSION_V2 -> {
-          val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-          cipher.init(
-            Cipher.DECRYPT_MODE,
-            SecretKeySpec(encKey, "AES"),
-            GCMParameterSpec(TAG_BYTES * 8, frame, 1, NONCE_BYTES),
-          )
-          cipher.updateAAD((AAD_PREFIX_V2 + context).toByteArray(Charsets.UTF_8))
-          cipher.doFinal(frame, 1 + NONCE_BYTES, frame.size - (1 + NONCE_BYTES))
-        }
-        FRAME_VERSION -> {
-          val cipher = Cipher.getInstance("ChaCha20-Poly1305")
-          cipher.init(
-            Cipher.DECRYPT_MODE,
-            SecretKeySpec(encKey, "ChaCha20"),
-            IvParameterSpec(frame, 1, NONCE_BYTES),
-          )
-          cipher.updateAAD((AAD_PREFIX_V1 + context).toByteArray(Charsets.UTF_8))
-          cipher.doFinal(frame, 1 + NONCE_BYTES, frame.size - (1 + NONCE_BYTES))
-        }
-        else -> throw IOException("Relay decryption failed")
-      }
+      if (frame[0] != FRAME_VERSION_V2) throw IOException("Relay decryption failed")
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(
+        Cipher.DECRYPT_MODE,
+        SecretKeySpec(encKey, "AES"),
+        GCMParameterSpec(TAG_BYTES * 8, frame, 1, NONCE_BYTES),
+      )
+      cipher.updateAAD((AAD_PREFIX_V2 + context).toByteArray(Charsets.UTF_8))
+      cipher.doFinal(frame, 1 + NONCE_BYTES, frame.size - (1 + NONCE_BYTES))
     } catch (e: GeneralSecurityException) {
       throw IOException("Relay decryption failed", e)
     }

@@ -11,6 +11,7 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.text.TextUtils
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -203,7 +204,10 @@ internal class GraceMenu private constructor(
       .scaleY(0.95f)
       .setDuration(120L)
       .setInterpolator(EMPHASIZED_ACCELERATE)
-      .withEndAction { runCatching { popup.dismiss() } }
+      .withEndAction {
+        runCatching { popup.dismiss() }
+          .onFailure { Log.w("GraceUIKit", "Menu popup dismiss failed", it) }
+      }
       .start()
   }
 
@@ -211,6 +215,7 @@ internal class GraceMenu private constructor(
     dismissing = true
     card.animate().cancel()
     runCatching { popup.dismiss() }
+      .onFailure { Log.w("GraceUIKit", "Menu popup dismiss failed", it) }
   }
 
   private fun measuredHeight(content: View): Int {
@@ -235,8 +240,7 @@ internal class GraceMenu private constructor(
     val hasSelectableGroup = items.any { it.checked }
 
     sections.forEachIndexed { index, section ->
-      if (section.items.isEmpty()) return@forEachIndexed
-      if (index > 0 && list.childCount > 0) {
+      if (index > 0) {
         list.addView(divider())
       }
       if (section.title.isNotEmpty() && section.title != title) {
@@ -430,7 +434,7 @@ internal class GraceMenu private constructor(
         bucket = ArrayList<GraceMenuItem>().apply { add(item) }
       }
     }
-    if (currentTitle != null && bucket.isNotEmpty()) {
+    if (currentTitle != null) {
       result.add(Section(currentTitle, bucket))
     }
     return result
@@ -459,6 +463,24 @@ internal class GraceMenu private constructor(
       }
     }
 
+    private fun createMenu(
+      anchor: View,
+      title: String?,
+      gravity: Int,
+      onDismiss: (() -> Unit)?,
+      onSelect: (String) -> Unit,
+    ): GraceMenu {
+      val menu = GraceMenu(
+        anchor = anchor,
+        title = title?.takeIf { it.isNotEmpty() },
+        gravity = gravity,
+        onSelect = onSelect,
+        onDismiss = onDismiss,
+      )
+      registerActive(menu)
+      return menu
+    }
+
     fun show(
       anchor: View,
       items: List<GraceMenuItem>,
@@ -468,14 +490,7 @@ internal class GraceMenu private constructor(
       onSelect: (String) -> Unit,
     ): GraceMenu? {
       if (items.isEmpty() || anchor.windowToken == null) return null
-      val menu = GraceMenu(
-        anchor = anchor,
-        title = title?.takeIf { it.isNotEmpty() },
-        gravity = gravity,
-        onSelect = onSelect,
-        onDismiss = onDismiss,
-      )
-      registerActive(menu)
+      val menu = createMenu(anchor, title, gravity, onDismiss, onSelect)
       menu.showAnchored(items)
       return menu
     }
@@ -489,14 +504,7 @@ internal class GraceMenu private constructor(
       if (items.isEmpty() || activity.isFinishing || activity.isDestroyed) return null
       val decorView = activity.window?.decorView ?: return null
       if (decorView.windowToken == null) return null
-      val menu = GraceMenu(
-        anchor = decorView,
-        title = title?.takeIf { it.isNotEmpty() },
-        gravity = Gravity.CENTER_HORIZONTAL,
-        onSelect = onSelect,
-        onDismiss = null,
-      )
-      registerActive(menu)
+      val menu = createMenu(decorView, title, Gravity.CENTER_HORIZONTAL, null, onSelect)
       menu.showCenteredNearBottom(items)
       return menu
     }

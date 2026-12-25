@@ -1,20 +1,15 @@
 package me.c137.grace
 
-import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
-import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Icon
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -30,15 +25,12 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
-import android.service.quicksettings.Tile
-import android.service.quicksettings.TileService
 import android.text.SpannableStringBuilder
 import android.text.Spanned
-import android.view.KeyEvent
 import android.util.Log
+import android.view.KeyEvent
 import android.widget.RemoteViews
 import androidx.core.app.ServiceCompat
-import androidx.core.content.ContextCompat
 import com.margelo.nitro.app.graceplatform.HybridGracePlatform
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -47,199 +39,15 @@ import java.net.URL
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import org.json.JSONException
 import org.json.JSONObject
-
-/**
- * Quick Settings tile for continuous song recognition. Tapping while idle opens a transparent
- * permission surface that starts the microphone foreground service; tapping while listening turns
- * the session off, and tapping while paused resumes it.
- */
-class RecognizeTileService : TileService() {
-  override fun onStartListening() {
-    super.onStartListening()
-    updateTile()
-  }
-
-  private fun updateTile() {
-    val tile = qsTile ?: return
-    tile.label = getString(R.string.recognize_tile)
-    when (RecognizeForegroundService.sessionState) {
-      RecognizeForegroundService.SessionState.LISTENING -> {
-        tile.state = Tile.STATE_ACTIVE
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-          tile.subtitle = getString(R.string.recognize_tile_subtitle_listening)
-        }
-      }
-      RecognizeForegroundService.SessionState.PAUSED -> {
-        tile.state = Tile.STATE_INACTIVE
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-          tile.subtitle = getString(R.string.recognize_tile_subtitle_paused)
-        }
-      }
-      RecognizeForegroundService.SessionState.IDLE -> {
-        tile.state = Tile.STATE_INACTIVE
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-          tile.subtitle = null
-        }
-      }
-    }
-    tile.updateTile()
-  }
-
-  @SuppressLint("StartActivityAndCollapseDeprecated")
-  override fun onClick() {
-    super.onClick()
-    when (RecognizeForegroundService.sessionState) {
-      RecognizeForegroundService.SessionState.LISTENING -> {
-        startService(RecognizeForegroundService.intent(this, RecognizeForegroundService.ACTION_STOP))
-        updateTile()
-      }
-      RecognizeForegroundService.SessionState.PAUSED -> {
-        startService(RecognizeForegroundService.intent(this, RecognizeForegroundService.ACTION_RESUME))
-        updateTile()
-      }
-      RecognizeForegroundService.SessionState.IDLE -> {
-        val intent = RecognizeTileActivity.intent(this)
-        if (Build.VERSION.SDK_INT >= 34) {
-          val pending = PendingIntent.getActivity(
-            this,
-            0,
-            intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-          )
-          startActivityAndCollapse(pending)
-        } else {
-          @Suppress("DEPRECATION")
-          startActivityAndCollapse(intent)
-        }
-      }
-    }
-  }
-
-  companion object {
-    fun requestUpdate(context: Context) {
-      runCatching {
-        TileService.requestListeningState(
-          context,
-          ComponentName(context, RecognizeTileService::class.java),
-        )
-      }
-    }
-  }
-}
-
-/**
- * Invisible launch surface used by both the Quick Settings tile and in-app top-bar action. Android
- * 14+ requires a visible activity before starting a microphone/mediaProjection foreground service,
- * and this is where runtime permissions and the optional MediaProjection grant are requested.
- */
-class RecognizeTileActivity : Activity() {
-  private var askedPermissions = false
-  private var askedProjection = false
-
-  override fun onCreate(savedInstanceState: Bundle?) {
-    super.onCreate(savedInstanceState)
-    window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      window.isStatusBarContrastEnforced = false
-      window.isNavigationBarContrastEnforced = false
-    }
-  }
-
-  override fun onResume() {
-    super.onResume()
-    if (askedPermissions || askedProjection) return
-    val missing = mutableListOf<String>()
-    if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
-      PackageManager.PERMISSION_GRANTED
-    ) {
-      missing.add(Manifest.permission.RECORD_AUDIO)
-    }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-      ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-      PackageManager.PERMISSION_GRANTED
-    ) {
-      missing.add(Manifest.permission.POST_NOTIFICATIONS)
-    }
-    if (missing.isEmpty()) {
-      requestProjectionOrLaunch()
-      return
-    }
-    askedPermissions = true
-    requestPermissions(missing.toTypedArray(), PERMISSION_REQUEST)
-  }
-
-  override fun onRequestPermissionsResult(
-    requestCode: Int,
-    permissions: Array<out String>,
-    grantResults: IntArray,
-  ) {
-    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-    if (requestCode != PERMISSION_REQUEST) return
-    val micGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-      PackageManager.PERMISSION_GRANTED
-    if (micGranted) requestProjectionOrLaunch() else finish()
-  }
-
-  private fun requestProjectionOrLaunch() {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || askedProjection) {
-      launchRecognition(null, null)
-      return
-    }
-    askedProjection = true
-    val manager = getSystemService(MediaProjectionManager::class.java)
-    if (manager == null) {
-      launchRecognition(null, null)
-      return
-    }
-    runCatching {
-      @Suppress("DEPRECATION")
-      startActivityForResult(manager.createScreenCaptureIntent(), MEDIA_PROJECTION_REQUEST)
-    }.onFailure { err ->
-      Log.w(TAG, "MediaProjection prompt unavailable; falling back to microphone", err)
-      launchRecognition(null, null)
-    }
-  }
-
-  @Deprecated("Deprecated in Java")
-  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-    @Suppress("DEPRECATION")
-    super.onActivityResult(requestCode, resultCode, data)
-    if (requestCode != MEDIA_PROJECTION_REQUEST) return
-    if (resultCode == RESULT_OK && data != null) {
-      launchRecognition(resultCode, data)
-    } else {
-      launchRecognition(null, null)
-    }
-  }
-
-  private fun launchRecognition(projectionResultCode: Int?, projectionData: Intent?) {
-    runCatching {
-      ContextCompat.startForegroundService(
-        this,
-        RecognizeForegroundService.startIntent(this, projectionResultCode, projectionData),
-      )
-    }
-    finish()
-  }
-
-  companion object {
-    private const val TAG = "GraceRecognize"
-    private const val PERMISSION_REQUEST = 4931
-    private const val MEDIA_PROJECTION_REQUEST = 4932
-
-    fun intent(context: Context): Intent =
-      Intent(context, RecognizeTileActivity::class.java).apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-      }
-  }
-}
 
 /**
  * Continuous microphone recognition session. Records short clips back to back, posts matches to
  * Grace as Memories, and keeps a Live Update (or a high-importance ongoing notification fallback)
- * with Pause/Resume and Turn off actions. Starting a session pauses any active media playback so the
- * microphone does not compete with Grace or another player.
+ * with Pause/Resume and Turn off actions. Starting a microphone session pauses any active media
+ * playback so the microphone does not compete with Grace or another player; MediaProjection capture
+ * sessions let playback continue.
  */
 class RecognizeForegroundService : Service() {
   enum class SessionState {
@@ -442,26 +250,27 @@ class RecognizeForegroundService : Service() {
   }
 
   private fun handleStop() {
-    setSessionState(SessionState.IDLE)
     activeCaptureSource = null
     rateLimitedShown = false
     captureSchedule.reset()
-    workerGeneration.incrementAndGet()
-    RecognizeTileService.requestUpdate(this)
-    workerRef.getAndSet(null)?.interrupt()
-    activeConnection?.let { runCatching { it.disconnect() } }
-    activeConnection = null
-    releaseMediaProjection()
-    stopForegroundCompat()
-    stopSelf()
+    endSession(interruptWorker = true, disconnect = true)
   }
 
   private fun stopSessionFromWorker(generation: Long) {
     if (workerGeneration.get() != generation) return
+    endSession(interruptWorker = false, disconnect = false)
+  }
+
+  private fun endSession(interruptWorker: Boolean, disconnect: Boolean) {
     setSessionState(SessionState.IDLE)
     workerGeneration.incrementAndGet()
-    workerRef.getAndSet(null)
+    val thread = workerRef.getAndSet(null)
     RecognizeTileService.requestUpdate(this)
+    if (interruptWorker) thread?.interrupt()
+    if (disconnect) {
+      activeConnection?.let { runCatching { it.disconnect() } }
+      activeConnection = null
+    }
     releaseMediaProjection()
     stopForegroundCompat()
     stopSelf()
@@ -851,11 +660,14 @@ class RecognizeForegroundService : Service() {
         mic.setOutputFile(file.absolutePath)
         mic.prepare()
         mic.start()
+      }.onFailure { err ->
+        Log.w(TAG, "MediaRecorder source $source failed", err)
       }.isSuccess
       if (ok) return mic
       runCatching { mic.release() }
       runCatching { file.delete() }
     }
+    Log.w(TAG, "No MediaRecorder audio source available")
     return null
   }
 
@@ -895,16 +707,34 @@ class RecognizeForegroundService : Service() {
       } else if (status !in 200..299) {
         IdentifyOutcome.Error
       } else {
-        val song = runCatching { JSONObject(text).optJSONObject("song") }.getOrNull()
-        val title = song?.optString("title", "")?.trim().orEmpty()
-        val artist = song?.optString("artist", "")?.trim().orEmpty()
+        val payload = try {
+          JSONObject(text)
+        } catch (err: JSONException) {
+          Log.e(TAG, "Malformed recognition response", err)
+          return IdentifyOutcome.Error
+        }
+        if (!payload.has("song")) {
+          Log.e(TAG, "Recognition response missing song field")
+          return IdentifyOutcome.Error
+        }
+        if (payload.isNull("song")) {
+          return IdentifyOutcome.NoMatch
+        }
+        val song = payload.optJSONObject("song")
+        if (song == null) {
+          Log.e(TAG, "Recognition response song field is not an object")
+          return IdentifyOutcome.Error
+        }
+        val title = song.optString("title", "").trim()
+        val artist = song.optString("artist", "").trim()
         if (title.isEmpty() || artist.isEmpty()) {
           IdentifyOutcome.NoMatch
         } else {
           IdentifyOutcome.Match(title, artist)
         }
       }
-    } catch (_: Throwable) {
+    } catch (err: Exception) {
+      Log.e(TAG, "Recognition request failed", err)
       IdentifyOutcome.Error
     } finally {
       if (activeConnection === connection) activeConnection = null
@@ -918,29 +748,39 @@ class RecognizeForegroundService : Service() {
     updateSessionNotification()
     val manager = getSystemService(NotificationManager::class.java) ?: return
     val saved = getString(R.string.recognize_result_saved)
-    val notification = Notification.Builder(this, CHANNEL_RESULT)
-      .setSmallIcon(R.drawable.ic_recognize_tile)
-      .setContentTitle(title)
-      .setContentText("$artist · $saved")
-      .setStyle(Notification.BigTextStyle().bigText("$title\n$artist\n$saved"))
-      .setAutoCancel(true)
-      .setContentIntent(openAppIntent())
-      .setCategory(Notification.CATEGORY_STATUS)
-      .build()
+    val notification = buildResultNotification(
+      title = title,
+      text = "$artist · $saved",
+      bigText = "$title\n$artist\n$saved",
+    )
     manager.notify(RESULT_NOTIFICATION_ID_BASE + resultSequence++, notification)
   }
 
   private fun postErrorNotification(message: String) {
     val manager = getSystemService(NotificationManager::class.java) ?: return
-    val notification = Notification.Builder(this, CHANNEL_RESULT)
+    val notification = buildResultNotification(
+      title = getString(R.string.recognize_tile),
+      text = message,
+    )
+    manager.notify(ERROR_NOTIFICATION_ID, notification)
+  }
+
+  private fun buildResultNotification(
+    title: String,
+    text: String,
+    bigText: String? = null,
+  ): Notification {
+    val builder = Notification.Builder(this, CHANNEL_RESULT)
       .setSmallIcon(R.drawable.ic_recognize_tile)
-      .setContentTitle(getString(R.string.recognize_tile))
-      .setContentText(message)
+      .setContentTitle(title)
+      .setContentText(text)
       .setAutoCancel(true)
       .setContentIntent(openAppIntent())
       .setCategory(Notification.CATEGORY_STATUS)
-      .build()
-    manager.notify(ERROR_NOTIFICATION_ID, notification)
+    if (bigText != null) {
+      builder.setStyle(Notification.BigTextStyle().bigText(bigText))
+    }
+    return builder.build()
   }
 
   private fun ensureChannels() {
@@ -1036,27 +876,7 @@ class RecognizeForegroundService : Service() {
 
   private fun buildLiveNotification(): Notification {
     val listening = sessionState == SessionState.LISTENING
-    val builder = Notification.Builder(this, CHANNEL_LIVE)
-      .setSmallIcon(R.drawable.ic_recognize_tile)
-      .setContentTitle(
-        getString(
-          if (listening) {
-            R.string.recognize_notification_title_listening
-          } else {
-            R.string.recognize_notification_title_paused
-          },
-        ),
-      )
-      .setContentText(sessionText(listening))
-      .setOngoing(true)
-      .setOnlyAlertOnce(true)
-      .setShowWhen(false)
-      .setContentIntent(openAppIntent())
-      .setCategory(Notification.CATEGORY_SERVICE)
-      .setVisibility(Notification.VISIBILITY_PUBLIC)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-      builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-    }
+    val builder = sessionNotificationBuilder(listening, CHANNEL_LIVE)
     if (Build.VERSION.SDK_INT >= 36) {
       val style = Notification.ProgressStyle()
         .setProgressIndeterminate(listening)
@@ -1109,13 +929,7 @@ class RecognizeForegroundService : Service() {
 
   private fun buildFallbackNotification(): Notification {
     val listening = sessionState == SessionState.LISTENING
-    val title = getString(
-      if (listening) {
-        R.string.recognize_notification_title_listening
-      } else {
-        R.string.recognize_notification_title_paused
-      },
-    )
+    val title = getString(sessionTitleRes(listening))
     val views = RemoteViews(packageName, R.layout.notification_recognize)
     views.setTextViewText(R.id.recognize_title, title)
     views.setTextViewText(R.id.recognize_status, sessionText(listening))
@@ -1134,23 +948,36 @@ class RecognizeForegroundService : Service() {
       servicePendingIntent(ACTION_STOP, ACTION_STOP_REQUEST),
     )
     views.setOnClickPendingIntent(R.id.recognize_root, openAppIntent())
-    val builder = Notification.Builder(this, CHANNEL_FALLBACK)
-      .setSmallIcon(R.drawable.ic_recognize_tile)
-      .setContentTitle(title)
-      .setContentText(sessionText(listening))
+    return sessionNotificationBuilder(listening, CHANNEL_FALLBACK)
       .setCustomContentView(views)
       .setCustomBigContentView(views)
+      .setAutoCancel(false)
+      .build()
+  }
+
+  private fun sessionTitleRes(listening: Boolean): Int =
+    if (listening) R.string.recognize_notification_title_listening else {
+      R.string.recognize_notification_title_paused
+    }
+
+  private fun sessionNotificationBuilder(
+    listening: Boolean,
+    channelId: String,
+  ): Notification.Builder {
+    val builder = Notification.Builder(this, channelId)
+      .setSmallIcon(R.drawable.ic_recognize_tile)
+      .setContentTitle(getString(sessionTitleRes(listening)))
+      .setContentText(sessionText(listening))
       .setOngoing(true)
       .setOnlyAlertOnce(true)
       .setShowWhen(false)
-      .setAutoCancel(false)
       .setContentIntent(openAppIntent())
       .setCategory(Notification.CATEGORY_SERVICE)
       .setVisibility(Notification.VISIBILITY_PUBLIC)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
       builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
     }
-    return builder.build()
+    return builder
   }
 
   private fun sessionText(listening: Boolean): String {

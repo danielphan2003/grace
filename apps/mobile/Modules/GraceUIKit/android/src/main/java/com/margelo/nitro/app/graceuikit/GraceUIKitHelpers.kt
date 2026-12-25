@@ -11,18 +11,25 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.TypedValue
 import android.view.ContextThemeWrapper
+import android.view.View
+import android.view.Window
+import android.view.WindowManager
 import androidx.core.content.res.ResourcesCompat
+import androidx.core.view.WindowCompat
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.renderer.AndroidHost
+import com.margelo.nitro.renderer.LayoutNode
 import com.margelo.nitro.renderer.TextInputColors
 import com.margelo.nitro.renderer.TextInputTheme
 import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 import org.json.JSONObject
 
@@ -119,10 +126,15 @@ object GraceUIKitHelpers {
     }.getOrDefault(false)
 
   private fun dispatchThemeRefresh() {
+    postThemeRefresh()
+  }
+
+  private fun postThemeRefresh(afterRefresh: (() -> Unit)? = null) {
     mainHandler.post {
       listeners.removeAll { it.get() == null }
       if (!isHostAttached()) return@post
       listeners.forEach { it.get()?.refreshTheme() }
+      afterRefresh?.invoke()
     }
   }
 
@@ -131,11 +143,8 @@ object GraceUIKitHelpers {
     return (color and 0x00FFFFFF) or (a shl 24)
   }
 
-  private fun parseColorOrNull(obj: JSONObject, key: String): Int? {
-    val raw = obj.optString(key, "").trim()
-    if (raw.isEmpty()) return null
-    return runCatching { Color.parseColor(raw) }.getOrNull()
-  }
+  private fun parseColorOrNull(obj: JSONObject, key: String): Int? =
+    parseCssColorOrNull(obj.optString(key, ""))
 
   fun applyPaletteFromConfigJson(configJson: String) {
     val parsed = runCatching {
@@ -251,12 +260,7 @@ object GraceUIKitHelpers {
   private fun notifyThemeChanged() {
     themeGeneration += 1
     val dark = resolvedDark()
-    mainHandler.post {
-      listeners.removeAll { it.get() == null }
-      if (!isHostAttached()) return@post
-      listeners.forEach { it.get()?.refreshTheme() }
-      jsAppearanceListener?.callAndForget(dark)
-    }
+    postThemeRefresh { jsAppearanceListener?.callAndForget(dark) }
   }
 
   fun themedContext(baseOverride: Context? = null): Context {
@@ -286,6 +290,25 @@ object GraceUIKitHelpers {
     TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics)
       .roundToInt()
 
+  fun applyEdgeToEdgeWindow(window: Window) {
+    WindowCompat.setDecorFitsSystemWindows(window, false)
+    @Suppress("DEPRECATION") // Transparent system bars are required for edge-to-edge on API < 35.
+    window.statusBarColor = Color.TRANSPARENT
+    @Suppress("DEPRECATION") // Transparent navigation bar keeps content flush behind the gesture bar.
+    window.navigationBarColor = Color.TRANSPARENT
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      window.isNavigationBarContrastEnforced = false
+    }
+    val attrs = window.attributes
+    attrs.layoutInDisplayCutoutMode =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+      } else {
+        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+      }
+    window.attributes = attrs
+  }
+
   fun formatClockMs(ms: Float): String {
     val totalSec = (ms / 1000f).roundToInt().coerceAtLeast(0)
     val mins = totalSec / 60
@@ -308,6 +331,96 @@ object GraceUIKitHelpers {
     return MaterialGlyphDrawable(glyph, tf, dp(context, sizeDp))
   }
 }
+
+internal fun toMeasureSpec(value: Float, mode: Int, density: Float): Int {
+  val pixels =
+    if (mode == LayoutNode.MEASURE_UNDEFINED || !value.isFinite()) 0
+    else ceil((value * density).toDouble()).toInt().coerceAtLeast(0)
+  val androidMode = when (mode) {
+    LayoutNode.MEASURE_UNDEFINED -> View.MeasureSpec.UNSPECIFIED
+    LayoutNode.MEASURE_EXACTLY -> View.MeasureSpec.EXACTLY
+    else -> View.MeasureSpec.AT_MOST
+  }
+  return View.MeasureSpec.makeMeasureSpec(pixels, androidMode)
+}
+
+internal fun parseCssColorOrNull(raw: String?): Int? {
+  if (raw == null) return null
+  val trimmed = raw.trim()
+  if (trimmed.isEmpty()) return null
+  if (trimmed.startsWith("#")) {
+    val hex = trimmed.substring(1)
+    return try {
+      when (hex.length) {
+        3 -> {
+          val r = "${hex[0]}${hex[0]}"
+          val g = "${hex[1]}${hex[1]}"
+          val b = "${hex[2]}${hex[2]}"
+          Color.parseColor("#$r$g$b")
+        }
+        4 -> {
+          val r = "${hex[0]}${hex[0]}"
+          val g = "${hex[1]}${hex[1]}"
+          val b = "${hex[2]}${hex[2]}"
+          val a = "${hex[3]}${hex[3]}"
+          Color.parseColor("#$a$r$g$b")
+        }
+        6 -> Color.parseColor("#$hex")
+        8 -> {
+          // CSS #RRGGBBAA -> Android #AARRGGBB
+          val rrggbb = hex.substring(0, 6)
+          val aa = hex.substring(6, 8)
+          Color.parseColor("#$aa$rrggbb")
+        }
+        else -> Color.parseColor(trimmed)
+      }
+    } catch (_: IllegalArgumentException) {
+      null
+    }
+  }
+  if (trimmed.startsWith("rgb", ignoreCase = true)) {
+    val open = trimmed.indexOf('(')
+    val close = trimmed.lastIndexOf(')')
+    if (open >= 0 && close > open) {
+      val body = trimmed.substring(open + 1, close).replace("/", ",")
+      val parts = body.split(",").mapNotNull { it.trim().takeIf(String::isNotEmpty) }
+      if (parts.size >= 3) {
+        val r = parts[0].toFloatOrNull()?.roundToInt()?.coerceIn(0, 255)
+        val g = parts[1].toFloatOrNull()?.roundToInt()?.coerceIn(0, 255)
+        val b = parts[2].toFloatOrNull()?.roundToInt()?.coerceIn(0, 255)
+        if (r != null && g != null && b != null) {
+          val a = if (parts.size >= 4) {
+            val rawA = parts[3]
+            val frac = if (rawA.endsWith("%")) {
+              (rawA.dropLast(1).toFloatOrNull() ?: 100f) / 100f
+            } else {
+              rawA.toFloatOrNull() ?: 1f
+            }
+            (frac.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
+          } else {
+            255
+          }
+          return Color.argb(a, r, g, b)
+        }
+      }
+    }
+  }
+  return try {
+    Color.parseColor(trimmed)
+  } catch (_: IllegalArgumentException) {
+    null
+  }
+}
+
+internal fun parseCssColor(raw: String, fallback: Int): Int {
+  val trimmed = raw.trim()
+  if (trimmed.isEmpty()) return fallback
+  if (trimmed.equals("transparent", ignoreCase = true)) return Color.TRANSPARENT
+  return parseCssColorOrNull(trimmed) ?: fallback
+}
+
+internal fun nonNegativeFinite(value: Double): Double =
+  if (value.isFinite() && value >= 0.0) value else 0.0
 
 /**
  * Draws a single Material Icons Rounded glyph and responds to standard Drawable tinting so stock

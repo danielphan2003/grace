@@ -372,7 +372,7 @@ export function ProvidersScreen() {
                           variant="filled"
                           icon="check"
                           label={savingId === provider.id ? "Saving..." : "Save"}
-                          enabled={savingId !== provider.id}
+                          enabled={savingId === null}
                           onPress={() => {
                             dismissKeyboard();
                             void saveProvider(provider);

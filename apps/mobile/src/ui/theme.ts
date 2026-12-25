@@ -27,10 +27,9 @@ const ThemeContext = createContext<GraceTheme>(DEFAULT_THEME);
 
 interface NativeAppearanceSnapshot {
   readonly dark: boolean | null;
-  readonly revision: number;
 }
 
-let appearanceSnapshot: NativeAppearanceSnapshot = { dark: null, revision: 0 };
+let appearanceSnapshot: NativeAppearanceSnapshot = { dark: null };
 const appearanceListeners = new Set<() => void>();
 let unsubNativeAppearance: (() => void) | null = null;
 
@@ -39,10 +38,10 @@ function subscribeNativeAppearance(listener: () => void): () => void {
   if (unsubNativeAppearance === null) {
     const initial = isSystemDark();
     if (initial !== appearanceSnapshot.dark) {
-      appearanceSnapshot = { dark: initial, revision: appearanceSnapshot.revision };
+      appearanceSnapshot = { dark: initial };
     }
     unsubNativeAppearance = onAppearanceChange((isDark) => {
-      appearanceSnapshot = { dark: isDark, revision: appearanceSnapshot.revision + 1 };
+      appearanceSnapshot = { dark: isDark };
       for (const cb of appearanceListeners) cb();
     });
   }
@@ -78,10 +77,10 @@ export function ThemeProvider(props: {
       ? props.artworkHue
       : DEFAULT_GRACE_HUE;
 
-  const theme = useMemo(() => {
-    void nativeAppearance.revision;
-    return buildGraceTheme(buildArtworkPalette(dark, effectiveHue), dark);
-  }, [dark, effectiveHue, nativeAppearance.revision]);
+  const theme = useMemo(
+    () => buildGraceTheme(buildArtworkPalette(dark, effectiveHue), dark),
+    [dark, effectiveHue],
+  );
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- syncs native Android navigation bar, status bar, and sheet surfaces with the active M3E palette
   useEffect(() => {

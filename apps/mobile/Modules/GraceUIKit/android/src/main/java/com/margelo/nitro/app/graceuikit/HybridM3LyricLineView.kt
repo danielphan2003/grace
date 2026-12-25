@@ -81,7 +81,7 @@ private constructor(
 
   override var positionMs: Double = 0.0
     set(value) {
-      val clean = if (value.isFinite() && value >= 0.0) value else 0.0
+      val clean = nonNegativeFinite(value)
       if (field == clean) return
       field = clean
       positionDirty = true
@@ -175,7 +175,6 @@ private constructor(
   }
 
   private fun applyNow(fromThemeRefresh: Boolean) {
-    builtThemeGen = GraceUIKitHelpers.themeGeneration
     val hadLayoutChange = contentDirty || layoutDirty
     if (contentDirty || layoutDirty || visualDirty) {
       canvasView.configure(
@@ -217,18 +216,6 @@ private constructor(
   }
 
   companion object : HybridM3LyricLineViewSpec.Companion {
-    private fun toMeasureSpec(value: Float, mode: Int, density: Float): Int {
-      val pixels =
-        if (mode == LayoutNode.MEASURE_UNDEFINED || !value.isFinite()) 0
-        else ceil((value * density).toDouble()).toInt().coerceAtLeast(0)
-      val androidMode = when (mode) {
-        LayoutNode.MEASURE_UNDEFINED -> View.MeasureSpec.UNSPECIFIED
-        LayoutNode.MEASURE_EXACTLY -> View.MeasureSpec.EXACTLY
-        else -> View.MeasureSpec.AT_MOST
-      }
-      return View.MeasureSpec.makeMeasureSpec(pixels, androidMode)
-    }
-
     override fun constructor(): HybridM3LyricLineView {
       val view = LyricLineCanvasView(GraceUIKitHelpers.themedContext())
       val measure = LayoutNode.Measure { width, widthMode, height, heightMode ->
@@ -248,68 +235,6 @@ private constructor(
         LayoutNode.measuredSize(measuredWidth, measuredHeight)
       }
       return HybridM3LyricLineView(ViewState(view, measure), view)
-    }
-
-    private fun parseCssColor(raw: String, fallback: Int): Int {
-      val trimmed = raw.trim()
-      if (trimmed.isEmpty()) return fallback
-      if (trimmed.equals("transparent", ignoreCase = true)) return Color.TRANSPARENT
-      if (trimmed.startsWith("#")) {
-        val hex = trimmed.substring(1)
-        return runCatching {
-          when (hex.length) {
-            3 -> {
-              val r = "${hex[0]}${hex[0]}"
-              val g = "${hex[1]}${hex[1]}"
-              val b = "${hex[2]}${hex[2]}"
-              Color.parseColor("#$r$g$b")
-            }
-            4 -> {
-              val r = "${hex[0]}${hex[0]}"
-              val g = "${hex[1]}${hex[1]}"
-              val b = "${hex[2]}${hex[2]}"
-              val a = "${hex[3]}${hex[3]}"
-              Color.parseColor("#$a$r$g$b")
-            }
-            6 -> Color.parseColor("#$hex")
-            8 -> {
-              // CSS #RRGGBBAA -> Android #AARRGGBB
-              val rrggbb = hex.substring(0, 6)
-              val aa = hex.substring(6, 8)
-              Color.parseColor("#$aa$rrggbb")
-            }
-            else -> Color.parseColor(trimmed)
-          }
-        }.getOrDefault(fallback)
-      }
-      if (trimmed.startsWith("rgb", ignoreCase = true)) {
-        val open = trimmed.indexOf('(')
-        val close = trimmed.lastIndexOf(')')
-        if (open >= 0 && close > open) {
-          val body = trimmed.substring(open + 1, close).replace("/", ",")
-          val parts = body.split(",").mapNotNull { it.trim().takeIf(String::isNotEmpty) }
-          if (parts.size >= 3) {
-            val r = parts[0].toFloatOrNull()?.roundToInt()?.coerceIn(0, 255)
-            val g = parts[1].toFloatOrNull()?.roundToInt()?.coerceIn(0, 255)
-            val b = parts[2].toFloatOrNull()?.roundToInt()?.coerceIn(0, 255)
-            if (r != null && g != null && b != null) {
-              val a = if (parts.size >= 4) {
-                val rawA = parts[3]
-                val frac = if (rawA.endsWith("%")) {
-                  (rawA.dropLast(1).toFloatOrNull() ?: 100f) / 100f
-                } else {
-                  rawA.toFloatOrNull() ?: 1f
-                }
-                (frac.coerceIn(0f, 1f) * 255f).roundToInt().coerceIn(0, 255)
-              } else {
-                255
-              }
-              return Color.argb(a, r, g, b)
-            }
-          }
-        }
-      }
-      return runCatching { Color.parseColor(trimmed) }.getOrDefault(fallback)
     }
   }
 }
@@ -365,8 +290,6 @@ private class LyricLineCanvasView(context: Context) : View(context) {
   private val maxLiftPx = dp(2.5f)
   private val featherPx = dp(14f)
 
-  // State props
-  private var lineText: String = ""
   private var isActive: Boolean = false
   private var isPlaying: Boolean = false
   private var syllableSync: Boolean = true
@@ -378,11 +301,9 @@ private class LyricLineCanvasView(context: Context) : View(context) {
   private var inactiveColor: Int = GraceUIKitHelpers.withAlpha(Color.WHITE, 0.56f)
   private var accentColor: Int = Color.WHITE
 
-  // Timing anchor for smooth 60fps Choreographer playhead interpolation
   private var anchorPositionMs: Double = 0.0
   private var anchorUptimeMs: Long = SystemClock.uptimeMillis()
 
-  // Parsed words and layout geometry
   private var words: List<LyricWordItem> = emptyList()
   private var plainTokens: List<String> = emptyList()
   private var hasWordTiming: Boolean = false
@@ -397,10 +318,8 @@ private class LyricLineCanvasView(context: Context) : View(context) {
   private var lineHeightPx: Float = 0f
   private var spaceWidthPx: Float = 0f
 
-  // Active-line emphasis spring (0 = inactive, 1 = active)
   private val activeEmphasisSpring = SpringScalar(0f, stiffness = 420f, dampingRatio = 0.88f, threshold = 0.002f)
 
-  // Reusable Paints and Shader (zero per-frame allocations in onDraw)
   private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
   private val sweepPaint = Paint(Paint.ANTI_ALIAS_FLAG)
   private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -410,12 +329,10 @@ private class LyricLineCanvasView(context: Context) : View(context) {
   private var lastTypefaceWeight: Int = -1
   private var lastTextSizePx: Float = -1f
 
-  // Touch state (tap-only; never calls requestDisallowInterceptTouchEvent)
   private var tapCandidate = false
   private var downX = 0f
   private var downY = 0f
 
-  // Choreographer frame loop
   private var attached = false
   private var windowVisible = true
   private var frameScheduled = false
@@ -458,7 +375,6 @@ private class LyricLineCanvasView(context: Context) : View(context) {
     val prevReduced = this.reducedMotion
     val prevSyllable = this.syllableSync
 
-    this.lineText = text
     this.isActive = active
     this.isPlaying = playing
     this.syllableSync = syllableSync
@@ -478,8 +394,6 @@ private class LyricLineCanvasView(context: Context) : View(context) {
       layoutValid = false
       cachedWrapWidth = -1f
       cachedAlignedWidth = -1f
-      val targetEmphasis = if (active) 1f else 0f
-      activeEmphasisSpring.snapTo(targetEmphasis)
       anchorPositionMs = anchorPosMs.coerceAtLeast(0.0)
       lastPropPositionMs = anchorPosMs
       anchorUptimeMs = SystemClock.uptimeMillis()
@@ -494,7 +408,10 @@ private class LyricLineCanvasView(context: Context) : View(context) {
         cachedAlignedWidth = -1f
       }
       val now = SystemClock.uptimeMillis()
-      if (prevActive != active || prevPlaying != playing || prevReduced != reducedMotion) {
+      val activeChanged = prevActive != active
+      val playingChanged = prevPlaying != playing
+      val reducedChanged = prevReduced != reducedMotion
+      if (activeChanged || playingChanged || reducedChanged) {
         if (active && !prevActive) {
           anchorPositionMs = anchorPosMs.coerceAtLeast(0.0)
           anchorUptimeMs = now
@@ -502,6 +419,9 @@ private class LyricLineCanvasView(context: Context) : View(context) {
           anchorPositionMs = currentInterpolatedPositionMs(now)
           anchorUptimeMs = now
         } else if (playing && !prevPlaying) {
+          anchorPositionMs = anchorPosMs.coerceAtLeast(0.0)
+          anchorUptimeMs = now
+        } else if (reducedChanged) {
           anchorPositionMs = anchorPosMs.coerceAtLeast(0.0)
           anchorUptimeMs = now
         }
@@ -620,45 +540,35 @@ private class LyricLineCanvasView(context: Context) : View(context) {
           }
           val partsArr = obj.optJSONArray("p")
           val wordParts = ArrayList<LyricPart>()
+          var measuredSegIndex: Int? = null
           if (partsArr != null && partsArr.length() > 0) {
-            val fullTextBuilder = StringBuilder()
             val partTexts = ArrayList<String>(partsArr.length())
             val partStarts = DoubleArray(partsArr.length())
             val partEnds = DoubleArray(partsArr.length())
             for (j in 0 until partsArr.length()) {
               val pObj = partsArr.optJSONObject(j) ?: continue
               val pt = pObj.optString("t", "")
+              val k = partTexts.size
               partTexts.add(pt)
-              partStarts[j] = pObj.optDouble("s", wStart)
-              partEnds[j] = pObj.optDouble("e", wEnd)
-              fullTextBuilder.append(pt)
+              partStarts[k] = pObj.optDouble("s", wStart)
+              partEnds[k] = pObj.optDouble("e", wEnd)
             }
-            val joined = fullTextBuilder.toString()
-            var charCursor = 0
-            var prevMeasure = 0f
+            val measured = measureWordSegments(partTexts, segCounter)
+            segCounter = measured.nextSegCounter
+            measuredSegIndex = measured.wordSegmentIndex
             for (j in 0 until partTexts.size) {
-              val pt = partTexts[j]
-              charCursor += pt.length
-              val nextMeasure = textPaint.measureText(joined, 0, charCursor)
-              val pw = (nextMeasure - prevMeasure).coerceAtLeast(0f)
-              prevMeasure = nextMeasure
-              val segIdx = if (syllableSync) segCounter++ else segCounter
               wordParts.add(
                 LyricPart(
-                  text = pt,
+                  text = partTexts[j],
                   startMs = partStarts[j],
                   endMs = partEnds[j],
-                  width = pw,
-                  segmentIndex = segIdx,
+                  width = measured.widths[j],
+                  segmentIndex = measured.segmentIndices[j],
                 ),
               )
             }
           }
-          val wSegIdx = if (syllableSync && wordParts.isNotEmpty()) {
-            wordParts[0].segmentIndex
-          } else {
-            segCounter++
-          }
+          val wSegIdx = measuredSegIndex ?: segCounter++
           parsed.add(
             LyricWordItem(
               index = i,
@@ -694,6 +604,32 @@ private class LyricLineCanvasView(context: Context) : View(context) {
     segmentSprings = next
   }
 
+  private data class MeasuredWordSegments(
+    val widths: List<Float>,
+    val segmentIndices: List<Int>,
+    val wordSegmentIndex: Int,
+    val nextSegCounter: Int,
+  )
+
+  private fun measureWordSegments(partTexts: List<String>, segCounter: Int): MeasuredWordSegments {
+    val joined = partTexts.joinToString("")
+    var counter = segCounter
+    var charCursor = 0
+    var prevMeasure = 0f
+    val widths = ArrayList<Float>(partTexts.size)
+    val segmentIndices = ArrayList<Int>(partTexts.size)
+    for (pt in partTexts) {
+      charCursor += pt.length
+      val nextMeasure = textPaint.measureText(joined, 0, charCursor)
+      widths.add((nextMeasure - prevMeasure).coerceAtLeast(0f))
+      prevMeasure = nextMeasure
+      segmentIndices.add(if (syllableSync) counter++ else counter)
+    }
+    val wordSegmentIndex =
+      if (syllableSync && segmentIndices.isNotEmpty()) segmentIndices[0] else counter++
+    return MeasuredWordSegments(widths, segmentIndices, wordSegmentIndex, counter)
+  }
+
   private fun tokenizePlainText(text: String): List<String> {
     if (text.isBlank()) return emptyList()
     val tokens = ArrayList<String>()
@@ -727,25 +663,18 @@ private class LyricLineCanvasView(context: Context) : View(context) {
     val updated = ArrayList<LyricWordItem>(words.size)
     var segCounter = 0
     for (w in words) {
-      val newParts = if (w.parts.isNotEmpty()) {
-        val joined = w.parts.joinToString("") { it.text }
-        var cursor = 0
-        var prevM = 0f
-        w.parts.map { part ->
-          cursor += part.text.length
-          val nextM = textPaint.measureText(joined, 0, cursor)
-          val pw = (nextM - prevM).coerceAtLeast(0f)
-          prevM = nextM
-          val segIdx = if (syllableSync) segCounter++ else segCounter
-          part.copy(width = pw, segmentIndex = segIdx)
+      val newParts: List<LyricPart>
+      val wSegIdx: Int
+      if (w.parts.isNotEmpty()) {
+        val measured = measureWordSegments(w.parts.map { it.text }, segCounter)
+        segCounter = measured.nextSegCounter
+        newParts = w.parts.mapIndexed { i, part ->
+          part.copy(width = measured.widths[i], segmentIndex = measured.segmentIndices[i])
         }
+        wSegIdx = measured.wordSegmentIndex
       } else {
-        emptyList()
-      }
-      val wSegIdx = if (syllableSync && newParts.isNotEmpty()) {
-        newParts[0].segmentIndex
-      } else {
-        segCounter++
+        newParts = emptyList()
+        wSegIdx = segCounter++
       }
       updated.add(
         w.copy(
@@ -776,6 +705,24 @@ private class LyricLineCanvasView(context: Context) : View(context) {
     val outLines = ArrayList<VisualLine>()
     var maxW = 0f
 
+    fun appendVisualLine(words: List<PlacedWord>, plainText: String, width: Float) {
+      val row = outLines.size
+      val topY = topPad + row * lineHeightPx
+      val baselineY = topY + lineAscentOffset
+      outLines.add(
+        VisualLine(
+          words = words,
+          plainText = plainText,
+          totalWidth = width,
+          lineStartX = sidePad,
+          topY = topY,
+          baselineY = baselineY,
+          bottomY = topY + lineHeightPx,
+        ),
+      )
+      maxW = max(maxW, width)
+    }
+
     if (hasWordTiming) {
       // Group non-CJK unspaced suffixes (like "'re", ",", "!") with their preceding word.
       val clusters = ArrayList<ArrayList<LyricWordItem>>()
@@ -797,22 +744,7 @@ private class LyricLineCanvasView(context: Context) : View(context) {
       var curWidth = 0f
 
       fun flushWordLine() {
-        val row = outLines.size
-        val topY = topPad + row * lineHeightPx
-        val baselineY = topY + lineAscentOffset
-        val bottomY = topY + lineHeightPx
-        outLines.add(
-          VisualLine(
-            words = curLinePlaced,
-            plainText = "",
-            totalWidth = curWidth,
-            lineStartX = sidePad,
-            topY = topY,
-            baselineY = baselineY,
-            bottomY = bottomY,
-          ),
-        )
-        maxW = max(maxW, curWidth)
+        appendVisualLine(curLinePlaced, "", curWidth)
         curLinePlaced = ArrayList()
         curWidth = 0f
       }
@@ -864,24 +796,9 @@ private class LyricLineCanvasView(context: Context) : View(context) {
       var curWidth = 0f
 
       fun flushPlainLine() {
-        val row = outLines.size
-        val topY = topPad + row * lineHeightPx
-        val baselineY = topY + lineAscentOffset
-        val bottomY = topY + lineHeightPx
         val lineStr = lineBuilder.toString()
         val measured = textPaint.measureText(lineStr)
-        outLines.add(
-          VisualLine(
-            words = emptyList(),
-            plainText = lineStr,
-            totalWidth = measured,
-            lineStartX = sidePad,
-            topY = topY,
-            baselineY = baselineY,
-            bottomY = bottomY,
-          ),
-        )
-        maxW = max(maxW, measured)
+        appendVisualLine(emptyList(), lineStr, measured)
         lineBuilder.setLength(0)
         curWidth = 0f
       }
@@ -1011,6 +928,20 @@ private class LyricLineCanvasView(context: Context) : View(context) {
     lastFrameNanos = 0L
   }
 
+  private fun stepSegment(
+    startMs: Double,
+    endMs: Double,
+    segmentIndex: Int,
+    posMs: Double,
+    dtSec: Float,
+  ) {
+    val prog = computeSegmentProgress(startMs, endMs, posMs)
+    val targetLift = if (isActive && prog > 0f && prog < 1f) 1f else 0f
+    val spring = segmentSprings.getOrNull(segmentIndex) ?: return
+    spring.setTarget(targetLift)
+    spring.step(dtSec)
+  }
+
   private fun onFrame(nanos: Long) {
     if (!isEffectivelyVisible || effectiveReduced) {
       lastFrameNanos = 0L
@@ -1029,18 +960,10 @@ private class LyricLineCanvasView(context: Context) : View(context) {
       for (w in words) {
         if (syllableSync && w.parts.isNotEmpty()) {
           for (p in w.parts) {
-            val prog = computeSegmentProgress(p.startMs, p.endMs, posMs)
-            val targetLift = if (isActive && prog > 0f && prog < 1f) 1f else 0f
-            val spring = segmentSprings.getOrNull(p.segmentIndex) ?: continue
-            spring.setTarget(targetLift)
-            spring.step(dtSec)
+            stepSegment(p.startMs, p.endMs, p.segmentIndex, posMs, dtSec)
           }
         } else {
-          val prog = computeSegmentProgress(w.startMs, w.endMs, posMs)
-          val targetLift = if (isActive && prog > 0f && prog < 1f) 1f else 0f
-          val spring = segmentSprings.getOrNull(w.segmentIndex) ?: continue
-          spring.setTarget(targetLift)
-          spring.step(dtSec)
+          stepSegment(w.startMs, w.endMs, w.segmentIndex, posMs, dtSec)
         }
       }
     }
@@ -1088,7 +1011,7 @@ private class LyricLineCanvasView(context: Context) : View(context) {
   }
 
   override fun onTouchEvent(event: MotionEvent): Boolean {
-    if (!hasTapListener || onWordTap == null) return false
+    if (!hasTapListener) return false
     when (event.actionMasked) {
       MotionEvent.ACTION_DOWN -> {
         downX = event.x
@@ -1200,6 +1123,43 @@ private class LyricLineCanvasView(context: Context) : View(context) {
     return (color and 0x00FFFFFF) or (a shl 24)
   }
 
+  private fun drawSegmentWithLift(
+    canvas: Canvas,
+    baselineY: Float,
+    segText: String,
+    segX: Float,
+    segWidth: Float,
+    startMs: Double,
+    endMs: Double,
+    segmentIndex: Int,
+    posMs: Double,
+    reduced: Boolean,
+    activeColor: Int,
+    inactiveColor: Int,
+  ) {
+    val prog = computeSegmentProgress(startMs, endMs, posMs)
+    val lift = if (reduced) {
+      0f
+    } else {
+      segmentSprings.getOrNull(segmentIndex)?.value?.coerceIn(0f, 1f) ?: 0f
+    }
+    drawKaraokeSegment(
+      canvas = canvas,
+      segText = segText,
+      segX = segX,
+      baselineY = baselineY,
+      segWidth = segWidth,
+      startMs = startMs,
+      posMs = posMs,
+      progress = prog,
+      lift = lift,
+      reduced = reduced,
+      activeColor = activeColor,
+      inactiveColor = inactiveColor,
+      accentColor = this.accentColor,
+    )
+  }
+
   override fun onDraw(canvas: Canvas) {
     super.onDraw(canvas)
     val w = width.toFloat()
@@ -1224,7 +1184,6 @@ private class LyricLineCanvasView(context: Context) : View(context) {
     val voiceScale = if (backgroundVoice) 0.86f else 1.0f
     val effActiveColor = scaleAlpha(activeColor, voiceScale)
     val effInactiveColor = scaleAlpha(inactiveColor, voiceScale)
-    val effAccentColor = accentColor
 
     val lineScale = if (reduced) 1f else 1f + 0.02f * emphasis
     val pivotX = when (alignment) {
@@ -1266,50 +1225,35 @@ private class LyricLineCanvasView(context: Context) : View(context) {
         if (syllableSync && word.parts.isNotEmpty()) {
           for (pIdx in word.parts.indices) {
             val part = word.parts[pIdx]
-            val partX = pw.x + pw.partOffsets[pIdx]
-            val prog = computeSegmentProgress(part.startMs, part.endMs, posMs)
-            val lift = if (reduced) {
-              0f
-            } else {
-              segmentSprings.getOrNull(part.segmentIndex)?.value?.coerceIn(0f, 1f) ?: 0f
-            }
-            drawKaraokeSegment(
+            drawSegmentWithLift(
               canvas = canvas,
-              segText = part.text,
-              segX = partX,
               baselineY = line.baselineY,
+              segText = part.text,
+              segX = pw.x + pw.partOffsets[pIdx],
               segWidth = part.width,
               startMs = part.startMs,
+              endMs = part.endMs,
+              segmentIndex = part.segmentIndex,
               posMs = posMs,
-              progress = prog,
-              lift = lift,
               reduced = reduced,
               activeColor = effActiveColor,
               inactiveColor = effInactiveColor,
-              accentColor = effAccentColor,
             )
           }
         } else {
-          val prog = computeSegmentProgress(word.startMs, word.endMs, posMs)
-          val lift = if (reduced) {
-            0f
-          } else {
-            segmentSprings.getOrNull(word.segmentIndex)?.value?.coerceIn(0f, 1f) ?: 0f
-          }
-          drawKaraokeSegment(
+          drawSegmentWithLift(
             canvas = canvas,
+            baselineY = line.baselineY,
             segText = word.text,
             segX = pw.x,
-            baselineY = line.baselineY,
             segWidth = pw.width,
             startMs = word.startMs,
+            endMs = word.endMs,
+            segmentIndex = word.segmentIndex,
             posMs = posMs,
-            progress = prog,
-            lift = lift,
             reduced = reduced,
             activeColor = effActiveColor,
             inactiveColor = effInactiveColor,
-            accentColor = effAccentColor,
           )
         }
       }

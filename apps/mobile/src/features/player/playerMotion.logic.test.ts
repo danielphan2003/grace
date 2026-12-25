@@ -1,8 +1,8 @@
+import { resolveEffectiveArtworkStyle } from "@grace/client-runtime";
 import type { Track, TrackId } from "@grace/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   clampBlockedHorizontalOffset,
-  clampMiniSwipeOffset,
   computeArtworkMorphFrame,
   computeCarouselSlotTransforms,
   computeCoverSize,
@@ -20,18 +20,15 @@ import {
   describeRepeatMode,
   formatClock,
   formatCodecBadge,
-  resolveAdjacentMiniTracks,
   resolveAdjacentQueueTracks,
   resolveCoverHorizontalCommit,
   resolveCoverHorizontalOffset,
   resolveDeferredArtworkStyle,
-  resolveEffectiveArtworkStyle,
   resolveExpansionSettle,
   resolveLyricScrollIndex,
   resolveMiniHorizontalCommit,
   resolveMiniHorizontalOffset,
   resolveMiniPanAxis,
-  resolveMiniSwipeAction,
   rubberBand,
 } from "./playerMotion.logic.ts";
 
@@ -65,14 +62,6 @@ describe("playerMotion.logic", () => {
     expect(computeProgressFraction(10, 0)).toBe(0);
   });
 
-  it("resolves horizontal skip and vertical expand swipe actions", () => {
-    expect(resolveMiniSwipeAction(-80, 5, 0, 0)).toBe("next");
-    expect(resolveMiniSwipeAction(80, -4, 0, 0)).toBe("previous");
-    expect(resolveMiniSwipeAction(8, -50, 0, 0)).toBe("expand");
-    expect(resolveMiniSwipeAction(-12, 4, -650, 0)).toBe("next");
-    expect(resolveMiniSwipeAction(10, 8, 20, 10)).toBe("none");
-  });
-
   it("applies OG exponential rubber-band curve symmetrically and bounds travel", () => {
     expect(rubberBand(0, 156)).toBe(0);
     expect(rubberBand(500, 156)).toBeLessThanOrEqual(156);
@@ -82,7 +71,6 @@ describe("playerMotion.logic", () => {
     expect(Math.abs(resolveMiniHorizontalOffset(-100, true, true))).toBeGreaterThan(60);
     expect(Math.abs(resolveMiniHorizontalOffset(-600, true, true))).toBeLessThanOrEqual(156);
     expect(Math.abs(resolveMiniHorizontalOffset(-600, true, true))).toBeGreaterThan(120);
-    expect(clampMiniSwipeOffset(500)).toBeLessThanOrEqual(156);
   });
 
   it("commits mini player horizontal swipes matching OG thresholds", () => {
@@ -149,60 +137,60 @@ describe("playerMotion.logic", () => {
   });
 
   it("resolves interactive expansion settle for effortless one-hand swipe up and down", () => {
-    expect(resolveExpansionSettle(0.6, 0, false, -420, 700)).toEqual({
+    expect(resolveExpansionSettle(0.6, 0, false, -420)).toEqual({
       open: true,
       openQueue: false,
     });
     // Upward flick from low progress with -vy >= 420 and dy < -16 opens
-    expect(resolveExpansionSettle(0.18, -440, false, -20, 700)).toEqual({
+    expect(resolveExpansionSettle(0.18, -440, false, -20)).toEqual({
       open: true,
       openQueue: false,
     });
     // Fast upward flick (-vy >= 560) opens regardless of tiny distance
-    expect(resolveExpansionSettle(0.05, -580, false, -8, 700)).toEqual({
+    expect(resolveExpansionSettle(0.05, -580, false, -8)).toEqual({
       open: true,
       openQueue: false,
     });
     // Progress >= 0.28 without strong downward reversal opens effortlessly
-    expect(resolveExpansionSettle(0.3, 100, false, -210, 700)).toEqual({
+    expect(resolveExpansionSettle(0.3, 100, false, -210)).toEqual({
       open: true,
       openQueue: false,
     });
     // Tiny bump with low velocity stays collapsed
-    expect(resolveExpansionSettle(0.08, -200, false, -56, 700)).toEqual({
+    expect(resolveExpansionSettle(0.08, -200, false, -56)).toEqual({
       open: false,
       openQueue: false,
     });
     // Reversing downward (vy >= 240) cancels mini player expansion
-    expect(resolveExpansionSettle(0.55, 700, false, -385, 700)).toEqual({
+    expect(resolveExpansionSettle(0.55, 700, false, -385)).toEqual({
       open: false,
       openQueue: false,
     });
     // Downward flick while expanded collapses (vy >= 420 && dy > 16)
-    expect(resolveExpansionSettle(0.88, 440, true, 24, 700)).toEqual({
+    expect(resolveExpansionSettle(0.88, 440, true, 24)).toEqual({
       open: false,
       openQueue: false,
     });
     // Fast downward flick while expanded collapses (vy >= 560)
-    expect(resolveExpansionSettle(0.95, 580, true, 10, 700)).toEqual({
+    expect(resolveExpansionSettle(0.95, 580, true, 10)).toEqual({
       open: false,
       openQueue: false,
     });
     // Progress <= 0.72 without strong upward reversal collapses effortlessly
-    expect(resolveExpansionSettle(0.7, -100, true, 210, 700)).toEqual({
+    expect(resolveExpansionSettle(0.7, -100, true, 210)).toEqual({
       open: false,
       openQueue: false,
     });
     // Strong upward reversal while still above 0 keeps expanded
-    expect(resolveExpansionSettle(0.65, -300, true, 245, 700)).toEqual({
+    expect(resolveExpansionSettle(0.65, -300, true, 245)).toEqual({
       open: true,
       openQueue: false,
     });
-    expect(resolveExpansionSettle(1, -100, true, -80, 700)).toEqual({
+    expect(resolveExpansionSettle(1, -100, true, -80)).toEqual({
       open: true,
       openQueue: true,
     });
-    expect(resolveExpansionSettle(0.4, 0, true, 420, 700)).toEqual({
+    expect(resolveExpansionSettle(0.4, 0, true, 420)).toEqual({
       open: false,
       openQueue: false,
     });
@@ -347,37 +335,29 @@ describe("playerMotion.logic", () => {
       nextTrack: queue[0],
       nextIndex: 0,
     });
-  });
-
-  it("resolves adjacent mini tracks with repeat-all wraparound and boundary nulls", () => {
-    const queue = [makeTrack("a"), makeTrack("b"), makeTrack("c")];
-    expect(resolveAdjacentMiniTracks(queue, 1, "off")).toEqual({
-      prev: queue[0],
-      next: queue[2],
+    expect(resolveAdjacentQueueTracks(queue, 2, "one")).toEqual({
+      prevTrack: queue[1],
+      prevIndex: 1,
+      nextTrack: null,
+      nextIndex: null,
     });
-    expect(resolveAdjacentMiniTracks(queue, 0, "off")).toEqual({
-      prev: null,
-      next: queue[1],
+    expect(resolveAdjacentQueueTracks([queue[0]!], 0, "all")).toEqual({
+      prevTrack: null,
+      prevIndex: null,
+      nextTrack: null,
+      nextIndex: null,
     });
-    expect(resolveAdjacentMiniTracks(queue, 2, "one")).toEqual({
-      prev: queue[1],
-      next: null,
+    expect(resolveAdjacentQueueTracks([], 0, "all")).toEqual({
+      prevTrack: null,
+      prevIndex: null,
+      nextTrack: null,
+      nextIndex: null,
     });
-    expect(resolveAdjacentMiniTracks(queue, 0, "all")).toEqual({
-      prev: queue[2],
-      next: queue[1],
-    });
-    expect(resolveAdjacentMiniTracks(queue, 2, "all")).toEqual({
-      prev: queue[1],
-      next: queue[0],
-    });
-    expect(resolveAdjacentMiniTracks([queue[0]!], 0, "all")).toEqual({
-      prev: null,
-      next: null,
-    });
-    expect(resolveAdjacentMiniTracks([], 0, "all")).toEqual({
-      prev: null,
-      next: null,
+    expect(resolveAdjacentQueueTracks(queue, 3, "all")).toEqual({
+      prevTrack: null,
+      prevIndex: null,
+      nextTrack: null,
+      nextIndex: null,
     });
   });
 
@@ -412,9 +392,6 @@ describe("playerMotion.logic", () => {
     expect(clampBlockedHorizontalOffset(-200, 18)).toBe(-18);
     expect(clampBlockedHorizontalOffset(40, 18)).toBeCloseTo(8.8, 4);
 
-    const blockedCover = resolveCoverHorizontalOffset(120, 380, true, false);
-    expect(blockedCover.offset).toBe(18);
-
     const immersiveSwipe = resolveCoverHorizontalOffset(-206, 412, true, true, 0);
     expect(immersiveSwipe.stride).toBe(412);
     expect(immersiveSwipe.offset).toBeCloseTo(rubberBand(-206, 184), 4);
@@ -442,17 +419,15 @@ describe("playerMotion.logic", () => {
 
   it("computes hero carousel slot transforms for normal and immersive modes", () => {
     const normalRest = computeCarouselSlotTransforms(0, false);
-    expect(normalRest.current).toEqual({ scale: 1, opacity: 1, translateY: 0 });
+    expect(normalRest.current).toEqual({ scale: 1, opacity: 1 });
     expect(normalRest.prev.scale).toBeCloseTo(0.94, 4);
     expect(normalRest.next.scale).toBeCloseTo(0.94, 4);
     expect(normalRest.next.opacity).toBeCloseTo(0.86, 4);
-    expect(normalRest.next.translateY).toBe(0);
 
     // At unitOffset = -1 (arrived at next), next becomes full hero and current recedes calmly
     const normalSettledNext = computeCarouselSlotTransforms(-1, false);
-    expect(normalSettledNext.next).toEqual({ scale: 1, opacity: 1, translateY: 0 });
+    expect(normalSettledNext.next).toEqual({ scale: 1, opacity: 1 });
     expect(normalSettledNext.current.scale).toBeCloseTo(0.94, 4);
-    expect(normalSettledNext.current.translateY).toBe(0);
 
     // Mid-swipe left: next rises smoothly toward hero prominence without vertical drop
     const normalMid = computeCarouselSlotTransforms(-0.5, false);
@@ -462,10 +437,10 @@ describe("playerMotion.logic", () => {
 
     // Immersive mode: clean flat slide with no uncanny scale-and-crop distortion
     const immersiveMid = computeCarouselSlotTransforms(-0.5, true);
-    expect(immersiveMid.next).toEqual({ scale: 1, opacity: 1, translateY: 0 });
-    expect(immersiveMid.current).toEqual({ scale: 1, opacity: 1, translateY: 0 });
+    expect(immersiveMid.next).toEqual({ scale: 1, opacity: 1 });
+    expect(immersiveMid.current).toEqual({ scale: 1, opacity: 1 });
     const immersiveSettledNext = computeCarouselSlotTransforms(-1, true);
-    expect(immersiveSettledNext.next).toEqual({ scale: 1, opacity: 1, translateY: 0 });
+    expect(immersiveSettledNext.next).toEqual({ scale: 1, opacity: 1 });
   });
 
   it("computes animated Cover <-> Queue/Lyrics sub-surface transition frames", () => {
@@ -622,9 +597,7 @@ describe("playerMotion.logic", () => {
     const start = computeArtworkMorphFrame(0, 0.26, normalRect, immersiveRect);
     expect(start.morphHeroVisible).toBe(false);
     expect(start.normalOpacity).toBe(1);
-    expect(start.normalScale).toBe(1);
     expect(start.immersiveOpacity).toBe(0);
-    expect(start.immersiveScale).toBe(1);
     expect(start.veilOpacity).toBe(0);
     expect(start.blurOpacity).toBeCloseTo(0.26, 5);
 
@@ -642,12 +615,16 @@ describe("playerMotion.logic", () => {
     const mid = computeArtworkMorphFrame(0.5, 0.26, normalRect, immersiveRect);
     expect(mid.veilOpacity).toBeCloseTo(0.5, 5);
     expect(mid.blurOpacity).toBeCloseTo(0.13, 5);
+    expect(mid.boxTranslateX).toBeCloseTo(0, 4);
+    expect(mid.boxTranslateY).toBeCloseTo(-28.5, 4);
+    expect(mid.boxScaleX).toBeCloseTo((364 + 412) / 2 / 412, 4);
+    expect(mid.boxScaleY).toBeCloseTo((364 + 586) / 2 / 586, 4);
+    expect(mid.cornerRadius * Math.sqrt(mid.boxScaleX * mid.boxScaleY)).toBeCloseTo(11, 2);
 
     const end = computeArtworkMorphFrame(1, 0.26, normalRect, immersiveRect);
     expect(end.morphHeroVisible).toBe(false);
     expect(end.normalOpacity).toBe(0);
     expect(end.immersiveOpacity).toBe(1);
-    expect(end.immersiveScale).toBe(1);
     expect(end.veilOpacity).toBe(1);
     expect(end.blurOpacity).toBe(0);
   });

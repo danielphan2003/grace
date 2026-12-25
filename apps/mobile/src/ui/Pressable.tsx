@@ -7,7 +7,6 @@ import {
   registerView,
   type SharedViewProps,
   TapGestureRecognizer,
-  type ViewProps,
   viewPropsSetters,
 } from "nitro-ui-renderer";
 
@@ -32,8 +31,6 @@ const NativeGracePress = registerView("GracePressView", () => new GracePressView
 
 interface PressHandlers {
   readonly onPress: () => void;
-  readonly onPressStart?: () => void;
-  readonly onPressCancel?: () => void;
   readonly onLongPress?: () => void;
   readonly enabled: boolean;
 }
@@ -42,29 +39,24 @@ interface PressHandlers {
  * T3-style Pressable backed by native Android PressRipple on enabled recognizers.
  */
 export function Pressable(
-  props: Omit<ViewProps, "gestureRecognizers"> & {
+  props: Omit<SharedViewProps, "children" | "gestureRecognizers"> & {
     readonly onPress: () => void;
-    readonly onPressStart?: () => void;
-    readonly onPressCancel?: () => void;
     readonly onLongPress?: () => void;
     readonly disabled?: boolean;
     readonly children?: ReactNode;
   },
 ) {
-  const { onPress, onPressStart, onPressCancel, onLongPress, disabled, ...viewProps } = props;
+  const { onPress, onLongPress, disabled, ...viewProps } = props;
   const enabled = disabled !== true;
   const handlers = useRef<PressHandlers>({
     onPress,
-    onPressStart,
-    onPressCancel,
     onLongPress,
     enabled,
   });
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- keeps native gesture recognizer callback refs current without recreating recognizers
   useLayoutEffect(() => {
-    handlers.current = { onPress, onPressStart, onPressCancel, onLongPress, enabled };
+    handlers.current = { onPress, onLongPress, enabled };
   });
-  const observesStart = onPressStart !== undefined;
   const observesLongPress = onLongPress !== undefined;
   const recognizersEnabled = Platform.OS !== "android" || enabled;
   const gestureRecognizers = useMemo(() => {
@@ -88,30 +80,12 @@ export function Pressable(
       };
       return [tap, longPress];
     }
-    if (!observesStart) return [tap];
-    const hold = new LongPressGestureRecognizer();
-    hold.isEnabled = recognizersEnabled;
-    hold.minimumPressDuration = 0.05;
-    hold.onLongPress = (recognizer) => {
-      switch (recognizer.state) {
-        case GestureRecognizerState.Began:
-          if (handlers.current.enabled) handlers.current.onPressStart?.();
-          break;
-        case GestureRecognizerState.Ended:
-          if (handlers.current.enabled) handlers.current.onPress();
-          break;
-        case GestureRecognizerState.Cancelled:
-        case GestureRecognizerState.Failed:
-          handlers.current.onPressCancel?.();
-          break;
-      }
-    };
-    return [tap, hold];
-  }, [observesStart, observesLongPress, recognizersEnabled]);
+    return [tap];
+  }, [observesLongPress, recognizersEnabled]);
 
   return (
     <NativeGracePress
-      {...(viewProps as unknown as SharedViewProps)}
+      {...viewProps}
       gestureRecognizers={enabled ? gestureRecognizers : undefined}
     />
   );

@@ -2,12 +2,18 @@ import { useMemo } from "react";
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
-import { M3Button } from "../../ui/M3Button.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { CONTENT_GUTTER, MINI_PLAYER_HEIGHT, useTheme } from "../../ui/theme.ts";
-import { triggerHaptic } from "../../ui/uikit.ts";
-import { AlbumCard } from "./AlbumCard.tsx";
-import { chunkPairs, groupAlbums } from "./libraryList.logic.ts";
+import { AlbumPairRow } from "./AlbumPairRow.tsx";
+import {
+  albumDetailParams,
+  chunkPairs,
+  formatAlbumCount,
+  formatSongCount,
+  groupAlbums,
+  trackRowFlags,
+} from "./libraryList.logic.ts";
+import { PlayShuffleButtons } from "./PlayShuffleButtons.tsx";
 import { TrackRow } from "./TrackRow.tsx";
 
 export function ArtistDetailScreen(props: {
@@ -35,40 +41,15 @@ export function ArtistDetailScreen(props: {
             {props.artist}
           </Text>
           <Text fontSize={14} color={theme.muted}>
-            {`${artistTracks.length} ${artistTracks.length === 1 ? "song" : "songs"} · ${artistAlbums.length} ${artistAlbums.length === 1 ? "album" : "albums"}`}
+            {`${formatSongCount(artistTracks.length)} · ${formatAlbumCount(artistAlbums.length)}`}
           </Text>
         </View>
 
-        <View layout={{ flexDirection: "row", gap: 12 }}>
-          <M3Button
-            variant="filled"
-            label="Play"
-            icon="play_arrow"
-            enabled={artistTracks.length > 0}
-            onPress={() => {
-              triggerHaptic("impact");
-              void store.playQueue(artistTracks, 0);
-            }}
-            layout={{ flex: 1 }}
-          />
-          <M3Button
-            variant="tonal"
-            label="Shuffle"
-            icon="shuffle"
-            contentDescription="Shuffle artist. Long press to ignore tiering"
-            enabled={artistTracks.length > 0}
-            onPress={() => {
-              triggerHaptic("selection");
-              store.playShuffledQueue(artistTracks, props.artist.trim() || "Artist", true);
-            }}
-            onLongPress={() => {
-              store.playShuffledQueue(artistTracks, props.artist.trim() || "Artist", true, {
-                ignoreTiering: true,
-              });
-            }}
-            layout={{ flex: 1 }}
-          />
-        </View>
+        <PlayShuffleButtons
+          tracks={artistTracks}
+          shuffleTitle={props.artist.trim() || "Artist"}
+          shuffleContentDescription="Shuffle artist. Long press to ignore tiering"
+        />
       </View>
 
       {albumPairs.length > 0 ? (
@@ -77,32 +58,14 @@ export function ArtistDetailScreen(props: {
             Albums
           </Text>
           {albumPairs.map(([left, right]) => (
-            <View key={left.key} layout={{ flexDirection: "row", gap: 16 }}>
-              <AlbumCard
-                album={left}
-                onPress={() =>
-                  props.navigation.navigate("AlbumDetail", {
-                    album: left.album,
-                    artist: left.artist,
-                    seedTrackId: left.seed.id,
-                  })
-                }
-              />
-              {right ? (
-                <AlbumCard
-                  album={right}
-                  onPress={() =>
-                    props.navigation.navigate("AlbumDetail", {
-                      album: right.album,
-                      artist: right.artist,
-                      seedTrackId: right.seed.id,
-                    })
-                  }
-                />
-              ) : (
-                <View layout={{ flex: 1 }} />
-              )}
-            </View>
+            <AlbumPairRow
+              key={left.key}
+              left={left}
+              right={right}
+              onOpenAlbum={(album) =>
+                props.navigation.navigate("AlbumDetail", albumDetailParams(album))
+              }
+            />
           ))}
         </View>
       ) : null}
@@ -127,12 +90,7 @@ export function ArtistDetailScreen(props: {
             <TrackRow
               key={track.id}
               track={track}
-              isActive={state.currentTrack?.id === track.id}
-              isPlaying={state.currentTrack?.id === track.id && state.audio.isPlaying}
-              isFavorite={state.favoriteIds.has(track.id)}
-              isPinned={state.pinnedTrackIds.has(track.id)}
-              isPinning={state.pinningTrackIds.has(track.id)}
-              isUnavailable={state.unavailableTrackIds.has(track.id)}
+              {...trackRowFlags(state, track.id)}
               onPress={() => {
                 void store.playQueue(artistTracks, idx);
               }}

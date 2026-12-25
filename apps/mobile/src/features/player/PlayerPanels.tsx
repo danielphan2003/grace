@@ -18,7 +18,7 @@ import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
 import { M3LyricLine } from "../../ui/M3LyricLine.tsx";
 import { M3Slider } from "../../ui/M3Slider.tsx";
 import { colorWithAlpha } from "../../ui/materialYou.logic.ts";
-import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
+import { MaterialIcon, type MaterialIconName } from "../../ui/MaterialIcon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { RemoteImage } from "../../ui/RemoteImage.tsx";
 import { SwipeActions, type SwipeActionSpec } from "../../ui/SwipeActions.tsx";
@@ -32,6 +32,8 @@ export function PlayerSeekBar(props: {
   readonly isPlaying: boolean;
   readonly active: boolean;
   readonly codecBadge: string;
+  readonly codecBadgeIcon?: MaterialIconName;
+  readonly codecBadgeProminent?: boolean;
   readonly onCodecPress?: () => void;
   readonly error: string | null;
   readonly onScrubActiveChange?: (active: boolean) => void;
@@ -135,15 +137,21 @@ export function PlayerSeekBar(props: {
                 gap: 5,
               }}
               style={{
-                background: colorWithAlpha(theme.primaryContainer, theme.dark ? 0.55 : 0.7),
+                background: props.codecBadgeProminent
+                  ? theme.primary
+                  : colorWithAlpha(theme.primaryContainer, theme.dark ? 0.55 : 0.7),
                 cornerRadius: 10,
               }}
             >
-              <MaterialIcon name="tune" size={13} color={theme.onPrimaryContainer} />
+              <MaterialIcon
+                name={props.codecBadgeIcon ?? "tune"}
+                size={13}
+                color={props.codecBadgeProminent ? theme.onPrimary : theme.onPrimaryContainer}
+              />
               <Text
                 fontSize={11}
                 fontWeight="semibold"
-                color={theme.onPrimaryContainer}
+                color={props.codecBadgeProminent ? theme.onPrimary : theme.onPrimaryContainer}
                 numberOfLines={1}
               >
                 {props.codecBadge}

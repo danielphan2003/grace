@@ -177,8 +177,13 @@ function Timeline({
           <button
             type="button"
             className={"format format-button" + (readyTrack ? " ready" : "")}
-            aria-expanded={sourceAnchor !== null}
+            aria-expanded={readyTrack ? undefined : sourceAnchor !== null}
             onClick={(event) => {
+              if (readyTrack) {
+                setSourceAnchor(null);
+                void player.switchOnDemandToLibrary(track.id);
+                return;
+              }
               const target = event.currentTarget;
               setSourceAnchor((current) => (current ? null : target));
             }}

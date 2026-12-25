@@ -2190,15 +2190,24 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
   const isLocalTrack = store.getTrackOrigin(track.id).environmentId === LOCAL_ENVIRONMENT_ID;
   const onDemandEntry = state.onDemandEntry;
   const isOnDemand = isOnDemandTrackId(track.id) || onDemandEntry !== undefined;
+  const readyUpgradeTrack =
+    isOnDemand && onDemandEntry?.upgradeStatus === "ready"
+      ? onDemandEntry.upgradedTrack
+      : undefined;
+  const readyUpgradeCodec =
+    readyUpgradeTrack?.codec.trim().toUpperCase() ||
+    onDemandEntry?.upgradeCodec?.trim().toUpperCase() ||
+    "FLAC";
+  const canSwitchToLossless = readyUpgradeTrack !== undefined;
   const isFavorite = state.isFavorite;
   const isPinned = state.isPinned;
   const codecBadge = isOnDemand
-    ? onDemandEntry?.upgradeStatus === "ready" && onDemandEntry.upgradeCodec
-      ? `YouTube · ${onDemandEntry.upgradeCodec.toUpperCase()} ready`
+    ? canSwitchToLossless
+      ? `Switch to ${readyUpgradeCodec}`
       : onDemandEntry?.upgradeStatus === "downloading" ||
           onDemandEntry?.upgradeStatus === "importing"
         ? "YouTube · Upgrading"
-        : "YouTube · Source"
+        : "YouTube"
     : store.isTrackStreamingOpus(track)
       ? "OPUS · 128 kbps · Cellular"
       : formatCodecBadge(track);
@@ -2213,6 +2222,15 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
     triggerHaptic("selection");
     void store.loadOnDemandCandidates(track);
     props.onOpenAudioSource(track.id);
+  };
+
+  const handleCodecPress = () => {
+    if (canSwitchToLossless) {
+      triggerHaptic("selection");
+      void store.switchOnDemandToLibrary(track.id);
+      return;
+    }
+    openAudioSource();
   };
 
   const trackMenuActions = buildTrackMenuActions({
@@ -2516,7 +2534,9 @@ export function ExpandablePlayer(props: ExpandablePlayerProps) {
           isPlaying={state.audio.isPlaying}
           active={expanded && tab === "cover"}
           codecBadge={codecBadge}
-          onCodecPress={isOnDemand ? openAudioSource : undefined}
+          codecBadgeIcon={canSwitchToLossless ? "auto_awesome" : "tune"}
+          codecBadgeProminent={canSwitchToLossless}
+          onCodecPress={isOnDemand ? handleCodecPress : undefined}
           error={state.audio.error}
           onScrubActiveChange={(active) => {
             scrubActiveRef.current = active;

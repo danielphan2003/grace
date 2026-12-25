@@ -4715,6 +4715,80 @@ export class GraceClientStore {
     }
   }
 
+  private scopeUpgradedTrack(track: Track, ownerEnvId: EnvironmentId): Track {
+    const scopedUpgradedId = scopedTrackIdForEnvironment(
+      ownerEnvId,
+      track.id,
+      this.primaryRemoteEnvId,
+    );
+    return scopedUpgradedId === track.id ? track : { ...track, id: scopedUpgradedId };
+  }
+
+  private replaceNonPlayingQueuedTrack(previousId: TrackId, replacement: Track): boolean {
+    if (!isOnDemandTrackId(previousId) || replacement.id === previousId) return false;
+    let changed = false;
+    const nextQueue = this.state.queue.map((item, idx) => {
+      if (item.id === previousId && idx !== this.state.queueIndex) {
+        changed = true;
+        return replacement;
+      }
+      return item;
+    });
+    if (!changed) return false;
+    if (this.state.currentTrack?.id !== previousId) {
+      this.unshuffledQueue = this.unshuffledQueue.map((item) =>
+        item.id === previousId ? replacement : item,
+      );
+    }
+    this.emit({ queue: nextQueue });
+    this.syncUpcomingAudioQueue(nextQueue, this.state.queueIndex);
+    this.persistPlayback();
+    this.schedulePushQueue();
+    return true;
+  }
+
+  async replaceQueuedTrack(previousId: TrackId, replacement: Track): Promise<boolean> {
+    if (!isOnDemandTrackId(previousId) || replacement.id === previousId) return false;
+    const isCurrent = this.state.currentTrack?.id === previousId;
+    const hasInQueue = this.state.queue.some((item) => item.id === previousId);
+    if (!isCurrent && !hasInQueue) return false;
+
+    const nextQueue = this.state.queue.map((item) => (item.id === previousId ? replacement : item));
+    this.unshuffledQueue = this.unshuffledQueue.map((item) =>
+      item.id === previousId ? replacement : item,
+    );
+    const nextCurrentTrack = isCurrent ? replacement : this.state.currentTrack;
+    this.emit({ queue: nextQueue, currentTrack: nextCurrentTrack });
+
+    if (isCurrent) {
+      const targetIndex =
+        this.state.queueIndex >= 0 && this.state.queueIndex < nextQueue.length
+          ? this.state.queueIndex
+          : Math.max(
+              0,
+              nextQueue.findIndex((item) => item.id === replacement.id),
+            );
+      const maxPos =
+        replacement.durationMs > 500 ? replacement.durationMs - 500 : this.latestAudioPositionMs;
+      const positionMs = Math.max(0, Math.min(this.latestAudioPositionMs, maxPos));
+      const refs = nextQueue.map((t) => this.toAudioTrackRef(t));
+      this.audio.setQueue(refs, targetIndex, positionMs, this.state.audio.isPlaying);
+      this.nativeQueueLoaded = true;
+      void this.loadLyricsForTrack(replacement);
+    } else {
+      this.syncUpcomingAudioQueue(nextQueue, this.state.queueIndex);
+    }
+    this.persistPlayback();
+    this.schedulePushQueue();
+    return true;
+  }
+
+  async switchOnDemandToLibrary(trackId: TrackId): Promise<boolean> {
+    const entry = this.state.onDemand[trackId];
+    if (entry?.upgradedTrack === undefined) return false;
+    return this.replaceQueuedTrack(trackId, entry.upgradedTrack);
+  }
+
   private applyUpgradeJob(
     trackId: string,
     job: {
@@ -4734,6 +4808,8 @@ export class GraceClientStore {
   ): void {
     const existing = this.state.onDemand[trackId];
     if (!existing) return;
+    const targetEnvId = ownerEnvId ?? this.getTrackOrigin(trackId as TrackId).environmentId;
+    const upgradedTrack = job.track ? this.scopeUpgradedTrack(job.track, targetEnvId) : undefined;
     const updated: OnDemandEntry = {
       ...existing,
       upgradeStatus: job.status,
@@ -4747,20 +4823,13 @@ export class GraceClientStore {
       ...(job.progress !== undefined ? { upgradeProgress: job.progress } : {}),
       ...(job.candidateIndex !== undefined ? { upgradeAttempt: job.candidateIndex } : {}),
       ...(job.candidateCount !== undefined ? { upgradeTotalAttempts: job.candidateCount } : {}),
-      ...(job.track ? { upgradedTrack: job.track } : {}),
+      ...(upgradedTrack ? { upgradedTrack } : {}),
       ...(job.error ? { upgradeError: job.error } : {}),
     };
     this.emit({ onDemand: { ...this.state.onDemand, [trackId]: updated } });
-    if (job.status === "ready" && job.track) {
-      const targetEnvId = ownerEnvId ?? this.getTrackOrigin(trackId as TrackId).environmentId;
-      const scopedUpgradedId = scopedTrackIdForEnvironment(
-        targetEnvId,
-        job.track.id,
-        this.primaryRemoteEnvId,
-      );
-      const upgradedTrack =
-        scopedUpgradedId === job.track.id ? job.track : { ...job.track, id: scopedUpgradedId };
+    if (job.status === "ready" && upgradedTrack) {
       const oldId = trackId as TrackId;
+      this.replaceNonPlayingQueuedTrack(oldId, upgradedTrack);
       if (this.offline && this.state.pinnedTrackIds.has(oldId) && upgradedTrack.id !== oldId) {
         void this.pinTrack(upgradedTrack)
           .then(() => {
@@ -4829,6 +4898,10 @@ export class GraceClientStore {
 
     const current = this.state.onDemand[odId] ?? baseEntry;
     const upgradeFresh = (this.upgradeRequestGen.get(odId) ?? 0) === requestGen;
+    const scopedUpgradeTrack =
+      upgradeFresh && upgradeResult?.track
+        ? this.scopeUpgradedTrack(upgradeResult.track, cap.envId)
+        : undefined;
     const nextEntry: OnDemandEntry = {
       ...current,
       ...(matchResult
@@ -4865,7 +4938,7 @@ export class GraceClientStore {
               ...(upgradeResult.candidateCount !== undefined
                 ? { upgradeTotalAttempts: upgradeResult.candidateCount }
                 : {}),
-              ...(upgradeResult.track ? { upgradedTrack: upgradeResult.track } : {}),
+              ...(scopedUpgradeTrack ? { upgradedTrack: scopedUpgradeTrack } : {}),
               ...(upgradeResult.error ? { upgradeError: upgradeResult.error } : {}),
             }
           : current.upgradeStatus === "searching" ||
@@ -4876,6 +4949,10 @@ export class GraceClientStore {
         : {}),
     };
     this.emit({ onDemand: { ...this.state.onDemand, [odId]: nextEntry } });
+
+    if (upgradeFresh && upgradeResult?.status === "ready" && scopedUpgradeTrack) {
+      this.replaceNonPlayingQueuedTrack(odId, scopedUpgradeTrack);
+    }
 
     if (
       upgradeFresh &&

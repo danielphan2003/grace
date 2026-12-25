@@ -1501,6 +1501,133 @@ describe("GraceClientStore", () => {
     store.dispose();
   });
 
+  it("auto-swaps non-playing queued copies on lossless ready and switches active track on switchOnDemandToLibrary", async () => {
+    const storage = makeMemoryStorage();
+    const audio = makeFakeAudio();
+    const setQueueCalls: Array<{
+      readonly ids: ReadonlyArray<string>;
+      readonly index: number;
+      readonly posMs: number;
+      readonly autoPlay: boolean;
+    }> = [];
+    const wrappedAudio: GraceAudioHost = {
+      ...audio.host,
+      setQueue: (tracks, startIndex, startPosMs, autoPlay) => {
+        setQueueCalls.push({
+          ids: tracks.map((t) => t.id),
+          index: startIndex,
+          posMs: startPosMs,
+          autoPlay,
+        });
+        audio.host.setQueue(tracks, startIndex, startPosMs, autoPlay);
+      },
+    };
+    const odTrack: Track = {
+      ...sampleTrack,
+      id: "od_what_love_is" as TrackId,
+      title: "What Love Is",
+      artist: "Zimmer90",
+      codec: "opus",
+      durationMs: 221_000,
+      sizeBytes: 0,
+    };
+    const otherTrack: Track = {
+      ...sampleTrack,
+      id: "trk_other" as TrackId,
+      title: "Other Song",
+    };
+    const upgradedTrack: Track = {
+      ...sampleTrack,
+      id: "trk_what_love_is_flac" as TrackId,
+      title: "What Love Is",
+      artist: "Zimmer90",
+      codec: "flac",
+      durationMs: 221_000,
+      sizeBytes: 34_000_000,
+    };
+
+    const store = new GraceClientStore({
+      storage,
+      audio: wrappedAudio,
+      fetch: async (url) => {
+        if (url.includes("/api/discovery/upgrade")) {
+          return jsonResponse({
+            trackId: odTrack.id,
+            status: "ready",
+            selectedCodec: "flac",
+            upgradedTrack,
+          });
+        }
+        if (url.includes("/api/sync?")) {
+          return jsonResponse({
+            fromCursor: 0,
+            cursor: 2,
+            upsertedTracks: [upgradedTrack, otherTrack],
+            removedTrackIds: [],
+            hasMore: false,
+          });
+        }
+        if (url.includes("/api/favorites")) return jsonResponse({ trackIds: [] });
+        if (url.includes("/api/history")) return jsonResponse({ entries: [] });
+        if (url.includes("/api/stats")) {
+          return jsonResponse({
+            trackCount: 2,
+            albumCount: 1,
+            artistCount: 1,
+            totalDurationMs: 400_000,
+            totalBytes: 34_000_000,
+            syncCursor: 2,
+          });
+        }
+        if (url.includes("/api/queue")) return jsonResponse(null, 404);
+        return jsonResponse({}, 404);
+      },
+    });
+
+    store.setConnection({ serverUrl: "https://grace.c-137.me", token: "tok_switch" });
+    store.playQueue([odTrack, otherTrack, odTrack], 0, "Discovery", true);
+    audio.emitSnapshot({
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: 90_000,
+      durationMs: 221_000,
+      currentIndex: 0,
+      activeTrackId: odTrack.id,
+      error: null,
+    });
+
+    setQueueCalls.length = 0;
+    await store.retryOnDemandUpgrade(odTrack);
+
+    // Upcoming copy (index 2) is auto-swapped to FLAC while active track (index 0) keeps playing.
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([
+      odTrack.id,
+      otherTrack.id,
+      upgradedTrack.id,
+    ]);
+    expect(store.getSnapshot().currentTrack?.id).toBe(odTrack.id);
+    expect(store.getSnapshot().onDemand[odTrack.id]?.upgradedTrack?.id).toBe(upgradedTrack.id);
+
+    // Tapping Switch to FLAC replaces the active track and preserves playback position.
+    setQueueCalls.length = 0;
+    const switched = await store.switchOnDemandToLibrary(odTrack.id);
+    expect(switched).toBe(true);
+    expect(store.getSnapshot().queue.map((t) => t.id)).toEqual([
+      upgradedTrack.id,
+      otherTrack.id,
+      upgradedTrack.id,
+    ]);
+    expect(store.getSnapshot().currentTrack?.id).toBe(upgradedTrack.id);
+    expect(setQueueCalls).toHaveLength(1);
+    expect(setQueueCalls[0]).toEqual({
+      ids: [upgradedTrack.id, otherTrack.id, upgradedTrack.id],
+      index: 0,
+      posMs: 90_000,
+      autoPlay: true,
+    });
+    store.dispose();
+  });
+
   it("ignores WS QueueStateUpdated echoes while buffering or during an in-flight PATCH", async () => {
     vi.useFakeTimers();
     const storage = makeMemoryStorage();

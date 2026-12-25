@@ -4109,6 +4109,21 @@ export class GracePlayerStore {
     });
     if (becameReady && upgradedTrack !== undefined) {
       const codecLabel = upgradedTrack.codec.trim().toUpperCase();
+      if (this.state.currentTrack?.id !== trackId) {
+        void this.replaceQueuedTrack(trackId, upgradedTrack);
+      } else if (
+        this.state.queue.some((item, idx) => item.id === trackId && idx !== this.state.queueIndex)
+      ) {
+        const nextQueue = this.state.queue.map((item, idx) =>
+          item.id === trackId && idx !== this.state.queueIndex ? upgradedTrack : item,
+        );
+        this.setState({ queue: nextQueue });
+        this.engine.reconcileTracks(
+          this.state.currentTrack ?? undefined,
+          this.getNextUpcomingTrack(nextQueue, this.state.queueIndex),
+        );
+        this.syncQueueToServer(this.state.queueIndex, this.state.audio.isPlaying);
+      }
       if (this.state.favoriteIds.has(trackId)) {
         const wasSavedVirtual = this.state.tracks.some((t) => t.id === trackId);
         if (wasSavedVirtual) {

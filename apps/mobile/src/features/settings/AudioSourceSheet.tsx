@@ -4,7 +4,7 @@ import type { TrackId } from "@grace/contracts";
 import { Text, TextInput, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
-import { GroupedSection } from "../../ui/Grouped.tsx";
+import { GroupedDisclosureRow, GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
 import { MaterialIcon } from "../../ui/MaterialIcon.tsx";
@@ -26,7 +26,7 @@ function describeUpgradeStatus(entry: OnDemandEntry | undefined): {
   readonly active: boolean;
 } {
   const status = entry?.upgradeStatus ?? "no_match";
-  const codec = entry?.upgradeCodec;
+  const codec = (entry?.upgradedTrack?.codec ?? entry?.upgradeCodec)?.trim().toUpperCase();
   const filename = entry?.upgradeFilename;
   const error = entry?.upgradeError;
   switch (status) {
@@ -77,8 +77,8 @@ function describeUpgradeStatus(entry: OnDemandEntry | undefined): {
       };
     case "ready":
       return {
-        title: "Upgraded to lossless",
-        subtitle: codec ? `${codec.toUpperCase()} added to your library` : "Available in library",
+        title: codec ? `${codec} ready in library` : "Lossless ready in library",
+        subtitle: "Currently playing YouTube · switch keeps your spot",
         active: false,
       };
     case "failed":
@@ -114,6 +114,7 @@ export function AudioSourceSheet(props: {
   const activeVideoId =
     entry?.youtubeVideoId ?? (props.trackId.startsWith("yt_") ? props.trackId.slice(3) : undefined);
   const [query, setQuery] = useState(() => (track ? `${track.artist} ${track.title}`.trim() : ""));
+  const [searchExpanded, setSearchExpanded] = useState(false);
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- fetches current server upgrade progress and resumes polling when sheet opens
   useEffect(() => {
@@ -123,6 +124,9 @@ export function AudioSourceSheet(props: {
   }, [store, track?.id]);
 
   const upgradeInfo = describeUpgradeStatus(entry);
+  const readyTrack = entry?.upgradeStatus === "ready" ? entry.upgradedTrack : undefined;
+  const readyCodec =
+    readyTrack?.codec.trim().toUpperCase() || entry?.upgradeCodec?.trim().toUpperCase() || "FLAC";
   const canRetryUpgrade = track !== null && !upgradeInfo.active && entry?.upgradeStatus !== "ready";
 
   const candidates = entry?.youtubeCandidates ?? [];
@@ -162,93 +166,81 @@ export function AudioSourceSheet(props: {
               {track.artist}
             </Text>
           </View>
+          <View
+            layout={{ paddingHorizontal: 10, paddingVertical: 4 }}
+            style={{ background: theme.surfaceContainerHigh, cornerRadius: 999 }}
+          >
+            <Text fontSize={11} fontWeight="semibold" color={theme.muted}>
+              YouTube
+            </Text>
+          </View>
         </View>
       ) : null}
 
-      <GroupedSection title="Search query">
-        <View layout={{ padding: 14, gap: 10 }}>
-          <TextInput
-            defaultValue={query}
-            onTextChanged={(change) => {
-              setQuery(change.text);
-            }}
-            placeholder="Artist, title, or search terms"
-            layout={{ height: 46, paddingHorizontal: 14 }}
-            style={{ background: theme.surfaceContainerLowest, cornerRadius: 16 }}
-          />
-          <View layout={{ flexDirection: "row", gap: 10 }}>
-            <View layout={{ flex: 1 }}>
-              <M3Button
-                variant="tonal"
-                icon="search"
-                label="YouTube"
-                contentDescription="Search YouTube with query"
-                onPress={() => {
-                  dismissKeyboard();
-                  triggerHaptic("selection");
-                  void store.searchOnDemandYoutubeCandidates(props.trackId as TrackId, query);
-                }}
-              />
+      <GroupedSection title={readyTrack ? "Library lossless" : "Lossless upgrade"}>
+        {readyTrack ? (
+          <View layout={{ padding: 16, gap: 12 }}>
+            <View layout={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+              <MaterialIcon name="auto_awesome" size={22} color={theme.primary} />
+              <View layout={{ flex: 1, gap: 2 }}>
+                <Text fontSize={15} fontWeight="medium" color={theme.foreground}>
+                  {upgradeInfo.title}
+                </Text>
+                <Text fontSize={13} color={theme.muted} numberOfLines={2}>
+                  {upgradeInfo.subtitle}
+                </Text>
+              </View>
             </View>
-            <View layout={{ flex: 1 }}>
-              <M3Button
-                variant="tonal"
-                icon="auto_awesome"
-                label="Soulseek"
-                contentDescription="Search Soulseek with query"
-                onPress={() => {
-                  dismissKeyboard();
-                  triggerHaptic("selection");
-                  if (track) void store.retryOnDemandUpgrade(track, query);
-                }}
-              />
-            </View>
-          </View>
-        </View>
-      </GroupedSection>
-
-      <GroupedSection title="Lossless upgrade">
-        <View
-          layout={{
-            flexDirection: "row",
-            alignItems: "center",
-            paddingHorizontal: 16,
-            paddingVertical: 14,
-            gap: 12,
-          }}
-        >
-          {upgradeInfo.active ? (
-            <M3LoadingIndicator size={24} contentDescription={upgradeInfo.title} />
-          ) : (
-            <MaterialIcon
-              name={entry?.upgradeStatus === "ready" ? "check" : "auto_awesome"}
-              size={22}
-              color={entry?.upgradeStatus === "ready" ? theme.primary : theme.muted}
-            />
-          )}
-          <View layout={{ flex: 1, gap: 2 }}>
-            <Text fontSize={15} fontWeight="medium" color={theme.foreground}>
-              {upgradeInfo.title}
-            </Text>
-            <Text fontSize={13} color={theme.muted} numberOfLines={2}>
-              {upgradeInfo.subtitle}
-            </Text>
-          </View>
-          {canRetryUpgrade ? (
             <M3Button
-              variant="tonal"
-              icon="refresh"
-              label="Retry"
+              variant="filled"
+              icon="auto_awesome"
+              label={`Switch to ${readyCodec}`}
               onPress={() => {
                 triggerHaptic("selection");
-                void store.retryOnDemandUpgrade(track, query);
+                void store.switchOnDemandToLibrary(props.trackId as TrackId);
+                props.navigation.goBack();
               }}
             />
-          ) : null}
-        </View>
+          </View>
+        ) : (
+          <View
+            layout={{
+              flexDirection: "row",
+              alignItems: "center",
+              paddingHorizontal: 16,
+              paddingVertical: 14,
+              gap: 12,
+            }}
+          >
+            {upgradeInfo.active ? (
+              <M3LoadingIndicator size={24} contentDescription={upgradeInfo.title} />
+            ) : (
+              <MaterialIcon name="auto_awesome" size={22} color={theme.muted} />
+            )}
+            <View layout={{ flex: 1, gap: 2 }}>
+              <Text fontSize={15} fontWeight="medium" color={theme.foreground}>
+                {upgradeInfo.title}
+              </Text>
+              <Text fontSize={13} color={theme.muted} numberOfLines={2}>
+                {upgradeInfo.subtitle}
+              </Text>
+            </View>
+            {canRetryUpgrade ? (
+              <M3Button
+                variant="tonal"
+                icon="refresh"
+                label="Retry"
+                onPress={() => {
+                  triggerHaptic("selection");
+                  void store.retryOnDemandUpgrade(track, query);
+                }}
+              />
+            ) : null}
+          </View>
+        )}
       </GroupedSection>
 
-      <GroupedSection title="YouTube audio sources">
+      <GroupedSection title="YouTube stream">
         {candidates.length === 0 ? (
           <View layout={{ padding: 16, gap: 10, alignItems: "center" }}>
             <Text fontSize={14} color={theme.muted} textAlign="center">
@@ -270,7 +262,9 @@ export function AudioSourceSheet(props: {
           candidates.map((candidate) => {
             const isSelected = candidate.id === activeVideoId;
             const durationText = candidate.durationMs > 0 ? formatClock(candidate.durationMs) : "";
-            const metaText = [candidate.channel, durationText].filter(Boolean).join(" · ");
+            const metaText = [isSelected ? "Playing now" : "", candidate.channel, durationText]
+              .filter(Boolean)
+              .join(" · ");
             return (
               <Pressable
                 key={candidate.id}
@@ -310,6 +304,58 @@ export function AudioSourceSheet(props: {
             );
           })
         )}
+      </GroupedSection>
+
+      <GroupedSection>
+        <GroupedDisclosureRow
+          title="Search manually"
+          expanded={searchExpanded}
+          onToggle={() => {
+            triggerHaptic("selection");
+            setSearchExpanded((value) => !value);
+          }}
+        />
+        {searchExpanded ? (
+          <View layout={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 16, gap: 10 }}>
+            <TextInput
+              defaultValue={query}
+              onTextChanged={(change) => {
+                setQuery(change.text);
+              }}
+              placeholder="Artist, title, or search terms"
+              layout={{ height: 46, paddingHorizontal: 14 }}
+              style={{ background: theme.surfaceContainerLowest, cornerRadius: 16 }}
+            />
+            <View layout={{ flexDirection: "row", gap: 10 }}>
+              <View layout={{ flex: 1 }}>
+                <M3Button
+                  variant="tonal"
+                  icon="search"
+                  label="YouTube"
+                  contentDescription="Search YouTube with query"
+                  onPress={() => {
+                    dismissKeyboard();
+                    triggerHaptic("selection");
+                    void store.searchOnDemandYoutubeCandidates(props.trackId as TrackId, query);
+                  }}
+                />
+              </View>
+              <View layout={{ flex: 1 }}>
+                <M3Button
+                  variant="tonal"
+                  icon="auto_awesome"
+                  label="Soulseek"
+                  contentDescription="Search Soulseek with query"
+                  onPress={() => {
+                    dismissKeyboard();
+                    triggerHaptic("selection");
+                    if (track) void store.retryOnDemandUpgrade(track, query);
+                  }}
+                />
+              </View>
+            </View>
+          </View>
+        ) : null}
       </GroupedSection>
     </ScrollPage>
   );

@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.core.graphics.ColorUtils
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.callAndForget
@@ -86,11 +87,25 @@ private constructor(
 
   private fun applyPaletteColors(sw: MaterialSwitch) {
     val p = GraceUIKitHelpers.activePalette ?: return
+    val stateDisabledChecked = intArrayOf(-android.R.attr.state_enabled, android.R.attr.state_checked)
+    val stateDisabled = intArrayOf(-android.R.attr.state_enabled)
     val stateChecked = intArrayOf(android.R.attr.state_checked)
     val stateDefault = intArrayOf()
-    sw.thumbTintList = ColorStateList(arrayOf(stateChecked, stateDefault), intArrayOf(p.onPrimary, p.outline))
-    sw.trackTintList = ColorStateList(arrayOf(stateChecked, stateDefault), intArrayOf(p.primary, p.surfaceContainerHigh))
-    sw.trackDecorationTintList = ColorStateList(arrayOf(stateChecked, stateDefault), intArrayOf(Color.TRANSPARENT, p.outline))
+    val onSurface12 = ColorUtils.setAlphaComponent(p.onSurface, 31)
+    val onSurface38 = ColorUtils.setAlphaComponent(p.onSurface, 97)
+    val states = arrayOf(stateDisabledChecked, stateDisabled, stateChecked, stateDefault)
+    sw.thumbTintList = ColorStateList(
+      states,
+      intArrayOf(p.surface, onSurface38, p.onPrimary, p.outline),
+    )
+    sw.trackTintList = ColorStateList(
+      states,
+      intArrayOf(onSurface12, onSurface12, p.primary, p.surfaceContainerHigh),
+    )
+    sw.trackDecorationTintList = ColorStateList(
+      states,
+      intArrayOf(Color.TRANSPARENT, onSurface12, Color.TRANSPARENT, p.outline),
+    )
   }
 
   private fun ensureSwitch(themeGen: Int): MaterialSwitch {

@@ -573,9 +573,9 @@ class RecognizeForegroundService : Service() {
 
   private fun stopForegroundCompat() {
     runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
-    runCatching {
-      getSystemService(NotificationManager::class.java)?.cancel(SESSION_NOTIFICATION_ID)
-    }
+    val manager = getSystemService(NotificationManager::class.java)
+    runCatching { manager?.cancel(SESSION_NOTIFICATION_ID) }
+    runCatching { manager?.cancel(ERROR_NOTIFICATION_ID) }
   }
 
   private fun buildSessionNotification(): Notification {
@@ -615,6 +615,9 @@ class RecognizeForegroundService : Service() {
       .setContentIntent(openAppIntent())
       .setCategory(Notification.CATEGORY_SERVICE)
       .setVisibility(Notification.VISIBILITY_PUBLIC)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+    }
     if (Build.VERSION.SDK_INT >= 36) {
       val style = Notification.ProgressStyle()
         .setProgressIndeterminate(listening)
@@ -692,7 +695,7 @@ class RecognizeForegroundService : Service() {
       servicePendingIntent(ACTION_STOP, ACTION_STOP_REQUEST),
     )
     views.setOnClickPendingIntent(R.id.recognize_root, openAppIntent())
-    return Notification.Builder(this, CHANNEL_FALLBACK)
+    val builder = Notification.Builder(this, CHANNEL_FALLBACK)
       .setSmallIcon(R.drawable.ic_recognize_tile)
       .setContentTitle(title)
       .setContentText(sessionText(listening))
@@ -705,7 +708,10 @@ class RecognizeForegroundService : Service() {
       .setContentIntent(openAppIntent())
       .setCategory(Notification.CATEGORY_SERVICE)
       .setVisibility(Notification.VISIBILITY_PUBLIC)
-      .build()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+    }
+    return builder.build()
   }
 
   private fun sessionText(listening: Boolean): String {

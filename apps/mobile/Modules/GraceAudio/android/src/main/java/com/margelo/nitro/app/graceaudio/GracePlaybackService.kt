@@ -1347,7 +1347,7 @@ object GraceAudioController {
   fun setAacOffloadEnabled(enabled: Boolean) {
     aacOffloadEnabled = enabled
     mainHandler.post {
-      if (enabled) offloadDisabledTrackId = null
+      if (enabled && audioOffloadEnabled) offloadDisabledTrackId = null
       player?.let { applyOffloadPreference(it) }
     }
   }

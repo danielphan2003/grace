@@ -89,6 +89,12 @@ export const GroupedRow = memo(function GroupedRow(props: {
       : disabled
         ? theme.tertiaryText
         : (props.iconColor ?? tint ?? theme.muted);
+  const secondaryColor =
+    props.selected === true
+      ? theme.onSecondaryContainer
+      : disabled
+        ? theme.tertiaryText
+        : theme.muted;
 
   const labelContent = (
     <>
@@ -104,22 +110,13 @@ export const GroupedRow = memo(function GroupedRow(props: {
           <Text fontSize={15} color={titleColor} numberOfLines={1}>
             {props.title}
           </Text>
-          <Text
-            fontSize={13}
-            color={props.selected === true ? theme.onSecondaryContainer : theme.muted}
-            numberOfLines={2}
-          >
+          <Text fontSize={13} color={secondaryColor} numberOfLines={2}>
             {props.subtitle}
           </Text>
         </View>
       )}
       {props.detail === undefined ? null : (
-        <Text
-          fontSize={14}
-          color={props.selected === true ? theme.onSecondaryContainer : theme.muted}
-          numberOfLines={1}
-          layout={DETAIL_LAYOUT}
-        >
+        <Text fontSize={14} color={secondaryColor} numberOfLines={1} layout={DETAIL_LAYOUT}>
           {props.detail}
         </Text>
       )}

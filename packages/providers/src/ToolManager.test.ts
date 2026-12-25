@@ -77,11 +77,35 @@ test("extracts verified tar.gz member for slskr and auto-updates bgutil-pot usin
   const archiveSrc = await NodeFSP.mkdtemp(NodePath.resolve(".grace-tools-src-"));
   try {
     const slskrBin = '#!/bin/sh\n[ "$1" = "version" ] || exit 2\necho "slskr 0.2.108"\n';
-    await NodeFSP.writeFile(NodePath.join(archiveSrc, "slskr"), slskrBin, { mode: 0o755 });
+    const releaseDir = "slskr-v0.2.108-x86_64-unknown-linux-musl";
+    await NodeFSP.mkdir(NodePath.join(archiveSrc, releaseDir), { recursive: true });
+    await NodeFSP.writeFile(NodePath.join(archiveSrc, releaseDir, "slskr"), slskrBin, {
+      mode: 0o755,
+    });
     const archivePath = NodePath.join(archiveSrc, "slskr.tar.gz");
-    NodeChildProcess.execFileSync("tar", ["-czf", archivePath, "-C", archiveSrc, "slskr"]);
+    NodeChildProcess.execFileSync("tar", [
+      "-czf",
+      archivePath,
+      "-C",
+      archiveSrc,
+      `${releaseDir}/slskr`,
+    ]);
     const archiveBytes = await NodeFSP.readFile(archivePath);
     const archiveHash = NodeCrypto.createHash("sha256").update(archiveBytes).digest("hex");
+
+    const nestedDir = NodePath.join(archiveSrc, "nested", "deep");
+    await NodeFSP.mkdir(nestedDir, { recursive: true });
+    await NodeFSP.writeFile(NodePath.join(nestedDir, "slskr"), slskrBin, { mode: 0o755 });
+    const badArchivePath = NodePath.join(archiveSrc, "bad-slskr.tar.gz");
+    NodeChildProcess.execFileSync("tar", [
+      "-czf",
+      badArchivePath,
+      "-C",
+      archiveSrc,
+      "nested/deep/slskr",
+    ]);
+    const badArchiveBytes = await NodeFSP.readFile(badArchivePath);
+    const badArchiveHash = NodeCrypto.createHash("sha256").update(badArchiveBytes).digest("hex");
 
     const potBin = '#!/bin/sh\n[ "$1" = "--version" ] || exit 2\necho "bgutil-pot 0.8.1"\n';
     const potHash = NodeCrypto.createHash("sha256").update(potBin).digest("hex");
@@ -95,7 +119,13 @@ test("extracts verified tar.gz member for slskr and auto-updates bgutil-pot usin
         });
       }
       if (url.pathname.endsWith("/SHA256SUMS.txt")) {
-        return new Response(`${archiveHash}  slskr-v0.2.108-x86_64-unknown-linux-musl.tar.gz\n`);
+        return new Response(
+          `${archiveHash}  slskr-v0.2.108-x86_64-unknown-linux-musl.tar.gz\n` +
+            `${badArchiveHash}  bad-slskr.tar.gz\n`,
+        );
+      }
+      if (url.pathname.endsWith("/bad-slskr.tar.gz")) {
+        return new Response(badArchiveBytes);
       }
       if (url.pathname.endsWith(".tar.gz")) {
         return new Response(archiveBytes);
@@ -107,6 +137,17 @@ test("extracts verified tar.gz member for slskr and auto-updates bgutil-pot usin
     }) as typeof fetch;
 
     const tools = new ToolManager(dir, request);
+    await expect(
+      tools.install({
+        toolId: "slskr",
+        version: "v0.2.107",
+        releaseUrl: "https://github.com/snapetech-org/slskr/releases/download/v0.2.107",
+        asset: "bad-slskr.tar.gz",
+        checksumAsset: "SHA256SUMS.txt",
+        archiveMember: "slskr",
+      }),
+    ).rejects.toThrow("Missing archive member");
+
     await tools.install({
       toolId: "slskr",
       version: "v0.2.108",

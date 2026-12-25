@@ -538,7 +538,10 @@ class RecognizeForegroundService : Service() {
     val buf = ByteArray(bufferSize)
     var sumSquares = 0.0
     var sampleCount = 0L
-    val deadline = SystemClock.elapsedRealtime() + RECORD_MS
+    val startMs = SystemClock.elapsedRealtime()
+    val earlyCheckAt = startMs + EARLY_SILENCE_CHECK_MS
+    val deadline = startMs + RECORD_MS
+    var checkedEarlySilence = false
     var interrupted = false
     try {
       record.startRecording()
@@ -556,6 +559,12 @@ class RecognizeForegroundService : Service() {
           sampleCount += samples
         } else if (read < 0) {
           break
+        }
+        if (!checkedEarlySilence && SystemClock.elapsedRealtime() >= earlyCheckAt) {
+          checkedEarlySilence = true
+          if (sampleCount == 0L || sqrt(sumSquares / sampleCount) < INTERNAL_SILENCE_RMS) {
+            return null
+          }
         }
         if (Thread.currentThread().isInterrupted) {
           interrupted = true
@@ -1091,6 +1100,7 @@ class RecognizeForegroundService : Service() {
     private const val RESULT_NOTIFICATION_ID_BASE = 4960
     private const val ERROR_NOTIFICATION_ID = 4950
     private const val RECORD_MS = 10_000
+    private const val EARLY_SILENCE_CHECK_MS = 2_500
     private const val INTERNAL_SILENCE_RMS = 20.0
     private const val MAX_AUDIO_BYTES = 5 * 1024 * 1024
     private const val EXTRA_PROJECTION_RESULT_CODE = "me.c137.grace.extra.PROJECTION_RESULT_CODE"

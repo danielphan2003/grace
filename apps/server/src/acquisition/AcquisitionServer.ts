@@ -340,6 +340,13 @@ const json = (response: NodeHttp.ServerResponse, body: unknown, status = 200): v
   response.end(JSON.stringify(body));
 };
 
+const reWarmPoTokens = (): void => {
+  void youtube.tokens.start().then(() => {
+    if (!youtube.tokens.warm) return youtube.tokens.start();
+    return undefined;
+  });
+};
+
 const runBoundedBytes = async (
   executable: string,
   args: ReadonlyArray<string>,
@@ -355,6 +362,14 @@ const runBoundedBytes = async (
         ...(process.env.SSL_CERT_FILE === undefined
           ? {}
           : { SSL_CERT_FILE: process.env.SSL_CERT_FILE }),
+        ...(process.env.NIX_LD === undefined ? {} : { NIX_LD: process.env.NIX_LD }),
+        ...(process.env.NIX_LD_LIBRARY_PATH === undefined
+          ? {}
+          : { NIX_LD_LIBRARY_PATH: process.env.NIX_LD_LIBRARY_PATH }),
+        ...(process.env.LD_LIBRARY_PATH === undefined
+          ? {}
+          : { LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH }),
+        ...(process.env.TMPDIR === undefined ? {} : { TMPDIR: process.env.TMPDIR }),
         ...extraEnv,
       },
     });
@@ -1514,14 +1529,14 @@ const server = NodeHttp.createServer(async (request, response) => {
       if (action === "update") {
         const result = await tools.checkAndUpdate(toolId, HOST_ARCH);
         if (toolId === "bgutil-pot" && result.updated) {
-          void youtube.tokens.start();
+          reWarmPoTokens();
         }
         json(response, { ...result, tools: await tools.status() });
         return;
       }
       await tools.rollback(toolId);
       if (toolId === "bgutil-pot") {
-        void youtube.tokens.start();
+        reWarmPoTokens();
       }
       json(response, { toolId, rolledBack: true, tools: await tools.status() });
       return;
@@ -1897,7 +1912,7 @@ export function startAcquisitionServer(): void {
           if (item.ok && item.updated) {
             console.log(`grace-acquisition: updated ${item.toolId} to ${item.version}`);
             if (item.toolId === "bgutil-pot") {
-              void youtube.tokens.start();
+              reWarmPoTokens();
             }
           } else if (!item.ok) {
             console.warn(`grace-acquisition: ${item.toolId} update skipped: ${item.error}`);

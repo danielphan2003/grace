@@ -19,6 +19,12 @@ export function runBgutilPot(executable: string, contentBinding: string): Promis
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH ?? "",
       ...(process.env.SSL_CERT_FILE ? { SSL_CERT_FILE: process.env.SSL_CERT_FILE } : {}),
+      ...(process.env.NIX_LD ? { NIX_LD: process.env.NIX_LD } : {}),
+      ...(process.env.NIX_LD_LIBRARY_PATH
+        ? { NIX_LD_LIBRARY_PATH: process.env.NIX_LD_LIBRARY_PATH }
+        : {}),
+      ...(process.env.LD_LIBRARY_PATH ? { LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH } : {}),
+      ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
     };
     NodeChildProcess.execFile(
       executable,

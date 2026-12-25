@@ -149,6 +149,15 @@ const readBoundedBytes = async (response: Response, maxBytes: number): Promise<U
   return out;
 };
 
+const SAFE_TOP_DIR = /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$/u;
+
+const matchesArchiveMember = (name: string, member: string): boolean => {
+  if (name === member || name === `./${member}`) return true;
+  const normalized = name.startsWith("./") ? name.slice(2) : name;
+  const parts = normalized.split("/");
+  return parts.length === 2 && parts[1] === member && SAFE_TOP_DIR.test(parts[0] ?? "");
+};
+
 async function extractTarGzMember(archivePath: string, member: string): Promise<Uint8Array> {
   segment(member);
   const { stdout: listing } = await run("tar", ["-tzf", archivePath], {
@@ -158,10 +167,10 @@ async function extractTarGzMember(archivePath: string, member: string): Promise<
   const entry = listing
     .split(/\r?\n/u)
     .map((line) => line.trim())
-    .find((name) => name === member || name === `./${member}`);
+    .find((name) => matchesArchiveMember(name, member));
   if (!entry) throw new Error("Missing archive member");
   return new Promise<Uint8Array>((resolve, reject) => {
-    const child = NodeChildProcess.spawn("tar", ["-xzf", archivePath, "-O", entry], {
+    const child = NodeChildProcess.spawn("tar", ["-xzf", archivePath, "-O", "--", entry], {
       stdio: ["ignore", "pipe", "ignore"],
     });
     const chunks: Uint8Array[] = [];
@@ -200,13 +209,29 @@ async function extractTarGzMember(archivePath: string, member: string): Promise<
   });
 }
 
+const loaderEnv = (): Record<string, string> => {
+  const out: Record<string, string> = {};
+  for (const key of [
+    "NIX_LD",
+    "NIX_LD_LIBRARY_PATH",
+    "LD_LIBRARY_PATH",
+    "SSL_CERT_FILE",
+    "TMPDIR",
+  ]) {
+    const value = process.env[key];
+    if (value !== undefined && value.length > 0) out[key] = value;
+  }
+  return out;
+};
+
 async function verifyToolBinary(toolId: ManagedTool, executable: string): Promise<void> {
   const attempts: ReadonlyArray<ReadonlyArray<string>> =
     toolId === "slskr" ? [TOOL_VERSION_ARGS.slskr, ["--version"]] : [TOOL_VERSION_ARGS[toolId]];
+  const env = loaderEnv();
   let lastError: unknown;
   for (const args of attempts) {
     try {
-      await run(executable, [...args], { timeout: 10_000, maxBuffer: 64 * 1024, env: {} });
+      await run(executable, [...args], { timeout: 10_000, maxBuffer: 64 * 1024, env });
       return;
     } catch (error) {
       lastError = error;

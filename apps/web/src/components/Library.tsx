@@ -29,20 +29,25 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { useRef, useState, type ChangeEvent, type RefObject } from "react";
+import { lazy, Suspense, useRef, useState, type ChangeEvent, type RefObject } from "react";
 import {
   gracePlayerStore as player,
   OFFLINE_POLICIES,
   type GracePlayerState,
 } from "../audio/GracePlayerStore.ts";
 import { LOCAL_AUDIO_ACCEPT, supportsDirectoryPicker } from "../audio/LocalLibrary.ts";
-import { IdentifySong } from "./IdentifySong.tsx";
-import { ExternalDiscovery } from "./ExternalDiscovery.tsx";
 import { createLongPressHandlers } from "../lib/longPress.ts";
 import { pickLocalFiles } from "../lib/fileInput.ts";
 import type { MenuAnchor } from "./Menu.tsx";
 import { CoverArt } from "./CoverArt.tsx";
 import { WindowedList } from "./WindowedList.tsx";
+
+const IdentifySong = lazy(() =>
+  import("./IdentifySong.tsx").then((module) => ({ default: module.IdentifySong })),
+);
+const ExternalDiscovery = lazy(() =>
+  import("./ExternalDiscovery.tsx").then((module) => ({ default: module.ExternalDiscovery })),
+);
 
 export const filters = ["Favorites", "Albums", "Songs", "Offline", "Memories"] as const;
 export const sorts = ["Newest", "Oldest", "Title", "Artist"] as const;
@@ -103,7 +108,91 @@ const favoriteRankDiff = (order: ReadonlyMap<TrackId, number>, a: Track, b: Trac
   (order.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (order.get(b.id) ?? Number.MAX_SAFE_INTEGER);
 const importLocalFilesFromInput = (event: ChangeEvent<HTMLInputElement>) =>
   pickLocalFiles(event, (files) => void player.importLocalFiles(files));
-function libraryRows({ state, tab, sort, group, query, lyricMatches }: Props, searching: boolean) {
+interface TrackLookups {
+  readonly byId: ReadonlyMap<TrackId, Track>;
+  readonly bySignature: () => ReadonlyMap<string, Track>;
+}
+const trackLookupsCache = new WeakMap<readonly Track[], TrackLookups>();
+function trackLookupsFor(tracks: readonly Track[]): TrackLookups {
+  const cached = trackLookupsCache.get(tracks);
+  if (cached !== undefined) return cached;
+  const byId = new Map<TrackId, Track>();
+  for (const track of tracks) byId.set(track.id, track);
+  let bySignature: Map<string, Track> | undefined;
+  const lookups: TrackLookups = {
+    byId,
+    bySignature: () => {
+      if (bySignature === undefined) {
+        bySignature = new Map<string, Track>();
+        for (const track of tracks) {
+          const signature = `${foldSearchText(track.title)}\0${foldSearchText(track.artist)}`;
+          if (!bySignature.has(signature)) bySignature.set(signature, track);
+        }
+      }
+      return bySignature;
+    },
+  };
+  trackLookupsCache.set(tracks, lookups);
+  return lookups;
+}
+function resolveMemoryTrack(lookups: TrackLookups | null, memory: MusicMemory): Track | undefined {
+  if (lookups === null) return undefined;
+  if (memory.trackId !== undefined) {
+    const exact = lookups.byId.get(memory.trackId);
+    if (exact !== undefined) return exact;
+  }
+  return lookups
+    .bySignature()
+    .get(`${foldSearchText(memory.recognizedTitle)}\0${foldSearchText(memory.recognizedArtist)}`);
+}
+interface LibraryRowsCache {
+  readonly tracks: Props["state"]["tracks"];
+  readonly favoriteIds: Props["state"]["favoriteIds"];
+  readonly pinned: Props["state"]["pinned"];
+  readonly pinning: Props["state"]["pinning"];
+  readonly recentTrackIds: Props["state"]["recentTrackIds"];
+  readonly searchIndex: Props["state"]["searchIndex"];
+  readonly environmentFilter: Props["state"]["environmentFilter"];
+  readonly trackEnvironments: Props["state"]["trackEnvironments"];
+  readonly tab: Filter;
+  readonly sort: Sort;
+  readonly group: Props["group"];
+  readonly query: string;
+  readonly lyricMatches: readonly Track[] | undefined;
+  readonly searching: boolean;
+  readonly rows: Track[];
+}
+let libraryRowsCache: LibraryRowsCache | null = null;
+const sameGroup = (left: Props["group"], right: Props["group"]) =>
+  left === right ||
+  (left !== null &&
+    right !== null &&
+    left.kind === right.kind &&
+    left.track === right.track &&
+    left.artist === right.artist);
+function libraryRows(props: Props, searching: boolean): Track[] {
+  const { state, tab, sort, group, query, lyricMatches } = props;
+  const lyricKey = lyricMatches && lyricMatches.length > 0 ? lyricMatches : undefined;
+  const cached = libraryRowsCache;
+  if (
+    cached !== null &&
+    cached.tracks === state.tracks &&
+    cached.favoriteIds === state.favoriteIds &&
+    cached.pinned === state.pinned &&
+    cached.pinning === state.pinning &&
+    cached.recentTrackIds === state.recentTrackIds &&
+    cached.searchIndex === state.searchIndex &&
+    cached.environmentFilter === state.environmentFilter &&
+    cached.trackEnvironments === state.trackEnvironments &&
+    cached.tab === tab &&
+    cached.sort === sort &&
+    sameGroup(cached.group, group) &&
+    cached.query === query &&
+    cached.lyricMatches === lyricKey &&
+    cached.searching === searching
+  ) {
+    return cached.rows;
+  }
   const {
     tracks,
     favoriteIds,
@@ -113,23 +202,45 @@ function libraryRows({ state, tab, sort, group, query, lyricMatches }: Props, se
     environmentFilter,
     trackEnvironments,
   } = state;
+  const cacheResult = (rows: Track[]): Track[] => {
+    libraryRowsCache = {
+      tracks: state.tracks,
+      favoriteIds: state.favoriteIds,
+      pinned: state.pinned,
+      pinning: state.pinning,
+      recentTrackIds: state.recentTrackIds,
+      searchIndex: state.searchIndex,
+      environmentFilter: state.environmentFilter,
+      trackEnvironments: state.trackEnvironments,
+      tab,
+      sort,
+      group,
+      query,
+      lyricMatches: lyricKey,
+      searching,
+      rows,
+    };
+    return rows;
+  };
   const envTracks = group
     ? tracks
     : filterTracksByEnvironment(tracks, trackEnvironments, environmentFilter);
   if (group?.kind === "album") {
     const key = albumKey(group.track);
-    return tracks
-      .filter((t) => albumKey(t) === key)
-      .sort(
-        (a, b) =>
-          (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
-          (a.trackNumber ?? 0) - (b.trackNumber ?? 0) ||
-          tie(a, b),
-      );
+    return cacheResult(
+      tracks
+        .filter((t) => albumKey(t) === key)
+        .sort(
+          (a, b) =>
+            (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
+            (a.trackNumber ?? 0) - (b.trackNumber ?? 0) ||
+            tie(a, b),
+        ),
+    );
   }
   if (searching && !query.trim()) {
     const byId = new Map(envTracks.map((t) => [t.id, t]));
-    return recentTrackIds.map((id) => byId.get(id)).filter((t) => t !== undefined);
+    return cacheResult(recentTrackIds.map((id) => byId.get(id)).filter((t) => t !== undefined));
   }
   const albums = !searching && !group && tab === "Albums";
   let rows: Track[];
@@ -178,24 +289,26 @@ function libraryRows({ state, tab, sort, group, query, lyricMatches }: Props, se
     ? new Map([...favoriteIds].map((id, idx) => [id, idx]))
     : null;
   const title = albums ? "album" : "title";
-  return rows.sort((a, b) => {
-    if (sort === "Newest") {
-      if (favoriteOrder) {
-        const diff = favoriteRankDiff(favoriteOrder, a, b);
-        if (diff !== 0) return diff;
+  return cacheResult(
+    rows.sort((a, b) => {
+      if (sort === "Newest") {
+        if (favoriteOrder) {
+          const diff = favoriteRankDiff(favoriteOrder, a, b);
+          if (diff !== 0) return diff;
+        }
+        return newest(a, b);
       }
-      return newest(a, b);
-    }
-    if (sort === "Oldest") {
-      if (favoriteOrder) {
-        const diff = favoriteRankDiff(favoriteOrder, a, b);
-        if (diff !== 0) return -diff;
+      if (sort === "Oldest") {
+        if (favoriteOrder) {
+          const diff = favoriteRankDiff(favoriteOrder, a, b);
+          if (diff !== 0) return -diff;
+        }
+        return a.updatedAtMs - b.updatedAtMs || tie(a, b);
       }
-      return a.updatedAtMs - b.updatedAtMs || tie(a, b);
-    }
-    const artist = sort === "Artist" ? collator.compare(a.artist, b.artist) : 0;
-    return artist || collator.compare(a[title], b[title]) || tie(a, b);
-  });
+      const artist = sort === "Artist" ? collator.compare(a.artist, b.artist) : 0;
+      return artist || collator.compare(a[title], b[title]) || tie(a, b);
+    }),
+  );
 }
 
 const memoryDateFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
@@ -208,6 +321,49 @@ function sortMemories(memories: readonly MusicMemory[], sort: Sort): MusicMemory
       artist || collator.compare(a.recognizedTitle, b.recognizedTitle) || b.heardAtMs - a.heardAtMs
     );
   });
+}
+interface MemoriesCache {
+  readonly source: Props["state"]["memories"];
+  readonly environmentFilter: Props["state"]["environmentFilter"];
+  readonly environments: Props["state"]["environments"];
+  readonly sort: Sort;
+  readonly sorted: MusicMemory[];
+}
+let memoriesCache: MemoriesCache | null = null;
+function sortedMemoriesFor(
+  state: Props["state"],
+  environmentFilter: Props["state"]["environmentFilter"],
+  sort: Sort,
+): MusicMemory[] {
+  const cached = memoriesCache;
+  if (
+    cached !== null &&
+    cached.source === state.memories &&
+    cached.environmentFilter === environmentFilter &&
+    cached.environments === state.environments &&
+    cached.sort === sort
+  ) {
+    return cached.sorted;
+  }
+  const filtered =
+    environmentFilter !== "all"
+      ? state.memories.filter((memory) => {
+          const memEnvId = player.getMemoryEnvironmentId(memory.id);
+          return (
+            memEnvId === environmentFilter ||
+            (environmentFilter === LOCAL_ENVIRONMENT_ID && memory.id.startsWith("local_mem_"))
+          );
+        })
+      : state.memories;
+  const sorted = sortMemories(filtered, sort);
+  memoriesCache = {
+    source: state.memories,
+    environmentFilter,
+    environments: state.environments,
+    sort,
+    sorted,
+  };
+  return sorted;
 }
 
 function SearchField({ input, query, onQuery }: Pick<Props, "input" | "query" | "onQuery">) {
@@ -353,43 +509,9 @@ export function Library(props: Props) {
       : null;
   const memoriesTab = root && tab === "Memories";
   const recent = searching && !query.trim();
-  const list = libraryRows(props, searching);
-  const filteredMemories =
-    memoriesTab && state.environmentFilter !== "all"
-      ? state.memories.filter((memory) => {
-          const memEnvId = player.getMemoryEnvironmentId(memory.id);
-          return (
-            memEnvId === state.environmentFilter ||
-            (state.environmentFilter === LOCAL_ENVIRONMENT_ID && memory.id.startsWith("local_mem_"))
-          );
-        })
-      : state.memories;
-  const sortedMemories = memoriesTab ? sortMemories(filteredMemories, sort) : [];
-  const tracksById = memoriesTab ? new Map(state.tracks.map((t) => [t.id, t])) : null;
-  const tracksBySignature = memoriesTab
-    ? (() => {
-        const map = new Map<string, Track>();
-        for (const t of state.tracks) {
-          const sig = `${foldSearchText(t.title)}\0${foldSearchText(t.artist)}`;
-          if (!map.has(sig)) map.set(sig, t);
-        }
-        return map;
-      })()
-    : null;
-  const resolveMemoryTrack = (memory: MusicMemory): Track | undefined => {
-    if (memory.trackId !== undefined) {
-      const exact = tracksById?.get(memory.trackId);
-      if (exact) return exact;
-    }
-    return tracksBySignature?.get(
-      `${foldSearchText(memory.recognizedTitle)}\0${foldSearchText(memory.recognizedArtist)}`,
-    );
-  };
-  const playableMemoryTracks = memoriesTab
-    ? sortedMemories
-        .map((memory) => resolveMemoryTrack(memory))
-        .filter((track): track is Track => track !== undefined)
-    : [];
+  const list = memoriesTab ? [] : libraryRows(props, searching);
+  const sortedMemories = memoriesTab ? sortedMemoriesFor(state, state.environmentFilter, sort) : [];
+  const trackLookups = state.memories.length > 0 ? trackLookupsFor(state.tracks) : null;
   const selected = new Set(selection);
   const view = group
     ? group.kind === "artist"
@@ -675,85 +797,95 @@ export function Library(props: Props) {
           </div>
         </div>
       ) : memoriesTab ? (
-        <div
-          id="library-panel"
-          role="tabpanel"
-          aria-labelledby="tab-Memories"
-          className={"library scroll memories-list" + (state.currentTrack ? " with-mini" : "")}
-        >
-          {recognition && (
-            <IdentifySong
-              key={recognition.id}
-              target={recognition}
-              onSearch={state.remoteCapabilities.onDemand ? props.onQuery : undefined}
-            />
-          )}
-          {!sortedMemories.length ? (
-            <div className="empty">
-              Choose Save memory in a song’s menu to remember where and when it found you.
-            </div>
-          ) : (
-            <div className="memories-items">
-              {sortedMemories.map((memory) => {
-                const linked = resolveMemoryTrack(memory);
-                const current = linked !== undefined && state.currentTrack?.id === linked.id;
-                const memoryMenu = createLongPressHandlers((anchor) =>
-                  onMemory(memory, linked, anchor),
-                );
-                return (
-                  <article className={"memory-card" + (current ? " active" : "")} key={memory.id}>
-                    <button
-                      className="memory-main"
-                      aria-current={current || undefined}
-                      aria-label={
-                        linked
-                          ? `Play ${memory.recognizedTitle} by ${memory.recognizedArtist}`
-                          : `Options for ${memory.recognizedTitle} by ${memory.recognizedArtist}`
+        <WindowedList
+          reset={JSON.stringify(["memories", sort, state.environmentFilter])}
+          tracks={sortedMemories}
+          className={"library memories-list" + (state.currentTrack ? " with-mini" : "")}
+          tab="Memories"
+          position={positions}
+          view={view}
+          variable
+          before={
+            <>
+              {recognition && (
+                <Suspense fallback={null}>
+                  <IdentifySong
+                    key={recognition.id}
+                    target={recognition}
+                    onSearch={state.remoteCapabilities.onDemand ? props.onQuery : undefined}
+                  />
+                </Suspense>
+              )}
+              {!sortedMemories.length && (
+                <div className="empty">
+                  Choose Save memory in a song’s menu to remember where and when it found you.
+                </div>
+              )}
+            </>
+          }
+          renderRow={(memory, index) => {
+            const linked = resolveMemoryTrack(trackLookups, memory);
+            const current = linked !== undefined && state.currentTrack?.id === linked.id;
+            const memoryMenu = createLongPressHandlers((anchor) =>
+              onMemory(memory, linked, anchor),
+            );
+            return (
+              <article
+                className={"memory-card" + (current ? " active" : "")}
+                key={memory.id}
+                data-index={index}
+              >
+                <button
+                  className="memory-main"
+                  aria-current={current || undefined}
+                  aria-label={
+                    linked
+                      ? `Play ${memory.recognizedTitle} by ${memory.recognizedArtist}`
+                      : `Options for ${memory.recognizedTitle} by ${memory.recognizedArtist}`
+                  }
+                  {...memoryMenu}
+                  onClick={(e) => {
+                    if (linked) {
+                      const playable = sortedMemories
+                        .map((item) => resolveMemoryTrack(trackLookups, item))
+                        .filter((track): track is Track => track !== undefined);
+                      const idx = playable.findIndex((track) => track.id === linked.id);
+                      if (idx >= 0) {
+                        void player.playFromList(playable, idx, "Memories");
+                      } else {
+                        void player.playFromList([linked], 0, "Memories");
                       }
-                      {...memoryMenu}
-                      onClick={(e) => {
-                        if (linked) {
-                          const idx = playableMemoryTracks.findIndex((t) => t.id === linked.id);
-                          if (idx >= 0) {
-                            void player.playFromList(playableMemoryTracks, idx, "Memories");
-                          } else {
-                            void player.playFromList([linked], 0, "Memories");
-                          }
-                        } else if (state.remoteCapabilities.onDemand) {
-                          onSearch();
-                          props.onQuery(
-                            `${memory.recognizedTitle} ${memory.recognizedArtist}`.trim(),
-                          );
-                        } else {
-                          onMemory(memory, undefined, e.currentTarget);
-                        }
-                      }}
-                    >
-                      <CoverArt track={linked} />
-                      <span className="meta">
-                        <strong>{memory.recognizedTitle}</strong>
-                        <small>{memory.recognizedArtist}</small>
-                        <span className="memory-sub">
-                          <time>{memoryDateFormatter.format(memory.heardAtMs)}</time>
-                          {memory.placeLabel && (
-                            <span className="memory-place">
-                              <MapPin />
-                              <span className="truncate">{memory.placeLabel}</span>
-                            </span>
-                          )}
+                    } else if (state.remoteCapabilities.onDemand) {
+                      onSearch();
+                      props.onQuery(`${memory.recognizedTitle} ${memory.recognizedArtist}`.trim());
+                    } else {
+                      onMemory(memory, undefined, e.currentTarget);
+                    }
+                  }}
+                >
+                  <CoverArt track={linked} />
+                  <span className="meta">
+                    <strong>{memory.recognizedTitle}</strong>
+                    <small>{memory.recognizedArtist}</small>
+                    <span className="memory-sub">
+                      <time>{memoryDateFormatter.format(memory.heardAtMs)}</time>
+                      {memory.placeLabel && (
+                        <span className="memory-place">
+                          <MapPin />
+                          <span className="truncate">{memory.placeLabel}</span>
                         </span>
-                        {memory.note && <span className="memory-note">{memory.note}</span>}
-                      </span>
-                      {current && state.audio.isPlaying && (
-                        <AudioLines className="playing memory-playing" aria-label="Playing" />
                       )}
-                    </button>
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                    </span>
+                    {memory.note && <span className="memory-note">{memory.note}</span>}
+                  </span>
+                  {current && state.audio.isPlaying && (
+                    <AudioLines className="playing memory-playing" aria-label="Playing" />
+                  )}
+                </button>
+              </article>
+            );
+          }}
+        />
       ) : (
         <WindowedList
           reset={JSON.stringify([sort, searching ? query : "", state.environmentFilter])}
@@ -967,7 +1099,9 @@ export function Library(props: Props) {
                 </div>
               )}
               {searching && state.remoteCapabilities.onDemand && (
-                <ExternalDiscovery query={query} state={state} onSong={onSong} />
+                <Suspense fallback={null}>
+                  <ExternalDiscovery query={query} state={state} onSong={onSong} />
+                </Suspense>
               )}
             </>
           }

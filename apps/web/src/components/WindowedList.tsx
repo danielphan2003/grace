@@ -1,9 +1,8 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { Track } from "@grace/contracts";
 
-interface Props {
-  tracks: readonly Track[];
-  renderRow: (track: Track, index: number) => ReactNode;
+interface Props<T> {
+  tracks: readonly T[];
+  renderRow: (item: T, index: number) => ReactNode;
   className: string;
   before?: ReactNode;
   after?: ReactNode;
@@ -11,11 +10,14 @@ interface Props {
   position?: Map<string, number>;
   view?: string;
   reset?: string;
+  variable?: boolean;
+  estimateHeight?: number;
 }
 
-// Each row has the same CSS block size. Measure one grid row, including at large
-// text sizes, so scrolling changes only the visible slice and its two spacers.
-export function WindowedList({
+// Each row has the same CSS block size in track lists. Measure one grid row,
+// including at large text sizes, so scrolling changes only the visible slice
+// and its two spacers. Variable-height lists measure the rendered rows.
+export function WindowedList<T>({
   tracks,
   renderRow,
   className,
@@ -25,10 +27,26 @@ export function WindowedList({
   position,
   view = "",
   reset,
-}: Props) {
+  variable = false,
+  estimateHeight = 96,
+}: Props<T>) {
   const scroll = useRef<HTMLDivElement>(null);
   const grid = useRef<HTMLDivElement>(null);
-  const [range, setRange] = useState({ first: 0, visible: 32, columns: 1, stride: 0 });
+  const heights = useRef<number[]>([]);
+  const prefix = useRef<number[]>([]);
+  const prefixDirty = useRef(true);
+  const estimate = useRef(estimateHeight);
+  const estimateReady = useRef(false);
+  const measureRef = useRef<() => void>(() => {});
+  const [range, setRange] = useState({
+    first: 0,
+    visible: 32,
+    columns: 1,
+    stride: 0,
+    last: 16,
+    top: 0,
+    bottom: 0,
+  });
   const count = tracks.length;
   const virtual = count > 80;
   const restore = useRef<number | null>(null);
@@ -47,18 +65,63 @@ export function WindowedList({
       columns = 1,
       offset = 0;
     if (!virtual) restore.current = null;
+    if (variable) {
+      heights.current = [];
+      prefix.current = [];
+      prefixDirty.current = true;
+      estimate.current = estimateHeight;
+      estimateReady.current = false;
+    }
+    const rebuildPrefix = () => {
+      const next = new Array<number>(count + 1);
+      next[0] = 0;
+      for (let index = 0; index < count; index += 1) {
+        next[index + 1] = (next[index] ?? 0) + (heights.current[index] ?? estimate.current);
+      }
+      prefix.current = next;
+      prefixDirty.current = false;
+    };
     const update = () => {
       if (position && (restore.current === null || !virtual)) position.set(view, node.scrollTop);
-      if (!virtual || !stride) return;
+      if (!virtual) return;
+      if (variable) {
+        if (prefixDirty.current || prefix.current.length !== count + 1) rebuildPrefix();
+        const offsets = prefix.current;
+        const target = node.scrollTop - offset;
+        let low = 0;
+        let high = count;
+        while (low < high) {
+          const mid = (low + high + 1) >> 1;
+          if ((offsets[mid] ?? 0) <= target) low = mid;
+          else high = mid - 1;
+        }
+        const firstVisible = Math.max(0, low - 6);
+        const limit = target + node.clientHeight;
+        let end = low;
+        while (end < count && (offsets[end] ?? 0) < limit) end += 1;
+        const last = Math.min(count, end + 6);
+        const top = offsets[firstVisible] ?? 0;
+        const bottom = (offsets[count] ?? 0) - (offsets[last] ?? 0);
+        setRange((previous) =>
+          previous.first === firstVisible &&
+          previous.last === last &&
+          previous.top === top &&
+          previous.bottom === bottom
+            ? previous
+            : { ...previous, first: firstVisible, last, top, bottom, columns: 1, stride: 0 },
+        );
+        return;
+      }
+      if (!stride) return;
       const first = Math.max(0, Math.floor((node.scrollTop - offset) / stride) - 6);
       const visible = Math.ceil(node.clientHeight / stride) + 14;
-      setRange((prev) =>
-        prev.first === first &&
-        prev.visible === visible &&
-        prev.columns === columns &&
-        prev.stride === stride
-          ? prev
-          : { first, visible, columns, stride },
+      setRange((previous) =>
+        previous.first === first &&
+        previous.visible === visible &&
+        previous.columns === columns &&
+        previous.stride === stride
+          ? previous
+          : { ...previous, first, visible, columns, stride },
       );
     };
     const measure = () => {
@@ -70,11 +133,41 @@ export function WindowedList({
       const row = host.firstElementChild;
       if (!row) return;
       const style = getComputedStyle(host);
+      offset = host.offsetTop;
+      if (variable) {
+        const gap = parseFloat(style.rowGap) || 0;
+        const children = host.children;
+        let measuredSum = 0;
+        let measuredCount = 0;
+        let changed = false;
+        for (let index = 0; index < children.length; index += 1) {
+          const child = children[index] as HTMLElement;
+          const itemIndex = Number(child.dataset.index);
+          if (!Number.isFinite(itemIndex)) continue;
+          const nextHeight = child.getBoundingClientRect().height + gap;
+          if (nextHeight <= 0) continue;
+          measuredSum += nextHeight;
+          measuredCount += 1;
+          const previous = heights.current[itemIndex];
+          if (previous === undefined || Math.abs(previous - nextHeight) > 0.5) {
+            heights.current[itemIndex] = nextHeight;
+            changed = true;
+          }
+        }
+        if (!estimateReady.current && measuredCount > 0) {
+          estimate.current = measuredSum / measuredCount;
+          estimateReady.current = true;
+          changed = true;
+        }
+        if (changed) prefixDirty.current = true;
+        update();
+        return;
+      }
       columns = style.gridTemplateColumns.split(" ").length;
       stride = row.getBoundingClientRect().height + (parseFloat(style.rowGap) || 0);
-      offset = host.offsetTop;
       update();
     };
+    measureRef.current = measure;
     const observer = new ResizeObserver(measure);
     if (virtual) {
       observer.observe(node);
@@ -87,16 +180,32 @@ export function WindowedList({
       observer.disconnect();
       node.removeEventListener("scroll", update);
     };
-  }, [count, virtual, view, position, reset]);
+  }, [count, virtual, view, position, reset, variable, estimateHeight]);
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- measure newly rendered variable-height rows after each window update
+  useLayoutEffect(() => {
+    if (variable) measureRef.current();
+  }, [variable, range.first, range.last, tracks]);
   // Clamp before rendering when a sync or removal shortens a scrolled list.
   // A transient short grid would make the browser reset scrollTop too early.
-  const rows = Math.ceil(count / range.columns);
-  const first = virtual ? Math.min(range.first, Math.max(0, rows - range.visible)) : 0;
-  const last = virtual ? Math.min(rows, first + range.visible) : rows;
-  const start = first * range.columns,
-    end = Math.min(count, last * range.columns);
-  const top = first * range.stride,
-    bottom = (rows - last) * range.stride;
+  const rows = variable ? count : Math.ceil(count / range.columns);
+  const first = variable
+    ? virtual
+      ? Math.min(range.first, Math.max(0, count - 1))
+      : 0
+    : virtual
+      ? Math.min(range.first, Math.max(0, rows - range.visible))
+      : 0;
+  const last = variable
+    ? virtual
+      ? Math.min(count, range.last)
+      : count
+    : virtual
+      ? Math.min(rows, first + range.visible)
+      : rows;
+  const start = variable ? first : first * range.columns;
+  const end = variable ? last : Math.min(count, last * range.columns);
+  const top = variable ? (virtual ? range.top : 0) : first * range.stride;
+  const bottom = variable ? (virtual ? range.bottom : 0) : (rows - last) * range.stride;
   return (
     <div
       className={"scroll " + className}

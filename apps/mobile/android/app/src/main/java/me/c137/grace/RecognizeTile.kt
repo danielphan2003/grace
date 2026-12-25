@@ -275,7 +275,6 @@ class RecognizeForegroundService : Service() {
         ensureForeground()
         if (sessionState != SessionState.LISTENING) return
         startWorker()
-        postLaunchPrompt()
         RecognizeTileService.requestUpdate(this)
       }
     }
@@ -284,7 +283,6 @@ class RecognizeForegroundService : Service() {
   private fun handlePause() {
     if (sessionState != SessionState.LISTENING) return
     setSessionState(SessionState.PAUSED)
-    cancelLaunchPrompt()
     updateSessionNotification()
     RecognizeTileService.requestUpdate(this)
   }
@@ -292,7 +290,6 @@ class RecognizeForegroundService : Service() {
   private fun handleResume() {
     if (sessionState != SessionState.PAUSED) return
     setSessionState(SessionState.LISTENING)
-    cancelLaunchPrompt()
     ensureForeground()
     updateSessionNotification()
     startWorker()
@@ -519,11 +516,13 @@ class RecognizeForegroundService : Service() {
 
   private fun ensureChannels() {
     val manager = getSystemService(NotificationManager::class.java) ?: return
+    manager.deleteNotificationChannel(LEGACY_CHANNEL_LIVE)
+    manager.deleteNotificationChannel(LEGACY_CHANNEL_PROMPT)
     manager.createNotificationChannel(
-      NotificationChannel(CHANNEL_LIVE, "Song recognition", NotificationManager.IMPORTANCE_DEFAULT)
+      NotificationChannel(CHANNEL_LIVE, "Song recognition", NotificationManager.IMPORTANCE_HIGH)
         .apply {
           setSound(null, null)
-          enableVibration(false)
+          enableVibration(true)
           setShowBadge(false)
         },
     )
@@ -544,17 +543,6 @@ class RecognizeForegroundService : Service() {
           enableVibration(true)
           setShowBadge(true)
         },
-    )
-    manager.createNotificationChannel(
-      NotificationChannel(
-        CHANNEL_PROMPT,
-        "Song recognition launch prompt",
-        NotificationManager.IMPORTANCE_HIGH,
-      ).apply {
-        setSound(null, null)
-        enableVibration(true)
-        setShowBadge(false)
-      },
     )
   }
 
@@ -584,70 +572,10 @@ class RecognizeForegroundService : Service() {
   }
 
   private fun stopForegroundCompat() {
-    cancelLaunchPrompt()
     runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
     runCatching {
       getSystemService(NotificationManager::class.java)?.cancel(SESSION_NOTIFICATION_ID)
     }
-  }
-
-  private fun cancelLaunchPrompt() {
-    runCatching {
-      getSystemService(NotificationManager::class.java)?.cancel(PROMPT_NOTIFICATION_ID)
-    }
-  }
-
-  private fun postLaunchPrompt() {
-    val manager = getSystemService(NotificationManager::class.java) ?: return
-    val listening = sessionState == SessionState.LISTENING
-    val builder = Notification.Builder(this, CHANNEL_PROMPT)
-      .setSmallIcon(R.drawable.ic_recognize_tile)
-      .setContentTitle(
-        getString(
-          if (listening) {
-            R.string.recognize_notification_title_listening
-          } else {
-            R.string.recognize_notification_title_paused
-          },
-        ),
-      )
-      .setContentText(sessionText(listening))
-      .setAutoCancel(true)
-      .setTimeoutAfter(LAUNCH_PROMPT_TIMEOUT_MS)
-      .setContentIntent(openAppIntent())
-      .setCategory(Notification.CATEGORY_SERVICE)
-      .setVisibility(Notification.VISIBILITY_PUBLIC)
-    if (listening) {
-      addAction(
-        builder,
-        R.drawable.ic_recognize_pause,
-        R.string.recognize_action_pause,
-        ACTION_PAUSE,
-        ACTION_PAUSE_REQUEST,
-        null,
-        resolveSemanticAction(SEMANTIC_PAUSE),
-      )
-    } else {
-      addAction(
-        builder,
-        R.drawable.ic_recognize_play,
-        R.string.recognize_action_resume,
-        ACTION_RESUME,
-        ACTION_RESUME_REQUEST,
-        null,
-        resolveSemanticAction(SEMANTIC_PLAY),
-      )
-    }
-    addAction(
-      builder,
-      R.drawable.ic_recognize_stop,
-      R.string.recognize_action_turn_off,
-      ACTION_STOP,
-      ACTION_STOP_REQUEST,
-      Color.rgb(255, 82, 82),
-      resolveSemanticAction(SEMANTIC_STOP),
-    )
-    runCatching { manager.notify(PROMPT_NOTIFICATION_ID, builder.build()) }
   }
 
   private fun buildSessionNotification(): Notification {
@@ -891,15 +819,14 @@ class RecognizeForegroundService : Service() {
       sessionState = next
     }
 
-    private const val CHANNEL_LIVE = "grace_recognize_live"
+    private const val LEGACY_CHANNEL_LIVE = "grace_recognize_live"
+    private const val LEGACY_CHANNEL_PROMPT = "grace_recognize_launch_prompt"
+    private const val CHANNEL_LIVE = "grace_recognize_live_v2"
     private const val CHANNEL_FALLBACK = "grace_recognize_session"
     private const val CHANNEL_RESULT = "grace_recognize_results"
-    private const val CHANNEL_PROMPT = "grace_recognize_launch_prompt"
     private const val SESSION_NOTIFICATION_ID = 4932
-    private const val PROMPT_NOTIFICATION_ID = 4933
     private const val RESULT_NOTIFICATION_ID_BASE = 4960
     private const val ERROR_NOTIFICATION_ID = 4950
-    private const val LAUNCH_PROMPT_TIMEOUT_MS = 6_000L
     private const val RECORD_MS = 10_000
     private const val MAX_AUDIO_BYTES = 5 * 1024 * 1024
     private const val DUPLICATE_MATCH_WINDOW_MS = 5 * 60_000L

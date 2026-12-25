@@ -64,7 +64,7 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
         title: "Playback",
         detail: summarizePlaybackBrief(cellularLossless, speed),
         keywords:
-          "quality lossless normalization replaygain speed sleep timer audio focus volume skip",
+          "quality lossless normalization replaygain speed sleep timer offload dsp aac battery audio focus volume skip",
         onPress: () => navigation.navigate("SettingsPlayback"),
       },
       {

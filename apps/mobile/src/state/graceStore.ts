@@ -84,6 +84,8 @@ const PREF_APPEARANCE_KEY = "grace.appearance.v1";
 const PREF_OFFLINE_POLICY_KEY = "grace.offline.policy.v1";
 const PREF_POLICY_PINS_KEY = "grace.offline.policy_pins.v1";
 const PREF_SPEED_KEY = "grace.playback.speed.v1";
+const PREF_AUDIO_OFFLOAD_KEY = "grace.playback.audio_offload.v1";
+const PREF_AAC_OFFLOAD_KEY = "grace.playback.aac_offload.v1";
 const PREF_IGNORE_AUDIO_FOCUS_KEY = "grace.playback.ignore_audio_focus.v1";
 const PREF_VOLUME_LONG_PRESS_SKIP_KEY = "grace.playback.volume_long_press_skip.v1";
 const STORAGE_LOCAL_TRACKS_V1 = "grace.mobile.localTracks.v1";
@@ -307,6 +309,24 @@ export function writeStoredSpeed(speed: number): void {
   gracePlatform().setItem(PREF_SPEED_KEY, String(clamped));
   graceAudio().setPlaybackSpeed(clamped);
   storeInstance?.setPlaybackRate(clamped);
+}
+
+export function readStoredAudioOffloadEnabled(): boolean {
+  return gracePlatform().getItem(PREF_AUDIO_OFFLOAD_KEY) === "1";
+}
+
+export function writeStoredAudioOffloadEnabled(enabled: boolean): void {
+  gracePlatform().setItem(PREF_AUDIO_OFFLOAD_KEY, enabled ? "1" : "0");
+  graceAudio().setAudioOffloadEnabled(enabled);
+}
+
+export function readStoredAacOffloadEnabled(): boolean {
+  return gracePlatform().getItem(PREF_AAC_OFFLOAD_KEY) === "1";
+}
+
+export function writeStoredAacOffloadEnabled(enabled: boolean): void {
+  gracePlatform().setItem(PREF_AAC_OFFLOAD_KEY, enabled ? "1" : "0");
+  graceAudio().setAacOffloadEnabled(enabled);
 }
 
 export function readStoredIgnoreAudioFocus(): boolean {
@@ -702,6 +722,8 @@ export function getGraceStore(): GraceClientStore {
   const initialSpeed = readStoredSpeed();
   graceAudio().setPlaybackSpeed(initialSpeed);
   store.setPlaybackRate(initialSpeed);
+  graceAudio().setAudioOffloadEnabled(readStoredAudioOffloadEnabled());
+  graceAudio().setAacOffloadEnabled(readStoredAacOffloadEnabled());
   graceAudio().setIgnoreAudioFocus(readStoredIgnoreAudioFocus());
   graceAudio().setVolumeLongPressSkip(readStoredVolumeLongPressSkip());
   applyAppearanceMode(readStoredAppearance());

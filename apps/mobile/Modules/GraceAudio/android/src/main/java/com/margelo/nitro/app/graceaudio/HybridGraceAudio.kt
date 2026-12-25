@@ -40,6 +40,12 @@ class HybridGraceAudio : HybridGraceAudioSpec() {
 
   override fun setPlaybackSpeed(speed: Double) = GraceAudioController.setPlaybackSpeed(speed.toFloat())
 
+  override fun setAudioOffloadEnabled(enabled: Boolean) =
+    GraceAudioController.setAudioOffloadEnabled(enabled)
+
+  override fun setAacOffloadEnabled(enabled: Boolean) =
+    GraceAudioController.setAacOffloadEnabled(enabled)
+
   override fun setIgnoreAudioFocus(ignore: Boolean) = GraceAudioController.setIgnoreAudioFocus(ignore)
 
   override fun setVolumeLongPressSkip(enabled: Boolean) =

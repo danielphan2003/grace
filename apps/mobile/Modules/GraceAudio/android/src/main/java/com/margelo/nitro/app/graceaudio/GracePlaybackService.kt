@@ -7,7 +7,6 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -237,6 +236,8 @@ object GraceAudioController {
   @Volatile private var replayGainMode: String = "track"
   @Volatile private var repeatMode: Int = Player.REPEAT_MODE_OFF
   @Volatile private var playbackSpeed: Float = 1.0f
+  @Volatile private var audioOffloadEnabled: Boolean = false
+  @Volatile private var aacOffloadEnabled: Boolean = false
   @Volatile private var ignoreAudioFocus: Boolean = false
   @Volatile private var volumeLongPressSkip: Boolean = true
   @Volatile private var uiActive: Boolean = false
@@ -484,14 +485,7 @@ object GraceAudioController {
   private fun isOffloadSafeMimeType(mime: String?): Boolean {
     if (mime == null) return false
     val normalized = mime.lowercase()
-    val aac = isAacMimeType(normalized)
-    // Pixel AOC AudioDecode firmware asserts after ~64.5s of AAC-LC compress-offload playback
-    // (decodebuffer_valid_bytes_ <= kDecodeBufferSize); the AOC watchdog reset tore down the
-    // CHRE/Bluetooth offload transport and the kernel later panicked on an ACPM IPC timeout.
-    // Opus offload sessions in the same crash log ran cleanly for 53-315s, so keep only AAC on
-    // the PCM decode path on Google Tensor devices.
-    if (aac && Build.MANUFACTURER.equals("Google", ignoreCase = true)) return false
-    if (aac) return true
+    if (isAacMimeType(normalized)) return aacOffloadEnabled
     return normalized == MimeTypes.AUDIO_OPUS ||
       normalized == MimeTypes.AUDIO_MPEG ||
       normalized == MimeTypes.AUDIO_MPEG_L1 ||
@@ -502,7 +496,8 @@ object GraceAudioController {
     val activeTrackId = currentTracks.getOrNull(p.currentMediaItemIndex)?.id
     val disabledForTrack = offloadDisabledTrackId != null && offloadDisabledTrackId == activeTrackId
     val allowOffload =
-      !disabledForTrack &&
+      audioOffloadEnabled &&
+        !disabledForTrack &&
         kotlin.math.abs(playbackSpeed - 1.0f) < 0.001f &&
         isOffloadSafeMimeType(selectedAudioMimeType(p))
     if (lastOffloadAllowed == allowOffload) return
@@ -1338,6 +1333,22 @@ object GraceAudioController {
         p.setPlaybackSpeed(clamped)
         applyOffloadPreference(p)
       }
+    }
+  }
+
+  fun setAudioOffloadEnabled(enabled: Boolean) {
+    audioOffloadEnabled = enabled
+    mainHandler.post {
+      if (enabled) offloadDisabledTrackId = null
+      player?.let { applyOffloadPreference(it) }
+    }
+  }
+
+  fun setAacOffloadEnabled(enabled: Boolean) {
+    aacOffloadEnabled = enabled
+    mainHandler.post {
+      if (enabled) offloadDisabledTrackId = null
+      player?.let { applyOffloadPreference(it) }
     }
   }
 

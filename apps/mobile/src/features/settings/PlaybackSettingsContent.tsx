@@ -37,9 +37,13 @@ export function PlaybackSettingsContent(): React.JSX.Element {
   const sleepMinutes = useSleepTimer();
   const {
     speed,
+    audioOffloadEnabled,
+    aacOffloadEnabled,
     ignoreAudioFocus,
     volumeLongPressSkip,
     setSpeed,
+    setAudioOffloadEnabled,
+    setAacOffloadEnabled,
     setIgnoreAudioFocus,
     setVolumeLongPressSkip,
   } = useAppPrefs();
@@ -163,6 +167,62 @@ export function PlaybackSettingsContent(): React.JSX.Element {
               }}
             />
           </View>
+        </View>
+        <GroupedRow
+          icon="speed"
+          title="Audio offload"
+          subtitle="Use hardware DSP for supported formats"
+          onPress={() => {
+            triggerHaptic("selection");
+            setAudioOffloadEnabled(!audioOffloadEnabled);
+          }}
+          accessory={
+            <M3Switch
+              checked={audioOffloadEnabled}
+              contentDescription="Audio offload"
+              onCheckedChange={(checked) => {
+                triggerHaptic("selection");
+                setAudioOffloadEnabled(checked);
+              }}
+            />
+          }
+        />
+        <View layout={{ paddingLeft: 52, paddingRight: 16, paddingBottom: 14 }}>
+          <Text fontSize={12} color={theme.muted} numberOfLines={0}>
+            Saves battery during screen-off playback (Opus/MP3). May cause stalls or silence on some
+            devices.
+          </Text>
+        </View>
+        <GroupedRow
+          icon="tune"
+          title="Offload AAC"
+          subtitle="Allow hardware offload for AAC tracks"
+          disabled={!audioOffloadEnabled}
+          onPress={() => {
+            triggerHaptic("selection");
+            setAacOffloadEnabled(!aacOffloadEnabled);
+          }}
+          accessory={
+            <M3Switch
+              checked={aacOffloadEnabled}
+              enabled={audioOffloadEnabled}
+              contentDescription="Offload AAC"
+              onCheckedChange={(checked) => {
+                triggerHaptic("selection");
+                setAacOffloadEnabled(checked);
+              }}
+            />
+          }
+        />
+        <View layout={{ paddingLeft: 52, paddingRight: 16, paddingBottom: 14 }}>
+          <Text
+            fontSize={12}
+            color={audioOffloadEnabled ? theme.muted : theme.tertiaryText}
+            numberOfLines={0}
+          >
+            Also offloads AAC when Audio offload is on. Can stall or crash audio firmware on some
+            phones (including Pixel/Tensor).
+          </Text>
         </View>
       </GroupedSection>
 

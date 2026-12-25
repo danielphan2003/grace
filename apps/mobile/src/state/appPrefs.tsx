@@ -1,7 +1,9 @@
 import { createContext, type ReactNode, useCallback, useContext, useMemo, useState } from "react";
 import {
+  readStoredAacOffloadEnabled,
   readStoredAppearance,
   readStoredArtworkStyle,
+  readStoredAudioOffloadEnabled,
   readStoredFilter,
   readStoredIgnoreAudioFocus,
   readStoredOfflinePolicy,
@@ -11,8 +13,10 @@ import {
   readStoredTapArtworkSideToSeek,
   readStoredVolumeLongPressSkip,
   reconcileOfflinePolicy,
+  writeStoredAacOffloadEnabled,
   writeStoredAppearance,
   writeStoredArtworkStyle,
+  writeStoredAudioOffloadEnabled,
   writeStoredFilter,
   writeStoredIgnoreAudioFocus,
   writeStoredOfflinePolicy,
@@ -36,6 +40,8 @@ export interface AppPrefsValue {
   readonly appearance: GraceAppearancePref;
   readonly offlinePolicy: OfflinePolicyId;
   readonly speed: number;
+  readonly audioOffloadEnabled: boolean;
+  readonly aacOffloadEnabled: boolean;
   readonly ignoreAudioFocus: boolean;
   readonly volumeLongPressSkip: boolean;
   readonly artworkStyle: ArtworkStylePref;
@@ -46,6 +52,8 @@ export interface AppPrefsValue {
   readonly setAppearance: (next: GraceAppearancePref) => void;
   readonly setOfflinePolicy: (next: OfflinePolicyId) => void;
   readonly setSpeed: (next: number) => void;
+  readonly setAudioOffloadEnabled: (next: boolean) => void;
+  readonly setAacOffloadEnabled: (next: boolean) => void;
   readonly setIgnoreAudioFocus: (next: boolean) => void;
   readonly setVolumeLongPressSkip: (next: boolean) => void;
   readonly setArtworkStyle: (next: ArtworkStylePref) => void;
@@ -61,6 +69,12 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
   const [appearance, setAppearanceState] = useState<GraceAppearancePref>(readStoredAppearance);
   const [offlinePolicy, setOfflinePolicyState] = useState<OfflinePolicyId>(readStoredOfflinePolicy);
   const [speed, setSpeedState] = useState<number>(readStoredSpeed);
+  const [audioOffloadEnabled, setAudioOffloadEnabledState] = useState<boolean>(
+    readStoredAudioOffloadEnabled,
+  );
+  const [aacOffloadEnabled, setAacOffloadEnabledState] = useState<boolean>(
+    readStoredAacOffloadEnabled,
+  );
   const [ignoreAudioFocus, setIgnoreAudioFocusState] = useState<boolean>(
     readStoredIgnoreAudioFocus,
   );
@@ -100,6 +114,16 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
     writeStoredSpeed(next);
   }, []);
 
+  const setAudioOffloadEnabled = useCallback((next: boolean) => {
+    setAudioOffloadEnabledState(next);
+    writeStoredAudioOffloadEnabled(next);
+  }, []);
+
+  const setAacOffloadEnabled = useCallback((next: boolean) => {
+    setAacOffloadEnabledState(next);
+    writeStoredAacOffloadEnabled(next);
+  }, []);
+
   const setIgnoreAudioFocus = useCallback((next: boolean) => {
     setIgnoreAudioFocusState(next);
     writeStoredIgnoreAudioFocus(next);
@@ -132,6 +156,8 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
       appearance,
       offlinePolicy,
       speed,
+      audioOffloadEnabled,
+      aacOffloadEnabled,
       ignoreAudioFocus,
       volumeLongPressSkip,
       artworkStyle,
@@ -142,6 +168,8 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
       setAppearance,
       setOfflinePolicy,
       setSpeed,
+      setAudioOffloadEnabled,
+      setAacOffloadEnabled,
       setIgnoreAudioFocus,
       setVolumeLongPressSkip,
       setArtworkStyle,
@@ -154,6 +182,8 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
       appearance,
       offlinePolicy,
       speed,
+      audioOffloadEnabled,
+      aacOffloadEnabled,
       ignoreAudioFocus,
       volumeLongPressSkip,
       artworkStyle,
@@ -164,6 +194,8 @@ export function AppPrefsProvider(props: { readonly children: ReactNode }) {
       setAppearance,
       setOfflinePolicy,
       setSpeed,
+      setAudioOffloadEnabled,
+      setAacOffloadEnabled,
       setIgnoreAudioFocus,
       setVolumeLongPressSkip,
       setArtworkStyle,

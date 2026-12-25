@@ -71,22 +71,72 @@ const readXmlAttr = (attrs: string, name: string): string | undefined => {
 
 const stripTags = (xml: string): string => decodeXmlEntities(xml.replace(/<[^>]+>/gu, ""));
 
-const parseItunesAuxMap = (xml: string, sectionTag: string): Map<string, string> => {
-  const result = new Map<string, string>();
-  const sectionPattern = new RegExp(`<${sectionTag}[^>]*>([\\s\\S]*?)<\\/${sectionTag}>`, "gu");
-  const textPattern = /<text\b([^>]*)>([\s\S]*?)<\/text>/gu;
+const isRomanizationLang = (lang: string | undefined): boolean =>
+  lang !== undefined && /(?:^|-)latn(?:$|-)/iu.test(lang.trim());
 
-  for (const section of xml.matchAll(sectionPattern)) {
-    const body = section[1] ?? "";
+const isRomanizationType = (type: string | undefined): boolean => {
+  if (type === undefined) return false;
+  const normalized = type.trim().toLowerCase();
+  return normalized === "pronunciation" || normalized === "transliteration";
+};
+
+const isEnglishLang = (lang: string | undefined): boolean =>
+  lang !== undefined && /^en(?:$|-)/iu.test(lang.trim());
+
+const parseItunesAuxData = (
+  xml: string,
+): {
+  readonly translations: Map<string, string>;
+  readonly transliterations: Map<string, string>;
+} => {
+  const translations = new Map<string, string>();
+  const englishTranslations = new Map<string, string>();
+  const transliterations = new Map<string, string>();
+  const fallbackRomanizations = new Map<string, string>();
+
+  const blockPattern =
+    /<(?:[a-z0-9_-]+:)?(translation|transliteration)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?\1>)/giu;
+  const textPattern =
+    /<(?:[a-z0-9_-]+:)?text\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?text>)/giu;
+
+  for (const block of xml.matchAll(blockPattern)) {
+    const body = block[3];
+    if (body === undefined) continue;
+    const tagKind = (block[1] ?? "").toLowerCase();
+    const blockAttrs = block[2] ?? "";
+    const lang = readXmlAttr(blockAttrs, "xml:lang") ?? readXmlAttr(blockAttrs, "lang");
+    const type = readXmlAttr(blockAttrs, "type");
+
+    const isTransliterationTag = tagKind === "transliteration";
+    const isRomanization =
+      isTransliterationTag || isRomanizationLang(lang) || isRomanizationType(type);
+    const target = isTransliterationTag
+      ? transliterations
+      : isRomanization
+        ? fallbackRomanizations
+        : isEnglishLang(lang)
+          ? englishTranslations
+          : translations;
+
     for (const item of body.matchAll(textPattern)) {
+      const textBody = item[2];
+      if (textBody === undefined) continue;
       const attrs = item[1] ?? "";
       const key = readXmlAttr(attrs, "for");
-      if (key === undefined || result.has(key)) continue;
-      const value = stripTags(item[2] ?? "").trim();
-      if (value.length > 0) result.set(key, value);
+      if (key === undefined || target.has(key)) continue;
+      const value = normalizeTokenText(stripTags(textBody));
+      if (value.length > 0) target.set(key, value);
     }
   }
-  return result;
+
+  for (const [key, value] of fallbackRomanizations) {
+    if (!transliterations.has(key)) transliterations.set(key, value);
+  }
+  for (const [key, value] of englishTranslations) {
+    translations.set(key, value);
+  }
+
+  return { translations, transliterations };
 };
 
 const resolveVoice = (attrs: string): LyricVoice => {
@@ -570,8 +620,7 @@ export const parseTtmlLyrics = (
   const langMatch = /<tt\b[^>]*\bxml:lang="([^"]+)"/u.exec(xml);
   const language = langMatch?.[1]?.trim();
 
-  const translations = parseItunesAuxMap(xml, "itunes:translations");
-  const transliterations = parseItunesAuxMap(xml, "itunes:transliterations");
+  const { translations, transliterations } = parseItunesAuxData(xml);
 
   const lines: Array<LyricLine> = [];
   const pPattern = /<p\b([^>]*)>([\s\S]*?)<\/p>/gu;
@@ -684,10 +733,16 @@ export const parseTtmlLyrics = (
     const lineText = built.text.length > 0 ? built.text : fallbackText;
     if (lineText.length === 0 && bgLines.length === 0) continue;
 
-    const romanization =
+    const rawRomanization =
       inlineRomanization ??
       readXmlAttr(attrs, "grace:romanization") ??
       (itunesKey !== undefined ? transliterations.get(itunesKey) : undefined);
+    const romanization =
+      rawRomanization !== undefined &&
+      rawRomanization.length > 0 &&
+      normalizeName(rawRomanization) !== normalizeName(lineText)
+        ? rawRomanization
+        : undefined;
     const translation =
       inlineTranslation ??
       readXmlAttr(attrs, "grace:translation") ??
@@ -711,7 +766,10 @@ export const parseTtmlLyrics = (
     }
   }
 
-  lines.sort((left, right) => left.startMs - right.startMs);
+  const voiceRank = (voice: LyricVoice): number => (voice === "background" ? 1 : 0);
+  lines.sort(
+    (left, right) => left.startMs - right.startMs || voiceRank(left.voice) - voiceRank(right.voice),
+  );
 
   return cleanLyricsDocument(
     LyricsDocument.make({
@@ -727,8 +785,7 @@ export const parseTtmlLyrics = (
 const parseLrcTimestampMs = (minutes: string, seconds: string, frac: string): number => {
   const min = Number.parseInt(minutes, 10);
   const sec = Number.parseInt(seconds, 10);
-  const ms =
-    frac.length === 2 ? Number.parseInt(frac, 10) * 10 : Number.parseInt(frac.slice(0, 3), 10);
+  const ms = frac.length === 0 ? 0 : Number.parseInt(frac.padEnd(3, "0").slice(0, 3), 10);
   return (min * 60 + sec) * 1_000 + ms;
 };
 
@@ -739,27 +796,43 @@ export const parseLrcLyrics = (
   options?: LyricsParseOptions,
 ): LyricsDocument => {
   const rawLines = content.split(/\r?\n/u);
+  let offsetMs = 0;
+  for (const rawLine of rawLines) {
+    const offsetMatch = /^\[offset:\s*([+-]?\d+)\s*\]$/iu.exec(rawLine.trim());
+    if (offsetMatch !== null) {
+      const parsed = Number.parseInt(offsetMatch[1] ?? "0", 10);
+      if (Number.isFinite(parsed)) offsetMs = parsed;
+    }
+  }
+  const applyOffset = (ms: number): number => Math.max(0, ms - offsetMs);
+
   const parsedEntries: Array<{
     readonly startMs: number;
+    readonly explicitEndMs: number | undefined;
     readonly plainText: string;
     readonly tokens: Array<TimedToken>;
+    readonly isBreak: boolean;
   }> = [];
 
-  const lineTagPattern = /^\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)$/u;
-  const wordTagPattern = /<(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?>([^<]*)/gu;
+  const leadingLineTagsPattern = /^((?:\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\])+)\s*(.*)$/u;
+  const singleLineTagPattern = /\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/gu;
+  const wordTagPattern = /<(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?>([^<]*)/gu;
 
   for (const rawLine of rawLines) {
-    const lineMatch = lineTagPattern.exec(rawLine.trim());
+    const lineMatch = leadingLineTagsPattern.exec(rawLine.trim());
     if (lineMatch === null) continue;
-    const startMs = parseLrcTimestampMs(
-      lineMatch[1] ?? "0",
-      lineMatch[2] ?? "0",
-      lineMatch[3] ?? "0",
-    );
-    const rest = lineMatch[4] ?? "";
+    const tagBlock = lineMatch[1] ?? "";
+    const rest = lineMatch[2] ?? "";
+    const startTimes: Array<number> = [];
+    for (const tag of tagBlock.matchAll(singleLineTagPattern)) {
+      startTimes.push(applyOffset(parseLrcTimestampMs(tag[1] ?? "0", tag[2] ?? "0", tag[3] ?? "")));
+    }
+    if (startTimes.length === 0) continue;
+
     const tokens: Array<TimedToken> = [];
     let pendingSpace = false;
     let sawWordTag = false;
+    let trailingWordEndMs: number | undefined;
 
     for (const wordMatch of rest.matchAll(wordTagPattern)) {
       if (!sawWordTag) {
@@ -770,10 +843,8 @@ export const parseLrcLyrics = (
       const leadingSpace = /^\s/u.test(rawText);
       const trailingSpace = /\s$/u.test(rawText);
       const text = normalizeTokenText(rawText);
-      const wordStart = parseLrcTimestampMs(
-        wordMatch[1] ?? "0",
-        wordMatch[2] ?? "0",
-        wordMatch[3] ?? "0",
+      const wordStart = applyOffset(
+        parseLrcTimestampMs(wordMatch[1] ?? "0", wordMatch[2] ?? "0", wordMatch[3] ?? ""),
       );
       if (text.length > 0) {
         tokens.push({
@@ -782,21 +853,62 @@ export const parseLrcLyrics = (
           text,
           spaceBefore: tokens.length === 0 ? pendingSpace : pendingSpace || leadingSpace,
         });
+        trailingWordEndMs = undefined;
+      } else if (tokens.length > 0) {
+        trailingWordEndMs = wordStart;
       }
       pendingSpace = trailingSpace || (text.length === 0 && /\s/u.test(rawText));
     }
 
     const plainText = normalizeTokenText(rest.replace(/<[^>]+>/gu, ""));
-    if (tokens.length === 0 && plainText.length === 0) continue;
-    parsedEntries.push({ startMs, plainText, tokens });
+    if (tokens.length === 0 && plainText.length === 0) {
+      for (const startMs of startTimes) {
+        parsedEntries.push({
+          startMs,
+          explicitEndMs: undefined,
+          plainText: "",
+          tokens: [],
+          isBreak: true,
+        });
+      }
+      continue;
+    }
+
+    for (const startMs of startTimes) {
+      const explicitEndMs =
+        startTimes.length === 1 && trailingWordEndMs !== undefined && trailingWordEndMs >= startMs
+          ? trailingWordEndMs
+          : undefined;
+      parsedEntries.push({
+        startMs,
+        explicitEndMs,
+        plainText,
+        tokens: startTimes.length === 1 ? tokens : [],
+        isBreak: false,
+      });
+    }
   }
 
   parsedEntries.sort((left, right) => left.startMs - right.startMs);
 
-  const lines: Array<LyricLine> = parsedEntries.map((entry, idx) => {
-    const nextStart = parsedEntries[idx + 1]?.startMs;
-    const lineEnd =
+  const lines: Array<LyricLine> = [];
+  for (let idx = 0; idx < parsedEntries.length; idx += 1) {
+    const entry = parsedEntries[idx]!;
+    if (entry.isBreak) continue;
+    let nextStart: number | undefined;
+    for (let nextIdx = idx + 1; nextIdx < parsedEntries.length; nextIdx += 1) {
+      const candidate = parsedEntries[nextIdx]!;
+      if (candidate.startMs > entry.startMs) {
+        nextStart = candidate.startMs;
+        break;
+      }
+    }
+    const inferredEnd =
       nextStart !== undefined && nextStart > entry.startMs ? nextStart : entry.startMs + 3_000;
+    const lineEnd =
+      entry.explicitEndMs !== undefined && entry.explicitEndMs >= entry.startMs
+        ? entry.explicitEndMs
+        : inferredEnd;
     const timedTokens = entry.tokens.map((token, tokenIndex) => {
       const nextToken = entry.tokens[tokenIndex + 1];
       const tokenEnd =
@@ -805,14 +917,16 @@ export const parseLrcLyrics = (
     });
     const built = buildLine(timedTokens, entry.startMs, lineEnd);
     const text = built.text.length > 0 ? built.text : entry.plainText;
-    return LyricLine.make({
-      startMs: entry.startMs,
-      endMs: lineEnd,
-      text,
-      voice: "lead",
-      words: built.words,
-    });
-  });
+    lines.push(
+      LyricLine.make({
+        startMs: entry.startMs,
+        endMs: lineEnd,
+        text,
+        voice: "lead",
+        words: built.words,
+      }),
+    );
+  }
 
   return cleanLyricsDocument(
     LyricsDocument.make({
@@ -858,10 +972,11 @@ const looksLikeTtml = (content: string): boolean => {
   return /^(?:<\?xml\b[^>]*>\s*)?<tt\b/iu.test(trimmed);
 };
 
-const looksLikeElrc = (content: string): boolean => /<\d{1,2}:\d{2}(?:\.\d{1,3})?>/u.test(content);
+const looksLikeElrc = (content: string): boolean =>
+  /<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>/u.test(content);
 
 const looksLikeLrc = (content: string): boolean =>
-  /^\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]/mu.test(content);
+  /^\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]/mu.test(content);
 
 export const detectLyricsFormat = (content: string, hint?: string | null): LyricsFormat => {
   const normalizedHint = hint?.trim().toLowerCase().replace(/^\./u, "");

@@ -421,4 +421,154 @@ describe("@grace/server/acquisition/TrackMetadata", () => {
         }
       }).pipe(Effect.provide(BunServices.layer)),
   );
+
+  it.effect(
+    "falls back to the YouTube video thumbnail when catalog metadata returns no matches or no cover art",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-yt-thumb-fallback-" });
+        const musicDir = path.join(tmpDir, "music");
+        yield* fs.makeDirectory(musicDir, { recursive: true });
+
+        const coverBytes = yield* Effect.promise(() =>
+          NodeFSP.readFile(NodePath.join(FIXTURES_TRACKS_DIR, "cover.png")),
+        );
+        const requestedCoverUrls: Array<string> = [];
+
+        const acquisitionServer = NodeHttp.createServer(async (req, res) => {
+          const url = new URL(req.url ?? "/", "http://127.0.0.1");
+          if (req.method === "POST" && url.pathname === "/metadata/candidates") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                query: "Unmatched Cover Song",
+                currentLooksLikeCompilation: false,
+                candidates: [],
+              }),
+            );
+            return;
+          }
+          if (req.method === "GET" && url.pathname === "/cover") {
+            const target = url.searchParams.get("url") ?? "";
+            requestedCoverUrls.push(target);
+            // Simulate maxresdefault missing so fallback steps down to sddefault.
+            if (target.endsWith("/maxresdefault.jpg")) {
+              res.writeHead(404);
+              res.end();
+              return;
+            }
+            if (target.endsWith("/sddefault.jpg") || target.endsWith("/hqdefault.jpg")) {
+              res.writeHead(200, { "content-type": "image/png" });
+              res.end(coverBytes);
+              return;
+            }
+          }
+          res.writeHead(404);
+          res.end();
+        });
+
+        const acquisitionUrl = yield* Effect.promise(() => listenServer(acquisitionServer));
+
+        try {
+          const httpLayer = makeTestHttpLayer({
+            musicDir,
+            acquisitionUrl: Option.some(acquisitionUrl),
+          });
+
+          yield* Effect.acquireUseRelease(
+            Effect.sync(() => HttpRouter.toWebHandler(httpLayer)),
+            (webHandler) =>
+              Effect.gen(function* () {
+                // 1. Saving a YouTube track without artworkUrl still populates coverHash via thumbnail fallback.
+                const saveRes = yield* Effect.promise(() =>
+                  webHandler.handler(
+                    new Request("http://grace.local/api/discovery/save", {
+                      method: "POST",
+                      headers: { "content-type": "application/json" },
+                      body: JSON.stringify({
+                        trackId: "od_yt_test_1",
+                        youtubeVideoId: "dQw4w9WgXcQ",
+                        title: "Unmatched Cover Song",
+                        artist: "Bedroom Cover",
+                        album: "YouTube",
+                        durationMs: 185_000,
+                      }),
+                    }),
+                  ),
+                );
+                expect(saveRes.status).toBe(200);
+                const saved = (yield* Effect.promise(() => saveRes.json())) as {
+                  track: { id: string; coverHash?: string };
+                };
+                expect(saved.track.coverHash).toBeDefined();
+                expect(requestedCoverUrls).toContain(
+                  "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg",
+                );
+                expect(requestedCoverUrls).toContain(
+                  "https://i.ytimg.com/vi/dQw4w9WgXcQ/sddefault.jpg",
+                );
+
+                // 2. Refetch song info includes a YouTube thumbnail fallback candidate when catalog has 0 matches.
+                const candRes = yield* Effect.promise(() =>
+                  webHandler.handler(
+                    new Request(
+                      `http://grace.local/api/tracks/${encodeURIComponent(saved.track.id)}/metadata/candidates`,
+                      {
+                        method: "POST",
+                        headers: { "content-type": "application/json" },
+                        body: JSON.stringify({}),
+                      },
+                    ),
+                  ),
+                );
+                expect(candRes.status).toBe(200);
+                const cand = yield* decodeTrackMetadataCandidatesResponse(
+                  yield* Effect.promise(() => candRes.json()),
+                );
+                expect(cand.candidates).toHaveLength(1);
+                expect(cand.candidates[0]?.source).toBe("youtube");
+                expect(cand.candidates[0]?.artworkUrl).toBe(
+                  "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+                );
+
+                // 3. Applying the YouTube fallback candidate upgrades through maxresdefault -> sddefault and saves coverHash.
+                requestedCoverUrls.length = 0;
+                const applyRes = yield* Effect.promise(() =>
+                  webHandler.handler(
+                    new Request(
+                      `http://grace.local/api/tracks/${encodeURIComponent(saved.track.id)}/metadata/apply`,
+                      {
+                        method: "POST",
+                        headers: { "content-type": "application/json" },
+                        body: JSON.stringify({
+                          title: cand.candidates[0]!.title,
+                          artist: cand.candidates[0]!.artist,
+                          album: cand.candidates[0]!.album,
+                          artworkUrl: cand.candidates[0]!.artworkUrl,
+                          source: "youtube",
+                        }),
+                      },
+                    ),
+                  ),
+                );
+                expect(applyRes.status).toBe(200);
+                const applied = yield* decodeApplyTrackMetadataResponse(
+                  yield* Effect.promise(() => applyRes.json()),
+                );
+                expect(applied.track.coverHash).toBeDefined();
+                expect(applied.formatStatus).toBe("virtual_track");
+                expect(requestedCoverUrls).toEqual([
+                  "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg",
+                  "https://i.ytimg.com/vi/dQw4w9WgXcQ/sddefault.jpg",
+                ]);
+              }),
+            (webHandler) => Effect.promise(() => webHandler.dispose()),
+          );
+        } finally {
+          yield* Effect.promise(() => closeServer(acquisitionServer));
+        }
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
 });

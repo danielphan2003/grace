@@ -3,7 +3,7 @@ import type { FederatedPrivacyMode } from "@grace/contracts";
 import { Text, View } from "nitro-ui-renderer";
 import { useAppPrefs } from "../../state/appPrefs.tsx";
 import { getGraceStore, setSleepTimer, useSleepTimer } from "../../state/graceStore.ts";
-import { GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
+import { GroupedDisclosureRow, GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3ButtonGroup } from "../../ui/M3ButtonGroup.tsx";
 import { M3Switch } from "../../ui/M3Switch.tsx";
@@ -35,6 +35,7 @@ export function PlaybackSettingsContent(): React.JSX.Element {
   );
   const theme = useTheme();
   const sleepMinutes = useSleepTimer();
+  const [offloadExpanded, setOffloadExpanded] = useState(false);
   const {
     speed,
     audioOffloadEnabled,
@@ -61,12 +62,12 @@ export function PlaybackSettingsContent(): React.JSX.Element {
   return (
     <View layout={{ gap: 20 }}>
       <GroupedSection title="Audio">
-        <View layout={{ padding: 16, gap: 8 }}>
+        <View layout={{ padding: 16, gap: 6 }}>
           <Text fontSize={15} fontWeight="medium" color={theme.foreground}>
             Streaming quality
           </Text>
           <Text fontSize={13} color={theme.muted} numberOfLines={2}>
-            Auto saves mobile data by streaming at 128 kbps on metered networks.
+            Auto streams at 128 kbps on metered networks.
           </Text>
           <M3ButtonGroup
             items={STREAM_QUALITY_OPTIONS.map(({ label }) => ({
@@ -86,7 +87,7 @@ export function PlaybackSettingsContent(): React.JSX.Element {
         <GroupedRow
           icon="graphic_eq"
           title="Volume normalization"
-          subtitle="Use ReplayGain to balance volume"
+          subtitle="Balance loudness with ReplayGain"
           onPress={() => setNormalization(!normalized)}
           accessory={
             <M3Switch
@@ -168,65 +169,12 @@ export function PlaybackSettingsContent(): React.JSX.Element {
             />
           </View>
         </View>
-        <GroupedRow
-          icon="speed"
-          title="Audio offload"
-          subtitle="Use hardware DSP for supported formats"
-          onPress={() => {
-            triggerHaptic("selection");
-            setAudioOffloadEnabled(!audioOffloadEnabled);
-          }}
-          accessory={
-            <M3Switch
-              checked={audioOffloadEnabled}
-              contentDescription="Audio offload"
-              onCheckedChange={(checked) => {
-                triggerHaptic("selection");
-                setAudioOffloadEnabled(checked);
-              }}
-            />
-          }
-        />
-        <View layout={{ paddingLeft: 52, paddingRight: 16, paddingBottom: 14 }}>
-          <Text fontSize={12} color={theme.muted} numberOfLines={0}>
-            Saves battery during screen-off playback (Opus/MP3). May cause stalls or silence on some
-            devices.
-          </Text>
-        </View>
-        <GroupedRow
-          icon="tune"
-          title="Offload AAC"
-          subtitle="Allow hardware offload for AAC tracks"
-          disabled={!audioOffloadEnabled}
-          onPress={() => {
-            triggerHaptic("selection");
-            setAacOffloadEnabled(!aacOffloadEnabled);
-          }}
-          accessory={
-            <M3Switch
-              checked={aacOffloadEnabled}
-              enabled={audioOffloadEnabled}
-              contentDescription="Offload AAC"
-              onCheckedChange={(checked) => {
-                triggerHaptic("selection");
-                setAacOffloadEnabled(checked);
-              }}
-            />
-          }
-        />
-        <View layout={{ paddingLeft: 52, paddingRight: 16, paddingBottom: 14 }}>
-          <Text
-            fontSize={12}
-            color={audioOffloadEnabled ? theme.muted : theme.tertiaryText}
-            numberOfLines={0}
-          >
-            Also offloads AAC when Audio offload is on. Can stall or crash audio firmware on some
-            phones (including Pixel/Tensor).
-          </Text>
-        </View>
       </GroupedSection>
 
-      <GroupedSection title="Controls">
+      <GroupedSection
+        title="Controls"
+        footer="Turn off volume skip if another app remaps volume keys."
+      >
         <GroupedRow
           icon="headphones"
           title="Ignore audio focus"
@@ -249,7 +197,7 @@ export function PlaybackSettingsContent(): React.JSX.Element {
         <GroupedRow
           icon="skip_next"
           title="Volume button track skip"
-          subtitle="Hold Volume Up or Down while playing with the screen off"
+          subtitle="Hold volume keys to skip with screen off"
           onPress={() => {
             triggerHaptic("selection");
             setVolumeLongPressSkip(!volumeLongPressSkip);
@@ -265,12 +213,77 @@ export function PlaybackSettingsContent(): React.JSX.Element {
             />
           }
         />
-        <View layout={{ paddingLeft: 52, paddingRight: 16, paddingBottom: 14 }}>
-          <Text fontSize={12} color={theme.muted} numberOfLines={0}>
-            Turn this off if you use Keysh or another volume-button remapper so skips do not trigger
-            twice.
-          </Text>
-        </View>
+      </GroupedSection>
+
+      <GroupedSection title="Advanced">
+        <GroupedDisclosureRow
+          title="Hardware offload"
+          detail={audioOffloadEnabled ? (aacOffloadEnabled ? "On · AAC" : "On") : "Off"}
+          expanded={offloadExpanded}
+          onToggle={() => {
+            triggerHaptic("selection");
+            setOffloadExpanded((value) => !value);
+          }}
+        />
+        {offloadExpanded ? (
+          <>
+            <GroupedRow
+              icon="speed"
+              title="Audio offload"
+              subtitle="Use hardware DSP for supported formats"
+              onPress={() => {
+                triggerHaptic("selection");
+                setAudioOffloadEnabled(!audioOffloadEnabled);
+              }}
+              accessory={
+                <M3Switch
+                  checked={audioOffloadEnabled}
+                  contentDescription="Audio offload"
+                  onCheckedChange={(checked) => {
+                    triggerHaptic("selection");
+                    setAudioOffloadEnabled(checked);
+                  }}
+                />
+              }
+            />
+            <View layout={{ paddingLeft: 52, paddingRight: 16, paddingBottom: 12 }}>
+              <Text fontSize={12} color={theme.muted} numberOfLines={0}>
+                Saves battery during screen-off playback. May stall or silence audio on some
+                devices.
+              </Text>
+            </View>
+            <GroupedRow
+              icon="tune"
+              title="Offload AAC"
+              subtitle="Allow hardware offload for AAC tracks"
+              disabled={!audioOffloadEnabled}
+              onPress={() => {
+                triggerHaptic("selection");
+                setAacOffloadEnabled(!aacOffloadEnabled);
+              }}
+              accessory={
+                <M3Switch
+                  checked={aacOffloadEnabled}
+                  enabled={audioOffloadEnabled}
+                  contentDescription="Offload AAC"
+                  onCheckedChange={(checked) => {
+                    triggerHaptic("selection");
+                    setAacOffloadEnabled(checked);
+                  }}
+                />
+              }
+            />
+            <View layout={{ paddingLeft: 52, paddingRight: 16, paddingBottom: 14 }}>
+              <Text
+                fontSize={12}
+                color={audioOffloadEnabled ? theme.muted : theme.tertiaryText}
+                numberOfLines={0}
+              >
+                Can stall or crash audio firmware on some phones, including Pixel/Tensor.
+              </Text>
+            </View>
+          </>
+        ) : null}
       </GroupedSection>
     </View>
   );
@@ -318,7 +331,7 @@ export function NowPlayingSettingsContent(): React.JSX.Element {
             }}
           />
           <Text fontSize={13} color={theme.muted}>
-            Auto picks Normal or Immersive once per album with cover art.
+            Auto picks Normal or Immersive per album.
           </Text>
         </View>
 
@@ -389,6 +402,7 @@ export function IntelligenceSettingsContent(): React.JSX.Element {
     () => store.getSnapshot().telemetryRevision,
   );
   const [syncing, setSyncing] = useState(false);
+  const [privacyExpanded, setPrivacyExpanded] = useState(false);
 
   const activePreset = resolveShufflePreset(shuffleConfig, mlSettings);
   const presetIdx = Math.max(
@@ -439,7 +453,7 @@ export function IntelligenceSettingsContent(): React.JSX.Element {
         <GroupedRow
           icon="auto_awesome"
           title="Context suggestions"
-          subtitle="Suggests songs for right now and reranks sonic radio offline"
+          subtitle="Suggest songs for right now and sonic radio"
           onPress={() => {
             triggerHaptic("selection");
             store.setMlSettings({ smartSuggestions: !mlSettings.smartSuggestions });
@@ -458,7 +472,7 @@ export function IntelligenceSettingsContent(): React.JSX.Element {
         <GroupedRow
           icon="skip_next"
           title="Auto-skip high-risk tracks"
-          subtitle={`Skip auto-queued tracks above ${Math.round(mlSettings.autoSkipThreshold * 100)}% predicted skip chance`}
+          subtitle={`Skip above ${Math.round(mlSettings.autoSkipThreshold * 100)}% predicted skip chance`}
           onPress={() => {
             triggerHaptic("selection");
             store.setMlSettings({ autoSkipHighRisk: !mlSettings.autoSkipHighRisk });
@@ -476,16 +490,19 @@ export function IntelligenceSettingsContent(): React.JSX.Element {
         />
       </GroupedSection>
 
-      <GroupedSection title="Federated Privacy">
-        <View layout={{ padding: 16, gap: 12 }}>
-          <View layout={{ gap: 4 }}>
-            <Text fontSize={15} fontWeight="medium" color={theme.foreground}>
-              Model updates
-            </Text>
-            <Text fontSize={13} color={theme.muted}>
-              Models train 100% offline on this device. Raw listening logs never leave this device;
-              federated mode shares only clipped, differentially-private weight deltas.
-            </Text>
+      <GroupedSection footer="Models train on this device. Federated mode shares only private weight deltas, never raw logs.">
+        <GroupedDisclosureRow
+          icon="lock"
+          title="Privacy & data"
+          detail={FEDERATED_PRIVACY_OPTIONS[privacyIdx]!.label}
+          expanded={privacyExpanded}
+          onToggle={() => {
+            triggerHaptic("selection");
+            setPrivacyExpanded((value) => !value);
+          }}
+        />
+        {privacyExpanded ? (
+          <View layout={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 16, gap: 12 }}>
             {mlStatus ? (
               <Text fontSize={12} color={theme.tertiaryText}>
                 {`${mlStatus.localEventCount} local samples · Round ${mlStatus.federatedRound}${
@@ -495,48 +512,53 @@ export function IntelligenceSettingsContent(): React.JSX.Element {
                 }`}
               </Text>
             ) : null}
+            <View layout={{ gap: 6 }}>
+              <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
+                Federated privacy
+              </Text>
+              <M3ButtonGroup
+                items={FEDERATED_PRIVACY_OPTIONS.map((o) => ({
+                  label: o.label,
+                  contentDescription: `Federated privacy: ${o.label}`,
+                }))}
+                selectedIndex={privacyIdx}
+                onSelect={(idx) => {
+                  const picked = FEDERATED_PRIVACY_OPTIONS[idx];
+                  if (picked) {
+                    triggerHaptic("selection");
+                    store.setMlSettings({ federatedPrivacyMode: picked.mode });
+                  }
+                }}
+              />
+            </View>
+            <View layout={{ flexDirection: "row", gap: 8 }}>
+              <M3Button
+                variant="tonal"
+                icon="sync"
+                label={syncing ? "Syncing..." : "Sync weights"}
+                contentDescription="Sync federated model weights"
+                enabled={!syncing && mlSettings.federatedPrivacyMode !== "local_only"}
+                onPress={() => {
+                  triggerHaptic("selection");
+                  setSyncing(true);
+                  void store.syncFederatedMl().finally(() => setSyncing(false));
+                }}
+                layout={{ flex: 1 }}
+              />
+              <M3Button
+                variant="outlined"
+                icon="delete_outline"
+                label="Reset local ML"
+                contentDescription="Reset local on-device ML models and logs"
+                onPress={() => {
+                  triggerHaptic("impact");
+                  store.resetLocalMlData();
+                }}
+                layout={{ flex: 1 }}
+              />
+            </View>
           </View>
-          <M3ButtonGroup
-            items={FEDERATED_PRIVACY_OPTIONS.map((o) => ({
-              label: o.label,
-              contentDescription: `Federated privacy: ${o.label}`,
-            }))}
-            selectedIndex={privacyIdx}
-            onSelect={(idx) => {
-              const picked = FEDERATED_PRIVACY_OPTIONS[idx];
-              if (picked) {
-                triggerHaptic("selection");
-                store.setMlSettings({ federatedPrivacyMode: picked.mode });
-              }
-            }}
-          />
-          <View layout={{ flexDirection: "row", gap: 8 }}>
-            <M3Button
-              variant="tonal"
-              icon="sync"
-              label={syncing ? "Syncing..." : "Sync weights"}
-              contentDescription="Sync federated model weights"
-              enabled={!syncing && mlSettings.federatedPrivacyMode !== "local_only"}
-              onPress={() => {
-                triggerHaptic("selection");
-                setSyncing(true);
-                void store.syncFederatedMl().finally(() => setSyncing(false));
-              }}
-              layout={{ flex: 1 }}
-            />
-            <M3Button
-              variant="outlined"
-              icon="delete_outline"
-              label="Reset local ML"
-              contentDescription="Reset local on-device ML models and logs"
-              onPress={() => {
-                triggerHaptic("impact");
-                store.resetLocalMlData();
-              }}
-              layout={{ flex: 1 }}
-            />
-          </View>
-        </View>
+        ) : null}
       </GroupedSection>
     </View>
   );

@@ -1,7 +1,7 @@
 // @effect-diagnostics globalFetch:off -- Pure TypeScript metadata resolver querying public iTunes, Deezer, and MusicBrainz APIs via standard fetch.
 
 export type MetadataReleaseType = "album" | "ep" | "single" | "soundtrack" | "compilation";
-export type MetadataCandidateSource = "itunes" | "deezer" | "musicbrainz";
+export type MetadataCandidateSource = "itunes" | "deezer" | "musicbrainz" | "youtube";
 
 export interface CompilationDetectionInput {
   readonly album?: string | null | undefined;

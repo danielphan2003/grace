@@ -52,6 +52,8 @@ function formatSourceLabel(source: MetadataCandidateSource): string {
       return "Deezer";
     case "musicbrainz":
       return "MusicBrainz";
+    case "youtube":
+      return "YouTube";
   }
 }
 
@@ -72,6 +74,9 @@ function describeCoverArt(candidate: MetadataCandidate): {
 } {
   if (!candidate.artworkUrl) {
     return { label: "No cover art", tone: "warn" };
+  }
+  if (candidate.source === "youtube") {
+    return { label: "YouTube thumbnail", tone: "high" };
   }
   const pixels =
     artworkSizeFromUrl(candidate.artworkUrl) ??

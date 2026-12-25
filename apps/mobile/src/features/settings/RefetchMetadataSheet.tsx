@@ -43,6 +43,8 @@ function formatSourceLabel(source: MetadataCandidateSource): string {
       return "Deezer";
     case "musicbrainz":
       return "MusicBrainz";
+    case "youtube":
+      return "YouTube";
   }
 }
 
@@ -64,6 +66,9 @@ function describeCoverArt(candidate: MetadataCandidate): {
 } {
   if (!candidate.artworkUrl) {
     return { label: "No cover art", missing: true, low: false };
+  }
+  if (candidate.source === "youtube") {
+    return { label: "YouTube thumbnail", missing: false, low: false };
   }
   const pixels =
     artworkSizeFromUrl(candidate.artworkUrl) ??
@@ -238,7 +243,7 @@ export function RefetchMetadataSheet(props: {
                 color={currentHasCover ? theme.primary : theme.onErrorContainer}
                 numberOfLines={1}
               >
-                {currentHasCover ? "Cover art on file" : "No cover art (generated placeholder)"}
+                {currentHasCover ? "Cover art present" : "No cover art"}
               </Text>
             </View>
           </View>
@@ -258,7 +263,7 @@ export function RefetchMetadataSheet(props: {
                 onTextChanged={(change) => {
                   setQuery(change.text);
                 }}
-                placeholder="Artist and song title..."
+                placeholder="Artist and song title"
                 layout={{ height: 46, paddingHorizontal: 14 }}
                 style={{ background: theme.surfaceContainerLowest, cornerRadius: 16 }}
               />
@@ -310,13 +315,13 @@ export function RefetchMetadataSheet(props: {
               >
                 <M3LoadingIndicator size={28} contentDescription="Searching releases" />
                 <Text fontSize={13} color={theme.muted}>
-                  Looking up official album releases...
+                  Looking up releases...
                 </Text>
               </View>
             ) : candidates.length === 0 ? (
               <View layout={{ padding: 18, gap: 8, alignItems: "center" }}>
                 <Text fontSize={14} color={theme.muted} textAlign="center">
-                  No matching releases found. Try refining the search query above.
+                  No matching releases. Try a different search.
                 </Text>
               </View>
             ) : (

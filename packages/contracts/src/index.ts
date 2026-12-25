@@ -184,7 +184,12 @@ export const MetadataReleaseType = Schema.Literals([
 ]);
 export type MetadataReleaseType = typeof MetadataReleaseType.Type;
 
-export const MetadataCandidateSource = Schema.Literals(["itunes", "deezer", "musicbrainz"]);
+export const MetadataCandidateSource = Schema.Literals([
+  "itunes",
+  "deezer",
+  "musicbrainz",
+  "youtube",
+]);
 export type MetadataCandidateSource = typeof MetadataCandidateSource.Type;
 
 export const MetadataCandidate = Schema.Struct({

@@ -13,7 +13,6 @@ import {
   summarizeShufflePreset,
   type ArtworkStylePref,
   type EnvironmentConnectionStatus,
-  type EnvironmentFeatures,
   type EnvironmentSummary,
   type LyricsDisplayPrefs,
   type SeekbarStylePref,
@@ -85,7 +84,7 @@ export function formatSleepSummary(minutes: number): string {
   return `${minutes} min`;
 }
 
-export type SettingsSectionId = "listening" | "appearance" | "connections";
+export type SettingsSectionId = "listening" | "library" | "connections" | "system";
 
 export interface SettingsSearchEntry {
   readonly id: string;
@@ -134,9 +133,8 @@ export function formatEnvironmentSubtitle(env: EnvironmentSummary): string {
     ? `Relay ${formatServerHost(env.relayUrl ?? env.serverUrl ?? "")}`
     : formatServerHost(env.serverUrl ?? "");
   const statusText = formatEnvironmentStatus(env.status, env.error);
-  const capText = formatCapabilitySummary(env.capabilities.features);
   const trackSummary = `${env.trackCount} ${env.trackCount === 1 ? "song" : "songs"}`;
-  return `${host} · ${statusText} · ${trackSummary}\n${capText}`;
+  return `${host} · ${statusText} · ${trackSummary}`;
 }
 
 export function formatEnvironmentsSummary(environments: ReadonlyArray<EnvironmentSummary>): string {
@@ -175,14 +173,6 @@ export function formatEnvironmentStatus(
     case "local":
       return "On device";
   }
-}
-
-export function formatCapabilitySummary(features: EnvironmentFeatures): string {
-  const parts: string[] = [];
-  if (features.streaming) parts.push("Streaming");
-  if (features.acquisition) parts.push("On Demand");
-  if (features.scan) parts.push("Scan");
-  return parts.length > 0 ? parts.join(" · ") : "Basic";
 }
 
 export function formatLocalFolderLabel(treeUri: string): string {
@@ -321,11 +311,31 @@ export function parseShizukuGrantResult(raw: string): ShizukuGrantResult {
   }
 }
 
+export function formatInternalAudioCaptureState(status: InternalAudioCaptureStatus): string {
+  return status.allowed ? "Enabled" : "Prompting";
+}
+
+export interface ProviderStatusInput {
+  readonly health: { readonly state: string };
+  readonly environment: ReadonlyArray<{ readonly configured: boolean }>;
+}
+
+export function summarizeProviderHealth(provider: ProviderStatusInput): string {
+  if (provider.health.state === "ready") return "Ready";
+  if (
+    provider.environment.length > 0 &&
+    !provider.environment.every((variable) => variable.configured)
+  ) {
+    return "Needs key";
+  }
+  return "Disabled";
+}
+
 export function summarizeRecognitionBrief(status: InternalAudioCaptureStatus | null): string {
   if (status === null || !status.supported) {
-    return "Shazam, ACRCloud, AudD, AcoustID";
+    return "Server providers";
   }
-  return status.allowed ? "Phone audio instant" : "Phone audio prompts";
+  return status.allowed ? "Instant capture" : "Capture prompts";
 }
 
 export function filterSettingsEntries<T extends SettingsSearchEntry>(

@@ -226,25 +226,30 @@ export function YoutubeMusicImportModal({
 
   return (
     <div className="yt-import settings-subview" aria-busy={busy}>
-      <p>
+      <p className="yt-destination">
         Destination <strong>{serverName}</strong>
       </p>
       {!report && (
         <>
-          <p>
+          <p className="settings-note">
             Drop a Google Takeout <strong>.zip</strong>, a browser snippet <strong>.json</strong>,
-            or both together. Videos are skipped locally in your browser.
+            or both. Videos are skipped in your browser.
           </p>
           <details className="yt-snippet">
-            <summary>Browser snippet (optional, for playlist metadata and like order)</summary>
+            <summary>Browser snippet (optional)</summary>
             <p>
-              Run this in the developer console at{" "}
+              Run this in the console at{" "}
               <a href="https://music.youtube.com" target="_blank" rel="noreferrer">
                 music.youtube.com
               </a>
-              , then drop the downloaded JSON below. Your cookies stay on YouTube Music.
+              , then drop the downloaded JSON. Cookies stay on YouTube Music.
             </p>
-            <button type="button" disabled={busy} className="yt-action" onClick={() => void copy()}>
+            <button
+              type="button"
+              disabled={busy}
+              className="settings-button"
+              onClick={() => void copy()}
+            >
               {copied ? <Check /> : <Copy />}
               {copied ? "Copied" : "Copy snippet"}
             </button>
@@ -299,139 +304,138 @@ export function YoutubeMusicImportModal({
       {report && (
         <>
           {result ? (
-            <p role="status">
+            <p className="yt-summary" role="status">
               <strong>Import complete</strong>
               <br />
               {result.likedTracks.matched} liked tracks and{" "}
               {result.playlists.filter((p) => p.matched).length} playlists imported.
               {result.createdTracks
-                ? ` ${result.createdTracks.toLocaleString()} missing tracks added via YouTube Music (auto-upgrading to lossless in background).`
+                ? ` ${result.createdTracks.toLocaleString()} missing tracks added via YouTube Music.`
                 : ""}
               {result.playHistory
-                ? ` ${result.playHistory.inserted.toLocaleString()} listening history plays added.`
-                : ""}{" "}
+                ? ` ${result.playHistory.inserted.toLocaleString()} history plays added.`
+                : ""}
               {result.unmatchedTracks.length > 0
-                ? `${result.unmatchedTracks.length} missing tracks skipped.`
+                ? ` ${result.unmatchedTracks.length} missing tracks skipped.`
                 : ""}
             </p>
           ) : (
-            <p>
+            <p className="settings-note">
               {canAddMissing && totalImportableMissing > 0
-                ? "Select what to import. Missing tracks in your selection stream via YouTube Music and upgrade to lossless in the background."
-                : "Select what to import. Only matched library tracks and playlists are linked."}
+                ? "Missing tracks stream from YouTube Music and upgrade to lossless."
+                : "Only matched tracks and playlists are linked."}
             </p>
           )}
           {hasMetadataGap && (
-            <p>
-              Some Takeout playlist tracks only list video IDs without titles. Drop your Browser
-              Snippet JSON alongside the Takeout ZIP (or import the Snippet JSON first) to include
-              them.
+            <p className="settings-note">
+              Some playlist tracks have no titles. Drop your Browser Snippet JSON with the Takeout
+              ZIP to include them.
             </p>
           )}
-          {report.playHistory && (
-            <label className="yt-row" key="play-history">
-              <History />
+          <div className="settings-card yt-rows">
+            {report.playHistory && (
+              <label className="yt-row" key="play-history">
+                <History />
+                <span>
+                  YouTube Music Listening History
+                  <small>
+                    {report.playHistory.matched.toLocaleString()} matched ·{" "}
+                    {report.playHistory.unmatched.toLocaleString()} unmatched{historyRange}
+                    {result ? ` · ${report.playHistory.inserted.toLocaleString()} added` : ""}
+                  </small>
+                </span>
+                {!result && (
+                  <input
+                    type="checkbox"
+                    disabled={busy}
+                    checked={importHistory}
+                    onChange={(e) => setImportHistory(e.target.checked)}
+                  />
+                )}
+              </label>
+            )}
+            <label className="yt-row" key="likes">
+              <Heart />
               <span>
-                YouTube Music Listening History
+                Liked Music
                 <small>
-                  {report.playHistory.matched.toLocaleString()} matched ·{" "}
-                  {report.playHistory.unmatched.toLocaleString()} unmatched{historyRange}
-                  {result ? ` · ${report.playHistory.inserted.toLocaleString()} added` : ""}
+                  {!result && canAddMissing && (report.likedTracks.importableMissing ?? 0) > 0
+                    ? `${report.likedTracks.matched} in library · ${report.likedTracks.importableMissing} via YouTube Music${
+                        report.likedTracks.unmatched > (report.likedTracks.importableMissing ?? 0)
+                          ? ` · ${report.likedTracks.unmatched - (report.likedTracks.importableMissing ?? 0)} unavailable`
+                          : ""
+                      }`
+                    : `${report.likedTracks.matched} matched · ${report.likedTracks.unmatched} missing`}
                 </small>
               </span>
               {!result && (
                 <input
                   type="checkbox"
-                  disabled={busy}
-                  checked={importHistory}
-                  onChange={(e) => setImportHistory(e.target.checked)}
+                  disabled={
+                    busy ||
+                    !(
+                      report.likedTracks.matched > 0 ||
+                      (canAddMissing && (report.likedTracks.importableMissing ?? 0) > 0)
+                    )
+                  }
+                  checked={liked}
+                  onChange={(e) => setLiked(e.target.checked)}
                 />
               )}
             </label>
-          )}
-          <label className="yt-row" key="likes">
-            <Heart />
-            <span>
-              Liked Music
-              <small>
-                {!result && canAddMissing && (report.likedTracks.importableMissing ?? 0) > 0
-                  ? `${report.likedTracks.matched} in library · ${report.likedTracks.importableMissing} via YouTube Music${
-                      report.likedTracks.unmatched > (report.likedTracks.importableMissing ?? 0)
-                        ? ` · ${report.likedTracks.unmatched - (report.likedTracks.importableMissing ?? 0)} unavailable`
-                        : ""
-                    }`
-                  : `${report.likedTracks.matched} matched · ${report.likedTracks.unmatched} missing`}
-              </small>
-            </span>
-            {!result && (
-              <input
-                type="checkbox"
-                disabled={
-                  busy ||
-                  !(
-                    report.likedTracks.matched > 0 ||
-                    (canAddMissing && (report.likedTracks.importableMissing ?? 0) > 0)
-                  )
-                }
-                checked={liked}
-                onChange={(e) => setLiked(e.target.checked)}
-              />
+            {!result && selectablePlaylists.length > 1 && (
+              <div className="yt-section-header">
+                <span>
+                  Playlists ({selected.length}/{selectablePlaylists.length})
+                </span>
+                <button
+                  type="button"
+                  className="yt-link-btn"
+                  disabled={busy}
+                  onClick={() =>
+                    setSelected(allPlaylistsSelected ? [] : selectablePlaylists.map((p) => p.id))
+                  }
+                >
+                  {allPlaylistsSelected ? "Clear all" : "Select all"}
+                </button>
+              </div>
             )}
-          </label>
-          {!result && selectablePlaylists.length > 1 && (
-            <div className="yt-section-header">
-              <span>
-                Playlists ({selected.length}/{selectablePlaylists.length})
-              </span>
-              <button
-                type="button"
-                className="yt-link-btn"
-                disabled={busy}
-                onClick={() =>
-                  setSelected(allPlaylistsSelected ? [] : selectablePlaylists.map((p) => p.id))
-                }
-              >
-                {allPlaylistsSelected ? "Clear all" : "Select all"}
-              </button>
-            </div>
-          )}
-          {report.playlists.map(
-            ({ name, id, collision: exists, matched, unmatched, importableMissing }) => {
-              const importable = importableMissing ?? 0;
-              const unavailable = Math.max(0, unmatched - importable);
-              const canSelect = matched > 0 || (canAddMissing && importable > 0);
-              const summaryText =
-                !result && canAddMissing && importable > 0
-                  ? `${matched} in library · ${importable} via YouTube Music${unavailable > 0 ? ` · ${unavailable} unavailable` : ""}`
-                  : `${matched} matched · ${unmatched} missing`;
-              return (
-                <label className="yt-row" key={"list:" + id}>
-                  <ListMusic />
-                  <span>
-                    {name}
-                    {exists && !result && " (already exists)"}
-                    <small>{summaryText}</small>
-                  </span>
-                  {!result && (
-                    <input
-                      type="checkbox"
-                      disabled={busy || !canSelect}
-                      checked={selected.includes(id)}
-                      onChange={(e) => {
-                        setSelected(
-                          e.target.checked ? [...selected, id] : selected.filter((v) => v !== id),
-                        );
-                      }}
-                    />
-                  )}
-                </label>
-              );
-            },
-          )}
-          {!result && selected.length > 0 && (
-            <>
-              <label className="yt-row">
-                Existing playlists
+            {report.playlists.map(
+              ({ name, id, collision: exists, matched, unmatched, importableMissing }) => {
+                const importable = importableMissing ?? 0;
+                const unavailable = Math.max(0, unmatched - importable);
+                const canSelect = matched > 0 || (canAddMissing && importable > 0);
+                const summaryText =
+                  !result && canAddMissing && importable > 0
+                    ? `${matched} in library · ${importable} via YouTube Music${unavailable > 0 ? ` · ${unavailable} unavailable` : ""}`
+                    : `${matched} matched · ${unmatched} missing`;
+                return (
+                  <label className="yt-row" key={"list:" + id}>
+                    <ListMusic />
+                    <span>
+                      {name}
+                      {exists && !result && " (already exists)"}
+                      <small>{summaryText}</small>
+                    </span>
+                    {!result && (
+                      <input
+                        type="checkbox"
+                        disabled={busy || !canSelect}
+                        checked={selected.includes(id)}
+                        onChange={(e) => {
+                          setSelected(
+                            e.target.checked ? [...selected, id] : selected.filter((v) => v !== id),
+                          );
+                        }}
+                      />
+                    )}
+                  </label>
+                );
+              },
+            )}
+            {!result && selected.length > 0 && (
+              <label className="yt-row yt-mode-row">
+                <span>Existing playlists</span>
                 <select
                   disabled={busy}
                   value={mode}
@@ -442,16 +446,16 @@ export function YoutubeMusicImportModal({
                   <option value="replace">Replace</option>
                 </select>
               </label>
-              {mode === "replace" && collision && (
-                <p role="alert">
-                  Replace removes the current contents of matching playlists and keeps only the
-                  matched tracks in this export.
-                </p>
-              )}
-            </>
+            )}
+          </div>
+          {!result && selected.length > 0 && mode === "replace" && collision && (
+            <p className="settings-note danger" role="alert">
+              Replace removes the current contents of matching playlists and keeps only the matched
+              tracks in this export.
+            </p>
           )}
           {report.unmatchedTracks.length > 0 && (
-            <details>
+            <details className="yt-unmatched">
               <summary>{report.unmatchedTracks.length} missing tracks</summary>
               <ul>
                 {report.unmatchedTracks.slice(0, 200).map((track, i) => (
@@ -463,29 +467,42 @@ export function YoutubeMusicImportModal({
               </ul>
             </details>
           )}
-          {!result && (
+          <div className="yt-actions">
+            {!result && (
+              <button
+                type="button"
+                className="settings-button primary"
+                disabled={busy || (!liked && !selected.length && !hasHistoryToImport)}
+                onClick={() => void commit()}
+              >
+                Commit import
+              </button>
+            )}
             <button
-              className="yt-action"
-              disabled={busy || (!liked && !selected.length && !hasHistoryToImport)}
-              onClick={() => void commit()}
+              type="button"
+              className="settings-button"
+              disabled={busy}
+              onClick={() => {
+                setPreview(undefined);
+                setResult(undefined);
+                setError("");
+              }}
             >
-              Commit import
+              {result ? "Import another file" : "Choose another file"}
             </button>
-          )}
-          <button
-            disabled={busy}
-            onClick={() => {
-              setPreview(undefined);
-              setResult(undefined);
-              setError("");
-            }}
-          >
-            {result ? "Import another file" : "Choose another file"}
-          </button>
+          </div>
         </>
       )}
-      {busy && <p role="status">{statusNote || (preview ? "Importing…" : "Reading library…")}</p>}
-      {error && <p role="alert">{error}</p>}
+      {busy && (
+        <p className="settings-note" role="status">
+          {statusNote || (preview ? "Importing…" : "Reading library…")}
+        </p>
+      )}
+      {error && (
+        <p className="settings-note danger" role="alert">
+          {error}
+        </p>
+      )}
     </div>
   );
 }

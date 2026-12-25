@@ -21,9 +21,7 @@ export function ShazamImport({ api, serverName }: { api: GraceApiClient; serverN
       setPreview({ csv, report });
       setMessage(report.pending ? "" : "All listens are already in Memories.");
     } catch {
-      setMessage(
-        "Could not preview this file. Choose a Shazam ZIP or SyncedSongs.csv up to 5 MiB.",
-      );
+      setMessage("Could not read this file. Use a Shazam ZIP or SyncedSongs.csv up to 5 MiB.");
     } finally {
       setBusy(false);
     }
@@ -47,11 +45,8 @@ export function ShazamImport({ api, serverName }: { api: GraceApiClient; serverN
 
   const report = preview?.report;
   return (
-    <div className="listen-import">
-      <p>
-        Choose data.zip or SyncedSongs.csv. Only the song history, including any coordinates, goes
-        to {serverName} for preview.
-      </p>
+    <div className="settings-panel listen-import">
+      <p>Choose a Shazam export. Song history goes to {serverName} for preview.</p>
       <input
         hidden
         type="file"
@@ -64,22 +59,31 @@ export function ShazamImport({ api, serverName }: { api: GraceApiClient; serverN
         }}
       />
       <div className="listen-actions">
-        <button disabled={busy} onClick={() => file.current?.click()}>
+        <button
+          type="button"
+          className={"settings-button" + (report ? "" : " primary")}
+          disabled={busy}
+          onClick={() => file.current?.click()}
+        >
           <FileUp />
           {report ? "Change file" : "Choose file"}
         </button>
         {!!report?.pending && (
-          <button disabled={busy} onClick={() => void commit()}>
+          <button
+            type="button"
+            className="settings-button primary"
+            disabled={busy}
+            onClick={() => void commit()}
+          >
             Import {report.pending.toLocaleString()}
           </button>
         )}
       </div>
-      <div aria-live="polite">
+      <div className="listen-status" aria-live="polite">
         {report && (
           <p>
-            {report.matched.toLocaleString()} linked to your library,{" "}
-            {report.withLocation.toLocaleString()} with a location. {report.duplicates} repeats
-            grouped, {report.existing} already saved
+            {report.matched.toLocaleString()} linked, {report.withLocation.toLocaleString()} with a
+            location. {report.duplicates} repeats grouped, {report.existing} already saved
             {report.invalid ? ", " + report.invalid + " invalid rows skipped" : ""}.
           </p>
         )}

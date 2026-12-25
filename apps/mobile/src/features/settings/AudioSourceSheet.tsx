@@ -33,7 +33,7 @@ function describeUpgradeStatus(entry: OnDemandEntry | undefined): {
     case "searching":
       return {
         title: "Searching Soulseek",
-        subtitle: "Looking for a lossless FLAC copy",
+        subtitle: "Looking for FLAC",
         active: true,
       };
     case "downloading": {
@@ -61,7 +61,7 @@ function describeUpgradeStatus(entry: OnDemandEntry | undefined): {
       const title = pct ? `Downloading lossless · ${pct}` : "Downloading lossless";
       const detailParts = [
         attemptLabel,
-        progressText || filename || "Transferring audio from Soulseek",
+        progressText || filename || "Downloading from Soulseek",
       ].filter(Boolean);
       return {
         title,
@@ -72,7 +72,7 @@ function describeUpgradeStatus(entry: OnDemandEntry | undefined): {
     case "importing":
       return {
         title: "Importing into library",
-        subtitle: "Computing ReplayGain and fetching lyrics",
+        subtitle: "Adding ReplayGain and lyrics",
         active: true,
       };
     case "ready":
@@ -84,13 +84,13 @@ function describeUpgradeStatus(entry: OnDemandEntry | undefined): {
     case "failed":
       return {
         title: "Lossless upgrade failed",
-        subtitle: error || "Tap retry to search Soulseek again",
+        subtitle: error || "Retry to search Soulseek again",
         active: false,
       };
     default:
       return {
         title: "No lossless match yet",
-        subtitle: "Streaming YouTube audio; retry Soulseek anytime",
+        subtitle: "Streaming YouTube audio",
         active: false,
       };
   }
@@ -172,7 +172,7 @@ export function AudioSourceSheet(props: {
             onTextChanged={(change) => {
               setQuery(change.text);
             }}
-            placeholder="Artist, song title, or search terms..."
+            placeholder="Artist, title, or search terms"
             layout={{ height: 46, paddingHorizontal: 14 }}
             style={{ background: theme.surfaceContainerLowest, cornerRadius: 16 }}
           />
@@ -207,7 +207,7 @@ export function AudioSourceSheet(props: {
         </View>
       </GroupedSection>
 
-      <GroupedSection title="Lossless Upgrade">
+      <GroupedSection title="Lossless upgrade">
         <View
           layout={{
             flexDirection: "row",
@@ -248,11 +248,11 @@ export function AudioSourceSheet(props: {
         </View>
       </GroupedSection>
 
-      <GroupedSection title="YouTube Audio Sources">
+      <GroupedSection title="YouTube audio sources">
         {candidates.length === 0 ? (
           <View layout={{ padding: 16, gap: 10, alignItems: "center" }}>
             <Text fontSize={14} color={theme.muted} textAlign="center">
-              No alternative YouTube matches loaded yet.
+              No YouTube matches yet.
             </Text>
             {track ? (
               <M3Button

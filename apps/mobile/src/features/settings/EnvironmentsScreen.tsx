@@ -117,16 +117,13 @@ export function EnvironmentsScreen(props: { readonly navigation: RootNavigationP
 
   return (
     <ScrollPage gap={22} paddingTop={16}>
-      <GroupedSection
-        title="Local on-device"
-        footer="Scanned with Android folder access only. Your audio files never leave this device."
-      >
+      <GroupedSection title="Local on-device" footer="Your audio files stay on this device.">
         <GroupedRow
           icon="smartphone"
           title="On-device tracks"
           subtitle={
             folders.length === 0
-              ? "Add a folder to play MP3, FLAC, M4A, Opus, or WAV files"
+              ? "Add a folder to get started"
               : `${folders.length} ${folders.length === 1 ? "folder" : "folders"} linked`
           }
           detail={`${state.localTrackCount} ${state.localTrackCount === 1 ? "song" : "songs"}`}
@@ -139,7 +136,7 @@ export function EnvironmentsScreen(props: { readonly navigation: RootNavigationP
               key={treeUri}
               icon="folder_open"
               title={label}
-              subtitle="Tap to remove from Grace"
+              subtitle="Tap to remove"
               onPress={() => handleRemoveLocalFolder(treeUri)}
               accessory={<MaterialIcon name="delete_outline" size={20} color={theme.muted} />}
             />
@@ -194,16 +191,12 @@ export function EnvironmentsScreen(props: { readonly navigation: RootNavigationP
 
       <GroupedSection
         title="Linked servers"
-        footer="Connect multiple Grace servers to browse them together or filter your library by server."
+        footer="Browse libraries from multiple Grace servers together."
       >
         {remoteEnvironments.length === 0 ? (
-          <View layout={{ padding: 16, gap: 6 }}>
-            <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
-              No remote servers linked
-            </Text>
-            <Text fontSize={13} color={theme.muted} numberOfLines={0}>
-              Add a Grace server to stream your library, sync favorites, or request On Demand
-              tracks.
+          <View layout={{ padding: 16 }}>
+            <Text fontSize={14} color={theme.muted} numberOfLines={0}>
+              No remote servers linked yet.
             </Text>
           </View>
         ) : (

@@ -92,6 +92,35 @@ describe("@grace/client-runtime", () => {
       partIndex: -1,
       wordProgress: 0,
     });
+
+    const overlappingDoc = LyricsDocument.make({
+      trackId: TrackId.make("trk_overlap"),
+      format: "ttml",
+      lines: [
+        {
+          startMs: 10_000,
+          endMs: 18_000,
+          text: "Long lead line",
+          voice: "lead",
+          words: [
+            { startMs: 10_000, endMs: 12_000, text: "Long" },
+            { startMs: 12_000, endMs: 18_000, text: "line" },
+          ],
+        },
+        {
+          startMs: 11_000,
+          endMs: 12_000,
+          text: "(echo)",
+          voice: "background",
+          words: [{ startMs: 11_000, endMs: 12_000, text: "(echo)" }],
+        },
+      ],
+    });
+    expect(findActiveLyricPosition(overlappingDoc, 11_500).lineIndex).toBe(1);
+    expect(findActiveLyricPosition(overlappingDoc, 13_000)).toMatchObject({
+      lineIndex: 0,
+      wordIndex: 1,
+    });
   });
 
   it("plans lossless lookahead on Wi-Fi and evicts oldest unpinned entries within cache budget", () => {
@@ -271,6 +300,14 @@ describe("@grace/client-runtime", () => {
     };
     const parsedCandidate = parseMetadataCandidate(candidatePayload);
     expect(parsedCandidate.album).toBe("Hurry Up, We're Dreaming");
+    const parsedYoutubeCandidate = parseMetadataCandidate({
+      ...candidatePayload,
+      id: "youtube:dQw4w9WgXcQ",
+      source: "youtube",
+      artworkUrl: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+      artworkThumbUrl: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+    });
+    expect(parsedYoutubeCandidate.source).toBe("youtube");
 
     const candidatesPayload = {
       trackId: "trk_meta_1",

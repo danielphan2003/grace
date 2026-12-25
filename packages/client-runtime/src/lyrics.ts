@@ -56,12 +56,29 @@ export const findActiveLyricPosition = (
   doc: LyricsDocument,
   positionMs: number,
 ): ActiveLyricPosition => {
-  const lineIndex = findLastStartingAtOrBefore(doc.lines, positionMs);
-  if (lineIndex < 0) {
+  const lastStartedIndex = findLastStartingAtOrBefore(doc.lines, positionMs);
+  if (lastStartedIndex < 0) {
     return { lineIndex: -1, wordIndex: -1, partIndex: -1, wordProgress: 0 };
   }
-  const line = doc.lines[lineIndex];
+  let lineIndex = lastStartedIndex;
+  let line = doc.lines[lineIndex];
   if (line === undefined || positionMs > line.endMs) {
+    lineIndex = -1;
+    line = undefined;
+    for (let idx = lastStartedIndex - 1; idx >= 0; idx -= 1) {
+      const candidate = doc.lines[idx];
+      if (
+        candidate !== undefined &&
+        positionMs >= candidate.startMs &&
+        positionMs <= candidate.endMs
+      ) {
+        lineIndex = idx;
+        line = candidate;
+        break;
+      }
+    }
+  }
+  if (line === undefined || lineIndex < 0) {
     return { lineIndex: -1, wordIndex: -1, partIndex: -1, wordProgress: 0 };
   }
   const { index, partIndex, progress } = findActiveWord(line, positionMs);

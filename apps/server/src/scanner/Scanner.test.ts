@@ -116,6 +116,90 @@ describe("@grace/server/scanner", () => {
     ]);
   });
 
+  it("parses namespaced itunes:text romanizations/translations, self-closing tags, and ELRC end tags", () => {
+    const itunesTtml = `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xml:lang="ko">
+  <head>
+    <metadata>
+      <itunes:iTunesMetadata>
+        <itunes:translations>
+          <itunes:translation xml:lang="zh-Latn" />
+          <itunes:translation xml:lang="en" type="subtitle">
+            <itunes:text for="L1">Tell me your wish</itunes:text>
+            <itunes:text for="L2">Baby, count 10</itunes:text>
+          </itunes:translation>
+          <itunes:translation xml:lang="ko-Latn">
+            <itunes:text for="L1">sowoneul malhae bwa</itunes:text>
+            <itunes:text for="L2">Baby, count 10</itunes:text>
+            <itunes:text for="L3">ni mam soge</itunes:text>
+          </itunes:translation>
+        </itunes:translations>
+        <itunes:transliterations>
+          <itunes:transliteration xml:lang="ko-Latn">
+            <itunes:text for="L1"><itunes:span begin="00:01.000" end="00:01.500">so</itunes:span> <itunes:span begin="00:01.500" end="00:02.000">wo neul</itunes:span>  <itunes:span begin="00:02.000" end="00:02.500">mal hae bwa</itunes:span></itunes:text>
+          </itunes:transliteration>
+        </itunes:transliterations>
+      </itunes:iTunesMetadata>
+    </metadata>
+  </head>
+  <body>
+    <div>
+      <p begin="00:01.000" end="00:02.500" itunes:key="L1"><span begin="00:01.000" end="00:02.500">소원을 말해 봐</span></p>
+      <p begin="00:03.000" end="00:04.000" itunes:key="L2"><span begin="00:03.000" end="00:04.000">Baby, count 10</span></p>
+      <p begin="00:04.500" end="00:06.000" itunes:key="L3"><span begin="00:04.500" end="00:06.000">니 맘속에</span></p>
+    </div>
+  </body>
+</tt>`;
+    const doc = LyricsParser.parseTtmlLyrics(TrackId.make("trk_itunes_rom"), itunesTtml);
+    expect(doc.lines).toHaveLength(3);
+    expect(doc.lines[0]?.romanization).toBe("so wo neul mal hae bwa");
+    expect(doc.lines[0]?.translation).toBe("Tell me your wish");
+    // Identical Latin romanization on an English line is suppressed as redundant.
+    expect(doc.lines[1]?.romanization).toBeUndefined();
+    expect(doc.lines[1]?.translation).toBe("Baby, count 10");
+    // Missing transliteration key falls back to *-Latn translation block.
+    expect(doc.lines[2]?.romanization).toBe("ni mam soge");
+
+    const overlapTtml = `<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xml:lang="en">
+  <body>
+    <div>
+      <p begin="00:00:07.339" end="00:00:09.694" ttm:agent="v1"><span begin="00:00:07.339" end="00:00:07.888">Don't</span> <span begin="00:00:07.888" end="00:00:08.600">rush</span> <span ttm:role="x-bg"><span begin="00:00:08.335" end="00:00:08.821">(Don't</span> <span begin="00:00:08.821" end="00:00:09.694">rush)</span></span></p>
+    </div>
+  </body>
+</tt>`;
+    const overlapDoc = LyricsParser.parseTtmlLyrics(TrackId.make("trk_overlap"), overlapTtml);
+    expect(overlapDoc.lines).toHaveLength(2);
+    expect(overlapDoc.lines[0]?.text).toBe("Don't rush");
+    expect(overlapDoc.lines[0]?.startMs).toBe(7_339);
+    expect(overlapDoc.lines[0]?.endMs).toBe(8_600);
+    expect(overlapDoc.lines[1]?.voice).toBe("background");
+    expect(overlapDoc.lines[1]?.text).toBe("(Don't rush)");
+    expect(overlapDoc.lines[1]?.startMs).toBe(8_335);
+    expect(overlapDoc.lines[1]?.endMs).toBe(9_694);
+
+    const elrcTrailing = `[offset:100]\n[00:01.5]<00:01.5>Hold <00:02:00>me<00:02.60>\n[00:08.00]<00:08.00>Later\n`;
+    const elrcTrailingDoc = LyricsParser.parseLrcLyrics(
+      TrackId.make("trk_elrc_trailing"),
+      elrcTrailing,
+      "elrc",
+    );
+    expect(elrcTrailingDoc.lines).toHaveLength(2);
+    expect(elrcTrailingDoc.lines[0]?.startMs).toBe(1_400);
+    expect(elrcTrailingDoc.lines[0]?.endMs).toBe(2_500);
+    expect(elrcTrailingDoc.lines[0]?.words).toEqual([
+      { startMs: 1_400, endMs: 1_900, text: "Hold", spaceBefore: false },
+      { startMs: 1_900, endMs: 2_500, text: "me", spaceBefore: true },
+    ]);
+
+    const multiLrc = `[00:01.00][00:10.00]Chorus\n[00:03.50]\n`;
+    const multiDoc = LyricsParser.parseLrcLyrics(TrackId.make("trk_multi_lrc"), multiLrc, "lrc");
+    expect(multiDoc.lines).toHaveLength(2);
+    expect(multiDoc.lines[0]?.startMs).toBe(1_000);
+    expect(multiDoc.lines[0]?.endMs).toBe(3_500);
+    expect(multiDoc.lines[1]?.startMs).toBe(10_000);
+  });
+
   it("groups split syllables and punctuation into word cues while preserving source spacing", () => {
     const ttml = `<?xml version="1.0" encoding="UTF-8"?>
 <tt xmlns="http://www.w3.org/ns/ttml" xml:lang="en">

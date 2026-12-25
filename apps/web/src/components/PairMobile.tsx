@@ -222,75 +222,82 @@ export function PairMobile() {
       <h2>Connect a device</h2>
       <p>
         {pairState && !pairExpired
-          ? "Scan this QR code, copy the link, or enter the code in Grace on your new device."
-          : "Create a pairing link for a new device, or approve a code shown on another device."}
+          ? "Scan the QR code or copy the pairing link."
+          : "Create a code for a new device, or approve a code from another device."}
       </p>
 
-      {pairState && !pairExpired ? (
-        <div className="pair-block">
-          {pairState.qr && (
-            <svg
-              className="pair-qr"
-              role="img"
-              aria-label="Pairing QR code"
-              viewBox={pairState.qr.viewBox}
-              shapeRendering="crispEdges"
+      <div className="pair-card">
+        {pairState && !pairExpired ? (
+          <div className="pair-block">
+            {pairState.qr && (
+              <svg
+                className="pair-qr"
+                role="img"
+                aria-label="Pairing QR code"
+                viewBox={pairState.qr.viewBox}
+                shapeRendering="crispEdges"
+              >
+                <path d={pairState.qr.path} />
+              </svg>
+            )}
+            <strong className="pair-code-inline" dir="ltr">
+              {pairState.code}
+            </strong>
+            <small>Expires in {formatCountdown(pairRemainingMs)}</small>
+            <button
+              type="button"
+              className="settings-button primary"
+              onClick={() => copyPairLink(pairState.pairUri)}
             >
-              <path d={pairState.qr.path} />
-            </svg>
-          )}
-          <strong className="pair-code-inline" dir="ltr">
-            {pairState.code}
-          </strong>
-          <small>Expires in {formatCountdown(pairRemainingMs)}</small>
-          <button className="button glass primary" onClick={() => copyPairLink(pairState.pairUri)}>
-            {copiedPair ? <Check /> : <Copy />}
-            {copiedPair ? "Copied link" : "Copy pairing link"}
-          </button>
-          <details className="pair-link">
-            <summary>Show pairing link</summary>
-            <code className="pair-code">{pairState.pairUri}</code>
-          </details>
-        </div>
-      ) : (
-        <div className="pair-block">
-          {pairExpired && <p role="status">Code expired</p>}
-          <button
-            className="button glass primary"
-            disabled={pairingBusy}
-            onClick={() => void handleCreatePairCode()}
-          >
-            {pairingBusy
-              ? "Creating link…"
-              : pairExpired
-                ? "Get a new code"
-                : "Create pairing code"}
-          </button>
-        </div>
-      )}
+              {copiedPair ? <Check /> : <Copy />}
+              {copiedPair ? "Copied link" : "Copy pairing link"}
+            </button>
+            <details className="pair-link">
+              <summary>Show pairing link</summary>
+              <code className="pair-code">{pairState.pairUri}</code>
+            </details>
+          </div>
+        ) : (
+          <div className="pair-block">
+            {pairExpired && <p role="status">Code expired</p>}
+            <button
+              type="button"
+              className="settings-button primary"
+              disabled={pairingBusy}
+              onClick={() => void handleCreatePairCode()}
+            >
+              {pairingBusy
+                ? "Creating link…"
+                : pairExpired
+                  ? "Get a new code"
+                  : "Create pairing code"}
+            </button>
+          </div>
+        )}
 
-      <div className="pair-block pair-approve-block">
-        <div className="pair-inline">
-          <input
-            type="text"
-            aria-label="Device pairing code"
-            value={deviceCodeInput}
-            onChange={(event) => setDeviceCodeInput(event.target.value.toUpperCase())}
-            placeholder="Approve code (e.g. A7K-92M)"
-            className="pair-input"
-            maxLength={10}
-          />
-          <button
-            type="button"
-            className="pair-pill"
-            disabled={approveBusy || deviceCodeInput.trim().length < 6}
-            onClick={() => void handleApproveDeviceCode()}
-          >
-            <Check />
-            <span>{approveBusy ? "Approving..." : "Approve"}</span>
-          </button>
+        <div className="pair-block pair-approve-block">
+          <div className="pair-inline">
+            <input
+              type="text"
+              aria-label="Device pairing code"
+              value={deviceCodeInput}
+              onChange={(event) => setDeviceCodeInput(event.target.value.toUpperCase())}
+              placeholder="Approve code (e.g. A7K-92M)"
+              className="pair-input"
+              maxLength={10}
+            />
+            <button
+              type="button"
+              className="pair-pill"
+              disabled={approveBusy || deviceCodeInput.trim().length < 6}
+              onClick={() => void handleApproveDeviceCode()}
+            >
+              <Check />
+              <span>{approveBusy ? "Approving..." : "Approve"}</span>
+            </button>
+          </div>
+          {approvedNotice !== null ? <small role="status">{approvedNotice}</small> : null}
         </div>
-        {approvedNotice !== null ? <small role="status">{approvedNotice}</small> : null}
       </div>
 
       {error !== null ? (
@@ -299,7 +306,7 @@ export function PairMobile() {
         </div>
       ) : null}
 
-      <details className="pair-list">
+      <details className="pair-list pair-card">
         <summary>Connected devices ({devices.length})</summary>
         {devices.length === 0 ? (
           <div className="pair-empty">No paired devices yet.</div>

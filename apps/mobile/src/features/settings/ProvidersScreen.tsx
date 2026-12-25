@@ -3,15 +3,17 @@ import type { ProviderSetting, ProviderSettingsResponse } from "@grace/contracts
 import { Text, TextInput, View } from "nitro-ui-renderer";
 import { gracePlatform } from "../../platform/native.ts";
 import { getGraceStore, useAppVisible } from "../../state/graceStore.ts";
-import { GroupedSection } from "../../ui/Grouped.tsx";
+import { GroupedDisclosureRow, GroupedRow, GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { copyText, dismissKeyboard, triggerHaptic } from "../../ui/uikit.ts";
 import {
+  formatInternalAudioCaptureState,
   type InternalAudioCaptureStatus,
   parseInternalAudioCaptureStatus,
   parseShizukuGrantResult,
+  summarizeProviderHealth,
 } from "./settings.logic.ts";
 
 const draftsFromSettings = (
@@ -49,6 +51,8 @@ export function ProvidersScreen() {
     readonly message: string;
   } | null>(null);
   const [copiedAdb, setCopiedAdb] = useState(false);
+  const [adbExpanded, setAdbExpanded] = useState(false);
+  const [expandedProviderId, setExpandedProviderId] = useState<string | null>(null);
 
   const [settings, setSettings] = useState<ProviderSettingsResponse | null>(null);
   const [drafts, setDrafts] = useState<Record<string, Record<string, string>>>({});
@@ -126,7 +130,7 @@ export function ProvidersScreen() {
     if (!opened) {
       setGrantFeedback({
         ok: false,
-        message: "Could not open Shizuku. Start Shizuku manually or use the ADB command below.",
+        message: "Could not open Shizuku. Start it manually or use ADB setup.",
       });
     }
   };
@@ -166,232 +170,228 @@ export function ProvidersScreen() {
     }
   };
 
+  const captureAction =
+    internalAudio.allowed || (!internalAudio.shizukuRunning && !internalAudio.shizukuInstalled)
+      ? {
+          variant: "outlined" as const,
+          icon: "refresh" as const,
+          label: "Check status",
+          enabled: true,
+          onPress: () => {
+            triggerHaptic("selection");
+            refreshInternalAudioStatus();
+          },
+        }
+      : internalAudio.shizukuRunning
+        ? {
+            variant: "filled" as const,
+            icon: "vpn_key" as const,
+            label: grantingShizuku ? "Granting via Shizuku..." : "Grant via Shizuku",
+            enabled: !grantingShizuku,
+            onPress: () => {
+              void handleGrantViaShizuku();
+            },
+          }
+        : {
+            variant: "tonal" as const,
+            icon: "open_in_browser" as const,
+            label: "Open Shizuku",
+            enabled: true,
+            onPress: handleOpenShizuku,
+          };
+
   return (
     <ScrollPage gap={22} paddingTop={16}>
-      <View layout={{ gap: 6, paddingLeft: 16, paddingRight: 16 }}>
-        <Text fontSize={22} fontWeight="bold" color={theme.foreground} numberOfLines={0}>
-          Song recognition
-        </Text>
-        <Text fontSize={13} color={theme.muted} numberOfLines={0}>
-          Configure no-prompt phone audio capture and server-side recognition providers.
-        </Text>
-      </View>
-
       {internalAudio.supported ? (
         <GroupedSection
           title="Internal audio capture"
-          footer="Works the same way as Audile: setting PROJECT_MEDIA to allow skips Android's per-session cast dialog and persists even after Shizuku is stopped."
+          footer="Skips Android's capture prompt after a one-time grant."
         >
-          <View layout={{ padding: 14, gap: 12 }}>
-            <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Text fontSize={13} color={theme.muted}>
-                Status
-              </Text>
-              <Text
-                fontSize={13}
-                fontWeight="semibold"
-                color={internalAudio.allowed ? theme.primary : theme.foreground}
-              >
-                {internalAudio.allowed ? "Enabled (no prompt)" : "Prompts every session"}
-              </Text>
-            </View>
-
-            <Text fontSize={13} color={theme.muted} numberOfLines={0}>
-              {internalAudio.allowed
-                ? "Grace can capture phone audio immediately without Android's screen-capture dialog, including from the Quick Settings tile."
-                : "Android asks to start recording or casting each time you recognize phone audio. Grant permanent PROJECT_MEDIA access once via Shizuku or ADB to skip the dialog."}
-            </Text>
-
-            {internalAudio.allowed ? (
-              <M3Button
-                variant="outlined"
-                icon="refresh"
-                label="Check status"
-                onPress={() => {
+          <GroupedRow
+            icon="hearing"
+            title="No-prompt capture"
+            detail={formatInternalAudioCaptureState(internalAudio)}
+          />
+          <View layout={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 14 }}>
+            <M3Button
+              variant={captureAction.variant}
+              icon={captureAction.icon}
+              label={captureAction.label}
+              enabled={captureAction.enabled}
+              onPress={captureAction.onPress}
+            />
+          </View>
+          {internalAudio.allowed ? null : (
+            <>
+              <GroupedDisclosureRow
+                title="ADB setup"
+                expanded={adbExpanded}
+                onToggle={() => {
                   triggerHaptic("selection");
-                  refreshInternalAudioStatus();
+                  setAdbExpanded((value) => !value);
                 }}
               />
-            ) : (
-              <View layout={{ gap: 10 }}>
-                {internalAudio.shizukuRunning ? (
-                  <M3Button
-                    variant="filled"
-                    icon="vpn_key"
-                    label={grantingShizuku ? "Granting via Shizuku..." : "Grant via Shizuku"}
-                    enabled={!grantingShizuku}
-                    onPress={() => {
-                      void handleGrantViaShizuku();
-                    }}
-                  />
-                ) : internalAudio.shizukuInstalled ? (
-                  <View layout={{ gap: 8 }}>
-                    <Text fontSize={12} color={theme.muted} numberOfLines={0}>
-                      Shizuku is installed but not running. Start Shizuku, then return here to grant
-                      in one tap.
+              {adbExpanded ? (
+                <View layout={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 16, gap: 10 }}>
+                  <View
+                    layout={{ padding: 12 }}
+                    style={{ background: theme.surfaceContainerLowest, cornerRadius: 16 }}
+                  >
+                    <Text fontSize={12} color={theme.foreground} numberOfLines={0}>
+                      {internalAudio.adbCommand}
                     </Text>
+                  </View>
+                  <View layout={{ flexDirection: "row", gap: 8 }}>
                     <M3Button
                       variant="tonal"
-                      icon="open_in_browser"
-                      label="Open Shizuku"
-                      onPress={handleOpenShizuku}
+                      icon={copiedAdb ? "check" : "key"}
+                      label={copiedAdb ? "Copied" : "Copy command"}
+                      layout={{ flex: 1 }}
+                      onPress={handleCopyAdbCommand}
+                    />
+                    <M3Button
+                      variant="outlined"
+                      icon="refresh"
+                      label="Check status"
+                      layout={{ flex: 1 }}
+                      onPress={() => {
+                        triggerHaptic("selection");
+                        setCopiedAdb(false);
+                        refreshInternalAudioStatus();
+                      }}
                     />
                   </View>
-                ) : (
-                  <Text fontSize={12} color={theme.muted} numberOfLines={0}>
-                    Shizuku is not running on this device. Start Shizuku or run this ADB command
-                    once from a computer:
-                  </Text>
-                )}
-
-                <View
-                  layout={{ padding: 12, gap: 6 }}
-                  style={{
-                    background: theme.surfaceContainerLowest,
-                    cornerRadius: 16,
-                  }}
-                >
-                  <Text fontSize={11} fontWeight="medium" color={theme.muted}>
-                    ADB command
-                  </Text>
-                  <Text fontSize={12} color={theme.foreground} numberOfLines={0}>
-                    {internalAudio.adbCommand}
-                  </Text>
                 </View>
-
-                <View layout={{ flexDirection: "row", gap: 8 }}>
-                  <M3Button
-                    variant="tonal"
-                    icon={copiedAdb ? "check" : "key"}
-                    label={copiedAdb ? "Copied ADB" : "Copy ADB"}
-                    layout={{ flex: 1 }}
-                    onPress={handleCopyAdbCommand}
-                  />
-                  <M3Button
-                    variant="outlined"
-                    icon="refresh"
-                    label="Check status"
-                    layout={{ flex: 1 }}
-                    onPress={() => {
-                      triggerHaptic("selection");
-                      setCopiedAdb(false);
-                      refreshInternalAudioStatus();
-                    }}
-                  />
-                </View>
-              </View>
-            )}
-
-            {grantFeedback === null ? null : (
-              <Text
-                fontSize={12}
-                color={grantFeedback.ok ? theme.primary : theme.danger}
-                numberOfLines={0}
-              >
-                {grantFeedback.message}
-              </Text>
-            )}
-          </View>
+              ) : null}
+            </>
+          )}
+          {grantFeedback === null ? null : (
+            <Text
+              fontSize={12}
+              color={grantFeedback.ok ? theme.primary : theme.danger}
+              numberOfLines={0}
+              layout={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 14 }}
+            >
+              {grantFeedback.message}
+            </Text>
+          )}
         </GroupedSection>
       ) : null}
 
-      <View layout={{ gap: 4, paddingLeft: 16, paddingRight: 16 }}>
-        <Text fontSize={16} fontWeight="semibold" color={theme.foreground} numberOfLines={0}>
-          Recognition providers
-        </Text>
-        <Text fontSize={12} color={theme.muted} numberOfLines={0}>
-          Server-side credentials apply immediately. Sensitive values are redacted after saving.
-        </Text>
-      </View>
-
-      {error === null ? null : (
-        <Text
-          fontSize={13}
-          color={theme.danger}
-          numberOfLines={0}
-          layout={{ paddingLeft: 16, paddingRight: 16 }}
-        >
-          {error}
-        </Text>
-      )}
-      {settings === null ? (
-        <Text fontSize={14} color={theme.muted} layout={{ paddingLeft: 16, paddingRight: 16 }}>
-          Loading providers...
-        </Text>
-      ) : (
-        settings.providers.map((provider) => (
-          <GroupedSection key={provider.id} title={provider.name} footer={provider.description}>
-            <View layout={{ padding: 14, gap: 12 }}>
-              <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <Text fontSize={13} color={theme.muted}>
-                  Status
-                </Text>
-                <Text
-                  fontSize={13}
-                  fontWeight="medium"
-                  color={provider.health.state === "ready" ? theme.primary : theme.muted}
-                >
-                  {provider.health.state}
+      <GroupedSection
+        title="Recognition providers"
+        footer={
+          settings !== null
+            ? "Server credentials apply immediately and stay hidden after saving."
+            : undefined
+        }
+      >
+        {settings === null ? (
+          <View layout={{ padding: 16 }}>
+            <Text
+              fontSize={14}
+              color={error !== null ? theme.danger : theme.muted}
+              numberOfLines={0}
+            >
+              {error ?? "Loading providers..."}
+            </Text>
+          </View>
+        ) : (
+          <>
+            {error === null ? null : (
+              <View
+                layout={{ paddingLeft: 16, paddingRight: 16, paddingTop: 14, paddingBottom: 4 }}
+              >
+                <Text fontSize={13} color={theme.danger} numberOfLines={0}>
+                  {error}
                 </Text>
               </View>
-              {provider.environment.map((variable) => (
-                <View key={`${provider.id}:${variable.name}:${revision}`} layout={{ gap: 6 }}>
-                  <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
-                    {variable.label}
-                  </Text>
-                  <Text fontSize={12} color={theme.muted} numberOfLines={0}>
-                    {variable.name} - {variable.description}
-                  </Text>
-                  <TextInput
-                    defaultValue={drafts[provider.id]?.[variable.name] ?? ""}
-                    onTextChanged={(change) => {
-                      setDrafts((current) => ({
-                        ...current,
-                        [provider.id]: {
-                          ...current[provider.id],
-                          [variable.name]: change.text,
-                        },
-                      }));
-                      setSavedId(null);
-                    }}
-                    placeholder={
-                      variable.sensitive
-                        ? variable.configured
-                          ? `Saved value from ${variable.source === "server" ? "server env" : "storage"}. Leave blank to keep.`
-                          : "Not configured"
-                        : variable.configured
-                          ? `Current value from ${variable.source === "server" ? "server env" : "storage"}`
-                          : "Not configured"
-                    }
-                    layout={{ height: 46, paddingHorizontal: 14 }}
-                    style={{
-                      background: theme.surfaceContainerLowest,
-                      cornerRadius: 16,
+            )}
+            {settings.providers.map((provider) => {
+              const expanded = expandedProviderId === provider.id;
+              return (
+                <View key={provider.id}>
+                  <GroupedDisclosureRow
+                    title={provider.name}
+                    detail={summarizeProviderHealth(provider)}
+                    expanded={expanded}
+                    onToggle={() => {
+                      triggerHaptic("selection");
+                      setExpandedProviderId(expanded ? null : provider.id);
                     }}
                   />
+                  {expanded ? (
+                    <View
+                      layout={{ paddingLeft: 16, paddingRight: 16, paddingBottom: 16, gap: 12 }}
+                    >
+                      <Text fontSize={13} color={theme.muted} numberOfLines={0}>
+                        {provider.description}
+                      </Text>
+                      {provider.environment.map((variable) => (
+                        <View
+                          key={`${provider.id}:${variable.name}:${revision}`}
+                          layout={{ gap: 6 }}
+                        >
+                          <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
+                            {variable.label}
+                          </Text>
+                          <Text fontSize={12} color={theme.muted} numberOfLines={0}>
+                            {variable.name} · {variable.description}
+                          </Text>
+                          <TextInput
+                            defaultValue={drafts[provider.id]?.[variable.name] ?? ""}
+                            onTextChanged={(change) => {
+                              setDrafts((current) => ({
+                                ...current,
+                                [provider.id]: {
+                                  ...current[provider.id],
+                                  [variable.name]: change.text,
+                                },
+                              }));
+                              setSavedId(null);
+                            }}
+                            placeholder={
+                              variable.sensitive
+                                ? variable.configured
+                                  ? `Saved value from ${variable.source === "server" ? "server env" : "storage"}. Leave blank to keep.`
+                                  : "Not configured"
+                                : variable.configured
+                                  ? `Current value from ${variable.source === "server" ? "server env" : "storage"}`
+                                  : "Not configured"
+                            }
+                            layout={{ height: 46, paddingHorizontal: 14 }}
+                            style={{
+                              background: theme.surfaceContainerLowest,
+                              cornerRadius: 16,
+                            }}
+                          />
+                        </View>
+                      ))}
+                      {provider.environment.length > 0 ? (
+                        <M3Button
+                          variant="filled"
+                          icon="check"
+                          label={savingId === provider.id ? "Saving..." : "Save"}
+                          enabled={savingId !== provider.id}
+                          onPress={() => {
+                            dismissKeyboard();
+                            void saveProvider(provider);
+                          }}
+                        />
+                      ) : null}
+                      {savedId === provider.id ? (
+                        <Text fontSize={12} color={theme.primary}>
+                          Saved
+                        </Text>
+                      ) : null}
+                    </View>
+                  ) : null}
                 </View>
-              ))}
-              {provider.environment.length > 0 ? (
-                <M3Button
-                  variant="filled"
-                  icon="check"
-                  label={savingId === provider.id ? "Saving..." : "Save"}
-                  enabled={savingId !== provider.id}
-                  onPress={() => {
-                    dismissKeyboard();
-                    void saveProvider(provider);
-                  }}
-                />
-              ) : null}
-              {savedId === provider.id ? (
-                <Text fontSize={12} color={theme.primary} numberOfLines={0}>
-                  Saved. New provider values apply immediately.
-                </Text>
-              ) : null}
-            </View>
-          </GroupedSection>
-        ))
-      )}
+              );
+            })}
+          </>
+        )}
+      </GroupedSection>
     </ScrollPage>
   );
 }

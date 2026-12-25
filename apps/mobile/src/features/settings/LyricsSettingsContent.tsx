@@ -24,7 +24,7 @@ const LYRIC_SWITCHES = [
   {
     key: "syllableSync",
     title: "Word-by-word syllables",
-    subtitle: "Highlight each syllable as it is sung",
+    subtitle: "Highlight syllables as they are sung",
   },
   { key: "showTranslation", title: "Translation" },
   { key: "showRomanization", title: "Romanization" },
@@ -50,7 +50,7 @@ export function LyricsSettingsContent(props: { readonly compact?: boolean }): Re
   const compact = props.compact === true;
   return (
     <View layout={{ gap: compact ? 10 : 24 }}>
-      <GroupedSection title={compact ? undefined : "Lyrics display"}>
+      <GroupedSection title={compact ? undefined : "Display"}>
         {LYRIC_SWITCHES.map((option) => {
           const checked = lyricsPrefs[option.key];
           const change = (next: boolean) => update({ [option.key]: next });
@@ -125,7 +125,7 @@ export function LyricsSettingsContent(props: { readonly compact?: boolean }): Re
           </View>
           {compact ? null : (
             <Text fontSize={13} color={theme.muted}>
-              Nudge synced lyrics earlier or later in 100 ms steps.
+              Shift synced lyrics in 100 ms steps.
             </Text>
           )}
           <View layout={{ flexDirection: "row", gap: 8 }}>

@@ -94,6 +94,7 @@ import { Scrubber } from "./ui/Scrubber.tsx";
 type SettingsView =
   | "shazam"
   | "ytmusic"
+  | "import"
   | "main"
   | "environments"
   | "providers"
@@ -116,12 +117,26 @@ const providerDraftsFromSettings = (
   return drafts;
 };
 
+const providerStatus = (
+  provider: ProviderSetting,
+): {
+  readonly label: "Ready" | "Needs key" | "Disabled";
+  readonly tone: "ready" | "needs" | "disabled";
+} => {
+  if (provider.health.state === "ready") return { label: "Ready", tone: "ready" };
+  if (provider.environment.length === 0) return { label: "Disabled", tone: "disabled" };
+  return provider.environment.some((variable) => !variable.configured)
+    ? { label: "Needs key", tone: "needs" }
+    : { label: "Disabled", tone: "disabled" };
+};
+
 function ProvidersView({ onBack }: { onBack: () => void }) {
   const [settings, setSettings] = useState<ProviderSettingsResponse | null>(null);
   const [drafts, setDrafts] = useState<Record<string, Record<string, string>>>({});
   const [error, setError] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [savedId, setSavedId] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
 
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- loads server-side provider settings and environment values when the view opens
@@ -176,81 +191,101 @@ function ProvidersView({ onBack }: { onBack: () => void }) {
   return (
     <div className="settings-subview">
       <SubViewHeader title="Recognition providers" onBack={onBack} />
-      <div className="settings-group">
-        <small className="setting-hint">
-          Configure server-side provider environment variables. Sensitive values are redacted after
-          saving and apply immediately.
-        </small>
-        {error !== null && <small className="setting-hint">{error}</small>}
-        {settings === null ? (
-          <small className="setting-hint">Loading providers...</small>
-        ) : (
-          settings.providers.map((provider) => (
-            <div key={provider.id} className="settings-control-block">
-              <div className="settings-control-head">
-                <span>{provider.name}</span>
-                <strong>{provider.health.state}</strong>
-              </div>
-              <small className="setting-hint">{provider.description}</small>
-              {provider.environment.map((variable) => (
-                <label
-                  key={`${provider.id}:${variable.name}:${revision}`}
-                  className="env-input-row"
-                >
-                  <span>{variable.label}</span>
-                  <input
-                    type={variable.sensitive ? "password" : "text"}
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    autoComplete="off"
-                    aria-label={`${provider.name} ${variable.name}`}
-                    defaultValue={drafts[provider.id]?.[variable.name] ?? ""}
-                    placeholder={
-                      variable.sensitive
-                        ? variable.configured
-                          ? `Saved value from ${variable.source === "server" ? "server env" : "storage"}. Leave blank to keep.`
-                          : "Not configured"
-                        : variable.configured
-                          ? `Current value from ${variable.source === "server" ? "server env" : "storage"}`
-                          : "Not configured"
-                    }
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      setDrafts((current) => ({
-                        ...current,
-                        [provider.id]: {
-                          ...current[provider.id],
-                          [variable.name]: value,
-                        },
-                      }));
-                      setSavedId(null);
-                    }}
-                  />
-                  <small className="setting-hint">
-                    {variable.name} - {variable.description}
-                  </small>
-                </label>
-              ))}
-              {provider.environment.length > 0 && (
+      {error !== null && (
+        <div className="settings-error" role="alert">
+          {error}
+        </div>
+      )}
+      {settings === null ? (
+        <p className="settings-note">Loading providers...</p>
+      ) : (
+        <div className="settings-card provider-list">
+          {settings.providers.map((provider) => {
+            const status = providerStatus(provider);
+            const open = expandedId === provider.id;
+            return (
+              <div className="provider-item" key={provider.id}>
                 <button
                   type="button"
-                  className="menu-item"
-                  disabled={savingId !== null}
-                  onClick={() => void saveProvider(provider)}
+                  className="provider-trigger"
+                  aria-expanded={open}
+                  onClick={() => setExpandedId(open ? null : provider.id)}
                 >
-                  {savingId === provider.id ? "Saving..." : "Save"}
+                  <span className="meta">
+                    <strong>{provider.name}</strong>
+                  </span>
+                  <span className={`provider-badge tone-${status.tone}`}>{status.label}</span>
+                  <ChevronDown className="provider-chevron" />
                 </button>
-              )}
-              {savedId === provider.id && (
-                <small className="setting-hint">
-                  Saved. New provider values apply immediately.
-                </small>
-              )}
-            </div>
-          ))
-        )}
-      </div>
+                {open && (
+                  <div className="provider-panel">
+                    <p className="provider-description">{provider.description}</p>
+                    {provider.environment.map((variable) => (
+                      <label
+                        key={`${provider.id}:${variable.name}:${revision}`}
+                        className="provider-field"
+                      >
+                        <span className="provider-field-label">
+                          <span>{variable.label}</span>
+                          <code>{variable.name}</code>
+                        </span>
+                        <input
+                          type={variable.sensitive ? "password" : "text"}
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          autoComplete="off"
+                          aria-label={`${provider.name} ${variable.name}`}
+                          defaultValue={drafts[provider.id]?.[variable.name] ?? ""}
+                          placeholder={
+                            variable.sensitive
+                              ? variable.configured
+                                ? "Saved (leave blank to keep)"
+                                : "Enter value"
+                              : variable.configured
+                                ? "Current value saved"
+                                : "Enter value"
+                          }
+                          onChange={(event) => {
+                            const value = event.target.value;
+                            setDrafts((current) => ({
+                              ...current,
+                              [provider.id]: {
+                                ...current[provider.id],
+                                [variable.name]: value,
+                              },
+                            }));
+                            setSavedId(null);
+                          }}
+                        />
+                        <small className="provider-field-hint">{variable.description}</small>
+                      </label>
+                    ))}
+                    {provider.environment.length > 0 && (
+                      <div className="provider-actions">
+                        {savedId === provider.id && (
+                          <small className="provider-saved" role="status">
+                            Saved
+                          </small>
+                        )}
+                        <button
+                          type="button"
+                          className="settings-button primary"
+                          disabled={savingId !== null}
+                          onClick={() => void saveProvider(provider)}
+                        >
+                          {savingId === provider.id ? "Saving..." : "Save"}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <p className="settings-footer-note">Sensitive values are redacted after saving.</p>
     </div>
   );
 }
@@ -586,139 +621,143 @@ function EnvironmentsView({ state, onBack }: { state: GracePlayerState; onBack: 
     <div className="settings-subview">
       <SubViewHeader title="Environments" onBack={onBack} />
       <div className="env-body">
-        {remoteEnvs.map((env) => {
-          const capTags = capabilityTagsFor(env.capabilities);
-          const isSyncing = syncingIds.has(env.id);
-          const isRenaming = renamingId === env.id;
-          const isDesktop = env.kind === "desktop";
-          const metadataOrigin =
-            env.isRelayed && env.relayUrl
-              ? ` · via ${formatRelayHost(env.relayUrl)}`
-              : env.serverUrl
-                ? ` · ${env.serverUrl}`
-                : "";
-          return (
-            <div className="env-card" key={env.id}>
-              <div className="env-card-head">
-                <span className="env-icon">{isDesktop ? <Monitor /> : <Server />}</span>
-                <span className="meta">
-                  <span className="env-card-title-row">
-                    <strong className="truncate">{env.name}</strong>
-                    <span className="env-card-badges">
-                      {isDesktop && <span className="env-kind-pill">Desktop</span>}
-                      {env.isRelayed && (
-                        <span className="env-relay-pill">
-                          <Lock />
-                          E2EE Relay
+        <div className="settings-section">
+          <div className="settings-section-label">Linked servers</div>
+          <div className="settings-card">
+            {remoteEnvs.length === 0 ? (
+              <p className="env-empty-row">No linked servers yet.</p>
+            ) : (
+              remoteEnvs.map((env) => {
+                const capTags = capabilityTagsFor(env.capabilities);
+                const isSyncing = syncingIds.has(env.id);
+                const isRenaming = renamingId === env.id;
+                const isDesktop = env.kind === "desktop";
+                const metaLine = [
+                  `${env.trackCount} ${env.trackCount === 1 ? "song" : "songs"}`,
+                  capTags.join(", "),
+                  isDesktop ? "Desktop" : "",
+                  env.isRelayed && env.relayUrl
+                    ? `E2EE relay via ${formatRelayHost(env.relayUrl)}`
+                    : env.serverUrl
+                      ? env.serverUrl
+                      : "",
+                ]
+                  .filter((part) => part.length > 0)
+                  .join(" · ");
+                return (
+                  <div className="env-item" key={env.id}>
+                    <div className="env-item-head">
+                      <span className="env-icon">{isDesktop ? <Monitor /> : <Server />}</span>
+                      <span className="meta">
+                        <span className="env-title-row">
+                          <strong className="truncate">{env.name}</strong>
+                          <span className={`env-status-badge status-${env.status}`}>
+                            <span className="env-status-dot" aria-hidden="true" />
+                            {STATUS_LABELS[env.status]}
+                          </span>
                         </span>
-                      )}
-                      <span className={`env-status-pill status-${env.status}`}>
-                        {STATUS_LABELS[env.status]}
+                        <small className="truncate" title={metaLine}>
+                          {metaLine}
+                        </small>
                       </span>
-                    </span>
-                  </span>
-                  <small className="truncate">
-                    {env.trackCount} {env.trackCount === 1 ? "song" : "songs"}
-                    {metadataOrigin}
-                  </small>
-                </span>
-              </div>
+                    </div>
 
-              {env.error && (
-                <small className="env-error" role="alert">
-                  {env.error}
-                </small>
-              )}
+                    {env.error && (
+                      <small className="env-error" role="alert">
+                        {env.error}
+                      </small>
+                    )}
 
-              {capTags.length > 0 && (
-                <div className="env-caps" aria-label="Server capabilities">
-                  {capTags.map((tag) => (
-                    <span className="env-cap-tag" key={tag}>
-                      {tag}
-                    </span>
-                  ))}
-                </div>
-              )}
+                    {isRenaming ? (
+                      <form
+                        className="env-rename-form"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (renameDraft.trim()) {
+                            player.renameEnvironment(env.id, renameDraft);
+                          }
+                          setRenamingId(null);
+                        }}
+                      >
+                        <input
+                          type="text"
+                          aria-label={`Rename ${env.name}`}
+                          value={renameDraft}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                        />
+                        <span className="env-rename-actions">
+                          <button
+                            type="submit"
+                            className="settings-button primary"
+                            disabled={!renameDraft.trim()}
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            className="settings-button"
+                            onClick={() => setRenamingId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </span>
+                      </form>
+                    ) : (
+                      <div className="env-action-row">
+                        <button
+                          type="button"
+                          className="env-action-btn"
+                          disabled={isSyncing}
+                          onClick={() => void handleSyncEnv(env.id)}
+                        >
+                          <RefreshCw />
+                          {isSyncing ? "Syncing…" : "Sync"}
+                        </button>
+                        <button
+                          type="button"
+                          className="env-action-btn"
+                          onClick={() => {
+                            setRenamingId(env.id);
+                            setRenameDraft(env.name);
+                          }}
+                        >
+                          <Pencil />
+                          Rename
+                        </button>
+                        <button
+                          type="button"
+                          className="env-action-btn danger"
+                          onClick={() => player.removeEnvironment(env.id)}
+                        >
+                          <LogOut />
+                          {remoteEnvs.length === 1 ? "Disconnect" : "Remove"}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
 
-              {isRenaming ? (
-                <form
-                  className="env-rename-form"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (renameDraft.trim()) {
-                      player.renameEnvironment(env.id, renameDraft);
-                    }
-                    setRenamingId(null);
-                  }}
-                >
-                  <input
-                    type="text"
-                    aria-label={`Rename ${env.name}`}
-                    value={renameDraft}
-                    onChange={(e) => setRenameDraft(e.target.value)}
-                  />
-                  <button
-                    type="submit"
-                    className="button glass primary"
-                    disabled={!renameDraft.trim()}
-                  >
-                    Save
-                  </button>
-                  <button
-                    type="button"
-                    className="button glass"
-                    onClick={() => setRenamingId(null)}
-                  >
-                    Cancel
-                  </button>
-                </form>
-              ) : (
-                <div className="choices">
-                  <button
-                    type="button"
-                    disabled={isSyncing}
-                    onClick={() => void handleSyncEnv(env.id)}
-                  >
-                    <RefreshCw />
-                    {isSyncing ? "Syncing…" : "Sync"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRenamingId(env.id);
-                      setRenameDraft(env.name);
-                    }}
-                  >
-                    <Pencil />
-                    Rename
-                  </button>
-                  <button type="button" onClick={() => player.removeEnvironment(env.id)}>
-                    <LogOut />
-                    {remoteEnvs.length === 1 ? "Disconnect" : "Remove"}
-                  </button>
-                </div>
-              )}
-            </div>
-          );
-        })}
-
-        {remoteEnvs.length > 0 && (
-          <button
-            type="button"
-            className="env-add-toggle"
-            aria-expanded={showAddForm}
-            onClick={() => {
-              setShowAddForm((prev) => !prev);
-              setEnvError(null);
-            }}
-          >
-            <Plus />
-            {showAddForm ? "Hide connection form" : "Add server"}
-          </button>
-        )}
+            {remoteEnvs.length > 0 && (
+              <button
+                type="button"
+                className="env-add-toggle"
+                aria-expanded={showAddForm}
+                onClick={() => {
+                  setShowAddForm((prev) => !prev);
+                  setEnvError(null);
+                }}
+              >
+                <Plus />
+                {showAddForm ? "Hide connection form" : "Add server"}
+              </button>
+            )}
+          </div>
+        </div>
 
         {showAddForm && (
-          <form className="env-card env-connect-form" onSubmit={(e) => void handleConnect(e)}>
+          <form className="settings-panel env-connect-form" onSubmit={(e) => void handleConnect(e)}>
             <div className="env-form-intro">
               <strong>
                 {remoteEnvs.length === 0 ? "Connect to a server" : "Connect another server"}
@@ -784,17 +823,19 @@ function EnvironmentsView({ state, onBack }: { state: GracePlayerState; onBack: 
                   {pairingSession.code}
                 </strong>
                 <small>Expires in {formatCountdown(pairingRemainingMs)}</small>
-                <div className="choices">
-                  <button type="button" onClick={() => player.cancelPairingCode()}>
-                    Cancel
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  className="settings-button"
+                  onClick={() => player.cancelPairingCode()}
+                >
+                  Cancel
+                </button>
               </div>
             ) : (
               <>
                 <button
                   type="submit"
-                  className="button glass primary env-submit-btn"
+                  className="settings-button primary env-submit-btn"
                   disabled={busyAction !== null || !serverUrlInput.trim() || !codeInput.trim()}
                 >
                   {busyAction === "connect" ? "Connecting…" : "Connect"}
@@ -818,66 +859,76 @@ function EnvironmentsView({ state, onBack }: { state: GracePlayerState; onBack: 
           </form>
         )}
 
-        <div className="env-card">
-          <div className="env-card-head">
-            <span className="env-icon">
-              <HardDrive />
-            </span>
-            <span className="meta">
-              <strong>On-device library</strong>
-              <small>
-                {state.localTrackCount} {state.localTrackCount === 1 ? "song" : "songs"} stored in
-                this browser
-              </small>
-            </span>
+        <div className="settings-section">
+          <div className="settings-section-label">On-device library</div>
+          <div className="settings-card">
+            <div className="env-item">
+              <div className="env-item-head">
+                <span className="env-icon">
+                  <HardDrive />
+                </span>
+                <span className="meta">
+                  <strong>On-device library</strong>
+                  <small>
+                    {state.localTrackCount} {state.localTrackCount === 1 ? "song" : "songs"} stored
+                    in this browser
+                  </small>
+                </span>
+              </div>
+              <div className="env-action-row">
+                <button
+                  type="button"
+                  className="env-action-btn"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Upload />
+                  Import files
+                </button>
+                <button
+                  type="button"
+                  className="env-action-btn"
+                  onClick={() => {
+                    if (supportsDirectoryPicker()) {
+                      void player.pickLocalFolder();
+                    } else {
+                      folderInputRef.current?.click();
+                    }
+                  }}
+                >
+                  <FolderOpen />
+                  Add folder
+                </button>
+              </div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept={LOCAL_AUDIO_ACCEPT}
+                hidden
+                onChange={(e) => {
+                  const files = e.currentTarget.files;
+                  if (files && files.length > 0) {
+                    void player.importLocalFiles(files);
+                  }
+                  e.currentTarget.value = "";
+                }}
+              />
+              <input
+                ref={folderInputRef}
+                type="file"
+                multiple
+                hidden
+                {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                onChange={(e) => {
+                  const files = e.currentTarget.files;
+                  if (files && files.length > 0) {
+                    void player.importLocalFiles(files);
+                  }
+                  e.currentTarget.value = "";
+                }}
+              />
+            </div>
           </div>
-          <div className="choices">
-            <button type="button" onClick={() => fileInputRef.current?.click()}>
-              <Upload />
-              Import files
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (supportsDirectoryPicker()) {
-                  void player.pickLocalFolder();
-                } else {
-                  folderInputRef.current?.click();
-                }
-              }}
-            >
-              <FolderOpen />
-              Add folder
-            </button>
-          </div>
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            accept={LOCAL_AUDIO_ACCEPT}
-            hidden
-            onChange={(e) => {
-              const files = e.currentTarget.files;
-              if (files && files.length > 0) {
-                void player.importLocalFiles(files);
-              }
-              e.currentTarget.value = "";
-            }}
-          />
-          <input
-            ref={folderInputRef}
-            type="file"
-            multiple
-            hidden
-            {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
-            onChange={(e) => {
-              const files = e.currentTarget.files;
-              if (files && files.length > 0) {
-                void player.importLocalFiles(files);
-              }
-              e.currentTarget.value = "";
-            }}
-          />
         </div>
       </div>
     </div>
@@ -906,120 +957,132 @@ function PlaybackView({ state, onBack }: { state: GracePlayerState; onBack: () =
     <div className="settings-subview">
       <SubViewHeader title="Playback" onBack={onBack} />
 
-      <div className="settings-group">
-        <div className="settings-control-block">
-          <div className="settings-control-head">
-            <span>Volume</span>
-            <strong>{volume}</strong>
-          </div>
-          <Scrubber
-            label="Volume"
-            value={audio.volume}
-            valueText={volume}
-            max={1}
-            step={0.01}
-            alwaysShowThumb
-            onChange={(v) => player.setVolume(v)}
-          />
-        </div>
-
-        <div className="settings-control-block">
-          <div className="settings-control-head">
-            <span>Playback speed</span>
-            <strong>{rate}×</strong>
-          </div>
-          <div className="choices settings-pills">
-            {SPEED_STEPS.map((step) => (
-              <button
-                key={step}
-                type="button"
-                aria-pressed={Math.abs(rate - step) < 0.01}
-                onClick={() => player.setPlaybackRate(step)}
-              >
-                {step}×
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <SwitchRow
-          label="Volume normalization"
-          subtitle={
-            normEnabled
-              ? `Active (${audio.appliedGainDb >= 0 ? "+" : ""}${audio.appliedGainDb.toFixed(1)} dB)`
-              : "Balance loudness across songs"
-          }
-          checked={normEnabled}
-          onChange={(enabled) => player.setReplayGainMode(enabled ? "track" : "off")}
-        />
-        {normEnabled && (
-          <div className="choices settings-pills settings-indent">
-            {(["track", "album"] as const).map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                aria-label={`Volume normalization: ${mode}`}
-                aria-pressed={audio.replayGainMode === mode}
-                onClick={() => player.setReplayGainMode(mode)}
-              >
-                {capitalize(mode)}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {(state.remoteCapabilities.library || state.pinned.size > 0) && (
+      <div className="settings-section">
+        <div className="settings-section-label">Audio</div>
+        <div className="settings-card">
           <div className="settings-control-block">
             <div className="settings-control-head">
-              <span>Streaming quality</span>
-              <strong>{state.cellularLossless ? "Lossless" : "Auto"}</strong>
+              <span>Volume</span>
+              <strong>{volume}</strong>
             </div>
-            <div className="choices settings-pills">
-              <button
-                type="button"
-                aria-pressed={!state.cellularLossless}
-                onClick={() => player.setCellularLossless(false)}
-              >
-                Auto
-              </button>
-              <button
-                type="button"
-                aria-pressed={state.cellularLossless}
-                onClick={() => player.setCellularLossless(true)}
-              >
-                Lossless
-              </button>
-            </div>
-            <small className="setting-hint">
-              Auto streams Opus 160 kbps on metered connections to save data.
-            </small>
+            <Scrubber
+              label="Volume"
+              value={audio.volume}
+              valueText={volume}
+              max={1}
+              step={0.01}
+              alwaysShowThumb
+              onChange={(v) => player.setVolume(v)}
+            />
           </div>
-        )}
 
-        <div className="settings-control-block">
-          <div className="settings-control-head">
-            <span>Sleep timer</span>
-            <strong>{sleepStatus}</strong>
+          <div className="settings-control-block">
+            <div className="settings-control-head">
+              <span>Playback speed</span>
+              <strong>{rate}×</strong>
+            </div>
+            <div className="option-grid cols-4" role="group" aria-label="Playback speed">
+              {SPEED_STEPS.map((step) => (
+                <button
+                  key={step}
+                  type="button"
+                  aria-pressed={Math.abs(rate - step) < 0.01}
+                  onClick={() => player.setPlaybackRate(step)}
+                >
+                  {step}×
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="choices settings-pills">
-            {SLEEP_OPTIONS.map((option) => (
-              <button
-                key={option.minutes}
-                type="button"
-                aria-pressed={activeSleepMinutes === option.minutes}
-                onClick={() => {
-                  if (option.minutes === 0) {
-                    player.clearSleepTimer();
-                  } else if (option.minutes === -1) {
-                    player.setSleepTimer("end-of-track");
-                  } else {
-                    player.setSleepTimer(option.minutes);
-                  }
-                }}
+
+          <SwitchRow
+            label="Volume normalization"
+            subtitle={
+              normEnabled
+                ? `Active (${audio.appliedGainDb >= 0 ? "+" : ""}${audio.appliedGainDb.toFixed(1)} dB)`
+                : "Balance loudness across songs"
+            }
+            checked={normEnabled}
+            onChange={(enabled) => player.setReplayGainMode(enabled ? "track" : "off")}
+          />
+          {normEnabled && (
+            <div className="settings-control-block settings-subcontrol">
+              <div
+                className="segmented-control wide"
+                role="group"
+                aria-label="Volume normalization mode"
               >
-                {option.label}
-              </button>
-            ))}
+                {(["track", "album"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-label={`Volume normalization: ${mode}`}
+                    aria-pressed={audio.replayGainMode === mode}
+                    onClick={() => player.setReplayGainMode(mode)}
+                  >
+                    {capitalize(mode)}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {(state.remoteCapabilities.library || state.pinned.size > 0) && (
+            <div className="settings-control-block">
+              <div className="settings-control-head">
+                <span>Streaming quality</span>
+                <strong>{state.cellularLossless ? "Lossless" : "Auto"}</strong>
+              </div>
+              <div className="segmented-control wide" role="group" aria-label="Streaming quality">
+                <button
+                  type="button"
+                  aria-pressed={!state.cellularLossless}
+                  onClick={() => player.setCellularLossless(false)}
+                >
+                  Auto
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={state.cellularLossless}
+                  onClick={() => player.setCellularLossless(true)}
+                >
+                  Lossless
+                </button>
+              </div>
+              <p className="settings-note">Auto streams Opus 160 kbps on metered connections.</p>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="settings-section">
+        <div className="settings-section-label">Sleep timer</div>
+        <div className="settings-card">
+          <div className="settings-control-block">
+            <div className="settings-control-head">
+              <span>Turn off after</span>
+              <strong>{sleepStatus}</strong>
+            </div>
+            <div className="option-grid" role="group" aria-label="Sleep timer">
+              {SLEEP_OPTIONS.map((option) => (
+                <button
+                  key={option.minutes}
+                  type="button"
+                  aria-pressed={activeSleepMinutes === option.minutes}
+                  onClick={() => {
+                    if (option.minutes === 0) {
+                      player.clearSleepTimer();
+                    } else if (option.minutes === -1) {
+                      player.setSleepTimer("end-of-track");
+                    } else {
+                      player.setSleepTimer(option.minutes);
+                    }
+                  }}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
       </div>
@@ -1034,62 +1097,68 @@ function NowPlayingView({ onBack }: { onBack: () => void }) {
     <div className="settings-subview">
       <SubViewHeader title="Now Playing" onBack={onBack} />
 
-      <div className="settings-group">
-        <div className="settings-control-block">
-          <div className="settings-control-head">
-            <span>Artwork position</span>
-            <strong>
-              {ARTWORK_POSITION_OPTIONS.find((o) => o.style === playerPrefs.artworkStyle)?.label ??
-                "Normal"}
-            </strong>
+      <div className="settings-section">
+        <div className="settings-section-label">Layout</div>
+        <div className="settings-card">
+          <div className="settings-control-block">
+            <div className="settings-control-head">
+              <span>Artwork position</span>
+              <strong>
+                {ARTWORK_POSITION_OPTIONS.find((o) => o.style === playerPrefs.artworkStyle)
+                  ?.label ?? "Normal"}
+              </strong>
+            </div>
+            <div className="segmented-control wide" role="group" aria-label="Artwork position">
+              {ARTWORK_POSITION_OPTIONS.map((option) => (
+                <button
+                  key={option.style}
+                  type="button"
+                  aria-pressed={playerPrefs.artworkStyle === option.style}
+                  onClick={() => setWebArtworkStyle(option.style)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            {playerPrefs.artworkStyle === "auto" && (
+              <p className="settings-note">Picks a consistent layout per album.</p>
+            )}
           </div>
-          <div className="choices settings-pills">
-            {ARTWORK_POSITION_OPTIONS.map((option) => (
-              <button
-                key={option.style}
-                type="button"
-                aria-pressed={playerPrefs.artworkStyle === option.style}
-                onClick={() => setWebArtworkStyle(option.style)}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
-          {playerPrefs.artworkStyle === "auto" && (
-            <small className="setting-hint">
-              Auto chooses Normal or Immersive consistently per album.
-            </small>
-          )}
-        </div>
 
-        <div className="settings-control-block">
-          <div className="settings-control-head">
-            <span>Seekbar style</span>
-            <strong>
-              {SEEKBAR_STYLE_OPTIONS.find((o) => o.style === playerPrefs.seekbarStyle)?.label ??
-                "Waveform"}
-            </strong>
-          </div>
-          <div className="choices settings-pills">
-            {SEEKBAR_STYLE_OPTIONS.map((option) => (
-              <button
-                key={option.style}
-                type="button"
-                aria-pressed={playerPrefs.seekbarStyle === option.style}
-                onClick={() => setWebSeekbarStyle(option.style)}
-              >
-                {option.label}
-              </button>
-            ))}
+          <div className="settings-control-block">
+            <div className="settings-control-head">
+              <span>Seekbar style</span>
+              <strong>
+                {SEEKBAR_STYLE_OPTIONS.find((o) => o.style === playerPrefs.seekbarStyle)?.label ??
+                  "Waveform"}
+              </strong>
+            </div>
+            <div className="option-grid" role="group" aria-label="Seekbar style">
+              {SEEKBAR_STYLE_OPTIONS.map((option) => (
+                <button
+                  key={option.style}
+                  type="button"
+                  aria-pressed={playerPrefs.seekbarStyle === option.style}
+                  onClick={() => setWebSeekbarStyle(option.style)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
+      </div>
 
-        <SwitchRow
-          label="Tap artwork sides to seek"
-          subtitle="Tap left or right edges of album art to skip 10s"
-          checked={playerPrefs.tapArtworkSideToSeek}
-          onChange={(next) => setWebTapArtworkSideToSeek(next)}
-        />
+      <div className="settings-section">
+        <div className="settings-section-label">Gestures</div>
+        <div className="settings-card">
+          <SwitchRow
+            label="Tap artwork sides to seek"
+            subtitle="Skip 10s from the edges of album art"
+            checked={playerPrefs.tapArtworkSideToSeek}
+            onChange={(next) => setWebTapArtworkSideToSeek(next)}
+          />
+        </div>
       </div>
     </div>
   );
@@ -1098,100 +1167,132 @@ function NowPlayingView({ onBack }: { onBack: () => void }) {
 function IntelligenceView({ state, onBack }: { state: GracePlayerState; onBack: () => void }) {
   const activePreset = resolveShufflePreset(state.shuffleConfig, state.mlSettings);
   const mlStatus = player.getMlStatus();
+  const [privacyOpen, setPrivacyOpen] = useState(false);
+  const privacyLabel =
+    state.mlSettings.federatedPrivacyMode === "local_only"
+      ? "Local only"
+      : state.mlSettings.federatedPrivacyMode === "dp_strict"
+        ? "DP Strict"
+        : "DP Balanced";
 
   return (
     <div className="settings-subview">
       <SubViewHeader title="Intelligence" onBack={onBack} />
 
-      <div className="settings-group">
-        <div className="settings-control-block">
-          <div className="settings-control-head">
-            <span>Shuffle mode</span>
-            <strong>{shufflePresetLabel(activePreset)}</strong>
+      <div className="settings-section">
+        <div className="settings-section-label">Shuffle</div>
+        <div className="settings-card">
+          <div className="settings-control-block">
+            <div className="settings-control-head">
+              <span>Shuffle mode</span>
+              <strong>{shufflePresetLabel(activePreset)}</strong>
+            </div>
+            <div className="segmented-control wide" role="group" aria-label="Shuffle mode">
+              {SHUFFLE_PRESET_OPTIONS.map((option) => (
+                <button
+                  key={option.preset}
+                  type="button"
+                  aria-pressed={activePreset === option.preset}
+                  onClick={() => {
+                    const next = shufflePresetToSettings(option.preset);
+                    player.updateShuffleConfig(next.shuffleConfig);
+                    player.setMlSettings({ smartShuffle: next.smartShuffle });
+                  }}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            <p className="settings-note">
+              {summarizeShufflePreset(activePreset)}. Hold Shuffle for one-time random.
+            </p>
           </div>
-          <div className="choices settings-pills">
-            {SHUFFLE_PRESET_OPTIONS.map((option) => (
-              <button
-                key={option.preset}
-                type="button"
-                aria-pressed={activePreset === option.preset}
-                onClick={() => {
-                  const next = shufflePresetToSettings(option.preset);
-                  player.updateShuffleConfig(next.shuffleConfig);
-                  player.setMlSettings({ smartShuffle: next.smartShuffle });
-                }}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
-          <small className="setting-hint">
-            {summarizeShufflePreset(activePreset)} · Hold or right-click Shuffle for a pure random
-            shuffle once.
-          </small>
         </div>
+      </div>
 
-        <div className="settings-divider" />
+      <div className="settings-section">
+        <div className="settings-section-label">Suggestions</div>
+        <div className="settings-card">
+          <SwitchRow
+            label="Context suggestions"
+            subtitle="Suggest songs for right now"
+            checked={state.mlSettings.smartSuggestions}
+            onChange={(next) => player.setMlSettings({ smartSuggestions: next })}
+          />
+          <SwitchRow
+            label="Auto-skip high-risk tracks"
+            subtitle={`Skip queued tracks above ${Math.round(state.mlSettings.autoSkipThreshold * 100)}% risk`}
+            checked={state.mlSettings.autoSkipHighRisk}
+            onChange={(next) => player.setMlSettings({ autoSkipHighRisk: next })}
+          />
+        </div>
+      </div>
 
-        <SwitchRow
-          label="Context suggestions"
-          subtitle="Suggest songs for right now and rerank sonic radio offline"
-          checked={state.mlSettings.smartSuggestions}
-          onChange={(next) => player.setMlSettings({ smartSuggestions: next })}
-        />
-        <SwitchRow
-          label="Auto-skip high-risk tracks"
-          subtitle={`Skip auto-queued tracks above ${Math.round(state.mlSettings.autoSkipThreshold * 100)}% predicted skip chance`}
-          checked={state.mlSettings.autoSkipHighRisk}
-          onChange={(next) => player.setMlSettings({ autoSkipHighRisk: next })}
-        />
-
-        <div className="settings-divider" />
-
-        <div className="settings-control-block">
-          <div className="settings-control-head">
-            <span>Federated privacy</span>
-            <strong>
-              {state.mlSettings.federatedPrivacyMode === "local_only"
-                ? "Local only"
-                : state.mlSettings.federatedPrivacyMode === "dp_strict"
-                  ? "DP Strict"
-                  : "DP Balanced"}
-            </strong>
-          </div>
-          <div className="choices settings-pills">
-            {(
-              [
-                { mode: "local_only", label: "Local only" },
-                { mode: "dp_balanced", label: "DP Balanced" },
-                { mode: "dp_strict", label: "DP Strict" },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.mode}
-                type="button"
-                aria-pressed={state.mlSettings.federatedPrivacyMode === opt.mode}
-                onClick={() => player.setMlSettings({ federatedPrivacyMode: opt.mode })}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-          <div className="choices settings-pills">
-            {state.mlSettings.federatedPrivacyMode !== "local_only" && (
-              <button type="button" onClick={() => void player.syncFederatedMl()}>
-                Sync weights
-              </button>
-            )}
-            <button type="button" onClick={() => player.resetLocalMlData()}>
-              Reset local ML
-            </button>
-          </div>
-          <small className="setting-hint">
-            Models train 100% offline on this device. Raw plays never leave the app; federated mode
-            exchanges only clipped DP weight deltas (round {mlStatus.federatedRound},{" "}
-            {mlStatus.localEventCount} local samples).
-          </small>
+      <div className="settings-card">
+        <div className="settings-disclosure">
+          <button
+            type="button"
+            className="settings-disclosure-trigger"
+            aria-expanded={privacyOpen}
+            onClick={() => setPrivacyOpen((prev) => !prev)}
+          >
+            <Lock />
+            <span className="settings-row-name">Privacy &amp; on-device data</span>
+            <span className="value">
+              {privacyLabel}
+              <ChevronDown />
+            </span>
+          </button>
+          {privacyOpen && (
+            <div className="settings-disclosure-panel">
+              <div className="settings-control-block">
+                <div className="settings-control-head">
+                  <span>Federated privacy</span>
+                  <strong>{privacyLabel}</strong>
+                </div>
+                <div className="segmented-control wide" role="group" aria-label="Federated privacy">
+                  {(
+                    [
+                      { mode: "local_only", label: "Local only" },
+                      { mode: "dp_balanced", label: "DP Balanced" },
+                      { mode: "dp_strict", label: "DP Strict" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.mode}
+                      type="button"
+                      aria-pressed={state.mlSettings.federatedPrivacyMode === opt.mode}
+                      onClick={() => player.setMlSettings({ federatedPrivacyMode: opt.mode })}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="settings-action-row">
+                  {state.mlSettings.federatedPrivacyMode !== "local_only" && (
+                    <button
+                      type="button"
+                      className="settings-button"
+                      onClick={() => void player.syncFederatedMl()}
+                    >
+                      Sync weights
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="settings-button"
+                    onClick={() => player.resetLocalMlData()}
+                  >
+                    Reset local ML
+                  </button>
+                </div>
+                <p className="settings-note">
+                  Trains offline on this device. Round {mlStatus.federatedRound} ·{" "}
+                  {mlStatus.localEventCount} local samples.
+                </p>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>
@@ -1206,99 +1307,110 @@ function LyricsView({ state, onBack }: { state: GracePlayerState; onBack: () => 
     <div className="settings-subview">
       <SubViewHeader title="Lyrics" onBack={onBack} />
 
-      <div className="settings-group">
-        <SwitchRow
-          label="Word-by-word syllables"
-          subtitle="Highlight syllables as they are sung when available"
-          checked={prefs.syllableSync}
-          onChange={(next) => player.updateLyricsPrefs({ syllableSync: next })}
-        />
-        <SwitchRow
-          label="Translation"
-          checked={prefs.showTranslation}
-          onChange={(next) => player.updateLyricsPrefs({ showTranslation: next })}
-        />
-        <SwitchRow
-          label="Romanization"
-          checked={prefs.showRomanization}
-          onChange={(next) => player.updateLyricsPrefs({ showRomanization: next })}
-        />
-        <SwitchRow
-          label="Background vocals"
-          checked={prefs.showBackgroundVoices}
-          onChange={(next) => player.updateLyricsPrefs({ showBackgroundVoices: next })}
-        />
+      <div className="settings-section">
+        <div className="settings-section-label">Display</div>
+        <div className="settings-card">
+          <SwitchRow
+            label="Word-by-word syllables"
+            subtitle="Highlight syllables as they are sung"
+            checked={prefs.syllableSync}
+            onChange={(next) => player.updateLyricsPrefs({ syllableSync: next })}
+          />
+          <SwitchRow
+            label="Translation"
+            checked={prefs.showTranslation}
+            onChange={(next) => player.updateLyricsPrefs({ showTranslation: next })}
+          />
+          <SwitchRow
+            label="Romanization"
+            checked={prefs.showRomanization}
+            onChange={(next) => player.updateLyricsPrefs({ showRomanization: next })}
+          />
+          <SwitchRow
+            label="Background vocals"
+            checked={prefs.showBackgroundVoices}
+            onChange={(next) => player.updateLyricsPrefs({ showBackgroundVoices: next })}
+          />
+        </div>
+      </div>
 
-        <div className="settings-divider" />
-
-        <div className="settings-control-block">
-          <div className="settings-control-head">
-            <span>Text size</span>
-            <strong>{lyricsSizeLabel(prefs.fontSizePx)}</strong>
+      <div className="settings-section">
+        <div className="settings-section-label">Layout</div>
+        <div className="settings-card">
+          <div className="settings-control-block">
+            <div className="settings-control-head">
+              <span>Text size</span>
+              <strong>{lyricsSizeLabel(prefs.fontSizePx)}</strong>
+            </div>
+            <div className="segmented-control wide" role="group" aria-label="Lyrics text size">
+              {LYRICS_SIZE_OPTIONS.map((option) => (
+                <button
+                  key={option.px}
+                  type="button"
+                  aria-pressed={activeSizePx === option.px}
+                  onClick={() => player.updateLyricsPrefs({ fontSizePx: option.px })}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="choices settings-pills">
-            {LYRICS_SIZE_OPTIONS.map((option) => (
-              <button
-                key={option.px}
-                type="button"
-                aria-pressed={activeSizePx === option.px}
-                onClick={() => player.updateLyricsPrefs({ fontSizePx: option.px })}
-              >
-                {option.label}
-              </button>
-            ))}
+
+          <div className="settings-control-block">
+            <div className="settings-control-head">
+              <span>Alignment</span>
+              <strong>{prefs.centerText ? "Center" : "Left"}</strong>
+            </div>
+            <div className="segmented-control wide" role="group" aria-label="Lyrics alignment">
+              {LYRICS_ALIGNMENT_OPTIONS.map((option) => (
+                <button
+                  key={option.label}
+                  type="button"
+                  aria-pressed={prefs.centerText === option.center}
+                  onClick={() => player.updateLyricsPrefs({ centerText: option.center })}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
+      </div>
 
-        <div className="settings-control-block">
-          <div className="settings-control-head">
-            <span>Alignment</span>
-            <strong>{prefs.centerText ? "Center" : "Left"}</strong>
-          </div>
-          <div className="choices settings-pills">
-            {LYRICS_ALIGNMENT_OPTIONS.map((option) => (
+      <div className="settings-section">
+        <div className="settings-section-label">Sync</div>
+        <div className="settings-card">
+          <div className="settings-control-block">
+            <div className="settings-control-head">
+              <span>Timing offset</span>
+              <strong>{formatLyricsOffsetMs(lyricsOffsetMs)}</strong>
+            </div>
+            <div className="segmented-control wide" role="group" aria-label="Lyrics timing offset">
               <button
-                key={option.label}
                 type="button"
-                aria-pressed={prefs.centerText === option.center}
-                onClick={() => player.updateLyricsPrefs({ centerText: option.center })}
+                aria-label="Shift lyrics earlier 100 ms"
+                disabled={lyricsOffsetMs <= LYRICS_OFFSET_MIN_MS}
+                onClick={() => player.adjustLyricsOffset(-LYRICS_OFFSET_STEP_MS)}
               >
-                {option.label}
+                -100 ms
               </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="settings-control-block">
-          <div className="settings-control-head">
-            <span>Timing offset</span>
-            <strong>{formatLyricsOffsetMs(lyricsOffsetMs)}</strong>
-          </div>
-          <div className="choices settings-pills">
-            <button
-              type="button"
-              aria-label="Shift lyrics earlier 100 ms"
-              disabled={lyricsOffsetMs <= LYRICS_OFFSET_MIN_MS}
-              onClick={() => player.adjustLyricsOffset(-LYRICS_OFFSET_STEP_MS)}
-            >
-              -100 ms
-            </button>
-            <button
-              type="button"
-              aria-label={`Reset lyrics timing offset, currently ${lyricsOffsetMs} ms`}
-              disabled={lyricsOffsetMs === 0}
-              onClick={() => player.adjustLyricsOffset(0)}
-            >
-              Reset
-            </button>
-            <button
-              type="button"
-              aria-label="Shift lyrics later 100 ms"
-              disabled={lyricsOffsetMs >= LYRICS_OFFSET_MAX_MS}
-              onClick={() => player.adjustLyricsOffset(LYRICS_OFFSET_STEP_MS)}
-            >
-              +100 ms
-            </button>
+              <button
+                type="button"
+                aria-label={`Reset lyrics timing offset, currently ${lyricsOffsetMs} ms`}
+                disabled={lyricsOffsetMs === 0}
+                onClick={() => player.adjustLyricsOffset(0)}
+              >
+                Reset
+              </button>
+              <button
+                type="button"
+                aria-label="Shift lyrics later 100 ms"
+                disabled={lyricsOffsetMs >= LYRICS_OFFSET_MAX_MS}
+                onClick={() => player.adjustLyricsOffset(LYRICS_OFFSET_STEP_MS)}
+              >
+                +100 ms
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1323,6 +1435,7 @@ export function Settings({
     focusEnvironments ? "environments" : "main",
   );
   const [mode, select] = useState(initialMode);
+  const [playlistsOpen, setPlaylistsOpen] = useState(false);
   const playerPrefs = useSyncExternalStore(subscribeWebPlayerPrefs, getWebPlayerPrefsSnapshot);
 
   const target = player.getImportTarget();
@@ -1354,6 +1467,42 @@ export function Settings({
             ]);
           }}
         />
+      </div>
+    );
+  }
+  if (view === "import" && target) {
+    return (
+      <div className="settings">
+        <SubViewHeader title="Import library" onBack={() => setView("main")} />
+        <div className="settings-card">
+          {state.remoteCapabilities.library && (
+            <button
+              type="button"
+              className="menu-item settings-nav-row"
+              onClick={() => setView("ytmusic")}
+            >
+              <Upload />
+              Import from YouTube Music
+              <span className="value">
+                <ChevronRight />
+              </span>
+            </button>
+          )}
+          {state.remoteCapabilities.memories && (
+            <button
+              type="button"
+              className="menu-item settings-nav-row"
+              onClick={() => setView("shazam")}
+            >
+              <Upload />
+              Import from Shazam
+              <span className="value">
+                <ChevronRight />
+              </span>
+            </button>
+          )}
+        </div>
+        <p className="settings-footer-note">Imports are processed by your connected server.</p>
       </div>
     );
   }
@@ -1443,12 +1592,19 @@ export function Settings({
         .join(" · ")
     : null;
 
-  const hasExtraActions =
-    state.remoteCapabilities.library ||
-    state.pinned.size > 0 ||
-    state.remoteCapabilities.stats ||
-    state.remoteCapabilities.devicePairing ||
-    state.remoteCapabilities.scan;
+  const showOffline = state.remoteCapabilities.library || state.pinned.size > 0;
+  const showStats = state.remoteCapabilities.stats;
+  const showImport =
+    target !== null && (state.remoteCapabilities.library || state.remoteCapabilities.memories);
+  const playlists = target?.playlists ?? [];
+  const showPlaylists = playlists.length > 0;
+  const showScan = state.remoteCapabilities.scan;
+  const showLibrary = showOffline || showStats || showImport || showPlaylists || showScan;
+
+  const offlineSummary =
+    state.offlineProgress.active && state.offlineProgress.total > 0
+      ? `${state.offlineProgress.completed} / ${state.offlineProgress.total}`
+      : activePolicy.label;
 
   return (
     <div className="settings">
@@ -1464,183 +1620,208 @@ export function Settings({
         </div>
       )}
 
-      <button
-        type="button"
-        className="menu-item settings-nav-row"
-        onClick={() => setView("environments")}
-      >
-        <Server />
-        Environments
-        <span className="value">
-          <span className="truncate">{envSummary}</span>
-          <ChevronRight />
-        </span>
-      </button>
-
-      {target && (
-        <button
-          type="button"
-          className="menu-item settings-nav-row"
-          onClick={() => setView("providers")}
-        >
-          <AudioLines />
-          Recognition providers
-          <span className="value">
-            <ChevronRight />
-          </span>
-        </button>
-      )}
-
-      <button
-        type="button"
-        className="menu-item settings-nav-row"
-        onClick={() => setView("playback")}
-      >
-        <SlidersHorizontal />
-        Playback
-        <span className="value">
-          <span className="truncate">{playbackSummary}</span>
-          <ChevronRight />
-        </span>
-      </button>
-
-      <button
-        type="button"
-        className="menu-item settings-nav-row"
-        onClick={() => setView("nowPlaying")}
-      >
-        <Disc3 />
-        Now Playing
-        <span className="value">
-          <span className="truncate">{artworkLabel}</span>
-          <ChevronRight />
-        </span>
-      </button>
-
-      <button
-        type="button"
-        className="menu-item settings-nav-row"
-        onClick={() => setView("intelligence")}
-      >
-        <Sparkles />
-        Intelligence
-        <span className="value">
-          <span className="truncate">{intelligenceSummary}</span>
-          <ChevronRight />
-        </span>
-      </button>
-
-      <button
-        type="button"
-        className="menu-item settings-nav-row"
-        onClick={() => setView("lyrics")}
-      >
-        <MessageSquareText />
-        Lyrics
-        <span className="value">
-          <span className="truncate">{lyricsSummary}</span>
-          <ChevronRight />
-        </span>
-      </button>
-
-      <Setting icon={Palette} name="Appearance" value={capitalize(mode)}>
-        {(["system", "light", "dark"] as const).map((value) => (
+      <div className="settings-section">
+        <div className="settings-section-label">Listening</div>
+        <div className="settings-card">
           <button
-            key={value}
             type="button"
-            aria-pressed={value === mode}
-            onClick={() => {
-              setAppearance(value);
-              select(value);
-            }}
+            className="menu-item settings-nav-row"
+            onClick={() => setView("playback")}
           >
-            {capitalize(value)}
+            <SlidersHorizontal />
+            Playback
+            <span className="value">
+              <span className="truncate">{playbackSummary}</span>
+              <ChevronRight />
+            </span>
           </button>
-        ))}
-      </Setting>
 
-      {hasExtraActions && <div className="settings-divider" />}
-      {target && state.remoteCapabilities.library && (
-        <button
-          type="button"
-          className="menu-item settings-nav-row"
-          onClick={() => setView("ytmusic")}
-        >
-          <Upload />
-          Import from YouTube Music
-          <span className="value">
-            <ChevronRight />
-          </span>
-        </button>
+          <button
+            type="button"
+            className="menu-item settings-nav-row"
+            onClick={() => setView("nowPlaying")}
+          >
+            <Disc3 />
+            Now Playing
+            <span className="value">
+              <span className="truncate">{artworkLabel}</span>
+              <ChevronRight />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="menu-item settings-nav-row"
+            onClick={() => setView("lyrics")}
+          >
+            <MessageSquareText />
+            Lyrics
+            <span className="value">
+              <span className="truncate">{lyricsSummary}</span>
+              <ChevronRight />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="menu-item settings-nav-row"
+            onClick={() => setView("intelligence")}
+          >
+            <Sparkles />
+            Intelligence
+            <span className="value">
+              <span className="truncate">{intelligenceSummary}</span>
+              <ChevronRight />
+            </span>
+          </button>
+
+          <div className="settings-row settings-appearance-row">
+            <span className="settings-row-label">
+              <Palette />
+              Appearance
+            </span>
+            <div className="segmented-control" role="group" aria-label="Appearance">
+              {(["system", "light", "dark"] as const).map((value) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={value === mode}
+                  onClick={() => {
+                    setAppearance(value);
+                    select(value);
+                  }}
+                >
+                  {capitalize(value)}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {showLibrary && (
+        <div className="settings-section">
+          <div className="settings-section-label">Library</div>
+          <div className="settings-card">
+            {showOffline && (
+              <button
+                type="button"
+                className="menu-item settings-nav-row"
+                onClick={onOfflinePolicy}
+              >
+                <Download />
+                Offline downloads
+                <span className="value truncate">{offlineSummary}</span>
+              </button>
+            )}
+            {showStats && (
+              <button type="button" className="menu-item settings-nav-row" onClick={onStats}>
+                <BarChart3 />
+                Listening stats
+              </button>
+            )}
+            {showImport && (
+              <button
+                type="button"
+                className="menu-item settings-nav-row"
+                onClick={() => setView("import")}
+              >
+                <Upload />
+                Import library
+                <span className="value">
+                  <ChevronRight />
+                </span>
+              </button>
+            )}
+            {showPlaylists && (
+              <div className="settings-disclosure">
+                <button
+                  type="button"
+                  className="settings-disclosure-trigger"
+                  aria-expanded={playlistsOpen}
+                  onClick={() => setPlaylistsOpen((prev) => !prev)}
+                >
+                  <ListChecks />
+                  <span className="settings-row-name">Imported playlists</span>
+                  <span className="value">
+                    {playlists.length}
+                    <ChevronDown />
+                  </span>
+                </button>
+                {playlistsOpen && (
+                  <div className="settings-disclosure-panel">
+                    {playlists.map((list) => (
+                      <button
+                        key={list.name}
+                        type="button"
+                        className="settings-list-row"
+                        onClick={() => {
+                          const tracks = new Map(state.tracks.map((track) => [track.id, track]));
+                          const ordered = list.trackIds.flatMap((id) => tracks.get(id) ?? []);
+                          void player.playFromList(ordered, 0, list.name);
+                        }}
+                      >
+                        <span className="truncate">Play {list.name}</span>
+                        <small>{list.trackIds.length}</small>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {showScan && (
+              <button
+                type="button"
+                className="menu-item settings-nav-row"
+                disabled={state.isScanning}
+                onClick={() => void player.triggerScan()}
+              >
+                <RefreshCw />
+                {state.isScanning ? "Scanning…" : "Scan music folder"}
+              </button>
+            )}
+          </div>
+        </div>
       )}
-      {target && state.remoteCapabilities.memories && (
-        <button
-          type="button"
-          className="menu-item settings-nav-row"
-          onClick={() => setView("shazam")}
-        >
-          <Upload /> Import from Shazam{" "}
-          <span className="value">
-            <ChevronRight />
-          </span>
-        </button>
-      )}
-      {target && target.playlists.length > 0 && (
-        <Setting
-          icon={ListChecks}
-          name="Imported playlists"
-          value={String(target.playlists.length)}
-        >
-          {target.playlists.map((list) => (
+
+      <div className="settings-section">
+        <div className="settings-section-label">Connections</div>
+        <div className="settings-card">
+          <button
+            type="button"
+            className="menu-item settings-nav-row"
+            onClick={() => setView("environments")}
+          >
+            <Server />
+            Environments
+            <span className="value">
+              <span className="truncate">{envSummary}</span>
+              <ChevronRight />
+            </span>
+          </button>
+
+          {target && (
             <button
-              key={list.name}
               type="button"
-              onClick={() => {
-                const tracks = new Map(state.tracks.map((track) => [track.id, track]));
-                const ordered = list.trackIds.flatMap((id) => tracks.get(id) ?? []);
-                void player.playFromList(ordered, 0, list.name);
-              }}
+              className="menu-item settings-nav-row"
+              onClick={() => setView("providers")}
             >
-              Play {list.name} ({list.trackIds.length})
+              <AudioLines />
+              Recognition providers
+              <span className="value">
+                <ChevronRight />
+              </span>
             </button>
-          ))}
-        </Setting>
-      )}
+          )}
 
-      {(state.remoteCapabilities.library || state.pinned.size > 0) && (
-        <button type="button" className="menu-item" onClick={onOfflinePolicy}>
-          <Download />
-          Offline downloads
-          <span className="value truncate">
-            {state.offlineProgress.active && state.offlineProgress.total > 0
-              ? `${state.offlineProgress.completed} / ${state.offlineProgress.total}`
-              : activePolicy.label}
-          </span>
-        </button>
-      )}
-      {state.remoteCapabilities.stats && (
-        <button type="button" className="menu-item" onClick={onStats}>
-          <BarChart3 />
-          Listening stats
-        </button>
-      )}
-      {state.remoteCapabilities.devicePairing && (
-        <button type="button" className="menu-item" onClick={pair}>
-          <Smartphone />
-          Connect a device
-        </button>
-      )}
-      {state.remoteCapabilities.scan && (
-        <button
-          type="button"
-          className="menu-item"
-          disabled={state.isScanning}
-          onClick={() => void player.triggerScan()}
-        >
-          <RefreshCw />
-          {state.isScanning ? "Scanning…" : "Scan music folder"}
-        </button>
-      )}
+          {state.remoteCapabilities.devicePairing && (
+            <button type="button" className="menu-item settings-nav-row" onClick={pair}>
+              <Smartphone />
+              Connect a device
+            </button>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

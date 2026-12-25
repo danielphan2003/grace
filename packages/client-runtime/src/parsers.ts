@@ -615,6 +615,7 @@ const METADATA_CANDIDATE_SOURCES = new Set<MetadataCandidateSource>([
   "itunes",
   "deezer",
   "musicbrainz",
+  "youtube",
 ]);
 
 const RETAG_FORMAT_STATUSES = new Set<RetagFormatStatus>([

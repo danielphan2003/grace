@@ -147,7 +147,7 @@ export function PairDeviceSheet(props: { readonly envId?: string }) {
 
   return (
     <ScrollPage gap={20}>
-      <GroupedSection>
+      <GroupedSection footer="Only share with devices you trust.">
         <View layout={{ padding: 20, alignItems: "center", gap: 14 }}>
           {failure ? (
             <>
@@ -171,8 +171,7 @@ export function PairDeviceSheet(props: { readonly envId?: string }) {
           ) : (
             <>
               <Text fontSize={14} color={theme.muted} textAlign="center" numberOfLines={0}>
-                Scan this QR code with your new device or enter the code below. Only share it with
-                devices you trust.
+                Scan the QR code or enter the code below.
               </Text>
               <View
                 layout={{ padding: 14, alignItems: "center", justifyContent: "center" }}

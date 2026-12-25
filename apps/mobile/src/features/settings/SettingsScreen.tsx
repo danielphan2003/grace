@@ -122,17 +122,8 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
         onPress: () => navigation.navigate("SettingsIntelligence"),
       },
       {
-        id: "appearance",
-        section: "appearance",
-        icon: "contrast",
-        title: "Appearance",
-        detail: summarizeAppearance(appearance),
-        keywords: "theme dark light system material colors dynamic",
-        onPress: () => navigation.navigate("SettingsAppearance"),
-      },
-      {
         id: "storage",
-        section: "appearance",
+        section: "library",
         icon: "offline_pin",
         title: "Downloads & Storage",
         detail:
@@ -142,15 +133,25 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
         keywords: "downloads pinned offline policy storage cache clear queue buffer",
         onPress: () => navigation.navigate("OfflinePolicy"),
       },
+      {
+        id: "appearance",
+        section: "system",
+        icon: "contrast",
+        title: "Appearance",
+        detail: summarizeAppearance(appearance),
+        keywords: "theme dark light system material colors dynamic",
+        onPress: () => navigation.navigate("SettingsAppearance"),
+      },
     ];
 
     if (canStreaming) {
       rows.push({
         id: "stats",
-        section: "appearance",
+        section: "library",
         icon: "bar_chart",
         title: "Listening stats",
-        keywords: "history top tracks artists plays",
+        detail: "History & top tracks",
+        keywords: "history top tracks artists plays stats listening",
         onPress: () => {
           loadListeningStats();
           navigation.navigate("ListeningStats");
@@ -200,8 +201,9 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
   const filtered = useMemo(() => filterSettingsEntries(entries, query), [entries, query]);
 
   const listeningRows = filtered.filter((row) => row.section === "listening");
-  const appearanceRows = filtered.filter((row) => row.section === "appearance");
+  const libraryRows = filtered.filter((row) => row.section === "library");
   const connectionRows = filtered.filter((row) => row.section === "connections");
+  const systemRows = filtered.filter((row) => row.section === "system");
 
   const renderRow = (row: SettingsRowSpec) => (
     <GroupedRow
@@ -228,12 +230,16 @@ export function SettingsScreen(props: { readonly navigation: RootNavigationProp 
         <GroupedSection title="Listening">{listeningRows.map(renderRow)}</GroupedSection>
       ) : null}
 
-      {appearanceRows.length > 0 ? (
-        <GroupedSection title="Appearance & Data">{appearanceRows.map(renderRow)}</GroupedSection>
+      {libraryRows.length > 0 ? (
+        <GroupedSection title="Library">{libraryRows.map(renderRow)}</GroupedSection>
       ) : null}
 
       {connectionRows.length > 0 ? (
         <GroupedSection title="Connections">{connectionRows.map(renderRow)}</GroupedSection>
+      ) : null}
+
+      {systemRows.length > 0 ? (
+        <GroupedSection title="System">{systemRows.map(renderRow)}</GroupedSection>
       ) : null}
 
       {filtered.length === 0 ? (

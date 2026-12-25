@@ -62,7 +62,11 @@ import * as LyricsEnricher from "../acquisition/LyricsEnricher.ts";
 import { detectCompilation } from "../acquisition/MetadataResolver.ts";
 import {
   applyTrackMetadataToLibrary,
+  buildYoutubeThumbnailCandidate,
   cleanupImportedTrackMetadata,
+  extractYoutubeVideoId,
+  fetchRemoteCover,
+  fetchYoutubeThumbnailCover,
 } from "../acquisition/TrackMetadataService.ts";
 import * as AuthService from "../auth/AuthService.ts";
 import * as ServerConfig from "../config/ServerConfig.ts";
@@ -788,25 +792,34 @@ const apiRoutes = Effect.gen(function* () {
     const existing = yield* store.getTrack(trackId);
     if (Option.isSome(existing) && existing.value.coverHash !== undefined) {
       coverHash = existing.value.coverHash;
-    } else if (artworkUrl.length > 0 && acquisitionBaseUrl !== undefined) {
-      const coverRes = yield* Effect.tryPromise({
-        try: async () => {
-          const res = await fetch(
-            new URL(`/cover?url=${encodeURIComponent(artworkUrl)}`, acquisitionBaseUrl),
-            { method: "GET", redirect: "error", signal: AbortSignal.timeout(8_000) },
+    } else if (acquisitionBaseUrl !== undefined) {
+      const fetched = yield* Effect.promise(async () => {
+        if (artworkUrl.length > 0) {
+          const primary = await fetchRemoteCover(acquisitionBaseUrl, artworkUrl);
+          if (primary !== null) return primary;
+        }
+        return fetchYoutubeThumbnailCover(acquisitionBaseUrl, youtubeVideoId);
+      });
+      if (fetched !== null) {
+        const hash = NodeCrypto.createHash("sha256")
+          .update(fetched.data)
+          .digest("hex")
+          .slice(0, 24);
+        const existingCover = yield* store.getCoverMeta(hash);
+        if (Option.isNone(existingCover)) {
+          const optimized = yield* Effect.promise(() =>
+            CoverVariants.optimizeCanonicalCover(fetched.data, fetched.mimeType),
           );
-          if (!res.ok) return null;
-          const mimeType = res.headers.get("content-type") ?? "image/jpeg";
-          const data = new Uint8Array(await res.arrayBuffer());
-          if (data.byteLength === 0) return null;
-          const hash = NodeCrypto.createHash("sha256").update(data).digest("hex").slice(0, 24);
-          return { hash, mimeType, data, sizeBytes: data.byteLength };
-        },
-        catch: () => null,
-      }).pipe(Effect.orElseSucceed(() => null));
-      if (coverRes !== null) {
-        yield* store.upsertCover(coverRes).pipe(Effect.ignore);
-        coverHash = coverRes.hash;
+          yield* store
+            .upsertCover({
+              hash,
+              mimeType: optimized.mimeType,
+              data: optimized.data,
+              sizeBytes: optimized.data.byteLength,
+            })
+            .pipe(Effect.ignore);
+        }
+        coverHash = hash;
       }
     }
 
@@ -2266,11 +2279,12 @@ const apiRoutes = Effect.gen(function* () {
       return json({ error: "missing track id" }, 400);
     }
     const trackId = TrackId.make(rawId);
-    const trackOpt = yield* store.getTrack(trackId);
-    if (Option.isNone(trackOpt)) {
+    const trackFileOpt = yield* store.getTrackFile(trackId);
+    if (Option.isNone(trackFileOpt)) {
       return json({ error: "track not found" }, 404);
     }
-    const track = trackOpt.value;
+    const { track, filePath } = trackFileOpt.value;
+    const youtubeVideoId = extractYoutubeVideoId(filePath);
 
     const rawBody = yield* request.json.pipe(Effect.orElseSucceed(() => ({})));
     const parsed = yield* decodeTrackMetadataCandidatesRequest(
@@ -2334,7 +2348,11 @@ const apiRoutes = Effect.gen(function* () {
       typeof payload.value.query === "string"
         ? payload.value.query
         : customQuery || `${queryArtist} ${queryTitle}`.trim();
-    const candidates = Array.isArray(payload.value.candidates) ? payload.value.candidates : [];
+    const rawCandidates = Array.isArray(payload.value.candidates) ? payload.value.candidates : [];
+    const candidates =
+      youtubeVideoId !== null && !rawCandidates.some((candidate) => candidate.source === "youtube")
+        ? [...rawCandidates, buildYoutubeThumbnailCandidate(track, youtubeVideoId)]
+        : rawCandidates;
 
     return yield* HttpConditional.jsonResponse(
       request,

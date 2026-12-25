@@ -64,6 +64,33 @@ export function GroupedSection(props: {
   );
 }
 
+export function GroupedDisclosureRow(props: {
+  readonly icon?: MaterialIconName;
+  readonly title: string;
+  readonly subtitle?: string;
+  readonly detail?: string;
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+}) {
+  const theme = useTheme();
+  return (
+    <GroupedRow
+      icon={props.icon}
+      title={props.title}
+      subtitle={props.subtitle}
+      detail={props.detail ?? (props.expanded ? "Hide" : "Show")}
+      onPress={props.onToggle}
+      accessory={
+        <MaterialIcon
+          name={props.expanded ? "keyboard_arrow_up" : "keyboard_arrow_down"}
+          size={20}
+          color={theme.muted}
+        />
+      }
+    />
+  );
+}
+
 export const GroupedRow = memo(function GroupedRow(props: {
   readonly icon?: MaterialIconName;
   readonly iconColor?: string;

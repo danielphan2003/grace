@@ -6,6 +6,7 @@ import type {
   ApplyTrackMetadataResponse,
   MetadataCandidate,
   RetagFormatStatus,
+  Track,
   TrackId,
 } from "@grace/contracts";
 import * as Clock from "effect/Clock";
@@ -25,7 +26,55 @@ export interface TrackMetadataServices {
   readonly importBaseUrl: string | undefined;
 }
 
-const fetchRemoteCover = async (
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/u;
+
+export const extractYoutubeVideoId = (filePath: string): string | null => {
+  if (!filePath.startsWith("youtube://")) return null;
+  const videoId = filePath.slice("youtube://".length).trim();
+  return YOUTUBE_VIDEO_ID_RE.test(videoId) ? videoId : null;
+};
+
+const youtubeThumbnailPreviewUrl = (videoId: string): string =>
+  `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+const youtubeThumbnailUrls = (videoId: string): ReadonlyArray<string> => [
+  `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`,
+  `https://i.ytimg.com/vi/${videoId}/sddefault.jpg`,
+  youtubeThumbnailPreviewUrl(videoId),
+];
+
+export const buildYoutubeThumbnailCandidate = (
+  track: Pick<Track, "title" | "artist" | "album" | "durationMs">,
+  videoId: string,
+): MetadataCandidate => {
+  const thumbUrl = youtubeThumbnailPreviewUrl(videoId);
+  return {
+    id: `youtube:${videoId}`,
+    source: "youtube",
+    title: track.title,
+    artist: track.artist,
+    album: track.album,
+    albumArtist: track.artist,
+    ...(track.durationMs > 0 ? { durationMs: track.durationMs } : {}),
+    releaseType: "single",
+    isCompilation: false,
+    isDeluxe: false,
+    artworkUrl: thumbUrl,
+    artworkThumbUrl: thumbUrl,
+    score: 0,
+  };
+};
+
+const isYoutubeThumbnailUrlForVideo = (rawUrl: string, videoId: string): boolean => {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.hostname === "i.ytimg.com" && parsed.pathname.startsWith(`/vi/${videoId}/`);
+  } catch {
+    return false;
+  }
+};
+
+export const fetchRemoteCover = async (
   acquisitionBaseUrl: string,
   artworkUrl: string,
 ): Promise<{ readonly mimeType: string; readonly data: Uint8Array } | null> => {
@@ -45,6 +94,17 @@ const fetchRemoteCover = async (
   } catch {
     return null;
   }
+};
+
+export const fetchYoutubeThumbnailCover = async (
+  acquisitionBaseUrl: string,
+  videoId: string,
+): Promise<{ readonly mimeType: string; readonly data: Uint8Array } | null> => {
+  for (const url of youtubeThumbnailUrls(videoId)) {
+    const cover = await fetchRemoteCover(acquisitionBaseUrl, url);
+    if (cover !== null) return cover;
+  }
+  return null;
 };
 
 export const applyTrackMetadataToLibrary = Effect.fn(
@@ -77,15 +137,30 @@ export const applyTrackMetadataToLibrary = Effect.fn(
   const source = (params.input.source ?? params.defaultSource).trim() || params.defaultSource;
   const verifiedAtMs = params.markVerified ? now : null;
 
+  const youtubeVideoId = extractYoutubeVideoId(filePath);
   let fetchedCover: { readonly mimeType: string; readonly data: Uint8Array } | null = null;
-  if (
-    params.input.artworkUrl !== undefined &&
-    params.input.artworkUrl.trim().length > 0 &&
-    acquisitionBaseUrl !== undefined
-  ) {
-    fetchedCover = yield* Effect.promise(() =>
-      fetchRemoteCover(acquisitionBaseUrl, params.input.artworkUrl!),
-    );
+  if (acquisitionBaseUrl !== undefined) {
+    const requestedArtworkUrl = params.input.artworkUrl?.trim() ?? "";
+    if (requestedArtworkUrl.length > 0) {
+      if (
+        youtubeVideoId !== null &&
+        isYoutubeThumbnailUrlForVideo(requestedArtworkUrl, youtubeVideoId)
+      ) {
+        fetchedCover = yield* Effect.promise(() =>
+          fetchYoutubeThumbnailCover(acquisitionBaseUrl, youtubeVideoId),
+        );
+      }
+      if (fetchedCover === null) {
+        fetchedCover = yield* Effect.promise(() =>
+          fetchRemoteCover(acquisitionBaseUrl, requestedArtworkUrl),
+        );
+      }
+    }
+    if (fetchedCover === null && existingTrack.coverHash === undefined && youtubeVideoId !== null) {
+      fetchedCover = yield* Effect.promise(() =>
+        fetchYoutubeThumbnailCover(acquisitionBaseUrl, youtubeVideoId),
+      );
+    }
   }
 
   let formatStatus: RetagFormatStatus = "virtual_track";

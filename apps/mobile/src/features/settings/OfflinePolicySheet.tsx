@@ -30,7 +30,7 @@ export function OfflinePolicySheet() {
       {canDownload ? (
         <GroupedSection
           title="Auto-download policy"
-          footer={`${state.pinnedTrackIds.size} ${state.pinnedTrackIds.size === 1 ? "song" : "songs"} currently saved offline on this device.`}
+          footer={`${state.pinnedTrackIds.size} ${state.pinnedTrackIds.size === 1 ? "song" : "songs"} saved offline.`}
         >
           {OFFLINE_POLICIES.map((option) => {
             const selected = option.id === offlinePolicy;

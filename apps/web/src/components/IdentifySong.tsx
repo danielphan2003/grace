@@ -82,20 +82,20 @@ export function IdentifySong({
     const { signal } = controller;
     setPhase("permission");
     setMatch(undefined);
-    setMessage("Waiting for microphone access...");
+    setMessage("Waiting for microphone...");
     let captured = false;
     try {
       const clip = await record(signal, (finish) => {
         stop.current = finish;
         setPhase("listening");
-        setMessage("Listening for 9 seconds...");
+        setMessage("Listening for 9s...");
       });
       if (signal.aborted) return;
       if (!clip.size || clip.size > 5 * 1024 * 1024) throw new Error("Invalid recording");
       captured = true;
       const heardAtMs = Date.now();
       setPhase("identifying");
-      setMessage("Identifying song...");
+      setMessage("Identifying...");
       const audioBase64 = await encode(clip);
       if (signal.aborted) return;
       const result = await target.api.identifySong({ audioBase64, mimeType: clip.type });
@@ -139,57 +139,82 @@ export function IdentifySong({
   const track = match?.track;
   return (
     <div className="listen-prompt">
-      <div className="listen-actions">
-        {recording ? (
-          <>
-            {phase === "listening" && (
-              <button onClick={() => stop.current()}>
-                <Square />
-                Stop and identify
-              </button>
-            )}
-            <button onClick={cancel}>Cancel</button>
-          </>
-        ) : (
-          <button
-            onClick={() => void identify()}
-            disabled={phase === "identifying" || phase === "saving"}
-          >
-            <Mic />
-            Identify song
-          </button>
-        )}
-        <span role="status">{message}</span>
-      </div>
-      {song && (
-        <div className="listen-result">
-          <div aria-live="polite">
-            <strong>{song.title}</strong> · {song.artist}
-          </div>
-          <div className="listen-actions">
-            {phase !== "saved" && (
-              <button disabled={phase === "saving"} onClick={() => void save()}>
-                Save to Memories
-              </button>
-            )}
-            {track ? (
-              <button
-                onClick={() => void player.playFromList([target.scopeTrack(track)], 0, "Memories")}
-              >
-                <Play />
-                Play
-              </button>
-            ) : (
-              onSearch && (
-                <button onClick={() => onSearch(song.title + " " + song.artist)}>
-                  <Search />
-                  Search On Demand
+      <div className="settings-panel listen-prompt-card">
+        <div className="listen-actions">
+          {recording ? (
+            <>
+              {phase === "listening" && (
+                <button
+                  type="button"
+                  className="settings-button primary"
+                  onClick={() => stop.current()}
+                >
+                  <Square />
+                  Stop and identify
                 </button>
-              )
-            )}
-          </div>
+              )}
+              <button type="button" className="settings-button" onClick={cancel}>
+                Cancel
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="settings-button primary"
+              onClick={() => void identify()}
+              disabled={phase === "identifying" || phase === "saving"}
+            >
+              <Mic />
+              Identify song
+            </button>
+          )}
+          <span className="listen-status-text" role="status">
+            {message}
+          </span>
         </div>
-      )}
+        {song && (
+          <div className="listen-result">
+            <div aria-live="polite">
+              <strong>{song.title}</strong> · {song.artist}
+            </div>
+            <div className="listen-actions">
+              {phase !== "saved" && (
+                <button
+                  type="button"
+                  className="settings-button primary"
+                  disabled={phase === "saving"}
+                  onClick={() => void save()}
+                >
+                  Save to Memories
+                </button>
+              )}
+              {track ? (
+                <button
+                  type="button"
+                  className="settings-button"
+                  onClick={() =>
+                    void player.playFromList([target.scopeTrack(track)], 0, "Memories")
+                  }
+                >
+                  <Play />
+                  Play
+                </button>
+              ) : (
+                onSearch && (
+                  <button
+                    type="button"
+                    className="settings-button"
+                    onClick={() => onSearch(song.title + " " + song.artist)}
+                  >
+                    <Search />
+                    Search On Demand
+                  </button>
+                )
+              )}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

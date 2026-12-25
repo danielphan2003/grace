@@ -15,12 +15,12 @@ import {
   ARTWORK_POSITION_OPTIONS,
   DEFAULT_ADB_PROJECT_MEDIA_COMMAND,
   filterSettingsEntries,
-  formatCapabilitySummary,
   formatEnvironmentStatus,
   formatEnvironmentSubtitle,
   formatEnvironmentTags,
   formatEnvironmentTitle,
   formatEnvironmentsSummary,
+  formatInternalAudioCaptureState,
   formatLocalFolderLabel,
   formatServerHost,
   formatSleepSummary,
@@ -42,6 +42,7 @@ import {
   summarizeLyricsPrefs,
   summarizeNowPlayingBrief,
   summarizePlaybackBrief,
+  summarizeProviderHealth,
   summarizeRecognitionBrief,
   summarizeShuffleConfig,
   summarizeShufflePreset,
@@ -151,7 +152,7 @@ describe("settings.logic", () => {
       },
       {
         id: "offline",
-        section: "appearance" as const,
+        section: "library" as const,
         title: "Downloads & Storage",
         detail: "12 songs",
         keywords: "downloads pinned cache queue storage",
@@ -224,11 +225,6 @@ describe("settings.logic", () => {
     expect(formatEnvironmentStatus("error", "Timed out")).toBe("Error · Timed out");
     expect(formatEnvironmentStatus("local")).toBe("On device");
 
-    expect(formatCapabilitySummary(homeEnv.capabilities.features)).toBe(
-      "Streaming · On Demand · Scan",
-    );
-    expect(formatCapabilitySummary(LOCAL_ENVIRONMENT_CAPABILITIES.features)).toBe("Basic");
-
     expect(
       formatLocalFolderLabel(
         "content://com.android.externalstorage.documents/tree/primary%3AMusic%2FFLAC",
@@ -278,7 +274,7 @@ describe("settings.logic", () => {
     expect(formatEnvironmentTags(desktopRelayed)).toEqual(["Desktop", "E2EE Relay"]);
     expect(formatEnvironmentTitle(desktopRelayed)).toBe("Daniel's Mac (Primary)");
     expect(formatEnvironmentSubtitle(desktopRelayed)).toBe(
-      "Relay relay.c-137.me · Connected · 15 songs\nStreaming · On Demand · Scan",
+      "Relay relay.c-137.me · Connected · 15 songs",
     );
     expect(formatEnvironmentsSummary([desktopRelayed])).toBe("Daniel's Mac");
   });
@@ -288,7 +284,8 @@ describe("settings.logic", () => {
     expect(fallback.supported).toBe(true);
     expect(fallback.allowed).toBe(false);
     expect(fallback.adbCommand).toBe(DEFAULT_ADB_PROJECT_MEDIA_COMMAND);
-    expect(summarizeRecognitionBrief(fallback)).toBe("Phone audio prompts");
+    expect(formatInternalAudioCaptureState(fallback)).toBe("Prompting");
+    expect(summarizeRecognitionBrief(fallback)).toBe("Capture prompts");
 
     const allowed = parseInternalAudioCaptureStatus(
       JSON.stringify({
@@ -303,8 +300,9 @@ describe("settings.logic", () => {
     );
     expect(allowed.allowed).toBe(true);
     expect(allowed.shizukuRunning).toBe(true);
-    expect(summarizeRecognitionBrief(allowed)).toBe("Phone audio instant");
-    expect(summarizeRecognitionBrief(null)).toBe("Shazam, ACRCloud, AudD, AcoustID");
+    expect(formatInternalAudioCaptureState(allowed)).toBe("Enabled");
+    expect(summarizeRecognitionBrief(allowed)).toBe("Instant capture");
+    expect(summarizeRecognitionBrief(null)).toBe("Server providers");
 
     const granted = parseShizukuGrantResult(
       JSON.stringify({ ok: true, allowed: true, message: "Granted via Shizuku." }),
@@ -314,5 +312,24 @@ describe("settings.logic", () => {
     const malformed = parseShizukuGrantResult("not-json");
     expect(malformed.ok).toBe(false);
     expect(malformed.allowed).toBe(false);
+  });
+
+  it("summarizes provider health concisely", () => {
+    expect(summarizeProviderHealth({ health: { state: "ready" }, environment: [] })).toBe("Ready");
+    expect(
+      summarizeProviderHealth({
+        health: { state: "disabled" },
+        environment: [{ configured: false }],
+      }),
+    ).toBe("Needs key");
+    expect(
+      summarizeProviderHealth({
+        health: { state: "disabled" },
+        environment: [{ configured: true }],
+      }),
+    ).toBe("Disabled");
+    expect(summarizeProviderHealth({ health: { state: "disabled" }, environment: [] })).toBe(
+      "Disabled",
+    );
   });
 });

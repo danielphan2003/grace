@@ -942,6 +942,7 @@ describe("GraceClientStore", () => {
       expect(audio.getQueue()[0]?.streamUrl).toBe(
         "https://grace.c-137.me/api/discovery/youtube/vid_2/stream",
       );
+      expect(store.getSnapshot().onDemand["od_999"]?.durationMs).toBe(205_000);
       store.dispose();
     } finally {
       vi.useRealTimers();

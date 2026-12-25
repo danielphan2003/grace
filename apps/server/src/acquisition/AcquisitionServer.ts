@@ -470,10 +470,88 @@ const searchItunesCatalog = async (query: string): Promise<ReadonlyArray<Catalog
   return rankItunesCatalogResults(payload.results ?? [], query, 8);
 };
 
+const parseYtDlpVideoEntry = (entry: Record<string, unknown>): YoutubeSearchResult | null => {
+  if (typeof entry.id !== "string" || !YOUTUBE_ID.test(entry.id)) return null;
+  const result: {
+    id: string;
+    title: string;
+    channel: string;
+    durationMs: number;
+    thumbnailUrl?: string;
+    webpageUrl: string;
+  } = {
+    id: entry.id,
+    title: typeof entry.title === "string" ? entry.title : "Untitled",
+    channel:
+      typeof entry.channel === "string"
+        ? entry.channel
+        : typeof entry.uploader === "string"
+          ? entry.uploader
+          : "YouTube",
+    durationMs:
+      typeof entry.duration === "number" && Number.isFinite(entry.duration)
+        ? Math.max(0, Math.round(entry.duration * 1000))
+        : 0,
+    webpageUrl: `https://www.youtube.com/watch?v=${entry.id}`,
+  };
+  const thumbnailUrl = pickThumbnailUrl(entry);
+  if (thumbnailUrl !== undefined) {
+    result.thumbnailUrl = thumbnailUrl;
+  }
+  return result;
+};
+
+const lookupYoutubeVideoById = async (id: string): Promise<YoutubeSearchResult | null> => {
+  const cacheKey = `id::${id}`;
+  const now = Date.now();
+  const cached = youtubeSearchCache.get(cacheKey);
+  if (cached !== undefined && cached.expiresAt > now) {
+    return cached.results[0] ?? null;
+  }
+  const executable = await optionalYtDlp();
+  if (!executable) {
+    const fallback = await fetchYoutubeOEmbed(id);
+    if (fallback) {
+      youtubeSearchCache.set(cacheKey, {
+        results: [fallback],
+        expiresAt: now + YT_SEARCH_CACHE_TTL_MS,
+      });
+    }
+    return fallback;
+  }
+  try {
+    const output = await runBounded(
+      executable,
+      [
+        "--dump-single-json",
+        "--skip-download",
+        "--no-playlist",
+        "--no-warnings",
+        "--no-progress",
+        `https://www.youtube.com/watch?v=${id}`,
+      ],
+      12_000,
+    );
+    const payload = JSON.parse(output) as Record<string, unknown>;
+    const parsed = parseYtDlpVideoEntry(payload);
+    if (youtubeSearchCache.size >= 128) {
+      const oldest = youtubeSearchCache.keys().next().value;
+      if (oldest !== undefined) youtubeSearchCache.delete(oldest);
+    }
+    youtubeSearchCache.set(cacheKey, {
+      results: parsed ? [parsed] : [],
+      expiresAt: now + YT_SEARCH_CACHE_TTL_MS,
+    });
+    return parsed;
+  } catch {
+    return null;
+  }
+};
+
 const searchCatalog = async (query: string): Promise<ReadonlyArray<CatalogSong>> => {
   const videoId = parseYoutubeVideoQuery(query);
   if (videoId !== null) {
-    const video = await fetchYoutubeOEmbed(videoId);
+    const video = await lookupYoutubeVideoById(videoId);
     return video ? [catalogSongFromYoutube(video)] : [];
   }
   const [itunesResult, youtubeResult] = await Promise.allSettled([
@@ -503,6 +581,11 @@ const searchYoutube = async (
   query: string,
   limit = 8,
 ): Promise<ReadonlyArray<YoutubeSearchResult>> => {
+  const videoId = parseYoutubeVideoQuery(query);
+  if (videoId !== null) {
+    const video = await lookupYoutubeVideoById(videoId);
+    return video ? [video] : [];
+  }
   const clamped = Math.max(1, Math.min(limit, 10));
   const cacheKey = `${query.toLowerCase()}::${clamped}`;
   const now = Date.now();
@@ -544,36 +627,8 @@ const searchYoutube = async (
   );
   const payload = JSON.parse(output) as { entries?: ReadonlyArray<Record<string, unknown>> };
   const results = (payload.entries ?? [])
-    .filter((entry) => typeof entry.id === "string" && YOUTUBE_ID.test(entry.id))
-    .map((entry) => {
-      const result: {
-        id: string;
-        title: string;
-        channel: string;
-        durationMs: number;
-        thumbnailUrl?: string;
-        webpageUrl: string;
-      } = {
-        id: entry.id as string,
-        title: typeof entry.title === "string" ? entry.title : "Untitled",
-        channel:
-          typeof entry.channel === "string"
-            ? entry.channel
-            : typeof entry.uploader === "string"
-              ? entry.uploader
-              : "YouTube",
-        durationMs:
-          typeof entry.duration === "number" && Number.isFinite(entry.duration)
-            ? Math.max(0, Math.round(entry.duration * 1000))
-            : 0,
-        webpageUrl: `https://www.youtube.com/watch?v=${entry.id as string}`,
-      };
-      const thumbnailUrl = pickThumbnailUrl(entry);
-      if (thumbnailUrl !== undefined) {
-        result.thumbnailUrl = thumbnailUrl;
-      }
-      return result;
-    });
+    .map(parseYtDlpVideoEntry)
+    .filter((entry): entry is YoutubeSearchResult => entry !== null);
   if (results.length > 0) {
     youtubeSearchCache.set(cacheKey, {
       results,

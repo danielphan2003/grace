@@ -4890,17 +4890,25 @@ export class GraceClientStore {
 
   async selectOnDemandCandidate(trackId: TrackId, videoId: string): Promise<void> {
     const existing = this.state.onDemand[trackId];
+    const candidate = existing?.youtubeCandidates.find((item) => item.id === videoId);
     const queueTrack =
       this.state.queue.find((t) => t.id === trackId) ??
       this.state.tracks.find((t) => t.id === trackId);
     const updatedEntry: OnDemandEntry = existing
-      ? { ...existing, youtubeVideoId: videoId }
+      ? {
+          ...existing,
+          youtubeVideoId: videoId,
+          ...(candidate && candidate.durationMs > 0 ? { durationMs: candidate.durationMs } : {}),
+        }
       : {
           trackId,
           artist: queueTrack?.artist ?? "",
           title: queueTrack?.title ?? "",
           album: queueTrack?.album ?? "",
-          durationMs: queueTrack?.durationMs ?? 0,
+          durationMs:
+            candidate && candidate.durationMs > 0
+              ? candidate.durationMs
+              : (queueTrack?.durationMs ?? 0),
           ...(queueTrack?.coverHash ? { artworkUrl: queueTrack.coverHash } : {}),
           youtubeVideoId: videoId,
           youtubeCandidates: [],

@@ -118,7 +118,10 @@ class HybridGraceUIKit : HybridGraceUIKitSpec() {
   override fun dismissKeyboard() {
     mainHandler.post {
       val activity = runCatching { AndroidHost.activity }.getOrNull() ?: return@post
-      val focused = activity.currentFocus ?: activity.window?.decorView
+      val focused =
+        HybridModalScreen.activeDialogFocus()
+          ?: activity.currentFocus
+          ?: activity.window?.decorView
       val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
       if (focused != null) {
         imm?.hideSoftInputFromWindow(focused.windowToken, 0)

@@ -5,6 +5,7 @@ import android.content.DialogInterface
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Outline
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -18,6 +19,7 @@ import android.widget.FrameLayout
 import androidx.activity.ComponentDialog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.doOnLayout
 import androidx.fragment.app.DialogFragment
@@ -119,6 +121,12 @@ private constructor(
     onDismiss?.callAndForget()
   }
 
+  internal fun currentDialogFocus(): View? {
+    val active = dialogFragment?.dialog ?: return null
+    if (!active.isShowing) return null
+    return active.currentFocus ?: active.window?.decorView
+  }
+
   init {
     nativeState.bind(this)
     nativeState.view.visibility = View.GONE
@@ -141,6 +149,17 @@ private constructor(
     internal val ownerRegistry = ConcurrentHashMap<String, HybridModalScreen>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    internal fun activeDialogFocus(): View? {
+      var fallbackDecor: View? = null
+      for (owner in ownerRegistry.values) {
+        val active = owner.dialogFragment?.dialog ?: continue
+        if (!active.isShowing) continue
+        active.currentFocus?.let { return it }
+        if (fallbackDecor == null) fallbackDecor = active.window?.decorView
+      }
+      return fallbackDecor
+    }
+
     override fun constructor(): HybridModalScreen {
       val view = NitroViewGroup(AndroidHost.context)
       return HybridModalScreen(ViewState(view))
@@ -150,13 +169,20 @@ private constructor(
 
 class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
   private var sheetView: View? = null
+  private var rootContainer: FrameLayout? = null
   private var sheetBackground: MaterialShapeDrawable? = null
   private var currentCornerRadiusPx: Float = 0f
   private var isPageSheet: Boolean = false
   private var reachesTopEdge: Boolean = false
+  private var isSingleDetent: Boolean = true
+  private var baseMaxHeightPx: Int = 0
+  private var basePeekHeightPx: Int = 0
+  private var maxSheetHeightPx: Int = 0
+  private var lastImeBottomPx: Int = 0
   private var cachedTopInsetPx: Int = 0
   private var appliedDynamicTopPad: Int = -1
   private lateinit var contentContainer: FragmentContainerView
+  private val scrollFocusedInputRunnable = Runnable { scrollFocusedInputIntoView() }
 
   private fun resolveReachesTopEdge(modal: HybridModalScreen?): Boolean {
     if (modal == null) return false
@@ -259,6 +285,69 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     contentContainer.setPadding(0, overlap, 0, 0)
   }
 
+  private fun applyImeInsets(imeBottom: Int) {
+    val clampedIme = imeBottom.coerceAtLeast(0)
+    val previousIme = lastImeBottomPx
+    lastImeBottomPx = clampedIme
+    val root = rootContainer
+    if (root != null && root.paddingBottom != clampedIme) {
+      root.setPadding(0, 0, 0, clampedIme)
+    }
+
+    val sheetDialog = dialog as? BottomSheetDialog
+    val sheet = sheetView
+    if (sheetDialog != null && sheet != null) {
+      val behavior = sheetDialog.behavior
+      if (!reachesTopEdge && baseMaxHeightPx > 0 && behavior.state != BottomSheetBehavior.STATE_HIDDEN) {
+        val decorHeight = activity?.window?.decorView?.height ?: 0
+        val dynamicMax =
+          if (decorHeight > 0) (decorHeight - cachedTopInsetPx).coerceAtLeast(baseMaxHeightPx)
+          else maxSheetHeightPx.coerceAtLeast(baseMaxHeightPx)
+        val targetHeight = (baseMaxHeightPx + clampedIme).coerceAtMost(dynamicMax)
+        val targetPeek = (basePeekHeightPx + clampedIme).coerceAtMost(dynamicMax)
+        val lp = sheet.layoutParams
+        if (lp != null && lp.height != targetHeight) {
+          lp.height = targetHeight
+          sheet.layoutParams = lp
+          sheet.requestLayout()
+          sheet.invalidateOutline()
+        }
+        if (behavior.peekHeight != targetPeek) {
+          behavior.peekHeight = targetPeek
+        }
+      } else if (
+        reachesTopEdge &&
+          !isSingleDetent &&
+          clampedIme > 0 &&
+          behavior.state == BottomSheetBehavior.STATE_COLLAPSED
+      ) {
+        behavior.state = BottomSheetBehavior.STATE_EXPANDED
+      }
+    }
+
+    if (clampedIme > 0 && clampedIme != previousIme) {
+      scheduleScrollFocusedInputIntoView()
+    }
+  }
+
+  private fun scheduleScrollFocusedInputIntoView() {
+    val root = rootContainer ?: return
+    root.removeCallbacks(scrollFocusedInputRunnable)
+    root.postDelayed(scrollFocusedInputRunnable, 64L)
+  }
+
+  private fun scrollFocusedInputIntoView() {
+    if (!isAdded || lastImeBottomPx <= 0) return
+    val focused = dialog?.currentFocus ?: return
+    if (!focused.onCheckIsTextEditor() || !focused.isAttachedToWindow) return
+    if (focused.width <= 0 || focused.height <= 0) return
+    val extraBottom = GraceUIKitHelpers.dp(focused.context, 72f)
+    focused.requestRectangleOnScreen(
+      Rect(0, 0, focused.width, focused.height + extraBottom),
+      false,
+    )
+  }
+
   private fun syncSystemBarsAppearance() {
     val window = dialog?.window ?: return
     val isDark = GraceUIKitHelpers.activePalette?.dark ?: true
@@ -335,6 +424,7 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
         ViewGroup.LayoutParams.MATCH_PARENT,
       )
     }
+    rootContainer = root
 
     contentContainer = FragmentContainerView(context).apply {
       id = View.generateViewId()
@@ -349,15 +439,32 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
       ),
     )
 
-    ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-      val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-      v.setPadding(0, 0, 0, imeBottom)
+    ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
       val topInset = insets.getInsets(
         WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout(),
       ).top
       if (topInset > 0) cachedTopInsetPx = topInset
+      val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+      applyImeInsets(imeBottom)
       insets
     }
+    ViewCompat.setWindowInsetsAnimationCallback(
+      root,
+      object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+        override fun onProgress(
+          insets: WindowInsetsCompat,
+          runningAnimations: MutableList<WindowInsetsAnimationCompat>,
+        ): WindowInsetsCompat = insets
+
+        override fun onEnd(animation: WindowInsetsAnimationCompat) {
+          if (animation.typeMask and WindowInsetsCompat.Type.ime() == 0) return
+          val rootInsets = ViewCompat.getRootWindowInsets(root) ?: return
+          val imeBottom = rootInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+          applyImeInsets(imeBottom)
+          if (imeBottom > 0) scheduleScrollFocusedInputIntoView()
+        }
+      },
+    )
     GraceUIKitHelpers.registerThemeListener(this)
     return root
   }
@@ -423,6 +530,7 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
     val maxFraction = if (isPageSheet) 1.0 else (detents.maxOrNull()?.coerceIn(0.36, 1.0) ?: 1.0)
     val initialFraction = if (isPageSheet) 1.0 else (detents.minOrNull()?.coerceIn(0.36, maxFraction) ?: maxFraction)
     val singleDetent = isPageSheet || detents.size <= 1 || initialFraction >= maxFraction - 0.01
+    isSingleDetent = singleDetent
 
     // Strip fitsSystemWindows on Material's outer containers for all sheets so every sheet
     // sits flush against the physical bottom behind the gesture bar (zero dimmed scrim gap),
@@ -485,12 +593,19 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
       val initialTop = if (singleDetent) 0 else (fullHeight - peekHeight).coerceAtLeast(0)
       applyCornerRadius(maxCornerPx * (initialTop / dragRampPx).coerceIn(0f, 1f))
       applyDynamicTopClearance(initialTop)
+      val initialIme =
+        ViewCompat.getRootWindowInsets(sheet)?.getInsets(WindowInsetsCompat.Type.ime())?.bottom
+          ?: lastImeBottomPx
+      if (initialIme > 0) applyImeInsets(initialIme)
       return
     }
 
     val screenHeight = (decor.height - statusBar).coerceAtLeast(1)
     val maxHeight = (screenHeight * maxFraction).toInt()
     val peekHeight = (screenHeight * initialFraction).toInt()
+    baseMaxHeightPx = maxHeight
+    basePeekHeightPx = peekHeight
+    maxSheetHeightPx = screenHeight
     sheet.layoutParams.height = maxHeight
     sheet.requestLayout()
     configureBehavior(
@@ -499,6 +614,10 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
       peekHeight = peekHeight,
       removeExpandedCorners = false,
     )
+    val initialIme =
+      ViewCompat.getRootWindowInsets(sheet)?.getInsets(WindowInsetsCompat.Type.ime())?.bottom
+        ?: lastImeBottomPx
+    if (initialIme > 0) applyImeInsets(initialIme)
   }
 
   private fun configureBehavior(
@@ -535,6 +654,14 @@ class GraceSheetModalFragment : BottomSheetDialogFragment(), ThemeRefreshable {
         )
       }
     }
+  }
+
+  override fun onDestroyView() {
+    rootContainer?.removeCallbacks(scrollFocusedInputRunnable)
+    GraceUIKitHelpers.unregisterThemeListener(this)
+    sheetView = null
+    rootContainer = null
+    super.onDestroyView()
   }
 
   override fun onCancel(dialog: DialogInterface) {

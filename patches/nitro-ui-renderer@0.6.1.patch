@@ -3061,14 +3061,16 @@ diff --git a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputVie
 index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..5efe096c8ad30982a7455ceb7290615433d4ffef 100644
 --- a/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
 +++ b/android/src/main/java/com/margelo/nitro/renderer/NativeTextInputView.kt
-@@ -1,15 +1,41 @@
+@@ -1,15 +1,43 @@
  package com.margelo.nitro.renderer
  
  import android.content.Context
 +import android.content.res.Configuration
 +import android.graphics.Color
++import android.graphics.Rect
 +import android.graphics.drawable.GradientDrawable
 +import android.os.Build
++import android.os.IBinder
  import android.text.Editable
  import android.text.Selection
  import android.text.SpannableStringBuilder
@@ -3103,12 +3105,12 @@ index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..5efe096c8ad30982a7455ceb72906154
  
  internal class NativeTextInputView(context: Context) : EditText(context) {
    var decideEdit: ((String, String) -> String)? = null
-@@ -17,6 +43,13 @@ internal class NativeTextInputView(context: Context) : EditText(context) {
+@@ -17,6 +45,13 @@ internal class NativeTextInputView(context: Context) : EditText(context) {
    var applyingText = false
    private var mutationDepth = 0
    private var compositionStart: String? = null
 +  private var appliedColors: Any? = null
-+  private var cursorControllersPrepared = false
++  private var preparedWindowToken: IBinder? = null
 +  private var touchDownX = 0f
 +  private var touchDownY = 0f
 +  private var touchAxis = 0 // 0 undecided, 1 horizontal, 2 vertical
@@ -3117,7 +3119,7 @@ index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..5efe096c8ad30982a7455ceb72906154
  
    init {
      val factory =
-@@ -34,6 +67,151 @@ internal class NativeTextInputView(context: Context) : EditText(context) {
+@@ -34,6 +69,174 @@ internal class NativeTextInputView(context: Context) : EditText(context) {
          override fun afterTextChanged(s: Editable?) = changed()
        }
      )
@@ -3130,31 +3132,43 @@ index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..5efe096c8ad30982a7455ceb72906154
 +    super.onAttachedToWindow()
 +    TextInputTheme.attached[this] = Unit
 +    applyThemeColors()
-+    cursorControllersPrepared = canPrepareCursorControllers()
++    preparedWindowToken = null
++    ensureCursorControllersPrepared()
 +  }
 +
 +  override fun onDetachedFromWindow() {
-+    cursorControllersPrepared = false
++    preparedWindowToken = null
 +    TextInputTheme.attached.remove(this)
 +    super.onDetachedFromWindow()
 +  }
 +
-+  // Nitro attaches views to the window before ViewState.setFrame runs measure/layout. When
-+  // TextView.onAttachedToWindow runs with layout == null, Android's Editor disables the insertion
-+  // and selection handle controllers and does not re-enable them on onLayout. Toggling
-+  // isCursorVisible once layout and window params are ready runs prepareCursorControllers()
++  // Nitro configures EditText before window attachment and may lay out modal sheet inputs before
++  // BottomSheetDialog attaches them to its window. Android's Editor disables insertion/selection
++  // handle controllers until prepareCursorControllers() runs with an attached window and layout.
++  // Toggling isCursorVisible once per window attachment re-runs prepareCursorControllers()
 +  // without mutating text, focus, or selection.
 +  private fun canPrepareCursorControllers(): Boolean =
 +    isAttachedToWindow &&
++      windowToken != null &&
 +      layout != null &&
 +      rootView?.layoutParams is WindowManager.LayoutParams
 +
-+  private fun ensureCursorControllersPrepared() {
-+    if (cursorControllersPrepared || !canPrepareCursorControllers()) return
-+    cursorControllersPrepared = true
++  private fun ensureCursorControllersPrepared(force: Boolean = false) {
++    if (!canPrepareCursorControllers()) return
++    val token = windowToken ?: return
++    if (!force && preparedWindowToken === token) return
++    preparedWindowToken = token
 +    val visible = isCursorVisible
 +    isCursorVisible = !visible
 +    isCursorVisible = visible
++  }
++
++  private fun canScrollTextHorizontally(): Boolean {
++    val textLayout = layout ?: return false
++    if (textLayout.lineCount <= 0) return false
++    val available = (width - totalPaddingLeft - totalPaddingRight).coerceAtLeast(0)
++    if (available <= 0) return false
++    return (textLayout.getLineRight(0) - textLayout.getLineLeft(0)) > available + 1f
 +  }
 +
 +  override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
@@ -3167,9 +3181,14 @@ index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..5efe096c8ad30982a7455ceb72906154
 +    if (hasWindowFocus) ensureCursorControllersPrepared()
 +  }
 +
++  override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
++    super.onFocusChanged(focused, direction, previouslyFocusedRect)
++    if (focused) ensureCursorControllersPrepared()
++  }
++
 +  override fun performLongClick(): Boolean {
 +    if (touchAxis != 0) return false
-+    ensureCursorControllersPrepared()
++    ensureCursorControllersPrepared(force = !hasSelection())
 +    if (!isFocused && isFocusableInTouchMode) {
 +      requestFocus()
 +    }
@@ -3201,7 +3220,13 @@ index dddd9caf2c9c9981fb8ea73f9e1edef44eea9aa6..5efe096c8ad30982a7455ceb72906154
 +          val dx = event.rawX - touchDownX
 +          val dy = event.rawY - touchDownY
 +          if (touchAxis == 0 && hypot(dx, dy) > touchSlop) {
-+            touchAxis = if (abs(dx) >= abs(dy)) 1 else 2
++            val horizontalScrollableSingleLine = maxLines == 1 && canScrollTextHorizontally()
++            touchAxis =
++              if (horizontalScrollableSingleLine) {
++                if (abs(dy) > abs(dx) * 1.5f) 2 else 1
++              } else {
++                if (abs(dx) >= abs(dy)) 1 else 2
++              }
 +          }
 +          when (touchAxis) {
 +            1 -> {

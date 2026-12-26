@@ -11,6 +11,28 @@ export interface PcmAudio {
 export const MMS_SAMPLE_RATE = 16_000;
 export const HTDEMUCS_SAMPLE_RATE = 44_100;
 
+export const assembleAlignedPcmSamples = (chunks: ReadonlyArray<Uint8Array>): Float32Array => {
+  let totalBytes = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    totalBytes += chunks[i]!.byteLength;
+  }
+  const alignedBytes = totalBytes - (totalBytes % 4);
+  const copy = new Uint8Array(alignedBytes);
+  let offset = 0;
+  for (let i = 0; i < chunks.length && offset < alignedBytes; i += 1) {
+    const chunk = chunks[i]!;
+    const remaining = alignedBytes - offset;
+    if (chunk.byteLength <= remaining) {
+      copy.set(chunk, offset);
+      offset += chunk.byteLength;
+    } else {
+      copy.set(chunk.subarray(0, remaining), offset);
+      offset += remaining;
+    }
+  }
+  return new Float32Array(copy.buffer);
+};
+
 export const decodeAudioFileToPcm = (
   audioPath: string,
   options: { readonly sampleRate: number; readonly channels: number; readonly ffmpegBin?: string },
@@ -48,12 +70,8 @@ export const decodeAudioFileToPcm = (
         reject(new Error(stderr || `ffmpeg exited with code ${code ?? -1}`));
         return;
       }
-      const raw = Buffer.concat(chunks);
-      const alignedBytes = raw.byteLength - (raw.byteLength % 4);
-      const copy = new Uint8Array(alignedBytes);
-      copy.set(raw.subarray(0, alignedBytes));
       resolve({
-        samples: new Float32Array(copy.buffer),
+        samples: assembleAlignedPcmSamples(chunks),
         sampleRate: options.sampleRate,
         channels: options.channels,
       });

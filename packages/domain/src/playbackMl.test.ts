@@ -1158,4 +1158,87 @@ describe("Playback ML Suite (Skip, Shuffle, Suggest) and Federated Learning", ()
       }).shouldAutoSkip,
     ).toBe(true);
   });
+
+  it("rerankRadioCandidates matches independent single-track suggestTracksForContext scoring across duplicates, >50 items, and ties", () => {
+    const nowMs = Date.UTC(2026, 7, 15, 18, 0, 0);
+    const events: Array<PlaybackTelemetryEvent> = [];
+    for (let i = 0; i < 160; i += 1) {
+      const completed = i % 4 !== 0;
+      const durationMs = 180_000 + (i % 15) * 5_000;
+      const endedPositionMs = completed ? durationMs - 2_000 : 18_000;
+      events.push(
+        makeEvent({
+          eventId: `rr_ev_${i}`,
+          trackId: `trk_${i % 40}` as TrackId,
+          title: `Song ${i % 40}`,
+          artist: `Artist ${i % 6}`,
+          album: `Album ${i % 10}`,
+          durationMs,
+          startedAtMs: nowMs - (160 - i) * 300_000,
+          endedAtMs: nowMs - (160 - i) * 300_000 + endedPositionMs,
+          endedPositionMs,
+          completionRatio: endedPositionMs / durationMs,
+          outcome: completed ? "completed" : "skipped",
+          skipSource: completed ? "none" : "in_app",
+          playTrigger: i % 3 === 0 ? "manual_pick" : "auto_shuffle",
+          platform: i % 2 === 0 ? "mobile" : "desktop",
+        }),
+      );
+    }
+    const model = fitPlaybackMlSuite(events);
+    const seed = {
+      id: "trk_0" as TrackId,
+      title: "Seed",
+      artist: "Artist 0",
+      album: "Album 0",
+      durationMs: 200_000,
+    };
+    // 65 candidates (> suggestTracksForContext's 50-item cap), duplicate artists, and duplicate IDs.
+    const candidates = Array.from({ length: 65 }, (_, i) => ({
+      id: `trk_${i % 55}` as TrackId,
+      title: `Song ${i}`,
+      artist: `Artist ${i % 4}`,
+      album: `Album ${i % 5}`,
+      durationMs: 180_000 + (i % 10) * 3_000,
+      ...(i % 5 === 0 ? { audioMuseAffinity: 0.7 } : {}),
+    }));
+    const context = {
+      nowMs,
+      tzOffsetMin: 420,
+      platform: "mobile" as const,
+      queueLength: 65,
+      favoriteIds: new Set<TrackId>(["trk_2" as TrackId, "trk_7" as TrackId]),
+      tasteAffinities: new Map<string, number>([
+        ["trk_1", 0.95],
+        ["trk_3", 0.6],
+      ]),
+    };
+
+    const actual = rerankRadioCandidates(model, seed, candidates, context);
+    const expected = candidates
+      .map((track, idx) => {
+        const sonicPrior = Math.max(0.15, 1 - idx / Math.max(1, candidates.length));
+        const suggestions = suggestTracksForContext(
+          model,
+          [{ ...track, audioMuseAffinity: Math.max(track.audioMuseAffinity ?? 0, sonicPrior) }],
+          {
+            ...context,
+            previousArtist: seed.artist,
+            previousAlbum: `${seed.artist}\0${seed.album}`,
+          },
+          { limit: 1 },
+        );
+        const mlScore = suggestions[0]?.score ?? 0.5;
+        return { track, blended: sonicPrior * 0.45 + mlScore * 0.55 };
+      })
+      .sort((a, b) => b.blended - a.blended)
+      .map((entry) => entry.track);
+
+    expect(actual.length).toBe(candidates.length);
+    expect(actual.map((t) => `${t.id}:${t.title}`)).toEqual(
+      expected.map((t) => `${t.id}:${t.title}`),
+    );
+    expect(rerankRadioCandidates(model, seed, [], context)).toEqual([]);
+    expect(rerankRadioCandidates(model, seed, [candidates[0]!], context)).toEqual([candidates[0]!]);
+  });
 });

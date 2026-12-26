@@ -115,18 +115,56 @@ const SPECIAL_LATIN_MAP: Readonly<Record<string, string>> = {
 };
 
 export const romanizeLatinToken = (token: string): string => {
-  let replaced = "";
-  for (const ch of token) {
-    replaced += SPECIAL_LATIN_MAP[ch] ?? ch;
+  const len = token.length;
+  // Fast ASCII path: avoid SPECIAL_LATIN_MAP loop, NFKD, and regex passes when all code units < 0x80.
+  let out = "";
+  let building = false;
+  let pendingSpace = false;
+  for (let i = 0; i < len; i += 1) {
+    const code = token.charCodeAt(i);
+    if (code >= 0x80) {
+      let replaced = "";
+      for (const ch of token) {
+        replaced += SPECIAL_LATIN_MAP[ch] ?? ch;
+      }
+      return replaced
+        .normalize("NFKD")
+        .replace(/\p{M}/gu, "")
+        .toLowerCase()
+        .replace(/['’`]/gu, "'")
+        .replace(/[^a-z0-9'\s]+/gu, " ")
+        .replace(/\s+/gu, " ")
+        .trim();
+    }
+    const isPlain =
+      (code >= 0x61 && code <= 0x7a) || (code >= 0x30 && code <= 0x39) || code === 0x27;
+    if (isPlain) {
+      if (building) {
+        if (pendingSpace) {
+          out += " ";
+          pendingSpace = false;
+        }
+        out += token[i]!;
+      }
+      continue;
+    }
+    if (!building) {
+      out = token.slice(0, i);
+      building = true;
+    }
+    if (code >= 0x41 && code <= 0x5a) {
+      if (pendingSpace && out.length > 0) out += " ";
+      pendingSpace = false;
+      out += String.fromCharCode(code + 32);
+    } else if (code === 0x60) {
+      if (pendingSpace && out.length > 0) out += " ";
+      pendingSpace = false;
+      out += "'";
+    } else if (out.length > 0) {
+      pendingSpace = true;
+    }
   }
-  return replaced
-    .normalize("NFKD")
-    .replace(/\p{M}/gu, "")
-    .toLowerCase()
-    .replace(/['’`]/gu, "'")
-    .replace(/[^a-z0-9'\s]+/gu, " ")
-    .replace(/\s+/gu, " ")
-    .trim();
+  return building ? out : token;
 };
 
 const latinAcousticToken = (token: string): string =>

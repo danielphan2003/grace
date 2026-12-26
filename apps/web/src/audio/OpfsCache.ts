@@ -655,6 +655,48 @@ export class OpfsAudioCache {
     return this.records.has(trackId);
   }
 
+  async hasCachedTrack(trackId: TrackId, streamUrl?: string): Promise<boolean> {
+    const knownRevision = this.knownTrackRevisions.get(trackId);
+    try {
+      const pin = await caches.match(pinKey(trackId), { cacheName: pinStore });
+      if (pin) {
+        if (knownRevision === undefined) return true;
+        const pinMeta = await this.readPinMeta(trackId);
+        if (!isRevisionStale(pinAudioRevisionOf(pinMeta), knownRevision)) return true;
+      }
+    } catch {
+      // Cache Storage can be unavailable on insecure LAN origins.
+    }
+    const cacheKeys = isOpusStreamUrl(streamUrl)
+      ? [trackId, streamCacheKey(trackId, streamUrl)]
+      : [trackId];
+    for (const cacheKey of cacheKeys) {
+      const record = this.records.get(cacheKey);
+      if (
+        record !== undefined &&
+        !(
+          knownRevision !== undefined &&
+          isRevisionStale(storedRevisionOfEntry(record), knownRevision)
+        )
+      ) {
+        return true;
+      }
+      if (this.memoryFallback.has(cacheKey)) return true;
+    }
+    const dir = await this.getDirectory();
+    if (dir === null) return false;
+    for (const cacheKey of cacheKeys) {
+      try {
+        const handle = await dir.getFileHandle(this.fileNameFor(cacheKey));
+        const file = await handle.getFile();
+        if (file.size > 0 && file.size <= this.maxCacheBytes) return true;
+      } catch {
+        // Entry is absent or OPFS is restricted.
+      }
+    }
+    return false;
+  }
+
   getCachedTrackIds(): ReadonlySet<TrackId> {
     return this.cachedTrackIds;
   }

@@ -514,7 +514,6 @@ export class WebAudioEngine {
 
   private async startMediaFallback(
     track: Track,
-    startPositionMs: number,
     gen: number,
     preloaded: {
       readonly trackId: TrackId;
@@ -574,7 +573,7 @@ export class WebAudioEngine {
       }
       const mediaAudio = audio;
 
-      const targetSec = Math.max(0, startPositionMs / 1_000);
+      const targetSec = Math.max(0, this.offsetSec);
       let appliedTargetSeek = false;
       let active!: NonNullable<WebAudioEngine["activeMedia"]>;
       const onEnded = () => {
@@ -725,11 +724,29 @@ export class WebAudioEngine {
     this.updateMediaSession(track);
     this.emit();
 
+    const needsMediaFallbackForBudget = !armed && this.exceedsDecodedPcmBudget(track);
+    let uncachedColdStream = false;
     if (
       typeof Audio !== "undefined" &&
-      (preloadedMedia !== null || (!armed && this.exceedsDecodedPcmBudget(track)))
+      !needsMediaFallbackForBudget &&
+      armed === null &&
+      preloadedMedia === null &&
+      !this.isLocalAudioTrack(track)
     ) {
-      await this.startMediaFallback(track, startPositionMs, gen, preloadedMedia);
+      const streamUrl = this.getStreamUrl(track);
+      if (!this.isRemoteStream(streamUrl)) {
+        uncachedColdStream = !(await this.cache.hasCachedTrack(track.id, streamUrl));
+        if (gen !== this.playGeneration) {
+          if (this.loadAbort === loadController) this.loadAbort = null;
+          return;
+        }
+      }
+    }
+    if (
+      typeof Audio !== "undefined" &&
+      (preloadedMedia !== null || needsMediaFallbackForBudget || uncachedColdStream)
+    ) {
+      await this.startMediaFallback(track, gen, preloadedMedia);
       if (this.loadAbort === loadController) this.loadAbort = null;
       return;
     }

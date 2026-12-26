@@ -5152,27 +5152,52 @@ const make = Effect.gen(function* () {
       )
       .pipe(Effect.flatMap(decodePlayEventRows));
 
-    const dayRows = yield* reader`
-      SELECT DISTINCT CAST((played_at_ms + ${tzOffsetMs}) / ${dayMs} AS INTEGER) AS day_bucket
-      FROM play_events
-      WHERE user_id = ${userId} AND played_at_ms > 0
-      ORDER BY day_bucket DESC
-      LIMIT 366
-    `.pipe(Effect.flatMap(decodeDayBucketRows));
+    const dayRows = yield* reader
+      .unsafe(
+        `WITH RECURSIVE
+          latest AS (
+            SELECT CAST((played_at_ms + ?) / ? AS INTEGER) AS bucket
+            FROM play_events
+            WHERE user_id = ? AND played_at_ms > 0
+            ORDER BY played_at_ms DESC
+            LIMIT 1
+          ),
+          streak(bucket, n) AS (
+            SELECT bucket, 1
+            FROM latest
+            WHERE bucket >= ?
+            UNION ALL
+            SELECT s.bucket - 1, s.n + 1
+            FROM streak s
+            WHERE s.n < 366
+              AND s.bucket > 0
+              AND EXISTS (
+                SELECT 1
+                FROM play_events p
+                WHERE p.user_id = ?
+                  AND p.played_at_ms >= CASE WHEN s.bucket = 1 THEN 1 ELSE MAX(1, (s.bucket - 1) * ? - ?) END
+                  AND p.played_at_ms < s.bucket * ? - ?
+                  AND CAST((p.played_at_ms + ?) / ? AS INTEGER) = s.bucket - 1
+              )
+          )
+        SELECT COALESCE(MAX(n), 0) AS day_bucket FROM streak`,
+        [
+          tzOffsetMs,
+          dayMs,
+          userId,
+          todayBucket - 1,
+          userId,
+          dayMs,
+          tzOffsetMs,
+          dayMs,
+          tzOffsetMs,
+          tzOffsetMs,
+          dayMs,
+        ],
+      )
+      .pipe(Effect.flatMap(decodeDayBucketRows));
 
-    let streakDays = 0;
-    const latestBucket = dayRows[0]?.day_bucket;
-    if (latestBucket !== undefined && latestBucket >= todayBucket - 1) {
-      let expected = latestBucket;
-      for (const row of dayRows) {
-        if (row.day_bucket === expected) {
-          streakDays += 1;
-          expected -= 1;
-        } else if (row.day_bucket < expected) {
-          break;
-        }
-      }
-    }
+    const streakDays = dayRows[0]?.day_bucket ?? 0;
 
     const response = ListeningStatsResponse.make({
       range,

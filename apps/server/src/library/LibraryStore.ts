@@ -313,6 +313,12 @@ export class LibraryStore extends Context.Service<
       LibraryStoreError
     >;
     readonly listTrackIndex: () => Effect.Effect<ReadonlyArray<TrackIndexEntry>, LibraryStoreError>;
+    readonly getTrackIndexByFilePath: (
+      filePath: string,
+    ) => Effect.Effect<Option.Option<TrackIndexEntry>, LibraryStoreError>;
+    readonly listTrackIndexByFilePathPrefix: (
+      prefix: string,
+    ) => Effect.Effect<ReadonlyArray<TrackIndexEntry>, LibraryStoreError>;
     readonly removeTrackById: (id: TrackId) => Effect.Effect<SyncCursor, LibraryStoreError>;
     readonly removeTrackBatch: (
       ids: ReadonlyArray<TrackId>,
@@ -1105,6 +1111,16 @@ const clampLimit = (limit: number, max: number): number => Math.max(1, Math.min(
 
 const clampOffset = (offset: number): number => Math.max(0, Math.floor(offset));
 
+const escapeLikePattern = (value: string): string =>
+  value.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+
+const incrementLastCodeUnit = (value: string): string | undefined => {
+  if (value.length === 0) return undefined;
+  const last = value.charCodeAt(value.length - 1);
+  if (last >= 0xffff) return undefined;
+  return `${value.slice(0, -1)}${String.fromCharCode(last + 1)}`;
+};
+
 const makeUserIdentity = (
   userId: string,
   username: string | null,
@@ -1756,19 +1772,62 @@ const make = Effect.gen(function* () {
     return result;
   }, storeError("LibraryStore.applyTrackMetadataUpdate"));
 
+  const rowToTrackIndexEntry = (row: typeof TrackIndexRow.Type): TrackIndexEntry => ({
+    id: TrackId.make(row.id),
+    filePath: row.file_path,
+    mtimeMs: row.mtime_ms,
+    sizeBytes: row.size_bytes,
+    sourceFingerprint: row.source_fingerprint ?? undefined,
+    audioUpdatedAtMs: row.audio_updated_at_ms ?? undefined,
+  });
+
   const listTrackIndex = Effect.fn("LibraryStore.listTrackIndex")(function* () {
     const rows = yield* reader`
         SELECT id, file_path, mtime_ms, size_bytes, source_fingerprint, audio_updated_at_ms FROM tracks
       `.pipe(Effect.flatMap(decodeTrackIndexRows));
-    return rows.map((row) => ({
-      id: TrackId.make(row.id),
-      filePath: row.file_path,
-      mtimeMs: row.mtime_ms,
-      sizeBytes: row.size_bytes,
-      sourceFingerprint: row.source_fingerprint ?? undefined,
-      audioUpdatedAtMs: row.audio_updated_at_ms ?? undefined,
-    }));
+    return rows.map(rowToTrackIndexEntry);
   }, storeError("LibraryStore.listTrackIndex"));
+
+  const getTrackIndexByFilePath = Effect.fn("LibraryStore.getTrackIndexByFilePath")(function* (
+    filePath: string,
+  ) {
+    const rows = yield* reader
+      .unsafe(
+        `SELECT id, file_path, mtime_ms, size_bytes, source_fingerprint, audio_updated_at_ms FROM tracks WHERE file_path = ? LIMIT 1`,
+        [filePath],
+      )
+      .pipe(Effect.flatMap(decodeTrackIndexRows));
+    const row = rows[0];
+    return row === undefined
+      ? Option.none<TrackIndexEntry>()
+      : Option.some(rowToTrackIndexEntry(row));
+  }, storeError("LibraryStore.getTrackIndexByFilePath"));
+
+  const listTrackIndexByFilePathPrefix = Effect.fn("LibraryStore.listTrackIndexByFilePathPrefix")(
+    function* (prefix: string) {
+      if (prefix.length === 0) {
+        return yield* listTrackIndex();
+      }
+      const pattern = `${escapeLikePattern(prefix)}%`;
+      const upperBound = incrementLastCodeUnit(prefix);
+      const rows =
+        upperBound !== undefined
+          ? yield* reader
+              .unsafe(
+                `SELECT id, file_path, mtime_ms, size_bytes, source_fingerprint, audio_updated_at_ms FROM tracks WHERE file_path >= ? AND file_path < ? AND file_path LIKE ? ESCAPE '\\' ORDER BY file_path ASC`,
+                [prefix, upperBound, pattern],
+              )
+              .pipe(Effect.flatMap(decodeTrackIndexRows))
+          : yield* reader
+              .unsafe(
+                `SELECT id, file_path, mtime_ms, size_bytes, source_fingerprint, audio_updated_at_ms FROM tracks WHERE file_path LIKE ? ESCAPE '\\' ORDER BY file_path ASC`,
+                [pattern],
+              )
+              .pipe(Effect.flatMap(decodeTrackIndexRows));
+      return rows.map(rowToTrackIndexEntry);
+    },
+    storeError("LibraryStore.listTrackIndexByFilePathPrefix"),
+  );
 
   const removeTrackBatch = Effect.fn("LibraryStore.removeTrackBatch")(function* (
     ids: ReadonlyArray<TrackId>,
@@ -4618,6 +4677,8 @@ const make = Effect.gen(function* () {
     setTrackMetadataVerification,
     applyTrackMetadataUpdate,
     listTrackIndex,
+    getTrackIndexByFilePath,
+    listTrackIndexByFilePathPrefix,
     removeTrackById,
     removeTrackBatch,
     transferFavoritesAndRemoveTrack,

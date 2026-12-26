@@ -1025,4 +1025,218 @@ describe("@grace/server/scanner", () => {
         }).pipe(Effect.provide(layer));
       }).pipe(Effect.provide(BunServices.layer)),
   );
+
+  it.effect(
+    "targeted scanPaths handles modified, added, and deleted files, sidecars, covers, traversal, and LIKE special characters",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "grace-scan-paths-" });
+        for (const file of [
+          "01-grace-note.flac",
+          "01-grace-note.ttml",
+          "02-tau-ceti-dawn.flac",
+          "cover.png",
+        ]) {
+          yield* fs.copyFile(path.join(FIXTURES_TRACKS_DIR, file), path.join(tempDir, file));
+        }
+        const specialDir = path.join(tempDir, "100%_hits");
+        const decoyDir = path.join(tempDir, "1000Xhits");
+        yield* fs.makeDirectory(specialDir, { recursive: true });
+        yield* fs.makeDirectory(decoyDir, { recursive: true });
+        yield* fs.copyFile(
+          path.join(FIXTURES_TRACKS_DIR, "02-tau-ceti-dawn.flac"),
+          path.join(specialDir, "02-tau-ceti-dawn.flac"),
+        );
+        yield* fs.copyFile(
+          path.join(FIXTURES_TRACKS_DIR, "02-tau-ceti-dawn.flac"),
+          path.join(decoyDir, "02-tau-ceti-dawn.flac"),
+        );
+
+        const layer = makeTestServicesLayer({ musicDir: tempDir });
+        yield* Effect.gen(function* () {
+          const scanner = yield* LibraryScanner.LibraryScanner;
+          const store = yield* LibraryStore.LibraryStore;
+
+          const first = yield* scanner.scanNow();
+          expect(first.scannedFiles).toBe(4);
+          expect(first.indexedTracks).toBeGreaterThanOrEqual(4);
+
+          const specialRows = yield* store.listTrackIndexByFilePathPrefix("100%_hits/");
+          expect(specialRows).toHaveLength(1);
+          const decoyRows = yield* store.listTrackIndexByFilePathPrefix("1000Xhits/");
+          expect(decoyRows).toHaveLength(1);
+          const exactRow = yield* store.getTrackIndexByFilePath("100%_hits/02-tau-ceti-dawn.flac");
+          expect(Option.isSome(exactRow)).toBe(true);
+
+          const rootAudio = path.join(tempDir, "02-tau-ceti-dawn.flac");
+          const audioStat = NodeFS.statSync(rootAudio);
+          NodeFS.utimesSync(
+            rootAudio,
+            audioStat.atimeMs / 1000,
+            (audioStat.mtimeMs + 5_000) / 1000,
+          );
+          const modified = yield* scanner.scanPaths(["02-tau-ceti-dawn.flac"]);
+          expect(modified.summary.scannedFiles).toBe(1);
+          expect(modified.summary.indexedTracks).toBe(1);
+          expect(modified.summary.skippedUnchanged).toBe(0);
+          const rootId = modified.trackIdsByPath.get("02-tau-ceti-dawn.flac");
+          expect(rootId).toBeDefined();
+          if (rootId === undefined) return;
+
+          const newAudioPath = path.join(tempDir, "03-new-arrival.flac");
+          yield* fs.copyFile(path.join(FIXTURES_TRACKS_DIR, "02-tau-ceti-dawn.flac"), newAudioPath);
+          const added = yield* scanner.scanPaths(["03-new-arrival.flac"]);
+          expect(added.summary.scannedFiles).toBe(1);
+          expect(added.summary.indexedTracks).toBeGreaterThanOrEqual(1);
+          const addedId = added.trackIdsByPath.get("03-new-arrival.flac");
+          expect(addedId).toBeDefined();
+          if (addedId !== undefined) {
+            expect(Option.isSome(yield* store.getTrack(addedId))).toBe(true);
+          }
+
+          yield* fs.remove(newAudioPath);
+          const deleted = yield* scanner.scanPaths(["03-new-arrival.flac"]);
+          expect(deleted.summary.removedTracks).toBe(1);
+          expect(deleted.summary.scannedFiles).toBe(0);
+          if (addedId !== undefined) {
+            expect(Option.isNone(yield* store.getTrack(addedId))).toBe(true);
+          }
+
+          const sidecarPath = path.join(tempDir, "02-tau-ceti-dawn.lrc");
+          yield* fs.writeFileString(sidecarPath, "[00:00.00]added line\n");
+          const sidecarAdded = yield* scanner.scanPaths(["02-tau-ceti-dawn.lrc"]);
+          expect(sidecarAdded.summary.scannedFiles).toBe(1);
+          expect(sidecarAdded.summary.indexedTracks).toBe(1);
+          expect(sidecarAdded.summary.lyricsIndexed).toBe(1);
+          const addedLyrics = yield* store.getLyrics(rootId);
+          expect(Option.isSome(addedLyrics)).toBe(true);
+
+          const sidecarStat = NodeFS.statSync(sidecarPath);
+          yield* fs.writeFileString(sidecarPath, "[00:00.00]edited lyric line\n");
+          NodeFS.utimesSync(
+            sidecarPath,
+            sidecarStat.atimeMs / 1000,
+            (sidecarStat.mtimeMs + 2_000) / 1000,
+          );
+          const sidecarModified = yield* scanner.scanPaths(["02-tau-ceti-dawn.lrc"]);
+          expect(sidecarModified.summary.indexedTracks).toBe(1);
+          expect(sidecarModified.summary.lyricsIndexed).toBe(1);
+          const editedLyrics = yield* store.getLyrics(rootId);
+          expect(Option.isSome(editedLyrics)).toBe(true);
+          if (Option.isSome(editedLyrics)) {
+            expect(editedLyrics.value.lines[0]?.text).toBe("edited lyric line");
+          }
+
+          yield* fs.remove(sidecarPath);
+          const sidecarRemoved = yield* scanner.scanPaths(["02-tau-ceti-dawn.lrc"]);
+          expect(sidecarRemoved.summary.indexedTracks).toBe(1);
+          expect(Option.isNone(yield* store.getLyrics(rootId))).toBe(true);
+
+          const beforeCover = yield* store.getTrack(rootId);
+          expect(Option.isSome(beforeCover)).toBe(true);
+          const oldCoverHash = Option.isSome(beforeCover) ? beforeCover.value.coverHash : undefined;
+          const coverPath = path.join(tempDir, "cover.png");
+          const oldCover = yield* fs.readFile(coverPath);
+          const changedCover = new Uint8Array(oldCover.length);
+          changedCover.set(oldCover);
+          changedCover[changedCover.length - 1] = changedCover.at(-1)! ^ 0xff;
+          yield* fs.writeFile(coverPath, changedCover);
+          const coverChanged = yield* scanner.scanPaths(["cover.png"]);
+          expect(coverChanged.summary.scannedFiles).toBe(2);
+          expect(coverChanged.summary.indexedTracks).toBeGreaterThanOrEqual(1);
+          const afterCover = yield* store.getTrack(rootId);
+          expect(Option.isSome(afterCover)).toBe(true);
+          if (Option.isSome(afterCover)) {
+            expect(afterCover.value.coverHash).not.toBe(oldCoverHash);
+          }
+
+          yield* fs.remove(specialDir, { recursive: true });
+          const removedDirectory = yield* scanner.scanPaths(["100%_hits"]);
+          expect(removedDirectory.summary.removedTracks).toBe(1);
+          expect(
+            Option.isNone(yield* store.getTrackIndexByFilePath("100%_hits/02-tau-ceti-dawn.flac")),
+          ).toBe(true);
+          expect(
+            Option.isSome(yield* store.getTrackIndexByFilePath("1000Xhits/02-tau-ceti-dawn.flac")),
+          ).toBe(true);
+
+          const trackCountBeforeTraversal = (yield* store.searchTracks("")).length;
+          const outsidePath = `${tempDir}-outside.flac`;
+          yield* fs.copyFile(path.join(FIXTURES_TRACKS_DIR, "02-tau-ceti-dawn.flac"), outsidePath);
+          const traversal = yield* scanner.scanPaths([
+            `../${path.basename(outsidePath)}`,
+            "/etc/passwd",
+            "a/../../etc/passwd",
+          ]);
+          expect(traversal.summary.scannedFiles).toBe(0);
+          expect(traversal.summary.indexedTracks).toBe(0);
+          expect(traversal.trackIdsByPath.size).toBe(0);
+          expect((yield* store.searchTracks("")).length).toBe(trackCountBeforeTraversal);
+          yield* fs.remove(outsidePath);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  it("batches watcher changed paths and falls back to full scans on null or overflow", () => {
+    interface ScheduledTimer {
+      readonly delayMs: number;
+      readonly callback: () => void;
+      cancelled: boolean;
+    }
+    const makeWatcher = () => {
+      let listener: ((eventType: string, filename: string | Buffer | null) => void) | undefined;
+      const timers: Array<ScheduledTimer> = [];
+      const triggers: Array<ReadonlyArray<string> | null> = [];
+      const handle = LibraryWatcher.startMusicDirWatcher({
+        dir: "/music",
+        debounceMs: 10,
+        onTrigger: (changedPaths) => {
+          triggers.push(changedPaths);
+        },
+        deps: {
+          watch: (_dir, _options, watchListener) => {
+            listener = watchListener;
+            return {
+              on: () => undefined,
+              close: () => undefined,
+            };
+          },
+          schedule: (callback, delayMs) => {
+            const timer: ScheduledTimer = { callback, delayMs, cancelled: false };
+            timers.push(timer);
+            return () => {
+              timer.cancelled = true;
+            };
+          },
+        },
+      });
+      const notify = listener;
+      if (notify === undefined) throw new Error("watcher listener was not registered");
+      return { handle, timers, triggers, notify };
+    };
+
+    const batched = makeWatcher();
+    batched.notify("rename", "Artist/01.mp3");
+    batched.notify("rename", "Artist/02.mp3");
+    batched.notify("rename", "Artist/01.mp3");
+    batched.notify("rename", "notes.pdf");
+    expect(batched.timers.map((timer) => timer.delayMs)).toEqual([50, 50, 50]);
+    const firstTimer = batched.timers.at(-1);
+    expect(firstTimer).toBeDefined();
+    firstTimer?.callback();
+    expect(batched.triggers).toEqual([["Artist/01.mp3", "Artist/02.mp3"]]);
+
+    batched.notify("rename", null);
+    batched.timers.at(-1)?.callback();
+    expect(batched.triggers.at(-1)).toBeNull();
+
+    for (let i = 0; i < 257; i += 1) {
+      batched.notify("rename", `Overflow/${String(i).padStart(3, "0")}.mp3`);
+    }
+    batched.timers.at(-1)?.callback();
+    expect(batched.triggers.at(-1)).toBeNull();
+    batched.handle?.close();
+  });
 });

@@ -555,7 +555,7 @@ const apiRoutes = Effect.gen(function* () {
     if (Option.isNone(payload)) {
       return json({ error: "invalid provider response" }, 502);
     }
-    return json(payload.value, response.value.status);
+    return yield* HttpConditional.jsonResponse(request, payload.value, response.value.status);
   });
 
   const acquisitionSearch = Effect.gen(function* () {
@@ -661,7 +661,7 @@ const apiRoutes = Effect.gen(function* () {
         .getLyricsEntry(TrackId.make(trackIdRaw))
         .pipe(Effect.orElseSucceed(Option.none));
       if (Option.isSome(cached) && cached.value.doc.lines.length > 0) {
-        return json(cached.value.doc, 200);
+        return yield* HttpConditional.jsonResponse(request, cached.value.doc, 200);
       }
     }
     if (artist.length === 0 || title.length === 0 || artist.length + title.length > 200) {
@@ -709,7 +709,7 @@ const apiRoutes = Effect.gen(function* () {
       title,
       artist,
     });
-    return json(parsed, 200);
+    return yield* HttpConditional.jsonResponse(request, parsed, 200);
   }).pipe(
     Effect.catchTags({
       UnauthorizedError: () => Effect.succeed(json({ error: "unauthorized" }, 401)),
@@ -871,10 +871,6 @@ const apiRoutes = Effect.gen(function* () {
       catch: () => "import_invalid_response" as const,
     }).pipe(Effect.orElseSucceed(() => ({ error: "invalid import response" })));
     if (!upstream.value.ok) return json(payload, upstream.value.status);
-    const summary = yield* scanner.scanNow();
-    if (summary.indexedTracks > 0 || summary.removedTracks > 0) {
-      yield* hub.publishLibrary(summary.syncCursor);
-    }
     const relativePath = (payload as { relativePath?: unknown }).relativePath;
     if (typeof relativePath !== "string") {
       return json({ error: "imported track path is unavailable" }, 502);
@@ -891,20 +887,29 @@ const apiRoutes = Effect.gen(function* () {
       return json({ error: "invalid imported track path" }, 502);
     }
     const libraryRelativePath = fromMusicRoot.replaceAll("\\", "/");
-    const importedIndex = (yield* store.listTrackIndex()).find(
-      (entry) => entry.filePath === libraryRelativePath,
-    );
-    if (importedIndex === undefined) {
+    const scanResult = yield* scanner.scanPaths([libraryRelativePath]);
+    const summary = scanResult.summary;
+    if (summary.indexedTracks > 0 || summary.removedTracks > 0) {
+      yield* hub.publishLibrary(summary.syncCursor);
+    }
+    let importedId = scanResult.trackIdsByPath.get(libraryRelativePath);
+    if (importedId === undefined) {
+      const importedRow = yield* store.getTrackIndexByFilePath(libraryRelativePath);
+      if (Option.isSome(importedRow)) {
+        importedId = importedRow.value.id;
+      }
+    }
+    if (importedId === undefined) {
       return json({ error: "imported track was not indexed" }, 502);
     }
     const cleaned = yield* cleanupImportedTrackMetadata(
       { store, scanner, acquisitionBaseUrl, importBaseUrl },
-      importedIndex.id,
+      importedId,
     );
     if (cleaned.cleaned && cleaned.cursor !== undefined) {
       yield* hub.publishLibrary(cleaned.cursor);
     }
-    const upgradedTrack = yield* store.getTrack(importedIndex.id);
+    const upgradedTrack = yield* store.getTrack(importedId);
     if (Option.isNone(upgradedTrack)) {
       return json({ error: "imported track is unavailable" }, 502);
     }

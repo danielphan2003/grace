@@ -23,6 +23,8 @@ const WATCHED_EXTENSIONS = new Set([
 
 const IGNORED_TEMP_SUFFIXES = [".tmp", ".part", ".crdownload", ".swp", ".swx", "~"];
 
+const MAX_DEBOUNCE_PATHS = 256;
+
 export const shouldTriggerLibraryScan = (filename: string | null | undefined): boolean => {
   if (filename === null || filename === undefined) return true;
   const trimmed = filename.trim();
@@ -55,12 +57,14 @@ export interface MusicDirWatcherDeps {
 export const startMusicDirWatcher = (options: {
   readonly dir: string;
   readonly debounceMs: number;
-  readonly onTrigger: () => void;
+  readonly onTrigger: (changedPaths: ReadonlyArray<string> | null) => void;
   readonly onError?: (error: unknown) => void;
   readonly deps?: MusicDirWatcherDeps;
 }): LibraryWatcherHandle | undefined => {
   let cancelTimer: (() => void) | undefined;
   let closed = false;
+  let fullScanPending = false;
+  const pendingPaths = new Set<string>();
 
   const watch: NonNullable<MusicDirWatcherDeps["watch"]> =
     options.deps?.watch ??
@@ -79,10 +83,35 @@ export const startMusicDirWatcher = (options: {
     cancelTimer = scheduleTimer(
       () => {
         cancelTimer = undefined;
-        if (!closed) options.onTrigger();
+        if (closed) return;
+        const changedPaths = fullScanPending ? null : [...pendingPaths];
+        fullScanPending = false;
+        pendingPaths.clear();
+        options.onTrigger(changedPaths);
       },
       Math.max(50, options.debounceMs),
     );
+  };
+
+  const recordPath = (name: string | undefined) => {
+    if (name === undefined) {
+      fullScanPending = true;
+      pendingPaths.clear();
+      return;
+    }
+    if (fullScanPending) return;
+    const trimmed = name.trim();
+    if (trimmed.length === 0) {
+      fullScanPending = true;
+      pendingPaths.clear();
+      return;
+    }
+    if (!pendingPaths.has(trimmed) && pendingPaths.size >= MAX_DEBOUNCE_PATHS) {
+      fullScanPending = true;
+      pendingPaths.clear();
+      return;
+    }
+    pendingPaths.add(trimmed);
   };
 
   let watcher: ReturnType<NonNullable<MusicDirWatcherDeps["watch"]>>;
@@ -90,6 +119,7 @@ export const startMusicDirWatcher = (options: {
     watcher = watch(options.dir, { recursive: true }, (_eventType, filename) => {
       const name = typeof filename === "string" ? filename : undefined;
       if (shouldTriggerLibraryScan(name)) {
+        recordPath(name);
         schedule();
       }
     });
@@ -100,6 +130,9 @@ export const startMusicDirWatcher = (options: {
 
   watcher.on("error", (error) => {
     options.onError?.(error);
+    fullScanPending = true;
+    pendingPaths.clear();
+    schedule();
   });
 
   return {

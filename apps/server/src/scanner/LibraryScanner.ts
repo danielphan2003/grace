@@ -39,10 +39,18 @@ export class LibraryScanError extends Schema.TaggedError<LibraryScanError>()("Li
   }
 }
 
+interface PathScanResult {
+  readonly summary: ScanSummary;
+  readonly trackIdsByPath: ReadonlyMap<string, TrackId>;
+}
+
 export class LibraryScanner extends Context.Service<
   LibraryScanner,
   {
     readonly scanNow: () => Effect.Effect<ScanSummary, LibraryScanError>;
+    readonly scanPaths: (
+      relativePaths: ReadonlyArray<string>,
+    ) => Effect.Effect<PathScanResult, LibraryScanError>;
     readonly enqueueScan: () => Effect.Effect<boolean>;
     readonly drain: Effect.Effect<void>;
   }
@@ -73,6 +81,12 @@ const FOLDER_COVER_CANDIDATES: ReadonlyArray<{ readonly name: string; readonly m
     { name: "folder.jpg", mimeType: "image/jpeg" },
     { name: "folder.png", mimeType: "image/png" },
   ];
+
+const SIDECAR_LYRICS_EXTENSIONS = new Set(LYRICS_SIDECARS.map((candidate) => candidate.ext));
+
+const FOLDER_COVER_NAMES = new Set(
+  FOLDER_COVER_CANDIDATES.map((candidate) => candidate.name.toLowerCase()),
+);
 
 const FFPROBE_BIN = process.env.GRACE_FFPROBE_BIN ?? "ffprobe";
 const FFMPEG_BIN = process.env.GRACE_FFMPEG_BIN ?? "ffmpeg";
@@ -628,24 +642,27 @@ const make = Effect.gen(function* () {
     readonly sizeBytes: number;
   }
 
+  interface CollectedAudioFile {
+    readonly absPath: string;
+    readonly relPath: string;
+    readonly codec: AudioCodec;
+    readonly mtimeMs: number;
+    readonly sizeBytes: number;
+  }
+
   const collectLibraryFiles = Effect.fn("LibraryScanner.collectAudioFiles")(function* (
     rootDir: string,
+    startDir: string = rootDir,
   ) {
     const filesByDir = new Map<string, Map<string, WalkedFileStat>>();
-    const found: Array<{
-      readonly absPath: string;
-      readonly relPath: string;
-      readonly codec: AudioCodec;
-      readonly mtimeMs: number;
-      readonly sizeBytes: number;
-    }> = [];
+    const found: Array<CollectedAudioFile> = [];
 
-    const exists = yield* fs.exists(rootDir);
+    const exists = yield* fs.exists(startDir);
     if (!exists) {
       return { files: found, filesByDir };
     }
 
-    const stack: Array<string> = [rootDir];
+    const stack: Array<string> = [startDir];
 
     while (stack.length > 0) {
       const current = stack.pop();
@@ -758,15 +775,62 @@ const make = Effect.gen(function* () {
 
   const scanSemaphore = yield* Semaphore.make(1);
 
-  const scanNowInner = Effect.fn("LibraryScanner.scanNow")(function* () {
-    const rootDir = path.resolve(config.musicDir);
-    const { files, filesByDir } = yield* collectLibraryFiles(rootDir);
-    const existingIndex = yield* store.listTrackIndex();
-    const existingByPath = new Map(existingIndex.map((entry) => [entry.filePath, entry]));
+  // Untraced helper: called inside LibraryScanner.scanNow and LibraryScanner.scanPaths spans.
+  const readDirectoryMap = Effect.fnUntraced(function* (dirPath: string) {
+    const dirMap = new Map<string, WalkedFileStat>();
+    const entries = yield* fs.readDirectory(dirPath);
+    const visibleEntries = entries.filter((entry) => !entry.startsWith("."));
+    const entryStats = yield* Effect.forEach(
+      visibleEntries,
+      (entry) => {
+        const abs = path.join(dirPath, entry);
+        return fs.stat(abs).pipe(Effect.map((info) => ({ entry, abs, info })));
+      },
+      { concurrency: SCAN_STAT_CONCURRENCY },
+    );
+    for (const { entry, abs, info } of entryStats) {
+      if (info.type !== "File") continue;
+      dirMap.set(entry, {
+        absPath: abs,
+        mtimeMs: toMillis(info.mtime),
+        sizeBytes: Number(info.size),
+      });
+    }
+    return dirMap;
+  });
+
+  const toCollectedAudioFile = (
+    rootDir: string,
+    absPath: string,
+    mtimeMs: number,
+    sizeBytes: number,
+  ): CollectedAudioFile | undefined => {
+    const codec = AUDIO_EXTENSIONS.get(path.extname(absPath).toLowerCase());
+    if (codec === undefined) return undefined;
+    return {
+      absPath,
+      relPath: path.relative(rootDir, absPath).replaceAll("\\", "/"),
+      codec,
+      mtimeMs,
+      sizeBytes,
+    };
+  };
+
+  // Untraced helper: called inside LibraryScanner.scanNow and LibraryScanner.scanPaths spans.
+  const indexCollectedFiles = Effect.fnUntraced(function* (input: {
+    readonly files: ReadonlyArray<CollectedAudioFile>;
+    readonly filesByDir: ReadonlyMap<string, ReadonlyMap<string, WalkedFileStat>>;
+    readonly existingByPath: ReadonlyMap<string, LibraryStore.TrackIndexEntry>;
+    readonly now: number;
+    readonly initialCursor: number;
+    readonly collectTrackIds: boolean;
+    readonly existingCoverHashes?: ReadonlyMap<string, string | undefined>;
+  }) {
+    const { files, filesByDir, existingByPath, now } = input;
     const folderCoverStatCache = new Map<string, Option.Option<FolderCoverStat>>();
     const folderCoverHashCache = new Map<string, string | null>();
     const knownCoverHashes = new Set<string>();
-    const seenPaths = new Set<string>();
+    const trackIdsByPath = new Map<string, TrackId>();
 
     const getFolderCoverStat = (dirPath: string) => {
       const cached = folderCoverStatCache.get(dirPath);
@@ -780,16 +844,20 @@ const make = Effect.gen(function* () {
     let skippedUnchanged = 0;
     let lyricsIndexed = 0;
     let coversExtracted = 0;
-    let latestCursor = (yield* store.stats()).syncCursor;
-    const now = yield* Clock.currentTimeMillis;
+    let coversChanged = false;
+    let newTracks = 0;
+    let latestCursor = input.initialCursor;
 
     const filesToIndex: Array<{
-      readonly file: (typeof files)[number];
+      readonly file: CollectedAudioFile;
       readonly sidecarStat: ReturnType<typeof lookupSidecarLyrics>;
     }> = [];
 
     for (const file of files) {
-      seenPaths.add(file.relPath);
+      if (input.collectTrackIds) {
+        const existingEntry = existingByPath.get(file.relPath);
+        trackIdsByPath.set(file.relPath, existingEntry?.id ?? deterministicTrackId(file.relPath));
+      }
       const sidecarStat = lookupSidecarLyrics(filesByDir, file.absPath);
       const { mtimeMs, sizeBytes } = file;
       const dirPath = path.dirname(file.absPath);
@@ -1037,6 +1105,17 @@ const make = Effect.gen(function* () {
           audioUpdatedAtMs,
         });
 
+        const oldCoverHash =
+          existing !== undefined && input.existingCoverHashes !== undefined
+            ? input.existingCoverHashes.get(existing.id)
+            : undefined;
+        if (track.coverHash !== oldCoverHash) {
+          coversChanged = true;
+        }
+        if (existing === undefined) {
+          newTracks += 1;
+        }
+
         batchItems.push({
           input: {
             track,
@@ -1058,6 +1137,38 @@ const make = Effect.gen(function* () {
         latestCursor = yield* store.upsertTrackBatch(batchItems);
       }
     }
+
+    return {
+      indexedTracks,
+      skippedUnchanged,
+      lyricsIndexed,
+      coversExtracted,
+      coversChanged,
+      newTracks,
+      cursor: latestCursor,
+      trackIdsByPath,
+    };
+  });
+
+  const scanNowInner = Effect.fn("LibraryScanner.scanNow")(function* () {
+    const rootDir = path.resolve(config.musicDir);
+    const { files, filesByDir } = yield* collectLibraryFiles(rootDir);
+    const existingIndex = yield* store.listTrackIndex();
+    const existingByPath = new Map(existingIndex.map((entry) => [entry.filePath, entry]));
+    const seenPaths = new Set(files.map((file) => file.relPath));
+    const initialCursor = (yield* store.stats()).syncCursor;
+    const now = yield* Clock.currentTimeMillis;
+
+    const indexed = yield* indexCollectedFiles({
+      files,
+      filesByDir,
+      existingByPath,
+      now,
+      initialCursor,
+      collectTrackIds: false,
+    });
+    let latestCursor = indexed.cursor;
+    const { indexedTracks, skippedUnchanged, lyricsIndexed, coversExtracted } = indexed;
 
     const removedIds: Array<TrackId> = [];
     for (const existing of existingIndex) {
@@ -1126,7 +1237,375 @@ const make = Effect.gen(function* () {
     });
   }, scanError("LibraryScanner.scanNow"));
 
+  const normalizeLibraryRelativePath = (rootDir: string, rawPath: string): string | undefined => {
+    const trimmed = rawPath.trim();
+    if (trimmed.length === 0) return undefined;
+    const slashed = trimmed.replaceAll("\\", "/");
+    if (slashed.startsWith("/") || path.isAbsolute(slashed) || /^[A-Za-z]:\//u.test(slashed)) {
+      return undefined;
+    }
+    const normalized = path.normalize(slashed).replaceAll("\\", "/");
+    if (
+      normalized.length === 0 ||
+      normalized === "." ||
+      normalized === ".." ||
+      normalized.startsWith("../") ||
+      normalized.split("/").some((segment) => segment.startsWith("."))
+    ) {
+      return undefined;
+    }
+    const absPath = path.resolve(rootDir, normalized);
+    const relative = path.relative(rootDir, absPath).replaceAll("\\", "/");
+    if (
+      relative.length === 0 ||
+      relative === ".." ||
+      relative.startsWith("../") ||
+      path.isAbsolute(relative)
+    ) {
+      return undefined;
+    }
+    return relative;
+  };
+
+  const scanPathsInner = Effect.fn("LibraryScanner.scanPaths")(function* (
+    relativePaths: ReadonlyArray<string>,
+  ) {
+    const rootDir = path.resolve(config.musicDir);
+    const normalizedPaths: Array<string> = [];
+    const seenNormalized = new Set<string>();
+    for (const rawPath of relativePaths) {
+      const normalized = normalizeLibraryRelativePath(rootDir, rawPath);
+      if (normalized === undefined || seenNormalized.has(normalized)) continue;
+      seenNormalized.add(normalized);
+      normalizedPaths.push(normalized);
+    }
+
+    const initialCursor = (yield* store.stats()).syncCursor;
+    if (normalizedPaths.length === 0) {
+      return {
+        summary: ScanSummary.make({
+          scannedFiles: 0,
+          indexedTracks: 0,
+          skippedUnchanged: 0,
+          removedTracks: 0,
+          lyricsIndexed: 0,
+          coversExtracted: 0,
+          syncCursor: SyncCursor.make(initialCursor),
+        }),
+        trackIdsByPath: new Map<string, TrackId>(),
+      };
+    }
+
+    const now = yield* Clock.currentTimeMillis;
+    const audioFiles = new Map<string, CollectedAudioFile>();
+    const filesByDir = new Map<string, Map<string, WalkedFileStat>>();
+    const existingByPath = new Map<string, LibraryStore.TrackIndexEntry>();
+    const removedIds = new Set<TrackId>();
+    const loadedPrefixes = new Set<string>();
+    const checkedExactPaths = new Set<string>();
+    let folderCoverTouched = false;
+
+    // Untraced helper: called inside LibraryScanner.scanPaths span.
+    const loadPrefix = Effect.fnUntraced(function* (prefix: string) {
+      if (prefix.length === 0 || loadedPrefixes.has(prefix)) return;
+      loadedPrefixes.add(prefix);
+      const rows = yield* store.listTrackIndexByFilePathPrefix(prefix);
+      for (const row of rows) {
+        existingByPath.set(row.filePath, row);
+      }
+    });
+
+    // Untraced helper: called inside LibraryScanner.scanPaths span.
+    const ensureExactExisting = Effect.fnUntraced(function* (relPath: string) {
+      if (checkedExactPaths.has(relPath) || existingByPath.has(relPath)) return;
+      for (const prefix of loadedPrefixes) {
+        if (prefix.length > 0 && relPath.startsWith(prefix)) return;
+      }
+      checkedExactPaths.add(relPath);
+      const row = yield* store.getTrackIndexByFilePath(relPath);
+      if (Option.isSome(row)) {
+        existingByPath.set(relPath, row.value);
+      }
+    });
+
+    const addAudioFile = (file: CollectedAudioFile) => {
+      if (!audioFiles.has(file.relPath)) {
+        audioFiles.set(file.relPath, file);
+      }
+    };
+
+    // Untraced helper: called inside LibraryScanner.scanPaths span.
+    const loadDirAudioFiles = Effect.fnUntraced(function* (
+      dirAbsPath: string,
+      options?: { readonly stem?: string },
+    ) {
+      const exists = yield* fs.exists(dirAbsPath);
+      if (!exists) return [] as Array<string>;
+      const dirMap = yield* readDirectoryMap(dirAbsPath).pipe(
+        Effect.catchTags({
+          PlatformError: (error) =>
+            error.reason._tag === "NotFound"
+              ? Effect.succeed(new Map<string, WalkedFileStat>())
+              : Effect.fail(error),
+        }),
+      );
+      filesByDir.set(dirAbsPath, dirMap);
+      const added: Array<string> = [];
+      for (const [entry, stat] of dirMap.entries()) {
+        const ext = path.extname(entry).toLowerCase();
+        if (!AUDIO_EXTENSIONS.has(ext)) continue;
+        if (options?.stem !== undefined) {
+          const entryStem = entry.slice(0, entry.length - ext.length);
+          if (entryStem !== options.stem) continue;
+        }
+        const file = toCollectedAudioFile(rootDir, stat.absPath, stat.mtimeMs, stat.sizeBytes);
+        if (file !== undefined) {
+          addAudioFile(file);
+          added.push(file.relPath);
+        }
+      }
+      return added;
+    });
+
+    // Untraced helper: called inside LibraryScanner.scanPaths span.
+    const loadExistingForDirectory = Effect.fnUntraced(function* (
+      dirRelPath: string,
+      audioRelPaths: ReadonlyArray<string>,
+    ) {
+      if (audioRelPaths.length === 0) return;
+      if (dirRelPath === "." || dirRelPath.length === 0) {
+        for (const relPath of audioRelPaths) {
+          yield* ensureExactExisting(relPath);
+        }
+        return;
+      }
+      yield* loadPrefix(`${dirRelPath}/`);
+    });
+
+    for (const relPath of normalizedPaths) {
+      const absPath = path.resolve(rootDir, relPath);
+      const infoOpt = yield* fs.stat(absPath).pipe(
+        Effect.asSome,
+        Effect.catchTags({
+          PlatformError: (error) =>
+            error.reason._tag === "NotFound" ? Effect.succeedNone : Effect.fail(error),
+        }),
+      );
+
+      if (Option.isNone(infoOpt)) {
+        const exact = yield* store.getTrackIndexByFilePath(relPath);
+        if (Option.isSome(exact)) {
+          removedIds.add(exact.value.id);
+        }
+        const prefixRows = yield* store.listTrackIndexByFilePathPrefix(`${relPath}/`);
+        for (const row of prefixRows) {
+          removedIds.add(row.id);
+        }
+
+        const baseName = path.basename(relPath);
+        const ext = path.extname(baseName).toLowerCase();
+        if (SIDECAR_LYRICS_EXTENSIONS.has(ext)) {
+          const dirAbs = path.dirname(absPath);
+          const dirRel = path.relative(rootDir, dirAbs).replaceAll("\\", "/") || ".";
+          const stem = baseName.slice(0, baseName.length - ext.length);
+          const added = yield* loadDirAudioFiles(dirAbs, { stem });
+          yield* loadExistingForDirectory(dirRel, added);
+        } else if (FOLDER_COVER_NAMES.has(baseName.toLowerCase())) {
+          folderCoverTouched = true;
+          const dirAbs = path.dirname(absPath);
+          const dirRel = path.relative(rootDir, dirAbs).replaceAll("\\", "/") || ".";
+          const added = yield* loadDirAudioFiles(dirAbs);
+          yield* loadExistingForDirectory(dirRel, added);
+        }
+        continue;
+      }
+
+      const info = infoOpt.value;
+      if (info.type === "Directory") {
+        const walked = yield* collectLibraryFiles(rootDir, absPath);
+        for (const [dirPath, dirMap] of walked.filesByDir.entries()) {
+          filesByDir.set(dirPath, dirMap);
+        }
+        const walkedPaths = new Set<string>();
+        for (const file of walked.files) {
+          addAudioFile(file);
+          walkedPaths.add(file.relPath);
+        }
+        const prefix = `${relPath}/`;
+        yield* loadPrefix(prefix);
+        for (const row of existingByPath.values()) {
+          if (
+            row.filePath.startsWith(prefix) &&
+            !row.filePath.startsWith("youtube://") &&
+            !walkedPaths.has(row.filePath)
+          ) {
+            removedIds.add(row.id);
+          }
+        }
+        continue;
+      }
+
+      if (info.type !== "File") continue;
+      const baseName = path.basename(relPath);
+      const ext = path.extname(baseName).toLowerCase();
+      const dirAbs = path.dirname(absPath);
+      const dirRel = path.relative(rootDir, dirAbs).replaceAll("\\", "/") || ".";
+
+      if (FOLDER_COVER_NAMES.has(baseName.toLowerCase())) {
+        folderCoverTouched = true;
+        const added = yield* loadDirAudioFiles(dirAbs);
+        yield* loadExistingForDirectory(dirRel, added);
+        continue;
+      }
+
+      if (SIDECAR_LYRICS_EXTENSIONS.has(ext)) {
+        const stem = baseName.slice(0, baseName.length - ext.length);
+        const added = yield* loadDirAudioFiles(dirAbs, { stem });
+        yield* loadExistingForDirectory(dirRel, added);
+        continue;
+      }
+
+      const codec = AUDIO_EXTENSIONS.get(ext);
+      if (codec !== undefined) {
+        const file = toCollectedAudioFile(
+          rootDir,
+          absPath,
+          toMillis(info.mtime),
+          Number(info.size),
+        );
+        if (file !== undefined) {
+          addAudioFile(file);
+          const dirMap = yield* readDirectoryMap(dirAbs).pipe(
+            Effect.catchTags({
+              PlatformError: (error) =>
+                error.reason._tag === "NotFound"
+                  ? Effect.succeed(new Map<string, WalkedFileStat>())
+                  : Effect.fail(error),
+            }),
+          );
+          filesByDir.set(dirAbs, dirMap);
+          yield* ensureExactExisting(file.relPath);
+        }
+      }
+    }
+
+    if (audioFiles.size === 0 && removedIds.size === 0) {
+      return {
+        summary: ScanSummary.make({
+          scannedFiles: 0,
+          indexedTracks: 0,
+          skippedUnchanged: 0,
+          removedTracks: 0,
+          lyricsIndexed: 0,
+          coversExtracted: 0,
+          syncCursor: SyncCursor.make(initialCursor),
+        }),
+        trackIdsByPath: new Map<string, TrackId>(),
+      };
+    }
+
+    for (const relPath of audioFiles.keys()) {
+      yield* ensureExactExisting(relPath);
+    }
+
+    const existingCoverHashes = new Map<string, string | undefined>();
+    if (existingByPath.size > 0) {
+      const ids = [...new Set([...existingByPath.values()].map((entry) => entry.id))];
+      const tracks = yield* store.getTracksByIds(ids);
+      for (const track of tracks) {
+        existingCoverHashes.set(track.id, track.coverHash);
+      }
+    }
+
+    const files = [...audioFiles.values()].sort((left, right) =>
+      left.relPath.localeCompare(right.relPath),
+    );
+    const indexed = yield* indexCollectedFiles({
+      files,
+      filesByDir,
+      existingByPath,
+      now,
+      initialCursor,
+      collectTrackIds: true,
+      existingCoverHashes,
+    });
+    let latestCursor = indexed.cursor;
+
+    const removedTracks = removedIds.size;
+    if (removedTracks > 0) {
+      latestCursor = yield* store.removeTrackBatch([...removedIds]);
+    }
+
+    const needsPropagation =
+      indexed.coversChanged || indexed.newTracks > 0 || removedTracks > 0 || folderCoverTouched;
+    const propagated = needsPropagation
+      ? yield* store.propagateAlbumCovers()
+      : { updatedTracks: 0, cursor: SyncCursor.make(latestCursor) };
+    if (propagated.updatedTracks > 0) {
+      latestCursor = propagated.cursor;
+    }
+
+    const coversTouched =
+      indexed.coversChanged ||
+      folderCoverTouched ||
+      removedTracks > 0 ||
+      propagated.updatedTracks > 0;
+    let compactedCovers = 0;
+    const prunedCovers = coversTouched ? yield* store.deleteOrphanedCovers() : 0;
+    if (coversTouched) {
+      const optimizableHashes = yield* store.listOptimizableCoverHashes(
+        CoverVariants.CANONICAL_COVER_OPTIMIZE_MIN_BYTES,
+        1000,
+      );
+      if (optimizableHashes.length > 0) {
+        yield* Effect.forEach(
+          optimizableHashes,
+          (hash) =>
+            Effect.gen(function* () {
+              const cover = yield* store.getCover(hash);
+              if (Option.isNone(cover)) return;
+              const optimized = yield* Effect.promise(() =>
+                CoverVariants.optimizeCanonicalCover(cover.value.data, cover.value.mimeType),
+              );
+              if (optimized.optimized) {
+                yield* store.replaceCover({
+                  hash,
+                  mimeType: optimized.mimeType,
+                  data: optimized.data,
+                  sizeBytes: optimized.data.byteLength,
+                });
+                compactedCovers += 1;
+              }
+            }),
+          { concurrency: 4, discard: true },
+        );
+      }
+    }
+    if (prunedCovers > 0 || compactedCovers > 0) {
+      yield* store.reclaimFreeSpace();
+    }
+
+    if (indexed.indexedTracks > 0 || removedTracks > 0) {
+      yield* audioMuse.triggerAnalysis();
+    }
+
+    return {
+      summary: ScanSummary.make({
+        scannedFiles: files.length,
+        indexedTracks: indexed.indexedTracks + propagated.updatedTracks,
+        skippedUnchanged: indexed.skippedUnchanged,
+        removedTracks,
+        lyricsIndexed: indexed.lyricsIndexed,
+        coversExtracted: indexed.coversExtracted,
+        syncCursor: SyncCursor.make(latestCursor),
+      }),
+      trackIdsByPath: indexed.trackIdsByPath,
+    };
+  }, scanError("LibraryScanner.scanPaths"));
+
   const scanNow = () => scanSemaphore.withPermits(1)(scanNowInner());
+  const scanPaths = (relativePaths: ReadonlyArray<string>) =>
+    scanSemaphore.withPermits(1)(scanPathsInner(relativePaths));
 
   const worker = yield* DrainableWorker.makeDrainableWorker((_trigger: "scan") =>
     scanNow().pipe(Effect.asVoid),
@@ -1138,6 +1617,7 @@ const make = Effect.gen(function* () {
 
   return LibraryScanner.of({
     scanNow,
+    scanPaths,
     enqueueScan,
     drain: worker.drain,
   });

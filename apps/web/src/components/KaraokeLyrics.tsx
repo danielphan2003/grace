@@ -303,6 +303,9 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
               </p>
             );
           })}
+          {lyrics.timingSource === "aligned" && (
+            <div className="lyrics-attribution">Word timing aligned by Grace</div>
+          )}
         </div>
       )}
       {searchOpen && track && (

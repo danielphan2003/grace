@@ -27,6 +27,9 @@ export type AudioCodec = typeof AudioCodec.Type;
 export const LyricsFormat = Schema.Literals(["ttml", "elrc", "lrc", "plain"]);
 export type LyricsFormat = typeof LyricsFormat.Type;
 
+export const LyricsTimingSource = Schema.Literals(["provider", "aligned"]);
+export type LyricsTimingSource = typeof LyricsTimingSource.Type;
+
 export const Track = Schema.Struct({
   id: TrackId,
   title: Schema.NonEmptyString,
@@ -89,6 +92,7 @@ export const LyricsDocument = Schema.Struct({
   trackId: TrackId,
   format: LyricsFormat,
   language: Schema.optionalKey(Schema.NonEmptyString),
+  timingSource: Schema.optionalKey(LyricsTimingSource),
   lines: Schema.Array(LyricLine),
 });
 export interface LyricsDocument extends Schema.Schema.Type<typeof LyricsDocument> {}

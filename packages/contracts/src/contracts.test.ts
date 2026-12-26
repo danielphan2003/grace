@@ -224,6 +224,7 @@ describe("@grace/contracts", () => {
         trackId: "trk_01",
         format: "ttml",
         language: "ja",
+        timingSource: "aligned",
         lines: [
           {
             startMs: 500,
@@ -242,6 +243,25 @@ describe("@grace/contracts", () => {
 
       expect(lyrics.lines).toHaveLength(1);
       expect(lyrics.lines[0]?.words).toHaveLength(2);
+      expect(lyrics.timingSource).toBe("aligned");
+
+      const providerLyrics = yield* decodeLyricsDocument({
+        trackId: "trk_02",
+        format: "lrc",
+        timingSource: "provider",
+        lines: [{ startMs: 0, endMs: 1_000, text: "line", voice: "lead", words: [] }],
+      });
+      expect(providerLyrics.timingSource).toBe("provider");
+
+      const invalidTimingSource = yield* Effect.exit(
+        decodeLyricsDocument({
+          trackId: "trk_03",
+          format: "elrc",
+          timingSource: "unknown",
+          lines: [],
+        }),
+      );
+      expect(invalidTimingSource._tag).toBe("Failure");
 
       const favMsg = yield* decodeWsServerMessage({
         _tag: "FavoritesUpdated",

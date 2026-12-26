@@ -679,6 +679,11 @@ type LyricRowTypes = {
     readonly offsetMs: number;
     readonly themeKey: string;
   };
+  readonly footer: {
+    readonly label: string;
+    readonly centerText: boolean;
+    readonly themeKey: string;
+  };
 };
 
 export function PlayerLyricsView(props: {
@@ -766,6 +771,17 @@ export function PlayerLyricsView(props: {
         },
       });
     }
+    if (lyrics.timingSource === "aligned") {
+      out.push({
+        key: "footer-timing-source",
+        type: "footer",
+        data: {
+          label: "Word timing aligned by Grace",
+          centerText: prefs.centerText,
+          themeKey,
+        },
+      });
+    }
     return out;
   }, [
     lyrics,
@@ -802,6 +818,10 @@ export function PlayerLyricsView(props: {
             a.data.centerText === b.data.centerText &&
             a.data.fontSizePx === b.data.fontSizePx &&
             a.data.offsetMs === b.data.offsetMs &&
+            a.data.themeKey === b.data.themeKey,
+          footer: (a, b) =>
+            a.data.label === b.data.label &&
+            a.data.centerText === b.data.centerText &&
             a.data.themeKey === b.data.themeKey,
         },
       }),
@@ -911,6 +931,25 @@ export function PlayerLyricsView(props: {
           </View>
         );
       },
+      footer: ({ item }) => (
+        <View
+          layout={{
+            paddingHorizontal: 24,
+            paddingTop: 16,
+            paddingBottom: 8,
+            alignItems: item.data.centerText ? "center" : "flex-start",
+          }}
+        >
+          <Text
+            fontSize={12}
+            lineHeight={16}
+            textAlign={item.data.centerText ? "center" : "start"}
+            color={colorWithAlpha(theme.muted, 0.72)}
+          >
+            {item.data.label}
+          </Text>
+        </View>
+      ),
     }),
     [store, theme, inactiveOpacity],
   );

@@ -5,6 +5,7 @@ import {
   type LyricLine,
   type LyricsDocument,
   type LyricsFormat,
+  type LyricsTimingSource,
   type LyricVoice,
   type LyricWord,
   type LyricWordPart,
@@ -42,6 +43,7 @@ type EncodedDoc = readonly [
   format: LyricsFormat,
   language: string | null,
   lines: ReadonlyArray<EncodedLine>,
+  timingSource?: LyricsTimingSource | null,
 ];
 
 export const encodeCompactLyricsBlob = (doc: LyricsDocument): Uint8Array => {
@@ -89,7 +91,10 @@ export const encodeCompactLyricsBlob = (doc: LyricsDocument): Uint8Array => {
       lines.push([line.startMs, dur, line.text, voiceCode, words]);
     }
   }
-  const payload: EncodedDoc = [CODEC_VERSION, doc.format, doc.language ?? null, lines];
+  const payload: EncodedDoc =
+    doc.timingSource !== undefined
+      ? [CODEC_VERSION, doc.format, doc.language ?? null, lines, doc.timingSource]
+      : [CODEC_VERSION, doc.format, doc.language ?? null, lines];
   const raw = Buffer.from(JSON.stringify(payload), "utf8");
   const compressed = NodeZlib.deflateRawSync(raw, { level: 6 });
   return new Uint8Array(compressed.buffer, compressed.byteOffset, compressed.byteLength);
@@ -170,10 +175,15 @@ export const decodeCompactLyricsBlob = (trackId: TrackId, blob: Uint8Array): Lyr
     });
   }
 
+  const rawTimingSource = parsed[4];
+  const timingSource: LyricsTimingSource | undefined =
+    rawTimingSource === "provider" || rawTimingSource === "aligned" ? rawTimingSource : undefined;
+
   return {
     trackId: TrackId.make(trackId),
     format,
     ...(typeof language === "string" && language.length > 0 ? { language } : {}),
+    ...(timingSource !== undefined ? { timingSource } : {}),
     lines,
   };
 };

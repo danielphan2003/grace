@@ -303,6 +303,9 @@ const normalizeLyricsDocumentRaw = (raw: unknown): unknown => {
   const format = raw.format === "synced" ? "lrc" : raw.format;
   const normalized: Record<string, unknown> = { ...raw, format, lines: normalizedLines };
   if (!isNonEmptyString(raw.language)) delete normalized.language;
+  if (raw.timingSource === null || raw.timingSource === undefined) {
+    delete normalized.timingSource;
+  }
   return normalized;
 };
 

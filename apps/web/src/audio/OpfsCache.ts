@@ -280,6 +280,7 @@ export class OpfsAudioCache {
   private readonly memoryFallback = new Map<string, ArrayBuffer>();
   private readonly inflight = new Map<string, Promise<ArrayBuffer>>();
   private readonly knownTrackRevisions = new Map<TrackId, AudioRevision>();
+  private pinnedTrackIds: Set<TrackId> | null = null;
   private readonly maxCacheBytes: number;
   private dirPromise: Promise<FileSystemDirectoryHandle | null> | null = null;
   private storageMode: "opfs" | "memory" = "memory";
@@ -702,17 +703,20 @@ export class OpfsAudioCache {
   }
 
   async listPins() {
+    let pinnedIds: Set<TrackId>;
     try {
       const entries = await (await caches.open(pinStore)).keys();
-      return new Set(
+      pinnedIds = new Set(
         entries
           .map((entry) => new URL(entry.url).pathname)
           .filter((pathname) => pathname.startsWith(pinPrefix))
           .map((pathname) => decodeURIComponent(pathname.slice(pinPrefix.length)) as TrackId),
       );
     } catch {
-      return new Set<TrackId>();
+      pinnedIds = new Set<TrackId>();
     }
+    this.pinnedTrackIds = pinnedIds;
+    return pinnedIds;
   }
 
   async readPinMeta(trackId: TrackId): Promise<PinMetaEntry | null> {
@@ -863,15 +867,22 @@ export class OpfsAudioCache {
   }
 
   async evictStaleForTracks(tracks: ReadonlyArray<Track>): Promise<ReadonlySet<TrackId>> {
-    const byId = new Map<TrackId, Track>();
+    const pinnedIds = this.pinnedTrackIds ?? (await this.listPins());
+    if (this.records.size === 0 && pinnedIds.size === 0) {
+      return new Set<TrackId>();
+    }
+    const byId = this.records.size > 0 ? new Map<TrackId, Track>() : null;
     for (const track of tracks) {
+      const inRecords = this.cachedTrackIds.has(track.id);
+      const isPinned = pinnedIds.has(track.id);
+      if (!inRecords && !isPinned) continue;
       this.knownTrackRevisions.set(track.id, audioRevisionOf(track));
-      byId.set(track.id, track);
+      if (inRecords) byId!.set(track.id, track);
     }
     const staleKeys: Array<string> = [];
     const evictedTrackIds = new Set<TrackId>();
     for (const record of this.records.values()) {
-      const track = byId.get(record.trackId);
+      const track = byId?.get(record.trackId);
       if (track === undefined) continue;
       const audioRev = audioRevisionOf(track);
       const staleByRevision = isRevisionStale(storedRevisionOfEntry(record), audioRev);
@@ -896,6 +907,7 @@ export class OpfsAudioCache {
     const key = pinKey(track.id);
     if (!pinned) {
       await storage.delete(key);
+      this.pinnedTrackIds?.delete(track.id);
       try {
         const metaStorage = await caches.open(pinMetaStore);
         const metaHit = await metaStorage.match(pinMetaKey(track.id));
@@ -948,6 +960,7 @@ export class OpfsAudioCache {
     if (!blob.size || (track.sizeBytes > 0 && blob.size !== track.sizeBytes))
       throw new Error("Incomplete stream");
     await storage.put(key, new Response(blob));
+    this.pinnedTrackIds?.add(track.id);
     try {
       const metaStorage = await caches.open(pinMetaStore);
       await this.syncPinnedMetaAssets(metaStorage, track, {

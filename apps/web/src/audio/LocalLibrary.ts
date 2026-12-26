@@ -15,6 +15,7 @@ import type {
   UserId,
 } from "@grace/contracts";
 import { isInt, isNonEmptyString, isRecord } from "@grace/client-runtime";
+import { LruCache } from "../lib/lruCache.ts";
 
 const IDB_NAME = "grace-local-library-v1";
 const IDB_VERSION = 1;
@@ -28,6 +29,7 @@ const OPFS_AUDIO_DIR = "grace-local-audio-v1";
 
 const COVER_CACHE_MAX_ENTRIES = 256;
 const COVER_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const LYRICS_CACHE_MAX_ENTRIES = 128;
 const DIRECTORY_WALK_CONCURRENCY = 16;
 const GET_FILE_CONCURRENCY = 16;
 
@@ -1687,7 +1689,7 @@ export class LocalLibrary {
   private readonly memoryTracks = new Map<TrackId, LocalTrackRecord>();
   private readonly memoryCovers = new Map<string, StoredCoverRecord>();
   private readonly memoryAudio = new Map<string, StoredAudioBlobRecord>();
-  private readonly memoryLyrics = new Map<string, LyricsDocument>();
+  private readonly memoryLyrics = new LruCache<TrackId, LyricsDocument>(LYRICS_CACHE_MAX_ENTRIES);
   private readonly memoryMeta = new Map<string, unknown>();
   private readonly pendingMetaWrites = new Map<
     string,

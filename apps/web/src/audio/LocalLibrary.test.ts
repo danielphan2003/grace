@@ -717,6 +717,33 @@ describe("LocalLibrary storage and import", () => {
     expect(await reloaded.readCoverBlob(track.coverHash!)).toBeNull();
   });
 
+  it("bounds the local lyrics cache to 128 entries and reloads evicted lyrics from IndexedDB", async () => {
+    vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
+    const lib = new LocalLibrary();
+    const files: Array<File> = [];
+    for (let i = 0; i < 129; i += 1) {
+      const bytes = buildFlacFile({ comments: [`TITLE=Lyrics Track ${i}`] });
+      files.push(createFakeFile(`lyrics-${i}.flac`, bytes, "audio/flac"));
+      files.push(createFakeFile(`lyrics-${i}.lrc`, `[00:01.00]Line ${i}\n`));
+    }
+    const result = await lib.importFiles(files, FIXED_NOW_MS);
+    expect(result.importedTracks).toHaveLength(129);
+    const internals = lib as unknown as {
+      memoryLyrics: { readonly size: number; has(id: TrackId): boolean };
+    };
+    expect(internals.memoryLyrics.size).toBe(128);
+    const first = result.importedTracks[0]!;
+    const second = result.importedTracks[1]!;
+    expect(internals.memoryLyrics.has(first.id)).toBe(false);
+    expect(internals.memoryLyrics.has(second.id)).toBe(true);
+
+    const reloaded = await lib.readLyrics(first.id);
+    expect(reloaded?.lines[0]?.text).toBe("Line 0");
+    expect(internals.memoryLyrics.size).toBe(128);
+    expect(internals.memoryLyrics.has(first.id)).toBe(true);
+    expect(internals.memoryLyrics.has(second.id)).toBe(false);
+  });
+
   it("stores audio in OPFS when navigator.storage.getDirectory is available", async () => {
     vi.stubGlobal("indexedDB", new MemoryIndexedDbFactory());
     const rootDir = new MemoryOpfsDir("root");

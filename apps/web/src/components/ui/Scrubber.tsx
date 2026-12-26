@@ -1,5 +1,6 @@
 import { generateWaveformBars, type SeekbarStylePref } from "@grace/client-runtime";
-import { useEffect, useRef, type CSSProperties, type PointerEvent } from "react";
+import { memo, useEffect, useRef, type CSSProperties, type PointerEvent } from "react";
+import { LruCache } from "../../lib/lruCache.ts";
 
 const cx = (...parts: ReadonlyArray<string | false | null | undefined>): string =>
   parts.filter(Boolean).join(" ");
@@ -25,7 +26,7 @@ export interface ScrubberProps {
 const clamp = (value: number, min: number, max: number): number =>
   Math.min(max, Math.max(min, value));
 
-function buildWaveBars(waveformSeed: string) {
+function buildWaveBarsUncached(waveformSeed: string) {
   const count = 64;
   const bars = generateWaveformBars(waveformSeed, count);
   const width = 320;
@@ -50,9 +51,19 @@ function buildWaveBars(waveformSeed: string) {
   });
 }
 
-type WaveBar = ReturnType<typeof buildWaveBars>[number];
+type WaveBar = ReturnType<typeof buildWaveBarsUncached>[number];
 
-function WaveBarsSvg({
+const waveBarsCache = new LruCache<string, ReadonlyArray<WaveBar>>(64);
+
+export function buildWaveBars(waveformSeed: string): ReadonlyArray<WaveBar> {
+  const cached = waveBarsCache.get(waveformSeed);
+  if (cached !== undefined) return cached;
+  const bars = buildWaveBarsUncached(waveformSeed);
+  waveBarsCache.set(waveformSeed, bars);
+  return bars;
+}
+
+const WaveBarsSvg = memo(function WaveBarsSvg({
   className,
   waveBars,
 }: {
@@ -73,7 +84,7 @@ function WaveBarsSvg({
       </g>
     </svg>
   );
-}
+});
 
 function buildWavyPath(width = 320, midY = 17, amplitude = 4.2, wavelength = 24): string {
   const parts: Array<string> = [];

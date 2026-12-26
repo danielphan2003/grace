@@ -16,6 +16,7 @@ import {
   STORAGE_KEY_LINKED_ENVIRONMENTS,
   utf8Decode,
   utf8Encode,
+  type EnvironmentId,
   type RelayHttpRequestEnvelope,
 } from "@grace/client-runtime";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -10446,5 +10447,358 @@ describe("GracePlayerStore on-demand upgrade polling", () => {
       internals.stopUpgradePoll(track.id);
       unsub();
     }
+  });
+});
+
+describe("GracePlayerStore catalog indexing and cold-start batching", () => {
+  it("decouples pin toggles from catalog/searchIndex rebuilds while updating unavailableTrackIds", () => {
+    const store = new GracePlayerStore();
+    const envId = "remote-pin" as EnvironmentId;
+    const t1: Track = { ...track, id: tid("pin-1"), title: "Alpha" };
+    const t2: Track = { ...track, id: tid("pin-2"), title: "Beta" };
+    const internals = store as unknown as {
+      sessions: Map<EnvironmentId, Record<string, unknown>>;
+      state: Record<string, unknown>;
+      recomputeMergedState: () => void;
+    };
+    const session: Record<string, unknown> = {
+      id: envId,
+      name: "Remote",
+      isCookieSession: true,
+      isPrimary: true,
+      serverUrl: "",
+      status: "offline",
+      wsStatus: "offline",
+      remoteCapabilities: {
+        library: true,
+        favorites: true,
+        history: true,
+        memories: true,
+        queue: true,
+        playlists: true,
+        scan: true,
+        lyrics: true,
+        radio: true,
+        acquisition: true,
+        openSubsonic: true,
+      },
+      capabilities: {
+        environmentId: envId,
+        name: "Remote",
+        kind: "remote",
+        version: "1",
+        features: {
+          streaming: true,
+          transcode: true,
+          liveSync: true,
+          acquisition: true,
+          sonicRadio: true,
+          scan: true,
+          openSubsonic: true,
+        },
+      },
+      tracks: [t1, t2],
+      stats: null,
+      playlists: [],
+      favoriteIds: new Set<TrackId>(),
+      favoriteAddedAtMs: new Map<TrackId, number>(),
+      pendingFavorites: new Map(),
+      memories: [],
+      historyEntries: [],
+      userSyncCursor: 2,
+      catalog: null,
+      sync: null,
+      api: null,
+    };
+    internals.sessions.clear();
+    internals.sessions.set(envId, session);
+    internals.recomputeMergedState();
+
+    const snap0 = store.getSnapshot();
+    expect(snap0.unavailableTrackIds.has(t1.id)).toBe(true);
+    expect(snap0.unavailableTrackIds.has(t2.id)).toBe(true);
+
+    // Pin t1 while offline: tracks and searchIndex references stay identical.
+    internals.state = { ...internals.state, pinned: new Set<TrackId>([t1.id]) };
+    internals.recomputeMergedState();
+    const snap1 = store.getSnapshot();
+    expect(snap1.tracks).toBe(snap0.tracks);
+    expect(snap1.searchIndex).toBe(snap0.searchIndex);
+    expect(snap1.unavailableTrackIds.has(t1.id)).toBe(false);
+    expect(snap1.unavailableTrackIds.has(t2.id)).toBe(true);
+
+    // Unpin t1 while offline: unavailableTrackIds updates back with zero index rebuild.
+    internals.state = { ...internals.state, pinned: new Set<TrackId>() };
+    internals.recomputeMergedState();
+    const snap2 = store.getSnapshot();
+    expect(snap2.tracks).toBe(snap0.tracks);
+    expect(snap2.searchIndex).toBe(snap0.searchIndex);
+    expect(snap2.unavailableTrackIds.has(t1.id)).toBe(true);
+    expect(snap2.unavailableTrackIds.has(t2.id)).toBe(true);
+  });
+
+  it("reuses unchanged searchIndex entries on single-track edits and skips redundant favorite timestamp writes", () => {
+    const localMap = new Map<string, string>();
+    const setItem = vi.fn((k: string, v: string) => {
+      localMap.set(k, v);
+    });
+    const removeItem = vi.fn((k: string) => {
+      localMap.delete(k);
+    });
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem,
+      removeItem,
+    });
+
+    const store = new GracePlayerStore();
+    const envId = "remote-edit" as EnvironmentId;
+    const t1: Track = {
+      ...track,
+      id: tid("edit-1"),
+      title: "Jóga",
+      artist: "Björk",
+      album: "Homogenic",
+    };
+    const t2: Track = {
+      ...track,
+      id: tid("edit-2"),
+      title: "Hyperballad",
+      artist: "Björk",
+      album: "Post",
+    };
+    const t3: Track = {
+      ...track,
+      id: tid("edit-3"),
+      title: "Army of Me",
+      artist: "Björk",
+      album: "Post",
+    };
+    const internals = store as unknown as {
+      sessions: Map<EnvironmentId, Record<string, unknown>>;
+      recomputeMergedState: () => void;
+    };
+    const favMap = new Map<TrackId, number>([[t1.id, 1_700_000_001_000]]);
+    const session: Record<string, unknown> = {
+      id: envId,
+      name: "Remote",
+      isCookieSession: true,
+      isPrimary: true,
+      serverUrl: "",
+      status: "connected",
+      wsStatus: "live",
+      remoteCapabilities: {
+        library: true,
+        favorites: true,
+        history: true,
+        memories: true,
+        queue: true,
+        playlists: true,
+        scan: true,
+        lyrics: true,
+        radio: true,
+        acquisition: true,
+        openSubsonic: true,
+      },
+      capabilities: {
+        environmentId: envId,
+        name: "Remote",
+        kind: "remote",
+        version: "1",
+        features: {
+          streaming: true,
+          transcode: true,
+          liveSync: true,
+          acquisition: true,
+          sonicRadio: true,
+          scan: true,
+          openSubsonic: true,
+        },
+      },
+      tracks: [t1, t2, t3],
+      stats: null,
+      playlists: [],
+      favoriteIds: new Set<TrackId>([t1.id]),
+      favoriteAddedAtMs: favMap,
+      pendingFavorites: new Map(),
+      memories: [],
+      historyEntries: [],
+      userSyncCursor: 3,
+      catalog: null,
+      sync: null,
+      api: null,
+    };
+    internals.sessions.clear();
+    internals.sessions.set(envId, session);
+    internals.recomputeMergedState();
+
+    const snap0 = store.getSnapshot();
+    const writesAfterInit = setItem.mock.calls.filter(([k]) =>
+      String(k).includes("favorite"),
+    ).length;
+    expect(writesAfterInit).toBe(1);
+
+    // Non-metadata edit keeps the exact same searchIndex reference and skips favorite storage write.
+    const t2LyricsOnly: Track = { ...t2, hasLyrics: !t2.hasLyrics };
+    session.tracks = [t1, t2LyricsOnly, t3];
+    internals.recomputeMergedState();
+    const snap1 = store.getSnapshot();
+    expect(snap1.searchIndex).toBe(snap0.searchIndex);
+    expect(snap1.favoriteAddedAtMs).toBe(snap0.favoriteAddedAtMs);
+    expect(setItem.mock.calls.filter(([k]) => String(k).includes("favorite")).length).toBe(1);
+
+    // In-place title edit updates only t2 and keeps t1/t3 folded entries exact.
+    const t2Renamed: Track = { ...t2LyricsOnly, title: "Bachelorette (Édition)" };
+    session.tracks = [t1, t2Renamed, t3];
+    internals.recomputeMergedState();
+    const snap2 = store.getSnapshot();
+    expect(snap2.searchIndex.get(t1.id)).toBe(snap0.searchIndex.get(t1.id));
+    expect(snap2.searchIndex.get(t3.id)).toBe(snap0.searchIndex.get(t3.id));
+    expect(snap2.searchIndex.get(t2.id)).toContain("bachelorette");
+    expect(snap2.searchIndex.get(t2.id)).toContain("edition");
+    expect(setItem.mock.calls.filter(([k]) => String(k).includes("favorite")).length).toBe(1);
+
+    // Reordered edit (positions shifted) also preserves exact parity.
+    const t1Moved: Track = { ...t1, title: "Zoë" };
+    session.tracks = [t2Renamed, t3, t1Moved];
+    internals.recomputeMergedState();
+    const snap3 = store.getSnapshot();
+    expect(snap3.searchIndex.get(t1.id)).toContain("zoe");
+    expect(snap3.searchIndex.get(t2.id)).toBe(snap2.searchIndex.get(t2.id));
+    expect(snap3.searchIndex.get(t3.id)).toBe(snap2.searchIndex.get(t3.id));
+
+    // Changing favorite timestamps triggers a write.
+    session.favoriteAddedAtMs = new Map<TrackId, number>([
+      [t1.id, 1_700_000_001_000],
+      [t2.id, 1_700_000_002_000],
+    ]);
+    internals.recomputeMergedState();
+    expect(setItem.mock.calls.filter(([k]) => String(k).includes("favorite")).length).toBe(2);
+  });
+
+  it("batches cold-start pages 2..N into one publish and flushes applied pages on mid-sync error", async () => {
+    vi.stubGlobal("document", { hidden: false });
+    vi.stubGlobal("navigator", { onLine: true });
+    vi.stubGlobal("location", { href: "https://grace.test/", protocol: "https:" });
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    const localMap = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        localMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        localMap.delete(k);
+      },
+    });
+    vi.stubGlobal("indexedDB", undefined);
+    vi.stubGlobal("caches", {
+      open: async () => ({
+        match: async () => undefined,
+        put: async () => undefined,
+        delete: async () => true,
+        keys: async () => [],
+      }),
+    });
+
+    const emptyQueue: PlaybackQueueState = {
+      userId: "u1" as UserId,
+      trackIds: [],
+      currentIndex: -1,
+      positionMs: 0,
+      isPlaying: false,
+      revision: 0,
+      membershipRevision: 0,
+      updatedAtMs: 0,
+    };
+    const pages = [
+      {
+        fromCursor: 0,
+        cursor: 10,
+        serverMaxCursor: 40,
+        hasMore: true,
+        upsertedTracks: [{ ...track, id: tid("cs-1"), title: "One" }],
+        removedTrackIds: [],
+      },
+      {
+        fromCursor: 10,
+        cursor: 20,
+        serverMaxCursor: 40,
+        hasMore: true,
+        upsertedTracks: [{ ...track, id: tid("cs-2"), title: "Two" }],
+        removedTrackIds: [],
+      },
+      {
+        fromCursor: 20,
+        cursor: 30,
+        serverMaxCursor: 40,
+        hasMore: true,
+        upsertedTracks: [{ ...track, id: tid("cs-3"), title: "Three" }],
+        removedTrackIds: [],
+      },
+    ];
+
+    const published: Array<ReadonlyArray<Track>> = [];
+    const catalog = new Catalog((tracks) => {
+      published.push(tracks);
+    });
+    const cursors: Array<number> = [];
+    const optionsSeen: Array<
+      { readonly deferPersist?: boolean; readonly deferPublish?: boolean } | undefined
+    > = [];
+
+    const sync = new LiveSync(
+      {
+        status: vi.fn(),
+        library: vi.fn(async () => undefined),
+        getFetch: () => async (url: string | URL | Request) => {
+          const u = new URL(String(url), "https://grace.test");
+          if (u.pathname === "/api/sync") {
+            const c = Number(u.searchParams.get("cursor"));
+            const page = pages.find((p) => p.fromCursor === c);
+            if (!page) {
+              return new Response("boom", { status: 500 });
+            }
+            return Response.json(page);
+          }
+          if (u.pathname === "/api/favorites")
+            return Response.json({ trackIds: [], favoritedAtMs: {} });
+          if (u.pathname === "/api/history") return Response.json({ entries: [] });
+          if (u.pathname === "/api/queue") return Response.json(emptyQueue);
+          return Response.json({});
+        },
+        libraryDelta: async (upserted, removedIds, cursor, options) => {
+          optionsSeen.push(options);
+          await catalog.applyDelta(upserted, removedIds, cursor, options);
+        },
+        flushLibrary: () => catalog.flushPersist(),
+        onCursor: (cursor) => {
+          cursors.push(cursor);
+        },
+        favorites: vi.fn(),
+        historyEntry: vi.fn(),
+        queue: vi.fn(),
+      },
+      0,
+    );
+
+    const internals = sync as unknown as {
+      bootstrapColdStart: (signal: AbortSignal, startCursor?: number) => Promise<number | null>;
+    };
+    await expect(internals.bootstrapColdStart(new AbortController().signal, 0)).rejects.toThrow(
+      "Sync unavailable",
+    );
+
+    // Page 1 published immediately, pages 2 & 3 deferred then flushed once on error.
+    expect(optionsSeen[0]).toEqual({ deferPersist: true });
+    expect(optionsSeen[1]).toEqual({ deferPersist: true, deferPublish: true });
+    expect(optionsSeen[2]).toEqual({ deferPersist: true, deferPublish: true });
+    expect(optionsSeen[3]).toEqual({ deferPersist: true });
+    expect(published).toHaveLength(2);
+    expect(published[0]!.map((t) => t.id)).toEqual([tid("cs-1")]);
+    expect(published[1]!.map((t) => t.id)).toEqual([tid("cs-1"), tid("cs-3"), tid("cs-2")]);
+    expect(catalog.getCursor()).toBe(30);
+    expect(cursors).toEqual([10, 30]);
+    sync.dispose();
   });
 });

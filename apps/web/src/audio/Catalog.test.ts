@@ -562,4 +562,80 @@ describe("Catalog delta log persistence", () => {
     expect(restoredDelta.tracks()).toEqual(restoredFull.tracks());
     expect(JSON.stringify(restoredDelta.tracks())).toBe(JSON.stringify(restoredFull.tracks()));
   });
+
+  it("defers publish, sort, and cursor advancement until flushed", async () => {
+    const env = setupEnv();
+    const published: Array<ReadonlyArray<Track>> = [];
+    const catalog = new Catalog((tracks) => {
+      published.push(tracks);
+    });
+
+    const t1 = makeTrack("t1", { artist: "Beta", title: "One", updatedAtMs: 1 });
+    const t2 = makeTrack("t2", { artist: "Alpha", title: "Two", updatedAtMs: 2 });
+    const t3 = makeTrack("t3", { artist: "Gamma", title: "Three", updatedAtMs: 3 });
+    const t2v2 = makeTrack("t2", { artist: "Alpha", title: "Two Edited", updatedAtMs: 4 });
+    const t4 = makeTrack("t4", { artist: "Alpha", title: "Zero", updatedAtMs: 5 });
+
+    // Page 1 publishes immediately for instant first paint.
+    await catalog.applyDelta([t1], [], 1, { deferPersist: true });
+    expect(published).toHaveLength(1);
+    expect(catalog.getCursor()).toBe(1);
+
+    // Pages 2..4 are deferred: no publishes, no cursor bump, no cache writes.
+    await catalog.applyDelta([t2, t3], [], 2, { deferPersist: true, deferPublish: true });
+    await catalog.applyDelta([t2v2], [t3.id], 3, { deferPersist: true, deferPublish: true });
+    await catalog.applyDelta([t4], [], 4, { deferPersist: true, deferPublish: true });
+    expect(published).toHaveLength(1);
+    expect(catalog.getCursor()).toBe(1);
+    expect(env.puts).toHaveLength(0);
+
+    // Flushing publishes all deferred changes once in sorted order and advances cursor.
+    await catalog.applyDelta([], [], 4, { deferPersist: true });
+    expect(published).toHaveLength(2);
+    expect(catalog.getCursor()).toBe(4);
+    expect(published[1]!.map((t) => t.id)).toEqual([t2v2.id, t4.id, t1.id]);
+    expect(published[1]!.find((t) => t.id === t2v2.id)?.title).toBe("Two Edited");
+
+    // Compare against sequential applyDelta for exact parity.
+    const seqPublished: Array<ReadonlyArray<Track>> = [];
+    const seq = new Catalog((tracks) => {
+      seqPublished.push(tracks);
+    });
+    await seq.applyDelta([t1], [], 1, { deferPersist: true });
+    await seq.applyDelta([t2, t3], [], 2, { deferPersist: true });
+    await seq.applyDelta([t2v2], [t3.id], 3, { deferPersist: true });
+    await seq.applyDelta([t4], [], 4, { deferPersist: true });
+    expect(published[1]!.map((t) => t.id)).toEqual(seqPublished.at(-1)!.map((t) => t.id));
+    expect(published[1]).toEqual(seqPublished.at(-1));
+
+    // flushPersist also flushes any pending deferred deltas before persisting.
+    const t5 = makeTrack("t5", { artist: "Delta", title: "Five", updatedAtMs: 6 });
+    await catalog.applyDelta([t5], [], 5, { deferPersist: true, deferPublish: true });
+    expect(published).toHaveLength(2);
+    expect(catalog.getCursor()).toBe(4);
+    await catalog.flushPersist();
+    expect(published).toHaveLength(3);
+    expect(catalog.getCursor()).toBe(5);
+    expect(published[2]!.some((t) => t.id === t5.id)).toBe(true);
+    expect(env.puts.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("flushes cursor-only deferred updates without extra publishes", async () => {
+    setupEnv();
+    const published: Array<ReadonlyArray<Track>> = [];
+    const catalog = new Catalog((tracks) => {
+      published.push(tracks);
+    });
+    const t1 = makeTrack("t1", { artist: "Alpha", title: "One" });
+    await catalog.applyDelta([t1], [], 1);
+    await catalog.flushPersist();
+    expect(published).toHaveLength(1);
+    expect(catalog.getCursor()).toBe(1);
+
+    await catalog.applyDelta([], [], 5, { deferPersist: true, deferPublish: true });
+    expect(catalog.getCursor()).toBe(1);
+    await catalog.flushPersist();
+    expect(published).toHaveLength(1);
+    expect(catalog.getCursor()).toBe(5);
+  });
 });

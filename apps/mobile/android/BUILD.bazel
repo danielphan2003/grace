@@ -303,10 +303,23 @@ kt_android_local_test(
     ],
 )
 
+kt_android_local_test(
+    name = "queue_diff_planner_test",
+    size = "small",
+    srcs = ["app/src/test/java/com/margelo/nitro/app/graceaudio/QueueDiffPlannerTest.kt"],
+    custom_package = "me.c137.grace",
+    test_class = "com.margelo.nitro.app.graceaudio.QueueDiffPlannerTest",
+    deps = [
+        ":runtime_lib",
+        "@maven//:junit_junit",
+    ],
+)
+
 test_suite(
     name = "unit_tests",
     tests = [
         ":recognize_audio_engine_test",
+        ":queue_diff_planner_test",
         ":volume_hold_skip_machine_test",
     ],
 )

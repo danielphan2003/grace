@@ -29,7 +29,11 @@ private constructor(
   private var builtThemeGen: Int = -1
   private var appliedPaletteGen: Int = -1
   private var defaultIconPaddingPx: Int = 0
-  private var dirty = true
+  private var visualDirty = true
+  private var layoutDirty = true
+  private var lastIcon: String = NO_ICON
+  private var lastIconSize: Float = -1f
+  private var lastAppliedVariant: String = NO_VARIANT
   private var onPressListener: Callback<() -> Unit>? = null
   private var onLongPressListener: Callback<() -> Unit>? = null
 
@@ -37,56 +41,61 @@ private constructor(
     set(value) {
       if (field == value) return
       field = value
-      dirty = true
+      visualDirty = true
+      layoutDirty = true
     }
 
   override var label: String = ""
     set(value) {
       if (field == value) return
       field = value
-      dirty = true
+      visualDirty = true
+      layoutDirty = true
     }
 
   override var icon: String = ""
     set(value) {
       if (field == value) return
       field = value
-      dirty = true
+      visualDirty = true
+      layoutDirty = true
     }
 
   override var iconSize: Double = 22.0
     set(value) {
       if (field == value) return
       field = value
-      dirty = true
+      visualDirty = true
+      layoutDirty = true
     }
 
   override var checkable: Boolean = false
     set(value) {
       if (field == value) return
       field = value
-      dirty = true
+      visualDirty = true
+      layoutDirty = true
     }
 
   override var checked: Boolean = false
     set(value) {
       if (field == value) return
       field = value
-      dirty = true
+      visualDirty = true
     }
 
   override var disabled: Boolean = false
     set(value) {
       if (field == value) return
       field = value
-      dirty = true
+      visualDirty = true
     }
 
   override var contentDescription: String = ""
     set(value) {
       if (field == value) return
       field = value
-      dirty = true
+      visualDirty = true
     }
 
   init {
@@ -97,9 +106,8 @@ private constructor(
   }
 
   override fun refreshTheme() {
-    dirty = true
+    visualDirty = true
     applyNow()
-    nativeState.invalidateLayout()
   }
 
   override fun setOnPress(listener: Callback<() -> Unit>?) {
@@ -120,39 +128,55 @@ private constructor(
     val currentGen = GraceUIKitHelpers.themeGeneration
     val currentPaletteGen = GraceUIKitHelpers.paletteGeneration
     if (
-      !dirty &&
+      !visualDirty &&
+      !layoutDirty &&
       button != null &&
       builtVariant == variant &&
       builtThemeGen == currentGen &&
-      appliedPaletteGen == currentPaletteGen
+      appliedPaletteGen == currentPaletteGen &&
+      lastAppliedVariant == variant
     ) {
       return
     }
-    dirty = false
+    val needsLayout = layoutDirty || button == null
+    visualDirty = false
+    layoutDirty = false
     val btn = ensureButton(currentGen)
-    if (appliedPaletteGen != currentPaletteGen) {
+    if (appliedPaletteGen != currentPaletteGen || lastAppliedVariant != variant) {
       applyPaletteColors(btn, variant)
       appliedPaletteGen = currentPaletteGen
+      lastAppliedVariant = variant
     }
-    btn.isEnabled = !disabled
-    btn.isCheckable = checkable
+    if (btn.isEnabled != !disabled) btn.isEnabled = !disabled
+    if (btn.isCheckable != checkable) btn.isCheckable = checkable
     if (checkable && btn.isChecked != checked) {
       btn.isChecked = checked
     }
-    btn.text = label
+    if (btn.text?.toString() != label) btn.text = label
     val isIconOnly = variant.startsWith("icon") || label.isEmpty()
     val sizeDp = if (iconSize > 0.0) iconSize.toFloat() else 22f
-    if (icon.isNotEmpty()) {
-      val drawable = GraceUIKitHelpers.glyphDrawable(btn.context, icon, sizeDp)
-      btn.icon = drawable
-      btn.iconSize = GraceUIKitHelpers.dp(btn.context, sizeDp)
-      btn.iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
-      btn.iconPadding = if (isIconOnly) 0 else defaultIconPaddingPx
-    } else {
-      btn.icon = null
+    if (icon != lastIcon || sizeDp != lastIconSize) {
+      lastIcon = icon
+      lastIconSize = sizeDp
+      if (icon.isNotEmpty()) {
+        btn.icon = GraceUIKitHelpers.glyphDrawable(btn.context, icon, sizeDp)
+        btn.iconSize = GraceUIKitHelpers.dp(btn.context, sizeDp)
+        btn.iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
+      } else {
+        btn.icon = null
+      }
     }
-    btn.contentDescription = contentDescription.ifEmpty { label.ifEmpty { null } }
-    nativeState.layoutNode.markDirty()
+    val iconPadding = if (isIconOnly) 0 else defaultIconPaddingPx
+    if (btn.iconPadding != iconPadding) {
+      btn.iconPadding = iconPadding
+    }
+    val desiredContentDescription = contentDescription.ifEmpty { label.ifEmpty { null } }
+    if (btn.contentDescription?.toString() != desiredContentDescription) {
+      btn.contentDescription = desiredContentDescription
+    }
+    if (needsLayout) {
+      nativeState.layoutNode.markDirty()
+    }
   }
 
   private fun applyPaletteColors(btn: MaterialButton, v: String) {
@@ -267,10 +291,16 @@ private constructor(
     builtVariant = variant
     builtThemeGen = themeGen
     appliedPaletteGen = -1
+    lastIcon = NO_ICON
+    lastIconSize = -1f
+    lastAppliedVariant = NO_VARIANT
     return created
   }
 
   companion object : HybridM3ButtonViewSpec.Companion {
+    private const val NO_ICON = "\u0000NO_ICON"
+    private const val NO_VARIANT = "\u0000NO_VARIANT"
+
     override fun constructor(): HybridM3ButtonView {
       val host = FrameLayout(GraceUIKitHelpers.themedContext())
       val measure = LayoutNode.Measure { width, widthMode, height, heightMode ->

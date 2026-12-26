@@ -1084,6 +1084,17 @@ object GraceAudioController {
     }
   }
 
+  private fun queueTrackSnapshot(t: GraceAudioTrack): QueueTrackSnapshot =
+    QueueTrackSnapshot(
+      id = t.id,
+      streamUrl = t.streamUrl,
+      coverUrl = t.coverUrl,
+      title = t.title,
+      artist = t.artist,
+      album = t.album,
+      authHeader = t.authHeader,
+    )
+
   private fun buildMediaItem(t: GraceAudioTrack): MediaItem {
     val metaBuilder = MediaMetadata.Builder()
       .setTitle(t.title)
@@ -1229,27 +1240,34 @@ object GraceAudioController {
       val ctx = requireAppContext() ?: return@post
       val p = ensurePlayer(ctx)
       val nextTracks = tracks.toList()
-      registerTrackAuthHeaders(nextTracks)
+      val oldTracks = currentTracks
 
       val activeIdx = p.currentMediaItemIndex
       val activeId = p.currentMediaItem?.mediaId
       val target = nextTracks.getOrNull(currentIndex)
-      if (
+      val plan = QueueDiffPlanner.plan(
+        oldTracks = oldTracks.map(::queueTrackSnapshot),
+        newTracks = nextTracks.map(::queueTrackSnapshot),
+        playerItemCount = p.mediaItemCount,
+        activeOldIndex = activeIdx,
+        activeNewIndex = currentIndex,
+      )
+      val activeMatches =
         p.mediaItemCount > 0 &&
-        activeIdx in 0 until p.mediaItemCount &&
-        target != null &&
-        activeId == target.id
-      ) {
-        if (activeIdx + 1 < p.mediaItemCount) {
-          p.removeMediaItems(activeIdx + 1, p.mediaItemCount)
+          activeIdx in 0 until p.mediaItemCount &&
+          activeIdx in oldTracks.indices &&
+          target != null &&
+          activeId == target.id &&
+          oldTracks[activeIdx].id == activeId
+      if (activeMatches && plan.incremental) {
+        val newChanged = nextTracks.subList(plan.newStart, plan.newEnd)
+        registerTrackAuthHeaders(newChanged)
+        if (plan.oldStart < plan.oldEnd) {
+          p.removeMediaItems(plan.oldStart, plan.oldEnd)
         }
-        if (activeIdx > 0) {
-          p.removeMediaItems(0, activeIdx)
+        if (newChanged.isNotEmpty()) {
+          p.addMediaItems(plan.newStart, newChanged.map(::buildMediaItem))
         }
-        val before = nextTracks.subList(0, currentIndex).map(::buildMediaItem)
-        val after = nextTracks.subList(currentIndex + 1, nextTracks.size).map(::buildMediaItem)
-        if (before.isNotEmpty()) p.addMediaItems(0, before)
-        if (after.isNotEmpty()) p.addMediaItems(after)
         replaceCurrentTracks(nextTracks)
         applyReplayGain()
         refreshNotificationLayout()

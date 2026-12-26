@@ -9,9 +9,9 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { MINI_PLAYER_HEIGHT, useTheme } from "../../ui/theme.ts";
 import { triggerHaptic } from "../../ui/uikit.ts";
 import { formatClock } from "../player/playerMotion.logic.ts";
+import { albumTracksFor, trackById } from "./detailIndexes.ts";
 import {
   buildAlbumSharedKey,
-  filterAlbumTracks,
   formatSongCount,
   totalDurationMs,
   trackRowFlags,
@@ -30,13 +30,13 @@ export function AlbumDetailScreen(props: {
   const theme = useTheme();
 
   const albumTracks = useMemo(() => {
-    return filterAlbumTracks(state.tracks, props.album, props.artist).toSorted(
+    return albumTracksFor(state.tracks, props.album, props.artist).toSorted(
       (a, b) => (a.trackNumber ?? 999) - (b.trackNumber ?? 999),
     );
   }, [state.tracks, props.album, props.artist]);
 
   const seed = useMemo(
-    () => state.tracks.find((t) => t.id === props.seedTrackId) ?? albumTracks[0] ?? null,
+    () => trackById(state.tracks, props.seedTrackId) ?? albumTracks[0] ?? null,
     [state.tracks, props.seedTrackId, albumTracks],
   );
 

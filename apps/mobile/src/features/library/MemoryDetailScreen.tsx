@@ -9,6 +9,7 @@ import { RemoteImage } from "../../ui/RemoteImage.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { MINI_PLAYER_HEIGHT, useTheme } from "../../ui/theme.ts";
 import { showNativeMenu, triggerHaptic } from "../../ui/uikit.ts";
+import { memoryById, trackById } from "./detailIndexes.ts";
 
 export function MemoryDetailScreen(props: {
   readonly navigation: RootNavigationProp;
@@ -20,11 +21,11 @@ export function MemoryDetailScreen(props: {
   const bottomPadding = state.currentTrack ? MINI_PLAYER_HEIGHT + 36 : 28;
 
   const memory = useMemo(
-    () => state.memories.find((m) => m.id === props.memoryId) ?? null,
+    () => memoryById(state.memories, props.memoryId),
     [state.memories, props.memoryId],
   );
   const track = useMemo(
-    () => (memory ? (state.tracks.find((t) => t.id === memory.trackId) ?? null) : null),
+    () => (memory ? trackById(state.tracks, memory.trackId) : null),
     [memory, state.tracks],
   );
 

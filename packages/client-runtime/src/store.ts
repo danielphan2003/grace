@@ -4373,6 +4373,26 @@ export class GraceClientStore {
     if (this.state.audio.isPlaying) this.prewarmAdjacentTracks();
   }
 
+  clearUpcomingQueue(): void {
+    const { queue, queueIndex } = this.state;
+    if (queueIndex < 0 || queueIndex + 1 >= queue.length) return;
+    const nextQueue = queue.slice(0, queueIndex + 1);
+    const keptCounts = new Map<TrackId, number>();
+    for (const track of nextQueue) {
+      keptCounts.set(track.id, (keptCounts.get(track.id) ?? 0) + 1);
+    }
+    this.unshuffledQueue = this.unshuffledQueue.filter((track) => {
+      const remaining = keptCounts.get(track.id) ?? 0;
+      if (remaining <= 0) return false;
+      keptCounts.set(track.id, remaining - 1);
+      return true;
+    });
+    this.emit({ queue: nextQueue });
+    this.syncUpcomingAudioQueue(nextQueue, queueIndex);
+    this.persistPlayback();
+    this.schedulePushQueue();
+  }
+
   moveQueueItem(fromIndex: number, toIndex: number): void {
     const len = this.state.queue.length;
     if (

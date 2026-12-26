@@ -7,7 +7,6 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PathMeasure
 import android.graphics.RectF
 import android.graphics.Shader
 import android.os.Bundle
@@ -133,10 +132,14 @@ internal class GraceStyledSeekbarView(
   private val rect = RectF()
   private val trackPath = Path()
   private val wavyPath = Path()
-  private val wavySegPath = Path()
-  private val wavyMeasure = PathMeasure()
   private val radii = FloatArray(8)
-  private val posBuf = FloatArray(2)
+
+  private var liquidGradient: LinearGradient? = null
+  private var liquidGradientLeft = Float.NaN
+  private var liquidGradientTop = Float.NaN
+  private var liquidGradientBottom = Float.NaN
+  private var liquidGradientTopColor = 0
+  private var liquidGradientBottomColor = 0
 
   // Spring states matching mpvRx Seekbar.kt motion tokens
   private val trackHeightSpring = SpringScalar(dp(8f), stiffness = 380f, dampingRatio = 0.8f, threshold = 0.05f)
@@ -681,7 +684,7 @@ internal class GraceStyledSeekbarView(
     when (style) {
       GraceSeekbarStyle.Normal -> drawNormal(canvas, w, centerY, playedPx)
       GraceSeekbarStyle.Standard -> drawStandard(canvas, w, centerY, playedPx)
-      GraceSeekbarStyle.Wavy -> drawWavy(canvas, w, centerY, progress, playedPx)
+      GraceSeekbarStyle.Wavy -> drawWavy(canvas, w, h, centerY, progress, playedPx)
       GraceSeekbarStyle.Slim -> drawSlim(canvas, w, centerY, playedPx)
       GraceSeekbarStyle.Liquid -> drawLiquid(canvas, w, centerY, playedPx)
     }
@@ -753,6 +756,7 @@ internal class GraceStyledSeekbarView(
   private fun drawWavy(
     canvas: Canvas,
     w: Float,
+    h: Float,
     centerY: Float,
     progress: Float,
     playedPx: Float,
@@ -816,37 +820,45 @@ internal class GraceStyledSeekbarView(
         currentX = nextX
       }
 
-      wavyMeasure.setPath(wavyPath, false)
-      val totalLen = wavyMeasure.length
-
-      fun distAtX(targetX: Float): Float {
-        var lo = 0f
-        var hi = totalLen
-        repeat(12) {
-          val mid = (lo + hi) * 0.5f
-          wavyMeasure.getPosTan(mid, posBuf, null)
-          if (posBuf[0] < targetX) lo = mid else hi = mid
+      fun wavyYAtX(targetX: Float): Float {
+        val segFloat = (targetX - waveStart) / halfWave
+        val seg = max(0, segFloat.toInt())
+        val x0 = waveStart + seg * halfWave
+        val x1 = x0 + halfWave
+        val sign0 = if (seg % 2 == 0) 1f else -1f
+        val y0 = centerY + computeAmp(x0, sign0)
+        val y1 = centerY + computeAmp(x1, -sign0)
+        val u = ((targetX - x0) / halfWave).coerceIn(0f, 1f)
+        var t = u
+        repeat(4) {
+          val f = 1.5f * t - 1.5f * t * t + t * t * t - u
+          val df = 1.5f - 3f * t + 3f * t * t
+          t -= f / df
         }
-        return (lo + hi) * 0.5f
+        t = t.coerceIn(0f, 1f)
+        val mt = 1f - t
+        return y0 * mt * mt * (1f + 2f * t) + y1 * t * t * (3f - 2f * t)
       }
 
       fun drawWaveSegment(startX: Float, endX: Float, color: Int) {
         if (endX - startX <= 0.5f) return
         val thickness = min(strokeW, endX - startX)
         val r = thickness / 2f
-        val d0 = distAtX(startX + r)
-        val d1 = distAtX(endX - r)
-        if (d1 <= d0) {
-          wavyMeasure.getPosTan(d0, posBuf, null)
-          fillPaint.color = color
-          canvas.drawCircle(posBuf[0], posBuf[1], r, fillPaint)
+        val bodyStart = startX + r
+        val bodyEnd = endX - r
+        fillPaint.color = color
+        if (bodyEnd - bodyStart <= 0.5f) {
+          canvas.drawCircle(bodyStart, wavyYAtX(bodyStart), r, fillPaint)
           return
         }
-        wavySegPath.reset()
-        wavyMeasure.getSegment(d0, d1, wavySegPath, true)
         strokePaint.color = color
         strokePaint.strokeWidth = thickness
-        canvas.drawPath(wavySegPath, strokePaint)
+        val save = canvas.save()
+        canvas.clipRect(bodyStart, 0f, bodyEnd, h)
+        canvas.drawPath(wavyPath, strokePaint)
+        canvas.restoreToCount(save)
+        canvas.drawCircle(bodyStart, wavyYAtX(bodyStart), r, fillPaint)
+        canvas.drawCircle(bodyEnd, wavyYAtX(bodyEnd), r, fillPaint)
       }
 
       // Base unplayed wave (transitions smoothly to straight line past playhead)
@@ -938,15 +950,39 @@ internal class GraceStyledSeekbarView(
     val idleFill = if (isDarkTheme) ColorUtils.blendARGB(Color.WHITE, primaryColor, 0.14f) else Color.WHITE
     val bodyBase = ColorUtils.blendARGB(idleFill, tintedSurface, press)
     val bodyAlpha = (0.94f - 0.50f * press).coerceIn(0.35f, 0.96f)
-    fillPaint.shader = LinearGradient(
-      left,
-      top,
-      left,
-      bottom,
-      GraceUIKitHelpers.withAlpha(ColorUtils.blendARGB(bodyBase, Color.WHITE, 0.35f), bodyAlpha),
-      GraceUIKitHelpers.withAlpha(bodyBase, (bodyAlpha * 0.88f).coerceIn(0.28f, 0.95f)),
-      Shader.TileMode.CLAMP,
-    )
+    val gradientTopColor =
+      GraceUIKitHelpers.withAlpha(ColorUtils.blendARGB(bodyBase, Color.WHITE, 0.35f), bodyAlpha)
+    val gradientBottomColor =
+      GraceUIKitHelpers.withAlpha(bodyBase, (bodyAlpha * 0.88f).coerceIn(0.28f, 0.95f))
+    val cachedGradient = liquidGradient
+    val gradient = if (
+      cachedGradient != null &&
+      liquidGradientLeft == left &&
+      liquidGradientTop == top &&
+      liquidGradientBottom == bottom &&
+      liquidGradientTopColor == gradientTopColor &&
+      liquidGradientBottomColor == gradientBottomColor
+    ) {
+      cachedGradient
+    } else {
+      LinearGradient(
+        left,
+        top,
+        left,
+        bottom,
+        gradientTopColor,
+        gradientBottomColor,
+        Shader.TileMode.CLAMP,
+      ).also {
+        liquidGradient = it
+        liquidGradientLeft = left
+        liquidGradientTop = top
+        liquidGradientBottom = bottom
+        liquidGradientTopColor = gradientTopColor
+        liquidGradientBottomColor = gradientBottomColor
+      }
+    }
+    fillPaint.shader = gradient
     rect.set(left, top, right, bottom)
     canvas.drawRoundRect(rect, capR, capR, fillPaint)
     fillPaint.shader = null

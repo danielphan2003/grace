@@ -1,6 +1,6 @@
 # Standalone Bazel workspace for Grace (generated from factory).
 load("@rules_kotlin//kotlin:core.bzl", "define_kt_toolchain")
-load("//tools/bazel:js_rules.bzl", "js_binary", "js_dist_dir", "js_test")
+load("//tools/bazel:js_rules.bzl", "js_binary", "js_dist_dir", "js_node_modules_tree", "js_test")
 
 define_kt_toolchain(
     name = "kotlin_toolchain",
@@ -114,13 +114,19 @@ filegroup(
     visibility = ["//apps/mobile/android:__pkg__"],
 )
 
+js_node_modules_tree(
+    name = "node_modules",
+    src = "@grace_deps//:node_modules.tar",
+    visibility = ["//apps/mobile/android:__pkg__"],
+)
+
 js_binary(
     name = "server",
     srcs = [":workspace_srcs"],
     out = "grace",
     artifact_path = "apps/server/dist/grace",
     build_cmd = "bun build --compile --bytecode --format=esm --minify --target=bun apps/server/src/bin.ts --outfile apps/server/dist/grace",
-    node_modules = "@grace_deps//:node_modules.tar",
+    node_modules = ":node_modules",
     visibility = ["//visibility:public"],
 )
 
@@ -129,7 +135,7 @@ js_dist_dir(
     srcs = [":workspace_srcs"],
     build_cmd = "(cd apps/web && ../../node_modules/.bin/vp build)",
     dist_path = "apps/web/dist",
-    node_modules = "@grace_deps//:node_modules.tar",
+    node_modules = ":node_modules",
     out_dir = "web_dist",
     visibility = ["//visibility:public"],
 )
@@ -138,7 +144,7 @@ js_test(
     name = "unit_tests",
     size = "medium",
     srcs = [":workspace_srcs"],
-    node_modules = "@grace_deps//:node_modules.tar",
+    node_modules = ":node_modules",
     test_cmd = "./node_modules/.bin/vp test run",
 )
 
@@ -154,7 +160,7 @@ js_test(
     name = "provider_tests",
     size = "small",
     srcs = [":workspace_srcs"],
-    node_modules = "@grace_deps//:node_modules.tar",
+    node_modules = ":node_modules",
     test_cmd = "(cd packages/providers && bun test src)",
 )
 
@@ -162,6 +168,6 @@ js_test(
     name = "server_tests",
     size = "medium",
     srcs = [":workspace_srcs"],
-    node_modules = "@grace_deps//:node_modules.tar",
+    node_modules = ":node_modules",
     test_cmd = "(cd apps/server && bun test src)",
 )

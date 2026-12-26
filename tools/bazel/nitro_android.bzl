@@ -1,20 +1,23 @@
 """Starlark rules for building Nitro UI Android apps in Bazel without Gradle."""
 
 load("@factory_tools//:ndk.bzl", "ANDROID_NDK_HOME")
+load("//tools/bazel:js_rules.bzl", "stage_node_modules_snippet")
 
 _COMMON_STAGE_SCRIPT = """set -euo pipefail
 tools_dir="$(cd "$1" && pwd)"
-nm_tar="$2"
+nm_input="$2"
 prefix="$3"
 workdir="$(mktemp -d "${TMPDIR:-/tmp}/bazel-nitro.XXXXXX")"
 trap 'rm -rf "$workdir"' EXIT
-mkdir -p "$workdir/.home"
+mkdir -p "$workdir/.home/.cache"
 export PATH="$tools_dir:$PATH"
 export HOME="$workdir/.home"
 export XDG_CACHE_HOME="$workdir/.home/.cache"
+export BUN_INSTALL_CACHE_DIR="$workdir/.home/.cache/bun"
+export npm_config_cache="$workdir/.home/.cache/npm"
+export VITE_CACHE_DIR="$workdir/.home/.cache/vite"
 export CI=1
-tar -xf "$nm_tar" -C "$workdir"
-"""
+""" + stage_node_modules_snippet()
 
 _COPY_SRCS_SNIPPET = """rels=()
 for f in "$@"; do
@@ -80,13 +83,30 @@ nitro_android = app_dir / ".nitro/android"
 pkg_json = nitro_android / "packages.json"
 cfg = json.loads(pkg_json.read_text(encoding="utf-8"))
 
-# Rewrite sandbox workdir prefixes so downstream actions can relocate cleanly.
+# Rewrite sandbox workdir and TreeArtifact prefixes so downstream actions can relocate cleanly.
 placeholder = "__NITRO_WORKDIR__"
+nm_tree_prefix = os.environ.get("FACTORY_NM_TREE_DIR", "")
+rewrite_prefixes = [str(workdir)]
+if nm_tree_prefix:
+    rewrite_prefixes.append(nm_tree_prefix)
+    rewrite_prefixes.append(str(Path(nm_tree_prefix).resolve()))
+# Bazel's linux-sandbox can symlink individual files inside a TreeArtifact rather
+# than the root directory itself, so also strip the resolved root of each package path.
+for key in ("cliDirectory", "bundlerDirectory", "hermescPath", "shermesPath"):
+    val = cfg.get(key, "")
+    if "/node_modules/" in val:
+        rewrite_prefixes.append(val.split("/node_modules/", 1)[0])
+for val in cfg.get("packages", {}).values():
+    if "/node_modules/" in val:
+        rewrite_prefixes.append(val.split("/node_modules/", 1)[0])
+rewrite_prefixes = sorted(set(rewrite_prefixes), key=len, reverse=True)
 for rel_name in ("config.cmake", "modules.cmake", "packages.json", "paths.properties"):
     p = nitro_android / rel_name
     if p.exists():
         text = p.read_text(encoding="utf-8")
-        p.write_text(text.replace(str(workdir), placeholder), encoding="utf-8")
+        for raw_prefix in rewrite_prefixes:
+            text = text.replace(raw_prefix, placeholder)
+        p.write_text(text, encoding="utf-8")
 
 # Pack generated Nitrogen outputs and .nitro/android deterministically.
 pack_roots = [nitro_android]
@@ -167,10 +187,21 @@ with zipfile.ZipFile(out_srcjar, "w", compression=zipfile.ZIP_STORED) as zf:
 
 # Copy runtime AndroidManifest.xml, res/, and consumer-rules.pro.
 shutil.copy2(runtime_dir / "android/src/main/AndroidManifest.xml", out_manifest)
+if os.path.exists(out_manifest):
+    os.chmod(out_manifest, os.stat(out_manifest).st_mode | 0o200)
 res_src = runtime_dir / "android/src/main/res"
 if out_res_dir.exists():
     shutil.rmtree(out_res_dir)
 shutil.copytree(res_src, out_res_dir)
+# TreeArtifact inputs are read-only; restore owner write bits so Bazel can manage/replace the output dir.
+os.chmod(out_res_dir, os.stat(out_res_dir).st_mode | 0o200)
+for dirpath, dirnames, filenames in os.walk(out_res_dir):
+    for d in dirnames:
+        p = os.path.join(dirpath, d)
+        os.chmod(p, os.stat(p).st_mode | 0o200)
+    for fn in filenames:
+        p = os.path.join(dirpath, fn)
+        os.chmod(p, os.stat(p).st_mode | 0o200)
 
 rule_chunks = []
 for rules_path in (
@@ -595,6 +626,9 @@ ZIP32_ENTRY_LIMIT = 0xFFFF
 DOS_TIME_1980 = 0
 DOS_DATE_1980 = 0x0021  # 1980-01-01 00:00:00
 CHUNK_SIZE = 1024 * 1024
+SIG_LFH = b"PK" + bytes((3, 4))
+SIG_CD = b"PK" + bytes((1, 2))
+SIG_EOCD = b"PK" + bytes((5, 6))
 
 LFH_READ = struct.Struct("<4sHHHHHIIIHH")
 LFH_WRITE = struct.Struct("<4sBBHHHHIIIHH")
@@ -645,7 +679,7 @@ def copy_raw_zip32(in_path, out_path, entries):
             if len(lfh) != LFH_READ.size:
                 raise zipfile.BadZipFile(f"Truncated local file header for {info.filename!r}")
             sig, _ver, _flags, _method, _mtime, _mdate, _crc, _csize, _fsize, lfh_name_len, lfh_extra_len = LFH_READ.unpack(lfh)
-            if sig != b"PK\x03\x04":
+            if sig != SIG_LFH:
                 raise zipfile.BadZipFile(f"Bad local file header signature for {info.filename!r}")
             if lfh_name_len > 0xFFFF:
                 return False
@@ -668,7 +702,7 @@ def copy_raw_zip32(in_path, out_path, entries):
 
             fout.write(
                 LFH_WRITE.pack(
-                    b"PK\x03\x04",
+                    SIG_LFH,
                     extract_version,
                     0,
                     flag_bits,
@@ -696,7 +730,7 @@ def copy_raw_zip32(in_path, out_path, entries):
             out_offset += entry_bytes
             cd_records.append(
                 CD_WRITE.pack(
-                    b"PK\x01\x02",
+                    SIG_CD,
                     create_version,
                     info.create_system,
                     extract_version,
@@ -728,7 +762,7 @@ def copy_raw_zip32(in_path, out_path, entries):
             fout.write(rec)
         fout.write(
             EOCD_WRITE.pack(
-                b"PK\x05\x06",
+                SIG_EOCD,
                 0,
                 0,
                 len(cd_records),

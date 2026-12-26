@@ -1858,14 +1858,14 @@ const downloadYoutubeAudio = async (
   if (inflight !== undefined) return inflight;
 
   const job = (async (): Promise<CachedAudio> => {
-    const data = await getYoutube()
-      .then((youtube) => youtube.download(id, MAX_AUDIO_BYTES))
-      .then((bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))
-      .catch(async (error) => {
-        if (error instanceof YoutubeVideoUnavailableError) throw error;
-        const executable = await optionalYtDlp();
-        if (!executable) throw new Error("Audio unavailable");
-        return runBoundedBytes(
+    const downloadViaSabr = () =>
+      getYoutube()
+        .then((youtube) => youtube.download(id, MAX_AUDIO_BYTES))
+        .then((bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+
+    const executable = await optionalYtDlp();
+    const data = executable
+      ? await runBoundedBytes(
           executable,
           [
             "--no-warnings",
@@ -1879,8 +1879,8 @@ const downloadYoutubeAudio = async (
           ],
           90_000,
           MAX_AUDIO_BYTES,
-        );
-      });
+        ).catch(async () => downloadViaSabr())
+      : await downloadViaSabr();
     if (data.byteLength === 0) throw new Error("empty audio stream");
     const detected = detectAudioFormat(data);
     const entry: CachedAudio = {
@@ -2194,6 +2194,45 @@ const handleAcquisitionRequest = async (
         ...(query ? { query } : {}),
         ...(limit !== undefined ? { limit } : {}),
       });
+      const hasArtworkCandidate = result.candidates.some((c) => Boolean(c.artworkUrl));
+      if (!hasArtworkCandidate && result.query.length > 0) {
+        const ytLimit = Math.max(1, Math.min(limit ?? 5, 5));
+        const ytResults = await searchYoutube(result.query, ytLimit).catch(() => []);
+        const existingIds = new Set(result.candidates.map((c) => c.id));
+        const ytCandidates = [];
+        for (const item of ytResults) {
+          if (!YOUTUBE_ID.test(item.id) || existingIds.has(`youtube:${item.id}`)) continue;
+          const cleanChannel =
+            item.channel.replace(/\s+-\s+Topic$/iu, "").trim() || artist || "YouTube";
+          const thumb = `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`;
+          const score = Math.max(0.1, 0.5 - ytCandidates.length * 0.05);
+          ytCandidates.push({
+            id: `youtube:${item.id}`,
+            source: "youtube" as const,
+            title: item.title.trim() || title || result.query,
+            artist: cleanChannel,
+            album: album || item.title.trim() || title || result.query,
+            albumArtist: cleanChannel,
+            ...(Number.isFinite(item.durationMs) && item.durationMs > 0
+              ? { durationMs: Math.round(item.durationMs) }
+              : {}),
+            releaseType: "single" as const,
+            isCompilation: false,
+            isDeluxe: false,
+            artworkUrl: thumb,
+            artworkThumbUrl: thumb,
+            score,
+          });
+        }
+        if (ytCandidates.length > 0) {
+          const maxLimit = Math.max(1, Math.min(limit ?? 12, 25));
+          json(response, {
+            ...result,
+            candidates: [...result.candidates, ...ytCandidates].slice(0, maxLimit),
+          });
+          return;
+        }
+      }
       json(response, result);
       return;
     }

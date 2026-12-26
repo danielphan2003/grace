@@ -3,12 +3,14 @@ import { buildInitialLyricsQuery, formatDuration } from "@grace/client-runtime";
 import type {
   LyricsCandidate,
   LyricsCandidateSource,
+  LyricsDocument,
   LyricsSyncLevel,
+  Track,
   TrackId,
 } from "@grace/contracts";
 import { Text, TextInput, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
-import { getGraceStore } from "../../state/graceStore.ts";
+import { getGraceStore, useGraceSelector } from "../../state/graceStore.ts";
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { M3Button } from "../../ui/M3Button.tsx";
 import { M3LoadingIndicator } from "../../ui/M3LoadingIndicator.tsx";
@@ -47,6 +49,32 @@ function formatSourceLabel(source: LyricsCandidateSource): string {
   }
 }
 
+function describeCurrentLyrics(
+  lyrics: LyricsDocument | null | undefined,
+  track: Track | null | undefined,
+): { readonly label: string; readonly aligned: boolean } {
+  if (lyrics) {
+    const hasWords = lyrics.lines.some((line) => line.words.length > 0);
+    const syncLabel =
+      lyrics.format === "plain" ? "Plain text" : hasWords ? "Word-synced" : "Line-synced";
+    const formatLabel = lyrics.format.toUpperCase();
+    const aligned = lyrics.timingSource === "aligned";
+    const timingLabel = aligned ? "Aligned by Grace" : "Provider timing";
+    return {
+      label:
+        lyrics.format === "plain"
+          ? `Current: ${syncLabel}`
+          : `Current: ${syncLabel} (${formatLabel}) · ${timingLabel}`,
+      aligned,
+    };
+  }
+  if (track?.hasLyrics) {
+    const fmt = track.lyricsFormat ? ` (${track.lyricsFormat.toUpperCase()})` : "";
+    return { label: `Current: Saved lyrics${fmt}`, aligned: false };
+  }
+  return { label: "Current: No lyrics", aligned: false };
+}
+
 export function LyricsSearchSheet(props: {
   readonly navigation: RootNavigationProp;
   readonly trackId: string;
@@ -55,6 +83,10 @@ export function LyricsSearchSheet(props: {
   const theme = useTheme();
 
   const track = useSnapshotTrack(props.trackId);
+  const currentLyrics = useGraceSelector((state) =>
+    state.lyrics?.trackId === props.trackId ? state.lyrics : null,
+  );
+  const currentLyricsInfo = describeCurrentLyrics(currentLyrics, track);
 
   const [query, setQuery] = useState(() => (track ? buildInitialLyricsQuery(track) : ""));
   const [inputKey, setInputKey] = useState(0);
@@ -137,6 +169,20 @@ export function LyricsSearchSheet(props: {
       paddingBottom={24}
       header={<SheetHeader title="Search lyrics" onClose={() => props.navigation.goBack()} />}
     >
+      <View
+        layout={{ paddingHorizontal: 14, paddingVertical: 10 }}
+        style={{ background: theme.surfaceContainer, cornerRadius: 16 }}
+      >
+        <Text
+          fontSize={12}
+          fontWeight={currentLyricsInfo.aligned ? "semibold" : "regular"}
+          color={currentLyricsInfo.aligned ? theme.primary : theme.muted}
+          numberOfLines={1}
+        >
+          {currentLyricsInfo.label}
+        </Text>
+      </View>
+
       <View
         layout={{
           flexDirection: "row",

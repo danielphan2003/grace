@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off -- Bounded local bgutil-pot CLI execution in the acquisition daemon.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import type { TokenSession } from "./PoTokenMinter.ts";
 
 const SAFE_BINDING = /^[A-Za-z0-9._-]{1,128}$/u;
@@ -16,8 +18,13 @@ export function runBgutilPot(executable: string, contentBinding: string): Promis
     return Promise.reject(new Error("Invalid PO token binding"));
   }
   return new Promise((resolve, reject) => {
+    const tmpBase = process.env.TMPDIR?.trim() || NodeOS.tmpdir();
+    const cacheHome =
+      process.env.XDG_CACHE_HOME?.trim() || NodePath.join(tmpBase, "grace-bgutil-pot-cache");
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH ?? "",
+      HOME: cacheHome,
+      XDG_CACHE_HOME: cacheHome,
       ...(process.env.SSL_CERT_FILE ? { SSL_CERT_FILE: process.env.SSL_CERT_FILE } : {}),
       ...(process.env.NIX_LD ? { NIX_LD: process.env.NIX_LD } : {}),
       ...(process.env.NIX_LD_LIBRARY_PATH

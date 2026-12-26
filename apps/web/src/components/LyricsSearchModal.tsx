@@ -2,12 +2,39 @@ import { buildInitialLyricsQuery, formatDuration } from "@grace/client-runtime";
 import type {
   LyricsCandidate,
   LyricsCandidateSource,
+  LyricsDocument,
   LyricsSyncLevel,
   Track,
 } from "@grace/contracts";
 import { Loader2, Search, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { gracePlayerStore as player } from "../audio/GracePlayerStore.ts";
+
+function describeCurrentLyrics(
+  lyrics: LyricsDocument | null | undefined,
+  track: Track,
+): { readonly label: string; readonly aligned: boolean } {
+  if (lyrics) {
+    const hasWords = lyrics.lines.some((line) => line.words.length > 0);
+    const syncLabel =
+      lyrics.format === "plain" ? "Plain text" : hasWords ? "Word-synced" : "Line-synced";
+    const formatLabel = lyrics.format.toUpperCase();
+    const aligned = lyrics.timingSource === "aligned";
+    const timingLabel = aligned ? "Aligned by Grace" : "Provider timing";
+    return {
+      label:
+        lyrics.format === "plain"
+          ? `Current: ${syncLabel}`
+          : `Current: ${syncLabel} (${formatLabel}) · ${timingLabel}`,
+      aligned,
+    };
+  }
+  if (track.hasLyrics) {
+    const fmt = track.lyricsFormat ? ` (${track.lyricsFormat.toUpperCase()})` : "";
+    return { label: `Current: Saved lyrics${fmt}`, aligned: false };
+  }
+  return { label: "Current: No lyrics", aligned: false };
+}
 
 function formatSyncLabel(level: LyricsSyncLevel): string {
   switch (level) {
@@ -39,11 +66,14 @@ function formatSourceLabel(source: LyricsCandidateSource): string {
 
 export function LyricsSearchModal({
   track,
+  currentLyrics,
   close,
 }: {
   readonly track: Track;
+  readonly currentLyrics?: LyricsDocument | null;
   readonly close: () => void;
 }) {
+  const currentLyricsInfo = describeCurrentLyrics(currentLyrics, track);
   const [query, setQuery] = useState(() => buildInitialLyricsQuery(track));
   const [candidates, setCandidates] = useState<ReadonlyArray<LyricsCandidate>>([]);
   const [loading, setLoading] = useState(true);
@@ -123,6 +153,20 @@ export function LyricsSearchModal({
         </div>
 
         <div className="metadata-modal">
+          <p className="metadata-current">
+            <span className="meta">
+              <small
+                className={
+                  currentLyricsInfo.aligned
+                    ? "metadata-cover-tag metadata-cover-tag-high"
+                    : "metadata-cover-tag"
+                }
+              >
+                {currentLyricsInfo.label}
+              </small>
+            </span>
+          </p>
+
           <form
             className="metadata-search"
             onSubmit={(e) => {

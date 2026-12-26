@@ -534,6 +534,8 @@ export function AlbumDetailScreen(props: {
         </GraceGlassPill>
 
         <ContextMenu
+          opensOnTap
+          menuGravity="end"
           title={props.album}
           items={() => [
             { id: "copy_album", title: "Copy album title" },

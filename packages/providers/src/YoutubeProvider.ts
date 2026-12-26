@@ -518,6 +518,7 @@ export class YoutubeProvider implements MusicProvider {
           exceededLimit = true;
           continue;
         }
+        let poTokenRenewals = 0;
         const sabr = new SabrStream({
           videoId: id,
           serverAbrStreamingUrl: url.searchParams.has("n")
@@ -530,7 +531,16 @@ export class YoutubeProvider implements MusicProvider {
             clientName: profile === "WEB" ? 1 : 67,
             clientVersion: Constants.CLIENTS[profile].VERSION,
           },
-          callbacks: { onMintPoToken: async () => base64ToU8(await this.tokens.mint(id, true)) },
+          callbacks: {
+            onMintPoToken: async () => {
+              if (poTokenRenewals >= 1) {
+                void sabr.abort();
+                throw new Error("PO token renewal limit reached");
+              }
+              poTokenRenewals += 1;
+              return base64ToU8(await this.tokens.mint(id, true));
+            },
+          },
           fetchFunction: ((input, init) => {
             const target = mediaUrl(input instanceof Request ? input.url : String(input));
             return this.request(target, { ...init, redirect: "error" });
@@ -543,6 +553,10 @@ export class YoutubeProvider implements MusicProvider {
           maxRetries: 1,
         });
         const reader = audioStream.getReader();
+        let firstByteReceived = false;
+        const firstByteDeadline = setTimeout(() => {
+          if (!firstByteReceived) void sabr.abort();
+        }, 4_000);
         const deadline = setTimeout(() => void sabr.abort(), 15_000);
         try {
           const chunks: Uint8Array[] = [];
@@ -550,6 +564,10 @@ export class YoutubeProvider implements MusicProvider {
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
+            if (!firstByteReceived && value.byteLength > 0) {
+              firstByteReceived = true;
+              clearTimeout(firstByteDeadline);
+            }
             size += value.byteLength;
             if (size > maxBytes) {
               limitExceeded = true;
@@ -566,6 +584,7 @@ export class YoutubeProvider implements MusicProvider {
           }
           return data;
         } finally {
+          clearTimeout(firstByteDeadline);
           clearTimeout(deadline);
           await reader.cancel().catch(() => {});
         }

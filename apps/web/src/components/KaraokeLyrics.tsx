@@ -309,7 +309,11 @@ export function KaraokeLyrics({ state }: { state: GracePlayerState }) {
         </div>
       )}
       {searchOpen && track && (
-        <LyricsSearchModal track={track} close={() => setSearchOpen(false)} />
+        <LyricsSearchModal
+          track={track}
+          currentLyrics={lyrics?.trackId === track.id ? lyrics : null}
+          close={() => setSearchOpen(false)}
+        />
       )}
     </>
   );

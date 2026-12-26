@@ -64,12 +64,14 @@ export const buildYoutubeThumbnailCandidate = (
   };
 };
 
-const isYoutubeThumbnailUrlForVideo = (rawUrl: string, videoId: string): boolean => {
+const extractYoutubeThumbnailVideoId = (rawUrl: string): string | null => {
   try {
     const parsed = new URL(rawUrl);
-    return parsed.hostname === "i.ytimg.com" && parsed.pathname.startsWith(`/vi/${videoId}/`);
+    if (parsed.hostname !== "i.ytimg.com") return null;
+    const match = /^\/vi\/([A-Za-z0-9_-]{11})\//u.exec(parsed.pathname);
+    return match?.[1] ?? null;
   } catch {
-    return false;
+    return null;
   }
 };
 export const fetchRemoteCover = async (
@@ -162,12 +164,10 @@ export const applyTrackMetadataToLibrary = Effect.fn(
   if (acquisitionBaseUrl !== undefined) {
     const requestedArtworkUrl = params.input.artworkUrl?.trim() ?? "";
     if (requestedArtworkUrl.length > 0) {
-      if (
-        youtubeVideoId !== null &&
-        isYoutubeThumbnailUrlForVideo(requestedArtworkUrl, youtubeVideoId)
-      ) {
+      const thumbVideoId = extractYoutubeThumbnailVideoId(requestedArtworkUrl);
+      if (thumbVideoId !== null) {
         fetchedCover = yield* Effect.promise(() =>
-          fetchYoutubeThumbnailCover(acquisitionBaseUrl, youtubeVideoId),
+          fetchYoutubeThumbnailCover(acquisitionBaseUrl, thumbVideoId),
         );
       }
       if (fetchedCover === null) {

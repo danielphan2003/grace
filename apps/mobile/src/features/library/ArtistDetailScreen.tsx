@@ -1,6 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import type { ArtistDetailResponse, ArtistDiscographyRelease, Track } from "@grace/contracts";
-import { Image, ScrollView, ScrollViewContent, Text, View } from "nitro-ui-renderer";
+import {
+  Image,
+  List,
+  ListDataSource,
+  type ListItem,
+  type ListRenderers,
+  Text,
+  View,
+} from "nitro-ui-renderer";
 import type { DiscographyFilter, RootNavigationProp } from "../../navigation/routes.ts";
 import { gracePlatform } from "../../platform/native.ts";
 import { getGraceStore, shallowEqualRecord, useGraceSelector } from "../../state/graceStore.ts";
@@ -43,6 +51,22 @@ import { TrackRow } from "./TrackRow.tsx";
 const HERO_HEIGHT = 312;
 const TOP_SONGS_PREVIEW_LIMIT = 4;
 const DISCOGRAPHY_PREVIEW_LIMIT = 4;
+const PLACEHOLDER_BIO_RE = /^(?:n\/?a|none|null|unknown|-+|\u2014+)$/iu;
+
+function cleanDisplayBio(bio: string | undefined): string | null {
+  const trimmed = bio?.trim();
+  if (!trimmed || PLACEHOLDER_BIO_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+type SimilarArtistRowTypes = {
+  readonly artist: {
+    readonly name: string;
+    readonly avatarUrl: string | null;
+    readonly isLast: boolean;
+    readonly themeKey: string;
+  };
+};
 
 export function ArtistDetailScreen(props: {
   readonly navigation: RootNavigationProp;
@@ -489,33 +513,43 @@ export function ArtistDetailScreen(props: {
         ) : null}
 
         {/* Borderless editorial About */}
-        {detail?.bio ? (
-          <View layout={{ paddingHorizontal: CONTENT_GUTTER, gap: 8 }}>
-            <Text fontSize={17} fontWeight="bold" color={theme.foreground}>
-              About
-            </Text>
-            <Text fontSize={14} color={theme.muted} numberOfLines={bioExpanded ? undefined : 3}>
-              {detail.bio}
-            </Text>
-            {bioExpanded && detail.genres && detail.genres.length > 0 ? (
-              <Text fontSize={12} color={theme.muted}>
-                {detail.genres.join(" · ")}
+        {(() => {
+          const cleanBio = cleanDisplayBio(detail?.bio);
+          if (!cleanBio) return null;
+          const canExpandBio =
+            cleanBio.length > 140 ||
+            cleanBio.includes("\n") ||
+            Boolean(detail?.genres && detail.genres.length > 0);
+          return (
+            <View layout={{ paddingHorizontal: CONTENT_GUTTER, gap: 8 }}>
+              <Text fontSize={17} fontWeight="bold" color={theme.foreground}>
+                About
               </Text>
-            ) : null}
-            <Pressable
-              onPress={() => {
-                triggerHaptic("selection");
-                setBioExpanded((prev) => !prev);
-              }}
-              layout={{ alignSelf: "flex-start", paddingVertical: 2 }}
-              style={{ cornerRadius: 8 }}
-            >
-              <Text fontSize={13} fontWeight="semibold" color={theme.primary}>
-                {bioExpanded ? "Show less" : "Read more"}
+              <Text fontSize={14} color={theme.muted} numberOfLines={bioExpanded ? undefined : 3}>
+                {cleanBio}
               </Text>
-            </Pressable>
-          </View>
-        ) : null}
+              {bioExpanded && detail?.genres && detail.genres.length > 0 ? (
+                <Text fontSize={12} color={theme.muted}>
+                  {detail.genres.join(" · ")}
+                </Text>
+              ) : null}
+              {canExpandBio ? (
+                <Pressable
+                  onPress={() => {
+                    triggerHaptic("selection");
+                    setBioExpanded((prev) => !prev);
+                  }}
+                  layout={{ alignSelf: "flex-start", paddingVertical: 2 }}
+                  style={{ cornerRadius: 8 }}
+                >
+                  <Text fontSize={13} fontWeight="semibold" color={theme.primary}>
+                    {bioExpanded ? "Show less" : "Read more"}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          );
+        })()}
 
         {/* Horizontal Similar artists avatar strip */}
         {detail && detail.similarArtists.length > 0 ? (
@@ -528,50 +562,13 @@ export function ArtistDetailScreen(props: {
             >
               Similar artists
             </Text>
-            <ScrollView
-              showsHorizontalScrollIndicator={false}
-              showsVerticalScrollIndicator={false}
-              layout={{ height: 118, flex: 0 }}
-            >
-              <ScrollViewContent
-                layout={{
-                  flexDirection: "row",
-                  gap: 14,
-                  paddingHorizontal: CONTENT_GUTTER,
-                }}
-              >
-                {detail.similarArtists.map((similar) => (
-                  <Pressable
-                    key={similar.name}
-                    onPress={() => {
-                      triggerHaptic("selection");
-                      props.navigation.navigate("ArtistDetail", { artist: similar.name });
-                    }}
-                    layout={{ width: 82, alignItems: "center", gap: 7 }}
-                    style={{ cornerRadius: 12 }}
-                  >
-                    <RemoteImage
-                      url={similar.avatarUrl ?? null}
-                      authHeader={null}
-                      artist={similar.name}
-                      title={similar.name}
-                      size={76}
-                      cornerRadius={38}
-                      borderColor={colorWithAlpha(theme.foreground, theme.dark ? 0.1 : 0.08)}
-                    />
-                    <Text
-                      fontSize={12}
-                      fontWeight="medium"
-                      color={theme.foreground}
-                      textAlign="center"
-                      numberOfLines={2}
-                    >
-                      {similar.name}
-                    </Text>
-                  </Pressable>
-                ))}
-              </ScrollViewContent>
-            </ScrollView>
+            <SimilarArtistsStrip
+              artists={detail.similarArtists}
+              onOpenArtist={(name) => {
+                triggerHaptic("selection");
+                props.navigation.navigate("ArtistDetail", { artist: name });
+              }}
+            />
           </View>
         ) : null}
       </ScrollPage>
@@ -605,6 +602,8 @@ export function ArtistDetailScreen(props: {
         </GraceGlassPill>
 
         <ContextMenu
+          opensOnTap
+          menuGravity="end"
           title={props.artist}
           items={() => [
             { id: "copy_artist", title: "Copy artist name" },
@@ -633,5 +632,94 @@ export function ArtistDetailScreen(props: {
         </ContextMenu>
       </View>
     </GraceGlassScope>
+  );
+}
+
+function SimilarArtistsStrip(props: {
+  readonly artists: ArtistDetailResponse["similarArtists"];
+  readonly onOpenArtist: (name: string) => void;
+}) {
+  const theme = useTheme();
+  const themeKey = `${theme.dark ? "d" : "l"}:${theme.foreground}`;
+
+  const items = useMemo<ReadonlyArray<ListItem<SimilarArtistRowTypes>>>(
+    () =>
+      props.artists.map((similar, index) => ({
+        key: similar.name,
+        type: "artist" as const,
+        data: {
+          name: similar.name,
+          avatarUrl: similar.avatarUrl ?? null,
+          isLast: index === props.artists.length - 1,
+          themeKey,
+        },
+      })),
+    [props.artists, themeKey],
+  );
+
+  const [dataSource] = useState(() => {
+    const ds = new ListDataSource<SimilarArtistRowTypes>({
+      isContentEqualByType: {
+        artist: (a, b) =>
+          a.data.name === b.data.name &&
+          a.data.avatarUrl === b.data.avatarUrl &&
+          a.data.isLast === b.data.isLast &&
+          a.data.themeKey === b.data.themeKey,
+      },
+    });
+    ds.replaceData(items, false);
+    return ds;
+  });
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- synchronously updates virtualized horizontal list items before paint
+  useLayoutEffect(() => {
+    dataSource.replaceData(items, false);
+  }, [dataSource, items]);
+
+  const renderers = useMemo<ListRenderers<SimilarArtistRowTypes>>(
+    () => ({
+      artist: ({ item }) => (
+        <View layout={{ paddingRight: item.data.isLast ? 0 : 14 }}>
+          <Pressable
+            onPress={() => props.onOpenArtist(item.data.name)}
+            layout={{ width: 82, alignItems: "center", gap: 7 }}
+            style={{ cornerRadius: 12 }}
+          >
+            <RemoteImage
+              url={item.data.avatarUrl}
+              authHeader={null}
+              artist={item.data.name}
+              title={item.data.name}
+              size={76}
+              cornerRadius={38}
+              borderColor={colorWithAlpha(theme.foreground, theme.dark ? 0.1 : 0.08)}
+            />
+            <Text
+              fontSize={12}
+              fontWeight="medium"
+              color={theme.foreground}
+              textAlign="center"
+              numberOfLines={2}
+            >
+              {item.data.name}
+            </Text>
+          </Pressable>
+        </View>
+      ),
+    }),
+    [props.onOpenArtist, theme.dark, theme.foreground],
+  );
+
+  return (
+    <List
+      horizontal
+      dataSource={dataSource}
+      renderers={renderers}
+      estimatedItemSize={96}
+      contentPadding={{ left: CONTENT_GUTTER, right: CONTENT_GUTTER }}
+      showsHorizontalScrollIndicator={false}
+      showsVerticalScrollIndicator={false}
+      layout={{ height: 118, flex: 0 }}
+    />
   );
 }

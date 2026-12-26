@@ -509,7 +509,8 @@ export const fetchArtistMetadata = async (
   const portraitUrl =
     sanitizeExternalImageUrl(yt?.portraitUrl) ?? deezer?.portraitUrl ?? mbWiki?.portraitUrl;
 
-  const bio = trimString(mbWiki?.bio, 1600) ?? trimString(yt?.bio, 1600);
+  const rawBio = trimString(mbWiki?.bio, 1600) ?? trimString(yt?.bio, 1600);
+  const bio = rawBio && !/^(?:n\/?a|none|null|unknown|-+)$/iu.test(rawBio) ? rawBio : undefined;
   const origin = mbWiki?.origin;
   const activeSince = mbWiki?.activeSince;
   const monthlyListeners = trimString(yt?.monthlyListeners, 80);

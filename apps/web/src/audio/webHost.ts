@@ -1,4 +1,4 @@
-// @effect-diagnostics globalFetch:off -- browser host adapter binding @grace/client-runtime to globalThis.fetch, localStorage, and Bearer/local cover resolution.
+// @effect-diagnostics globalFetch:off globalDate:off -- browser host adapter binding @grace/client-runtime to globalThis.fetch, localStorage, and Bearer/local cover resolution with failure TTLs.
 import {
   GraceApiClient,
   LOCAL_ENVIRONMENT_ID,
@@ -129,10 +129,21 @@ export const createEnvApiClient = (envId: EnvironmentId): GraceApiClient =>
   );
 
 // Authenticated remote & local cover object-URL cache for <img> / CSS backgrounds.
-const remoteCoverUrlCache = new Map<string, string>();
+const REMOTE_COVER_MAX_ENTRIES = 256;
+const REMOTE_COVER_MAX_BYTES = 16 * 1024 * 1024;
+const REMOTE_COVER_FAILURE_TTL_MS = 60_000;
+
+interface RemoteCoverCacheEntry {
+  readonly url: string;
+  readonly bytes: number;
+}
+
+const remoteCoverUrlCache = new Map<string, RemoteCoverCacheEntry>();
+const remoteCoverFailures = new Map<string, number>();
 const remoteCoverInflight = new Set<string>();
 const pendingLocalCoverReads = new Set<string>();
 const coverUrlListeners = new Set<() => void>();
+let remoteCoverCacheBytes = 0;
 let lastServerFingerprints = new Map<string, string>();
 let remoteCoverEpoch = 0;
 
@@ -140,6 +151,38 @@ const emitCoverUrls = (): void => {
   for (const listener of coverUrlListeners) {
     listener();
   }
+};
+
+const revokeRemoteCoverUrl = (entry: RemoteCoverCacheEntry): void => {
+  if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    URL.revokeObjectURL(entry.url);
+  }
+};
+
+const evictRemoteCovers = (): void => {
+  while (
+    remoteCoverUrlCache.size > REMOTE_COVER_MAX_ENTRIES ||
+    remoteCoverCacheBytes > REMOTE_COVER_MAX_BYTES
+  ) {
+    const oldest = remoteCoverUrlCache.entries().next().value;
+    if (oldest === undefined) break;
+    const [cacheKey, entry] = oldest;
+    remoteCoverUrlCache.delete(cacheKey);
+    remoteCoverCacheBytes -= entry.bytes;
+    revokeRemoteCoverUrl(entry);
+  }
+};
+
+const cacheRemoteCover = (cacheKey: string, url: string, bytes: number): void => {
+  const existing = remoteCoverUrlCache.get(cacheKey);
+  if (existing !== undefined) {
+    remoteCoverUrlCache.delete(cacheKey);
+    remoteCoverCacheBytes -= existing.bytes;
+    if (existing.url !== url) revokeRemoteCoverUrl(existing);
+  }
+  remoteCoverUrlCache.set(cacheKey, { url, bytes });
+  remoteCoverCacheBytes += bytes;
+  evictRemoteCovers();
 };
 
 subscribeRemoteConnection(() => {
@@ -157,16 +200,17 @@ subscribeRemoteConnection(() => {
 
   if (staleServers.size > 0 || currentFingerprints.size === 0) {
     remoteCoverEpoch += 1;
-    for (const [cacheKey, objUrl] of remoteCoverUrlCache) {
+    for (const [cacheKey, entry] of remoteCoverUrlCache) {
       const sep = cacheKey.indexOf("|");
       const serverUrl = sep >= 0 ? cacheKey.slice(0, sep) : "";
       if (currentFingerprints.size === 0 || staleServers.has(serverUrl)) {
-        if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
-          URL.revokeObjectURL(objUrl);
-        }
+        revokeRemoteCoverUrl(entry);
         remoteCoverUrlCache.delete(cacheKey);
+        remoteCoverCacheBytes -= entry.bytes;
       }
     }
+    remoteCoverCacheBytes = Math.max(0, remoteCoverCacheBytes);
+    remoteCoverFailures.clear();
     remoteCoverInflight.clear();
   }
   emitCoverUrls();
@@ -195,7 +239,17 @@ const resolveRemoteCoverSrc = (
 
   const cacheKey = `${targetConn.serverUrl}|${cacheKeySuffix}`;
   const cached = remoteCoverUrlCache.get(cacheKey);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    remoteCoverUrlCache.delete(cacheKey);
+    remoteCoverUrlCache.set(cacheKey, cached);
+    return cached.url;
+  }
+
+  const failedAt = remoteCoverFailures.get(cacheKey);
+  if (failedAt !== undefined) {
+    if (Date.now() - failedAt < REMOTE_COVER_FAILURE_TTL_MS) return undefined;
+    remoteCoverFailures.delete(cacheKey);
+  }
 
   if (
     !remoteCoverInflight.has(cacheKey) &&
@@ -209,16 +263,29 @@ const resolveRemoteCoverSrc = (
     const targetEnvId = targetConn.environmentId;
     void fetchWithEnvAuth(targetEnvId, path)
       .then(async (res) => {
-        if (!res.ok) return;
+        if (epoch !== remoteCoverEpoch) return;
+        if (!res.ok) {
+          remoteCoverFailures.set(cacheKey, Date.now());
+          return;
+        }
         const blob = await res.blob();
-        if (epoch !== remoteCoverEpoch || blob.size === 0) return;
+        if (epoch !== remoteCoverEpoch) return;
+        if (blob.size === 0) {
+          remoteCoverFailures.set(cacheKey, Date.now());
+          return;
+        }
         const activeConn = getRemoteConnections().find((c) => c.serverUrl === serverUrl);
         if (!activeConn) return;
         const objUrl = URL.createObjectURL(blob);
-        remoteCoverUrlCache.set(cacheKey, objUrl);
+        remoteCoverFailures.delete(cacheKey);
+        cacheRemoteCover(cacheKey, objUrl, blob.size);
         emitCoverUrls();
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (epoch === remoteCoverEpoch) {
+          remoteCoverFailures.set(cacheKey, Date.now());
+        }
+      })
       .finally(() => {
         remoteCoverInflight.delete(cacheKey);
       });

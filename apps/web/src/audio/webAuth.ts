@@ -468,17 +468,59 @@ const restoreDesktopCapabilitiesFromRaw = (
 const extraRemoteCapsById = new Map<EnvironmentId, RemoteEnvCapabilities>();
 let memoryConnections: Array<RemoteEnvConnection> = [];
 const connectionListeners = new Set<() => void>();
+let cachedConnections: ReadonlyArray<RemoteEnvConnection> | null = null;
+let cachedConnectionsStorage: Storage | null = null;
+const observedStorageWindows = new WeakSet<object>();
+
+const readLocalStorage = (): Storage | null => {
+  try {
+    return typeof localStorage === "undefined" ? null : localStorage;
+  } catch {
+    return null;
+  }
+};
+
+const invalidateConnectionsCache = (): void => {
+  cachedConnections = null;
+  cachedConnectionsStorage = null;
+};
 
 const emitConnections = (next: ReadonlyArray<RemoteEnvConnection>): void => {
   memoryConnections = [...next];
+  cachedConnections = memoryConnections;
+  cachedConnectionsStorage = readLocalStorage();
   for (const listener of connectionListeners) {
     listener();
   }
 };
 
+const ensureStorageListener = (): void => {
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  if (observedStorageWindows.has(window)) return;
+  observedStorageWindows.add(window);
+  window.addEventListener("storage", (event) => {
+    if (
+      event.key !== null &&
+      event.key !== STORAGE_KEY_LINKED_ENVIRONMENTS &&
+      event.key !== REMOTE_ENV_STORAGE_KEY
+    ) {
+      return;
+    }
+    invalidateConnectionsCache();
+    if (readLocalStorage() !== null) {
+      emitConnections(loadAndMigrateConnections());
+    }
+  });
+};
+
 const loadAndMigrateConnections = (): ReadonlyArray<RemoteEnvConnection> => {
-  if (typeof localStorage === "undefined") {
+  ensureStorageListener();
+  const storage = readLocalStorage();
+  if (storage === null) {
     return memoryConnections;
+  }
+  if (cachedConnections !== null && cachedConnectionsStorage === storage) {
+    return cachedConnections;
   }
   const linked = restoreDesktopCapabilitiesFromRaw(readLinkedEnvironments(browserStorageHost));
   if (linked.length > 0) {
@@ -486,6 +528,8 @@ const loadAndMigrateConnections = (): ReadonlyArray<RemoteEnvConnection> => {
       configToConnection(cfg, extraRemoteCapsById.get(cfg.id)),
     );
     memoryConnections = connections;
+    cachedConnections = connections;
+    cachedConnectionsStorage = storage;
     return connections;
   }
 
@@ -500,11 +544,15 @@ const loadAndMigrateConnections = (): ReadonlyArray<RemoteEnvConnection> => {
     writeLinkedEnvironments(browserStorageHost, [migrated]);
     const connections = [configToConnection(migrated, legacy.capabilities)];
     memoryConnections = connections;
+    cachedConnections = connections;
+    cachedConnectionsStorage = storage;
     return connections;
   }
 
   memoryConnections = [];
-  return [];
+  cachedConnections = memoryConnections;
+  cachedConnectionsStorage = storage;
+  return memoryConnections;
 };
 
 if (typeof localStorage !== "undefined") {

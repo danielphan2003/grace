@@ -1011,42 +1011,68 @@ const HistoryRow = Schema.Struct({
 });
 const decodeHistoryRows = Schema.decodeUnknownEffect(Schema.Array(HistoryRow));
 
-const PlayStatsTotalsRow = Schema.Struct({
-  total_plays: Schema.Int,
-  total_duration_ms: Schema.Int,
-  unique_tracks: Schema.Int,
-  unique_artists: Schema.Int,
-});
-const decodePlayStatsTotalsRows = Schema.decodeUnknownEffect(Schema.Array(PlayStatsTotalsRow));
-
-const TopTrackRow = Schema.Struct({
+const PlayStatsScanRow = Schema.Struct({
   track_id: Schema.NullOr(Schema.String),
   title: Schema.String,
   artist: Schema.String,
   album: Schema.String,
-  cover_hash: Schema.NullOr(Schema.String),
-  play_count: Schema.Int,
   duration_ms: Schema.Int,
 });
-const decodeTopTrackRows = Schema.decodeUnknownEffect(Schema.Array(TopTrackRow));
+const decodePlayStatsScanRows = Schema.decodeUnknownEffect(Schema.Array(PlayStatsScanRow));
 
-const TopArtistRow = Schema.Struct({
+const TrackStatsMetaRow = Schema.Struct({
+  id: Schema.String,
+  title: Schema.String,
   artist: Schema.String,
-  cover_hash: Schema.NullOr(Schema.String),
-  play_count: Schema.Int,
-  duration_ms: Schema.Int,
-  unique_tracks: Schema.Int,
-});
-const decodeTopArtistRows = Schema.decodeUnknownEffect(Schema.Array(TopArtistRow));
-
-const TopAlbumRow = Schema.Struct({
   album: Schema.String,
+  cover_hash: Schema.NullOr(Schema.String),
+});
+const decodeTrackStatsMetaRows = Schema.decodeUnknownEffect(Schema.Array(TrackStatsMetaRow));
+
+const ArtistCoverRow = Schema.Struct({
   artist: Schema.String,
   cover_hash: Schema.NullOr(Schema.String),
-  play_count: Schema.Int,
-  duration_ms: Schema.Int,
 });
-const decodeTopAlbumRows = Schema.decodeUnknownEffect(Schema.Array(TopAlbumRow));
+const decodeArtistCoverRows = Schema.decodeUnknownEffect(Schema.Array(ArtistCoverRow));
+
+const AlbumCoverRow = Schema.Struct({
+  artist: Schema.String,
+  album: Schema.String,
+  cover_hash: Schema.NullOr(Schema.String),
+});
+const decodeAlbumCoverRows = Schema.decodeUnknownEffect(Schema.Array(AlbumCoverRow));
+
+const STATS_FULL_TRACK_SCAN_THRESHOLD = 2000;
+
+// Matches SQLite TRIM(x): strips leading/trailing ASCII space (U+0020) only.
+const sqliteTrim = (value: string): string => {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 32) start += 1;
+  while (end > start && value.charCodeAt(end - 1) === 32) end -= 1;
+  return start === 0 && end === value.length ? value : value.slice(start, end);
+};
+
+// Matches SQLite default LOWER(x): lowercases ASCII A-Z only.
+const sqliteAsciiLower = (value: string): string => {
+  let firstUpper = -1;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 65 && code <= 90) {
+      firstUpper = i;
+      break;
+    }
+  }
+  if (firstUpper === -1) return value;
+  let out = value.slice(0, firstUpper);
+  for (let i = firstUpper; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    out += code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : value[i]!;
+  }
+  return out;
+};
+
+const compareBinary = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 const PlayEventRow = Schema.Struct({
   id: Schema.Int,
@@ -4710,71 +4736,392 @@ const make = Effect.gen(function* () {
               ? now - 365 * dayMs
               : 0;
 
-    const totalsRows = yield* reader`
-      SELECT
-        COUNT(*) AS total_plays,
-        COALESCE(SUM(duration_ms), 0) AS total_duration_ms,
-        COUNT(DISTINCT COALESCE(track_id, artist || char(0) || title)) AS unique_tracks,
-        COUNT(DISTINCT CASE WHEN TRIM(artist) <> '' THEN LOWER(TRIM(artist)) END) AS unique_artists
+    // Single pass over play_events in range, then two-stage rollup:
+    // distinct tracks -> artist/album rollups -> cover lookup for top 10 winners only.
+    const eventRows = yield* reader`
+      SELECT track_id, title, artist, album, duration_ms
       FROM play_events
       WHERE user_id = ${userId} AND played_at_ms >= ${sinceMs}
-    `.pipe(Effect.flatMap(decodePlayStatsTotalsRows));
-    const totals = totalsRows[0];
+    `.pipe(Effect.flatMap(decodePlayStatsScanRows));
 
-    const topTrackRows = yield* reader`
-      SELECT
-        p.track_id,
-        COALESCE(t.title, p.title) AS title,
-        COALESCE(t.artist, p.artist) AS artist,
-        COALESCE(t.album, p.album) AS album,
-        t.cover_hash,
-        COUNT(*) AS play_count,
-        COALESCE(SUM(p.duration_ms), 0) AS duration_ms
-      FROM play_events p
-      LEFT JOIN tracks t ON t.id = p.track_id
-      WHERE p.user_id = ${userId} AND p.played_at_ms >= ${sinceMs}
-      GROUP BY COALESCE(p.track_id, p.artist || char(0) || p.title)
-      ORDER BY play_count DESC, duration_ms DESC, title ASC
-      LIMIT 10
-    `.pipe(Effect.flatMap(decodeTopTrackRows));
+    interface TrackVariantAgg {
+      readonly artist: string;
+      readonly album: string;
+      playCount: number;
+      durationMs: number;
+    }
+    interface TrackAgg {
+      readonly trackId: string;
+      readonly title: string;
+      readonly artist: string;
+      readonly album: string;
+      playCount: number;
+      durationMs: number;
+      // Populated only if a second distinct (artist, album) snapshot is seen for this track_id.
+      // Preserves exact SQL artist/album rollups when a deleted (orphan) track spanned a retag.
+      variants: Map<string, TrackVariantAgg> | null;
+    }
+    interface NullTrackAgg {
+      readonly title: string;
+      readonly artist: string;
+      readonly album: string;
+      playCount: number;
+      durationMs: number;
+      // Populated only if a second distinct album is seen for the same (artist, title).
+      albumVariants: Map<string, { playCount: number; durationMs: number }> | null;
+    }
 
-    const topArtistRows = yield* reader`
-      SELECT
-        COALESCE(t.artist, p.artist) AS artist,
-        a.cover_hash,
-        COUNT(*) AS play_count,
-        COALESCE(SUM(p.duration_ms), 0) AS duration_ms,
-        COUNT(DISTINCT COALESCE(p.track_id, p.title)) AS unique_tracks
-      FROM play_events p
-      LEFT JOIN tracks t ON t.id = p.track_id
-      LEFT JOIN artist_summary a ON a.artist = COALESCE(t.artist, p.artist)
-      WHERE p.user_id = ${userId}
-        AND p.played_at_ms >= ${sinceMs}
-        AND TRIM(COALESCE(t.artist, p.artist)) <> ''
-      GROUP BY COALESCE(t.artist, p.artist)
-      ORDER BY play_count DESC, duration_ms DESC, artist ASC
-      LIMIT 10
-    `.pipe(Effect.flatMap(decodeTopArtistRows));
+    let totalPlays = 0;
+    let totalDurationMs = 0;
+    const uniqueArtistKeys = new Set<string>();
+    const byTrackId = new Map<string, TrackAgg>();
+    const nullTracks = new Map<string, NullTrackAgg>();
 
-    const topAlbumRows = yield* reader`
-      SELECT
-        COALESCE(t.album, p.album) AS album,
-        COALESCE(t.artist, p.artist) AS artist,
-        a.cover_hash,
-        COUNT(*) AS play_count,
-        COALESCE(SUM(p.duration_ms), 0) AS duration_ms
-      FROM play_events p
-      LEFT JOIN tracks t ON t.id = p.track_id
-      LEFT JOIN album_summary a
-        ON a.artist = COALESCE(t.artist, p.artist)
-        AND a.album = COALESCE(t.album, p.album)
-      WHERE p.user_id = ${userId}
-        AND p.played_at_ms >= ${sinceMs}
-        AND TRIM(COALESCE(t.album, p.album)) <> ''
-      GROUP BY COALESCE(t.artist, p.artist), COALESCE(t.album, p.album)
-      ORDER BY play_count DESC, duration_ms DESC, album ASC
-      LIMIT 10
-    `.pipe(Effect.flatMap(decodeTopAlbumRows));
+    for (const row of eventRows) {
+      totalPlays += 1;
+      totalDurationMs += row.duration_ms;
+
+      const trimmedArtist = sqliteTrim(row.artist);
+      if (trimmedArtist !== "") {
+        uniqueArtistKeys.add(sqliteAsciiLower(trimmedArtist));
+      }
+
+      if (row.track_id !== null) {
+        const existing = byTrackId.get(row.track_id);
+        if (existing === undefined) {
+          byTrackId.set(row.track_id, {
+            trackId: row.track_id,
+            title: row.title,
+            artist: row.artist,
+            album: row.album,
+            playCount: 1,
+            durationMs: row.duration_ms,
+            variants: null,
+          });
+        } else {
+          if (
+            existing.variants === null &&
+            (row.artist !== existing.artist || row.album !== existing.album)
+          ) {
+            const firstKey = `${existing.artist}\0${existing.album}`;
+            existing.variants = new Map([
+              [
+                firstKey,
+                {
+                  artist: existing.artist,
+                  album: existing.album,
+                  playCount: existing.playCount,
+                  durationMs: existing.durationMs,
+                },
+              ],
+            ]);
+          }
+          existing.playCount += 1;
+          existing.durationMs += row.duration_ms;
+          if (existing.variants !== null) {
+            const variantKey = `${row.artist}\0${row.album}`;
+            const variant = existing.variants.get(variantKey);
+            if (variant === undefined) {
+              existing.variants.set(variantKey, {
+                artist: row.artist,
+                album: row.album,
+                playCount: 1,
+                durationMs: row.duration_ms,
+              });
+            } else {
+              variant.playCount += 1;
+              variant.durationMs += row.duration_ms;
+            }
+          }
+        }
+      } else {
+        const nullKey = `${row.artist}\0${row.title}`;
+        const existing = nullTracks.get(nullKey);
+        if (existing === undefined) {
+          nullTracks.set(nullKey, {
+            title: row.title,
+            artist: row.artist,
+            album: row.album,
+            playCount: 1,
+            durationMs: row.duration_ms,
+            albumVariants: null,
+          });
+        } else {
+          if (existing.albumVariants === null && row.album !== existing.album) {
+            existing.albumVariants = new Map([
+              [existing.album, { playCount: existing.playCount, durationMs: existing.durationMs }],
+            ]);
+          }
+          existing.playCount += 1;
+          existing.durationMs += row.duration_ms;
+          if (existing.albumVariants !== null) {
+            const variant = existing.albumVariants.get(row.album);
+            if (variant === undefined) {
+              existing.albumVariants.set(row.album, {
+                playCount: 1,
+                durationMs: row.duration_ms,
+              });
+            } else {
+              variant.playCount += 1;
+              variant.durationMs += row.duration_ms;
+            }
+          }
+        }
+      }
+    }
+
+    let uniqueTracks = byTrackId.size;
+    for (const nullKey of nullTracks.keys()) {
+      if (!byTrackId.has(nullKey)) uniqueTracks += 1;
+    }
+
+    const trackMetaById = new Map<string, typeof TrackStatsMetaRow.Type>();
+    if (byTrackId.size > 0) {
+      if (byTrackId.size < STATS_FULL_TRACK_SCAN_THRESHOLD) {
+        const trackIds = Array.from(byTrackId.keys());
+        for (const chunk of chunked(trackIds, ID_QUERY_CHUNK)) {
+          const placeholders = chunk.map(() => "?").join(", ");
+          const metaRows = yield* reader
+            .unsafe(
+              `SELECT id, title, artist, album, cover_hash FROM tracks WHERE id IN (${placeholders})`,
+              chunk,
+            )
+            .pipe(Effect.flatMap(decodeTrackStatsMetaRows));
+          for (const meta of metaRows) {
+            trackMetaById.set(meta.id, meta);
+          }
+        }
+      } else {
+        const metaRows = yield* reader`
+          SELECT id, title, artist, album, cover_hash FROM tracks
+        `.pipe(Effect.flatMap(decodeTrackStatsMetaRows));
+        for (const meta of metaRows) {
+          if (byTrackId.has(meta.id)) {
+            trackMetaById.set(meta.id, meta);
+          }
+        }
+      }
+    }
+
+    interface ResolvedTrack {
+      readonly trackId: string | null;
+      readonly title: string;
+      readonly artist: string;
+      readonly album: string;
+      readonly coverHash: string | null;
+      readonly playCount: number;
+      readonly durationMs: number;
+    }
+    interface ArtistAgg {
+      readonly artist: string;
+      playCount: number;
+      durationMs: number;
+      readonly uniqueTrackKeys: Set<string>;
+    }
+    interface AlbumAgg {
+      readonly artist: string;
+      readonly album: string;
+      playCount: number;
+      durationMs: number;
+    }
+
+    const resolvedTracks: Array<ResolvedTrack> = [];
+    const artistAggMap = new Map<string, ArtistAgg>();
+    const albumAggMap = new Map<string, AlbumAgg>();
+
+    const addArtistAndAlbum = (
+      artist: string,
+      album: string,
+      playCount: number,
+      durationMs: number,
+      uniqueTrackKey: string,
+    ): void => {
+      if (sqliteTrim(artist) !== "") {
+        let artistAgg = artistAggMap.get(artist);
+        if (artistAgg === undefined) {
+          artistAgg = {
+            artist,
+            playCount: 0,
+            durationMs: 0,
+            uniqueTrackKeys: new Set<string>(),
+          };
+          artistAggMap.set(artist, artistAgg);
+        }
+        artistAgg.playCount += playCount;
+        artistAgg.durationMs += durationMs;
+        artistAgg.uniqueTrackKeys.add(uniqueTrackKey);
+      }
+
+      if (sqliteTrim(album) !== "") {
+        const albumKey = `${artist}\0${album}`;
+        let albumAgg = albumAggMap.get(albumKey);
+        if (albumAgg === undefined) {
+          albumAgg = { artist, album, playCount: 0, durationMs: 0 };
+          albumAggMap.set(albumKey, albumAgg);
+        }
+        albumAgg.playCount += playCount;
+        albumAgg.durationMs += durationMs;
+      }
+    };
+
+    for (const track of byTrackId.values()) {
+      const meta = trackMetaById.get(track.trackId);
+      if (meta !== undefined) {
+        resolvedTracks.push({
+          trackId: track.trackId,
+          title: meta.title,
+          artist: meta.artist,
+          album: meta.album,
+          coverHash: meta.cover_hash,
+          playCount: track.playCount,
+          durationMs: track.durationMs,
+        });
+        addArtistAndAlbum(
+          meta.artist,
+          meta.album,
+          track.playCount,
+          track.durationMs,
+          track.trackId,
+        );
+      } else {
+        resolvedTracks.push({
+          trackId: track.trackId,
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+          coverHash: null,
+          playCount: track.playCount,
+          durationMs: track.durationMs,
+        });
+        if (track.variants === null) {
+          addArtistAndAlbum(
+            track.artist,
+            track.album,
+            track.playCount,
+            track.durationMs,
+            track.trackId,
+          );
+        } else {
+          for (const variant of track.variants.values()) {
+            addArtistAndAlbum(
+              variant.artist,
+              variant.album,
+              variant.playCount,
+              variant.durationMs,
+              track.trackId,
+            );
+          }
+        }
+      }
+    }
+
+    for (const nullTrack of nullTracks.values()) {
+      resolvedTracks.push({
+        trackId: null,
+        title: nullTrack.title,
+        artist: nullTrack.artist,
+        album: nullTrack.album,
+        coverHash: null,
+        playCount: nullTrack.playCount,
+        durationMs: nullTrack.durationMs,
+      });
+      if (nullTrack.albumVariants === null) {
+        addArtistAndAlbum(
+          nullTrack.artist,
+          nullTrack.album,
+          nullTrack.playCount,
+          nullTrack.durationMs,
+          nullTrack.title,
+        );
+      } else {
+        if (sqliteTrim(nullTrack.artist) !== "") {
+          let artistAgg = artistAggMap.get(nullTrack.artist);
+          if (artistAgg === undefined) {
+            artistAgg = {
+              artist: nullTrack.artist,
+              playCount: 0,
+              durationMs: 0,
+              uniqueTrackKeys: new Set<string>(),
+            };
+            artistAggMap.set(nullTrack.artist, artistAgg);
+          }
+          artistAgg.playCount += nullTrack.playCount;
+          artistAgg.durationMs += nullTrack.durationMs;
+          artistAgg.uniqueTrackKeys.add(nullTrack.title);
+        }
+        for (const [album, variant] of nullTrack.albumVariants) {
+          if (sqliteTrim(album) !== "") {
+            const albumKey = `${nullTrack.artist}\0${album}`;
+            let albumAgg = albumAggMap.get(albumKey);
+            if (albumAgg === undefined) {
+              albumAgg = {
+                artist: nullTrack.artist,
+                album,
+                playCount: 0,
+                durationMs: 0,
+              };
+              albumAggMap.set(albumKey, albumAgg);
+            }
+            albumAgg.playCount += variant.playCount;
+            albumAgg.durationMs += variant.durationMs;
+          }
+        }
+      }
+    }
+
+    resolvedTracks.sort(
+      (a, b) =>
+        b.playCount - a.playCount || b.durationMs - a.durationMs || compareBinary(a.title, b.title),
+    );
+    const topTracksResolved = resolvedTracks.slice(0, 10);
+
+    const sortedArtists = Array.from(artistAggMap.values());
+    sortedArtists.sort(
+      (a, b) =>
+        b.playCount - a.playCount ||
+        b.durationMs - a.durationMs ||
+        compareBinary(a.artist, b.artist),
+    );
+    const topArtistsResolved = sortedArtists.slice(0, 10);
+
+    const sortedAlbums = Array.from(albumAggMap.values());
+    sortedAlbums.sort(
+      (a, b) =>
+        b.playCount - a.playCount ||
+        b.durationMs - a.durationMs ||
+        compareBinary(a.album, b.album) ||
+        compareBinary(a.artist, b.artist),
+    );
+    const topAlbumsResolved = sortedAlbums.slice(0, 10);
+
+    const artistCoverByName = new Map<string, string | null>();
+    if (topArtistsResolved.length > 0) {
+      const placeholders = topArtistsResolved.map(() => "?").join(", ");
+      const artistCoverRows = yield* reader
+        .unsafe(
+          `SELECT artist, cover_hash FROM artist_summary WHERE artist IN (${placeholders})`,
+          topArtistsResolved.map((entry) => entry.artist),
+        )
+        .pipe(Effect.flatMap(decodeArtistCoverRows));
+      for (const row of artistCoverRows) {
+        artistCoverByName.set(row.artist, row.cover_hash);
+      }
+    }
+
+    const albumCoverByKey = new Map<string, string | null>();
+    if (topAlbumsResolved.length > 0) {
+      const clauses = topAlbumsResolved.map(() => "(artist = ? AND album = ?)").join(" OR ");
+      const params: Array<string> = [];
+      for (const entry of topAlbumsResolved) {
+        params.push(entry.artist, entry.album);
+      }
+      const albumCoverRows = yield* reader
+        .unsafe(`SELECT artist, album, cover_hash FROM album_summary WHERE ${clauses}`, params)
+        .pipe(Effect.flatMap(decodeAlbumCoverRows));
+      for (const row of albumCoverRows) {
+        albumCoverByKey.set(`${row.artist}\0${row.album}`, row.cover_hash);
+      }
+    }
 
     const recentRows = yield* reader
       .unsafe(
@@ -4812,40 +5159,42 @@ const make = Effect.gen(function* () {
 
     const response = ListeningStatsResponse.make({
       range,
-      totalPlays: totals?.total_plays ?? 0,
-      totalDurationMs: totals?.total_duration_ms ?? 0,
-      uniqueTracks: totals?.unique_tracks ?? 0,
-      uniqueArtists: totals?.unique_artists ?? 0,
+      totalPlays,
+      totalDurationMs,
+      uniqueTracks,
+      uniqueArtists: uniqueArtistKeys.size,
       streakDays,
-      topTracks: topTrackRows.map((row) =>
+      topTracks: topTracksResolved.map((row) =>
         TopTrackStat.make({
-          ...(row.track_id !== null ? { trackId: TrackId.make(row.track_id) } : {}),
+          ...(row.trackId !== null ? { trackId: TrackId.make(row.trackId) } : {}),
           title: row.title,
           artist: row.artist,
           album: row.album,
-          ...(row.cover_hash !== null ? { coverHash: row.cover_hash } : {}),
-          playCount: row.play_count,
-          durationMs: row.duration_ms,
+          ...(row.coverHash !== null ? { coverHash: row.coverHash } : {}),
+          playCount: row.playCount,
+          durationMs: row.durationMs,
         }),
       ),
-      topArtists: topArtistRows.map((row) =>
-        TopArtistStat.make({
+      topArtists: topArtistsResolved.map((row) => {
+        const coverHash = artistCoverByName.get(row.artist) ?? null;
+        return TopArtistStat.make({
           artist: row.artist,
-          ...(row.cover_hash !== null ? { coverHash: row.cover_hash } : {}),
-          playCount: row.play_count,
-          durationMs: row.duration_ms,
-          uniqueTracks: row.unique_tracks,
-        }),
-      ),
-      topAlbums: topAlbumRows.map((row) =>
-        TopAlbumStat.make({
+          ...(coverHash !== null ? { coverHash } : {}),
+          playCount: row.playCount,
+          durationMs: row.durationMs,
+          uniqueTracks: row.uniqueTrackKeys.size,
+        });
+      }),
+      topAlbums: topAlbumsResolved.map((row) => {
+        const coverHash = albumCoverByKey.get(`${row.artist}\0${row.album}`) ?? null;
+        return TopAlbumStat.make({
           album: row.album,
           artist: row.artist,
-          ...(row.cover_hash !== null ? { coverHash: row.cover_hash } : {}),
-          playCount: row.play_count,
-          durationMs: row.duration_ms,
-        }),
-      ),
+          ...(coverHash !== null ? { coverHash } : {}),
+          playCount: row.playCount,
+          durationMs: row.durationMs,
+        });
+      }),
       recentPlays: recentRows.map(rowToPlayEventEntry),
     });
     if (generation === statsGeneration) {

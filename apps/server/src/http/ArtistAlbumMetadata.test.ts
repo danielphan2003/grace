@@ -222,7 +222,7 @@ describe("Artist and Album metadata aggregation and routes", () => {
                       trackCount: 4,
                     },
                   ],
-                  similarArtists: [{ name: "Sora Takahashi" }],
+                  similarArtists: [{ name: "Sora Takahashi" }, { name: "erid ensemble" }],
                   fetchedAtMs: 1_796_880_000_000,
                 }),
               );
@@ -285,6 +285,10 @@ describe("Artist and Album metadata aggregation and routes", () => {
                 const orbitEp = firstArtist.discography.find((d) => d.title === "Orbit EP");
                 expect(tauAlbum?.inLibrary).toBe(true);
                 expect(orbitEp?.inLibrary).toBe(false);
+                expect(firstArtist.similarArtists).toEqual([
+                  { name: "Sora Takahashi", inLibrary: false },
+                  { name: "erid ensemble", inLibrary: true },
+                ]);
                 expect(getArtistHits()).toBe(1);
 
                 // Second request hits SQLite cache without calling acquisition again.
@@ -347,6 +351,7 @@ describe("Artist and Album metadata aggregation and routes", () => {
           expect(artist.topSongs.every((s) => s.inLibrary)).toBe(true);
           expect(artist.discography.length).toBeGreaterThan(0);
           expect(artist.discography.every((d) => d.inLibrary)).toBe(true);
+          expect(artist.similarArtists).toEqual([]);
 
           const albumRes = yield* webRequest(
             webHandler,

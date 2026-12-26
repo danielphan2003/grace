@@ -2049,6 +2049,16 @@ export function evaluateAutoSkip(params: {
       reason: null,
     };
   }
+  const isFavorite =
+    params.track.isFavorite ?? params.context.favoriteIds?.has(params.track.id) ?? false;
+  if (isFavorite) {
+    return {
+      shouldAutoSkip: false,
+      skipProbability: pred.skipProbability,
+      confidence: pred.confidence,
+      reason: null,
+    };
+  }
   if (params.consecutiveAutoSkips >= 2) {
     return {
       shouldAutoSkip: false,
@@ -2057,16 +2067,16 @@ export function evaluateAutoSkip(params: {
       reason: null,
     };
   }
-  // Never auto-skip tracks without direct, verified local dislike-skip evidence on this track
-  // (protects newly imported Takeout/history tracks, unplayed tracks, and single fatigue skips).
+  // Never auto-skip tracks without strong, direct local dislike-skip evidence on this track
+  // (protects newly imported Takeout/history tracks, unplayed tracks, and occasional fatigue skips).
   const ts = params.model.trackStats.get(String(params.track.id));
   const localTrackPlays = ts ? Math.max(0, ts.plays - ts.priorPlays) : 0;
   const hasDirectDislikeEvidence =
     ts !== undefined &&
-    localTrackPlays >= 2 &&
-    ts.dislikeSkips >= 2 &&
-    ts.dislikeSkips / localTrackPlays >= 0.5 &&
-    (ts.consecutiveSkips >= 1 || ts.dislikeSkips / Math.max(1, ts.plays) >= 0.5);
+    localTrackPlays >= 3 &&
+    ts.dislikeSkips >= 3 &&
+    ts.dislikeSkips / localTrackPlays >= 0.6 &&
+    (ts.consecutiveSkips >= 2 || ts.dislikeSkips / Math.max(1, ts.plays) >= 0.6);
   if (!hasDirectDislikeEvidence) {
     return {
       shouldAutoSkip: false,
@@ -2076,7 +2086,7 @@ export function evaluateAutoSkip(params: {
     };
   }
   const threshold = Math.max(0.65, Math.min(0.96, params.settings.autoSkipThreshold));
-  if (pred.confidence >= 0.55 && pred.skipProbability >= threshold) {
+  if (pred.confidence >= 0.65 && pred.skipProbability >= threshold) {
     return {
       shouldAutoSkip: true,
       skipProbability: pred.skipProbability,

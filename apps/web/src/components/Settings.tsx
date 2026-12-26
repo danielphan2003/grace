@@ -1121,8 +1121,8 @@ function NowPlayingView({ onBack }: { onBack: () => void }) {
         <div className="settings-section-label">Gestures</div>
         <div className="settings-card">
           <SwitchRow
-            label="Tap artwork sides to seek"
-            subtitle="Skip 10s from the edges of album art"
+            label="Double-tap artwork sides to seek"
+            subtitle="Double-tap edges of album art to skip 10s"
             checked={playerPrefs.tapArtworkSideToSeek}
             onChange={(next) => setWebTapArtworkSideToSeek(next)}
           />

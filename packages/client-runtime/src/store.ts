@@ -354,6 +354,7 @@ export class GraceClientStore {
   private readonly telemetry: PlaybackTelemetryEngine;
   private lastKnownVolume: number | null = null;
   private pendingSkipSource: PlaybackSkipSource | null = null;
+  private pendingNavDirection: "next" | "previous" | null = null;
   private telemetrySyncInFlight: Promise<boolean> | null = null;
   private telemetryFlushTimer: unknown = undefined;
 
@@ -1807,6 +1808,7 @@ export class GraceClientStore {
     this.latestAudioAnchorNowMs = Date.now();
     this.telemetry.updatePosition(snapshot.positionMs);
     const prevAudio = this.state.audio;
+    const prevIndex = this.state.queueIndex;
     const prevTrackId = this.state.currentTrack?.id ?? null;
     let nextIndex = this.state.queueIndex;
     let nextTrack = this.state.currentTrack;
@@ -1884,34 +1886,50 @@ export class GraceClientStore {
     }
 
     if (trackChanged && nextTrack) {
+      const navSource = this.pendingSkipSource;
+      const navDirection = this.pendingNavDirection;
+      this.pendingSkipSource = null;
+      this.pendingNavDirection = null;
       if (prevTrackId && this.telemetry.getActiveTrackId() === prevTrackId) {
-        const source = this.pendingSkipSource ?? "auto";
+        const source = navSource ?? "auto";
         this.finishActiveTelemetry(source, undefined, prevAudio.positionMs);
       }
-      this.pendingSkipSource = null;
       if (this.telemetry.getActiveTrackId() !== nextTrack.id) {
-        const autoTrigger: PlaybackTrigger =
-          this.state.repeatMode === "one"
-            ? "auto_repeat"
-            : this.state.shuffle
-              ? this.state.shuffleBypassedTiering || this.state.shuffleConfig.mode !== "tiered"
-                ? "auto_shuffle"
-                : "auto_tiered_shuffle"
-              : "auto_queue";
-        const autoSkip = this.telemetry.evaluateAutoSkip(nextTrack, autoTrigger, {
-          queueLength: this.state.queue.length,
-          favoriteIds: this.state.favoriteIds,
-          favoriteAddedAtMs: this.state.favoriteAddedAtMs,
-        });
-        const hasAnotherTrack = nextIndex + 1 < this.state.queue.length;
-        if (autoSkip.shouldAutoSkip && hasAnotherTrack) {
-          this.beginTelemetryForTrack(nextTrack, autoTrigger, this.state.queue.length, nextIndex);
-          this.finishActiveTelemetry("auto", "skipped", 0);
-          this.pendingSkipSource = "auto";
-          this.audio.next();
-          return;
+        const isManualNavigation =
+          navDirection === "previous" || (navSource !== null && navSource !== "auto");
+        const movedForward =
+          nextIndex > prevIndex ||
+          (this.state.repeatMode === "all" &&
+            prevIndex === this.state.queue.length - 1 &&
+            nextIndex === 0);
+        const isNaturalForwardAdvance = !isManualNavigation && movedForward;
+        const nextTrigger: PlaybackTrigger =
+          navDirection === "previous"
+            ? "manual_replay"
+            : this.state.repeatMode === "one"
+              ? "auto_repeat"
+              : this.state.shuffle
+                ? this.state.shuffleBypassedTiering || this.state.shuffleConfig.mode !== "tiered"
+                  ? "auto_shuffle"
+                  : "auto_tiered_shuffle"
+                : "auto_queue";
+        if (isNaturalForwardAdvance) {
+          const autoSkip = this.telemetry.evaluateAutoSkip(nextTrack, nextTrigger, {
+            queueLength: this.state.queue.length,
+            favoriteIds: this.state.favoriteIds,
+            favoriteAddedAtMs: this.state.favoriteAddedAtMs,
+          });
+          const hasAnotherTrack = nextIndex + 1 < this.state.queue.length;
+          if (autoSkip.shouldAutoSkip && hasAnotherTrack) {
+            this.beginTelemetryForTrack(nextTrack, nextTrigger, this.state.queue.length, nextIndex);
+            this.finishActiveTelemetry("auto", "skipped", 0);
+            this.pendingSkipSource = "auto";
+            this.pendingNavDirection = null;
+            this.audio.next();
+            return;
+          }
         }
-        this.beginTelemetryForTrack(nextTrack, autoTrigger, this.state.queue.length, nextIndex);
+        this.beginTelemetryForTrack(nextTrack, nextTrigger, this.state.queue.length, nextIndex);
       }
       this.persistPlayback();
       this.maybeLoadLyricsForTrack(nextTrack);
@@ -4240,6 +4258,7 @@ export class GraceClientStore {
     const currentTrack = effectiveQueue[effectiveIndex] ?? null;
     this.lastRecordedTrackId = null;
     this.pendingSkipSource = null;
+    this.pendingNavDirection = null;
     this.pendingTrackGuard = currentTrack ? this.createPendingTrackGuard(currentTrack) : null;
     this.emit({
       ...emitPatch,
@@ -4393,6 +4412,7 @@ export class GraceClientStore {
       this.finishActiveTelemetry(skipSource);
     }
     this.pendingSkipSource = null;
+    this.pendingNavDirection = null;
     this.pendingTrackGuard = currentTrack ? this.createPendingTrackGuard(currentTrack) : null;
     this.emit({ queueIndex: index, currentTrack });
     if (currentTrack) {
@@ -4726,6 +4746,7 @@ export class GraceClientStore {
         this.finishActiveTelemetry(skipSource);
       }
       this.pendingSkipSource = skipSource;
+      this.pendingNavDirection = "next";
       if (target) {
         this.pendingTrackGuard = this.createPendingTrackGuard(target);
       }
@@ -4754,6 +4775,7 @@ export class GraceClientStore {
         this.finishActiveTelemetry(skipSource);
       }
       this.pendingSkipSource = skipSource;
+      this.pendingNavDirection = "previous";
       if (target) {
         this.pendingTrackGuard = this.createPendingTrackGuard(target);
       }

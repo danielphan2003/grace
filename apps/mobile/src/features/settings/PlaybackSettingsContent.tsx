@@ -364,10 +364,10 @@ export function NowPlayingSettingsContent(): React.JSX.Element {
 
       <SettingsSwitchRow
         icon="tune"
-        title="Tap artwork sides to seek"
-        subtitle="Skip back or forward 10 seconds"
+        title="Double-tap artwork sides to seek"
+        subtitle="Double-tap edges to skip back or forward 10 seconds"
         checked={tapArtworkSideToSeek}
-        contentDescription="Tap artwork sides to seek"
+        contentDescription="Double-tap artwork sides to seek"
         onChange={setTapArtworkSideToSeek}
       />
     </GroupedSection>

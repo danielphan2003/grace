@@ -548,6 +548,13 @@ export function Listen(props: Props) {
   const tapOrigin = useRef<{ readonly x: number; readonly y: number; readonly id: number } | null>(
     null,
   );
+  const lastArtworkTap = useRef<{
+    readonly side: "left" | "right";
+    readonly timeMs: number;
+    readonly x: number;
+    readonly y: number;
+    readonly comboActive: boolean;
+  } | null>(null);
   const seekFeedbackTimer = useRef<number | null>(null);
   const [seekFeedback, setSeekFeedback] = useState<"back" | "forward" | null>(null);
   // oxlint-disable-next-line grace/no-unreasoned-state-sync -- clear tap-seek indicator timer on unmount
@@ -607,14 +614,42 @@ export function Listen(props: Props) {
     const origin = tapOrigin.current;
     tapOrigin.current = null;
     if (!origin || origin.id !== event.pointerId || !prefs.tapArtworkSideToSeek) return;
-    if (Math.hypot(event.clientX - origin.x, event.clientY - origin.y) >= 8) return;
+    if (Math.hypot(event.clientX - origin.x, event.clientY - origin.y) >= 8) {
+      lastArtworkTap.current = null;
+      return;
+    }
     const duration = currentDuration(state, track);
     if (!state.currentTrack || duration <= 0) return;
     const rect = event.currentTarget.getBoundingClientRect();
     if (rect.width <= 0) return;
     const ratio = (event.clientX - rect.left) / rect.width;
-    if (ratio > 0.32 && ratio < 0.68) return;
-    const deltaMs = ratio <= 0.32 ? -10_000 : 10_000;
+    if (ratio > 0.32 && ratio < 0.68) {
+      lastArtworkTap.current = null;
+      return;
+    }
+    const side: "left" | "right" = ratio <= 0.32 ? "left" : "right";
+    const nowMs = Date.now();
+    const prevTap = lastArtworkTap.current;
+    const sameSide = prevTap !== null && prevTap.side === side;
+    const elapsedMs = prevTap !== null ? nowMs - prevTap.timeMs : Number.POSITIVE_INFINITY;
+    const withinDoubleTapSlop =
+      prevTap !== null && Math.hypot(event.clientX - prevTap.x, event.clientY - prevTap.y) <= 64;
+    const shouldSeek =
+      (sameSide && prevTap.comboActive && elapsedMs >= 0 && elapsedMs <= 650) ||
+      (sameSide &&
+        !prevTap.comboActive &&
+        elapsedMs >= 0 &&
+        elapsedMs <= 320 &&
+        withinDoubleTapSlop);
+    lastArtworkTap.current = {
+      side,
+      timeMs: nowMs,
+      x: event.clientX,
+      y: event.clientY,
+      comboActive: shouldSeek,
+    };
+    if (!shouldSeek) return;
+    const deltaMs = side === "left" ? -10_000 : 10_000;
     const currentPos = player.getClockSnapshot().positionMs;
     const nextPos = Math.max(0, Math.min(duration, currentPos + deltaMs));
     player.seekTo(nextPos);

@@ -1,4 +1,4 @@
-import { memo, useCallback, type ComponentRef, useRef, useState } from "react";
+import { memo, useCallback, type ComponentRef, useEffect, useRef, useState } from "react";
 import { NavigationContainer } from "nitro-ui-navigation";
 import { View } from "nitro-ui-renderer";
 import { AlbumDetailScreen } from "./features/library/AlbumDetailScreen.tsx";
@@ -32,10 +32,12 @@ import { createSheetStackNavigator } from "./navigation/createSheetStackNavigato
 import { RootStack } from "./navigation/routes.ts";
 import { AppPrefsProvider, useAppPrefs } from "./state/appPrefs.tsx";
 import {
+  consumePendingDeepLink,
   setLocalModeDismissed,
   useActiveArtworkHue,
   useGraceSelector,
   useLocalModeDismissed,
+  usePendingDeepLink,
 } from "./state/graceStore.ts";
 import { GraceGlassScope } from "./ui/GraceGlass.ts";
 import { type NativeViewHandle } from "./ui/Motion.ts";
@@ -53,6 +55,9 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
   const windowSize = useWindowSize();
   const navRef = useRef<ComponentRef<typeof NavigationContainer> | null>(null);
   const navHostRef = useRef<NativeViewHandle | null>(null);
+  const collapsePlayerRef = useRef<(() => void) | null>(null);
+  const [navReady, setNavReady] = useState(false);
+  const pendingDeepLink = usePendingDeepLink();
   const handlePlayerOpaqueChange = useCallback((opaque: boolean) => {
     navHostRef.current?.setHidden(opaque);
   }, []);
@@ -60,6 +65,20 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
     navRef.current?.navigate(name, params);
   };
   const [activeRouteName, setActiveRouteName] = useState<string>("Library");
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- dispatches queued Android intent deep links into the imperative NavigationContainer router once mounted
+  useEffect(() => {
+    if (!navReady || !pendingDeepLink) return;
+    const nav = navRef.current;
+    if (!nav || !nav.isReady()) return;
+    consumePendingDeepLink(pendingDeepLink);
+    collapsePlayerRef.current?.();
+    if (pendingDeepLink.kind === "memory") {
+      nav.navigate("MemoryDetail", { memoryId: pendingDeepLink.memoryId });
+    } else if (pendingDeepLink.kind === "search") {
+      nav.navigate("Search", { initialQuery: pendingDeepLink.initialQuery });
+    }
+  }, [navReady, pendingDeepLink]);
 
   const showMiniPlayer =
     activeRouteName === "Library" ||
@@ -83,6 +102,9 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
       <View ref={navHostRef} layout={{ flex: 1 }}>
         <NavigationContainer
           ref={navRef}
+          onReady={() => {
+            setNavReady(true);
+          }}
           onStateChange={() => {
             const current = navRef.current?.getCurrentRoute()?.name;
             if (current) setActiveRouteName(current);
@@ -315,6 +337,7 @@ const ConnectedNavigator = memo(function ConnectedNavigator() {
 
       <ExpandablePlayer
         miniHidden={!showMiniPlayer}
+        collapseRef={collapsePlayerRef}
         onOpaqueCoverChange={handlePlayerOpaqueChange}
         onNavigateAlbum={(album, artist, seedTrackId) => {
           navigateTo("AlbumDetail", { album, artist, seedTrackId });

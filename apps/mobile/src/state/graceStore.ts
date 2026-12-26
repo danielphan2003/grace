@@ -21,6 +21,7 @@ import type { ClockSubscriberDemand } from "@grace/domain";
 import type { ImageLoader } from "nitro-ui-renderer/hybrids";
 import { tracksByIdFor } from "../features/library/libraryList.logic.ts";
 import { parseGracePairingUri } from "../features/pairing/pairing.logic.ts";
+import { parseGraceDeepLink, type GraceDeepLink } from "../navigation/deepLink.logic.ts";
 import { platformFetch } from "../platform/globals.ts";
 import {
   createNativeAudioHost,
@@ -849,8 +850,21 @@ export function getGraceStore(): GraceClientStore {
     syncArtworkHueFromSnapshot();
   });
 
-  // Handle grace://pair and web #pair= links from Android intents.
+  // Handle grace:// deep links (song recognition results, pairing, and web #pair= links).
   gracePlatform().setOpenUrlListener((url) => {
+    const deepLink = parseGraceDeepLink(url);
+    if (deepLink) {
+      if (
+        deepLink.kind === "memory" &&
+        store.getSnapshot().connected &&
+        !store.getSnapshot().memories.some((m) => m.id === deepLink.memoryId)
+      ) {
+        void store.loadMemories();
+      }
+      enqueuePendingDeepLink(deepLink);
+      return;
+    }
+
     const parsed = parseGracePairingUri(url, store.getSnapshot().serverUrl);
     if (!parsed) return;
     const deviceName = gracePlatform().getDeviceName() || "Android";
@@ -1025,6 +1039,40 @@ function getArtworkHueSnapshot(): number {
 
 export function useActiveArtworkHue(): number {
   return useSyncExternalStore(subscribeArtworkHue, getArtworkHueSnapshot);
+}
+
+let pendingDeepLink: GraceDeepLink | null = null;
+const pendingDeepLinkListeners = new Set<() => void>();
+
+function emitPendingDeepLink(): void {
+  for (const listener of pendingDeepLinkListeners) listener();
+}
+
+export function enqueuePendingDeepLink(link: GraceDeepLink): void {
+  pendingDeepLink = link;
+  emitPendingDeepLink();
+}
+
+export function consumePendingDeepLink(expected: GraceDeepLink): void {
+  if (pendingDeepLink !== expected) return;
+  pendingDeepLink = null;
+  emitPendingDeepLink();
+}
+
+function subscribePendingDeepLink(listener: () => void): () => void {
+  getGraceStore();
+  pendingDeepLinkListeners.add(listener);
+  return () => {
+    pendingDeepLinkListeners.delete(listener);
+  };
+}
+
+function getPendingDeepLinkSnapshot(): GraceDeepLink | null {
+  return pendingDeepLink;
+}
+
+export function usePendingDeepLink(): GraceDeepLink | null {
+  return useSyncExternalStore(subscribePendingDeepLink, getPendingDeepLinkSnapshot);
 }
 
 export function useActiveBlurredCover(): ImageLoader | null {

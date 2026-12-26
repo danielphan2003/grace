@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Text, View } from "nitro-ui-renderer";
 import type { RootNavigationProp } from "../../navigation/routes.ts";
 import { getGraceStore, useGraceState } from "../../state/graceStore.ts";
@@ -28,12 +28,26 @@ export function MemoryDetailScreen(props: {
     () => (memory ? trackById(state.tracks, memory.trackId) : null),
     [memory, state.tracks],
   );
+  const [loadedMemoryId, setLoadedMemoryId] = useState<string | null>(null);
+  const needsFetch = !memory && state.connected && loadedMemoryId !== props.memoryId;
+
+  // oxlint-disable-next-line grace/no-unreasoned-state-sync -- refreshes memories when a notification deep link opens before the latest server sync arrives
+  useEffect(() => {
+    if (!needsFetch) return;
+    let cancelled = false;
+    void store.loadMemories().finally(() => {
+      if (!cancelled) setLoadedMemoryId(props.memoryId);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsFetch, props.memoryId, store]);
 
   if (!memory) {
     return (
       <ScrollPage paddingBottom={bottomPadding}>
         <Text fontSize={15} color={theme.muted}>
-          Memory not found.
+          {needsFetch ? "Loading memory..." : "Memory not found."}
         </Text>
       </ScrollPage>
     );

@@ -188,6 +188,12 @@ export interface UserTasteProfile {
   readonly recentlyPlayedTrackIds: ReadonlySet<string>;
 }
 
+interface CachedTasteProfile {
+  readonly profile: UserTasteProfile;
+  readonly recentCutoffMs: number;
+  readonly minRecentPlayedAtMs: number | null;
+}
+
 export interface AppliedMutationResult {
   readonly receipt: MutationReceipt;
   readonly favoriteTrackIds?: ReadonlyArray<TrackId> | undefined;
@@ -1250,6 +1256,7 @@ const MAX_TOKEN_TOUCH_CACHE = 4096;
 const COVER_META_CACHE_MAX_ENTRIES = 4096;
 const COVER_BYTES_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const MAX_STATS_CACHE_ENTRIES = 64;
+const MAX_TASTE_PROFILE_CACHE_ENTRIES = 16;
 
 const make = Effect.gen(function* () {
   const writer = yield* SqlClient.SqlClient;
@@ -1294,11 +1301,19 @@ const make = Effect.gen(function* () {
   let statsGeneration = 0;
   const cachedListeningStats = new Map<string, ListeningStatsResponse>();
   const cachedHistoryMlPriors = new Map<string, HistoryMlPriorsResponse>();
+  let tasteProfileGeneration = 0;
+  const cachedTasteProfiles = new Map<string, CachedTasteProfile>();
+
+  const invalidateTasteProfiles = () => {
+    tasteProfileGeneration += 1;
+    cachedTasteProfiles.clear();
+  };
 
   const invalidateStats = () => {
     statsGeneration += 1;
     cachedListeningStats.clear();
     cachedHistoryMlPriors.clear();
+    invalidateTasteProfiles();
   };
 
   const invalidateCatalogCounts = () => {
@@ -2556,15 +2571,14 @@ const make = Effect.gen(function* () {
   );
 
   const deleteOrphanedCovers = Effect.fn("LibraryStore.deleteOrphanedCovers")(function* () {
-    const orphans = yield* reader<{ readonly hash: string }>`
-        SELECT hash FROM covers
-        WHERE hash NOT IN (SELECT DISTINCT cover_hash FROM tracks WHERE cover_hash IS NOT NULL)
-      `;
+    const orphans = yield* writer<{ readonly hash: string }>`
+      DELETE FROM covers
+      WHERE NOT EXISTS (
+        SELECT 1 FROM tracks t WHERE t.cover_hash = covers.hash
+      )
+      RETURNING hash
+    `;
     if (orphans.length === 0) return 0;
-    yield* writer`
-        DELETE FROM covers
-        WHERE hash NOT IN (SELECT DISTINCT cover_hash FROM tracks WHERE cover_hash IS NOT NULL)
-      `;
     if (coversDir !== undefined) {
       yield* Effect.sync(() => {
         for (const orphan of orphans) {
@@ -3755,8 +3769,13 @@ const make = Effect.gen(function* () {
     const result = yield* writer.withTransaction(run);
     if (result.createdTracks !== undefined && result.createdTracks.length > 0) {
       invalidateCatalogCounts();
-    } else if ((result.report.playHistory?.inserted ?? 0) > 0) {
-      invalidateStats();
+    } else {
+      if ((result.report.playHistory?.inserted ?? 0) > 0) {
+        invalidateStats();
+      }
+      if (result.favorites !== undefined) {
+        invalidateTasteProfiles();
+      }
     }
     return result;
   }, storeError("LibraryStore.importYoutubeMusic"));
@@ -3800,6 +3819,7 @@ const make = Effect.gen(function* () {
         return ids;
       }),
     );
+    invalidateTasteProfiles();
     return trackIds;
   }, storeError("LibraryStore.setFavorite"));
 
@@ -3932,6 +3952,7 @@ const make = Effect.gen(function* () {
           return { cursor, updatedFavorites, updatedPlaylists: changedPlaylists };
         }),
       );
+      invalidateCatalogCounts();
       return result;
     },
     storeError("LibraryStore.transferFavoritesAndRemoveTrack"),
@@ -4839,7 +4860,21 @@ const make = Effect.gen(function* () {
     recentWindowMs = 6 * 3_600_000,
   ) {
     const now = yield* Clock.currentTimeMillis;
-    const recentCutoffMs = now - Math.max(0, recentWindowMs);
+    const normalizedWindowMs = Math.max(0, recentWindowMs);
+    const recentCutoffMs = now - normalizedWindowMs;
+    const cacheKey = `${userId}\0${normalizedWindowMs}`;
+    const cached = readCacheEntry(cachedTasteProfiles, cacheKey);
+    if (
+      cached !== undefined &&
+      recentCutoffMs >= cached.recentCutoffMs &&
+      (cached.minRecentPlayedAtMs === null || recentCutoffMs <= cached.minRecentPlayedAtMs)
+    ) {
+      return cached.profile;
+    }
+    if (cached !== undefined) {
+      cachedTasteProfiles.delete(cacheKey);
+    }
+    const generation = tasteProfileGeneration;
 
     const favRows = yield* reader<{ readonly track_id: string }>`
       SELECT track_id FROM favorite_tracks WHERE user_id = ${userId}
@@ -4854,9 +4889,12 @@ const make = Effect.gen(function* () {
       LEFT JOIN tracks t ON t.id = h.track_id
       WHERE h.user_id = ${userId} AND h.play_count > 0
     `;
-    const recentRows = yield* reader<{ readonly track_id: string }>`
-      SELECT DISTINCT track_id
-      FROM play_events
+    const recentRows = yield* reader<{
+      readonly track_id: string;
+      readonly played_at_ms: number;
+    }>`
+      SELECT track_id, played_at_ms
+      FROM play_events INDEXED BY idx_play_events_user_played_at
       WHERE user_id = ${userId}
         AND track_id IS NOT NULL
         AND played_at_ms >= ${recentCutoffMs}
@@ -4872,14 +4910,30 @@ const make = Effect.gen(function* () {
         artistPlayCounts.set(artistKey, (artistPlayCounts.get(artistKey) ?? 0) + row.play_count);
       }
     }
-    const recentlyPlayedTrackIds = new Set(recentRows.map((row) => row.track_id));
+    const recentlyPlayedTrackIds = new Set<string>();
+    let minRecentPlayedAtMs: number | null = null;
+    for (const row of recentRows) {
+      recentlyPlayedTrackIds.add(row.track_id);
+      if (minRecentPlayedAtMs === null || row.played_at_ms < minRecentPlayedAtMs) {
+        minRecentPlayedAtMs = row.played_at_ms;
+      }
+    }
 
-    return {
+    const profile: UserTasteProfile = {
       favoriteTrackIds,
       trackPlayCounts,
       artistPlayCounts,
       recentlyPlayedTrackIds,
-    } satisfies UserTasteProfile;
+    };
+    if (generation === tasteProfileGeneration) {
+      writeCacheEntry(
+        cachedTasteProfiles,
+        cacheKey,
+        { profile, recentCutoffMs, minRecentPlayedAtMs },
+        MAX_TASTE_PROFILE_CACHE_ENTRIES,
+      );
+    }
+    return profile;
   }, storeError("LibraryStore.getUserTasteProfile"));
 
   const exportPlayEvents = Effect.fn("LibraryStore.exportPlayEvents")(function* (
@@ -5251,8 +5305,12 @@ const make = Effect.gen(function* () {
         } satisfies AppliedMutationResult;
       }),
     );
-    if (applied.receipt.applied && applied.historyEntry !== undefined) {
-      invalidateStats();
+    if (applied.receipt.applied) {
+      if (applied.historyEntry !== undefined) {
+        invalidateStats();
+      } else if (envelope.mutation._tag === "Favorite") {
+        invalidateTasteProfiles();
+      }
     }
     return applied;
   }, storeError("LibraryStore.applyMutation"));

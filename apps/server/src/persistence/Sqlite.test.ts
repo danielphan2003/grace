@@ -134,6 +134,35 @@ describe("@grace/server/persistence/Sqlite", () => {
             "idx_lyrics_cache_missing_text",
           ]),
         );
+        const partialIndexes = yield* writer<{
+          readonly name: string;
+          readonly sql: string;
+        }>`
+          SELECT name, sql FROM sqlite_schema
+          WHERE type = 'index'
+            AND name IN ('idx_tracks_missing_lyrics_updated', 'idx_tracks_cover_hash')
+        `;
+        const partialSql = new Map(partialIndexes.map((row) => [row.name, row.sql]));
+        expect(partialSql.get("idx_tracks_missing_lyrics_updated")).toContain("WHERE has_lyrics = 0");
+        expect(partialSql.get("idx_tracks_cover_hash")).toContain("WHERE cover_hash IS NOT NULL");
+        const missingLyricsPlan = yield* writer<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT id FROM tracks
+          WHERE has_lyrics = 0 AND file_path NOT LIKE 'youtube://%'
+          ORDER BY updated_at_ms DESC
+          LIMIT 50
+        `;
+        expect(missingLyricsPlan.map((row) => row.detail).join("\n")).toContain(
+          "idx_tracks_missing_lyrics_updated",
+        );
+        const orphanCoverPlan = yield* writer<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          DELETE FROM covers
+          WHERE NOT EXISTS (SELECT 1 FROM tracks t WHERE t.cover_hash = covers.hash)
+        `;
+        expect(orphanCoverPlan.map((row) => row.detail).join("\n")).toContain(
+          "idx_tracks_cover_hash",
+        );
       }).pipe(Effect.provide(openLayer()));
 
       const before = yield* Effect.gen(function* () {

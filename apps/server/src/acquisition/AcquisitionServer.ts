@@ -1,5 +1,6 @@
 // @effect-diagnostics globalTimers:off globalFetch:off globalDate:off nodeBuiltinImport:off globalConsole:off -- Runs the isolated provider bridge and its bounded child processes outside the Effect server runtime.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
@@ -100,6 +101,13 @@ type CachedAudio = {
   readonly contentType: string;
   readonly codec: string;
   readonly expiresAt: number;
+};
+
+type CachedDiskAudio = {
+  readonly path: string;
+  readonly size: number;
+  readonly contentType: string;
+  readonly codec: string;
 };
 
 type CachedCover = {
@@ -1069,6 +1077,115 @@ const parseByteRange = (
   return { kind: "partial", start, end };
 };
 
+const youtubeAudioBaseHeaders = (contentType: string, codec: string): Record<string, string> => ({
+  "accept-ranges": "bytes",
+  "cache-control": YOUTUBE_AUDIO_CACHE_CONTROL,
+  "content-type": contentType,
+  "x-grace-audio-codec": codec,
+  "x-grace-audio-source": "youtube",
+  "x-content-type-options": "nosniff",
+});
+
+const serveBufferedYoutubeAudio = (
+  request: NodeHttp.IncomingMessage,
+  response: NodeHttp.ServerResponse,
+  audio: CachedAudio,
+): void => {
+  const total = audio.data.byteLength;
+  const baseHeaders = youtubeAudioBaseHeaders(audio.contentType, audio.codec);
+  const rangeHeader = request.headers.range;
+  if (rangeHeader !== undefined) {
+    const range = parseByteRange(rangeHeader, total, {
+      caseInsensitive: false,
+      treatMalformedAsFull: false,
+    });
+    if (range.kind === "invalid") {
+      response.writeHead(416, {
+        ...baseHeaders,
+        "content-range": `bytes */${total}`,
+      });
+      response.end();
+      return;
+    }
+    const slice = audio.data.subarray(range.start, range.end + 1);
+    response.writeHead(206, {
+      ...baseHeaders,
+      "content-length": String(slice.byteLength),
+      "content-range": `bytes ${range.start}-${range.end}/${total}`,
+    });
+    response.end(slice);
+    return;
+  }
+  response.writeHead(200, {
+    ...baseHeaders,
+    "content-length": String(total),
+  });
+  response.end(audio.data);
+};
+
+const serveDiskYoutubeAudio = (
+  request: NodeHttp.IncomingMessage,
+  response: NodeHttp.ServerResponse,
+  audio: CachedDiskAudio,
+): Promise<void> =>
+  new Promise((resolve) => {
+    const total = audio.size;
+    const baseHeaders = youtubeAudioBaseHeaders(audio.contentType, audio.codec);
+    const rangeHeader = request.headers.range;
+    let status: 200 | 206 = 200;
+    let start = 0;
+    let end = total - 1;
+    if (rangeHeader !== undefined) {
+      const range = parseByteRange(rangeHeader, total, {
+        caseInsensitive: false,
+        treatMalformedAsFull: false,
+      });
+      if (range.kind === "invalid") {
+        response.writeHead(416, {
+          ...baseHeaders,
+          "content-range": `bytes */${total}`,
+        });
+        response.end();
+        resolve();
+        return;
+      }
+      status = 206;
+      start = range.start;
+      end = range.end;
+    }
+    if (response.destroyed) {
+      resolve();
+      return;
+    }
+    const contentLength = end - start + 1;
+    response.writeHead(status, {
+      ...baseHeaders,
+      "content-length": String(contentLength),
+      ...(status === 206 ? { "content-range": `bytes ${start}-${end}/${total}` } : {}),
+    });
+    const stream = NodeFS.createReadStream(audio.path, { start, end });
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      response.off("close", onClose);
+      response.off("finish", onFinish);
+      stream.off("error", onError);
+      stream.destroy();
+      resolve();
+    };
+    const onClose = () => finish();
+    const onFinish = () => finish();
+    const onError = () => {
+      if (!response.destroyed) response.destroy();
+      finish();
+    };
+    stream.once("error", onError);
+    response.once("close", onClose);
+    response.once("finish", onFinish);
+    stream.pipe(response);
+  });
+
 const pipeWebBodyToResponse = async (
   body: ReadableStream<Uint8Array>,
   response: NodeHttp.ServerResponse,
@@ -1376,9 +1493,11 @@ const cacheYoutubeAudio = (id: string, entry: CachedAudio): void => {
   );
 };
 
-const diskYoutubeCachePaths = (id: string) => ({
-  audio: NodePath.join(config.youtubeCacheDir, `${id}.audio`),
-  meta: NodePath.join(config.youtubeCacheDir, `${id}.json`),
+const AUDIO_FORMAT_PROBE_BYTES = 16;
+
+const diskYoutubeCachePaths = (id: string, cacheDir = config.youtubeCacheDir) => ({
+  audio: NodePath.join(cacheDir, `${id}.audio`),
+  meta: NodePath.join(cacheDir, `${id}.json`),
 });
 
 const DISK_AUDIO_CACHE_RECONCILE_INTERVAL_MS = 5 * 60_000;
@@ -1393,10 +1512,11 @@ const enqueueDiskYoutubeCacheOp = (op: () => Promise<void>): Promise<void> => {
   return next;
 };
 
-const pruneDiskYoutubeCache = async (now: number): Promise<void> => {
-  const entries = await NodeFSP.readdir(config.youtubeCacheDir, { withFileTypes: true }).catch(
-    () => null,
-  );
+const pruneDiskYoutubeCache = async (
+  now: number,
+  cacheDir = config.youtubeCacheDir,
+): Promise<void> => {
+  const entries = await NodeFSP.readdir(cacheDir, { withFileTypes: true }).catch(() => null);
   if (entries === null) {
     diskYoutubeCacheEstimatedBytes = 0;
     diskYoutubeCacheLastPruneAt = now;
@@ -1407,7 +1527,7 @@ const pruneDiskYoutubeCache = async (now: number): Promise<void> => {
     [];
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(".audio")) continue;
-    const filePath = NodePath.join(config.youtubeCacheDir, entry.name);
+    const filePath = NodePath.join(cacheDir, entry.name);
     const stat = await NodeFSP.stat(filePath).catch(() => null);
     if (stat === null) continue;
     files.push({ path: filePath, mtimeMs: stat.mtimeMs, size: stat.size });
@@ -1430,14 +1550,38 @@ const pruneDiskYoutubeCache = async (now: number): Promise<void> => {
   diskYoutubeCacheInitialized = true;
 };
 
-const readDiskYoutubeAudio = async (id: string): Promise<CachedAudio | null> => {
+const readAudioFormatHeader = async (filePath: string): Promise<Buffer> => {
+  const handle = await NodeFSP.open(filePath, "r");
+  try {
+    const buffer = Buffer.alloc(AUDIO_FORMAT_PROBE_BYTES);
+    const { bytesRead } = await handle.read(buffer, 0, AUDIO_FORMAT_PROBE_BYTES, 0);
+    return bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead);
+  } finally {
+    await handle.close().catch(() => {});
+  }
+};
+
+export const statDiskYoutubeAudio = async (
+  id: string,
+  cacheDir = config.youtubeCacheDir,
+): Promise<CachedDiskAudio | null> => {
   if (!YOUTUBE_ID.test(id)) return null;
-  const paths = diskYoutubeCachePaths(id);
+  const paths = diskYoutubeCachePaths(id, cacheDir);
   try {
     const stat = await NodeFSP.stat(paths.audio);
-    if (stat.size <= 0 || stat.size > MAX_AUDIO_BYTES) return null;
+    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_AUDIO_BYTES) return null;
     const metaRaw = await NodeFSP.readFile(paths.meta, "utf8").catch(() => "");
-    const meta = metaRaw.length > 0 ? (JSON.parse(metaRaw) as Record<string, unknown>) : {};
+    let meta: Record<string, unknown> = {};
+    if (metaRaw.length > 0) {
+      try {
+        const parsed: unknown = JSON.parse(metaRaw);
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          meta = parsed as Record<string, unknown>;
+        }
+      } catch {
+        meta = {};
+      }
+    }
     const cachedAt =
       typeof meta.cachedAt === "number" && Number.isFinite(meta.cachedAt)
         ? meta.cachedAt
@@ -1453,19 +1597,42 @@ const readDiskYoutubeAudio = async (id: string): Promise<CachedAudio | null> => 
       }
       return null;
     }
-    const data = await NodeFSP.readFile(paths.audio);
-    if (data.byteLength === 0) return null;
-    const detected = detectAudioFormat(data);
-    const contentType =
+    const metaContentType =
       typeof meta.contentType === "string" && meta.contentType.length > 0
         ? meta.contentType
-        : detected.contentType;
-    const codec =
-      typeof meta.codec === "string" && meta.codec.length > 0 ? meta.codec : detected.codec;
+        : undefined;
+    const metaCodec =
+      typeof meta.codec === "string" && meta.codec.length > 0 ? meta.codec : undefined;
+    let detected: { readonly contentType: string; readonly codec: string } | undefined;
+    if (metaContentType === undefined || metaCodec === undefined) {
+      const header = await readAudioFormatHeader(paths.audio);
+      if (header.byteLength === 0) return null;
+      detected = detectAudioFormat(header);
+    }
+    return {
+      path: paths.audio,
+      size: stat.size,
+      contentType: metaContentType ?? detected?.contentType ?? "application/octet-stream",
+      codec: metaCodec ?? detected?.codec ?? "unknown",
+    };
+  } catch {
+    return null;
+  }
+};
+
+const readDiskYoutubeAudio = async (
+  id: string,
+  cacheDir = config.youtubeCacheDir,
+): Promise<CachedAudio | null> => {
+  const disk = await statDiskYoutubeAudio(id, cacheDir);
+  if (disk === null) return null;
+  try {
+    const data = await NodeFSP.readFile(disk.path);
+    if (data.byteLength === 0) return null;
     const entry: CachedAudio = {
       data,
-      contentType,
-      codec,
+      contentType: disk.contentType,
+      codec: disk.codec,
       expiresAt: Date.now() + AUDIO_CACHE_TTL_MS,
     };
     cacheYoutubeAudio(id, entry);
@@ -1475,11 +1642,15 @@ const readDiskYoutubeAudio = async (id: string): Promise<CachedAudio | null> => 
   }
 };
 
-const writeDiskYoutubeAudio = async (id: string, entry: CachedAudio): Promise<void> => {
+const writeDiskYoutubeAudio = async (
+  id: string,
+  entry: CachedAudio,
+  cacheDir = config.youtubeCacheDir,
+): Promise<void> => {
   if (!YOUTUBE_ID.test(id)) return;
   try {
-    await NodeFSP.mkdir(config.youtubeCacheDir, { recursive: true, mode: 0o700 });
-    const paths = diskYoutubeCachePaths(id);
+    await NodeFSP.mkdir(cacheDir, { recursive: true, mode: 0o700 });
+    const paths = diskYoutubeCachePaths(id, cacheDir);
     const suffix = `${process.pid}.${Date.now()}.part`;
     const tmpAudio = `${paths.audio}.${suffix}`;
     const tmpMeta = `${paths.meta}.${suffix}`;
@@ -1495,7 +1666,7 @@ const writeDiskYoutubeAudio = async (id: string, entry: CachedAudio): Promise<vo
     await enqueueDiskYoutubeCacheOp(async () => {
       const now = Date.now();
       if (!diskYoutubeCacheInitialized) {
-        await pruneDiskYoutubeCache(now);
+        await pruneDiskYoutubeCache(now, cacheDir);
         return;
       }
       diskYoutubeCacheEstimatedBytes += writtenBytes;
@@ -1503,7 +1674,7 @@ const writeDiskYoutubeAudio = async (id: string, entry: CachedAudio): Promise<vo
         diskYoutubeCacheEstimatedBytes > MAX_DISK_AUDIO_CACHE_BYTES ||
         now - diskYoutubeCacheLastPruneAt >= DISK_AUDIO_CACHE_RECONCILE_INTERVAL_MS
       ) {
-        await pruneDiskYoutubeCache(now);
+        await pruneDiskYoutubeCache(now, cacheDir);
       }
     });
   } catch {
@@ -1511,12 +1682,15 @@ const writeDiskYoutubeAudio = async (id: string, entry: CachedAudio): Promise<vo
   }
 };
 
-const prefetchYoutubeAudio = (id: string): void => {
+const prefetchYoutubeAudio = (id: string, cacheDir = config.youtubeCacheDir): void => {
   if (!YOUTUBE_ID.test(id)) return;
-  void downloadYoutubeAudio(id).catch(() => {});
+  void downloadYoutubeAudio(id, cacheDir).catch(() => {});
 };
 
-const downloadYoutubeAudio = async (id: string): Promise<CachedAudio> => {
+const downloadYoutubeAudio = async (
+  id: string,
+  cacheDir = config.youtubeCacheDir,
+): Promise<CachedAudio> => {
   if (!YOUTUBE_ID.test(id)) throw new Error("invalid video id");
   const now = Date.now();
   const cached = youtubeAudioCache.get(id);
@@ -1525,7 +1699,7 @@ const downloadYoutubeAudio = async (id: string): Promise<CachedAudio> => {
     youtubeAudioCache.set(id, cached);
     return cached;
   }
-  const fromDisk = await readDiskYoutubeAudio(id);
+  const fromDisk = await readDiskYoutubeAudio(id, cacheDir);
   if (fromDisk !== null) return fromDisk;
   const inflight = youtubeAudioInflight.get(id);
   if (inflight !== undefined) return inflight;
@@ -1562,7 +1736,7 @@ const downloadYoutubeAudio = async (id: string): Promise<CachedAudio> => {
       expiresAt: Date.now() + AUDIO_CACHE_TTL_MS,
     };
     cacheYoutubeAudio(id, entry);
-    await writeDiskYoutubeAudio(id, entry);
+    await writeDiskYoutubeAudio(id, entry, cacheDir);
     return entry;
   })();
 
@@ -1665,7 +1839,11 @@ const lookupLyrics = async (
   return result;
 };
 
-const server = NodeHttp.createServer(async (request, response) => {
+const handleAcquisitionRequest = async (
+  request: NodeHttp.IncomingMessage,
+  response: NodeHttp.ServerResponse,
+  cacheDir: string,
+): Promise<void> => {
   const url = new URL(request.url ?? "/", "http://acquisition.local");
   try {
     if (request.method === "GET" && url.pathname === "/health") {
@@ -1971,56 +2149,22 @@ const server = NodeHttp.createServer(async (request, response) => {
         youtubeAudioCacheBytes -= cachedFull.data.byteLength;
         cachedFull = undefined;
       }
-      if (cachedFull === undefined) {
-        const fromDisk = await readDiskYoutubeAudio(videoId);
-        if (fromDisk !== null) {
-          cachedFull = fromDisk;
-        } else {
-          const streamed = await proxyDirectYoutubeStream(videoId, request, response);
-          if (streamed) {
-            prefetchYoutubeAudio(videoId);
-            return;
-          }
-        }
-      }
-      const audio = cachedFull ?? (await downloadYoutubeAudio(videoId));
-      const total = audio.data.byteLength;
-      const baseHeaders: Record<string, string> = {
-        "accept-ranges": "bytes",
-        "cache-control": YOUTUBE_AUDIO_CACHE_CONTROL,
-        "content-type": audio.contentType,
-        "x-grace-audio-codec": audio.codec,
-        "x-grace-audio-source": "youtube",
-        "x-content-type-options": "nosniff",
-      };
-      const rangeHeader = request.headers.range;
-      if (rangeHeader !== undefined) {
-        const range = parseByteRange(rangeHeader, total, {
-          caseInsensitive: false,
-          treatMalformedAsFull: false,
-        });
-        if (range.kind === "invalid") {
-          response.writeHead(416, {
-            ...baseHeaders,
-            "content-range": `bytes */${total}`,
-          });
-          response.end();
-          return;
-        }
-        const slice = audio.data.subarray(range.start, range.end + 1);
-        response.writeHead(206, {
-          ...baseHeaders,
-          "content-length": String(slice.byteLength),
-          "content-range": `bytes ${range.start}-${range.end}/${total}`,
-        });
-        response.end(slice);
+      if (cachedFull !== undefined) {
+        serveBufferedYoutubeAudio(request, response, cachedFull);
         return;
       }
-      response.writeHead(200, {
-        ...baseHeaders,
-        "content-length": String(total),
-      });
-      response.end(audio.data);
+      const diskAudio = await statDiskYoutubeAudio(videoId, cacheDir);
+      if (diskAudio !== null) {
+        await serveDiskYoutubeAudio(request, response, diskAudio);
+        return;
+      }
+      const streamed = await proxyDirectYoutubeStream(videoId, request, response);
+      if (streamed) {
+        prefetchYoutubeAudio(videoId, cacheDir);
+        return;
+      }
+      const audio = await downloadYoutubeAudio(videoId, cacheDir);
+      serveBufferedYoutubeAudio(request, response, audio);
       return;
     }
 
@@ -2140,7 +2284,20 @@ const server = NodeHttp.createServer(async (request, response) => {
       response.destroy();
     }
   }
-});
+};
+
+export const createAcquisitionServer = (
+  options: { readonly youtubeCacheDir?: string } = {},
+): NodeHttp.Server => {
+  const cacheDir = options.youtubeCacheDir ?? config.youtubeCacheDir;
+  return NodeHttp.createServer((request, response) => {
+    void handleAcquisitionRequest(request, response, cacheDir).catch(() => {
+      if (!response.destroyed) response.destroy();
+    });
+  });
+};
+
+const server = createAcquisitionServer();
 
 const TOOL_UPDATE_INTERVAL_MS = 24 * 60 * 60_000;
 

@@ -1,7 +1,14 @@
-import { Track, TrackId, decodeMutationEnvelope } from "@grace/contracts";
+import {
+  Track,
+  TrackId,
+  type YoutubeMusicCommit,
+  type YoutubeMusicExport,
+  decodeMutationEnvelope,
+} from "@grace/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 
 import { describe, expect, it } from "../testing/effectTest.ts";
 import { testServicesLayer } from "../testing/app.testkit.ts";
@@ -512,6 +519,325 @@ describe("@grace/server/library/LibraryStore performance paths", () => {
 
         const miss = yield* store.matchSong("Nobody", "Nothing");
         expect(Option.isNone(miss)).toBe(true);
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
+    "getUserTasteProfile uses idx_play_events_user_played_at with sqlite_stat1 populated",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        const user = yield* store.upsertUser({
+          username: "taste-plan-user",
+          displayName: "Taste Plan User",
+          role: "member",
+        });
+        yield* sql`
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+          INSERT INTO play_events (
+            user_id, track_id, title, artist, album, duration_ms, played_at_ms, position_ms, source
+          )
+          SELECT
+            ${user.id},
+            'trk_plan_' || (i % 40),
+            'Plan Title',
+            'Plan Artist',
+            'Plan Album',
+            1000,
+            1000000 + i * 1000,
+            0,
+            'grace'
+          FROM n
+        `;
+        yield* sql`ANALYZE`;
+        const statRows = yield* sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count FROM sqlite_stat1
+        `;
+        expect(statRows[0]?.count ?? 0).toBeGreaterThan(0);
+        const cutoffMs = 1_000_000 + 500 * 1000;
+        const plan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT track_id, played_at_ms
+          FROM play_events INDEXED BY idx_play_events_user_played_at
+          WHERE user_id = ${user.id}
+            AND track_id IS NOT NULL
+            AND played_at_ms >= ${cutoffMs}
+        `;
+        const details = plan.map((row) => row.detail).join("\n");
+        expect(details).toContain("SEARCH play_events USING INDEX idx_play_events_user_played_at");
+        expect(details).not.toContain("idx_play_events_user_track");
+        expect(details).not.toContain("SCAN play_events");
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
+    "getUserTasteProfile caches per-user results and invalidates on every history, favorite, and track-artist mutation",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const t0 = 1_800_000_000_000;
+        yield* TestClock.setTime(t0);
+        const user = yield* store.upsertUser({
+          username: "taste-cache-user",
+          displayName: "Taste Cache User",
+          role: "member",
+        });
+        const trackA = makeTrack("trk_taste_a", {
+          title: "Taste A",
+          artist: "Artist A",
+          album: "Taste Album",
+        });
+        const trackB = makeTrack("trk_taste_b", {
+          title: "Taste B",
+          artist: "Artist B",
+          album: "Taste Album",
+        });
+        const trackC = makeTrack("trk_taste_c", {
+          title: "Taste C",
+          artist: "Artist C",
+          album: "Taste Album",
+        });
+        yield* store.upsertTrack({ track: trackA, filePath: "taste-a.flac" });
+        yield* store.upsertTrack({ track: trackB, filePath: "taste-b.flac" });
+        yield* store.recordPlay(user.id, {
+          trackId: trackA.id,
+          positionMs: 0,
+          playedAtMs: t0 - 60_000,
+        });
+
+        const first = yield* store.getUserTasteProfile(user.id);
+        expect(first.trackPlayCounts.get(trackA.id)).toBe(1);
+        expect(first.artistPlayCounts.get("artist a")).toBe(1);
+        expect(first.recentlyPlayedTrackIds.has(trackA.id)).toBe(true);
+        expect(yield* store.getUserTasteProfile(user.id)).toBe(first);
+
+        yield* TestClock.setTime(t0 + 60_000);
+        expect(yield* store.getUserTasteProfile(user.id)).toBe(first);
+
+        yield* TestClock.setTime(t0 - 60_000 + 6 * 3_600_000 + 1);
+        const expired = yield* store.getUserTasteProfile(user.id);
+        expect(expired).not.toBe(first);
+        expect(expired.recentlyPlayedTrackIds.has(trackA.id)).toBe(false);
+
+        yield* TestClock.setTime(t0);
+        const rewound = yield* store.getUserTasteProfile(user.id);
+        expect(rewound).not.toBe(expired);
+        expect(rewound.recentlyPlayedTrackIds.has(trackA.id)).toBe(true);
+
+        yield* store.setFavorite(user.id, trackA.id, true);
+        const favorited = yield* store.getUserTasteProfile(user.id);
+        expect(favorited).not.toBe(rewound);
+        expect(favorited.favoriteTrackIds.has(trackA.id)).toBe(true);
+
+        yield* store.setFavorite(user.id, trackA.id, false);
+        const unfavorited = yield* store.getUserTasteProfile(user.id);
+        expect(unfavorited.favoriteTrackIds.has(trackA.id)).toBe(false);
+
+        yield* store.applyTrackMetadataUpdate({
+          id: trackA.id,
+          title: "Retagged A",
+          artist: "Retagged Artist",
+          artists: ["Retagged Artist"],
+          album: "Taste Album",
+          verifiedAtMs: null,
+          source: "manual",
+          updatedAtMs: t0 + 1,
+        });
+        const retagged = yield* store.getUserTasteProfile(user.id);
+        expect(retagged).not.toBe(unfavorited);
+        expect(retagged.artistPlayCounts.has("retagged artist")).toBe(true);
+        expect(retagged.artistPlayCounts.has("artist a")).toBe(false);
+
+        yield* store.upsertTrack({
+          track: makeTrack("trk_taste_a", {
+            title: "Upserted A",
+            artist: "Upserted Artist",
+            album: "Taste Album",
+            updatedAtMs: t0 + 2,
+          }),
+          filePath: "taste-a.flac",
+        });
+        const upserted = yield* store.getUserTasteProfile(user.id);
+        expect(upserted).not.toBe(retagged);
+        expect(upserted.artistPlayCounts.has("upserted artist")).toBe(true);
+        expect(upserted.artistPlayCounts.has("retagged artist")).toBe(false);
+
+        yield* store.recordPlay(user.id, {
+          trackId: trackB.id,
+          positionMs: 0,
+          playedAtMs: t0 - 30_000,
+        });
+        const playedB = yield* store.getUserTasteProfile(user.id);
+        expect(playedB.trackPlayCounts.get(trackB.id)).toBe(1);
+        expect(playedB.artistPlayCounts.has("artist b")).toBe(true);
+
+        yield* store.removeTrackBatch([trackB.id]);
+        const removedB = yield* store.getUserTasteProfile(user.id);
+        expect(removedB).not.toBe(playedB);
+        expect(removedB.artistPlayCounts.has("artist b")).toBe(false);
+
+        yield* store.upsertTrack({ track: trackC, filePath: "taste-c.flac" });
+        yield* store.setFavorite(user.id, trackA.id, true);
+        yield* store.recordPlay(user.id, {
+          trackId: trackA.id,
+          positionMs: 0,
+          playedAtMs: t0 - 20_000,
+        });
+        const beforeTransfer = yield* store.getUserTasteProfile(user.id);
+        expect(beforeTransfer.favoriteTrackIds.has(trackA.id)).toBe(true);
+        yield* store.transferFavoritesAndRemoveTrack(trackA.id, trackC.id);
+        const transferred = yield* store.getUserTasteProfile(user.id);
+        expect(transferred).not.toBe(beforeTransfer);
+        expect(transferred.favoriteTrackIds.has(trackC.id)).toBe(true);
+        expect(transferred.favoriteTrackIds.has(trackA.id)).toBe(false);
+        expect(transferred.trackPlayCounts.get(trackC.id)).toBeGreaterThan(0);
+        expect(transferred.recentlyPlayedTrackIds.has(trackC.id)).toBe(true);
+        expect(transferred.recentlyPlayedTrackIds.has(trackA.id)).toBe(false);
+
+        const favoriteEnvelope = yield* decodeMutationEnvelope({
+          version: 1,
+          mutationId: "mut_taste_favorite_1",
+          userId: user.id,
+          issuedAtMs: t0 + 10,
+          mutation: {
+            _tag: "Favorite",
+            mutation: {
+              _tag: "SetFavorite",
+              trackId: trackC.id,
+              favorite: false,
+            },
+          },
+        });
+        yield* store.applyMutation(user.id, favoriteEnvelope);
+        const afterFavoriteMutation = yield* store.getUserTasteProfile(user.id);
+        expect(afterFavoriteMutation).not.toBe(transferred);
+        expect(afterFavoriteMutation.favoriteTrackIds.has(trackC.id)).toBe(false);
+
+        const historyEnvelope = yield* decodeMutationEnvelope({
+          version: 1,
+          mutationId: "mut_taste_history_1",
+          userId: user.id,
+          issuedAtMs: t0 + 20,
+          mutation: {
+            _tag: "History",
+            mutation: {
+              _tag: "RecordPlay",
+              input: {
+                trackId: trackC.id,
+                positionMs: 0,
+                playedAtMs: t0 - 10_000,
+              },
+            },
+          },
+        });
+        yield* store.applyMutation(user.id, historyEnvelope);
+        const afterHistoryMutation = yield* store.getUserTasteProfile(user.id);
+        expect(afterHistoryMutation).not.toBe(afterFavoriteMutation);
+        expect(afterHistoryMutation.trackPlayCounts.get(trackC.id)).toBe(
+          (afterFavoriteMutation.trackPlayCounts.get(trackC.id) ?? 0) + 1,
+        );
+
+        const trackD = makeTrack("trk_taste_d", {
+          title: "Imported Song",
+          artist: "Imported Artist",
+          album: "Imported Album",
+        });
+        yield* store.upsertTrack({ track: trackD, filePath: "taste-d.flac" });
+        const beforeImport = yield* store.getUserTasteProfile(user.id);
+        const payload: YoutubeMusicExport = {
+          schemaVersion: 1,
+          source: "ytmusic-snippet",
+          exportedAt: "2026-12-24T00:00:00Z",
+          likedTracks: [
+            {
+              videoId: "dQw4w9WgXcQ",
+              title: "Imported Song",
+              artists: ["Imported Artist"],
+              album: "Imported Album",
+              durationMs: 200_000,
+              orderIndex: 0,
+            },
+          ],
+          playlists: [],
+        };
+        const commitOptions: YoutubeMusicCommit = {
+          payload,
+          importLiked: true,
+          importHistory: false,
+          selectedPlaylists: [],
+          playlistCollisionMode: "merge",
+        };
+        const imported = yield* store.importYoutubeMusic(user.id, payload, commitOptions);
+        expect(imported.report.likedTracks.matched).toBe(1);
+        const afterImport = yield* store.getUserTasteProfile(user.id);
+        expect(afterImport).not.toBe(beforeImport);
+        expect(afterImport.favoriteTrackIds.has(trackD.id)).toBe(true);
+      }).pipe(Effect.provide(testServicesLayer)),
+  );
+
+  it.effect(
+    "listTracksMissingLyrics and deleteOrphanedCovers use partial indexes and remove only unreferenced covers",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* LibraryStore.LibraryStore;
+        const sql = yield* SqlClient.SqlClient;
+        yield* store.upsertTrack({
+          track: makeTrack("trk_missing_1", { hasLyrics: false, updatedAtMs: 300 }),
+          filePath: "missing-1.flac",
+        });
+        yield* store.upsertTrack({
+          track: makeTrack("trk_missing_2", { hasLyrics: true, updatedAtMs: 400 }),
+          filePath: "missing-2.flac",
+        });
+        yield* store.upsertTrack({
+          track: makeTrack("trk_missing_3", { hasLyrics: false, updatedAtMs: 500 }),
+          filePath: "youtube://vidMissing1",
+        });
+        const missing = yield* store.listTracksMissingLyrics(10);
+        expect(missing.map((row) => row.track.id)).toEqual([TrackId.make("trk_missing_1")]);
+
+        const activeHash = "a1b2c3d4e5f6a1b2c3d4e5f6";
+        const orphanHash = "ffffffffffffffffffffffff";
+        yield* store.upsertTrack({
+          track: makeTrack("trk_cover_owner", { coverHash: activeHash }),
+          filePath: "cover-owner.flac",
+        });
+        yield* store.upsertCover({
+          hash: activeHash,
+          mimeType: "image/webp",
+          data: new Uint8Array([1]),
+          sizeBytes: 1,
+        });
+        yield* store.upsertCover({
+          hash: orphanHash,
+          mimeType: "image/webp",
+          data: new Uint8Array([2]),
+          sizeBytes: 1,
+        });
+        expect(yield* store.deleteOrphanedCovers()).toBe(1);
+        expect(yield* store.deleteOrphanedCovers()).toBe(0);
+        const remainingCovers = yield* sql<{ readonly hash: string }>`
+          SELECT hash FROM covers ORDER BY hash
+        `;
+        expect(remainingCovers.map((row) => row.hash)).toEqual([activeHash]);
+
+        const missingPlan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          SELECT id FROM tracks
+          WHERE has_lyrics = 0 AND file_path NOT LIKE 'youtube://%'
+          ORDER BY updated_at_ms DESC
+          LIMIT 10
+        `;
+        expect(missingPlan.map((row) => row.detail).join("\n")).toContain(
+          "idx_tracks_missing_lyrics_updated",
+        );
+        const orphanPlan = yield* sql<{ readonly detail: string }>`
+          EXPLAIN QUERY PLAN
+          DELETE FROM covers
+          WHERE NOT EXISTS (SELECT 1 FROM tracks t WHERE t.cover_hash = covers.hash)
+        `;
+        expect(orphanPlan.map((row) => row.detail).join("\n")).toContain("idx_tracks_cover_hash");
       }).pipe(Effect.provide(testServicesLayer)),
   );
 });
